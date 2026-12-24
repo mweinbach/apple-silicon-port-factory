@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/windows_storage.rs
+// (Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec; slot 0x74).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Static export/ordinal tables and `win32_abi_core.DllRegistry` registration
+/// for `win32_winstorage_c` (`33` `FnPtr` exports = `20` named [`3` dual
+/// named@ord: `GatherProviderSettings@7`, `RegisterChangeNotifications@10`,
+/// `UnregisterChangeNotifications@11`] + `13` ordinal-only registered strictly
+/// via `.Ordinal(N)`, never `.Name("#N")`; `16` fixed ordinals total; `0`
+/// `DataPtr`; `0` forwards).
+namespace win32_winstorage_c
+
+/// `20` ASCII-sorted named exports (`0..20`) followed by `13` ordinal-only
+/// labels (`20..33`, sorted by ascending numeric ordinal).
+pub const EXPORT_NAMES: [str; 33] = [
+    "ApplyProviderSettings"                  // 0: partial (scache110.rs)
+    "GatherProviderSettings"                 // 1: partial (scache110.rs, @7)
+    "GetCommandProviderForFolderType"        // 2: partial (verbs137.rs)
+    "GetRegDataDrivenCommand"                // 3: partial (verbs137.rs)
+    "GetRegDataDrivenCommandWithAssociation" // 4: partial (verbs137.rs)
+    "IsLibraryCreatedByPolicy"               // 5: partial (lib58.rs)
+    "IsLibraryPolicyEnabled"                 // 6: partial (lib58.rs)
+    "RegisterChangeNotifications"            // 7: partial (notify71.rs, @10)
+    "SHKnownFolderFromCSIDL"                 // 8: real (storage_exports.rs)
+    "SHKnownFolderToCSIDL"                   // 9: real (storage_exports.rs)
+    "SHPrepareKnownFoldersCommon"            // 10: partial (scache110.rs)
+    "SHPrepareKnownFoldersUser"              // 11: partial (scache110.rs)
+    "STORAGE_AddItemToRecentDocs"            // 12: partial (storage_recent.rs)
+    "STORAGE_AddNewFolderToFrequentPlaces"   // 13: partial (storage_recent.rs)
+    "STORAGE_SHAddToRecentDocsEx"            // 14: partial (storage_recent.rs)
+    "STORAGE_SHConfirmOperation"             // 15: partial (confirm273.rs)
+    "SendNotificationsForLibraryItem"        // 16: partial (notify71.rs)
+    "UnregisterChangeNotifications"          // 17: partial (notify71.rs, @11)
+    "_CleanRecentDocs"                       // 18: partial (scache110.rs)
+    "_PredictReasonableImpact"               // 19: partial (scache110.rs)
+    "#95"                                    // 20: partial (shell_ordinals.rs, SHLogILFromFSIL)
+    "#172"                                   // 21: partial (shell_ordinals.rs, SHCreateLinks)
+    "#244"                                   // 22: partial (shell_ordinals.rs, SHInitRestricted)
+    "#660"                                   // 23: partial (shell_ordinals.rs, FileIconInit)
+    "#740"                                   // 24: partial (shell_ordinals.rs, SHCreateFileDataObject)
+    "#750"                                   // 25: real (shell_ordinals.rs, SHGetAttributesFromDataObject)
+    "#824"                                   // 26: partial (scache110.rs, SHGetFolderTypeFromCanonicalName)
+    "#862"                                   // 27: partial (scache110.rs, SHCompareIDsFull)
+    "#866"                                   // 28: partial (scache110.rs, SHExtCoCreateInstance)
+    "#887"                                   // 29: partial (scache110.rs, SHExtCoCreateInstanceCheckCategory)
+    "#898"                                   // 30: partial (links213.rs, SHCreateLinksEx)
+    "#914"                                   // 31: partial (scache110.rs, CreateSortColumnArrayFromListDesc)
+    "#1003"                                  // 32: partial (scache110.rs, SHChangeNotifyAutoplayDrive)
+]
+
+/// Return the canonical label for dense slot `id` (`0..33`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Binary-search the `20` ASCII-sorted named exports (`0..20`).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi = NAMED_EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_ascii(EXPORT_NAMES[mid], name)
+        if c == 0i32 { return .Some(low_u32(mid)) }
+        if c < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..33`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Alias for `export_va_by_id`.
+pub fn export_token(id: u32) -> Option<u64> {
+    export_va_by_id(id)
+}
+
+/// Return the default synthetic dispatch VA for a named export (`0..20`).
+pub fn export_va(name: str) -> Option<u64> {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    export_va_by_id(id)
+}
+
+/// True iff slot `id` is an ordinal-only (`-noname`) export (`20..33`).
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= NAMED_EXPORT_COUNT && idx < EXPORT_COUNT
+}
+
+/// Return the fixed PE ordinal for slot `id` (`16` entries: `3` dual + `13` ord-only).
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    match id {
+        1u32 => .Some(7u16)
+        7u32 => .Some(10u16)
+        17u32 => .Some(11u16)
+        20u32 => .Some(95u16)
+        21u32 => .Some(172u16)
+        22u32 => .Some(244u16)
+        23u32 => .Some(660u16)
+        24u32 => .Some(740u16)
+        25u32 => .Some(750u16)
+        26u32 => .Some(824u16)
+        27u32 => .Some(862u16)
+        28u32 => .Some(866u16)
+        29u32 => .Some(887u16)
+        30u32 => .Some(898u16)
+        31u32 => .Some(914u16)
+        32u32 => .Some(1003u16)
+        _ => .None
+    }
+}
+
+/// Look up dense slot `id` for a fixed PE ordinal (`16` entries).
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    match ord {
+        7u16 => .Some(1u32)
+        10u16 => .Some(7u32)
+        11u16 => .Some(17u32)
+        95u16 => .Some(20u32)
+        172u16 => .Some(21u32)
+        244u16 => .Some(22u32)
+        660u16 => .Some(23u32)
+        740u16 => .Some(24u32)
+        750u16 => .Some(25u32)
+        824u16 => .Some(26u32)
+        862u16 => .Some(27u32)
+        866u16 => .Some(28u32)
+        887u16 => .Some(29u32)
+        898u16 => .Some(30u32)
+        914u16 => .Some(31u32)
+        1003u16 => .Some(32u32)
+        _ => .None
+    }
+}
+
+/// Return all `16` `(ordinal, slot_id)` pairs in slot order.
+pub fn ordinal_exports() -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = Vec.with_capacity(ORDINAL_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        if ordinal_for_id(id) is .Some(ord) {
+            out.push((ord, id))
+        }
+    }
+    move out
+}
+
+/// `win32_winstorage_c` exposes zero forwarder entries.
+pub fn forward_exports() -> Vec<WinStorageCForward> {
+    []
+}
+
+/// None of the `33` exports accept or return XMM registers.
+pub fn export_uses_xmm(_id: u32) -> bool {
+    false
+}
+
+/// Decode a synthetic primary export VA inside `(base, stride)` back into its dense ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(low_u32(idx))
+}
+
+/// Return `true` iff `va` lies on a 16-byte-aligned internal COM vtable / callback token.
+pub fn is_com_vtable_va(va: u64) -> bool {
+    va >= COM_VTABLE_BASE && va < COM_VTABLE_END && ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// Return the synthetic dispatch VA for internal COM vtable / callback slot `slot`.
+pub fn com_vtable_token(slot: u64) -> u64 {
+    COM_VTABLE_BASE + slot * DISPATCH_STRIDE
+}
+
+/// True iff `va` lies on a default-band primary export token or internal COM/callback token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+}
+
+priv fn has_concrete_direct(
+    reg: win32_abi_core.DllRegistry,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(WINDOWS_STORAGE_DLL, key) {
+        return false
+    }
+    let .Ok(res) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, key)) else {
+        return false
+    }
+    if res.hops != 0u64 { return false }
+    if res.target is .FnPtr(_) || res.target is .DataPtr(_) {
+        return true
+    }
+    false
+}
+
+/// Register all `20` named `FnPtr`s (plus their `3` dual `.Ordinal(N)` keys)
+/// and `13` ordinal-only `FnPtr`s (strictly via `.Ordinal(N)`, never
+/// `.Name("#N")`) on `"windows_storage.dll"` at `(base, stride)`.
+///
+/// Preserves existing direct 0-hop `.FnPtr`/`.DataPtr` entries while upgrading
+/// `.WineStub`/`.Forward` entries. Returns the number of registry keys written
+/// (`36` on a clean registry).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let added: u64 = 0u64
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        let va = base + i * stride
+        let nk = win32_abi_core.ExportKey.Name(EXPORT_NAMES[i].clone())
+        if !has_concrete_direct(reg, nk) {
+            reg.register_export(WINDOWS_STORAGE_DLL, move nk, .FnPtr(va))
+            added += 1u64
+        }
+        if ordinal_for_id(low_u32(i)) is .Some(ord) {
+            let ok = win32_abi_core.ExportKey.Ordinal(ord)
+            if !has_concrete_direct(reg, ok) {
+                reg.register_export(WINDOWS_STORAGE_DLL, move ok, .FnPtr(va))
+                added += 1u64
+            }
+        }
+    }
+    for i in NAMED_EXPORT_COUNT..EXPORT_COUNT {
+        if ordinal_for_id(low_u32(i)) is .Some(ord) {
+            let va = base + i * stride
+            let ok = win32_abi_core.ExportKey.Ordinal(ord)
+            if !has_concrete_direct(reg, ok) {
+                reg.register_export(WINDOWS_STORAGE_DLL, move ok, .FnPtr(va))
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Register all `win32_winstorage_c` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    let .Ok(n) = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) else { return 0u64 }
+    n
+}
+
+/// Register writable `DataPtr` exports (`0` for `win32_winstorage_c`).
+pub fn register_data_exports(state: WinStorageCState, mut reg: win32_abi_core.DllRegistry) -> u64 {
+    let items = data_exports(state)
+    let count: u64 = 0u64
+    for item in items {
+        reg.register_export(item.dll, .Name(item.name.clone()), .DataPtr(item.va))
+        count += 1u64
+    }
+    count
+}
+
+/// Register all `FnPtr` + `DataPtr` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports_with_state(
+    state: WinStorageCState,
+    mut reg: win32_abi_core.DllRegistry,
+) -> u64 {
+    register_exports(mut reg) + register_data_exports(state, mut reg)
+}

@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and submodules
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and SDK headers).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Core constants, dispatch band layout (slot `0x74`), `HRESULT` / Win32 error
+/// codes, shared GUIDs/IIDs, internal COM vtable / callback slot layout, and
+/// Win64 ABI argument helpers for `win32_winstorage_c`.
+namespace win32_winstorage_c
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL key registered into `win32_abi_core.DllRegistry`.
+pub const WINDOWS_STORAGE_DLL: str = "windows_storage.dll"
+/// Retail Windows PE image name corresponding to `WINDOWS_STORAGE_DLL`.
+pub const WINDOWS_STORAGE_PE_NAME: str = "windows.storage.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_7400_0000, 0xFFFF_4000_7500_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7400_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_7500_0000u64
+/// Total `FnPtr` exports owned by this package (`20` named + `13` ordinal-only).
+pub const EXPORT_COUNT: u64 = 33u64
+/// Number of ASCII-sorted named exports (`0..20`).
+pub const NAMED_EXPORT_COUNT: u64 = 20u64
+/// Number of ordinal-only (`-noname`) exports (`20..33`).
+pub const ORDINAL_ONLY_COUNT: u64 = 13u64
+/// Total fixed PE ordinals (`3` dual named@ord + `13` ordinal-only).
+pub const ORDINAL_COUNT: u64 = 16u64
+/// Alias for `ORDINAL_COUNT`.
+pub const FIXED_ORDINAL_COUNT: u64 = 16u64
+/// Number of `DataPtr` exports (`windows_storage.dll` has none in this slice).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of forwarder exports registered by this package.
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and callback dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable (`104`) + modal dialog callback (`1`) slots.
+pub const COM_VTABLE_COUNT: u64 = 105u64
+/// Exclusive upper bound of internal COM vtable / callback dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Internal slot index for `confirm_dialog_proc` (`STORAGE_SHConfirmOperation`).
+pub const CB_CONFIRM_DLG_PROC_SLOT: u64 = 104u64
+/// Synthetic dispatch VA for `confirm_dialog_proc`.
+pub const CB_CONFIRM_DLG_PROC_VA: u64 = COM_VTABLE_BASE + (CB_CONFIRM_DLG_PROC_SLOT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable slot layout (relative to `COM_VTABLE_BASE / 16`)
+// ---------------------------------------------------------------------------
+
+priv const VT_REG_CMD_BASE: u64 = 0u64 // 11 slots (IExplorerCommand)
+priv const VT_REG_CMD_SLOTS: u64 = 11u64
+priv const VT_REG_CMD2_BASE: u64 = 11u64 // 16 slots (IExplorerCommand2)
+priv const VT_REG_CMD2_SLOTS: u64 = 16u64
+priv const VT_REG_DRIVEN_BASE: u64 = 27u64 // 8 slots (IRegDataDrivenCommand)
+priv const VT_REG_DRIVEN_SLOTS: u64 = 8u64
+priv const VT_REG_SITE_BASE: u64 = 35u64 // 5 slots (IObjectWithSite)
+priv const VT_REG_SITE_SLOTS: u64 = 5u64
+priv const VT_REG_SEL_BASE: u64 = 40u64 // 5 slots (IObjectWithSelection)
+priv const VT_REG_SEL_SLOTS: u64 = 5u64
+priv const VT_REG_ASSOC_BASE: u64 = 45u64 // 5 slots (IObjectWithAssociationElement)
+priv const VT_REG_ASSOC_SLOTS: u64 = 5u64
+priv const VT_REG_HI_BASE: u64 = 50u64 // 6 slots (IHandlerInfo)
+priv const VT_REG_HI_SLOTS: u64 = 6u64
+priv const VT_REG_HI2_BASE: u64 = 56u64 // 7 slots (IHandlerInfo2)
+priv const VT_REG_HI2_SLOTS: u64 = 7u64
+priv const VT_REG_SP_BASE: u64 = 63u64 // 4 slots (IServiceProvider)
+priv const VT_REG_SP_SLOTS: u64 = 4u64
+priv const VT_REG_BG_BASE: u64 = 67u64 // 4 slots (IExplorerCommandWithBackgroundColor)
+priv const VT_REG_BG_SLOTS: u64 = 4u64
+
+priv const VT_FTC_CMD_BASE: u64 = 71u64 // 11 slots (CFolderTypeCommand IExplorerCommand)
+priv const VT_FTC_CMD_SLOTS: u64 = 11u64
+priv const VT_FTC_SITE_BASE: u64 = 82u64 // 5 slots (CFolderTypeCommand IObjectWithSite)
+priv const VT_FTC_SITE_SLOTS: u64 = 5u64
+
+priv const VT_ENUM_BASE: u64 = 87u64 // 7 slots (IEnumExplorerCommand)
+priv const VT_ENUM_SLOTS: u64 = 7u64
+priv const VT_ENUM_REGKEY_BASE: u64 = 94u64 // 5 slots (IObjectWithRegistryKey)
+priv const VT_ENUM_REGKEY_SLOTS: u64 = 5u64
+
+priv const VT_FT_PROV_BASE: u64 = 99u64 // 5 slots (IExplorerCommandProvider)
+priv const VT_FT_PROV_SLOTS: u64 = 5u64
+
+priv const TOTAL_VTABLE_POINTER_SLOTS: u64 = 104u64
+
+// ---------------------------------------------------------------------------
+// Standard `BOOL`, `HRESULT`, and Win32 error constants
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_PENDING: i32 = win32_abi_core.E_PENDING
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const DV_E_FORMATETC: i32 = -0x7FFB_FF9C // 0x8004_0064
+pub const DV_E_TYMED: i32 = -0x7FFB_FF97 // 0x8004_0069
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86 // 0x8007_007A
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+pub const HRESULT_ERROR_INVALID_HANDLE: i32 = -0x7FF8_FFFA // 0x8007_0006
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_DIRECTORY: u32 = 267u32
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+
+// Predefined registry root keys & access rights
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const HKEY_USERS: u64 = 0x8000_0003u64
+
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_NOTIFY: u32 = 0x0010u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+
+pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
+pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004u32
+pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010u32
+pub const RRF_NOEXPAND: u32 = 0x1000_0000u32
+
+pub const LPTR: u32 = 0x0040u32
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const CLSCTX_INPROC_AND_LOCAL_SCACHE: u32 = 0x3u32
+pub const CLSCTX_INPROC_AND_LOCAL_VERBS: u32 = 0x5u32
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+
+// Shell change notify constants
+pub const SHCNE_CREATE: i32 = 0x0000_0002i32
+pub const SHCNE_MKDIR: i32 = 0x0000_0008i32
+pub const SHCNE_UPDATEDIR: i32 = 0x0000_1000i32
+pub const SHCNE_UPDATEITEM: i32 = 0x0000_2000i32
+pub const SHCNF_IDLIST: u32 = 0x0000u32
+pub const SHCNF_PATHW: u32 = 0x0005u32
+pub const SHCNF_FLUSH: u32 = 0x1000u32
+pub const SHCNF_FLUSHNOWAIT: u32 = 0x2000u32
+
+pub const TYMED_HGLOBAL: u32 = 1u32
+pub const CF_HDROP: u16 = 15u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_LPWSTR: u16 = 31u16
+
+// ---------------------------------------------------------------------------
+// Shared GUIDs / IIDs
+// ---------------------------------------------------------------------------
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDATA_OBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_010Eu32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST_FILE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_010Bu32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ISHELL_ITEM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4382_6D1Eu32, data2: 0xE718u16, data3: 0x42EEu16
+    data4: [0xBCu8, 0x55u8, 0xA1u8, 0xE2u8, 0x61u8, 0xC3u8, 0x7Bu8, 0xFEu8]
+}
+pub const IID_ISHELL_ITEM2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7E9F_B0D3u32, data2: 0x919Fu16, data3: 0x4307u16
+    data4: [0xABu8, 0x2Eu8, 0x9Bu8, 0x18u8, 0x60u8, 0x31u8, 0x0Cu8, 0x93u8]
+}
+pub const IID_ISHELL_ITEM_ARRAY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB63E_A76Du32, data2: 0x1F85u16, data3: 0x456Fu16
+    data4: [0xA1u8, 0x9Cu8, 0x48u8, 0x15u8, 0x9Eu8, 0xFAu8, 0x85u8, 0x8Bu8]
+}
+pub const IID_IPERSIST_IDLIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1079_ACFCu32, data2: 0x29BDu16, data3: 0x11D3u16
+    data4: [0x8Eu8, 0x0Du8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x37u8, 0xD5u8]
+}
+pub const IID_IPERSIST_FOLDER2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1AC3_D9F0u32, data2: 0x175Cu16, data3: 0x11D1u16
+    data4: [0x95u8, 0xBEu8, 0x00u8, 0x60u8, 0x97u8, 0x97u8, 0xEAu8, 0x4Fu8]
+}
+pub const IID_IPROPERTY_STORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x886D_8EEBu32, data2: 0x8CF2u16, data3: 0x4446u16
+    data4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8]
+}
+pub const IID_ISHELL_LINK_W: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_14F9u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ISHELL_LINK_DATA_LIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x45E2_B4AEu32, data2: 0xB1C3u16, data3: 0x11D0u16
+    data4: [0xB9u8, 0x2Fu8, 0x00u8, 0xA0u8, 0xC9u8, 0x03u8, 0x12u8, 0xE1u8]
+}
+pub const FOLDERTYPEID_INVALID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5780_7898u32, data2: 0x8C4Fu16, data3: 0x4462u16
+    data4: [0xBBu8, 0x63u8, 0x71u8, 0x04u8, 0x23u8, 0x80u8, 0xB1u8, 0x09u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public contract types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global writable `DataPtr` export descriptor (always empty for this slice).
+@derive(Eq, Show)
+pub struct WinStorageCDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Forwarder export descriptor (always empty for this slice).
+@derive(Eq, Show)
+pub struct WinStorageCForward {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Distinguishes a host-handled allocator return (`0` = OOM) from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Win64 integer/pointer arguments (40 bytes; zero XMM exports in this slice).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct from `x86_interp.InterpStop.HostCall` registers (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct from raw Win64 callee entry registers (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct with an explicit pointer to the 5th argument slot.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct from a `win32_abi_core.Context` (`HostCall` convention).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read Win64 integer/pointer argument at 0-based `index`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}

@@ -1,0 +1,833 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/verbs137.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and SDK headers).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `CFolderTypeCommand` (2 interfaces, 16 slots), `CExplorerCommandEnumerator`
+/// (2 interfaces, 12 slots, 3 retail registry modes), and
+/// `CFolderTypeCommandProvider` (1 interface, 5 slots).
+namespace win32_winstorage_c
+
+priv const FTC_IFACE_COUNT: u64 = 2u64
+priv const ENUM_IFACE_COUNT: u64 = 2u64
+
+// ---------------------------------------------------------------------------
+// 1. CFolderTypeCommand (IExplorerCommand + IObjectWithSite)
+// ---------------------------------------------------------------------------
+
+priv fn ftc_find(state: WinStorageCState, this: u64) -> Option<u64> {
+    let .Some(idx) = state.ftc_by_va.lookup(this) else { return .None }
+    if idx >= state.ftcs.len() || !state.ftcs[idx].alive { return .None }
+    .Some(idx)
+}
+
+priv fn ftc_pin(mut state: WinStorageCState, this: u64) -> Option<u64> {
+    let .Some(idx) = ftc_find(state, this) else { return .None }
+    state.ftcs[idx].pin_count = sat_add32(state.ftcs[idx].pin_count, 1u32)
+    .Some(idx)
+}
+
+priv fn ftc_finalize(mut state: WinStorageCState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if state.destroyed || idx >= state.ftcs.len() { return }
+    let base = state.ftcs[idx].base_va
+    if base == 0u64 { return }
+    state.ftcs[idx].base_va = 0u64
+    let site = state.ftcs[idx].site
+    let hk = state.ftcs[idx].hkey
+    state.ftcs[idx].site = 0u64
+    state.ftcs[idx].hkey = 0u64
+    verbs_release_opt(mut state, site)
+    close_owned_reg_key(hk)
+    free_com_header(mut state, base)
+}
+
+priv fn ftc_unpin(mut state: WinStorageCState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if state.destroyed || idx >= state.ftcs.len() { return }
+    if state.ftcs[idx].pin_count > 0u32 { state.ftcs[idx].pin_count -= 1u32 }
+    if state.ftcs[idx].pin_count == 0u32 && !state.ftcs[idx].alive && state.ftcs[idx].base_va != 0u64 {
+        ftc_finalize(mut state, idx)
+    }
+}
+
+priv fn create_folder_type_command(
+    mut state: WinStorageCState,
+    hkey: u64,
+    canonical_guid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if !ensure_vtables(mut state) {
+        close_owned_reg_key(hkey)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vts: [u64; 2] = [state.vtables.ftc_cmd, state.vtables.ftc_site]
+    let base = alloc_com_header(mut state, vts)
+    if base == 0u64 {
+        close_owned_reg_key(hkey)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let idx = state.ftcs.len()
+    state.ftcs.push(FtcEntry {
+        alive: true
+        refs: 1u32
+        pin_count: 0u32
+        base_va: base
+        hkey
+        canonical_guid
+        site: 0u64
+    })
+    for i in 0u64..FTC_IFACE_COUNT {
+        state.ftc_by_va.insert(base + i * 8u64, idx)
+    }
+    .Ok(base)
+}
+
+priv fn ftc_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
+    let iface_idx = if target == IID_IUNKNOWN || target == IID_IEXPLORER_COMMAND {
+        0u64
+    } else if target == IID_IOBJECT_WITH_SITE {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(idx) = ftc_find(state, this) else { return E_INVALIDARG }
+    let out_ptr = state.ftcs[idx].base_va + iface_idx * 8u64
+    state.ftcs[idx].refs = sat_add32(state.ftcs[idx].refs, 1u32)
+    pin_and_write_out_ptr(mut state, ppv, out_ptr)
+}
+
+priv fn ftc_addref(mut state: WinStorageCState, this: u64) -> u32 {
+    let .Some(idx) = ftc_find(state, this) else { return 0u32 }
+    let next = sat_add32(state.ftcs[idx].refs, 1u32)
+    state.ftcs[idx].refs = next
+    next
+}
+
+priv fn ftc_release(mut state: WinStorageCState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Some(idx) = ftc_find(state, this) else { return 0u32 }
+    let cur = state.ftcs[idx].refs
+    if cur > 1u32 {
+        state.ftcs[idx].refs = cur - 1u32
+        return cur - 1u32
+    }
+    state.ftcs[idx].refs = 0u32
+    state.ftcs[idx].alive = false
+    let base = state.ftcs[idx].base_va
+    for i in 0u64..FTC_IFACE_COUNT {
+        let _ = state.ftc_by_va.remove(base + i * 8u64).is_some()
+    }
+    if state.ftcs[idx].pin_count == 0u32 { ftc_finalize(mut state, idx) }
+    0u32
+}
+
+priv fn ftc_read_value(mut state: WinStorageCState, this: u64, psia: u64, val_name: str, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if psia != 0u64 && validate_com_method(psia, 0u64).is_err() {
+        let _ = prepare_out_ptr(state, out_va).is_ok()
+        return E_POINTER
+    }
+    if prepare_out_ptr(state, out_va) is .Err(hr) { return hr }
+    let .Some(idx) = ftc_pin(mut state, this) else { return E_INVALIDARG }
+    let key = match reg_dup_key(state.ftcs[idx].hkey, KEY_READ) {
+        .Ok(k) => k
+        .Err(hr) => {
+            ftc_unpin(mut state, idx)
+            return hr
+        }
+    }
+    let hr = match reg_read_string_w(key, true, val_name) {
+        .Ok(s) => write_cotask_wide_out(mut state, out_va, s.view_of())
+        .Err(e) => e
+    }
+    close_owned_reg_key(key)
+    ftc_unpin(mut state, idx)
+    hr
+}
+
+priv fn ftc_invoke(mut state: WinStorageCState, this: u64, psia: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Some(idx) = ftc_pin(mut state, this) else { return E_INVALIDARG }
+    let sel = if psia == 0u64 {
+        0u64
+    } else {
+        match com_retain_checked(mut state, psia, [0u64, 1u64, 2u64], true) {
+            .Ok(p) => p
+            .Err(hr) => {
+                ftc_unpin(mut state, idx)
+                return hr
+            }
+        }
+    }
+    let key = match reg_dup_key(state.ftcs[idx].hkey, KEY_READ) {
+        .Ok(k) => k
+        .Err(hr) => {
+            verbs_release_opt(mut state, sel)
+            ftc_unpin(mut state, idx)
+            return hr
+        }
+    }
+    let g_units = win32_rt_base.utf8_to_utf16_units(format_guid_braced(state.ftcs[idx].canonical_guid))
+    let site = verbs_addref_opt(mut state, state.ftcs[idx].site)
+    let gz = priv_write_wide_z(mut state, g_units.view_of())
+    let hr = if gz == 0u64 {
+        E_OUTOFMEMORY
+    } else {
+        let r = invoke_delegate_execute(mut state, key, gz, site, sel, 0u64)
+        priv_free(mut state, gz)
+        r
+    }
+    verbs_release_opt(mut state, site)
+    close_owned_reg_key(key)
+    verbs_release_opt(mut state, sel)
+    ftc_unpin(mut state, idx)
+    hr
+}
+
+priv fn ftc_set_site(mut state: WinStorageCState, this: u64, punk_site: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Some(idx) = ftc_pin(mut state, this) else { return E_INVALIDARG }
+    let new_site = if punk_site == 0u64 {
+        0u64
+    } else {
+        match com_retain_checked(mut state, punk_site, [0u64, 1u64, 2u64], true) {
+            .Ok(p) => p
+            .Err(hr) => {
+                ftc_unpin(mut state, idx)
+                return hr
+            }
+        }
+    }
+    let old_site = state.ftcs[idx].site
+    state.ftcs[idx].site = new_site
+    verbs_release_opt(mut state, old_site)
+    ftc_unpin(mut state, idx)
+    S_OK
+}
+
+priv fn ftc_get_site(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
+    let .Some(idx) = ftc_pin(mut state, this) else { return E_INVALIDARG }
+    let site = verbs_addref_opt(mut state, state.ftcs[idx].site)
+    let hr = if site == 0u64 {
+        E_FAIL
+    } else {
+        let r = match com_call_qi(mut state, site, target) {
+            .Ok(p) => pin_and_write_out_ptr(mut state, ppv, p)
+            .Err(e) => e
+        }
+        com_call_release(mut state, site)
+        r
+    }
+    ftc_unpin(mut state, idx)
+    hr
+}
+
+priv fn dispatch_ftc_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if slot >= VT_FTC_CMD_SLOTS {
+        return match slot - VT_FTC_CMD_SLOTS {
+            0u64 => hresult_to_rax(ftc_qi(mut state, a.rcx, a.rdx, a.r8))
+            1u64 => ftc_addref(mut state, a.rcx).to_u64()
+            2u64 => ftc_release(mut state, a.rcx).to_u64()
+            3u64 => hresult_to_rax(ftc_set_site(mut state, a.rcx, a.rdx))
+            4u64 => hresult_to_rax(ftc_get_site(mut state, a.rcx, a.rdx, a.r8))
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+    }
+    match slot {
+        0u64 => hresult_to_rax(ftc_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => ftc_addref(mut state, a.rcx).to_u64()
+        2u64 => ftc_release(mut state, a.rcx).to_u64()
+        3u64 => hresult_to_rax(ftc_read_value(mut state, a.rcx, a.rdx, "Title", a.r8))
+        4u64 => hresult_to_rax(ftc_read_value(mut state, a.rcx, a.rdx, "Icon", a.r8))
+        5u64 => hresult_to_rax(ftc_read_value(mut state, a.rcx, a.rdx, "InfoTip", a.r8))
+        6u64 => {
+            if write_guid_checked(state, a.rdx, GUID_ZERO) is .Err(hr) { return hresult_to_rax(hr) }
+            let .Some(idx) = ftc_find(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(hr_status(write_guid_checked(state, a.rdx, state.ftcs[idx].canonical_guid)))
+        }
+        7u64 => {
+            if write_u32_checked(state, a.r9, ECS_ENABLED) is .Err(hr) { return hresult_to_rax(hr) }
+            if a.rdx != 0u64 && validate_com_method(a.rdx, 0u64).is_err() { return hresult_to_rax(E_POINTER) }
+            if ftc_find(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(S_OK)
+        }
+        8u64 => hresult_to_rax(ftc_invoke(mut state, a.rcx, a.rdx))
+        9u64 => {
+            if write_u32_checked(state, a.rdx, ECF_DEFAULT) is .Err(hr) { return hresult_to_rax(hr) }
+            if ftc_find(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(S_OK)
+        }
+        10u64 => {
+            if prepare_out_ptr(state, a.rdx) is .Err(hr) { return hresult_to_rax(hr) }
+            if ftc_find(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. CExplorerCommandEnumerator (IEnumExplorerCommand + IObjectWithRegistryKey)
+// ---------------------------------------------------------------------------
+
+priv fn parse_semicolon_commands(units: [u16], mut out: Vec<CmdEnumItem>) {
+    let start: u64 = 0u64
+    let n = units.len()
+    while start <= n && out.len() < VERBS_MAX_ENUM_ENTRIES {
+        let end = start
+        while end < n && units[end] != 59u16 { end += 1u64 } // ';'
+        let s = start
+        while s < end && units[s] == 32u16 { s += 1u64 } // ' '
+        if s < end {
+            let item: Vec<u16> = Vec.with_capacity(end - s)
+            for i in s..end { item.push(units[i]) }
+            out.push(.CanonicalName(move item))
+        }
+        if end == n { break }
+        start = end + 1u64
+    }
+}
+
+priv fn collect_guid_bucket(bucket_key: u64, mut out: Vec<CmdEnumItem>) needs { WinStorageCHost } {
+    let names = reg_enum_subkeys(bucket_key, VERBS_MAX_ENUM_ENTRIES.to_u32())
+    for i in 0u64..names.len() {
+        if out.len() >= VERBS_MAX_ENUM_ENTRIES { break }
+        let task_name = names[i].view_of()
+        if parse_guid_w(task_name) is .Some(g) {
+            if reg_open_subkey_w(bucket_key, task_name, KEY_READ) is .Ok(tk) {
+                out.push(.FolderTypeGuidTask { task_key: tk, guid: g })
+            }
+        }
+    }
+}
+
+/// Populate `out` from an owned registry `key` using the 3 retail modes, and
+/// close `key` before returning. Every stored item owns a distinct `HKEY`.
+priv fn collect_entries_from_key(key: u64, mut out: Vec<CmdEnumItem>) needs { WinStorageCHost } {
+    if reg_read_string_w(key, false, "") is .Ok(def_w) {
+        if !def_w.is_empty() {
+            parse_semicolon_commands(def_w.view_of(), mut out)
+            close_owned_reg_key(key)
+            return
+        }
+    }
+    if reg_read_string_w(key, true, "SubCommands") is .Ok(sub_w) {
+        if !sub_w.is_empty() {
+            parse_semicolon_commands(sub_w.view_of(), mut out)
+            close_owned_reg_key(key)
+            return
+        }
+    }
+    if reg_open_subkey_str(key, "Shell", KEY_READ) is .Ok(shell_key) {
+        let names = reg_enum_subkeys(shell_key, VERBS_MAX_ENUM_ENTRIES.to_u32())
+        close_owned_reg_key(shell_key)
+        for i in 0u64..names.len() {
+            if out.len() >= VERBS_MAX_ENUM_ENTRIES { break }
+            let sub_name = names[i].clone()
+            if !sub_name.is_empty() {
+                if reg_dup_key(key, KEY_READ) is .Ok(dup) {
+                    out.push(.ShellVerb { parent_key: dup, verb_name_w: move sub_name })
+                }
+            }
+        }
+        close_owned_reg_key(key)
+        return
+    }
+    for bucket_idx in 0u64..VERBS_MAX_ENUM_ENTRIES {
+        if out.len() >= VERBS_MAX_ENUM_ENTRIES { break }
+        let bname = ""
+        std.text.push_u64(mut bname, bucket_idx)
+        let .Ok(bucket_key) = reg_open_subkey_str(key, bname, KEY_READ) else { break }
+        collect_guid_bucket(bucket_key, mut out)
+        close_owned_reg_key(bucket_key)
+    }
+    if reg_open_subkey_str(key, "Unordered", KEY_READ) is .Ok(uk) {
+        collect_guid_bucket(uk, mut out)
+        close_owned_reg_key(uk)
+    }
+    close_owned_reg_key(key)
+}
+
+priv fn materialize_reg_verb(
+    mut state: WinStorageCState,
+    parent_key: u64,
+    name_w: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let nz = priv_write_wide_z(mut state, name_w)
+    if nz == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 {
+        priv_free(mut state, nz)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, IID_IEXPLORER_COMMAND)
+    let hr = get_reg_data_driven_command_with_association(mut state, 0u64, 0u64, parent_key, nz, sc, sc + 16u64)
+    let cmd_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, sc)
+    priv_free(mut state, nz)
+    if hr < 0i32 || cmd_raw == 0u64 {
+        return .Err(if hr < 0i32 { hr } else { E_FAIL })
+    }
+    .Ok(cmd_raw)
+}
+
+priv fn materialize_canonical_command(
+    mut state: WinStorageCState,
+    name_w: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    match WinStorageCHost.co_create_instance(CLSID_COMMAND_STORE, 0u64, CLSCTX_INPROC_SERVER, IID_ICOMMAND_STORE) {
+        .Ok(store_raw) => {
+            if com_adopt_checked(mut state, store_raw, [0u64, 1u64, 2u64, 3u64], E_FAIL) is .Ok(store) {
+                let nz = priv_write_wide_z(mut state, name_w)
+                let sc = priv_alloc_zero(mut state, 24u64)
+                if nz == 0u64 || sc == 0u64 {
+                    priv_free(mut state, sc)
+                    priv_free(mut state, nz)
+                    com_call_release(mut state, store)
+                    return .Err(E_OUTOFMEMORY)
+                }
+                guest_write_guid_raw(sc, IID_IEXPLORER_COMMAND)
+                let hr = com_call_hr(mut state, store, 3u64, [nz, sc, sc + 16u64])
+                let cmd_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                priv_free(mut state, sc)
+                priv_free(mut state, nz)
+                com_call_release(mut state, store)
+                if hr >= 0i32 && cmd_raw != 0u64 { return .Ok(cmd_raw) }
+                return .Err(if hr < 0i32 { hr } else { E_FAIL })
+            }
+        }
+        .Err(hr_store) => {
+            if hr_store != REGDB_E_CLASSNOTREG { return .Err(hr_store) }
+        }
+    }
+    let store_key = match reg_open_subkey_str(HKEY_LOCAL_MACHINE, COMMAND_STORE_ROOT, KEY_READ) {
+        .Ok(k) => k
+        .Err(hr) => return .Err(hr)
+    }
+    let res = materialize_reg_verb(mut state, store_key, name_w)
+    close_owned_reg_key(store_key)
+    res
+}
+
+priv fn enum_find(state: WinStorageCState, this: u64) -> Option<u64> {
+    let .Some(idx) = state.cmd_enum_by_va.lookup(this) else { return .None }
+    if idx >= state.cmd_enums.len() || !state.cmd_enums[idx].alive { return .None }
+    .Some(idx)
+}
+
+priv fn enum_pin(mut state: WinStorageCState, this: u64) -> Option<u64> {
+    let .Some(idx) = enum_find(state, this) else { return .None }
+    state.cmd_enums[idx].pin_count = sat_add32(state.cmd_enums[idx].pin_count, 1u32)
+    .Some(idx)
+}
+
+priv fn enum_finalize(mut state: WinStorageCState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if state.destroyed || idx >= state.cmd_enums.len() { return }
+    let base = state.cmd_enums[idx].base_va
+    if base == 0u64 { return }
+    state.cmd_enums[idx].base_va = 0u64
+    let old = std.mem.replace(mut state.cmd_enums[idx].entries, [])
+    close_enum_items_keys(old.view_of())
+    free_com_header(mut state, base)
+}
+
+priv fn enum_unpin(mut state: WinStorageCState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if state.destroyed || idx >= state.cmd_enums.len() { return }
+    if state.cmd_enums[idx].pin_count > 0u32 { state.cmd_enums[idx].pin_count -= 1u32 }
+    if state.cmd_enums[idx].pin_count == 0u32 && !state.cmd_enums[idx].alive && state.cmd_enums[idx].base_va != 0u64 {
+        enum_finalize(mut state, idx)
+    }
+}
+
+priv fn enum_qi_guid(
+    mut state: WinStorageCState,
+    this: u64,
+    target: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let iface_idx = if target == IID_IUNKNOWN || target == IID_IENUM_EXPLORER_COMMAND {
+        0u64
+    } else if target == IID_IOBJECT_WITH_REGISTRY_KEY {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(idx) = enum_find(state, this) else { return E_INVALIDARG }
+    let out_ptr = state.cmd_enums[idx].base_va + iface_idx * 8u64
+    state.cmd_enums[idx].refs = sat_add32(state.cmd_enums[idx].refs, 1u32)
+    pin_and_write_out_ptr(mut state, ppv, out_ptr)
+}
+
+priv fn enum_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
+    enum_qi_guid(mut state, this, target, ppv)
+}
+
+priv fn enum_addref(mut state: WinStorageCState, this: u64) -> u32 {
+    let .Some(idx) = enum_find(state, this) else { return 0u32 }
+    let next = sat_add32(state.cmd_enums[idx].refs, 1u32)
+    state.cmd_enums[idx].refs = next
+    next
+}
+
+priv fn enum_release(mut state: WinStorageCState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Some(idx) = enum_find(state, this) else { return 0u32 }
+    let cur = state.cmd_enums[idx].refs
+    if cur > 1u32 {
+        state.cmd_enums[idx].refs = cur - 1u32
+        return cur - 1u32
+    }
+    state.cmd_enums[idx].refs = 0u32
+    state.cmd_enums[idx].alive = false
+    let base = state.cmd_enums[idx].base_va
+    for i in 0u64..ENUM_IFACE_COUNT {
+        let _ = state.cmd_enum_by_va.remove(base + i * 8u64).is_some()
+    }
+    if state.cmd_enums[idx].pin_count == 0u32 { enum_finalize(mut state, idx) }
+    0u32
+}
+
+priv fn enum_next(
+    mut state: WinStorageCState,
+    this: u64,
+    celt: u32,
+    p_ui_command: u64,
+    pcelt_fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if pcelt_fetched != 0u64 {
+        if write_u32_checked(state, pcelt_fetched, 0u32) is .Err(hr) { return hr }
+    } else if celt > 1u32 {
+        return E_INVALIDARG
+    }
+    let .Some(idx) = enum_pin(mut state, this) else { return E_INVALIDARG }
+    if celt == 0u32 {
+        enum_unpin(mut state, idx)
+        return S_OK
+    }
+    let want = celt.to_u64()
+    let .Some(out_bytes) = checked_mul64(want, 8u64) else {
+        enum_unpin(mut state, idx)
+        return E_INVALIDARG
+    }
+    if !writable_guest(state, p_ui_command, out_bytes) {
+        enum_unpin(mut state, idx)
+        return E_POINTER
+    }
+    if pcelt_fetched != 0u64 && spans_overlap(p_ui_command, out_bytes, pcelt_fetched, 4u64) {
+        enum_unpin(mut state, idx)
+        return E_INVALIDARG
+    }
+    for i in 0u64..want {
+        port_guest_mem.GuestMemSys.wr_u64(p_ui_command + i * 8u64, 0u64)
+    }
+    let produced: Vec<u64> = []
+    while produced.len() < want {
+        let cur = state.cmd_enums[idx].cursor
+        if cur >= state.cmd_enums[idx].entries.len() { break }
+        state.cmd_enums[idx].cursor = cur + 1u64
+        let kind: u32 = 0u32
+        let snap_key: u64 = 0u64
+        let snap_name: Vec<u16> = []
+        let snap_guid = GUID_ZERO
+        if state.cmd_enums[idx].entries[cur] is .CanonicalName(v) {
+            kind = 1u32
+            snap_name = v.clone()
+        } else if state.cmd_enums[idx].entries[cur] is .ShellVerb { parent_key, verb_name_w } {
+            if reg_dup_key(parent_key, KEY_READ) is .Ok(dk) {
+                kind = 2u32
+                snap_key = dk
+                snap_name = verb_name_w.clone()
+            }
+        } else if state.cmd_enums[idx].entries[cur] is .FolderTypeGuidTask { task_key, guid } {
+            if reg_dup_key(task_key, KEY_READ) is .Ok(dk) {
+                kind = 3u32
+                snap_key = dk
+                snap_guid = guid
+            }
+        }
+        if kind == 1u32 {
+            if materialize_canonical_command(mut state, snap_name.view_of()) is .Ok(cmd) {
+                produced.push(cmd)
+            }
+        } else if kind == 2u32 {
+            if materialize_reg_verb(mut state, snap_key, snap_name.view_of()) is .Ok(cmd) {
+                produced.push(cmd)
+            }
+            close_owned_reg_key(snap_key)
+        } else if kind == 3u32 {
+            if create_folder_type_command(mut state, snap_key, snap_guid) is .Ok(cmd) {
+                produced.push(cmd)
+            }
+        }
+    }
+    if !writable_guest(state, p_ui_command, out_bytes)
+        || (pcelt_fetched != 0u64 && !writable_guest(state, pcelt_fetched, 4u64))
+    {
+        for i in 0u64..produced.len() { com_call_release(mut state, produced[i]) }
+        enum_unpin(mut state, idx)
+        return E_POINTER
+    }
+    let fetched = produced.len()
+    for i in 0u64..fetched {
+        port_guest_mem.GuestMemSys.wr_u64(p_ui_command + i * 8u64, produced[i])
+    }
+    if pcelt_fetched != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(pcelt_fetched, fetched.to_u32())
+    }
+    enum_unpin(mut state, idx)
+    if fetched == want { S_OK } else { S_FALSE }
+}
+
+priv fn enum_set_key(mut state: WinStorageCState, this: u64, hkey: u64) -> i32 needs {
+    WinStorageCHost
+} {
+    let .Some(idx) = enum_find(state, this) else { return E_INVALIDARG }
+    let dup = match reg_dup_key(hkey, KEY_READ) {
+        .Ok(k) => k
+        .Err(hr) => return hr
+    }
+    let entries: Vec<CmdEnumItem> = []
+    collect_entries_from_key(dup, mut entries)
+    let old = std.mem.replace(mut state.cmd_enums[idx].entries, move entries)
+    state.cmd_enums[idx].cursor = 0u64
+    close_enum_items_keys(old.view_of())
+    S_OK
+}
+
+priv fn create_explorer_command_enumerator_from_keys(
+    mut state: WinStorageCState,
+    move keys: Vec<u64>,
+    riid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let entries: Vec<CmdEnumItem> = []
+    for i in 0u64..keys.len() {
+        collect_entries_from_key(keys[i], mut entries)
+    }
+    if !ensure_vtables(mut state) {
+        close_enum_items_keys(entries.view_of())
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 2] = [state.vtables.cmd_enum, state.vtables.cmd_enum_regkey]
+    let base = alloc_com_header(mut state, vts)
+    if base == 0u64 {
+        close_enum_items_keys(entries.view_of())
+        return E_OUTOFMEMORY
+    }
+    let idx = state.cmd_enums.len()
+    state.cmd_enums.push(CmdEnumEntry {
+        alive: true
+        refs: 1u32
+        pin_count: 0u32
+        base_va: base
+        entries: move entries
+        cursor: 0u64
+    })
+    for i in 0u64..ENUM_IFACE_COUNT {
+        state.cmd_enum_by_va.insert(base + i * 8u64, idx)
+    }
+    let hr = enum_qi_guid(mut state, base, riid, ppv)
+    let _ = enum_release(mut state, base)
+    hr
+}
+
+priv fn dispatch_enum_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if slot >= VT_ENUM_SLOTS {
+        return match slot - VT_ENUM_SLOTS {
+            0u64 => hresult_to_rax(enum_qi(mut state, a.rcx, a.rdx, a.r8))
+            1u64 => enum_addref(mut state, a.rcx).to_u64()
+            2u64 => enum_release(mut state, a.rcx).to_u64()
+            3u64 => hresult_to_rax(enum_set_key(mut state, a.rcx, a.rdx))
+            4u64 => {
+                if prepare_out_ptr(state, a.r8) is .Err(hr) { return hresult_to_rax(hr) }
+                if enum_find(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+                hresult_to_rax(E_NOTIMPL)
+            }
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+    }
+    match slot {
+        0u64 => hresult_to_rax(enum_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => enum_addref(mut state, a.rcx).to_u64()
+        2u64 => enum_release(mut state, a.rcx).to_u64()
+        3u64 => hresult_to_rax(enum_next(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        4u64 => if enum_find(state, a.rcx).is_none() { hresult_to_rax(E_INVALIDARG) } else { hresult_to_rax(E_NOTIMPL) }
+        5u64 => {
+            let .Some(idx) = enum_find(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.cmd_enums[idx].cursor = 0u64
+            hresult_to_rax(S_OK)
+        }
+        6u64 => {
+            if prepare_out_ptr(state, a.rdx) is .Err(hr) { return hresult_to_rax(hr) }
+            if enum_find(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. CFolderTypeCommandProvider (IExplorerCommandProvider)
+// ---------------------------------------------------------------------------
+
+priv fn create_folder_type_provider(
+    mut state: WinStorageCState,
+    folder_type_id: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let base = alloc_com_header(mut state, [state.vtables.ft_prov])
+    if base == 0u64 { return 0u64 }
+    let idx = state.ft_providers.len()
+    state.ft_providers.push(FtProviderEntry {
+        alive: true
+        refs: 1u32
+        pin_count: 0u32
+        base_va: base
+        folder_type_id
+    })
+    state.ft_provider_by_va.insert(base, idx)
+    base
+}
+
+priv fn ft_provider_find(state: WinStorageCState, this: u64) -> Option<u64> {
+    let .Some(idx) = state.ft_provider_by_va.lookup(this) else { return .None }
+    if idx >= state.ft_providers.len() || !state.ft_providers[idx].alive { return .None }
+    .Some(idx)
+}
+
+priv fn ft_provider_unpin(mut state: WinStorageCState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || idx >= state.ft_providers.len() { return }
+    if state.ft_providers[idx].pin_count > 0u32 { state.ft_providers[idx].pin_count -= 1u32 }
+    if state.ft_providers[idx].pin_count == 0u32 && !state.ft_providers[idx].alive && state.ft_providers[idx].base_va != 0u64 {
+        let base = state.ft_providers[idx].base_va
+        state.ft_providers[idx].base_va = 0u64
+        free_com_header(mut state, base)
+    }
+}
+
+priv fn ft_provider_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
+    if target != IID_IUNKNOWN && target != IID_IEXPLORER_COMMAND_PROVIDER { return E_NOINTERFACE }
+    let .Some(idx) = ft_provider_find(state, this) else { return E_INVALIDARG }
+    state.ft_providers[idx].refs = sat_add32(state.ft_providers[idx].refs, 1u32)
+    pin_and_write_out_ptr(mut state, ppv, this)
+}
+
+priv fn ft_provider_release(mut state: WinStorageCState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = ft_provider_find(state, this) else { return 0u32 }
+    let cur = state.ft_providers[idx].refs
+    if cur > 1u32 {
+        state.ft_providers[idx].refs = cur - 1u32
+        return cur - 1u32
+    }
+    state.ft_providers[idx].refs = 0u32
+    state.ft_providers[idx].alive = false
+    let base = state.ft_providers[idx].base_va
+    let _ = state.ft_provider_by_va.remove(base).is_some()
+    if state.ft_providers[idx].pin_count == 0u32 {
+        state.ft_providers[idx].base_va = 0u64
+        free_com_header(mut state, base)
+    }
+    0u32
+}
+
+priv fn ft_provider_get_commands(
+    mut state: WinStorageCState,
+    this: u64,
+    punk_site: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(target_iid) = read_guid_checked(riid) else { return E_POINTER }
+    let .Some(idx) = ft_provider_find(state, this) else { return E_INVALIDARG }
+    if punk_site != 0u64 && validate_com_method(punk_site, 0u64).is_err() { return E_POINTER }
+    state.ft_providers[idx].pin_count = sat_add32(state.ft_providers[idx].pin_count, 1u32)
+    let cur_ftid = state.ft_providers[idx].folder_type_id
+
+    let psia = get_site_selection_array(mut state, punk_site)
+    let psia_va = psia ?? 0u64
+    let sel_state = WinStorageCHost.get_selection_state_from_item_array(psia_va)
+    verbs_release_opt(mut state, psia_va)
+    let tasks_subkey = if sel_state == 2u32 { "TasksNoItemsSelected" } else { "TasksItemsSelected" }
+
+    let visited: Set<port_bytes.Guid> = Set.new()
+    let opened_key: u64 = 0u64
+    for _ in 0u64..VERBS_MAX_FOLDER_TYPE_HOPS {
+        if cur_ftid == GUID_ZERO || cur_ftid == FOLDERTYPEID_INVALID || !visited.insert(cur_ftid) { break }
+        let guid_str = format_guid_braced(cur_ftid)
+        let full_path = "${FOLDER_TYPES_ROOT}\\${guid_str}\\${tasks_subkey}"
+        if reg_open_subkey_str(HKEY_LOCAL_MACHINE, full_path, KEY_READ) is .Ok(k) {
+            opened_key = k
+            break
+        }
+        let ft_path = "${FOLDER_TYPES_ROOT}\\${guid_str}"
+        let .Ok(ft_key) = reg_open_subkey_str(HKEY_LOCAL_MACHINE, ft_path, KEY_READ) else { break }
+        let pw_res = reg_read_string_w(ft_key, true, "Parent")
+        close_owned_reg_key(ft_key)
+        let .Ok(parent_w) = pw_res else { break }
+        let .Some(parent_guid) = parse_guid_w(parent_w.view_of()) else { break }
+        cur_ftid = parent_guid
+    }
+    let hr = if opened_key == 0u64 {
+        HRESULT_ERROR_FILE_NOT_FOUND
+    } else {
+        let keys: Vec<u64> = [opened_key]
+        create_explorer_command_enumerator_from_keys(mut state, move keys, target_iid, ppv)
+    }
+    ft_provider_unpin(mut state, idx)
+    hr
+}
+
+priv fn dispatch_ft_provider_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(ft_provider_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(idx) = ft_provider_find(state, a.rcx) else { return 0u64 }
+            let next = sat_add32(state.ft_providers[idx].refs, 1u32)
+            state.ft_providers[idx].refs = next
+            next.to_u64()
+        }
+        2u64 => ft_provider_release(mut state, a.rcx).to_u64()
+        3u64 => hresult_to_rax(ft_provider_get_commands(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        4u64 => {
+            if prepare_out_ptr(state, a.r9) is .Err(hr) { return hresult_to_rax(hr) }
+            if ft_provider_find(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}

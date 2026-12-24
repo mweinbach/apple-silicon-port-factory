@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{confirm273,lib58,
+// links213,notify71,scache110,shell_ordinals,storage_exports,storage_recent,
+// verbs137}.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Decoupled fail-closed host service contract (`WinStorageCHost`, default
+/// `WinStorageCHost.Unavailable`) bridging `win32_winstorage_c` (slot `0x74`)
+/// to `port-runner`, `kernel32`, `advapi32`, `user32`, `ole32`, `shcore`,
+/// `shlwapi`, `shell32`, and sibling `windows_storage` slices (`0x72`, `0x73`,
+/// `0x75`).
+namespace win32_winstorage_c
+
+/// Result of `WinStorageCHost.reg_enum_value_w`.
+@derive(Eq, Show)
+pub struct RegEnumValue {
+    pub name: Vec<u16>
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Host hook service for `win32_winstorage_c`. Defaults to fail-closed
+/// `WinStorageCHost.Unavailable`.
+pub service WinStorageCHost default WinStorageCHost.Unavailable {
+    // 1. Guest memory probing, code validation, allocators & Win64 callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Validates `callback_va` and pins its backing PE module if guest-hosted.
+    /// Returns `.Some(module_base)` (`0` for non-module test callbacks) or `.None`.
+    fn retain_callback(callback_va: u64) -> Option<u64>
+    fn release_callback_module(module_base: u64)
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    /// Extent in bytes of a live `CoTaskMemAlloc` allocation (for `GetCurFile`).
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn local_alloc(flags: u32, bytes: u64) -> HostPtrResult
+    fn local_free(ptr: u64) -> bool
+    fn global_size(hglobal: u64) -> u64
+    fn global_lock(hglobal: u64) -> u64
+    fn global_unlock(hglobal: u64)
+    fn set_last_error(code: u32)
+    fn current_pid() -> u32
+    fn get_module_file_name_w() -> Option<Vec<u16>>
+    fn mb_to_wide(bytes: [u8]) -> Result<Vec<u16>, u32>
+    fn clsid_from_string_w(units: [u16]) -> Option<port_bytes.Guid>
+
+    // 2. Registry (UTF-16LE code-unit paths for exact Win32 fidelity)
+    fn reg_open_key_w(root: u64, has_sub: bool, sub: [u16], access: u32) -> Result<u64, u32>
+    fn reg_create_key_w(root: u64, sub: [u16], access: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value_w(hkey: u64, has_name: bool, name: [u16]) -> Result<(u32, Vec<u8>), u32>
+    fn reg_get_value_w(hkey: u64, has_name: bool, name: [u16], rrf_flags: u32) -> Result<(u32, Vec<u8>), u32>
+    fn reg_set_value_w(hkey: u64, name: [u16], reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_tree_w(hkey: u64) -> u32
+    fn reg_enum_key_w(hkey: u64, index: u32) -> Result<Vec<u16>, u32>
+    fn reg_enum_value_w(hkey: u64, index: u32, max_data_bytes: u64) -> Result<RegEnumValue, u32>
+    fn sh_reg_get_dword_from_hkcu_hklm(subkey: str, value_name: str) -> Result<u32, u32>
+    fn create_reg_property_bag(hkey: u64) -> Result<u64, i32>
+
+    // 3. Security / SID & registry change watcher (`notify71`, `scache110`)
+    fn query_current_user_sid() -> Result<Vec<u8>, i32>
+    fn convert_sid_to_string_w(sid: [u8]) -> Result<Vec<u16>, u32>
+    fn start_registry_watcher(watcher_id: u64, hkey: u64, filter: u32, sid: [u8], callback_va: u64) -> Result<(), i32>
+    fn stop_registry_watcher(watcher_id: u64)
+
+    // 4. `shcore` / `ole32` / `shlwapi`
+    fn library_policy_enabled() -> bool
+    fn co_create_instance(clsid: port_bytes.Guid, punk_outer: u64, clsctx: u32, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn sh_co_create_instance(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn shell32_create_instance(clsid: port_bytes.Guid, iid: port_bytes.Guid, punk_outer: u64) -> Option<(i32, u64)>
+    fn release_stg_medium(medium_va: u64)
+    fn prop_variant_clear(pv_va: u64)
+    fn sh_alloc_shared(data: [u8], pid: u32) -> u64
+    fn sh_free_shared(hshared: u64, pid: u32)
+    fn il_free(pidl_va: u64)
+
+    // 5. `shell32` delegation (`shell_ordinals`, `notify71`, `storage_recent`, `links213`, `scache110`)
+    fn shell32_sh_log_il_from_fsil(pidl_va: u64) -> u64
+    fn shell32_sh_create_links(owner: u64, dir_va: u64, obj_va: u64, flags: u32, result_va: u64) -> i32
+    fn shell32_sh_init_restricted(reserved: u64, key_va: u64) -> i32
+    fn shell32_file_icon_init(restore_cache: i32) -> i32
+    fn sh_create_data_object(pidl_folder: u64, cidl: u32, apidl: u64, pdt_inner: u64, iid: port_bytes.Guid, pp_out: u64) -> i32
+    fn sh_create_shell_item_array_from_data_object(pdo: u64, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn drag_query_file_count(hdrop: u64) -> u32
+    fn drag_query_file_w(hdrop: u64, index: u32) -> Option<Vec<u16>>
+    fn sh_create_item_from_parsing_name(path: [u16], iid: port_bytes.Guid) -> Result<u64, i32>
+    fn sh_create_item_from_idlist(pidl: [u8], iid: port_bytes.Guid) -> Result<u64, i32>
+    fn sh_get_idlist_from_object(item_va: u64) -> Result<u64, i32>
+    fn sh_get_name_from_idlist(pidl: [u8], sigdn: u32) -> Result<Vec<u16>, i32>
+    fn sh_get_path_from_idlist(pidl: [u8]) -> Option<Vec<u16>>
+    fn sh_parse_display_name(path: [u16]) -> Result<Vec<u8>, i32>
+    fn sh_simple_idlist_from_path(path: [u16]) -> u64
+    fn sh_get_known_folder_path(folder_id: port_bytes.Guid, flags: u32) -> Result<Vec<u16>, i32>
+    fn sh_get_desktop_folder() -> Result<u64, i32>
+    fn sh_get_new_link_info(pidl: [u8], dest_dir: [u16], flags: u32) -> Result<(Vec<u16>, bool), u32>
+    fn sh_change_notify(event_id: i32, flags: u32, item1: [u8], item2: [u8])
+    fn sh_add_to_recent_docs(flags: u32, pv_va: u64)
+    fn sh_restricted(restriction: u32) -> u32
+    fn path_is_exe(path: [u16]) -> bool
+
+    // 6. VFS & transactional staging (`links213`, `scache110`)
+    fn path_absolute(path: str) -> Option<str>
+    fn path_is_unc(path: str) -> bool
+    /// Returns `0` iff `path` is a real non-symlink VFS directory, else Win32 error code.
+    fn checked_host_dir_status(path: str) -> u32
+    fn get_file_attributes(path: [u16]) -> Result<u32, u32>
+    fn create_directory_w(path: [u16]) -> u32
+    fn vfs_slot_open_dest(path: str) -> Result<(u64, bool), u32>
+    fn vfs_slot_read_source(path: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn vfs_slot_write_temp(slot_id: u64, prefix: str, data: [u8]) -> Result<u64, u32>
+    fn vfs_slot_install_new(slot_id: u64, temp_id: u64) -> Result<u64, u32>
+    fn vfs_slot_capture_begin(path: str) -> Result<u64, u32>
+    fn vfs_slot_capture_end(capture_id: u64) -> Result<u64, u32>
+    fn vfs_slot_read_pinned(slot_id: u64, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn vfs_slot_remove(slot_id: u64) -> u32
+    fn vfs_slot_drop(slot_id: u64)
+    fn vfs_temp_drop(temp_id: u64)
+
+    // 7. `user32` & modal confirmation / resources (`links213`, `storage_recent`, `scache110`, `confirm273`)
+    fn register_clipboard_format_w(name: str) -> u16
+    fn get_shell_window() -> u64
+    fn is_window(hwnd: u64) -> bool
+    fn get_window_thread_process_id(hwnd: u64) -> u32
+    fn allow_set_foreground_window(pid: u32) -> bool
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn is_interactive() -> bool
+    fn has_modal_driver() -> bool
+    /// Returns `0` if `hwnd` is `0` or belongs to the calling thread, else Win32 error (`1400`/`1408`).
+    fn validate_owner_window(hwnd: u64) -> u32
+    fn open_string_resource_store(dll: str, mui: str) -> Option<u64>
+    fn load_string_resource(store_id: u64, id: u32, max_cch: u32) -> Option<Vec<u16>>
+    fn close_string_resource_store(store_id: u64)
+    /// Must preserve the caller's Win32 last error across `FormatMessageW`.
+    fn format_system_message(hr: i32, has_arg1: bool, arg1: [u16]) -> Option<Vec<u16>>
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn is_native_control(hwnd: u64) -> bool
+    fn end_dialog(hwnd: u64, result: i64)
+    fn load_warning_icon() -> u64
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn check_dlg_button(hwnd: u64, id: i32, state: u32)
+    fn send_dlg_item_message_w(hwnd: u64, id: i32, msg: u32, wp: u64, lp: i64) -> i64
+    fn set_timer(hwnd: u64, id: u64, elapse: u32) -> u64
+    fn kill_timer(hwnd: u64, id: u64)
+    fn set_focus(hwnd: u64)
+    fn set_foreground_window(hwnd: u64)
+    fn dialog_box_indirect_w(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64
+
+    // 8. Sibling `windows_storage` slice hooks (`0x72`, `0x73`, `0x75`)
+    /// `0x72` `globals::Global_WindowsStorage_hwndSCN` current `HWND` value.
+    fn global_hwnd_scn() -> u64
+    /// `0x72` `storage_arrays::GetSelectionStateFromItemArray` (`2` = no items selected).
+    fn get_selection_state_from_item_array(psia_va: u64) -> u32
+    /// `0x72` `storage_policy::RegistryVerbs_GetHandlerMultiSelectModel` (`0`=Single,`1`=Doc,`2`=Player).
+    fn registry_verbs_get_handler_multi_select_model(hkey_verb: u64, default_model: i32) -> i32
+    /// `0x73` `storage_sort::STORAGE_CreateSortColumnArrayFromListDesc` (for `#914`).
+    fn storage_create_sort_column_array_from_list_desc(pld_va: u64, ppsca_va: u64) -> i32
+    /// `0x73` `files124::GetInfoForFileInUse` (for `STORAGE_SHConfirmOperation`).
+    fn get_info_for_file_in_use(psi_va: u64) -> Result<u64, i32>
+    /// `0x75` `storage_files::SHFileOperationWithAdditionalFlags` (for `_CleanRecentDocs`).
+    fn storage_sh_file_operation_with_additional_flags(op_va: u64, a: u32, b: u32) -> i32
+}
+
+/// Fail-closed default `WinStorageCHost` layer when no external host is wired.
+pub layer WinStorageCHost.Unavailable: WinStorageCHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest8(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn retain_callback(_callback_va: u64) -> Option<u64> { .None }
+    fn release_callback_module(_module_base: u64) {}
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn local_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn global_size(_hglobal: u64) -> u64 { 0u64 }
+    fn global_lock(_hglobal: u64) -> u64 { 0u64 }
+    fn global_unlock(_hglobal: u64) {}
+    fn set_last_error(_code: u32) {}
+    fn current_pid() -> u32 { 0u32 }
+    fn get_module_file_name_w() -> Option<Vec<u16>> { .None }
+    fn mb_to_wide(_bytes: [u8]) -> Result<Vec<u16>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn clsid_from_string_w(_units: [u16]) -> Option<port_bytes.Guid> { .None }
+
+    fn reg_open_key_w(_root: u64, _has_sub: bool, _sub: [u16], _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key_w(_root: u64, _sub: [u16], _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_ACCESS_DENIED)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value_w(_hkey: u64, _has_name: bool, _name: [u16]) -> Result<(u32, Vec<u8>), u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_get_value_w(_hkey: u64, _has_name: bool, _name: [u16], _rrf_flags: u32) -> Result<(u32, Vec<u8>), u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: [u16], _reg_type: u32, _data: [u8]) -> u32 {
+        ERROR_ACCESS_DENIED
+    }
+    fn reg_delete_tree_w(_hkey: u64) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_key_w(_hkey: u64, _index: u32) -> Result<Vec<u16>, u32> { .Err(ERROR_NO_MORE_ITEMS) }
+    fn reg_enum_value_w(_hkey: u64, _index: u32, _max_data_bytes: u64) -> Result<RegEnumValue, u32> {
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+    fn sh_reg_get_dword_from_hkcu_hklm(_subkey: str, _value_name: str) -> Result<u32, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn create_reg_property_bag(_hkey: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn query_current_user_sid() -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn convert_sid_to_string_w(_sid: [u8]) -> Result<Vec<u16>, u32> { .Err(ERROR_INVALID_PARAMETER) }
+    fn start_registry_watcher(_watcher_id: u64, _hkey: u64, _filter: u32, _sid: [u8], _callback_va: u64) -> Result<(), i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn stop_registry_watcher(_watcher_id: u64) {}
+
+    fn library_policy_enabled() -> bool { false }
+    fn co_create_instance(_clsid: port_bytes.Guid, _punk_outer: u64, _clsctx: u32, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn sh_co_create_instance(_clsid: port_bytes.Guid, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn shell32_create_instance(_clsid: port_bytes.Guid, _iid: port_bytes.Guid, _punk_outer: u64) -> Option<(i32, u64)> {
+        .None
+    }
+    fn release_stg_medium(_medium_va: u64) {}
+    fn prop_variant_clear(_pv_va: u64) {}
+    fn sh_alloc_shared(_data: [u8], _pid: u32) -> u64 { 0u64 }
+    fn sh_free_shared(_hshared: u64, _pid: u32) {}
+    fn il_free(_pidl_va: u64) {}
+
+    fn shell32_sh_log_il_from_fsil(_pidl_va: u64) -> u64 { 0u64 }
+    fn shell32_sh_create_links(_owner: u64, _dir_va: u64, _obj_va: u64, _flags: u32, _result_va: u64) -> i32 {
+        E_NOTIMPL
+    }
+    fn shell32_sh_init_restricted(_reserved: u64, _key_va: u64) -> i32 { FALSE }
+    fn shell32_file_icon_init(_restore_cache: i32) -> i32 { FALSE }
+    fn sh_create_data_object(_pidl_folder: u64, _cidl: u32, _apidl: u64, _pdt_inner: u64, _iid: port_bytes.Guid, _pp_out: u64) -> i32 {
+        E_NOTIMPL
+    }
+    fn sh_create_shell_item_array_from_data_object(_pdo: u64, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn drag_query_file_count(_hdrop: u64) -> u32 { 0u32 }
+    fn drag_query_file_w(_hdrop: u64, _index: u32) -> Option<Vec<u16>> { .None }
+    fn sh_create_item_from_parsing_name(_path: [u16], _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_item_from_idlist(_pidl: [u8], _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_idlist_from_object(_item_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_name_from_idlist(_pidl: [u8], _sigdn: u32) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_path_from_idlist(_pidl: [u8]) -> Option<Vec<u16>> { .None }
+    fn sh_parse_display_name(_path: [u16]) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn sh_simple_idlist_from_path(_path: [u16]) -> u64 { 0u64 }
+    fn sh_get_known_folder_path(_folder_id: port_bytes.Guid, _flags: u32) -> Result<Vec<u16>, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_desktop_folder() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_new_link_info(_pidl: [u8], _dest_dir: [u16], _flags: u32) -> Result<(Vec<u16>, bool), u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn sh_change_notify(_event_id: i32, _flags: u32, _item1: [u8], _item2: [u8]) {}
+    fn sh_add_to_recent_docs(_flags: u32, _pv_va: u64) {}
+    fn sh_restricted(_restriction: u32) -> u32 { 0u32 }
+    fn path_is_exe(_path: [u16]) -> bool { false }
+
+    fn path_absolute(_path: str) -> Option<str> { .None }
+    fn path_is_unc(path: str) -> bool {
+        path.starts_with("\\\\") || path.starts_with("//")
+    }
+    fn checked_host_dir_status(_path: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn get_file_attributes(_path: [u16]) -> Result<u32, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn create_directory_w(_path: [u16]) -> u32 { ERROR_ACCESS_DENIED }
+    fn vfs_slot_open_dest(_path: str) -> Result<(u64, bool), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn vfs_slot_read_source(_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn vfs_slot_write_temp(_slot_id: u64, _prefix: str, _data: [u8]) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn vfs_slot_install_new(_slot_id: u64, _temp_id: u64) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn vfs_slot_capture_begin(_path: str) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn vfs_slot_capture_end(_capture_id: u64) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn vfs_slot_read_pinned(_slot_id: u64, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn vfs_slot_remove(_slot_id: u64) -> u32 { ERROR_ACCESS_DENIED }
+    fn vfs_slot_drop(_slot_id: u64) {}
+    fn vfs_temp_drop(_temp_id: u64) {}
+
+    fn register_clipboard_format_w(_name: str) -> u16 { 0u16 }
+    fn get_shell_window() -> u64 { 0u64 }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_window_thread_process_id(_hwnd: u64) -> u32 { 0u32 }
+    fn allow_set_foreground_window(_pid: u32) -> bool { false }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn is_interactive() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn validate_owner_window(hwnd: u64) -> u32 {
+        if hwnd == 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_WINDOW_HANDLE }
+    }
+    fn open_string_resource_store(_dll: str, _mui: str) -> Option<u64> { .None }
+    fn load_string_resource(_store_id: u64, _id: u32, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn close_string_resource_store(_store_id: u64) {}
+    fn format_system_message(_hr: i32, _has_arg1: bool, _arg1: [u16]) -> Option<Vec<u16>> { .None }
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn is_native_control(_hwnd: u64) -> bool { false }
+    fn end_dialog(_hwnd: u64, _result: i64) {}
+    fn load_warning_icon() -> u64 { 0u64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn check_dlg_button(_hwnd: u64, _id: i32, _state: u32) {}
+    fn send_dlg_item_message_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn set_timer(_hwnd: u64, _id: u64, _elapse: u32) -> u64 { 0u64 }
+    fn kill_timer(_hwnd: u64, _id: u64) {}
+    fn set_focus(_hwnd: u64) {}
+    fn set_foreground_window(_hwnd: u64) {}
+    fn dialog_box_indirect_w(_template: [u8], _owner: u64, _proc_va: u64, _init_param: i64) -> i64 { -1i64 }
+
+    fn global_hwnd_scn() -> u64 { 0u64 }
+    fn get_selection_state_from_item_array(_psia_va: u64) -> u32 { 2u32 }
+    fn registry_verbs_get_handler_multi_select_model(_hkey_verb: u64, _default_model: i32) -> i32 { 1i32 }
+    fn storage_create_sort_column_array_from_list_desc(_pld_va: u64, _ppsca_va: u64) -> i32 { E_NOTIMPL }
+    fn get_info_for_file_in_use(_psi_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn storage_sh_file_operation_with_additional_flags(_op_va: u64, _a: u32, _b: u32) -> i32 { ERROR_NOT_SUPPORTED.cast_signed() }
+}

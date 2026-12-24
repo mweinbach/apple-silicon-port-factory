@@ -1,0 +1,1261 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/{confirm273,lib58,
+// links213,notify71,scache110,shell_ordinals,storage_exports,storage_recent,
+// verbs137}.rs (Port Factory contributors; Wine 12.0-rc2 contracts).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Unit and mock-host integration tests for `win32_winstorage_c` (slot `0x74`).
+namespace win32_winstorage_c
+
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return 0u64
+    }
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, bytes)
+    va
+}
+
+priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok()
+    }
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() {
+        port_guest_mem.GuestMemSys.wr_u16(va + i * 2u64, u[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let u: Vec<u16> = []
+    for i in 0u64..max_u {
+        let c = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if c == 0u16 { break }
+        u.push(c)
+    }
+    decode_utf16_lossy(u.view_of())
+}
+
+priv fn t_bump(log_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    if log_va == 0u64 { return }
+    let v = port_guest_mem.GuestMemSys.rd_u64(log_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(log_va + off, v + 1u64)
+}
+
+priv fn t_set(log_va: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    if log_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + off, v)
+    }
+}
+
+priv fn t_get(log_va: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if log_va == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u64(log_va + off) }
+}
+
+priv fn t_make_sz_bytes(s: str) -> Vec<u8> {
+    units_to_le_bytes_z(win32_rt_base.utf8_to_utf16_units(s).view_of())
+}
+
+priv fn t_make_dword_bytes(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32_le(mut out, v)
+    move out
+}
+
+// Log offsets
+priv const LOG_REG_CLOSE: u64 = 0x00u64
+priv const LOG_REG_SET: u64 = 0x08u64
+priv const LOG_WATCH_START: u64 = 0x10u64
+priv const LOG_WATCH_STOP: u64 = 0x18u64
+priv const LOG_CB_CALLS: u64 = 0x20u64
+priv const LOG_CB_ARG0: u64 = 0x28u64
+priv const LOG_CB_ARG1: u64 = 0x30u64
+priv const LOG_NOTIFY_CNT: u64 = 0x38u64
+priv const LOG_NOTIFY_EVT: u64 = 0x40u64
+priv const LOG_NOTIFY_FLG: u64 = 0x48u64
+priv const LOG_POST_CNT: u64 = 0x50u64
+priv const LOG_POST_MSG: u64 = 0x58u64
+priv const LOG_POST_WP: u64 = 0x60u64
+priv const LOG_POST_LP: u64 = 0x68u64
+priv const LOG_RECENT_FB: u64 = 0x70u64
+priv const LOG_END_DLG_CNT: u64 = 0x78u64
+priv const LOG_END_DLG_RES: u64 = 0x80u64
+priv const LOG_TIMER_SET: u64 = 0x88u64
+priv const LOG_TIMER_KILL: u64 = 0x90u64
+priv const LOG_VFS_RM: u64 = 0x98u64
+priv const LOG_VFS_INST: u64 = 0xA0u64
+priv const LOG_SHARED_LEN: u64 = 0xB0u64
+priv const LOG_FREE_SHARED: u64 = 0xB8u64
+priv const LOG_MOD_REL: u64 = 0xC0u64
+priv const LOG_MOD_BASE: u64 = 0xC8u64
+priv const LOG_SHARED_BUF: u64 = 0x100u64
+
+// Synthetic callable COM/callback tokens in MockHost
+priv const FN_OK_0: u64 = 0x5000u64
+priv const FN_ADDREF_2: u64 = 0x5001u64
+priv const FN_RELEASE_0: u64 = 0x5002u64
+priv const FN_QI_NOIF: u64 = 0x5003u64
+priv const FN_NOTIFY_CB: u64 = 0x5004u64
+priv const FN_SIA_COUNT_1: u64 = 0x5005u64
+priv const FN_SIA_ATTRS: u64 = 0x5006u64
+priv const FN_ITEM_ATTRS_DIR: u64 = 0x5007u64
+priv const FN_ITEM_ATTRS_FILE: u64 = 0x5008u64
+priv const FN_DATAOBJ_GETDATA: u64 = 0x5009u64
+priv const FN_SHELLLINK_OK: u64 = 0x500Au64
+priv const FN_AUTORETRY_INTERVAL: u64 = 0x500Bu64
+priv const FN_AUTORETRY_SHOULD: u64 = 0x500Cu64
+priv const FN_FIU_CLOSE: u64 = 0x500Du64
+priv const FN_QI_SELF: u64 = 0x500Eu64
+priv const FN_ASSOC_QSTR: u64 = 0x500Fu64
+priv const FN_COMPARE_EQ: u64 = 0x5010u64
+priv const FN_SIA_GETITEM: u64 = 0x5011u64
+priv const FN_SIA_COUNT_2: u64 = 0x5012u64
+priv const FN_PF_SAVE: u64 = 0x5013u64
+priv const FN_PF_GETCURFILE: u64 = 0x5014u64
+
+priv struct MockSubKey {
+    root: u64
+    sub: str
+    out_key: u64
+}
+
+priv struct MockRegVal {
+    key: u64
+    has_name: bool
+    name: str
+    reg_type: u32
+    data: Vec<u8>
+}
+
+priv struct MockRes {
+    id: u32
+    text: str
+}
+
+@derive(Default)
+priv struct MockCfg {
+    log_va: u64 = 0u64
+    deny_va: u64 = 0u64
+    lib_policy: bool = false
+    shell_hwnd: u64 = 0u64
+    hwnd_scn: u64 = 0u64
+    restricted_recent: u32 = 0u32
+    interactive: bool = false
+    has_modal_driver: bool = false
+    open_res_store: bool = false
+    apply_all_checked: i64 = 0i64
+    file_in_use_closed_va: u64 = 0u64
+    fake_sia_va: u64 = 0u64
+    fake_item_va: u64 = 0u64
+    fake_folder_va: u64 = 0u64
+    fake_cida_va: u64 = 0u64
+    fake_cida_len: u64 = 0u64
+    fake_link_va: u64 = 0u64
+    fake_hdrop_attrs: u32 = 0u32
+    fail_install_at: u64 = 0u64
+    allow_sh_create_data_obj: bool = false
+    allow_dir_status: bool = false
+    allow_ext_cocreate: bool = false
+    multi_select_model: i32 = 1i32
+    sel_state: u32 = 2u32
+    subkeys: Vec<MockSubKey> = []
+    values: Vec<MockRegVal> = []
+    resources: Vec<MockRes> = []
+}
+
+priv layer MockHost(cfg: MockCfg) : WinStorageCHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return addr != 0u64 }
+        if addr <= 0xFFFFu64 || checked_add64(addr, len).is_none() { return false }
+        if cfg.deny_va != 0u64 && spans_overlap(addr, len, cfg.deny_va, 4096u64) { return false }
+        true
+    }
+    fn is_callable(fn_va: u64) -> bool { fn_va >= 0x5000u64 && fn_va < 0x6000u64 }
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64> {
+        let a0 = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let a2 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let a3 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        if fn_va == FN_OK_0 || fn_va == FN_SHELLLINK_OK { return .Some(0u64) }
+        if fn_va == FN_ADDREF_2 { return .Some(2u64) }
+        if fn_va == FN_RELEASE_0 { return .Some(0u64) }
+        if fn_va == FN_QI_NOIF { return .Some(hresult_to_rax(E_NOINTERFACE)) }
+        if fn_va == FN_QI_SELF {
+            if a2 != 0u64 { port_guest_mem.GuestMemSys.wr_u64(a2, a0) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_NOTIFY_CB {
+            t_bump(cfg.log_va, LOG_CB_CALLS)
+            t_set(cfg.log_va, LOG_CB_ARG0, a0)
+            t_set(cfg.log_va, LOG_CB_ARG1, a1)
+            return .Some(0u64)
+        }
+        if fn_va == FN_SIA_COUNT_1 {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 1u32)
+            return .Some(0u64)
+        }
+        if fn_va == FN_SIA_COUNT_2 {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 2u32)
+            return .Some(0u64)
+        }
+        if fn_va == FN_SIA_ATTRS {
+            port_guest_mem.GuestMemSys.wr_u32(a3, cfg.fake_hdrop_attrs & low_u32(a2))
+            return .Some(0u64)
+        }
+        if fn_va == FN_SIA_GETITEM {
+            port_guest_mem.GuestMemSys.wr_u64(a2, cfg.fake_item_va)
+            return .Some(0u64)
+        }
+        if fn_va == FN_ITEM_ATTRS_DIR {
+            port_guest_mem.GuestMemSys.wr_u32(a2, 0x2000_0000u32 & low_u32(a1))
+            return .Some(0u64)
+        }
+        if fn_va == FN_ITEM_ATTRS_FILE {
+            port_guest_mem.GuestMemSys.wr_u32(a2, SFGAO_STREAM & low_u32(a1))
+            return .Some(0u64)
+        }
+        if fn_va == FN_DATAOBJ_GETDATA {
+            let cf = port_guest_mem.GuestMemSys.rd_u16(a1)
+            if cf == 0xC101u16 && cfg.fake_cida_va != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(a2, TYMED_HGLOBAL)
+                port_guest_mem.GuestMemSys.wr_u64(a2 + 8u64, 0xBEEFu64)
+                port_guest_mem.GuestMemSys.wr_u64(a2 + 16u64, 0u64)
+                return .Some(0u64)
+            }
+            if cf == CF_HDROP && cfg.fake_hdrop_attrs != 0u32 {
+                port_guest_mem.GuestMemSys.wr_u32(a2, TYMED_HGLOBAL)
+                port_guest_mem.GuestMemSys.wr_u64(a2 + 8u64, 0xCAFEu64)
+                port_guest_mem.GuestMemSys.wr_u64(a2 + 16u64, 0u64)
+                return .Some(0u64)
+            }
+            return .Some(hresult_to_rax(DV_E_FORMATETC))
+        }
+        if fn_va == FN_AUTORETRY_INTERVAL {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 250u32)
+            return .Some(0u64)
+        }
+        if fn_va == FN_AUTORETRY_SHOULD { return .Some(0u64) }
+        if fn_va == FN_FIU_CLOSE {
+            t_set(cfg.file_in_use_closed_va, 0u64, 1u64)
+            return .Some(0u64)
+        }
+        if fn_va == FN_ASSOC_QSTR { return .Some(hresult_to_rax(E_NOTIMPL)) }
+        if fn_va == FN_COMPARE_EQ { return .Some(0u64) }
+        if fn_va == FN_PF_SAVE && cfg.log_va != 0u64 && a1 != 0u64 {
+            for i in 0u64..255u64 {
+                let u = port_guest_mem.GuestMemSys.rd_u16(a1 + i * 2u64)
+                port_guest_mem.GuestMemSys.wr_u16(cfg.log_va + 0x500u64 + i * 2u64, u)
+                if u == 0u16 { break }
+            }
+            return .Some(0u64)
+        }
+        if fn_va == FN_PF_GETCURFILE && cfg.log_va != 0u64 && a1 != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(a1, cfg.log_va + 0x500u64)
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn retain_callback(callback_va: u64) -> Option<u64> {
+        if callback_va == FN_NOTIFY_CB { .Some(0x1_0000_0000u64) } else { .None }
+    }
+    fn release_callback_module(module_base: u64) {
+        t_bump(cfg.log_va, LOG_MOD_REL)
+        t_set(cfg.log_va, LOG_MOD_BASE, module_base)
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> {
+        if cfg.log_va != 0u64 && ptr == cfg.log_va + 0x500u64 { .Some(512u64) } else { .None }
+    }
+    fn local_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn global_size(hglobal: u64) -> u64 {
+        if hglobal == 0xBEEFu64 { cfg.fake_cida_len } else { 0u64 }
+    }
+    fn global_lock(hglobal: u64) -> u64 {
+        if hglobal == 0xBEEFu64 { cfg.fake_cida_va } else { 0u64 }
+    }
+    fn global_unlock(_hglobal: u64) {}
+    fn set_last_error(_code: u32) {}
+    fn current_pid() -> u32 { 42u32 }
+    fn get_module_file_name_w() -> Option<Vec<u16>> { .Some(win32_rt_base.utf8_to_utf16_units("C:\\app.exe")) }
+    fn mb_to_wide(bytes: [u8]) -> Result<Vec<u16>, u32> {
+        let out: Vec<u16> = []
+        for b in bytes { out.push(b.to_u16()) }
+        .Ok(move out)
+    }
+    fn clsid_from_string_w(_units: [u16]) -> Option<port_bytes.Guid> { .None }
+
+    fn reg_open_key_w(root: u64, has_sub: bool, sub: [u16], _access: u32) -> Result<u64, u32> {
+        if !has_sub || sub.is_empty() {
+            if root == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+            return .Ok(root)
+        }
+        let s = decode_utf16_lossy(sub)
+        for sk in cfg.subkeys {
+            if sk.root == root && ascii_eq_ci(sk.sub, s) { return .Ok(sk.out_key) }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key_w(root: u64, sub: [u16], _access: u32) -> Result<u64, u32> {
+        let s = decode_utf16_lossy(sub)
+        for sk in cfg.subkeys {
+            if sk.root == root && ascii_eq_ci(sk.sub, s) { return .Ok(sk.out_key) }
+        }
+        .Ok(0x9000u64)
+    }
+    fn reg_close_key(_hkey: u64) { t_bump(cfg.log_va, LOG_REG_CLOSE) }
+    fn reg_query_value_w(hkey: u64, has_name: bool, name: [u16]) -> Result<(u32, Vec<u8>), u32> {
+        let nm = if has_name { decode_utf16_lossy(name) } else { "" }
+        for rv in cfg.values {
+            if rv.key == hkey && rv.has_name == has_name && (!has_name || ascii_eq_ci(rv.name, nm)) {
+                return .Ok((rv.reg_type, rv.data.clone()))
+            }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_get_value_w(hkey: u64, has_name: bool, name: [u16], _rrf_flags: u32) -> Result<(u32, Vec<u8>), u32> {
+        let nm = if has_name { decode_utf16_lossy(name) } else { "" }
+        for rv in cfg.values {
+            if rv.key == hkey && rv.has_name == has_name && (!has_name || ascii_eq_ci(rv.name, nm)) {
+                return .Ok((rv.reg_type, rv.data.clone()))
+            }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: [u16], _reg_type: u32, _data: [u8]) -> u32 {
+        t_bump(cfg.log_va, LOG_REG_SET)
+        ERROR_SUCCESS
+    }
+    fn reg_delete_tree_w(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_enum_key_w(hkey: u64, index: u32) -> Result<Vec<u16>, u32> {
+        let seen: u32 = 0u32
+        for sk in cfg.subkeys {
+            if sk.root == hkey && !sk.sub.contains("\\") {
+                if seen == index { return .Ok(win32_rt_base.utf8_to_utf16_units(sk.sub)) }
+                seen += 1u32
+            }
+        }
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+    fn reg_enum_value_w(hkey: u64, index: u32, _max_data_bytes: u64) -> Result<RegEnumValue, u32> {
+        let seen: u32 = 0u32
+        for rv in cfg.values {
+            if rv.key == hkey {
+                if seen == index {
+                    return .Ok(RegEnumValue {
+                        name: if rv.has_name { win32_rt_base.utf8_to_utf16_units(rv.name) } else { [] }
+                        reg_type: rv.reg_type
+                        data: rv.data.clone()
+                    })
+                }
+                seen += 1u32
+            }
+        }
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+    fn sh_reg_get_dword_from_hkcu_hklm(_subkey: str, _value_name: str) -> Result<u32, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn create_reg_property_bag(_hkey: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn query_current_user_sid() -> Result<Vec<u8>, i32> { .Ok([1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]) }
+    fn convert_sid_to_string_w(_sid: [u8]) -> Result<Vec<u16>, u32> { .Ok(win32_rt_base.utf8_to_utf16_units("S-1-5-18")) }
+    fn start_registry_watcher(_wid: u64, _hkey: u64, _filter: u32, _sid: [u8], _cb: u64) -> Result<(), i32> {
+        t_bump(cfg.log_va, LOG_WATCH_START)
+        .Ok(())
+    }
+    fn stop_registry_watcher(_wid: u64) { t_bump(cfg.log_va, LOG_WATCH_STOP) }
+
+    fn library_policy_enabled() -> bool { cfg.lib_policy }
+    fn co_create_instance(_clsid: port_bytes.Guid, _outer: u64, _clsctx: u32, iid: port_bytes.Guid) -> Result<u64, i32> {
+        if iid == IID_ISHELL_LINK_W && cfg.fake_link_va != 0u64 { return .Ok(cfg.fake_link_va) }
+        if cfg.allow_ext_cocreate && cfg.fake_item_va != 0u64 { return .Ok(cfg.fake_item_va) }
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn sh_co_create_instance(_clsid: port_bytes.Guid, iid: port_bytes.Guid) -> Result<u64, i32> {
+        if iid == IID_ISHELL_LINK_W && cfg.fake_link_va != 0u64 { return .Ok(cfg.fake_link_va) }
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn shell32_create_instance(_clsid: port_bytes.Guid, _iid: port_bytes.Guid, _outer: u64) -> Option<(i32, u64)> { .None }
+    fn release_stg_medium(_medium_va: u64) {}
+    fn prop_variant_clear(_pv_va: u64) {}
+    fn sh_alloc_shared(data: [u8], _pid: u32) -> u64 {
+        t_set(cfg.log_va, LOG_SHARED_LEN, data.len())
+        if cfg.log_va != 0u64 {
+            let n = if data.len() > 1024u64 { 1024u64 } else { data.len() }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u8(cfg.log_va + LOG_SHARED_BUF + i, data[i])
+            }
+        }
+        0x7777u64
+    }
+    fn sh_free_shared(_h: u64, _pid: u32) { t_bump(cfg.log_va, LOG_FREE_SHARED) }
+    fn il_free(_pidl_va: u64) {}
+
+    fn shell32_sh_log_il_from_fsil(pidl_va: u64) -> u64 { if pidl_va != 0u64 { 0x1234u64 } else { 0u64 } }
+    fn shell32_sh_create_links(_o: u64, _d: u64, _obj: u64, _f: u32, _r: u64) -> i32 { S_OK }
+    fn shell32_sh_init_restricted(_r: u64, _k: u64) -> i32 { TRUE }
+    fn shell32_file_icon_init(restore: i32) -> i32 { restore }
+    fn sh_create_data_object(_pf: u64, _c: u32, _a: u64, _inner: u64, _iid: port_bytes.Guid, pp_out: u64) -> i32 {
+        if !cfg.allow_sh_create_data_obj { return E_NOTIMPL }
+        port_guest_mem.GuestMemSys.wr_u64(pp_out, 0xD001u64)
+        S_OK
+    }
+    fn sh_create_shell_item_array_from_data_object(_pdo: u64, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        if cfg.fake_sia_va != 0u64 { .Ok(cfg.fake_sia_va) } else { .Err(E_NOTIMPL) }
+    }
+    fn drag_query_file_count(hdrop: u64) -> u32 { if hdrop == 0xCAFEu64 { 1u32 } else { 0u32 } }
+    fn drag_query_file_w(hdrop: u64, idx: u32) -> Option<Vec<u16>> {
+        if hdrop == 0xCAFEu64 && idx == 0u32 { .Some(win32_rt_base.utf8_to_utf16_units("C:\\a.txt")) } else { .None }
+    }
+    fn sh_create_item_from_parsing_name(_p: [u16], _iid: port_bytes.Guid) -> Result<u64, i32> {
+        if cfg.fake_item_va != 0u64 { .Ok(cfg.fake_item_va) } else { .Err(E_NOTIMPL) }
+    }
+    fn sh_create_item_from_idlist(_pidl: [u8], _iid: port_bytes.Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_idlist_from_object(_item_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_name_from_idlist(_pidl: [u8], _sigdn: u32) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_path_from_idlist(_pidl: [u8]) -> Option<Vec<u16>> { .Some(win32_rt_base.utf8_to_utf16_units("C:\\target.txt")) }
+    fn sh_parse_display_name(_p: [u16]) -> Result<Vec<u8>, i32> { .Ok([4u8, 0u8, 1u8, 2u8, 0u8, 0u8]) }
+    fn sh_simple_idlist_from_path(_p: [u16]) -> u64 { 0x6100u64 }
+    fn sh_get_known_folder_path(_fid: port_bytes.Guid, _f: u32) -> Result<Vec<u16>, i32> { .Ok(win32_rt_base.utf8_to_utf16_units("C:\\Desktop")) }
+    fn sh_get_desktop_folder() -> Result<u64, i32> {
+        if cfg.fake_folder_va != 0u64 { .Ok(cfg.fake_folder_va) } else { .Err(E_NOTIMPL) }
+    }
+    fn sh_get_new_link_info(pidl: [u8], _dest_dir: [u16], _flags: u32) -> Result<(Vec<u16>, bool), u32> {
+        if pidl.len() >= 3u64 && pidl[2u64] == 2u8 {
+            return .Ok((win32_rt_base.utf8_to_utf16_units("C:\\Out\\two.lnk"), false))
+        }
+        .Ok((win32_rt_base.utf8_to_utf16_units("C:\\Out\\one.lnk"), false))
+    }
+    fn sh_change_notify(event_id: i32, flags: u32, _i1: [u8], _i2: [u8]) {
+        t_bump(cfg.log_va, LOG_NOTIFY_CNT)
+        t_set(cfg.log_va, LOG_NOTIFY_EVT, event_id.cast_unsigned().to_u64())
+        t_set(cfg.log_va, LOG_NOTIFY_FLG, flags.to_u64())
+    }
+    fn sh_add_to_recent_docs(_f: u32, _pv: u64) { t_bump(cfg.log_va, LOG_RECENT_FB) }
+    fn sh_restricted(_r: u32) -> u32 { cfg.restricted_recent }
+    fn path_is_exe(path: [u16]) -> bool {
+        let s = ascii_lower_str(decode_utf16_lossy(path))
+        s.ends_with(".exe")
+    }
+
+    fn path_absolute(path: str) -> Option<str> { .Some(path.clone()) }
+    fn path_is_unc(path: str) -> bool { path.starts_with("\\\\") }
+    fn checked_host_dir_status(_path: str) -> u32 { if cfg.allow_dir_status { ERROR_SUCCESS } else { ERROR_PATH_NOT_FOUND } }
+    fn get_file_attributes(_p: [u16]) -> Result<u32, u32> { .Ok(0u32) }
+    fn create_directory_w(_p: [u16]) -> u32 { ERROR_SUCCESS }
+    fn vfs_slot_open_dest(_path: str) -> Result<(u64, bool), u32> { .Ok((10u64, false)) }
+    fn vfs_slot_read_source(_path: str, _max: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn vfs_slot_write_temp(_slot: u64, _pref: str, _data: [u8]) -> Result<u64, u32> { .Ok(20u64) }
+    fn vfs_slot_install_new(slot_id: u64, _temp_id: u64) -> Result<u64, u32> {
+        let n = t_get(cfg.log_va, LOG_VFS_INST) + 1u64
+        t_set(cfg.log_va, LOG_VFS_INST, n)
+        if cfg.fail_install_at != 0u64 && n == cfg.fail_install_at { return .Err(ERROR_ACCESS_DENIED) }
+        .Ok(slot_id + 100u64)
+    }
+    fn vfs_slot_capture_begin(_path: str) -> Result<u64, u32> { .Ok(30u64) }
+    fn vfs_slot_capture_end(_cap: u64) -> Result<u64, u32> { .Ok(31u64) }
+    fn vfs_slot_read_pinned(_slot: u64, _max: u64) -> Result<Vec<u8>, u32> { .Ok([76u8, 0u8, 0u8, 0u8]) }
+    fn vfs_slot_remove(slot: u64) -> u32 {
+        if slot >= 100u64 { t_bump(cfg.log_va, LOG_VFS_RM) }
+        ERROR_SUCCESS
+    }
+    fn vfs_slot_drop(_slot: u64) {}
+    fn vfs_temp_drop(_temp: u64) {}
+
+    fn register_clipboard_format_w(name: str) -> u16 {
+        if name == "Shell IDList Array" { 0xC101u16 } else { 0u16 }
+    }
+    fn get_shell_window() -> u64 { cfg.shell_hwnd }
+    fn is_window(hwnd: u64) -> bool { hwnd != 0u64 && (hwnd == cfg.shell_hwnd || hwnd == cfg.hwnd_scn) }
+    fn get_window_thread_process_id(_hwnd: u64) -> u32 { 99u32 }
+    fn allow_set_foreground_window(_pid: u32) -> bool { true }
+    fn post_message_w(_hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool {
+        t_bump(cfg.log_va, LOG_POST_CNT)
+        t_set(cfg.log_va, LOG_POST_MSG, msg.to_u64())
+        t_set(cfg.log_va, LOG_POST_WP, wp)
+        t_set(cfg.log_va, LOG_POST_LP, lp.cast_unsigned())
+        true
+    }
+    fn is_interactive() -> bool { cfg.interactive }
+    fn has_modal_driver() -> bool { cfg.has_modal_driver }
+    fn validate_owner_window(hwnd: u64) -> u32 { if hwnd == 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_WINDOW_HANDLE } }
+    fn open_string_resource_store(_dll: str, _mui: str) -> Option<u64> {
+        if cfg.open_res_store { .Some(1u64) } else { .None }
+    }
+    fn load_string_resource(_sid: u64, id: u32, _max: u32) -> Option<Vec<u16>> {
+        for r in cfg.resources {
+            if r.id == id { return .Some(win32_rt_base.utf8_to_utf16_units(r.text)) }
+        }
+        .None
+    }
+    fn close_string_resource_store(_sid: u64) {}
+    fn format_system_message(_hr: i32, _has: bool, _a1: [u16]) -> Option<Vec<u16>> { .None }
+    fn get_dlg_item(_hwnd: u64, id: i32) -> u64 { 0x3000u64 + id.cast_unsigned().to_u64() }
+    fn is_native_control(_hwnd: u64) -> bool { true }
+    fn end_dialog(_hwnd: u64, result: i64) {
+        t_bump(cfg.log_va, LOG_END_DLG_CNT)
+        t_set(cfg.log_va, LOG_END_DLG_RES, result.cast_unsigned())
+    }
+    fn load_warning_icon() -> u64 { 0u64 }
+    fn send_message_w(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn check_dlg_button(_h: u64, _id: i32, _st: u32) {}
+    fn send_dlg_item_message_w(_h: u64, _id: i32, _m: u32, _w: u64, _l: i64) -> i64 { cfg.apply_all_checked }
+    fn set_timer(_h: u64, _id: u64, _e: u32) -> u64 {
+        t_bump(cfg.log_va, LOG_TIMER_SET)
+        1u64
+    }
+    fn kill_timer(_h: u64, _id: u64) { t_bump(cfg.log_va, LOG_TIMER_KILL) }
+    fn set_focus(_h: u64) {}
+    fn set_foreground_window(_h: u64) {}
+    fn dialog_box_indirect_w(_tpl: [u8], _owner: u64, _proc: u64, _lp: i64) -> i64 { -1i64 }
+
+    fn global_hwnd_scn() -> u64 { cfg.hwnd_scn }
+    fn get_selection_state_from_item_array(_psia: u64) -> u32 { cfg.sel_state }
+    fn registry_verbs_get_handler_multi_select_model(_hk: u64, _def: i32) -> i32 { cfg.multi_select_model }
+    fn storage_create_sort_column_array_from_list_desc(_pld: u64, _ppsca: u64) -> i32 { S_OK }
+    fn get_info_for_file_in_use(_psi: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn storage_sh_file_operation_with_additional_flags(_op: u64, _a: u32, _b: u32) -> i32 { 0i32 }
+}
+
+priv fn t_make_vtbl(mem: u64, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..slots.len() {
+        port_guest_mem.GuestMemSys.wr_u64(mem + i * 8u64, slots[i])
+    }
+    mem
+}
+
+priv fn t_call_com(mut state: WinStorageCState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+test "export catalog, registration, ordinals, preservation, and destroy lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert ABI_VERSION == 1u32
+        assert WINDOWS_STORAGE_DLL == "windows_storage.dll"
+        assert DISPATCH_BASE == 0xFFFF_4000_7400_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_BAND_END == 0xFFFF_4000_7500_0000u64
+        assert EXPORT_COUNT == 33u64
+        assert NAMED_EXPORT_COUNT == 20u64
+        assert ORDINAL_ONLY_COUNT == 13u64
+        assert ORDINAL_COUNT == 16u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert FORWARD_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + 33u64 * 16u64
+        assert COM_VTABLE_BASE >= DISPATCH_END
+        assert COM_VTABLE_END <= DISPATCH_BAND_END
+        assert is_com_vtable_va(CB_CONFIRM_DLG_PROC_VA)
+        assert !is_com_vtable_va(CB_CONFIRM_DLG_PROC_VA + 1u64)
+        assert !is_com_vtable_va(COM_VTABLE_END)
+
+        for i in 0u64..NAMED_EXPORT_COUNT {
+            let nm = EXPORT_NAMES[i]
+            assert !nm.starts_with("#")
+            assert export_id_by_name(nm) == .Some(low_u32(i))
+            assert export_va(nm) == .Some(DISPATCH_BASE + i * 16u64)
+            assert export_token(low_u32(i)) == .Some(DISPATCH_BASE + i * 16u64)
+            assert is_dispatch_va(DISPATCH_BASE + i * 16u64)
+            assert !is_dispatch_va(DISPATCH_BASE + i * 16u64 + 8u64)
+            assert !export_uses_xmm(low_u32(i))
+            if i + 1u64 < NAMED_EXPORT_COUNT {
+                assert cmp_ascii(nm, EXPORT_NAMES[i + 1u64]) < 0i32
+            }
+        }
+        for i in NAMED_EXPORT_COUNT..EXPORT_COUNT {
+            assert is_ordinal_only(low_u32(i))
+            assert export_id_by_name(EXPORT_NAMES[i]).is_none()
+            assert !export_uses_xmm(low_u32(i))
+        }
+        assert export_name_by_id(33u32).is_none()
+        assert export_id_by_name("StateRepoVerbsCache_Destroy").is_none()
+        let ords = ordinal_exports()
+        assert ords.len() == 16u64
+        for i in 0u64..ords.len() {
+            let (ord, id) = ords[i]
+            assert ordinal_for_id(id) == .Some(ord)
+            assert export_id_by_ordinal(ord) == .Some(id)
+        }
+        assert ordinal_for_id(1u32) == .Some(7u16)
+        assert ordinal_for_id(7u32) == .Some(10u16)
+        assert ordinal_for_id(17u32) == .Some(11u16)
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+        let added = register_exports(mut reg)
+        assert added == 36u64
+        assert register_exports(mut reg) == 0u64
+
+        for i in NAMED_EXPORT_COUNT..EXPORT_COUNT {
+            assert (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Name(EXPORT_NAMES[i].clone()))).is_err()
+            let .Some(ord) = ordinal_for_id(low_u32(i)) else {
+                assert false
+                return
+            }
+            let .Ok(res) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Ordinal(ord))) else {
+                assert false
+                return
+            }
+            assert res.target == .FnPtr(DISPATCH_BASE + i * 16u64)
+        }
+        let .Ok(rn) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("GatherProviderSettings"))) else {
+            assert false
+            return
+        }
+        let .Ok(ro) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Ordinal(7u16))) else {
+            assert false
+            return
+        }
+        assert rn.target == ro.target
+
+        // Preserve existing direct 0-hop FnPtr/DataPtr; upgrade WineStub/Forward.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.register_export(WINDOWS_STORAGE_DLL, .Name("IsLibraryPolicyEnabled"), .FnPtr(0x1111u64))
+        reg2.register_export(WINDOWS_STORAGE_DLL, .Name("SHKnownFolderToCSIDL"), .DataPtr(0x2222u64))
+        reg2.register_export(WINDOWS_STORAGE_DLL, .Name("IsLibraryCreatedByPolicy"), .WineStub {
+            module: "windows_storage.dll"
+            key: .Name("IsLibraryCreatedByPolicy")
+            syscall: false
+        })
+        reg2.register_export(WINDOWS_STORAGE_DLL, .Name("_CleanRecentDocs"), .Forward {
+            dll: "shell32.dll"
+            key: .Name("Fake")
+        })
+        assert register_exports(mut reg2) == 34u64
+        let .Ok(r_fn) = (try reg2.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("IsLibraryPolicyEnabled"))) else {
+            assert false
+            return
+        }
+        assert r_fn.target == .FnPtr(0x1111u64)
+        let .Ok(r_dp) = (try reg2.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("SHKnownFolderToCSIDL"))) else {
+            assert false
+            return
+        }
+        assert r_dp.target == .DataPtr(0x2222u64)
+        let .Ok(r_up) = (try reg2.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("IsLibraryCreatedByPolicy"))) else {
+            assert false
+            return
+        }
+        assert r_up.target == .FnPtr(DISPATCH_BASE + 5u64 * 16u64)
+        let .Ok(r_fw) = (try reg2.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("_CleanRecentDocs"))) else {
+            assert false
+            return
+        }
+        assert r_fw.target == .FnPtr(DISPATCH_BASE + 18u64 * 16u64)
+
+        let st = new()
+        assert data_exports(st).is_empty()
+        assert forward_exports().is_empty()
+        assert register_exports_with_state(st, mut reg2) == 0u64
+        let tp = provide { WinStorageCHost.Unavailable } { task_alloc(mut st, 32u64) }
+        assert tp != 0u64
+        assert st.try_free_alloc(tp)
+        assert !st.try_free_alloc(tp)
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert !st.try_free_alloc(0x1000u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 6u64 * 16u64, Win64Args {}).is_none()
+        assert dispatch_va(mut st, CB_CONFIRM_DLG_PROC_VA, Win64Args {}).is_none()
+        assert dispatch_by_name(mut st, "IsLibraryPolicyEnabled", Win64Args {}).is_none()
+    }
+}
+
+test "lib58 and storage_exports CSIDL roundtrips and unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(4096u64)
+        let st = WinStorageCState.new()
+        // Fail-closed under Unavailable.
+        assert dispatch_by_name(mut st, "IsLibraryPolicyEnabled", Win64Args {}) == .Some(0u64)
+        t_wr_wstr(mem, "Docs")
+        assert dispatch_by_name(mut st, "IsLibraryCreatedByPolicy", Win64Args.from_regs(mem, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // Unaligned GUID + sentinel bytes.
+        let unaligned_g = mem + 17u64
+        port_guest_mem.GuestMemSys.wr_u8(unaligned_g - 1u64, 0xAAu8)
+        port_guest_mem.GuestMemSys.wr_u8(unaligned_g + 16u64, 0xBBu8)
+        let hr = dispatch_by_name(mut st, "SHKnownFolderFromCSIDL", Win64Args.from_regs(0x0010u64, unaligned_g, 0u64, 0u64, 0u64))
+        assert hr == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(unaligned_g - 1u64) == 0xAAu8
+        assert port_guest_mem.GuestMemSys.rd_u8(unaligned_g + 16u64) == 0xBBu8
+        // Canonical CSIDL_DESKTOP (0x00) for FOLDERID_Desktop.
+        let unaligned_i = mem + 65u64
+        port_guest_mem.GuestMemSys.wr_u8(unaligned_i - 1u64, 0xCCu8)
+        port_guest_mem.GuestMemSys.wr_u8(unaligned_i + 4u64, 0xDDu8)
+        assert dispatch_by_name(mut st, "SHKnownFolderToCSIDL", Win64Args.from_regs(unaligned_g, unaligned_i, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(unaligned_i) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u8(unaligned_i - 1u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(unaligned_i + 4u64) == 0xDDu8
+        // Allowed flags (0x8000) accepted; disallowed flag / null / zero GUID rejected.
+        assert dispatch_by_name(mut st, "SHKnownFolderFromCSIDL", Win64Args.from_regs(0x8000u64, unaligned_g, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SHKnownFolderFromCSIDL", Win64Args.from_regs(0x0100u64, unaligned_g, 0u64, 0u64, 0u64)) == .Some(hresult_to_rax(E_INVALIDARG))
+        assert dispatch_by_name(mut st, "SHKnownFolderFromCSIDL", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hresult_to_rax(E_POINTER))
+        guest_write_guid_raw(unaligned_g, GUID_ZERO)
+        assert dispatch_by_name(mut st, "SHKnownFolderToCSIDL", Win64Args.from_regs(unaligned_g, unaligned_i, 0u64, 0u64, 0u64)) == .Some(hresult_to_rax(E_INVALIDARG))
+
+        // Enabled policy mock.
+        let cfg = MockCfg {
+            lib_policy: true
+            subkeys: [MockSubKey { root: HKEY_CURRENT_USER, sub: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Libraries\\Docs", out_key: 0x2001u64 }]
+            log_va: mem + 512u64
+        }
+        provide { MockHost(cfg) } {
+            assert is_library_policy_enabled() == TRUE
+            assert is_library_created_by_policy(mem) == TRUE
+            assert t_get(mem + 512u64, LOG_REG_CLOSE) == 1u64
+            t_wr_wstr(mem + 128u64, "")
+            assert is_library_created_by_policy(mem + 128u64) == FALSE
+            // >198 code units rejected.
+            for i in 0u64..199u64 {
+                port_guest_mem.GuestMemSys.wr_u16(mem + 1024u64 + i * 2u64, 65u16)
+            }
+            port_guest_mem.GuestMemSys.wr_u16(mem + 1024u64 + 199u64 * 2u64, 0u16)
+            assert is_library_created_by_policy(mem + 1024u64) == FALSE
+        }
+        st.destroy()
+        t_free(mem, 4096u64)
+    }
+}
+
+test "shell_ordinals #95 #172 #244 #660 #740 #750 and notify71 lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(8192u64)
+        let log_va = mem + 4096u64
+        let st = WinStorageCState.new()
+        let out_va = mem + 64u64
+        let attr_va = mem + 128u64
+        port_guest_mem.GuestMemSys.wr_u32(attr_va, 0x1234u32)
+        // Fail-closed under Unavailable.
+        assert dispatch_by_id(mut st, 20u32, Win64Args.from_regs(mem, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_id(mut st, 21u32, Win64Args {}) == .Some(hresult_to_rax(E_NOTIMPL))
+        assert dispatch_by_id(mut st, 22u32, Win64Args {}) == .Some(0u64)
+        assert dispatch_by_id(mut st, 23u32, Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_id(mut st, 24u32, Win64Args {}) == .Some(hresult_to_rax(E_POINTER))
+        // #750 null pdo -> S_OK zeroed.
+        assert dispatch_by_id(mut st, 25u32, Win64Args.from_regs(0u64, 0xFFFFu64, attr_va, 0u64, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(attr_va) == 0u32
+        assert dispatch_by_id(mut st, 25u32, Win64Args.from_regs(0u64, 0u64, 0x100u64, 0u64, 0u64)) == .Some(hresult_to_rax(E_POINTER))
+        assert dispatch_by_id(mut st, 25u32, Win64Args.from_regs(0x100u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hresult_to_rax(E_INVALIDARG))
+
+        // Build mock IShellItemArray, IShellItem, and IDataObject.
+        let v_sia = t_make_vtbl(mem + 256u64, [FN_QI_NOIF, FN_ADDREF_2, FN_RELEASE_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_SIA_ATTRS, FN_SIA_COUNT_1, FN_SIA_GETITEM])
+        let sia = mem + 400u64
+        port_guest_mem.GuestMemSys.wr_u64(sia, v_sia)
+        let v_item = t_make_vtbl(mem + 512u64, [FN_QI_NOIF, FN_ADDREF_2, FN_RELEASE_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_ITEM_ATTRS_FILE])
+        let item = mem + 640u64
+        port_guest_mem.GuestMemSys.wr_u64(item, v_item)
+        let v_do = t_make_vtbl(mem + 768u64, [FN_QI_NOIF, FN_ADDREF_2, FN_RELEASE_0, FN_DATAOBJ_GETDATA])
+        let pdo = mem + 832u64
+        port_guest_mem.GuestMemSys.wr_u64(pdo, v_do)
+        let v_bad = mem + 900u64
+        port_guest_mem.GuestMemSys.wr_u64(v_bad, 0u64)
+
+        let cfg = MockCfg {
+            log_va
+            allow_sh_create_data_obj: true
+            fake_sia_va: sia
+            fake_item_va: item
+            fake_hdrop_attrs: 0x0040_0001u32
+        }
+        provide { MockHost(cfg) } {
+            assert sh_log_il_from_fsil(mem) == 0x1234u64
+            assert sh_create_links(0u64, 0u64, 0u64, 0u32, 0u64) == S_OK
+            assert sh_init_restricted(0u64, 0u64) == TRUE
+            assert file_icon_init(TRUE) == TRUE
+            assert sh_create_file_data_object(st, 0u64, 0u32, 0u64, v_bad, out_va) == E_INVALIDARG
+            assert sh_create_file_data_object(st, 0u64, 0u32, 0u64, 0u64, out_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0xD001u64
+            let cnt_va = mem + 136u64
+            assert sh_get_attributes_from_data_object(mut st, pdo, 0x0040_0001u32, attr_va, cnt_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(attr_va) == 0x0040_0001u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 1u32
+
+            // notify71: invalid callback, unknown provider, valid register/deliver/unregister.
+            let prov_va = mem + 1024u64
+            t_wr_wstr(prov_va, "OtherProvider")
+            assert register_change_notifications(mut st, prov_va, FN_NOTIFY_CB) == E_NOTIMPL
+            assert t_get(log_va, LOG_MOD_REL) == 1u64
+            t_wr_wstr(prov_va, KNOWN_FOLDERS_PROVIDER)
+            assert register_change_notifications(mut st, prov_va, 0u64) == E_INVALIDARG
+            assert register_change_notifications(mut st, prov_va, FN_NOTIFY_CB) == S_OK
+            assert t_get(log_va, LOG_WATCH_START) == 1u64
+            assert deliver_known_folders_notification(mut st, 1u64) == true
+            assert t_get(log_va, LOG_CB_CALLS) == 1u64
+            assert unregister_change_notifications(mut st, prov_va) == S_OK
+            assert t_get(log_va, LOG_WATCH_STOP) == 1u64
+            assert t_get(log_va, LOG_MOD_REL) == 2u64
+            assert t_get(log_va, LOG_MOD_BASE) == 0x1_0000_0000u64
+
+            // SendNotificationsForLibraryItem emits leading SHCNF_FLUSH (and skips item notify when sh_get_idlist_from_object fails).
+            send_notifications_for_library_item(mut st, 0u32, item)
+            assert t_get(log_va, LOG_NOTIFY_CNT) == 1u64
+            assert t_get(log_va, LOG_NOTIFY_EVT) == 0u64
+            assert t_get(log_va, LOG_NOTIFY_FLG) == SHCNF_FLUSH.to_u64()
+        }
+        st.destroy()
+        t_free(mem, 8192u64)
+    }
+}
+
+test "storage_recent wire packet and links213 flags plus rollback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(12_288u64)
+        let log_va = mem + 4096u64
+        let st = WinStorageCState.new()
+        let path_va = mem + 64u64
+        let exe_va = mem + 256u64
+        let app_va = mem + 512u64
+        let pidl_va = mem + 640u64
+        t_wr_wstr(path_va, "C:\\doc.txt")
+        t_wr_wstr(exe_va, "C:\\game.exe")
+        t_wr_wstr(app_va, "MyApp.Id")
+        port_guest_mem.GuestMemSys.wr_u16(pidl_va, 4u16)
+        port_guest_mem.GuestMemSys.wr_u16(pidl_va + 4u64, 0u16)
+
+        // Null shell window drops packet.
+        provide { WinStorageCHost.Unavailable } {
+            storage_add_item_to_recent_docs(0u64, path_va, 0u64, 0u64, TRUE, 0u32, 0u32, TRUE)
+            assert storage_add_new_folder_to_frequent_places(mut st, 0u64) == E_INVALIDARG
+        }
+
+        // Mock CIDA with 2 items for rollback test.
+        let cida_va = mem + 8192u64
+        port_guest_mem.GuestMemSys.wr_u32(cida_va, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(cida_va + 4u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(cida_va + 8u64, 22u32)
+        port_guest_mem.GuestMemSys.wr_u32(cida_va + 12u64, 28u32)
+        port_guest_mem.GuestMemSys.wr_u16(cida_va + 16u64, 4u16)
+        port_guest_mem.GuestMemSys.wr_u16(cida_va + 20u64, 0u16)
+        port_guest_mem.GuestMemSys.wr_u16(cida_va + 22u64, 4u16)
+        port_guest_mem.GuestMemSys.wr_u8(cida_va + 24u64, 1u8)
+        port_guest_mem.GuestMemSys.wr_u16(cida_va + 26u64, 0u16)
+        port_guest_mem.GuestMemSys.wr_u16(cida_va + 28u64, 4u16)
+        port_guest_mem.GuestMemSys.wr_u8(cida_va + 30u64, 2u8)
+        port_guest_mem.GuestMemSys.wr_u16(cida_va + 32u64, 0u16)
+
+        let v_do = t_make_vtbl(mem + 1024u64, [FN_QI_NOIF, FN_ADDREF_2, FN_RELEASE_0, FN_DATAOBJ_GETDATA])
+        let pdo = mem + 1088u64
+        port_guest_mem.GuestMemSys.wr_u64(pdo, v_do)
+        let v_lnk = t_make_vtbl(mem + 1280u64, [
+            FN_QI_SELF, FN_ADDREF_2, FN_RELEASE_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_PF_SAVE,
+            FN_OK_0, FN_PF_GETCURFILE, FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0,
+            FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0, FN_OK_0,
+        ])
+        let lnk = mem + 1536u64
+        port_guest_mem.GuestMemSys.wr_u64(lnk, v_lnk)
+
+        let cfg = MockCfg {
+            log_va
+            shell_hwnd: 0x8001u64
+            fake_cida_va: cida_va
+            fake_cida_len: 36u64
+            fake_link_va: lnk
+            allow_dir_status: true
+            fail_install_at: 2u64
+        }
+        provide { MockHost(cfg) } {
+            // Exe rejected.
+            storage_add_item_to_recent_docs(0u64, exe_va, 0u64, 0u64, TRUE, 0u32, 0u32, TRUE)
+            assert t_get(log_va, LOG_POST_CNT) == 0u64
+            // Valid packet posted with 0x3C header.
+            storage_add_item_to_recent_docs(pidl_va, path_va, app_va, 0u64, TRUE, 7u32, 3u32, FALSE)
+            assert t_get(log_va, LOG_POST_CNT) == 1u64
+            assert t_get(log_va, LOG_POST_MSG) == WM_SHELL_ADD_RECENT_DOC.to_u64()
+            assert t_get(log_va, LOG_POST_WP) == 0x7777u64
+            assert t_get(log_va, LOG_POST_LP) == 99u64
+            let hdr_sz = port_guest_mem.GuestMemSys.rd_u32(log_va + LOG_SHARED_BUF)
+            let pidl_off = port_guest_mem.GuestMemSys.rd_u32(log_va + LOG_SHARED_BUF + 0x04u64)
+            let sender_pid = port_guest_mem.GuestMemSys.rd_u32(log_va + LOG_SHARED_BUF + 0x20u64)
+            let add_flag = port_guest_mem.GuestMemSys.rd_u32(log_va + LOG_SHARED_BUF + 0x2Cu64)
+            let dw_fl = port_guest_mem.GuestMemSys.rd_u32(log_va + LOG_SHARED_BUF + 0x30u64)
+            let dw_or = port_guest_mem.GuestMemSys.rd_u32(log_va + LOG_SHARED_BUF + 0x34u64)
+            let notify_b = port_guest_mem.GuestMemSys.rd_u8(log_va + LOG_SHARED_BUF + 0x38u64)
+            assert hdr_sz.to_u64() == RECENT_PACKET_HEADER_SIZE
+            assert pidl_off > RECENT_PACKET_HEADER_SIZE.to_u32()
+            assert sender_pid == 42u32
+            assert add_flag == 1u32
+            assert dw_fl == 7u32
+            assert dw_or == 3u32
+            assert notify_b == 0u8
+            // Null clear delegates.
+            storage_sh_add_to_recent_docs_ex(mut st, SHARD_PATHW, 0u64, 0u32)
+            assert t_get(log_va, LOG_RECENT_FB) == 1u64
+
+            // links213 GNLI flag computation & validation & rollback.
+            assert compute_gnli_flags(SHCLF_PREFIXNAME | SHCLF_NOUNIQUE | SHCLF_NOLOCNAME) == (SHGNLI_PIDL | SHGNLI_PREFIXNAME | SHGNLI_NOUNIQUE | SHGNLI_NOLOCNAME)
+            assert compute_gnli_flags(SHCLF_CREATEFOLDERSHORTCUT) == (SHGNLI_PIDL | SHGNLI_NOLNK)
+            assert compute_gnli_flags(SHCLF_PREFIXNAME | SHCLF_CREATEFOLDERSHORTCUT | SHCLF_USEINTERNETSHORTCUT) == (SHGNLI_PIDL | SHGNLI_USEURLEXT)
+            let dir_va = mem + 2048u64
+            t_wr_wstr(dir_va, "C:\\Out")
+            assert sh_create_links_ex(mut st, 0u64, 0u64, dir_va, pdo, 0x8000u32, 0u64, 0u32) == E_INVALIDARG
+            assert sh_create_links_ex(mut st, 0u64, 0u64, dir_va, pdo, 0u32, mem + 3000u64, 1u32) == E_INVALIDARG
+            // Over-length pszDir (>= 260) -> STRSAFE_E_INSUFFICIENT_BUFFER.
+            let long_dir = mem + 3200u64
+            for i in 0u64..260u64 { port_guest_mem.GuestMemSys.wr_u16(long_dir + i * 2u64, 65u16) }
+            port_guest_mem.GuestMemSys.wr_u16(long_dir + 260u64 * 2u64, 0u16)
+            assert sh_create_links_ex(mut st, 0u64, 0u64, long_dir, pdo, 0u32, 0u64, 0u32) == STRSAFE_E_INSUFFICIENT_BUFFER
+            // 2nd install fails -> rolls back 1st installed link.
+            let hr_rb = sh_create_links_ex(mut st, 0u64, 0u64, dir_va, pdo, SHCLF_NOTARGETMETADATA, 0u64, 0u32)
+            assert hr_rb == hresult_from_win32_strict(ERROR_ACCESS_DENIED)
+            assert t_get(log_va, LOG_VFS_RM) == 1u64
+        }
+        st.destroy()
+        t_free(mem, 12_288u64)
+    }
+}
+
+test "scache110 settings blob, impact, folder type, compare, cocreate, autoplay" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(8192u64)
+        let log_va = mem + 4096u64
+        let st = WinStorageCState.new()
+        let prov_va = mem + 64u64
+        t_wr_wstr(prov_va, KNOWN_FOLDERS_PROVIDER)
+        let sid_va = mem + 128u64
+        port_guest_mem.GuestMemSys.wr_u8(sid_va, 1u8)
+        port_guest_mem.GuestMemSys.wr_u8(sid_va + 1u64, 1u8)
+
+        // Blob serialize/parse roundtrip & malformed rejection.
+        let entries: Vec<GatheredRegEntry> = [
+            GatheredRegEntry {
+                reg_type: REG_SZ
+                subkey_w: win32_rt_base.utf8_to_utf16_units("User Shell Folders")
+                value_name_w: win32_rt_base.utf8_to_utf16_units("Desktop")
+                data: t_make_sz_bytes("C:\\D")
+            }
+        ]
+        let blob = serialize_known_folders_blob(entries.view_of())
+        let .Ok(parsed) = parse_settings(blob.view_of()) else {
+            assert false
+            return
+        }
+        assert parsed.len() == 1u64
+        assert parsed[0u64].reg_type == REG_SZ
+        let bad: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        assert parse_settings(bad).is_err()
+
+        let cfg = MockCfg {
+            log_va
+            hwnd_scn: 0x4444u64
+            allow_ext_cocreate: false
+            subkeys: [
+                MockSubKey { root: HKEY_LOCAL_MACHINE, sub: FOLDER_TYPES_SUBKEY, out_key: 0x3000u64 },
+                MockSubKey { root: 0x3000u64, sub: "{5C4F28B5-F869-4E84-8E60-F11DB97C5CC7}", out_key: 0x3001u64 },
+                MockSubKey { root: HKEY_USERS, sub: "S-1-5-18", out_key: 0x3100u64 },
+                MockSubKey { root: 0x3100u64, sub: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", out_key: 0x3101u64 },
+                MockSubKey { root: HKEY_USERS, sub: "S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", out_key: 0x3101u64 },
+            ]
+            values: [
+                MockRegVal { key: 0x3001u64, has_name: true, name: "CanonicalName", reg_type: REG_SZ, data: t_make_sz_bytes("Generic") },
+                MockRegVal { key: 0x3101u64, has_name: true, name: "Desktop", reg_type: REG_SZ, data: t_make_sz_bytes("C:\\Desk") },
+            ]
+        }
+        provide { MockHost(cfg) } {
+            assert predict_reasonable_impact(15u32, 1i32, FALSE) == TRUE
+            assert predict_reasonable_impact(16u32, 1i32, FALSE) == FALSE
+            assert predict_reasonable_impact(100u32, 0i32, FALSE) == TRUE
+            assert predict_reasonable_impact(101u32, 0i32, FALSE) == FALSE
+            assert predict_reasonable_impact(101u32, 2i32, TRUE) == TRUE
+
+            // Gather overlap check & Apply version check.
+            assert gather_provider_settings(mut st, prov_va, sid_va, 0u32, 0u64, mem + 200u64, mem + 200u64, mem + 208u64) == E_INVALIDARG
+            let pver = mem + 224u64
+            let pcb = mem + 228u64
+            let ppb = mem + 232u64
+            assert gather_provider_settings(mut st, prov_va, sid_va, 0u32, 0u64, pver, pcb, ppb) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(pver) == 1u32
+            let out_buf = port_guest_mem.GuestMemSys.rd_u64(ppb)
+            let out_cb = port_guest_mem.GuestMemSys.rd_u32(pcb)
+            assert out_buf != 0u64 && out_cb > 8u32
+            assert apply_provider_settings(st, prov_va, sid_va, 2u32, out_cb, out_buf) == E_NOTIMPL
+            assert apply_provider_settings(st, prov_va, sid_va, 1u32, out_cb, out_buf) == S_OK
+            assert t_get(log_va, LOG_REG_SET) >= 1u64
+            local_free(mut st, out_buf)
+
+            // #824 canonical name lookup.
+            let cn_va = mem + 300u64
+            let fg_va = mem + 360u64
+            t_wr_wstr(cn_va, "generic")
+            assert sh_get_folder_type_from_canonical_name(st, cn_va, fg_va) == S_OK
+            assert guest_read_guid_raw(fg_va).data1 == 0x5C4F_28B5u32
+            t_wr_wstr(cn_va, "NoSuchType")
+            assert sh_get_folder_type_from_canonical_name(st, cn_va, fg_va) == E_FAIL
+            assert guest_read_guid_raw(fg_va) == FOLDERTYPEID_INVALID
+
+            // #862 bad out ptr & unavailable desktop; #866/#887 null/unreg; #914 delegate; #1003 autoplay.
+            assert sh_compare_ids_full(mut st, 0i64, 0u64, 0u64, 0x100u64) == E_POINTER
+            assert sh_compare_ids_full(mut st, 0i64, 0u64, 0u64, 0u64) == E_NOTIMPL
+            assert sh_ext_co_create_instance(mut st, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64) == E_POINTER
+            assert create_sort_column_array_from_list_desc(0u64, 0u64) == S_OK
+            let drv_va = mem + 400u64
+            t_wr_wstr(drv_va, "C:\\")
+            assert sh_change_notify_autoplay_drive(drv_va) == S_OK
+            assert t_get(log_va, LOG_POST_MSG) == WM_SCN_AUTOPLAY_DRIVE.to_u64()
+            assert t_get(log_va, LOG_POST_WP) == 2u64
+            assert sh_change_notify_autoplay_drive(0u64) == S_OK
+            assert t_get(log_va, LOG_POST_WP) == 0xFFFF_FFFF_FFFF_FFFFu64
+        }
+        st.destroy()
+        t_free(mem, 8192u64)
+    }
+}
+
+test "confirm273 formatting, template, validation, and dialog proc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(8192u64)
+        let log_va = mem + 4096u64
+        let st = WinStorageCState.new()
+        assert decode_utf16_lossy(add_commas_utf16(1234567u32).view_of()) == "1,234,567"
+        let tpl = win32_rt_base.utf8_to_utf16_units("Move %1 to %2?")
+        let fargs: Vec<Vec<u16>> = [
+            win32_rt_base.utf8_to_utf16_units("a.txt"),
+            win32_rt_base.utf8_to_utf16_units("Dir"),
+        ]
+        let .Some(fmt) = format_message_args(tpl.view_of(), fargs.view_of(), 256u64) else {
+            assert false
+            return
+        }
+        assert decode_utf16_lossy(fmt.view_of()) == "Move a.txt to Dir?"
+        let ptpl = win32_rt_base.utf8_to_utf16_units("Err 0x%08X: %s")
+        let pmsg = win32_rt_base.utf8_to_utf16_units("boom")
+        assert decode_utf16_lossy(format_printf_hr_and_str(ptpl.view_of(), 0x80070005u32, pmsg.view_of(), 256u64).view_of()) == "Err 0x80070005: boom"
+        assert resolve_dialog_id(0x4202u32, 0u32) == DLG_YES_NO
+        assert resolve_dialog_id(0x4206u32, CONFIRM_FLAG_MULTIPLE_ITEMS) == DLG_YES_NO_CANCEL
+
+        let plan = DialogPlan {
+            dlg_id: DLG_YES_NO_CANCEL
+            caption: "Confirm"
+            body: "Delete?"
+            desc_ctrl_id: IDC_DESCRIPTION
+            show_apply_all: true
+            apply_all_label: "All"
+            initial_f_all: FALSE
+            show_do_not_show: false
+            show_switch_to: false
+            in_use_can_close: false
+            has_retry_label: false
+            retry_button_label: ""
+            force_focus_yes: false
+        }
+        let (dlgt, def_btn) = build_confirm_dialog_template(plan)
+        assert dlgt.len() > 26u64
+        assert def_btn == IDYES
+
+        let pco = mem + 64u64
+        let presp = mem + 256u64
+        let pfall = mem + 260u64
+        provide { WinStorageCHost.Unavailable } {
+            assert storage_sh_confirm_operation(mut st, pco, presp, pfall) == E_INVALIDARG
+            port_guest_mem.GuestMemSys.wr_u32(pco, CONFIRMOP_WITH_SIZE_BYTES.to_u32())
+            assert storage_sh_confirm_operation(mut st, pco, presp, presp) == E_INVALIDARG
+            port_guest_mem.GuestMemSys.wr_u32(pco + 8u64, 3u32)
+            assert storage_sh_confirm_operation(mut st, pco, presp, pfall) == E_INVALIDARG
+            port_guest_mem.GuestMemSys.wr_u32(pco + 8u64, 0u32)
+            assert storage_sh_confirm_operation(mut st, pco, presp, pfall) == E_FAIL
+        }
+
+        // Headless -> ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION (0x800705B3).
+        port_guest_mem.GuestMemSys.wr_u32(pco + 0x14u64, STCONFIRM_CREATE_DIRECTORY_NAME_ONLY)
+        let cfg = MockCfg {
+            log_va
+            open_res_store: true
+            apply_all_checked: 1i64
+            resources: [
+                MockRes { id: 0x41F3u32, text: "Create" },
+                MockRes { id: 0x1020u32, text: "Create dir?" },
+            ]
+        }
+        provide { MockHost(cfg) } {
+            let hr_hl = storage_sh_confirm_operation(mut st, pco, presp, pfall)
+            assert hr_hl == hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+
+            // Exercise dialog proc state transitions.
+            st.active_confirm_dialogs.push(ConfirmDialogSession {
+                token: 77u64, hwnd: 0u64, default_button: IDYES, show_apply_all: true,
+                initial_f_all: FALSE, in_use_can_close: false, file_in_use: 0u64,
+                auto_retry: 0u64, timer_active: false, response: CONFRESP_CANCEL, f_all: FALSE,
+            })
+            let _ = dispatch_confirm_dialog_proc(mut st, 0x999u64, WM_INITDIALOG, 0u64, 77i64)
+            let _ = dispatch_confirm_dialog_proc(mut st, 0x999u64, WM_COMMAND, IDC_APPLY_ALL.cast_unsigned().to_u64(), 0i64)
+            assert st.active_confirm_dialogs[0u64].f_all == TRUE
+            // IDRETRY clears f_all.
+            let _ = dispatch_confirm_dialog_proc(mut st, 0x999u64, WM_COMMAND, IDRETRY.cast_unsigned().to_u64(), 0i64)
+            assert st.active_confirm_dialogs[0u64].response == CONFRESP_RETRY
+            assert st.active_confirm_dialogs[0u64].f_all == FALSE
+            assert t_get(log_va, LOG_END_DLG_RES) == IDRETRY.to_u64()
+            let _ = dispatch_confirm_dialog_proc(mut st, 0x999u64, WM_COMMAND, IDC_ELEVATE.cast_unsigned().to_u64(), 0i64)
+            assert st.active_confirm_dialogs[0u64].response == CONFRESP_CONTINUE_ELEVATED
+            let _ = dispatch_confirm_dialog_proc(mut st, 0x999u64, WM_COMMAND, IDYES.cast_unsigned().to_u64(), 0i64)
+            assert st.active_confirm_dialogs[0u64].response == CONFRESP_YES
+            let _ = dispatch_confirm_dialog_proc(mut st, 0x999u64, WM_CLOSE, 0u64, 0i64)
+            assert st.active_confirm_dialogs[0u64].response == CONFRESP_CANCEL
+            let _ = remove_confirm_session(mut st, 77u64).is_some()
+        }
+        st.destroy()
+        t_free(mem, 8192u64)
+    }
+}
+
+test "verbs137 RegDataDrivenCommand, FolderTypeCommandProvider, and enumerator" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(8192u64)
+        let log_va = mem + 4096u64
+        let st = WinStorageCState.new()
+        let root_k: u64 = 0x4000u64
+        let verb_k: u64 = 0x4001u64
+        let sep_k: u64 = 0x4002u64
+        let state_k: u64 = 0x4003u64
+        let sub_k: u64 = 0x4004u64
+        let ft_child_k: u64 = 0x4010u64
+        let ft_parent_tasks_k: u64 = 0x4011u64
+        let ft_b0_k: u64 = 0x4012u64
+        let ft_task_k: u64 = 0x4013u64
+        let child_ft = port_bytes.Guid { data1: 0x1111_1111u32, data2: 0x2222u16, data3: 0x3333u16, data4: [0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8] }
+        let parent_ft = port_bytes.Guid { data1: 0xAAAA_AAAAu32, data2: 0xBBBBu16, data3: 0xCCCCu16, data4: [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8] }
+        let task_guid_str = "{12345678-1234-1234-1234-123456789ABC}"
+
+        let cfg = MockCfg {
+            log_va
+            subkeys: [
+                MockSubKey { root: root_k, sub: "shell\\open", out_key: verb_k },
+                MockSubKey { root: root_k, sub: "shell\\Windows.separator", out_key: sep_k },
+                MockSubKey { root: root_k, sub: "shell\\asyncv", out_key: state_k },
+                MockSubKey { root: verb_k, sub: "Shell", out_key: sub_k },
+                MockSubKey { root: sub_k, sub: "child", out_key: 0x4005u64 },
+                MockSubKey { root: verb_k, sub: "shell\\child", out_key: 0x4005u64 },
+                MockSubKey { root: HKEY_LOCAL_MACHINE, sub: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes\\{11111111-2222-3333-4455-66778899AABB}", out_key: ft_child_k },
+                MockSubKey { root: HKEY_LOCAL_MACHINE, sub: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes\\{AAAAAAAA-BBBB-CCCC-1122-334455667788}\\TasksNoItemsSelected", out_key: ft_parent_tasks_k },
+                MockSubKey { root: ft_parent_tasks_k, sub: "0", out_key: ft_b0_k },
+                MockSubKey { root: ft_b0_k, sub: task_guid_str.clone(), out_key: ft_task_k },
+            ]
+            values: [
+                MockRegVal { key: verb_k, has_name: true, name: "MUIVerb", reg_type: REG_SZ, data: t_make_sz_bytes("Open Now") },
+                MockRegVal { key: verb_k, has_name: true, name: "HasLUAShield", reg_type: REG_SZ, data: t_make_sz_bytes("") },
+                MockRegVal { key: verb_k, has_name: true, name: "CommandFlags", reg_type: REG_DWORD, data: t_make_dword_bytes(0x20u32) },
+                MockRegVal { key: verb_k, has_name: true, name: "Position", reg_type: REG_SZ, data: t_make_sz_bytes("Last") },
+                MockRegVal { key: verb_k, has_name: true, name: "Icon", reg_type: REG_SZ, data: t_make_sz_bytes("shell32.dll,1") },
+                MockRegVal { key: state_k, has_name: true, name: "CommandStateHandler", reg_type: REG_SZ, data: t_make_sz_bytes(task_guid_str) },
+                MockRegVal { key: ft_child_k, has_name: true, name: "Parent", reg_type: REG_SZ, data: t_make_sz_bytes("{AAAAAAAA-BBBB-CCCC-1122-334455667788}") },
+                MockRegVal { key: ft_task_k, has_name: true, name: "Title", reg_type: REG_SZ, data: t_make_sz_bytes("New Folder") },
+                MockRegVal { key: ft_task_k, has_name: true, name: "Icon", reg_type: REG_SZ, data: t_make_sz_bytes("imageres.dll,3") },
+                MockRegVal { key: ft_task_k, has_name: true, name: "InfoTip", reg_type: REG_SZ, data: t_make_sz_bytes("Create folder") },
+            ]
+        }
+        provide { MockHost(cfg) } {
+            let iid_va = mem + 64u64
+            let ppv_va = mem + 97u64 // unaligned
+            let name_va = mem + 128u64
+            guest_write_guid_raw(iid_va, IID_IEXPLORER_COMMAND)
+            t_wr_wstr(name_va, "missing")
+            assert get_reg_data_driven_command(mut st, 0u64, root_k, name_va, iid_va, ppv_va) == HRESULT_ERROR_FILE_NOT_FOUND
+            assert get_reg_data_driven_command(mut st, 0u64, root_k, 0u64, iid_va, ppv_va) == E_POINTER
+
+            t_wr_wstr(name_va, "open")
+            assert get_reg_data_driven_command(mut st, 0u64, root_k, name_va, iid_va, ppv_va) == S_OK
+            let cmd = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            assert cmd != 0u64
+
+            // Overlap with own COM header rejected.
+            assert t_call_com(mut st, cmd, 0u64, iid_va, cmd, 0u64) == hresult_to_rax(E_POINTER)
+
+            // QI across all 10 interfaces + AddRef/Release.
+            let iids: [port_bytes.Guid; 10] = [
+                IID_IEXPLORER_COMMAND, IID_IEXPLORER_COMMAND2, IID_IREG_DATA_DRIVEN_COMMAND,
+                IID_IOBJECT_WITH_SITE, IID_IOBJECT_WITH_SELECTION, IID_IOBJECT_WITH_ASSOC_ELEMENT,
+                IID_IHANDLER_INFO, IID_IHANDLER_INFO2, IID_ISERVICE_PROVIDER, IID_IEXPLORER_COMMAND_WITH_BG_COLOR,
+            ]
+            for i in 0u64..10u64 {
+                guest_write_guid_raw(iid_va, iids[i])
+                assert t_call_com(mut st, cmd, 0u64, iid_va, ppv_va, 0u64) == 0u64
+                let p = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+                assert p == cmd + i * 8u64
+                let _ = t_call_com(mut st, p, 2u64, 0u64, 0u64, 0u64)
+            }
+            guest_write_guid_raw(iid_va, GUID_ZERO)
+            assert t_call_com(mut st, cmd, 0u64, iid_va, ppv_va, 0u64) == hresult_to_rax(E_NOINTERFACE)
+
+            // Title, Flags, Position, EnumSubCommands.
+            let out_s = mem + 200u64
+            assert t_call_com(mut st, cmd, 3u64, 0u64, out_s, 0u64) == 0u64
+            let s_ptr = port_guest_mem.GuestMemSys.rd_u64(out_s)
+            assert t_rd_wstr(s_ptr, 64u64) == "Open Now"
+            task_free(mut st, s_ptr)
+            let fl_va = mem + 216u64
+            assert t_call_com(mut st, cmd, 9u64, fl_va, 0u64, 0u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fl_va) == (0x20u32 | ECF_HASSUBCOMMANDS | ECF_HASLUASHIELD)
+            guest_write_guid_raw(iid_va, IID_IREG_DATA_DRIVEN_COMMAND)
+            assert t_call_com(mut st, cmd, 0u64, iid_va, ppv_va, 0u64) == 0u64
+            let rdc = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            assert t_call_com(mut st, rdc, 5u64, fl_va, mem + 240u64, 0u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fl_va) == CMDPOS_LAST
+            let _ = t_call_com(mut st, rdc, 2u64, 0u64, 0u64, 0u64)
+            assert t_call_com(mut st, cmd, 10u64, ppv_va, 0u64, 0u64) == 0u64
+            let en = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            let got_va = mem + 280u64
+            let fetched_va = mem + 296u64
+            assert t_call_com(mut st, en, 3u64, 1u64, got_va, fetched_va) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fetched_va) == 1u32
+            let child_cmd = port_guest_mem.GuestMemSys.rd_u64(got_va)
+            assert t_call_com(mut st, child_cmd, 3u64, 0u64, out_s, 0u64) == 0u64
+            let cs = port_guest_mem.GuestMemSys.rd_u64(out_s)
+            assert t_rd_wstr(cs, 64u64) == "child"
+            task_free(mut st, cs)
+            assert t_call_com(mut st, child_cmd, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_com(mut st, en, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_com(mut st, cmd, 2u64, 0u64, 0u64, 0u64) == 0u64
+
+            // Separator "|" -> ECF_ISSEPARATOR; CommandStateHandler -> E_PENDING.
+            guest_write_guid_raw(iid_va, IID_IEXPLORER_COMMAND)
+            t_wr_wstr(name_va, "|")
+            assert get_reg_data_driven_command(mut st, 0u64, root_k, name_va, iid_va, ppv_va) == S_OK
+            let sep = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            assert t_call_com(mut st, sep, 9u64, fl_va, 0u64, 0u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fl_va) == ECF_ISSEPARATOR
+            let _ = t_call_com(mut st, sep, 2u64, 0u64, 0u64, 0u64)
+
+            t_wr_wstr(name_va, "asyncv")
+            assert get_reg_data_driven_command(mut st, 0u64, root_k, name_va, iid_va, ppv_va) == S_OK
+            let ac = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            assert t_call_com(mut st, ac, 7u64, 0u64, 0u64, fl_va) == hresult_to_rax(E_PENDING)
+            assert port_guest_mem.GuestMemSys.rd_u32(fl_va) == ECS_DISABLED
+            let _ = t_call_com(mut st, ac, 2u64, 0u64, 0u64, 0u64)
+
+            // CFolderTypeCommandProvider walking Parent chain -> numbered GUID CFolderTypeCommand.
+            guest_write_guid_raw(iid_va, child_ft)
+            assert get_command_provider_for_folder_type(mut st, iid_va, ppv_va) == S_OK
+            let prov = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            assert t_call_com(mut st, prov, 4u64, iid_va, iid_va, ppv_va) == hresult_to_rax(E_NOTIMPL)
+            guest_write_guid_raw(iid_va, IID_IENUM_EXPLORER_COMMAND)
+            assert t_call_com(mut st, prov, 3u64, 0u64, iid_va, ppv_va) == 0u64
+            let pen = port_guest_mem.GuestMemSys.rd_u64(ppv_va)
+            assert t_call_com(mut st, pen, 3u64, 1u64, got_va, fetched_va) == 0u64
+            let ftc = port_guest_mem.GuestMemSys.rd_u64(got_va)
+            assert t_call_com(mut st, ftc, 3u64, 0u64, out_s, 0u64) == 0u64
+            let ts = port_guest_mem.GuestMemSys.rd_u64(out_s)
+            assert t_rd_wstr(ts, 64u64) == "New Folder"
+            task_free(mut st, ts)
+            assert t_call_com(mut st, ftc, 6u64, iid_va, 0u64, 0u64) == 0u64
+            assert guest_read_guid_raw(iid_va).data1 == 0x1234_5678u32
+            assert t_call_com(mut st, ftc, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_com(mut st, pen, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_com(mut st, prov, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert parent_ft.data1 == 0xAAAA_AAAAu32
+            st.destroy_with_host()
+        }
+        t_free(mem, 8192u64)
+    }
+}

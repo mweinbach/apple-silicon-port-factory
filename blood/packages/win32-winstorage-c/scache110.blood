@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/scache110.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and retail ABI).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Known-folder preparation, `KnownFoldersSettingsProvider` serialization,
+/// `_CleanRecentDocs`, `_PredictReasonableImpact`, and historical ordinal
+/// exports (`#824`, `#862`, `#866`, `#887`, `#914`, `#1003`) from `scache110.rs`.
+namespace win32_winstorage_c
+
+priv const KF_FLAG_NO_ALIAS: u32 = 0x0000_1000u32
+priv const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000u32
+priv const KF_FLAG_CREATE_SCACHE: u32 = 0x0000_8000u32
+
+priv const FO_DELETE: u32 = 3u32
+priv const CLEAN_RECENT_FOF_FLAGS: u16 = 0x1694u16
+
+priv const DEFAULT_MULTIPLE_INVOKE_LIMIT: u32 = 15u32
+priv const DEFAULT_LEGACY_PLAYER_LIMIT: u32 = 100u32
+priv const WM_SCN_AUTOPLAY_DRIVE: u32 = 0x0408u32
+
+priv const SCACHE_MAX_WIDE_INPUT: u64 = 32_768u64
+priv const SCACHE_MAX_PIDL_BYTES: u64 = 0x10_0000u64
+priv const MAX_SID_SUBAUTH: u64 = 15u64
+priv const SCACHE_MAX_ENUM_ENTRIES: u64 = 4096u64
+priv const MAX_SETTINGS_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const REG_DATA_HEADER_BYTES: u64 = 0x28u64
+priv const REG_ENTRY_HEADER_BYTES: u64 = 0x2Au64
+
+priv const IID_ISHELL_FOLDER2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x93F2_F68Cu32, data2: 0x1D1Bu16, data3: 0x11D3u16
+    data4: [0xA3u8, 0x0Eu8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0xABu8, 0xD1u8]
+}
+priv const CLSID_AUTOMATIC_DESTINATION_LIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF0AE_1542u32, data2: 0xF497u16, data3: 0x484Bu16
+    data4: [0xA1u8, 0x75u8, 0xA2u8, 0x0Du8, 0xB0u8, 0x91u8, 0x44u8, 0xBAu8]
+}
+priv const IID_IAUTOMATIC_DESTINATION_LIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE9C5_EF8Du32, data2: 0xFD41u16, data3: 0x4F72u16
+    data4: [0xBAu8, 0x87u8, 0xEBu8, 0x03u8, 0xBAu8, 0xD5u8, 0x81u8, 0x7Cu8]
+}
+priv const IID_IAUTOMATIC_DESTINATION_LIST2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8DC2_4A1Au32, data2: 0x6314u16, data3: 0x4769u16
+    data4: [0x9Du8, 0x68u8, 0x17u8, 0x97u8, 0x86u8, 0xF4u8, 0xCEu8, 0xD6u8]
+}
+priv const FOLDERID_RECENT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAE50_C081u32, data2: 0xEBD2u16, data3: 0x438Au16
+    data4: [0x86u8, 0x55u8, 0x8Au8, 0x09u8, 0x2Eu8, 0x34u8, 0x98u8, 0x7Au8]
+}
+
+priv const EXPLORER_RECENT_FILES_APP_ID: str = "Microsoft.Windows.Explorer_RecentFiles"
+priv const EXPLORER_RECENT_DESTLIST_FILE: str = "5f7b5f1e01b83767.automaticDestinations-ms"
+priv const QUICK_ACCESS_SHELL_URI: str = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"
+
+priv const EXPLORER_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+priv const SHELL_FOLDERS_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders"
+priv const RECENT_DOCS_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs"
+priv const USER_SHELL_FOLDERS_REL: str = "User Shell Folders"
+priv const SHELL_FOLDERS_REL: str = "Shell Folders"
+priv const FOLDER_TYPES_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes"
+priv const SHELL_EXT_BLOCKED_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"
+
+priv struct FolderTypeAlias {
+    alias: str
+    replacement: str
+}
+
+priv const LEGACY_FOLDERTYPE_ALIASES: [FolderTypeAlias; 4] = [
+    FolderTypeAlias { alias: "MusicArtist", replacement: "Music" }
+    FolderTypeAlias { alias: "MusicAlbum", replacement: "Music" }
+    FolderTypeAlias { alias: "MusicIcons", replacement: "Music" }
+    FolderTypeAlias { alias: "NotSpecified", replacement: "Generic" }
+]
+
+priv fn scache_read_wide(ptr: u64, limit: u64) -> Result<Vec<u16>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    match read_wide_units_checked(ptr, limit) {
+        .Ok(u) => .Ok(move u)
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn match_known_folders_provider_scache(provider_name: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if provider_name == 0u64 { return .Err(E_INVALIDARG) }
+    let units = match scache_read_wide(provider_name, SCACHE_MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(hr) => return .Err(hr)
+    }
+    if units_eq_ascii(units.view_of(), KNOWN_FOLDERS_PROVIDER) {
+        .Ok(())
+    } else {
+        .Err(E_NOINTERFACE)
+    }
+}
+
+priv fn sid_ptr_to_wide_string(user_sid: u64) -> Result<Vec<u16>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if user_sid == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable_range(user_sid, 8u64) { return .Err(E_POINTER) }
+    let sub_auth = port_guest_mem.GuestMemSys.rd_u8(user_sid + 1u64).to_u64()
+    if sub_auth > MAX_SID_SUBAUTH { return .Err(hresult_from_win32_strict(ERROR_INVALID_PARAMETER)) }
+    let total = 8u64 + sub_auth * 4u64
+    if !readable_range(user_sid, total) { return .Err(E_POINTER) }
+    let sid_copy = guest_read_bytes(user_sid, total)
+    let units = match WinStorageCHost.convert_sid_to_string_w(sid_copy.view_of()) {
+        .Ok(u) => move u
+        .Err(rc) => return .Err(if rc != 0u32 { hresult_from_win32_strict(rc) } else { E_INVALIDARG })
+    }
+    let trimmed = trim_units_at_nul(units.view_of())
+    if trimmed.is_empty() { return .Err(E_INVALIDARG) }
+    .Ok(move trimmed)
+}
+
+priv fn combine_reg_path(base_w: [u16], sub_w: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(base_w.len() + 1u64 + sub_w.len())
+    if sub_w.is_empty() {
+        for u in base_w { out.push(u) }
+        return move out
+    }
+    if base_w.is_empty() {
+        for u in sub_w { out.push(u) }
+        return move out
+    }
+    for u in base_w { out.push(u) }
+    if base_w[base_w.len() - 1u64] != 92u16 { out.push(92u16) }
+    for u in sub_w { out.push(u) }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// 1 & 2. SHPrepareKnownFoldersCommon / SHPrepareKnownFoldersUser
+// ---------------------------------------------------------------------------
+
+priv fn prepare_known_folders_slice(root_hive: u64, entries: [KnownFolderPrepEntry], is_user: bool) needs {
+    WinStorageCHost
+} {
+    if is_user {
+        let exp_w = win32_rt_base.utf8_to_utf16_units(EXPLORER_SUBKEY)
+        let val_w = win32_rt_base.utf8_to_utf16_units("LocalKnownFoldersMigrated")
+        if WinStorageCHost.reg_create_key_w(HKEY_CURRENT_USER, exp_w.view_of(), KEY_READ | KEY_WRITE) is .Ok(h_exp) {
+            let need_set = true
+            if WinStorageCHost.reg_query_value_w(h_exp, true, val_w.view_of()) is .Ok((rty, data)) {
+                if rty == REG_DWORD {
+                    if read_u32_le_slice(data.view_of(), 0u64) is .Some(v) {
+                        if v != 0u32 { need_set = false }
+                    }
+                }
+            }
+            if need_set {
+                let one: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+                let _ = WinStorageCHost.reg_set_value_w(h_exp, val_w.view_of(), REG_DWORD, one)
+            }
+            close_owned_reg_key(h_exp)
+        }
+    }
+
+    let sf_w = win32_rt_base.utf8_to_utf16_units(SHELL_FOLDERS_SUBKEY)
+    let h_sf: u64 = 0u64
+    let has_sf = false
+    if WinStorageCHost.reg_create_key_w(root_hive, sf_w.view_of(), KEY_WRITE) is .Ok(h) {
+        h_sf = h
+        has_sf = true
+    }
+
+    for entry in entries {
+        if has_sf && entry.has_legacy_name {
+            if WinStorageCHost.sh_get_known_folder_path(entry.id, KF_FLAG_DONT_VERIFY) is .Ok(path_u) {
+                let trimmed = trim_units_at_nul(path_u.view_of())
+                if trimmed.len() <= 1024u64 {
+                    let vn = win32_rt_base.utf8_to_utf16_units(entry.legacy_name)
+                    let bytes = units_to_le_bytes_z(trimmed.view_of())
+                    let _ = WinStorageCHost.reg_set_value_w(h_sf, vn.view_of(), REG_SZ, bytes.view_of())
+                }
+            }
+        }
+        if entry.precreate {
+            let _ = WinStorageCHost.sh_get_known_folder_path(entry.id, KF_FLAG_CREATE_SCACHE).is_ok()
+        }
+    }
+
+    if has_sf { close_owned_reg_key(h_sf) }
+}
+
+/// `void WINAPI SHPrepareKnownFoldersCommon(void)` (RVA `0x4b2e60`).
+pub fn sh_prepare_known_folders_common() needs { WinStorageCHost } {
+    prepare_known_folders_slice(HKEY_LOCAL_MACHINE, COMMON_PREP_FOLDERS, false)
+}
+
+/// `void WINAPI SHPrepareKnownFoldersUser(void)` (RVA `0x4b2e70`).
+pub fn sh_prepare_known_folders_user() needs { WinStorageCHost } {
+    prepare_known_folders_slice(HKEY_CURRENT_USER, USER_PREP_FOLDERS, true)
+}
+
+// ---------------------------------------------------------------------------
+// 3 & 4. GatherProviderSettings@7 / ApplyProviderSettings
+// ---------------------------------------------------------------------------
+
+priv struct GatheredRegEntry {
+    reg_type: u32
+    subkey_w: Vec<u16>
+    value_name_w: Vec<u16>
+    data: Vec<u8>
+}
+
+priv fn push_utf16z_bytes(mut out: Vec<u8>, units: [u16]) {
+    for u in units { push_u16_le(mut out, u) }
+    push_u16_le(mut out, 0u16)
+}
+
+priv fn decode_utf16z_bytes(bytes: [u8]) -> Result<Vec<u16>, i32> {
+    if bytes.is_empty() || (bytes.len() & 1u64) != 0u64 { return .Err(E_INVALIDARG) }
+    let n = bytes.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let u = bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8)
+        units.push(u)
+    }
+    if units[n - 1u64] != 0u16 { return .Err(E_INVALIDARG) }
+    let _ = (try units.pop()).is_ok()
+    for u in units {
+        if u == 0u16 { return .Err(E_INVALIDARG) }
+    }
+    .Ok(move units)
+}
+
+priv fn empty_settings_blob_len() -> u64 {
+    let id_len = win32_rt_base.utf16_code_unit_len("UserShellFolders")
+    let def_len = win32_rt_base.utf16_code_unit_len(EXPLORER_SUBKEY)
+    8u64 + REG_DATA_HEADER_BYTES + (id_len + 1u64) * 2u64 + (def_len + 1u64) * 2u64
+}
+
+priv fn gather_subkey_values(
+    user_root: u64,
+    default_path_w: [u16],
+    rel_subkey: str,
+    mut out_entries: Vec<GatheredRegEntry>,
+    mut remaining: u64,
+) -> Result<(), i32> needs { WinStorageCHost } {
+    let rel_w = win32_rt_base.utf8_to_utf16_units(rel_subkey)
+    let full_sub = combine_reg_path(default_path_w, rel_w.view_of())
+    let hkey = match WinStorageCHost.reg_open_key_w(user_root, true, full_sub.view_of(), KEY_READ) {
+        .Ok(h) => h
+        .Err(rc) => {
+            if rc == ERROR_FILE_NOT_FOUND { return .Ok(()) }
+            return .Err(hresult_from_win32_strict(rc))
+        }
+    }
+    for idx in 0u64..=SCACHE_MAX_ENUM_ENTRIES {
+        match WinStorageCHost.reg_enum_value_w(hkey, low_u32(idx), remaining) {
+            .Err(rc) => {
+                close_owned_reg_key(hkey)
+                if rc == ERROR_NO_MORE_ITEMS { return .Ok(()) }
+                return .Err(hresult_from_win32_strict(rc))
+            }
+            .Ok(ev) => {
+                if out_entries.len() >= SCACHE_MAX_ENUM_ENTRIES || ev.name.len() >= 512u64 {
+                    close_owned_reg_key(hkey)
+                    return .Err(hresult_from_win32_strict(ERROR_MORE_DATA))
+                }
+                let needed = REG_ENTRY_HEADER_BYTES + (rel_w.len() + 2u64 + ev.name.len()) * 2u64 + ev.data.len()
+                if needed > remaining {
+                    close_owned_reg_key(hkey)
+                    return .Err(E_OUTOFMEMORY)
+                }
+                remaining -= needed
+                let rel_copy: Vec<u16> = []
+                for u in rel_w { rel_copy.push(u) }
+                out_entries.push(GatheredRegEntry {
+                    reg_type: ev.reg_type
+                    subkey_w: move rel_copy
+                    value_name_w: move ev.name
+                    data: move ev.data
+                })
+            }
+        }
+    }
+    close_owned_reg_key(hkey)
+    .Err(hresult_from_win32_strict(ERROR_MORE_DATA))
+}
+
+priv fn serialize_known_folders_blob(entries: [GatheredRegEntry]) -> Vec<u8> {
+    let id_w = win32_rt_base.utf8_to_utf16_units("UserShellFolders")
+    let def_w = win32_rt_base.utf8_to_utf16_units(EXPLORER_SUBKEY)
+    let id_bytes = (id_w.len() + 1u64) * 2u64
+    let def_bytes = (def_w.len() + 1u64) * 2u64
+
+    let blob: Vec<u8> = []
+    push_u64_le(mut blob, 1u64) // block count = 1
+    push_u64_le(mut blob, id_bytes) // +0x00
+    push_u64_le(mut blob, 0u64) // +0x08 target_sub_bytes
+    push_u64_le(mut blob, def_bytes) // +0x10
+    push_u32_le(mut blob, 0u32) // +0x18 state_location_type
+    push_u32_le(mut blob, 2u32) // +0x1c root_key (2 = HKU\<SID>)
+    push_u64_le(mut blob, entries.len()) // +0x20
+    push_utf16z_bytes(mut blob, id_w.view_of())
+    push_utf16z_bytes(mut blob, def_w.view_of())
+
+    for e in entries {
+        let sub_b = (e.subkey_w.len() + 1u64) * 2u64
+        let val_b = (e.value_name_w.len() + 1u64) * 2u64
+        push_u32_le(mut blob, e.reg_type) // +0x00
+        push_u32_le(mut blob, 0u32) // +0x04
+        push_u64_le(mut blob, sub_b) // +0x08
+        push_u64_le(mut blob, val_b) // +0x10
+        push_u32_le(mut blob, 1u32) // +0x18 op_kind (1 = set)
+        push_u32_le(mut blob, 0u32) // +0x1c
+        push_u64_le(mut blob, e.data.len()) // +0x20
+        blob.push(0u8) // +0x28 is_delete_key
+        blob.push(0u8) // +0x29 is_user_sid_value
+        push_utf16z_bytes(mut blob, e.subkey_w.view_of())
+        push_utf16z_bytes(mut blob, e.value_name_w.view_of())
+        for b in e.data { blob.push(b) }
+    }
+    move blob
+}
+
+/// `HRESULT WINAPI GatherProviderSettings(...)` (Wine `#7`, RVA `0x4b1c40`).
+pub fn gather_provider_settings(
+    mut state: WinStorageCState,
+    provider_name: u64,
+    user_sid: u64,
+    _cb_in: u32,
+    _pb_in: u64,
+    pdw_version: u64,
+    pcb_out: u64,
+    ppb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if match_known_folders_provider_scache(provider_name) is .Err(hr) { return hr }
+    if pdw_version == 0u64 || !writable_guest(state, pdw_version, 4u64)
+        || pcb_out == 0u64 || !writable_guest(state, pcb_out, 4u64)
+        || ppb_out == 0u64 || !writable_guest(state, ppb_out, 8u64)
+    {
+        return E_POINTER
+    }
+    if spans_overlap(pdw_version, 4u64, pcb_out, 4u64)
+        || spans_overlap(pdw_version, 4u64, ppb_out, 8u64)
+        || spans_overlap(pcb_out, 4u64, ppb_out, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pdw_version, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(pcb_out, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(ppb_out, 0u64)
+
+    let sid_units = match sid_ptr_to_wide_string(user_sid) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let user_root = match WinStorageCHost.reg_open_key_w(HKEY_USERS, true, sid_units.view_of(), KEY_READ) {
+        .Ok(h) => h
+        .Err(rc) => return hresult_from_win32_strict(rc)
+    }
+    let exp_w = win32_rt_base.utf8_to_utf16_units(EXPLORER_SUBKEY)
+    let entries: Vec<GatheredRegEntry> = []
+    let remaining = MAX_SETTINGS_BYTES - empty_settings_blob_len()
+    let folders: [str; 2] = [USER_SHELL_FOLDERS_REL, SHELL_FOLDERS_REL]
+    for i in 0u64..2u64 {
+        if gather_subkey_values(user_root, exp_w.view_of(), folders[i], mut entries, mut remaining) is .Err(hr) {
+            close_owned_reg_key(user_root)
+            return hr
+        }
+    }
+    close_owned_reg_key(user_root)
+
+    if entries.is_empty() {
+        port_guest_mem.GuestMemSys.wr_u32(pdw_version, 1u32)
+        return S_OK
+    }
+
+    let blob = serialize_known_folders_blob(entries.view_of())
+    if blob.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let out_mem = local_alloc_zero(mut state, LPTR, blob.len())
+    if out_mem == 0u64 { return E_OUTOFMEMORY }
+    guest_write_bytes(out_mem, blob.view_of())
+    if !writable_guest(state, pdw_version, 4u64) || !writable_guest(state, pcb_out, 4u64) || !writable_guest(state, ppb_out, 8u64) {
+        local_free(mut state, out_mem)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pdw_version, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(pcb_out, low_u32(blob.len()))
+    port_guest_mem.GuestMemSys.wr_u64(ppb_out, out_mem)
+    S_OK
+}
+
+priv fn take_span(blob: [u8], mut pos: u64, n: u64) -> Option<Vec<u8>> {
+    let .Some(end) = checked_add64(pos, n) else { return .None }
+    if end > blob.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in pos..end { out.push(blob[i]) }
+    pos = end
+    .Some(move out)
+}
+
+priv fn parse_settings(blob: [u8]) -> Result<Vec<GatheredRegEntry>, i32> {
+    let pos: u64 = 0u64
+    let .Some(b_cnt) = take_span(blob, mut pos, 8u64) else { return .Err(E_INVALIDARG) }
+    if (read_u64_le_slice(b_cnt.view_of(), 0u64) ?? 0u64) != 1u64 { return .Err(E_INVALIDARG) }
+    let .Some(hdr) = take_span(blob, mut pos, REG_DATA_HEADER_BYTES) else { return .Err(E_INVALIDARG) }
+    let hs = hdr.view_of()
+    let id_len = read_u64_le_slice(hs, 0u64) ?? 0u64
+    let tgt_len = read_u64_le_slice(hs, 8u64) ?? 1u64
+    let def_len = read_u64_le_slice(hs, 16u64) ?? 0u64
+    let loc_ty = read_u32_le_slice(hs, 24u64) ?? 1u32
+    let root_k = read_u32_le_slice(hs, 28u64) ?? 0u32
+    let count = read_u64_le_slice(hs, 32u64) ?? 0u64
+    if tgt_len != 0u64 || loc_ty != 0u32 || root_k != 2u32 || count == 0u64 || count > SCACHE_MAX_ENUM_ENTRIES {
+        return .Err(E_INVALIDARG)
+    }
+
+    let .Some(id_raw) = take_span(blob, mut pos, id_len) else { return .Err(E_INVALIDARG) }
+    let id_u = match decode_utf16z_bytes(id_raw.view_of()) {
+        .Ok(u) => move u
+        .Err(hr) => return .Err(hr)
+    }
+    if !units_eq_ascii(id_u.view_of(), "UserShellFolders") { return .Err(E_INVALIDARG) }
+
+    let .Some(def_raw) = take_span(blob, mut pos, def_len) else { return .Err(E_INVALIDARG) }
+    let def_u = match decode_utf16z_bytes(def_raw.view_of()) {
+        .Ok(u) => move u
+        .Err(hr) => return .Err(hr)
+    }
+    if !units_eq_ascii(def_u.view_of(), EXPLORER_SUBKEY) { return .Err(E_INVALIDARG) }
+
+    let entries: Vec<GatheredRegEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let .Some(eh) = take_span(blob, mut pos, REG_ENTRY_HEADER_BYTES) else { return .Err(E_INVALIDARG) }
+        let ehs = eh.view_of()
+        let reg_type = read_u32_le_slice(ehs, 0u64) ?? 0u32
+        let pad1 = read_u32_le_slice(ehs, 4u64) ?? 1u32
+        let sub_b = read_u64_le_slice(ehs, 8u64) ?? 0u64
+        let val_b = read_u64_le_slice(ehs, 16u64) ?? 0u64
+        let op_kind = read_u32_le_slice(ehs, 24u64) ?? 0u32
+        let pad2 = read_u32_le_slice(ehs, 28u64) ?? 1u32
+        let data_b = read_u64_le_slice(ehs, 32u64) ?? 0u64
+        if pad1 != 0u32 || op_kind != 1u32 || pad2 != 0u32 || ehs[40u64] != 0u8 || ehs[41u64] != 0u8 {
+            return .Err(E_INVALIDARG)
+        }
+        let .Some(sub_raw) = take_span(blob, mut pos, sub_b) else { return .Err(E_INVALIDARG) }
+        let subkey_w = match decode_utf16z_bytes(sub_raw.view_of()) {
+            .Ok(u) => move u
+            .Err(hr) => return .Err(hr)
+        }
+        if !units_eq_ascii(subkey_w.view_of(), USER_SHELL_FOLDERS_REL) && !units_eq_ascii(subkey_w.view_of(), SHELL_FOLDERS_REL) {
+            return .Err(E_INVALIDARG)
+        }
+        let .Some(val_raw) = take_span(blob, mut pos, val_b) else { return .Err(E_INVALIDARG) }
+        let value_name_w = match decode_utf16z_bytes(val_raw.view_of()) {
+            .Ok(u) => move u
+            .Err(hr) => return .Err(hr)
+        }
+        if value_name_w.len() >= 512u64 { return .Err(E_INVALIDARG) }
+        let .Some(data) = take_span(blob, mut pos, data_b) else { return .Err(E_INVALIDARG) }
+        entries.push(GatheredRegEntry { reg_type, subkey_w: move subkey_w, value_name_w: move value_name_w, data: move data })
+    }
+    if pos != blob.len() { return .Err(E_INVALIDARG) }
+    .Ok(move entries)
+}
+
+/// `HRESULT WINAPI ApplyProviderSettings(...)` (RVA `0x4b1580`).
+pub fn apply_provider_settings(
+    _state: WinStorageCState,
+    provider_name: u64,
+    user_sid: u64,
+    dw_version: u32,
+    cb_data: u32,
+    pb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if match_known_folders_provider_scache(provider_name) is .Err(hr) { return hr }
+    if dw_version != 1u32 { return E_NOTIMPL }
+    let cb = cb_data.to_u64()
+    if cb < 8u64 || cb > MAX_SETTINGS_BYTES || pb_data == 0u64 { return E_INVALIDARG }
+    if !readable_range(pb_data, cb) { return E_POINTER }
+
+    let sid_units = match sid_ptr_to_wide_string(user_sid) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let blob = guest_read_bytes(pb_data, cb)
+    let entries = match parse_settings(blob.view_of()) {
+        .Ok(e) => move e
+        .Err(hr) => return hr
+    }
+    let root = match WinStorageCHost.reg_open_key_w(HKEY_USERS, true, sid_units.view_of(), KEY_READ | KEY_WRITE) {
+        .Ok(h) => h
+        .Err(rc) => return hresult_from_win32_strict(rc)
+    }
+    let exp_w = win32_rt_base.utf8_to_utf16_units(EXPLORER_SUBKEY)
+    for entry in entries {
+        let path = combine_reg_path(exp_w.view_of(), entry.subkey_w.view_of())
+        let target = match WinStorageCHost.reg_create_key_w(root, path.view_of(), KEY_WRITE) {
+            .Ok(h) => h
+            .Err(rc) => {
+                close_owned_reg_key(root)
+                return hresult_from_win32_strict(rc)
+            }
+        }
+        let rc = WinStorageCHost.reg_set_value_w(target, entry.value_name_w.view_of(), entry.reg_type, entry.data.view_of())
+        close_owned_reg_key(target)
+        if rc != ERROR_SUCCESS {
+            close_owned_reg_key(root)
+            return hresult_from_win32_strict(rc)
+        }
+    }
+    close_owned_reg_key(root)
+
+    let usf_path = combine_reg_path(sid_units.view_of(), win32_rt_base.utf8_to_utf16_units(USER_SHELL_FOLDERS_SUBKEY).view_of())
+    let h_usf = match WinStorageCHost.reg_open_key_w(HKEY_USERS, true, usf_path.view_of(), KEY_READ) {
+        .Ok(h) => h
+        .Err(rc) => return hresult_from_win32_strict(rc)
+    }
+    close_owned_reg_key(h_usf)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 5. _CleanRecentDocs
+// ---------------------------------------------------------------------------
+
+/// `HRESULT WINAPI _CleanRecentDocs(void)` (RVA `0x506050`).
+pub fn clean_recent_docs(mut state: WinStorageCState) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let rec_w = win32_rt_base.utf8_to_utf16_units(RECENT_DOCS_SUBKEY)
+    let h_rec = match WinStorageCHost.reg_create_key_w(HKEY_CURRENT_USER, rec_w.view_of(), KEY_ALL_ACCESS) {
+        .Ok(h) => h
+        .Err(rc) => return hresult_from_win32_strict(rc)
+    }
+    let del_rc = WinStorageCHost.reg_delete_tree_w(h_rec)
+    close_owned_reg_key(h_rec)
+    if del_rc != ERROR_SUCCESS { return hresult_from_win32_strict(del_rc) }
+
+    let recent_raw = match WinStorageCHost.sh_get_known_folder_path(FOLDERID_RECENT, KF_FLAG_NO_ALIAS) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let recent_units = trim_units_at_nul(recent_raw.view_of())
+    if recent_units.is_empty() { return E_FAIL }
+
+    let pat: Vec<u16> = []
+    for u in recent_units { pat.push(u) }
+    if pat[pat.len() - 1u64] != 92u16 { pat.push(92u16) }
+    for u in win32_rt_base.utf8_to_utf16_units("*.lnk") { pat.push(u) }
+    if pat.len() + 2u64 > 0x105u64 { return hresult_from_win32_strict(ERROR_INSUFFICIENT_BUFFER) }
+    pat.push(0u16)
+    pat.push(0u16)
+
+    // Win64 SHFILEOPSTRUCTW (56 bytes): hwnd(0), wFunc(8), pFrom(16), pTo(24), fFlags(32).
+    let op_va = priv_alloc_zero(mut state, 56u64)
+    let pat_va = priv_write_bytes(mut state, units_to_le_bytes(pat.view_of()).view_of())
+    if op_va == 0u64 || pat_va == 0u64 {
+        priv_free(mut state, op_va)
+        priv_free(mut state, pat_va)
+        return E_OUTOFMEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u32(op_va + 8u64, FO_DELETE)
+    port_guest_mem.GuestMemSys.wr_u64(op_va + 16u64, pat_va)
+    port_guest_mem.GuestMemSys.wr_u16(op_va + 32u64, CLEAN_RECENT_FOF_FLAGS)
+    let op_rc = WinStorageCHost.storage_sh_file_operation_with_additional_flags(op_va, 0u32, 0u32)
+    priv_free(mut state, op_va)
+    priv_free(mut state, pat_va)
+    if op_rc != 0i32 && op_rc != ERROR_FILE_NOT_FOUND.cast_signed() && op_rc != ERROR_PATH_NOT_FOUND.cast_signed() {
+        return E_FAIL
+    }
+
+    WinStorageCHost.sh_add_to_recent_docs(0u32, 0u64)
+
+    let dest_list = match WinStorageCHost.co_create_instance(
+        CLSID_AUTOMATIC_DESTINATION_LIST,
+        0u64,
+        CLSCTX_INPROC_AND_LOCAL_SCACHE,
+        IID_IAUTOMATIC_DESTINATION_LIST,
+    ) {
+        .Ok(p) => if p == 0u64 { return E_FAIL } else { p }
+        .Err(hr) => return hr
+    }
+
+    let auto_dir = combine_reg_path(recent_units.view_of(), win32_rt_base.utf8_to_utf16_units("AutomaticDestinations").view_of())
+    let _ = WinStorageCHost.create_directory_w(auto_dir.view_of())
+    let dest_file = combine_reg_path(auto_dir.view_of(), win32_rt_base.utf8_to_utf16_units(EXPLORER_RECENT_DESTLIST_FILE).view_of())
+
+    let app_va = priv_write_wide_z(mut state, win32_rt_base.utf8_to_utf16_units(EXPLORER_RECENT_FILES_APP_ID).view_of())
+    let file_va = priv_write_wide_z(mut state, dest_file.view_of())
+    let clear_hr: i32 = if app_va == 0u64 || file_va == 0u64 {
+        E_OUTOFMEMORY
+    } else {
+        let init_hr = com_call_hr(mut state, dest_list, 3u64, [app_va, 0u64, file_va])
+        if init_hr < 0i32 {
+            init_hr
+        } else {
+            let clr_hr = com_call_hr(mut state, dest_list, 13u64, [])
+            if clr_hr < 0i32 {
+                clr_hr
+            } else {
+                let res2 = S_OK
+                if com_call_qi(mut state, dest_list, IID_IAUTOMATIC_DESTINATION_LIST2) is .Ok(dl2) {
+                    res2 = com_call_hr(mut state, dl2, 16u64, [])
+                    com_call_release(mut state, dl2)
+                }
+                res2
+            }
+        }
+    }
+    priv_free(mut state, app_va)
+    priv_free(mut state, file_va)
+    com_call_release(mut state, dest_list)
+    if clear_hr < 0i32 { return clear_hr }
+
+    let qa_bytes = units_to_le_bytes_z(win32_rt_base.utf8_to_utf16_units(QUICK_ACCESS_SHELL_URI).view_of())
+    let empty: [u8] = []
+    WinStorageCHost.sh_change_notify(SHCNE_UPDATEDIR, SHCNF_PATHW, qa_bytes.view_of(), empty)
+    WinStorageCHost.sh_change_notify(0i32, SHCNF_FLUSH, empty, empty)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 6. _PredictReasonableImpact
+// ---------------------------------------------------------------------------
+
+/// `BOOL WINAPI _PredictReasonableImpact(UINT cItems, int nInvokeType, BOOL fForce)` (RVA `0x28e580`).
+pub fn predict_reasonable_impact(count: u32, invoke_type: i32, force: i32) -> i32 needs { WinStorageCHost } {
+    if invoke_type == 2i32 && force == TRUE { return TRUE }
+    let val_name = if invoke_type == 1i32 { "MultipleInvokePromptMinimum" } else { "LegacyPlayerInvokeLimit" }
+    let limit = match WinStorageCHost.sh_reg_get_dword_from_hkcu_hklm(EXPLORER_SUBKEY, val_name) {
+        .Ok(v) => v
+        .Err(_) => if invoke_type == 1i32 { DEFAULT_MULTIPLE_INVOKE_LIMIT } else { DEFAULT_LEGACY_PLAYER_LIMIT }
+    }
+    if count <= limit { TRUE } else { FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// 7. #824 SHGetFolderTypeFromCanonicalName
+// ---------------------------------------------------------------------------
+
+priv fn lookup_folder_type_canonical_in_registry(target_w: [u16]) -> Option<port_bytes.Guid> needs {
+    WinStorageCHost
+} {
+    let root_w = win32_rt_base.utf8_to_utf16_units(FOLDER_TYPES_SUBKEY)
+    let .Ok(h_root) = WinStorageCHost.reg_open_key_w(HKEY_LOCAL_MACHINE, true, root_w.view_of(), KEY_READ) else {
+        return .None
+    }
+    let val_w = win32_rt_base.utf8_to_utf16_units("CanonicalName")
+    let found: Option<port_bytes.Guid> = .None
+    for idx in 0u32..4096u32 {
+        let .Ok(sub_u) = WinStorageCHost.reg_enum_key_w(h_root, idx) else { break }
+        if sub_u.len() != 38u64 || sub_u[0u64] != 123u16 || sub_u[37u64] != 125u16 { continue }
+        let .Some(g) = parse_guid_w(sub_u.view_of()) else { continue }
+        let .Ok(h_sub) = WinStorageCHost.reg_open_key_w(h_root, true, sub_u.view_of(), KEY_READ) else { continue }
+        let q = WinStorageCHost.reg_query_value_w(h_sub, true, val_w.view_of())
+        close_owned_reg_key(h_sub)
+        if q is .Ok((rty, data)) {
+            if rty == REG_SZ && data.len() >= 2u64 {
+                let cname = trim_units_at_nul(le_bytes_to_units(data.view_of()).view_of())
+                if units_eq_ci(cname.view_of(), target_w) {
+                    found = .Some(g)
+                    break
+                }
+            }
+        }
+    }
+    close_owned_reg_key(h_root)
+    found
+}
+
+/// `windows.storage.dll` ordinal `#824` (`SHGetFolderTypeFromCanonicalName`, RVA `0x2a1830`).
+pub fn sh_get_folder_type_from_canonical_name(
+    state: WinStorageCState,
+    canonical_name: u64,
+    pftid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if write_guid_checked(state, pftid, FOLDERTYPEID_INVALID) is .Err(hr) { return hr }
+    if canonical_name == 0u64 { return E_INVALIDARG }
+    let name_units = match scache_read_wide(canonical_name, 260u64) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    if name_units.is_empty() { return E_FAIL }
+    if lookup_folder_type_canonical_in_registry(name_units.view_of()) is .Some(ftid) {
+        guest_write_guid_raw(pftid, ftid)
+        return S_OK
+    }
+    for i in 0u64..4u64 {
+        if units_eq_ci_ascii(name_units.view_of(), LEGACY_FOLDERTYPE_ALIASES[i].alias) {
+            let repl_w = win32_rt_base.utf8_to_utf16_units(LEGACY_FOLDERTYPE_ALIASES[i].replacement)
+            if lookup_folder_type_canonical_in_registry(repl_w.view_of()) is .Some(ftid) {
+                guest_write_guid_raw(pftid, ftid)
+                return S_OK
+            }
+            return E_FAIL
+        }
+    }
+    E_FAIL
+}
+
+// ---------------------------------------------------------------------------
+// 8. #862 SHCompareIDsFull
+// ---------------------------------------------------------------------------
+
+priv fn inspect_pidl_checked(pidl: u64) -> Result<(u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if pidl == 0u64 { return .Ok((0u64, 0u64)) }
+    let off: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        if off + 2u64 > SCACHE_MAX_PIDL_BYTES { return .Err(E_INVALIDARG) }
+        let .Some(cur) = checked_add64(pidl, off) else { return .Err(E_POINTER) }
+        if !readable_range(cur, 2u64) { return .Err(E_POINTER) }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(cur).to_u64()
+        if cb == 0u64 { return .Ok((count, off + 2u64)) }
+        if cb < 2u64 || off + cb + 2u64 > SCACHE_MAX_PIDL_BYTES { return .Err(E_INVALIDARG) }
+        if !readable_range(cur, cb) { return .Err(E_POINTER) }
+        off += cb
+        count += 1u64
+    }
+}
+
+priv fn guest_bytes_equal(a: u64, b: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        if port_guest_mem.GuestMemSys.rd_u8(a + i) != port_guest_mem.GuestMemSys.rd_u8(b + i) {
+            return false
+        }
+    }
+    true
+}
+
+/// `windows.storage.dll` ordinal `#862` (`SHCompareIDsFull`, RVA `0x12d0d0`).
+pub fn sh_compare_ids_full(
+    mut state: WinStorageCState,
+    lparam: i64,
+    pidl1: u64,
+    pidl2: u64,
+    pi_order: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if pi_order != 0u64 && !writable_guest(state, pi_order, 4u64) { return E_POINTER }
+    let (count1, size1) = match inspect_pidl_checked(pidl1) {
+        .Ok(v) => v
+        .Err(hr) => {
+            if pi_order != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pi_order, 0xFFFF_FFFFu32) }
+            return hr
+        }
+    }
+    let (count2, size2) = match inspect_pidl_checked(pidl2) {
+        .Ok(v) => v
+        .Err(hr) => {
+            if pi_order != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pi_order, 0xFFFF_FFFFu32) }
+            return hr
+        }
+    }
+    let desktop = match WinStorageCHost.sh_get_desktop_folder() {
+        .Ok(p) => if p == 0u64 { return E_FAIL } else { p }
+        .Err(hr) => return hr
+    }
+
+    let result_hr: i32 = if pidl1 == pidl2 {
+        S_OK
+    } else if count1 == count2 && size1 == size2 && size1 > 0u64 && guest_bytes_equal(pidl1, pidl2, size1) {
+        S_OK
+    } else {
+        let eff = lparam.cast_unsigned()
+        if (eff & 0xFFFF_0000u64) != 0u64 {
+            if com_call_qi(mut state, desktop, IID_ISHELL_FOLDER2) is .Ok(sf2) {
+                com_call_release(mut state, sf2)
+            } else {
+                eff = eff & 0xFFFFu64
+            }
+        }
+        com_call_hr(mut state, desktop, 7u64, [eff, pidl1, pidl2])
+    }
+
+    if pi_order != 0u64 && writable_guest(state, pi_order, 4u64) {
+        let order: u32 = if result_hr >= 0i32 {
+            let lo = result_hr.cast_unsigned() & 0xFFFFu32
+            if (lo & 0x8000u32) != 0u32 { lo | 0xFFFF_0000u32 } else { lo }
+        } else { 0xFFFF_FFFFu32 }
+        port_guest_mem.GuestMemSys.wr_u32(pi_order, order)
+    }
+    com_call_release(mut state, desktop)
+    result_hr
+}
+
+// ---------------------------------------------------------------------------
+// 9 & 10. #866 SHExtCoCreateInstance / #887 SHExtCoCreateInstanceCheckCategory
+// ---------------------------------------------------------------------------
+
+priv fn is_shell_extension_blocked(clsid_braced: str) -> bool needs { WinStorageCHost } {
+    let sub_w = win32_rt_base.utf8_to_utf16_units(SHELL_EXT_BLOCKED_SUBKEY)
+    let val_w = win32_rt_base.utf8_to_utf16_units(clsid_braced)
+    let hives: [u64; 2] = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+    for i in 0u64..2u64 {
+        if WinStorageCHost.reg_open_key_w(hives[i], true, sub_w.view_of(), KEY_READ) is .Ok(hk) {
+            let q = WinStorageCHost.reg_query_value_w(hk, true, val_w.view_of())
+            close_owned_reg_key(hk)
+            match q {
+                .Ok(_) => return true
+                .Err(rc) => if rc == ERROR_MORE_DATA { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn sh_ext_co_create_impl(
+    mut state: WinStorageCState,
+    rclsid: u64,
+    punk_outer: u64,
+    dw_cls_context: u32,
+    dw_flags: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(clsid) = read_guid_checked(rclsid) else { return E_POINTER }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    if punk_outer != 0u64 {
+        for slot in 0u64..=2u64 {
+            if validate_com_method(punk_outer, slot) is .Err(hr) { return hr }
+        }
+    }
+    if is_shell_extension_blocked(format_guid_braced(clsid)) { return E_ACCESSDENIED }
+
+    let (hr, out_obj): (i32, u64) = if (dw_cls_context & CLSCTX_INPROC_SERVER) != 0u32 && (dw_flags & 1u32) == 0u32 {
+        match WinStorageCHost.shell32_create_instance(clsid, iid, punk_outer) {
+            .Some(pair) => pair
+            .None => match WinStorageCHost.co_create_instance(clsid, punk_outer, dw_cls_context, iid) {
+                .Ok(p) => (S_OK, p)
+                .Err(e) => (e, 0u64)
+            }
+        }
+    } else {
+        match WinStorageCHost.co_create_instance(clsid, punk_outer, dw_cls_context, iid) {
+            .Ok(p) => (S_OK, p)
+            .Err(e) => (e, 0u64)
+        }
+    }
+    if hr >= 0i32 {
+        if out_obj == 0u64 { return E_FAIL }
+        if !writable_guest(state, ppv, 8u64) {
+            com_call_release(mut state, out_obj)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppv, out_obj)
+    }
+    hr
+}
+
+/// `windows.storage.dll` ordinal `#866` (`SHExtCoCreateInstance`, RVA `0x97840`).
+pub fn sh_ext_co_create_instance(
+    mut state: WinStorageCState,
+    rclsid: u64,
+    punk_outer: u64,
+    dw_cls_context: u32,
+    dw_flags: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    sh_ext_co_create_impl(mut state, rclsid, punk_outer, dw_cls_context, dw_flags, riid, ppv)
+}
+
+/// `windows.storage.dll` ordinal `#887` (`SHExtCoCreateInstanceCheckCategory`, RVA `0x597ad0`).
+pub fn sh_ext_co_create_instance_check_category(
+    mut state: WinStorageCState,
+    rclsid: u64,
+    rcatid: u64,
+    punk_outer: u64,
+    dw_cls_context: u32,
+    dw_flags: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(clsid) = read_guid_checked(rclsid) else { return E_POINTER }
+    let .Some(catid) = read_guid_checked(rcatid) else { return E_POINTER }
+    let cs = format_guid_braced(clsid)
+    let ks = format_guid_braced(catid)
+    let key_path = "CLSID\\${cs}\\Implemented Categories\\${ks}"
+    let kw = win32_rt_base.utf8_to_utf16_units(key_path)
+    let .Ok(hk) = WinStorageCHost.reg_open_key_w(HKEY_CLASSES_ROOT, true, kw.view_of(), KEY_READ) else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    close_owned_reg_key(hk)
+    sh_ext_co_create_impl(mut state, rclsid, punk_outer, dw_cls_context, dw_flags | 2u32, riid, ppv)
+}
+
+// ---------------------------------------------------------------------------
+// 11 & 12. #914 CreateSortColumnArrayFromListDesc / #1003 SHChangeNotifyAutoplayDrive
+// ---------------------------------------------------------------------------
+
+/// `windows.storage.dll` ordinal `#914` (`CreateSortColumnArrayFromListDesc`, RVA `0x1cd9c0`).
+/// Delegates to `0x73` `storage_sort::STORAGE_CreateSortColumnArrayFromListDesc`.
+pub fn create_sort_column_array_from_list_desc(pld: u64, ppsca: u64) -> i32 needs { WinStorageCHost } {
+    WinStorageCHost.storage_create_sort_column_array_from_list_desc(pld, ppsca)
+}
+
+/// `windows.storage.dll` ordinal `#1003` (`SHChangeNotifyAutoplayDrive`, RVA `0x55e350`).
+pub fn sh_change_notify_autoplay_drive(psz_path: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let hwnd = WinStorageCHost.global_hwnd_scn()
+    if hwnd == 0u64 || !WinStorageCHost.is_window(hwnd) { return E_FAIL }
+    let drive: i32 = if psz_path == 0u64 {
+        -1i32
+    } else {
+        let .Ok(units) = scache_read_wide(psz_path, SCACHE_MAX_WIDE_INPUT) else { return E_POINTER }
+        path_get_drive_number_w(units.view_of())
+    }
+    let pid = WinStorageCHost.get_window_thread_process_id(hwnd)
+    if pid != 0u32 { let _ = WinStorageCHost.allow_set_foreground_window(pid) }
+    let wp = drive.to_i64().cast_unsigned()
+    let _ = WinStorageCHost.post_message_w(hwnd, WM_SCN_AUTOPLAY_DRIVE, wp, 0i64)
+    S_OK
+}

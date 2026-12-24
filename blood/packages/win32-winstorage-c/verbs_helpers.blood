@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/verbs137.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and SDK headers).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Shared IIDs/CLSIDs, shell verb constants, COM/association query helpers,
+/// `DelegateExecute` invocation, and the three exported `verbs137` entry points
+/// (`GetRegDataDrivenCommandWithAssociation`, `GetRegDataDrivenCommand`,
+/// `GetCommandProviderForFolderType`).
+namespace win32_winstorage_c
+
+// ---------------------------------------------------------------------------
+// Verified CLSIDs & IIDs (verbs137.rs)
+// ---------------------------------------------------------------------------
+
+priv const CLSID_REG_DATA_DRIVEN_COMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x02DF_6DB6u32, data2: 0x9405u16, data3: 0x4812u16
+    data4: [0xB3u8, 0xF6u8, 0x50u8, 0x0Eu8, 0x86u8, 0x15u8, 0xB7u8, 0xAFu8]
+}
+priv const CLSID_COMMAND_STORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF5A8_B627u32, data2: 0x4D46u16, data3: 0x4D65u16
+    data4: [0x92u8, 0xF3u8, 0x73u8, 0x62u8, 0x6Au8, 0xE3u8, 0x19u8, 0x71u8]
+}
+
+priv const IID_IOBJECT_WITH_SITE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFC48_01A3u32, data2: 0x2BA9u16, data3: 0x11CFu16
+    data4: [0xA2u8, 0x29u8, 0x00u8, 0xAAu8, 0x00u8, 0x3Du8, 0x73u8, 0x52u8]
+}
+priv const IID_IOBJECT_WITH_SELECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1C9C_D5BBu32, data2: 0x98E9u16, data3: 0x4491u16
+    data4: [0xA6u8, 0x0Fu8, 0x31u8, 0xAAu8, 0xCCu8, 0x72u8, 0xB8u8, 0x3Cu8]
+}
+priv const IID_IOBJECT_WITH_ASSOC_ELEMENT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE157_C3A1u32, data2: 0xA532u16, data3: 0x4DE2u16
+    data4: [0x94u8, 0x80u8, 0x14u8, 0x52u8, 0xB7u8, 0x42u8, 0x6Eu8, 0xEEu8]
+}
+priv const IID_IEXPLORER_COMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA08C_E4D0u32, data2: 0xFA25u16, data3: 0x44ABu16
+    data4: [0xB5u8, 0x7Cu8, 0xC7u8, 0xB1u8, 0xC3u8, 0x23u8, 0xE0u8, 0xB9u8]
+}
+priv const IID_IEXPLORER_COMMAND2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD518_36B4u32, data2: 0x8B5Au16, data3: 0x4E11u16
+    data4: [0x8Fu8, 0x97u8, 0xD4u8, 0x89u8, 0xBDu8, 0x4Bu8, 0x28u8, 0xC0u8]
+}
+priv const IID_IREG_DATA_DRIVEN_COMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x697D_9B7Bu32, data2: 0xA001u16, data3: 0x4CDDu16
+    data4: [0x8Bu8, 0xE8u8, 0xEBu8, 0x78u8, 0x74u8, 0xB5u8, 0xB9u8, 0x56u8]
+}
+priv const IID_IHANDLER_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9977_06EFu32, data2: 0xF880u16, data3: 0x453Bu16
+    data4: [0x81u8, 0x18u8, 0x39u8, 0xE1u8, 0xA2u8, 0xD2u8, 0x65u8, 0x5Au8]
+}
+priv const IID_IHANDLER_INFO2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x31CC_A04Cu32, data2: 0x04D3u16, data3: 0x4EA9u16
+    data4: [0x90u8, 0xDEu8, 0x97u8, 0xB1u8, 0x5Eu8, 0x87u8, 0xA5u8, 0x32u8]
+}
+priv const IID_ISERVICE_PROVIDER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6D51_40C1u32, data2: 0x7436u16, data3: 0x11CEu16
+    data4: [0x80u8, 0x34u8, 0x00u8, 0xAAu8, 0x00u8, 0x60u8, 0x09u8, 0xFAu8]
+}
+priv const IID_IEXPLORER_COMMAND_WITH_BG_COLOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9607_D266u32, data2: 0x5F60u16, data3: 0x49CFu16
+    data4: [0xBBu8, 0x1Au8, 0x8Fu8, 0xD2u8, 0x02u8, 0x8Bu8, 0x03u8, 0x7Eu8]
+}
+priv const IID_IEXPLORER_COMMAND_PROVIDER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6496_1751u32, data2: 0x0835u16, data3: 0x43C0u16
+    data4: [0x8Fu8, 0xFEu8, 0xD5u8, 0x76u8, 0x86u8, 0x53u8, 0x0Eu8, 0x64u8]
+}
+priv const IID_IENUM_EXPLORER_COMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA888_26F8u32, data2: 0x186Fu16, data3: 0x4987u16
+    data4: [0xAAu8, 0xDEu8, 0xEAu8, 0x0Cu8, 0xEFu8, 0x8Fu8, 0xBFu8, 0xE8u8]
+}
+priv const IID_IOBJECT_WITH_REGISTRY_KEY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD960_050Cu32, data2: 0xF4E1u16, data3: 0x4294u16
+    data4: [0xACu8, 0x4Bu8, 0x59u8, 0x89u8, 0x13u8, 0x60u8, 0x59u8, 0x23u8]
+}
+priv const IID_IEXPLORER_COMMAND_STATE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBDDA_CB60u32, data2: 0x7657u16, data3: 0x47AEu16
+    data4: [0x84u8, 0x45u8, 0xD2u8, 0x3Eu8, 0x1Au8, 0xCFu8, 0x82u8, 0xAEu8]
+}
+priv const IID_IINITIALIZE_COMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8507_5ACFu32, data2: 0x231Fu16, data3: 0x40EAu16
+    data4: [0x96u8, 0x10u8, 0xD2u8, 0x6Bu8, 0x7Bu8, 0x58u8, 0xF6u8, 0x38u8]
+}
+priv const IID_IEXECUTE_COMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7F91_85B0u32, data2: 0xCB92u16, data3: 0x43C5u16
+    data4: [0x80u8, 0xA9u8, 0x92u8, 0x27u8, 0x7Au8, 0x4Fu8, 0x7Bu8, 0x54u8]
+}
+priv const IID_IHANDLER_ACTIVATION_HOST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3509_4A87u32, data2: 0x8BB1u16, data3: 0x4237u16
+    data4: [0x96u8, 0xC6u8, 0xC4u8, 0x17u8, 0xEEu8, 0xBDu8, 0xB0u8, 0x78u8]
+}
+priv const IID_ICOMMAND_STORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3EF8_2A5Eu32, data2: 0xF7D2u16, data3: 0x4688u16
+    data4: [0x9Eu8, 0x64u8, 0x90u8, 0x61u8, 0x4Eu8, 0x78u8, 0x20u8, 0xC8u8]
+}
+priv const IID_IOBJECT_WITH_QUERY_SOURCE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB3DC_B623u32, data2: 0x4280u16, data3: 0x4EB1u16
+    data4: [0x84u8, 0xB3u8, 0x8Du8, 0x07u8, 0xE8u8, 0x4Fu8, 0x29u8, 0x9Au8]
+}
+priv const IID_IFOLDER_VIEW: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCDE7_25B0u32, data2: 0xCCC9u16, data3: 0x4519u16
+    data4: [0x91u8, 0x7Eu8, 0x32u8, 0x5Du8, 0x72u8, 0xFAu8, 0xB4u8, 0xCEu8]
+}
+priv const IID_ISHELL_BROWSER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_14E2u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+
+// ---------------------------------------------------------------------------
+// Shell command flags, states, positions, and query constants
+// ---------------------------------------------------------------------------
+
+priv const ECF_DEFAULT: u32 = 0x0000u32
+priv const ECF_HASSUBCOMMANDS: u32 = 0x0001u32
+priv const ECF_ISSEPARATOR: u32 = 0x0008u32
+priv const ECF_HASLUASHIELD: u32 = 0x0010u32
+
+priv const ECS_ENABLED: u32 = 0x0000u32
+priv const ECS_DISABLED: u32 = 0x0001u32
+priv const ECS_HIDDEN: u32 = 0x0002u32
+
+priv const CMDPOS_DEFAULT: u32 = 0u32
+priv const CMDPOS_BEFORE: u32 = 1u32
+priv const CMDPOS_AFTER: u32 = 2u32
+priv const CMDPOS_LAST: u32 = 3u32
+
+priv const ASSOCQUERY_DIRECT_VALUE: u32 = 0x010F_0000u32
+priv const ASSOCQUERY_INDIRECT_STRING: u32 = 0x0117_0001u32
+priv const ASSOCQUERY_APP_DISPLAY_NAME: u32 = 0x0217_0008u32
+priv const ASSOCQUERY_APP_ICON_REF: u32 = 0x0207_001Bu32
+priv const ASSOCQUERY_APP_ID: u32 = 0x0007_0005u32
+priv const ASSOCQUERY_APP_PUBLISHER: u32 = 0x0217_001Fu32
+priv const ASSOCQUERY_EXPLORER_COMMAND_HANDLER: u32 = 0x0247_0017u32
+priv const ASSOCQUERY_COMMAND_STATE_HANDLER: u32 = 0x0247_0018u32
+
+priv const SVGIO_SELECTION: u32 = 0x0000_0001u32
+priv const SVGIO_FLAG_VIEWORDER_SELECTION: u32 = 0x8000_0001u32
+
+priv const MSM_SINGLE: i32 = 0i32
+priv const MSM_DOCUMENT: i32 = 1i32
+priv const DEFAULT_DOCUMENT_MULTISELECT_MAX: u32 = 15u32
+
+priv const VERBS_MAX_WIDE_LEN: u64 = 32_768u64
+priv const VERBS_MAX_ENUM_ENTRIES: u64 = 4_096u64
+priv const VERBS_MAX_FOLDER_TYPE_HOPS: u64 = 16u64
+priv const VERBS_MAX_EXTENSION_CLASSES: u64 = 1_024u64
+priv const VERBS_MAX_ACTIVATION_DEPTH: u32 = 8u32
+
+priv const FOLDER_TYPES_ROOT: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes"
+priv const COMMAND_STORE_ROOT: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore"
+
+// ---------------------------------------------------------------------------
+// Allocation, string, and COM lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn verbs_read_wide_z(ptr: u64, max_units: u64) -> Result<Vec<u16>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    match read_wide_units_checked(ptr, max_units) {
+        .Ok(u) => .Ok(move u)
+        .TooLong => .Err(E_POINTER)
+        .NoAccess => .Err(E_POINTER)
+        .Invalid => .Err(E_POINTER)
+    }
+}
+
+priv fn alloc_cotask_wide_z(mut state: WinStorageCState, units: [u16]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Some(total) = checked_add64(units.len(), 1u64) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(bytes) = checked_mul64(total, 2u64) else { return .Err(E_OUTOFMEMORY) }
+    let mem = task_alloc(mut state, bytes)
+    if mem == 0u64 { return .Err(E_OUTOFMEMORY) }
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(mem + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(mem + units.len() * 2u64, 0u16)
+    .Ok(mem)
+}
+
+priv fn write_cotask_wide_out(mut state: WinStorageCState, out_va: u64, units: [u16]) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let mem = match alloc_cotask_wide_z(mut state, units) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    if !writable_guest(state, out_va, 8u64) {
+        task_free(mut state, mem)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn pin_and_write_out_ptr(mut state: WinStorageCState, ppv: u64, obj: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if !writable_guest(state, ppv, 8u64) {
+        com_call_release(mut state, obj)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, obj)
+    S_OK
+}
+
+priv fn verbs_addref_opt(mut state: WinStorageCState, ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if ptr == 0u64 { return 0u64 }
+    let _ = com_call_raw(mut state, ptr, 1u64, []).is_ok()
+    ptr
+}
+
+priv fn verbs_release_opt(mut state: WinStorageCState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if ptr != 0u64 {
+        com_call_release(mut state, ptr)
+    }
+}
+
+priv fn verbs_set_selection_on(mut state: WinStorageCState, punk: u64, sel_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if punk == 0u64 { return }
+    let .Ok(ows_raw) = com_call_qi(mut state, punk, IID_IOBJECT_WITH_SELECTION) else { return }
+    let .Ok(ows) = com_adopt_checked(mut state, ows_raw, [0u64, 1u64, 2u64, 3u64], E_FAIL) else { return }
+    let _ = com_call_hr(mut state, ows, 3u64, [sel_va])
+    com_call_release(mut state, ows)
+}
+
+priv fn create_reg_property_bag(mut state: WinStorageCState, hkey: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let raw = match WinStorageCHost.create_reg_property_bag(hkey) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    com_adopt_checked(mut state, raw, [0u64, 1u64, 2u64, 3u64], E_FAIL)
+}
+
+/// Mirrors `IUnknown_QueryService`: QI `punk` for `IServiceProvider`, call
+/// `QueryService(guid_service, riid, &out)`.
+priv fn iunknown_query_service(
+    mut state: WinStorageCState,
+    punk: u64,
+    guid_service: port_bytes.Guid,
+    riid: port_bytes.Guid,
+    required_slots: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if punk == 0u64 { return .Err(E_NOINTERFACE) }
+    let sp_raw = match com_call_qi(mut state, punk, IID_ISERVICE_PROVIDER) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let sp = match com_adopt_checked(mut state, sp_raw, [0u64, 1u64, 2u64, 3u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let sc = priv_alloc_zero(mut state, 40u64)
+    if sc == 0u64 {
+        com_call_release(mut state, sp)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, guid_service)
+    guest_write_guid_raw(sc + 16u64, riid)
+    let hr = com_call_hr(mut state, sp, 3u64, [sc, sc + 16u64, sc + 32u64])
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    priv_free(mut state, sc)
+    com_call_release(mut state, sp)
+    if hr < 0i32 { return .Err(hr) }
+    com_adopt_checked(mut state, out, required_slots, E_FAIL)
+}
+
+/// Mirrors `IUnknown_SetSite`: QI `punk` for `IObjectWithSite`, call `SetSite(site)`.
+priv fn iunknown_set_site(mut state: WinStorageCState, punk: u64, site: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if punk == 0u64 { return }
+    let .Ok(ows_raw) = com_call_qi(mut state, punk, IID_IOBJECT_WITH_SITE) else { return }
+    let .Ok(ows) = com_adopt_checked(mut state, ows_raw, [0u64, 1u64, 2u64, 3u64], E_FAIL) else { return }
+    let _ = com_call_hr(mut state, ows, 3u64, [site])
+    com_call_release(mut state, ows)
+}
+
+/// Mirrors `IInitializeCommand_InitializeWithHKEY`.
+priv fn initialize_command_with_hkey(
+    mut state: WinStorageCState,
+    punk: u64,
+    verb_name_z_va: u64,
+    hkey: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let .Ok(init_raw) = com_call_qi(mut state, punk, IID_IINITIALIZE_COMMAND) else { return S_FALSE }
+    let init_cmd = match com_adopt_checked(mut state, init_raw, [0u64, 1u64, 2u64, 3u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let bag = match create_reg_property_bag(mut state, hkey) {
+        .Ok(b) => b
+        .Err(hr) => {
+            com_call_release(mut state, init_cmd)
+            return hr
+        }
+    }
+    let hr = com_call_hr(mut state, init_cmd, 3u64, [verb_name_z_va, bag])
+    com_call_release(mut state, bag)
+    com_call_release(mut state, init_cmd)
+    hr
+}
+
+/// Mirrors `AssocKeyFromElement`:
+/// `pae -> QI(IObjectWithQuerySource) -> GetSource(IID_IObjectWithRegistryKey) -> GetKey(sam, &hkey)`.
+priv fn assoc_key_from_element(
+    mut state: WinStorageCState,
+    pae: u64,
+    sam: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let owqs_raw = match com_call_qi(mut state, pae, IID_IOBJECT_WITH_QUERY_SOURCE) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let owqs = match com_adopt_checked(mut state, owqs_raw, [0u64, 1u64, 2u64, 4u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 {
+        com_call_release(mut state, owqs)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, IID_IOBJECT_WITH_REGISTRY_KEY)
+    let hr = com_call_hr(mut state, owqs, 4u64, [sc, sc + 16u64])
+    let owrk_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, sc)
+    com_call_release(mut state, owqs)
+    if hr < 0i32 { return .Err(hr) }
+    let owrk = match com_adopt_checked(mut state, owrk_raw, [0u64, 1u64, 2u64, 4u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr2) => return .Err(hr2)
+    }
+    let out_k = priv_alloc_zero(mut state, 8u64)
+    if out_k == 0u64 {
+        com_call_release(mut state, owrk)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr2 = com_call_hr(mut state, owrk, 4u64, [sam.to_u64(), out_k])
+    let raw_key = port_guest_mem.GuestMemSys.rd_u64(out_k)
+    priv_free(mut state, out_k)
+    com_call_release(mut state, owrk)
+    if hr2 < 0i32 { return .Err(hr2) }
+    if raw_key == 0u64 { return .Err(E_FAIL) }
+    .Ok(raw_key)
+}
+
+/// Query a `CoTaskMemAlloc`-allocated string from `IAssociationElement::QueryString` (slot 3).
+priv fn assoc_query_string(
+    mut state: WinStorageCState,
+    pae: u64,
+    query: u32,
+    has_extra: bool,
+    extra: str,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let extra_va = if has_extra {
+        let ew = win32_rt_base.utf8_to_utf16_units(extra)
+        let p = priv_write_wide_z(mut state, ew.view_of())
+        if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+        p
+    } else {
+        0u64
+    }
+    let out_slot = priv_alloc_zero(mut state, 8u64)
+    if out_slot == 0u64 {
+        priv_free(mut state, extra_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr = com_call_hr(mut state, pae, 3u64, [query.to_u64(), extra_va, out_slot])
+    let out_w = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+    priv_free(mut state, out_slot)
+    priv_free(mut state, extra_va)
+    if hr < 0i32 { return .Err(hr) }
+    if out_w == 0u64 { return .Err(E_FAIL) }
+    let res = verbs_read_wide_z(out_w, VERBS_MAX_WIDE_LEN)
+    task_free(mut state, out_w)
+    res
+}
+
+/// Query a `GUID` from `IAssociationElement::QueryGuid` (slot 5).
+priv fn assoc_query_guid(
+    mut state: WinStorageCState,
+    pae: u64,
+    query: u32,
+    has_extra: bool,
+    extra: str,
+) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let extra_va = if has_extra {
+        let ew = win32_rt_base.utf8_to_utf16_units(extra)
+        let p = priv_write_wide_z(mut state, ew.view_of())
+        if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+        p
+    } else {
+        0u64
+    }
+    let out_g = priv_alloc_zero(mut state, 16u64)
+    if out_g == 0u64 {
+        priv_free(mut state, extra_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr = com_call_hr(mut state, pae, 5u64, [query.to_u64(), extra_va, out_g])
+    let g = guest_read_guid_raw(out_g)
+    priv_free(mut state, out_g)
+    priv_free(mut state, extra_va)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(g)
+}
+
+/// Mirrors `IUnknown_QueryCurrentView`.
+priv fn query_current_folder_view(mut state: WinStorageCState, punk: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if punk == 0u64 { return .None }
+    if iunknown_query_service(mut state, punk, IID_IFOLDER_VIEW, IID_IFOLDER_VIEW, [0u64, 1u64, 2u64, 7u64, 8u64]) is .Ok(fv) {
+        return .Some(fv)
+    }
+    if com_call_qi(mut state, punk, IID_IFOLDER_VIEW) is .Ok(fv_raw) {
+        if com_adopt_checked(mut state, fv_raw, [0u64, 1u64, 2u64, 7u64, 8u64], E_FAIL) is .Ok(fv) {
+            return .Some(fv)
+        }
+    }
+    let .Ok(sb) = iunknown_query_service(mut state, punk, IID_ISHELL_BROWSER, IID_ISHELL_BROWSER, [0u64, 1u64, 2u64, 15u64]) else {
+        return .None
+    }
+    let out_v = priv_alloc_zero(mut state, 8u64)
+    if out_v == 0u64 {
+        com_call_release(mut state, sb)
+        return .None
+    }
+    let hr = com_call_hr(mut state, sb, 15u64, [out_v])
+    let view_raw = port_guest_mem.GuestMemSys.rd_u64(out_v)
+    priv_free(mut state, out_v)
+    com_call_release(mut state, sb)
+    if hr < 0i32 || view_raw == 0u64 { return .None }
+    let .Ok(view) = com_adopt_checked(mut state, view_raw, [0u64, 1u64, 2u64], E_FAIL) else { return .None }
+    let fv_qi = com_call_qi(mut state, view, IID_IFOLDER_VIEW)
+    com_call_release(mut state, view)
+    let .Ok(fv_raw) = fv_qi else { return .None }
+    match com_adopt_checked(mut state, fv_raw, [0u64, 1u64, 2u64, 7u64, 8u64], E_FAIL) {
+        .Ok(fv) => .Some(fv)
+        .Err(_) => .None
+    }
+}
+
+/// Mirrors `SHGetItemArrayOfSelection(punkSite, NULL, SHICOIA_DEFAULT, &psia)`.
+priv fn get_site_selection_array(mut state: WinStorageCState, punk_site: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Some(fv) = query_current_folder_view(mut state, punk_site) else { return .None }
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 {
+        com_call_release(mut state, fv)
+        return .None
+    }
+    let hr_cnt = com_call_hr(mut state, fv, 7u64, [SVGIO_SELECTION.to_u64(), sc])
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
+    if hr_cnt < 0i32 || count <= 0i32 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, fv)
+        return .None
+    }
+    guest_write_guid_raw(sc, IID_ISHELL_ITEM_ARRAY)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let hr = com_call_hr(mut state, fv, 8u64, [SVGIO_FLAG_VIEWORDER_SELECTION.to_u64(), sc, sc + 16u64])
+    let psia_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, sc)
+    com_call_release(mut state, fv)
+    if hr < 0i32 || psia_raw == 0u64 { return .None }
+    match com_adopt_checked(mut state, psia_raw, [0u64, 1u64, 2u64, 7u64, 8u64], E_FAIL) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+/// Query `IShellItemArray::GetCount` (slot 7).
+priv fn shell_item_array_count(mut state: WinStorageCState, psia: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let sc = priv_alloc_zero(mut state, 4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut state, psia, 7u64, [sc])
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(count)
+}
+
+/// Mirrors `RegistryVerbs_CheckComVerbSupportsSelectionMode`.
+priv fn verb_supports_selection_mode(
+    mut state: WinStorageCState,
+    hkey_verb: u64,
+    psia: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let count = if psia == 0u64 {
+        0u32
+    } else {
+        match shell_item_array_count(mut state, psia) {
+            .Ok(c) => c
+            .Err(_) => 0u32
+        }
+    }
+    let model = WinStorageCHost.registry_verbs_get_handler_multi_select_model(hkey_verb, 1i32)
+    if model == MSM_SINGLE {
+        count <= 1u32
+    } else if model == MSM_DOCUMENT {
+        let raw_max = match reg_read_dword(hkey_verb, "MultipleInvokePromptMinimum") {
+            .Ok(v) => v
+            .Err(_) => DEFAULT_DOCUMENT_MULTISELECT_MAX
+        }
+        let max_items = if raw_max == 0u32 { 1u32 } else { raw_max }
+        count <= max_items
+    } else {
+        true // MSM_PLAYER
+    }
+}
+
+priv fn verbs_check_activation_host(
+    mut state: WinStorageCState,
+    site_va: u64,
+    clsid: port_bytes.Guid,
+    sel_va: u64,
+    handler_info2_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if site_va == 0u64 { return S_OK }
+    let .Ok(host) = iunknown_query_service(
+        mut state,
+        site_va,
+        IID_IHANDLER_ACTIVATION_HOST,
+        IID_IHANDLER_ACTIVATION_HOST,
+        [0u64, 1u64, 2u64, 3u64],
+    ) else { return S_OK }
+    let g_va = priv_write_guid(mut state, clsid)
+    if g_va == 0u64 {
+        com_call_release(mut state, host)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_call_hr(mut state, host, 3u64, [g_va, sel_va, handler_info2_va])
+    priv_free(mut state, g_va)
+    com_call_release(mut state, host)
+    hr
+}
+
+/// Invoke `IExecuteCommand` (`DelegateExecute` CLSID) from a `command` subkey.
+priv fn invoke_delegate_execute(
+    mut state: WinStorageCState,
+    hkey_verb: u64,
+    verb_name_z_va: u64,
+    site_va: u64,
+    sel_va: u64,
+    host_handler_info2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if state.activation_depth >= VERBS_MAX_ACTIVATION_DEPTH { return E_FAIL }
+    state.activation_depth += 1u32
+    let hr = invoke_delegate_execute_inner(
+        mut state,
+        hkey_verb,
+        verb_name_z_va,
+        site_va,
+        sel_va,
+        host_handler_info2,
+    )
+    if state.activation_depth > 0u32 { state.activation_depth -= 1u32 }
+    hr
+}
+
+priv fn invoke_delegate_execute_inner(
+    mut state: WinStorageCState,
+    hkey_verb: u64,
+    verb_name_z_va: u64,
+    site_va: u64,
+    sel_va: u64,
+    host_handler_info2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let found: Option<port_bytes.Guid> = .None
+    if reg_dup_key(hkey_verb, KEY_READ) is .Ok(dup) {
+        if reg_open_subkey_str(dup, "command", KEY_READ) is .Ok(cmd_key) {
+            if reg_read_string_w(cmd_key, true, "DelegateExecute") is .Ok(cw) {
+                found = parse_guid_w(cw.view_of())
+            }
+            close_owned_reg_key(cmd_key)
+        }
+        close_owned_reg_key(dup)
+    }
+    if found.is_none() {
+        if reg_read_string_w(hkey_verb, true, "DelegateExecute") is .Ok(cw) {
+            found = parse_guid_w(cw.view_of())
+        }
+    }
+    let .Some(clsid) = found else { return E_FAIL }
+    if clsid == GUID_ZERO { return E_FAIL }
+
+    let hr_host = verbs_check_activation_host(mut state, site_va, clsid, sel_va, host_handler_info2)
+    if hr_host < 0i32 { return hr_host }
+
+    let exec_raw = match WinStorageCHost.co_create_instance(
+        clsid,
+        0u64,
+        CLSCTX_INPROC_AND_LOCAL_VERBS,
+        IID_IEXECUTE_COMMAND,
+    ) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let exec_cmd = match com_adopt_checked(mut state, exec_raw, [0u64, 1u64, 2u64, 6u64, 9u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if site_va != 0u64 {
+        iunknown_set_site(mut state, exec_cmd, site_va)
+    }
+    if sel_va != 0u64 {
+        verbs_set_selection_on(mut state, exec_cmd, sel_va)
+    }
+    let hr_init = initialize_command_with_hkey(mut state, exec_cmd, verb_name_z_va, hkey_verb)
+    if hr_init < 0i32 {
+        com_call_release(mut state, exec_cmd)
+        return hr_init
+    }
+    let _ = com_call_hr(mut state, exec_cmd, 6u64, [1u64]) // SetShowWindow(SW_SHOWNORMAL)
+    let hr_exec = com_call_hr(mut state, exec_cmd, 9u64, []) // Execute()
+    com_call_release(mut state, exec_cmd)
+    hr_exec
+}
+
+// ---------------------------------------------------------------------------
+// Exported `windows.storage.dll` functions (`verbs137`)
+// ---------------------------------------------------------------------------
+
+/// `GetRegDataDrivenCommandWithAssociation(punkSite, pae, hkey, pszName, riid, ppv)`.
+pub fn get_reg_data_driven_command_with_association(
+    mut state: WinStorageCState,
+    punk_site: u64,
+    pae: u64,
+    hkey: u64,
+    psz_name: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(target_iid) = read_guid_checked(riid) else { return E_POINTER }
+    let retained_site = if punk_site == 0u64 {
+        0u64
+    } else {
+        match com_retain_checked(mut state, punk_site, [0u64, 1u64, 2u64], true) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    let retained_ae = if pae == 0u64 {
+        0u64
+    } else {
+        match com_retain_checked(mut state, pae, [0u64, 1u64, 2u64, 3u64], true) {
+            .Ok(p) => p
+            .Err(hr) => {
+                verbs_release_opt(mut state, retained_site)
+                return hr
+            }
+        }
+    }
+    let .Some((idx, root_ptr)) = alloc_reg_data_driven_command(mut state, retained_site, retained_ae) else {
+        verbs_release_opt(mut state, retained_ae)
+        verbs_release_opt(mut state, retained_site)
+        return E_OUTOFMEMORY
+    }
+    state.reg_cmds[idx].pin_count = sat_add32(state.reg_cmds[idx].pin_count, 1u32)
+    let hr_init = reg_cmd_set_key_and_name_impl(mut state, idx, hkey, psz_name)
+    let hr = if hr_init < 0i32 {
+        hr_init
+    } else {
+        reg_cmd_qi_guid(mut state, root_ptr, target_iid, ppv)
+    }
+    reg_cmd_unpin(mut state, idx)
+    let _ = reg_cmd_release(mut state, root_ptr)
+    hr
+}
+
+/// `GetRegDataDrivenCommand(punkSite, hkey, pszName, riid, ppv)`.
+pub fn get_reg_data_driven_command(
+    mut state: WinStorageCState,
+    punk_site: u64,
+    hkey: u64,
+    psz_name: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    get_reg_data_driven_command_with_association(mut state, punk_site, 0u64, hkey, psz_name, riid, ppv)
+}
+
+/// `GetCommandProviderForFolderType(ftid, ppv)`.
+pub fn get_command_provider_for_folder_type(
+    mut state: WinStorageCState,
+    ftid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(folder_type_id) = read_guid_checked(ftid) else { return E_POINTER }
+    let raw = create_folder_type_provider(mut state, folder_type_id)
+    if raw == 0u64 { return E_OUTOFMEMORY }
+    pin_and_write_out_ptr(mut state, ppv, raw)
+}

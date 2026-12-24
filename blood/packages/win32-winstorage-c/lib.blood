@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{confirm273,lib58,
+// links213,notify71,scache110,shell_ordinals,storage_exports,storage_recent,
+// verbs137}.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Caller-owned package state (`WinStorageCState`) with zero TLS/global slots,
+/// idempotent `.destroy()` / `.destroy_with_host()`, lazy sealed read-only COM
+/// vtable page (strict W^X), `data_exports()`, and `try_free_alloc()`.
+namespace win32_winstorage_c
+
+@derive(Default, Eq, Show)
+priv struct ComVtables {
+    initialized: bool = false
+    page_va: u64 = 0u64
+    page_size: u64 = 0u64
+    page_from_vm: bool = false
+    reg_cmd: u64 = 0u64
+    reg_cmd2: u64 = 0u64
+    reg_driven: u64 = 0u64
+    reg_site: u64 = 0u64
+    reg_sel: u64 = 0u64
+    reg_assoc: u64 = 0u64
+    reg_hi: u64 = 0u64
+    reg_hi2: u64 = 0u64
+    reg_sp: u64 = 0u64
+    reg_bg: u64 = 0u64
+    ftc_cmd: u64 = 0u64
+    ftc_site: u64 = 0u64
+    cmd_enum: u64 = 0u64
+    cmd_enum_regkey: u64 = 0u64
+    ft_prov: u64 = 0u64
+}
+
+priv struct KnownFoldersWatcher {
+    watcher_id: u64
+    hkey: u64
+    callback_va: u64
+    pinned_module: u64
+    sid: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv struct ConfirmDialogSession {
+    token: u64
+    hwnd: u64
+    default_button: i32
+    show_apply_all: bool
+    initial_f_all: i32
+    in_use_can_close: bool
+    file_in_use: u64
+    auto_retry: u64
+    timer_active: bool
+    response: u32
+    f_all: i32
+}
+
+priv struct RegCmdEntry {
+    alive: bool
+    refs: u32
+    pin_count: u32
+    base_va: u64
+    site: u64
+    selection: u64
+    assoc_elem: u64
+    delegate: u64
+    delegate2: u64
+    parent_key: u64
+    verb_key: u64
+    verb_name_w: Vec<u16>
+    initialized: bool
+    internal_extension_classes: Vec<port_bytes.Guid>
+}
+
+@derive(Copy)
+priv struct FtcEntry {
+    alive: bool
+    refs: u32
+    pin_count: u32
+    base_va: u64
+    hkey: u64
+    canonical_guid: port_bytes.Guid
+    site: u64
+}
+
+priv enum CmdEnumItem {
+    CanonicalName(Vec<u16>)
+    ShellVerb { parent_key: u64, verb_name_w: Vec<u16> }
+    FolderTypeGuidTask { task_key: u64, guid: port_bytes.Guid }
+}
+
+priv struct CmdEnumEntry {
+    alive: bool
+    refs: u32
+    pin_count: u32
+    base_va: u64
+    entries: Vec<CmdEnumItem>
+    cursor: u64
+}
+
+@derive(Copy)
+priv struct FtProviderEntry {
+    alive: bool
+    refs: u32
+    pin_count: u32
+    base_va: u64
+    folder_type_id: port_bytes.Guid
+}
+
+/// Caller-owned state for `win32_winstorage_c` (slot `0x74`).
+pub struct WinStorageCState {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv local_ptrs: Map<u64, u64>
+    priv own_headers: Map<u64, u64>
+    priv vtables: ComVtables
+    priv next_id: u64
+    priv stage_serial: u64
+    priv confirm_callback_depth: u32
+    priv next_confirm_token: u64
+    priv active_confirm_dialogs: Vec<ConfirmDialogSession>
+    priv activation_depth: u32
+    priv watcher: Option<KnownFoldersWatcher>
+    priv reg_cmds: Vec<RegCmdEntry>
+    priv reg_cmd_by_va: Map<u64, u64>
+    priv ftcs: Vec<FtcEntry>
+    priv ftc_by_va: Map<u64, u64>
+    priv cmd_enums: Vec<CmdEnumEntry>
+    priv cmd_enum_by_va: Map<u64, u64>
+    priv ft_providers: Vec<FtProviderEntry>
+    priv ft_provider_by_va: Map<u64, u64>
+    priv destroyed: bool
+}
+
+/// Construct a fresh `WinStorageCState` at the default dispatch band
+/// (`DISPATCH_BASE = 0xFFFF_4000_7400_0000`, `DISPATCH_STRIDE = 16`).
+pub fn WinStorageCState.new() -> WinStorageCState {
+    WinStorageCState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `WinStorageCState` with a custom dispatch band.
+pub fn WinStorageCState.with_dispatch_base(base: u64, stride: u64) -> WinStorageCState {
+    WinStorageCState {
+        dispatch_base: base
+        dispatch_stride: stride
+        heaps: []
+        task_ptrs: Map.new()
+        local_ptrs: Map.new()
+        own_headers: Map.new()
+        vtables: ComVtables.default()
+        next_id: 1u64
+        stage_serial: 1u64
+        confirm_callback_depth: 0u32
+        next_confirm_token: 1u64
+        active_confirm_dialogs: []
+        activation_depth: 0u32
+        watcher: .None
+        reg_cmds: []
+        reg_cmd_by_va: Map.new()
+        ftcs: []
+        ftc_by_va: Map.new()
+        cmd_enums: []
+        cmd_enum_by_va: Map.new()
+        ft_providers: []
+        ft_provider_by_va: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor alias for `WinStorageCState.new()`.
+pub fn new() -> WinStorageCState {
+    WinStorageCState.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn WinStorageCState.is_destroyed(state: WinStorageCState) -> bool {
+    state.destroyed
+}
+
+/// Return `true` iff `ptr` was allocated from this package's fallback
+/// `GuestHeap` (for `CoTaskMemAlloc` or `LocalAlloc`) and free it.
+pub fn WinStorageCState.try_free_alloc(mut state: WinStorageCState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    if state.local_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+priv fn close_enum_items_keys(items: [CmdEnumItem]) needs { WinStorageCHost } {
+    for item in items {
+        match item {
+            .CanonicalName(_) => {}
+            .ShellVerb { parent_key, .. } => close_owned_reg_key(parent_key)
+            .FolderTypeGuidTask { task_key, .. } => close_owned_reg_key(task_key)
+        }
+    }
+}
+
+/// Idempotently tear down `state` under fail-closed `WinStorageCHost.Unavailable`.
+pub fn WinStorageCState.destroy(mut state: WinStorageCState) needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { WinStorageCHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently stop the active registry watcher, release pinned callback
+/// modules, close owned registry keys, clear all live COM tables, unmap the
+/// read-only vtable page, and destroy the private `GuestHeap`. Does not invoke
+/// guest COM `Release` callbacks during teardown.
+pub fn WinStorageCState.destroy_with_host(mut state: WinStorageCState) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    if std.mem.replace(mut state.watcher, .None) is .Some(w) {
+        WinStorageCHost.stop_registry_watcher(w.watcher_id)
+        close_owned_reg_key(w.hkey)
+        if w.pinned_module != 0u64 {
+            WinStorageCHost.release_callback_module(w.pinned_module)
+        }
+    }
+
+    for elem in mut state.reg_cmds {
+        close_owned_reg_key(elem.parent_key)
+        close_owned_reg_key(elem.verb_key)
+        elem.parent_key = 0u64
+        elem.verb_key = 0u64
+    }
+    for elem in mut state.ftcs {
+        close_owned_reg_key(elem.hkey)
+        elem.hkey = 0u64
+    }
+    for elem in mut state.cmd_enums {
+        close_enum_items_keys(elem.entries.view_of())
+        elem.entries.clear()
+    }
+
+    state.active_confirm_dialogs.clear()
+    state.confirm_callback_depth = 0u32
+    state.activation_depth = 0u32
+    state.reg_cmds.clear()
+    state.reg_cmd_by_va.clear()
+    state.ftcs.clear()
+    state.ftc_by_va.clear()
+    state.cmd_enums.clear()
+    state.cmd_enum_by_va.clear()
+    state.ft_providers.clear()
+    state.ft_provider_by_va.clear()
+    state.task_ptrs.clear()
+    state.local_ptrs.clear()
+    state.own_headers.clear()
+
+    if state.vtables.initialized && state.vtables.page_from_vm && state.vtables.page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtables.page_va, state.vtables.page_size)).is_ok()
+    }
+    state.vtables = ComVtables.default()
+
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = (try state.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Global writable `DataPtr` exports published by this package (always empty).
+pub fn data_exports(_state: WinStorageCState) -> Vec<WinStorageCDataExport> {
+    []
+}
+
+priv fn ensure_vtables(mut state: WinStorageCState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtables.initialized { return true }
+    let need = TOTAL_VTABLE_POINTER_SLOTS * 8u64
+    let pg = port_guest_mem.page_size()
+    let alloc_sz = if pg > need { pg } else { 4096u64 }
+    let page_va: u64 = 0u64
+    let from_vm = false
+    let .Ok(v) = (try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false)) else {
+        let hp = priv_alloc(mut state, need)
+        if hp == 0u64 { return false }
+        for i in 0u64..TOTAL_VTABLE_POINTER_SLOTS {
+            port_guest_mem.GuestMemSys.wr_u64(hp + i * 8u64, com_vtable_token(i))
+        }
+        state.vtables = make_com_vtables(hp, need, false)
+        return true
+    }
+    page_va = v
+    from_vm = true
+    for i in 0u64..TOTAL_VTABLE_POINTER_SLOTS {
+        port_guest_mem.GuestMemSys.wr_u64(page_va + i * 8u64, com_vtable_token(i))
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, alloc_sz, port_guest_mem.PROT_READ)).is_ok()
+    state.vtables = make_com_vtables(page_va, alloc_sz, from_vm)
+    true
+}
+
+priv fn make_com_vtables(base: u64, sz: u64, from_vm: bool) -> ComVtables {
+    ComVtables {
+        initialized: true
+        page_va: base
+        page_size: sz
+        page_from_vm: from_vm
+        reg_cmd: base + VT_REG_CMD_BASE * 8u64
+        reg_cmd2: base + VT_REG_CMD2_BASE * 8u64
+        reg_driven: base + VT_REG_DRIVEN_BASE * 8u64
+        reg_site: base + VT_REG_SITE_BASE * 8u64
+        reg_sel: base + VT_REG_SEL_BASE * 8u64
+        reg_assoc: base + VT_REG_ASSOC_BASE * 8u64
+        reg_hi: base + VT_REG_HI_BASE * 8u64
+        reg_hi2: base + VT_REG_HI2_BASE * 8u64
+        reg_sp: base + VT_REG_SP_BASE * 8u64
+        reg_bg: base + VT_REG_BG_BASE * 8u64
+        ftc_cmd: base + VT_FTC_CMD_BASE * 8u64
+        ftc_site: base + VT_FTC_SITE_BASE * 8u64
+        cmd_enum: base + VT_ENUM_BASE * 8u64
+        cmd_enum_regkey: base + VT_ENUM_REGKEY_BASE * 8u64
+        ft_prov: base + VT_FT_PROV_BASE * 8u64
+    }
+}
+
+priv fn state_next_id(mut state: WinStorageCState) -> u64 {
+    let id = state.next_id
+    state.next_id = wrap_add64(id, 1u64)
+    if state.next_id == 0u64 { state.next_id = 1u64 }
+    id
+}
+
+priv fn state_next_stage_serial(mut state: WinStorageCState) -> u64 {
+    let s = state.stage_serial
+    state.stage_serial = wrap_add64(s, 1u64)
+    s
+}
+
+priv fn state_next_confirm_token(mut state: WinStorageCState) -> u64 {
+    let t = state.next_confirm_token
+    state.next_confirm_token = wrap_add64(t, 1u64)
+    if state.next_confirm_token == 0u64 { state.next_confirm_token = 1u64 }
+    t
+}

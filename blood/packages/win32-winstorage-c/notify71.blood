@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/notify71.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and retail ABI).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Container-settings change-notification and library-item shell-notification
+/// exports (`notify71.rs`): `RegisterChangeNotifications@10`,
+/// `UnregisterChangeNotifications@11`, `deliver_known_folders_notification`
+/// (host worker helper), and `SendNotificationsForLibraryItem`.
+namespace win32_winstorage_c
+
+/// `REG_NOTIFY_THREAD_AGNOSTIC | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME`.
+pub const NOTIFY_REG_FILTER: u32 = 0x1000_0005u32
+priv const NOTIFY_MAX_PROVIDER_CCH: u64 = 32_768u64
+priv const NOTIFY_MAX_PIDL_BYTES: u64 = 0x10_0002u64
+priv const NOTIFY_MAX_PARENT_WALK: u64 = 64u64
+priv const KNOWN_FOLDERS_PROVIDER: str = "KnownFoldersSettingsProvider"
+priv const USER_SHELL_FOLDERS_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+
+priv const BHID_SFOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3981_E224u32, data2: 0xF559u16, data3: 0x11D3u16
+    data4: [0x8Eu8, 0x3Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x37u8, 0xD5u8]
+}
+priv const IID_IIDENTITY_NAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7D90_3FCAu32, data2: 0xD6F9u16, data3: 0x4810u16
+    data4: [0x83u8, 0x32u8, 0x94u8, 0x6Cu8, 0x01u8, 0x77u8, 0xE2u8, 0x47u8]
+}
+priv const IID_IPARENT_AND_ITEM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB3A4_B685u32, data2: 0xB685u16, data3: 0x4805u16
+    data4: [0x99u8, 0xD9u8, 0x5Du8, 0xEAu8, 0xD2u8, 0x87u8, 0x32u8, 0x36u8]
+}
+priv const IID_VIEW_RESULT_CONVERTER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x50BC_72DAu32, data2: 0x9633u16, data3: 0x47CBu16
+    data4: [0x80u8, 0xACu8, 0x72u8, 0x76u8, 0x61u8, 0xFBu8, 0x9Bu8, 0x9Fu8]
+}
+priv const IID_NAVIGATION_CONVERTER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5173_7562u32, data2: 0x4F12u16, data3: 0x4B7Au16
+    data4: [0xA3u8, 0xA0u8, 0x6Eu8, 0x9Eu8, 0xFEu8, 0x46u8, 0x5Eu8, 0x1Eu8]
+}
+priv const IID_LOCATION_TYPE_QUERY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6A9D_9026u32, data2: 0x0E6Eu16, data3: 0x464Cu16
+    data4: [0xB0u8, 0x00u8, 0x42u8, 0xECu8, 0xC0u8, 0x7Du8, 0xE6u8, 0x73u8]
+}
+
+priv const SFGAO_STREAM: u32 = 0x0040_0000u32
+priv const SLTIF_ITEM_CREATED: u32 = 0x0000_0002u32
+
+priv fn lookup_provider_known_folders_notify(provider_name: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let units = match read_wide_units_checked(provider_name, NOTIFY_MAX_PROVIDER_CCH) {
+        .Ok(u) => move u
+        _ => return .Err(E_INVALIDARG)
+    }
+    if units_eq_ascii(units.view_of(), KNOWN_FOLDERS_PROVIDER) {
+        .Ok(())
+    } else {
+        .Err(E_NOTIMPL)
+    }
+}
+
+priv fn stop_and_release_watcher(w: KnownFoldersWatcher) needs { WinStorageCHost } {
+    WinStorageCHost.stop_registry_watcher(w.watcher_id)
+    close_owned_reg_key(w.hkey)
+    if w.pinned_module != 0u64 {
+        WinStorageCHost.release_callback_module(w.pinned_module)
+    }
+}
+
+/// `HRESULT WINAPI RegisterChangeNotifications(LPCWSTR pszProviderName, PFN_CHANGE_CALLBACK pfnCallback)`
+/// (`windows.storage.dll` Wine ord `#10`, RVA `0x4b1ee0` -> `0x4b1e00`).
+pub fn register_change_notifications(
+    mut state: WinStorageCState,
+    provider_name: u64,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if callback == 0u64 { return E_INVALIDARG }
+    let .Some(pinned_mod) = WinStorageCHost.retain_callback(callback) else {
+        return E_INVALIDARG
+    }
+    if lookup_provider_known_folders_notify(provider_name) is .Err(hr) {
+        if pinned_mod != 0u64 { WinStorageCHost.release_callback_module(pinned_mod) }
+        return hr
+    }
+
+    let sid = match WinStorageCHost.query_current_user_sid() {
+        .Ok(s) => move s
+        .Err(hr) => {
+            if pinned_mod != 0u64 { WinStorageCHost.release_callback_module(pinned_mod) }
+            return hr
+        }
+    }
+    let sid_units = match WinStorageCHost.convert_sid_to_string_w(sid.view_of()) {
+        .Ok(u) => move u
+        .Err(rc) => {
+            if pinned_mod != 0u64 { WinStorageCHost.release_callback_module(pinned_mod) }
+            return hresult_from_win32_strict(rc)
+        }
+    }
+    if sid_units.is_empty() || sid_units.len() >= 512u64 {
+        if pinned_mod != 0u64 { WinStorageCHost.release_callback_module(pinned_mod) }
+        return E_FAIL
+    }
+
+    let subkey: Vec<u16> = []
+    for u in sid_units { subkey.push(u) }
+    subkey.push(92u16)
+    let tail = win32_rt_base.utf8_to_utf16_units(USER_SHELL_FOLDERS_SUBKEY)
+    for u in tail { subkey.push(u) }
+
+    let hkey = match WinStorageCHost.reg_create_key_w(HKEY_USERS, subkey.view_of(), KEY_NOTIFY) {
+        .Ok(h) => h
+        .Err(rc) => {
+            if pinned_mod != 0u64 { WinStorageCHost.release_callback_module(pinned_mod) }
+            return hresult_from_win32_strict(rc)
+        }
+    }
+
+    let watcher_id = state_next_id(mut state)
+    if WinStorageCHost.start_registry_watcher(watcher_id, hkey, NOTIFY_REG_FILTER, sid.view_of(), callback) is .Err(hr) {
+        close_owned_reg_key(hkey)
+        if pinned_mod != 0u64 { WinStorageCHost.release_callback_module(pinned_mod) }
+        return hr
+    }
+
+    let next_w = KnownFoldersWatcher {
+        watcher_id
+        hkey
+        callback_va: callback
+        pinned_module: pinned_mod
+        sid: move sid
+    }
+    let displaced = std.mem.replace(mut state.watcher, .Some(move next_w))
+    if displaced is .Some(prev) {
+        stop_and_release_watcher(prev)
+    }
+    S_OK
+}
+
+/// `HRESULT WINAPI UnregisterChangeNotifications(LPCWSTR pszProviderName)`
+/// (`windows.storage.dll` Wine ord `#11`, RVA `0x4b2290` -> `0x4b21c0`).
+pub fn unregister_change_notifications(
+    mut state: WinStorageCState,
+    provider_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if lookup_provider_known_folders_notify(provider_name) is .Err(hr) {
+        return hr
+    }
+    if std.mem.replace(mut state.watcher, .None) is .Some(prev) {
+        stop_and_release_watcher(prev)
+    }
+    S_OK
+}
+
+/// Host helper to deliver one `KnownFoldersSettingsProvider` change callback
+/// matching `WatcherWorker::deliver_once` (allocates `LocalAlloc(LPTR)` copy
+/// of the registration-time SID, invokes `callback(provider, sid, 0, NULL)`,
+/// and frees the SID).
+pub fn deliver_known_folders_notification(
+    mut state: WinStorageCState,
+    watcher_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if state.destroyed { return false }
+    let sid_copy: Vec<u8> = []
+    let cb_va: u64 = 0u64
+    let matched = false
+    if state.watcher is .Some(w) {
+        if w.watcher_id == watcher_id {
+            matched = true
+            cb_va = w.callback_va
+            for b in w.sid { sid_copy.push(b) }
+        }
+    }
+    if !matched { return false }
+    let sid_ptr = local_alloc_zero(mut state, LPTR, sid_copy.len())
+    if sid_ptr == 0u64 { return false }
+    guest_write_bytes(sid_ptr, sid_copy.view_of())
+    let prov_units = win32_rt_base.utf8_to_utf16_units(KNOWN_FOLDERS_PROVIDER)
+    let prov_va = priv_write_wide_z(mut state, prov_units.view_of())
+    if prov_va == 0u64 {
+        local_free(mut state, sid_ptr)
+        return false
+    }
+    let _ = invoke_target_8(mut state, cb_va, [prov_va, sid_ptr, 0u64, 0u64]).is_some()
+    priv_free(mut state, prov_va)
+    local_free(mut state, sid_ptr)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SendNotificationsForLibraryItem helpers
+// ---------------------------------------------------------------------------
+
+priv fn notify_retain(mut state: WinStorageCState, raw: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let addref = match validate_com_method(raw, 1u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if validate_com_method(raw, 2u64) is .Err(hr) { return .Err(hr) }
+    let _ = invoke_target_8(mut state, addref, [raw]).is_some()
+    .Ok(raw)
+}
+
+priv fn notify_adopt(raw: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if raw == 0u64 { return .Err(E_FAIL) }
+    if validate_com_method(raw, 2u64) is .Err(hr) { return .Err(hr) }
+    .Ok(raw)
+}
+
+priv fn notify_qi(mut state: WinStorageCState, obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(sc, iid)
+    let hr = com_call_hr(mut state, obj, 0u64, [sc, sc + 16u64])
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    notify_adopt(out)
+}
+
+priv fn get_related_identity_item(mut state: WinStorageCState, psi: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if validate_com_method(psi, 3u64).is_ok() {
+        let sc = priv_alloc_zero(mut state, 48u64)
+        if sc != 0u64 {
+            guest_write_guid_raw(sc, BHID_SFOBJECT)
+            guest_write_guid_raw(sc + 16u64, IID_IIDENTITY_NAME)
+            let hr = com_call_hr(mut state, psi, 3u64, [0u64, sc, sc + 16u64, sc + 32u64])
+            let raw_id = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+            if hr >= 0i32 {
+                if notify_adopt(raw_id) is .Ok(id_obj) {
+                    if validate_com_method(id_obj, 4u64).is_ok() {
+                        port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+                        let hr_item = com_call_hr(mut state, id_obj, 4u64, [sc + 40u64])
+                        let raw_inner = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+                        if hr_item >= 0i32 {
+                            if notify_adopt(raw_inner) is .Ok(inner) {
+                                let res_item = notify_qi(mut state, inner, IID_ISHELL_ITEM)
+                                com_call_release(mut state, inner)
+                                if res_item is .Ok(as_item) {
+                                    com_call_release(mut state, id_obj)
+                                    priv_free(mut state, sc)
+                                    return .Ok(as_item)
+                                }
+                            }
+                        }
+                    }
+                    com_call_release(mut state, id_obj)
+                }
+            }
+            priv_free(mut state, sc)
+        }
+    }
+    notify_qi(mut state, psi, IID_ISHELL_ITEM)
+}
+
+priv fn bind_up_to_interface(
+    mut state: WinStorageCState,
+    psi: u64,
+    target_iid: port_bytes.Guid,
+) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let cur = match notify_retain(mut state, psi) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let rel_pidl: Vec<u8> = [0u8, 0u8]
+    let sc = priv_alloc_zero(mut state, 48u64)
+    if sc == 0u64 {
+        com_call_release(mut state, cur)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, BHID_SFOBJECT)
+    guest_write_guid_raw(sc + 16u64, target_iid)
+
+    for _ in 0u64..NOTIFY_MAX_PARENT_WALK {
+        if validate_com_method(cur, 3u64).is_ok() {
+            port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+            let hr = com_call_hr(mut state, cur, 3u64, [0u64, sc, sc + 16u64, sc + 32u64])
+            let raw_conv = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+            if hr >= 0i32 {
+                if notify_adopt(raw_conv) is .Ok(conv) {
+                    priv_free(mut state, sc)
+                    com_call_release(mut state, cur)
+                    return .Ok((conv, move rel_pidl))
+                }
+            }
+        }
+
+        let pai = match notify_qi(mut state, cur, IID_IPARENT_AND_ITEM) {
+            .Ok(p) => p
+            .Err(hr) => {
+                priv_free(mut state, sc)
+                com_call_release(mut state, cur)
+                return .Err(hr)
+            }
+        }
+        let get_pai = match validate_com_method(pai, 4u64) {
+            .Ok(v) => v
+            .Err(hr) => {
+                com_call_release(mut state, pai)
+                priv_free(mut state, sc)
+                com_call_release(mut state, cur)
+                return .Err(hr)
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+        let hr_pai = match invoke_target_8(mut state, get_pai, [pai, 0u64, 0u64, sc + 32u64]) {
+            .Some(r) => low_u32(r).cast_signed()
+            .None => E_POINTER
+        }
+        let raw_child = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+        com_call_release(mut state, pai)
+        if hr_pai < 0i32 || raw_child == 0u64 {
+            priv_free(mut state, sc)
+            com_call_release(mut state, cur)
+            return .Err(if hr_pai < 0i32 { hr_pai } else { E_FAIL })
+        }
+
+        let child_opt = read_pidl_bytes_checked(raw_child, NOTIFY_MAX_PIDL_BYTES)
+        task_free(mut state, raw_child)
+        let .Some(child_bytes) = child_opt else {
+            priv_free(mut state, sc)
+            com_call_release(mut state, cur)
+            return .Err(E_FAIL)
+        }
+        let prefix_len = if child_bytes.len() >= 2u64 { child_bytes.len() - 2u64 } else { 0u64 }
+        let .Some(total_len) = checked_add64(prefix_len, rel_pidl.len()) else {
+            priv_free(mut state, sc)
+            com_call_release(mut state, cur)
+            return .Err(E_OUTOFMEMORY)
+        }
+        if total_len > NOTIFY_MAX_PIDL_BYTES {
+            priv_free(mut state, sc)
+            com_call_release(mut state, cur)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let combined: Vec<u8> = Vec.with_capacity(total_len)
+        for i in 0u64..prefix_len { combined.push(child_bytes[i]) }
+        for b in rel_pidl { combined.push(b) }
+        rel_pidl = move combined
+
+        let get_parent = match validate_com_method(cur, 4u64) {
+            .Ok(v) => v
+            .Err(hr) => {
+                priv_free(mut state, sc)
+                com_call_release(mut state, cur)
+                return .Err(hr)
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+        let hr_parent = match invoke_target_8(mut state, get_parent, [cur, sc + 40u64]) {
+            .Some(r) => low_u32(r).cast_signed()
+            .None => E_POINTER
+        }
+        let raw_parent = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+        com_call_release(mut state, cur)
+        if hr_parent < 0i32 || raw_parent == 0u64 {
+            priv_free(mut state, sc)
+            return .Err(E_NOINTERFACE)
+        }
+        let .Ok(next_cur) = notify_adopt(raw_parent) else {
+            priv_free(mut state, sc)
+            return .Err(E_NOINTERFACE)
+        }
+        cur = next_cur
+    }
+
+    priv_free(mut state, sc)
+    com_call_release(mut state, cur)
+    .Err(E_NOINTERFACE)
+}
+
+priv fn convert_library_item(
+    mut state: WinStorageCState,
+    psi_id: u64,
+    converter_iid: port_bytes.Guid,
+    fallback_loc_type: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let (conv, rel_pidl) = match bind_up_to_interface(mut state, psi_id, converter_iid) {
+        .Ok(pair) => move pair
+        .Err(_) => return notify_qi(mut state, psi_id, IID_ISHELL_ITEM)
+    }
+
+    let loc_query = match notify_qi(mut state, conv, IID_LOCATION_TYPE_QUERY) {
+        .Ok(q) => q
+        .Err(hr) => {
+            com_call_release(mut state, conv)
+            return .Err(hr)
+        }
+    }
+    let get_loc = match validate_com_method(loc_query, 4u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_call_release(mut state, loc_query)
+            com_call_release(mut state, conv)
+            return .Err(hr)
+        }
+    }
+    let sc = priv_alloc_zero(mut state, 32u64)
+    if sc == 0u64 {
+        com_call_release(mut state, loc_query)
+        com_call_release(mut state, conv)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_loc = match invoke_target_8(mut state, get_loc, [loc_query, sc]) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_POINTER
+    }
+    let loc_type = port_guest_mem.GuestMemSys.rd_u32(sc)
+    com_call_release(mut state, loc_query)
+
+    if hr_loc < 0i32 || loc_type == fallback_loc_type {
+        priv_free(mut state, sc)
+        com_call_release(mut state, conv)
+        return notify_qi(mut state, psi_id, IID_ISHELL_ITEM)
+    }
+
+    let conv_fn = match validate_com_method(conv, 3u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            priv_free(mut state, sc)
+            com_call_release(mut state, conv)
+            return .Err(hr)
+        }
+    }
+    let pidl_va = priv_write_bytes(mut state, rel_pidl.view_of())
+    if pidl_va == 0u64 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, conv)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, IID_ISHELL_ITEM)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let hr_conv = match invoke_target_8(mut state, conv_fn, [conv, pidl_va, 1u64, sc, sc + 16u64]) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_POINTER
+    }
+    let raw_out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, pidl_va)
+    priv_free(mut state, sc)
+    com_call_release(mut state, conv)
+    if hr_conv < 0i32 { return .Err(hr_conv) }
+    notify_adopt(raw_out)
+}
+
+priv fn send_notification_for_item(
+    mut state: WinStorageCState,
+    flags: u32,
+    item: u64,
+) needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let .Ok(pidl_va) = WinStorageCHost.sh_get_idlist_from_object(item) else { return }
+    if pidl_va == 0u64 { return }
+    let pidl_opt = read_pidl_bytes_checked(pidl_va, NOTIFY_MAX_PIDL_BYTES)
+    task_free(mut state, pidl_va)
+    let .Some(pidl_bytes) = pidl_opt else { return }
+    let empty: [u8] = []
+
+    if (flags & SLTIF_ITEM_CREATED) != 0u32 {
+        let attrs: u32 = 0u32
+        if validate_com_method(item, 6u64).is_ok() {
+            let av = priv_alloc_zero(mut state, 4u64)
+            if av != 0u64 {
+                let _ = com_call_hr(mut state, item, 6u64, [SFGAO_STREAM.to_u64(), av])
+                attrs = port_guest_mem.GuestMemSys.rd_u32(av)
+                priv_free(mut state, av)
+            }
+        }
+        let ev = if (attrs & SFGAO_STREAM) != 0u32 { SHCNE_CREATE } else { SHCNE_MKDIR }
+        WinStorageCHost.sh_change_notify(ev, SHCNF_IDLIST | SHCNF_FLUSH, pidl_bytes.view_of(), empty)
+    } else {
+        WinStorageCHost.sh_change_notify(
+            SHCNE_UPDATEDIR,
+            SHCNF_IDLIST | SHCNF_FLUSH | SHCNF_FLUSHNOWAIT,
+            pidl_bytes.view_of(),
+            empty,
+        )
+    }
+}
+
+/// `void WINAPI SendNotificationsForLibraryItem(DWORD flags, IShellItem *psi)`
+/// (`windows.storage.dll` RVA `0x2029a0`).
+pub fn send_notifications_for_library_item(
+    mut state: WinStorageCState,
+    flags: u32,
+    psi: u64,
+) needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let empty: [u8] = []
+    WinStorageCHost.sh_change_notify(0i32, SHCNF_FLUSH, empty, empty)
+    let .Ok(item) = notify_retain(mut state, psi) else { return }
+    let .Ok(psi_id) = get_related_identity_item(mut state, item) else {
+        com_call_release(mut state, item)
+        return
+    }
+    if convert_library_item(mut state, psi_id, IID_VIEW_RESULT_CONVERTER, 0u32) is .Ok(psi_view) {
+        send_notification_for_item(mut state, flags, psi_view)
+        com_call_release(mut state, psi_view)
+    }
+    if convert_library_item(mut state, psi_id, IID_NAVIGATION_CONVERTER, 1u32) is .Ok(psi_nav) {
+        send_notification_for_item(mut state, flags, psi_nav)
+        com_call_release(mut state, psi_nav)
+    }
+    com_call_release(mut state, psi_id)
+    com_call_release(mut state, item)
+}

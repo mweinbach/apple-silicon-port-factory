@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/storage_recent.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and retail ABI).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// RecentDocs / FrequentPlaces exports (`storage_recent.rs`):
+/// `STORAGE_AddItemToRecentDocs`, `STORAGE_AddNewFolderToFrequentPlaces`, and
+/// `STORAGE_SHAddToRecentDocsEx`.
+namespace win32_winstorage_c
+
+priv const RECENT_PACKET_HEADER_SIZE: u64 = 0x3Cu64
+priv const WM_SHELL_ADD_RECENT_DOC: u32 = 0x0412u32
+priv const REST_NORECENTDOCSHISTORY: u32 = 0x4000_0002u32
+priv const SIGDN_DESKTOPABSOLUTEPARSING: u32 = 0x8002_8000u32
+priv const SLGP_RAWPATH: u64 = 0x0004u64
+
+priv const MAX_RECENT_WCHARS: u64 = 0x0824u64
+priv const MAX_SHORT_WCHARS: u64 = 260u64
+priv const RECENT_MAX_PIDL_BYTES: u64 = 0x10_0000u64
+
+priv const RECENT_FLAG_NO_NOTIFY: u32 = 0x01u32
+priv const RECENT_FLAG_IS_LINK: u32 = 0x02u32
+priv const RECENT_FLAG_ADD_TO_RECENT: u32 = 0x04u32
+
+priv const SHARD_PIDL: u32 = 1u32
+priv const SHARD_PATHA: u32 = 2u32
+priv const SHARD_PATHW: u32 = 3u32
+priv const SHARD_APPIDINFO: u32 = 4u32
+priv const SHARD_APPIDINFOIDLIST: u32 = 5u32
+priv const SHARD_LINK: u32 = 6u32
+priv const SHARD_APPIDINFOLINK: u32 = 7u32
+priv const SHARD_SHELLITEM: u32 = 8u32
+
+priv const EXPLORER_APP_ID: str = "Microsoft.Windows.Explorer"
+priv const ORIGIN_FREQUENT_FOLDER: u32 = 9u32
+priv const ORIGIN_FREQUENT_PARENT: u32 = 12u32
+
+priv const PKEY_FMT_APPUSERMODEL: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9F4C_2855u32, data2: 0x9F79u16, data3: 0x4B39u16
+    data4: [0xA8u8, 0xD0u8, 0xE1u8, 0xD4u8, 0x2Du8, 0xE1u8, 0xD5u8, 0xF3u8]
+}
+priv const PKEY_FMT_LINK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x436F_2667u32, data2: 0x14E2u16, data3: 0x4FEBu16
+    data4: [0xB3u8, 0x0Au8, 0x14u8, 0x6Cu8, 0x53u8, 0xB5u8, 0xB6u8, 0x74u8]
+}
+priv const PKEY_FMT_SUMMARYINFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF29F_85E0u32, data2: 0x4FF9u16, data3: 0x1068u16
+    data4: [0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8]
+}
+
+priv struct RecentDocPacket {
+    path_bytes_z: Vec<u8>
+    has_pidl: bool
+    pidl_bytes: Vec<u8>
+    has_proc: bool
+    process_name_bytes_z: Vec<u8>
+    has_app_id: bool
+    app_id_bytes_z: Vec<u8>
+    has_args: bool
+    args_bytes_z: Vec<u8>
+    has_title: bool
+    title_bytes_z: Vec<u8>
+    has_desc: bool
+    desc_bytes_z: Vec<u8>
+    has_icon: bool
+    icon_path_bytes_z: Vec<u8>
+    icon_index: i32
+    inner_flags: u32
+    dw_flags: u32
+    dw_origin: u32
+}
+
+priv fn recent_read_wide_bytes_z(ptr: u64, max_units: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let .Ok(units) = read_wide_units_checked(ptr, max_units) else { return .None }
+    .Some(units_to_le_bytes_z(units.view_of()))
+}
+
+priv fn recent_read_opt_wide_bytes_z(ptr: u64) -> Result<Option<Vec<u8>>, ()> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if ptr == 0u64 { return .Ok(.None) }
+    match recent_read_wide_bytes_z(ptr, MAX_RECENT_WCHARS) {
+        .Some(b) => .Ok(.Some(move b))
+        .None => .Err(())
+    }
+}
+
+priv fn recent_read_appid_pair(pv: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if pv == 0u64 || !readable_range(pv, 16u64) { return .None }
+    let first = port_guest_mem.GuestMemSys.rd_u64(pv)
+    let app_id = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64)
+    .Some((first, app_id))
+}
+
+priv fn recent_retain(mut state: WinStorageCState, raw: u64, slots: [u64]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if raw == 0u64 { return .Err(E_INVALIDARG) }
+    let addref = match validate_com_method(raw, 1u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if validate_com_method(raw, 2u64) is .Err(hr) { return .Err(hr) }
+    for s in slots {
+        if validate_com_method(raw, s) is .Err(hr) { return .Err(hr) }
+    }
+    let _ = invoke_target_8(mut state, addref, [raw]).is_some()
+    .Ok(raw)
+}
+
+priv fn recent_qi(mut state: WinStorageCState, obj: u64, iid: port_bytes.Guid, slots: [u64]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let raw = match com_call_qi(mut state, obj, iid) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if validate_com_method(raw, 2u64).is_err() { return .Err(E_POINTER) }
+    for s in slots {
+        if validate_com_method(raw, s) is .Err(hr) {
+            com_call_release(mut state, raw)
+            return .Err(hr)
+        }
+    }
+    .Ok(raw)
+}
+
+priv fn recent_get_idlist(mut state: WinStorageCState, obj: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let iids: [port_bytes.Guid; 2] = [IID_IPERSIST_IDLIST, IID_IPERSIST_FOLDER2]
+    for i in 0u64..2u64 {
+        match recent_qi(mut state, obj, iids[i], [5u64]) {
+            .Ok(persist) => {
+                let sc = priv_alloc_zero(mut state, 8u64)
+                if sc == 0u64 {
+                    com_call_release(mut state, persist)
+                    return .Err(E_OUTOFMEMORY)
+                }
+                let hr = com_call_hr(mut state, persist, 5u64, [sc])
+                let pidl = port_guest_mem.GuestMemSys.rd_u64(sc)
+                priv_free(mut state, sc)
+                com_call_release(mut state, persist)
+                if hr < 0i32 { return .Err(hr) }
+                if pidl == 0u64 { return .Err(E_FAIL) }
+                let bytes_opt = read_pidl_bytes_checked(pidl, RECENT_MAX_PIDL_BYTES)
+                WinStorageCHost.il_free(pidl)
+                match bytes_opt {
+                    .Some(b) => return .Ok(move b)
+                    .None => return .Err(E_FAIL)
+                }
+            }
+            .Err(hr) => {
+                if hr != E_NOINTERFACE { return .Err(hr) }
+            }
+        }
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn recent_get_display_name(mut state: WinStorageCState, item: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if validate_com_method(item, 5u64) is .Err(hr) { return .Err(hr) }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut state, item, 5u64, [SIGDN_DESKTOPABSOLUTEPARSING.to_u64(), sc])
+    let raw_name = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 {
+        if raw_name != 0u64 { task_free(mut state, raw_name) }
+        return .Err(hr)
+    }
+    if raw_name == 0u64 { return .Err(E_FAIL) }
+    let bytes_opt = recent_read_wide_bytes_z(raw_name, MAX_RECENT_WCHARS)
+    task_free(mut state, raw_name)
+    match bytes_opt {
+        .Some(b) => .Ok(move b)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn recent_get_parent(mut state: WinStorageCState, item: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if validate_com_method(item, 4u64) is .Err(hr) { return .Err(hr) }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut state, item, 4u64, [sc])
+    let raw_parent = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    com_adopt_checked(mut state, raw_parent, [0u64, 5u64], E_FAIL)
+}
+
+priv fn write_u32_at(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn post_recent_docs_packet(req: RecentDocPacket) needs { WinStorageCHost } {
+    if (req.inner_flags & RECENT_FLAG_IS_LINK) == 0u32 {
+        let units = trim_units_at_nul(le_bytes_to_units(req.path_bytes_z.view_of()).view_of())
+        if WinStorageCHost.path_is_exe(units.view_of()) { return }
+    }
+
+    let hwnd = WinStorageCHost.get_shell_window()
+    if hwnd == 0u64 { return }
+    let shell_pid = WinStorageCHost.get_window_thread_process_id(hwnd)
+
+    let has_proc = req.has_proc
+    let proc_bytes: Vec<u8> = []
+    if has_proc {
+        for b in req.process_name_bytes_z { proc_bytes.push(b) }
+    } else if WinStorageCHost.get_module_file_name_w() is .Some(mod_u) {
+        let trimmed = trim_units_at_nul(mod_u.view_of())
+        if !trimmed.is_empty() {
+            has_proc = true
+            proc_bytes = units_to_le_bytes_z(trimmed.view_of())
+        }
+    }
+
+    let .Some(path_aligned) = align4(req.path_bytes_z.len()) else { return }
+    let .Some(total) = checked_add64(RECENT_PACKET_HEADER_SIZE, path_aligned) else { return }
+
+    let offsets: [u32; 7] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let flags_arr: [bool; 7] = [
+        req.has_pidl, has_proc, req.has_app_id, req.has_args, req.has_title, req.has_desc, req.has_icon
+    ]
+    let lens_arr: [u64; 7] = [
+        req.pidl_bytes.len(), proc_bytes.len(), req.app_id_bytes_z.len(),
+        req.args_bytes_z.len(), req.title_bytes_z.len(), req.desc_bytes_z.len(), req.icon_path_bytes_z.len()
+    ]
+    for i in 0u64..7u64 {
+        if flags_arr[i] {
+            if total > std.u32.MAX.to_u64() { return }
+            let .Some(aligned) = align4(lens_arr[i]) else { return }
+            let .Some(next) = checked_add64(total, aligned) else { return }
+            offsets[i] = low_u32(total)
+            total = next
+        }
+    }
+    if total > std.u32.MAX.to_u64() { return }
+
+    let packet: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total { packet.push(0u8) }
+
+    write_u32_at(mut packet, 0x00u64, low_u32(RECENT_PACKET_HEADER_SIZE))
+    write_u32_at(mut packet, 0x04u64, offsets[0u64])
+    write_u32_at(mut packet, 0x08u64, offsets[1u64])
+    write_u32_at(mut packet, 0x0Cu64, offsets[2u64])
+    write_u32_at(mut packet, 0x10u64, offsets[3u64])
+    write_u32_at(mut packet, 0x14u64, offsets[4u64])
+    write_u32_at(mut packet, 0x18u64, offsets[5u64])
+    write_u32_at(mut packet, 0x1Cu64, offsets[6u64])
+    write_u32_at(mut packet, 0x20u64, WinStorageCHost.current_pid())
+    write_u32_at(mut packet, 0x24u64, if (req.inner_flags & RECENT_FLAG_IS_LINK) != 0u32 { 1u32 } else { 0u32 })
+    write_u32_at(mut packet, 0x28u64, req.icon_index.cast_unsigned())
+    write_u32_at(mut packet, 0x2Cu64, if (req.inner_flags & RECENT_FLAG_ADD_TO_RECENT) != 0u32 { 1u32 } else { 0u32 })
+    write_u32_at(mut packet, 0x30u64, req.dw_flags)
+    write_u32_at(mut packet, 0x34u64, req.dw_origin)
+    packet[0x38u64] = if (req.inner_flags & RECENT_FLAG_NO_NOTIFY) == 0u32 { 1u8 } else { 0u8 }
+
+    for i in 0u64..req.path_bytes_z.len() {
+        packet[RECENT_PACKET_HEADER_SIZE + i] = req.path_bytes_z[i]
+    }
+    copy_opt_into(mut packet, req.has_pidl, offsets[0u64].to_u64(), req.pidl_bytes.view_of())
+    copy_opt_into(mut packet, has_proc, offsets[1u64].to_u64(), proc_bytes.view_of())
+    copy_opt_into(mut packet, req.has_app_id, offsets[2u64].to_u64(), req.app_id_bytes_z.view_of())
+    copy_opt_into(mut packet, req.has_args, offsets[3u64].to_u64(), req.args_bytes_z.view_of())
+    copy_opt_into(mut packet, req.has_title, offsets[4u64].to_u64(), req.title_bytes_z.view_of())
+    copy_opt_into(mut packet, req.has_desc, offsets[5u64].to_u64(), req.desc_bytes_z.view_of())
+    copy_opt_into(mut packet, req.has_icon, offsets[6u64].to_u64(), req.icon_path_bytes_z.view_of())
+
+    let shared = WinStorageCHost.sh_alloc_shared(packet.view_of(), shell_pid)
+    if shared == 0u64 { return }
+    if !WinStorageCHost.post_message_w(hwnd, WM_SHELL_ADD_RECENT_DOC, shared, shell_pid.to_u64().cast_signed()) {
+        WinStorageCHost.sh_free_shared(shared, shell_pid)
+    }
+}
+
+priv fn copy_opt_into(mut packet: Vec<u8>, present: bool, off: u64, src: [u8]) {
+    if !present { return }
+    for i in 0u64..src.len() {
+        packet[off + i] = src[i]
+    }
+}
+
+priv struct LinkMetadata {
+    path_bytes_z: Vec<u8>
+    args_bytes_z: Vec<u8>
+    title_bytes_z: Vec<u8>
+    has_desc: bool
+    desc_bytes_z: Vec<u8>
+    has_icon: bool
+    icon_path_bytes_z: Vec<u8>
+    icon_index: i32
+}
+
+priv fn read_wide_buf_from_guest(addr: u64, cap_units: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    for i in 0u64..cap_units {
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    units_to_le_bytes_z(units.view_of())
+}
+
+priv fn read_prop_wide_checked(
+    mut state: WinStorageCState,
+    ps: u64,
+    fmtid: port_bytes.Guid,
+    pid: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let pk = priv_write_pkey(mut state, fmtid, pid)
+    let pv = priv_alloc_zero(mut state, 24u64)
+    if pk == 0u64 || pv == 0u64 {
+        priv_free(mut state, pk)
+        priv_free(mut state, pv)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr = com_call_hr(mut state, ps, 5u64, [pk, pv])
+    priv_free(mut state, pk)
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv)
+    let pwsz = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64)
+    let out: Result<Vec<u8>, i32> = if hr < 0i32 {
+        .Err(hr)
+    } else if vt != VT_LPWSTR {
+        .Err(E_INVALIDARG)
+    } else {
+        match recent_read_wide_bytes_z(pwsz, MAX_RECENT_WCHARS) {
+            .Some(b) => .Ok(move b)
+            .None => .Err(E_INVALIDARG)
+        }
+    }
+    WinStorageCHost.prop_variant_clear(pv)
+    priv_free(mut state, pv)
+    move out
+}
+
+priv fn extract_link_metadata(mut state: WinStorageCState, link_raw: u64) -> Result<LinkMetadata, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    let link = match recent_retain(mut state, link_raw, [0u64, 3u64, 6u64, 16u64]) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let path_buf = priv_alloc_zero(mut state, MAX_RECENT_WCHARS * 2u64)
+    if path_buf == 0u64 {
+        com_call_release(mut state, link)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_path = com_call_hr(mut state, link, 3u64, [path_buf, MAX_RECENT_WCHARS, 0u64, SLGP_RAWPATH])
+    let path_bytes_z = read_wide_buf_from_guest(path_buf, MAX_RECENT_WCHARS)
+    priv_free(mut state, path_buf)
+    if hr_path != S_OK {
+        com_call_release(mut state, link)
+        return .Err(if hr_path < 0i32 { hr_path } else { E_INVALIDARG })
+    }
+
+    let ps = match recent_qi(mut state, link, IID_IPROPERTY_STORE, [5u64]) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_call_release(mut state, link)
+            return .Err(hr)
+        }
+    }
+
+    // Reject Jump List separator links (PKEY_AppUserModel_IsDestListSeparator == VARIANT_TRUE).
+    let pk_sep = priv_write_pkey(mut state, PKEY_FMT_APPUSERMODEL, 6u32)
+    let pv_sep = priv_alloc_zero(mut state, 24u64)
+    if pk_sep == 0u64 || pv_sep == 0u64 {
+        priv_free(mut state, pk_sep)
+        priv_free(mut state, pv_sep)
+        com_call_release(mut state, ps)
+        com_call_release(mut state, link)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_sep = com_call_hr(mut state, ps, 5u64, [pk_sep, pv_sep])
+    let sep_vt = port_guest_mem.GuestMemSys.rd_u16(pv_sep)
+    let sep_bool = port_guest_mem.GuestMemSys.rd_u16(pv_sep + 8u64)
+    WinStorageCHost.prop_variant_clear(pv_sep)
+    priv_free(mut state, pk_sep)
+    priv_free(mut state, pv_sep)
+    if hr_sep >= 0i32 && sep_vt == VT_BOOL && sep_bool == 0xFFFFu16 {
+        com_call_release(mut state, ps)
+        com_call_release(mut state, link)
+        return .Err(E_INVALIDARG)
+    }
+
+    let args_bytes_z = match read_prop_wide_checked(mut state, ps, PKEY_FMT_LINK, 100u32) {
+        .Ok(b) => move b
+        .Err(hr) => {
+            com_call_release(mut state, ps)
+            com_call_release(mut state, link)
+            return .Err(hr)
+        }
+    }
+    let title_bytes_z = match read_prop_wide_checked(mut state, ps, PKEY_FMT_SUMMARYINFO, 2u32) {
+        .Ok(b) => move b
+        .Err(hr) => {
+            com_call_release(mut state, ps)
+            com_call_release(mut state, link)
+            return .Err(hr)
+        }
+    }
+    com_call_release(mut state, ps)
+
+    let short_buf = priv_alloc_zero(mut state, MAX_SHORT_WCHARS * 2u64 + 8u64)
+    if short_buf == 0u64 {
+        com_call_release(mut state, link)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let desc_hr = com_call_hr(mut state, link, 6u64, [short_buf, MAX_SHORT_WCHARS])
+    let has_desc = desc_hr >= 0i32
+    let desc_bytes_z: Vec<u8> = if has_desc { read_wide_buf_from_guest(short_buf, MAX_SHORT_WCHARS) } else { [] }
+
+    guest_zero(short_buf, MAX_SHORT_WCHARS * 2u64 + 8u64)
+    let icon_idx_va = short_buf + MAX_SHORT_WCHARS * 2u64
+    let icon_hr = com_call_hr(mut state, link, 16u64, [short_buf, MAX_SHORT_WCHARS, icon_idx_va])
+    let has_icon = icon_hr >= 0i32
+    let icon_path_bytes_z: Vec<u8> = if has_icon { read_wide_buf_from_guest(short_buf, MAX_SHORT_WCHARS) } else { [] }
+    let icon_index = port_guest_mem.GuestMemSys.rd_u32(icon_idx_va).cast_signed()
+    priv_free(mut state, short_buf)
+    com_call_release(mut state, link)
+
+    .Ok(LinkMetadata {
+        path_bytes_z: move path_bytes_z
+        args_bytes_z: move args_bytes_z
+        title_bytes_z: move title_bytes_z
+        has_desc
+        desc_bytes_z: move desc_bytes_z
+        has_icon
+        icon_path_bytes_z: move icon_path_bytes_z
+        icon_index
+    })
+}
+
+priv fn make_basic_packet(
+    move path_bytes_z: Vec<u8>,
+    has_pidl: bool,
+    move pidl_bytes: Vec<u8>,
+    has_app_id: bool,
+    move app_id_bytes_z: Vec<u8>,
+    inner_flags: u32,
+    dw_flags: u32,
+    dw_origin: u32,
+) -> RecentDocPacket {
+    RecentDocPacket {
+        path_bytes_z: move path_bytes_z
+        has_pidl
+        pidl_bytes: move pidl_bytes
+        has_proc: false
+        process_name_bytes_z: []
+        has_app_id
+        app_id_bytes_z: move app_id_bytes_z
+        has_args: false
+        args_bytes_z: []
+        has_title: false
+        title_bytes_z: []
+        has_desc: false
+        desc_bytes_z: []
+        has_icon: false
+        icon_path_bytes_z: []
+        icon_index: 0i32
+        inner_flags
+        dw_flags
+        dw_origin
+    }
+}
+
+/// Retail `windows.storage.dll` `STORAGE_AddItemToRecentDocs` (RVA `0x334820`).
+pub fn storage_add_item_to_recent_docs(
+    pidl: u64,
+    psz_path: u64,
+    psz_app_id: u64,
+    psz_process_name: u64,
+    f_add_to_recent: i32,
+    dw_flags: u32,
+    dw_origin: u32,
+    f_notify: i32,
+) needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let .Some(path_bytes_z) = recent_read_wide_bytes_z(psz_path, MAX_RECENT_WCHARS) else { return }
+    let has_pidl = false
+    let pidl_bytes: Vec<u8> = []
+    if pidl != 0u64 {
+        let .Some(pb) = read_pidl_bytes_checked(pidl, RECENT_MAX_PIDL_BYTES) else { return }
+        has_pidl = true
+        pidl_bytes = move pb
+    }
+    let .Ok(app_opt) = recent_read_opt_wide_bytes_z(psz_app_id) else { return }
+    let .Ok(proc_opt) = recent_read_opt_wide_bytes_z(psz_process_name) else { return }
+
+    let (has_app, app_bytes): (bool, Vec<u8>) = match app_opt {
+        .Some(b) => (true, move b)
+        .None => (false, [])
+    }
+    let (has_proc, proc_bytes): (bool, Vec<u8>) = match proc_opt {
+        .Some(b) => (true, move b)
+        .None => (false, [])
+    }
+
+    let inner_flags: u32 = 0u32
+    if f_add_to_recent != FALSE { inner_flags = inner_flags | RECENT_FLAG_ADD_TO_RECENT }
+    if f_notify == FALSE { inner_flags = inner_flags | RECENT_FLAG_NO_NOTIFY }
+
+    post_recent_docs_packet(RecentDocPacket {
+        path_bytes_z: move path_bytes_z
+        has_pidl
+        pidl_bytes: move pidl_bytes
+        has_proc
+        process_name_bytes_z: move proc_bytes
+        has_app_id: has_app
+        app_id_bytes_z: move app_bytes
+        has_args: false
+        args_bytes_z: []
+        has_title: false
+        title_bytes_z: []
+        has_desc: false
+        desc_bytes_z: []
+        has_icon: false
+        icon_path_bytes_z: []
+        icon_index: 0i32
+        inner_flags
+        dw_flags
+        dw_origin
+    })
+}
+
+/// Retail `windows.storage.dll` `STORAGE_AddNewFolderToFrequentPlaces` (RVA `0x51e9c0`).
+pub fn storage_add_new_folder_to_frequent_places(
+    mut state: WinStorageCState,
+    pidl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let .Some(pidl_bytes) = read_pidl_bytes_checked(pidl, RECENT_MAX_PIDL_BYTES) else {
+        return E_INVALIDARG
+    }
+    let raw_item = match WinStorageCHost.sh_create_item_from_idlist(pidl_bytes.view_of(), IID_ISHELL_ITEM) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let item = match com_adopt_checked(mut state, raw_item, [], E_FAIL) {
+        .Ok(p) => p
+        .Err(_) => return E_FAIL
+    }
+    let parent = match recent_get_parent(mut state, item) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_call_release(mut state, item)
+            return hr
+        }
+    }
+    let folder_pidl = match recent_get_idlist(mut state, item) {
+        .Ok(p) => move p
+        .Err(hr) => {
+            com_call_release(mut state, parent)
+            com_call_release(mut state, item)
+            return hr
+        }
+    }
+    let folder_name = match recent_get_display_name(mut state, item) {
+        .Ok(n) => move n
+        .Err(hr) => {
+            com_call_release(mut state, parent)
+            com_call_release(mut state, item)
+            return hr
+        }
+    }
+    let app_bytes1 = units_to_le_bytes_z(win32_rt_base.utf8_to_utf16_units(EXPLORER_APP_ID).view_of())
+    post_recent_docs_packet(make_basic_packet(
+        move folder_name,
+        true,
+        move folder_pidl,
+        true,
+        move app_bytes1,
+        RECENT_FLAG_ADD_TO_RECENT | RECENT_FLAG_NO_NOTIFY,
+        0u32,
+        ORIGIN_FREQUENT_FOLDER,
+    ))
+
+    let parent_pidl = match recent_get_idlist(mut state, parent) {
+        .Ok(p) => move p
+        .Err(hr) => {
+            com_call_release(mut state, parent)
+            com_call_release(mut state, item)
+            return hr
+        }
+    }
+    let parent_name = match recent_get_display_name(mut state, parent) {
+        .Ok(n) => move n
+        .Err(hr) => {
+            com_call_release(mut state, parent)
+            com_call_release(mut state, item)
+            return hr
+        }
+    }
+    com_call_release(mut state, parent)
+    com_call_release(mut state, item)
+
+    let app_bytes2 = units_to_le_bytes_z(win32_rt_base.utf8_to_utf16_units(EXPLORER_APP_ID).view_of())
+    post_recent_docs_packet(make_basic_packet(
+        move parent_name,
+        true,
+        move parent_pidl,
+        true,
+        move app_bytes2,
+        RECENT_FLAG_ADD_TO_RECENT,
+        0u32,
+        ORIGIN_FREQUENT_PARENT,
+    ))
+    S_OK
+}
+
+/// Retail `windows.storage.dll` `STORAGE_SHAddToRecentDocsEx` (RVA `0x51eaa0`).
+pub fn storage_sh_add_to_recent_docs_ex(
+    mut state: WinStorageCState,
+    u_flags: u32,
+    pv: u64,
+    dw_flags: u32,
+) needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if pv == 0u64 {
+        WinStorageCHost.sh_add_to_recent_docs(0u32, 0u64)
+        return
+    }
+    if WinStorageCHost.sh_restricted(REST_NORECENTDOCSHISTORY) != 0u32 { return }
+
+    if WinStorageCHost.get_shell_window() == 0u64 {
+        match u_flags {
+            1u32 => WinStorageCHost.sh_add_to_recent_docs(u_flags, pv)
+            2u32 => WinStorageCHost.sh_add_to_recent_docs(u_flags, pv)
+            3u32 => WinStorageCHost.sh_add_to_recent_docs(u_flags, pv)
+            5u32 => WinStorageCHost.sh_add_to_recent_docs(u_flags, pv)
+            4u32 => {
+                if recent_read_appid_pair(pv) is .Some((item_ptr, _)) {
+                    if recent_retain(mut state, item_ptr, [0u64, 5u64]) is .Ok(r) {
+                        WinStorageCHost.sh_add_to_recent_docs(u_flags, pv)
+                        com_call_release(mut state, r)
+                    }
+                }
+            }
+            8u32 => {
+                if recent_retain(mut state, pv, [0u64, 5u64]) is .Ok(r) {
+                    WinStorageCHost.sh_add_to_recent_docs(u_flags, pv)
+                    com_call_release(mut state, r)
+                }
+            }
+            6u32 => { let _ = extract_link_metadata(mut state, pv).is_ok() }
+            7u32 => {
+                if recent_read_appid_pair(pv) is .Some((link_ptr, app_id)) {
+                    if recent_read_opt_wide_bytes_z(app_id).is_ok() {
+                        let _ = extract_link_metadata(mut state, link_ptr).is_ok()
+                    }
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+
+    if u_flags == SHARD_PIDL {
+        let .Some(pidl_bytes) = read_pidl_bytes_checked(pv, RECENT_MAX_PIDL_BYTES) else { return }
+        let .Ok(name_u) = WinStorageCHost.sh_get_name_from_idlist(pidl_bytes.view_of(), SIGDN_DESKTOPABSOLUTEPARSING) else { return }
+        let path_b = units_to_le_bytes_z(trim_units_at_nul(name_u.view_of()).view_of())
+        post_recent_docs_packet(make_basic_packet(move path_b, true, move pidl_bytes, false, [], RECENT_FLAG_ADD_TO_RECENT, dw_flags, 0u32))
+    } else if u_flags == SHARD_PATHA || u_flags == SHARD_PATHW {
+        let wide: Vec<u16> = if u_flags == SHARD_PATHA {
+            let .Some(ansi) = read_cstr_bytes_checked(pv, MAX_RECENT_WCHARS) else { return }
+            let .Ok(w) = WinStorageCHost.mb_to_wide(ansi.view_of()) else { return }
+            move w
+        } else {
+            let .Ok(w) = read_wide_units_checked(pv, MAX_RECENT_WCHARS) else { return }
+            move w
+        }
+        let .Ok(pidl_bytes) = WinStorageCHost.sh_parse_display_name(wide.view_of()) else { return }
+        if pidl_bytes.len() > RECENT_MAX_PIDL_BYTES || pidl_bytes.len() < 2u64 { return }
+        let path_b = units_to_le_bytes_z(wide.view_of())
+        post_recent_docs_packet(make_basic_packet(move path_b, true, move pidl_bytes, false, [], RECENT_FLAG_ADD_TO_RECENT, dw_flags, 0u32))
+    } else if u_flags == SHARD_APPIDINFO || u_flags == SHARD_SHELLITEM {
+        let (item_raw, app_id) = if u_flags == SHARD_APPIDINFO {
+            let .Some(pair) = recent_read_appid_pair(pv) else { return }
+            pair
+        } else { (pv, 0u64) }
+        let .Ok(app_opt) = recent_read_opt_wide_bytes_z(app_id) else { return }
+        let .Ok(item) = recent_retain(mut state, item_raw, [0u64, 5u64]) else { return }
+        let .Ok(pidl_bytes) = recent_get_idlist(mut state, item) else {
+            com_call_release(mut state, item)
+            return
+        }
+        let .Ok(path_b) = recent_get_display_name(mut state, item) else {
+            com_call_release(mut state, item)
+            return
+        }
+        com_call_release(mut state, item)
+        let (has_app, app_b): (bool, Vec<u8>) = match app_opt {
+            .Some(b) => (true, move b)
+            .None => (false, [])
+        }
+        post_recent_docs_packet(make_basic_packet(move path_b, true, move pidl_bytes, has_app, move app_b, RECENT_FLAG_ADD_TO_RECENT, dw_flags, 0u32))
+    } else if u_flags == SHARD_APPIDINFOIDLIST {
+        let .Some((pidl_raw, app_id)) = recent_read_appid_pair(pv) else { return }
+        let .Ok(app_opt) = recent_read_opt_wide_bytes_z(app_id) else { return }
+        let .Some(pidl_bytes) = read_pidl_bytes_checked(pidl_raw, RECENT_MAX_PIDL_BYTES) else { return }
+        let .Ok(name_u) = WinStorageCHost.sh_get_name_from_idlist(pidl_bytes.view_of(), SIGDN_DESKTOPABSOLUTEPARSING) else { return }
+        let path_b = units_to_le_bytes_z(trim_units_at_nul(name_u.view_of()).view_of())
+        let (has_app, app_b): (bool, Vec<u8>) = match app_opt {
+            .Some(b) => (true, move b)
+            .None => (false, [])
+        }
+        post_recent_docs_packet(make_basic_packet(move path_b, true, move pidl_bytes, has_app, move app_b, RECENT_FLAG_ADD_TO_RECENT, dw_flags, 0u32))
+    } else if u_flags == SHARD_LINK || u_flags == SHARD_APPIDINFOLINK {
+        let (link_raw, app_id) = if u_flags == SHARD_APPIDINFOLINK {
+            let .Some(pair) = recent_read_appid_pair(pv) else { return }
+            pair
+        } else { (pv, 0u64) }
+        let .Ok(app_opt) = recent_read_opt_wide_bytes_z(app_id) else { return }
+        let .Ok(meta) = extract_link_metadata(mut state, link_raw) else { return }
+        let (has_app, app_b): (bool, Vec<u8>) = match app_opt {
+            .Some(b) => (true, move b)
+            .None => (false, [])
+        }
+        post_recent_docs_packet(RecentDocPacket {
+            path_bytes_z: move meta.path_bytes_z
+            has_pidl: false
+            pidl_bytes: []
+            has_proc: false
+            process_name_bytes_z: []
+            has_app_id: has_app
+            app_id_bytes_z: move app_b
+            has_args: true
+            args_bytes_z: move meta.args_bytes_z
+            has_title: true
+            title_bytes_z: move meta.title_bytes_z
+            has_desc: meta.has_desc
+            desc_bytes_z: move meta.desc_bytes_z
+            has_icon: meta.has_icon
+            icon_path_bytes_z: move meta.icon_path_bytes_z
+            icon_index: meta.icon_index
+            inner_flags: RECENT_FLAG_IS_LINK
+            dw_flags: 0u32
+            dw_origin: 0u32
+        })
+    }
+}

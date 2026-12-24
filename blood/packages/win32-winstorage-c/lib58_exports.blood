@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/lib58.rs and
+// crates/win32-rt/src/misc/windows_storage/storage_exports.rs (adapted from
+// Wine 12.0-rc2 dlls/shell32/shellpath.c and dlls/windows.storage/).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Library policy queries (`lib58.rs`: `IsLibraryPolicyEnabled`,
+/// `IsLibraryCreatedByPolicy`) and known-folder CSIDL conversion exports
+/// (`storage_exports.rs`: `SHKnownFolderFromCSIDL`, `SHKnownFolderToCSIDL`).
+namespace win32_winstorage_c
+
+priv const LIBRARIES_REG_PREFIX: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Libraries"
+priv const MAX_LIBRARY_NAME_CCH: u64 = 198u64 // 260 - 1 (NUL) - 60 (prefix) - 1 ('\\')
+
+/// `BOOL WINAPI IsLibraryPolicyEnabled(void)` (`windows.storage.dll` RVA `0x1abf0`).
+pub fn is_library_policy_enabled() -> i32 needs { WinStorageCHost } {
+    if WinStorageCHost.library_policy_enabled() { TRUE } else { FALSE }
+}
+
+/// `BOOL WINAPI IsLibraryCreatedByPolicy(LPCWSTR pszLibraryName)`
+/// (`windows.storage.dll` RVA `0x4bd9a0`).
+pub fn is_library_created_by_policy(library_name: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if is_library_policy_enabled() == FALSE { return FALSE }
+    let units = match read_wide_units_checked(library_name, MAX_LIBRARY_NAME_CCH + 1u64) {
+        .Ok(u) => move u
+        _ => return FALSE
+    }
+    if units.is_empty() || units.len() > MAX_LIBRARY_NAME_CCH { return FALSE }
+    let subkey = win32_rt_base.utf8_to_utf16_units(LIBRARIES_REG_PREFIX)
+    subkey.push(92u16) // '\\'
+    for u in units { subkey.push(u) }
+    let .Ok(hkey) = WinStorageCHost.reg_open_key_w(HKEY_CURRENT_USER, true, subkey.view_of(), KEY_QUERY_VALUE) else {
+        return FALSE
+    }
+    WinStorageCHost.reg_close_key(hkey)
+    TRUE
+}
+
+priv const CSIDL_FLAG_ALLOWED_MASK: i32 = 0xF800i32
+priv const CSIDL_BASE_MASK: i32 = 0x00FFi32
+
+@derive(Copy)
+priv struct CsidlEntry {
+    csidl: i32
+    folder_id: port_bytes.Guid
+}
+
+priv const CSIDL_TO_FOLDERID: [CsidlEntry; 53] = [
+    CsidlEntry { csidl: 0x00i32, folder_id: port_bytes.Guid { data1: 0xB4BFCC3Au32, data2: 0xDB2Cu16, data3: 0x424Cu16, data4: [0xB0u8, 0x29u8, 0x7Fu8, 0xE9u8, 0x9Au8, 0x87u8, 0xC6u8, 0x41u8] } } // CSIDL_DESKTOP -> FOLDERID_Desktop
+    CsidlEntry { csidl: 0x01i32, folder_id: port_bytes.Guid { data1: 0x4D9F7874u32, data2: 0x4E0Cu16, data3: 0x4904u16, data4: [0x96u8, 0x7Bu8, 0x40u8, 0xB0u8, 0xD2u8, 0x0Cu8, 0x3Eu8, 0x4Bu8] } } // CSIDL_INTERNET -> FOLDERID_InternetFolder
+    CsidlEntry { csidl: 0x02i32, folder_id: port_bytes.Guid { data1: 0xA77F5D77u32, data2: 0x2E2Bu16, data3: 0x44C3u16, data4: [0xA6u8, 0xA2u8, 0xABu8, 0xA6u8, 0x01u8, 0x05u8, 0x4Au8, 0x51u8] } } // CSIDL_PROGRAMS -> FOLDERID_Programs
+    CsidlEntry { csidl: 0x03i32, folder_id: port_bytes.Guid { data1: 0x82A74AEBu32, data2: 0xAEB4u16, data3: 0x465Cu16, data4: [0xA0u8, 0x14u8, 0xD0u8, 0x97u8, 0xEEu8, 0x34u8, 0x6Du8, 0x63u8] } } // CSIDL_CONTROLS -> FOLDERID_ControlPanelFolder
+    CsidlEntry { csidl: 0x04i32, folder_id: port_bytes.Guid { data1: 0x76FC4E2Du32, data2: 0xD6ADu16, data3: 0x4519u16, data4: [0xA6u8, 0x63u8, 0x37u8, 0xBDu8, 0x56u8, 0x06u8, 0x81u8, 0x85u8] } } // CSIDL_PRINTERS -> FOLDERID_PrintersFolder
+    CsidlEntry { csidl: 0x05i32, folder_id: port_bytes.Guid { data1: 0xFDD39AD0u32, data2: 0x238Fu16, data3: 0x46AFu16, data4: [0xADu8, 0xB4u8, 0x6Cu8, 0x85u8, 0x48u8, 0x03u8, 0x69u8, 0xC7u8] } } // CSIDL_PERSONAL -> FOLDERID_Documents
+    CsidlEntry { csidl: 0x06i32, folder_id: port_bytes.Guid { data1: 0x1777F761u32, data2: 0x68ADu16, data3: 0x4D8Au16, data4: [0x87u8, 0xBDu8, 0x30u8, 0xB7u8, 0x59u8, 0xFAu8, 0x33u8, 0xDDu8] } } // CSIDL_FAVORITES -> FOLDERID_Favorites
+    CsidlEntry { csidl: 0x07i32, folder_id: port_bytes.Guid { data1: 0xB97D20BBu32, data2: 0xF46Au16, data3: 0x4C97u16, data4: [0xBAu8, 0x10u8, 0x5Eu8, 0x36u8, 0x08u8, 0x43u8, 0x08u8, 0x54u8] } } // CSIDL_STARTUP -> FOLDERID_Startup
+    CsidlEntry { csidl: 0x08i32, folder_id: port_bytes.Guid { data1: 0xAE50C081u32, data2: 0xEBD2u16, data3: 0x438Au16, data4: [0x86u8, 0x55u8, 0x8Au8, 0x09u8, 0x2Eu8, 0x34u8, 0x98u8, 0x7Au8] } } // CSIDL_RECENT -> FOLDERID_Recent
+    CsidlEntry { csidl: 0x09i32, folder_id: port_bytes.Guid { data1: 0x8983036Cu32, data2: 0x27C0u16, data3: 0x404Bu16, data4: [0x8Fu8, 0x08u8, 0x10u8, 0x2Du8, 0x10u8, 0xDCu8, 0xFDu8, 0x74u8] } } // CSIDL_SENDTO -> FOLDERID_SendTo
+    CsidlEntry { csidl: 0x0ai32, folder_id: port_bytes.Guid { data1: 0xB7534046u32, data2: 0x3ECBu16, data3: 0x4C18u16, data4: [0xBEu8, 0x4Eu8, 0x64u8, 0xCDu8, 0x4Cu8, 0xB7u8, 0xD6u8, 0xACu8] } } // CSIDL_BITBUCKET -> FOLDERID_RecycleBinFolder
+    CsidlEntry { csidl: 0x0bi32, folder_id: port_bytes.Guid { data1: 0x625B53C3u32, data2: 0xAB48u16, data3: 0x4EC1u16, data4: [0xBAu8, 0x1Fu8, 0xA1u8, 0xEFu8, 0x41u8, 0x46u8, 0xFCu8, 0x19u8] } } // CSIDL_STARTMENU -> FOLDERID_StartMenu
+    CsidlEntry { csidl: 0x0di32, folder_id: port_bytes.Guid { data1: 0x4BD8D571u32, data2: 0x6D19u16, data3: 0x48D3u16, data4: [0xBEu8, 0x97u8, 0x42u8, 0x22u8, 0x20u8, 0x08u8, 0x0Eu8, 0x43u8] } } // CSIDL_MYMUSIC -> FOLDERID_Music
+    CsidlEntry { csidl: 0x0ei32, folder_id: port_bytes.Guid { data1: 0x18989B1Du32, data2: 0x99B5u16, data3: 0x455Bu16, data4: [0x84u8, 0x1Cu8, 0xABu8, 0x7Cu8, 0x74u8, 0xE4u8, 0xDDu8, 0xFCu8] } } // CSIDL_MYVIDEO -> FOLDERID_Videos
+    CsidlEntry { csidl: 0x10i32, folder_id: port_bytes.Guid { data1: 0xB4BFCC3Au32, data2: 0xDB2Cu16, data3: 0x424Cu16, data4: [0xB0u8, 0x29u8, 0x7Fu8, 0xE9u8, 0x9Au8, 0x87u8, 0xC6u8, 0x41u8] } } // CSIDL_DESKTOPDIRECTORY -> FOLDERID_Desktop
+    CsidlEntry { csidl: 0x11i32, folder_id: port_bytes.Guid { data1: 0x0AC0837Cu32, data2: 0xBBF8u16, data3: 0x452Au16, data4: [0x85u8, 0x0Du8, 0x79u8, 0xD0u8, 0x8Eu8, 0x66u8, 0x7Cu8, 0xA7u8] } } // CSIDL_DRIVES -> FOLDERID_ComputerFolder
+    CsidlEntry { csidl: 0x12i32, folder_id: port_bytes.Guid { data1: 0xD20BEEC4u32, data2: 0x5CA8u16, data3: 0x4905u16, data4: [0xAEu8, 0x3Bu8, 0xBFu8, 0x25u8, 0x1Eu8, 0xA0u8, 0x9Bu8, 0x53u8] } } // CSIDL_NETWORK -> FOLDERID_NetworkFolder
+    CsidlEntry { csidl: 0x13i32, folder_id: port_bytes.Guid { data1: 0xC5ABBF53u32, data2: 0xE17Fu16, data3: 0x4121u16, data4: [0x89u8, 0x00u8, 0x86u8, 0x62u8, 0x6Fu8, 0xC2u8, 0xC9u8, 0x73u8] } } // CSIDL_NETHOOD -> FOLDERID_NetHood
+    CsidlEntry { csidl: 0x14i32, folder_id: port_bytes.Guid { data1: 0xFD228CB7u32, data2: 0xAE11u16, data3: 0x4AE3u16, data4: [0x86u8, 0x4Cu8, 0x16u8, 0xF3u8, 0x91u8, 0x0Au8, 0xB8u8, 0xFEu8] } } // CSIDL_FONTS -> FOLDERID_Fonts
+    CsidlEntry { csidl: 0x15i32, folder_id: port_bytes.Guid { data1: 0xA63293E8u32, data2: 0x664Eu16, data3: 0x48DBu16, data4: [0xA0u8, 0x79u8, 0xDFu8, 0x75u8, 0x9Eu8, 0x05u8, 0x09u8, 0xF7u8] } } // CSIDL_TEMPLATES -> FOLDERID_Templates
+    CsidlEntry { csidl: 0x16i32, folder_id: port_bytes.Guid { data1: 0xA4115719u32, data2: 0xD62Eu16, data3: 0x491Du16, data4: [0xAAu8, 0x7Cu8, 0xE7u8, 0x4Bu8, 0x8Bu8, 0xE3u8, 0xB0u8, 0x67u8] } } // CSIDL_COMMON_STARTMENU -> FOLDERID_CommonStartMenu
+    CsidlEntry { csidl: 0x17i32, folder_id: port_bytes.Guid { data1: 0x0139D44Eu32, data2: 0x6AFEu16, data3: 0x49F2u16, data4: [0x86u8, 0x90u8, 0x3Du8, 0xAFu8, 0xCAu8, 0xE6u8, 0xFFu8, 0xB8u8] } } // CSIDL_COMMON_PROGRAMS -> FOLDERID_CommonPrograms
+    CsidlEntry { csidl: 0x18i32, folder_id: port_bytes.Guid { data1: 0x82A5EA35u32, data2: 0xD9CDu16, data3: 0x47C5u16, data4: [0x96u8, 0x29u8, 0xE1u8, 0x5Du8, 0x2Fu8, 0x71u8, 0x4Eu8, 0x6Eu8] } } // CSIDL_COMMON_STARTUP -> FOLDERID_CommonStartup
+    CsidlEntry { csidl: 0x19i32, folder_id: port_bytes.Guid { data1: 0xC4AA340Du32, data2: 0xF20Fu16, data3: 0x4863u16, data4: [0xAFu8, 0xEFu8, 0xF8u8, 0x7Eu8, 0xF2u8, 0xE6u8, 0xBAu8, 0x25u8] } } // CSIDL_COMMON_DESKTOPDIRECTORY -> FOLDERID_PublicDesktop
+    CsidlEntry { csidl: 0x1ai32, folder_id: port_bytes.Guid { data1: 0x3EB685DBu32, data2: 0x65F9u16, data3: 0x4CF6u16, data4: [0xA0u8, 0x3Au8, 0xE3u8, 0xEFu8, 0x65u8, 0x72u8, 0x9Fu8, 0x3Du8] } } // CSIDL_APPDATA -> FOLDERID_RoamingAppData
+    CsidlEntry { csidl: 0x1bi32, folder_id: port_bytes.Guid { data1: 0x9274BD8Du32, data2: 0xCFD1u16, data3: 0x41C3u16, data4: [0xB3u8, 0x5Eu8, 0xB1u8, 0x3Fu8, 0x55u8, 0xA7u8, 0x58u8, 0xF4u8] } } // CSIDL_PRINTHOOD -> FOLDERID_PrintHood
+    CsidlEntry { csidl: 0x1ci32, folder_id: port_bytes.Guid { data1: 0xF1B32785u32, data2: 0x6FBAu16, data3: 0x4FCFu16, data4: [0x9Du8, 0x55u8, 0x7Bu8, 0x8Eu8, 0x7Fu8, 0x15u8, 0x70u8, 0x91u8] } } // CSIDL_LOCAL_APPDATA -> FOLDERID_LocalAppData
+    CsidlEntry { csidl: 0x1fi32, folder_id: port_bytes.Guid { data1: 0x1777F761u32, data2: 0x68ADu16, data3: 0x4D8Au16, data4: [0x87u8, 0xBDu8, 0x30u8, 0xB7u8, 0x59u8, 0xFAu8, 0x33u8, 0xDDu8] } } // CSIDL_COMMON_FAVORITES -> FOLDERID_Favorites
+    CsidlEntry { csidl: 0x20i32, folder_id: port_bytes.Guid { data1: 0x352481E8u32, data2: 0x33BEu16, data3: 0x4251u16, data4: [0xBAu8, 0x85u8, 0x60u8, 0x07u8, 0xCAu8, 0xEDu8, 0xCFu8, 0x9Du8] } } // CSIDL_INTERNET_CACHE -> FOLDERID_InternetCache
+    CsidlEntry { csidl: 0x21i32, folder_id: port_bytes.Guid { data1: 0x2B0F765Du32, data2: 0xC0E9u16, data3: 0x4171u16, data4: [0x90u8, 0x8Eu8, 0x08u8, 0xA6u8, 0x11u8, 0xB8u8, 0x4Fu8, 0xF6u8] } } // CSIDL_COOKIES -> FOLDERID_Cookies
+    CsidlEntry { csidl: 0x22i32, folder_id: port_bytes.Guid { data1: 0xD9DC8A3Bu32, data2: 0xB784u16, data3: 0x432Eu16, data4: [0xA7u8, 0x81u8, 0x5Au8, 0x11u8, 0x30u8, 0xA7u8, 0x59u8, 0x63u8] } } // CSIDL_HISTORY -> FOLDERID_History
+    CsidlEntry { csidl: 0x23i32, folder_id: port_bytes.Guid { data1: 0x62AB5D82u32, data2: 0xFDC1u16, data3: 0x4DC3u16, data4: [0xA9u8, 0xDDu8, 0x07u8, 0x0Du8, 0x1Du8, 0x49u8, 0x5Du8, 0x97u8] } } // CSIDL_COMMON_APPDATA -> FOLDERID_ProgramData
+    CsidlEntry { csidl: 0x24i32, folder_id: port_bytes.Guid { data1: 0xF38BF404u32, data2: 0x1D43u16, data3: 0x42F2u16, data4: [0x93u8, 0x05u8, 0x67u8, 0xDEu8, 0x0Bu8, 0x28u8, 0xFCu8, 0x23u8] } } // CSIDL_WINDOWS -> FOLDERID_Windows
+    CsidlEntry { csidl: 0x25i32, folder_id: port_bytes.Guid { data1: 0x1AC14E77u32, data2: 0x02E7u16, data3: 0x4E5Du16, data4: [0xB7u8, 0x44u8, 0x2Eu8, 0xB1u8, 0xAEu8, 0x51u8, 0x98u8, 0xB7u8] } } // CSIDL_SYSTEM -> FOLDERID_System
+    CsidlEntry { csidl: 0x26i32, folder_id: port_bytes.Guid { data1: 0x905E63B6u32, data2: 0xC1BFu16, data3: 0x494Eu16, data4: [0xB2u8, 0x9Cu8, 0x65u8, 0xB7u8, 0x32u8, 0xD3u8, 0xD2u8, 0x1Au8] } } // CSIDL_PROGRAM_FILES -> FOLDERID_ProgramFiles
+    CsidlEntry { csidl: 0x27i32, folder_id: port_bytes.Guid { data1: 0x33E28130u32, data2: 0x4E1Eu16, data3: 0x4676u16, data4: [0x83u8, 0x5Au8, 0x98u8, 0x39u8, 0x5Cu8, 0x3Bu8, 0xC3u8, 0xBBu8] } } // CSIDL_MYPICTURES -> FOLDERID_Pictures
+    CsidlEntry { csidl: 0x28i32, folder_id: port_bytes.Guid { data1: 0x5E6C858Fu32, data2: 0x0E22u16, data3: 0x4760u16, data4: [0x9Au8, 0xFEu8, 0xEAu8, 0x33u8, 0x17u8, 0xB6u8, 0x71u8, 0x73u8] } } // CSIDL_PROFILE -> FOLDERID_Profile
+    CsidlEntry { csidl: 0x29i32, folder_id: port_bytes.Guid { data1: 0xD65231B0u32, data2: 0xB2F1u16, data3: 0x4857u16, data4: [0xA4u8, 0xCEu8, 0xA8u8, 0xE7u8, 0xC6u8, 0xEAu8, 0x7Du8, 0x27u8] } } // CSIDL_SYSTEMX86 -> FOLDERID_SystemX86
+    CsidlEntry { csidl: 0x2ai32, folder_id: port_bytes.Guid { data1: 0x7C5A40EFu32, data2: 0xA0FBu16, data3: 0x4BFCu16, data4: [0x87u8, 0x4Au8, 0xC0u8, 0xF2u8, 0xE0u8, 0xB9u8, 0xFAu8, 0x8Eu8] } } // CSIDL_PROGRAM_FILESX86 -> FOLDERID_ProgramFilesX86
+    CsidlEntry { csidl: 0x2bi32, folder_id: port_bytes.Guid { data1: 0xF7F1ED05u32, data2: 0x9F6Du16, data3: 0x47A2u16, data4: [0xAAu8, 0xAEu8, 0x29u8, 0xD3u8, 0x17u8, 0xC6u8, 0xF0u8, 0x66u8] } } // CSIDL_PROGRAM_FILES_COMMON -> FOLDERID_ProgramFilesCommon
+    CsidlEntry { csidl: 0x2ci32, folder_id: port_bytes.Guid { data1: 0xDE974D24u32, data2: 0xD9C6u16, data3: 0x4D3Eu16, data4: [0xBFu8, 0x91u8, 0xF4u8, 0x45u8, 0x51u8, 0x20u8, 0xB9u8, 0x17u8] } } // CSIDL_PROGRAM_FILES_COMMONX86 -> FOLDERID_ProgramFilesCommonX86
+    CsidlEntry { csidl: 0x2di32, folder_id: port_bytes.Guid { data1: 0xB94237E7u32, data2: 0x57ACu16, data3: 0x4347u16, data4: [0x91u8, 0x51u8, 0xB0u8, 0x8Cu8, 0x6Cu8, 0x32u8, 0xD1u8, 0xF7u8] } } // CSIDL_COMMON_TEMPLATES -> FOLDERID_CommonTemplates
+    CsidlEntry { csidl: 0x2ei32, folder_id: port_bytes.Guid { data1: 0xED4824AFu32, data2: 0xDCE4u16, data3: 0x45A8u16, data4: [0x81u8, 0xE2u8, 0xFCu8, 0x79u8, 0x65u8, 0x08u8, 0x36u8, 0x34u8] } } // CSIDL_COMMON_DOCUMENTS -> FOLDERID_PublicDocuments
+    CsidlEntry { csidl: 0x2fi32, folder_id: port_bytes.Guid { data1: 0xD0384E7Du32, data2: 0xBAC3u16, data3: 0x4797u16, data4: [0x8Fu8, 0x14u8, 0xCBu8, 0xA2u8, 0x29u8, 0xB3u8, 0x92u8, 0xB5u8] } } // CSIDL_COMMON_ADMINTOOLS -> FOLDERID_CommonAdminTools
+    CsidlEntry { csidl: 0x30i32, folder_id: port_bytes.Guid { data1: 0x724EF170u32, data2: 0xA42Du16, data3: 0x4FEFu16, data4: [0x9Fu8, 0x26u8, 0xB6u8, 0x0Eu8, 0x84u8, 0x6Fu8, 0xBAu8, 0x4Fu8] } } // CSIDL_ADMINTOOLS -> FOLDERID_AdminTools
+    CsidlEntry { csidl: 0x31i32, folder_id: port_bytes.Guid { data1: 0x6F0CD92Bu32, data2: 0x2E97u16, data3: 0x45D1u16, data4: [0x88u8, 0xFFu8, 0xB0u8, 0xD1u8, 0x86u8, 0xB8u8, 0xDEu8, 0xDDu8] } } // CSIDL_CONNECTIONS -> FOLDERID_ConnectionsFolder
+    CsidlEntry { csidl: 0x35i32, folder_id: port_bytes.Guid { data1: 0x3214FAB5u32, data2: 0x9757u16, data3: 0x4298u16, data4: [0xBBu8, 0x61u8, 0x92u8, 0xA9u8, 0xDEu8, 0xAAu8, 0x44u8, 0xFFu8] } } // CSIDL_COMMON_MUSIC -> FOLDERID_PublicMusic
+    CsidlEntry { csidl: 0x36i32, folder_id: port_bytes.Guid { data1: 0xB6EBFB86u32, data2: 0x6907u16, data3: 0x413Cu16, data4: [0x9Au8, 0xF7u8, 0x4Fu8, 0xC2u8, 0xABu8, 0xF0u8, 0x7Cu8, 0xC5u8] } } // CSIDL_COMMON_PICTURES -> FOLDERID_PublicPictures
+    CsidlEntry { csidl: 0x37i32, folder_id: port_bytes.Guid { data1: 0x2400183Au32, data2: 0x6185u16, data3: 0x49FBu16, data4: [0xA2u8, 0xD8u8, 0x4Au8, 0x39u8, 0x2Au8, 0x60u8, 0x2Bu8, 0xA3u8] } } // CSIDL_COMMON_VIDEO -> FOLDERID_PublicVideos
+    CsidlEntry { csidl: 0x38i32, folder_id: port_bytes.Guid { data1: 0x8AD10C31u32, data2: 0x2ADBu16, data3: 0x4296u16, data4: [0xA8u8, 0xF7u8, 0xE4u8, 0x70u8, 0x12u8, 0x32u8, 0xC9u8, 0x72u8] } } // CSIDL_RESOURCES -> FOLDERID_ResourceDir
+    CsidlEntry { csidl: 0x39i32, folder_id: port_bytes.Guid { data1: 0x2A00375Eu32, data2: 0x224Cu16, data3: 0x49DEu16, data4: [0xB8u8, 0xD1u8, 0x44u8, 0x0Du8, 0xF7u8, 0xEFu8, 0x3Du8, 0xDCu8] } } // CSIDL_RESOURCES_LOCALIZED -> FOLDERID_LocalizedResourcesDir
+    CsidlEntry { csidl: 0x3ai32, folder_id: port_bytes.Guid { data1: 0xC1BAE2D0u32, data2: 0x10DFu16, data3: 0x4334u16, data4: [0xBEu8, 0xDDu8, 0x7Au8, 0xA2u8, 0x0Bu8, 0x22u8, 0x7Au8, 0x9Du8] } } // CSIDL_COMMON_OEM_LINKS -> FOLDERID_CommonOEMLinks
+    CsidlEntry { csidl: 0x3bi32, folder_id: port_bytes.Guid { data1: 0x9E52AB10u32, data2: 0xF80Du16, data3: 0x49DFu16, data4: [0xACu8, 0xB8u8, 0x43u8, 0x30u8, 0xF5u8, 0x68u8, 0x78u8, 0x55u8] } } // CSIDL_CDBURN_AREA -> FOLDERID_CDBurning
+]
+
+/// `HRESULT WINAPI SHKnownFolderFromCSIDL(int csidl, GUID *pfid)`.
+pub fn sh_known_folder_from_csidl(state: WinStorageCState, csidl: i32, pfid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if pfid == 0u64 || !writable_guest(state, pfid, 16u64) { return E_POINTER }
+    guest_write_guid_raw(pfid, GUID_ZERO)
+    let allowed = CSIDL_FLAG_ALLOWED_MASK | CSIDL_BASE_MASK
+    if csidl < 0i32 || (csidl & (allowed ^ -1i32)) != 0i32 { return E_INVALIDARG }
+    let base = csidl & CSIDL_BASE_MASK
+    for i in 0u64..53u64 {
+        if CSIDL_TO_FOLDERID[i].csidl == base {
+            guest_write_guid_raw(pfid, CSIDL_TO_FOLDERID[i].folder_id)
+            return S_OK
+        }
+    }
+    E_INVALIDARG
+}
+
+/// `HRESULT WINAPI SHKnownFolderToCSIDL(const GUID *rfid, int *pcsidl)`.
+pub fn sh_known_folder_to_csidl(state: WinStorageCState, rfid: u64, pcsidl: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if pcsidl == 0u64 || !writable_guest(state, pcsidl, 4u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(pcsidl, 0xFFFF_FFFFu32)
+    if rfid == 0u64 || !readable_range(rfid, 16u64) { return E_INVALIDARG }
+    let folder_id = guest_read_guid_raw(rfid)
+    if folder_id == GUID_ZERO { return E_INVALIDARG }
+    for i in 0u64..53u64 {
+        if CSIDL_TO_FOLDERID[i].folder_id == folder_id {
+            port_guest_mem.GuestMemSys.wr_u32(pcsidl, CSIDL_TO_FOLDERID[i].csidl.cast_unsigned())
+            return S_OK
+        }
+    }
+    E_INVALIDARG
+}

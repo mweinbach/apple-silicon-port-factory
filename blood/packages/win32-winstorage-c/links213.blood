@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/links213.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and retail ABI).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `windows.storage.dll` ordinal `#898` (`SHCreateLinksEx`, `links213.rs`):
+/// bounded unaligned `CFSTR_SHELLIDLIST` (`CIDA`) extraction, `SHCLF_*` flag
+/// handling, COM Shell link creation, and transactional VFS staging/rollback.
+namespace win32_winstorage_c
+
+priv const CLSID_SHELL_LINK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_1401u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv const CLSID_INTERNET_SHORTCUT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFBF2_3B40u32, data2: 0xE3F0u16, data3: 0x101Bu16
+    data4: [0x84u8, 0x88u8, 0x00u8, 0xAAu8, 0x00u8, 0x3Eu8, 0x56u8, 0xF8u8]
+}
+priv const CLSID_FOLDER_SHORTCUT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0AFA_CED1u32, data2: 0xE828u16, data3: 0x11D1u16
+    data4: [0x91u8, 0x87u8, 0xB5u8, 0x32u8, 0xF1u8, 0xE9u8, 0x57u8, 0x5Du8]
+}
+priv const FOLDERID_DESKTOP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB4BF_CC3Au32, data2: 0xDB2Cu16, data3: 0x424Cu16
+    data4: [0xB0u8, 0x29u8, 0x7Fu8, 0xE9u8, 0x9Au8, 0x87u8, 0xC6u8, 0x41u8]
+}
+
+priv const SHCLF_PREFIXNAME: u32 = 0x0001u32
+priv const SHCLF_CREATEONDESKTOP: u32 = 0x0002u32
+priv const SHCLF_USETARGETDIR: u32 = 0x0004u32
+priv const SHCLF_CREATEFOLDERSHORTCUT: u32 = 0x0008u32
+priv const SHCLF_NOUNIQUE: u32 = 0x0010u32
+priv const SHCLF_NOTARGETMETADATA: u32 = 0x0020u32
+priv const SHCLF_NOLOCNAME: u32 = 0x0040u32
+priv const SHCLF_DISABLEKNOWNFOLDERTRACKING: u32 = 0x0080u32
+priv const SHCLF_USEINTERNETSHORTCUT: u32 = 0x0100u32
+priv const SHCLF_ALL_KNOWN: u32 = 0x01FFu32
+
+priv const SHGNLI_PIDL: u32 = 0x0001u32
+priv const SHGNLI_PREFIXNAME: u32 = 0x0002u32
+priv const SHGNLI_NOUNIQUE: u32 = 0x0004u32
+priv const SHGNLI_NOLNK: u32 = 0x0008u32
+priv const SHGNLI_NOLOCNAME: u32 = 0x0010u32
+priv const SHGNLI_USEURLEXT: u32 = 0x0020u32
+
+priv const SLDF_ENABLE_TARGET_METADATA: u32 = 0x0008_0000u32
+priv const SLDF_DISABLE_KNOWNFOLDER_RELATIVE_TRACKING: u32 = 0x0020_0000u32
+priv const KF_FLAG_CREATE_LINKS: u32 = 0x0000_8000u32
+
+priv const LINKS_MAX_PATH: u64 = 260u64
+priv const MAX_CIDA_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_LINKS: u64 = 4096u64
+priv const LINKS_MAX_PIDL_BYTES: u64 = 65_535u64
+priv const MAX_LINK_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_UNIQUE_ATTEMPTS: u32 = 1000u32
+
+priv struct StagedLink {
+    slot_id: u64
+    temp_id: u64
+    final_path: str
+}
+
+priv fn flush_shell_notify() needs { WinStorageCHost } {
+    let empty: [u8] = []
+    WinStorageCHost.sh_change_notify(0i32, SHCNF_FLUSH, empty, empty)
+}
+
+priv fn drop_staged_links(items: Vec<StagedLink>) needs { WinStorageCHost } {
+    for it in items {
+        WinStorageCHost.vfs_temp_drop(it.temp_id)
+        WinStorageCHost.vfs_slot_drop(it.slot_id)
+    }
+}
+
+priv fn free_pidl_list(pidls: Vec<u64>) needs { WinStorageCHost } {
+    for p in pidls { WinStorageCHost.il_free(p) }
+}
+
+priv fn rollback_installed_links(installed: Vec<(str, u64)>) needs { WinStorageCHost } {
+    let i = installed.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (_, sid) = installed[i]
+        let _ = WinStorageCHost.vfs_slot_remove(sid)
+    }
+}
+
+priv fn read_bounded_pidl_mem(base: u64, size: u64, offset: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let pos = offset
+    loop {
+        let .Some(end2) = checked_add64(pos, 2u64) else { return .Err(E_INVALIDARG) }
+        if end2 > size { return .Err(E_INVALIDARG) }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(base + pos).to_u64()
+        if cb == 0u64 {
+            let total = (pos - offset) + 2u64
+            if total > LINKS_MAX_PIDL_BYTES { return .Err(E_OUTOFMEMORY) }
+            return .Ok(guest_read_bytes(base + offset, total))
+        }
+        if cb < 2u64 { return .Err(E_INVALIDARG) }
+        let .Some(next) = checked_add64(pos, cb) else { return .Err(E_INVALIDARG) }
+        if next >= size || (next - offset) > LINKS_MAX_PIDL_BYTES { return .Err(E_INVALIDARG) }
+        pos = next
+    }
+}
+
+priv fn extract_cida_pidls(
+    mut state: WinStorageCState,
+    p_data_obj: u64,
+    medium_va: u64,
+    mut armed: bool,
+) -> Result<Vec<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if p_data_obj == 0u64 { return .Err(E_INVALIDARG) }
+    if validate_com_method(p_data_obj, 3u64) is .Err(hr) { return .Err(hr) }
+    let cf = WinStorageCHost.register_clipboard_format_w("Shell IDList Array")
+    if cf == 0u16 { return .Err(DV_E_FORMATETC) }
+
+    let fe_va = priv_alloc_zero(mut state, 32u64)
+    if fe_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    port_guest_mem.GuestMemSys.wr_u64(fe_va, cf.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(fe_va + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(fe_va + 16u64, 0xFFFF_FFFF_0000_0001u64)
+    port_guest_mem.GuestMemSys.wr_u64(fe_va + 24u64, TYMED_HGLOBAL.to_u64())
+
+    let hr = com_call_hr(mut state, p_data_obj, 3u64, [fe_va, medium_va])
+    priv_free(mut state, fe_va)
+    if hr < 0i32 { return .Err(hr) }
+    armed = true
+
+    let tymed = low_u32(port_guest_mem.GuestMemSys.rd_u64(medium_va))
+    let hglobal = port_guest_mem.GuestMemSys.rd_u64(medium_va + 8u64)
+    if tymed != TYMED_HGLOBAL || hglobal == 0u64 { return .Err(DV_E_TYMED) }
+
+    let size = WinStorageCHost.global_size(hglobal)
+    if size < 8u64 { return .Err(E_INVALIDARG) }
+    if size > MAX_CIDA_BYTES { return .Err(E_OUTOFMEMORY) }
+    let base = WinStorageCHost.global_lock(hglobal)
+    if base == 0u64 { return .Err(E_FAIL) }
+
+    let res = parse_cida_locked(base, size)
+    WinStorageCHost.global_unlock(hglobal)
+    move res
+}
+
+priv fn parse_cida_locked(base: u64, size: u64) -> Result<Vec<Vec<u8>>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if !readable_range(base, size) { return .Err(E_POINTER) }
+    let cidl = port_guest_mem.GuestMemSys.rd_u32(base).to_u64()
+    if cidl > MAX_LINKS { return .Err(E_OUTOFMEMORY) }
+    if cidl == 0u64 { return .Ok([]) }
+
+    let .Some(h_words) = checked_add64(cidl, 2u64) else { return .Err(E_INVALIDARG) }
+    let .Some(header_size) = checked_mul64(h_words, 4u64) else { return .Err(E_INVALIDARG) }
+    if header_size > size { return .Err(E_INVALIDARG) }
+
+    let parent_off = port_guest_mem.GuestMemSys.rd_u32(base + 4u64).to_u64()
+    if parent_off < header_size || parent_off >= size { return .Err(E_INVALIDARG) }
+    let parent_pidl = match read_bounded_pidl_mem(base, size, parent_off) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    let parent_prefix_len = parent_pidl.len() - 2u64
+
+    let items: Vec<Vec<u8>> = Vec.with_capacity(cidl)
+    let total_bytes: u64 = 0u64
+    for i in 0u64..cidl {
+        let child_off = port_guest_mem.GuestMemSys.rd_u32(base + 8u64 + i * 4u64).to_u64()
+        if child_off < header_size || child_off >= size { return .Err(E_INVALIDARG) }
+        let child_pidl = match read_bounded_pidl_mem(base, size, child_off) {
+            .Ok(p) => move p
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(comb_len) = checked_add64(parent_prefix_len, child_pidl.len()) else { return .Err(E_OUTOFMEMORY) }
+        if comb_len > LINKS_MAX_PIDL_BYTES { return .Err(E_OUTOFMEMORY) }
+        let .Some(nt) = checked_add64(total_bytes, comb_len) else { return .Err(E_OUTOFMEMORY) }
+        if nt > MAX_CIDA_BYTES { return .Err(E_OUTOFMEMORY) }
+        total_bytes = nt
+
+        let combined: Vec<u8> = Vec.with_capacity(comb_len)
+        for j in 0u64..parent_prefix_len { combined.push(parent_pidl[j]) }
+        for b in child_pidl { combined.push(b) }
+        items.push(move combined)
+    }
+    .Ok(move items)
+}
+
+priv fn trim_trailing_seps(s: str, include_slash: bool) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let c = s.byte(end - 1u64)
+        if c == 92u8 || (include_slash && c == 47u8) {
+            end -= 1u64
+        } else { break }
+    }
+    if end == s.len() { s.clone() } else { s[0u64..end].clone() }
+}
+
+priv fn rfind_byte(s: str, b1: u8, b2: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = s.byte(i)
+        if c == b1 || c == b2 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_contains_byte(s: str, b: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn join_dir_leaf(dir: str, leaf: str) -> str {
+    if dir.ends_with("\\") { "${dir}${leaf}" } else { "${dir}\\${leaf}" }
+}
+
+priv fn parent_dir_of_file(path: str) -> Option<str> {
+    let trimmed = trim_trailing_seps(path, true)
+    let .Some(pos) = rfind_byte(trimmed, 92u8, 47u8) else { return .None }
+    if pos == 0u64 { return .None }
+    let parent = trimmed[0u64..pos].clone()
+    if parent.len() == 2u64 && parent.byte(1u64) == 58u8 {
+        .Some("${parent}\\")
+    } else {
+        .Some(move parent)
+    }
+}
+
+priv fn split_dir_leaf(path: str) -> Option<(str, str)> {
+    let .Some(pos) = rfind_byte(path, 92u8, 92u8) else { return .None }
+    if pos + 1u64 >= path.len() { return .None }
+    let dir = path[0u64..pos].clone()
+    let leaf = path[(pos + 1u64)..path.len()].clone()
+    let norm_dir = if dir.len() == 2u64 && dir.byte(1u64) == 58u8 { "${dir}\\" } else { move dir }
+    .Some((move norm_dir, move leaf))
+}
+
+priv fn same_win_dir(a: str, b: str) -> bool needs { WinStorageCHost } {
+    let .Some(na) = WinStorageCHost.path_absolute(a) else { return false }
+    let .Some(nb) = WinStorageCHost.path_absolute(b) else { return false }
+    ascii_eq_ci(trim_trailing_seps(na, false), trim_trailing_seps(nb, false))
+}
+
+priv fn resolve_dest_dir(dir_input: str, eff_flags: u32) -> Result<str, i32> needs { WinStorageCHost } {
+    let raw_dir: str = if (eff_flags & SHCLF_USETARGETDIR) == 0u32 {
+        let u = match WinStorageCHost.sh_get_known_folder_path(FOLDERID_DESKTOP, KF_FLAG_CREATE_LINKS) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        let trimmed = trim_units_at_nul(u.view_of())
+        if trimmed.len() >= LINKS_MAX_PATH { return .Err(STRSAFE_E_INSUFFICIENT_BUFFER) }
+        match decode_utf16_strict(trimmed.view_of()) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        if dir_input.is_empty() { return .Err(E_FAIL) }
+        dir_input.clone()
+    }
+
+    if raw_dir.is_empty() || str_contains_byte(raw_dir, 37u8) || raw_dir.starts_with("\\\\") || WinStorageCHost.path_is_unc(raw_dir) {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_NAME))
+    }
+    let .Some(abs) = WinStorageCHost.path_absolute(raw_dir) else {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_NAME))
+    }
+    let norm = if abs.len() > 3u64 { trim_trailing_seps(abs, false) } else { move abs }
+    if norm.len() < 3u64 || norm.byte(1u64) != 58u8 || norm.byte(2u64) != 92u8 {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_NAME))
+    }
+    let rest = norm[2u64..norm.len()].clone()
+    if str_contains_byte(rest, 58u8) || str_contains_byte(rest, 63u8) || str_contains_byte(rest, 42u8) {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_NAME))
+    }
+    if win32_rt_base.utf16_code_unit_len(norm) >= LINKS_MAX_PATH {
+        return .Err(STRSAFE_E_INSUFFICIENT_BUFFER)
+    }
+    let rc = WinStorageCHost.checked_host_dir_status(norm)
+    if rc != ERROR_SUCCESS {
+        return .Err(hresult_from_win32_strict(rc))
+    }
+    .Ok(move norm)
+}
+
+priv fn reserve_unique_dest_slot(
+    dest_dir: str,
+    initial_candidate: str,
+    no_unique: bool,
+    mut planned: Set<str>,
+) -> Result<(str, u64), i32> needs { WinStorageCHost } {
+    let .Some(initial_abs) = WinStorageCHost.path_absolute(initial_candidate) else {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_NAME))
+    }
+    let .Some((cand_dir, cand_leaf)) = split_dir_leaf(initial_abs) else {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_NAME))
+    }
+    if !same_win_dir(cand_dir, dest_dir) {
+        return .Err(hresult_from_win32_strict(ERROR_ACCESS_DENIED))
+    }
+    let first_path = join_dir_leaf(dest_dir, cand_leaf)
+    if win32_rt_base.utf16_code_unit_len(first_path) >= LINKS_MAX_PATH {
+        return .Err(hresult_from_win32_strict(ERROR_FILENAME_EXCED_RANGE))
+    }
+    let first_key = ascii_lower_str(first_path)
+    if !planned.contains(first_key) {
+        let (sid, exists) = match WinStorageCHost.vfs_slot_open_dest(first_path) {
+            .Ok(pair) => pair
+            .Err(rc) => return .Err(hresult_from_win32_strict(rc))
+        }
+        if !exists {
+            let _ = planned.insert(move first_key)
+            return .Ok((move first_path, sid))
+        }
+        WinStorageCHost.vfs_slot_drop(sid)
+    }
+    if no_unique { return .Err(hresult_from_win32_strict(ERROR_ALREADY_EXISTS)) }
+
+    let (stem, ext) = match rfind_byte(cand_leaf, 46u8, 46u8) {
+        .Some(pos) => if pos > 0u64 {
+            (cand_leaf[0u64..pos].clone(), cand_leaf[pos..cand_leaf.len()].clone())
+        } else { (cand_leaf.clone(), "") }
+        .None => (cand_leaf.clone(), "")
+    }
+    for n in 2u32..=MAX_UNIQUE_ATTEMPTS {
+        let leaf = "${stem} (${n})${ext}"
+        let cand = join_dir_leaf(dest_dir, leaf)
+        if win32_rt_base.utf16_code_unit_len(cand) >= LINKS_MAX_PATH {
+            return .Err(hresult_from_win32_strict(ERROR_FILENAME_EXCED_RANGE))
+        }
+        let key = ascii_lower_str(cand)
+        if planned.contains(key) { continue }
+        let (sid, exists) = match WinStorageCHost.vfs_slot_open_dest(cand) {
+            .Ok(pair) => pair
+            .Err(rc) => return .Err(hresult_from_win32_strict(rc))
+        }
+        if !exists {
+            let _ = planned.insert(move key)
+            return .Ok((move cand, sid))
+        }
+        WinStorageCHost.vfs_slot_drop(sid)
+    }
+    .Err(hresult_from_win32_strict(ERROR_ALREADY_EXISTS))
+}
+
+priv fn pick_stage_path(
+    mut state: WinStorageCState,
+    dest_dir: str,
+    ext: str,
+    planned: Set<str>,
+) -> Result<str, i32> needs { WinStorageCHost } {
+    let pid = (WinStorageCHost.current_pid() & 0xFFFFu32).to_u64()
+    for _ in 0u64..256u64 {
+        let seq = state_next_stage_serial(mut state) & 0xFFFF_FFFFu64
+        let stem: str = "~s"
+        std.text.push_hex_u64(mut stem, pid, 1u64)
+        stem.push("_")
+        std.text.push_hex_u64(mut stem, seq, 1u64)
+        let full = join_dir_leaf(dest_dir, "${stem}${ext}")
+        if win32_rt_base.utf16_code_unit_len(full) >= LINKS_MAX_PATH {
+            return .Err(hresult_from_win32_strict(ERROR_FILENAME_EXCED_RANGE))
+        }
+        if planned.contains(ascii_lower_str(full)) { continue }
+        let (sid, exists) = match WinStorageCHost.vfs_slot_open_dest(full) {
+            .Ok(pair) => pair
+            .Err(rc) => return .Err(hresult_from_win32_strict(rc))
+        }
+        WinStorageCHost.vfs_slot_drop(sid)
+        if !exists { return .Ok(move full) }
+    }
+    .Err(hresult_from_win32_strict(ERROR_FILE_EXISTS))
+}
+
+priv fn set_link_flags(mut state: WinStorageCState, psl: u64, flags: u32, mask: u32) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost
+} {
+    if mask == 0u32 { return }
+    let .Ok(dl_raw) = com_call_qi(mut state, psl, IID_ISHELL_LINK_DATA_LIST) else { return }
+    let .Ok(dl) = com_adopt_checked(mut state, dl_raw, [], E_NOINTERFACE) else { return }
+    let sc = priv_alloc_zero(mut state, 4u64)
+    if sc != 0u64 {
+        if com_call_hr(mut state, dl, 6u64, [sc]) >= 0i32 {
+            let old = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let updated = (old & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+            let _ = com_call_hr(mut state, dl, 7u64, [updated.to_u64()])
+        }
+        priv_free(mut state, sc)
+    }
+    com_call_release(mut state, dl)
+}
+
+priv fn compute_gnli_flags(item_flags: u32) -> u32 {
+    let gnli = SHGNLI_PIDL | if (item_flags & SHCLF_PREFIXNAME) != 0u32 { SHGNLI_PREFIXNAME } else { 0u32 }
+    if (item_flags & SHCLF_CREATEFOLDERSHORTCUT) != 0u32 { gnli = gnli | SHGNLI_NOLNK }
+    if (item_flags & SHCLF_USEINTERNETSHORTCUT) != 0u32 {
+        gnli = (gnli & ((SHGNLI_PREFIXNAME | SHGNLI_NOLNK) ^ 0xFFFF_FFFFu32)) | SHGNLI_USEURLEXT
+    }
+    if (item_flags & SHCLF_NOUNIQUE) != 0u32 { gnli = gnli | SHGNLI_NOUNIQUE }
+    if (item_flags & SHCLF_NOLOCNAME) != 0u32 { gnli = gnli | SHGNLI_NOLOCNAME }
+    gnli
+}
+
+priv fn stage_link_for_pidl(
+    mut state: WinStorageCState,
+    abs_pidl: [u8],
+    dest_dir: str,
+    eff_flags: u32,
+    mut planned: Set<str>,
+) -> Result<StagedLink, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    let .Some(target_u_raw) = WinStorageCHost.sh_get_path_from_idlist(abs_pidl) else { return .Err(E_INVALIDARG) }
+    let target_u = trim_units_at_nul(target_u_raw.view_of())
+    if target_u.is_empty() || target_u.len() >= LINKS_MAX_PATH { return .Err(E_INVALIDARG) }
+    let target_path = match decode_utf16_strict(target_u.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    let attrs = match WinStorageCHost.get_file_attributes(target_u.view_of()) {
+        .Ok(a) => a
+        .Err(rc) => return .Err(if rc == 0u32 { E_FAIL } else { hresult_from_win32_strict(rc) })
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    let item_flags = if is_dir { eff_flags } else { eff_flags & (SHCLF_CREATEFOLDERSHORTCUT ^ 0xFFFF_FFFFu32) }
+    let gnli = compute_gnli_flags(item_flags)
+    let dest_dir_u = win32_rt_base.utf8_to_utf16_units(dest_dir)
+    let (cand_u_raw, must_copy) = match WinStorageCHost.sh_get_new_link_info(abs_pidl, dest_dir_u.view_of(), gnli) {
+        .Ok(pair) => move pair
+        .Err(rc) => return .Err(if rc == 0u32 { E_FAIL } else { hresult_from_win32_strict(rc) })
+    }
+    let cand_u = trim_units_at_nul(cand_u_raw.view_of())
+    if cand_u.len() >= LINKS_MAX_PATH { return .Err(hresult_from_win32_strict(ERROR_FILENAME_EXCED_RANGE)) }
+    let initial_cand = match decode_utf16_strict(cand_u.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    let (final_path, dest_slot) = match reserve_unique_dest_slot(dest_dir, initial_cand, (item_flags & SHCLF_NOUNIQUE) != 0u32, mut planned) {
+        .Ok(pair) => move pair
+        .Err(hr) => return .Err(hr)
+    }
+
+    if must_copy {
+        let bytes = match WinStorageCHost.vfs_slot_read_source(target_path, MAX_LINK_BYTES) {
+            .Ok(b) => move b
+            .Err(rc) => {
+                WinStorageCHost.vfs_slot_drop(dest_slot)
+                return .Err(hresult_from_win32_strict(rc))
+            }
+        }
+        let temp_id = match WinStorageCHost.vfs_slot_write_temp(dest_slot, "slx", bytes.view_of()) {
+            .Ok(t) => t
+            .Err(rc) => {
+                WinStorageCHost.vfs_slot_drop(dest_slot)
+                return .Err(hresult_from_win32_strict(rc))
+            }
+        }
+        return .Ok(StagedLink { slot_id: dest_slot, temp_id, final_path: move final_path })
+    }
+
+    let use_folder = (item_flags & SHCLF_CREATEFOLDERSHORTCUT) != 0u32
+    let use_inet = !use_folder && (item_flags & SHCLF_USEINTERNETSHORTCUT) != 0u32
+    let clsid = if use_folder { CLSID_FOLDER_SHORTCUT } else if use_inet { CLSID_INTERNET_SHORTCUT } else { CLSID_SHELL_LINK }
+    let raw_psl = match WinStorageCHost.sh_co_create_instance(clsid, IID_ISHELL_LINK_W) {
+        .Ok(p) => p
+        .Err(hr) => {
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hr)
+        }
+    }
+    let psl = match com_adopt_checked(mut state, raw_psl, [], E_NOINTERFACE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hr)
+        }
+    }
+
+    if (item_flags & SHCLF_NOTARGETMETADATA) == 0u32 {
+        set_link_flags(mut state, psl, SLDF_ENABLE_TARGET_METADATA, SLDF_ENABLE_TARGET_METADATA)
+    }
+
+    let bind_va = if use_inet {
+        priv_write_wide_z(mut state, target_u.view_of())
+    } else {
+        priv_write_bytes(mut state, abs_pidl)
+    }
+    if bind_va == 0u64 {
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_bind = com_call_hr(mut state, psl, if use_inet { 20u64 } else { 5u64 }, [bind_va])
+    priv_free(mut state, bind_va)
+    if hr_bind < 0i32 {
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(hr_bind)
+    }
+
+    if !is_dir {
+        if parent_dir_of_file(target_path) is .Some(pdir) {
+            if validate_com_method(psl, 9u64).is_ok() {
+                let pdir_va = priv_write_wide_z(mut state, win32_rt_base.utf8_to_utf16_units(pdir).view_of())
+                if pdir_va != 0u64 {
+                    let _ = com_call_hr(mut state, psl, 9u64, [pdir_va])
+                    priv_free(mut state, pdir_va)
+                }
+            }
+        }
+    }
+
+    let ppf_raw = match com_call_qi(mut state, psl, IID_IPERSIST_FILE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_call_release(mut state, psl)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hr)
+        }
+    }
+    let ppf = match com_adopt_checked(mut state, ppf_raw, [], E_NOINTERFACE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_call_release(mut state, psl)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hr)
+        }
+    }
+
+    if (item_flags & SHCLF_DISABLEKNOWNFOLDERTRACKING) != 0u32 {
+        set_link_flags(mut state, psl, SLDF_DISABLE_KNOWNFOLDER_RELATIVE_TRACKING, SLDF_DISABLE_KNOWNFOLDER_RELATIVE_TRACKING)
+    }
+
+    let ext = if use_folder { "" } else if use_inet { ".url" } else { ".lnk" }
+    let stage_path = match pick_stage_path(mut state, dest_dir, ext, planned) {
+        .Ok(s) => move s
+        .Err(hr) => {
+            com_call_release(mut state, ppf)
+            com_call_release(mut state, psl)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hr)
+        }
+    }
+    let stage_va = priv_write_wide_z(mut state, win32_rt_base.utf8_to_utf16_units(stage_path).view_of())
+    if stage_va == 0u64 {
+        com_call_release(mut state, ppf)
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let cap_id = match WinStorageCHost.vfs_slot_capture_begin(stage_path) {
+        .Ok(c) => c
+        .Err(rc) => {
+            priv_free(mut state, stage_va)
+            com_call_release(mut state, ppf)
+            com_call_release(mut state, psl)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hresult_from_win32_strict(rc))
+        }
+    }
+    let hr_save = com_call_hr(mut state, ppf, 6u64, [stage_va, TRUE.to_u64()])
+    priv_free(mut state, stage_va)
+    let saved_res = WinStorageCHost.vfs_slot_capture_end(cap_id)
+    if hr_save < 0i32 {
+        if saved_res is .Ok(ss) { let _ = WinStorageCHost.vfs_slot_remove(ss) }
+        com_call_release(mut state, ppf)
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(hr_save)
+    }
+    let stage_slot = match saved_res {
+        .Ok(ss) => ss
+        .Err(rc) => {
+            com_call_release(mut state, ppf)
+            com_call_release(mut state, psl)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hresult_from_win32_strict(rc))
+        }
+    }
+
+    let cur_out_va = priv_alloc_zero(mut state, 8u64)
+    if cur_out_va == 0u64 {
+        let _ = WinStorageCHost.vfs_slot_remove(stage_slot)
+        com_call_release(mut state, ppf)
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_cur = com_call_hr(mut state, ppf, 8u64, [cur_out_va])
+    let cur_ptr = port_guest_mem.GuestMemSys.rd_u64(cur_out_va)
+    priv_free(mut state, cur_out_va)
+    let denied = hresult_from_win32_strict(ERROR_ACCESS_DENIED)
+    if hr_cur < 0i32 {
+        let _ = WinStorageCHost.vfs_slot_remove(stage_slot)
+        com_call_release(mut state, ppf)
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(hr_cur)
+    }
+    let .Some(ext_bytes) = WinStorageCHost.co_task_mem_extent(cur_ptr) else {
+        let _ = WinStorageCHost.vfs_slot_remove(stage_slot)
+        com_call_release(mut state, ppf)
+        com_call_release(mut state, psl)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(denied)
+    }
+    let half = ext_bytes / 2u64
+    let limit = if LINKS_MAX_PATH < half { LINKS_MAX_PATH } else { half }
+    let cur_ok = false
+    if read_wide_units_checked(cur_ptr, limit) is .Ok(cu) {
+        if !cu.is_empty() && cu.len() < limit {
+            if decode_utf16_strict(cu.view_of()) is .Ok(cs) {
+                cur_ok = hr_cur == S_OK && ascii_eq_ci(cs, stage_path)
+            }
+        }
+    }
+    task_free(mut state, cur_ptr)
+    com_call_release(mut state, ppf)
+    com_call_release(mut state, psl)
+    if !cur_ok {
+        let _ = WinStorageCHost.vfs_slot_remove(stage_slot)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(denied)
+    }
+
+    let link_bytes = match WinStorageCHost.vfs_slot_read_pinned(stage_slot, MAX_LINK_BYTES) {
+        .Ok(b) => move b
+        .Err(rc) => {
+            let _ = WinStorageCHost.vfs_slot_remove(stage_slot)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hresult_from_win32_strict(rc))
+        }
+    }
+    let temp_id = match WinStorageCHost.vfs_slot_write_temp(dest_slot, "slx", link_bytes.view_of()) {
+        .Ok(t) => t
+        .Err(rc) => {
+            let _ = WinStorageCHost.vfs_slot_remove(stage_slot)
+            WinStorageCHost.vfs_slot_drop(dest_slot)
+            return .Err(hresult_from_win32_strict(rc))
+        }
+    }
+    let rem_rc = WinStorageCHost.vfs_slot_remove(stage_slot)
+    if rem_rc != ERROR_SUCCESS {
+        WinStorageCHost.vfs_temp_drop(temp_id)
+        WinStorageCHost.vfs_slot_drop(dest_slot)
+        return .Err(hresult_from_win32_strict(rem_rc))
+    }
+    .Ok(StagedLink { slot_id: dest_slot, temp_id, final_path: move final_path })
+}
+
+/// `windows.storage.dll` ordinal `#898` (`SHCreateLinksEx`, RVA `0x581580`).
+pub fn sh_create_links_ex(
+    mut state: WinStorageCState,
+    _hwnd: u64,
+    _punk_site: u64,
+    psz_dir: u64,
+    p_data_obj: u64,
+    f_flags: u32,
+    ppidl: u64,
+    c_links: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    if (f_flags & (SHCLF_ALL_KNOWN ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+
+    let c_links_u = c_links.to_u64()
+    if ppidl != 0u64 && c_links_u > 0u64 {
+        if c_links_u > MAX_LINKS { return E_INVALIDARG }
+        if !writable_guest(state, ppidl, c_links_u * 8u64) { return E_POINTER }
+    }
+
+    let dir_str: str = if psz_dir == 0u64 {
+        ""
+    } else {
+        match read_wide_units_checked(psz_dir, LINKS_MAX_PATH) {
+            .Ok(units) => if units.len() < LINKS_MAX_PATH {
+                match decode_utf16_strict(units.view_of()) {
+                    .Ok(s) => move s
+                    .Err(hr) => return hr
+                }
+            } else { return STRSAFE_E_INSUFFICIENT_BUFFER }
+            .TooLong => return STRSAFE_E_INSUFFICIENT_BUFFER
+            .NoAccess => return E_POINTER
+            .Invalid => return E_POINTER
+        }
+    }
+
+    let med_va = priv_alloc_zero(mut state, 24u64)
+    if med_va == 0u64 { return E_OUTOFMEMORY }
+    let armed = false
+    let pidls = match extract_cida_pidls(mut state, p_data_obj, med_va, mut armed) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            if armed { release_stg_medium_guarded(mut state, med_va) }
+            priv_free(mut state, med_va)
+            flush_shell_notify()
+            return hr
+        }
+    }
+
+    if ppidl != 0u64 {
+        if pidls.len() != c_links_u {
+            if armed { release_stg_medium_guarded(mut state, med_va) }
+            priv_free(mut state, med_va)
+            flush_shell_notify()
+            return E_INVALIDARG
+        }
+        if c_links_u > 0u64 {
+            if !writable_guest(state, ppidl, c_links_u * 8u64) {
+                if armed { release_stg_medium_guarded(mut state, med_va) }
+                priv_free(mut state, med_va)
+                flush_shell_notify()
+                return E_POINTER
+            }
+            for i in 0u64..c_links_u {
+                port_guest_mem.GuestMemSys.wr_u64(ppidl + i * 8u64, 0u64)
+            }
+        }
+    }
+
+    if pidls.is_empty() {
+        if armed { release_stg_medium_guarded(mut state, med_va) }
+        priv_free(mut state, med_va)
+        flush_shell_notify()
+        return S_OK
+    }
+
+    let eff_flags = if (f_flags & SHCLF_CREATEONDESKTOP) == 0u32 { f_flags | SHCLF_USETARGETDIR } else { f_flags }
+    let dest_dir = match resolve_dest_dir(dir_str, eff_flags) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            if armed { release_stg_medium_guarded(mut state, med_va) }
+            priv_free(mut state, med_va)
+            flush_shell_notify()
+            return hr
+        }
+    }
+
+    let planned: Set<str> = Set.new()
+    let staged: Vec<StagedLink> = Vec.with_capacity(pidls.len())
+    for abs_pidl in pidls {
+        match stage_link_for_pidl(mut state, abs_pidl.view_of(), dest_dir, eff_flags, mut planned) {
+            .Ok(item) => staged.push(move item)
+            .Err(hr) => {
+                drop_staged_links(staged)
+                if armed { release_stg_medium_guarded(mut state, med_va) }
+                priv_free(mut state, med_va)
+                flush_shell_notify()
+                return hr
+            }
+        }
+    }
+
+    let out_pidls: Vec<u64> = []
+    if ppidl != 0u64 {
+        for item in staged {
+            let fw = win32_rt_base.utf8_to_utf16_units(item.final_path)
+            let pidl = WinStorageCHost.sh_simple_idlist_from_path(fw.view_of())
+            if pidl == 0u64 {
+                free_pidl_list(out_pidls)
+                drop_staged_links(staged)
+                if armed { release_stg_medium_guarded(mut state, med_va) }
+                priv_free(mut state, med_va)
+                flush_shell_notify()
+                return E_OUTOFMEMORY
+            }
+            out_pidls.push(pidl)
+        }
+        if c_links_u > 0u64 && !writable_guest(state, ppidl, c_links_u * 8u64) {
+            free_pidl_list(out_pidls)
+            drop_staged_links(staged)
+            if armed { release_stg_medium_guarded(mut state, med_va) }
+            priv_free(mut state, med_va)
+            flush_shell_notify()
+            return E_POINTER
+        }
+    }
+
+    let installed: Vec<(str, u64)> = Vec.with_capacity(staged.len())
+    let n_staged = staged.len()
+    let install_err: Option<u32> = .None
+    for i in 0u64..n_staged {
+        if install_err.is_some() {
+            WinStorageCHost.vfs_temp_drop(staged[i].temp_id)
+            WinStorageCHost.vfs_slot_drop(staged[i].slot_id)
+            continue
+        }
+        match WinStorageCHost.vfs_slot_install_new(staged[i].slot_id, staged[i].temp_id) {
+            .Ok(pinned) => installed.push((staged[i].final_path.clone(), pinned))
+            .Err(rc) => { install_err = .Some(rc) }
+        }
+    }
+    if install_err is .Some(rc) {
+        rollback_installed_links(installed)
+        free_pidl_list(out_pidls)
+        if armed { release_stg_medium_guarded(mut state, med_va) }
+        priv_free(mut state, med_va)
+        flush_shell_notify()
+        return hresult_from_win32_strict(rc)
+    }
+
+    if ppidl != 0u64 {
+        if c_links_u > 0u64 && !writable_guest(state, ppidl, c_links_u * 8u64) {
+            rollback_installed_links(installed)
+            free_pidl_list(out_pidls)
+            if armed { release_stg_medium_guarded(mut state, med_va) }
+            priv_free(mut state, med_va)
+            flush_shell_notify()
+            return E_POINTER
+        }
+        for i in 0u64..out_pidls.len() {
+            port_guest_mem.GuestMemSys.wr_u64(ppidl + i * 8u64, out_pidls[i])
+        }
+    }
+
+    let empty: [u8] = []
+    for (p, pin) in installed {
+        WinStorageCHost.vfs_slot_drop(pin)
+        let pb = units_to_le_bytes_z(win32_rt_base.utf8_to_utf16_units(p).view_of())
+        WinStorageCHost.sh_change_notify(SHCNE_CREATE, SHCNF_PATHW, pb.view_of(), empty)
+        WinStorageCHost.sh_change_notify(SHCNE_UPDATEITEM, SHCNF_PATHW, pb.view_of(), empty)
+    }
+    if armed { release_stg_medium_guarded(mut state, med_va) }
+    priv_free(mut state, med_va)
+    flush_shell_notify()
+    S_OK
+}
