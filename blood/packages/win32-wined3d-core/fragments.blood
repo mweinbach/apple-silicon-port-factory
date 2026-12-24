@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/fragments.rs
+// (numeric state IDs and descriptor layouts follow Wine 12
+// include/wine/wined3d.h; LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Single-sample CPU render-target fragment stage (alpha test, depth/stencil
+/// test, specular, fog, blending, and write mask). Exposed as a `pub` helper
+/// for sibling `win32-wined3d-ext`'s fixed-function draw path (`0` exports).
+namespace win32_wined3d_core
+
+priv fn cmp_u128(func: u32, lhs: port_guest_mem.U128, rhs: port_guest_mem.U128) -> bool {
+    let lt = lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo)
+    let eq = lhs.hi == rhs.hi && lhs.lo == rhs.lo
+    match func {
+        2u32 => lt
+        3u32 => eq
+        4u32 => lt || eq
+        5u32 => !lt && !eq
+        6u32 => !eq
+        7u32 => !lt
+        8u32 => true
+        _ => false
+    }
+}
+
+priv fn cmp_f32(func: u32, lhs: f32, rhs: f32) -> bool {
+    match func {
+        2u32 => lhs < rhs
+        3u32 => lhs == rhs
+        4u32 => lhs <= rhs
+        5u32 => lhs > rhs
+        6u32 => lhs != rhs
+        7u32 => lhs >= rhs
+        8u32 => true
+        _ => false
+    }
+}
+
+@derive(Default, Eq)
+priv struct FragPlane {
+    view: ViewInfo = ViewInfo {}
+    area: Region = Region {}
+    pixels: SnapshotSub = SnapshotSub {}
+}
+
+priv fn frag_plane_open(mut st: Wined3dCoreState, view: ViewInfo) -> Result<FragPlane, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let ok = false
+    let z = 0u32
+    if st.resources.get_view(view.resource) is .Some(r) {
+        let si = view.sub.to_u64()
+        if si < r.subs.len() {
+            let sub = r.subs[si]
+            let vbytes = if format_layout(view.format) is .Some(fl) { fl.bytes } else { 0u32 }
+            if r.desc.kind != 1u32
+                && !r.layout.planar
+                && r.layout.bw == 1u32
+                && view.desc[5u64] == 1u32
+                && !sub_busy(sub)
+                && sub_available(st, sub.storage, sub.offset, sub.size, true)
+                && r.layout.bytes == vbytes
+            {
+                z = if r.desc.kind == 4u32 { view.desc[4u64] } else { 0u32 }
+                ok = true
+            }
+        }
+    }
+    if !ok { return .Err(D3DERR_INVALIDCALL) }
+    let area = Region { left: 0u32, top: 0u32, right: view.width, bottom: view.height, front: z, back: z + 1u32 }
+    let pixels = match capture_region(mut st, view.resource, view.sub, area) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(FragPlane { view, area, pixels })
+}
+
+priv struct FragDepth {
+    plane: FragPlane
+    state: [u32; 14]
+    reference: u32
+    bytes: u64
+    depth_mask: port_guest_mem.U128
+    depth_scale: f64
+    stencil_mask: u32
+    shift: u32
+    is_float: bool
+}
+
+pub struct Fragments {
+    priv target: FragPlane
+    priv codec: ColorCodec
+    priv has_depth: bool
+    priv depth: FragDepth
+    priv blend: [u32; 8]
+    priv write_mask: port_guest_mem.U128
+    priv factor: [f32; 4]
+    priv has_alpha: bool
+    priv alpha_func: u32
+    priv alpha_ref: u32
+    priv specular: bool
+    priv has_fog: bool
+    priv fog: [f32; 4]
+    pub bounds: Rect
+    pub vp: [f32; 6]
+    pub raster: [u32; 9]
+    pub flat: bool
+    pub stats: Statistics
+}
+
+priv fn dummy_depth() -> FragDepth {
+    FragDepth {
+        plane: FragPlane {}
+        state: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        reference: 0u32
+        bytes: 0u64
+        depth_mask: u128_zero()
+        depth_scale: 0.0f64
+        stencil_mask: 0u32
+        shift: 0u32
+        is_float: false
+    }
+}
+
+pub fn fragments_new(mut st: Wined3dCoreState, p: Pipeline) -> Result<Fragments, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(tb) = p.bindings.get_view(slot_target(0u32)) else { return .Err(D3DERR_INVALIDCALL) }
+    if !tb.has_view { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(codec) = ColorCodec.new(tb.view.format) else { return .Err(D3DERR_NOTAVAILABLE) }
+    let target = match frag_plane_open(mut st, tb.view) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let raster: [u32; 9] = [3u32, 3u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32]
+    if fixed_get_desc(st, OBJ_RASTERIZER, bindings_handle(p.bindings, slot_rasterizer())) is .Some(rd) {
+        for i in 0u64..9u64 { raster[i] = rd[i] }
+    }
+    if !in_range(raster[0u64], 1u32, 3u32)
+        || !in_range(raster[1u64], 1u32, 3u32)
+        || raster[8u64] != 0u32
+        || std.f32.from_bits(raster[3u64]) != 0.0f32
+        || std.f32.from_bits(raster[4u64]) != 0.0f32
+        || std.f32.from_bits(raster[5u64]) != 0.0f32
+    {
+        storage_release(mut st, target.pixels.storage)
+        return .Err(D3DERR_NOTAVAILABLE)
+    }
+    let bounds = sub_rect(target.pixels.dims)
+    let vp = if p.viewports.is_empty() {
+        [0.0f32, 0.0f32, bounds.right.to_f32(), bounds.bottom.to_f32(), 0.0f32, 1.0f32]
+    } else {
+        p.viewports[0u64]
+    }
+    for i in 0u64..6u64 {
+        if !std.f32.is_finite(vp[i]) || f32_abs(vp[i]) > 65536.0f32 {
+            storage_release(mut st, target.pixels.storage)
+            return .Err(D3DERR_INVALIDCALL)
+        }
+    }
+    if vp[2u64] <= 0.0f32 || vp[3u64] <= 0.0f32 {
+        storage_release(mut st, target.pixels.storage)
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    let area = Rect {
+        left: f32_to_i32_sat(std.f32.ceil(vp[0u64]))
+        top: f32_to_i32_sat(std.f32.ceil(vp[1u64]))
+        right: f32_to_i32_sat(std.f32.ceil(vp[0u64] + vp[2u64]))
+        bottom: f32_to_i32_sat(std.f32.ceil(vp[1u64] + vp[3u64]))
+    }
+    bounds = rect_intersect(bounds, area) ?? Rect {}
+    if raster[7u64] != 0u32 {
+        bounds = if p.scissors.is_empty() { Rect {} } else { rect_intersect(bounds, p.scissors[0u64]) ?? Rect {} }
+    }
+    if (p.mask & 1u32) == 0u32 { bounds = Rect {} }
+    let dstate: [u32; 14] = [1u32, 1u32, 2u32, 0u32, 255u32, 255u32, 1u32, 1u32, 1u32, 8u32, 1u32, 1u32, 1u32, 8u32]
+    if fixed_get_desc(st, OBJ_DEPTH_STENCIL, bindings_handle(p.bindings, slot_depth_stencil())) is .Some(dd) {
+        for i in 0u64..14u64 { dstate[i] = dd[i] }
+    }
+    let has_depth = false
+    let depth = dummy_depth()
+    if p.bindings.get_view(slot_depth_view()) is .Some(db) && db.has_view {
+        let dv = db.view
+        if dv.width < target.view.width || dv.height < target.view.height || dv.resource == target.view.resource {
+            storage_release(mut st, target.pixels.storage)
+            return .Err(D3DERR_INVALIDCALL)
+        }
+        let dl = match depth_layout(dv.format) {
+            .Ok(v) => v
+            .Err(e) => {
+                storage_release(mut st, target.pixels.storage)
+                return .Err(e)
+            }
+        }
+        if dstate[0u64] > 1u32 {
+            storage_release(mut st, target.pixels.storage)
+            return .Err(D3DERR_NOTAVAILABLE)
+        }
+        if (dv.desc[1u64] & 0x20u32) != 0u32 { dstate[1u64] = 0u32 }
+        if (dv.desc[1u64] & 0x40u32) != 0u32 { dstate[5u64] = 0u32 }
+        if dl.stencil_bits == 0u32 { dstate[3u64] = 0u32 }
+        let .Some(dfl) = format_layout(dv.format) else {
+            storage_release(mut st, target.pixels.storage)
+            return .Err(D3DERR_INVALIDCALL)
+        }
+        let dplane = match frag_plane_open(mut st, dv) {
+            .Ok(v) => v
+            .Err(e) => {
+                storage_release(mut st, target.pixels.storage)
+                return .Err(e)
+            }
+        }
+        let dm = u128_mask_bits(dl.depth_bits)
+        has_depth = true
+        depth = FragDepth {
+            plane: dplane
+            state: dstate
+            reference: p.stencil
+            bytes: dfl.bytes.to_u64()
+            depth_mask: dm
+            depth_scale: dm.lo.to_f64()
+            stencil_mask: (1u32 << dl.stencil_bits) - 1u32
+            shift: dl.shift
+            is_float: dl.is_float
+        }
+    }
+    let blend: [u32; 8] = [0u32, 2u32, 1u32, 1u32, 2u32, 1u32, 1u32, 15u32]
+    if fixed_get_desc(st, OBJ_BLEND, bindings_handle(p.bindings, slot_blend())) is .Some(bd) {
+        for i in 0u64..8u64 { blend[i] = bd[2u64 + i] }
+    }
+    if blend[0u64] != 0u32 {
+        if !in_range(blend[1u64], 1u32, 15u32)
+            || !in_range(blend[2u64], 1u32, 15u32)
+            || !in_range(blend[4u64], 1u32, 15u32)
+            || !in_range(blend[5u64], 1u32, 15u32)
+            || !in_range(blend[3u64], 1u32, 5u32)
+            || !in_range(blend[6u64], 1u32, 5u32)
+        {
+            if has_depth { storage_release(mut st, depth.plane.pixels.storage) }
+            storage_release(mut st, target.pixels.storage)
+            return .Err(D3DERR_NOTAVAILABLE)
+        }
+    }
+    let has_alpha = false
+    let alpha_func = 0u32
+    let alpha_ref = 0u32
+    let specular = false
+    let has_fog = false
+    let fog = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let flat = false
+    if p.has_legacy && p.legacy_bytes.len() >= BS_SIZE {
+        if bs_u32(p.legacy_bytes, BS_RS + 15u64 * 4u64) != 0u32 {
+            has_alpha = true
+            alpha_func = bs_u32(p.legacy_bytes, BS_RS + 25u64 * 4u64)
+            alpha_ref = bs_u32(p.legacy_bytes, BS_RS + 24u64 * 4u64) & 255u32
+        }
+        if bs_u32(p.legacy_bytes, BS_RS + 28u64 * 4u64) != 0u32 {
+            has_fog = true
+            fog = argb_to_color(bs_u32(p.legacy_bytes, BS_RS + 34u64 * 4u64))
+        }
+        specular = bs_u32(p.legacy_bytes, BS_RS + 29u64 * 4u64) != 0u32
+        flat = bs_u32(p.legacy_bytes, BS_RS + 9u64 * 4u64) == 1u32
+    }
+    .Ok(Fragments {
+        target
+        codec
+        has_depth
+        depth
+        blend
+        write_mask: codec.channel_mask(blend[7u64])
+        factor: p.factor
+        has_alpha
+        alpha_func
+        alpha_ref
+        specular
+        has_fog
+        fog
+        bounds
+        vp
+        raster
+        flat
+        stats: Statistics {}
+    })
+}
+
+priv fn depth_test(st: Wined3dCoreState, d: FragDepth, x: u32, y: u32, z_in: f32, front: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    let base = storage_base(st, d.plane.pixels.storage)
+    let addr = texel_addr(base, d.plane.pixels.row, d.plane.pixels.slice, d.bytes, x, y, 0u32)
+    let old = load_texel(addr, d.bytes)
+    let stencil = low_u32(u128_shr(old, d.shift).lo) & d.stencil_mask
+    let foff = if front { 6u64 } else { 10u64 }
+    let read_mask = d.state[4u64] & d.stencil_mask
+    let stencil_pass = d.state[3u64] == 0u32
+        || cmp_u128(d.state[foff + 3u64], u128_from_u32(d.reference & read_mask), u128_from_u32(stencil & read_mask))
+    let z = f32_clamp(z_in, 0.0f32, 1.0f32)
+    let depth_val = if d.is_float {
+        u128_from_u32(std.f32.to_bits(z))
+    } else {
+        u128_from_u32(f64_to_u32_sat(std.f64.round_ties_even(z.to_f64() * d.depth_scale)))
+    }
+    let depth_pass = d.state[0u64] == 0u32
+        || if d.is_float {
+            cmp_f32(d.state[2u64], z, std.f32.from_bits(low_u32(old.lo)))
+        } else {
+            cmp_u128(d.state[2u64], depth_val, u128_and(old, d.depth_mask))
+        }
+    let cur = old
+    if d.state[3u64] != 0u32 {
+        let op = if !stencil_pass {
+            d.state[foff]
+        } else if !depth_pass {
+            d.state[foff + 1u64]
+        } else {
+            d.state[foff + 2u64]
+        }
+        let val = match op {
+            2u32 => 0u32
+            3u32 => d.reference
+            4u32 => min_u32(stencil + 1u32, d.stencil_mask)
+            5u32 => sat_sub32(stencil, 1u32)
+            6u32 => stencil ^ 0xFFFF_FFFFu32
+            7u32 => wrap_add32(stencil, 1u32)
+            8u32 => wrap_sub32(stencil, 1u32)
+            _ => stencil
+        }
+        let mask = d.stencil_mask & d.state[5u64]
+        let sm = u128_shl(u128_from_u32(mask), d.shift)
+        cur = u128_or(u128_and(cur, u128_not(sm)), u128_shl(u128_from_u32(val & mask), d.shift))
+    }
+    if stencil_pass && depth_pass && d.state[0u64] != 0u32 && d.state[1u64] != 0u32 {
+        cur = u128_or(u128_and(cur, u128_not(d.depth_mask)), depth_val)
+    }
+    if !u128_eq(cur, old) { store_texel(addr, d.bytes, cur) }
+    stencil_pass && depth_pass
+}
+
+priv fn blend_factor(kind: u32, i: u64, src: [f32; 4], dst: [f32; 4], constant: [f32; 4]) -> f32 {
+    match kind {
+        1u32 => 0.0f32
+        2u32 => 1.0f32
+        3u32 => src[i]
+        4u32 => 1.0f32 - src[i]
+        5u32 | 12u32 => src[3u64]
+        6u32 | 13u32 => 1.0f32 - src[3u64]
+        7u32 => dst[3u64]
+        8u32 => 1.0f32 - dst[3u64]
+        9u32 => dst[i]
+        10u32 => 1.0f32 - dst[i]
+        11u32 => if i == 3u64 { 1.0f32 } else { f32_min(src[3u64], 1.0f32 - dst[3u64]) }
+        14u32 => constant[i]
+        15u32 => 1.0f32 - constant[i]
+        _ => 0.0f32
+    }
+}
+
+priv fn blend_colors(src: [f32; 4], dst: [f32; 4], constant: [f32; 4], state: [u32; 8]) -> [f32; 4] {
+    if state[0u64] == 0u32 { return src }
+    let out = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..4u64 {
+        let j = if i == 3u64 { 4u64 } else { 1u64 }
+        let sf = state[j]
+        let df = if sf == 12u32 { 6u32 } else if sf == 13u32 { 5u32 } else { state[j + 1u64] }
+        let a = src[i] * blend_factor(sf, i, src, dst, constant)
+        let b = dst[i] * blend_factor(df, i, src, dst, constant)
+        out[i] = match state[j + 2u64] {
+            2u32 => a - b
+            3u32 => b - a
+            4u32 => f32_min(src[i], dst[i])
+            5u32 => f32_max(src[i], dst[i])
+            _ => a + b
+        }
+    }
+    out
+}
+
+pub fn fragments_pixel(
+    st: Wined3dCoreState,
+    mut f: Fragments,
+    x: i32,
+    y: i32,
+    z: f32,
+    front: bool,
+    src_in: [f32; 4],
+    specular: [f32; 4],
+) needs { port_guest_mem.GuestMemSys } {
+    if x < f.bounds.left || x >= f.bounds.right || y < f.bounds.top || y >= f.bounds.bottom { return }
+    f.stats.fragments += 1u64
+    if f.has_alpha {
+        let a = f32_to_u32_sat(std.f32.round_ties_even(f32_clamp(src_in[3u64], 0.0f32, 1.0f32) * 255.0f32))
+        if !cmp_u128(f.alpha_func, u128_from_u32(a), u128_from_u32(f.alpha_ref)) { return }
+    }
+    let ux = x.cast_unsigned()
+    let uy = y.cast_unsigned()
+    if f.has_depth && !depth_test(st, f.depth, ux, uy, z, front) { return }
+    f.stats.visible += 1u64
+    if u128_is_zero(f.write_mask) { return }
+    let src = src_in
+    for i in 0u64..3u64 {
+        if f.specular { src[i] += specular[i] }
+        if f.has_fog { src[i] = f.fog[i] + (src[i] - f.fog[i]) * specular[3u64] }
+    }
+    let base = storage_base(st, f.target.pixels.storage)
+    let addr = texel_addr(base, f.target.pixels.row, f.target.pixels.slice, f.codec.size, ux, uy, 0u32)
+    let old = load_texel(addr, f.codec.size)
+    let dst = f.codec.decode(old)
+    let raw = f.codec.encode(blend_colors(src, dst, f.factor, f.blend))
+    store_texel(addr, f.codec.size, u128_or(u128_and(raw, f.write_mask), u128_and(old, u128_not(f.write_mask))))
+}
+
+pub fn fragments_finish(mut st: Wined3dCoreState, move f: Fragments, device: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if f.has_depth {
+        let hr = upload_owned(mut st, f.depth.plane.view.resource, f.depth.plane.view.sub, f.depth.plane.area, f.depth.plane.pixels)
+        if hr != S_OK {
+            storage_release(mut st, f.depth.plane.pixels.storage)
+            storage_release(mut st, f.target.pixels.storage)
+            return hr
+        }
+    }
+    let hr = upload_owned(mut st, f.target.view.resource, f.target.view.sub, f.target.area, f.target.pixels)
+    if f.has_depth { storage_release(mut st, f.depth.plane.pixels.storage) }
+    storage_release(mut st, f.target.pixels.storage)
+    if hr != S_OK { return hr }
+    statistics_publish(mut st, device, f.stats)
+    S_OK
+}
+
+pub fn fragments_abort(mut st: Wined3dCoreState, move f: Fragments) needs { port_guest_mem.GuestMemSys } {
+    if f.has_depth { storage_release(mut st, f.depth.plane.pixels.storage) }
+    storage_release(mut st, f.target.pixels.storage)
+}

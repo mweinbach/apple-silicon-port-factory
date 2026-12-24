@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/objects.rs
+// (Wine 12 dlls/wined3d/; LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Opaque WineD3D object reference counting, deferred parent-destruction
+/// callback queue (zero TLS slots), shared `Storage` backing-memory pool, and
+/// cross-slice `retain`/`release`/`is_object`/`list_instances` bridge helpers.
+namespace win32_wined3d_core
+
+@derive(Copy, Default, Eq, Show)
+priv struct Parent {
+    addr: u64 = 0u64
+    destroyed: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PendingCallback {
+    func: u64 = 0u64
+    parent: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct StorageEntry {
+    base: u64 = 0u64
+    size: u64 = 0u64
+    owned: bool = false
+    refs: u32 = 0u32
+}
+
+priv fn parent_new(addr: u64, ops: u64) -> Option<Parent> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if ops == 0u64 {
+        return .Some(Parent { addr, destroyed: 0u64 })
+    }
+    let .Some(destroyed) = rd_u64_checked(ops) else { return .None }
+    .Some(Parent { addr, destroyed })
+}
+
+priv fn queue_parent_drop(mut st: Wined3dCoreState, p: Parent) {
+    if p.destroyed != 0u64 {
+        st.pending_callbacks.push(PendingCallback { func: p.destroyed, parent: p.addr })
+    }
+}
+
+/// Deliver all queued parent-destruction callbacks outside object updates.
+pub fn drain_callbacks(mut st: Wined3dCoreState) needs { Wined3dCoreHost } {
+    while !st.pending_callbacks.is_empty() {
+        let q = std.mem.take(mut st.pending_callbacks)
+        for i in 0u64..q.len() {
+            let cb = q[i]
+            let _ = Wined3dCoreHost.call_guest(cb.func, cb.parent, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference-counted guest backing storage (replaces `Arc<Storage>`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_storage_id(mut st: Wined3dCoreState) -> u32 {
+    let id = st.next_storage
+    st.next_storage = wrap_add32(id, 1u32)
+    if st.next_storage == 0u32 { st.next_storage = 1u32 }
+    id
+}
+
+priv fn storage_new(mut st: Wined3dCoreState, size: u32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+    if size == 0u32 { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(base) = heap_alloc_zeroed(mut st, size.to_u64()) else { return .Err(E_OUTOFMEMORY) }
+    let id = alloc_storage_id(mut st)
+    st.storages.insert(id, StorageEntry { base, size: size.to_u64(), owned: true, refs: 1u32 })
+    .Ok(id)
+}
+
+priv fn storage_new_external(mut st: Wined3dCoreState, base: u64, size: u32) -> u32 {
+    let id = alloc_storage_id(mut st)
+    st.storages.insert(id, StorageEntry { base, size: size.to_u64(), owned: false, refs: 1u32 })
+    id
+}
+
+priv fn storage_retain(mut st: Wined3dCoreState, id: u32) {
+    if id == 0u32 { return }
+    let .Some(e) = st.storages.remove(id) else { return }
+    if e.refs < 0xFFFF_FFFFu32 { e.refs += 1u32 }
+    st.storages.insert(id, e)
+}
+
+priv fn storage_release(mut st: Wined3dCoreState, id: u32) needs { port_guest_mem.GuestMemSys } {
+    if id == 0u32 { return }
+    let .Some(e) = st.storages.remove(id) else { return }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        st.storages.insert(id, e)
+        return
+    }
+    if e.owned {
+        heap_free(mut st, e.base)
+    }
+}
+
+priv fn storage_base(st: Wined3dCoreState, id: u32) -> u64 {
+    if st.storages.get_view(id) is .Some(e) { e.base } else { 0u64 }
+}
+
+priv fn storage_owned(st: Wined3dCoreState, id: u32) -> bool {
+    if st.storages.get_view(id) is .Some(e) { e.owned } else { false }
+}
+
+priv fn storage_size(st: Wined3dCoreState, id: u32) -> u64 {
+    if st.storages.get_view(id) is .Some(e) { e.size } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Generic owner reference token (local `0x7E` or foreign `0x7F`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct OwnerRef {
+    kind: u32 = 0u32
+    handle: u64 = 0u64
+}
+
+priv fn owner_retain(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { Wined3dCoreHost } {
+    if handle == 0u64 || kind == 0u32 { return 0u32 }
+    if kind >= 100u32 {
+        Wined3dCoreHost.ext_retain(kind, handle)
+    } else {
+        retain_local(mut st, kind, handle)
+    }
+}
+
+priv fn owner_release(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if handle == 0u64 || kind == 0u32 { return 0u32 }
+    if kind >= 100u32 {
+        Wined3dCoreHost.ext_release(kind, handle)
+    } else {
+        release_local(mut st, kind, handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed local `0x7E` object predicates, retain, release, and listing
+// ---------------------------------------------------------------------------
+
+priv fn is_local(st: Wined3dCoreState, kind: u32, h: u64) -> bool {
+    if h == 0u64 { return false }
+    match kind {
+        OBJ_DEVICE => st.devices.contains(h)
+        OBJ_CONTEXT => st.contexts.contains(h)
+        OBJ_STATE => st.states.contains(h)
+        OBJ_RESOURCE => st.resources.contains(h)
+        OBJ_BLEND => st.blends.contains(h)
+        OBJ_DEPTH_STENCIL => st.depth_stencils.contains(h)
+        OBJ_RASTERIZER => st.rasterizers.contains(h)
+        OBJ_SAMPLER => st.samplers.contains(h)
+        OBJ_QUERY => st.queries.contains(h)
+        OBJ_BLOCK => st.blocks.contains(h)
+        OBJ_CHAIN => st.chains.contains(h)
+        OBJ_VK_INSTANCE => st.vk_instances.contains(h)
+        _ => false
+    }
+}
+
+priv fn bump_ref(r: u32) -> Option<u32> {
+    if r == 0xFFFF_FFFFu32 { .None } else { .Some(r + 1u32) }
+}
+
+priv fn retain_local(mut st: Wined3dCoreState, kind: u32, h: u64) -> u32 {
+    if h == 0u64 { return 0u32 }
+    match kind {
+        OBJ_DEVICE => {
+            let .Some(d) = st.devices.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(d.refs) else {
+                st.devices.insert(h, move d)
+                return 0u32
+            }
+            d.refs = nr
+            st.devices.insert(h, move d)
+            nr
+        }
+        OBJ_CONTEXT => {
+            let .Some(c) = st.contexts.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(c.refs) else {
+                st.contexts.insert(h, move c)
+                return 0u32
+            }
+            c.refs = nr
+            st.contexts.insert(h, move c)
+            nr
+        }
+        OBJ_STATE => {
+            let .Some(s) = st.states.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(s.refs) else {
+                st.states.insert(h, move s)
+                return 0u32
+            }
+            s.refs = nr
+            st.states.insert(h, move s)
+            nr
+        }
+        OBJ_RESOURCE => {
+            let .Some(r) = st.resources.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(r.refs) else {
+                st.resources.insert(h, move r)
+                return 0u32
+            }
+            r.refs = nr
+            st.resources.insert(h, move r)
+            nr
+        }
+        OBJ_BLEND => retain_fixed_in(mut st.blends, h)
+        OBJ_DEPTH_STENCIL => retain_fixed_in(mut st.depth_stencils, h)
+        OBJ_RASTERIZER => retain_fixed_in(mut st.rasterizers, h)
+        OBJ_SAMPLER => retain_fixed_in(mut st.samplers, h)
+        OBJ_QUERY => {
+            let .Some(q) = st.queries.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(q.refs) else {
+                st.queries.insert(h, move q)
+                return 0u32
+            }
+            q.refs = nr
+            st.queries.insert(h, move q)
+            nr
+        }
+        OBJ_BLOCK => {
+            let .Some(b) = st.blocks.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(b.refs) else {
+                st.blocks.insert(h, move b)
+                return 0u32
+            }
+            b.refs = nr
+            st.blocks.insert(h, move b)
+            nr
+        }
+        OBJ_CHAIN => {
+            let .Some(c) = st.chains.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(c.refs) else {
+                st.chains.insert(h, move c)
+                return 0u32
+            }
+            c.refs = nr
+            st.chains.insert(h, move c)
+            nr
+        }
+        OBJ_VK_INSTANCE => {
+            let .Some(v) = st.vk_instances.remove(h) else { return 0u32 }
+            let .Some(nr) = bump_ref(v.refs) else {
+                st.vk_instances.insert(h, v)
+                return 0u32
+            }
+            v.refs = nr
+            st.vk_instances.insert(h, v)
+            nr
+        }
+        _ => 0u32
+    }
+}
+
+priv fn release_local(mut st: Wined3dCoreState, kind: u32, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if h == 0u64 { return 0u32 }
+    match kind {
+        OBJ_DEVICE => release_device(mut st, h)
+        OBJ_CONTEXT => release_context(mut st, h)
+        OBJ_STATE => release_state(mut st, h)
+        OBJ_RESOURCE => release_resource(mut st, h)
+        OBJ_BLEND => release_fixed_kind(mut st, OBJ_BLEND, h)
+        OBJ_DEPTH_STENCIL => release_fixed_kind(mut st, OBJ_DEPTH_STENCIL, h)
+        OBJ_RASTERIZER => release_fixed_kind(mut st, OBJ_RASTERIZER, h)
+        OBJ_SAMPLER => release_fixed_kind(mut st, OBJ_SAMPLER, h)
+        OBJ_QUERY => {
+            let .Some(q) = st.queries.remove(h) else { return 0u32 }
+            if q.refs > 1u32 {
+                q.refs -= 1u32
+                let nr = q.refs
+                st.queries.insert(h, move q)
+                return nr
+            }
+            queue_parent_drop(mut st, q.parent)
+            0u32
+        }
+        OBJ_BLOCK => release_block(mut st, h)
+        OBJ_CHAIN => release_chain(mut st, h)
+        OBJ_VK_INSTANCE => {
+            let .Some(v) = st.vk_instances.remove(h) else { return 0u32 }
+            if v.refs > 1u32 {
+                v.refs -= 1u32
+                let nr = v.refs
+                st.vk_instances.insert(h, v)
+                return nr
+            }
+            if v.destroy_proc != 0u64 {
+                let _ = Wined3dCoreHost.call_guest(v.destroy_proc, v.handle, 0u64, 0u64, 0u64, 0u64, 0u64)
+            } else if v.handle != 0u64 {
+                Wined3dCoreHost.vk_destroy_instance(v.handle)
+            }
+            0u32
+        }
+        _ => 0u32
+    }
+}
+
+/// Public cross-slice bridge: test whether `handle` is a live `kind` (`OBJ_*`) object.
+pub fn is_object(st: Wined3dCoreState, kind: u32, handle: u64) -> bool {
+    is_local(st, kind, handle)
+}
+
+/// Public cross-slice bridge: increment refcount of `handle` of type `kind`.
+pub fn retain_object(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 {
+    retain_local(mut st, kind, handle)
+}
+
+/// Public cross-slice bridge: decrement refcount of `handle` of type `kind` and drain callbacks.
+pub fn release_object(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let nr = release_local(mut st, kind, handle)
+    drain_callbacks(mut st)
+    nr
+}
+
+/// Public cross-slice bridge: list all live handles of `kind`.
+pub fn list_instances(st: Wined3dCoreState, kind: u32) -> Vec<u64> {
+    let keys = match kind {
+        OBJ_DEVICE => st.devices.keys_view()
+        OBJ_CONTEXT => st.contexts.keys_view()
+        OBJ_STATE => st.states.keys_view()
+        OBJ_RESOURCE => st.resources.keys_view()
+        OBJ_BLEND => st.blends.keys_view()
+        OBJ_DEPTH_STENCIL => st.depth_stencils.keys_view()
+        OBJ_RASTERIZER => st.rasterizers.keys_view()
+        OBJ_SAMPLER => st.samplers.keys_view()
+        OBJ_QUERY => st.queries.keys_view()
+        OBJ_BLOCK => st.blocks.keys_view()
+        OBJ_CHAIN => st.chains.keys_view()
+        OBJ_VK_INSTANCE => st.vk_instances.keys_view()
+        _ => return []
+    }
+    let out: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { out.push(keys[i]) }
+    out
+}

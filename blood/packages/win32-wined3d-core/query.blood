@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/query.rs
+// (adapted from Wine 12 dlls/wined3d/{query,cs}.c; LGPL-2.1-or-later).
+// Copyright 2005 Oliver Stieber
+// Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2009-2010, 2013 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// WineD3D event, occlusion, timestamp, timestamp-disjoint, timestamp-freq,
+/// and pipeline-statistics queries, plus predication and statistics publishing
+/// (`9` exports).
+namespace win32_wined3d_core
+
+priv const QPHASE_CREATED: u8 = 0u8
+priv const QPHASE_BUILDING: u8 = 1u8
+priv const QPHASE_SIGNALLED: u8 = 2u8
+
+priv struct QueryEntry {
+    refs: u32
+    device: u64
+    parent: Parent
+    kind: u32
+    phase: u8
+    counts: [u64; 11]
+}
+
+priv fn zero_counts11() -> [u64; 11] {
+    [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+}
+
+priv fn query_data_size(kind: u32) -> u32 {
+    match kind {
+        8u32 => 4u32
+        11u32 => 16u32
+        20u32 => 88u32
+        _ => 8u32
+    }
+}
+
+priv fn query_device(st: Wined3dCoreState, q: u64) -> Option<u64> {
+    if st.queries.get_view(q) is .Some(e) { .Some(e.device) } else { .None }
+}
+
+priv fn wined3d_query_create_impl(
+    mut st: Wined3dCoreState,
+    device: u64,
+    kind: u32,
+    parent_va: u64,
+    ops_va: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !is_local(st, OBJ_DEVICE, device) || !output_ok(dst, 8u64) {
+        return D3DERR_INVALIDCALL
+    }
+    if !in_range(kind, 8u32, 12u32) && kind != 20u32 {
+        return D3DERR_NOTAVAILABLE
+    }
+    let .Some(parent) = parent_new(parent_va, ops_va) else {
+        return D3DERR_INVALIDCALL
+    }
+    let h = alloc_handle(mut st)
+    st.queries.insert(h, QueryEntry {
+        refs: 1u32
+        device
+        parent
+        kind
+        phase: QPHASE_CREATED
+        counts: zero_counts11()
+    })
+    wr_u64_checked(dst, h)
+    S_OK
+}
+
+priv fn wined3d_query_get_parent_impl(st: Wined3dCoreState, q: u64) -> u64 {
+    if st.queries.get_view(q) is .Some(e) { e.parent.addr } else { 0u64 }
+}
+
+priv fn wined3d_query_get_type_impl(st: Wined3dCoreState, q: u64) -> u32 {
+    if st.queries.get_view(q) is .Some(e) { e.kind } else { 0u32 }
+}
+
+priv fn wined3d_query_get_data_size_impl(st: Wined3dCoreState, q: u64) -> u32 {
+    if st.queries.get_view(q) is .Some(e) { query_data_size(e.kind) } else { 0u32 }
+}
+
+priv fn issue_query_now(mut st: Wined3dCoreState, q: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(e) = st.queries.remove(q) else { return D3DERR_INVALIDCALL }
+    if !is_local(st, OBJ_DEVICE, e.device) || (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 {
+        st.queries.insert(q, move e)
+        return D3DERR_INVALIDCALL
+    }
+    if (flags & 2u32) != 0u32 {
+        e.phase = QPHASE_BUILDING
+        e.counts = zero_counts11()
+    } else {
+        port_guest_mem.fence(.SeqCst)
+        let data = if e.phase == QPHASE_BUILDING { e.counts } else { zero_counts11() }
+        data[0u64] = match e.kind {
+            8u32 => 1u64
+            10u32 => Wined3dCoreHost.interrupt_time_100ns()
+            11u32 | 12u32 => QPC_FREQUENCY
+            _ => data[0u64]
+        }
+        e.phase = QPHASE_SIGNALLED
+        e.counts = data
+    }
+    st.queries.insert(q, move e)
+    S_OK
+}
+
+priv fn wined3d_device_context_issue_query_impl(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    q: u64,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    let .Some(qdev) = query_device(st, q) else { return }
+    if qdev != ci.device || (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return }
+    if ci.deferred {
+        if retain_local(mut st, OBJ_QUERY, q) == 0u32 { return }
+        let _ = enqueue_cmd(mut st, ctx, .IssueQuery { query: q, flags })
+    } else {
+        let _ = issue_query_now(mut st, q, flags)
+    }
+}
+
+priv fn wined3d_query_get_data_impl(
+    st: Wined3dCoreState,
+    q: u64,
+    data_va: u64,
+    size: u32,
+    _flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(e) = st.queries.get_view(q) else { return D3DERR_INVALIDCALL }
+    if e.phase == QPHASE_CREATED { return D3DERR_INVALIDCALL }
+    if e.phase == QPHASE_BUILDING { return S_FALSE }
+    let want = min_u32(size, query_data_size(e.kind)).to_u64()
+    if data_va != 0u64 && want > 0u64 {
+        if !valid_span(data_va, want, true) { return D3DERR_INVALIDCALL }
+        for i in 0u64..want {
+            let word = e.counts[i / 8u64]
+            let b = low_u8(word >> ((i % 8u64) * 8u64))
+            guest_wr_u8(data_va + i, b)
+        }
+    }
+    S_OK
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Statistics {
+    pub vertices: u64 = 0u64
+    pub primitives: u64 = 0u64
+    pub vertex_invocations: u64 = 0u64
+    pub clip_input: u64 = 0u64
+    pub clip_output: u64 = 0u64
+    pub fragments: u64 = 0u64
+    pub visible: u64 = 0u64
+    pub compute: u64 = 0u64
+}
+
+pub fn statistics_publish(mut st: Wined3dCoreState, device: u64, stats: Statistics) {
+    let keys = list_instances(st, OBJ_QUERY)
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(q) = st.queries.remove(k) else { continue }
+        if q.device == device && q.phase == QPHASE_BUILDING {
+            if q.kind == 9u32 {
+                q.counts[0u64] = wrap_add64(q.counts[0u64], stats.visible)
+            } else if q.kind == 20u32 {
+                q.counts[0u64] = wrap_add64(q.counts[0u64], stats.vertices)
+                q.counts[1u64] = wrap_add64(q.counts[1u64], stats.primitives)
+                q.counts[2u64] = wrap_add64(q.counts[2u64], stats.vertex_invocations)
+                q.counts[5u64] = wrap_add64(q.counts[5u64], stats.clip_input)
+                q.counts[6u64] = wrap_add64(q.counts[6u64], stats.clip_output)
+                q.counts[7u64] = wrap_add64(q.counts[7u64], stats.fragments)
+                q.counts[10u64] = wrap_add64(q.counts[10u64], stats.compute)
+            }
+        }
+        st.queries.insert(k, move q)
+    }
+}
+
+pub fn predicate_allows(st: Wined3dCoreState, p: Pipeline) -> bool {
+    let handle = bindings_handle(p.bindings, slot_predicate())
+    if handle == 0u64 { return true }
+    let .Some(q) = st.queries.get_view(handle) else { return false }
+    q.phase == QPHASE_SIGNALLED && q.kind == 9u32 && ((q.counts[0u64] != 0u64) != (p.pred_value != 0i32))
+}

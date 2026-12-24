@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d.rs and owned submodules
+// (adapted from Wine 12 dlls/wined3d/ and libs/vkd3d/; LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// Copyright 2016-2017 Józef Kucia for CodeWeavers
+// Copyright 2019-2024 Elizabeth Figura for CodeWeavers
+// and the Wine project authors.
+
+/// Value-typed fail-closed host bridge `Wined3dCoreHost` (default `.Unavailable`)
+/// decoupling `win32_wined3d_core` from guest VM probes, guest callbacks,
+/// sibling `win32_wined3d_ext` (slot `0x7F`), Win32 windowing/cursor/sync/GDI,
+/// presentation, shader compilers/translators, D3D12 root signatures, and the
+/// default Vulkan loader.
+namespace win32_wined3d_core
+
+// ---------------------------------------------------------------------------
+// Plain value-typed host results (zero raw host pointer exposure)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostVramBudget {
+    pub budget: u64 = 0u64
+    pub current: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostCreateResult {
+    pub hr: i32 = D3DERR_INVALIDCALL
+    pub handle: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostDeclInfo {
+    pub found: bool = false
+    pub device: u64 = 0u64
+    pub has_depth_usage: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostShaderInfo {
+    pub found: bool = false
+    pub device: u64 = 0u64
+    pub kind: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct HostViewInfo {
+    pub found: bool = false
+    pub forward_resource: u64 = 0u64
+    pub has_counter: bool = false
+    pub counter: u32 = 0u32
+    pub info: ViewInfo = ViewInfo {}
+}
+
+@derive(Default, Eq, Show)
+pub struct HostChainStateCreate {
+    pub hr: i32 = D3DERR_INVALIDCALL
+    pub handle: u64 = 0u64
+    pub desc: ChainDesc = ChainDesc {}
+    pub original: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+}
+
+@derive(Default, Eq, Show)
+pub struct HostChainStateInfo {
+    pub found: bool = false
+    pub root: u64 = 0u64
+    pub desc: ChainDesc = ChainDesc {}
+    pub original: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostBlobResult {
+    pub hr: i32 = E_NOTIMPL
+    pub has_code: bool = false
+    pub code_blob: u64 = 0u64
+    pub has_msg: bool = false
+    pub msg_blob: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct HostMacro {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HostShaderBytes {
+    pub ok: bool
+    pub code: i32
+    pub bytes: Vec<u8>
+    pub message: str
+}
+
+pub fn HostShaderBytes.unavail(msg: str) -> HostShaderBytes {
+    HostShaderBytes {
+        ok: false
+        code: VKD3D_ERROR_NOT_IMPLEMENTED
+        bytes: []
+        message: msg.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostVkExtensions {
+    pub hr: i32
+    pub names: Vec<Vec<u8>>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostVkVersion {
+    pub status: i32 = -1i32
+    pub version: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// `Wined3dCoreHost` service declaration
+// ---------------------------------------------------------------------------
+
+/// Decoupled host bridge for `win32_wined3d_core`. Defaults to fail-closed
+/// `Wined3dCoreHost.Unavailable`.
+pub service Wined3dCoreHost default Wined3dCoreHost.Unavailable {
+    // Guest VM probes and Win64 callback invocation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64>
+
+    // Sibling `win32_wined3d_ext` (slot 0x7F) object bridge
+    fn ext_is(kind: u32, handle: u64) -> bool
+    fn ext_retain(kind: u32, handle: u64) -> u32
+    fn ext_release(kind: u32, handle: u64) -> u32
+    fn ext_owns_adapter(root: u64, adapter: u64) -> bool
+    fn ext_root_flags(root: u64) -> Option<u32>
+    fn ext_root_insert_window(root: u64, hwnd: u64, dev: u64, flags: u32) -> bool
+    fn ext_root_clear_windows(root: u64)
+    fn ext_output_get_adapter(output: u64) -> u64
+    fn ext_output_get_mode_count(output: u64, format: u32, flags: u32, scanline: u32) -> u32
+    fn ext_output_get_display_mode(output: u64, mode_va: u64, rotation_va: u64) -> i32
+    fn ext_output_get_raster_status(output: u64, status_va: u64) -> i32
+    fn ext_output_gamma(output: u64, ramp_va: u64, set: bool) -> i32
+    fn ext_get_device_caps(adapter: u64, kind: u32, dst_va: u64) -> i32
+    fn ext_decl_info(decl: u64) -> HostDeclInfo
+    fn ext_shader_info(shader: u64) -> HostShaderInfo
+    fn ext_view_info(kind: u32, view: u64) -> HostViewInfo
+    fn ext_uav_set_counter(view: u64, value: u32) -> i32
+    fn ext_create_rtv_from_sub(resource: u64, index: u32) -> HostCreateResult
+    fn ext_acquire_identity_srv(texture: u64) -> u64
+    fn ext_palette_colors(palette: u64) -> Option<Vec<u8>>
+    fn ext_chain_state_create(root: u64, desc: ChainDesc, window: u64, parent: u64) -> HostChainStateCreate
+    fn ext_chain_state_info(state: u64) -> HostChainStateInfo
+    fn ext_chain_state_set_desc(state: u64, desc: ChainDesc) -> bool
+    fn ext_chain_state_set_fullscreen(state: u64, desc: ChainDesc, mode_va: u64) -> i32
+    fn ext_clear_device(device: u64, count: u32, rects_va: u64, flags: u32, color: [f32; 4], z: f32, stencil: u32) -> i32
+    fn ext_run_command(cmd_id: u64) -> i32
+    fn ext_retain_command(cmd_id: u64)
+    fn ext_release_command(cmd_id: u64)
+    fn vk_dispose_foreign(kind: u32, addr: u64)
+
+    // OS timing, VRAM budget, windowing, subclass, cursor, GDI, sync, presentation
+    fn interrupt_time_100ns() -> u64
+    fn dynamic_vram_budget() -> HostVramBudget
+    fn window_exists(hwnd: u64) -> bool
+    fn window_is_window(hwnd: u64) -> bool
+    fn window_client_rect(hwnd: u64) -> Option<Rect>
+    fn window_set_pos(hwnd: u64, x: i32, y: i32, w: i32, h: i32, flags: u32)
+    fn window_map_points_to_screen(hwnd: u64, rect: Rect) -> Rect
+    fn set_window_subclass(hwnd: u64, proc_va: u64, key: u64, ref_data: u64) -> i32
+    fn remove_window_subclass(hwnd: u64, proc_va: u64, key: u64) -> i32
+    fn def_subclass_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64
+    fn cursor_pos() -> HostPoint
+    fn set_cursor_pos(x: i32, y: i32)
+    fn set_cursor(handle: u64)
+    fn destroy_cursor(handle: u64)
+    fn create_bgra_cursor(w: u32, h: u32, x_hotspot: u32, y_hotspot: u32, bgra_va: u64) -> HostCreateResult
+    fn destroy_external_surface_dc(dc: u64, bitmap: u64)
+    fn create_semaphore(initial: i32, maximum: i32) -> u64
+    fn duplicate_handle(handle: u64) -> u64
+    fn wait_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn release_semaphore(handle: u64, count: i32) -> bool
+    fn close_win32_handle(handle: u64)
+    fn present_rgba(hwnd: u64, client: Rect, dst: Rect, w: u32, h: u32, pixels: [u8], interval: u32) -> i32
+
+    // D3DCompiler / D3D10 / D3D12 root signatures / vkd3d-shader / Vulkan loader
+    fn d3d_preprocess(source: u64, size: u64, name: u64, defines: u64, include: u64, code: u64, messages: u64) -> i32
+    fn d3d_compile2(
+        source: u64,
+        size: u64,
+        name: u64,
+        defines: u64,
+        include: u64,
+        entry: u64,
+        target: u64,
+        flags: u32,
+        effects: u64,
+        sec_flags: u64,
+        sec: u64,
+        sec_size: u64,
+        code: u64,
+        messages: u64,
+    ) -> i32
+    fn d3d_compile2_fx_legacy(
+        source: u64,
+        size: u64,
+        name: u64,
+        defines: u64,
+        include: u64,
+        profile: str,
+        flags: u32,
+        effects: u32,
+    ) -> HostBlobResult
+    fn d3d_make_error_blob(msg: str) -> u64
+    fn d3d_reflect(version: u32, data: u64, size: u64, iid: u64, dst: u64) -> i32
+    fn d3d12_serialize_root_sig(desc: u64, version: u32, dst: u64, err: u64) -> i32
+    fn d3d12_serialize_versioned_root_sig(desc: u64, dst: u64, err: u64) -> i32
+    fn d3d12_create_root_sig_deserializer(data: u64, size: u64, iid: u64, dst: u64, versioned: bool) -> i32
+    fn supports_hlsl_to_msl() -> bool
+    fn hlsl_preprocess(source: [u8], name: str, macros: Vec<HostMacro>, include_va: u64) -> HostShaderBytes
+    fn hlsl_compile(
+        text: [u8],
+        name: str,
+        entry: str,
+        profile: str,
+        flags: u32,
+        effect_flags: u32,
+        backward_compat: bool,
+    ) -> HostShaderBytes
+    fn translate_shader(source_type: u32, bytes: [u8]) -> HostShaderBytes
+    fn vk_enumerate_instance_extensions() -> HostVkExtensions
+    fn vk_enumerate_instance_version() -> HostVkVersion
+    fn vk_create_instance(
+        has_app: bool,
+        app_name: [u8],
+        app_ver: u32,
+        engine_name: [u8],
+        engine_ver: u32,
+        api_ver: u32,
+        exts: Vec<Vec<u8>>,
+    ) -> HostCreateResult
+    fn vk_destroy_instance(handle: u64)
+}
+
+// ---------------------------------------------------------------------------
+// Default fail-closed layer (`Wined3dCoreHost.Unavailable`)
+// ---------------------------------------------------------------------------
+
+pub layer Wined3dCoreHost.Unavailable: Wined3dCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        len == 0u64 || (addr > 0xFFFFu64 && checked_add64(addr, len).is_some())
+    }
+    fn call_guest(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> Option<u64> {
+        .None
+    }
+
+    fn ext_is(_kind: u32, _handle: u64) -> bool { false }
+    fn ext_retain(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn ext_release(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn ext_owns_adapter(_root: u64, _adapter: u64) -> bool { false }
+    fn ext_root_flags(_root: u64) -> Option<u32> { .None }
+    fn ext_root_insert_window(_root: u64, _hwnd: u64, _dev: u64, _flags: u32) -> bool { false }
+    fn ext_root_clear_windows(_root: u64) {}
+    fn ext_output_get_adapter(_output: u64) -> u64 { 0u64 }
+    fn ext_output_get_mode_count(_output: u64, _format: u32, _flags: u32, _scanline: u32) -> u32 { 0u32 }
+    fn ext_output_get_display_mode(_output: u64, _mode_va: u64, _rotation_va: u64) -> i32 { D3DERR_INVALIDCALL }
+    fn ext_output_get_raster_status(_output: u64, _status_va: u64) -> i32 { D3DERR_INVALIDCALL }
+    fn ext_output_gamma(_output: u64, _ramp_va: u64, _set: bool) -> i32 { D3DERR_INVALIDCALL }
+    fn ext_get_device_caps(_adapter: u64, _kind: u32, _dst_va: u64) -> i32 { D3DERR_INVALIDCALL }
+    fn ext_decl_info(_decl: u64) -> HostDeclInfo { HostDeclInfo {} }
+    fn ext_shader_info(_shader: u64) -> HostShaderInfo { HostShaderInfo {} }
+    fn ext_view_info(_kind: u32, _view: u64) -> HostViewInfo { HostViewInfo {} }
+    fn ext_uav_set_counter(_view: u64, _value: u32) -> i32 { D3DERR_INVALIDCALL }
+    fn ext_create_rtv_from_sub(_resource: u64, _index: u32) -> HostCreateResult {
+        HostCreateResult { hr: E_INVALIDARG, handle: 0u64 }
+    }
+    fn ext_acquire_identity_srv(_texture: u64) -> u64 { 0u64 }
+    fn ext_palette_colors(_palette: u64) -> Option<Vec<u8>> { .None }
+    fn ext_chain_state_create(_root: u64, _desc: ChainDesc, _window: u64, _parent: u64) -> HostChainStateCreate {
+        HostChainStateCreate {}
+    }
+    fn ext_chain_state_info(_state: u64) -> HostChainStateInfo { HostChainStateInfo {} }
+    fn ext_chain_state_set_desc(_state: u64, _desc: ChainDesc) -> bool { false }
+    fn ext_chain_state_set_fullscreen(_state: u64, _desc: ChainDesc, _mode_va: u64) -> i32 { D3DERR_INVALIDCALL }
+    fn ext_clear_device(_device: u64, _count: u32, _rects_va: u64, _flags: u32, _color: [f32; 4], _z: f32, _stencil: u32) -> i32 {
+        D3DERR_INVALIDCALL
+    }
+    fn ext_run_command(_cmd_id: u64) -> i32 { E_NOTIMPL }
+    fn ext_retain_command(_cmd_id: u64) {}
+    fn ext_release_command(_cmd_id: u64) {}
+    fn vk_dispose_foreign(_kind: u32, _addr: u64) {}
+
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn dynamic_vram_budget() -> HostVramBudget { HostVramBudget {} }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_is_window(_hwnd: u64) -> bool { false }
+    fn window_client_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn window_set_pos(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _flags: u32) {}
+    fn window_map_points_to_screen(_hwnd: u64, rect: Rect) -> Rect { rect }
+    fn set_window_subclass(_hwnd: u64, _proc_va: u64, _key: u64, _ref_data: u64) -> i32 { 0i32 }
+    fn remove_window_subclass(_hwnd: u64, _proc_va: u64, _key: u64) -> i32 { 0i32 }
+    fn def_subclass_proc(_hwnd: u64, _msg: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn cursor_pos() -> HostPoint { HostPoint {} }
+    fn set_cursor_pos(_x: i32, _y: i32) {}
+    fn set_cursor(_handle: u64) {}
+    fn destroy_cursor(_handle: u64) {}
+    fn create_bgra_cursor(_w: u32, _h: u32, _x_hotspot: u32, _y_hotspot: u32, _bgra_va: u64) -> HostCreateResult {
+        HostCreateResult { hr: E_NOTIMPL, handle: 0u64 }
+    }
+    fn destroy_external_surface_dc(_dc: u64, _bitmap: u64) {}
+    fn create_semaphore(_initial: i32, _maximum: i32) -> u64 { 0u64 }
+    fn duplicate_handle(_handle: u64) -> u64 { 0u64 }
+    fn wait_single_object(_handle: u64, _timeout_ms: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn release_semaphore(_handle: u64, _count: i32) -> bool { false }
+    fn close_win32_handle(_handle: u64) {}
+    fn present_rgba(_hwnd: u64, _client: Rect, _dst: Rect, _w: u32, _h: u32, _pixels: [u8], _interval: u32) -> i32 {
+        E_FAIL
+    }
+
+    fn d3d_preprocess(_source: u64, _size: u64, _name: u64, _defines: u64, _include: u64, _code: u64, _messages: u64) -> i32 {
+        E_NOTIMPL
+    }
+    fn d3d_compile2(
+        _source: u64,
+        _size: u64,
+        _name: u64,
+        _defines: u64,
+        _include: u64,
+        _entry: u64,
+        _target: u64,
+        _flags: u32,
+        _effects: u64,
+        _sec_flags: u64,
+        _sec: u64,
+        _sec_size: u64,
+        _code: u64,
+        _messages: u64,
+    ) -> i32 {
+        E_NOTIMPL
+    }
+    fn d3d_compile2_fx_legacy(
+        _source: u64,
+        _size: u64,
+        _name: u64,
+        _defines: u64,
+        _include: u64,
+        _profile: str,
+        _flags: u32,
+        _effects: u32,
+    ) -> HostBlobResult {
+        HostBlobResult {}
+    }
+    fn d3d_make_error_blob(_msg: str) -> u64 { 0u64 }
+    fn d3d_reflect(_version: u32, _data: u64, _size: u64, _iid: u64, _dst: u64) -> i32 { E_NOTIMPL }
+    fn d3d12_serialize_root_sig(_desc: u64, _version: u32, _dst: u64, _err: u64) -> i32 { E_NOTIMPL }
+    fn d3d12_serialize_versioned_root_sig(_desc: u64, _dst: u64, _err: u64) -> i32 { E_NOTIMPL }
+    fn d3d12_create_root_sig_deserializer(_data: u64, _size: u64, _iid: u64, _dst: u64, _versioned: bool) -> i32 {
+        E_NOTIMPL
+    }
+    fn supports_hlsl_to_msl() -> bool { false }
+    fn hlsl_preprocess(_source: [u8], _name: str, _macros: Vec<HostMacro>, _include_va: u64) -> HostShaderBytes {
+        HostShaderBytes.unavail("HLSL preprocessor backend is unavailable.")
+    }
+    fn hlsl_compile(
+        _text: [u8],
+        _name: str,
+        _entry: str,
+        _profile: str,
+        _flags: u32,
+        _effect_flags: u32,
+        _backward_compat: bool,
+    ) -> HostShaderBytes {
+        HostShaderBytes.unavail("HLSL compiler backend is unavailable.")
+    }
+    fn translate_shader(_source_type: u32, _bytes: [u8]) -> HostShaderBytes {
+        HostShaderBytes.unavail("Shader translator backend is unavailable.")
+    }
+    fn vk_enumerate_instance_extensions() -> HostVkExtensions {
+        HostVkExtensions { hr: E_FAIL, names: [] }
+    }
+    fn vk_enumerate_instance_version() -> HostVkVersion { HostVkVersion {} }
+    fn vk_create_instance(
+        _has_app: bool,
+        _app_name: [u8],
+        _app_ver: u32,
+        _engine_name: [u8],
+        _engine_ver: u32,
+        _api_ver: u32,
+        _exts: Vec<Vec<u8>>,
+    ) -> HostCreateResult {
+        HostCreateResult { hr: E_FAIL, handle: 0u64 }
+    }
+    fn vk_destroy_instance(_handle: u64) {}
+}

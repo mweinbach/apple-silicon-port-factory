@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/swapchain.rs
+// (adapted from Wine 12 dlls/wined3d/{swapchain,device}.c; LGPL-2.1-or-later).
+// Copyright 2002-2003 Jason Edmeades, Raphael Junqueira
+// Copyright 2005 Oliver Stieber
+// Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2011 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Swapchain object and buffer lifetimes, waitable frame-latency semaphore,
+/// implicit target binding, `resize_buffers`, and `wined3d_device_reset`
+/// (`24` exports).
+namespace win32_wined3d_core
+
+priv struct ChainBuffers {
+    front: u64
+    back: Vec<u64>
+    target: u64
+    depth: u64
+}
+
+priv struct ChainEntry {
+    refs: u32
+    device: u64
+    state: u64
+    buffers: ChainBuffers
+    window: u64
+    palette: u64
+    semaphore: u64
+    latency: u32
+    implicit: bool
+    parent: Parent
+    key: u64
+}
+
+priv fn buffers_associate(mut st: Wined3dCoreState, bufs: ChainBuffers, chain: u64) {
+    if st.resources.remove(bufs.front) is .Some(r) {
+        r.swapchain = chain
+        st.resources.insert(bufs.front, move r)
+    }
+    for i in 0u64..bufs.back.len() {
+        let bh = bufs.back[i]
+        if st.resources.remove(bh) is .Some(r) {
+            r.swapchain = chain
+            st.resources.insert(bh, move r)
+        }
+    }
+}
+
+priv fn buffers_busy(st: Wined3dCoreState, bufs: ChainBuffers) -> bool {
+    if !(surface_info(st, bufs.front, 0u32) is .Some(s) && !s.busy) { return true }
+    for i in 0u64..bufs.back.len() {
+        if !(surface_info(st, bufs.back[i], 0u32) is .Some(s) && !s.busy) { return true }
+    }
+    false
+}
+
+priv fn buffers_drop(mut st: Wined3dCoreState, move bufs: ChainBuffers) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    buffers_associate(mut st, bufs, 0u64)
+    if bufs.target != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_TARGET, bufs.target) }
+    if bufs.depth != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_TARGET, bufs.depth) }
+    for i in 0u64..bufs.back.len() { let _ = release_resource(mut st, bufs.back[i]) }
+    let _ = release_resource(mut st, bufs.front)
+}
+
+priv fn is_swapchain_format(f: u32) -> bool {
+    in_range(f, 1u32, 8u32) || f == FMT_P8 || f == 38u32 || f == 52u32 || f == FMT_RGBA
+        || f == 59u32 || f == FMT_RGB565 || f == 117u32 || f == FMT_BGRA || f == FMT_BGRX
+        || f == 121u32 || f == 123u32
+}
+
+priv fn is_auto_depth_format(f: u32) -> bool {
+    in_range(f, 21u32, 25u32) || f == 48u32 || f == 70u32 || f == 75u32 || f == 85u32
+}
+
+priv fn create_rtv_view(resource: u64) -> Result<u64, i32> needs { Wined3dCoreHost } {
+    let res = Wined3dCoreHost.ext_create_rtv_from_sub(resource, 0u32)
+    if res.hr < 0i32 { return .Err(res.hr) }
+    if res.handle == 0u64 || !Wined3dCoreHost.ext_is(OBJ_TARGET, res.handle) {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    .Ok(res.handle)
+}
+
+priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainBuffers, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if desc.count > 16u32
+        || desc.width == 0u32
+        || desc.height == 0u32
+        || desc.effect > 6u32
+        || format_layout(desc.format).is_none()
+        || ((desc.flags & 1u32) != 0u32 && desc.samples != 0u32 && (desc.flags & 0x20_0000u32) == 0u32)
+    {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    if desc.samples != 0u32 || !is_swapchain_format(desc.format) {
+        return .Err(D3DERR_NOTAVAILABLE)
+    }
+    if desc.auto_depth != 0i32 && !is_auto_depth_format(desc.depth_format) {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    let base = ResourceDesc {
+        kind: 3u32
+        format: desc.format
+        samples: 0u32
+        quality: 0u32
+        usage: 0x0200_0000u32
+        bind: 0u32
+        access: if (desc.flags & 1u32) != 0u32 { 14u32 } else { 2u32 }
+        width: desc.width
+        height: desc.height
+        depth: 1u32
+        size: 0u32
+    }
+    let flags = if (desc.flags & 0x8000u32) != 0u32 { 8u32 } else { 0u32 }
+    let front = match chain_texture(mut st, device, base, flags) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let back: Vec<u64> = Vec.with_capacity(desc.count.to_u64())
+    for _ in 0u32..desc.count {
+        let bdesc = ResourceDesc {
+            kind: base.kind
+            format: base.format
+            samples: 0u32
+            quality: 0u32
+            usage: base.usage
+            bind: desc.bind
+            access: base.access
+            width: base.width
+            height: base.height
+            depth: 1u32
+            size: 0u32
+        }
+        match chain_texture(mut st, device, bdesc, flags) {
+            .Ok(h) => back.push(h)
+            .Err(e) => {
+                buffers_drop(mut st, ChainBuffers { front, back: move back, target: 0u64, depth: 0u64 })
+                return .Err(e)
+            }
+        }
+    }
+    let target = 0u64
+    if (desc.flags & IMPLICIT) != 0u32 && (desc.bind & 0x20u32) != 0u32 && !back.is_empty() {
+        match create_rtv_view(back[0u64]) {
+            .Ok(v) => { target = v }
+            .Err(e) => {
+                buffers_drop(mut st, ChainBuffers { front, back: move back, target: 0u64, depth: 0u64 })
+                return .Err(e)
+            }
+        }
+    }
+    let depth = 0u64
+    if desc.auto_depth != 0i32 {
+        let ddesc = ResourceDesc {
+            kind: base.kind
+            format: desc.depth_format
+            samples: 0u32
+            quality: 0u32
+            usage: 0u32
+            bind: 0x40u32
+            access: 2u32
+            width: base.width
+            height: base.height
+            depth: 1u32
+            size: 0u32
+        }
+        match chain_texture(mut st, device, ddesc, 0u32) {
+            .Ok(dtex) => {
+                let vr = create_rtv_view(dtex)
+                let _ = release_resource(mut st, dtex)
+                match vr {
+                    .Ok(v) => { depth = v }
+                    .Err(e) => {
+                        buffers_drop(mut st, ChainBuffers { front, back: move back, target, depth: 0u64 })
+                        return .Err(e)
+                    }
+                }
+            }
+            .Err(e) => {
+                buffers_drop(mut st, ChainBuffers { front, back: move back, target, depth: 0u64 })
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(ChainBuffers { front, back: move back, target, depth })
+}
+
+priv fn release_chain(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(c) = st.chains.remove(h) else { return 0u32 }
+    if c.refs > 1u32 {
+        c.refs -= 1u32
+        let nr = c.refs
+        st.chains.insert(h, move c)
+        return nr
+    }
+    if c.implicit && c.key != 0u64 {
+        let detached = false
+        if st.devices.remove(c.device) is .Some(d) {
+            let kept: Vec<u64> = []
+            for i in 0u64..d.swapchains.len() {
+                if d.swapchains[i] == c.key {
+                    detached = true
+                } else {
+                    kept.push(d.swapchains[i])
+                }
+            }
+            d.swapchains = move kept
+            st.devices.insert(c.device, move d)
+        }
+        if detached {
+            let imm = wined3d_device_get_immediate_context_impl(st, c.device)
+            ctx_reset_state(mut st, imm)
+        }
+    }
+    if c.semaphore != 0u64 { Wined3dCoreHost.close_win32_handle(c.semaphore) }
+    buffers_drop(mut st, move c.buffers)
+    if c.palette != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_PALETTE, c.palette) }
+    if c.state != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, c.state) }
+    let _ = release_device(mut st, c.device)
+    queue_parent_drop(mut st, c.parent)
+    0u32
+}
+
+priv fn chain_desc(st: Wined3dCoreState, chain: u64) -> Option<ChainDesc> needs { Wined3dCoreHost } {
+    let state_h = if st.chains.get_view(chain) is .Some(c) { c.state } else { return .None }
+    let info = Wined3dCoreHost.ext_chain_state_info(state_h)
+    if info.found { .Some(info.desc) } else { .None }
+}
+
+priv fn bind_implicit(mut st: Wined3dCoreState, chain: u64, reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let device = 0u64
+    let target = 0u64
+    let depth = 0u64
+    if st.chains.get_view(chain) is .Some(c) {
+        device = c.device
+        target = c.buffers.target
+        depth = c.buffers.depth
+    } else {
+        return D3DERR_INVALIDCALL
+    }
+    let ctx = wined3d_device_get_immediate_context_impl(st, device)
+    if reset { ctx_reset_state(mut st, ctx) }
+    let hr = ctx_set_rtv_one(mut st, ctx, target, if reset && target != 0u64 { 1i32 } else { 0i32 })
+    if hr < 0i32 { return hr }
+    let hr2 = set_slot_simple(mut st, ctx, slot_depth_view(), depth)
+    if hr2 < 0i32 { return hr2 }
+    if reset {
+        let flags = (if target != 0u64 { 1u32 } else { 0u32 }) | (if depth != 0u64 { 6u32 } else { 0u32 })
+        if flags == 0u32 { return S_OK }
+        return Wined3dCoreHost.ext_clear_device(device, 0u32, 0u64, flags, [0.0f32, 0.0f32, 0.0f32, 0.0f32], 1.0f32, 0u32)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (24)
+// ---------------------------------------------------------------------------
+
+priv fn swapchain_create_impl(
+    mut st: Wined3dCoreState,
+    device: u64,
+    desc_va: u64,
+    state_parent: u64,
+    parent_va: u64,
+    ops_va: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 8u64) || (ops_va != 0u64 && !valid_span(ops_va, 8u64, false)) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(desc) = rd_chain_desc_checked(desc_va) else { return D3DERR_INVALIDCALL }
+    if retain_local(mut st, OBJ_DEVICE, device) == 0u32 { return D3DERR_INVALIDCALL }
+    let root = 0u64
+    let window = 0u64
+    let dev_latency = 3u32
+    let taken = false
+    if st.devices.get_view(device) is .Some(d) {
+        root = d.root
+        window = d.window
+        dev_latency = d.latency
+        taken = !d.swapchains.is_empty()
+    } else {
+        let _ = release_device(mut st, device)
+        return D3DERR_INVALIDCALL
+    }
+    match Wined3dCoreHost.ext_root_flags(root) {
+        .Some(rf) => {
+            if (rf & 2u32) == 0u32 {
+                let _ = release_device(mut st, device)
+                return D3DERR_NOTAVAILABLE
+            }
+        }
+        .None => {
+            let _ = release_device(mut st, device)
+            return D3DERR_INVALIDCALL
+        }
+    }
+    let implicit = (desc.flags & IMPLICIT) != 0u32
+    if implicit && taken {
+        let _ = release_device(mut st, device)
+        return D3DERR_INVALIDCALL
+    }
+    if desc.window == 0u64 { desc.window = window }
+    let cs = Wined3dCoreHost.ext_chain_state_create(root, desc, desc.window, state_parent)
+    if cs.hr < 0i32 || cs.handle == 0u64 {
+        let _ = release_device(mut st, device)
+        return if cs.hr < 0i32 { cs.hr } else { D3DERR_INVALIDCALL }
+    }
+    let state_h = cs.handle
+    desc = cs.desc
+    let buffers = match buffers_new(mut st, device, desc) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, state_h)
+            let _ = release_device(mut st, device)
+            return e
+        }
+    }
+    if desc.windowed == 0i32 {
+        let hr = Wined3dCoreHost.ext_chain_state_set_fullscreen(state_h, desc, 0u64)
+        if hr < 0i32 {
+            buffers_drop(mut st, move buffers)
+            let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, state_h)
+            let _ = release_device(mut st, device)
+            return hr
+        }
+    }
+    let latency = if (desc.flags & WAITABLE) != 0u32 { 1u32 } else { dev_latency }
+    if latency == 0u32 || latency > 2_147_483_647u32 {
+        buffers_drop(mut st, move buffers)
+        let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, state_h)
+        let _ = release_device(mut st, device)
+        return D3DERR_INVALIDCALL
+    }
+    let semaphore = Wined3dCoreHost.create_semaphore(latency.cast_signed(), 2_147_483_647i32)
+    if semaphore == 0u64 {
+        let err = hr_last_error()
+        buffers_drop(mut st, move buffers)
+        let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, state_h)
+        let _ = release_device(mut st, device)
+        return err
+    }
+    let key = alloc_handle(mut st)
+    buffers_associate(mut st, buffers, key)
+    st.chains.insert(key, ChainEntry {
+        refs: 1u32
+        device
+        state: state_h
+        buffers: move buffers
+        window: desc.window
+        palette: 0u64
+        semaphore
+        latency
+        implicit
+        parent: Parent {}
+        key
+    })
+    if implicit {
+        let attached = false
+        if st.devices.remove(device) is .Some(d) {
+            if d.swapchains.is_empty() {
+                d.swapchains.push(key)
+                attached = true
+            }
+            st.devices.insert(device, move d)
+        }
+        if !attached {
+            let _ = release_chain(mut st, key)
+            return D3DERR_INVALIDCALL
+        }
+        let hr = bind_implicit(mut st, key, true)
+        if hr < 0i32 {
+            let _ = release_chain(mut st, key)
+            return hr
+        }
+    }
+    let .Some(parent) = parent_new(parent_va, ops_va) else {
+        let _ = release_chain(mut st, key)
+        return D3DERR_INVALIDCALL
+    }
+    if st.chains.remove(key) is .Some(c) {
+        c.parent = parent
+        st.chains.insert(key, move c)
+    }
+    wr_u64_checked(dst, key)
+    S_OK
+}
+
+priv fn swapchain_get_device_impl(st: Wined3dCoreState, chain: u64) -> u64 {
+    if st.chains.get_view(chain) is .Some(c) { c.device } else { 0u64 }
+}
+
+priv fn swapchain_get_parent_impl(st: Wined3dCoreState, chain: u64) -> u64 {
+    if st.chains.get_view(chain) is .Some(c) { c.parent.addr } else { 0u64 }
+}
+
+priv fn swapchain_get_state_impl(st: Wined3dCoreState, chain: u64) -> u64 {
+    if st.chains.get_view(chain) is .Some(c) { c.state } else { 0u64 }
+}
+
+priv fn swapchain_get_desc_impl(st: Wined3dCoreState, chain: u64, dst: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if chain_desc(st, chain) is .Some(desc) { wr_chain_desc_checked(dst, desc) }
+}
+
+priv fn swapchain_get_back_buffer_impl(st: Wined3dCoreState, chain: u64, index: u32) -> u64 {
+    let .Some(c) = st.chains.get_view(chain) else { return 0u64 }
+    let i = index.to_u64()
+    if i >= c.buffers.back.len() { 0u64 } else { c.buffers.back[i] }
+}
+
+priv fn swapchain_get_front_buffer_impl(st: Wined3dCoreState, chain: u64) -> u64 {
+    if st.chains.get_view(chain) is .Some(c) { c.buffers.front } else { 0u64 }
+}
+
+priv fn swapchain_set_palette_impl(mut st: Wined3dCoreState, chain: u64, palette: u64) needs { Wined3dCoreHost } {
+    if palette != 0u64 && Wined3dCoreHost.ext_retain(OBJ_PALETTE, palette) == 0u32 { return }
+    let .Some(c) = st.chains.remove(chain) else {
+        if palette != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_PALETTE, palette) }
+        return
+    }
+    let old = c.palette
+    c.palette = palette
+    st.chains.insert(chain, move c)
+    if old != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_PALETTE, old) }
+}
+
+priv fn swapchain_set_window_impl(mut st: Wined3dCoreState, chain: u64, window: u64) needs { Wined3dCoreHost } {
+    let .Some(desc) = chain_desc(st, chain) else { return }
+    let .Some(c) = st.chains.remove(chain) else { return }
+    c.window = if window != 0u64 { window } else { desc.window }
+    st.chains.insert(chain, move c)
+}
+
+priv fn swapchain_get_display_mode_impl(st: Wined3dCoreState, chain: u64, mode: u64, rotation: u64) -> i32 needs { Wined3dCoreHost } {
+    let .Some(desc) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
+    Wined3dCoreHost.ext_output_get_display_mode(desc.output, mode, rotation)
+}
+
+priv fn swapchain_get_raster_status_impl(st: Wined3dCoreState, chain: u64, status: u64) -> i32 needs { Wined3dCoreHost } {
+    let .Some(desc) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
+    Wined3dCoreHost.ext_output_get_raster_status(desc.output, status)
+}
+
+priv fn swapchain_gamma_impl(st: Wined3dCoreState, chain: u64, ramp: u64, set: bool) -> i32 needs { Wined3dCoreHost } {
+    let .Some(desc) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
+    Wined3dCoreHost.ext_output_gamma(desc.output, ramp, set)
+}
+
+priv fn swapchain_get_waitable_impl(st: Wined3dCoreState, chain: u64) -> u64 needs { Wined3dCoreHost } {
+    if !(chain_desc(st, chain) is .Some(d) && (d.flags & WAITABLE) != 0u32) { return 0u64 }
+    let .Some(c) = st.chains.get_view(chain) else { return 0u64 }
+    Wined3dCoreHost.duplicate_handle(c.semaphore)
+}
+
+priv fn swapchain_get_max_latency_impl(st: Wined3dCoreState, chain: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 4u64) || !(chain_desc(st, chain) is .Some(d) && (d.flags & WAITABLE) != 0u32) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(c) = st.chains.get_view(chain) else { return D3DERR_INVALIDCALL }
+    guest_wr_u32(dst, c.latency)
+    S_OK
+}
+
+priv fn wined3d_swapchain_set_max_frame_latency_impl(mut st: Wined3dCoreState, chain: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if n == 0u32 || n > 2_147_483_647u32 || !(chain_desc(st, chain) is .Some(d) && (d.flags & WAITABLE) != 0u32) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(c) = st.chains.remove(chain) else { return D3DERR_INVALIDCALL }
+    if n > c.latency && !Wined3dCoreHost.release_semaphore(c.semaphore, (n - c.latency).cast_signed()) {
+        st.chains.insert(chain, move c)
+        return hr_last_error()
+    }
+    c.latency = n
+    st.chains.insert(chain, move c)
+    S_OK
+}
+
+priv fn replace_buffers(mut st: Wined3dCoreState, chain: u64, next_in: ChainDesc, is_reset: bool, mode_va: u64, clear_on_reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 { return D3DERR_INVALIDCALL }
+    let hr = replace_buffers_body(mut st, chain, next_in, is_reset, mode_va, clear_on_reset)
+    let _ = release_chain(mut st, chain)
+    hr
+}
+
+priv fn replace_buffers_body(mut st: Wined3dCoreState, chain: u64, next_in: ChainDesc, is_reset: bool, mode_va: u64, clear_on_reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let device = 0u64
+    let state_h = 0u64
+    let busy = false
+    let implicit = false
+    if st.chains.get_view(chain) is .Some(c) {
+        device = c.device
+        state_h = c.state
+        busy = buffers_busy(st, c.buffers)
+        implicit = c.implicit
+    } else {
+        return D3DERR_INVALIDCALL
+    }
+    if busy { return SURFACE_BUSY }
+    let csi = Wined3dCoreHost.ext_chain_state_info(state_h)
+    if !csi.found { return D3DERR_INVALIDCALL }
+    let old = csi.desc
+    let next = next_in
+    if !Wined3dCoreHost.ext_owns_adapter(csi.root, Wined3dCoreHost.ext_output_get_adapter(next.output)) {
+        return D3DERR_INVALIDCALL
+    }
+    if next.width == 0u32 || next.height == 0u32 {
+        let .Some(cr) = Wined3dCoreHost.window_client_rect(next.window) else { return D3DERR_INVALIDCALL }
+        if next.width == 0u32 { next.width = max_i32(cr.right, 0i32).cast_unsigned() }
+        if next.height == 0u32 { next.height = max_i32(cr.bottom, 0i32).cast_unsigned() }
+    }
+    if next.format == 0u32 {
+        if next.windowed == 0i32 { return D3DERR_INVALIDCALL }
+        next.format = csi.original[3u64]
+    }
+    let keep_mask = IMPLICIT | WAITABLE
+    next.flags = (next.flags & (keep_mask ^ 0xFFFF_FFFFu32)) | (old.flags & keep_mask)
+    next.count = old.count
+    if !is_reset && next == old { return S_OK }
+    let buffers = match buffers_new(mut st, device, next) {
+        .Ok(b) => move b
+        .Err(e) => return e
+    }
+    if is_reset && (mode_va != 0u64 || old.windowed != next.windowed || next.windowed == 0i32) {
+        let hr = Wined3dCoreHost.ext_chain_state_set_fullscreen(state_h, next, mode_va)
+        if hr < 0i32 {
+            buffers_drop(mut st, move buffers)
+            return hr
+        }
+    }
+    let .Some(c) = st.chains.remove(chain) else {
+        buffers_drop(mut st, move buffers)
+        return SURFACE_BUSY
+    }
+    if buffers_busy(st, c.buffers) || !Wined3dCoreHost.ext_chain_state_set_desc(state_h, next) {
+        st.chains.insert(chain, move c)
+        buffers_drop(mut st, move buffers)
+        return SURFACE_BUSY
+    }
+    if next.window != old.window { c.window = next.window }
+    buffers_associate(mut st, buffers, chain)
+    let old_buffers = std.mem.replace(mut c.buffers, move buffers)
+    st.chains.insert(chain, move c)
+    if implicit {
+        let clear = is_reset && clear_on_reset
+        let hr = bind_implicit(mut st, chain, clear)
+        if hr < 0i32 {
+            buffers_drop(mut st, move old_buffers)
+            return hr
+        }
+        if clear {
+            if st.devices.remove(device) is .Some(d) {
+                d.in_scene = false
+                st.devices.insert(device, move d)
+            }
+        }
+    }
+    buffers_drop(mut st, move old_buffers)
+    S_OK
+}
+
+priv fn swapchain_resize_buffers_impl(
+    mut st: Wined3dCoreState,
+    chain: u64,
+    _count: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    samples: u32,
+    quality: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(old) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
+    let next = ChainDesc {
+        output: old.output
+        width
+        height
+        format
+        count: old.count
+        bind: old.bind
+        samples
+        quality
+        effect: old.effect
+        window: old.window
+        windowed: old.windowed
+        auto_depth: old.auto_depth
+        depth_format: old.depth_format
+        flags: if flags == 0u32 { old.flags } else { flags }
+        refresh: old.refresh
+        restore: old.restore
+    }
+    replace_buffers(mut st, chain, next, false, 0u64, false)
+}
+
+priv fn device_reset_impl(mut st: Wined3dCoreState, device: u64, desc_va: u64, mode_va: u64, callback: u64, reset_state: i32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(next) = rd_chain_desc_checked(desc_va) else { return D3DERR_INVALIDCALL }
+    let chain = wined3d_device_get_swapchain_impl(st, device, 0u32)
+    if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 { return D3DERR_INVALIDCALL }
+    let hr = device_reset_body(mut st, device, chain, next, mode_va, callback, reset_state)
+    let _ = release_chain(mut st, chain)
+    hr
+}
+
+priv fn device_reset_body(mut st: Wined3dCoreState, device: u64, chain: u64, next_in: ChainDesc, mode_va: u64, callback: u64, reset_state: i32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if mode_va != 0u64 && !valid_span(mode_va, 20u64, false) { return D3DERR_INVALIDCALL }
+    let next = next_in
+    if next.window == 0u64 {
+        let dw = if st.devices.get_view(device) is .Some(d) { d.window } else { 0u64 }
+        next.window = if dw != 0u64 {
+            dw
+        } else if chain_desc(st, chain) is .Some(cd) {
+            cd.window
+        } else {
+            0u64
+        }
+    }
+    if reset_state != 0i32 && callback != 0u64 {
+        let keys = list_instances(st, OBJ_RESOURCE)
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if retain_local(mut st, OBJ_RESOURCE, key) == 0u32 { continue }
+            if !resource_for(st, device, key, .None) {
+                let _ = release_resource(mut st, key)
+                continue
+            }
+            let raw = Wined3dCoreHost.call_guest(callback, key, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let _ = release_resource(mut st, key)
+            let hr = low_i32(raw)
+            if hr < 0i32 { return hr }
+        }
+    }
+    replace_buffers(mut st, chain, next, true, mode_va, reset_state != 0i32)
+}

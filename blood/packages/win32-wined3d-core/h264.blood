@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/h264.rs
+// (field mapping follows Wine 12 dlls/wined3d/decoder.c and include/dxva.h;
+// LGPL-2.1-or-later).
+// Copyright 2024 Elizabeth Figura for CodeWeavers
+// Copyright Michael Müller
+// and the Wine project authors.
+
+/// DXVA H.264 progressive 8-bit 4:2:0 parameter conversion (SPS/PPS NAL unit
+/// generation and AVCC access-unit framing). Exposed as a `pub` helper for
+/// sibling `win32-wined3d-ext`'s `decoder.rs` (`0` exports).
+namespace win32_wined3d_core
+
+pub const H264_PARAMS_SIZE: u64 = 1040u64
+pub const H264_MATRIX_SIZE: u64 = 224u64
+pub const H264_CONTROL_MAX: u64 = 4096u64
+priv const H264_SHORT_STRIDE: u64 = 10u64
+priv const H264_LONG_STRIDE: u64 = 864u64
+
+@derive(Eq, Show)
+pub struct H264AccessUnit {
+    pub pps_id: u32
+    pub avcc: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct H264ParamSets {
+    pub sps: Vec<u8>
+    pub pps: Vec<u8>
+}
+
+priv struct BitWriter {
+    bytes: Vec<u8>
+    count: u8
+}
+
+priv fn bw_new() -> BitWriter { BitWriter { bytes: [], count: 0u8 } }
+
+priv fn bw_bit(mut bw: BitWriter, b: bool) {
+    if bw.count == 0u8 { bw.bytes.push(0u8) }
+    if b {
+        let last = bw.bytes.len() - 1u64
+        bw.bytes[last] |= 0x80u8 >> bw.count
+    }
+    bw.count = (bw.count + 1u8) & 7u8
+}
+
+priv fn bw_field(mut bw: BitWriter, n: u32, v: u32) {
+    let shift = n
+    while shift > 0u32 {
+        shift -= 1u32
+        bw_bit(mut bw, ((v >> shift) & 1u32) != 0u32)
+    }
+}
+
+priv fn bw_ue(mut bw: BitWriter, v: u32) {
+    let code = v + 1u32
+    let n = 31u32 - std.u32.leading_zeros(code)
+    bw_field(mut bw, n, 0u32)
+    bw_field(mut bw, n + 1u32, code)
+}
+
+priv fn bw_se(mut bw: BitWriter, v: i32) {
+    let code = abs_i32_to_u32(v) * 2u32 - (if v > 0i32 { 1u32 } else { 0u32 })
+    bw_ue(mut bw, code)
+}
+
+priv fn bw_finish(mut bw: BitWriter, header: u8) -> Vec<u8> {
+    bw_bit(mut bw, true)
+    let nal: Vec<u8> = [header]
+    let zeroes = 0u32
+    for i in 0u64..bw.bytes.len() {
+        let b = bw.bytes[i]
+        if zeroes == 2u32 && b <= 3u8 {
+            nal.push(3u8)
+            zeroes = 0u32
+        }
+        nal.push(b)
+        zeroes = if b == 0u8 { zeroes + 1u32 } else { 0u32 }
+    }
+    nal
+}
+
+priv fn rbsp_next_bit(rbsp: [u8], mut bit_pos: u64) -> Option<u32> {
+    let byte_idx = bit_pos / 8u64
+    if byte_idx >= rbsp.len() { return .None }
+    let shift = (7u64 - (bit_pos % 8u64)).to_u8()
+    bit_pos += 1u64
+    .Some(((rbsp[byte_idx] >> shift) & 1u8).to_u32())
+}
+
+priv fn rbsp_read_ue(rbsp: [u8], mut bit_pos: u64) -> Option<u32> {
+    let n = 0u32
+    while true {
+        let .Some(b) = rbsp_next_bit(rbsp, mut bit_pos) else { return .None }
+        if b != 0u32 { break }
+        n += 1u32
+        if n > 20u32 { return .None }
+    }
+    let code = 1u32
+    for _ in 0u32..n {
+        let .Some(b) = rbsp_next_bit(rbsp, mut bit_pos) else { return .None }
+        code = (code << 1u32) | b
+    }
+    .Some(code - 1u32)
+}
+
+priv fn slice_pps_id(nal: [u8]) -> Option<u32> {
+    if nal.is_empty() { return .None }
+    let ntype = nal[0u64] & 0x9Fu8
+    if ntype != 1u8 && ntype != 5u8 { return .None }
+    let rbsp: Vec<u8> = Vec.with_capacity(20u64)
+    let zeroes = 0u32
+    let lim = min_u64(nal.len(), 25u64)
+    for i in 1u64..lim {
+        let b = nal[i]
+        if zeroes == 2u32 && b == 3u8 {
+            zeroes = 0u32
+            continue
+        }
+        rbsp.push(b)
+        zeroes = if b == 0u8 { zeroes + 1u32 } else { 0u32 }
+    }
+    let pos = 0u64
+    let .Some(_) = rbsp_read_ue(rbsp, mut pos) else { return .None }
+    let .Some(stype) = rbsp_read_ue(rbsp, mut pos) else { return .None }
+    if stype > 9u32 { return .None }
+    let .Some(pid) = rbsp_read_ue(rbsp, mut pos) else { return .None }
+    if pid < 256u32 { .Some(pid) } else { .None }
+}
+
+/// Convert DXVA slice bitstream + control buffer into length-prefixed AVCC bytes.
+pub fn h264_access_unit(stream: [u8], control: [u8], long: bool) -> Option<H264AccessUnit> {
+    let stride = if long { H264_LONG_STRIDE } else { H264_SHORT_STRIDE }
+    if control.is_empty() || control.len() > H264_CONTROL_MAX || (control.len() % stride) != 0u64 {
+        return .None
+    }
+    let dest: Vec<u8> = []
+    let has_id = false
+    let id = 0u32
+    let end = 0u64
+    let off = 0u64
+    while off < control.len() {
+        let start = std.bytes.load_u32_le(control, off).to_u64()
+        let len = std.bytes.load_u32_le(control, off + 4u64).to_u64()
+        if start < end || control[off + 8u64] != 0u8 || control[off + 9u64] != 0u8 { return .None }
+        let .Some(next_end) = checked_add64(start, len) else { return .None }
+        if next_end > stream.len() { return .None }
+        end = next_end
+        let nstart = start
+        if len >= 4u64 && stream[start] == 0u8 && stream[start + 1u64] == 0u8 && stream[start + 2u64] == 0u8 && stream[start + 3u64] == 1u8 {
+            nstart = start + 4u64
+        } else if len >= 3u64 && stream[start] == 0u8 && stream[start + 1u64] == 0u8 && stream[start + 2u64] == 1u8 {
+            nstart = start + 3u64
+        }
+        let nend = end
+        while nend > nstart && stream[nend - 1u64] == 0u8 { nend -= 1u64 }
+        let nal = stream[nstart..nend]
+        let .Some(idx) = slice_pps_id(nal) else { return .None }
+        if has_id && id != idx { return .None }
+        has_id = true
+        id = idx
+        if nal.len() > 0xFFFF_FFFFu64 { return .None }
+        let nl = nal.len().to_u32()
+        dest.push(u32_low_u8(nl >> 24u32))
+        dest.push(u32_low_u8(nl >> 16u32))
+        dest.push(u32_low_u8(nl >> 8u32))
+        dest.push(u32_low_u8(nl))
+        for k in 0u64..nal.len() { dest.push(nal[k]) }
+        off += stride
+    }
+    if !has_id { return .None }
+    .Some(H264AccessUnit { pps_id: id, avcc: move dest })
+}
+
+priv fn h264_level(frame: u32, refs: u8) -> Option<u32> {
+    let r = if refs == 0u8 { 1u32 } else { refs.to_u32() }
+    let .Some(dpb) = checked_mul32(frame, r) else { return .None }
+    let ids: [u32; 12] = [10u32, 11u32, 12u32, 21u32, 22u32, 31u32, 32u32, 40u32, 42u32, 50u32, 51u32, 60u32]
+    let fss: [u32; 12] = [99u32, 396u32, 396u32, 792u32, 1620u32, 3600u32, 5120u32, 8192u32, 8704u32, 22080u32, 36864u32, 139264u32]
+    let ns: [u32; 12] = [396u32, 900u32, 2376u32, 4752u32, 8100u32, 18000u32, 20480u32, 32768u32, 34816u32, 110400u32, 184320u32, 696320u32]
+    for i in 0u64..12u64 {
+        if frame <= fss[i] && dpb <= ns[i] { return .Some(ids[i]) }
+    }
+    .None
+}
+
+/// Synthesize High-profile H.264 SPS (`0x67`) and PPS (`0x68`) NAL units from DXVA tables.
+pub fn h264_parameters(p: [u8], matrix: [u8], id: u32, width: u32, height: u32) -> Option<H264ParamSets> {
+    if p.len() != H264_PARAMS_SIZE
+        || matrix.len() != H264_MATRIX_SIZE
+        || id > 255u32
+        || width == 0u32
+        || height == 0u32
+        || ((width | height) & 1u32) != 0u32
+    {
+        return .None
+    }
+    let w = (p[0u64].to_u32() | (p[1u64].to_u32() << 8u32)) + 1u32
+    let h = (p[2u64].to_u32() | (p[3u64].to_u32() << 8u32)) + 1u32
+    let flags = p[6u64].to_u32() | (p[7u64].to_u32() << 8u32)
+    if w != div_ceil_u32(width, 16u32)
+        || h != div_ceil_u32(height, 16u32)
+        || (flags & 0x1037u32) != 0x1010u32
+        || p[5u64] > 16u8
+        || p[8u64] != 0u8
+        || p[9u64] != 0u8
+        || p[171u64] != 0u8
+        || p[173u64] > 31u8
+        || p[174u64] > 31u8
+        || p[216u64] > 12u8
+        || (p[217u64] != 0u8 && p[217u64] != 2u8)
+        || p[218u64] > 12u8
+        || p[223u64] != 0u8
+        || (flags & 0x600u32) == 0x600u32
+    {
+        return .None
+    }
+    let .Some(mbs) = checked_mul32(w, h) else { return .None }
+    let .Some(lvl) = h264_level(mbs, p[5u64]) else { return .None }
+    let s = bw_new()
+    bw_field(mut s, 8u32, 100u32)
+    bw_field(mut s, 8u32, 0u32)
+    bw_field(mut s, 8u32, lvl)
+    bw_ue(mut s, 0u32)
+    bw_ue(mut s, 1u32)
+    bw_ue(mut s, 0u32)
+    bw_ue(mut s, 0u32)
+    bw_bit(mut s, false)
+    bw_bit(mut s, false)
+    bw_ue(mut s, p[216u64].to_u32())
+    bw_ue(mut s, p[217u64].to_u32())
+    if p[217u64] == 0u8 { bw_ue(mut s, p[218u64].to_u32()) }
+    bw_ue(mut s, p[5u64].to_u32())
+    bw_bit(mut s, true)
+    bw_ue(mut s, w - 1u32)
+    bw_ue(mut s, h - 1u32)
+    bw_bit(mut s, true)
+    bw_bit(mut s, p[220u64] != 0u8)
+    let crop = (w * 16u32 != width) || (h * 16u32 != height)
+    bw_bit(mut s, crop)
+    if crop {
+        bw_ue(mut s, 0u32)
+        bw_ue(mut s, (w * 16u32 - width) / 2u32)
+        bw_ue(mut s, 0u32)
+        bw_ue(mut s, (h * 16u32 - height) / 2u32)
+    }
+    bw_bit(mut s, false)
+
+    let t = bw_new()
+    bw_ue(mut t, id)
+    bw_ue(mut t, 0u32)
+    bw_bit(mut t, p[221u64] != 0u8)
+    bw_bit(mut t, p[222u64] != 0u8)
+    bw_ue(mut t, 0u32)
+    bw_ue(mut t, p[173u64].to_u32())
+    bw_ue(mut t, p[174u64].to_u32())
+    bw_bit(mut t, (flags & 0x100u32) != 0u32)
+    bw_field(mut t, 2u32, (flags >> 9u32) & 3u32)
+    bw_se(mut t, u8_to_i8_bits(p[172u64]).to_i32())
+    bw_se(mut t, u8_to_i8_bits(p[168u64]).to_i32())
+    bw_se(mut t, u8_to_i8_bits(p[169u64]).to_i32())
+    bw_bit(mut t, p[225u64] != 0u8)
+    bw_bit(mut t, (flags & 0x80u32) != 0u32)
+    bw_bit(mut t, p[226u64] != 0u8)
+    let large = (flags & 0x2000u32) != 0u32
+    bw_bit(mut t, large)
+    let tlen = if large { H264_MATRIX_SIZE } else { 96u64 }
+    let custom = false
+    for i in 0u64..tlen {
+        if matrix[i] != 16u8 { custom = true }
+    }
+    bw_bit(mut t, custom)
+    if custom {
+        for i in 0u64..tlen {
+            if matrix[i] == 0u8 { return .None }
+        }
+        for li in 0u64..6u64 {
+            bw_bit(mut t, true)
+            let last = 8u8
+            for k in 0u64..16u64 {
+                let v = matrix[li * 16u64 + k]
+                bw_se(mut t, u8_to_i8_bits(wrap_sub_u8(v, last)).to_i32())
+                last = v
+            }
+        }
+        if large {
+            for li in 0u64..2u64 {
+                bw_bit(mut t, true)
+                let last = 8u8
+                for k in 0u64..64u64 {
+                    let v = matrix[96u64 + li * 64u64 + k]
+                    bw_se(mut t, u8_to_i8_bits(wrap_sub_u8(v, last)).to_i32())
+                    last = v
+                }
+            }
+        }
+    }
+    bw_se(mut t, u8_to_i8_bits(p[170u64]).to_i32())
+    .Some(H264ParamSets { sps: bw_finish(mut s, 0x67u8), pps: bw_finish(mut t, 0x68u8) })
+}

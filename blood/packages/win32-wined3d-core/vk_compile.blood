@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/vk_compile.rs and allocation
+// helpers from vk_dxbc.rs (adapted from Wine 12 libs/vkd3d/include/vkd3d_shader.h
+// and libs/vkd3d-shader/vkd3d_shader_main.c; LGPL-2.1-or-later).
+// Copyright 2017 Józef Kucia for CodeWeavers
+// and the Wine project authors.
+
+/// `vkd3d-shader` compile-info chain validation, `ID3DInclude` callback
+/// trampoline (`INCLUDE_CB_BASE`), supported source/target enumeration, owned
+/// guest-heap code/message/signature allocation registry, and preprocess /
+/// compile entry points (`4` exports).
+namespace win32_wined3d_core
+
+priv const VK_SRC_DXBC: u32 = 1u32
+priv const VK_SRC_HLSL: u32 = 2u32
+priv const VK_SRC_LEGACY: u32 = 3u32
+priv const VK_SRC_DXIL: u32 = 4u32
+priv const VK_TGT_FX: u32 = 7u32
+priv const VK_TGT_MSL: u32 = 8u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct VkCode {
+    pub addr: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct CompileInfo {
+    pub kind: u32 = 0u32
+    pub next: u64 = 0u64
+    pub source: VkCode = VkCode {}
+    pub source_type: u32 = 0u32
+    pub target_type: u32 = 0u32
+    pub options: u64 = 0u64
+    pub option_count: u32 = 0u32
+    pub log_level: u32 = 0u32
+    pub name: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ExtNode {
+    pub kind: u32 = 0u32
+    pub addr: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct OptPair {
+    pub kind: u32 = 0u32
+    pub value: u32 = 0u32
+}
+
+pub struct CompileRequest {
+    pub info: CompileInfo
+    pub extensions: Vec<ExtNode>
+    pub options: Vec<OptPair>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PreprocessInfo {
+    kind: u32 = 0u32
+    next: u64 = 0u64
+    macros: u64 = 0u64
+    count: u32 = 0u32
+    open: u64 = 0u64
+    close: u64 = 0u64
+    context: u64 = 0u64
+}
+
+priv struct IncludeSession {
+    open_fn: u64
+    close_fn: u64
+    context: u64
+    files: Vec<VkCode>
+}
+
+// ---------------------------------------------------------------------------
+// Owned guest allocation table (`messages`, `code`, `signature`)
+// ---------------------------------------------------------------------------
+
+priv fn vk_keep(mut st: Wined3dCoreState, addr: u64, kind: u32, move aux_vas: Vec<u64>) {
+    if addr != 0u64 {
+        st.vk_allocs.insert(addr, VkAllocEntry { kind, aux_vas: move aux_vas })
+    }
+}
+
+priv fn vk_dispose_local(mut st: Wined3dCoreState, addr: u64, kind: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let matches = if st.vk_allocs.get_view(addr) is .Some(e) { e.kind == kind } else { false }
+    if !matches { return false }
+    let .Some(e) = st.vk_allocs.remove(addr) else { return false }
+    for i in 0u64..e.aux_vas.len() { heap_free(mut st, e.aux_vas[i]) }
+    heap_free(mut st, addr)
+    true
+}
+
+/// Public cross-slice helper for `0x7F` `vkd3d_shader_free_messages`.
+pub fn vk_free_messages(mut st: Wined3dCoreState, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    vk_dispose_local(mut st, addr, VK_ALLOC_MESSAGES)
+}
+
+/// Public cross-slice helper for `0x7F` `vkd3d_shader_free_shader_code`.
+pub fn vk_free_shader_code(mut st: Wined3dCoreState, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    vk_dispose_local(mut st, addr, VK_ALLOC_CODE)
+}
+
+priv fn vk_messages_start(msg: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if msg != 0u64 && !output_ok(msg, 8u64) { return false }
+    wr_u64_checked(msg, 0u64)
+    true
+}
+
+priv fn vk_message(mut st: Wined3dCoreState, msg: u64, e: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if msg != 0u64 && output_ok(msg, 8u64) {
+        let clean = sanitize_cstr_bytes(text)
+        if alloc_cstr_bytes(mut st, clean) is .Some(va) {
+            vk_keep(mut st, va, VK_ALLOC_MESSAGES, [])
+            wr_u64_checked(msg, va)
+        }
+    }
+    e
+}
+
+priv fn vk_publish_code(mut st: Wined3dCoreState, dst: u64, bytes: [u8], nul: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 16u64) { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let len = bytes.len()
+    let alloc_len = if nul {
+        match checked_add64(len, 1u64) {
+            .Some(v) => v
+            .None => return VKD3D_ERROR_OUT_OF_MEMORY
+        }
+    } else {
+        len
+    }
+    let addr = if alloc_len == 0u64 {
+        0u64
+    } else {
+        let .Some(va) = heap_alloc(mut st, alloc_len) else { return VKD3D_ERROR_OUT_OF_MEMORY }
+        guest_write_bytes(va, bytes)
+        if nul { guest_wr_u8(va + len, 0u8) }
+        vk_keep(mut st, va, VK_ALLOC_CODE, [])
+        va
+    }
+    guest_wr_u64(dst, addr)
+    guest_wr_u64(dst + 8u64, len)
+    S_OK
+}
+
+priv fn vk_code_read(addr: u64) -> Option<VkCode> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(addr, 16u64, false) { return .None }
+    .Some(VkCode {
+        addr: guest_rd_u64(addr) ?? 0u64
+        len: guest_rd_u64(addr + 8u64) ?? 0u64
+    })
+}
+
+priv fn vk_code_bytes_valid(c: VkCode) -> bool needs { Wined3dCoreHost } {
+    if c.len == 0u64 { return true }
+    c.len <= 0xFFFF_FFFFu64 && valid_span(c.addr, c.len, false)
+}
+
+priv fn vk_code_read_bytes(c: VkCode) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !vk_code_bytes_valid(c) { return .None }
+    .Some(guest_read_bytes(c.addr, c.len))
+}
+
+priv fn vk_validate_container_bytes(bytes: [u8], flags: u32) -> Result<dxbc_core.Container, str> from { bytes } {
+    if bytes.len() < 32u64
+        || bytes[0u64] != 68u8
+        || bytes[1u64] != 88u8
+        || bytes[2u64] != 66u8
+        || bytes[3u64] != 67u8
+    {
+        return .Err("Invalid DXBC header.")
+    }
+    if bytes[20u64] != 1u8 || bytes[21u64] != 0u8 || bytes[22u64] != 0u8 || bytes[23u64] != 0u8 {
+        return .Err("Unsupported DXBC version.")
+    }
+    if std.bytes.load_u32_le(bytes, 24u64).to_u64() != bytes.len() {
+        return .Err("Invalid DXBC size.")
+    }
+    let .Ok(c) = try dxbc_core.Container.parse(bytes) else {
+        return .Err("Invalid DXBC section bounds.")
+    }
+    if (flags & 1u32) == 0u32 && !dxbc_core.verify_checksum(bytes) {
+        return .Err("Invalid DXBC checksum.")
+    }
+    .Ok(c)
+}
+
+/// Public helper: read and validate a `vkd3d_shader_compile_info` chain.
+pub fn compile_request_read(addr: u64) -> Option<CompileRequest> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(addr, 64u64, false) { return .None }
+    let info = CompileInfo {
+        kind: guest_rd_u32(addr) ?? 0u32
+        next: guest_rd_u64(addr + 8u64) ?? 0u64
+        source: VkCode { addr: guest_rd_u64(addr + 16u64) ?? 0u64, len: guest_rd_u64(addr + 24u64) ?? 0u64 }
+        source_type: guest_rd_u32(addr + 32u64) ?? 0u32
+        target_type: guest_rd_u32(addr + 36u64) ?? 0u32
+        options: guest_rd_u64(addr + 40u64) ?? 0u64
+        option_count: guest_rd_u32(addr + 48u64) ?? 0u32
+        log_level: guest_rd_u32(addr + 52u64) ?? 0u32
+        name: guest_rd_u64(addr + 56u64) ?? 0u64
+    }
+    if info.kind != 0u32
+        || !in_range(info.source_type, 1u32, 4u32)
+        || info.source.len > 256u64 * 1024u64 * 1024u64
+        || info.log_level > 3u32
+    {
+        return .None
+    }
+    if !vk_code_bytes_valid(info.source) { return .None }
+    if info.option_count > 4096u32 { return .None }
+    let .Some(obytes) = checked_mul64(info.option_count.to_u64(), 8u64) else { return .None }
+    if !valid_span(info.options, obytes, false) { return .None }
+    let options: Vec<OptPair> = Vec.with_capacity(info.option_count.to_u64())
+    for i in 0u64..info.option_count.to_u64() {
+        let p = info.options + i * 8u64
+        options.push(OptPair { kind: guest_rd_u32(p) ?? 0u32, value: guest_rd_u32(p + 4u64) ?? 0u32 })
+    }
+    let extensions: Vec<ExtNode> = []
+    let p = info.next
+    while p != 0u64 {
+        if extensions.len() == 64u64 { return .None }
+        for i in 0u64..extensions.len() {
+            if extensions[i].addr == p { return .None }
+        }
+        let .Some(kind) = rd_u32_checked(p) else { return .None }
+        extensions.push(ExtNode { kind, addr: p })
+        let .Some(next_ptr) = checked_add64(p, 8u64) else { return .None }
+        let .Some(np) = rd_u64_checked(next_ptr) else { return .None }
+        p = np
+    }
+    .Some(CompileRequest { info, extensions: move extensions, options: move options })
+}
+
+priv fn req_find(req: CompileRequest, kind: u32) -> Option<u64> {
+    for i in 0u64..req.extensions.len() {
+        if req.extensions[i].kind == kind { return .Some(req.extensions[i].addr) }
+    }
+    .None
+}
+
+priv fn req_option(req: CompileRequest, kind: u32, default_val: u32) -> u32 {
+    let i = req.options.len()
+    while i > 0u64 {
+        i -= 1u64
+        if req.options[i].kind == kind { return req.options[i].value }
+    }
+    default_val
+}
+
+priv fn req_error(mut st: Wined3dCoreState, req: CompileRequest, messages: u64, e: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if req.info.log_level == 0u32 { e } else { vk_message(mut st, messages, e, text) }
+}
+
+priv fn target_supported(source: u32, target: u32) -> bool needs { Wined3dCoreHost } {
+    match source {
+        VK_SRC_DXBC | VK_SRC_LEGACY | VK_SRC_DXIL => target == VK_TGT_MSL
+        VK_SRC_HLSL => target == VK_TGT_FX || (target == VK_TGT_MSL && Wined3dCoreHost.supports_hlsl_to_msl())
+        _ => false
+    }
+}
+
+priv fn ensure_include_vtable(mut st: Wined3dCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.include_vtable_va != 0u64 { return st.include_vtable_va }
+    let .Some(va) = heap_alloc(mut st, 16u64) else { return 0u64 }
+    guest_wr_u64(va, INCLUDE_CB_BASE)
+    guest_wr_u64(va + 8u64, INCLUDE_CB_BASE + DISPATCH_STRIDE)
+    st.include_vtable_va = va
+    va
+}
+
+/// Dispatch synthetic `ID3DInclude` vtable methods (`slot 0 = Open`, `slot 1 = Close`).
+priv fn dispatch_include_cb(mut st: Wined3dCoreState, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let this_va = a.rcx
+    let .Some(sid) = rd_u64_checked(sat_add64(this_va, 8u64)) else { return ret_i32(E_INVALIDARG) }
+    if slot == 0u64 {
+        let kind = a.u32_at(1u64)
+        let filename = a.r8
+        let parent = a.r9
+        let data_out = a.arg(4u64)
+        let len_out = a.arg(5u64)
+        let open_fn = 0u64
+        let close_fn = 0u64
+        let ctx_va = 0u64
+        if st.include_sessions.get_view(sid) is .Some(s) {
+            open_fn = s.open_fn
+            close_fn = s.close_fn
+            ctx_va = s.context
+        } else {
+            return ret_i32(E_INVALIDARG)
+        }
+        let .Some(code_va) = heap_alloc_zeroed(mut st, 16u64) else { return ret_i32(E_OUTOFMEMORY) }
+        let raw_hr = Wined3dCoreHost.call_guest(
+            open_fn,
+            filename,
+            if kind == 0u32 { 1u64 } else { 0u64 },
+            parent,
+            ctx_va,
+            code_va,
+            0u64,
+        ) ?? E_FAIL.cast_unsigned().to_u64()
+        let hr = low_i32(raw_hr)
+        let code = VkCode { addr: guest_rd_u64(code_va) ?? 0u64, len: guest_rd_u64(code_va + 8u64) ?? 0u64 }
+        if hr < 0i32 {
+            heap_free(mut st, code_va)
+            return ret_i32(E_FAIL)
+        }
+        if !vk_code_bytes_valid(code) {
+            if close_fn != 0u64 {
+                let _ = Wined3dCoreHost.call_guest(close_fn, code_va, ctx_va, 0u64, 0u64, 0u64, 0u64)
+            }
+            heap_free(mut st, code_va)
+            return ret_i32(E_INVALIDARG)
+        }
+        heap_free(mut st, code_va)
+        wr_u64_checked(data_out, code.addr)
+        wr_u32_checked(len_out, low_u32(code.len))
+        if st.include_sessions.remove(sid) is .Some(s) {
+            s.files.push(code)
+            st.include_sessions.insert(sid, move s)
+        }
+        return ret_i32(S_OK)
+    }
+    let data = a.rdx
+    let .Some(s) = st.include_sessions.remove(sid) else { return ret_i32(E_INVALIDARG) }
+    let found = false
+    let found_idx = 0u64
+    let i = s.files.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.files[i].addr == data {
+            found = true
+            found_idx = i
+            break
+        }
+    }
+    if !found {
+        st.include_sessions.insert(sid, move s)
+        return ret_i32(E_INVALIDARG)
+    }
+    let code = s.files[found_idx]
+    let kept: Vec<VkCode> = Vec.with_capacity(s.files.len() - 1u64)
+    for k in 0u64..s.files.len() {
+        if k != found_idx { kept.push(s.files[k]) }
+    }
+    s.files = move kept
+    let close_fn = s.close_fn
+    let ctx_va = s.context
+    st.include_sessions.insert(sid, move s)
+    if close_fn != 0u64 {
+        if heap_alloc(mut st, 16u64) is .Some(code_va) {
+            guest_wr_u64(code_va, code.addr)
+            guest_wr_u64(code_va + 8u64, code.len)
+            let _ = Wined3dCoreHost.call_guest(close_fn, code_va, ctx_va, 0u64, 0u64, 0u64, 0u64)
+            heap_free(mut st, code_va)
+        }
+    }
+    ret_i32(S_OK)
+}
+
+priv struct PreprocessOut {
+    ok: bool
+    code: i32
+    bytes: Vec<u8>
+    name: str
+    message: str
+}
+
+priv fn pp_bad() -> PreprocessOut {
+    PreprocessOut { ok: false, code: VKD3D_ERROR_INVALID_ARGUMENT, bytes: [], name: "", message: "Invalid shader compilation arguments." }
+}
+
+priv fn vk_preprocess_run(mut st: Wined3dCoreState, req: CompileRequest) -> PreprocessOut needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if req.info.source_type != VK_SRC_HLSL { return pp_bad() }
+    let .Some(name) = shader_arg_str(req.info.name, "") else { return pp_bad() }
+    let macros: Vec<HostMacro> = []
+    let include_sid = 0u64
+    let include_obj_va = 0u64
+    if req_find(req, 7u32) is .Some(paddr) {
+        if !valid_span(paddr, 56u64, false) { return pp_bad() }
+        let pp = PreprocessInfo {
+            kind: guest_rd_u32(paddr) ?? 0u32
+            next: guest_rd_u64(paddr + 8u64) ?? 0u64
+            macros: guest_rd_u64(paddr + 16u64) ?? 0u64
+            count: guest_rd_u32(paddr + 24u64) ?? 0u32
+            open: guest_rd_u64(paddr + 32u64) ?? 0u64
+            close: guest_rd_u64(paddr + 40u64) ?? 0u64
+            context: guest_rd_u64(paddr + 48u64) ?? 0u64
+        }
+        if pp.count > 4096u32 { return pp_bad() }
+        let .Some(mbytes) = checked_mul64(pp.count.to_u64(), 16u64) else { return pp_bad() }
+        if !valid_span(pp.macros, mbytes, false) { return pp_bad() }
+        for i in 0u64..pp.count.to_u64() {
+            let mp = pp.macros + i * 16u64
+            let kp = guest_rd_u64(mp) ?? 0u64
+            let vp = guest_rd_u64(mp + 8u64) ?? 0u64
+            let .Some(k) = shader_arg_str(kp, "") else { return pp_bad() }
+            if k.is_empty() { return pp_bad() }
+            let .Some(v) = shader_arg_str(vp, "") else { return pp_bad() }
+            macros.push(HostMacro { key: move k, value: move v })
+        }
+        if pp.open != 0u64 {
+            let vt = ensure_include_vtable(mut st)
+            let .Some(obj) = heap_alloc(mut st, 16u64) else { return pp_bad() }
+            let sid = st.next_include
+            st.next_include = wrap_add64(sid, 1u64)
+            if st.next_include == 0u64 { st.next_include = 1u64 }
+            guest_wr_u64(obj, vt)
+            guest_wr_u64(obj + 8u64, sid)
+            st.include_sessions.insert(sid, IncludeSession { open_fn: pp.open, close_fn: pp.close, context: pp.context, files: [] })
+            include_sid = sid
+            include_obj_va = obj
+        }
+    }
+    let .Some(src_bytes) = vk_code_read_bytes(req.info.source) else {
+        if include_sid != 0u64 { let _ = st.include_sessions.remove(include_sid) }
+        heap_free(mut st, include_obj_va)
+        return pp_bad()
+    }
+    let res = Wined3dCoreHost.hlsl_preprocess(src_bytes, name, macros, include_obj_va)
+    if include_sid != 0u64 { let _ = st.include_sessions.remove(include_sid) }
+    heap_free(mut st, include_obj_va)
+    if !res.ok {
+        return PreprocessOut { ok: false, code: res.code, bytes: [], name: "", message: res.message }
+    }
+    PreprocessOut { ok: true, code: S_OK, bytes: move res.bytes, name, message: "" }
+}
+
+priv fn vk_translate_checked(kind: u32, bytes: [u8]) -> HostShaderBytes needs { Wined3dCoreHost } {
+    if kind == VK_SRC_LEGACY {
+        return Wined3dCoreHost.translate_shader(kind, bytes)
+    }
+    let c = match vk_validate_container_bytes(bytes, 0u32) {
+        .Ok(v) => v
+        .Err(e) => return HostShaderBytes { ok: false, code: VKD3D_ERROR_INVALID_ARGUMENT, bytes: [], message: e }
+    }
+    let matches = (kind == VK_SRC_DXBC && c.is_sm4_bytecode())
+        || (kind == VK_SRC_DXIL && c.part(dxbc_core.FOURCC_DXIL).is_some())
+    if !matches {
+        return HostShaderBytes { ok: false, code: VKD3D_ERROR_INVALID_SHADER, bytes: [], message: "The program does not match the declared source type." }
+    }
+    Wined3dCoreHost.translate_shader(kind, bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (4)
+// ---------------------------------------------------------------------------
+
+priv fn vk_get_supported_sources_impl(mut st: Wined3dCoreState, count_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    wr_u32_checked(count_va, 4u32)
+    if st.vk_sources_va == 0u64 {
+        st.vk_sources_va = alloc_u32_slice(mut st, [VK_SRC_DXBC, VK_SRC_HLSL, VK_SRC_LEGACY, VK_SRC_DXIL])
+    }
+    st.vk_sources_va
+}
+
+priv fn vk_get_supported_targets_impl(mut st: Wined3dCoreState, source: u32, count_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if source == VK_SRC_DXBC || source == VK_SRC_LEGACY || source == VK_SRC_DXIL {
+        wr_u32_checked(count_va, 1u32)
+        if st.vk_targets_msl_va == 0u64 {
+            st.vk_targets_msl_va = alloc_u32_slice(mut st, [VK_TGT_MSL])
+        }
+        return st.vk_targets_msl_va
+    }
+    if source == VK_SRC_HLSL {
+        if Wined3dCoreHost.supports_hlsl_to_msl() {
+            wr_u32_checked(count_va, 2u32)
+            if st.vk_targets_fx_msl_va == 0u64 {
+                st.vk_targets_fx_msl_va = alloc_u32_slice(mut st, [VK_TGT_FX, VK_TGT_MSL])
+            }
+            return st.vk_targets_fx_msl_va
+        }
+        wr_u32_checked(count_va, 1u32)
+        if st.vk_targets_fx_va == 0u64 {
+            st.vk_targets_fx_va = alloc_u32_slice(mut st, [VK_TGT_FX])
+        }
+        return st.vk_targets_fx_va
+    }
+    wr_u32_checked(count_va, 0u32)
+    0u64
+}
+
+priv fn vk_shader_preprocess_impl(mut st: Wined3dCoreState, info_va: u64, dst: u64, messages: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !vk_messages_start(messages) || !output_ok(dst, 16u64) { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let .Some(req) = compile_request_read(info_va) else { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let res = vk_preprocess_run(mut st, req)
+    if res.ok {
+        vk_publish_code(mut st, dst, res.bytes, true)
+    } else {
+        req_error(mut st, req, messages, res.code, res.message)
+    }
+}
+
+priv fn vk_shader_compile_impl(mut st: Wined3dCoreState, info_va: u64, dst: u64, messages: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !vk_messages_start(messages) || !output_ok(dst, 16u64) { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let .Some(req) = compile_request_read(info_va) else { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let info = req.info
+    if !target_supported(info.source_type, info.target_type) {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    for i in 0u64..req.extensions.len() {
+        let k = req.extensions[i].kind
+        if k == 1u32 || in_range(k, 3u32, 5u32) || k == 8u32 || k == 10u32 || k == 12u32 {
+            return req_error(mut st, req, messages, VKD3D_ERROR_NOT_IMPLEMENTED, "Explicit shader interface and stage remapping is unavailable.")
+        }
+    }
+    if info.source_type != VK_SRC_HLSL {
+        let .Some(src_bytes) = vk_code_read_bytes(info.source) else {
+            return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+        }
+        let tr = vk_translate_checked(info.source_type, src_bytes)
+        if tr.ok {
+            return vk_publish_code(mut st, dst, tr.bytes, info.target_type == VK_TGT_MSL)
+        }
+        return req_error(mut st, req, messages, tr.code, tr.message)
+    }
+    let .Some(hp) = req_find(req, 6u32) else {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    if !valid_span(hp, 48u64, false) {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    let entry_va = guest_rd_u64(hp + 16u64) ?? 0u64
+    let sec_len = guest_rd_u64(hp + 32u64) ?? 0u64
+    let profile_va = guest_rd_u64(hp + 40u64) ?? 0u64
+    if sec_len != 0u64 {
+        return req_error(mut st, req, messages, VKD3D_ERROR_NOT_IMPLEMENTED, "Secondary effect data is unavailable.")
+    }
+    let .Some(entry) = shader_arg_str(entry_va, "main") else {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    let .Some(profile) = shader_arg_str(profile_va, "") else {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    if profile.is_empty() {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    let fx = profile == "fx_4_0" || profile == "fx_4_1"
+    if fx != (info.target_type == VK_TGT_FX) {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    let opt7 = req_option(req, 7u32, 0u32)
+    let flags = match opt7 {
+        0u32 => 0u32
+        1u32 => 8u32
+        2u32 => 16u32
+        _ => return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_ARGUMENT, "Invalid shader compilation arguments.")
+    }
+    if (req_option(req, 8u32, 0u32) & 1u32) != 0u32 { flags |= 1u32 << 12u32 }
+    if req_option(req, 19u32, 0u32) != 0u32 { flags |= 1u32 << 13u32 }
+    let pp = vk_preprocess_run(mut st, req)
+    if !pp.ok { return req_error(mut st, req, messages, pp.code, pp.message) }
+    let comp = Wined3dCoreHost.hlsl_compile(
+        pp.bytes,
+        pp.name,
+        entry,
+        profile,
+        flags,
+        req_option(req, 11u32, 0u32) & 1u32,
+        req_option(req, 13u32, 0u32) != 0u32,
+    )
+    if !comp.ok { return req_error(mut st, req, messages, comp.code, comp.message) }
+    if fx {
+        return vk_publish_code(mut st, dst, comp.bytes, false)
+    }
+    let .Ok(c) = try dxbc_core.Container.parse(comp.bytes) else {
+        return req_error(mut st, req, messages, VKD3D_ERROR_INVALID_SHADER, "Invalid compiled DXBC container.")
+    }
+    let kind = if c.is_sm4_bytecode() { VK_SRC_DXBC } else { VK_SRC_DXIL }
+    let tr = vk_translate_checked(kind, comp.bytes)
+    if tr.ok {
+        vk_publish_code(mut st, dst, tr.bytes, info.target_type == VK_TGT_MSL)
+    } else {
+        req_error(mut st, req, messages, tr.code, tr.message)
+    }
+}

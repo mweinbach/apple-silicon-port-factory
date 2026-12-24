@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/present.rs
+// (adapted from Wine 12 dlls/wined3d/swapchain.c; LGPL-2.1-or-later).
+// Copyright 2002-2003 Jason Edmeades, Raphael Junqueira
+// Copyright 2005 Oliver Stieber
+// Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2011 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// CPU presentation and front/back buffer flip (`2` exports). Actual drawable /
+/// GDI scanout is delegated to `Wined3dCoreHost.present_rgba` (zero GPU backend
+/// imports).
+namespace win32_wined3d_core
+
+priv fn swapchain_get_front_buffer_data_impl(
+    mut st: Wined3dCoreState,
+    chain: u64,
+    dst: u64,
+    index: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(desc) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
+    let dev = 0u64
+    let window = 0u64
+    let front = 0u64
+    if st.chains.get_view(chain) is .Some(c) {
+        dev = c.device
+        window = c.window
+        front = c.buffers.front
+    } else {
+        return D3DERR_INVALIDCALL
+    }
+    if retain_local(mut st, OBJ_DEVICE, dev) == 0u32 { return D3DERR_INVALIDCALL }
+    if retain_local(mut st, OBJ_RESOURCE, front) == 0u32 {
+        let _ = release_device(mut st, dev)
+        return D3DERR_INVALIDCALL
+    }
+    let src = Rect { left: 0i32, top: 0i32, right: desc.width.cast_signed(), bottom: desc.height.cast_signed() }
+    let dest = src
+    if desc.windowed != 0i32 && window != 0u64 {
+        if !Wined3dCoreHost.window_is_window(window) {
+            let _ = release_resource(mut st, front)
+            let _ = release_device(mut st, dev)
+            return D3DERR_INVALIDCALL
+        }
+        dest = Wined3dCoreHost.window_map_points_to_screen(window, dest)
+    }
+    let imm = wined3d_device_get_immediate_context_impl(st, dev)
+    let hr = blt_direct(mut st, imm, dst, index, dest, front, 0u32, src, 0u32, [0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false, 1u32)
+    let _ = release_resource(mut st, front)
+    let _ = release_device(mut st, dev)
+    hr
+}
+
+priv fn flip_buffers(mut st: Wined3dCoreState, front: u64, back: u64) -> i32 {
+    if front == back { return D3DERR_INVALIDCALL }
+    let .Some(a) = st.resources.remove(front) else { return D3DERR_INVALIDCALL }
+    let .Some(b) = st.resources.remove(back) else {
+        st.resources.insert(front, move a)
+        return D3DERR_INVALIDCALL
+    }
+    let hr = if a.swapchain == 0u64 || a.swapchain != b.swapchain || a.desc.format != b.desc.format
+        || a.subs.is_empty() || b.subs.is_empty()
+    {
+        D3DERR_INVALIDCALL
+    } else {
+        let x = a.subs[0u64]
+        let y = b.subs[0u64]
+        if sub_busy(x) || sub_busy(y) {
+            SURFACE_BUSY
+        } else if x.dims != y.dims || x.row != y.row || x.size != y.size {
+            D3DERR_INVALIDCALL
+        } else {
+            let tmp_stor = x.storage
+            let tmp_off = x.offset
+            let tmp_dc = x.dc
+            a.subs[0u64].storage = y.storage
+            a.subs[0u64].offset = y.offset
+            a.subs[0u64].dc = y.dc
+            b.subs[0u64].storage = tmp_stor
+            b.subs[0u64].offset = tmp_off
+            b.subs[0u64].dc = tmp_dc
+            let area = sub_full(x.dims)
+            resource_mark_dirty_mut(mut a, 0u32, area)
+            resource_mark_dirty_mut(mut b, 0u32, area)
+            S_OK
+        }
+    }
+    st.resources.insert(front, move a)
+    st.resources.insert(back, move b)
+    hr
+}
+
+priv fn convert_to_rgba(
+    st: Wined3dCoreState,
+    image: SnapshotSub,
+    format_in: u32,
+    has_pal: bool,
+    pal_bytes: [u8],
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    let w = image.dims[0u64]
+    let h = image.dims[1u64]
+    let .Some(wh) = checked_mul64(w.to_u64(), h.to_u64()) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(n) = checked_mul64(wh, 4u64) else { return .Err(E_OUTOFMEMORY) }
+    let format = match format_in {
+        121u32 => FMT_BGRA
+        123u32 => FMT_BGRX
+        59u32 => FMT_RGBA
+        _ => format_in
+    }
+    let .Some(codec) = ColorCodec.new(format) else { return .Err(D3DERR_NOTAVAILABLE) }
+    let .Some(target) = ColorCodec.new(FMT_RGBA) else { return .Err(D3DERR_NOTAVAILABLE) }
+    let base = storage_base(st, image.storage)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let raw = load_texel(texel_addr(base, image.row, image.slice, codec.size, x, y, 0u32), codec.size)
+            if format == FMT_P8 {
+                if !has_pal || pal_bytes.len() < 1024u64 { return .Err(D3DERR_INVALIDCALL) }
+                let idx = (raw.lo & 0xFFu64) * 4u64
+                out.push(pal_bytes[idx])
+                out.push(pal_bytes[idx + 1u64])
+                out.push(pal_bytes[idx + 2u64])
+                out.push(255u8)
+            } else if format == FMT_BGRA || format == FMT_BGRX {
+                let v = low_u32(raw.lo)
+                out.push(u32_low_u8(v >> 16u32))
+                out.push(u32_low_u8(v >> 8u32))
+                out.push(u32_low_u8(v))
+                out.push(if format == FMT_BGRX { 255u8 } else { u32_low_u8(v >> 24u32) })
+            } else if format == FMT_RGBA {
+                let v = low_u32(raw.lo)
+                out.push(u32_low_u8(v))
+                out.push(u32_low_u8(v >> 8u32))
+                out.push(u32_low_u8(v >> 16u32))
+                out.push(u32_low_u8(v >> 24u32))
+            } else {
+                let enc = target.encode(codec.decode(raw))
+                let v = low_u32(enc.lo)
+                out.push(u32_low_u8(v))
+                out.push(u32_low_u8(v >> 8u32))
+                out.push(u32_low_u8(v >> 16u32))
+                out.push(u32_low_u8(v >> 24u32))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn swapchain_present_impl(
+    mut st: Wined3dCoreState,
+    chain: u64,
+    src_va: u64,
+    dst_va: u64,
+    window_override: u64,
+    interval: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 { return D3DERR_INVALIDCALL }
+    let hr = swapchain_present_body(mut st, chain, src_va, dst_va, window_override, interval, flags)
+    let _ = release_chain(mut st, chain)
+    hr
+}
+
+priv fn swapchain_present_body(
+    mut st: Wined3dCoreState,
+    chain: u64,
+    src_va: u64,
+    dst_va: u64,
+    window_override: u64,
+    interval: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(desc) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
+    let front = 0u64
+    let back = 0u64
+    let palette = 0u64
+    let window = 0u64
+    let semaphore = 0u64
+    if st.chains.get_view(chain) is .Some(c) {
+        if c.buffers.back.is_empty() { return D3DERR_INVALIDCALL }
+        front = c.buffers.front
+        back = c.buffers.back[0u64]
+        palette = c.palette
+        window = c.window
+        semaphore = c.semaphore
+    } else {
+        return D3DERR_INVALIDCALL
+    }
+    let hwnd = if window_override == 0u64 { window } else { window_override }
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Wined3dCoreHost.window_is_window(hwnd) || interval > 4u32 {
+        return D3DERR_INVALIDCALL
+    }
+    if flags != 0u32 { return D3DERR_NOTAVAILABLE }
+    let .Some(client) = Wined3dCoreHost.window_client_rect(hwnd) else { return D3DERR_INVALIDCALL }
+    let .Some(s) = surface_info(st, back, 0u32) else { return D3DERR_INVALIDCALL }
+    if s.busy || !(surface_info(st, front, 0u32) is .Some(f) && !f.busy) { return SURFACE_BUSY }
+    let source = if src_va == 0u64 {
+        surface_rect(s)
+    } else {
+        let .Some(r) = rd_rect_checked(src_va) else { return D3DERR_INVALIDCALL }
+        r
+    }
+    let dest = if dst_va == 0u64 {
+        if desc.windowed != 0i32 { client } else { surface_rect(s) }
+    } else {
+        let .Some(r) = rd_rect_checked(dst_va) else { return D3DERR_INVALIDCALL }
+        r
+    }
+    let area = match surface_area(s, source) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    let image = match capture_region(mut st, back, 0u32, area) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let has_pal = false
+    let pal_bytes: Vec<u8> = []
+    if palette != 0u64 {
+        if Wined3dCoreHost.ext_palette_colors(palette) is .Some(pb) {
+            has_pal = true
+            pal_bytes = move pb
+        }
+    }
+    let pixels = match convert_to_rgba(st, image, s.desc.format, has_pal, pal_bytes) {
+        .Ok(p) => move p
+        .Err(e) => {
+            storage_release(mut st, image.storage)
+            return e
+        }
+    }
+    let wait = (desc.flags & WAITABLE) == 0u32
+    if wait && Wined3dCoreHost.wait_single_object(semaphore, 0u32) != 0u32 {
+        storage_release(mut st, image.storage)
+        return D3DERR_WASSTILLDRAWING
+    }
+    let hr = match (checked_sub_i32(dest.right, dest.left), checked_sub_i32(dest.bottom, dest.top)) {
+        (.Some(dw), .Some(dh)) => {
+            if dw <= 0i32 || dh <= 0i32 {
+                INVALID_RECT
+            } else {
+                Wined3dCoreHost.present_rgba(hwnd, client, dest, image.dims[0u64], image.dims[1u64], pixels, interval)
+            }
+        }
+        _ => INVALID_RECT
+    }
+    storage_release(mut st, image.storage)
+    if hr == S_OK {
+        hr = flip_buffers(mut st, front, back)
+    }
+    if (wait || hr == S_OK) && !Wined3dCoreHost.release_semaphore(semaphore, 1i32) {
+        return E_FAIL
+    }
+    hr
+}

@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/blit.rs
+// (adapted from Wine 12 dlls/wined3d/{texture,device,cs}.c; LGPL-2.1-or-later).
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2006-2009, 2013 Stefan Dösinger for CodeWeavers
+// Copyright 2009-2013 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// CPU blits (direct copy, format conversion, scaling, mirror/rotate, color
+/// keying, alpha skip, linear filtering), subresource resolve, and mipmap
+/// generation (`3` exports).
+namespace win32_wined3d_core
+
+@derive(Copy, Default, Eq, Show)
+priv struct BlitEffects {
+    mirror: u32 = 0u32
+    has_src_key: bool = false
+    src_key: [u32; 2] = [0u32, 0u32]
+    has_dst_key: bool = false
+    dst_key: [u32; 2] = [0u32, 0u32]
+    alpha: bool = false
+    raw: bool = false
+    linear: bool = false
+}
+
+@derive(Default, Eq, Show)
+priv struct BlitOp {
+    source: Region = Region {}
+    dest: Region = Region {}
+    from: u32 = 0u32
+    to: u32 = 0u32
+    src_format: u32 = 0u32
+    dst_format: u32 = 0u32
+    effects: BlitEffects = BlitEffects {}
+}
+
+priv fn effects_simple(fx: BlitEffects) -> bool {
+    fx.mirror == 0u32 && !fx.has_src_key && !fx.has_dst_key && !fx.alpha
+}
+
+priv fn effects_parse_words(
+    st: Wined3dCoreState,
+    flags: u32,
+    words: [u32; 6],
+    has_words: bool,
+    filter: u32,
+    src: u64,
+    dst: u64,
+) -> Result<BlitEffects, i32> {
+    if filter > 2u32 { return .Err(D3DERR_INVALIDCALL) }
+    if (flags & (0xE901_E800u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(D3DERR_NOTAVAILABLE) }
+    if (flags & 0x14800u32) != 0u32 && !has_words { return .Err(D3DERR_INVALIDCALL) }
+    let mirror = if (flags & 0x800u32) != 0u32 { words[0u64] } else { 0u32 }
+    if std.u32.popcount(mirror & 0x70u32) > 1u32 { return .Err(D3DERR_INVALIDCALL) }
+    if (mirror & (0x7Fu32 ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(D3DERR_NOTAVAILABLE) }
+    let has_src_key = false
+    let src_key: [u32; 2] = [0u32, 0u32]
+    if (flags & 0x10000u32) != 0u32 {
+        has_src_key = true
+        src_key = [words[3u64], words[4u64]]
+    } else if (flags & 0x8000u32) != 0u32 {
+        if st.resources.get_view(src) is .Some(r) && r.keys[2u64] is .Some(k) {
+            has_src_key = true
+            src_key = [k.lo, k.hi]
+        } else {
+            return .Err(D3DERR_INVALIDCALL)
+        }
+    }
+    let has_dst_key = false
+    let dst_key: [u32; 2] = [0u32, 0u32]
+    if (flags & 0x4000u32) != 0u32 {
+        has_dst_key = true
+        dst_key = [words[1u64], words[2u64]]
+    } else if (flags & 0x2000u32) != 0u32 {
+        if st.resources.get_view(dst) is .Some(r) && r.keys[0u64] is .Some(k) {
+            has_dst_key = true
+            dst_key = [k.lo, k.hi]
+        } else {
+            return .Err(D3DERR_INVALIDCALL)
+        }
+    }
+    .Ok(BlitEffects {
+        mirror
+        has_src_key
+        src_key
+        has_dst_key
+        dst_key
+        alpha: (flags & 0x8000_0000u32) != 0u32
+        raw: (flags & 0x2000_0000u32) != 0u32
+        linear: filter == 2u32
+    })
+}
+
+priv fn effects_transform(fx: BlitEffects, uvw: [f32; 3]) -> [f32; 3] {
+    let u = if (fx.mirror & 2u32) != 0u32 { 1.0f32 - uvw[0u64] } else { uvw[0u64] }
+    let v = if (fx.mirror & 4u32) != 0u32 { 1.0f32 - uvw[1u64] } else { uvw[1u64] }
+    let w = uvw[2u64]
+    match fx.mirror & 0x70u32 {
+        0x10u32 => [1.0f32 - u, 1.0f32 - v, w]
+        0x20u32 => [1.0f32 - v, u, w]
+        0x40u32 => [v, 1.0f32 - u, w]
+        _ => [u, v, w]
+    }
+}
+
+priv fn region_extent(r: Region) -> [u32; 3] {
+    [r.right - r.left, r.bottom - r.top, r.back - r.front]
+}
+
+priv fn is_keyed(raw: port_guest_mem.U128, codec: ColorCodec, key: [u32; 2]) -> bool {
+    let value = low_u32(u128_and(raw, codec.rgb_mask()).lo)
+    value >= key[0u64] && value <= key[1u64]
+}
+
+priv fn blit_is_direct(op: BlitOp) -> bool {
+    effects_simple(op.effects)
+        && region_extent(op.source) == region_extent(op.dest)
+        && (op.src_format == op.dst_format || op.effects.raw)
+}
+
+priv fn blit_is_supported(op: BlitOp) -> bool {
+    let .Some(s) = format_layout(op.src_format) else { return false }
+    let .Some(d) = format_layout(op.dst_format) else { return false }
+    if blit_is_direct(op) { return s == d }
+    if op.effects.raw || s.planar || d.planar || s.bw != 1u32 || d.bw != 1u32 { return false }
+    let .Some(a) = ColorCodec.new(op.src_format) else { return false }
+    let .Some(b) = ColorCodec.new(op.dst_format) else { return false }
+    if op.effects.linear && (op.effects.has_src_key || op.effects.alpha) { return false }
+    if !a.normalized() || !b.normalized() {
+        return op.src_format == op.dst_format && !op.effects.linear && !op.effects.alpha
+    }
+    true
+}
+
+priv fn sample_linear(
+    src_base: u64,
+    src_dims: [u32; 3],
+    src_row: u32,
+    src_slice: u32,
+    codec: ColorCodec,
+    uvw: [f32; 3],
+) -> [f32; 4] needs { port_guest_mem.GuestMemSys } {
+    let a: [u32; 3] = [0u32, 0u32, 0u32]
+    let b: [u32; 3] = [0u32, 0u32, 0u32]
+    let t: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let dim = src_dims[i]
+        let v = f32_clamp(uvw[i] * dim.to_f32() - 0.5f32, 0.0f32, (dim - 1u32).to_f32())
+        a[i] = f32_to_u32_sat(v)
+        b[i] = min_u32(a[i] + 1u32, dim - 1u32)
+        t[i] = v - a[i].to_f32()
+    }
+    let p00 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, a[0u64], a[1u64], a[2u64]), codec.size))
+    let p10 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, b[0u64], a[1u64], a[2u64]), codec.size))
+    let p01 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, a[0u64], b[1u64], a[2u64]), codec.size))
+    let p11 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, b[0u64], b[1u64], a[2u64]), codec.size))
+    let plane_a = mix_color(mix_color(p00, p10, t[0u64]), mix_color(p01, p11, t[0u64]), t[1u64])
+    if t[2u64] == 0.0f32 { return plane_a }
+    let q00 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, a[0u64], a[1u64], b[2u64]), codec.size))
+    let q10 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, b[0u64], a[1u64], b[2u64]), codec.size))
+    let q01 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, a[0u64], b[1u64], b[2u64]), codec.size))
+    let q11 = codec.decode(load_texel(texel_addr(src_base, src_row, src_slice, codec.size, b[0u64], b[1u64], b[2u64]), codec.size))
+    let plane_b = mix_color(mix_color(q00, q10, t[0u64]), mix_color(q01, q11, t[0u64]), t[1u64])
+    mix_color(plane_a, plane_b, t[2u64])
+}
+
+priv fn blit_run(mut st: Wined3dCoreState, op: BlitOp, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let packed = match capture_region(mut st, src, op.from, op.source) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if blit_is_direct(op) {
+        let hr = upload_owned(mut st, dst, op.to, op.dest, packed)
+        storage_release(mut st, packed.storage)
+        return hr
+    }
+    let .Some(a) = ColorCodec.new(op.src_format) else {
+        storage_release(mut st, packed.storage)
+        return D3DERR_NOTAVAILABLE
+    }
+    let .Some(b) = ColorCodec.new(op.dst_format) else {
+        storage_release(mut st, packed.storage)
+        return D3DERR_NOTAVAILABLE
+    }
+    let fl = FormatLayout {}
+    let out = SubEntry {}
+    if st.resources.get_view(dst) is .Some(r) {
+        if op.to.to_u64() >= r.subs.len() {
+            storage_release(mut st, packed.storage)
+            return D3DERR_INVALIDCALL
+        }
+        fl = r.layout
+        out = r.subs[op.to.to_u64()]
+    } else {
+        storage_release(mut st, packed.storage)
+        return D3DERR_INVALIDCALL
+    }
+    if sub_busy(out) {
+        storage_release(mut st, packed.storage)
+        return SURFACE_BUSY
+    }
+    if !sub_contains(out.dims, op.dest, fl)
+        || !sub_available(st, out.storage, out.offset, out.size, true)
+        || b.size != fl.bytes.to_u64()
+    {
+        storage_release(mut st, packed.storage)
+        return D3DERR_INVALIDCALL
+    }
+    let src_base = storage_base(st, packed.storage)
+    let dst_base = sub_addr(st, out.storage, out.offset)
+    let ext = region_extent(op.dest)
+    let w = ext[0u64]
+    let h = ext[1u64]
+    let d = ext[2u64]
+    let fx = op.effects
+    for z in 0u32..d {
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let uvw = effects_transform(fx, [
+                    (x.to_f32() + 0.5f32) / w.to_f32(),
+                    (y.to_f32() + 0.5f32) / h.to_f32(),
+                    (z.to_f32() + 0.5f32) / d.to_f32(),
+                ])
+                let da = texel_addr(dst_base, out.row, out.slice, b.size, op.dest.left + x, op.dest.top + y, op.dest.front + z)
+                if fx.has_dst_key && !is_keyed(load_texel(da, b.size), b, fx.dst_key) { continue }
+                let value = if fx.linear {
+                    b.encode(sample_linear(src_base, packed.dims, packed.row, packed.slice, a, uvw))
+                } else {
+                    let px = min_u32(f32_to_u32_sat(uvw[0u64] * packed.dims[0u64].to_f32()), packed.dims[0u64] - 1u32)
+                    let py = min_u32(f32_to_u32_sat(uvw[1u64] * packed.dims[1u64].to_f32()), packed.dims[1u64] - 1u32)
+                    let pz = min_u32(f32_to_u32_sat(uvw[2u64] * packed.dims[2u64].to_f32()), packed.dims[2u64] - 1u32)
+                    let raw = load_texel(texel_addr(src_base, packed.row, packed.slice, a.size, px, py, pz), a.size)
+                    if (fx.has_src_key && is_keyed(raw, a, fx.src_key)) || (fx.alpha && a.decode(raw)[3u64] == 0.0f32) {
+                        continue
+                    }
+                    if op.src_format == op.dst_format { raw } else { b.encode(a.decode(raw)) }
+                }
+                store_texel(da, b.size, value)
+            }
+        }
+    }
+    storage_release(mut st, packed.storage)
+    resource_mark_dirty(mut st, dst, op.to, op.dest)
+    S_OK
+}
+
+priv fn generate_mipmaps_run(mut st: Wined3dCoreState, resource: u64, batch: [BlitOp]) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    for i in 0u64..batch.len() {
+        let hr = blit_run(mut st, batch[i], resource, resource)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn blt_direct(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    dst: u64,
+    to: u32,
+    dr: Rect,
+    src: u64,
+    from: u32,
+    sr: Rect,
+    flags: u32,
+    fx_words: [u32; 6],
+    has_fx: bool,
+    filter: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return D3DERR_INVALIDCALL }
+    let .Some(s) = surface_info(st, src, from) else { return D3DERR_INVALIDCALL }
+    let .Some(d) = surface_info(st, dst, to) else { return D3DERR_INVALIDCALL }
+    if s.desc.kind != 3u32 || d.desc.kind != 3u32 || filter > 2u32 { return D3DERR_INVALIDCALL }
+    let dest = match surface_area(d, dr) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    let source = match surface_area(s, sr) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if s.busy || d.busy { return SURFACE_BUSY }
+    let s_ds = depth_layout(s.desc.format).ok()
+    let d_ds = depth_layout(d.desc.format).ok()
+    let s_has_st = if s_ds is .Some(v) { v.stencil_bits != 0u32 } else { false }
+    let d_has_st = if d_ds is .Some(v) { v.stencil_bits != 0u32 } else { false }
+    if s_ds.is_some() != d_ds.is_some() || s_has_st != d_has_st { return D3DERR_INVALIDCALL }
+    if s.device != d.device || d.device != ci.device { return E_NOTIMPL }
+    let effects = match effects_parse_words(st, flags, fx_words, has_fx, filter, src, dst) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let op = BlitOp { source, dest, from, to, src_format: s.desc.format, dst_format: d.desc.format, effects }
+    if !blit_is_supported(op) { return D3DERR_NOTAVAILABLE }
+    if retain_local(mut st, OBJ_RESOURCE, src) == 0u32 { return D3DERR_INVALIDCALL }
+    if retain_local(mut st, OBJ_RESOURCE, dst) == 0u32 {
+        let _ = release_resource(mut st, src)
+        return D3DERR_INVALIDCALL
+    }
+    submit_cmd(mut st, ctx, .Blit { src, dst, op })
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (3)
+// ---------------------------------------------------------------------------
+
+priv fn ctx_blt_impl(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    dst: u64,
+    to: u32,
+    dst_rect_va: u64,
+    src: u64,
+    from: u32,
+    src_rect_va: u64,
+    flags: u32,
+    fx_va: u64,
+    filter: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if context_info(st, ctx).is_none() { return D3DERR_INVALIDCALL }
+    let .Some(s) = surface_info(st, src, from) else { return D3DERR_INVALIDCALL }
+    let .Some(d) = surface_info(st, dst, to) else { return D3DERR_INVALIDCALL }
+    if s.desc.kind != 3u32 || d.desc.kind != 3u32 || filter > 2u32 { return D3DERR_INVALIDCALL }
+    let .Some(dr) = rd_rect_checked(dst_rect_va) else { return D3DERR_INVALIDCALL }
+    let .Some(sr) = rd_rect_checked(src_rect_va) else { return D3DERR_INVALIDCALL }
+    let fx_words: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let has_fx = false
+    if (flags & 0x14800u32) != 0u32 {
+        if rd_u32_vec_checked(fx_va, 6u32, 6u32) is .Some(w) {
+            fx_words = [w[0u64], w[1u64], w[2u64], w[3u64], w[4u64], w[5u64]]
+            has_fx = true
+        }
+    }
+    blt_direct(mut st, ctx, dst, to, dr, src, from, sr, flags, fx_words, has_fx, filter)
+}
+
+priv fn ctx_resolve_sub_resource_impl(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    dst: u64,
+    to: u32,
+    src: u64,
+    from: u32,
+    flags: u32,
+    format: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    let .Some(s) = surface_info(st, src, from) else { return }
+    let .Some(d) = surface_info(st, dst, to) else { return }
+    if s.device != ci.device || d.device != ci.device || s.desc.kind != 3u32 || d.desc.kind != 3u32 { return }
+    if s.desc.samples != 0u32 || d.desc.samples != 0u32 { return }
+    if format != 0u32 && (format_family(format) != format_family(s.desc.format) || format_family(format) != format_family(d.desc.format)) {
+        return
+    }
+    let blt_flags = if format != 0u32
+        && (format_typeless(s.desc.format) || format_typeless(d.desc.format))
+        && s.dims == d.dims
+        && s.layout == d.layout
+    {
+        flags | 0x2000_0000u32
+    } else {
+        flags
+    }
+    let fx = [0u32, 0u32, 0u32, 0u32, 0u32, format]
+    let _ = blt_direct(mut st, ctx, dst, to, surface_rect(d), src, from, surface_rect(s), blt_flags, fx, true, 1u32)
+}
+
+priv fn ctx_generate_mipmaps_impl(mut st: Wined3dCoreState, ctx: u64, view: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    let .Some(owner) = hold_srv(mut st, view) else { return }
+    let vi = Wined3dCoreHost.ext_view_info(OBJ_SRV, view)
+    if !vi.found || vi.info.device != ci.device {
+        let _ = owner_release(mut st, owner.kind, owner.handle)
+        return
+    }
+    let info = vi.info
+    if !(ColorCodec.new(info.format) is .Some(cc) && cc.normalized()) {
+        let _ = owner_release(mut st, owner.kind, owner.handle)
+        return
+    }
+    let batch: Vec<BlitOp> = []
+    if st.resources.get_view(info.resource) is .Some(r) {
+        if r.desc.kind == 1u32 || (r.desc.usage & 8u32) == 0u32 || r.layout.planar || resource_any_busy(r) {
+            let _ = owner_release(mut st, owner.kind, owner.handle)
+            return
+        }
+        let start = info.desc[2u64]
+        let count = info.desc[3u64]
+        let layer = info.desc[4u64]
+        let layers = info.desc[5u64]
+        for i in layer..(layer + layers) {
+            for l in (start + 1u32)..(start + count) {
+                let to = i * r.levels + l
+                let from = to - 1u32
+                batch.push(BlitOp {
+                    source: sub_full(r.subs[from.to_u64()].dims)
+                    dest: sub_full(r.subs[to.to_u64()].dims)
+                    from
+                    to
+                    src_format: info.format
+                    dst_format: info.format
+                    effects: BlitEffects { linear: true }
+                })
+            }
+        }
+    } else {
+        let _ = owner_release(mut st, owner.kind, owner.handle)
+        return
+    }
+    let _ = submit_cmd(mut st, ctx, .GenerateMipmaps {
+        owner_kind: owner.kind
+        owner_handle: owner.handle
+        resource: info.resource
+        batch: move batch
+    })
+}

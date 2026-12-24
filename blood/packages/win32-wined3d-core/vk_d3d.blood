@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/vk_d3d.rs
+// (adapted from Wine 12 libs/vkd3d/{include/vkd3d_utils.h,
+// libs/vkd3d-utils/vkd3d_utils_main.c,libs/vkd3d-utils/reflection.c};
+// LGPL-2.1-or-later).
+// Copyright 2009 Henri Verbeet for CodeWeavers
+// Copyright 2010 Rico Schüller
+// Copyright 2016 Józef Kucia for CodeWeavers
+// and the Wine project authors.
+
+/// `vkd3d-utils` Win64 helpers: shader preprocess/compile/reflect and D3D12
+/// root-signature serialization/deserialization (`7` exports). Delegates actual
+/// COM/compiler/D3D12 operations through `Wined3dCoreHost` after validating
+/// guest pointer graphs.
+namespace win32_wined3d_core
+
+// d40e20b6-f8f7-42ad-ab20-4baf8f15dfaa
+priv const IID_ID3D10_SHADER_REFLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD40E_20B6u32
+    data2: 0xF8F7u16
+    data3: 0x42ADu16
+    data4: [0xABu8, 0x20u8, 0x4Bu8, 0xAFu8, 0x8Fu8, 0x15u8, 0xDFu8, 0xAAu8]
+}
+
+// 8d536ca1-0cca-4956-a837-786963755584 (ID3D11ShaderReflection)
+priv const IID_ID3D11_SHADER_REFLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8D53_6CA1u32
+    data2: 0x0CCAu16
+    data3: 0x4956u16
+    data4: [0xA8u8, 0x37u8, 0x78u8, 0x69u8, 0x63u8, 0x75u8, 0x55u8, 0x84u8]
+}
+
+// 5a58797d-a72c-478d-8ba2-efc6b0efe88e (ID3D12ShaderReflection)
+priv const IID_ID3D12_SHADER_REFLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5A58_797Du32
+    data2: 0xA72Cu16
+    data3: 0x478Du16
+    data4: [0x8Bu8, 0xA2u8, 0xEFu8, 0xC6u8, 0xB0u8, 0xEFu8, 0xE8u8, 0x8Eu8]
+}
+
+priv fn rd_guid_checked(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(addr, 16u64, false) { return .None }
+    let b: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0u64..16u64 { b[i] = guest_rd_u8(addr + i) ?? 0u8 }
+    .Some(port_bytes.Guid.from_le_bytes(b))
+}
+
+priv fn vkd3d_d3d_preprocess_impl(
+    source: u64,
+    size: u64,
+    name: u64,
+    defines: u64,
+    include: u64,
+    code: u64,
+    messages: u64,
+) -> i32 needs { Wined3dCoreHost } {
+    Wined3dCoreHost.d3d_preprocess(source, size, name, defines, include, code, messages)
+}
+
+priv fn vkd3d_d3d_compile2_impl(
+    source: u64,
+    size: u64,
+    name: u64,
+    defines: u64,
+    include: u64,
+    entry: u64,
+    target: u64,
+    flags: u32,
+    effects: u64,
+    secondary_flags: u64,
+    secondary: u64,
+    secondary_size: u64,
+    code: u64,
+    messages: u64,
+    version: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(code, 8u64) || (messages != 0u64 && !output_ok(messages, 8u64)) {
+        return E_INVALIDARG
+    }
+    wr_u64_checked(code, 0u64)
+    wr_u64_checked(messages, 0u64)
+    let .Some(profile) = shader_arg_str(target, "") else { return E_INVALIDARG }
+    if secondary_size != 0u64 {
+        if !valid_span(secondary, secondary_size, false) { return E_INVALIDARG }
+        if messages != 0u64 {
+            let blob = Wined3dCoreHost.d3d_make_error_blob("Secondary effect data is not supported by the native compiler.")
+            wr_u64_checked(messages, blob)
+        }
+        return E_FAIL
+    }
+    if version <= 39u32 && (profile == "fx_4_0" || profile == "fx_4_1") {
+        if size == 0u64 || !valid_span(source, size, false) { return E_INVALIDARG }
+        if shader_arg_str(name, "").is_none() { return E_INVALIDARG }
+        let res = Wined3dCoreHost.d3d_compile2_fx_legacy(
+            source,
+            size,
+            name,
+            defines,
+            include,
+            profile,
+            flags,
+            low_u32(effects),
+        )
+        if !output_ok(code, 8u64) || (messages != 0u64 && !output_ok(messages, 8u64)) {
+            return E_INVALIDARG
+        }
+        if res.has_code { wr_u64_checked(code, res.code_blob) }
+        if messages != 0u64 && res.has_msg { wr_u64_checked(messages, res.msg_blob) }
+        return res.hr
+    }
+    Wined3dCoreHost.d3d_compile2(
+        source,
+        size,
+        name,
+        defines,
+        include,
+        entry,
+        target,
+        flags,
+        effects,
+        secondary_flags,
+        secondary,
+        secondary_size,
+        code,
+        messages,
+    )
+}
+
+priv fn vkd3d_d3d_reflect_impl(data: u64, size: u64, iid: u64, dst: u64, version: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 8u64) { return E_INVALIDARG }
+    wr_u64_checked(dst, 0u64)
+    let .Some(id) = rd_guid_checked(iid) else { return E_INVALIDARG }
+    if version < 40u32 {
+        if version < 33u32 && id != IID_ID3D10_SHADER_REFLECTION { return E_NOINTERFACE }
+        return Wined3dCoreHost.d3d_reflect(version, data, size, iid, dst)
+    }
+    if version < 47u32 {
+        let sdk = if version >= 43u32 && version < 46u32 { 43u32 } else { version }
+        return Wined3dCoreHost.d3d_reflect(sdk, data, size, iid, dst)
+    }
+    if id != IID_ID3D11_SHADER_REFLECTION && id != IID_ID3D12_SHADER_REFLECTION {
+        return E_NOINTERFACE
+    }
+    Wined3dCoreHost.d3d_reflect(version, data, size, iid, dst)
+}
+
+/// Validate a guest `D3D12_ROOT_SIGNATURE_DESC` / `DESC1` pointer graph.
+pub fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if (version != 1u32 && version != 2u32) || !valid_span(desc, 36u64, false) { return false }
+    let np = (guest_rd_u32(desc) ?? 0u32).to_u64()
+    let params = guest_rd_u64(desc + 8u64) ?? 0u64
+    let ns = (guest_rd_u32(desc + 16u64) ?? 0u32).to_u64()
+    let samplers = guest_rd_u64(desc + 24u64) ?? 0u64
+    if np > 65536u64
+        || ns > 65536u64
+        || !valid_span(params, np * 32u64, false)
+        || !valid_span(samplers, ns * 52u64, false)
+    {
+        return false
+    }
+    let total = 0u64
+    let range_stride = if version == 1u32 { 20u64 } else { 24u64 }
+    for i in 0u64..np {
+        let p = params + i * 32u64
+        if (guest_rd_u32(p) ?? 0u32) != 0u32 { continue }
+        let nr = (guest_rd_u32(p + 8u64) ?? 0u32).to_u64()
+        let ranges = guest_rd_u64(p + 16u64) ?? 0u64
+        total += nr
+        if total > 1_048_576u64 || !valid_span(ranges, nr * range_stride, false) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn root_outputs(dst: u64, err: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 8u64) || (err != 0u64 && !output_ok(err, 8u64)) { return false }
+    wr_u64_checked(dst, 0u64)
+    wr_u64_checked(err, 0u64)
+    true
+}
+
+priv fn vkd3d_serialize_root_sig_impl(desc: u64, version: u32, dst: u64, err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !root_outputs(dst, err) || version != 1u32 || !root_pointers_valid(desc, version) {
+        return E_INVALIDARG
+    }
+    Wined3dCoreHost.d3d12_serialize_root_sig(desc, version, dst, err)
+}
+
+priv fn vkd3d_serialize_versioned_root_sig_impl(desc: u64, dst: u64, err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !root_outputs(dst, err) { return E_INVALIDARG }
+    let .Some(version) = rd_u32_checked(desc) else { return E_INVALIDARG }
+    if !root_pointers_valid(sat_add64(desc, 8u64), version) { return E_INVALIDARG }
+    Wined3dCoreHost.d3d12_serialize_versioned_root_sig(desc, dst, err)
+}
+
+priv fn vkd3d_deserialize_root_sig_impl(data: u64, size: u64, iid: u64, dst: u64, versioned: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !root_outputs(dst, 0u64)
+        || !valid_span(iid, 16u64, false)
+        || size == 0u64
+        || size > 0xFFFF_FFFFu64
+        || !valid_span(data, size, false)
+    {
+        return E_INVALIDARG
+    }
+    Wined3dCoreHost.d3d12_create_root_sig_deserializer(data, size, iid, dst, versioned)
+}

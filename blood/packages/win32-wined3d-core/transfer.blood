@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/transfer.rs
+// (adapted from Wine 12 dlls/wined3d/{device,resource,cs}.c; LGPL-2.1-or-later).
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2006-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2009-2013 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Deferred command queue and recorded batch bridge (replacing `Arc<dyn Fn>`),
+/// tight subresource snapshot/capture/upload helpers, and checked CPU transfer
+/// commands (`7` exports).
+namespace win32_wined3d_core
+
+@derive(Copy, Default, Eq, Show)
+pub struct SnapshotSub {
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32]
+    pub row: u32 = 0u32
+    pub slice: u32 = 0u32
+    pub size: u32 = 0u32
+    pub storage: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CopyRegion {
+    from: u32 = 0u32
+    source: Region = Region {}
+    to: u32 = 0u32
+    dest: Region = Region {}
+}
+
+priv enum DeferredCmd {
+    IssueQuery { query: u64, flags: u32 }
+    ResetUavCounter { view: u64, value: u32 }
+    UpdateSubResource { dest: u64, index: u32, area: Region, payload: SnapshotSub }
+    CopyBatch { source: u64, dest: u64, items: Vec<CopyRegion> }
+    CopyUavCounter { dest: u64, offset: u32, view: u64 }
+    DiscardResource { dest: u64, has_range: bool, range: [u32; 6] }
+    Blit { src: u64, dst: u64, op: BlitOp }
+    GenerateMipmaps { owner_kind: u32, owner_handle: u64, resource: u64, batch: Vec<BlitOp> }
+    MemoryFence
+    ExtCommand { cmd_id: u64 }
+}
+
+priv struct CmdBatchEntry {
+    refs: u32
+    device: u64
+    commands: Vec<DeferredCmd>
+}
+
+priv fn release_cmd_foreign_only(cmd: DeferredCmd) needs { Wined3dCoreHost } {
+    match cmd {
+        .ResetUavCounter { view, .. } => { let _ = Wined3dCoreHost.ext_release(OBJ_UAV, view) }
+        .CopyUavCounter { view, .. } => { let _ = Wined3dCoreHost.ext_release(OBJ_UAV, view) }
+        .GenerateMipmaps { owner_kind, owner_handle, .. } => {
+            if owner_kind >= 100u32 && owner_handle != 0u64 {
+                let _ = Wined3dCoreHost.ext_release(owner_kind, owner_handle)
+            }
+        }
+        .ExtCommand { cmd_id } => { Wined3dCoreHost.ext_release_command(cmd_id) }
+        _ => {}
+    }
+}
+
+priv fn drop_cmd(mut st: Wined3dCoreState, cmd: DeferredCmd) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    match cmd {
+        .IssueQuery { query, .. } => { let _ = release_local(mut st, OBJ_QUERY, query) }
+        .ResetUavCounter { view, .. } => { let _ = Wined3dCoreHost.ext_release(OBJ_UAV, view) }
+        .UpdateSubResource { dest, payload, .. } => {
+            storage_release(mut st, payload.storage)
+            let _ = release_resource(mut st, dest)
+        }
+        .CopyBatch { source, dest, .. } => {
+            let _ = release_resource(mut st, source)
+            let _ = release_resource(mut st, dest)
+        }
+        .CopyUavCounter { dest, view, .. } => {
+            let _ = Wined3dCoreHost.ext_release(OBJ_UAV, view)
+            let _ = release_resource(mut st, dest)
+        }
+        .DiscardResource { dest, .. } => { let _ = release_resource(mut st, dest) }
+        .Blit { src, dst, .. } => {
+            let _ = release_resource(mut st, src)
+            let _ = release_resource(mut st, dst)
+        }
+        .GenerateMipmaps { owner_kind, owner_handle, .. } => {
+            let _ = owner_release(mut st, owner_kind, owner_handle)
+        }
+        .MemoryFence => {}
+        .ExtCommand { cmd_id } => { Wined3dCoreHost.ext_release_command(cmd_id) }
+    }
+}
+
+priv fn drop_cmd_vec(mut st: Wined3dCoreState, move cmds: Vec<DeferredCmd>) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    for i in 0u64..cmds.len() {
+        drop_cmd(mut st, cmds[i])
+    }
+}
+
+priv fn clone_copy_regions(items: [CopyRegion]) -> Vec<CopyRegion> {
+    let out: Vec<CopyRegion> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() { out.push(items[i]) }
+    out
+}
+
+priv fn clone_blit_ops(items: [BlitOp]) -> Vec<BlitOp> {
+    let out: Vec<BlitOp> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn clone_cmd_retain(mut st: Wined3dCoreState, cmd: DeferredCmd) -> DeferredCmd needs { Wined3dCoreHost } {
+    match cmd {
+        .IssueQuery { query, flags } => {
+            let _ = retain_local(mut st, OBJ_QUERY, query)
+            .IssueQuery { query, flags }
+        }
+        .ResetUavCounter { view, value } => {
+            let _ = Wined3dCoreHost.ext_retain(OBJ_UAV, view)
+            .ResetUavCounter { view, value }
+        }
+        .UpdateSubResource { dest, index, area, payload } => {
+            let _ = retain_local(mut st, OBJ_RESOURCE, dest)
+            storage_retain(mut st, payload.storage)
+            .UpdateSubResource { dest, index, area, payload }
+        }
+        .CopyBatch { source, dest, items } => {
+            let _ = retain_local(mut st, OBJ_RESOURCE, source)
+            let _ = retain_local(mut st, OBJ_RESOURCE, dest)
+            .CopyBatch { source, dest, items: clone_copy_regions(items) }
+        }
+        .CopyUavCounter { dest, offset, view } => {
+            let _ = retain_local(mut st, OBJ_RESOURCE, dest)
+            let _ = Wined3dCoreHost.ext_retain(OBJ_UAV, view)
+            .CopyUavCounter { dest, offset, view }
+        }
+        .DiscardResource { dest, has_range, range } => {
+            let _ = retain_local(mut st, OBJ_RESOURCE, dest)
+            .DiscardResource { dest, has_range, range }
+        }
+        .Blit { src, dst, op } => {
+            let _ = retain_local(mut st, OBJ_RESOURCE, src)
+            let _ = retain_local(mut st, OBJ_RESOURCE, dst)
+            .Blit { src, dst, op }
+        }
+        .GenerateMipmaps { owner_kind, owner_handle, resource, batch } => {
+            let _ = owner_retain(mut st, owner_kind, owner_handle)
+            .GenerateMipmaps { owner_kind, owner_handle, resource, batch: clone_blit_ops(batch) }
+        }
+        .MemoryFence => .MemoryFence
+        .ExtCommand { cmd_id } => {
+            Wined3dCoreHost.ext_retain_command(cmd_id)
+            .ExtCommand { cmd_id }
+        }
+    }
+}
+
+priv fn run_cmd(mut st: Wined3dCoreState, cmd: DeferredCmd) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    match cmd {
+        .IssueQuery { query, flags } => issue_query_now(mut st, query, flags)
+        .ResetUavCounter { view, value } => Wined3dCoreHost.ext_uav_set_counter(view, value)
+        .UpdateSubResource { dest, index, area, payload } => upload_owned(mut st, dest, index, area, payload)
+        .CopyBatch { source, dest, items } => copy_batch_run(mut st, source, dest, items)
+        .CopyUavCounter { dest, offset, view } => copy_uav_counter_run(st, dest, offset, view)
+        .DiscardResource { dest, has_range, range } => discard_resource_run(mut st, dest, has_range, range)
+        .Blit { src, dst, op } => blit_run(mut st, op, src, dst)
+        .GenerateMipmaps { resource, batch, .. } => generate_mipmaps_run(mut st, resource, batch)
+        .MemoryFence => {
+            port_guest_mem.fence(.SeqCst)
+            S_OK
+        }
+        .ExtCommand { cmd_id } => Wined3dCoreHost.ext_run_command(cmd_id)
+    }
+}
+
+priv fn enqueue_cmd(mut st: Wined3dCoreState, ctx: u64, move cmd: DeferredCmd) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(cx) = st.contexts.remove(ctx) else {
+        drop_cmd(mut st, cmd)
+        return D3DERR_INVALIDCALL
+    }
+    if !cx.deferred {
+        st.contexts.insert(ctx, move cx)
+        drop_cmd(mut st, cmd)
+        return D3DERR_INVALIDCALL
+    }
+    cx.commands.push(move cmd)
+    st.contexts.insert(ctx, move cx)
+    S_OK
+}
+
+priv fn submit_cmd(mut st: Wined3dCoreState, ctx: u64, move cmd: DeferredCmd) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else {
+        drop_cmd(mut st, cmd)
+        return D3DERR_INVALIDCALL
+    }
+    if ci.deferred {
+        enqueue_cmd(mut st, ctx, move cmd)
+    } else {
+        let hr = run_cmd(mut st, cmd)
+        drop_cmd(mut st, cmd)
+        hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public cross-slice deferred command-batch bridge (for `0x7F` `commands.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn ctx_enqueue_memory_fence(mut st: Wined3dCoreState, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    submit_cmd(mut st, ctx, .MemoryFence)
+}
+
+pub fn ctx_enqueue_ext_command(mut st: Wined3dCoreState, ctx: u64, cmd_id: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    submit_cmd(mut st, ctx, .ExtCommand { cmd_id })
+}
+
+pub fn record_command_batch(mut st: Wined3dCoreState, ctx: u64) -> Option<u64> {
+    let .Some(cx) = st.contexts.remove(ctx) else { return .None }
+    if !cx.deferred || cx.deferred_map_count != 0u32 {
+        st.contexts.insert(ctx, move cx)
+        return .None
+    }
+    let dev = cx.device
+    let cmds = std.mem.take(mut cx.commands)
+    st.contexts.insert(ctx, move cx)
+    let id = st.next_batch
+    st.next_batch = wrap_add64(id, 1u64)
+    if st.next_batch == 0u64 { st.next_batch = 1u64 }
+    st.cmd_batches.insert(id, CmdBatchEntry { refs: 1u32, device: dev, commands: move cmds })
+    .Some(id)
+}
+
+pub fn release_command_batch(mut st: Wined3dCoreState, batch_id: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(bt) = st.cmd_batches.remove(batch_id) else { return }
+    drop_cmd_vec(mut st, move bt.commands)
+}
+
+pub fn execute_command_batch(mut st: Wined3dCoreState, ctx: u64, batch_id: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return false }
+    let .Some(bt) = st.cmd_batches.remove(batch_id) else { return false }
+    if bt.device != ci.device {
+        st.cmd_batches.insert(batch_id, move bt)
+        return false
+    }
+    let cloned: Vec<DeferredCmd> = Vec.with_capacity(bt.commands.len())
+    for i in 0u64..bt.commands.len() {
+        cloned.push(clone_cmd_retain(mut st, bt.commands[i]))
+    }
+    st.cmd_batches.insert(batch_id, move bt)
+    if ci.deferred {
+        let .Some(cx) = st.contexts.remove(ctx) else {
+            drop_cmd_vec(mut st, move cloned)
+            return false
+        }
+        let rev: Vec<DeferredCmd> = Vec.with_capacity(cloned.len())
+        while cloned.len() > 0u64 {
+            if (try cloned.pop()) is .Ok(item) { rev.push(move item) }
+        }
+        while rev.len() > 0u64 {
+            if (try rev.pop()) is .Ok(item) { cx.commands.push(move item) }
+        }
+        st.contexts.insert(ctx, move cx)
+    } else {
+        for i in 0u64..cloned.len() {
+            let _ = run_cmd(mut st, cloned[i])
+        }
+        drop_cmd_vec(mut st, move cloned)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Surface geometry, snapshot, capture, and upload
+// ---------------------------------------------------------------------------
+
+priv fn surface_rect(s: SurfaceInfo) -> Rect {
+    sub_rect(s.dims)
+}
+
+priv fn surface_area(s: SurfaceInfo, rect: Rect) -> Result<Region, i32> {
+    if rect.left < 0i32
+        || rect.top < 0i32
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+        || rect.right.cast_unsigned() > s.dims[0u64]
+        || rect.bottom.cast_unsigned() > s.dims[1u64]
+    {
+        return .Err(INVALID_RECT)
+    }
+    let area = Region {
+        left: rect.left.cast_unsigned()
+        top: rect.top.cast_unsigned()
+        right: rect.right.cast_unsigned()
+        bottom: rect.bottom.cast_unsigned()
+        front: 0u32
+        back: 1u32
+    }
+    let bw = if s.layout.planar { 2u32 } else { s.layout.bw }
+    let bh = if s.layout.planar { 2u32 } else { s.layout.bh }
+    if (area.left % bw) != 0u32
+        || (area.top % bh) != 0u32
+        || (area.right != s.dims[0u64] && (area.right % bw) != 0u32)
+        || (area.bottom != s.dims[1u64] && (area.bottom % bh) != 0u32)
+    {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    .Ok(area)
+}
+
+priv fn snapshot_initial(mut st: Wined3dCoreState, fl: FormatLayout, area: Region, src: InitialData) -> Result<SnapshotSub, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let dims = [area.right - area.left, area.bottom - area.top, area.back - area.front]
+    let .Some(ps) = fl.pitches(dims[0u64], dims[1u64], 1u32) else { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(size) = checked_mul32(ps.slice, dims[2u64]) else { return .Err(E_OUTOFMEMORY) }
+    let stor = match storage_new(mut st, size) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let hr = sub_upload(st, dims, ps.row, ps.slice, size, stor, 0u64, false, fl, sub_full(dims), src)
+    if hr < 0i32 {
+        storage_release(mut st, stor)
+        return .Err(hr)
+    }
+    .Ok(SnapshotSub { dims, row: ps.row, slice: ps.slice, size, storage: stor })
+}
+
+priv fn capture_region(mut st: Wined3dCoreState, res: u64, idx: u32, regn: Region) -> Result<SnapshotSub, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let fl = FormatLayout {}
+    let sub = SubEntry {}
+    if st.resources.get_view(res) is .Some(r) {
+        let i = idx.to_u64()
+        if i >= r.subs.len() { return .Err(D3DERR_INVALIDCALL) }
+        fl = r.layout
+        sub = r.subs[i]
+    } else {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    if !sub_contains(sub.dims, regn, fl) || sub_busy(sub) || !sub_available(st, sub.storage, sub.offset, sub.size, false) {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    let src_base = sub_addr(st, sub.storage, sub.offset)
+    if fl.planar {
+        if fl.yv12 && (sub.row % 2u32) != 0u32 { return .Err(D3DERR_INVALIDCALL) }
+        let w = regn.right - regn.left
+        let h = regn.bottom - regn.top
+        let .Some(ps) = fl.pitches(w, h, 1u32) else { return .Err(D3DERR_INVALIDCALL) }
+        let stor = match storage_new(mut st, ps.slice) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+        let dst_base = storage_base(st, stor)
+        let src_h = sub.dims[1u64]
+        for j in 0u32..h {
+            let from = src_base + (regn.top + j).to_u64() * sub.row.to_u64() + regn.left.to_u64()
+            let to = dst_base + j.to_u64() * ps.row.to_u64()
+            guest_copy(to, from, w.to_u64())
+        }
+        if fl.yv12 {
+            let scs = (sub.row / 2u32).to_u64()
+            let dcs = (ps.row / 2u32).to_u64()
+            let src_v = src_base + src_h.to_u64() * sub.row.to_u64()
+            let src_u = src_v + (src_h / 2u32).to_u64() * scs
+            let dst_v = dst_base + h.to_u64() * ps.row.to_u64()
+            let dst_u = dst_v + (h / 2u32).to_u64() * dcs
+            let cx = (regn.left / 2u32).to_u64()
+            let cw = (w / 2u32).to_u64()
+            for j in 0u64..(h / 2u32).to_u64() {
+                let sy = (regn.top / 2u32).to_u64() + j
+                guest_copy(dst_v + j * dcs, src_v + sy * scs + cx, cw)
+                guest_copy(dst_u + j * dcs, src_u + sy * scs + cx, cw)
+            }
+        } else {
+            let src_uv = src_base + src_h.to_u64() * sub.row.to_u64()
+            let dst_uv = dst_base + h.to_u64() * ps.row.to_u64()
+            for j in 0u32..(h / 2u32) {
+                let from = src_uv + (regn.top / 2u32 + j).to_u64() * sub.row.to_u64() + regn.left.to_u64()
+                let to = dst_uv + j.to_u64() * ps.row.to_u64()
+                guest_copy(to, from, w.to_u64())
+            }
+        }
+        return .Ok(SnapshotSub { dims: [w, h, 1u32], row: ps.row, slice: ps.slice, size: ps.slice, storage: stor })
+    }
+    let src = InitialData {
+        data: sub_pixel_addr(src_base, sub.row, sub.slice, regn, fl)
+        row: sub.row
+        slice: sub.slice
+    }
+    snapshot_initial(mut st, fl, regn, src)
+}
+
+priv fn upload_owned(mut st: Wined3dCoreState, res: u64, idx: u32, area: Region, data: SnapshotSub) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let fl = FormatLayout {}
+    let sub = SubEntry {}
+    if st.resources.get_view(res) is .Some(r) {
+        let i = idx.to_u64()
+        if i >= r.subs.len() { return D3DERR_INVALIDCALL }
+        fl = r.layout
+        sub = r.subs[i]
+    } else {
+        return D3DERR_INVALIDCALL
+    }
+    let init = InitialData { data: storage_base(st, data.storage), row: data.row, slice: data.slice }
+    let hr = sub_upload(st, sub.dims, sub.row, sub.slice, sub.size, sub.storage, sub.offset, sub_busy(sub), fl, area, init)
+    if hr == S_OK {
+        resource_mark_dirty(mut st, res, idx, area)
+    }
+    hr
+}
+
+priv fn copy_batch_run(mut st: Wined3dCoreState, source: u64, dest: u64, items: [CopyRegion]) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let snap = match capture_region(mut st, source, item.from, item.source) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let hr = upload_owned(mut st, dest, item.to, item.dest, snap)
+        storage_release(mut st, snap.storage)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn copy_batch(mut st: Wined3dCoreState, ctx: u64, source: u64, dest: u64, move items: Vec<CopyRegion>) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if retain_local(mut st, OBJ_RESOURCE, source) == 0u32 { return D3DERR_INVALIDCALL }
+    if retain_local(mut st, OBJ_RESOURCE, dest) == 0u32 {
+        let _ = release_resource(mut st, source)
+        return D3DERR_INVALIDCALL
+    }
+    submit_cmd(mut st, ctx, .CopyBatch { source, dest, items: move items })
+}
+
+priv fn copy_uav_counter_run(st: Wined3dCoreState, dest: u64, offset: u32, view: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let vi = Wined3dCoreHost.ext_view_info(OBJ_UAV, view)
+    if !vi.found || !vi.has_counter { return D3DERR_INVALIDCALL }
+    let .Some(r) = st.resources.get_view(dest) else { return D3DERR_INVALIDCALL }
+    if r.subs.is_empty() { return D3DERR_INVALIDCALL }
+    let s = r.subs[0u64]
+    if offset > s.size || (s.size - offset) < 4u32 || !sub_available(st, s.storage, s.offset, s.size, true) || sub_busy(s) {
+        return D3DERR_INVALIDCALL
+    }
+    guest_wr_u32(sub_addr(st, s.storage, s.offset) + offset.to_u64(), vi.counter)
+    S_OK
+}
+
+@derive(Copy, Default, Eq)
+priv struct SubReplace {
+    idx: u64 = 0u64
+    stor: u32 = 0u32
+}
+
+priv fn discard_resource_run(mut st: Wined3dCoreState, dest: u64, has_range: bool, range: [u32; 6]) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(r) = st.resources.remove(dest) else { return D3DERR_INVALIDCALL }
+    let level = 0u32
+    let levels = r.levels
+    let layer = 0u32
+    let layers = r.layers
+    if has_range {
+        if r.desc.kind == 1u32 {
+            let fmt = range[0u64]
+            let first = range[2u64]
+            let count = range[3u64]
+            let stride = if fmt == 0u32 {
+                max_u32(r.stride, 1u32)
+            } else if format_layout(fmt) is .Some(fl) {
+                fl.bytes
+            } else {
+                0u32
+            }
+            if first != 0u32 || checked_mul32(count, stride) != .Some(r.desc.size) {
+                st.resources.insert(dest, move r)
+                return S_OK
+            }
+            level = 0u32
+            levels = 1u32
+            layer = 0u32
+            layers = 1u32
+        } else {
+            level = range[2u64]
+            levels = range[3u64]
+            layer = range[4u64]
+            layers = range[5u64]
+        }
+    }
+    if level >= r.levels || levels > r.levels - level || layer >= r.layers || layers > r.layers - layer {
+        st.resources.insert(dest, move r)
+        return D3DERR_INVALIDCALL
+    }
+    let repls: Vec<SubReplace> = []
+    for i in layer..(layer + layers) {
+        for j in level..(level + levels) {
+            let idx = (i * r.levels + j).to_u64()
+            let s = r.subs[idx]
+            if sub_busy(s) {
+                for ri in 0u64..repls.len() { storage_release(mut st, repls[ri].stor) }
+                st.resources.insert(dest, move r)
+                return D3DERR_INVALIDCALL
+            }
+            if storage_owned(st, s.storage) {
+                match storage_new(mut st, s.size) {
+                    .Ok(ns) => repls.push(SubReplace { idx, stor: ns })
+                    .Err(e) => {
+                        for ri in 0u64..repls.len() { storage_release(mut st, repls[ri].stor) }
+                        st.resources.insert(dest, move r)
+                        return e
+                    }
+                }
+            }
+        }
+    }
+    let old_dcs: Vec<SurfaceDc> = []
+    let old_stors: Vec<u32> = []
+    for ri in 0u64..repls.len() {
+        let rep = repls[ri]
+        let s = r.subs[rep.idx]
+        if s.dc is .Some(dc) { old_dcs.push(dc) }
+        old_stors.push(s.storage)
+        r.subs[rep.idx].dc = .None
+        r.subs[rep.idx].storage = rep.stor
+        r.subs[rep.idx].offset = 0u64
+    }
+    st.resources.insert(dest, move r)
+    for di in 0u64..old_dcs.len() { drop_surface_dc(mut st, old_dcs[di]) }
+    for si in 0u64..old_stors.len() { storage_release(mut st, old_stors[si]) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (7)
+// ---------------------------------------------------------------------------
+
+priv fn ctx_update_sub_resource_impl(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    res: u64,
+    index: u32,
+    region_va: u64,
+    data_va: u64,
+    row: u32,
+    slice: u32,
+    _flags: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    let fl = FormatLayout {}
+    let sub = SubEntry {}
+    if st.resources.get_view(res) is .Some(r) {
+        if r.device != ci.device || (r.desc.access & 1u32) == 0u32 { return }
+        if index.to_u64() >= r.subs.len() { return }
+        fl = r.layout
+        sub = r.subs[index.to_u64()]
+    } else {
+        return
+    }
+    let area = if region_va == 0u64 {
+        sub_full(sub.dims)
+    } else {
+        let .Some(a) = rd_region_checked(region_va) else { return }
+        a
+    }
+    if !sub_contains(sub.dims, area, fl) || sub_busy(sub) { return }
+    let payload = match snapshot_initial(mut st, fl, area, InitialData { data: data_va, row, slice }) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    if retain_local(mut st, OBJ_RESOURCE, res) == 0u32 {
+        storage_release(mut st, payload.storage)
+        return
+    }
+    let _ = submit_cmd(mut st, ctx, .UpdateSubResource { dest: res, index, area, payload })
+}
+
+priv fn ctx_copy_sub_resource_region_impl(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    dst: u64,
+    dst_index: u32,
+    x: u32,
+    y_in: u32,
+    z_in: u32,
+    src: u64,
+    src_index: u32,
+    region_va: u64,
+    _flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return D3DERR_INVALIDCALL }
+    if src == dst && src_index == dst_index { return D3DERR_INVALIDCALL }
+    let .Some(s) = surface_info(st, src, src_index) else { return D3DERR_INVALIDCALL }
+    let .Some(d) = surface_info(st, dst, dst_index) else { return D3DERR_INVALIDCALL }
+    if s.device != ci.device
+        || d.device != ci.device
+        || format_family(s.desc.format) != format_family(d.desc.format)
+        || s.layout != d.layout
+        || (s.desc.kind == 1u32) != (d.desc.kind == 1u32)
+        || s.busy
+        || d.busy
+    {
+        return D3DERR_INVALIDCALL
+    }
+    let y = if s.desc.kind == 1u32 { 0u32 } else { y_in }
+    let z = if s.desc.kind == 1u32 { 0u32 } else { z_in }
+    let dw = d.dims[0u64]
+    let dh = d.dims[1u64]
+    let dd = d.dims[2u64]
+    if x >= dw || y >= dh || z >= dd { return D3DERR_INVALIDCALL }
+    let source = if region_va == 0u64 {
+        Region {
+            left: 0u32
+            top: 0u32
+            right: min_u32(s.dims[0u64], dw - x)
+            bottom: min_u32(s.dims[1u64], dh - y)
+            front: 0u32
+            back: min_u32(s.dims[2u64], dd - z)
+        }
+    } else {
+        let .Some(a) = rd_region_checked(region_va) else { return D3DERR_INVALIDCALL }
+        a
+    }
+    if !sub_contains(s.dims, source, s.layout) { return D3DERR_INVALIDCALL }
+    let w = source.right - source.left
+    let h = source.bottom - source.top
+    let depth = source.back - source.front
+    if w > dw - x || h > dh - y || depth > dd - z { return D3DERR_INVALIDCALL }
+    let dest = Region { left: x, top: y, right: x + w, bottom: y + h, front: z, back: z + depth }
+    if !sub_contains(d.dims, dest, d.layout) { return D3DERR_INVALIDCALL }
+    copy_batch(mut st, ctx, src, dst, [CopyRegion { from: src_index, source, to: dst_index, dest }])
+}
+
+priv fn ctx_copy_resource_impl(mut st: Wined3dCoreState, ctx: u64, dst: u64, src: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    if src == dst { return }
+    let desc = ResourceDesc {}
+    let levels = 0u32
+    let layers = 0u32
+    let items: Vec<CopyRegion> = []
+    if st.resources.get_view(src) is .Some(r) {
+        if r.device != ci.device || resource_any_busy(r) { return }
+        desc = r.desc
+        levels = r.levels
+        layers = r.layers
+        for i in 0u64..r.subs.len() {
+            let full = sub_full(r.subs[i].dims)
+            items.push(CopyRegion { from: i.to_u32(), source: full, to: i.to_u32(), dest: full })
+        }
+    } else {
+        return
+    }
+    let dst_ok = if st.resources.get_view(dst) is .Some(r) {
+        r.device == ci.device
+            && r.desc.kind == desc.kind
+            && format_family(r.desc.format) == format_family(desc.format)
+            && r.desc.width == desc.width
+            && r.desc.height == desc.height
+            && r.desc.depth == desc.depth
+            && levels == r.levels
+            && layers == r.layers
+            && !resource_any_busy(r)
+    } else {
+        false
+    }
+    if !dst_ok { return }
+    let _ = copy_batch(mut st, ctx, src, dst, move items)
+}
+
+priv fn ctx_copy_uav_counter_impl(mut st: Wined3dCoreState, ctx: u64, dst: u64, offset: u32, view: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    if (offset % 4u32) != 0u32 || !resource_for(st, ci.device, dst, .Some(false)) { return }
+    let vi = Wined3dCoreHost.ext_view_info(OBJ_UAV, view)
+    if !vi.found || vi.info.device != ci.device || !vi.has_counter { return }
+    if retain_local(mut st, OBJ_RESOURCE, dst) == 0u32 { return }
+    if Wined3dCoreHost.ext_retain(OBJ_UAV, view) == 0u32 {
+        let _ = release_resource(mut st, dst)
+        return
+    }
+    let _ = submit_cmd(mut st, ctx, .CopyUavCounter { dest: dst, offset, view })
+}
+
+priv fn ctx_discard_resource_impl(mut st: Wined3dCoreState, ctx: u64, res: u64, desc_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ci) = context_info(st, ctx) else { return }
+    if !resource_for(st, ci.device, res, .None) { return }
+    let has_range = desc_va != 0u64
+    let range: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    if has_range {
+        let .Some(w) = rd_u32_vec_checked(desc_va, 6u32, 6u32) else { return }
+        range = [w[0u64], w[1u64], w[2u64], w[3u64], w[4u64], w[5u64]]
+    }
+    if retain_local(mut st, OBJ_RESOURCE, res) == 0u32 { return }
+    let _ = submit_cmd(mut st, ctx, .DiscardResource { dest: res, has_range, range })
+}
+
+priv fn device_evict_managed_resources_impl(mut st: Wined3dCoreState, device: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !is_local(st, OBJ_DEVICE, device) { return }
+    let keys = list_instances(st, OBJ_RESOURCE)
+    for ki in 0u64..keys.len() {
+        let k = keys[ki]
+        let .Some(r) = st.resources.remove(k) else { continue }
+        let old_dcs: Vec<SurfaceDc> = []
+        if r.device == device && (r.desc.usage & MANAGED) != 0u32 && !resource_any_busy(r) {
+            for sub in mut r.subs {
+                if sub.dc is .Some(dc) { old_dcs.push(dc) }
+                sub.dc = .None
+            }
+            for li in 0u32..r.layers {
+                let idx = li * r.levels
+                let full = sub_full(r.subs[idx.to_u64()].dims)
+                resource_mark_dirty_mut(mut r, idx, full)
+            }
+        }
+        st.resources.insert(k, move r)
+        for di in 0u64..old_dcs.len() { drop_surface_dc(mut st, old_dcs[di]) }
+    }
+}
+
+priv fn mip_area(area: Region, level: u32, dims: [u32; 3], fl: FormatLayout) -> Option<Region> {
+    let scale = 1u32 << level
+    let bw = if fl.planar { 2u32 } else { fl.bw }
+    let bh = if fl.planar { 2u32 } else { fl.bh }
+    let res = Region {
+        left: area.left / scale / bw * bw
+        top: area.top / scale / bh * bh
+        right: min_u32(div_ceil_u32(div_ceil_u32(area.right, scale), bw) * bw, dims[0u64])
+        bottom: min_u32(div_ceil_u32(div_ceil_u32(area.bottom, scale), bh) * bh, dims[1u64])
+        front: area.front / scale
+        back: min_u32(div_ceil_u32(area.back, scale), dims[2u64])
+    }
+    if sub_contains(dims, res, fl) { .Some(res) } else { .None }
+}
+
+priv fn device_update_texture_impl(mut st: Wined3dCoreState, device: u64, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !is_local(st, OBJ_DEVICE, device) || src == dst { return D3DERR_INVALIDCALL }
+    let desc = ResourceDesc {}
+    let levels = 0u32
+    let layers = 0u32
+    if st.resources.get_view(dst) is .Some(r) {
+        if r.desc.kind == 1u32 || r.device != device || (r.desc.access & 2u32) != 0u32 || resource_any_busy(r) {
+            return D3DERR_INVALIDCALL
+        }
+        desc = r.desc
+        levels = r.levels
+        layers = r.layers
+    } else {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(r) = st.resources.remove(src) else { return D3DERR_INVALIDCALL }
+    if r.device != device
+        || r.desc.kind != desc.kind
+        || r.layers != layers
+        || r.desc.format != desc.format
+        || (r.desc.access & 1u32) != 0u32
+        || (r.desc.usage & 0x0040_0000u32) != 0u32
+        || resource_any_busy(r)
+    {
+        st.resources.insert(src, move r)
+        return D3DERR_INVALIDCALL
+    }
+    let found_skip = false
+    let skip = 0u32
+    for l in 0u32..r.levels {
+        let d = r.subs[l.to_u64()].dims
+        if d[0u64] == desc.width && d[1u64] == desc.height && d[2u64] == desc.depth {
+            found_skip = true
+            skip = l
+            break
+        }
+    }
+    if !found_skip {
+        st.resources.insert(src, move r)
+        return D3DERR_INVALIDCALL
+    }
+    let items: Vec<CopyRegion> = []
+    let copy_levels = min_u32(levels, r.levels - skip)
+    for i in 0u32..layers {
+        for j in 0u32..copy_levels {
+            let from = i * r.levels + j + skip
+            let to = i * levels + j
+            let s = r.subs[from.to_u64()]
+            if i.to_u64() < r.dirty.len() {
+                let dlist = r.dirty[i.to_u64()]
+                for di in 0u64..dlist.len() {
+                    if mip_area(dlist[di], j + skip, s.dims, r.layout) is .Some(sr) {
+                        items.push(CopyRegion { from, source: sr, to, dest: sr })
+                    }
+                }
+            } else {
+                let full = sub_full(s.dims)
+                items.push(CopyRegion { from, source: full, to, dest: full })
+            }
+        }
+    }
+    let saved_dirty: Vec<Vec<Region>> = Vec.with_capacity(r.dirty.len())
+    for d in mut r.dirty {
+        saved_dirty.push(std.mem.take(mut d))
+    }
+    st.resources.insert(src, move r)
+    let imm = wined3d_device_get_immediate_context_impl(st, device)
+    let hr = copy_batch(mut st, imm, src, dst, move items)
+    if hr < 0i32 {
+        if st.resources.remove(src) is .Some(rs) {
+            for i in 0u64..saved_dirty.len() {
+                let dlist = saved_dirty[i]
+                for di in 0u64..dlist.len() {
+                    resource_mark_dirty_mut(mut rs, i.to_u32() * rs.levels, dlist[di])
+                }
+            }
+            st.resources.insert(src, move rs)
+        }
+    }
+    hr
+}

@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_wined3d_core (slot 0x7E): export table & dispatch band
+// contract, registration rules, lifecycle & fail-closed .Unavailable sweep,
+// ColorCodec, format layouts, H.264 bitstream helpers, and pure DXBC/vkd3d
+// signature/compile/root-signature validation.
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// Copyright 2016-2017 Józef Kucia for CodeWeavers
+// Copyright 2019-2024 Elizabeth Figura for CodeWeavers
+// and the Wine project authors.
+
+namespace win32_wined3d_core
+
+priv fn t_buf(mut st: Wined3dCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = heap_alloc(mut st, bytes) else {
+        assert(false)
+        return 0u64
+    }
+    guest_zero(p, bytes)
+    p
+}
+
+priv fn t_odd_buf(mut st: Wined3dCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    t_buf(mut st, bytes + 1u64) + 1u64
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        guest_wr_u8(va + i, s.byte(i))
+    }
+    guest_wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_wr_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..data.len() {
+        guest_wr_u8(va + i, data[i])
+    }
+}
+
+priv fn t_rd_cstr_eq(va: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return false }
+    for i in 0u64..expected.len() {
+        if (guest_rd_u8(va + i) ?? 0u8) != expected.byte(i) { return false }
+    }
+    (guest_rd_u8(va + expected.len()) ?? 1u8) == 0u8
+}
+
+priv fn t_stack_args(mut st: Wined3dCoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if vals.len() == 0u64 { return 0u64 }
+    let va = t_buf(mut st, vals.len() * 8u64)
+    for i in 0u64..vals.len() {
+        guest_wr_u64(va + i * 8u64, vals[i])
+    }
+    va
+}
+
+priv fn t_args4(r0: u64, r1: u64, r2: u64, r3: u64) -> Win64Args {
+    Win64Args.from_regs(r0, r1, r2, r3, 0u64)
+}
+
+priv fn t_args_n(mut st: Wined3dCoreState, r0: u64, r1: u64, r2: u64, r3: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let sva = t_stack_args(mut st, extra)
+    Win64Args.from_regs(r0, r1, r2, r3, sva)
+}
+
+priv fn t_call(mut st: Wined3dCoreState, name: str, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(res) = dispatch_by_name(mut st, name, a) else {
+        assert(false)
+        return ret_void()
+    }
+    res
+}
+
+priv fn t_call_host(mut st: Wined3dCoreState, name: str, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(res) = dispatch_by_name_with_host(mut st, name, a) else {
+        assert(false)
+        return ret_void()
+    }
+    res
+}
+
+priv fn t_f32_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { 0.0f32 - d } else { d }
+    ad <= eps
+}
+
+priv fn t_build_isgn_dxbc() -> Vec<u8> {
+    // 2 elements in ISGN (stride 24 B): header 8 B + 48 B table = 56 B.
+    let name0_off = 56u32
+    let name1_off = 65u32
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(2u32) // count
+    b.push_u32_le(8u32) // start
+    // Element 0: POSITION, idx 0, sysval 0, comp float(3), reg 0, mask 0xF, rw 0xF
+    b.push_u32_le(name0_off)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(0u32)
+    b.push_byte(0x0Fu8)
+    b.push_byte(0x0Fu8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    // Element 1: TEXCOORD, idx 1, sysval 0, comp float(3), reg 1, mask 0x3, rw 0x3
+    b.push_u32_le(name1_off)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(1u32)
+    b.push_byte(0x03u8)
+    b.push_byte(0x03u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_str("POSITION")
+    b.push_byte(0u8)
+    b.push_str("TEXCOORD")
+    b.push_byte(0u8)
+    let isgn = std.bytes.Bytes.into_vec(move b)
+    let parts = [dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_ISGN, data: isgn }]
+    let .Ok(dxbc) = try dxbc_core.build_container(parts) else {
+        assert(false)
+        return []
+    }
+    let .Ok(_) = try dxbc_core.sign_container(mut dxbc) else {
+        assert(false)
+        return []
+    }
+    dxbc
+}
+
+test "exports table sorted unique counts xmm band and registration" {
+    assert(ABI_VERSION == 1u32)
+    assert(WINED3D_DLL == "wined3d.dll")
+    assert(NEW_BUILTIN_DLL_NAMES.len() == 1u64)
+    assert(NEW_BUILTIN_DLL_NAMES[0u64] == "wined3d.dll")
+    assert(EXPORT_COUNT == 229u64)
+    assert(EXPORT_NAMES.len() == 229u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_7E00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 229u64 * 16u64)
+    assert(DISPATCH_END < INCLUDE_CB_BASE)
+    assert(INCLUDE_CB_END == INCLUDE_CB_BASE + 32u64)
+    assert(INCLUDE_CB_END <= FOCUS_PROC_VA)
+    assert(FOCUS_PROC_VA + 16u64 <= DISPATCH_BAND_END)
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let name = EXPORT_NAMES[i]
+        assert(export_name_by_id(id) == .Some(name.clone()))
+        assert(export_id_by_name(name) == .Some(id))
+        assert(ordinal_for_id(id).is_none())
+        let .Some(tok) = export_token(id) else {
+            assert(false)
+            return
+        }
+        assert(tok == DISPATCH_BASE + i * DISPATCH_STRIDE)
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
+        assert(is_dispatch_va(tok))
+        if i > 0u64 {
+            assert(ascii_cmp_str(EXPORT_NAMES[i - 1u64], name) < 0i32)
+        }
+        let want_xmm = id == 96u32 || id == 113u32
+        assert(export_uses_xmm(id) == want_xmm)
+        assert(export_returns_xmm0(id) == (id == 96u32))
+    }
+    assert(EXPORT_NAMES[96u64] == "wined3d_device_get_npatch_mode")
+    assert(EXPORT_NAMES[113u64] == "wined3d_device_set_npatch_mode")
+    assert(export_name_by_id(229u32).is_none())
+    assert(export_id_by_name("wined3d_register_software_device").is_none())
+    assert(export_token(229u32).is_none())
+    assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_END).is_none())
+    assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 1u64).is_none())
+    assert(is_include_cb_va(INCLUDE_CB_BASE))
+    assert(is_include_cb_va(INCLUDE_CB_BASE + 16u64))
+    assert(!is_include_cb_va(INCLUDE_CB_END))
+    assert(!is_include_cb_va(INCLUDE_CB_BASE + 8u64))
+    assert(is_focus_proc_va(FOCUS_PROC_VA))
+    assert(!is_focus_proc_va(FOCUS_PROC_VA + 16u64))
+    assert(is_dispatch_va(INCLUDE_CB_BASE))
+    assert(is_dispatch_va(FOCUS_PROC_VA))
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(!is_dispatch_va(0xFFFF_4000_7F00_0000u64))
+
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(WINED3D_DLL, .Name(EXPORT_NAMES[0u64].clone()), .FnPtr(0x1111_0000u64))
+    reg.register_export(WINED3D_DLL, .Name(EXPORT_NAMES[1u64].clone()), .DataPtr(0x2222_0000u64))
+    reg.register_export(WINED3D_DLL, .Name(EXPORT_NAMES[2u64].clone()), .WineStub { module: WINED3D_DLL, key: .Name(EXPORT_NAMES[2u64].clone()), syscall: false })
+    let stats = register_exports(mut reg)
+    assert(stats.fn_added == 227u64)
+    assert(stats.fwd_added == 0u64)
+    assert(stats.skipped_existing == 2u64)
+
+    let .Ok(r0) = try reg.resolve_detailed(WINED3D_DLL, .Name(EXPORT_NAMES[0u64].clone())) else {
+        assert(false)
+        return
+    }
+    assert(r0.target is .FnPtr(0x1111_0000u64))
+    let .Ok(r2) = try reg.resolve_detailed(WINED3D_DLL, .Name(EXPORT_NAMES[2u64].clone())) else {
+        assert(false)
+        return
+    }
+    assert(r2.target is .FnPtr(0xFFFF_4000_7E00_0020u64))
+
+    let stats2 = register_exports(mut reg)
+    assert(stats2.fn_added == 0u64)
+    assert(stats2.skipped_existing == 229u64)
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase))
+    assert((try register_exports_at(mut reg2, 0x1000_0000u64, 0u64)) is .Err(.ZeroStride))
+    assert((try register_exports_at(mut reg2, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow))
+}
+
+test "lifecycle idempotent destroy and unavailable fail closed sweep" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(!st.is_destroyed())
+        assert(data_exports(st).is_empty())
+
+        // Sweep all 229 exports with null args under default fail-closed Unavailable host.
+        let z = Win64Args {}
+        for i in 0u64..EXPORT_COUNT {
+            let r = dispatch_by_id(mut st, i.to_u32(), z)
+            assert(r.is_some())
+        }
+        assert(dispatch_by_id(mut st, 229u32, z).is_none())
+        assert(dispatch_va(mut st, 0xFFFF_4000_7F00_0000u64, z).is_none())
+        assert(dispatch_va(mut st, INCLUDE_CB_BASE, z).is_some())
+        assert(dispatch_va(mut st, FOCUS_PROC_VA, z).is_some())
+
+        // Destroy is idempotent and disables subsequent dispatch.
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(st.is_destroyed())
+        assert(dispatch_by_id(mut st, 0u32, z).is_none())
+        assert(dispatch_va(mut st, DISPATCH_BASE, z).is_none())
+        assert(dispatch_va(mut st, INCLUDE_CB_BASE, z).is_none())
+        assert(dispatch_va(mut st, FOCUS_PROC_VA, z).is_none())
+        assert(dispatch_by_name(mut st, "wined3d_device_create", z).is_none())
+    }
+}
+
+test "color codec formats pitches and matrix math" {
+    // Half-float round-trip
+    assert(t_f32_near(f16_to_f32(f32_to_f16(1.5f32)), 1.5f32, 0.0001f32))
+    assert(t_f32_near(f16_to_f32(f32_to_f16(-0.25f32)), -0.25f32, 0.0001f32))
+    assert(f16_to_f32(f32_to_f16(0.0f32)) == 0.0f32)
+
+    // BGRA8 UNORM
+    let .Some(bgra) = ColorCodec.new(FMT_BGRA) else {
+        assert(false)
+        return
+    }
+    assert(bgra.normalized())
+    let raw_bgra = bgra.encode([1.0f32, 0.5f32, 0.0f32, 1.0f32])
+    assert((raw_bgra.lo & 0xFFFF_FFFFu64) == 0xFFFF_8000u64)
+    let dec_bgra = bgra.decode(raw_bgra)
+    assert(t_f32_near(dec_bgra[0u64], 1.0f32, 0.01f32))
+    assert(t_f32_near(dec_bgra[1u64], 0.5f32, 0.01f32))
+    assert(t_f32_near(dec_bgra[2u64], 0.0f32, 0.01f32))
+    assert(t_f32_near(dec_bgra[3u64], 1.0f32, 0.01f32))
+
+    // BGRX8 ignores alpha on decode (returns 1.0)
+    let .Some(bgrx) = ColorCodec.new(FMT_BGRX) else {
+        assert(false)
+        return
+    }
+    let dec_bgrx = bgrx.decode(port_guest_mem.U128 { lo: 0x0011_2233u64, hi: 0u64 })
+    assert(dec_bgrx[3u64] == 1.0f32)
+
+    // RGBA8 sRGB (59) round-trip
+    let .Some(srgb) = ColorCodec.new(59u32) else {
+        assert(false)
+        return
+    }
+    let dec_srgb = srgb.decode(srgb.encode([0.25f32, 0.75f32, 0.0f32, 0.5f32]))
+    assert(t_f32_near(dec_srgb[0u64], 0.25f32, 0.02f32))
+    assert(t_f32_near(dec_srgb[1u64], 0.75f32, 0.02f32))
+    assert(t_f32_near(dec_srgb[3u64], 0.5f32, 0.01f32))
+
+    // RGB565, R16G16B16A16F (38), R11G11B10F (56)
+    let .Some(c565) = ColorCodec.new(FMT_RGB565) else {
+        assert(false)
+        return
+    }
+    assert(c565.encode([1.0f32, 1.0f32, 1.0f32, 1.0f32]).lo == 0xFFFFu64)
+    let .Some(f16c) = ColorCodec.new(38u32) else {
+        assert(false)
+        return
+    }
+    let df16 = f16c.decode(f16c.encode([2.0f32, -1.0f32, 0.5f32, 4.0f32]))
+    assert(t_f32_near(df16[0u64], 2.0f32, 0.001f32))
+    assert(t_f32_near(df16[1u64], -1.0f32, 0.001f32))
+    assert(t_f32_near(df16[3u64], 4.0f32, 0.001f32))
+    let .Some(f11c) = ColorCodec.new(56u32) else {
+        assert(false)
+        return
+    }
+    let df11 = f11c.decode(f11c.encode([1.0f32, 0.5f32, 2.0f32, 1.0f32]))
+    assert(t_f32_near(df11[0u64], 1.0f32, 0.05f32))
+    assert(t_f32_near(df11[1u64], 0.5f32, 0.05f32))
+    assert(t_f32_near(df11[2u64], 2.0f32, 0.05f32))
+
+    // SNORM (61), UINT (60), SINT (62)
+    let .Some(sn) = ColorCodec.new(61u32) else {
+        assert(false)
+        return
+    }
+    let dsn = sn.decode(sn.encode([-1.0f32, 0.0f32, 1.0f32, 0.5f32]))
+    assert(t_f32_near(dsn[0u64], -1.0f32, 0.02f32))
+    assert(t_f32_near(dsn[2u64], 1.0f32, 0.02f32))
+    assert(!ColorCodec.signed_int(60u32))
+    assert(ColorCodec.signed_int(62u32))
+    let .Some(si) = ColorCodec.new(62u32) else {
+        assert(false)
+        return
+    }
+    let neg5 = (-5i32).cast_unsigned()
+    let raw_si = si.encode_int([neg5, 7u32, 200u32, 0u32], true)
+    let dec_si = si.decode_int(raw_si, true)
+    assert(dec_si[0u64] == neg5)
+    assert(dec_si[1u64] == 7u32)
+    assert(dec_si[2u64] == 127u32) // clamped to i8::MAX
+    let .Some(ui) = ColorCodec.new(60u32) else {
+        assert(false)
+        return
+    }
+    assert(ui.encode_uint([1u32, 2u32, 3u32, 4u32]).lo == 0x0403_0201u64)
+    assert(ui.channel_mask(0x5u32).lo == 0x00FF_00FFu64)
+    assert(ui.rgb_mask().lo == 0x00FF_FFFFu64)
+
+    // A8, P8, RGBA, mix_color
+    let .Some(a8) = ColorCodec.new(FMT_A8) else {
+        assert(false)
+        return
+    }
+    assert(a8.encode([0.0f32, 0.0f32, 0.0f32, 1.0f32]).lo == 0xFFu64)
+    assert(ColorCodec.new(FMT_P8).is_some())
+    assert(ColorCodec.new(FMT_RGBA).is_some())
+    let mx = mix_color([0.0f32, 2.0f32, 0.0f32, 0.0f32], [4.0f32, 0.0f32, 0.0f32, 1.0f32], 0.25f32)
+    assert(t_f32_near(mx[0u64], 1.0f32, 0.001f32))
+    assert(t_f32_near(mx[1u64], 1.5f32, 0.001f32))
+
+    // Format layouts & pitches
+    let .Some(fl_bgra) = format_layout(FMT_BGRA) else {
+        assert(false)
+        return
+    }
+    let .Some(p_bgra) = fl_bgra.pitches(5u32, 3u32, 16u32) else {
+        assert(false)
+        return
+    }
+    assert(p_bgra.row == 32u32)
+    assert(p_bgra.slice == 96u32)
+    let .Some(fl_dxt1) = format_layout(FMT_DXT1) else {
+        assert(false)
+        return
+    }
+    let .Some(p_dxt1) = fl_dxt1.pitches(5u32, 5u32, 1u32) else {
+        assert(false)
+        return
+    }
+    assert(p_dxt1.row == 16u32)
+    assert(p_dxt1.slice == 32u32)
+    let .Some(fl_nv12) = format_layout(FMT_NV12) else {
+        assert(false)
+        return
+    }
+    let .Some(p_nv12) = fl_nv12.pitches(4u32, 4u32, 1u32) else {
+        assert(false)
+        return
+    }
+    assert(p_nv12.row == 4u32)
+    assert(p_nv12.slice == 24u32)
+    assert(is_blit_format(FMT_BGRA))
+    assert(is_color_format(FMT_RGBA))
+    assert(depth_layout(24u32).is_ok())
+    assert(format_family(58u32) == format_family(59u32))
+    assert(format_typeless(57u32))
+    assert(rect_intersect(Rect { left: 0i32, top: 0i32, right: 10i32, bottom: 10i32 }, Rect { left: 5i32, top: 6i32, right: 12i32, bottom: 8i32 }) == .Some(Rect { left: 5i32, top: 6i32, right: 10i32, bottom: 8i32 }))
+    assert(rect_intersect(Rect { left: 0i32, top: 0i32, right: 2i32, bottom: 2i32 }, Rect { left: 2i32, top: 0i32, right: 4i32, bottom: 2i32 }).is_none())
+
+    // Matrix multiplication (translation * identity)
+    let id_m = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        3.0f32, 4.0f32, 5.0f32, 1.0f32,
+    ]
+    let prod = mul_matrix(id_m, id_m)
+    assert(t_f32_near(prod[12u64], 6.0f32, 0.001f32))
+    assert(t_f32_near(prod[13u64], 8.0f32, 0.001f32))
+    assert(t_f32_near(prod[14u64], 10.0f32, 0.001f32))
+}
+
+test "h264 access unit and parameter sets" {
+    // 00 00 01 65 88 84 (IDR slice: first_mb=0 [1], slice_type=2 [011], pps_id=1 [010])
+    // Bits: 1 011 010 0 = 0xB4
+    let stream = [0u8, 0u8, 1u8, 0x65u8, 0xB4u8, 0x00u8]
+    // Short slice control (10 B): wBadSliceChopping=0, wNumBits/offset=0, size=6
+    let ctrl = std.bytes.Bytes.new()
+    ctrl.push_u32_le(0u32) // BSNALunitDataLocation
+    ctrl.push_u32_le(6u32) // SliceBytesInBuffer
+    ctrl.push_u16_le(0u16) // wBadSliceChopping
+    let ctrl_v = std.bytes.Bytes.into_vec(move ctrl)
+    let .Some(au) = h264_access_unit(stream, ctrl_v, false) else {
+        assert(false)
+        return
+    }
+    assert(au.pps_id == 1u32)
+    assert(au.avcc.len() == 6u64) // 4-byte length + 2-byte trimmed NAL (65 B4)
+    assert(au.avcc[3u64] == 2u8)
+    assert(au.avcc[4u64] == 0x65u8)
+    assert(h264_access_unit(stream, [0u8, 0u8], false).is_none())
+
+    let params: Vec<u8> = Vec.with_capacity(H264_PARAMS_SIZE)
+    for _ in 0u64..H264_PARAMS_SIZE { params.push(0u8) }
+    // wFrameWidthInMbsMinus1 = 15, wFrameHeightInMbsMinus1 = 8, flags = 0x1010 (frame_mbs_only + MbaffFrame=0 + 4:2:0)
+    params[0u64] = 15u8
+    params[2u64] = 8u8
+    params[5u64] = 1u8
+    params[6u64] = 0x10u8
+    params[7u64] = 0x10u8
+    let qmat: Vec<u8> = Vec.with_capacity(H264_MATRIX_SIZE)
+    for _ in 0u64..H264_MATRIX_SIZE { qmat.push(16u8) }
+    let .Some(ps) = h264_parameters(params, qmat, 2u32, 256u32, 144u32) else {
+        assert(false)
+        return
+    }
+    assert(ps.sps.len() >= 4u64)
+    assert(ps.pps.len() >= 2u64)
+    assert((ps.sps[0u64] & 0x1Fu8) == 7u8)
+    assert((ps.pps[0u64] & 0x1Fu8) == 8u8)
+    assert(h264_parameters([0u8], qmat, 0u32, 16u32, 16u32).is_none())
+}
+
+test "vk signature dxbc parse find free and compile validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let dxbc = t_build_isgn_dxbc()
+        let code_bytes = t_odd_buf(mut st, dxbc.len())
+        t_wr_bytes(code_bytes, dxbc)
+        let code_struct = t_odd_buf(mut st, 16u64)
+        guest_wr_u64(code_struct, code_bytes)
+        guest_wr_u64(code_struct + 8u64, dxbc.len())
+        let sig_out = t_odd_buf(mut st, 16u64)
+        let msg_out = t_odd_buf(mut st, 8u64)
+
+        let r = t_call(mut st, "vkd3d_shader_parse_input_signature", t_args4(code_struct, sig_out, msg_out, 0u64))
+        assert(low_i32(r.rax) == 0i32)
+        let elems_va = guest_rd_u64(sig_out) ?? 0u64
+        let count = guest_rd_u64(sig_out + 8u64) ?? 0u64
+        assert(elems_va != 0u64)
+        assert(count == 2u64)
+
+        // Case-insensitive find
+        let nm_pos = t_odd_buf(mut st, 16u64)
+        t_wr_cstr(nm_pos, "position")
+        let found = t_call(mut st, "vkd3d_shader_find_signature_element", t_args4(sig_out, nm_pos, 0u64, 0u64))
+        assert(found.rax == elems_va)
+        assert(t_rd_cstr_eq(guest_rd_u64(found.rax) ?? 0u64, "POSITION"))
+
+        let nm_tc = t_odd_buf(mut st, 16u64)
+        t_wr_cstr(nm_tc, "texcoord")
+        let found_tc = t_call(mut st, "vkd3d_shader_find_signature_element", t_args4(sig_out, nm_tc, 1u64, 0u64))
+        assert(found_tc.rax == elems_va + 40u64)
+        assert((guest_rd_u32(found_tc.rax + 8u64) ?? 0u32) == 1u32)
+
+        let nm_miss = t_odd_buf(mut st, 16u64)
+        t_wr_cstr(nm_miss, "NORMAL")
+        assert(t_call(mut st, "vkd3d_shader_find_signature_element", t_args4(sig_out, nm_miss, 0u64, 0u64)).rax == 0u64)
+
+        let _ = t_call(mut st, "vkd3d_shader_free_shader_signature", t_args4(sig_out, 0u64, 0u64, 0u64))
+
+        // Corrupt checksum byte -> VKD3D_ERROR_INVALID_ARGUMENT (matching Rust vk_signature.rs)
+        guest_wr_u8(code_bytes + 4u64, (guest_rd_u8(code_bytes + 4u64) ?? 0u8) ^ 0xFFu8)
+        let r_bad = t_call(mut st, "vkd3d_shader_parse_input_signature", t_args4(code_struct, sig_out, msg_out, 0u64))
+        assert(low_i32(r_bad.rax) == VKD3D_ERROR_INVALID_ARGUMENT)
+
+        // Supported source & target types under Unavailable (supports_hlsl_to_msl == false)
+        let cnt_va = t_odd_buf(mut st, 8u64)
+        let srcs = t_call(mut st, "vkd3d_shader_get_supported_source_types", t_args4(cnt_va, 0u64, 0u64, 0u64))
+        assert(srcs.rax != 0u64)
+        assert((guest_rd_u64(cnt_va) ?? 0u64) >= 3u64)
+        let tgts = t_call(mut st, "vkd3d_shader_get_supported_target_types", t_args4(3u64, cnt_va, 0u64, 0u64))
+        assert(tgts.rax != 0u64)
+        assert((guest_rd_u64(cnt_va) ?? 0u64) >= 1u64)
+
+        // Self-linked CompileInfo cycle rejected
+        let cinfo = t_buf(mut st, 64u64)
+        guest_wr_u64(cinfo + 8u64, cinfo) // next = self
+        guest_wr_u32(cinfo + 32u64, 1u32)
+        guest_wr_u32(cinfo + 36u64, 1u32)
+        provide { Wined3dCoreHost.Unavailable } {
+            assert(compile_request_read(cinfo).is_none())
+        }
+
+        // vk_d3d reflect rejects invalid IID on odd-aligned buffers
+        let bad_iid = t_odd_buf(mut st, 16u64)
+        let dst_ptr = t_odd_buf(mut st, 8u64)
+        let rr = t_call(mut st, "vkd3d_D3DReflectVKD3D", t_args_n(mut st, code_bytes, dxbc.len(), bad_iid, dst_ptr, [0u64]))
+        assert(low_i32(rr.rax) == E_NOINTERFACE || low_i32(rr.rax) == E_INVALIDARG)
+
+        // vk_d3d serialize root signature rejects invalid version
+        let rs_desc = t_odd_buf(mut st, 32u64)
+        let rser = t_call(mut st, "vkd3d_serialize_root_signature", t_args4(rs_desc, 99u64, dst_ptr, msg_out))
+        assert(low_i32(rser.rax) == E_INVALIDARG)
+        let rdes = t_call(mut st, "vkd3d_create_root_signature_deserializer", t_args4(0u64, 16u64, bad_iid, dst_ptr))
+        assert(low_i32(rdes.rax) == E_INVALIDARG)
+
+        let _ = t_call(mut st, "vkd3d_shader_free_scan_signature_info", t_args4(0u64, 0u64, 0u64, 0u64))
+        st.destroy()
+    }
+}

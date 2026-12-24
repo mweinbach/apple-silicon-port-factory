@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/device.rs
+// (adapted from Wine 12 dlls/wined3d/{device,directx,stateblock,wined3d_main}.c;
+// LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2002 Lionel Ulmer
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2006-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// `Device`, `Context`, `State`, and `Pipeline` lifecycle, window registration,
+/// focus-window subclass callback (`FOCUS_PROC_VA`), cursor state, and N-patch /
+/// dialog-box mode checks (`36` exports, incl. `wined3d_device_set_npatch_mode`).
+namespace win32_wined3d_core
+
+@derive(Copy, Default, Eq, Show)
+priv struct DeviceParent {
+    addr: u64 = 0u64
+    ops: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+}
+
+priv fn device_parent_notify(p: DeviceParent, idx: u64, value: u64) needs { Wined3dCoreHost } {
+    if p.ops[idx] != 0u64 {
+        let _ = Wined3dCoreHost.call_guest(p.ops[idx], p.addr, value, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv struct DeviceEntry {
+    refs: u32
+    root: u64
+    adapter: u64
+    alignment: u32
+    parent: DeviceParent
+    kind: u32
+    window: u64
+    focus: u64
+    flags: u32
+    context: u64
+    swapchains: Vec<u64>
+    latency: u32
+    in_scene: bool
+    clip: [u32; 2]
+    software: i32
+    cursor: u64
+    cursor_visible: i32
+    cursor_pos: [i32; 2]
+    allocated: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ContextInfo {
+    pub device: u64 = 0u64
+    pub deferred: bool = false
+    pub state: u64 = 0u64
+}
+
+priv struct ContextEntry {
+    refs: u32
+    device: u64
+    state: u64
+    deferred: bool
+    commands: Vec<DeferredCmd>
+    deferred_map_count: u32
+}
+
+pub struct Pipeline {
+    pub bindings: Map<u64, Binding>
+    pub has_legacy: bool
+    pub legacy_bytes: Vec<u8>
+    pub lights: Vec<[u32; 26]>
+    pub topology: u32
+    pub patch: u32
+    pub viewports: Vec<[f32; 6]>
+    pub scissors: Vec<Rect>
+    pub factor: [f32; 4]
+    pub mask: u32
+    pub stencil: u32
+    pub pred_value: i32
+}
+
+pub fn pipeline_default() -> Pipeline {
+    Pipeline {
+        bindings: Map.new()
+        has_legacy: false
+        legacy_bytes: []
+        lights: []
+        topology: 0u32
+        patch: 0u32
+        viewports: []
+        scissors: []
+        factor: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        mask: 0xFFFF_FFFFu32
+        stencil: 0u32
+        pred_value: 0i32
+    }
+}
+
+priv struct StateEntry {
+    refs: u32
+    device: u64
+    level: u32
+    pipeline: Pipeline
+}
+
+priv fn context_info(st: Wined3dCoreState, ctx: u64) -> Option<ContextInfo> {
+    let .Some(c) = st.contexts.get_view(ctx) else { return .None }
+    if !is_local(st, OBJ_DEVICE, c.device) { return .None }
+    .Some(ContextInfo { device: c.device, deferred: c.deferred, state: c.state })
+}
+
+priv fn context_state_handle(st: Wined3dCoreState, ctx: u64) -> Option<u64> {
+    let .Some(c) = st.contexts.get_view(ctx) else { return .None }
+    if c.state == 0u64 { .None } else { .Some(c.state) }
+}
+
+priv fn create_state_internal(mut st: Wined3dCoreState, device: u64, level: u32) -> u64 {
+    let h = alloc_handle(mut st)
+    st.states.insert(h, StateEntry { refs: 1u32, device, level, pipeline: pipeline_default() })
+    h
+}
+
+priv fn create_context_internal(mut st: Wined3dCoreState, device: u64, level: u32, deferred: bool) -> u64 {
+    let state_h = create_state_internal(mut st, device, level)
+    let h = alloc_handle(mut st)
+    st.contexts.insert(h, ContextEntry {
+        refs: 1u32
+        device
+        state: state_h
+        deferred
+        commands: []
+        deferred_map_count: 0u32
+    })
+    h
+}
+
+priv fn release_pipeline_refs(mut st: Wined3dCoreState, move p: Pipeline) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    bindings_release_all(mut st, p.bindings)
+}
+
+priv fn release_state(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(s) = st.states.remove(h) else { return 0u32 }
+    if s.refs > 1u32 {
+        s.refs -= 1u32
+        let nr = s.refs
+        st.states.insert(h, move s)
+        return nr
+    }
+    release_pipeline_refs(mut st, move s.pipeline)
+    0u32
+}
+
+priv fn release_context(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(c) = st.contexts.remove(h) else { return 0u32 }
+    if c.refs > 1u32 {
+        c.refs -= 1u32
+        let nr = c.refs
+        st.contexts.insert(h, move c)
+        return nr
+    }
+    drop_cmd_vec(mut st, move c.commands)
+    let _ = release_state(mut st, c.state)
+    0u32
+}
+
+priv fn release_device(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(d) = st.devices.remove(h) else { return 0u32 }
+    if d.refs > 1u32 {
+        d.refs -= 1u32
+        let nr = d.refs
+        st.devices.insert(h, move d)
+        return nr
+    }
+    if d.focus != 0u64 { remove_focus(d.focus) }
+    if d.cursor != 0u64 { Wined3dCoreHost.destroy_cursor(d.cursor) }
+    let _ = release_context(mut st, d.context)
+    if d.root != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_ROOT, d.root) }
+    0u32
+}
+
+priv fn select_level(levels_va: u64, count: u32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(levels) = rd_u32_vec_checked(levels_va, count, 256u32) else {
+        return .Err(D3DERR_INVALIDCALL)
+    }
+    for i in 0u64..levels.len() {
+        if levels[i] == NO3D_FEATURE_LEVEL { return .Ok(NO3D_FEATURE_LEVEL) }
+    }
+    .Err(E_FAIL)
+}
+
+priv fn remove_focus(hwnd: u64) needs { Wined3dCoreHost } {
+    if Wined3dCoreHost.window_exists(hwnd) {
+        let _ = Wined3dCoreHost.remove_window_subclass(hwnd, FOCUS_PROC_VA, 0u64)
+    }
+}
+
+/// Dispatch the internal `FOCUS_PROC_VA` `SUBCLASSPROC(hwnd, msg, w, l, key, dev)`.
+pub fn dispatch_focus_proc(
+    mut st: Wined3dCoreState,
+    hwnd: u64,
+    msg: u32,
+    w: u64,
+    l: i64,
+    _key: u64,
+    dev: u64,
+) -> i64 needs { Wined3dCoreHost } {
+    if msg == 2u32 {
+        if st.devices.remove(dev) is .Some(d) {
+            if d.focus == hwnd { d.focus = 0u64 }
+            st.devices.insert(dev, move d)
+        }
+        remove_focus(hwnd)
+    } else if msg == 0x7Eu32 || msg == 0x1Cu32 {
+        let parent: Option<DeviceParent> = if st.devices.get_view(dev) is .Some(d) {
+            .Some(d.parent)
+        } else {
+            .None
+        }
+        if parent is .Some(p) {
+            if msg == 0x7Eu32 {
+                device_parent_notify(p, 1u64, 0u64)
+            } else {
+                device_parent_notify(p, 2u64, w)
+            }
+        }
+    }
+    Wined3dCoreHost.def_subclass_proc(hwnd, msg, w, l)
+}
+
+priv fn device_add_allocated(mut st: Wined3dCoreState, dev: u64, delta: u64) {
+    let .Some(d) = st.devices.remove(dev) else { return }
+    d.allocated = wrap_add64(d.allocated, delta)
+    st.devices.insert(dev, move d)
+}
+
+priv fn device_sub_allocated(mut st: Wined3dCoreState, dev: u64, delta: u64) {
+    let .Some(d) = st.devices.remove(dev) else { return }
+    d.allocated = sat_sub64(d.allocated, delta)
+    st.devices.insert(dev, move d)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (36)
+// ---------------------------------------------------------------------------
+
+priv fn wined3d_device_create_impl(
+    mut st: Wined3dCoreState,
+    root: u64,
+    adapter: u64,
+    kind: u32,
+    window: u64,
+    flags: u32,
+    alignment: u8,
+    levels_va: u64,
+    count: u32,
+    parent_va: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let align_u = if alignment == 0u8 { 1u32 } else { alignment.to_u32() }
+    if !Wined3dCoreHost.ext_owns_adapter(root, adapter)
+        || !in_range(kind, 1u32, 4u32)
+        || !output_ok(dst, 8u64)
+        || !is_pow2_u32(align_u)
+    {
+        return D3DERR_INVALIDCALL
+    }
+    let level = match select_level(levels_va, count) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let parent = if parent_va == 0u64 {
+        DeviceParent {}
+    } else {
+        let .Some(ops_ptr) = rd_u64_checked(parent_va) else { return D3DERR_INVALIDCALL }
+        let .Some(ops_v) = rd_u64_vec_checked(ops_ptr, 4u32, 4u32) else { return D3DERR_INVALIDCALL }
+        DeviceParent { addr: parent_va, ops: [ops_v[0u64], ops_v[1u64], ops_v[2u64], ops_v[3u64]] }
+    }
+    if Wined3dCoreHost.ext_retain(OBJ_ROOT, root) == 0u32 {
+        return D3DERR_INVALIDCALL
+    }
+    let ctx_h = create_context_internal(mut st, 0u64, level, false)
+    let dev_h = alloc_handle(mut st)
+    st.devices.insert(dev_h, DeviceEntry {
+        refs: 1u32
+        root
+        adapter
+        alignment: align_u
+        parent
+        kind
+        window
+        focus: 0u64
+        flags
+        context: ctx_h
+        swapchains: []
+        latency: 3u32
+        in_scene: false
+        clip: [0u32, 0u32]
+        software: 0i32
+        cursor: 0u64
+        cursor_visible: 0i32
+        cursor_pos: [0i32, 0i32]
+        allocated: 0u64
+    })
+    if st.contexts.remove(ctx_h) is .Some(cx) {
+        cx.device = dev_h
+        let sh = cx.state
+        st.contexts.insert(ctx_h, move cx)
+        if st.states.remove(sh) is .Some(se) {
+            se.device = dev_h
+            st.states.insert(sh, move se)
+        }
+    }
+    wr_u64_checked(dst, dev_h)
+    device_parent_notify(parent, 0u64, dev_h)
+    S_OK
+}
+
+priv fn wined3d_device_get_wined3d_impl(st: Wined3dCoreState, dev: u64) -> u64 {
+    if st.devices.get_view(dev) is .Some(d) { d.root } else { 0u64 }
+}
+
+priv fn wined3d_device_get_immediate_context_impl(st: Wined3dCoreState, dev: u64) -> u64 {
+    if st.devices.get_view(dev) is .Some(d) { d.context } else { 0u64 }
+}
+
+priv fn wined3d_device_get_state_impl(st: Wined3dCoreState, dev: u64) -> u64 {
+    let ctx = wined3d_device_get_immediate_context_impl(st, dev)
+    if st.contexts.get_view(ctx) is .Some(c) { c.state } else { 0u64 }
+}
+
+priv fn wined3d_device_get_creation_parameters_impl(st: Wined3dCoreState, dev: u64, dst: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 24u64) { return }
+    let .Some(d) = st.devices.get_view(dev) else { return }
+    guest_wr_u32(dst, 0u32)
+    guest_wr_u32(dst + 4u64, d.kind)
+    guest_wr_u64(dst + 8u64, d.window)
+    guest_wr_u32(dst + 16u64, d.flags)
+}
+
+priv fn wined3d_device_get_device_caps_impl(st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { Wined3dCoreHost } {
+    let .Some(d) = st.devices.get_view(dev) else { return D3DERR_INVALIDCALL }
+    Wined3dCoreHost.ext_get_device_caps(d.adapter, d.kind, dst)
+}
+
+priv fn wined3d_device_set_multithreaded_impl(mut st: Wined3dCoreState, dev: u64) {
+    let .Some(d) = st.devices.remove(dev) else { return }
+    d.flags |= 4u32
+    st.devices.insert(dev, move d)
+}
+
+priv fn wined3d_device_get_available_texture_mem_impl(st: Wined3dCoreState, dev: u64) -> u32 needs { Wined3dCoreHost } {
+    let .Some(used) = (if st.devices.get_view(dev) is .Some(d) { .Some(d.allocated) } else { .None }) else {
+        return 0u32
+    }
+    let b = Wined3dCoreHost.dynamic_vram_budget()
+    let avail = sat_sub64(sat_sub64(b.budget, b.current), used)
+    min_u64(avail, 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn wined3d_device_begin_scene_impl(mut st: Wined3dCoreState, dev: u64) -> i32 {
+    let .Some(d) = st.devices.remove(dev) else { return D3DERR_INVALIDCALL }
+    let was = d.in_scene
+    d.in_scene = true
+    st.devices.insert(dev, move d)
+    if was { D3DERR_INVALIDCALL } else { S_OK }
+}
+
+priv fn wined3d_device_end_scene_impl(mut st: Wined3dCoreState, dev: u64) -> i32 {
+    let .Some(d) = st.devices.remove(dev) else { return D3DERR_INVALIDCALL }
+    let was = d.in_scene
+    d.in_scene = false
+    st.devices.insert(dev, move d)
+    if was { S_OK } else { D3DERR_INVALIDCALL }
+}
+
+priv fn wined3d_device_get_clip_status_impl(st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(dst, 8u64) { return D3DERR_INVALIDCALL }
+    let .Some(d) = st.devices.get_view(dev) else { return D3DERR_INVALIDCALL }
+    guest_wr_u32(dst, d.clip[0u64])
+    guest_wr_u32(dst + 4u64, d.clip[1u64])
+    S_OK
+}
+
+priv fn wined3d_device_set_clip_status_impl(mut st: Wined3dCoreState, dev: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(vals) = rd_u32_vec_checked(src, 2u32, 2u32) else { return D3DERR_INVALIDCALL }
+    let .Some(d) = st.devices.remove(dev) else { return D3DERR_INVALIDCALL }
+    d.clip = [vals[0u64], vals[1u64]]
+    st.devices.insert(dev, move d)
+    S_OK
+}
+
+priv fn wined3d_device_set_software_vertex_processing_impl(mut st: Wined3dCoreState, dev: u64, software: i32) {
+    let .Some(d) = st.devices.remove(dev) else { return }
+    d.software = software
+    st.devices.insert(dev, move d)
+}
+
+priv fn wined3d_device_get_software_vertex_processing_impl(st: Wined3dCoreState, dev: u64) -> i32 {
+    if st.devices.get_view(dev) is .Some(d) { d.software } else { 0i32 }
+}
+
+priv fn wined3d_device_get_npatch_mode_impl(_dev: u64) -> u32 {
+    0u32 // 0.0f32
+}
+
+priv fn wined3d_device_set_npatch_mode_impl(st: Wined3dCoreState, dev: u64, segments_bits: u32) -> i32 {
+    let seg = std.f32.from_bits(segments_bits)
+    if !is_local(st, OBJ_DEVICE, dev) || !std.f32.is_finite(seg) || seg < 0.0f32 {
+        return D3DERR_INVALIDCALL
+    }
+    if seg < 1.0f32 { return S_OK }
+    D3DERR_NOTAVAILABLE
+}
+
+priv fn wined3d_device_set_dialog_box_mode_impl(st: Wined3dCoreState, dev: u64, enable: i32) -> i32 needs { Wined3dCoreHost } {
+    let .Some(d) = st.devices.get_view(dev) else { return D3DERR_INVALIDCALL }
+    let implicit = if d.swapchains.is_empty() { 0u64 } else { d.swapchains[0u64] }
+    if enable != 0i32 {
+        if implicit != 0u64 {
+            if chain_desc(st, implicit) is .Some(desc) {
+                if desc.windowed == 0i32
+                    && ((desc.flags & 1u32) == 0u32
+                        || desc.samples != 0u32
+                        || (desc.format != FMT_RGB565 && desc.format != 2u32 && desc.format != FMT_BGRA && desc.format != FMT_BGRX))
+                {
+                    return D3DERR_INVALIDCALL
+                }
+            }
+        }
+        return S_OK
+    }
+    D3DERR_NOTAVAILABLE
+}
+
+priv fn wined3d_device_get_swapchain_count_impl(st: Wined3dCoreState, dev: u64) -> u32 {
+    if st.devices.get_view(dev) is .Some(d) { d.swapchains.len().to_u32() } else { 0u32 }
+}
+
+priv fn wined3d_device_get_swapchain_impl(st: Wined3dCoreState, dev: u64, idx: u32) -> u64 {
+    let .Some(d) = st.devices.get_view(dev) else { return 0u64 }
+    let i = idx.to_u64()
+    if i >= d.swapchains.len() { 0u64 } else { d.swapchains[i] }
+}
+
+priv fn wined3d_device_get_max_frame_latency_impl(st: Wined3dCoreState, dev: u64) -> u32 {
+    if st.devices.get_view(dev) is .Some(d) { d.latency } else { 0u32 }
+}
+
+priv fn wined3d_device_set_max_frame_latency_impl(mut st: Wined3dCoreState, dev: u64, latency_in: u32) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let latency = if latency_in == 0u32 { 3u32 } else { latency_in }
+    let .Some(d) = st.devices.remove(dev) else { return }
+    d.latency = latency
+    let chains: Vec<u64> = Vec.with_capacity(d.swapchains.len())
+    for i in 0u64..d.swapchains.len() { chains.push(d.swapchains[i]) }
+    st.devices.insert(dev, move d)
+    for i in 0u64..chains.len() {
+        let _ = wined3d_swapchain_set_max_frame_latency_impl(mut st, chains[i], latency)
+    }
+}
+
+priv fn wined3d_device_set_cursor_position_impl(mut st: Wined3dCoreState, dev: u64, x: i32, y: i32, _flags: u32) needs { Wined3dCoreHost } {
+    let .Some(d) = st.devices.remove(dev) else { return }
+    d.cursor_pos = [x, y]
+    let has = d.cursor != 0u64
+    st.devices.insert(dev, move d)
+    if has { Wined3dCoreHost.set_cursor_pos(x, y) }
+}
+
+priv fn wined3d_device_show_cursor_impl(mut st: Wined3dCoreState, dev: u64, show: i32) -> i32 needs { Wined3dCoreHost } {
+    let .Some(d) = st.devices.remove(dev) else { return 0i32 }
+    let old = d.cursor_visible
+    let handle = d.cursor
+    if handle != 0u64 {
+        if show != 0i32 && old == 0i32 {
+            let p = Wined3dCoreHost.cursor_pos()
+            d.cursor_pos = [p.x, p.y]
+        }
+        d.cursor_visible = show
+    }
+    st.devices.insert(dev, move d)
+    if handle != 0u64 {
+        Wined3dCoreHost.set_cursor(if show != 0i32 { handle } else { 0u64 })
+    }
+    old
+}
+
+priv fn wined3d_register_window_impl(st: Wined3dCoreState, root: u64, hwnd: u64, dev: u64, flags: u32) -> i32 needs { Wined3dCoreHost } {
+    if !Wined3dCoreHost.window_exists(hwnd) || (dev != 0u64 && !is_local(st, OBJ_DEVICE, dev)) {
+        return 0i32
+    }
+    if root != 0u64 {
+        if dev != 0u64 && wined3d_device_get_wined3d_impl(st, dev) != root { return 0i32 }
+        return if Wined3dCoreHost.ext_root_insert_window(root, hwnd, dev, flags) { 1i32 } else { 0i32 }
+    }
+    Wined3dCoreHost.set_window_subclass(hwnd, FOCUS_PROC_VA, 0u64, dev)
+}
+
+priv fn wined3d_unregister_windows_impl(root: u64) needs { Wined3dCoreHost } {
+    Wined3dCoreHost.ext_root_clear_windows(root)
+}
+
+priv fn wined3d_device_acquire_focus_window_impl(mut st: Wined3dCoreState, dev: u64, hwnd: u64) -> i32 needs { Wined3dCoreHost } {
+    if !is_local(st, OBJ_DEVICE, dev) || hwnd == 0u64 { return D3DERR_INVALIDCALL }
+    if wined3d_register_window_impl(st, 0u64, hwnd, dev, 0u32) == 0i32 { return E_FAIL }
+    let prev = if st.devices.remove(dev) is .Some(d) {
+        let old = d.focus
+        d.focus = hwnd
+        st.devices.insert(dev, move d)
+        old
+    } else {
+        0u64
+    }
+    if prev != 0u64 && prev != hwnd { remove_focus(prev) }
+    Wined3dCoreHost.window_set_pos(hwnd, 0i32, 0i32, 0i32, 0i32, 3u32)
+    S_OK
+}
+
+priv fn wined3d_device_release_focus_window_impl(mut st: Wined3dCoreState, dev: u64) needs { Wined3dCoreHost } {
+    let .Some(d) = st.devices.remove(dev) else { return }
+    let hwnd = d.focus
+    d.focus = 0u64
+    st.devices.insert(dev, move d)
+    if hwnd != 0u64 { remove_focus(hwnd) }
+}
+
+priv fn wined3d_state_create_impl(
+    mut st: Wined3dCoreState,
+    dev: u64,
+    levels_va: u64,
+    count: u32,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !is_local(st, OBJ_DEVICE, dev) || !output_ok(dst, 8u64) { return D3DERR_INVALIDCALL }
+    let level = match select_level(levels_va, count) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let h = create_state_internal(mut st, dev, level)
+    wr_u64_checked(dst, h)
+    S_OK
+}
+
+priv fn wined3d_state_get_feature_level_impl(st: Wined3dCoreState, state: u64) -> u32 {
+    if st.states.get_view(state) is .Some(s) { s.level } else { 0u32 }
+}
+
+priv fn wined3d_state_destroy_impl(mut st: Wined3dCoreState, state: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let _ = release_state(mut st, state)
+}
+
+priv fn wined3d_device_context_set_state_impl(mut st: Wined3dCoreState, ctx: u64, state: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let sdev = if st.states.get_view(state) is .Some(s) { s.device } else { return }
+    let .Some(cx) = st.contexts.remove(ctx) else { return }
+    let old_state = 0u64
+    if cx.device == sdev && retain_local(mut st, OBJ_STATE, state) != 0u32 {
+        old_state = cx.state
+        cx.state = state
+    }
+    st.contexts.insert(ctx, move cx)
+    if old_state != 0u64 { let _ = release_state(mut st, old_state) }
+}
+
+priv fn wined3d_deferred_context_create_impl(mut st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let level = wined3d_state_get_feature_level_impl(st, wined3d_device_get_state_impl(st, dev))
+    if level == 0u32 || !output_ok(dst, 8u64) { return D3DERR_INVALIDCALL }
+    let h = create_context_internal(mut st, dev, level, true)
+    wr_u64_checked(dst, h)
+    S_OK
+}
+
+priv fn wined3d_deferred_context_destroy_impl(mut st: Wined3dCoreState, ctx: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let is_def = if st.contexts.get_view(ctx) is .Some(c) { c.deferred } else { false }
+    if is_def { let _ = release_context(mut st, ctx) }
+}
+
+priv fn wined3d_device_set_cursor_properties_impl(
+    mut st: Wined3dCoreState,
+    device: u64,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    texture: u64,
+    index: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if retain_local(mut st, OBJ_DEVICE, device) == 0u32 { return D3DERR_INVALIDCALL }
+    let hr = set_cursor_props_body(mut st, device, x_hotspot, y_hotspot, texture, index)
+    let _ = release_device(mut st, device)
+    hr
+}
+
+priv fn set_cursor_props_body(
+    mut st: Wined3dCoreState,
+    device: u64,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    texture: u64,
+    index: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(surf) = surface_info(st, texture, index) else { return D3DERR_INVALIDCALL }
+    let w = surf.dims[0u64]
+    let h = surf.dims[1u64]
+    if surf.device != device
+        || surf.desc.kind != 3u32
+        || surf.desc.format != FMT_BGRA
+        || !is_pow2_u32(w)
+        || !is_pow2_u32(h)
+        || surf.busy
+    {
+        return D3DERR_INVALIDCALL
+    }
+    let reg = Region { left: 0u32, top: 0u32, right: w, bottom: h, front: 0u32, back: 1u32 }
+    let snap = match capture_region(mut st, texture, index, reg) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let bgra_va = storage_base(st, snap.storage)
+    let res = Wined3dCoreHost.create_bgra_cursor(w, h, x_hotspot, y_hotspot, bgra_va)
+    storage_release(mut st, snap.storage)
+    if res.hr < 0i32 { return res.hr }
+    if res.handle == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(d) = st.devices.remove(device) else {
+        Wined3dCoreHost.destroy_cursor(res.handle)
+        return D3DERR_INVALIDCALL
+    }
+    let old = d.cursor
+    d.cursor = res.handle
+    let visible = d.cursor_visible
+    st.devices.insert(device, move d)
+    if visible != 0i32 { Wined3dCoreHost.set_cursor(res.handle) }
+    if old != 0u64 { Wined3dCoreHost.destroy_cursor(old) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Public cross-slice context/pipeline/device helpers (for `0x7F`)
+// ---------------------------------------------------------------------------
+
+pub fn ctx_get_info(st: Wined3dCoreState, ctx: u64) -> Option<ContextInfo> {
+    context_info(st, ctx)
+}
+
+pub fn ctx_reset_state(mut st: Wined3dCoreState, ctx: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(sh) = context_state_handle(st, ctx) else { return }
+    let .Some(se) = st.states.remove(sh) else { return }
+    let old = std.mem.replace(mut se.pipeline, pipeline_default())
+    st.states.insert(sh, move se)
+    release_pipeline_refs(mut st, move old)
+}
+
+pub fn ctx_get_primitive_type(st: Wined3dCoreState, ctx: u64) -> Option<(u32, u32)> {
+    let .Some(sh) = context_state_handle(st, ctx) else { return .None }
+    let .Some(se) = st.states.get_view(sh) else { return .None }
+    .Some((se.pipeline.topology, se.pipeline.patch))
+}
+
+pub fn ctx_set_primitive_type(mut st: Wined3dCoreState, ctx: u64, topology: u32, patch: u32) {
+    let .Some(sh) = context_state_handle(st, ctx) else { return }
+    let .Some(se) = st.states.remove(sh) else { return }
+    se.pipeline.topology = topology
+    se.pipeline.patch = patch
+    st.states.insert(sh, move se)
+}
+
+pub fn ctx_get_viewports(st: Wined3dCoreState, ctx: u64) -> Option<Vec<[f32; 6]>> {
+    let .Some(sh) = context_state_handle(st, ctx) else { return .None }
+    let .Some(se) = st.states.get_view(sh) else { return .None }
+    let out: Vec<[f32; 6]> = Vec.with_capacity(se.pipeline.viewports.len())
+    for i in 0u64..se.pipeline.viewports.len() { out.push(se.pipeline.viewports[i]) }
+    .Some(move out)
+}
+
+pub fn ctx_set_viewports(mut st: Wined3dCoreState, ctx: u64, move vps: Vec<[f32; 6]>) {
+    let .Some(sh) = context_state_handle(st, ctx) else { return }
+    let .Some(se) = st.states.remove(sh) else { return }
+    se.pipeline.viewports = move vps
+    st.states.insert(sh, move se)
+}
+
+pub fn ctx_get_scissors(st: Wined3dCoreState, ctx: u64) -> Option<Vec<Rect>> {
+    let .Some(sh) = context_state_handle(st, ctx) else { return .None }
+    let .Some(se) = st.states.get_view(sh) else { return .None }
+    let out: Vec<Rect> = Vec.with_capacity(se.pipeline.scissors.len())
+    for i in 0u64..se.pipeline.scissors.len() { out.push(se.pipeline.scissors[i]) }
+    .Some(move out)
+}
+
+pub fn ctx_set_scissors(mut st: Wined3dCoreState, ctx: u64, move rects: Vec<Rect>) {
+    let .Some(sh) = context_state_handle(st, ctx) else { return }
+    let .Some(se) = st.states.remove(sh) else { return }
+    se.pipeline.scissors = move rects
+    st.states.insert(sh, move se)
+}
+
+pub fn ctx_set_deferred_map_count(mut st: Wined3dCoreState, ctx: u64, count: u32) {
+    let .Some(cx) = st.contexts.remove(ctx) else { return }
+    cx.deferred_map_count = count
+    st.contexts.insert(ctx, move cx)
+}
+
+pub fn ctx_has_deferred_maps(st: Wined3dCoreState, ctx: u64) -> bool {
+    if st.contexts.get_view(ctx) is .Some(cx) { cx.deferred_map_count != 0u32 } else { false }
+}
+
+pub fn ctx_pipeline_clone(mut st: Wined3dCoreState, ctx: u64) -> Option<Pipeline> needs { Wined3dCoreHost } {
+    let .Some(sh) = context_state_handle(st, ctx) else { return .None }
+    let .Some(se) = st.states.get_view(sh) else { return .None }
+    let bindings = Map.new()
+    let bkeys = se.pipeline.bindings.keys_view()
+    for i in 0u64..bkeys.len() {
+        let k = bkeys[i]
+        if se.pipeline.bindings.lookup(k) is .Some(b) {
+            bindings.insert(k, move b)
+        }
+    }
+    let lights: Vec<[u32; 26]> = Vec.with_capacity(se.pipeline.lights.len())
+    for i in 0u64..se.pipeline.lights.len() { lights.push(se.pipeline.lights[i]) }
+    let vps: Vec<[f32; 6]> = Vec.with_capacity(se.pipeline.viewports.len())
+    for i in 0u64..se.pipeline.viewports.len() { vps.push(se.pipeline.viewports[i]) }
+    let scs: Vec<Rect> = Vec.with_capacity(se.pipeline.scissors.len())
+    for i in 0u64..se.pipeline.scissors.len() { scs.push(se.pipeline.scissors[i]) }
+    let has_legacy = se.pipeline.has_legacy
+    let legacy_bytes = clone_bytes(se.pipeline.legacy_bytes)
+    let topology = se.pipeline.topology
+    let patch = se.pipeline.patch
+    let factor = se.pipeline.factor
+    let mask = se.pipeline.mask
+    let stencil = se.pipeline.stencil
+    let pred_value = se.pipeline.pred_value
+    // Retain every held binding reference.
+    let ckeys = bindings.keys_view()
+    for i in 0u64..ckeys.len() {
+        if bindings.get_view(ckeys[i]) is .Some(b) && b.owner_handle != 0u64 {
+            let _ = owner_retain(mut st, b.owner_kind, b.owner_handle)
+        }
+    }
+    .Some(Pipeline {
+        bindings: move bindings
+        has_legacy
+        legacy_bytes: move legacy_bytes
+        lights: move lights
+        topology
+        patch
+        viewports: move vps
+        scissors: move scs
+        factor
+        mask
+        stencil
+        pred_value
+    })
+}
+
+pub fn ctx_pipeline_drop(mut st: Wined3dCoreState, move p: Pipeline) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    release_pipeline_refs(mut st, move p)
+}

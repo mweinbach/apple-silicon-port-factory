@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/vk_signature.rs
+// (adapted from Wine 12 libs/vkd3d/libs/vkd3d-shader/
+// {dxbc,tpf,vkd3d_shader_main}.c; LGPL-2.1-or-later).
+// Copyright 2008-2009 Henri Verbeet for CodeWeavers
+// Copyright 2010 Rico Schüller
+// Copyright 2017 Józef Kucia for CodeWeavers
+// and the Wine project authors.
+
+/// Win64 `vkd3d-shader` signature parsing (via `dxbc_core`), lookup, and
+/// release (`4` exports). Output signatures invert the serialized read/write
+/// mask polarity.
+namespace win32_wined3d_core
+
+priv struct ParsedSigElem {
+    name: Vec<u8>
+    index: u32
+    stream: u32
+    system: u32
+    component: u32
+    register: u32
+    mask: u32
+    used: u32
+    precision: u32
+}
+
+priv fn fourcc_matches_sig_kind(fcc: port_bytes.FourCc, kind: u32) -> bool {
+    if kind == 0u32 {
+        fcc == dxbc_core.FOURCC_ISGN || fcc == dxbc_core.FOURCC_ISG1
+    } else if kind == 1u32 {
+        fcc == dxbc_core.FOURCC_OSGN || fcc == dxbc_core.FOURCC_OSG1 || fcc == dxbc_core.FOURCC_OSG5
+    } else {
+        fcc == dxbc_core.FOURCC_PCSG || fcc == dxbc_core.FOURCC_PSG1
+    }
+}
+
+priv fn infer_output_sysval(name: str) -> u32 {
+    if str_eq_ignore_ascii(name, "sv_target") { return 0x40u32 }
+    if str_eq_ignore_ascii(name, "sv_depth") { return 0x41u32 }
+    if str_eq_ignore_ascii(name, "sv_coverage") { return 0x42u32 }
+    if str_eq_ignore_ascii(name, "sv_depthgreaterequal") { return 0x43u32 }
+    if str_eq_ignore_ascii(name, "sv_depthlessequal") { return 0x44u32 }
+    if str_eq_ignore_ascii(name, "sv_stencilref") { return 0x45u32 }
+    0u32
+}
+
+priv fn parse_signature_from_bytes(bytes: [u8], kind: u32, invert: bool) -> Result<Vec<ParsedSigElem>, str> {
+    let c = match vk_validate_container_bytes(bytes, 0u32) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let found = false
+    let fcc = dxbc_core.FOURCC_ISGN
+    let entry_idx = 0u64
+    for i in 0u64..c.parts.len() {
+        if fourcc_matches_sig_kind(c.parts[i].fourcc, kind) {
+            found = true
+            fcc = c.parts[i].fourcc
+            entry_idx = i
+            break
+        }
+    }
+    if !found { return .Ok([]) }
+    let .Ok(rows) = try dxbc_core.parse_signature_chunk(fcc, c.part_data(c.parts[entry_idx])) else {
+        return .Err("Invalid DXBC signature chunk.")
+    }
+    let out: Vec<ParsedSigElem> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        if row.component_type > 3u32 {
+            return .Err("Invalid DXBC signature component type.")
+        }
+        let sys = if kind == 1u32 && row.system_value_type == 0u32 {
+            infer_output_sysval(row.semantic_name)
+        } else {
+            row.system_value_type
+        }
+        let nbytes = str_to_bytes(row.semantic_name)
+        let used_u8 = if invert {
+            row.mask & (row.read_write_mask ^ 0xFFu8)
+        } else {
+            row.read_write_mask
+        }
+        out.push(ParsedSigElem {
+            name: move nbytes
+            index: row.semantic_index
+            stream: row.stream
+            system: sys
+            component: row.component_type
+            register: row.register
+            mask: row.mask.to_u32()
+            used: used_u8.to_u32()
+            precision: row.min_precision
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn publish_signature_elems(mut st: Wined3dCoreState, elems: [ParsedSigElem], dst: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if elems.is_empty() {
+        wr_u64_checked(dst, 0u64)
+        wr_u32_checked(dst + 8u64, 0u32)
+        return true
+    }
+    let count = elems.len()
+    let .Some(arr_bytes) = checked_mul64(count, 40u64) else { return false }
+    let .Some(arr_va) = heap_alloc(mut st, arr_bytes) else { return false }
+    let name_vas: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(nva) = alloc_cstr_bytes(mut st, elems[i].name) else {
+            for j in 0u64..name_vas.len() { heap_free(mut st, name_vas[j]) }
+            heap_free(mut st, arr_va)
+            return false
+        }
+        name_vas.push(nva)
+        let p = arr_va + i * 40u64
+        guest_wr_u64(p, nva)
+        guest_wr_u32(p + 8u64, elems[i].index)
+        guest_wr_u32(p + 12u64, elems[i].stream)
+        guest_wr_u32(p + 16u64, elems[i].system)
+        guest_wr_u32(p + 20u64, elems[i].component)
+        guest_wr_u32(p + 24u64, elems[i].register)
+        guest_wr_u32(p + 28u64, elems[i].mask)
+        guest_wr_u32(p + 32u64, elems[i].used)
+        guest_wr_u32(p + 36u64, elems[i].precision)
+    }
+    vk_keep(mut st, arr_va, VK_ALLOC_SIGNATURE, move name_vas)
+    wr_u64_checked(dst, arr_va)
+    wr_u32_checked(dst + 8u64, count.to_u32())
+    true
+}
+
+/// Public cross-slice helper for `0x7F` `vk_scan.rs` signature publication.
+pub fn vk_publish_dxbc_signature(
+    mut st: Wined3dCoreState,
+    bytes: [u8],
+    kind: u32,
+    invert: bool,
+    dst: u64,
+) -> Result<(), str> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let elems = match parse_signature_from_bytes(bytes, kind, invert) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if !publish_signature_elems(mut st, elems, dst) {
+        return .Err("Out of memory publishing shader signature.")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (4)
+// ---------------------------------------------------------------------------
+
+priv fn vk_parse_input_signature_impl(mut st: Wined3dCoreState, code_va: u64, dst: u64, messages: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !vk_messages_start(messages) || !output_ok(dst, 16u64) { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let .Some(code) = vk_code_read(code_va) else { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let .Some(bytes) = vk_code_read_bytes(code) else { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let elems = match parse_signature_from_bytes(bytes, 0u32, false) {
+        .Ok(v) => move v
+        .Err(e) => return vk_message(mut st, messages, VKD3D_ERROR_INVALID_ARGUMENT, e)
+    }
+    if !publish_signature_elems(mut st, elems, dst) {
+        return VKD3D_ERROR_OUT_OF_MEMORY
+    }
+    S_OK
+}
+
+priv fn vk_find_signature_element_impl(sig_va: u64, name_va: u64, index: u32, stream: u32) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(sig_va, 16u64, false) { return 0u64 }
+    let elements = guest_rd_u64(sig_va) ?? 0u64
+    let count = (guest_rd_u32(sig_va + 8u64) ?? 0u32).to_u64()
+    let .Some(key) = shader_arg_bytes(name_va, "") else { return 0u64 }
+    if key.is_empty() || count > 65536u64 || !valid_span(elements, count * 40u64, false) {
+        return 0u64
+    }
+    for i in 0u64..count {
+        let ptr = elements + i * 40u64
+        let e_name = guest_rd_u64(ptr) ?? 0u64
+        let e_index = guest_rd_u32(ptr + 8u64) ?? 0u32
+        let e_stream = guest_rd_u32(ptr + 12u64) ?? 0u32
+        if e_index == index && e_stream == stream {
+            if shader_arg_bytes(e_name, "") is .Some(n) && bytes_eq_ignore_ascii(n, key) {
+                return ptr
+            }
+        }
+    }
+    0u64
+}
+
+priv fn vk_free_shader_signature_impl(mut st: Wined3dCoreState, sig_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(sig_va, 16u64, false) { return }
+    let elements = guest_rd_u64(sig_va) ?? 0u64
+    if elements != 0u64 && !vk_dispose_local(mut st, elements, VK_ALLOC_SIGNATURE) {
+        Wined3dCoreHost.vk_dispose_foreign(VK_ALLOC_SIGNATURE, elements)
+    }
+    wr_u64_checked(sig_va, 0u64)
+}
+
+priv fn vk_free_scan_signature_info_impl(mut st: Wined3dCoreState, info_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(info_va, 64u64, true) { return }
+    for i in 1u64..4u64 {
+        vk_free_shader_signature_impl(mut st, info_va + i * 16u64)
+    }
+}

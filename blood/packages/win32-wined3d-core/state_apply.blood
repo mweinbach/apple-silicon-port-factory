@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/state_apply.rs
+// (adapted from Wine 12 dlls/wined3d/{device,stateblock}.c; LGPL-2.1-or-later).
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2006-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Device state validation and application of legacy WineD3D state blocks onto
+/// immediate-context pipeline bindings (`3` exports).
+namespace win32_wined3d_core
+
+priv fn argb_to_color(value: u32) -> [f32; 4] {
+    let b = (value & 0xFFu32).to_f32() / 255.0f32
+    let g = ((value >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+    let r = ((value >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+    let a = ((value >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+    [r, g, b, a]
+}
+
+priv fn legacy_sampler_desc(s: [u32; 14]) -> Vec<u32> {
+    let col = argb_to_color(s[4u64])
+    let max_aniso = if s[5u64] == 3u32 || s[6u64] == 3u32 { max_u32(s[10u64], 1u32) } else { 1u32 }
+    [
+        s[1u64],
+        s[2u64],
+        s[3u64],
+        std.f32.to_bits(col[0u64]),
+        std.f32.to_bits(col[1u64]),
+        std.f32.to_bits(col[2u64]),
+        std.f32.to_bits(col[3u64]),
+        clamp_u32(s[5u64], 1u32, 2u32),
+        clamp_u32(s[6u64], 1u32, 2u32),
+        min_u32(s[7u64], 2u32),
+        s[8u64],
+        0u32,
+        std.f32.to_bits(std.f32.MAX),
+        s[9u64],
+        max_aniso,
+        0u32,
+        8u32,
+        if s[11u64] != 0u32 { 1u32 } else { 0u32 },
+    ]
+}
+
+priv fn u32_vec_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn install_fixed(
+    mut st: Wined3dCoreState,
+    ctx: u64,
+    device: u64,
+    kind: u32,
+    slot: u64,
+    move desc: Vec<u32>,
+) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let old = get_slot(st, ctx, slot)
+    if fixed_get_desc(st, kind, old) is .Some(existing) && u32_vec_eq(existing, desc) {
+        return
+    }
+    let h = fixed_create_internal(mut st, kind, device, move desc, Parent {})
+    if binding_checked(mut st, device, slot, h) is .Some(b) {
+        let _ = apply_batch(mut st, ctx, [SlotBinding { slot, binding: b }])
+    }
+    let _ = release_fixed_kind(mut st, kind, h)
+}
+
+priv fn device_validate_device_impl(st: Wined3dCoreState, device: u64, state_va: u64, passes_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let ctx = wined3d_device_get_immediate_context_impl(st, device)
+    if ctx == 0u64 || !output_ok(passes_va, 4u64) || !valid_span(state_va, BS_SIZE, false) {
+        return D3DERR_INVALIDCALL
+    }
+    for i in 0u64..20u64 {
+        let sbase = state_va + BS_SAMPLERS + i * 56u64
+        let s5 = guest_rd_u32(sbase + 20u64) ?? 0u32
+        let s6 = guest_rd_u32(sbase + 24u64) ?? 0u32
+        let s7 = guest_rd_u32(sbase + 28u64) ?? 0u32
+        if s5 == 0u32 || s6 == 0u32 { return UNSUPPORTED_FILTER }
+        let tex = guest_rd_u64(state_va + BS_TEXTURES + i * 8u64) ?? 0u64
+        if tex == 0u64 { continue }
+        let fmt = if st.resources.get_view(tex) is .Some(r) && r.device == device && r.desc.kind != 1u32 {
+            r.desc.format
+        } else {
+            return D3DERR_INVALIDCALL
+        }
+        if !(ColorCodec.new(fmt) is .Some(cc) && cc.normalized()) && (s5 != 1u32 || s6 != 1u32 || s7 > 1u32) {
+            return E_FAIL
+        }
+    }
+    let rs7 = guest_rd_u32(state_va + BS_RS + 7u64 * 4u64) ?? 0u32
+    let rs14 = guest_rd_u32(state_va + BS_RS + 14u64 * 4u64) ?? 0u32
+    let rs52 = guest_rd_u32(state_va + BS_RS + 52u64 * 4u64) ?? 0u32
+    if rs7 != 0u32 || rs14 != 0u32 || rs52 != 0u32 {
+        if context_state_handle(st, ctx) is .Some(sh) && st.states.get_view(sh) is .Some(se) {
+            let cb = se.pipeline.bindings.get_view(slot_target(0u32))
+            let db = se.pipeline.bindings.get_view(slot_depth_view())
+            if cb is .Some(c) && c.has_view && db is .Some(d) && d.has_view {
+                if d.view.width < c.view.width || d.view.height < c.view.height {
+                    return CONFLICTING_STATE
+                }
+            }
+        }
+    }
+    guest_wr_u32(passes_va, 1u32)
+    S_OK
+}
+
+priv fn apply_block_impl(mut st: Wined3dCoreState, block: u64, device: u64, clear_only: bool) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let ctx = wined3d_device_get_immediate_context_impl(st, device)
+    if ctx == 0u64 { return }
+    let bdev = if st.blocks.get_view(block) is .Some(b) { b.device } else { return }
+    if bdev != device { return }
+    let .Some(snap) = block_snapshot(mut st, block, !clear_only) else { return }
+    let data = snap.data
+    let vp_dirty = false
+    let sc_dirty = false
+    let raster_dirty = false
+    let blend_dirty = false
+    let depth_dirty = false
+    let sampler_dirty: [bool; 20] = [
+        false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false,
+    ]
+    let streams_dirty: [bool; 16] = [
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+    ]
+    let updates: Vec<SlotBinding> = []
+    for fi in 0u64..snap.fields.len() {
+        let field = snap.fields[fi]
+        let kind = fk_kind(field)
+        let arg = fk_arg(field)
+        if kind == FK_VIEWPORT {
+            vp_dirty = true
+        } else if kind == FK_SCISSOR {
+            sc_dirty = true
+        } else if kind == FK_RENDER {
+            let ri = arg.to_u32()
+            if ri == 8u32 || ri == 22u32 || in_range(ri, 174u32, 176u32) || ri == 195u32 { raster_dirty = true }
+            if ri == 19u32 || ri == 20u32 || ri == 27u32 || ri == 162u32 || ri == 168u32 || ri == 171u32
+                || in_range(ri, 190u32, 193u32) || in_range(ri, 206u32, 209u32)
+            {
+                blend_dirty = true
+            }
+            if ri == 7u32 || ri == 14u32 || ri == 23u32 || in_range(ri, 52u32, 59u32) || in_range(ri, 185u32, 189u32) {
+                depth_dirty = true
+            }
+        } else if !clear_only {
+            let has_bind = false
+            let bslot = 0u64
+            let bhandle = 0u64
+            if kind == FK_ALPHA {
+                blend_dirty = true
+            } else if kind == FK_SAMPLER {
+                sampler_dirty[arg / 16u64] = true
+            } else if kind == FK_SOURCE || kind == FK_FREQ {
+                streams_dirty[arg] = true
+            } else if kind == FK_DECL {
+                has_bind = true
+                bslot = slot_decl()
+                bhandle = bs_u64(data, BS_DECLARATION)
+            } else if kind == FK_VS {
+                has_bind = true
+                bslot = slot_shader(1u32)
+                bhandle = bs_u64(data, BS_VS)
+            } else if kind == FK_PS {
+                has_bind = true
+                bslot = slot_shader(0u32)
+                bhandle = bs_u64(data, BS_PS)
+            } else if kind == FK_INDICES {
+                has_bind = true
+                bslot = slot_index()
+                bhandle = bs_u64(data, BS_INDEX)
+            } else if kind == FK_TEXTURE {
+                let stage = if arg < 16u64 { 0u32 } else { 1u32 }
+                let tidx = if arg < 16u64 { arg.to_u32() } else { (arg - 16u64).to_u32() }
+                let tex = bs_u64(data, BS_TEXTURES + arg * 8u64)
+                let srv = if tex == 0u64 { 0u64 } else { Wined3dCoreHost.ext_acquire_identity_srv(tex) }
+                has_bind = true
+                bslot = slot_srv(stage, tidx)
+                bhandle = srv
+            }
+            if has_bind {
+                if binding_checked(mut st, device, bslot, bhandle) is .Some(b) {
+                    let nb = b
+                    if bslot == slot_index() { nb.args[0u64] = bs_u32(data, BS_FORMAT) }
+                    updates.push(SlotBinding { slot: bslot, binding: nb })
+                }
+            }
+        }
+    }
+    if !clear_only {
+        for i in 0u64..16u64 {
+            if !streams_dirty[i] { continue }
+            let off = BS_STREAMS + i * 24u64
+            let buf = bs_u64(data, off)
+            let sk = slot_stream(i.to_u32())
+            if binding_checked(mut st, device, sk, buf) is .Some(b) {
+                let nb = b
+                nb.args = [
+                    bs_u32(data, off + 8u64),
+                    bs_u32(data, off + 12u64),
+                    bs_u32(data, off + 16u64),
+                    bs_u32(data, off + 20u64),
+                ]
+                updates.push(SlotBinding { slot: sk, binding: nb })
+            }
+        }
+    }
+    let lights = snapshot_active_lights(snap)
+    if vp_dirty {
+        let vp = [
+            std.f32.from_bits(bs_u32(data, BS_VIEWPORT)),
+            std.f32.from_bits(bs_u32(data, BS_VIEWPORT + 4u64)),
+            std.f32.from_bits(bs_u32(data, BS_VIEWPORT + 8u64)),
+            std.f32.from_bits(bs_u32(data, BS_VIEWPORT + 12u64)),
+            std.f32.from_bits(bs_u32(data, BS_VIEWPORT + 16u64)),
+            std.f32.from_bits(bs_u32(data, BS_VIEWPORT + 20u64)),
+        ]
+        ctx_set_viewports(mut st, ctx, [vp])
+    }
+    if sc_dirty {
+        let sc = Rect {
+            left: bs_u32(data, BS_SCISSOR).cast_signed()
+            top: bs_u32(data, BS_SCISSOR + 4u64).cast_signed()
+            right: bs_u32(data, BS_SCISSOR + 8u64).cast_signed()
+            bottom: bs_u32(data, BS_SCISSOR + 12u64).cast_signed()
+        }
+        ctx_set_scissors(mut st, ctx, [sc])
+    }
+    if raster_dirty {
+        let desc: Vec<u32> = [
+            bs_u32(data, BS_RS + 8u64 * 4u64),
+            bs_u32(data, BS_RS + 22u64 * 4u64),
+            0u32,
+            bs_u32(data, BS_RS + 195u64 * 4u64),
+            0u32,
+            bs_u32(data, BS_RS + 175u64 * 4u64),
+            1u32,
+            bs_u32(data, BS_RS + 174u64 * 4u64),
+            bs_u32(data, BS_RS + 176u64 * 4u64),
+        ]
+        install_fixed(mut st, ctx, device, OBJ_RASTERIZER, slot_rasterizer(), move desc)
+    }
+    if clear_only {
+        release_batch(mut st, updates)
+        snapshot_drop(mut st, move snap)
+        return
+    }
+    if blend_dirty {
+        let rs168 = bs_u32(data, BS_RS + 168u64 * 4u64)
+        let rs190 = bs_u32(data, BS_RS + 190u64 * 4u64)
+        let rs191 = bs_u32(data, BS_RS + 191u64 * 4u64)
+        let rs192 = bs_u32(data, BS_RS + 192u64 * 4u64)
+        let rgb = [bs_u32(data, BS_RS + 19u64 * 4u64), bs_u32(data, BS_RS + 20u64 * 4u64), bs_u32(data, BS_RS + 171u64 * 4u64)]
+        let alpha = if bs_u32(data, BS_RS + 206u64 * 4u64) != 0u32 {
+            [bs_u32(data, BS_RS + 207u64 * 4u64), bs_u32(data, BS_RS + 208u64 * 4u64), bs_u32(data, BS_RS + 209u64 * 4u64)]
+        } else {
+            rgb
+        }
+        let rs27 = bs_u32(data, BS_RS + 27u64 * 4u64)
+        let desc: Vec<u32> = Vec.with_capacity(66u64)
+        desc.push(bs_u32(data, BS_ALPHA))
+        desc.push(if rs190 != rs168 || rs191 != rs168 || rs192 != rs168 { 1u32 } else { 0u32 })
+        for i in 0u64..8u64 {
+            desc.push(rs27)
+            desc.push(rgb[0u64])
+            desc.push(rgb[1u64])
+            desc.push(rgb[2u64])
+            desc.push(alpha[0u64])
+            desc.push(alpha[1u64])
+            desc.push(alpha[2u64])
+            let wm = match i {
+                1u64 => rs190
+                2u64 => rs191
+                3u64 => rs192
+                _ => rs168
+            }
+            desc.push(wm)
+        }
+        install_fixed(mut st, ctx, device, OBJ_BLEND, slot_blend(), move desc)
+        if context_state_handle(st, ctx) is .Some(sh) && st.states.remove(sh) is .Some(se) {
+            se.pipeline.factor = argb_to_color(bs_u32(data, BS_RS + 193u64 * 4u64))
+            se.pipeline.mask = bs_u32(data, BS_RS + 162u64 * 4u64)
+            st.states.insert(sh, move se)
+        }
+    }
+    if depth_dirty {
+        let back_base = if bs_u32(data, BS_RS + 185u64 * 4u64) != 0u32 { 186u64 } else { 53u64 }
+        let desc: Vec<u32> = [
+            bs_u32(data, BS_RS + 7u64 * 4u64),
+            bs_u32(data, BS_RS + 14u64 * 4u64),
+            bs_u32(data, BS_RS + 23u64 * 4u64),
+            bs_u32(data, BS_RS + 52u64 * 4u64),
+            bs_u32(data, BS_RS + 58u64 * 4u64),
+            bs_u32(data, BS_RS + 59u64 * 4u64),
+            bs_u32(data, BS_RS + 53u64 * 4u64),
+            bs_u32(data, BS_RS + 54u64 * 4u64),
+            bs_u32(data, BS_RS + 55u64 * 4u64),
+            bs_u32(data, BS_RS + 56u64 * 4u64),
+            bs_u32(data, BS_RS + back_base * 4u64),
+            bs_u32(data, BS_RS + (back_base + 1u64) * 4u64),
+            bs_u32(data, BS_RS + (back_base + 2u64) * 4u64),
+            bs_u32(data, BS_RS + (back_base + 3u64) * 4u64),
+        ]
+        install_fixed(mut st, ctx, device, OBJ_DEPTH_STENCIL, slot_depth_stencil(), move desc)
+        if context_state_handle(st, ctx) is .Some(sh) && st.states.remove(sh) is .Some(se) {
+            se.pipeline.stencil = bs_u32(data, BS_RS + 57u64 * 4u64)
+            st.states.insert(sh, move se)
+        }
+    }
+    for i in 0u64..20u64 {
+        if !sampler_dirty[i] { continue }
+        let stage = if i < 16u64 { 0u32 } else { 1u32 }
+        let sidx = if i < 16u64 { i.to_u32() } else { (i - 16u64).to_u32() }
+        let sarr: [u32; 14] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        for j in 0u64..14u64 { sarr[j] = bs_u32(data, BS_SAMPLERS + i * 56u64 + j * 4u64) }
+        install_fixed(mut st, ctx, device, OBJ_SAMPLER, slot_sampler(stage, sidx), legacy_sampler_desc(sarr))
+    }
+    let _ = apply_batch(mut st, ctx, updates)
+    let legacy_copy = clone_bytes(data)
+    if context_state_handle(st, ctx) is .Some(sh) && st.states.remove(sh) is .Some(se) {
+        se.pipeline.has_legacy = true
+        se.pipeline.legacy_bytes = move legacy_copy
+        se.pipeline.lights = move lights
+        st.states.insert(sh, move se)
+    }
+    snapshot_drop(mut st, move snap)
+}

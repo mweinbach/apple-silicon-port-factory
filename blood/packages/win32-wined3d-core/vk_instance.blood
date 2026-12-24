@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/vk_instance.rs
+// (adapted from Wine 12 libs/vkd3d/libs/vkd3d/device.c; LGPL-2.1-or-later).
+// Copyright 2016 Józef Kucia for CodeWeavers
+// and the Wine project authors.
+
+/// `vkd3d` Vulkan instance creation, custom guest `pfn_vkGetInstanceProcAddr`
+/// negotiation (staging structs in `GuestHeap`), default host-loader delegation,
+/// and reference counting (`4` exports).
+namespace win32_wined3d_core
+
+@derive(Copy, Default, Eq, Show)
+priv struct VkInstanceEntry {
+    refs: u32 = 0u32
+    handle: u64 = 0u64
+    destroy_proc: u64 = 0u64
+}
+
+priv fn vk_status_to_hr(value: i32) -> Result<(), i32> {
+    if value == 0i32 { return .Ok(()) }
+    if value == -1i32 || value == -2i32 { return .Err(E_OUTOFMEMORY) }
+    .Err(E_FAIL)
+}
+
+/// Public helper: walk a `vkd3d` extension chain with cycle & 64-node checks.
+pub fn vk_chain(next_in: u64) -> Option<Vec<ExtNode>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let chain: Vec<ExtNode> = []
+    let next = next_in
+    while next != 0u64 {
+        if chain.len() == 64u64 { return .None }
+        for i in 0u64..chain.len() {
+            if chain[i].addr == next { return .None }
+        }
+        let .Some(kind) = rd_u32_checked(next) else { return .None }
+        chain.push(ExtNode { kind, addr: next })
+        let .Some(np) = checked_add64(next, 8u64) else { return .None }
+        let .Some(nv) = rd_u64_checked(np) else { return .None }
+        next = nv
+    }
+    .Some(move chain)
+}
+
+/// Public helper: read a deduplicated array of ASCII Vulkan extension names (`< 256` B).
+pub fn vk_extensions(names_va: u64, count: u32) -> Option<Vec<Vec<u8>>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(ptrs) = rd_u64_vec_checked(names_va, count, 4096u32) else { return .None }
+    let res: Vec<Vec<u8>> = []
+    for i in 0u64..ptrs.len() {
+        let .Some(s) = shader_arg_bytes(ptrs[i], "") else { return .None }
+        if s.is_empty() || s.len() >= 256u64 || !is_all_ascii(s) { return .None }
+        if !bytes_list_contains(res, s) { res.push(move s) }
+    }
+    .Some(move res)
+}
+
+priv fn vk_loader_sym(mut st: Wined3dCoreState, proc: u64, instance: u64, name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(nva) = alloc_cstr(mut st, name) else { return .None }
+    let f = Wined3dCoreHost.call_guest(proc, instance, nva, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    heap_free(mut st, nva)
+    if f > 0xFFFFu64 { .Some(f) } else { .None }
+}
+
+priv fn vk_guest_enumerate_extensions(mut st: Wined3dCoreState, proc: u64) -> Result<Vec<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(enum_fn) = vk_loader_sym(mut st, proc, 0u64, "vkEnumerateInstanceExtensionProperties") else {
+        return .Err(E_FAIL)
+    }
+    let .Some(count_va) = heap_alloc_zeroed(mut st, 4u64) else { return .Err(E_OUTOFMEMORY) }
+    for _ in 0u64..3u64 {
+        guest_wr_u32(count_va, 0u32)
+        let st1 = low_i32(Wined3dCoreHost.call_guest(enum_fn, 0u64, count_va, 0u64, 0u64, 0u64, 0u64) ?? E_FAIL.cast_unsigned().to_u64())
+        match vk_status_to_hr(st1) {
+            .Ok(_) => {}
+            .Err(e) => {
+                heap_free(mut st, count_va)
+                return .Err(e)
+            }
+        }
+        let count = guest_rd_u32(count_va) ?? 0u32
+        if count == 0u32 {
+            heap_free(mut st, count_va)
+            return .Ok([])
+        }
+        if count > 8192u32 {
+            heap_free(mut st, count_va)
+            return .Err(E_FAIL)
+        }
+        let cap = count.to_u64()
+        let .Some(props_va) = heap_alloc_zeroed(mut st, cap * 260u64) else {
+            heap_free(mut st, count_va)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let st2 = low_i32(Wined3dCoreHost.call_guest(enum_fn, 0u64, count_va, props_va, 0u64, 0u64, 0u64) ?? E_FAIL.cast_unsigned().to_u64())
+        let got = (guest_rd_u32(count_va) ?? 0u32).to_u64()
+        if st2 == 5i32 {
+            heap_free(mut st, props_va)
+            continue
+        }
+        match vk_status_to_hr(st2) {
+            .Ok(_) => {}
+            .Err(e) => {
+                heap_free(mut st, props_va)
+                heap_free(mut st, count_va)
+                return .Err(e)
+            }
+        }
+        if got > cap {
+            heap_free(mut st, props_va)
+            heap_free(mut st, count_va)
+            return .Err(E_FAIL)
+        }
+        let names: Vec<Vec<u8>> = Vec.with_capacity(got)
+        for i in 0u64..got {
+            let base = props_va + i * 260u64
+            let nm: Vec<u8> = []
+            let found_nul = for j in 0u64..256u64 {
+                let b = guest_rd_u8(base + j) ?? 0u8
+                if b == 0u8 {
+                    break true
+                }
+                nm.push(b)
+            } else {
+                false
+            }
+            if !found_nul {
+                heap_free(mut st, props_va)
+                heap_free(mut st, count_va)
+                return .Err(E_FAIL)
+            }
+            names.push(move nm)
+        }
+        heap_free(mut st, props_va)
+        heap_free(mut st, count_va)
+        return .Ok(move names)
+    }
+    heap_free(mut st, count_va)
+    .Err(E_FAIL)
+}
+
+/// Public helper (also callable by `0x7F` `vk_device.rs`): create a `vkd3d_instance`.
+pub fn vk_create_instance_internal(mut st: Wined3dCoreState, addr: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !valid_span(addr, 72u64, false) { return .Err(E_INVALIDARG) }
+    let kind = guest_rd_u32(addr) ?? 0u32
+    let next = guest_rd_u64(addr + 8u64) ?? 0u64
+    let signal = guest_rd_u64(addr + 16u64) ?? 0u64
+    let create_thread = guest_rd_u64(addr + 24u64) ?? 0u64
+    let join_thread = guest_rd_u64(addr + 32u64) ?? 0u64
+    let wchar = guest_rd_u64(addr + 40u64) ?? 0u64
+    let proc = guest_rd_u64(addr + 48u64) ?? 0u64
+    let names_va = guest_rd_u64(addr + 56u64) ?? 0u64
+    let count = guest_rd_u32(addr + 64u64) ?? 0u32
+    if kind != 0u32
+        || signal == 0u64
+        || (wchar != 2u64 && wchar != 4u64)
+        || (create_thread == 0u64) != (join_thread == 0u64)
+        || (proc != 0u64 && !valid_span(proc, 1u64, false))
+    {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(required) = vk_extensions(names_va, count) else { return .Err(E_INVALIDARG) }
+    let optional: Vec<Vec<u8>> = [str_to_bytes("VK_KHR_get_physical_device_properties2")]
+    let has_app = false
+    let app_name: Vec<u8> = []
+    let engine = str_to_bytes("port-factory")
+    let app_version = 0u32
+    let engine_version = 0u32
+    let .Some(chain) = vk_chain(next) else { return .Err(E_INVALIDARG) }
+    for i in 0u64..chain.len() {
+        let node = chain[i]
+        if node.kind == 3u32 {
+            if !valid_span(node.addr, 28u64, false) { return .Err(E_INVALIDARG) }
+            let .Some(en) = rd_u64_checked(node.addr + 16u64) else { return .Err(E_INVALIDARG) }
+            let .Some(ec) = rd_u32_checked(node.addr + 24u64) else { return .Err(E_INVALIDARG) }
+            let .Some(extra) = vk_extensions(en, ec) else { return .Err(E_INVALIDARG) }
+            for j in 0u64..extra.len() { optional.push(clone_bytes(extra[j])) }
+        } else if node.kind == 5u32 {
+            if !valid_span(node.addr, 48u64, false) { return .Err(E_INVALIDARG) }
+            let .Some(na) = rd_u64_checked(node.addr + 16u64) else { return .Err(E_INVALIDARG) }
+            let .Some(ea) = rd_u64_checked(node.addr + 32u64) else { return .Err(E_INVALIDARG) }
+            if na != 0u64 {
+                let .Some(nb) = shader_arg_bytes(na, "") else { return .Err(E_INVALIDARG) }
+                has_app = true
+                app_name = move nb
+            }
+            app_version = guest_rd_u32(node.addr + 24u64) ?? 0u32
+            if ea != 0u64 {
+                let .Some(eb) = shader_arg_bytes(ea, "") else { return .Err(E_INVALIDARG) }
+                engine = move eb
+                engine_version = guest_rd_u32(node.addr + 40u64) ?? 0u32
+            }
+        } else if node.kind == 6u32 {
+            if !valid_span(node.addr, 24u64, false) { return .Err(E_INVALIDARG) }
+        }
+    }
+    let available = if proc != 0u64 {
+        match vk_guest_enumerate_extensions(mut st, proc) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        let r = Wined3dCoreHost.vk_enumerate_instance_extensions()
+        if r.hr < 0i32 { return .Err(r.hr) }
+        move r.names
+    }
+    for i in 0u64..required.len() {
+        if !bytes_list_contains(available, required[i]) { return .Err(E_FAIL) }
+    }
+    for i in 0u64..optional.len() {
+        if bytes_list_contains(available, optional[i]) && !bytes_list_contains(required, optional[i]) {
+            required.push(clone_bytes(optional[i]))
+        }
+    }
+    let ver_status = -1i32
+    let version = 0u32
+    if proc == 0u64 {
+        let vr = Wined3dCoreHost.vk_enumerate_instance_version()
+        ver_status = vr.status
+        version = vr.version
+    } else if vk_loader_sym(mut st, proc, 0u64, "vkEnumerateInstanceVersion") is .Some(vf) {
+        if heap_alloc_zeroed(mut st, 4u64) is .Some(vva) {
+            ver_status = low_i32(Wined3dCoreHost.call_guest(vf, vva, 0u64, 0u64, 0u64, 0u64, 0u64) ?? (-1i32).cast_unsigned().to_u64())
+            version = guest_rd_u32(vva) ?? 0u32
+            heap_free(mut st, vva)
+        }
+    }
+    let api_version = if ver_status >= 0i32 && version >= 0x40_1000u32 { 0x40_1000u32 } else { 0x40_0000u32 }
+    if proc == 0u64 {
+        let cr = Wined3dCoreHost.vk_create_instance(has_app, app_name, app_version, engine, engine_version, api_version, required)
+        if cr.hr < 0i32 { return .Err(cr.hr) }
+        if cr.handle == 0u64 { return .Err(E_FAIL) }
+        let h = alloc_handle(mut st)
+        st.vk_instances.insert(h, VkInstanceEntry { refs: 1u32, handle: cr.handle, destroy_proc: 0u64 })
+        return .Ok(h)
+    }
+    let .Some(create_fn) = vk_loader_sym(mut st, proc, 0u64, "vkCreateInstance") else { return .Err(E_FAIL) }
+    let app_str_va = if has_app {
+        match alloc_cstr_bytes(mut st, app_name) {
+            .Some(v) => v
+            .None => return .Err(E_OUTOFMEMORY)
+        }
+    } else {
+        0u64
+    }
+    let .Some(eng_str_va) = alloc_cstr_bytes(mut st, engine) else {
+        heap_free(mut st, app_str_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let ext_str_vas: Vec<u64> = Vec.with_capacity(required.len())
+    for i in 0u64..required.len() {
+        match alloc_cstr_bytes(mut st, required[i]) {
+            .Some(v) => ext_str_vas.push(v)
+            .None => {
+                for j in 0u64..ext_str_vas.len() { heap_free(mut st, ext_str_vas[j]) }
+                heap_free(mut st, eng_str_va)
+                heap_free(mut st, app_str_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+        }
+    }
+    let ext_arr_va = if ext_str_vas.is_empty() {
+        0u64
+    } else {
+        match heap_alloc(mut st, ext_str_vas.len() * 8u64) {
+            .Some(v) => {
+                for i in 0u64..ext_str_vas.len() { guest_wr_u64(v + i * 8u64, ext_str_vas[i]) }
+                v
+            }
+            .None => {
+                for j in 0u64..ext_str_vas.len() { heap_free(mut st, ext_str_vas[j]) }
+                heap_free(mut st, eng_str_va)
+                heap_free(mut st, app_str_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+        }
+    }
+    let .Some(scratch) = heap_alloc_zeroed(mut st, 48u64 + 64u64 + 8u64) else {
+        heap_free(mut st, ext_arr_va)
+        for j in 0u64..ext_str_vas.len() { heap_free(mut st, ext_str_vas[j]) }
+        heap_free(mut st, eng_str_va)
+        heap_free(mut st, app_str_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let app_va = scratch
+    let desc_va = scratch + 48u64
+    let out_va = scratch + 112u64
+    guest_wr_u32(app_va, 0u32)
+    guest_wr_u64(app_va + 16u64, app_str_va)
+    guest_wr_u32(app_va + 24u64, app_version)
+    guest_wr_u64(app_va + 32u64, eng_str_va)
+    guest_wr_u32(app_va + 40u64, engine_version)
+    guest_wr_u32(app_va + 44u64, api_version)
+    guest_wr_u32(desc_va, 1u32)
+    guest_wr_u64(desc_va + 24u64, app_va)
+    guest_wr_u32(desc_va + 48u64, required.len().to_u32())
+    guest_wr_u64(desc_va + 56u64, ext_arr_va)
+    let st_c = low_i32(Wined3dCoreHost.call_guest(create_fn, desc_va, 0u64, out_va, 0u64, 0u64, 0u64) ?? (-1i32).cast_unsigned().to_u64())
+    let handle = guest_rd_u64(out_va) ?? 0u64
+    heap_free(mut st, scratch)
+    heap_free(mut st, ext_arr_va)
+    for j in 0u64..ext_str_vas.len() { heap_free(mut st, ext_str_vas[j]) }
+    heap_free(mut st, eng_str_va)
+    heap_free(mut st, app_str_va)
+    match vk_status_to_hr(st_c) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let .Some(destroy_fn) = vk_loader_sym(mut st, proc, handle, "vkDestroyInstance") else {
+        return .Err(E_FAIL)
+    }
+    if handle == 0u64 { return .Err(E_FAIL) }
+    let h = alloc_handle(mut st)
+    st.vk_instances.insert(h, VkInstanceEntry { refs: 1u32, handle, destroy_proc: destroy_fn })
+    .Ok(h)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 functions (4)
+// ---------------------------------------------------------------------------
+
+priv fn vkd3d_create_instance_impl(mut st: Wined3dCoreState, info_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !output_ok(out_va, 8u64) { return E_INVALIDARG }
+    match vk_create_instance_internal(mut st, info_va) {
+        .Ok(h) => {
+            wr_u64_checked(out_va, h)
+            S_OK
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn vkd3d_instance_get_vk_impl(st: Wined3dCoreState, instance: u64) -> u64 {
+    if st.vk_instances.get_view(instance) is .Some(v) { v.handle } else { 0u64 }
+}

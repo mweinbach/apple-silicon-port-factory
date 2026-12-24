@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/raster.rs and
+// `VertexOutput`/`viewport_transform` from lighting.rs
+// (adapted from Wine 12 dlls/wined3d/; LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Single-sample fixed-function rasterization: homogeneous frustum clipping,
+/// viewport division, points, lines, and top-left 8-subpixel-bit triangles
+/// (`0` exports; exposed for sibling `win32-wined3d-ext`).
+namespace win32_wined3d_core
+
+@derive(Copy, Default, Show)
+pub struct VertexOutput {
+    pub clip: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub diffuse: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub specular: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn viewport_transform(clip: [f32; 4], vp: [f32; 6]) -> [f32; 4] {
+    let x = clip[0u64]
+    let y = clip[1u64]
+    let z = clip[2u64]
+    let w = clip[3u64]
+    let left = vp[0u64]
+    let top = vp[1u64]
+    let width = vp[2u64]
+    let height = vp[3u64]
+    let min_z = vp[4u64]
+    let max_z = vp[5u64]
+    let span = f32_max(max_z, min_z + 0.001f32) - min_z
+    [
+        (x / w) * width * 0.5f32 + (left + width * 0.5f32),
+        ((0.0f32 - y) / w) * height * 0.5f32 + (top + height * 0.5f32),
+        z / w * span + min_z,
+        1.0f32 / w,
+    ]
+}
+
+priv fn clip_plane(v: VertexOutput, i: u64) -> f32 {
+    let x = v.clip[0u64]
+    let y = v.clip[1u64]
+    let z = v.clip[2u64]
+    let w = v.clip[3u64]
+    match i {
+        0u64 => w + x
+        1u64 => w - x
+        2u64 => w + y
+        3u64 => w - y
+        4u64 => z
+        _ => w - z
+    }
+}
+
+priv fn lerp_vertex(a: VertexOutput, b: VertexOutput, t: f32) -> VertexOutput {
+    VertexOutput {
+        clip: mix_color(a.clip, b.clip, t)
+        diffuse: mix_color(a.diffuse, b.diffuse, t)
+        specular: mix_color(a.specular, b.specular, t)
+    }
+}
+
+@derive(Copy, Default)
+priv struct ScreenVert {
+    pos: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    diffuse: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    specular: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn screen_new(v: VertexOutput, vp: [f32; 6]) -> Option<ScreenVert> {
+    if v.clip[3u64] <= 0.0f32 { return .None }
+    let pos = viewport_transform(v.clip, vp)
+    if !std.f32.is_finite(pos[0u64]) || !std.f32.is_finite(pos[1u64]) || !std.f32.is_finite(pos[2u64]) || !std.f32.is_finite(pos[3u64]) {
+        return .None
+    }
+    .Some(ScreenVert { pos, diffuse: v.diffuse, specular: v.specular })
+}
+
+priv fn screen_xy(s: ScreenVert) -> [i64; 2] {
+    [
+        f64_to_i64_sat(std.f32.round_ties_even(s.pos[0u64] * 256.0f32).to_f64()),
+        f64_to_i64_sat(std.f32.round_ties_even(s.pos[1u64] * 256.0f32).to_f64()),
+    ]
+}
+
+priv fn edge_fn(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
+    (b[0u64] - a[0u64]) * (p[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (p[0u64] - a[0u64])
+}
+
+priv fn is_top_left(a: [i64; 2], b: [i64; 2]) -> bool {
+    a[1u64] > b[1u64] || (a[1u64] == b[1u64] && a[0u64] < b[0u64])
+}
+
+priv fn plane_count(f: Fragments) -> u64 {
+    if f.raster[6u64] != 0u32 { 6u64 } else { 4u64 }
+}
+
+priv fn raster_dot(st: Wined3dCoreState, mut f: Fragments, p: ScreenVert, front: bool) needs { port_guest_mem.GuestMemSys } {
+    fragments_pixel(
+        st,
+        mut f,
+        f32_to_i32_sat(std.f32.round(p.pos[0u64])),
+        f32_to_i32_sat(std.f32.round(p.pos[1u64])),
+        p.pos[2u64],
+        front,
+        p.diffuse,
+        p.specular,
+    )
+}
+
+pub fn raster_point(st: Wined3dCoreState, mut f: Fragments, v: VertexOutput) needs { port_guest_mem.GuestMemSys } {
+    f.stats.primitives += 1u64
+    f.stats.clip_input += 1u64
+    let n = plane_count(f)
+    for i in 0u64..n {
+        if clip_plane(v, i) < 0.0f32 { return }
+    }
+    if screen_new(v, f.vp) is .Some(p) {
+        f.stats.clip_output += 1u64
+        raster_dot(st, mut f, p, true)
+    }
+}
+
+priv fn raster_segment(st: Wined3dCoreState, mut f: Fragments, a: ScreenVert, b: ScreenVert, front: bool) needs { port_guest_mem.GuestMemSys } {
+    let dx = f32_abs(b.pos[0u64] - a.pos[0u64])
+    let dy = f32_abs(b.pos[1u64] - a.pos[1u64])
+    let count = f32_to_u32_sat(std.f32.ceil(f32_max(dx, dy)))
+    for i in 0u32..count {
+        let t = i.to_f32() / count.to_f32()
+        let pos = mix_color(a.pos, b.pos, t)
+        let bw = t * b.pos[3u64] / pos[3u64]
+        fragments_pixel(
+            st,
+            mut f,
+            f32_to_i32_sat(std.f32.round(pos[0u64])),
+            f32_to_i32_sat(std.f32.round(pos[1u64])),
+            pos[2u64],
+            front,
+            mix_color(a.diffuse, b.diffuse, bw),
+            mix_color(a.specular, b.specular, bw),
+        )
+    }
+}
+
+pub fn raster_line(st: Wined3dCoreState, mut f: Fragments, a_in: VertexOutput, b_in: VertexOutput) needs { port_guest_mem.GuestMemSys } {
+    f.stats.primitives += 1u64
+    f.stats.clip_input += 1u64
+    let a = a_in
+    let b = b_in
+    if f.flat {
+        b.diffuse = a.diffuse
+        b.specular = a.specular
+    }
+    let n = plane_count(f)
+    for i in 0u64..n {
+        let fa = clip_plane(a, i)
+        let fb = clip_plane(b, i)
+        if fa < 0.0f32 && fb < 0.0f32 { return }
+        if (fa < 0.0f32) != (fb < 0.0f32) {
+            let cut = lerp_vertex(a, b, fa / (fa - fb))
+            if fa < 0.0f32 { a = cut } else { b = cut }
+        }
+    }
+    let .Some(sa) = screen_new(a, f.vp) else { return }
+    let .Some(sb) = screen_new(b, f.vp) else { return }
+    f.stats.clip_output += 1u64
+    raster_segment(st, mut f, sa, sb, true)
+}
+
+priv fn min3_i64(a: i64, b: i64, c: i64) -> i64 {
+    let m = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+priv fn max3_i64(a: i64, b: i64, c: i64) -> i64 {
+    let m = if a > b { a } else { b }
+    if c > m { c } else { m }
+}
+
+priv fn raster_face(st: Wined3dCoreState, mut f: Fragments, v_in: [ScreenVert; 3]) needs { port_guest_mem.GuestMemSys } {
+    let verts = v_in
+    let pts = [screen_xy(verts[0u64]), screen_xy(verts[1u64]), screen_xy(verts[2u64])]
+    let area = edge_fn(pts[0u64], pts[1u64], pts[2u64])
+    let front = (area > 0i64) != (f.raster[2u64] != 0u32)
+    let cull_target = if front { 2u32 } else { 3u32 }
+    if area == 0i64 || f.raster[1u64] == cull_target { return }
+    if f.raster[0u64] == 1u32 {
+        raster_dot(st, mut f, verts[0u64], front)
+        raster_dot(st, mut f, verts[1u64], front)
+        raster_dot(st, mut f, verts[2u64], front)
+        return
+    }
+    if f.raster[0u64] == 2u32 {
+        raster_segment(st, mut f, verts[0u64], verts[1u64], front)
+        raster_segment(st, mut f, verts[1u64], verts[2u64], front)
+        raster_segment(st, mut f, verts[2u64], verts[0u64], front)
+        return
+    }
+    if area < 0i64 {
+        let tp = pts[1u64]
+        pts[1u64] = pts[2u64]
+        pts[2u64] = tp
+        let tv = verts[1u64]
+        verts[1u64] = verts[2u64]
+        verts[2u64] = tv
+    }
+    let min_x = min3_i64(pts[0u64][0u64], pts[1u64][0u64], pts[2u64][0u64])
+    let max_x = max3_i64(pts[0u64][0u64], pts[1u64][0u64], pts[2u64][0u64])
+    let min_y = min3_i64(pts[0u64][1u64], pts[1u64][1u64], pts[2u64][1u64])
+    let max_y = max3_i64(pts[0u64][1u64], pts[1u64][1u64], pts[2u64][1u64])
+    let tri_rect = Rect {
+        left: ((min_x + 255i64) >> 8i64).to_i32()
+        top: ((min_y + 255i64) >> 8i64).to_i32()
+        right: ((max_x >> 8i64) + 1i64).to_i32()
+        bottom: ((max_y >> 8i64) + 1i64).to_i32()
+    }
+    let .Some(bb) = rect_intersect(tri_rect, f.bounds) else { return }
+    let t0 = if is_top_left(pts[1u64], pts[2u64]) { 0i64 } else { 1i64 }
+    let t1 = if is_top_left(pts[2u64], pts[0u64]) { 0i64 } else { 1i64 }
+    let t2 = if is_top_left(pts[0u64], pts[1u64]) { 0i64 } else { 1i64 }
+    let inv = 1.0f32 / abs_i64_to_u64(area).to_f32()
+    let y = bb.top
+    while y < bb.bottom {
+        let x = bb.left
+        while x < bb.right {
+            let p = [x.to_i64() * 256i64, y.to_i64() * 256i64]
+            let w0i = edge_fn(pts[1u64], pts[2u64], p)
+            let w1i = edge_fn(pts[2u64], pts[0u64], p)
+            let w2i = edge_fn(pts[0u64], pts[1u64], p)
+            if w0i >= t0 && w1i >= t1 && w2i >= t2 {
+                let w0 = w0i.to_f32() * inv
+                let w1 = w1i.to_f32() * inv
+                let w2 = w2i.to_f32() * inv
+                let z = w0 * verts[0u64].pos[2u64] + w1 * verts[1u64].pos[2u64] + w2 * verts[2u64].pos[2u64]
+                let rhw = w0 * verts[0u64].pos[3u64] + w1 * verts[1u64].pos[3u64] + w2 * verts[2u64].pos[3u64]
+                let f0 = w0 * verts[0u64].pos[3u64] / rhw
+                let f1 = w1 * verts[1u64].pos[3u64] / rhw
+                let f2 = w2 * verts[2u64].pos[3u64] / rhw
+                let diff = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                let spec = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                for c in 0u64..4u64 {
+                    diff[c] = f0 * verts[0u64].diffuse[c] + f1 * verts[1u64].diffuse[c] + f2 * verts[2u64].diffuse[c]
+                    spec[c] = f0 * verts[0u64].specular[c] + f1 * verts[1u64].specular[c] + f2 * verts[2u64].specular[c]
+                }
+                fragments_pixel(st, mut f, x, y, z, front, diff, spec)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+pub fn raster_triangle(st: Wined3dCoreState, mut f: Fragments, v_in: [VertexOutput; 3]) needs { port_guest_mem.GuestMemSys } {
+    f.stats.primitives += 1u64
+    f.stats.clip_input += 1u64
+    let v = v_in
+    if f.flat {
+        v[1u64].diffuse = v[0u64].diffuse
+        v[1u64].specular = v[0u64].specular
+        v[2u64].diffuse = v[0u64].diffuse
+        v[2u64].specular = v[0u64].specular
+    }
+    let poly: Vec<VertexOutput> = [v[0u64], v[1u64], v[2u64]]
+    let n = plane_count(f)
+    for i in 0u64..n {
+        let all_in = true
+        for k in 0u64..poly.len() {
+            if clip_plane(poly[k], i) < 0.0f32 { all_in = false }
+        }
+        if all_in { continue }
+        let a = poly[poly.len() - 1u64]
+        let next: Vec<VertexOutput> = Vec.with_capacity(poly.len() + 1u64)
+        for k in 0u64..poly.len() {
+            let b = poly[k]
+            let fa = clip_plane(a, i)
+            let fb = clip_plane(b, i)
+            if (fa < 0.0f32) != (fb < 0.0f32) { next.push(lerp_vertex(a, b, fa / (fa - fb))) }
+            if fb >= 0.0f32 { next.push(b) }
+            a = b
+        }
+        if next.len() < 3u64 { return }
+        poly = move next
+    }
+    let .Some(sa) = screen_new(poly[0u64], f.vp) else { return }
+    for i in 1u64..(poly.len() - 1u64) {
+        let .Some(sb) = screen_new(poly[i], f.vp) else { continue }
+        let .Some(sc) = screen_new(poly[i + 1u64], f.vp) else { continue }
+        f.stats.clip_output += 1u64
+        raster_face(st, mut f, [sa, sb, sc])
+    }
+}

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/fixed.rs
+// (adapted from Wine 12 dlls/wined3d/{device,sampler}.c; LGPL-2.1-or-later).
+// Copyright 2002 Lionel Ulmer
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2009-2015 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Immutable fixed-function state descriptors: blend (`66` words), depth-stencil
+/// (`14` words), rasterizer (`9` words), and sampler (`18` words) (`16` exports).
+namespace win32_wined3d_core
+
+priv struct FixedEntry {
+    refs: u32
+    device: u64
+    desc: Vec<u32>
+    parent: Parent
+}
+
+priv fn valid_sampler(desc: [u32]) -> bool {
+    if desc.len() < 18u64 { return false }
+    in_range(desc[0u64], 1u32, 5u32)
+        && in_range(desc[1u64], 1u32, 5u32)
+        && in_range(desc[2u64], 1u32, 5u32)
+        && in_range(desc[7u64], 1u32, 2u32)
+        && in_range(desc[8u64], 1u32, 2u32)
+        && desc[9u64] <= 2u32
+}
+
+priv fn fixed_words(kind: u32) -> u32 {
+    match kind {
+        OBJ_BLEND => 66u32
+        OBJ_DEPTH_STENCIL => 14u32
+        OBJ_RASTERIZER => 9u32
+        OBJ_SAMPLER => 18u32
+        _ => 0u32
+    }
+}
+
+priv fn retain_fixed_in(mut map: Map<u64, FixedEntry>, h: u64) -> u32 {
+    let .Some(e) = map.remove(h) else { return 0u32 }
+    let .Some(nr) = bump_ref(e.refs) else {
+        map.insert(h, move e)
+        return 0u32
+    }
+    e.refs = nr
+    map.insert(h, move e)
+    nr
+}
+
+priv fn release_fixed_kind(mut st: Wined3dCoreState, kind: u32, h: u64) -> u32 {
+    let opt: Option<FixedEntry> = match kind {
+        OBJ_BLEND => st.blends.remove(h)
+        OBJ_DEPTH_STENCIL => st.depth_stencils.remove(h)
+        OBJ_RASTERIZER => st.rasterizers.remove(h)
+        OBJ_SAMPLER => st.samplers.remove(h)
+        _ => .None
+    }
+    let .Some(e) = opt else { return 0u32 }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        let nr = e.refs
+        match kind {
+            OBJ_BLEND => st.blends.insert(h, move e)
+            OBJ_DEPTH_STENCIL => st.depth_stencils.insert(h, move e)
+            OBJ_RASTERIZER => st.rasterizers.insert(h, move e)
+            _ => st.samplers.insert(h, move e)
+        }
+        return nr
+    }
+    queue_parent_drop(mut st, e.parent)
+    0u32
+}
+
+priv fn fixed_create_internal(mut st: Wined3dCoreState, kind: u32, device: u64, move desc: Vec<u32>, parent: Parent) -> u64 {
+    let h = alloc_handle(mut st)
+    let entry = FixedEntry { refs: 1u32, device, desc: move desc, parent }
+    match kind {
+        OBJ_BLEND => st.blends.insert(h, move entry)
+        OBJ_DEPTH_STENCIL => st.depth_stencils.insert(h, move entry)
+        OBJ_RASTERIZER => st.rasterizers.insert(h, move entry)
+        _ => st.samplers.insert(h, move entry)
+    }
+    h
+}
+
+priv fn fixed_create_impl(
+    mut st: Wined3dCoreState,
+    kind: u32,
+    device: u64,
+    desc_va: u64,
+    parent_va: u64,
+    ops_va: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    if !is_local(st, OBJ_DEVICE, device) || !output_ok(dst, 8u64) {
+        return D3DERR_INVALIDCALL
+    }
+    let n = fixed_words(kind)
+    let .Some(desc) = rd_u32_vec_checked(desc_va, n, n) else {
+        return D3DERR_INVALIDCALL
+    }
+    if kind == OBJ_SAMPLER && !valid_sampler(desc) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(parent) = parent_new(parent_va, ops_va) else {
+        return D3DERR_INVALIDCALL
+    }
+    let h = fixed_create_internal(mut st, kind, device, move desc, parent)
+    wr_u64_checked(dst, h)
+    S_OK
+}
+
+priv fn fixed_device(st: Wined3dCoreState, kind: u32, h: u64) -> Option<u64> {
+    if h == 0u64 { return .None }
+    match kind {
+        OBJ_BLEND => if st.blends.get_view(h) is .Some(e) { .Some(e.device) } else { .None }
+        OBJ_DEPTH_STENCIL => if st.depth_stencils.get_view(h) is .Some(e) { .Some(e.device) } else { .None }
+        OBJ_RASTERIZER => if st.rasterizers.get_view(h) is .Some(e) { .Some(e.device) } else { .None }
+        OBJ_SAMPLER => if st.samplers.get_view(h) is .Some(e) { .Some(e.device) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn fixed_get_parent_impl(st: Wined3dCoreState, kind: u32, h: u64) -> u64 {
+    if h == 0u64 { return 0u64 }
+    match kind {
+        OBJ_BLEND => if st.blends.get_view(h) is .Some(e) { e.parent.addr } else { 0u64 }
+        OBJ_DEPTH_STENCIL => if st.depth_stencils.get_view(h) is .Some(e) { e.parent.addr } else { 0u64 }
+        OBJ_RASTERIZER => if st.rasterizers.get_view(h) is .Some(e) { e.parent.addr } else { 0u64 }
+        OBJ_SAMPLER => if st.samplers.get_view(h) is .Some(e) { e.parent.addr } else { 0u64 }
+        _ => 0u64
+    }
+}
+
+/// Public helper: read a fixed-state descriptor's raw DWORD words.
+pub fn fixed_get_desc(st: Wined3dCoreState, kind: u32, h: u64) -> Option<Vec<u32>> {
+    if h == 0u64 { return .None }
+    match kind {
+        OBJ_BLEND => if st.blends.get_view(h) is .Some(e) { .Some(clone_u32s(e.desc)) } else { .None }
+        OBJ_DEPTH_STENCIL => if st.depth_stencils.get_view(h) is .Some(e) { .Some(clone_u32s(e.desc)) } else { .None }
+        OBJ_RASTERIZER => if st.rasterizers.get_view(h) is .Some(e) { .Some(clone_u32s(e.desc)) } else { .None }
+        OBJ_SAMPLER => if st.samplers.get_view(h) is .Some(e) { .Some(clone_u32s(e.desc)) } else { .None }
+        _ => .None
+    }
+}
