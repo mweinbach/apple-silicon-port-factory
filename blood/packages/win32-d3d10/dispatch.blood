@@ -1,0 +1,452 @@
+/// `DllRegistry` registration for `d3d10.dll` (29), `d3d10_1.dll` (3 unique +
+/// 27 shared = 30), and `d3d10core.dll` (3) — 35 unique dispatch slots matching
+/// `db/win32_apis.tsv` — plus Win64 ABI dispatch for exports and `ID3D10Blob`
+/// COM vtable tokens.
+///
+/// Arguments `0..=3` arrive in `(rcx, rdx, r8, r9)`. At `HostCall`, `rsp`
+/// points at the 32-byte Win64 shadow space so 5th+ arguments (`4 + k`) reside
+/// at `[rsp + 0x20 + k * 8]`.
+namespace win32_d3d10
+
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// Export counts matching `db/win32_apis.tsv`.
+pub const D3D10_EXPORT_COUNT: u64 = 29
+pub const D3D10_1_UNIQUE_EXPORT_COUNT: u64 = 3
+pub const D3D10_1_TOTAL_EXPORT_COUNT: u64 = 30
+pub const D3D10CORE_EXPORT_COUNT: u64 = 3
+/// Total unique dispatch slots (`29 + 3 + 3 = 35`).
+pub const EXPORT_COUNT: u64 = D3D10_EXPORT_COUNT + D3D10_1_UNIQUE_EXPORT_COUNT + D3D10CORE_EXPORT_COUNT
+/// Total `DllRegistry` entries registered across the 3 DLLs (`29 + 30 + 3 = 62`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = D3D10_EXPORT_COUNT + D3D10_1_TOTAL_EXPORT_COUNT + D3D10CORE_EXPORT_COUNT
+/// Exclusive upper bound of the default DLL export token range (`DISPATCH_BASE + 35 * 16`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact `d3d10.dll` export names (29, slots `0..29`).
+pub const D3D10_EXPORT_NAMES: [str; 29] = [
+    "D3D10CompileEffectFromMemory"
+    "D3D10CompileShader"
+    "D3D10CreateBlob"
+    "D3D10CreateDevice"
+    "D3D10CreateDeviceAndSwapChain"
+    "D3D10CreateEffectFromMemory"
+    "D3D10CreateEffectPoolFromMemory"
+    "D3D10CreateStateBlock"
+    "D3D10DisassembleEffect"
+    "D3D10DisassembleShader"
+    "D3D10GetGeometryShaderProfile"
+    "D3D10GetInputAndOutputSignatureBlob"
+    "D3D10GetInputSignatureBlob"
+    "D3D10GetOutputSignatureBlob"
+    "D3D10GetPixelShaderProfile"
+    "D3D10GetShaderDebugInfo"
+    "D3D10GetVersion"
+    "D3D10GetVertexShaderProfile"
+    "D3D10PreprocessShader"
+    "D3D10ReflectShader"
+    "D3D10RegisterLayers"
+    "D3D10StateBlockMaskDifference"
+    "D3D10StateBlockMaskDisableAll"
+    "D3D10StateBlockMaskDisableCapture"
+    "D3D10StateBlockMaskEnableAll"
+    "D3D10StateBlockMaskEnableCapture"
+    "D3D10StateBlockMaskGetSetting"
+    "D3D10StateBlockMaskIntersect"
+    "D3D10StateBlockMaskUnion"
+]
+
+/// Exact unique `d3d10_1.dll` export names (3, slots `29..32`).
+/// `register_exports` also registers the 27 shared `d3d10.dll` exports
+/// (all except `D3D10CreateDevice` and `D3D10CreateDeviceAndSwapChain`) on
+/// `d3d10_1.dll` to match all 30 `db/win32_apis.tsv` rows.
+pub const D3D10_1_EXPORT_NAMES: [str; 3] = [
+    "D3D10CreateDevice1"
+    "D3D10CreateDeviceAndSwapChain1"
+    "RevertToOldImplementation"
+]
+
+/// Exact `d3d10core.dll` export names matching `db/win32_apis.tsv` (3, slots `32..35`).
+pub const D3D10CORE_EXPORT_NAMES: [str; 3] = [
+    "D3D10CoreCreateDevice"
+    "D3D10CoreGetSupportedVersions"
+    "D3D10CoreRegisterLayers"
+]
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall` or COM vtable call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the 64-bit Win64 argument at 0-based `index`.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 {
+                return .None
+            }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return .None }
+            let .Some(va) = checked_add64(base, off) else { return .None }
+            guest_rd_u64(va)
+        }
+    }
+}
+
+/// Return the exact symbol name for dense slot `id` (`0..35`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < D3D10_EXPORT_COUNT {
+        return .Some(D3D10_EXPORT_NAMES[idx])
+    }
+    let idx1 = idx - D3D10_EXPORT_COUNT
+    if idx1 < D3D10_1_UNIQUE_EXPORT_COUNT {
+        return .Some(D3D10_1_EXPORT_NAMES[idx1])
+    }
+    let idxc = idx1 - D3D10_1_UNIQUE_EXPORT_COUNT
+    if idxc < D3D10CORE_EXPORT_COUNT {
+        return .Some(D3D10CORE_EXPORT_NAMES[idxc])
+    }
+    .None
+}
+
+/// Look up the dense slot `id` (`0..35`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..D3D10_EXPORT_COUNT {
+        if D3D10_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    for i in 0u64..D3D10_1_UNIQUE_EXPORT_COUNT {
+        if D3D10_1_EXPORT_NAMES[i] == name {
+            return .Some((D3D10_EXPORT_COUNT + i).to_u32())
+        }
+    }
+    for i in 0u64..D3D10CORE_EXPORT_COUNT {
+        if D3D10CORE_EXPORT_NAMES[i] == name {
+            return .Some((D3D10_EXPORT_COUNT + D3D10_1_UNIQUE_EXPORT_COUNT + i).to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..35`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode an export VA relative to `(base, stride)` back into its dense ID (`0..35`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid default export or `ID3D10Blob` COM method token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || decode_blob_method_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register all 62 entries across `d3d10.dll` (29), `d3d10_1.dll` (30), and
+/// `d3d10core.dll` (3) at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 62 entries across `d3d10.dll`, `d3d10_1.dll`, and
+/// `d3d10core.dll` at `(base, stride)`, validating bounds before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..D3D10_EXPORT_COUNT {
+        let name = D3D10_EXPORT_NAMES[i]
+        let va = base + i * stride
+        reg.register_export(D3D10_DLL, .Name(name.clone()), .FnPtr(va))
+        if i != 3u64 && i != 4u64 {
+            reg.register_export(D3D10_1_DLL, .Name(name), .FnPtr(va))
+        }
+    }
+    for i in 0u64..D3D10_1_UNIQUE_EXPORT_COUNT {
+        let va = base + (D3D10_EXPORT_COUNT + i) * stride
+        reg.register_export(D3D10_1_DLL, .Name(D3D10_1_EXPORT_NAMES[i]), .FnPtr(va))
+    }
+    for i in 0u64..D3D10CORE_EXPORT_COUNT {
+        let va = base + (D3D10_EXPORT_COUNT + D3D10_1_UNIQUE_EXPORT_COUNT + i) * stride
+        reg.register_export(D3D10CORE_DLL, .Name(D3D10CORE_EXPORT_NAMES[i]), .FnPtr(va))
+    }
+}
+
+/// Dispatch an export by dense slot `id` (`0..35`) with active `D3d10DeviceHook`.
+pub fn dispatch_by_id_with_hook(
+    mut state: D3d10State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3d10DeviceHook } {
+    let bad = hresult_to_rax(E_INVALIDARG)
+    match id {
+        0u32 => {
+            let pp_eff = a.try_arg(7u64) ?? 0u64
+            let pp_err = a.try_arg(8u64) ?? 0u64
+            zero_opt_out_ptr(pp_err)
+            if !init_req_out_ptr(pp_eff) { return .Some(bad) }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        1u32 => {
+            let pp_sh = a.try_arg(8u64) ?? 0u64
+            let pp_err = a.try_arg(9u64) ?? 0u64
+            zero_opt_out_ptr(pp_err)
+            if !init_req_out_ptr(pp_sh) { return .Some(bad) }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        2u32 => .Some(hresult_to_rax(d3d10_create_blob(mut state, a.rcx, a.rdx)))
+        3u32 => {
+            let .Some(sdk) = a.try_arg(4u64) else { return .Some(bad) }
+            let .Some(pp_dev) = a.try_arg(5u64) else { return .Some(bad) }
+            .Some(hresult_to_rax(create_device_impl(
+                a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), D3D_FEATURE_LEVEL_10_0, low_u32(sdk), pp_dev, false,
+            )))
+        }
+        4u32 => {
+            let .Some(sdk) = a.try_arg(4u64) else { return .Some(bad) }
+            let .Some(desc) = a.try_arg(5u64) else { return .Some(bad) }
+            let .Some(pp_sc) = a.try_arg(6u64) else { return .Some(bad) }
+            let .Some(pp_dev) = a.try_arg(7u64) else { return .Some(bad) }
+            .Some(hresult_to_rax(create_device_and_swap_chain_impl(
+                a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), D3D_FEATURE_LEVEL_10_0, low_u32(sdk), desc, pp_sc, pp_dev, false,
+            )))
+        }
+        5u32 => {
+            let pp_eff = a.try_arg(5u64) ?? 0u64
+            if !init_req_out_ptr(pp_eff) { return .Some(bad) }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        6u32 => {
+            let pp_pool = a.try_arg(4u64) ?? 0u64
+            if !init_req_out_ptr(pp_pool) { return .Some(bad) }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        7u32 => {
+            if !init_req_out_ptr(a.r8) { return .Some(bad) }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        8u32 => .Some(hresult_to_rax(d3d10_disassemble_effect(a.rcx, low_u32(a.rdx).cast_signed(), a.r8)))
+        9u32 => {
+            let .Some(pp_out) = a.try_arg(4u64) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d10_disassemble_shader(
+                mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), a.r9, pp_out,
+            )))
+        }
+        10u32 => .Some(d3d10_get_geometry_shader_profile(state))
+        11u32 => .Some(hresult_to_rax(d3d10_get_input_and_output_signature_blob(mut state, a.rcx, a.rdx, a.r8)))
+        12u32 => .Some(hresult_to_rax(d3d10_get_input_signature_blob(mut state, a.rcx, a.rdx, a.r8)))
+        13u32 => .Some(hresult_to_rax(d3d10_get_output_signature_blob(mut state, a.rcx, a.rdx, a.r8)))
+        14u32 => .Some(d3d10_get_pixel_shader_profile(state))
+        15u32 => .Some(hresult_to_rax(d3d10_get_shader_debug_info(mut state, a.rcx, a.rdx, a.r8)))
+        16u32 => .Some(d3d10_get_version().to_u64())
+        17u32 => .Some(d3d10_get_vertex_shader_profile(state))
+        18u32 => {
+            let pp_code = a.try_arg(5u64) ?? 0u64
+            let pp_err = a.try_arg(6u64) ?? 0u64
+            let .Some(inc_va) = a.try_arg(4u64) else {
+                zero_opt_out_ptr(pp_code)
+                zero_opt_out_ptr(pp_err)
+                return .Some(bad)
+            }
+            .Some(hresult_to_rax(d3d10_preprocess_shader(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, pp_code, pp_err,
+            )))
+        }
+        19u32 => {
+            if !init_req_out_ptr(a.r8) { return .Some(bad) }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        20u32 => .Some(hresult_to_rax(E_NOTIMPL))
+        21u32 => .Some(hresult_to_rax(d3d10_state_block_mask_difference(a.rcx, a.rdx, a.r8)))
+        22u32 => .Some(hresult_to_rax(d3d10_state_block_mask_disable_all(a.rcx)))
+        23u32 => .Some(hresult_to_rax(d3d10_state_block_mask_disable_capture(
+            a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+        )))
+        24u32 => .Some(hresult_to_rax(d3d10_state_block_mask_enable_all(a.rcx)))
+        25u32 => .Some(hresult_to_rax(d3d10_state_block_mask_enable_capture(
+            a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+        )))
+        26u32 => .Some(hresult_to_rax(d3d10_state_block_mask_get_setting(a.rcx, low_u32(a.rdx), low_u32(a.r8))))
+        27u32 => .Some(hresult_to_rax(d3d10_state_block_mask_intersect(a.rcx, a.rdx, a.r8)))
+        28u32 => .Some(hresult_to_rax(d3d10_state_block_mask_union(a.rcx, a.rdx, a.r8)))
+        29u32 => {
+            let .Some(fl) = a.try_arg(4u64) else { return .Some(bad) }
+            let .Some(sdk) = a.try_arg(5u64) else { return .Some(bad) }
+            let .Some(pp_dev) = a.try_arg(6u64) else { return .Some(bad) }
+            .Some(hresult_to_rax(create_device_impl(
+                a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(fl), low_u32(sdk), pp_dev, true,
+            )))
+        }
+        30u32 => {
+            let .Some(fl) = a.try_arg(4u64) else { return .Some(bad) }
+            let .Some(sdk) = a.try_arg(5u64) else { return .Some(bad) }
+            let .Some(desc) = a.try_arg(6u64) else { return .Some(bad) }
+            let .Some(pp_sc) = a.try_arg(7u64) else { return .Some(bad) }
+            let .Some(pp_dev) = a.try_arg(8u64) else { return .Some(bad) }
+            .Some(hresult_to_rax(create_device_and_swap_chain_impl(
+                a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(fl), low_u32(sdk), desc, pp_sc, pp_dev, true,
+            )))
+        }
+        31u32 => .Some(FALSE.cast_unsigned().to_u64())
+        32u32 => {
+            let .Some(pp_dev) = a.try_arg(4u64) else { return .Some(bad) }
+            .Some(hresult_to_rax(core_create_device_impl(
+                a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), pp_dev,
+            )))
+        }
+        33u32 => {
+            if a.rdx != 0u64 && is_valid_guest_span(a.rdx, 4u64) {
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+            }
+            .Some(hresult_to_rax(E_NOTIMPL))
+        }
+        34u32 => .Some(hresult_to_rax(E_NOTIMPL))
+        _ => .None
+    }
+}
+
+/// Dispatch an export by dense slot `id` (`0..35`) using the default fail-closed `D3d10DeviceHook.Unsupported`.
+pub fn dispatch_by_id(
+    mut state: D3d10State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { D3d10DeviceHook.Unsupported } {
+        dispatch_by_id_with_hook(mut state, id, a)
+    }
+}
+
+/// Dispatch an `ID3D10Blob` COM vtable slot (`0..5`).
+pub fn dispatch_blob_slot(
+    mut state: D3d10State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        BLOB_SLOT_QUERY_INTERFACE => .Some(hresult_to_rax(blob_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+        BLOB_SLOT_ADD_REF => .Some(blob_add_ref(mut state, a.rcx).to_u64())
+        BLOB_SLOT_RELEASE => .Some(blob_release(mut state, a.rcx).to_u64())
+        BLOB_SLOT_GET_BUFFER_POINTER => .Some(blob_get_buffer_pointer(state, a.rcx))
+        BLOB_SLOT_GET_BUFFER_SIZE => .Some(blob_get_buffer_size(state, a.rcx))
+        _ => .None
+    }
+}
+
+/// Dispatch a COM vtable token loaded from `state`'s `ID3D10Blob` vtable.
+pub fn dispatch_com_va(
+    mut state: D3d10State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = decode_blob_method_va(state.dispatch_base, state.dispatch_stride, va) else {
+        return .None
+    }
+    dispatch_blob_slot(mut state, slot, a)
+}
+
+/// Dispatch an export or `ID3D10Blob` COM vtable token at `va` relative to
+/// `(base, stride)` with an active `D3d10DeviceHook`.
+pub fn dispatch_va_with_hook(
+    mut state: D3d10State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3d10DeviceHook } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_hook(mut state, id, a)
+    }
+    if decode_blob_method_va(base, stride, va) is .Some(slot) {
+        return dispatch_blob_slot(mut state, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        return dispatch_com_va(mut state, va, a)
+    }
+    .None
+}
+
+/// Dispatch an export or `ID3D10Blob` COM vtable token at `va` relative to `(base, stride)`.
+pub fn dispatch_va(
+    mut state: D3d10State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { D3d10DeviceHook.Unsupported } {
+        dispatch_va_with_hook(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch an export or `ID3D10Blob` COM token using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token(
+    mut state: D3d10State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an export by exact case-sensitive name.
+pub fn dispatch_by_name(
+    mut state: D3d10State,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}

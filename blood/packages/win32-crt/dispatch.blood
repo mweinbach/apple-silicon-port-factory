@@ -506,12 +506,39 @@ pub const EXP_MANGLED_SET_NEW_HANDLER: u32 = 455
 pub const EXP_MANGLED_QUERY_NEW_MODE: u32 = 456
 pub const EXP_MANGLED_SET_NEW_MODE: u32 = 457
 pub const EXP_O_SET_NEW_HANDLER: u32 = 458
+// Debug operator new/delete, `qsort_s`, and `_create_locale` family (459..467)
+pub const EXP_OP_NEW_DBG: u32 = 459
+pub const EXP_OP_NEW_ARR_DBG: u32 = 460
+pub const EXP_OP_DELETE_DBG: u32 = 461
+pub const EXP_OP_DELETE_ARR_DBG: u32 = 462
+pub const EXP_QSORT_S: u32 = 463
+pub const EXP_CREATE_LOCALE: u32 = 464
+pub const EXP_FREE_LOCALE: u32 = 465
+pub const EXP_GET_CURRENT_LOCALE: u32 = 466
+
+/// Auxiliary dispatch IDs (outside `0..CRT_SYMBOL_COUNT`) for non-throwing
+/// legacy `msvcrt.dll` `operator new` / `new[]` variants.
+pub const CRT_EXTRA_ID_BASE: u32 = 0x1000
+pub const EXP_MSVCRT_OP_NEW_NOTHROW: u32 = 0x1000
+pub const EXP_MSVCRT_OP_NEW_ARR_NOTHROW: u32 = 0x1001
+pub const EXP_MSVCRT_OP_NEW_DBG_NOTHROW: u32 = 0x1002
+pub const EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW: u32 = 0x1003
+
+/// Legacy Visual C++ 2005–2013 CRT DLL names served by `register_msvcr_legacy_exports`.
+pub const MSVCR_LEGACY_DLL_NAMES: [str; 6] = [
+    "msvcr80.dll"
+    "msvcr90.dll"
+    "msvcr100.dll"
+    "msvcr110.dll"
+    "msvcr120.dll"
+    "msvcr120_app.dll"
+]
 
 /// Number of unique canonical CRT export symbols (`0..CRT_SYMBOL_COUNT`).
-pub const CRT_SYMBOL_COUNT: u32 = 459
+pub const CRT_SYMBOL_COUNT: u32 = 467
 
 /// Ordered catalog of unique CRT exports indexed by export ID.
-pub const CRT_EXPORTS: [CrtExportSpec; 459] = [
+pub const CRT_EXPORTS: [CrtExportSpec; 467] = [
     // Heap
     CrtExportSpec { name: "malloc", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "calloc", dll_mask: DLL_UCRT_MSVCRT },
@@ -981,6 +1008,15 @@ pub const CRT_EXPORTS: [CrtExportSpec; 459] = [
     CrtExportSpec { name: "?_query_new_mode@@YAHXZ", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "?_set_new_mode@@YAHH@Z", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "_o__set_new_handler", dll_mask: DLL_MASK_UCRTBASE },
+    // Debug operator new/delete, `qsort_s`, and `_create_locale` family
+    CrtExportSpec { name: "??2@YAPEAX_KHPEBDH@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??_U@YAPEAX_KHPEBDH@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??3@YAXPEAXHPEBDH@Z", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "??_V@YAXPEAXHPEBDH@Z", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "qsort_s", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_create_locale", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_free_locale", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_get_current_locale", dll_mask: DLL_UCRT_MSVCRT },
 ]
 
 /// Look up the numeric export ID for a CRT symbol name.
@@ -993,10 +1029,19 @@ pub fn export_id_by_name(name: str) -> Option<u32> {
     .None
 }
 
-/// Look up the symbol name for a numeric CRT export ID.
+/// Look up the symbol name for a numeric CRT export ID (including auxiliary
+/// non-throwing `msvcrt.dll` `operator new` IDs `0x1000..=0x1003`).
 pub fn export_name_by_id(id: u32) -> Option<str> {
-    if id >= CRT_SYMBOL_COUNT { return .None }
-    .Some(CRT_EXPORTS[id.to_u64()].name.clone())
+    if id < CRT_SYMBOL_COUNT {
+        return .Some(CRT_EXPORTS[id.to_u64()].name.clone())
+    }
+    match id {
+        EXP_MSVCRT_OP_NEW_NOTHROW => .Some("??2@YAPEAX_K@Z")
+        EXP_MSVCRT_OP_NEW_ARR_NOTHROW => .Some("??_U@YAPEAX_K@Z")
+        EXP_MSVCRT_OP_NEW_DBG_NOTHROW => .Some("??2@YAPEAX_KHPEBDH@Z")
+        EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW => .Some("??_U@YAPEAX_KHPEBDH@Z")
+        _ => .None
+    }
 }
 
 /// Count how many `(dll, symbol)` entries `register_exports` inserts for a given `dll_mask` bit.
@@ -1071,6 +1116,76 @@ pub fn register_exports_table(
     register_exports(mut reg) { id => base_va + id.to_u64() * stride }
 }
 
+/// Return the canonical `CRT_EXPORTS` IDs exposed on a legacy Visual C++ CRT
+/// DLL (`msvcr80..120.dll`, `msvcr120_app.dll`): every `DLL_MASK_MSVCRT` symbol
+/// plus debug placement `operator delete` / `delete[]` on VC12 (`msvcr120*`).
+/// Contains strictly CRT symbols (zero `?__ExceptionPtr*` or ConCRT symbols).
+pub fn msvcr_legacy_export_ids(dll: str) -> Vec<u32> {
+    let is_legacy = for cand in MSVCR_LEGACY_DLL_NAMES {
+        if cand == dll {
+            break true
+        }
+    } else {
+        false
+    }
+    if !is_legacy { return Vec.new() }
+    let is_vc12 = dll == "msvcr120.dll" || dll == "msvcr120_app.dll"
+    let out: Vec<u32> = Vec.new()
+    for i in 0u64..CRT_SYMBOL_COUNT.to_u64() {
+        let id = i.to_u32()
+        let mask = CRT_EXPORTS[i].dll_mask
+        if (mask & DLL_MASK_MSVCRT) != 0u8
+            || (is_vc12 && (id == EXP_OP_DELETE_DBG || id == EXP_OP_DELETE_ARR_DBG))
+        {
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Register the CRT `msvcrt`-subset exports (plus VC12 debug `operator delete`)
+/// across `msvcr80.dll`, `msvcr90.dll`, `msvcr100.dll`, `msvcr110.dll`,
+/// `msvcr120.dll`, and `msvcr120_app.dll` at `base + id * stride`.
+/// Never emits `?__ExceptionPtr*` or ConCRT symbols, so `win32-msvcp` exports
+/// on `msvcr100..120` remain untouched regardless of registration order.
+pub fn register_msvcr_legacy_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    let registered: u64 = 0
+    for dll in MSVCR_LEGACY_DLL_NAMES {
+        let ids = msvcr_legacy_export_ids(dll)
+        for id in ids {
+            let name = CRT_EXPORTS[id.to_u64()].name.clone()
+            reg.register_export(dll, .Name(move name), .FnPtr(base + id.to_u64() * stride))
+            registered += 1
+        }
+    }
+    registered
+}
+
+/// Rebind `msvcrt.dll`'s 4 `operator new` / `new[]` (normal + debug) exports to
+/// the non-throwing auxiliary dispatch IDs `0x1000..=0x1003` at `base + id * stride`
+/// (matching pre-VC80 `msvcrt.dll` behavior where OOM returns `NULL` after
+/// invoking `_set_new_handler`, while `msvcr80..120` and `vcruntime140` throw).
+pub fn register_msvcrt_nothrow_new_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    let pairs: [(str, u32); 4] = [
+        ("??2@YAPEAX_K@Z", EXP_MSVCRT_OP_NEW_NOTHROW)
+        ("??_U@YAPEAX_K@Z", EXP_MSVCRT_OP_NEW_ARR_NOTHROW)
+        ("??2@YAPEAX_KHPEBDH@Z", EXP_MSVCRT_OP_NEW_DBG_NOTHROW)
+        ("??_U@YAPEAX_KHPEBDH@Z", EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW)
+    ]
+    for p in pairs {
+        reg.register_export(MSVCRT_DLL_NAME, .Name(p.0.clone()), .FnPtr(base + p.1.to_u64() * stride))
+    }
+    4u64
+}
+
 priv fn ret_i32(v: i32) -> CrtCallOutcome {
     .Return(v.cast_unsigned())
 }
@@ -1094,11 +1209,26 @@ pub fn dispatch_crt_by_id(
 } {
     match id {
         // Heap
-        EXP_MALLOC | EXP_OP_NEW | EXP_OP_NEW_ARR => .Return64(crt_malloc(mut state, args.rcx))
+        EXP_MALLOC => crt_malloc_outcome(mut state, args.rcx)
+        EXP_OP_NEW | EXP_OP_NEW_ARR | EXP_OP_NEW_DBG | EXP_OP_NEW_ARR_DBG => {
+            crt_new_with_mode(mut state, args.rcx, true)
+        }
+        EXP_MSVCRT_OP_NEW_NOTHROW
+        | EXP_MSVCRT_OP_NEW_ARR_NOTHROW
+        | EXP_MSVCRT_OP_NEW_DBG_NOTHROW
+        | EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW => {
+            crt_new_with_mode(mut state, args.rcx, false)
+        }
         EXP_CALLOC => .Return64(crt_calloc(mut state, args.rcx, args.rdx))
         EXP_REALLOC => .Return64(crt_realloc(mut state, args.rcx, args.rdx))
         EXP_RECALLOC => .Return64(crt_recalloc(mut state, args.rcx, args.rdx, args.r8))
-        EXP_FREE | EXP_OP_DELETE | EXP_OP_DELETE_SIZED | EXP_OP_DELETE_ARR | EXP_OP_DELETE_ARR_SIZED => {
+        EXP_FREE
+        | EXP_OP_DELETE
+        | EXP_OP_DELETE_SIZED
+        | EXP_OP_DELETE_ARR
+        | EXP_OP_DELETE_ARR_SIZED
+        | EXP_OP_DELETE_DBG
+        | EXP_OP_DELETE_ARR_DBG => {
             crt_free(args.rcx)
             .Return(0)
         }
@@ -1155,6 +1285,10 @@ pub fn dispatch_crt_by_id(
         EXP_STRTOULL | EXP_STRTOUI64 => .Return64(crt_strtoull(mut state, args.rcx, args.rdx, args.i32(2)))
         EXP_QSORT => {
             crt_qsort(mut state, args.rcx, args.rdx, args.r8, args.r9)
+            .Return(0)
+        }
+        EXP_QSORT_S => {
+            crt_qsort_s(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4))
             .Return(0)
         }
         EXP_BSEARCH => .Return64(crt_bsearch(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4)))
@@ -1347,6 +1481,12 @@ pub fn dispatch_crt_by_id(
             .Return(0)
         }
         EXP_SETLOCALE => .Return64(crt_setlocale(mut state, args.i32(0), args.rdx))
+        EXP_CREATE_LOCALE => .Return64(crt_create_locale(mut state, args.i32(0), args.rdx))
+        EXP_FREE_LOCALE => {
+            crt_free_locale(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_GET_CURRENT_LOCALE => .Return64(crt_get_current_locale(mut state))
         EXP_LOCK_LOCALES | EXP_UNLOCK_LOCALES => .Return(0)
         // Extended stdio
         EXP_GET_STREAM_BUFFER_POINTERS => ret_i32(crt_get_stream_buffer_pointers(mut state, args.rcx, args.rdx, args.r8, args.r9))

@@ -1,0 +1,699 @@
+/// Clean-room MIT/Apache-2.0 `eossdk-win64-shipping.dll` runtime state,
+/// tagged opaque handle lifecycle, `EOS_EResult` constants, identity ID
+/// interning/formatting, and offline Epic Online Services C SDK entry points.
+///
+/// # Design invariants
+/// - **Offline & honest:** `EOS_Initialize`, `EOS_Shutdown`, logging
+///   configuration, `EOS_Platform_Create`/`Release`/`Tick`, sub-interface
+///   accessors (9 distinct handles per platform), notification registration,
+///   `EOS_EResult_ToString`, and `EOS_EpicAccountId`/`EOS_ProductUserId`
+///   parsing/validation/formatting execute cleanly offline.
+///   `EOS_Platform_CheckForLauncherAndRestart` returns `EOS_NoChange`.
+///   Synchronous `Copy*` / account / login-status queries report zero logged-in
+///   accounts (`EOS_LS_NotLoggedIn`) and `EOS_NotFound` (or `EOS_NotConfigured`
+///   when uninitialized / given an invalid handle). Asynchronous online calls
+///   never fabricate network results or credentials; they record
+///   `EOS_NoConnection` (or `EOS_NotConfigured` when uninitialized / invalid).
+/// - **Unique top-byte tag:** every opaque handle uses top byte `0x6F`
+///   (`'o'`, `EOS_HANDLE_TAG`), subdividing handle kinds across bits `55..48`
+///   so platform, sub-interface, `EOS_EpicAccountId`, and `EOS_ProductUserId`
+///   handles are mutually disjoint.
+/// - **Zero new TLS or global slots:** all state lives in `EosState`; call
+///   `EosState.destroy()` (idempotent) to release the lazily allocated
+///   `PROT_RW` C-string scratch page.
+namespace win32_eos
+
+/// Package ABI contract version for `win32_eos`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DLL_NAME: str = "eossdk-win64-shipping.dll"
+
+/// Reported clean-room offline EOS SDK version string.
+pub const EOS_SDK_VERSION: str = "1.16.4"
+
+/// Default synthetic `FnPtr` dispatch base (`"EOS"` in bits `47..24`, inside
+/// `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`, unique top 40 bits).
+pub const DISPATCH_BASE: u64 = 0xFFFF_454F_5300_0000
+/// Byte stride between adjacent synthetic dispatch VAs (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Unique top-byte handle tag (`0x6F` = ASCII `'o'`) for all `win32_eos` handles.
+pub const EOS_HANDLE_TAG_BYTE: u8 = 0x6F
+/// Bit shift of the top-byte handle tag.
+pub const EOS_HANDLE_TAG_SHIFT: u32 = 56
+/// Tagged prefix (`0x6F << 56`) distinguishing `win32_eos` handles across all `win32-*` packages.
+pub const EOS_HANDLE_TAG: u64 = 0x6F00_0000_0000_0000
+/// Mask isolating the top tag byte.
+pub const EOS_HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Bit shift of the internal 8-bit handle-kind discriminator (`bits 55..48`).
+pub const EOS_HANDLE_KIND_SHIFT: u32 = 48
+/// Mask isolating the 48-bit monotonic handle payload (`bits 47..0`).
+pub const EOS_HANDLE_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF
+
+/// Internal handle-kind discriminators embedded in bits `55..48`.
+pub const EOS_KIND_PLATFORM: u8 = 0x01
+pub const EOS_KIND_ACHIEVEMENTS: u8 = 0x02
+pub const EOS_KIND_AUTH: u8 = 0x03
+pub const EOS_KIND_CONNECT: u8 = 0x04
+pub const EOS_KIND_ECOM: u8 = 0x05
+pub const EOS_KIND_FRIENDS: u8 = 0x06
+pub const EOS_KIND_LEADERBOARDS: u8 = 0x07
+pub const EOS_KIND_LOBBY: u8 = 0x08
+pub const EOS_KIND_STATS: u8 = 0x09
+pub const EOS_KIND_USER_INFO: u8 = 0x0A
+pub const EOS_KIND_EPIC_ACCOUNT_ID: u8 = 0x10
+pub const EOS_KIND_PRODUCT_USER_ID: u8 = 0x11
+
+/// Maximum hex-character length (excluding NUL) of an EOS account/product-user ID string.
+pub const EOS_ID_MAX_CHARS: u64 = 32
+/// Invalid `EOS_NotificationId` sentinel (`0`).
+pub const EOS_INVALID_NOTIFICATION_ID: u64 = 0
+/// `EOS_ELoginStatus::EOS_LS_NotLoggedIn` (`0`).
+pub const EOS_LS_NOT_LOGGED_IN: i32 = 0
+/// `EOS_FALSE` (`0`).
+pub const EOS_FALSE: i32 = 0
+/// `EOS_TRUE` (`1`).
+pub const EOS_TRUE: i32 = 1
+
+// ---------------------------------------------------------------------------
+// Public `EOS_EResult` codes (Epic Online Services C SDK `<eos_result.h>`)
+// ---------------------------------------------------------------------------
+
+pub const EOS_SUCCESS: i32 = 0
+pub const EOS_NO_CONNECTION: i32 = 1
+pub const EOS_INVALID_CREDENTIALS: i32 = 2
+pub const EOS_INVALID_USER: i32 = 3
+pub const EOS_INVALID_AUTH: i32 = 4
+pub const EOS_ACCESS_DENIED: i32 = 5
+pub const EOS_MISSING_PERMISSIONS: i32 = 6
+pub const EOS_TOKEN_NOT_ACCOUNT: i32 = 7
+pub const EOS_TOO_MANY_REQUESTS: i32 = 8
+pub const EOS_ALREADY_PENDING: i32 = 9
+pub const EOS_INVALID_PARAMETERS: i32 = 10
+pub const EOS_INVALID_REQUEST: i32 = 11
+pub const EOS_UNRECOGNIZED_RESPONSE: i32 = 12
+pub const EOS_INCOMPATIBLE_VERSION: i32 = 13
+pub const EOS_NOT_CONFIGURED: i32 = 14
+pub const EOS_ALREADY_CONFIGURED: i32 = 15
+pub const EOS_NOT_IMPLEMENTED: i32 = 16
+pub const EOS_CANCELED: i32 = 17
+pub const EOS_NOT_FOUND: i32 = 18
+pub const EOS_OPERATION_WILL_RETRY: i32 = 19
+pub const EOS_NO_CHANGE: i32 = 20
+pub const EOS_VERSION_MISMATCH: i32 = 21
+pub const EOS_LIMIT_EXCEEDED: i32 = 22
+pub const EOS_DISABLED: i32 = 23
+pub const EOS_DUPLICATE_NOT_ALLOWED: i32 = 24
+pub const EOS_INVALID_STATE: i32 = 27
+pub const EOS_TIMED_OUT: i32 = 28
+pub const EOS_UNEXPECTED_ERROR: i32 = 0x7FFF_FFFF
+
+priv const MAX_INTERNED_IDS: u64 = 16_384
+
+/// Owned, global-free `eossdk-win64-shipping.dll` offline runtime state.
+///
+/// Always dispose with `EosState.destroy()` (idempotent) to unmap any lazily
+/// allocated `PROT_RW` scratch page holding interned `EOS_EResult_ToString`
+/// strings.
+pub struct EosState {
+    priv initialized: bool
+    priv destroyed: bool
+    priv next_platform_id: u64
+    priv platforms: Set<u64>
+    priv next_notify_id: u64
+    priv notifications: Map<u64, u8>
+    priv tick_count: u64
+    priv rejected_async_count: u64
+    priv last_async_result: i32
+    priv log_callback_va: u64
+    priv log_level: i32
+    priv next_id_seq: u64
+    priv epic_id_by_str: Map<str, u64>
+    priv epic_str_by_id: Map<u64, str>
+    priv puid_by_str: Map<str, u64>
+    priv puid_str_by_id: Map<u64, str>
+    priv scratch_va: u64
+    priv scratch_len: u64
+    priv scratch_cursor: u64
+    priv cstr_cache: Map<str, u64>
+}
+
+/// Construct a fresh, uninitialized `EosState` with zero side effects.
+pub fn EosState.new() -> EosState {
+    EosState {
+        initialized: false
+        destroyed: false
+        next_platform_id: 1u64
+        platforms: Set.new()
+        next_notify_id: 1u64
+        notifications: Map.new()
+        tick_count: 0u64
+        rejected_async_count: 0u64
+        last_async_result: EOS_SUCCESS
+        log_callback_va: 0u64
+        log_level: 0i32
+        next_id_seq: 1u64
+        epic_id_by_str: Map.new()
+        epic_str_by_id: Map.new()
+        puid_by_str: Map.new()
+        puid_str_by_id: Map.new()
+        scratch_va: 0u64
+        scratch_len: 0u64
+        scratch_cursor: 0u64
+        cstr_cache: Map.new()
+    }
+}
+
+/// Unmap any lazily allocated `PROT_RW` scratch page and clear all tracked
+/// platforms, notifications, and interned IDs. Idempotent.
+pub fn EosState.destroy(mut st: EosState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    st.initialized = false
+    st.platforms.clear()
+    st.notifications.clear()
+    st.epic_id_by_str.clear()
+    st.epic_str_by_id.clear()
+    st.puid_by_str.clear()
+    st.puid_str_by_id.clear()
+    st.cstr_cache.clear()
+    st.log_callback_va = 0u64
+    if st.scratch_va != 0u64 && st.scratch_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.scratch_va, st.scratch_len)).is_ok()
+    }
+    st.scratch_va = 0u64
+    st.scratch_len = 0u64
+    st.scratch_cursor = 0u64
+}
+
+/// Return `true` iff `EOS_Initialize` succeeded and `EOS_Shutdown`/`destroy` has not run.
+pub fn EosState.is_initialized(st: EosState) -> bool {
+    st.initialized && !st.destroyed
+}
+
+/// Return `true` after `EosState.destroy()` has run.
+pub fn EosState.is_destroyed(st: EosState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of currently live `EOS_HPlatform` handles.
+pub fn EosState.platform_count(st: EosState) -> u64 {
+    st.platforms.len()
+}
+
+/// Return the number of currently active `EOS_NotificationId` registrations.
+pub fn EosState.notification_count(st: EosState) -> u64 {
+    st.notifications.len()
+}
+
+/// Return the number of valid `EOS_Platform_Tick` calls observed.
+pub fn EosState.tick_count(st: EosState) -> u64 {
+    st.tick_count
+}
+
+/// Return the number of offline-rejected asynchronous online EOS requests.
+pub fn EosState.rejected_async_count(st: EosState) -> u64 {
+    st.rejected_async_count
+}
+
+/// Return the `EOS_EResult` recorded by the most recent asynchronous online EOS call.
+pub fn EosState.last_async_result(st: EosState) -> i32 {
+    st.last_async_result
+}
+
+/// Return the last callback VA passed to `EOS_Logging_SetCallback`.
+pub fn EosState.log_callback_va(st: EosState) -> u64 {
+    st.log_callback_va
+}
+
+/// Return the last log level passed to `EOS_Logging_SetLogLevel`.
+pub fn EosState.log_level(st: EosState) -> i32 {
+    st.log_level
+}
+
+/// Return the reported offline EOS SDK version string (`"1.16.4"`).
+///
+/// Exposed as a Blood helper rather than a DLL export because `EOS_GetVersion`
+/// is not among the 60 `eossdk-win64-shipping.dll` entries in `db/win32_apis.tsv`.
+pub fn eos_version() -> str {
+    EOS_SDK_VERSION
+}
+
+/// Return `true` iff `result` indicates a terminal (non-retrying) EOS operation.
+///
+/// Exposed as a Blood helper rather than a DLL export because
+/// `EOS_EResult_IsOperationComplete` is not in the 60-export TSV set.
+pub fn eos_eresult_is_operation_complete(result: i32) -> bool {
+    result != EOS_OPERATION_WILL_RETRY
+}
+
+/// Return the symbolic EOS SDK name for `result`.
+pub fn eos_eresult_name(result: i32) -> str {
+    match result {
+        EOS_SUCCESS => "EOS_Success"
+        EOS_NO_CONNECTION => "EOS_NoConnection"
+        EOS_INVALID_CREDENTIALS => "EOS_InvalidCredentials"
+        EOS_INVALID_USER => "EOS_InvalidUser"
+        EOS_INVALID_AUTH => "EOS_InvalidAuth"
+        EOS_ACCESS_DENIED => "EOS_AccessDenied"
+        EOS_MISSING_PERMISSIONS => "EOS_MissingPermissions"
+        EOS_TOKEN_NOT_ACCOUNT => "EOS_Token_Not_Account"
+        EOS_TOO_MANY_REQUESTS => "EOS_TooManyRequests"
+        EOS_ALREADY_PENDING => "EOS_AlreadyPending"
+        EOS_INVALID_PARAMETERS => "EOS_InvalidParameters"
+        EOS_INVALID_REQUEST => "EOS_InvalidRequest"
+        EOS_UNRECOGNIZED_RESPONSE => "EOS_UnrecognizedResponse"
+        EOS_INCOMPATIBLE_VERSION => "EOS_IncompatibleVersion"
+        EOS_NOT_CONFIGURED => "EOS_NotConfigured"
+        EOS_ALREADY_CONFIGURED => "EOS_AlreadyConfigured"
+        EOS_NOT_IMPLEMENTED => "EOS_NotImplemented"
+        EOS_CANCELED => "EOS_Canceled"
+        EOS_NOT_FOUND => "EOS_NotFound"
+        EOS_OPERATION_WILL_RETRY => "EOS_OperationWillRetry"
+        EOS_NO_CHANGE => "EOS_NoChange"
+        EOS_VERSION_MISMATCH => "EOS_VersionMismatch"
+        EOS_LIMIT_EXCEEDED => "EOS_LimitExceeded"
+        EOS_DISABLED => "EOS_Disabled"
+        EOS_DUPLICATE_NOT_ALLOWED => "EOS_DuplicateNotAllowed"
+        EOS_INVALID_STATE => "EOS_InvalidState"
+        EOS_TIMED_OUT => "EOS_TimedOut"
+        EOS_UNEXPECTED_ERROR => "EOS_UnexpectedError"
+        _ => "EOS_Unknown"
+    }
+}
+
+/// True iff `h` carries `EOS_HANDLE_TAG` (`0x6F << 56`) and a non-zero payload.
+pub fn is_tagged_eos_handle(h: u64) -> bool {
+    (h & EOS_HANDLE_TAG_MASK) == EOS_HANDLE_TAG && (h & EOS_HANDLE_PAYLOAD_MASK) != 0u64
+}
+
+/// Return the embedded 8-bit handle kind if `h` is a tagged `win32_eos` handle.
+pub fn eos_handle_kind(h: u64) -> Option<u8> {
+    if !is_tagged_eos_handle(h) {
+        return .None
+    }
+    .Some(((h >> EOS_HANDLE_KIND_SHIFT) & 0xFFu64).to_u8())
+}
+
+priv fn encode_handle(kind: u8, payload: u64) -> u64 {
+    if payload == 0u64 {
+        return 0u64
+    }
+    EOS_HANDLE_TAG
+        | (kind.to_u64() << EOS_HANDLE_KIND_SHIFT)
+        | (payload & EOS_HANDLE_PAYLOAD_MASK)
+}
+
+priv fn has_live_platform(st: EosState, platform: u64) -> bool {
+    st.is_initialized() && st.platforms.contains(platform)
+}
+
+priv fn has_live_subinterface(st: EosState, handle: u64, expected_kind: u8) -> bool {
+    if !st.is_initialized() {
+        return false
+    }
+    let .Some(kind) = eos_handle_kind(handle) else { return false }
+    if kind != expected_kind {
+        return false
+    }
+    let parent = encode_handle(EOS_KIND_PLATFORM, handle & EOS_HANDLE_PAYLOAD_MASK)
+    st.platforms.contains(parent)
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle, logging, and platform APIs
+// ---------------------------------------------------------------------------
+
+/// `EOS_Initialize(Options) -> EOS_EResult`.
+pub fn eos_initialize(mut st: EosState, options_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return EOS_INVALID_STATE
+    }
+    if st.initialized {
+        return EOS_ALREADY_CONFIGURED
+    }
+    if options_va == 0u64 || !valid_guest_span(options_va, 4u64) {
+        return EOS_INVALID_PARAMETERS
+    }
+    let api_ver = port_guest_mem.GuestMemSys.rd_u32(options_va).cast_signed()
+    if api_ver <= 0i32 {
+        return EOS_INCOMPATIBLE_VERSION
+    }
+    st.initialized = true
+    EOS_SUCCESS
+}
+
+/// `EOS_Shutdown() -> EOS_EResult`.
+pub fn eos_shutdown(mut st: EosState) -> i32 {
+    if st.destroyed || !st.initialized {
+        return EOS_NOT_CONFIGURED
+    }
+    st.initialized = false
+    st.platforms.clear()
+    st.notifications.clear()
+    EOS_SUCCESS
+}
+
+/// `EOS_Logging_SetCallback(Callback) -> EOS_EResult`.
+pub fn eos_logging_set_callback(mut st: EosState, callback_va: u64) -> i32 {
+    if st.destroyed {
+        return EOS_INVALID_STATE
+    }
+    st.log_callback_va = callback_va
+    EOS_SUCCESS
+}
+
+/// `EOS_Logging_SetLogLevel(LogCategory, LogLevel) -> EOS_EResult`.
+pub fn eos_logging_set_log_level(mut st: EosState, _category: i32, level: i32) -> i32 {
+    if st.destroyed {
+        return EOS_INVALID_STATE
+    }
+    st.log_level = level
+    EOS_SUCCESS
+}
+
+/// `EOS_EResult_ToString(Result) -> const char*` (interned on lazy `PROT_RW` scratch page).
+pub fn eos_eresult_to_string(mut st: EosState, result: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    intern_guest_cstr(mut st, eos_eresult_name(result))
+}
+
+/// `EOS_Platform_Create(Options) -> EOS_HPlatform`.
+pub fn eos_platform_create(mut st: EosState, options_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_initialized() || options_va == 0u64 || !valid_guest_span(options_va, 4u64) {
+        return 0u64
+    }
+    let id = st.next_platform_id
+    if id > EOS_HANDLE_PAYLOAD_MASK {
+        return 0u64
+    }
+    st.next_platform_id = id + 1u64
+    let handle = encode_handle(EOS_KIND_PLATFORM, id)
+    let _ = st.platforms.insert(handle)
+    handle
+}
+
+/// `EOS_Platform_Release(Handle)`.
+pub fn eos_platform_release(mut st: EosState, handle: u64) {
+    let _ = st.platforms.remove(handle)
+}
+
+/// `EOS_Platform_Tick(Handle)`.
+pub fn eos_platform_tick(mut st: EosState, handle: u64) {
+    if has_live_platform(st, handle) {
+        st.tick_count += 1u64
+    }
+}
+
+/// `EOS_Platform_CheckForLauncherAndRestart(Handle) -> EOS_EResult` (`EOS_NoChange` offline).
+pub fn eos_platform_check_for_launcher_and_restart(st: EosState, handle: u64) -> i32 {
+    if !st.is_initialized() {
+        return EOS_NOT_CONFIGURED
+    }
+    if !st.platforms.contains(handle) {
+        return EOS_INVALID_PARAMETERS
+    }
+    EOS_NO_CHANGE
+}
+
+/// `EOS_Platform_Get*Interface(Handle) -> EOS_H*` for sub-interface `kind`.
+pub fn eos_platform_get_interface(st: EosState, handle: u64, kind: u8) -> u64 {
+    if !has_live_platform(st, handle) {
+        return 0u64
+    }
+    encode_handle(kind, handle & EOS_HANDLE_PAYLOAD_MASK)
+}
+
+// ---------------------------------------------------------------------------
+// `EOS_EpicAccountId` and `EOS_ProductUserId`
+// ---------------------------------------------------------------------------
+
+priv fn normalize_hex_id(str_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if str_va == 0u64 {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(EOS_ID_MAX_CHARS)
+    for i in 0u64..(EOS_ID_MAX_CHARS + 1u64) {
+        let .Some(addr) = checked_add64(str_va, i) else { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(addr)
+        if b == 0u8 {
+            if i == 0u64 {
+                return .None
+            }
+            return (try buf.to_str()).ok()
+        }
+        if i == EOS_ID_MAX_CHARS {
+            return .None
+        }
+        let lower = if b >= 0x30u8 && b <= 0x39u8 {
+            b
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            b
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            b + 32u8
+        } else {
+            return .None
+        }
+        buf.push_byte(lower)
+    }
+    .None
+}
+
+/// `EOS_EpicAccountId_FromString(AccountIdString) -> EOS_EpicAccountId`.
+pub fn eos_epic_account_id_from_string(mut st: EosState, str_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return 0u64
+    }
+    let .Some(norm) = normalize_hex_id(str_va) else { return 0u64 }
+    if st.epic_id_by_str.lookup(norm) is .Some(existing) {
+        return existing
+    }
+    if st.epic_id_by_str.len() >= MAX_INTERNED_IDS || st.next_id_seq > EOS_HANDLE_PAYLOAD_MASK {
+        return 0u64
+    }
+    let h = encode_handle(EOS_KIND_EPIC_ACCOUNT_ID, st.next_id_seq)
+    st.next_id_seq += 1u64
+    st.epic_id_by_str.insert(norm.clone(), h)
+    st.epic_str_by_id.insert(h, move norm)
+    h
+}
+
+/// `EOS_EpicAccountId_IsValid(AccountId) -> EOS_Bool`.
+pub fn eos_epic_account_id_is_valid(st: EosState, account_id: u64) -> i32 {
+    if !st.destroyed && st.epic_str_by_id.contains(account_id) { EOS_TRUE } else { EOS_FALSE }
+}
+
+/// `EOS_EpicAccountId_ToString(AccountId, OutBuffer, InOutBufferLength) -> EOS_EResult`.
+pub fn eos_epic_account_id_to_string(
+    st: EosState,
+    account_id: u64,
+    out_buf_va: u64,
+    inout_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return EOS_INVALID_STATE
+    }
+    let .Some(s) = st.epic_str_by_id.lookup(account_id) else {
+        return EOS_INVALID_PARAMETERS
+    }
+    write_id_to_guest(s, out_buf_va, inout_len_va)
+}
+
+/// `EOS_ProductUserId_FromString(ProductUserIdString) -> EOS_ProductUserId`.
+pub fn eos_product_user_id_from_string(mut st: EosState, str_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return 0u64
+    }
+    let .Some(norm) = normalize_hex_id(str_va) else { return 0u64 }
+    if st.puid_by_str.lookup(norm) is .Some(existing) {
+        return existing
+    }
+    if st.puid_by_str.len() >= MAX_INTERNED_IDS || st.next_id_seq > EOS_HANDLE_PAYLOAD_MASK {
+        return 0u64
+    }
+    let h = encode_handle(EOS_KIND_PRODUCT_USER_ID, st.next_id_seq)
+    st.next_id_seq += 1u64
+    st.puid_by_str.insert(norm.clone(), h)
+    st.puid_str_by_id.insert(h, move norm)
+    h
+}
+
+/// `EOS_ProductUserId_IsValid(ProductUserId) -> EOS_Bool`.
+pub fn eos_product_user_id_is_valid(st: EosState, puid: u64) -> i32 {
+    if !st.destroyed && st.puid_str_by_id.contains(puid) { EOS_TRUE } else { EOS_FALSE }
+}
+
+/// `EOS_ProductUserId_ToString(ProductUserId, OutBuffer, InOutBufferLength) -> EOS_EResult`.
+pub fn eos_product_user_id_to_string(
+    st: EosState,
+    puid: u64,
+    out_buf_va: u64,
+    inout_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return EOS_INVALID_STATE
+    }
+    let .Some(s) = st.puid_str_by_id.lookup(puid) else {
+        return EOS_INVALID_PARAMETERS
+    }
+    write_id_to_guest(s, out_buf_va, inout_len_va)
+}
+
+priv fn write_id_to_guest(
+    text: str,
+    out_buf_va: u64,
+    inout_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf_va == 0u64 || inout_len_va == 0u64 || !valid_guest_span(inout_len_va, 4u64) {
+        return EOS_INVALID_PARAMETERS
+    }
+    let raw: [u8] = text
+    let needed = raw.len() + 1u64
+    let cap_i32 = port_guest_mem.GuestMemSys.rd_u32(inout_len_va).cast_signed()
+    port_guest_mem.GuestMemSys.wr_u32(inout_len_va, needed.to_u32())
+    if cap_i32 <= 0i32 || cap_i32.to_u64() < needed {
+        return EOS_LIMIT_EXCEEDED
+    }
+    if !valid_guest_span(out_buf_va, needed) {
+        return EOS_INVALID_PARAMETERS
+    }
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(out_buf_va, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(out_buf_va + raw.len(), 0u8)
+    EOS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Notifications, offline `Copy*`, and rejected async online operations
+// ---------------------------------------------------------------------------
+
+priv fn add_notification(
+    mut st: EosState,
+    handle: u64,
+    kind: u8,
+    notify_fn_va: u64,
+) -> u64 {
+    if !has_live_subinterface(st, handle, kind) || notify_fn_va == 0u64 {
+        return EOS_INVALID_NOTIFICATION_ID
+    }
+    let id = st.next_notify_id
+    st.next_notify_id = id + 1u64
+    st.notifications.insert(id, kind)
+    id
+}
+
+priv fn remove_notification(mut st: EosState, handle: u64, kind: u8, id: u64) {
+    if !has_live_subinterface(st, handle, kind) || id == EOS_INVALID_NOTIFICATION_ID {
+        return
+    }
+    if st.notifications.lookup(id) is .Some(stored_kind) {
+        if stored_kind == kind {
+            let _ = st.notifications.remove(id)
+        }
+    }
+}
+
+priv fn copy_offline_result(
+    st: EosState,
+    handle: u64,
+    kind: u8,
+    out_ptr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_ptr_va != 0u64 && valid_guest_span(out_ptr_va, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(out_ptr_va, 0u64)
+    }
+    if !has_live_subinterface(st, handle, kind) {
+        return EOS_NOT_CONFIGURED
+    }
+    if out_ptr_va == 0u64 || !valid_guest_span(out_ptr_va, 8u64) {
+        return EOS_INVALID_PARAMETERS
+    }
+    EOS_NOT_FOUND
+}
+
+/// Record an offline rejection for an asynchronous online EOS request.
+///
+/// The EOS C SDK declares these async entry points as `void` (reporting via a
+/// completion delegate). Without a network backend or guest callback runner, we
+/// never fabricate success or invoke a bogus delegate; returning the honest
+/// `EOS_EResult` (`EOS_NoConnection` or `EOS_NotConfigured`) in `rax` is safe
+/// for Win64 `void` callers and observable in host tests.
+priv fn reject_async_online(mut st: EosState, handle: u64, kind: u8) -> i32 {
+    let code = if has_live_subinterface(st, handle, kind) {
+        EOS_NO_CONNECTION
+    } else {
+        EOS_NOT_CONFIGURED
+    }
+    st.rejected_async_count += 1u64
+    st.last_async_result = code
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Internal scratch arena and checked unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn ensure_scratch(mut st: EosState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return false
+    }
+    if st.scratch_va != 0u64 {
+        return true
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let len = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        return false
+    }
+    st.scratch_va = va
+    st.scratch_len = len
+    st.scratch_cursor = 0u64
+    true
+}
+
+priv fn intern_guest_cstr(mut st: EosState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return 0u64
+    }
+    if st.cstr_cache.lookup(text) is .Some(va) {
+        return va
+    }
+    if !ensure_scratch(mut st) {
+        return 0u64
+    }
+    let raw: [u8] = text
+    let .Some(needed) = checked_add64(raw.len(), 1u64) else { return 0u64 }
+    let .Some(end_off) = checked_add64(st.scratch_cursor, needed) else { return 0u64 }
+    if end_off > st.scratch_len {
+        return 0u64
+    }
+    let dst = st.scratch_va + st.scratch_cursor
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(dst, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst + raw.len(), 0u8)
+    st.scratch_cursor = end_off
+    st.cstr_cache.insert(text.clone(), dst)
+    dst
+}

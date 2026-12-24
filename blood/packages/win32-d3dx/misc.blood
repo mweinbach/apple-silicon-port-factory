@@ -167,7 +167,8 @@ priv fn dispatch_unimplemented_by_name(
         "D3DXSHMultiply2" | "D3DXSHMultiply3" | "D3DXSHMultiply4"
         | "D3DXSHMultiply5" | "D3DXSHMultiply6" | "D3DXSHRotate"
         | "D3DXGetPixelShaderProfile" | "D3DXGetVertexShaderProfile"
-        | "D3DXGetDriverLevel" | "D3DXFrameFind" | "D3DXFrameNumNamedMatrices" => {
+        | "D3DXGetDriverLevel" | "D3DX10GetDriverLevel"
+        | "D3DXFrameFind" | "D3DXFrameNumNamedMatrices" => {
             DispatchResult.ok_u64(0u64)
         }
 
@@ -192,7 +193,8 @@ priv fn dispatch_unimplemented_by_name(
         | "D3DXCreateTextureFromFileA" | "D3DXCreateTextureFromFileW"
         | "D3DXCreateCubeTextureFromFileA" | "D3DXCreateCubeTextureFromFileW"
         | "D3DXCreateVolumeTextureFromFileA" | "D3DXCreateVolumeTextureFromFileW"
-        | "D3DXDisassembleEffect"
+        | "D3DXDisassembleEffect" | "D3DXCreateFragmentLinker"
+        | "D3DX10ReflectShader"
         | "D3DX10CreateFontIndirectA" | "D3DX10CreateFontIndirectW"
         | "D3DX10CreateSprite" | "D3DX10SaveTextureToMemory"
         | "D3DX10CreateAsyncMemoryLoader" | "D3DX10CreateAsyncResourceLoaderA"
@@ -209,7 +211,8 @@ priv fn dispatch_unimplemented_by_name(
         | "D3DXCreateTextureFromResourceW" | "D3DXCreateCubeTextureFromFileInMemory"
         | "D3DXCreateCubeTextureFromResourceA" | "D3DXCreateCubeTextureFromResourceW"
         | "D3DXCreateVolumeTextureFromFileInMemory" | "D3DXCreateVolumeTextureFromResourceA"
-        | "D3DXCreateVolumeTextureFromResourceW" | "D3DXDisassembleShader" => notimpl_clear1(a, 3)
+        | "D3DXCreateVolumeTextureFromResourceW" | "D3DXDisassembleShader"
+        | "D3DXCreateFragmentLinkerEx" => notimpl_clear1(a, 3)
 
         // `**pp` at args 3, 4.
         "D3DXCreatePolygon" | "D3DXPreprocessShaderFromFileA"
@@ -233,6 +236,7 @@ priv fn dispatch_unimplemented_by_name(
         | "D3DXCreateEffectCompilerFromFileA" | "D3DXCreateEffectCompilerFromFileW"
         | "D3DXPreprocessShader" | "D3DXPreprocessShaderFromResourceA"
         | "D3DXPreprocessShaderFromResourceW"
+        | "D3DXGatherFragmentsFromFileA" | "D3DXGatherFragmentsFromFileW"
         | "D3DX10PreprocessShaderFromFileA" | "D3DX10PreprocessShaderFromFileW"
         | "D3DX11PreprocessShaderFromFileA" | "D3DX11PreprocessShaderFromFileW" => notimpl_clear2(a, 4, 5)
 
@@ -250,6 +254,8 @@ priv fn dispatch_unimplemented_by_name(
         | "D3DXAssembleShaderFromResourceW" | "D3DXCreateEffectCompiler"
         | "D3DXCreateEffectCompilerFromResourceA" | "D3DXCreateEffectCompilerFromResourceW"
         | "D3DXCreateTextA" | "D3DXCreateTextW" | "D3DXCreateTorus"
+        | "D3DXGatherFragments" | "D3DXGatherFragmentsFromResourceA"
+        | "D3DXGatherFragmentsFromResourceW"
         | "D3DX10CreateDeviceAndSwapChain" => notimpl_clear2(a, 5, 6)
 
         // `**pp` at arg 6.
@@ -321,6 +327,33 @@ priv fn dispatch_unimplemented_by_name(
         | "D3DXCreateVolumeTextureFromResourceExW" => notimpl_clear1(a, 15)
 
         // Remaining unbacked `HRESULT` exports (no output pointer written without verified index).
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+}
+
+/// Dispatch one of the 5 `d3dxof.dll` exports with honest clean-room COM/HRESULT
+/// semantics (validating and zeroing required output pointers before returning).
+priv fn dispatch_d3dxof_export(
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match name {
+        "DirectXFileCreate" => {
+            if a.rcx == 0 || !is_valid_guest_span(a.rcx, 8) {
+                return DispatchResult.ok_hr(E_POINTER)
+            }
+            let _ = guest_wr_u64(a.rcx, 0u64)
+            DispatchResult.ok_hr(E_NOTIMPL)
+        }
+        "DllCanUnloadNow" => DispatchResult.ok_hr(S_OK)
+        "DllGetClassObject" => {
+            if a.r8 == 0 || !is_valid_guest_span(a.r8, 8) {
+                return DispatchResult.ok_hr(E_POINTER)
+            }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            DispatchResult.ok_hr(CLASS_E_CLASSNOTAVAILABLE)
+        }
+        "DllRegisterServer" | "DllUnregisterServer" => DispatchResult.ok_hr(E_NOTIMPL)
         _ => DispatchResult.ok_hr(E_NOTIMPL)
     }
 }

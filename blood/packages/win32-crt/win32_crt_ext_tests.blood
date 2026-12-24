@@ -256,8 +256,18 @@ test "quick_exit, file locks, and setlocale semantics" {
             crt_lock_file(mut state, 0)
             assert read_errno(mut state) == EINVAL
             assert crt_set_errno(mut state, 0) == 0
-            crt_lock_file(mut state, scratch + 0x100)
-            assert read_errno(mut state) == EBADF
+            let dyn_fp = scratch + 0x100
+            crt_lock_file(mut state, dyn_fp)
+            assert read_errno(mut state) == 0
+            assert state.file_lock_depth(dyn_fp) == 1
+            crt_lock_file(mut state, dyn_fp)
+            assert state.file_lock_depth(dyn_fp) == 2
+            crt_unlock_file(mut state, dyn_fp)
+            assert state.file_lock_depth(dyn_fp) == 1
+            crt_unlock_file(mut state, dyn_fp)
+            assert state.file_lock_depth(dyn_fp) == 0
+            crt_unlock_file(mut state, dyn_fp)
+            assert read_errno(mut state) == EINVAL
             assert crt_set_errno(mut state, 0) == 0
             assert dispatch_crt(mut state, "_lock_file", Win64Args.from_regs(stdout_p, 0, 0, 0, 0)) == .Return(0u32)
             crt_lock_file(mut state, stdout_p)
@@ -484,11 +494,11 @@ test "extended CRT exports register across canonical DLLs and api-sets" {
     let reg = win32_abi_core.DllRegistry.new()
     let base = 0x7100_0000u64
     let stride = 16u64
-    assert CRT_SYMBOL_COUNT == 459u32
+    assert CRT_SYMBOL_COUNT == 467u32
     assert export_id_by_name("_lock_locales") == .Some(EXP_LOCK_LOCALES)
     assert export_id_by_name("_unlock_locales") == .Some(EXP_UNLOCK_LOCALES)
     let total = register_exports_table(mut reg, base, stride)
-    assert total == 863u64
+    assert total == 877u64
     assert total == total_export_entries()
 
     assert reg.resolve_name("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode")?

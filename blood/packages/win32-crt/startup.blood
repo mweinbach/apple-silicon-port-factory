@@ -193,7 +193,12 @@ pub struct CrtState {
     priv at_quick_exit_stack: Vec<u64>
     priv quick_exited: bool
     priv stream_locks: [u32; 3]
+    priv dynamic_file_locks: Map<u64, u32>
     priv c_locale_va: u64
+    priv c_locinfo_va: u64
+    priv c_mbcinfo_va: u64
+    priv locale_handles: Set<u64>
+    priv free_locale_handles: Vec<u64>
     priv raw_args: Vec<str>
     priv raw_env: Vec<str>
     priv rand_seed: u32
@@ -230,6 +235,9 @@ pub struct CrtState {
     priv std_exc_thunks: StdExceptionThunks
     priv rtti_meta_ready: bool
     priv rtti_meta_base: u64
+    priv rtti_ti_std_bad_alloc: u64
+    priv rtti_vt_std_bad_alloc: u64
+    priv rtti_msg_bad_alloc: u64
     priv rtti_ti_std_bad_cast: u64
     priv rtti_ti_std_bad_typeid: u64
     priv rtti_ti_std_non_rtti: u64
@@ -448,7 +456,12 @@ pub fn CrtState.new(
         at_quick_exit_stack: Vec.new()
         quick_exited: false
         stream_locks: [0u32; 3]
+        dynamic_file_locks: Map.new()
         c_locale_va
+        c_locinfo_va: 0
+        c_mbcinfo_va: 0
+        locale_handles: Set.new()
+        free_locale_handles: Vec.new()
         raw_args: move config.args
         raw_env: move config.env
         rand_seed: 1u32
@@ -485,6 +498,9 @@ pub fn CrtState.new(
         std_exc_thunks: StdExceptionThunks {}
         rtti_meta_ready: false
         rtti_meta_base: 0
+        rtti_ti_std_bad_alloc: 0
+        rtti_vt_std_bad_alloc: 0
+        rtti_msg_bad_alloc: 0
         rtti_ti_std_bad_cast: 0
         rtti_ti_std_bad_typeid: 0
         rtti_ti_std_non_rtti: 0
@@ -559,6 +575,80 @@ pub fn CrtState.data_export_span(s: CrtState) -> (u64, u64) {
     (lo, hi - lo)
 }
 
+/// Canonical names of the 20 classic CRT global data variables backed inside
+/// `CrtState`'s initial guest arena slab.
+pub const CRT_DATA_EXPORT_NAMES: [str; 20] = [
+    "_fmode"
+    "_commode"
+    "__argc"
+    "__argv"
+    "__wargv"
+    "_environ"
+    "_wenviron"
+    "_acmdln"
+    "_wcmdln"
+    "_iob"
+    "_pctype"
+    "_pwctype"
+    "_sys_nerr"
+    "_timezone"
+    "_daylight"
+    "_HUGE"
+    "_osver"
+    "_winver"
+    "_winmajor"
+    "_winminor"
+]
+
+/// Return all global CRT data exports for the legacy `msvcr80..120` and
+/// `msvcr120_app` DLLs sharing `s`'s initial guest arena slab cells.
+pub fn crt_legacy_data_exports(s: CrtState) -> Vec<CrtDataExport> {
+    if s.destroyed || s.fmode_va == 0u64 {
+        return Vec.new()
+    }
+    let out: Vec<CrtDataExport> = Vec.with_capacity(44)
+    for dll in MSVCR_LEGACY_DLL_NAMES {
+        out.push(CrtDataExport { dll: dll.clone(), name: "_fmode", va: s.fmode_va, size: 4 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_pwctype", va: s.pwctype_ptr_va, size: 8 })
+    }
+    let vc12_dlls: [str; 2] = ["msvcr120.dll", "msvcr120_app.dll"]
+    for dll in vc12_dlls {
+        out.push(CrtDataExport { dll: dll.clone(), name: "_commode", va: s.commode_va, size: 4 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "__argc", va: s.argc_va, size: 4 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "__argv", va: s.argv_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "__wargv", va: s.wargv_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_environ", va: s.environ_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_wenviron", va: s.wenviron_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_acmdln", va: s.acmdln_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_wcmdln", va: s.wcmdln_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_iob", va: s.iob_base, size: CRT_IOB_COUNT * CRT_IOB_ENTRY_SIZE })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_pctype", va: s.pctype_ptr_va, size: 8 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_sys_nerr", va: s.sys_nerr_va, size: 4 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_timezone", va: s.tz_cell_va, size: 4 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_daylight", va: s.daylight_va, size: 4 })
+        out.push(CrtDataExport { dll: dll.clone(), name: "_HUGE", va: s.huge_va, size: 8 })
+    }
+    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_osver", va: s.osver_va, size: 4 })
+    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_winver", va: s.winver_va, size: 4 })
+    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_winmajor", va: s.winmajor_va, size: 4 })
+    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_winminor", va: s.winminor_va, size: 4 })
+    out
+}
+
+/// Register `.DataPtr` entries for `crt_legacy_data_exports(s)` on
+/// `msvcr80..120` and `msvcr120_app`. Returns the number of entries registered.
+pub fn register_msvcr_legacy_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    s: CrtState,
+) -> u64 {
+    let items = crt_legacy_data_exports(s)
+    for i in 0u64..items.len() {
+        let e = items[i]
+        reg.register_export(e.dll, .Name(e.name.clone()), .DataPtr(e.va))
+    }
+    items.len()
+}
+
 /// Return all global CRT data exports backed by `s`'s initial guest arena slab
 /// (for `ExportTarget.DataPtr` and synthetic PE `ImageExport.data` wiring).
 /// Preserves `_fmode` on both `ucrtbase.dll` and `msvcrt.dll` sharing `fmode_va`
@@ -609,7 +699,12 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.aligned_blocks.clear()
     s.signal_handlers = [0u64; 8]
     s.stream_locks = [0u32; 3]
+    s.dynamic_file_locks.clear()
     s.c_locale_va = 0
+    s.c_locinfo_va = 0
+    s.c_mbcinfo_va = 0
+    s.locale_handles.clear()
+    s.free_locale_handles.clear()
     s.raw_args.clear()
     s.raw_env.clear()
     s.strtok_slots.clear()
@@ -643,6 +738,9 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.std_exc_thunks = StdExceptionThunks {}
     s.rtti_meta_ready = false
     s.rtti_meta_base = 0
+    s.rtti_ti_std_bad_alloc = 0
+    s.rtti_vt_std_bad_alloc = 0
+    s.rtti_msg_bad_alloc = 0
     s.rtti_ti_std_bad_cast = 0
     s.rtti_ti_std_bad_typeid = 0
     s.rtti_ti_std_non_rtti = 0
@@ -933,6 +1031,22 @@ pub fn CrtState.at_quick_exit_count(s: CrtState) -> u64 {
 pub fn CrtState.stream_lock_depth(s: CrtState, stream_id: u32) -> u32 {
     if stream_id.to_u64() >= CRT_IOB_COUNT { return 0u32 }
     s.stream_locks[stream_id.to_u64()]
+}
+
+/// Current recursive `_lock_file` nesting depth for any sentinel or dynamically
+/// opened guest `FILE*` pointer VA (`0` if unlocked, null, or destroyed).
+pub fn CrtState.file_lock_depth(s: CrtState, stream_va: u64) -> u32 {
+    if s.destroyed || stream_va == 0 { return 0u32 }
+    if resolve_stream_id(s, stream_va) is .Some(sid) {
+        return s.stream_locks[sid.to_u64()]
+    }
+    s.dynamic_file_locks.lookup(stream_va) ?? 0u32
+}
+
+/// Number of currently live `_locale_t` handles allocated by `_create_locale`
+/// or `_get_current_locale`.
+pub fn CrtState.live_locale_count(s: CrtState) -> u64 {
+    if s.destroyed { 0u64 } else { s.locale_handles.len() }
 }
 
 /// Current `new` handler mode (`0` or `1`).
@@ -1343,11 +1457,68 @@ pub fn crt_raise(
     .Return(0)
 }
 
+priv fn bytes_eq_ascii_ci(raw: [u8], expected: str) -> bool {
+    if raw.len() != expected.len() { return false }
+    for i in 0u64..raw.len() {
+        if ascii_lower_u8(raw[i]) != ascii_lower_u8(expected.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_supported_locale_bytes(raw: [u8]) -> bool {
+    if raw.is_empty() { return true }
+    let accepted: [str; 9] = [
+        "C"
+        "POSIX"
+        "C.UTF-8"
+        "C.UTF8"
+        ".UTF8"
+        ".UTF-8"
+        "en-US"
+        "en_US.UTF-8"
+        "English_United States.1252"
+    ]
+    for name in accepted {
+        if bytes_eq_ascii_ci(raw, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn alloc_locale_handle(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.c_locinfo_va == 0 {
+        let .Some(li) = arena_alloc(mut state, 64, 8) else { return 0 }
+        let _ = guest_write_u32(li, 1u32)
+        state.c_locinfo_va = li
+    }
+    if state.c_mbcinfo_va == 0 {
+        let .Some(mi) = arena_alloc(mut state, 64, 8) else { return 0 }
+        let _ = guest_write_u32(mi, 1u32)
+        state.c_mbcinfo_va = mi
+    }
+    let handle_va: u64 = if state.free_locale_handles.try_pop() is .Some(reused) {
+        reused
+    } else {
+        let .Some(fresh) = arena_alloc(mut state, 16, 8) else { return 0 }
+        fresh
+    }
+    let _ = guest_write_u64(handle_va + 0, state.c_locinfo_va)
+    let _ = guest_write_u64(handle_va + 8, state.c_mbcinfo_va)
+    let _ = state.locale_handles.insert(handle_va)
+    handle_va
+}
+
 /// C11 / UCRT `setlocale(category, locale)`.
-/// Supports querying (`NULL`) and selecting `"C"` or `""` (returning the active
-/// `"C"` locale string stored in `CrtState`'s arena). Invalid categories set
-/// `errno = EINVAL` and return `0`; unsupported locale names honestly return `0`
-/// without altering the active locale.
+/// Supports querying (`NULL`) and selecting `"C"`, `""`, `"POSIX"`, `"C.UTF-8"`,
+/// `"C.UTF8"`, `".UTF8"`, `".UTF-8"`, `"en-US"`, `"en_US.UTF-8"`, or
+/// `"English_United States.1252"` (returning the normalized `"C"` locale string
+/// stored in `CrtState`'s arena). Invalid categories set `errno = EINVAL` and
+/// return `0`; unsupported locale names honestly return `0` without altering
+/// `errno` or the active locale.
 pub fn crt_setlocale(
     mut state: CrtState,
     category: i32,
@@ -1363,10 +1534,55 @@ pub fn crt_setlocale(
     let .Ok(raw) = try win32_rt_base.read_cstr_bytes(locale_va, 256) else {
         return 0
     }
-    if raw.is_empty() || (raw.len() == 1 && raw[0] == 'C') {
+    if is_supported_locale_bytes(raw.view_of()) {
         return state.c_locale_va
     }
     0
+}
+
+/// MSVC / UCRT `_create_locale(category, locale) -> _locale_t`.
+/// Returns a guest-readable 16-byte `__crt_locale_pointers` handle for
+/// supported locale names (matching `crt_setlocale`), or `0` on invalid
+/// arguments (`EINVAL`) or unsupported locales. Release via `crt_free_locale`.
+pub fn crt_create_locale(
+    mut state: CrtState,
+    category: i32,
+    locale_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || category < CRT_LC_ALL || category > CRT_LC_TIME || locale_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let .Ok(raw) = try win32_rt_base.read_cstr_bytes(locale_va, 256) else {
+        return 0
+    }
+    if !is_supported_locale_bytes(raw.view_of()) {
+        return 0
+    }
+    alloc_locale_handle(mut state)
+}
+
+/// MSVC / UCRT `_get_current_locale() -> _locale_t`.
+/// Allocates a new snapshot handle representing the active `"C"` locale;
+/// caller frees it via `_free_locale`.
+pub fn crt_get_current_locale(
+    mut state: CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_locale_handle(mut state)
+}
+
+/// MSVC / UCRT `_free_locale(locale)`. Null or unknown pointers are no-ops;
+/// live handles are zeroed and recycled into `CrtState`'s locale handle pool.
+pub fn crt_free_locale(
+    mut state: CrtState,
+    locale_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || locale_va == 0 { return }
+    if state.locale_handles.remove(locale_va) {
+        let _ = guest_write_u64(locale_va + 0, 0)
+        let _ = guest_write_u64(locale_va + 8, 0)
+        state.free_locale_handles.push(locale_va)
+    }
 }
 
 // ---------------------------------------------------------------------------

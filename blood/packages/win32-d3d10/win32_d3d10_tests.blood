@@ -1,0 +1,392 @@
+/// Unit tests covering `win32_d3d10`: 29+3+3 = 35 unique exports (62 registry
+/// entries across `d3d10.dll`, `d3d10_1.dll`, `d3d10core.dll`), resolution of
+/// all `d3dcompiler_33..46!D3DDisassembleEffect` and `d3dx10_33..39` forwards,
+/// `ID3D10Blob` COM lifecycle, DXBC signature extraction, HLSL preprocessing,
+/// `D3D10StateBlockMask*` (including XOR `Difference`), profiles/version, and
+/// `D3d10DeviceHook`.
+namespace win32_d3d10
+
+priv const POISON_U64: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (va, len)
+}
+
+priv fn write_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = text
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(va, 4096u64)?
+}
+
+priv fn as_hr(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn build_sig_chunk(name: str, reg: u32) -> Vec<u8> {
+    let raw: [u8] = name
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(8u32)
+    buf.push_u32_le(32u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(3u32)
+    buf.push_u32_le(reg)
+    buf.push_byte(0x0Fu8)
+    buf.push_byte(0x0Fu8)
+    buf.push_u16_le(0u16)
+    buf.push_bytes(raw)
+    buf.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv layer StubDeviceHook: D3d10DeviceHook {
+    fn create_device(
+        _adapter_va: u64,
+        _driver_type: u32,
+        _software: u64,
+        _flags: u32,
+        feature_level: u32,
+        sdk_version: u32,
+        is_d3d10_1: bool,
+    ) -> Result<u64, i32> {
+        if sdk_version != D3D10_SDK_VERSION {
+            return .Err(E_INVALIDARG)
+        }
+        let base = if is_d3d10_1 { 0x2000_0000u64 } else { 0x1000_0000u64 }
+        .Ok(base | feature_level.to_u64())
+    }
+
+    fn create_device_and_swap_chain(
+        _adapter_va: u64,
+        _driver_type: u32,
+        _software: u64,
+        _flags: u32,
+        _feature_level: u32,
+        _sdk_version: u32,
+        _swap_chain_desc_va: u64,
+        _is_d3d10_1: bool,
+    ) -> Result<(u64, u64), i32> {
+        .Ok((0x3000_0001u64, 0x3000_0002u64))
+    }
+
+    fn core_create_device(
+        _factory_va: u64,
+        _adapter_va: u64,
+        _flags: u32,
+        feature_level: u32,
+    ) -> Result<u64, i32> {
+        .Ok(0x4000_0000u64 | feature_level.to_u64())
+    }
+}
+
+test "win32_d3d10 catalog registers 29+30+3 entries and resolves versioned forwards" {
+    assert D3D10_EXPORT_COUNT == 29u64
+    assert D3D10_1_UNIQUE_EXPORT_COUNT == 3u64
+    assert D3D10CORE_EXPORT_COUNT == 3u64
+    assert EXPORT_COUNT == 35u64
+    assert TOTAL_REGISTRY_ENTRIES == 62u64
+    assert DISPATCH_BASE == 0xFFFF_4431_3000_0000u64
+    assert DISPATCH_END == DISPATCH_BASE + 0x105u64 * 16u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == TOTAL_REGISTRY_ENTRIES
+
+    let seen_tokens: Set<u64> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert seen_names.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert seen_tokens.insert(tok)
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 4u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+    }
+    assert seen_tokens.len() == 35u64
+    assert seen_names.len() == 35u64
+
+    // `d3d10_1.dll` excludes `D3D10CreateDevice` and `D3D10CreateDeviceAndSwapChain`.
+    assert (try reg.resolve_name(D3D10_1_DLL, "D3D10CreateDevice")).is_err()
+    assert (try reg.resolve_name(D3D10_1_DLL, "D3D10CreateDeviceAndSwapChain")).is_err()
+    assert (try reg.resolve_name(D3D10_1_DLL, "D3D10CreateDevice1")).is_ok()
+    assert (try reg.resolve_name(D3D10_1_DLL, "D3D10CreateDeviceAndSwapChain1")).is_ok()
+    assert (try reg.resolve_name(D3D10_1_DLL, "RevertToOldImplementation")).is_ok()
+    assert reg.resolve_name(D3D10_1_DLL, "D3D10CreateBlob")? == reg.resolve_name(D3D10_DLL, "D3D10CreateBlob")?
+    for cn in D3D10CORE_EXPORT_NAMES {
+        assert (try reg.resolve_name(D3D10CORE_DLL, cn)).is_ok()
+    }
+
+    // Invalid ranges rejected atomically.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+
+    // Resolve all 12 `d3dcompiler_33..46!D3DDisassembleEffect` + `d3dx10` forwards from `versioned_forwards.tsv`.
+    provide { std.sys.SystemFs } {
+        let _ = win32_rt_base.load_versioned_forwards_file(mut reg, "data/versioned_forwards.tsv")?
+        let raw = std.sys.Fs.read_text("data/versioned_forwards.tsv")?
+        let .Some(dis_eff_id) = export_id_by_name("D3D10DisassembleEffect") else {
+            assert false
+            return
+        }
+        let .Some(dis_eff_va) = export_token(dis_eff_id) else {
+            assert false
+            return
+        }
+        let compiler_eff_count: u64 = 0u64
+        let d3dx10_count: u64 = 0u64
+        for line in raw.lines() {
+            if line.is_empty() || line.starts_with("dll\t") || line.starts_with("#") {
+                continue
+            }
+            let cols = line.split("\t")
+            if cols.len() >= 5u64 && cols[3] == "d3d10.dll" {
+                let resolved = reg.resolve_name(cols[0], cols[1])?
+                if cols[0].starts_with("d3dcompiler_") && cols[4] == "D3D10DisassembleEffect" {
+                    assert resolved == .FnPtr(dis_eff_va)
+                    compiler_eff_count += 1u64
+                }
+                if cols[0].starts_with("d3dx10_") {
+                    d3dx10_count += 1u64
+                }
+            }
+        }
+        assert compiler_eff_count == 12u64
+        assert d3dx10_count == 14u64
+    }
+}
+
+test "win32_d3d10 ID3D10Blob lifecycle, profiles, signatures, preprocess, and disassemble effect" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let st = D3d10State.new()?
+        defer st.destroy()
+        assert st.dispatch_base() == DISPATCH_BASE
+        assert st.dispatch_stride() == DISPATCH_STRIDE
+        assert st.blob_vtable_va() != 0u64
+        assert st.live_blob_count() == 0u64
+        assert !st.is_destroyed()
+
+        // Version and profile strings.
+        assert (dispatch_by_name(mut st, "D3D10GetVersion", Win64Args.default()) ?? 0u64) == 29u64
+        assert read_cstr(d3d10_get_vertex_shader_profile(st))? == "vs_4_0"
+        assert read_cstr(d3d10_get_geometry_shader_profile(st))? == "gs_4_0"
+        assert read_cstr(d3d10_get_pixel_shader_profile(st))? == "ps_4_0"
+
+        // ID3D10Blob create, unaligned out-ptr, QI, AddRef, Release, zero-byte blob.
+        let pp = page + 3u64
+        let hr = d3d10_create_blob(mut st, 16u64, pp)
+        assert hr == S_OK
+        let blob_va = port_guest_mem.GuestMemSys.rd_u64(pp)
+        assert blob_va != 0u64
+        assert st.live_blob_count() == 1u64
+        assert blob_get_buffer_size(st, blob_va) == 16u64
+        let buf_ptr = blob_get_buffer_pointer(st, blob_va)
+        assert buf_ptr != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(buf_ptr) == 0u64
+
+        // Dispatch through the COM vtable.
+        let vtbl = port_guest_mem.GuestMemSys.rd_u64(blob_va)
+        let addref_fn = port_guest_mem.GuestMemSys.rd_u64(vtbl + BLOB_SLOT_ADD_REF * 8u64)
+        assert dispatch_token(mut st, addref_fn, Win64Args.from_host_call(blob_va, 0, 0, 0, 0)) == .Some(2u64)
+        let rel_fn = port_guest_mem.GuestMemSys.rd_u64(vtbl + BLOB_SLOT_RELEASE * 8u64)
+        assert dispatch_token(mut st, rel_fn, Win64Args.from_host_call(blob_va, 0, 0, 0, 0)) == .Some(1u64)
+
+        let iid_va = page + 0x41u64
+        let raw_iid = IID_ID3D10Blob.to_le_bytes()
+        port_guest_mem.GuestMemSys.write_from(iid_va, raw_iid, 16u64)
+        let qi_out = page + 0x61u64
+        assert blob_query_interface(mut st, blob_va, iid_va, qi_out) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(qi_out) == blob_va
+        assert blob_release(mut st, blob_va) == 1u32
+        assert blob_release(mut st, blob_va) == 0u32
+        assert st.live_blob_count() == 0u64
+        assert blob_get_buffer_size(st, blob_va) == 0u64
+
+        // Zero-byte blob returns non-null pointer and size 0.
+        assert d3d10_create_blob(mut st, 0u64, pp) == S_OK
+        let z_va = port_guest_mem.GuestMemSys.rd_u64(pp)
+        assert blob_get_buffer_pointer(st, z_va) != 0u64
+        assert blob_get_buffer_size(st, z_va) == 0u64
+        assert blob_release(mut st, z_va) == 0u32
+
+        // DXBC signature extraction.
+        let isgn = build_sig_chunk("POSITION", 0u32)
+        let osgn = build_sig_chunk("SV_Position", 0u32)
+        let cb = dxbc_core.ContainerBuilder.new()
+        cb.push(dxbc_core.FOURCC_ISGN, isgn.view_of())?
+        cb.push(dxbc_core.FOURCC_OSGN, osgn.view_of())?
+        let dxbc = cb.finish()?
+        let dxbc_va = page + 0x100u64
+        port_guest_mem.GuestMemSys.write_from(dxbc_va, dxbc.view_of(), dxbc.len())
+        assert d3d10_get_input_signature_blob(mut st, dxbc_va, dxbc.len(), pp) == S_OK
+        let isgn_blob = port_guest_mem.GuestMemSys.rd_u64(pp)
+        assert blob_get_buffer_size(st, isgn_blob) > 0u64
+        let _ = blob_release(mut st, isgn_blob)
+        assert d3d10_get_output_signature_blob(mut st, dxbc_va, dxbc.len(), pp) == S_OK
+        let _ = blob_release(mut st, port_guest_mem.GuestMemSys.rd_u64(pp))
+        assert d3d10_get_input_and_output_signature_blob(mut st, dxbc_va, dxbc.len(), pp) == S_OK
+        let _ = blob_release(mut st, port_guest_mem.GuestMemSys.rd_u64(pp))
+        assert d3d10_get_shader_debug_info(mut st, dxbc_va, dxbc.len(), pp) == D3DERR_INVALIDCALL
+
+        // D3D10PreprocessShader expands macros.
+        let src_va = page + 0x300u64
+        let src = "#define VAL 42\nint x = VAL;\n"
+        write_cstr(src_va, src)
+        let name_va = page + 0x340u64
+        write_cstr(name_va, "test.hlsl")
+        let err_pp = page + 0x380u64
+        assert d3d10_preprocess_shader(mut st, src_va, src.len(), name_va, 0u64, 0u64, pp, err_pp) == S_OK
+        let pp_blob = port_guest_mem.GuestMemSys.rd_u64(pp)
+        let expanded = read_cstr(blob_get_buffer_pointer(st, pp_blob))?
+        assert expanded.contains("42")
+        let _ = blob_release(mut st, pp_blob)
+
+        // D3D10DisassembleEffect clears out-ptr and returns E_NOTIMPL.
+        port_guest_mem.GuestMemSys.wr_u64(pp, POISON_U64)
+        let de_r = dispatch_by_name(mut st, "D3D10DisassembleEffect", Win64Args.from_host_call(0x100u64, 0u64, pp, 0u64, 0u64)) ?? 0u64
+        assert as_hr(de_r) == E_NOTIMPL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0u64
+
+        // RevertToOldImplementation returns FALSE.
+        assert (dispatch_by_name(mut st, "RevertToOldImplementation", Win64Args.default()) ?? 1u64) == 0u64
+
+        // Default device creation returns E_NOTIMPL and clears out-ptrs.
+        let rsp = page + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, D3D10_SDK_VERSION.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, pp)
+        port_guest_mem.GuestMemSys.wr_u64(pp, POISON_U64)
+        let cd_r = dispatch_by_name(mut st, "D3D10CreateDevice", Win64Args.from_host_call(0, 0, 0, 0, rsp)) ?? 0u64
+        assert as_hr(cd_r) == E_NOTIMPL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0u64
+
+        // Custom D3d10DeviceHook receives parameters and writes device handle.
+        provide { StubDeviceHook } {
+            let .Some(cd_id) = export_id_by_name("D3D10CreateDevice") else {
+                assert false
+                return
+            }
+            let hr_h = dispatch_by_id_with_hook(mut st, cd_id, Win64Args.from_host_call(0, 0, 0, 0, rsp)) ?? 1u64
+            assert as_hr(hr_h) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0x1000_A000u64
+
+            let .Some(cd1_id) = export_id_by_name("D3D10CreateDevice1") else {
+                assert false
+                return
+            }
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, 0xA100u64)
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, D3D10_SDK_VERSION.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, pp)
+            let hr_h1 = dispatch_by_id_with_hook(mut st, cd1_id, Win64Args.from_host_call(0, 0, 0, 0, rsp)) ?? 1u64
+            assert as_hr(hr_h1) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0x2000_A100u64
+
+            let .Some(core_id) = export_id_by_name("D3D10CoreCreateDevice") else {
+                assert false
+                return
+            }
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, pp)
+            let hr_hc = dispatch_by_id_with_hook(mut st, core_id, Win64Args.from_host_call(0, 0, 0, 0xA000u64, rsp)) ?? 1u64
+            assert as_hr(hr_hc) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0x4000_A000u64
+        }
+
+        // Idempotent destroy.
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert d3d10_get_vertex_shader_profile(st) == 0u64
+    }
+}
+
+test "win32_d3d10 all 8 StateBlockMask helpers handle ranges, bounds, and XOR Difference" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        // Unaligned base pointers.
+        let m_a = page + 1u64
+        let m_b = page + 0x83u64
+        let m_r = page + 0x105u64
+
+        assert d3d10_state_block_mask_enable_all(m_a) == S_OK
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS, 0u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS, 1u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS_CONSTANT_BUFFERS, 13u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS_CONSTANT_BUFFERS, 14u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_PS_SHADER_RESOURCES, 127u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_PS_SHADER_RESOURCES, 128u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_PREDICATION, 0u32) == TRUE
+
+        assert d3d10_state_block_mask_disable_all(m_a) == S_OK
+        assert d3d10_state_block_mask_disable_all(m_b) == S_OK
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS, 0u32) == FALSE
+
+        // Enable ranges in A = {2,3,4,5}, B = {4,5,6,7} for VS shader resources.
+        assert d3d10_state_block_mask_enable_capture(m_a, D3D10_DST_VS_SHADER_RESOURCES, 2u32, 4u32) == S_OK
+        assert d3d10_state_block_mask_enable_capture(m_b, D3D10_DST_VS_SHADER_RESOURCES, 4u32, 4u32) == S_OK
+        assert d3d10_state_block_mask_enable_capture(m_a, D3D10_DST_PREDICATION, 0u32, 1u32) == S_OK
+
+        // Bounds & null validation.
+        assert d3d10_state_block_mask_enable_capture(0u64, D3D10_DST_VS, 0u32, 1u32) == E_INVALIDARG
+        assert d3d10_state_block_mask_enable_capture(m_a, 0u32, 0u32, 1u32) == E_INVALIDARG
+        assert d3d10_state_block_mask_enable_capture(m_a, 25u32, 0u32, 1u32) == E_INVALIDARG
+        assert d3d10_state_block_mask_enable_capture(m_a, D3D10_DST_VS_CONSTANT_BUFFERS, 14u32, 1u32) == E_INVALIDARG
+        assert d3d10_state_block_mask_enable_capture(m_a, D3D10_DST_VS, std.u32.MAX, 1u32) == E_INVALIDARG
+        assert d3d10_state_block_mask_disable_capture(m_a, D3D10_DST_VS, 0u32, 2u32) == E_INVALIDARG
+
+        // Union: {2,3,4,5,6,7}.
+        assert d3d10_state_block_mask_union(m_a, m_b, m_r) == S_OK
+        for k in 2u32..8u32 {
+            assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, k) == TRUE
+        }
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 1u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 8u32) == FALSE
+
+        // Intersect: {4,5}.
+        assert d3d10_state_block_mask_intersect(m_a, m_b, m_r) == S_OK
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 3u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 4u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 5u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 6u32) == FALSE
+
+        // Difference (bitwise XOR): {2,3,6,7} plus Predication.
+        assert d3d10_state_block_mask_difference(m_a, m_b, m_r) == S_OK
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 2u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 3u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 4u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 5u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 6u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_VS_SHADER_RESOURCES, 7u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_r, D3D10_DST_PREDICATION, 0u32) == TRUE
+
+        // DisableCapture clears a subrange cleanly.
+        assert d3d10_state_block_mask_disable_capture(m_a, D3D10_DST_VS_SHADER_RESOURCES, 3u32, 2u32) == S_OK
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS_SHADER_RESOURCES, 2u32) == TRUE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS_SHADER_RESOURCES, 3u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS_SHADER_RESOURCES, 4u32) == FALSE
+        assert d3d10_state_block_mask_get_setting(m_a, D3D10_DST_VS_SHADER_RESOURCES, 5u32) == TRUE
+    }
+}

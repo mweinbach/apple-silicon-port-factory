@@ -478,6 +478,58 @@ pub const EXPORT_NAMES: [str; 445] = [
     "D3DX11SaveTextureToMemory"
 ]
 
+/// Fixed ordinal for `d3dx10_37.dll!D3DX10CreateReduction` (`db/win32_apis.tsv`).
+pub const D3DX10_CREATE_REDUCTION_ORDINAL: u16 = 1
+
+/// Legacy D3DX9/D3DX10 forward-target symbols referenced by
+/// `blood/data/versioned_forwards.tsv` and `db/wine12_exports.tsv` that are not
+/// present on the version-43 DLLs (indexed `0..12` at `LEGACY_EXPORT_BASE_INDEX`).
+pub const LEGACY_EXPORT_NAMES: [str; 12] = [
+    "D3DXCreateFragmentLinker"
+    "D3DXCreateFragmentLinkerEx"
+    "D3DXGatherFragments"
+    "D3DXGatherFragmentsFromFileA"
+    "D3DXGatherFragmentsFromFileW"
+    "D3DXGatherFragmentsFromResourceA"
+    "D3DXGatherFragmentsFromResourceW"
+    "D3DX10CreateReduction"
+    "D3DX10GetDriverLevel"
+    "D3DX10ReflectShader"
+    "D3DXGetTargetDescByName"
+    "D3DXGetTargetDescByVersion"
+]
+
+/// Exact 5 PE32+ export names of `d3dxof.dll` matching `db/win32_apis.tsv`
+/// (indexed `0..5` at `D3DXOF_EXPORT_BASE_INDEX`).
+pub const D3DXOF_EXPORT_NAMES: [str; 5] = [
+    "DirectXFileCreate"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+]
+
+priv const D3DX9_LEGACY_EFFECT_NAMES: [str; 10] = [
+    "D3DXCreateEffect"
+    "D3DXCreateEffectEx"
+    "D3DXCreateEffectFromFileA"
+    "D3DXCreateEffectFromFileExA"
+    "D3DXCreateEffectFromFileExW"
+    "D3DXCreateEffectFromFileW"
+    "D3DXCreateEffectFromResourceA"
+    "D3DXCreateEffectFromResourceExA"
+    "D3DXCreateEffectFromResourceExW"
+    "D3DXCreateEffectFromResourceW"
+]
+
+priv const D3DX10_LEGACY_EFFECT_NAMES: [str; 5] = [
+    "D3DX10CreateEffectFromFileA"
+    "D3DX10CreateEffectFromFileW"
+    "D3DX10CreateEffectFromMemory"
+    "D3DX10CreateEffectFromResourceA"
+    "D3DX10CreateEffectFromResourceW"
+]
+
 /// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
 @derive(Copy, Eq, Show)
 pub enum RegisterError {
@@ -651,10 +703,128 @@ pub fn export_token(id: u32) -> Option<u64> {
     .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
 }
 
+/// Decode a legacy D3DX forward-target or `d3dxof.dll` VA relative to `(base, stride)`.
+pub fn extra_export_from_va(base: u64, stride: u64, va: u64) -> Option<(str, str)> {
+    if base == 0 || stride == 0 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0 { return .None }
+    let idx = delta / stride
+    if idx >= LEGACY_EXPORT_BASE_INDEX && idx < LEGACY_EXPORT_BASE_INDEX + LEGACY_EXPORT_COUNT {
+        let li = idx - LEGACY_EXPORT_BASE_INDEX
+        let dll = if li < 7u64 {
+            D3DX9_41_DLL
+        } else if li < 9u64 {
+            D3DX10_37_DLL
+        } else if li == 9u64 {
+            D3DX10_39_DLL
+        } else {
+            D3DX9_24_DLL
+        }
+        return .Some((dll, LEGACY_EXPORT_NAMES[li]))
+    }
+    if idx >= D3DXOF_EXPORT_BASE_INDEX && idx < D3DXOF_EXPORT_BASE_INDEX + D3DXOF_EXPORT_COUNT {
+        let xi = idx - D3DXOF_EXPORT_BASE_INDEX
+        return .Some((D3DXOF_DLL, D3DXOF_EXPORT_NAMES[xi]))
+    }
+    .None
+}
+
+/// Return the default synthetic token for a `d3dxof.dll` export slot (`0..5`).
+pub fn d3dxof_export_token(index: u64) -> Option<u64> {
+    if index >= D3DXOF_EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (D3DXOF_EXPORT_BASE_INDEX + index) * DISPATCH_STRIDE)
+}
+
+/// Return the default synthetic token for a legacy forward-target slot (`0..12`).
+pub fn legacy_export_token(index: u64) -> Option<u64> {
+    if index >= LEGACY_EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (LEGACY_EXPORT_BASE_INDEX + index) * DISPATCH_STRIDE)
+}
+
+/// Register the legacy D3DX9/D3DX10 forward-target exports on `d3dx9_41.dll`,
+/// `d3dx9_36.dll`, `d3dx9_25.dll`, `d3dx9_24.dll`, `d3dx10_37.dll` (including
+/// ordinal `#1` for `D3DX10CreateReduction` and `D3DX10GetDriverLevel`), and
+/// `d3dx10_39.dll` at `(base, stride)`, reusing existing version-43 tokens for
+/// matching `D3DXCreateEffect*` / `D3DX10CreateEffectFrom*` symbols.
+pub fn register_legacy_forward_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(LEGACY_EXPORT_BASE_INDEX + LEGACY_EXPORT_COUNT - 1, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for name in D3DX9_LEGACY_EFFECT_NAMES {
+        if export_id_by_name(name) is .Some(id) {
+            let va = base + id.to_u64() * stride
+            reg.register_export(D3DX9_36_DLL, .Name(name.clone()), .FnPtr(va))
+            reg.register_export(D3DX9_25_DLL, .Name(name.clone()), .FnPtr(va))
+        }
+    }
+    for name in D3DX10_LEGACY_EFFECT_NAMES {
+        if export_id_by_name(name) is .Some(id) {
+            let va = base + id.to_u64() * stride
+            reg.register_export(D3DX10_37_DLL, .Name(name.clone()), .FnPtr(va))
+        }
+    }
+    for i in 0u64..LEGACY_EXPORT_COUNT {
+        let name = LEGACY_EXPORT_NAMES[i].clone()
+        let va = base + (LEGACY_EXPORT_BASE_INDEX + i) * stride
+        let dll = if i < 7u64 {
+            D3DX9_41_DLL
+        } else if i < 9u64 {
+            D3DX10_37_DLL
+        } else if i == 9u64 {
+            D3DX10_39_DLL
+        } else {
+            D3DX9_24_DLL
+        }
+        reg.register_export(dll, .Name(move name), .FnPtr(va))
+        if i == 7u64 {
+            reg.register_export(D3DX10_37_DLL, .Ordinal(D3DX10_CREATE_REDUCTION_ORDINAL), .FnPtr(va))
+        }
+    }
+}
+
+/// Register the legacy D3DX9/D3DX10 forward-target exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_legacy_forward_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_legacy_forward_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 5 `d3dxof.dll` exports at `(base, stride)` (`D3DXOF_EXPORT_BASE_INDEX + 0..5`).
+pub fn register_d3dxof_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(D3DXOF_EXPORT_BASE_INDEX + D3DXOF_EXPORT_COUNT - 1, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..D3DXOF_EXPORT_COUNT {
+        let name = D3DXOF_EXPORT_NAMES[i].clone()
+        reg.register_export(D3DXOF_DLL, .Name(move name), .FnPtr(base + (D3DXOF_EXPORT_BASE_INDEX + i) * stride))
+    }
+}
+
+/// Register all 5 `d3dxof.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_d3dxof_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_d3dxof_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
 /// Register all 445 unique exports across `d3dx9_43.dll` (332), `d3dx10_43.dll`
-/// (180), and `d3dx11_43.dll` (44) at `DISPATCH_BASE` (stride 16).
+/// (180), and `d3dx11_43.dll` (44), plus the legacy forward-target exports
+/// (`d3dx9_{24,25,36,41}`, `d3dx10_{37,39}`) and `d3dxof.dll` (5), at
+/// `DISPATCH_BASE` (stride 16).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+    register_legacy_forward_exports(mut reg)
+    register_d3dxof_exports(mut reg)
 }
 
 /// Register all exports across `d3dx9_43.dll`, `d3dx10_43.dll`, and `d3dx11_43.dll`
@@ -1087,8 +1257,20 @@ pub fn dispatch_export(
     name: str,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id(mut state, id, a)
+    if export_id_by_name(name) is .Some(id) {
+        return dispatch_by_id(mut state, id, a)
+    }
+    for ln in LEGACY_EXPORT_NAMES {
+        if ln == name {
+            return .Some(dispatch_unimplemented_by_name(ln, a))
+        }
+    }
+    for xn in D3DXOF_EXPORT_NAMES {
+        if xn == name {
+            return .Some(dispatch_d3dxof_export(xn, a))
+        }
+    }
+    .None
 }
 
 /// Dispatch an export by exact PE32+ symbol name (with VFS-gated filesystem access).
@@ -1097,8 +1279,10 @@ pub fn dispatch_export_with_fs(
     name: str,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id_with_fs(mut state, id, a)
+    if export_id_by_name(name) is .Some(id) {
+        return dispatch_by_id_with_fs(mut state, id, a)
+    }
+    dispatch_export(mut state, name, a)
 }
 
 /// Dispatch a COM vtable method call for `ID3DXBuffer` or `ID3DXMatrixStack`.
@@ -1176,6 +1360,12 @@ pub fn dispatch_va(
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_by_id(mut state, id, a)
     }
+    if extra_export_from_va(base, stride, va) is .Some((dll, name)) {
+        if dll == D3DXOF_DLL {
+            return .Some(dispatch_d3dxof_export(name, a))
+        }
+        return .Some(dispatch_unimplemented_by_name(name, a))
+    }
     if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
         return dispatch_com_method(mut state, iface, slot, a)
     }
@@ -1195,6 +1385,12 @@ pub fn dispatch_va_with_fs(
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_by_id_with_fs(mut state, id, a)
+    }
+    if extra_export_from_va(base, stride, va) is .Some((dll, name)) {
+        if dll == D3DXOF_DLL {
+            return .Some(dispatch_d3dxof_export(name, a))
+        }
+        return .Some(dispatch_unimplemented_by_name(name, a))
     }
     if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
         return dispatch_com_method(mut state, iface, slot, a)

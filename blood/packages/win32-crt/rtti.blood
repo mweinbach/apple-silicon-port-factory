@@ -31,7 +31,7 @@ pub const BCD_HASPCHD: u32 = 0x0000_0040
 
 priv const BCD_INACCESSIBLE_MASK: u32 = BCD_NOTVISIBLE | BCD_PRIVORPROTBASE
 priv const MAX_RTTI_BASES: u32 = 65_536
-priv const RTTI_META_SLAB_BYTES: u64 = 4096
+priv const RTTI_META_SLAB_BYTES: u64 = 8192
 priv const STD_EXCEPTION_OBJ_SIZE: u64 = 24
 
 /// Kind of synthetic MSVC RTTI exception raised on invalid cast or null `typeid`.
@@ -103,6 +103,9 @@ priv struct RttiMetaBlock {
     msg_bad_cast: u64
     msg_bad_typeid: u64
     msg_non_rtti_read: u64
+    ti_std_bad_alloc: u64
+    vt_std_bad_alloc: u64
+    msg_bad_alloc: u64
     msg_non_rtti_access: u64
 }
 
@@ -268,19 +271,25 @@ priv fn ensure_rtti_meta(
         msg_bad_cast: 0
         msg_bad_typeid: 0
         msg_non_rtti_read: 0
+        ti_std_bad_alloc: 0
+        vt_std_bad_alloc: 0
+        msg_bad_alloc: 0
         msg_non_rtti_access: 0
     }
     let .Some(m_bc) = rtti_write_cstr(mut b, "Bad dynamic_cast!") else { return false }
     let .Some(m_bt) = rtti_write_cstr(mut b, "Attempted a typeid of NULL pointer!") else { return false }
     let .Some(m_nr) = rtti_write_cstr(mut b, "Bad read pointer - no RTTI data!") else { return false }
     let .Some(m_na) = rtti_write_cstr(mut b, "Access violation - no RTTI data!") else { return false }
+    let .Some(m_ba) = rtti_write_cstr(mut b, "bad allocation") else { return false }
     b.msg_bad_cast = m_bc
     b.msg_bad_typeid = m_bt
     b.msg_non_rtti_read = m_nr
     b.msg_non_rtti_access = m_na
+    b.msg_bad_alloc = m_ba
 
     let ti_vt = thunks.type_info_vftable_va
     let .Some(td_std_ex) = rtti_write_type_desc(mut b, ti_vt, ".?AVexception@std@@") else { return false }
+    let .Some(td_std_ba) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_alloc@std@@") else { return false }
     let .Some(td_std_bc) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_cast@std@@") else { return false }
     let .Some(td_std_bt) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_typeid@std@@") else { return false }
     let .Some(td_std_nr) = rtti_write_type_desc(mut b, ti_vt, ".?AV__non_rtti_object@std@@") else { return false }
@@ -290,6 +299,7 @@ priv fn ensure_rtti_meta(
     let .Some(td_leg_nr) = rtti_write_type_desc(mut b, ti_vt, ".?AV__non_rtti_object@@") else { return false }
 
     let .Some(ct_std_ex) = rtti_write_catchable(mut b, td_std_ex, 0) else { return false }
+    let .Some(ct_std_ba) = rtti_write_catchable(mut b, td_std_ba, 0) else { return false }
     let .Some(ct_std_bc) = rtti_write_catchable(mut b, td_std_bc, 0) else { return false }
     let .Some(ct_std_bt) = rtti_write_catchable(mut b, td_std_bt, 0) else { return false }
     let .Some(ct_std_nr) = rtti_write_catchable(mut b, td_std_nr, 0) else { return false }
@@ -298,12 +308,14 @@ priv fn ensure_rtti_meta(
     let .Some(ct_leg_bt) = rtti_write_catchable(mut b, td_leg_bt, 0) else { return false }
     let .Some(ct_leg_nr) = rtti_write_catchable(mut b, td_leg_nr, 0) else { return false }
 
+    let .Some(ti_sba) = rtti_write_throw_info(mut b, 0, [ct_std_ba, ct_std_ex]) else { return false }
     let .Some(ti_sbc) = rtti_write_throw_info(mut b, 0, [ct_std_bc, ct_std_ex]) else { return false }
     let .Some(ti_sbt) = rtti_write_throw_info(mut b, 0, [ct_std_bt, ct_std_ex]) else { return false }
     let .Some(ti_snr) = rtti_write_throw_info(mut b, 0, [ct_std_nr, ct_std_bt, ct_std_ex]) else { return false }
     let .Some(ti_lbc) = rtti_write_throw_info(mut b, 0, [ct_leg_bc, ct_leg_ex]) else { return false }
     let .Some(ti_lbt) = rtti_write_throw_info(mut b, 0, [ct_leg_bt, ct_leg_ex]) else { return false }
     let .Some(ti_lnr) = rtti_write_throw_info(mut b, 0, [ct_leg_nr, ct_leg_bt, ct_leg_ex]) else { return false }
+    b.ti_std_bad_alloc = ti_sba
     b.ti_std_bad_cast = ti_sbc
     b.ti_std_bad_typeid = ti_sbt
     b.ti_std_non_rtti = ti_snr
@@ -311,12 +323,14 @@ priv fn ensure_rtti_meta(
     b.ti_leg_bad_typeid = ti_lbt
     b.ti_leg_non_rtti = ti_lnr
 
+    let .Some(vt_sba) = rtti_write_vtable(mut b, [td_std_ba, td_std_ex], thunks) else { return false }
     let .Some(vt_sbc) = rtti_write_vtable(mut b, [td_std_bc, td_std_ex], thunks) else { return false }
     let .Some(vt_sbt) = rtti_write_vtable(mut b, [td_std_bt, td_std_ex], thunks) else { return false }
     let .Some(vt_snr) = rtti_write_vtable(mut b, [td_std_nr, td_std_bt, td_std_ex], thunks) else { return false }
     let .Some(vt_lbc) = rtti_write_vtable(mut b, [td_leg_bc, td_leg_ex], thunks) else { return false }
     let .Some(vt_lbt) = rtti_write_vtable(mut b, [td_leg_bt, td_leg_ex], thunks) else { return false }
     let .Some(vt_lnr) = rtti_write_vtable(mut b, [td_leg_nr, td_leg_bt, td_leg_ex], thunks) else { return false }
+    b.vt_std_bad_alloc = vt_sba
     b.vt_std_bad_cast = vt_sbc
     b.vt_std_bad_typeid = vt_sbt
     b.vt_std_non_rtti = vt_snr
@@ -325,6 +339,9 @@ priv fn ensure_rtti_meta(
     b.vt_leg_non_rtti = vt_lnr
 
     state.rtti_meta_base = b.base
+    state.rtti_ti_std_bad_alloc = b.ti_std_bad_alloc
+    state.rtti_vt_std_bad_alloc = b.vt_std_bad_alloc
+    state.rtti_msg_bad_alloc = b.msg_bad_alloc
     state.rtti_ti_std_bad_cast = b.ti_std_bad_cast
     state.rtti_ti_std_bad_typeid = b.ti_std_bad_typeid
     state.rtti_ti_std_non_rtti = b.ti_std_non_rtti
@@ -356,7 +373,8 @@ pub fn crt_set_std_exception_thunks(
     if !state.rtti_meta_ready {
         return
     }
-    let vts: [u64; 6] = [
+    let vts: [u64; 7] = [
+        state.rtti_vt_std_bad_alloc,
         state.rtti_vt_std_bad_cast,
         state.rtti_vt_std_bad_typeid,
         state.rtti_vt_std_non_rtti,
@@ -370,6 +388,59 @@ pub fn crt_set_std_exception_thunks(
             let _ = guest_write_u64(vt + 8, thunks.what_va)
         }
     }
+}
+
+priv fn raise_std_exception_obj(
+    mut state: CrtState,
+    ti_va: u64,
+    vt_va: u64,
+    msg_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let obj_va = CrtAllocator.alloc(STD_EXCEPTION_OBJ_SIZE, true)
+    let heap_owned = obj_va != 0u64
+    if !heap_owned {
+        let .Some(fallback) = arena_alloc(mut state, STD_EXCEPTION_OBJ_SIZE, 8) else {
+            return crt_terminate(mut state)
+        }
+        obj_va = fallback
+    }
+    let what_ptr = msg_va
+    let do_free: u8 = 0u8
+    if heap_owned && msg_va != 0u64 {
+        let dup = crt_strdup(mut state, msg_va)
+        if dup != 0u64 {
+            what_ptr = dup
+            do_free = 1u8
+        }
+    }
+    let _ = guest_write_u64(obj_va + 0x00, vt_va)
+    let _ = guest_write_u64(obj_va + 0x08, what_ptr)
+    let _ = guest_write_u64(obj_va + 0x10, do_free.to_u64())
+    crt_cxx_throw_exception_with_base(mut state, obj_va, ti_va, state.rtti_meta_base)
+}
+
+/// Allocate and raise a synthetic `std::bad_alloc` (`".?AVbad_alloc@std@@"`,
+/// base `".?AVexception@std@@"`, `what() == "bad allocation"`) with valid
+/// Win64 `ThrowInfo` relative to `rtti_meta_base`. Falls back to `CrtState`'s
+/// internal arena with `owned = 0` when the guest heap is exhausted.
+pub fn crt_raise_bad_alloc(
+    mut state: CrtState,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if !ensure_rtti_meta(mut state) {
+        return crt_terminate(mut state)
+    }
+    raise_std_exception_obj(
+        mut state,
+        state.rtti_ti_std_bad_alloc,
+        state.rtti_vt_std_bad_alloc,
+        state.rtti_msg_bad_alloc,
+    )
+}
+
+/// Return the guest VA of the synthetic RTTI/exception metadata image base
+/// (`0` if not yet initialized or after `destroy()`).
+pub fn CrtState.rtti_meta_base_va(s: CrtState) -> u64 {
+    if s.destroyed || !s.rtti_meta_ready { 0u64 } else { s.rtti_meta_base }
 }
 
 /// Allocate and raise a synthetic MSVC C++ RTTI exception (`std::bad_cast`,
@@ -405,27 +476,7 @@ pub fn crt_rtti_raise_exception(
             (state.rtti_ti_std_non_rtti, state.rtti_vt_std_non_rtti, state.rtti_msg_non_rtti_access)
         }
     }
-    let obj_va = CrtAllocator.alloc(STD_EXCEPTION_OBJ_SIZE, true)
-    let heap_owned = obj_va != 0u64
-    if !heap_owned {
-        let .Some(fallback) = arena_alloc(mut state, STD_EXCEPTION_OBJ_SIZE, 8) else {
-            return crt_terminate(mut state)
-        }
-        obj_va = fallback
-    }
-    let what_ptr = msg_va
-    let do_free: u8 = 0u8
-    if heap_owned && msg_va != 0u64 {
-        let dup = crt_strdup(mut state, msg_va)
-        if dup != 0u64 {
-            what_ptr = dup
-            do_free = 1u8
-        }
-    }
-    let _ = guest_write_u64(obj_va + 0x00, vt_va)
-    let _ = guest_write_u64(obj_va + 0x08, what_ptr)
-    let _ = guest_write_u64(obj_va + 0x10, do_free.to_u64())
-    crt_cxx_throw_exception_with_base(mut state, obj_va, ti_va, state.rtti_meta_base)
+    raise_std_exception_obj(mut state, ti_va, vt_va, msg_va)
 }
 
 // ---------------------------------------------------------------------------

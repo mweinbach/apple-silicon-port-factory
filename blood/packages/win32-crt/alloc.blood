@@ -215,6 +215,153 @@ pub fn crt_aligned_realloc(
     new_ptr
 }
 
+/// Upper bound on `_set_new_handler` retry iterations for a single allocation.
+pub const MAX_NEW_HANDLER_RETRIES: u32 = 1024
+
+/// Single-step outcome of `crt_new_step`, enabling host runners to invoke a
+/// guest `new_handler` callback (`int (*)(size_t)`) without holding `CrtState`'s
+/// outer lock across re-entrant guest execution (24 bytes).
+@derive(Copy, Eq, Show)
+pub enum NewHandlerStep {
+    /// Allocation succeeded and returned guest pointer `ptr`.
+    Allocated(u64)
+    /// Allocation failed and a non-null `new_handler` is installed; invoke it
+    /// with `size` and retry while it returns non-zero, or call
+    /// `crt_new_finish_oom` when it returns `0`.
+    InvokeHandler { pub handler_va: u64, pub size: u64 }
+    /// Allocation failed with no handler eligible to run; call
+    /// `crt_new_finish_oom(mut state, should_throw)` to set `ENOMEM` and
+    /// either return `0` or raise `std::bad_alloc`.
+    Exhausted { pub should_throw: bool }
+}
+
+priv fn alloc_with_zero_guard(
+    size: u64,
+    ensure_nonzero: bool,
+) -> u64 needs { CrtAllocator } {
+    let ptr = CrtAllocator.alloc(size, false)
+    if ptr != 0 || !ensure_nonzero || size != 0 {
+        return ptr
+    }
+    CrtAllocator.alloc(1, false)
+}
+
+/// Allocation failure policy for `crt_new_step`.
+@derive(Copy, Eq, Show)
+pub enum NewAllocPolicy {
+    /// `msvcr80..120` / `vcruntime140` `operator new` / `new[]`: non-null on
+    /// `size == 0`, invokes `new_handler` on OOM, raises `std::bad_alloc`.
+    Throwing
+    /// Legacy `msvcrt.dll` `operator new` / `new[]`: non-null on `size == 0`,
+    /// invokes `new_handler` on OOM, returns `NULL` with `ENOMEM`.
+    MsvcrtNothrow
+    /// `malloc`: honors `_set_new_mode` on OOM and returns `NULL` with `ENOMEM`.
+    MallocRespectMode
+}
+
+/// Attempt one allocation step for `operator new` / `new[]` or `malloc` (when
+/// `_set_new_mode(1)` is active). Does not invoke guest code directly.
+pub fn crt_new_step(
+    state: CrtState,
+    size: u64,
+    policy: NewAllocPolicy,
+) -> NewHandlerStep needs { CrtAllocator } {
+    let ensure_nonzero = match policy {
+        .Throwing | .MsvcrtNothrow => true
+        .MallocRespectMode => false
+    }
+    let ptr = alloc_with_zero_guard(size, ensure_nonzero)
+    if ptr != 0 {
+        return .Allocated(ptr)
+    }
+    let invoke_handler = match policy {
+        .Throwing | .MsvcrtNothrow => true
+        .MallocRespectMode => state.new_mode != 0
+    }
+    let should_throw = policy == .Throwing
+    if invoke_handler && !state.destroyed && state.new_handler != 0 {
+        return .InvokeHandler { handler_va: state.new_handler, size }
+    }
+    .Exhausted { should_throw }
+}
+
+/// Finalize a failed allocation after `new_handler` is absent or returned `0`:
+/// sets `errno = ENOMEM`, raising synthetic `std::bad_alloc` when
+/// `throw_on_oom == true` or returning `Return64(0)` when `false`.
+pub fn crt_new_finish_oom(
+    mut state: CrtState,
+    throw_on_oom: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let _ = crt_set_errno(mut state, ENOMEM)
+    if throw_on_oom {
+        return crt_raise_bad_alloc(mut state)
+    }
+    .Return64(0)
+}
+
+priv fn crt_alloc_loop(
+    mut state: CrtState,
+    size: u64,
+    invoke_handler: bool,
+    throw_on_oom: bool,
+    ensure_nonzero: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    let attempt: u32 = 0
+    while attempt < MAX_NEW_HANDLER_RETRIES {
+        let ptr = alloc_with_zero_guard(size, ensure_nonzero)
+        if ptr != 0 {
+            return .Return64(ptr)
+        }
+        if !invoke_handler || state.destroyed || state.new_handler == 0 {
+            return crt_new_finish_oom(mut state, throw_on_oom)
+        }
+        if crt_callnewh(state, size) == 0 {
+            return crt_new_finish_oom(mut state, throw_on_oom)
+        }
+        attempt += 1
+    }
+    crt_new_finish_oom(mut state, throw_on_oom)
+}
+
+/// MSVC `operator new` / `new[]` allocation honoring `_set_new_handler`
+/// (always invoked on failure regardless of `_set_new_mode`, matching MSVC).
+/// When the handler is null or returns `0`, sets `errno = ENOMEM` and raises
+/// `std::bad_alloc` if `throw_on_oom == true` (VC8–VC14 / `msvcr80..120` /
+/// `vcruntime140`) or returns `Return64(0)` if `false` (`msvcrt.dll`).
+pub fn crt_new_with_mode(
+    mut state: CrtState,
+    size: u64,
+    throw_on_oom: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    crt_alloc_loop(mut state, size, true, throw_on_oom, true)
+}
+
+/// Throwing MSVC `operator new` / `new[]` (`msvcr80..120`, `msvcr120_app`, `vcruntime140`).
+pub fn crt_operator_new_throwing(
+    mut state: CrtState,
+    size: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    crt_new_with_mode(mut state, size, true)
+}
+
+/// Non-throwing legacy `msvcrt.dll` `operator new` / `new[]` (invokes
+/// `_set_new_handler` and returns `NULL` on exhaustion).
+pub fn crt_operator_new_msvcrt(
+    mut state: CrtState,
+    size: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    crt_new_with_mode(mut state, size, false)
+}
+
+/// `malloc(size)` honoring `_set_new_mode`: when `state.new_mode != 0`, calls
+/// `_set_new_handler` and retries while it returns non-zero (never throws).
+pub fn crt_malloc_outcome(
+    mut state: CrtState,
+    size: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    crt_alloc_loop(mut state, size, state.new_mode != 0, false, false)
+}
+
 /// MSVC `operator new` (`??2@YAPEAX_K@Z`) and `operator new[]` (`??_U@YAPEAX_K@Z`).
 pub fn crt_operator_new(
     mut state: CrtState,

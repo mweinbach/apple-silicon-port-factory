@@ -1,0 +1,334 @@
+/// Tests covering `legacy_new.cpp` (`operator new`/`new[]`/`delete`/`delete[]`,
+/// debug forms, `_set_new_handler`, `_set_new_mode`, `std::bad_alloc` `ThrowInfo`),
+/// `msvcr{80..120,120_app}.dll` legacy export & data registration, `qsort_s`,
+/// `setlocale` / `_create_locale` / `_get_current_locale` / `_free_locale`,
+/// and per-`FILE*` recursive `_lock_file` / `_unlock_file`.
+namespace win32_crt
+
+/// Bump allocator backed by a guest page; returns `0` whenever `size > limit`
+/// (stored at `[ctl_va + 0]`) so tests can simulate OOM and handler recovery.
+priv layer ControlledAlloc(ctl_va: u64, arena_va: u64): CrtAllocator needs { port_guest_mem.GuestMemSys } {
+    fn alloc(size: u64, zero: bool) -> u64 {
+        let limit = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x00)
+        let cursor = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x08)
+        let req = if size == 0u64 { 0u64 } else { size }
+        if req > limit {
+            return 0u64
+        }
+        let step = if req == 0u64 { 16u64 } else { (req + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 }
+        if cursor + step > 0x1000u64 {
+            return 0u64
+        }
+        let ptr = arena_va + cursor
+        port_guest_mem.GuestMemSys.wr_u64(ctl_va + 0x08, cursor + step)
+        if zero && req > 0u64 {
+            port_guest_mem.GuestMemSys.zero(ptr, req)
+        }
+        ptr
+    }
+
+    fn realloc(_ptr: u64, _new_size: u64) -> u64 { 0u64 }
+
+    fn free(_ptr: u64) -> bool { true }
+
+    fn size(_ptr: u64) -> Option<u64> { .None }
+}
+
+/// Guest callback dispatcher for `_set_new_handler` retries and `qsort_s` comparisons.
+///
+/// Control block at `ctl_va`:
+/// - `+0x00`: allocator byte limit (raised to `0x800` when `remaining_retries` hits `0` if `relax != 0`)
+/// - `+0x10`: `new_handler` call count
+/// - `+0x18`: remaining non-zero returns from `new_handler`
+/// - `+0x20`: `relax_on_last` (`1` = bump limit on last retry, `0` = stay OOM)
+/// - `+0x28`: last `size` argument observed by `new_handler`
+/// - `+0x30`: `qsort_s` expected `context`
+/// - `+0x38`: `qsort_s` comparison call count
+priv layer LegacyTestDispatch(ctl_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        if target_va == 0x7000_0010u64 {
+            let calls = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x10) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(ctl_va + 0x10, calls)
+            port_guest_mem.GuestMemSys.wr_u64(ctl_va + 0x28, rcx)
+            let rem = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x18)
+            if rem == 0u64 {
+                return 0u64
+            }
+            let next_rem = rem - 1u64
+            port_guest_mem.GuestMemSys.wr_u64(ctl_va + 0x18, next_rem)
+            let relax = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x20)
+            if relax != 0u64 && next_rem == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(ctl_va + 0x00, 0x800u64)
+            }
+            return 1u64
+        }
+        if target_va == 0x7000_0020u64 {
+            // MSVC `qsort_s` comparator order: `compare(context, elem1, elem2)`.
+            let expected_ctx = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x30)
+            if rcx != expected_ctx {
+                return 0x7FFF_FFFFu64
+            }
+            let calls = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 0x38) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(ctl_va + 0x38, calls)
+            let a = port_guest_mem.GuestMemSys.rd_u32(rdx).cast_signed()
+            let b = port_guest_mem.GuestMemSys.rd_u32(r8).cast_signed()
+            // `context` low bit 1 requests descending sort to verify `context` drives order.
+            let diff = if (rcx & 1u64) != 0u64 { b - a } else { a - b }
+            return diff.cast_unsigned().to_u64()
+        }
+        0u64
+    }
+
+    fn is_executable_guest(_addr: u64) -> bool { true }
+}
+
+test "win32_crt operator new handler retries, new_mode, msvcrt nothrow, and bad_alloc ThrowInfo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let total = ps * 3u64
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, total, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, total) }
+
+        let ctl = page
+        let arena = page + ps
+        let scratch = page + ps * 2u64
+        let state = CrtState.default_state()?
+        defer state.destroy()
+
+        provide { ControlledAlloc(ctl, arena), LegacyTestDispatch(ctl) } {
+            // `operator new(0)` succeeds and returns non-null.
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x00, 64u64)
+            let z = crt_operator_new_throwing(mut state, 0u64)
+            let .Some(z_ptr) = z.to_rax() else {
+                assert false
+                return
+            }
+            assert z_ptr != 0u64
+
+            // `crt_new_step` returns `InvokeHandler` when a handler is set and OOM occurs.
+            let handler_va = 0x7000_0010u64
+            let _ = crt_set_new_handler(mut state, handler_va)
+            assert crt_query_new_handler(state) == handler_va
+            assert crt_new_step(state, 256u64, .Throwing) == .InvokeHandler { handler_va, size: 256u64 }
+            assert crt_new_step(state, 256u64, .MsvcrtNothrow) == .InvokeHandler { handler_va, size: 256u64 }
+            assert crt_new_step(state, 256u64, .MallocRespectMode) == .Exhausted { should_throw: false }
+
+            // `malloc` ignores `new_handler` when `new_mode == 0`.
+            let _ = crt_set_new_mode(mut state, 0)
+            assert crt_query_new_mode(state) == 0
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x10, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x18, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x20, 1u64)
+            assert crt_malloc_outcome(mut state, 256u64) == .Return64(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(ctl + 0x10) == 0u64
+
+            // `malloc` invokes `new_handler` twice and recovers when `new_mode == 1`.
+            let _ = crt_set_new_mode(mut state, 1)
+            let m_ok = crt_malloc_outcome(mut state, 256u64)
+            let .Some(m_ptr) = m_ok.to_rax() else {
+                assert false
+                return
+            }
+            assert m_ptr != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ctl + 0x10) == 2u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ctl + 0x28) == 256u64
+
+            // `operator new` (throwing) runs `new_handler` even when `new_mode == 0`, then throws `std::bad_alloc`.
+            let _ = crt_set_new_mode(mut state, 0)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x00, 64u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x10, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x18, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x20, 0u64)
+            let thrown = crt_operator_new_throwing(mut state, 512u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(ctl + 0x10) == 3u64
+            let .RaiseException(rt) = thrown else {
+                assert false
+                return
+            }
+            assert rt.param_count == 4u32
+            let obj_va = rt.param1
+            let ti_va = rt.param2
+            let img_base = rt.param3
+            assert obj_va != 0u64 && ti_va != 0u64
+            assert img_base == state.rtti_meta_base_va()
+            let what_va = port_guest_mem.GuestMemSys.rd_u64(obj_va + 8u64)
+            let owned = port_guest_mem.GuestMemSys.rd_u8(obj_va + 16u64)
+            assert owned == 0u8 || owned == 1u8
+            let what_str = win32_rt_base.read_cstr_u8(what_va, 64u64)?
+            assert what_str == "bad allocation"
+
+            // Verify ThrowInfo's first CatchableType names `.?AVbad_alloc@std@@`.
+            let cta_rva = port_guest_mem.GuestMemSys.rd_u32(ti_va + 12u64).to_u64()
+            let cta_va = img_base + cta_rva
+            assert port_guest_mem.GuestMemSys.rd_u32(cta_va) >= 2u32
+            let ct0_rva = port_guest_mem.GuestMemSys.rd_u32(cta_va + 4u64).to_u64()
+            let td0_rva = port_guest_mem.GuestMemSys.rd_u32(img_base + ct0_rva + 4u64).to_u64()
+            let td0_name = win32_rt_base.read_cstr_u8(img_base + td0_rva + 16u64, 64u64)?
+            assert td0_name == ".?AVbad_alloc@std@@"
+
+            // `msvcrt.dll` non-throwing `operator new` invokes handler and returns NULL on OOM.
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x10, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x18, 1u64)
+            assert crt_operator_new_msvcrt(mut state, 512u64) == .Return64(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(ctl + 0x10) == 2u64
+
+            // `crt_new_finish_oom(false)` returns `0` with `ENOMEM`; `true` throws.
+            assert crt_new_finish_oom(mut state, false) == .Return64(0u64)
+            assert crt_get_errno(mut state, scratch) == 0i32
+            assert port_guest_mem.GuestMemSys.rd_u32(scratch).cast_signed() == ENOMEM
+            let _ = crt_set_new_handler(mut state, 0u64)
+            assert crt_new_finish_oom(mut state, true) is .RaiseException { .. }
+
+            // Verify `EXP_OP_NEW_DBG` / `EXP_OP_DELETE_DBG` dispatch IDs via `dispatch_crt_by_id`.
+            port_guest_mem.GuestMemSys.wr_u64(ctl + 0x00, 512u64)
+            provide { CrtStdio.Buffered, CrtCallbackRunner.Unavailable, x86_eh.ChainHooks.Default } {
+                let dbg_out = dispatch_crt_by_id(mut state, EXP_OP_NEW_DBG, Win64Args { rcx: 32u64, rdx: 1u64, r8: scratch, r9: 10u64, stack_args_va: 0u64 })
+                let .Some(dbg_ptr) = dbg_out.to_rax() else {
+                    assert false
+                    return
+                }
+                assert dbg_ptr != 0u64
+                assert dispatch_crt_by_id(mut state, EXP_OP_DELETE_DBG, Win64Args { rcx: dbg_ptr, rdx: 0, r8: 0, r9: 0, stack_args_va: 0u64 }) == .Return(0u32)
+            }
+        }
+    }
+}
+
+test "win32_crt registers msvcr80..120 without clobbering win32-msvcp, plus qsort_s, locale, and file locks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, ps * 2u64) }
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+
+        // Pre-register a `win32-msvcp` symbol on `msvcr120.dll` and confirm it survives untouched.
+        let reg = win32_abi_core.DllRegistry.new()
+        let sentinel_va = 0xFFFF_5000_0000_1234u64
+        reg.register_export("msvcr120.dll", .Name("?__ExceptionPtrCreate@@YAXPEAX@Z"), .FnPtr(sentinel_va))
+        let base = 0xFFFF_4352_5400_0000u64
+        let count = register_msvcr_legacy_exports(mut reg, base, 16u64)
+        assert count > 0u64
+        assert reg.resolve_name("msvcr120.dll", "?__ExceptionPtrCreate@@YAXPEAX@Z")? == .FnPtr(sentinel_va)
+
+        for dll in MSVCR_LEGACY_DLL_NAMES {
+            assert (try reg.resolve_name(dll, "_CxxThrowException")).is_ok()
+            assert (try reg.resolve_name(dll, "__CxxFrameHandler")).is_ok()
+            assert (try reg.resolve_name(dll, "__CxxFrameHandler2")).is_ok()
+            assert (try reg.resolve_name(dll, "__CxxFrameHandler3")).is_ok()
+            assert (try reg.resolve_name(dll, "__RTCastToVoid")).is_ok()
+            assert (try reg.resolve_name(dll, "__RTDynamicCast")).is_ok()
+            assert (try reg.resolve_name(dll, "__RTtypeid")).is_ok()
+            assert (try reg.resolve_name(dll, "_IsExceptionObjectToBeDestroyed")).is_ok()
+            assert (try reg.resolve_name(dll, "_setjmp")).is_ok()
+            assert (try reg.resolve_name(dll, "_setjmpex")).is_ok()
+            assert (try reg.resolve_name(dll, "__intrinsic_setjmp")).is_ok()
+            assert (try reg.resolve_name(dll, "__intrinsic_setjmpex")).is_ok()
+            assert (try reg.resolve_name(dll, "longjmp")).is_ok()
+            assert (try reg.resolve_name(dll, "?_query_new_handler@@YAP6AH_K@ZXZ")).is_ok()
+            assert (try reg.resolve_name(dll, "?_query_new_mode@@YAHXZ")).is_ok()
+            assert (try reg.resolve_name(dll, "?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "?_set_new_mode@@YAHH@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??2@YAPEAX_K@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??_U@YAPEAX_K@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??3@YAXPEAX@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??_V@YAXPEAX@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??3@YAXPEAX_K@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??_V@YAXPEAX_K@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??2@YAPEAX_KHPEBDH@Z")).is_ok()
+            assert (try reg.resolve_name(dll, "??_U@YAPEAX_KHPEBDH@Z")).is_ok()
+            let is_vc12 = dll == "msvcr120.dll" || dll == "msvcr120_app.dll"
+            assert reg.contains_direct(dll, .Name("??3@YAXPEAXHPEBDH@Z")) == is_vc12
+            assert reg.contains_direct(dll, .Name("??_V@YAXPEAXHPEBDH@Z")) == is_vc12
+            assert (try reg.resolve_name(dll, "qsort_s")).is_ok()
+            assert (try reg.resolve_name(dll, "_create_locale")).is_ok()
+            assert (try reg.resolve_name(dll, "_free_locale")).is_ok()
+            assert (try reg.resolve_name(dll, "_get_current_locale")).is_ok()
+        }
+
+        // Legacy data exports (including `_fmode`) and `msvcrt` non-throwing new rebind.
+        assert CRT_DATA_EXPORT_NAMES.len() == 20u64
+        assert crt_legacy_data_exports(state).len() == 44u64
+        assert register_msvcr_legacy_data_exports(mut reg, state) == 44u64
+        assert (try reg.resolve_name("msvcr120.dll", "_fmode")).is_ok()
+        assert register_msvcrt_nothrow_new_exports(mut reg, base, 16u64) == 4u64
+        assert reg.resolve_name("msvcrt.dll", "??2@YAPEAX_K@Z")? == .FnPtr(base + EXP_MSVCRT_OP_NEW_NOTHROW.to_u64() * 16u64)
+
+        // `qsort_s` with MSVC context-first comparator (descending via `ctx & 1 == 1`).
+        let ctl = page
+        let arr = page + 0x100u64
+        let ctx_val = 0xABCD_0001u64
+        port_guest_mem.GuestMemSys.wr_u64(ctl + 0x30, ctx_val)
+        port_guest_mem.GuestMemSys.wr_u64(ctl + 0x38, 0u64)
+        let init: [i32; 5] = [3, -1, 10, 0, 5]
+        for i in 0u64..5u64 {
+            t_wr_i32(arr + i * 4u64, init[i])
+        }
+        provide { LegacyTestDispatch(ctl) } {
+            crt_qsort_s(mut state, arr, 5u64, 4u64, 0x7000_0020u64, ctx_val)
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(ctl + 0x38) > 0u64
+        let want: [i32; 5] = [10, 5, 3, 0, -1]
+        for i in 0u64..5u64 {
+            assert port_guest_mem.GuestMemSys.rd_u32(arr + i * 4u64).cast_signed() == want[i]
+        }
+
+        // `setlocale` accepts all 10 normalized locale names and rejects unsupported `"fr-FR"`.
+        let loc_va = page + 0x200u64
+        let accepted: [str; 10] = [
+            ""
+            "C"
+            "POSIX"
+            "C.UTF-8"
+            "C.UTF8"
+            ".UTF8"
+            ".UTF-8"
+            "en-US"
+            "en_US.UTF-8"
+            "English_United States.1252"
+        ]
+        for loc in accepted {
+            t_wr_cstr(loc_va, loc)
+            let ret = crt_setlocale(mut state, CRT_LC_ALL, loc_va)
+            assert ret != 0u64
+            assert win32_rt_base.read_cstr_u8(ret, 16u64)? == "C"
+        }
+        t_wr_cstr(loc_va, "fr-FR")
+        assert crt_setlocale(mut state, CRT_LC_ALL, loc_va) == 0u64
+
+        // `_create_locale`, `_get_current_locale`, `_free_locale` (with slot recycling).
+        t_wr_cstr(loc_va, "en_US.UTF-8")
+        let l1 = crt_create_locale(mut state, CRT_LC_ALL, loc_va)
+        assert l1 != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(l1 + 0u64) != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(l1 + 8u64) != 0u64
+        assert state.live_locale_count() == 1u64
+        let l2 = crt_get_current_locale(mut state)
+        assert l2 != 0u64 && l2 != l1
+        assert state.live_locale_count() == 2u64
+        crt_free_locale(mut state, l1)
+        assert state.live_locale_count() == 1u64
+        let l3 = crt_create_locale(mut state, CRT_LC_ALL, loc_va)
+        assert l3 == l1
+        crt_free_locale(mut state, l2)
+        crt_free_locale(mut state, l3)
+        assert state.live_locale_count() == 0u64
+
+        // Per-`FILE*` recursive lock count on dynamic handle.
+        let dyn_f = page + 0x300u64
+        assert state.file_lock_depth(dyn_f) == 0u32
+        crt_lock_file(mut state, dyn_f)
+        crt_lock_file(mut state, dyn_f)
+        assert state.file_lock_depth(dyn_f) == 2u32
+        crt_unlock_file(mut state, dyn_f)
+        assert state.file_lock_depth(dyn_f) == 1u32
+        crt_unlock_file(mut state, dyn_f)
+        assert state.file_lock_depth(dyn_f) == 0u32
+        crt_lock_file(mut state, dyn_f)
+        crt_release_file_lock(mut state, dyn_f)
+        assert state.file_lock_depth(dyn_f) == 0u32
+    }
+}

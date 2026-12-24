@@ -211,8 +211,9 @@ pub fn crt_fflush(
     }
 }
 
-/// MSVC / UCRT `_lock_file(stream)`. Tracks recursive lock depth per sentinel
-/// stream inside `CrtState` (sets `EINVAL` on null, `EBADF` on unknown `FILE*`).
+/// MSVC / UCRT `_lock_file(stream)`. Tracks recursive lock depth per `FILE*`
+/// for both sentinel streams (`stdin`/`stdout`/`stderr`) and dynamically opened
+/// `FILE*` handles inside `CrtState` (sets `EINVAL` on null or destroyed state).
 /// Callers remain serialized by `CrtState`'s outer lock; cross-thread blocking
 /// is not performed while holding `CrtState`.
 pub fn crt_lock_file(
@@ -223,18 +224,21 @@ pub fn crt_lock_file(
         let _ = crt_set_errno(mut state, EINVAL)
         return
     }
-    let .Some(sid) = resolve_stream_id(state, stream_va) else {
-        let _ = crt_set_errno(mut state, EBADF)
+    if resolve_stream_id(state, stream_va) is .Some(sid) {
+        let idx = sid.to_u64()
+        if state.stream_locks[idx] < std.u32.MAX {
+            state.stream_locks[idx] += 1u32
+        }
         return
     }
-    let idx = sid.to_u64()
-    if state.stream_locks[idx] < std.u32.MAX {
-        state.stream_locks[idx] += 1u32
-    }
+    let cur = state.dynamic_file_locks.lookup(stream_va) ?? 0u32
+    let next = if cur < std.u32.MAX { cur + 1u32 } else { std.u32.MAX }
+    state.dynamic_file_locks.insert(stream_va, next)
 }
 
 /// MSVC / UCRT `_unlock_file(stream)`. Decrements the recursive lock depth for
-/// a sentinel stream (sets `EINVAL` on null or underflow, `EBADF` on unknown `FILE*`).
+/// a sentinel or dynamically opened `FILE*` stream (sets `EINVAL` on null,
+/// destroyed state, or underflow; removes dynamic entries once depth reaches `0`).
 pub fn crt_unlock_file(
     mut state: CrtState,
     stream_va: u64,
@@ -243,16 +247,31 @@ pub fn crt_unlock_file(
         let _ = crt_set_errno(mut state, EINVAL)
         return
     }
-    let .Some(sid) = resolve_stream_id(state, stream_va) else {
-        let _ = crt_set_errno(mut state, EBADF)
+    if resolve_stream_id(state, stream_va) is .Some(sid) {
+        let idx = sid.to_u64()
+        if state.stream_locks[idx] == 0u32 {
+            let _ = crt_set_errno(mut state, EINVAL)
+            return
+        }
+        state.stream_locks[idx] -= 1u32
         return
     }
-    let idx = sid.to_u64()
-    if state.stream_locks[idx] == 0u32 {
+    let cur = state.dynamic_file_locks.lookup(stream_va) ?? 0u32
+    if cur == 0u32 {
         let _ = crt_set_errno(mut state, EINVAL)
         return
     }
-    state.stream_locks[idx] -= 1u32
+    if cur == 1u32 {
+        let _ = state.dynamic_file_locks.remove(stream_va)
+    } else {
+        state.dynamic_file_locks.insert(stream_va, cur - 1u32)
+    }
+}
+
+/// Drop any tracked recursive lock entry for a closed dynamic `FILE*` stream.
+pub fn crt_release_file_lock(mut state: CrtState, stream_va: u64) {
+    if state.destroyed || stream_va == 0 { return }
+    let _ = state.dynamic_file_locks.remove(stream_va)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,275 @@
+/// Unit tests covering `win32_eos` (60/60 `eossdk-win64-shipping.dll` exports,
+/// lifecycle, tagged handles, sub-interfaces, notifications, `EOS_EResult_ToString`,
+/// `EOS_EpicAccountId`/`EOS_ProductUserId`, offline honest errors, and teardown).
+namespace win32_eos
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (va, len)
+}
+
+priv fn write_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = text
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(va, 256u64)?
+}
+
+priv fn as_i32(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+test "win32_eos catalog registers all 60 unique exports and rejects invalid ranges" {
+    assert EOS_EXPORT_COUNT == 60u64
+    assert EXPORT_COUNT == 60u64
+    assert DISPATCH_BASE == 0xFFFF_454F_5300_0000u64
+    assert DISPATCH_END == DISPATCH_BASE + 60u64 * 16u64
+    assert eos_version() == "1.16.4"
+    assert eos_eresult_is_operation_complete(EOS_SUCCESS)
+    assert eos_eresult_is_operation_complete(EOS_NO_CONNECTION)
+    assert !eos_eresult_is_operation_complete(EOS_OPERATION_WILL_RETRY)
+
+    let seen: Set<str> = Set.new()
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 60u64
+
+    for i in 0u64..EOS_EXPORT_COUNT {
+        let name = EOS_EXPORT_NAMES[i]
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i.to_u32())
+        assert export_name_by_id(i.to_u32()) == .Some(name.clone())
+        let .Some(va) = export_va_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(va) == .Some(i.to_u32())
+        assert reg.resolve_name(DLL_NAME, name)? == .FnPtr(va)
+    }
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_by_name("EOS_DoesNotExist").is_none()
+    assert export_name_by_id(60u32).is_none()
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+}
+
+test "win32_eos lifecycle, platform, 9 distinct sub-interfaces, logging, and to_string" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let st = EosState.new()
+        defer st.destroy()
+        assert !st.is_initialized()
+        assert !st.is_destroyed()
+
+        // Shutdown & create fail before init.
+        assert eos_shutdown(mut st) == EOS_NOT_CONFIGURED
+        assert eos_initialize(mut st, 0u64) == EOS_INVALID_PARAMETERS
+
+        // Unaligned options struct with invalid then valid ApiVersion.
+        let opts = page + 3u64
+        port_guest_mem.GuestMemSys.wr_u32(opts, 0u32)
+        assert eos_initialize(mut st, opts) == EOS_INCOMPATIBLE_VERSION
+        port_guest_mem.GuestMemSys.wr_u32(opts, 4u32)
+        assert eos_platform_create(mut st, opts) == 0u64
+
+        let init_r = dispatch_by_name(mut st, "EOS_Initialize", opts, 0, 0, 0, 0) ?? 99u64
+        assert as_i32(init_r) == EOS_SUCCESS
+        assert st.is_initialized()
+        assert eos_initialize(mut st, opts) == EOS_ALREADY_CONFIGURED
+
+        // Logging configuration.
+        let log_cb_r = dispatch_by_name(mut st, "EOS_Logging_SetCallback", 0x1234_5678u64, 0, 0, 0, 0) ?? 99u64
+        assert as_i32(log_cb_r) == EOS_SUCCESS
+        assert st.log_callback_va() == 0x1234_5678u64
+        let log_lvl_r = dispatch_by_name(mut st, "EOS_Logging_SetLogLevel", 0, 500, 0, 0, 0) ?? 99u64
+        assert as_i32(log_lvl_r) == EOS_SUCCESS
+        assert st.log_level() == 500i32
+
+        // EOS_EResult_ToString interned on guest RW scratch.
+        let s_ok = dispatch_by_name(mut st, "EOS_EResult_ToString", EOS_SUCCESS.to_u64(), 0, 0, 0, 0) ?? 0u64
+        let s_ok2 = dispatch_by_name(mut st, "EOS_EResult_ToString", EOS_SUCCESS.to_u64(), 0, 0, 0, 0) ?? 0u64
+        assert s_ok != 0u64 && s_ok == s_ok2
+        assert read_cstr(s_ok)? == "EOS_Success"
+        let s_nc = eos_eresult_to_string(mut st, EOS_NO_CONNECTION)
+        assert read_cstr(s_nc)? == "EOS_NoConnection"
+        let s_unk = eos_eresult_to_string(mut st, 9999i32)
+        assert read_cstr(s_unk)? == "EOS_Unknown"
+
+        // Platform creation, tick, check-for-launcher, and 9 distinct sub-interfaces.
+        let plat = dispatch_by_name(mut st, "EOS_Platform_Create", opts, 0, 0, 0, 0) ?? 0u64
+        assert is_tagged_eos_handle(plat)
+        assert (plat & EOS_HANDLE_TAG_MASK) == EOS_HANDLE_TAG
+        assert eos_handle_kind(plat) == .Some(EOS_KIND_PLATFORM)
+        assert st.platform_count() == 1u64
+
+        let _ = dispatch_by_name(mut st, "EOS_Platform_Tick", plat, 0, 0, 0, 0)
+        assert st.tick_count() == 1u64
+        let _ = dispatch_by_name(mut st, "EOS_Platform_Tick", 0xDEADu64, 0, 0, 0, 0)
+        assert st.tick_count() == 1u64
+
+        let chk = dispatch_by_name(mut st, "EOS_Platform_CheckForLauncherAndRestart", plat, 0, 0, 0, 0) ?? 0u64
+        assert as_i32(chk) == EOS_NO_CHANGE
+        assert eos_platform_check_for_launcher_and_restart(st, 0xDEADu64) == EOS_INVALID_PARAMETERS
+
+        let getters: [str; 9] = [
+            "EOS_Platform_GetAchievementsInterface"
+            "EOS_Platform_GetAuthInterface"
+            "EOS_Platform_GetConnectInterface"
+            "EOS_Platform_GetEcomInterface"
+            "EOS_Platform_GetFriendsInterface"
+            "EOS_Platform_GetLeaderboardsInterface"
+            "EOS_Platform_GetLobbyInterface"
+            "EOS_Platform_GetStatsInterface"
+            "EOS_Platform_GetUserInfoInterface"
+        ]
+        let handles: Set<u64> = Set.new()
+        let _ = handles.insert(plat)
+        for g in getters {
+            let h = dispatch_by_name(mut st, g, plat, 0, 0, 0, 0) ?? 0u64
+            assert is_tagged_eos_handle(h)
+            assert handles.insert(h)
+            assert (dispatch_by_name(mut st, g, 0xBADu64, 0, 0, 0, 0) ?? 1u64) == 0u64
+        }
+        assert handles.len() == 10u64
+
+        // Notifications, offline copies, getters, and async rejections.
+        let auth = dispatch_by_name(mut st, "EOS_Platform_GetAuthInterface", plat, 0, 0, 0, 0) ?? 0u64
+        let ach = dispatch_by_name(mut st, "EOS_Platform_GetAchievementsInterface", plat, 0, 0, 0, 0) ?? 0u64
+        let conn = dispatch_by_name(mut st, "EOS_Platform_GetConnectInterface", plat, 0, 0, 0, 0) ?? 0u64
+
+        let nid1 = dispatch_by_name(mut st, "EOS_Auth_AddNotifyLoginStatusChanged", auth, opts, 0, 0x9000u64, 0) ?? 0u64
+        let nid2 = dispatch_by_name(mut st, "EOS_Achievements_AddNotifyAchievementsUnlockedV2", ach, opts, 0, 0x9000u64, 0) ?? 0u64
+        let nid3 = dispatch_by_name(mut st, "EOS_Connect_AddNotifyAuthExpiration", conn, opts, 0, 0x9000u64, 0) ?? 0u64
+        assert nid1 != 0u64 && nid2 != nid1 && nid3 != nid2
+        assert st.notification_count() == 3u64
+        // Wrong interface kind cannot remove another notification.
+        let _ = dispatch_by_name(mut st, "EOS_Auth_RemoveNotifyLoginStatusChanged", auth, nid2, 0, 0, 0)
+        assert st.notification_count() == 3u64
+        let _ = dispatch_by_name(mut st, "EOS_Auth_RemoveNotifyLoginStatusChanged", auth, nid1, 0, 0, 0)
+        assert st.notification_count() == 2u64
+
+        // Auth_CopyUserAuthToken takes OutUserAuthToken in r9 (4th arg).
+        let out_va = page + 0x105u64
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
+        let copy_tok = dispatch_by_name(mut st, "EOS_Auth_CopyUserAuthToken", auth, opts, 0u64, out_va, 0) ?? 0u64
+        assert as_i32(copy_tok) == EOS_NOT_FOUND
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // Achievements copy takes OutDefinition in r8 (3rd arg).
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
+        let copy_ach = dispatch_by_name(mut st, "EOS_Achievements_CopyAchievementDefinitionV2ByIndex", ach, opts, out_va, 0, 0) ?? 0u64
+        assert as_i32(copy_ach) == EOS_NOT_FOUND
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        assert (dispatch_by_name(mut st, "EOS_Auth_GetLoggedInAccountsCount", auth, 0, 0, 0, 0) ?? 9u64) == 0u64
+        assert (dispatch_by_name(mut st, "EOS_Auth_GetLoginStatus", auth, 0, 0, 0, 0) ?? 9u64) == 0u64
+
+        // Async online call records EOS_NoConnection (and EOS_NotConfigured on bad handle).
+        let login_r = dispatch_by_name(mut st, "EOS_Auth_Login", auth, opts, 0, 0, 0) ?? 0u64
+        assert as_i32(login_r) == EOS_NO_CONNECTION
+        assert st.rejected_async_count() == 1u64
+        assert st.last_async_result() == EOS_NO_CONNECTION
+        let bad_r = dispatch_by_name(mut st, "EOS_Auth_Login", 0xBADu64, opts, 0, 0, 0) ?? 0u64
+        assert as_i32(bad_r) == EOS_NOT_CONFIGURED
+
+        // Release platform and shutdown.
+        let _ = dispatch_by_name(mut st, "EOS_Platform_Release", plat, 0, 0, 0, 0)
+        assert st.platform_count() == 0u64
+        assert as_i32(dispatch_by_name(mut st, "EOS_Auth_Login", auth, opts, 0, 0, 0) ?? 0u64) == EOS_NOT_CONFIGURED
+
+        let sd = dispatch_by_name(mut st, "EOS_Shutdown", 0, 0, 0, 0, 0) ?? 99u64
+        assert as_i32(sd) == EOS_SUCCESS
+        assert !st.is_initialized()
+        assert st.notification_count() == 0u64
+
+        // Idempotent destroy.
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert eos_initialize(mut st, opts) == EOS_INVALID_STATE
+    }
+}
+
+test "win32_eos EpicAccountId and ProductUserId round-trip, normalization, and isolation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let st = EosState.new()
+        defer st.destroy()
+
+        let upper_va = page + 1u64
+        let lower_va = page + 0x41u64
+        let bad_va = page + 0x81u64
+        let long_va = page + 0xC1u64
+        let empty_va = page + 0x101u64
+        let out_va = page + 0x141u64
+        let len_va = page + 0x181u64
+
+        write_cstr(upper_va, "0123456789ABCDEFabcdef0011223344")
+        write_cstr(lower_va, "0123456789abcdefabcdef0011223344")
+        write_cstr(bad_va, "not-hex!")
+        write_cstr(long_va, "0123456789abcdef0123456789abcdef0")
+        write_cstr(empty_va, "")
+
+        let e1 = dispatch_by_name(mut st, "EOS_EpicAccountId_FromString", upper_va, 0, 0, 0, 0) ?? 0u64
+        let e2 = dispatch_by_name(mut st, "EOS_EpicAccountId_FromString", lower_va, 0, 0, 0, 0) ?? 0u64
+        let p1 = dispatch_by_name(mut st, "EOS_ProductUserId_FromString", upper_va, 0, 0, 0, 0) ?? 0u64
+        assert e1 != 0u64 && e1 == e2
+        assert p1 != 0u64 && p1 != e1
+        assert eos_epic_account_id_is_valid(st, e1) == EOS_TRUE
+        assert eos_epic_account_id_is_valid(st, p1) == EOS_FALSE
+        assert eos_product_user_id_is_valid(st, p1) == EOS_TRUE
+        assert eos_product_user_id_is_valid(st, e1) == EOS_FALSE
+
+        // Invalid strings rejected.
+        assert eos_epic_account_id_from_string(mut st, 0u64) == 0u64
+        assert eos_epic_account_id_from_string(mut st, empty_va) == 0u64
+        assert eos_epic_account_id_from_string(mut st, bad_va) == 0u64
+        assert eos_product_user_id_from_string(mut st, long_va) == 0u64
+
+        // Buffer too small writes required length (33) and returns EOS_LimitExceeded.
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 16u32)
+        assert eos_epic_account_id_to_string(st, e1, out_va, len_va) == EOS_LIMIT_EXCEEDED
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 33u32
+
+        // Exact buffer succeeds and returns lowercase normalized hex.
+        assert eos_epic_account_id_to_string(st, e1, out_va, len_va) == EOS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 33u32
+        assert read_cstr(out_va)? == "0123456789abcdefabcdef0011223344"
+
+        // ProductUserId round-trip and dispatch_va check.
+        let .Some(to_str_id) = export_id_by_name("EOS_ProductUserId_ToString") else {
+            assert false
+            return
+        }
+        let .Some(to_str_va) = export_va_by_id(to_str_id) else {
+            assert false
+            return
+        }
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64u32)
+        let r = dispatch_va(mut st, to_str_va, p1, out_va, len_va, 0, 0) ?? 99u64
+        assert as_i32(r) == EOS_SUCCESS
+        assert read_cstr(out_va)? == "0123456789abcdefabcdef0011223344"
+
+        // Cross-type ToString fails cleanly.
+        assert eos_epic_account_id_to_string(st, p1, out_va, len_va) == EOS_INVALID_PARAMETERS
+        assert eos_product_user_id_to_string(st, e1, out_va, len_va) == EOS_INVALID_PARAMETERS
+    }
+}

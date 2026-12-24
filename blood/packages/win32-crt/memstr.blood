@@ -834,6 +834,110 @@ pub fn crt_qsort(
     }
 }
 
+priv fn call_cmp_ctx_i32(
+    cmp_fn: u64,
+    context: u64,
+    a: u64,
+    b: u64,
+) -> Option<i32> needs { x86_eh.GuestDispatch } {
+    let .Ok(raw) = try x86_eh.GuestDispatch.call_guest4(cmp_fn, context, a, b, 0) else {
+        return .None
+    }
+    .Some((raw & 0xFFFF_FFFFu64).to_u32().cast_signed())
+}
+
+priv fn sift_down_s(
+    base: u64,
+    size: u64,
+    start: u64,
+    end: u64,
+    cmp_fn: u64,
+    context: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let root = start
+    while root * 2 + 1 <= end {
+        let left = root * 2 + 1
+        let swap_idx = root
+        let .Some(c_left) = call_cmp_ctx_i32(
+            cmp_fn,
+            context,
+            base + swap_idx * size,
+            base + left * size,
+        ) else {
+            return false
+        }
+        if c_left < 0 {
+            swap_idx = left
+        }
+        let right = left + 1
+        if right <= end {
+            let .Some(c_right) = call_cmp_ctx_i32(
+                cmp_fn,
+                context,
+                base + swap_idx * size,
+                base + right * size,
+            ) else {
+                return false
+            }
+            if c_right < 0 {
+                swap_idx = right
+            }
+        }
+        if swap_idx == root {
+            return true
+        }
+        swap_guest_elems(base + root * size, base + swap_idx * size, size)
+        root = swap_idx
+    }
+    true
+}
+
+/// MSVC / UCRT `qsort_s(base, num, size, compare, context)` where the guest
+/// comparator follows the Microsoft CRT convention
+/// `int (*compare)(void *context, const void *elem1, const void *elem2)`.
+/// Implemented as an O(n log n) in-place iterative heapsort (zero recursion).
+pub fn crt_qsort_s(
+    mut state: CrtState,
+    base: u64,
+    num: u64,
+    size: u64,
+    cmp_fn: u64,
+    context: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if num == 0 { return }
+    if base == 0 || size == 0 || cmp_fn == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    if checked_add64(base, total).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    if num <= 1 { return }
+
+    let start = num / 2
+    while start > 0 {
+        start -= 1
+        if !sift_down_s(base, size, start, num - 1, cmp_fn, context) {
+            let _ = crt_set_errno(mut state, ENOSYS)
+            return
+        }
+    }
+    let end = num - 1
+    while end > 0 {
+        swap_guest_elems(base, base + end * size, size)
+        end -= 1
+        if !sift_down_s(base, size, 0, end, cmp_fn, context) {
+            let _ = crt_set_errno(mut state, ENOSYS)
+            return
+        }
+    }
+}
+
 /// C11 `bsearch(key, base, num, size, cmp)`.
 /// Passes `key` as the first comparator argument and the candidate element as
 /// the second. Returns `0` (`NULL`) if not found or if `CrtCallbackRunner` fails.

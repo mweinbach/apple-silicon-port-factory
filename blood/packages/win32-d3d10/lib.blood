@@ -1,0 +1,655 @@
+/// Clean-room MIT/Apache-2.0 `d3d10.dll` / `d3d10_1.dll` / `d3d10core.dll`
+/// state, sealed `ID3D10Blob` COM vtable & profile-string page, generational
+/// `ID3D10Blob` object table, `D3d10DeviceHook` service, and unaligned-safe
+/// guest-memory helpers.
+///
+/// All layouts, IIDs, constants, and `HRESULT` codes follow the public Windows
+/// SDK Direct3D 10 specifications (`<d3d10.h>`, `<d3d10_1.h>`, `<d3d10effect.h>`,
+/// `<d3d10shader.h>`, `<d3dcommon.h>`).
+///
+/// # W^X and lifetime invariants
+/// - The 5-slot `ID3D10Blob` vtable and static profile C strings (`"vs_4_0"`,
+///   `"gs_4_0"`, `"ps_4_0"`) live on a single anonymous `port_guest_mem` page
+///   allocated `PROT_RW` and sealed `PROT_READ` via `vm_protect`.
+/// - Dynamic `ID3D10Blob` headers (`lpVtbl`, `tag`) and payloads live in an
+///   owned `win32_rt_base.GuestHeap` (`PROT_RW`).
+/// - `D3d10State.destroy()` is idempotent and releases the heap and vtable page.
+namespace win32_d3d10
+
+/// Package ABI contract version for `win32_d3d10`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module names registered into `DllRegistry`.
+pub const D3D10_DLL: str = "d3d10.dll"
+pub const D3D10_1_DLL: str = "d3d10_1.dll"
+pub const D3D10CORE_DLL: str = "d3d10core.dll"
+
+/// Default tagged `FnPtr` dispatch base (`"D10"` in bits `47..24`, inside
+/// `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`, unique top 40 bits).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4431_3000_0000
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Starting token index for `ID3D10Blob` vtable methods (`0..5`).
+pub const COM_BLOB_BASE_INDEX: u64 = 0x100
+/// Exact `<d3dcommon.h>` vtable slot count for `ID3D10Blob : IUnknown`.
+pub const BLOB_VTABLE_SLOTS: u64 = 5
+/// Exclusive upper bound token index across all exports and COM method slots.
+pub const COM_DISPATCH_END_INDEX: u64 = COM_BLOB_BASE_INDEX + BLOB_VTABLE_SLOTS
+/// Exclusive upper bound of the default synthetic dispatch band (`0xFFFF_4431_3000_1050`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (COM_DISPATCH_END_INDEX * DISPATCH_STRIDE)
+
+/// `D3D10_SDK_VERSION` (`29`) returned by `D3D10GetVersion`.
+pub const D3D10_SDK_VERSION: u32 = 29
+
+/// Default `D3D_FEATURE_LEVEL_10_0` (`0xA000`) passed to `D3d10DeviceHook` for `D3D10CreateDevice*`.
+pub const D3D_FEATURE_LEVEL_10_0: u32 = 0xA000
+
+/// Exact byte size of `D3D10_STATE_BLOCK_MASK` (`<d3d10effect.h>`).
+pub const D3D10_STATE_BLOCK_MASK_SIZE: u64 = 76
+
+/// Upper bound on a single `ID3D10Blob` or shader bytecode buffer (256 MiB).
+pub const MAX_BLOB_BYTES: u64 = 268_435_456
+/// Size of a guest-visible COM object header (`lpVtbl: u64`, `tag: u64`).
+pub const COM_HEADER_SIZE: u64 = 16
+
+priv const VTABLE_OFF_BLOB: u64 = 0x000
+priv const PROFILE_OFF_VS: u64 = 0x040
+priv const PROFILE_OFF_GS: u64 = 0x050
+priv const PROFILE_OFF_PS: u64 = 0x060
+priv const STATIC_PAGE_MIN_BYTES: u64 = 0x100
+priv const MAX_COM_SLOTS: u64 = 0x00FF_FFFF
+
+/// `ID3D10Blob` vtable slot indices (`<d3dcommon.h>`).
+pub const BLOB_SLOT_QUERY_INTERFACE: u64 = 0
+pub const BLOB_SLOT_ADD_REF: u64 = 1
+pub const BLOB_SLOT_RELEASE: u64 = 2
+pub const BLOB_SLOT_GET_BUFFER_POINTER: u64 = 3
+pub const BLOB_SLOT_GET_BUFFER_SIZE: u64 = 4
+
+// ---------------------------------------------------------------------------
+// `HRESULT` and `BOOL` constants (`<winerror.h>` / `<d3d10.h>`)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+/// `D3DERR_INVALIDCALL` (`0x8876_086C`).
+pub const D3DERR_INVALIDCALL: i32 = -0x7789_F794
+pub const FALSE: i32 = win32_abi_core.FALSE
+pub const TRUE: i32 = win32_abi_core.TRUE
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUnknown: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000, data2: 0x0000, data3: 0x0000
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `IID_ID3D10Blob` (`{8BA5FB08-5195-40E2-AC58-0D989C3A0102}`).
+pub const IID_ID3D10Blob: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8BA5_FB08, data2: 0x5195, data3: 0x40E2
+    data4: [0xAC, 0x58, 0x0D, 0x98, 0x9C, 0x3A, 0x01, 0x02]
+}
+
+/// Errors returned when constructing `D3d10State`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Optional additive backend hook for `D3D10CreateDevice*` and `D3D10CoreCreateDevice`.
+///
+/// Defaults to `D3d10DeviceHook.Unsupported`, returning honest `E_NOTIMPL` so
+/// callers never receive a fabricated or broken device pointer.
+pub service D3d10DeviceHook default D3d10DeviceHook.Unsupported {
+    fn create_device(
+        adapter_va: u64,
+        driver_type: u32,
+        software: u64,
+        flags: u32,
+        feature_level: u32,
+        sdk_version: u32,
+        is_d3d10_1: bool,
+    ) -> Result<u64, i32>
+
+    fn create_device_and_swap_chain(
+        adapter_va: u64,
+        driver_type: u32,
+        software: u64,
+        flags: u32,
+        feature_level: u32,
+        sdk_version: u32,
+        swap_chain_desc_va: u64,
+        is_d3d10_1: bool,
+    ) -> Result<(u64, u64), i32>
+
+    fn core_create_device(
+        factory_va: u64,
+        adapter_va: u64,
+        flags: u32,
+        feature_level: u32,
+    ) -> Result<u64, i32>
+}
+
+/// Default fail-closed `D3d10DeviceHook` returning `E_NOTIMPL`.
+pub layer D3d10DeviceHook.Unsupported: D3d10DeviceHook {
+    fn create_device(
+        _adapter_va: u64,
+        _driver_type: u32,
+        _software: u64,
+        _flags: u32,
+        _feature_level: u32,
+        _sdk_version: u32,
+        _is_d3d10_1: bool,
+    ) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+
+    fn create_device_and_swap_chain(
+        _adapter_va: u64,
+        _driver_type: u32,
+        _software: u64,
+        _flags: u32,
+        _feature_level: u32,
+        _sdk_version: u32,
+        _swap_chain_desc_va: u64,
+        _is_d3d10_1: bool,
+    ) -> Result<(u64, u64), i32> {
+        .Err(E_NOTIMPL)
+    }
+
+    fn core_create_device(
+        _factory_va: u64,
+        _adapter_va: u64,
+        _flags: u32,
+        _feature_level: u32,
+    ) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+}
+
+/// Compute the `ID3D10Blob` vtable dispatch token for `(base, stride, slot)`.
+pub fn blob_method_token(base: u64, stride: u64, slot: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || slot >= BLOB_VTABLE_SLOTS {
+        return .None
+    }
+    let .Some(off) = checked_mul64(COM_BLOB_BASE_INDEX + slot, stride) else { return .None }
+    checked_add64(base, off)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` into an `ID3D10Blob` slot (`0..5`).
+pub fn decode_blob_method_va(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= COM_BLOB_BASE_INDEX && idx < COM_BLOB_BASE_INDEX + BLOB_VTABLE_SLOTS {
+        return .Some(idx - COM_BLOB_BASE_INDEX)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct BlobObj {
+    header_va: u64
+    payload_va: u64
+    size: u64
+    refcount: u32
+}
+
+@derive(Copy)
+priv struct BlobSlot {
+    generation: u32
+    entry: Option<BlobObj>
+}
+
+@derive(Copy, Eq)
+priv struct BlobRef {
+    slot: u32
+    generation: u32
+}
+
+/// Owned, global-free Direct3D 10 shim state for one guest process instance.
+///
+/// Always dispose with `D3d10State.destroy()` (idempotent) to release the
+/// static vtable/profile-string page and owned `GuestHeap`.
+pub struct D3d10State {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv static_page_sealed: bool
+    priv heap: win32_rt_base.GuestHeap
+    priv blobs: Vec<BlobSlot>
+    priv free_blobs: Vec<u32>
+    priv objects: Map<u64, BlobRef>
+    priv live_blobs: u64
+    priv destroyed: bool
+}
+
+/// Create a `D3d10State` using the default `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn D3d10State.new() -> D3d10State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    D3d10State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Create a `D3d10State` whose `ID3D10Blob` vtable embeds tokens rooted at
+/// `(dispatch_base, dispatch_stride)`.
+pub fn D3d10State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> D3d10State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 {
+        fail .NullDispatchBase
+    }
+    if dispatch_stride == 0u64 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(COM_DISPATCH_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for slot in 0u64..BLOB_VTABLE_SLOTS {
+            let token = dispatch_base + (COM_BLOB_BASE_INDEX + slot) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + VTABLE_OFF_BLOB + slot * 8u64, token)?
+        }
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = write_guest_cstr(page_va + PROFILE_OFF_VS, "vs_4_0")
+    let _ = write_guest_cstr(page_va + PROFILE_OFF_GS, "gs_4_0")
+    let _ = write_guest_cstr(page_va + PROFILE_OFF_PS, "ps_4_0")
+
+    let sealed = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    D3d10State {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        static_page_sealed: sealed
+        heap: move heap
+        blobs: Vec.new()
+        free_blobs: Vec.new()
+        objects: Map.new()
+        live_blobs: 0u64
+        destroyed: false
+    }
+}
+
+/// Return the configured dispatch base VA.
+pub fn D3d10State.dispatch_base(state: D3d10State) -> u64 {
+    state.dispatch_base
+}
+
+/// Return the configured dispatch token stride in bytes.
+pub fn D3d10State.dispatch_stride(state: D3d10State) -> u64 {
+    state.dispatch_stride
+}
+
+/// Return the guest VA of the `ID3D10Blob` vtable (`0` after `destroy()`).
+pub fn D3d10State.blob_vtable_va(state: D3d10State) -> u64 {
+    if state.destroyed { 0u64 } else { state.static_page_va + VTABLE_OFF_BLOB }
+}
+
+/// Return `true` iff the static vtable/profile-string page is sealed `PROT_READ`.
+pub fn D3d10State.is_vtable_sealed(state: D3d10State) -> bool {
+    !state.destroyed && state.static_page_sealed
+}
+
+/// Return the number of currently live `ID3D10Blob` instances.
+pub fn D3d10State.live_blob_count(state: D3d10State) -> u64 {
+    state.live_blobs
+}
+
+/// Return `true` after `D3d10State.destroy()` has run.
+pub fn D3d10State.is_destroyed(state: D3d10State) -> bool {
+    state.destroyed
+}
+
+/// Unmap the static page and owned `GuestHeap` and drop all live blobs. Idempotent.
+pub fn D3d10State.destroy(mut state: D3d10State) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.objects.clear()
+    state.blobs.clear()
+    state.free_blobs.clear()
+    state.live_blobs = 0u64
+    let _ = (try state.heap.destroy()).is_ok()
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+    }
+    state.static_page_va = 0u64
+    state.static_page_len = 0u64
+    state.static_page_sealed = false
+}
+
+priv fn profile_va(state: D3d10State, off: u64) -> u64 {
+    if state.destroyed || state.static_page_va == 0u64 { 0u64 } else { state.static_page_va + off }
+}
+
+// ---------------------------------------------------------------------------
+// `ID3D10Blob` allocation and COM methods
+// ---------------------------------------------------------------------------
+
+priv fn encode_blob_tag(slot_idx: u32, generation: u32) -> u64 {
+    (generation.to_u64() << 32) | (0x01u64 << 24) | (slot_idx.to_u64() & 0x00FF_FFFFu64)
+}
+
+priv fn alloc_blob_slot(mut state: D3d10State) -> Option<(u32, u32)> {
+    if state.free_blobs.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.blobs.replace(idx, BlobSlot { generation: 0u32, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.blobs.replace(idx, BlobSlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.blobs.len()
+    if idx >= MAX_COM_SLOTS {
+        return .None
+    }
+    state.blobs.push(BlobSlot { generation: 0u32, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_blob_slot(mut state: D3d10State, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.blobs.len() {
+        return
+    }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1u32 } else { std.u32.MAX }
+    let _ = (try state.blobs.replace(idx, BlobSlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse {
+        state.free_blobs.push(slot_idx)
+    }
+}
+
+priv fn create_blob_zeroed(
+    mut state: D3d10State,
+    size: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .Err(E_FAIL)
+    }
+    if size > MAX_BLOB_BYTES {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some((slot_idx, gen)) = alloc_blob_slot(mut state) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let alloc_len = if size == 0u64 { 1u64 } else { size }
+    let payload_va = match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, alloc_len)) {
+        .Ok(va) => va
+        .Err(_) => {
+            recycle_blob_slot(mut state, slot_idx, gen)
+            return .Err(E_OUTOFMEMORY)
+        }
+    }
+    let header_va = match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, COM_HEADER_SIZE)) {
+        .Ok(va) => va
+        .Err(_) => {
+            let _ = (try state.heap.free(payload_va)).is_ok()
+            recycle_blob_slot(mut state, slot_idx, gen)
+            return .Err(E_OUTOFMEMORY)
+        }
+    }
+    let vtbl = state.blob_vtable_va()
+    let tag = encode_blob_tag(slot_idx, gen)
+    if vtbl == 0u64 || !guest_wr_u64(header_va, vtbl) || !guest_wr_u64(header_va + 8u64, tag) {
+        let _ = (try state.heap.free(header_va)).is_ok()
+        let _ = (try state.heap.free(payload_va)).is_ok()
+        recycle_blob_slot(mut state, slot_idx, gen)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let obj = BlobObj { header_va, payload_va, size, refcount: 1u32 }
+    let _ = (try state.blobs.replace(slot_idx.to_u64(), BlobSlot { generation: gen, entry: .Some(obj) })).is_ok()
+    state.objects.insert(header_va, BlobRef { slot: slot_idx, generation: gen })
+    state.live_blobs += 1u64
+    .Ok(header_va)
+}
+
+priv fn create_blob_from_bytes(
+    mut state: D3d10State,
+    data: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let va = match create_blob_zeroed(mut state, data.len()) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if data.len() > 0u64 {
+        let ptr = blob_get_buffer_pointer(state, va)
+        if !guest_write_bytes(ptr, data) {
+            let _ = blob_release(mut state, va)
+            return .Err(E_OUTOFMEMORY)
+        }
+    }
+    .Ok(va)
+}
+
+priv fn resolve_blob(state: D3d10State, this_va: u64) -> Option<(u32, u32, BlobObj)> {
+    if state.destroyed || this_va == 0u64 {
+        return .None
+    }
+    let .Some(bref) = state.objects.lookup(this_va) else { return .None }
+    let .Some(slot) = state.blobs.get_view(bref.slot.to_u64()) else { return .None }
+    if slot.generation != bref.generation {
+        return .None
+    }
+    let .Some(obj) = slot.entry else { return .None }
+    .Some((bref.slot, bref.generation, obj))
+}
+
+/// `ID3D10Blob::QueryInterface(this, riid, ppvObject)`.
+pub fn blob_query_interface(
+    mut state: D3d10State,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(ppv_va) {
+        return E_POINTER
+    }
+    let .Some((slot_idx, gen, obj)) = resolve_blob(state, this_va) else {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        return E_INVALIDARG
+    }
+    if iid != IID_IUnknown && iid != IID_ID3D10Blob {
+        return E_NOINTERFACE
+    }
+    let next_rc = if obj.refcount < std.u32.MAX { obj.refcount + 1u32 } else { std.u32.MAX }
+    let updated = BlobObj { header_va: obj.header_va, payload_va: obj.payload_va, size: obj.size, refcount: next_rc }
+    let _ = (try state.blobs.replace(slot_idx.to_u64(), BlobSlot { generation: gen, entry: .Some(updated) })).is_ok()
+    let _ = guest_wr_u64(ppv_va, this_va)
+    S_OK
+}
+
+/// `ID3D10Blob::AddRef(this) -> ULONG`.
+pub fn blob_add_ref(mut state: D3d10State, this_va: u64) -> u32 {
+    let .Some((slot_idx, gen, obj)) = resolve_blob(state, this_va) else {
+        return 0u32
+    }
+    let next_rc = if obj.refcount < std.u32.MAX { obj.refcount + 1u32 } else { std.u32.MAX }
+    let updated = BlobObj { header_va: obj.header_va, payload_va: obj.payload_va, size: obj.size, refcount: next_rc }
+    let _ = (try state.blobs.replace(slot_idx.to_u64(), BlobSlot { generation: gen, entry: .Some(updated) })).is_ok()
+    next_rc
+}
+
+/// `ID3D10Blob::Release(this) -> ULONG`.
+pub fn blob_release(mut state: D3d10State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot_idx, gen, obj)) = resolve_blob(state, this_va) else {
+        return 0u32
+    }
+    if obj.refcount > 1u32 {
+        let next_rc = obj.refcount - 1u32
+        let updated = BlobObj { header_va: obj.header_va, payload_va: obj.payload_va, size: obj.size, refcount: next_rc }
+        let _ = (try state.blobs.replace(slot_idx.to_u64(), BlobSlot { generation: gen, entry: .Some(updated) })).is_ok()
+        return next_rc
+    }
+    let _ = state.objects.remove(this_va)
+    let _ = guest_wr_u64(obj.header_va, 0u64)
+    let _ = guest_wr_u64(obj.header_va + 8u64, 0u64)
+    let _ = (try state.heap.free(obj.payload_va)).is_ok()
+    let _ = (try state.heap.free(obj.header_va)).is_ok()
+    recycle_blob_slot(mut state, slot_idx, gen)
+    state.live_blobs -= 1u64
+    0u32
+}
+
+/// `ID3D10Blob::GetBufferPointer(this) -> LPVOID`.
+pub fn blob_get_buffer_pointer(state: D3d10State, this_va: u64) -> u64 {
+    let .Some((_, _, obj)) = resolve_blob(state, this_va) else { return 0u64 }
+    obj.payload_va
+}
+
+/// `ID3D10Blob::GetBufferSize(this) -> SIZE_T`.
+pub fn blob_get_buffer_size(state: D3d10State, this_va: u64) -> u64 {
+    let .Some((_, _, obj)) = resolve_blob(state, this_va) else { return 0u64 }
+    obj.size
+}
+
+// ---------------------------------------------------------------------------
+// Internal checked arithmetic and unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn write_guest_cstr(addr: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = text
+    let .Some(total) = checked_add64(raw.len(), 1u64) else { return false }
+    if !is_valid_guest_span(addr, total) { return false }
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(addr + raw.len(), 0u8)
+    true
+}
+
+priv fn guest_read_vec(
+    addr: u64,
+    len: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len > max_len || !is_valid_guest_span(addr, len) {
+        return .None
+    }
+    if len == 0u64 {
+        return .Some(Vec.new())
+    }
+    let buf = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), len)
+    .Some(move buf)
+}
+
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !is_valid_guest_span(addr, 16u64) {
+        return .None
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn zero_opt_out_ptr(pp_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 && is_valid_guest_span(pp_va, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(pp_va, 0u64)
+    }
+}
+
+priv fn init_req_out_ptr(pp_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 || !is_valid_guest_span(pp_va, 8u64) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_va, 0u64)
+    true
+}

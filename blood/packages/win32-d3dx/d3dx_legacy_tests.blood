@@ -1,0 +1,149 @@
+/// Tests covering legacy D3DX9/D3DX10 forward-target registrations
+/// (`d3dx9_{24,25,36,41}`, `d3dx10_{37,39}`, including ordinal `#1`
+/// `D3DX10CreateReduction` and `D3DX10GetDriverLevel`) and `d3dxof.dll` (5).
+namespace win32_d3dx
+
+test "win32_d3dx registers all legacy forward targets and resolves versioned_forwards.tsv" {
+    assert LEGACY_EXPORT_COUNT == 12u64
+    assert D3DXOF_EXPORT_COUNT == 5u64
+    assert EXPORT_COUNT == 445u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+
+    // `d3dx10_37.dll!D3DX10CreateReduction` is registered by both name and ordinal `#1`.
+    let by_name = reg.resolve_name(D3DX10_37_DLL, "D3DX10CreateReduction")?
+    let by_ord = reg.resolve_ordinal(D3DX10_37_DLL, D3DX10_CREATE_REDUCTION_ORDINAL)?
+    assert by_name == by_ord
+    assert (try reg.resolve_name(D3DX10_37_DLL, "D3DX10GetDriverLevel")).is_ok()
+
+    // Effect creation targets reuse the existing version-43 tokens.
+    assert reg.resolve_name(D3DX9_36_DLL, "D3DXCreateEffect")? == reg.resolve_name(D3DX9_DLL, "D3DXCreateEffect")?
+    assert reg.resolve_name(D3DX9_25_DLL, "D3DXCreateEffectEx")? == reg.resolve_name(D3DX9_DLL, "D3DXCreateEffectEx")?
+    assert reg.resolve_name(D3DX10_37_DLL, "D3DX10CreateEffectFromMemory")? == reg.resolve_name(D3DX10_DLL, "D3DX10CreateEffectFromMemory")?
+
+    // Invalid bounds rejected atomically for both legacy and `d3dxof` helpers.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_legacy_forward_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_legacy_forward_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_d3dxof_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_d3dxof_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+
+    // Zero dangling forwards targeting `d3dx9_{24,25,36,41}` and `d3dx10_{37,39}` in `versioned_forwards.tsv`.
+    provide { std.sys.SystemFs } {
+        let _ = win32_rt_base.load_versioned_forwards_file(mut reg, "data/versioned_forwards.tsv")?
+        let raw = std.sys.Fs.read_text("data/versioned_forwards.tsv")?
+        let c_9_41: u64 = 0u64
+        let c_9_36: u64 = 0u64
+        let c_9_25: u64 = 0u64
+        let c_9_24: u64 = 0u64
+        let c_10_37: u64 = 0u64
+        let c_10_39: u64 = 0u64
+        for line in raw.lines() {
+            if line.is_empty() || line.starts_with("dll\t") || line.starts_with("#") {
+                continue
+            }
+            let cols = line.split("\t")
+            if cols.len() < 5u64 {
+                continue
+            }
+            let src_dll = cols[0]
+            let src_sym = cols[1]
+            let src_ord = cols[2]
+            let dst_dll = cols[3]
+            if dst_dll == D3DX9_41_DLL || dst_dll == D3DX9_36_DLL
+                || dst_dll == D3DX9_25_DLL || dst_dll == D3DX9_24_DLL
+                || dst_dll == D3DX10_37_DLL || dst_dll == D3DX10_39_DLL
+            {
+                assert (try reg.resolve_name(src_dll, src_sym)).is_ok()
+                if src_ord == "1" {
+                    assert (try reg.resolve_ordinal(src_dll, 1u16)).is_ok()
+                }
+                if dst_dll == D3DX9_41_DLL { c_9_41 += 1u64 }
+                if dst_dll == D3DX9_36_DLL { c_9_36 += 1u64 }
+                if dst_dll == D3DX9_25_DLL { c_9_25 += 1u64 }
+                if dst_dll == D3DX9_24_DLL { c_9_24 += 1u64 }
+                if dst_dll == D3DX10_37_DLL { c_10_37 += 1u64 }
+                if dst_dll == D3DX10_39_DLL { c_10_39 += 1u64 }
+            }
+        }
+        assert c_9_41 == 107u64
+        assert c_9_36 == 90u64
+        assert c_9_25 == 10u64
+        assert c_9_24 == 12u64
+        assert c_10_37 == 32u64
+        assert c_10_39 == 6u64
+    }
+}
+
+test "win32_d3dx legacy dispatch semantics and d3dxof.dll 5 exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_scratch(1u64)?
+        defer free_scratch(page, len)
+
+        let st = D3dxState.new()?
+        defer st.destroy()
+
+        let reg = win32_abi_core.DllRegistry.new()
+        register_d3dxof_exports(mut reg)
+        assert reg.builtin_count() == 5u64
+        for i in 0u64..D3DXOF_EXPORT_COUNT {
+            let .Some(tok) = d3dxof_export_token(i) else {
+                assert false
+                return
+            }
+            assert reg.resolve_name(D3DXOF_DLL, D3DXOF_EXPORT_NAMES[i])? == .FnPtr(tok)
+            assert extra_export_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some((D3DXOF_DLL, D3DXOF_EXPORT_NAMES[i]))
+        }
+
+        // `D3DX10GetDriverLevel` returns `0` (`UINT`), not `E_NOTIMPL`.
+        let dl = call_exp(mut st, "D3DX10GetDriverLevel", Win64Args.default())
+        assert dl.rax == 0u64
+
+        // `D3DXCreateFragmentLinker` clears arg 2, `D3DXCreateFragmentLinkerEx` clears arg 3.
+        let out0 = page + 3u64
+        let out1 = page + 0x25u64
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        let fl = call_exp(mut st, "D3DXCreateFragmentLinker", Win64Args.from_host_call(0, 0, out0, 0, 0))
+        assert fl.rax == E_NOTIMPL.cast_unsigned().to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        let flx = call_exp(mut st, "D3DXCreateFragmentLinkerEx", Win64Args.from_host_call(0, 0, 0, out0, 0))
+        assert flx.rax == E_NOTIMPL.cast_unsigned().to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+
+        // `D3DXGatherFragments` clears stack args 5 and 6.
+        let rsp = page + 0x100u64
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, out0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, out1)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
+        let gf = call_exp(mut st, "D3DXGatherFragments", Win64Args.from_host_call(0, 0, 0, 0, rsp))
+        assert gf.rax == E_NOTIMPL.cast_unsigned().to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+
+        // `d3dxof.dll` exact 5 exports.
+        let .Some(dxf_tok) = d3dxof_export_token(0u64) else {
+            assert false
+            return
+        }
+        let dxf_null = dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, dxf_tok, Win64Args.default())
+        assert dxf_null == .Some(DispatchResult.ok_hr(E_POINTER))
+
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        let dxf_ok = dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, dxf_tok, Win64Args.from_host_call(out0, 0, 0, 0, 0))
+        assert dxf_ok == .Some(DispatchResult.ok_hr(E_NOTIMPL))
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+
+        assert call_exp(mut st, "DllCanUnloadNow", Win64Args.default()).rax == S_OK.cast_unsigned().to_u64()
+        assert call_exp(mut st, "DllGetClassObject", Win64Args.default()).rax == E_POINTER.cast_unsigned().to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        assert call_exp(mut st, "DllGetClassObject", Win64Args.from_host_call(0, 0, out0, 0, 0)).rax == CLASS_E_CLASSNOTAVAILABLE.cast_unsigned().to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert call_exp(mut st, "DllRegisterServer", Win64Args.default()).rax == E_NOTIMPL.cast_unsigned().to_u64()
+        assert call_exp(mut st, "DllUnregisterServer", Win64Args.default()).rax == E_NOTIMPL.cast_unsigned().to_u64()
+    }
+}
