@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/gdi_ext/engine.rs (Windows DDI,
+// winddi.h / ntgdi.h) and Wine 12.0-rc2 dlls/win32u/win32u.spec
+// (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// CPU-backed graphics engine surfaces (`NtGdiEng*Surface*`,
+/// `NtGdiEngCreateBitmap`, `NtGdiEngCheckAbort`, `9` exports).
+namespace win32_win32u_d
+
+priv const STYPE_BITMAP: u16 = 0u16
+priv const STYPE_DEVICE: u16 = 1u16
+priv const STYPE_DEVBITMAP: u16 = 3u16
+priv const BMF_TOPDOWN: u32 = 1u32
+priv const BMF_NOZEROINIT: u32 = 2u32
+priv const BMF_DONTCACHE: u32 = 4u32
+priv const BMF_USERMEM: u32 = 8u32
+priv const BMF_VALID_FLAGS: u32 = 15u32
+priv const HOOK_FLAGS: u32 = 0x0003_B5FFu32
+priv const MAX_ENG_IMAGE: u64 = 256u64 * 1024u64 * 1024u64
+priv const SURFOBJ_SIZE: u64 = 80u64
+priv const CLIPOBJ_SIZE: u64 = 24u64
+priv const DC_TRIVIAL: u8 = 0u8
+priv const DC_RECT: u8 = 1u8
+
+priv fn eng_depth(format: u32) -> Option<u64> {
+    match format {
+        1u32 => .Some(1u64)
+        2u32 => .Some(4u64)
+        3u32 => .Some(8u64)
+        4u32 => .Some(16u64)
+        5u32 => .Some(24u64)
+        6u32 => .Some(32u64)
+        _ => .None
+    }
+}
+
+priv fn wr_surface_layout(va: u64, s: SurfaceLayout) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = Vec.zeroed_u8(SURFOBJ_SIZE)
+    put_le_u64(mut raw.view_of_mut(), 0u64, s.dhsurf)
+    put_le_u64(mut raw.view_of_mut(), 8u64, s.hsurf)
+    put_le_u64(mut raw.view_of_mut(), 16u64, s.dhpdev)
+    put_le_u64(mut raw.view_of_mut(), 24u64, s.hdev)
+    put_le_u32(mut raw.view_of_mut(), 32u64, s.width.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 36u64, s.height.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 40u64, s.bytes)
+    put_le_u64(mut raw.view_of_mut(), 48u64, s.bits)
+    put_le_u64(mut raw.view_of_mut(), 56u64, s.scan0)
+    put_le_u32(mut raw.view_of_mut(), 64u64, s.delta.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 68u64, s.unique)
+    put_le_u32(mut raw.view_of_mut(), 72u64, s.format)
+    put_le_u16(mut raw.view_of_mut(), 76u64, s.kind)
+    put_le_u16(mut raw.view_of_mut(), 78u64, s.flags)
+    wr_bytes(va, raw.view_of())
+}
+
+priv fn eng_reserve_handle(mut state: Win32uDState) -> u64 needs { Win32uDHost } {
+    if Win32uDHost.has_gdi() {
+        return Win32uDHost.gdi_reserve_object_handle()
+    }
+    let seq = state.next_surface_seq
+    let .Some(next) = checked_add64(seq, 1u64) else { return 0u64 }
+    state.next_surface_seq = next
+    LOCAL_SURFACE_HANDLE_BASE + (seq * 4u64)
+}
+
+priv fn clone_surface_layout(s: SurfaceLayout) -> SurfaceLayout {
+    SurfaceLayout {
+        dhsurf: s.dhsurf, hsurf: s.hsurf, dhpdev: s.dhpdev, hdev: s.hdev,
+        width: s.width, height: s.height, bytes: s.bytes, bits: s.bits,
+        scan0: s.scan0, delta: s.delta, unique: s.unique, format: s.format,
+        kind: s.kind, flags: s.flags,
+    }
+}
+
+priv fn eng_register_surface(
+    mut state: Win32uDState,
+    move layout: SurfaceLayout,
+    storage_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let exposed_va = scratch_alloc(mut state, SURFOBJ_SIZE, true)
+    if exposed_va == 0u64 {
+        if storage_va != 0u64 { scratch_free(mut state, storage_va) }
+        return 0u64
+    }
+    let handle = eng_reserve_handle(mut state)
+    if handle == 0u64 {
+        scratch_free(mut state, exposed_va)
+        if storage_va != 0u64 { scratch_free(mut state, storage_va) }
+        return 0u64
+    }
+    let s = move layout
+    s.hsurf = handle
+    s.unique = if (s.flags.to_u32() & BMF_DONTCACHE) == 0u32 { 1u32 } else { 0u32 }
+    if !wr_surface_layout(exposed_va, s) {
+        scratch_free(mut state, exposed_va)
+        if storage_va != 0u64 { scratch_free(mut state, storage_va) }
+        return 0u64
+    }
+    state.surfaces.insert(handle, SurfaceEntry {
+        layout: move s
+        exposed_va: exposed_va
+        storage_va: storage_va
+        locks: 0u32
+        banding: false
+        hooks: 0u32
+    })
+    handle
+}
+
+priv fn eng_make_device(
+    mut state: Win32uDState,
+    dhsurf: u64,
+    size_raw: u64,
+    format: u32,
+    kind: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let sz = unpack_size(size_raw)
+    if sz.cx <= 0i32 || sz.cy <= 0i32 || format < 1u32 || format > 6u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let s = SurfaceLayout {
+        dhsurf: dhsurf
+        width: sz.cx
+        height: sz.cy
+        format: format
+        kind: kind
+    }
+    eng_register_surface(mut state, move s, 0u64)
+}
+
+pub fn fn_nt_gdi_eng_create_device_surface(
+    mut state: Win32uDState,
+    dhsurf: u64,
+    size_raw: u64,
+    format: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    eng_make_device(mut state, dhsurf, size_raw, format, STYPE_DEVICE)
+}
+
+pub fn fn_nt_gdi_eng_create_device_bitmap(
+    mut state: Win32uDState,
+    dhsurf: u64,
+    size_raw: u64,
+    format: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    eng_make_device(mut state, dhsurf, size_raw, format, STYPE_DEVBITMAP)
+}
+
+pub fn fn_nt_gdi_eng_create_bitmap(
+    mut state: Win32uDState,
+    size_raw: u64,
+    stride: i32,
+    format: u32,
+    flags: u32,
+    bits_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(bpp) = eng_depth(format) else { return 0u64 }
+    let sz = unpack_size(size_raw)
+    if sz.cx <= 0i32 || sz.cy <= 0i32 || stride <= 0i32 || (flags & (0xFFFF_FFFFu32 ^ BMF_VALID_FLAGS)) != 0u32 {
+        return 0u64
+    }
+    let row_bits = sz.cx.to_u64() * bpp
+    let min_stride = (row_bits + 7u64) / 8u64
+    if stride.to_u64() < min_stride {
+        return 0u64
+    }
+    let .Some(bytes) = checked_mul64(stride.to_u64(), sz.cy.to_u64()) else { return 0u64 }
+    if bytes > MAX_ENG_IMAGE {
+        return 0u64
+    }
+    let storage_va: u64 = 0u64
+    let base: u64 = 0u64
+    if bits_va == 0u64 {
+        if (flags & BMF_NOZEROINIT) != 0u32 {
+            return 0u64
+        }
+        let alloc_len = ((bytes + 3u64) / 4u64) * 4u64
+        let va = scratch_alloc(mut state, alloc_len, true)
+        if va == 0u64 { return 0u64 }
+        storage_va = va
+        base = va
+    } else {
+        if !guest_valid(bits_va, bytes, true) {
+            return 0u64
+        }
+        base = bits_va
+    }
+    let scan0: u64 = if (flags & BMF_TOPDOWN) != 0u32 { base } else { base + bytes - stride.to_u64() }
+    let delta: i32 = if (flags & BMF_TOPDOWN) != 0u32 { stride } else { 0i32 - stride }
+    let s = SurfaceLayout {
+        width: sz.cx
+        height: sz.cy
+        bytes: (bytes & 0xFFFF_FFFFu64).to_u32()
+        bits: base
+        scan0: scan0
+        delta: delta
+        format: format
+        kind: STYPE_BITMAP
+        flags: (flags & 0xFFFFu32).to_u16()
+    }
+    eng_register_surface(mut state, move s, storage_va)
+}
+
+pub fn fn_nt_gdi_eng_lock_surface(
+    mut state: Win32uDState,
+    handle: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.surfaces.remove(handle) else { return 0u64 }
+    if entry.locks == 0xFFFF_FFFFu32 {
+        state.surfaces.insert(handle, move entry)
+        return 0u64
+    }
+    let va = entry.exposed_va
+    if entry.locks == 0u32 {
+        if !wr_surface_layout(va, entry.layout) {
+            state.surfaces.insert(handle, move entry)
+            return 0u64
+        }
+    }
+    entry.locks += 1u32
+    state.surfaces.insert(handle, move entry)
+    va
+}
+
+priv fn eng_find_handle_by_exposed(state: Win32uDState, obj_va: u64) -> Option<u64> {
+    if obj_va == 0u64 { return .None }
+    let keys = state.surfaces.keys_view()
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        if state.surfaces.get_view(h) is .Some(e) {
+            if e.exposed_va == obj_va { return .Some(h) }
+        }
+    }
+    .None
+}
+
+pub fn fn_nt_gdi_eng_unlock_surface(mut state: Win32uDState, obj_va: u64) {
+    let .Some(h) = eng_find_handle_by_exposed(state, obj_va) else { return }
+    let .Some(entry) = state.surfaces.remove(h) else { return }
+    entry.locks = sat_sub_u32(entry.locks, 1u32)
+    state.surfaces.insert(h, move entry)
+}
+
+/// Cross-slice hook for marking a bitmap surface as banding.
+pub fn mark_banding_surface(
+    mut state: Win32uDState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.surfaces.remove(handle) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if entry.layout.kind != STYPE_BITMAP {
+        state.surfaces.insert(handle, move entry)
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    entry.banding = true
+    state.surfaces.insert(handle, move entry)
+    WIN_TRUE
+}
+
+/// Cross-slice hook returning whether `handle` is marked as a banding surface.
+pub fn is_banding_surface(state: Win32uDState, handle: u64) -> bool {
+    match state.surfaces.get_view(handle) {
+        .Some(e) => e.banding
+        .None => false
+    }
+}
+
+/// Cross-slice hook returning `(hdev, fl_hooks)` for `handle`.
+pub fn surface_association(state: Win32uDState, handle: u64) -> Option<(u64, u32)> {
+    match state.surfaces.get_view(handle) {
+        .Some(e) => .Some((e.layout.hdev, e.hooks))
+        .None => .None
+    }
+}
+
+pub fn fn_nt_gdi_eng_associate_surface(
+    mut state: Win32uDState,
+    hsurf: u64,
+    hdev: u64,
+    fl_hooks: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (fl_hooks & (0xFFFF_FFFFu32 ^ HOOK_FLAGS)) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(entry) = state.surfaces.remove(hsurf) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    entry.layout.hdev = hdev
+    entry.hooks = fl_hooks
+    if entry.locks > 0u32 {
+        let _ = wr_u64(entry.exposed_va + 24u64, hdev)
+    }
+    state.surfaces.insert(hsurf, move entry)
+    WIN_TRUE
+}
+
+pub fn fn_nt_gdi_eng_check_abort(
+    state: Win32uDState,
+    pso_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if pso_va == 0u64 { return WIN_FALSE }
+    let hdev: u64 = 0u64
+    let matched_locked: bool = false
+    if eng_find_handle_by_exposed(state, pso_va) is .Some(h) {
+        if state.surfaces.get_view(h) is .Some(e) {
+            if e.locks > 0u32 {
+                hdev = e.layout.hdev
+                matched_locked = true
+            }
+        }
+    }
+    if !matched_locked {
+        if !guest_valid(pso_va, SURFOBJ_SIZE, false) { return WIN_FALSE }
+        let .Some(v) = rd_u64(pso_va + 24u64) else { return WIN_FALSE }
+        hdev = v
+    }
+    if hdev == 0u64 { return WIN_FALSE }
+    ret_bool(Win32uDHost.gdi_check_print_abort(hdev))
+}
+
+/// Cross-slice hook bumping `iUniq` on a locked bitmap `SURFOBJ*`.
+pub fn surface_mark_changed(
+    mut state: Win32uDState,
+    obj_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(s) = eng_lookup_bitmap(state, obj_va, true) else { return false }
+    eng_surface_changed(mut state, s)
+    true
+}
+
+pub fn fn_nt_gdi_eng_delete_surface(
+    mut state: Win32uDState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.surfaces.remove(handle) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if entry.locks != 0u32 {
+        state.surfaces.insert(handle, move entry)
+        return fail_bool(ERR_BUSY)
+    }
+    let exp = entry.exposed_va
+    let sto = entry.storage_va
+    if exp != 0u64 { scratch_free(mut state, exp) }
+    if sto != 0u64 { scratch_free(mut state, sto) }
+    WIN_TRUE
+}
+
+priv fn eng_lookup_bitmap(
+    state: Win32uDState,
+    obj_va: u64,
+    write: bool,
+) -> Option<SurfaceLayout> needs { Win32uDHost } {
+    let h = eng_find_handle_by_exposed(state, obj_va)?
+    let e = state.surfaces.get_view(h)?
+    let s = clone_surface_layout(e.layout)
+    if e.locks == 0u32 || s.kind != STYPE_BITMAP { return .None }
+    if e.storage_va == 0u64 && !guest_valid(s.bits, s.bytes.to_u64(), write) {
+        return .None
+    }
+    .Some(move s)
+}
+
+priv fn eng_surface_changed(
+    mut state: Win32uDState,
+    s: SurfaceLayout,
+) needs { port_guest_mem.GuestMemSys } {
+    if s.unique == 0u32 { return }
+    let .Some(entry) = state.surfaces.remove(s.hsurf) else { return }
+    let next = max_u32(wrap_add_u32(s.unique, 1u32), 1u32)
+    entry.layout.unique = next
+    let _ = wr_u32(entry.exposed_va + 68u64, next)
+    state.surfaces.insert(s.hsurf, move entry)
+}
+
+priv fn eng_surface_bounds(s: SurfaceLayout) -> Rect {
+    Rect { left: 0i32, top: 0i32, right: s.width, bottom: s.height }
+}
+
+priv fn eng_pixel_addr(s: SurfaceLayout, x: i32, y: i32) -> (u64, u32) {
+    let row = wrap_add_i64_to_u64(s.scan0, y.to_i64() * s.delta.to_i64())
+    let bpp = eng_depth(s.format) ?? 8u64
+    let bit = x.to_u64() * bpp
+    (wrap_add_u64(row, bit / 8u64), (bit % 8u64).to_u32())
+}
+
+priv fn eng_read_pixel(s: SurfaceLayout, x: i32, y: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (p, bit) = eng_pixel_addr(s, x, y)
+    match s.format {
+        1u32 => (((rd_u8(p) ?? 0u8) >> (7u32 - bit).to_u8()) & 1u8).to_u32()
+        2u32 => (((rd_u8(p) ?? 0u8) >> (4u32 - bit).to_u8()) & 15u8).to_u32()
+        3u32 => (rd_u8(p) ?? 0u8).to_u32()
+        4u32 => (rd_u16(p) ?? 0u16).to_u32()
+        5u32 => {
+            let b0 = (rd_u8(p) ?? 0u8).to_u32()
+            let b1 = (rd_u8(p + 1u64) ?? 0u8).to_u32()
+            let b2 = (rd_u8(p + 2u64) ?? 0u8).to_u32()
+            b0 | (b1 << 8u32) | (b2 << 16u32)
+        }
+        6u32 => rd_u32(p) ?? 0u32
+        _ => 0u32
+    }
+}
+
+priv fn eng_write_pixel(s: SurfaceLayout, x: i32, y: i32, color: u32) needs { port_guest_mem.GuestMemSys } {
+    let (p, bit) = eng_pixel_addr(s, x, y)
+    match s.format {
+        1u32 => {
+            let shift = (7u32 - bit).to_u8()
+            let cur = rd_u8(p) ?? 0u8
+            let next = (cur & (0xFFu8 ^ (1u8 << shift))) | (((color & 1u32).to_u8()) << shift)
+            let _ = wr_u8(p, next)
+        }
+        2u32 => {
+            let shift = (4u32 - bit).to_u8()
+            let cur = rd_u8(p) ?? 0u8
+            let next = (cur & (0xFFu8 ^ (15u8 << shift))) | (((color & 15u32).to_u8()) << shift)
+            let _ = wr_u8(p, next)
+        }
+        3u32 => { let _ = wr_u8(p, (color & 0xFFu32).to_u8()) }
+        4u32 => { let _ = wr_u16(p, (color & 0xFFFFu32).to_u16()) }
+        5u32 => {
+            let _ = wr_u8(p, (color & 0xFFu32).to_u8())
+            let _ = wr_u8(p + 1u64, ((color >> 8u32) & 0xFFu32).to_u8())
+            let _ = wr_u8(p + 2u64, ((color >> 16u32) & 0xFFu32).to_u8())
+        }
+        6u32 => { let _ = wr_u32(p, color) }
+        _ => {}
+    }
+}
+
+pub fn fn_nt_gdi_eng_erase_surface(
+    mut state: Win32uDState,
+    obj_va: u64,
+    rect_va: u64,
+    color: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(rect_va, 16u64, false) { return WIN_FALSE }
+    let .Some(rect) = rd_rect(rect_va) else { return WIN_FALSE }
+    if !rect_valid(rect) { return WIN_FALSE }
+    let .Some(dst) = eng_lookup_bitmap(state, obj_va, true) else { return WIN_FALSE }
+    let area = rect_intersect(rect, eng_surface_bounds(dst))
+    if !rect_empty(area) {
+        let y: i32 = area.top
+        while y < area.bottom {
+            let x: i32 = area.left
+            while x < area.right {
+                eng_write_pixel(dst, x, y, color)
+                x += 1i32
+            }
+            y += 1i32
+        }
+        eng_surface_changed(mut state, dst)
+    }
+    WIN_TRUE
+}
+
+priv fn eng_read_clip(obj_va: u64) -> Option<(u8, Rect)> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(obj_va, CLIPOBJ_SIZE, false) { return .None }
+    let raw = rd_bytes(obj_va, CLIPOBJ_SIZE)?
+    let v = raw.view_of()
+    let bounds = Rect {
+        left: le_i32(v, 4u64)
+        top: le_i32(v, 8u64)
+        right: le_i32(v, 12u64)
+        bottom: le_i32(v, 16u64)
+    }
+    .Some((v[20u64], bounds))
+}
+
+priv fn eng_clipped(obj_va: u64, rect: Rect) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if obj_va == 0u64 { return .Some(rect) }
+    let (complexity, bounds) = eng_read_clip(obj_va)?
+    if complexity == DC_TRIVIAL { return .Some(rect) }
+    if complexity == DC_RECT && rect_valid(bounds) {
+        return .Some(rect_intersect(rect, bounds))
+    }
+    .None
+}

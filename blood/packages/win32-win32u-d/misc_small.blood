@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{ntcomp,flip152,deleted278,
+// min68,suppress293}.rs and Wine 12.0-rc2 dlls/win32u/win32u.spec
+// (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Five single-export `win32u.dll` submodules: `ntcomp`
+/// (`NtDCompositionEnableMMCSS`), `flip152`
+/// (`NtFlipObjectSetMaximumBackchannelQueueDepth`), `deleted278`
+/// (`NtDCompositionGetDeletedResources`), `min68`
+/// (`NtUserInitThreadCoreMessagingIocp2`), and `suppress293`
+/// (`NtUserEnableMouseInputForCursorSuppression`).
+namespace win32_win32u_d
+
+priv const MAX_DELETED_RESOURCES_BATCH: u32 = 8u32
+priv const PT_TOUCH: u32 = 2u32
+priv const PT_PEN: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// ntcomp.rs
+// ---------------------------------------------------------------------------
+
+pub fn fn_nt_dcomp_enable_mmcss(enable: i32) -> i32 needs { Win32uDHost } {
+    let hr = Win32uDHost.dwm_enable_mmcss(enable)
+    if hr == S_OK { return STATUS_SUCCESS }
+    if hr == HRESULT_ERROR_NOT_SUPPORTED { return STATUS_NOT_SUPPORTED }
+    STATUS_UNSUCCESSFUL
+}
+
+// ---------------------------------------------------------------------------
+// flip152.rs
+// ---------------------------------------------------------------------------
+
+pub fn fn_nt_flip_object_set_max_backchannel_queue_depth(
+    flip_handle: u64,
+    max_depth: u32,
+) -> i32 needs { Win32uDHost } {
+    if flip_handle == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    Win32uDHost.flip_set_max_backchannel_queue_depth(flip_handle, max_depth)
+}
+
+// ---------------------------------------------------------------------------
+// deleted278.rs
+// ---------------------------------------------------------------------------
+
+pub fn fn_nt_dcomp_get_deleted_resources(
+    channel: u32,
+    max_count: u32,
+    deleted_tags_va: u64,
+    out_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if max_count == 0u32 || max_count > MAX_DELETED_RESOURCES_BATCH || deleted_tags_va == 0u64 || out_count_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if channel == 0u32 || Win32uDHost.dcomp_channel_batch_id(channel).is_none() {
+        return STATUS_ACCESS_DENIED
+    }
+    let max_len = max_count.to_u64()
+    let tags_byte_len = max_len * 8u64
+    if !guest_valid_nonnull(deleted_tags_va, tags_byte_len, true) || !guest_valid_nonnull(out_count_va, 4u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let tags = Win32uDHost.dcomp_dequeue_deleted_resources(channel, max_count)
+    let count = min_u64(tags.len(), max_len)
+    let raw = Vec.zeroed_u8(tags_byte_len)
+    for i in 0u64..count {
+        put_le_u64(mut raw.view_of_mut(), i * 8u64, tags[i])
+    }
+    let copy_ok = wr_bytes(deleted_tags_va, raw.view_of()) && wr_u32(out_count_va, count.to_u32())
+    if !copy_ok {
+        let restore = Vec.with_capacity<u64>(count)
+        for i in 0u64..count {
+            restore.push(tags[i])
+        }
+        Win32uDHost.dcomp_restore_deleted_resources_front(channel, restore.view_of())
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// min68.rs
+// ---------------------------------------------------------------------------
+
+pub fn coremsg_attach_window(
+    hwnd: u64,
+    slot_out_va: u64,
+    capacity: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if hwnd == DESKTOP_HWND {
+        if !Win32uDHost.job_allows_session_handle(hwnd) {
+            set_last_error(ERR_ACCESS_DENIED)
+            return 0u64
+        }
+        if slot_out_va == 0u64 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        set_last_error(ERR_ACCESS_DENIED)
+        return 0u64
+    }
+    let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if info.destroying {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if slot_out_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let tid = current_tid()
+    if info.tid != tid {
+        set_last_error(ERR_ACCESS_DENIED)
+        return 0u64
+    }
+    if !guest_valid(slot_out_va, 4u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match Win32uDHost.coremsg_attach_slot(hwnd, capacity) {
+        .Ok((idx, port_handle)) => {
+            if !wr_u32(slot_out_va, idx) {
+                if port_handle != 0u64 { Win32uDHost.kernel_close_handle(port_handle) }
+                set_last_error(ERR_INVALID_PARAMETER)
+                return 0u64
+            }
+            port_handle
+        }
+        .Err(code) => {
+            set_last_error(code)
+            0u64
+        }
+    }
+}
+
+pub fn fn_nt_user_init_thread_core_messaging_iocp2(
+    hwnd: u64,
+    slot_out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    coremsg_attach_window(hwnd, slot_out_va, 2u32)
+}
+
+// ---------------------------------------------------------------------------
+// suppress293.rs
+// ---------------------------------------------------------------------------
+
+pub fn fn_nt_user_enable_mouse_input_for_cursor_suppression(
+    mut state: Win32uDState,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if enable != WIN_FALSE && enable != WIN_TRUE {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let cur = state.cursor_suppression_state
+    if enable == WIN_FALSE {
+        if cur == CURSOR_SUPPRESS_HIDDEN_WAITING_FOR_MOUSE || cur == CURSOR_SUPPRESS_VISIBLE {
+            state.cursor_suppression_state = CURSOR_SUPPRESS_HIDDEN_IGNORE_MOUSE
+        }
+    } else if cur == CURSOR_SUPPRESS_HIDDEN_IGNORE_MOUSE {
+        state.cursor_suppression_state = CURSOR_SUPPRESS_HIDDEN_WAITING_FOR_MOUSE
+    }
+    WIN_TRUE
+}
+
+/// Consumer hook for `win32u!NtUserIsMouseInputEnabled` / `user32!#2520`.
+pub fn is_mouse_input_enabled(state: Win32uDState) -> bool {
+    state.cursor_suppression_state != CURSOR_SUPPRESS_HIDDEN_IGNORE_MOUSE
+}
+
+/// Consumer hook for `user32!GetCursorInfo` / `win32u!NtUserGetCursorInfo`.
+pub fn is_cursor_suppressed(state: Win32uDState) -> bool needs { Win32uDHost } {
+    if Win32uDHost.ink_pen_cursor_force_hidden() { return true }
+    let s = state.cursor_suppression_state
+    s == CURSOR_SUPPRESS_HIDDEN_IGNORE_MOUSE
+        || s == CURSOR_SUPPRESS_HIDDEN_WAITING_FOR_MOUSE
+        || s == CURSOR_SUPPRESS_HIDDEN_PEN_HIDDEN
+}
+
+/// Consumer hook for guest touch/pen pointer injection.
+pub fn on_guest_pointer_input(mut state: Win32uDState, pointer_type: u32) {
+    if pointer_type != PT_TOUCH && pointer_type != PT_PEN { return }
+    let cur = state.cursor_suppression_state
+    if cur == CURSOR_SUPPRESS_VISIBLE || cur == CURSOR_SUPPRESS_HIDDEN_PEN_HIDDEN {
+        state.cursor_suppression_state = CURSOR_SUPPRESS_HIDDEN_WAITING_FOR_MOUSE
+    }
+}
+
+/// Consumer hook for accepted guest mouse movement (`WM_MOUSEMOVE`).
+pub fn on_guest_mouse_move(mut state: Win32uDState) {
+    if state.cursor_suppression_state == CURSOR_SUPPRESS_HIDDEN_WAITING_FOR_MOUSE {
+        state.cursor_suppression_state = CURSOR_SUPPRESS_VISIBLE
+    }
+}

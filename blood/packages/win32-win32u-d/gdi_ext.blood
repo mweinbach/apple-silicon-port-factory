@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/gdi_ext.rs and
+// crates/win32-rt/src/misc/win32u/gdi_ext/objects.rs, following System
+// Informer phnt/include/ntgdi.h and winddi.h, plus Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Native GDI entry points (`11` from `gdi_ext.rs` + `4` from
+/// `gdi_ext/objects.rs` = `15` `FnPtr` exports). The `4` direct GDI32
+/// re-exports (`NtGdiDeleteColorSpace`, `NtGdiDrawEscape`,
+/// `NtGdiGetCharacterPlacementW`, `NtGdiGetETM`) are registered as `.Forward`
+/// entries targeting `gdi32.dll` in `tables.blood`.
+namespace win32_win32u_d
+
+priv const GTEF_INDICES: u32 = 1u32
+priv const LOGCOLORSPACEW_SIZE: u64 = 588u64
+priv const PATRECT_SIZE: u64 = 24u64
+priv const PAL_INDEXED: u32 = 1u32
+priv const ICM_SET_MODE: u32 = 1u32
+priv const MAXP_TAG_LE: u32 = 0x7078_616Du32 // "maxp"
+
+@derive(Copy, Default, Eq, Show)
+priv struct PatRect {
+    x: i32 = 0i32
+    y: i32 = 0i32
+    width: i32 = 0i32
+    height: i32 = 0i32
+    brush: u64 = 0u64
+}
+
+pub fn fn_nt_gdi_get_dc_for_bitmap(bitmap: u64) -> u64 needs { Win32uDHost } {
+    Win32uDHost.gdi_dc_for_bitmap(bitmap)
+}
+
+pub fn fn_nt_gdi_get_object_bitmap_handle(
+    brush: u64,
+    usage_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid_count(usage_va, 1u64, 4u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let (bitmap, fmt): (u64, u32) = match Win32uDHost.gdi_brush_bitmap(brush) {
+        .Some(info) => info
+        .None => {
+            if Win32uDHost.gdi_get_object_type(brush) == OBJ_BRUSH {
+                (0u64, 0u32)
+            } else {
+                return 0u64
+            }
+        }
+    }
+    if !wr_u32(usage_va, fmt) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    bitmap
+}
+
+pub fn fn_nt_gdi_get_char_set(hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some((charset, codepage)) = Win32uDHost.gdi_font_charset_and_codepage(hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    (charset.to_u32() << 16u32) | (codepage & 0xFFFFu32)
+}
+
+pub fn fn_nt_gdi_get_text_extent(
+    hdc: u64,
+    text_va: u64,
+    count: i32,
+    size_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if count < 0i32 || (flags & (0xFFFF_FFFFu32 ^ GTEF_INDICES)) != 0u32 || !guest_valid_count(size_va, 1u64, 8u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if count == 0i32 {
+        if !wr_u64(size_va, 0u64) { return fail_bool(ERR_INVALID_PARAMETER) }
+        return WIN_TRUE
+    }
+    if (flags & GTEF_INDICES) != 0u32 {
+        Win32uDHost.gdi_get_text_extent_point_i(hdc, text_va, count, size_va)
+    } else {
+        Win32uDHost.gdi_get_text_extent_point32_w(hdc, text_va, count, size_va)
+    }
+}
+
+pub fn fn_nt_gdi_get_glyph_indices_w_internal(
+    mut state: Win32uDState,
+    hdc: u64,
+    text_va: u64,
+    count: i32,
+    glyphs_va: u64,
+    mode: u32,
+    subset: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if subset != WIN_FALSE {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return GDI_ERROR
+    }
+    if count == 0i32 && text_va == 0u64 && glyphs_va == 0u64 && mode == 0u32 {
+        let tmp = scratch_alloc(mut state, 4u64, true)
+        if tmp == 0u64 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return GDI_ERROR
+        }
+        let got = Win32uDHost.gdi_get_font_data(hdc, MAXP_TAG_LE, 4u32, tmp, 2u32)
+        let b0 = rd_u8(tmp) ?? 0u8
+        let b1 = rd_u8(tmp + 1u64) ?? 0u8
+        scratch_free(mut state, tmp)
+        if got != 2u32 { return GDI_ERROR }
+        return (b0.to_u32() << 8u32) | b1.to_u32()
+    }
+    if count <= 0i32 || (mode & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return GDI_ERROR
+    }
+    Win32uDHost.gdi_get_glyph_indices_w(hdc, text_va, count, glyphs_va, mode)
+}
+
+pub fn fn_nt_gdi_poly_text_out_w(
+    hdc: u64,
+    records_va: u64,
+    count: u32,
+    _codepage: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if count > 0x7FFF_FFFFu32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    Win32uDHost.gdi_poly_text_out_w(hdc, records_va, count.cast_signed())
+}
+
+pub fn fn_nt_gdi_create_color_space(
+    input_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(input_va, LOGCOLORSPACEW_SIZE + 4u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(flags) = rd_u32(input_va + LOGCOLORSPACEW_SIZE) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if flags != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    Win32uDHost.gdi_create_color_space_w(input_va)
+}
+
+pub fn fn_nt_gdi_set_color_space(hdc: u64, space: u64) -> i32 needs { Win32uDHost } {
+    ret_bool(Win32uDHost.gdi_set_color_space(hdc, space) != 0u64)
+}
+
+pub fn fn_nt_gdi_get_font_resource_info_internal_w(
+    mut state: Win32uDState,
+    files_va: u64,
+    cwc: u32,
+    file_count: u32,
+    bytes: u32,
+    size_va: u64,
+    out_va: u64,
+    kind: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if file_count != 1u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    let cwc64 = cwc.to_u64()
+    if cwc < 2u32 || cwc > 32768u32
+        || !guest_valid_count(files_va, cwc64, 2u64, false)
+        || !guest_valid_count(size_va, 1u64, 4u64, true)
+        || !guest_valid_count(out_va, bytes.to_u64(), 1u64, true)
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(raw_files) = rd_bytes(files_va, cwc64 * 2u64) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let fv = raw_files.view_of()
+    let end = cwc64 - 1u64
+    if le_u16(fv, end * 2u64) != 0u16 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    for i in 0u64..end {
+        if le_u16(fv, i * 2u64) == 0u16 {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+    }
+    let .Some(in_size) = rd_u32(size_va) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let cap = min_u32(in_size, bytes)
+    let cap_va = scratch_alloc(mut state, 4u64, true)
+    if cap_va == 0u64 {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = wr_u32(cap_va, cap)
+    let res = Win32uDHost.gdi_get_font_resource_info_w(files_va, cap_va, out_va, kind)
+    let out_cap = rd_u32(cap_va) ?? cap
+    scratch_free(mut state, cap_va)
+    if !wr_u32(size_va, out_cap) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    res
+}
+
+pub fn fn_nt_gdi_create_server_metafile(
+    kind: u32,
+    size: u32,
+    bytes_va: u64,
+    mm: u32,
+    x: u32,
+    y: u32,
+) -> u64 needs { Win32uDHost } {
+    Win32uDHost.gdi_create_server_metafile(kind, size, bytes_va, mm, x, y)
+}
+
+pub fn fn_nt_gdi_get_server_metafile_bits(
+    handle: u64,
+    size: u32,
+    bytes_va: u64,
+    kind_va: u64,
+    mm_va: u64,
+    x_va: u64,
+    y_va: u64,
+) -> u32 needs { Win32uDHost } {
+    Win32uDHost.gdi_get_server_metafile_bits(handle, size, bytes_va, kind_va, mm_va, x_va, y_va)
+}
+
+// ---------------------------------------------------------------------------
+// gdi_ext/objects.rs
+// ---------------------------------------------------------------------------
+
+pub fn fn_nt_gdi_poly_pat_blt(
+    hdc: u64,
+    rop: u32,
+    records_va: u64,
+    count: u32,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if mode != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if Win32uDHost.gdi_get_current_object(hdc, OBJ_BRUSH) == 0u64 {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let cnt = count.to_u64()
+    if !guest_valid_count(records_va, cnt, PATRECT_SIZE, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if cnt > 0x0010_0000u64 {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let batch: Vec<PatRect> = Vec.with_capacity<PatRect>(cnt)
+    for i in 0u64..cnt {
+        let base = records_va + (i * PATRECT_SIZE)
+        let .Some(raw) = rd_bytes(base, PATRECT_SIZE) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let v = raw.view_of()
+        let r = PatRect {
+            x: le_i32(v, 0u64)
+            y: le_i32(v, 4u64)
+            width: le_i32(v, 8u64)
+            height: le_i32(v, 12u64)
+            brush: le_u64(v, 16u64)
+        }
+        if Win32uDHost.gdi_get_object_type(r.brush) != OBJ_BRUSH {
+            return fail_bool(ERR_INVALID_HANDLE)
+        }
+        batch.push(r)
+    }
+    for i in 0u64..batch.len() {
+        let r = batch[i]
+        if Win32uDHost.gdi_pat_blt_with_brush(hdc, r.brush, r.x, r.y, r.width, r.height, rop) == WIN_FALSE {
+            return WIN_FALSE
+        }
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_gdi_eng_create_palette(
+    mut state: Win32uDState,
+    mode: u32,
+    count: u32,
+    colors_va: u64,
+    _red: u32,
+    _green: u32,
+    _blue: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if mode != PAL_INDEXED {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let cnt = count.to_u64()
+    if count == 0u32 || count > 0xFFFFu32 || !guest_valid_count(colors_va, cnt, 4u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(raw_colors) = rd_bytes(colors_va, cnt * 4u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let logpal_bytes = (1u64 + cnt) * 4u64
+    let logpal_va = scratch_alloc(mut state, logpal_bytes, true)
+    if logpal_va == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let buf = Vec.zeroed_u8(logpal_bytes)
+    put_le_u32(mut buf.view_of_mut(), 0u64, (count << 16u32) | 0x0300u32)
+    let cv = raw_colors.view_of()
+    for i in 0u64..cnt {
+        put_le_u32(mut buf.view_of_mut(), (1u64 + i) * 4u64, le_u32(cv, i * 4u64) & 0x00FF_FFFFu32)
+    }
+    let wrote = wr_bytes(logpal_va, buf.view_of())
+    let handle = if wrote { Win32uDHost.gdi_create_palette(logpal_va) } else { 0u64 }
+    scratch_free(mut state, logpal_va)
+    if handle != 0u64 {
+        let _ = state.indexed_palettes.insert(handle)
+    }
+    handle
+}
+
+pub fn fn_nt_gdi_eng_delete_palette(
+    mut state: Win32uDState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !state.indexed_palettes.contains(handle) {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let removed = Win32uDHost.gdi_delete_object(handle)
+    if removed != WIN_FALSE || Win32uDHost.gdi_get_object_type(handle) == 0u32 {
+        let _ = state.indexed_palettes.remove(handle)
+    }
+    removed
+}
+
+pub fn fn_nt_gdi_set_icm_mode(
+    hdc: u64,
+    command: u32,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if command != ICM_SET_MODE || (mode != 1u32 && mode != 2u32) {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    ret_bool(Win32uDHost.gdi_set_icm_mode(hdc, mode.cast_signed()) != 0i32)
+}

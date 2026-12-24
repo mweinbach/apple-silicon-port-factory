@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/corelayout.rs, System Informer
+// phnt/include/ntuser.h (MIT/CC0), and Wine 12.0-rc2 dlls/win32u/win32u.spec
+// and dlls/user32/user32.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 `NtUser*` resize/layout synchronization syscalls (`6` exports).
+namespace win32_win32u_d
+
+priv fn corelayout_live_window(hwnd: u64) -> Option<u64> needs { Win32uDHost } {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND { return .None }
+    let info = Win32uDHost.window_info(hwnd)?
+    if info.destroying || info.gen_id == 0u64 { return .None }
+    .Some(info.gen_id)
+}
+
+priv fn corelayout_prune_dead(mut state: Win32uDState) needs { Win32uDHost } {
+    let keys = state.resize_layouts.keys_view()
+    let dead: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        let keep: bool = match state.resize_layouts.get_view(h) {
+            .Some(entry) => {
+                match Win32uDHost.window_info(h) {
+                    .Some(info) => info.gen_id == entry.hwnd_gen && Win32uDHost.window_exists(h)
+                    .None => false
+                }
+            }
+            .None => false
+        }
+        if !keep { dead.push(h) }
+    }
+    for i in 0u64..dead.len() {
+        let _ = state.resize_layouts.remove(dead[i])
+    }
+}
+
+priv fn corelayout_active_sync(mut entry: ResizeLayoutEntry) -> u64 needs { Win32uDHost } {
+    if entry.sync_obj_id != 0u64 && !Win32uDHost.dcomp_sync_is_committed(entry.sync_obj_id) {
+        return entry.sync_obj_id
+    }
+    let id = Win32uDHost.dcomp_sync_create()
+    entry.sync_obj_id = id
+    id
+}
+
+pub fn fn_nt_user_enable_resize_layout_synchronization(
+    mut state: Win32uDState,
+    hwnd: u64,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(gen_id) = corelayout_live_window(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    corelayout_prune_dead(mut state)
+    if enable == 0i32 {
+        let _ = state.resize_layouts.remove(hwnd)
+        return WIN_TRUE
+    }
+    let exists_match: bool = match state.resize_layouts.get_view(hwnd) {
+        .Some(e) => e.hwnd_gen == gen_id
+        .None => false
+    }
+    if !exists_match {
+        state.resize_layouts.insert(hwnd, ResizeLayoutEntry {
+            hwnd_gen: gen_id
+            phase: .Idle
+            sync_obj_id: 0u64
+        })
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_is_resize_layout_synchronization_enabled(
+    mut state: Win32uDState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(gen_id) = corelayout_live_window(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    corelayout_prune_dead(mut state)
+    let enabled: bool = match state.resize_layouts.get_view(hwnd) {
+        .Some(e) => e.hwnd_gen == gen_id
+        .None => false
+    }
+    ret_bool(enabled)
+}
+
+pub fn fn_nt_user_begin_layout_update(
+    mut state: Win32uDState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(gen_id) = corelayout_live_window(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    corelayout_prune_dead(mut state)
+    let .Some(entry) = state.resize_layouts.remove(hwnd) else {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if entry.hwnd_gen != gen_id {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    let _ = corelayout_active_sync(mut entry)
+    entry.phase = .Updating
+    state.resize_layouts.insert(hwnd, entry)
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_layout_completed(
+    mut state: Win32uDState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(gen_id) = corelayout_live_window(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    corelayout_prune_dead(mut state)
+    let .Some(entry) = state.resize_layouts.remove(hwnd) else {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if entry.hwnd_gen != gen_id {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if entry.phase != .Updating {
+        state.resize_layouts.insert(hwnd, entry)
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    entry.phase = .Completed
+    state.resize_layouts.insert(hwnd, entry)
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_confirm_resize_commit(
+    mut state: Win32uDState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(gen_id) = corelayout_live_window(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    corelayout_prune_dead(mut state)
+    let .Some(entry) = state.resize_layouts.remove(hwnd) else {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if entry.hwnd_gen != gen_id {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if entry.sync_obj_id == 0u64 {
+        state.resize_layouts.insert(hwnd, entry)
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    let sync_id = entry.sync_obj_id
+    entry.sync_obj_id = 0u64
+    entry.phase = .Idle
+    state.resize_layouts.insert(hwnd, entry)
+    Win32uDHost.dcomp_sync_commit(sync_id)
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_get_resize_dcomp_sync_object(
+    mut state: Win32uDState,
+    hwnd: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(gen_id) = corelayout_live_window(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if out_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(out_va, 8u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    corelayout_prune_dead(mut state)
+    let .Some(entry) = state.resize_layouts.remove(hwnd) else {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if entry.hwnd_gen != gen_id {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    let sync_id = corelayout_active_sync(mut entry)
+    state.resize_layouts.insert(hwnd, entry)
+    if sync_id == 0u64 {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let handle = Win32uDHost.dcomp_sync_export_handle(sync_id)
+    if handle == 0u64 {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    if !wr_u64(out_va, handle) {
+        Win32uDHost.kernel_close_handle(handle)
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}

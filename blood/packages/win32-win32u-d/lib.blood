@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from 22 production submodules under crates/win32-rt/src/misc/win32u/
+// and Wine 12.0-rc2 dlls/win32u/{win32u.spec,clipboard.c,window.c,
+// winstation.c,dibdrv/objects.c}, server/{clipboard,window,winstation}.c,
+// include/ntuser.h.
+// Copyright 1993-1994, 2001-2002, 2005, 2016 Alexandre Julliard,
+// 1994 Martin Ayotte, 1996 Alex Korobka, 1999 Noel Borthwick,
+// 2002-03 Ulrich Czekalla for CodeWeavers, 2011 Huw Davies,
+// 2021 Jacek Caban for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Win32uDState`), dispatch-band constants (`0xFFFF_4000_5300_0000`),
+/// Win32/NTSTATUS constants, `Win64Args` ABI argument reader, and shared value
+/// types for `win32_win32u_d` (`win32u.dll` slot `0x53`, `110` TSV exports).
+namespace win32_win32u_d
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WIN32U_DLL: str = "win32u.dll"
+/// Canonical lowercase forward target DLL for `gdi_ext.rs` GDI32 aliases.
+pub const GDI32_DLL: str = "gdi32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_5300_0000..0xFFFF_4000_5400_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5300_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total concrete `FnPtr` export slots owned by `win32_win32u_d` (`0..106`).
+pub const EXPORT_COUNT: u64 = 106u64
+/// Total `.Forward` exports owned by `win32_win32u_d` (`4`, targeting `gdi32.dll`).
+pub const FORWARD_EXPORT_COUNT: u64 = 4u64
+/// Total `db/win32_apis.tsv` exports delivered (`106` `FnPtr` + `4` `Forward` = `110`).
+pub const TOTAL_TSV_EXPORT_COUNT: u64 = 110u64
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed PE32+ ordinals owned by this package (`0`).
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Local fallback surface handle base (top byte `0x00`, stride 4).
+pub const LOCAL_SURFACE_HANDLE_BASE: u64 = 0x0053_0002_0000u64
+
+/// Guest sentinel `DESKTOP_HWND` and `HWND_MESSAGE` (matching `win32-rt`).
+pub const DESKTOP_HWND: u64 = 0x0001_0010u64
+pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+pub const HWND_BOTTOM: u64 = 1u64
+
+/// Window style & `SetWindowPos` flags used across `win32u` submodules.
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+
+/// Cursor suppression states (`InputTraceLogging::CursorSuppressionToString`).
+pub const CURSOR_SUPPRESS_DISABLED: u8 = 0u8
+pub const CURSOR_SUPPRESS_HIDDEN_IGNORE_MOUSE: u8 = 1u8
+pub const CURSOR_SUPPRESS_HIDDEN_WAITING_FOR_MOUSE: u8 = 2u8
+pub const CURSOR_SUPPRESS_HIDDEN_PEN_HIDDEN: u8 = 3u8
+pub const CURSOR_SUPPRESS_VISIBLE: u8 = 8u8
+
+/// Verified `MIL_RESOURCE_TYPE` values (`share286.rs` / `shared296.rs`).
+pub const MIL_RESOURCE_TYPE_CAPTURE_CONTROLLER: u32 = 0x13u32
+pub const MIL_RESOURCE_TYPE_LEGACY_ANIMATION_TRIGGER: u32 = 0x5Cu32
+pub const MIL_RESOURCE_TYPE_REGION_GEOMETRY: u32 = 0x80u32
+pub const MIL_RESOURCE_TYPE_VISUAL: u32 = 0xB5u32
+pub const MIL_RESOURCE_TYPE_VISUAL_SURFACE: u32 = 0xBBu32
+
+pub const COMPOSITIONOBJECT_READ: u32 = 1u32
+pub const COMPOSITIONOBJECT_WRITE: u32 = 2u32
+pub const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, error codes, HRESULT, and NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = 0i32
+pub const HRESULT_ERROR_NOT_SUPPORTED: i32 = -2147024846i32 // 0x8007_0032
+pub const GDI_ERROR: u32 = 0xFFFF_FFFFu32
+pub const OBJ_BRUSH: u32 = 2u32
+
+pub const ERR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERR_NOT_READY: u32 = 21u32
+pub const ERR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
+pub const ERR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERR_ALREADY_REGISTERED: u32 = 1242u32
+pub const ERR_ALREADY_INITIALIZED: u32 = 1247u32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERR_INVALID_USER_BUFFER: u32 = 1784u32
+pub const ERR_INVALID_STATE: u32 = 5023u32
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_DATATYPE_MISALIGNMENT: i32 = win32_abi_core.STATUS_DATATYPE_MISALIGNMENT
+pub const STATUS_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL
+pub const STATUS_INVALID_INFO_CLASS: i32 = win32_abi_core.STATUS_INVALID_INFO_CLASS
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = win32_abi_core.STATUS_INFO_LENGTH_MISMATCH
+pub const STATUS_ACCESS_VIOLATION: i32 = win32_abi_core.STATUS_ACCESS_VIOLATION
+pub const STATUS_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE
+pub const STATUS_INVALID_CID: i32 = win32_abi_core.STATUS_INVALID_CID
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+pub const STATUS_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY
+pub const STATUS_ACCESS_DENIED: i32 = win32_abi_core.STATUS_ACCESS_DENIED
+pub const STATUS_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = win32_abi_core.STATUS_OBJECT_TYPE_MISMATCH
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND
+pub const STATUS_DEVICE_NOT_READY: i32 = -1073741661i32 // 0xC000_00A3
+pub const STATUS_NOT_SUPPORTED: i32 = -1073741637i32 // 0xC000_00BB
+pub const STATUS_INVALID_BUFFER_SIZE: i32 = -1073741306i32 // 0xC000_0206
+
+// ---------------------------------------------------------------------------
+// ABI argument reader, registration errors, and shared descriptors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for a `DataPtr` export (none emitted by `win32_win32u_d`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a `.Forward` export.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` directly from register values and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+/// Shared 2D integer rectangle (Win32 `RECT`).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+/// Shared 2D integer size (Win32 `SIZE`).
+@derive(Copy, Default, Eq, Show)
+pub struct Size {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+/// Shared 2D integer point (Win32 `POINT`).
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Shared Win64 `MSG` (48 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt: Point = Point { x: 0i32, y: 0i32 }
+    pub l_private: u32 = 0u32
+}
+
+/// 128-bit raw GUID stored as two little-endian `u64` words (copyable map key).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid16 {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub fn Guid16.is_zero(g: Guid16) -> bool {
+    g.lo == 0u64 && g.hi == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal state structs (all owned by `Win32uDState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum LayoutPhase {
+    Idle
+    Updating
+    Completed
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResizeLayoutEntry {
+    pub hwnd_gen: u64
+    pub phase: LayoutPhase
+    pub sync_obj_id: u64
+}
+
+@derive(Default, Eq, Show)
+pub struct SurfaceLayout {
+    pub dhsurf: u64 = 0u64
+    pub hsurf: u64 = 0u64
+    pub dhpdev: u64 = 0u64
+    pub hdev: u64 = 0u64
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub bytes: u32 = 0u32
+    pub bits: u64 = 0u64
+    pub scan0: u64 = 0u64
+    pub delta: i32 = 0i32
+    pub unique: u32 = 0u32
+    pub format: u32 = 0u32
+    pub kind: u16 = 0u16
+    pub flags: u16 = 0u16
+}
+
+pub struct SurfaceEntry {
+    pub layout: SurfaceLayout
+    pub exposed_va: u64
+    pub storage_va: u64
+    pub locks: u32
+    pub banding: bool
+    pub hooks: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ClipEntry {
+    pub public_va: u64 = 0u64
+    pub exhausted: bool = false
+}
+
+pub struct PathEntry {
+    pub public_va: u64
+    pub fixed: Rect
+    pub is_rect: bool
+    pub rect: Rect
+    pub rect_pts_va: u64
+    pub subpath_vas: Vec<u64>
+    pub subpath_lens: Vec<u32>
+    pub cursor: u64
+    pub exhausted: bool
+}
+
+pub struct WindowGroup {
+    pub members: Map<u64, u32>
+    pub role_primary: u64
+    pub role_secondary: u64
+}
+
+pub struct GroupManagerState {
+    pub enabled: bool
+    pub next_group_id: u32
+    pub groups: Map<u32, WindowGroup>
+    pub window_group: Map<u64, u32>
+}
+
+@derive(Default, Eq, Show)
+pub struct PendingMigration {
+    pub target_hwnd: u64 = 0u64
+    pub target_gen: u64 = 0u64
+    pub popup_hwnd: u64 = 0u64
+    pub popup_gen: u64 = 0u64
+    pub is_popup: bool = false
+    pub hmon: u64 = 0u64
+    pub request_id: u32 = 0u32
+    pub caller_tid: u32 = 0u32
+    pub desktop_gen: u64 = 0u64
+    pub shell_hwnd: u64 = 0u64
+    pub shell_gen: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct SharedResourceObj {
+    pub id: u64 = 0u64
+    pub resource_type: u32 = 0u32
+    pub handles: u32 = 0u32
+    pub grants: u32 = 0u32
+    pub extra_refs: u32 = 0u32
+    pub writer_claimed: bool = false
+    pub read_state: u32 = 0u32
+    pub trigger_id: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct SharedHandleGrant {
+    pub obj_id: u64 = 0u64
+    pub access: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct VisualLeaseRecord {
+    pub obj_id: u64 = 0u64
+    pub previous_reader: u32 = 0u32
+    pub held: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ChildRootBinding {
+    pub identity: u64 = 0u64
+    pub owner_gen: u64 = 0u64
+    pub lease: VisualLeaseRecord = VisualLeaseRecord { obj_id: 0u64, previous_reader: 0u32, held: false }
+}
+
+pub struct AnimationScenarioState {
+    pub activity_id: Guid16
+    pub related_activity_id: Guid16
+    pub ref_keys: Map<u64, u32>
+    pub total_refs: u32
+}
+
+pub struct ParsedTouchBegin {
+    pub unique_key: u64
+    pub surface_width: u16
+    pub surface_height: u16
+    pub app_user_model_id: Vec<u16>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ParsedTouchUpdate {
+    pub unique_key: u64 = 0u64
+    pub qpc_kernel_input_start: u64 = 0u64
+    pub qpc_interaction_lib_start: u64 = 0u64
+    pub qpc_interaction_lib_stop: u64 = 0u64
+    pub input_type: u32 = 0u32
+    pub touch_points: u16 = 0u16
+    pub manipulation_frame: u32 = 0u32
+    pub pointer_frame: u32 = 0u32
+    pub in_parallel_mode: u16 = 0u16
+    pub batch_id: u32 = 0u32
+    pub update_qpc: u64 = 0u64
+}
+
+pub struct TouchScenarioState {
+    pub begin: ParsedTouchBegin
+    pub has_update: bool
+    pub last_update: ParsedTouchUpdate
+    pub activity_id: Guid16
+    pub related_activity_id: Guid16
+}
+
+pub struct ChannelTelemetry {
+    pub app_id: Vec<u16>
+    pub animations: Map<Guid16, AnimationScenarioState>
+    pub touches: Map<u64, TouchScenarioState>
+}
+
+pub struct MagObject {
+    pub source_rect: Rect
+    pub has_transform: bool
+    pub transform: Vec<u8>
+    pub has_color_effect: bool
+    pub color_effect: Vec<u8>
+    pub filter_c1: u32
+    pub filter_c2: u32
+    pub filter_hwnds: Vec<u64>
+    pub clip_f1: u32
+    pub clip_f2: u32
+    pub clip_f3: u32
+    pub clip_entries: Vec<u8>
+    pub clip_count: u32
+    pub use_image_filter: bool
+    pub bitmap_smoothing: u32
+}
+
+pub struct ThreadMagContext {
+    pub refcount: u32
+    pub magnifiers: Map<u64, MagObject>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DesktopInputTransform {
+    pub owner_tid: u32 = 0u32
+    pub src: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub dst: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DelegateKind {
+    Regular
+    ShellHandwriting
+}
+
+@derive(Copy, Eq, Show)
+pub enum PendingState {
+    Queued
+    InCallback
+    Deferred
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WindowDelegation {
+    pub hwnd_gen: u64 = 0u64
+    pub owner_tid: u32 = 0u32
+    pub receiver_tid: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegularReceiver {
+    pub callback: u64 = 0u64
+    pub context: u64 = 0u64
+    pub count: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ShellHandwritingReceiver {
+    pub callback: u64 = 0u64
+    pub context: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct PendingDelegatedEvent {
+    pub id: u64
+    pub kind: DelegateKind
+    pub hwnd: u64
+    pub hwnd_gen: u64
+    pub owner_tid: u32
+    pub msg: Msg
+    pub frame_id: u64
+    pub source_device: u32
+    pub source_origin: u32
+    pub state: PendingState
+    pub cancelled_discard: bool
+    pub undelegate_override: u32
+}
+
+/// Outcome returned by `delegate_pump_input` to the message pump host.
+@derive(Copy, Eq, Show)
+pub enum PumpAction {
+    None
+    Handled
+    Deliver {
+        msg: Msg
+        frame_id: u64
+        source_device: u32
+        source_origin: u32
+    }
+}
+
+/// All mutable state owned by `win32_win32u_d` (zero process-global mutable slots).
+pub struct Win32uDState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: Option<win32_rt_base.GuestHeap>
+    // corelayout
+    pub resize_layouts: Map<u64, ResizeLayoutEntry>
+    // suppress293
+    pub cursor_suppression_state: u8
+    // gdi_ext/objects
+    pub indexed_palettes: Set<u64>
+    // gdi_ext/engine + clip
+    pub next_surface_seq: u64
+    pub surfaces: Map<u64, SurfaceEntry>
+    pub clips: Map<u64, ClipEntry>
+    pub paths: Map<u64, PathEntry>
+    // window_more
+    pub modern_apps: Map<u64, u64>
+    // groups282
+    pub group_mgr: GroupManagerState
+    // migrate376
+    pub next_migration_id: u64
+    pub pending_migrations: Map<u64, PendingMigration>
+    // share286
+    pub next_shared_obj_id: u64
+    pub shared_objs: Map<u64, SharedResourceObj>
+    pub shared_handles: Map<u64, SharedHandleGrant>
+    pub trigger_bridges: Map<u64, u64>
+    // shared296
+    pub next_child_root_id: u64
+    pub child_roots: Map<u64, ChildRootBinding>
+    pub direct_thumb_leases: Map<u64, VisualLeaseRecord>
+    // tgl110
+    pub etw_initialized: bool
+    pub etw_dwm_core: u64
+    pub etw_dcomp: u64
+    pub telemetry_channels: Map<u32, ChannelTelemetry>
+    // mag68
+    pub mag_contexts: Map<u32, ThreadMagContext>
+    pub mag_fs_transform_owner: u32
+    pub mag_fs_color_owner: u32
+    pub mag_input_transform: Option<DesktopInputTransform>
+    pub mag_active_filter_count: u32
+    // delegate316
+    pub next_delegate_event_id: u64
+    pub delegate_reg_windows: Map<u64, WindowDelegation>
+    pub delegate_reg_receivers: Map<u32, RegularReceiver>
+    pub delegate_sh_sources: Map<u32, u32>
+    pub delegate_sh_receivers: Map<u32, ShellHandwritingReceiver>
+    pub delegate_pending: Map<u32, Vec<PendingDelegatedEvent>>
+    pub delegate_pending_total: u64
+    pub delegate_queued_total: u64
+    pub delegate_cb_depth: Map<u32, u32>
+}
+
+/// Construct a fresh, empty `Win32uDState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32uDState.new() -> Win32uDState {
+    Win32uDState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `Win32uDState` bound to an explicit `(base, stride)`.
+pub fn Win32uDState.with_dispatch(base: u64, stride: u64) -> Win32uDState {
+    Win32uDState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        resize_layouts: Map.new()
+        cursor_suppression_state: CURSOR_SUPPRESS_VISIBLE
+        indexed_palettes: Set.new()
+        next_surface_seq: 1u64
+        surfaces: Map.new()
+        clips: Map.new()
+        paths: Map.new()
+        modern_apps: Map.new()
+        group_mgr: GroupManagerState {
+            enabled: false
+            next_group_id: 1u32
+            groups: Map.new()
+            window_group: Map.new()
+        }
+        next_migration_id: 1u64
+        pending_migrations: Map.new()
+        next_shared_obj_id: 1u64
+        shared_objs: Map.new()
+        shared_handles: Map.new()
+        trigger_bridges: Map.new()
+        next_child_root_id: 1u64
+        child_roots: Map.new()
+        direct_thumb_leases: Map.new()
+        etw_initialized: false
+        etw_dwm_core: 0u64
+        etw_dcomp: 0u64
+        telemetry_channels: Map.new()
+        mag_contexts: Map.new()
+        mag_fs_transform_owner: 0u32
+        mag_fs_color_owner: 0u32
+        mag_input_transform: .None
+        mag_active_filter_count: 0u32
+        next_delegate_event_id: 1u64
+        delegate_reg_windows: Map.new()
+        delegate_reg_receivers: Map.new()
+        delegate_sh_sources: Map.new()
+        delegate_sh_receivers: Map.new()
+        delegate_pending: Map.new()
+        delegate_pending_total: 0u64
+        delegate_queued_total: 0u64
+        delegate_cb_depth: Map.new()
+    }
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn Win32uDState.is_destroyed(state: Win32uDState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables and the lazy guest scratch heap owned by `state` (idempotent).
+pub fn Win32uDState.destroy(mut state: Win32uDState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.resize_layouts = Map.new()
+    state.cursor_suppression_state = CURSOR_SUPPRESS_VISIBLE
+    state.indexed_palettes = Set.new()
+    state.next_surface_seq = 1u64
+    state.surfaces = Map.new()
+    state.clips = Map.new()
+    state.paths = Map.new()
+    state.modern_apps = Map.new()
+    state.group_mgr = GroupManagerState {
+        enabled: false
+        next_group_id: 1u32
+        groups: Map.new()
+        window_group: Map.new()
+    }
+    state.next_migration_id = 1u64
+    state.pending_migrations = Map.new()
+    state.next_shared_obj_id = 1u64
+    state.shared_objs = Map.new()
+    state.shared_handles = Map.new()
+    state.trigger_bridges = Map.new()
+    state.next_child_root_id = 1u64
+    state.child_roots = Map.new()
+    state.direct_thumb_leases = Map.new()
+    state.etw_initialized = false
+    state.etw_dwm_core = 0u64
+    state.etw_dcomp = 0u64
+    state.telemetry_channels = Map.new()
+    state.mag_contexts = Map.new()
+    state.mag_fs_transform_owner = 0u32
+    state.mag_fs_color_owner = 0u32
+    state.mag_input_transform = .None
+    state.mag_active_filter_count = 0u32
+    state.next_delegate_event_id = 1u64
+    state.delegate_reg_windows = Map.new()
+    state.delegate_reg_receivers = Map.new()
+    state.delegate_sh_sources = Map.new()
+    state.delegate_sh_receivers = Map.new()
+    state.delegate_pending = Map.new()
+    state.delegate_pending_total = 0u64
+    state.delegate_queued_total = 0u64
+    state.delegate_cb_depth = Map.new()
+}
+
+/// Tear down all per-window state tracked by `win32_win32u_d` when `hwnd` is destroyed.
+pub fn Win32uDState.on_window_destroyed(mut state: Win32uDState, hwnd: u64) {
+    let _ = state.resize_layouts.remove(hwnd)
+    let _ = state.modern_apps.remove(hwnd)
+    groups_on_window_destroyed(mut state, hwnd)
+    shared_visual_forget_window(mut state, hwnd)
+    retire_magnification_window(mut state, hwnd)
+    delegate_on_window_destroyed(mut state, hwnd)
+}
+
+/// Tear down all per-thread state tracked by `win32_win32u_d` when `tid` exits.
+pub fn Win32uDState.on_thread_exit(mut state: Win32uDState, tid: u32) {
+    retire_magnification_thread(mut state, tid)
+    delegate_on_thread_exit(mut state, tid)
+}

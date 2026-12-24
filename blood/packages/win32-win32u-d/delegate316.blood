@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/delegate316.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 `win32u.dll` input delegation syscalls (`7` exports) plus
+/// message-pump interception, pointer capture, and lifecycle hooks.
+namespace win32_win32u_d
+
+priv const QS_POINTER: u32 = 0x1000u32
+priv const DELEGATE_VALID_FLAGS: u32 = 0x1006u32
+priv const DELEGATE_SUPPORTED_FLAGS: u32 = 0x1000u32
+
+priv const ACTION_REASSIGN: u32 = 1u32
+priv const ACTION_RELEASE: u32 = 2u32
+priv const ACTION_RETAIN: u32 = 3u32
+priv const WM_POINTERUP: u32 = 0x0247u32
+priv const DELEGATE_CAPTURE_MAX_ALLOC_BYTES: u64 = 0x0271_0000u64
+
+priv const IMDT_TOUCH: u32 = 4u32
+priv const IMDT_PEN: u32 = 8u32
+priv const IMO_INJECTED: u32 = 2u32
+
+priv const MAX_DELEGATED_WINDOWS: u64 = 4096u64
+priv const MAX_SH_SOURCES: u64 = 4096u64
+priv const MAX_PENDING_PER_RECEIVER: u64 = 512u64
+priv const MAX_PENDING_TOTAL: u64 = 4096u64
+priv const MAX_CALLBACK_DEPTH: u32 = 16u32
+
+priv fn clone_pending_ev(e: PendingDelegatedEvent) -> PendingDelegatedEvent {
+    PendingDelegatedEvent {
+        id: e.id, kind: e.kind, hwnd: e.hwnd, hwnd_gen: e.hwnd_gen, owner_tid: e.owner_tid,
+        msg: e.msg, frame_id: e.frame_id, source_device: e.source_device,
+        source_origin: e.source_origin, state: e.state,
+        cancelled_discard: e.cancelled_discard, undelegate_override: e.undelegate_override,
+    }
+}
+
+priv fn del_is_any_receiver(state: Win32uDState, tid: u32) -> bool {
+    state.delegate_reg_receivers.contains(tid) || state.delegate_sh_receivers.contains(tid)
+}
+
+priv fn del_is_any_source(state: Win32uDState, tid: u32) -> bool {
+    if state.delegate_sh_sources.contains(tid) { return true }
+    let keys = state.delegate_reg_windows.keys_view()
+    for i in 0u64..keys.len() {
+        if state.delegate_reg_windows.get_view(keys[i]) is .Some(e) {
+            if e.owner_tid == tid { return true }
+        }
+    }
+    false
+}
+
+priv fn del_dec_reg_receiver(mut state: Win32uDState, receiver_tid: u32) -> bool {
+    let .Some(rec) = state.delegate_reg_receivers.remove(receiver_tid) else { return false }
+    if rec.count <= 1u64 { return true }
+    state.delegate_reg_receivers.insert(receiver_tid, RegularReceiver {
+        callback: rec.callback
+        context: rec.context
+        count: rec.count - 1u64
+    })
+    false
+}
+
+priv fn del_sync_totals(mut state: Win32uDState) {
+    let total: u64 = 0u64
+    let queued: u64 = 0u64
+    let keys = state.delegate_pending.keys_view()
+    let empty: Vec<u32> = []
+    for i in 0u64..keys.len() {
+        let tid = keys[i]
+        if state.delegate_pending.get_view(tid) is .Some(q) {
+            if q.len() == 0u64 {
+                empty.push(tid)
+            } else {
+                total += q.len()
+                for j in 0u64..q.len() {
+                    let ev = q[j]
+                    if ev.state == .Queued && !ev.cancelled_discard { queued += 1u64 }
+                }
+            }
+        }
+    }
+    for i in 0u64..empty.len() {
+        let _ = state.delegate_pending.remove(empty[i])
+    }
+    state.delegate_pending_total = total
+    state.delegate_queued_total = queued
+}
+
+priv fn del_is_pointer_msg(msg_id: u32) -> bool {
+    (msg_id >= 0x0245u32 && msg_id <= 0x0247u32) || msg_id == 0x0249u32 || msg_id == 0x024Au32
+}
+
+priv fn del_msg_matches(a: Msg, b: Msg) -> bool {
+    a.hwnd == b.hwnd && a.message == b.message && a.wparam == b.wparam
+        && a.lparam == b.lparam && a.time == b.time && a.pt.x == b.pt.x && a.pt.y == b.pt.y
+}
+
+priv fn del_filter_msg_ok(msg: u32, min_v: u32, max_v: u32) -> bool {
+    (min_v == 0u32 && max_v == 0u32) || (msg >= min_v && msg <= max_v)
+}
+
+priv fn del_filter_hwnd_ok(msg_hwnd: u64, filter_hwnd: u64) -> bool needs { Win32uDHost } {
+    if filter_hwnd == 0u64 { return true }
+    if filter_hwnd == 0xFFFF_FFFF_FFFF_FFFFu64 { return msg_hwnd == 0u64 }
+    msg_hwnd == filter_hwnd || Win32uDHost.window_is_child_of(msg_hwnd, filter_hwnd)
+}
+
+priv fn del_resolve_live_window(hwnd: u64, gen_id: u64, expected_tid: u32) -> bool needs { Win32uDHost } {
+    match Win32uDHost.window_info(hwnd) {
+        .Some(info) => info.gen_id == gen_id && info.tid == expected_tid && !info.destroying
+        .None => false
+    }
+}
+
+priv fn del_receiver_valid_live(owner_tid: u32, receiver_tid: u32) -> bool needs { Win32uDHost } {
+    if receiver_tid == 0u32 || receiver_tid == owner_tid { return false }
+    if !Win32uDHost.on_interactive_station() { return false }
+    if !Win32uDHost.thread_is_live_gui(receiver_tid) { return false }
+    if Win32uDHost.queue_attached(receiver_tid) { return false }
+    Win32uDHost.same_desktop(owner_tid, receiver_tid)
+}
+
+priv fn del_prune_stale_window(mut state: Win32uDState, hwnd: u64, stale_gen: u64, expected_recv: u32) {
+    let matches: bool = match state.delegate_reg_windows.lookup(hwnd) {
+        .Some(cur) => cur.hwnd_gen == stale_gen && cur.receiver_tid == expected_recv
+        .None => false
+    }
+    if !matches { return }
+    let _ = state.delegate_reg_windows.remove(hwnd)
+    let removed_recv = del_dec_reg_receiver(mut state, expected_recv)
+    if state.delegate_pending.remove(expected_recv) is .Some(q) {
+        let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+        for i in 0u64..q.len() {
+            let ev = q[i]
+            if ev.kind == .Regular && (ev.hwnd == hwnd || removed_recv) {
+                ev.cancelled_discard = true
+            }
+            if !(ev.cancelled_discard && ev.state != .InCallback) {
+                kept.push(ev)
+            }
+        }
+        state.delegate_pending.insert(expected_recv, move kept)
+    }
+    del_sync_totals(mut state)
+}
+
+/// Fast-path check for whether `tid` has any `Queued` delegated pointer events.
+pub fn delegate_has_queued_for_thread(state: Win32uDState, tid: u32) -> bool {
+    if tid == 0u32 || state.delegate_queued_total == 0u64 { return false }
+    let .Some(q) = state.delegate_pending.get_view(tid) else { return false }
+    for i in 0u64..q.len() {
+        let ev = q[i]
+        if ev.state == .Queued && !ev.cancelled_discard { return true }
+    }
+    false
+}
+
+/// True iff `tid` still holds pending delegated pointer frame `frame_id` for `(hwnd, hwnd_gen)`.
+pub fn delegate_holds_frame(state: Win32uDState, tid: u32, hwnd: u64, hwnd_gen: u64, frame_id: u64) -> bool needs { Win32uDHost } {
+    if Win32uDHost.queue_attached(tid) { return false }
+    let .Some(q) = state.delegate_pending.get_view(tid) else { return false }
+    for i in 0u64..q.len() {
+        let ev = q[i]
+        if !ev.cancelled_discard && ev.undelegate_override == 0u32 && ev.frame_id == frame_id && ev.hwnd == hwnd && ev.hwnd_gen == hwnd_gen {
+            return true
+        }
+    }
+    false
+}
+
+/// Clear regular per-window delegation and discard pending events on window teardown.
+pub fn delegate_on_window_destroyed(mut state: Win32uDState, hwnd: u64) {
+    if state.delegate_reg_windows.remove(hwnd) is .Some(entry) {
+        let _ = del_dec_reg_receiver(mut state, entry.receiver_tid)
+    }
+    let tids = clone_u32_vec(state.delegate_pending.keys_view())
+    for i in 0u64..tids.len() {
+        let rtid = tids[i]
+        if state.delegate_pending.remove(rtid) is .Some(q) {
+            let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+            for j in 0u64..q.len() {
+                let ev = q[j]
+                if ev.hwnd != hwnd {
+                    kept.push(ev)
+                } else if ev.state == .InCallback {
+                    ev.cancelled_discard = true
+                    kept.push(ev)
+                }
+            }
+            state.delegate_pending.insert(rtid, move kept)
+        }
+    }
+    del_sync_totals(mut state)
+}
+
+/// Retire all delegation registrations and pending events on thread queue exit.
+pub fn delegate_on_thread_exit(mut state: Win32uDState, tid: u32) {
+    if tid == 0u32 { return }
+    let wkeys = state.delegate_reg_windows.keys_view()
+    let doomed_h: Vec<u64> = []
+    let doomed_r: Vec<u32> = []
+    for i in 0u64..wkeys.len() {
+        let h = wkeys[i]
+        if state.delegate_reg_windows.lookup(h) is .Some(e) {
+            if e.owner_tid == tid || e.receiver_tid == tid {
+                doomed_h.push(h)
+                doomed_r.push(e.receiver_tid)
+            }
+        }
+    }
+    for i in 0u64..doomed_h.len() {
+        let _ = state.delegate_reg_windows.remove(doomed_h[i])
+        if doomed_r[i] != tid { let _ = del_dec_reg_receiver(mut state, doomed_r[i]) }
+    }
+    let _ = state.delegate_reg_receivers.remove(tid)
+    if state.delegate_sh_sources.remove(tid) is .Some(recv) {
+        let skeys = state.delegate_sh_sources.keys_view()
+        let still = for i in 0u64..skeys.len() {
+            if (state.delegate_sh_sources.lookup(skeys[i]) ?? 0u32) == recv {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still { let _ = state.delegate_sh_receivers.remove(recv) }
+    }
+    let skeys2 = state.delegate_sh_sources.keys_view()
+    let rm_sh: Vec<u32> = []
+    for i in 0u64..skeys2.len() {
+        if (state.delegate_sh_sources.lookup(skeys2[i]) ?? 0u32) == tid { rm_sh.push(skeys2[i]) }
+    }
+    for i in 0u64..rm_sh.len() { let _ = state.delegate_sh_sources.remove(rm_sh[i]) }
+    let _ = state.delegate_sh_receivers.remove(tid)
+    let _ = state.delegate_pending.remove(tid)
+    let _ = state.delegate_cb_depth.remove(tid)
+    let ptids = clone_u32_vec(state.delegate_pending.keys_view())
+    for i in 0u64..ptids.len() {
+        let rtid = ptids[i]
+        if state.delegate_pending.remove(rtid) is .Some(q) {
+            let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+            for j in 0u64..q.len() {
+                let ev = q[j]
+                if ev.owner_tid != tid {
+                    kept.push(ev)
+                } else if ev.state == .InCallback {
+                    ev.cancelled_discard = true
+                    kept.push(ev)
+                }
+            }
+            state.delegate_pending.insert(rtid, move kept)
+        }
+    }
+    del_sync_totals(mut state)
+}
+
+/// Intercept a live guest-injected touch/pen `WM_POINTER*` frame if delegated.
+pub fn delegate_intercept_pointer_frame(
+    mut state: Win32uDState,
+    owner_tid: u32,
+    events: [Msg],
+    frame_id: u64,
+    source_device: u32,
+    source_origin: u32,
+) -> bool needs { Win32uDHost } {
+    if events.len() == 0u64 || source_origin != IMO_INJECTED || (source_device != IMDT_TOUCH && source_device != IMDT_PEN) {
+        return false
+    }
+    let hwnd = events[0u64].hwnd
+    if hwnd == 0u64 { return false }
+    for i in 0u64..events.len() {
+        if events[i].hwnd != hwnd || !del_is_pointer_msg(events[i].message) { return false }
+    }
+    let kind = DelegateKind.Regular
+    let receiver_tid: u32 = 0u32
+    let has_reg_gen: bool = false
+    let reg_gen: u64 = 0u64
+    if state.delegate_sh_sources.lookup(owner_tid) is .Some(sh_recv) {
+        if !state.delegate_sh_receivers.contains(sh_recv) { return false }
+        kind = .ShellHandwriting
+        receiver_tid = sh_recv
+    } else if state.delegate_reg_windows.lookup(hwnd) is .Some(e) {
+        if e.owner_tid != owner_tid || (e.flags & DELEGATE_SUPPORTED_FLAGS) == 0u32 || !state.delegate_reg_receivers.contains(e.receiver_tid) {
+            return false
+        }
+        kind = .Regular
+        receiver_tid = e.receiver_tid
+        has_reg_gen = true
+        reg_gen = e.hwnd_gen
+    } else {
+        return false
+    }
+    let .Some(live) = Win32uDHost.window_info(hwnd) else {
+        delegate_on_window_destroyed(mut state, hwnd)
+        return false
+    }
+    if live.tid != owner_tid || live.destroying || (has_reg_gen && live.gen_id != reg_gen) {
+        if has_reg_gen { del_prune_stale_window(mut state, hwnd, reg_gen, receiver_tid) }
+        return false
+    }
+    if !del_receiver_valid_live(owner_tid, receiver_tid) { return false }
+    if kind == .ShellHandwriting {
+        if del_is_any_receiver(state, owner_tid) || state.delegate_sh_sources.contains(receiver_tid) { return false }
+    } else if del_is_any_receiver(state, owner_tid) || del_is_any_source(state, receiver_tid) {
+        return false
+    }
+    let cur_len: u64 = match state.delegate_pending.get_view(receiver_tid) {
+        .Some(q) => q.len()
+        .None => 0u64
+    }
+    if events.len() > sat_sub_u64(MAX_PENDING_PER_RECEIVER, cur_len)
+        || events.len() > sat_sub_u64(MAX_PENDING_TOTAL, state.delegate_pending_total)
+    {
+        return false
+    }
+    let q: Vec<PendingDelegatedEvent> = match state.delegate_pending.remove(receiver_tid) {
+        .Some(existing) => move existing
+        .None => []
+    }
+    for i in 0u64..events.len() {
+        let id = state.next_delegate_event_id
+        state.next_delegate_event_id = wrap_add_u64(id, 1u64)
+        q.push(PendingDelegatedEvent {
+            id: id
+            kind: kind
+            hwnd: hwnd
+            hwnd_gen: live.gen_id
+            owner_tid: owner_tid
+            msg: events[i]
+            frame_id: frame_id
+            source_device: source_device
+            source_origin: source_origin
+            state: .Queued
+            cancelled_discard: false
+            undelegate_override: 0u32
+        })
+    }
+    state.delegate_pending.insert(receiver_tid, move q)
+    del_sync_totals(mut state)
+    Win32uDHost.wake_delegated_input(receiver_tid)
+    true
+}
+
+priv fn del_redispatch(mut state: Win32uDState, ev: PendingDelegatedEvent) needs { Win32uDHost } {
+    if ev.cancelled_discard { return }
+    if !del_resolve_live_window(ev.hwnd, ev.hwnd_gen, ev.owner_tid) { return }
+    if ev.kind == .ShellHandwriting {
+        if state.delegate_reg_windows.lookup(ev.hwnd) is .Some(e) {
+            if e.owner_tid == ev.owner_tid
+                && (e.flags & DELEGATE_SUPPORTED_FLAGS) != 0u32
+                && e.hwnd_gen == ev.hwnd_gen
+                && state.delegate_reg_receivers.contains(e.receiver_tid)
+                && del_receiver_valid_live(ev.owner_tid, e.receiver_tid)
+            {
+                let cur_len: u64 = match state.delegate_pending.get_view(e.receiver_tid) {
+                    .Some(q) => q.len()
+                    .None => 0u64
+                }
+                if cur_len < MAX_PENDING_PER_RECEIVER && state.delegate_pending_total < MAX_PENDING_TOTAL {
+                    let q: Vec<PendingDelegatedEvent> = match state.delegate_pending.remove(e.receiver_tid) {
+                        .Some(existing) => move existing
+                        .None => []
+                    }
+                    let id = state.next_delegate_event_id
+                    state.next_delegate_event_id = wrap_add_u64(id, 1u64)
+                    q.push(PendingDelegatedEvent {
+                        id: id
+                        kind: .Regular
+                        hwnd: ev.hwnd
+                        hwnd_gen: ev.hwnd_gen
+                        owner_tid: ev.owner_tid
+                        msg: ev.msg
+                        frame_id: ev.frame_id
+                        source_device: ev.source_device
+                        source_origin: ev.source_origin
+                        state: .Queued
+                        cancelled_discard: false
+                        undelegate_override: 0u32
+                    })
+                    state.delegate_pending.insert(e.receiver_tid, move q)
+                    del_sync_totals(mut state)
+                    Win32uDHost.wake_delegated_input(e.receiver_tid)
+                    return
+                }
+            }
+        }
+    }
+    Win32uDHost.post_delegated_pointer(ev.owner_tid, ev.msg, ev.frame_id)
+}
+
+priv fn del_capture_one(
+    state: Win32uDState,
+    has_caller: bool,
+    caller_tid: u32,
+    pointer_id: u16,
+    down_frame_id: u32,
+) needs { Win32uDHost } {
+    let .Some(cand) = Win32uDHost.delegate_peek_capture(pointer_id, down_frame_id, has_caller, caller_tid) else { return }
+    if !del_resolve_live_window(cand.hwnd, cand.hwnd_gen, cand.owner_tid) { return }
+    if !Win32uDHost.thread_is_live_gui(cand.owner_tid) { return }
+    if has_caller && (Win32uDHost.queue_attached(caller_tid) || !Win32uDHost.same_desktop(cand.owner_tid, caller_tid)) {
+        return
+    }
+    if has_caller {
+        let .Some(reg) = state.delegate_reg_windows.lookup(cand.hwnd) else { return }
+        if reg.receiver_tid != caller_tid || reg.owner_tid != cand.owner_tid || reg.hwnd_gen != cand.hwnd_gen || (reg.flags & QS_POINTER) == 0u32 {
+            return
+        }
+    }
+    Win32uDHost.delegate_commit_capture(cand.owner_tid, pointer_id, down_frame_id)
+}
+
+priv fn del_release_event(state: Win32uDState, ev: PendingDelegatedEvent) needs { Win32uDHost } {
+    if ev.kind != .Regular || ev.cancelled_discard || ev.msg.message != WM_POINTERUP { return }
+    let pid = lo_u16(ev.msg.wparam)
+    if pid == 0u16 { return }
+    let down_frame_id = Win32uDHost.pointer_down_frame_id(ev.frame_id, pid.to_u32())
+    if down_frame_id == 0u32 { return }
+    del_capture_one(state, false, 0u32, pid, down_frame_id)
+}
+
+priv fn del_drain_prefix(
+    mut state: Win32uDState,
+    receiver_tid: u32,
+    kind: DelegateKind,
+    action: u32,
+    needle: Msg,
+) -> bool needs { Win32uDHost } {
+    let .Some(q) = state.delegate_pending.remove(receiver_tid) else { return false }
+    let found: bool = false
+    let stop_idx: u64 = 0u64
+    for i in 0u64..q.len() {
+        let ev = q[i]
+        if ev.kind != kind || ev.cancelled_discard { continue }
+        if del_msg_matches(ev.msg, needle) {
+            found = true
+            stop_idx = if ev.state == .InCallback { i } else { i + 1u64 }
+            break
+        }
+        if ev.state == .InCallback { break }
+    }
+    if !found {
+        state.delegate_pending.insert(receiver_tid, move q)
+        return false
+    }
+    let drained: Vec<PendingDelegatedEvent> = []
+    let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+    for i in 0u64..q.len() {
+        let ev = q[i]
+        if i < stop_idx && ev.kind == kind && !ev.cancelled_discard && ev.state != .InCallback {
+            drained.push(ev)
+        } else {
+            kept.push(ev)
+        }
+    }
+    state.delegate_pending.insert(receiver_tid, move kept)
+    del_sync_totals(mut state)
+    if action == ACTION_REASSIGN {
+        for i in 0u64..drained.len() { del_redispatch(mut state, drained[i]) }
+    } else if action == ACTION_RELEASE {
+        for i in 0u64..drained.len() { del_release_event(state, drained[i]) }
+    }
+    true
+}
+
+/// Pump at most one `Queued` delegated `WM_POINTER*` message on `tid`.
+pub fn delegate_pump_input(
+    mut state: Win32uDState,
+    tid: u32,
+    filter_hwnd: u64,
+    min_v: u32,
+    max_v: u32,
+    remove: bool,
+) -> PumpAction needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if tid == 0u32 || state.delegate_queued_total == 0u64 { return .None }
+    let .Some(q_view) = state.delegate_pending.get_view(tid) else { return .None }
+    let target_id: u64 = 0u64
+    let cand_ids: Vec<u64> = []
+    let cand_hwnds: Vec<u64> = []
+    let cand_msgs: Vec<u32> = []
+    for i in 0u64..q_view.len() {
+        let ev = q_view[i]
+        if ev.state == .Queued && !ev.cancelled_discard {
+            cand_ids.push(ev.id)
+            cand_hwnds.push(ev.hwnd)
+            cand_msgs.push(ev.msg.message)
+        }
+    }
+    for i in 0u64..cand_ids.len() {
+        if del_filter_msg_ok(cand_msgs[i], min_v, max_v) && del_filter_hwnd_ok(cand_hwnds[i], filter_hwnd) {
+            target_id = cand_ids[i]
+            break
+        }
+    }
+    if target_id == 0u64 { return .None }
+    if Win32uDHost.queue_attached(tid) {
+        let pulled: Option<PendingDelegatedEvent> = .None
+        if state.delegate_pending.remove(tid) is .Some(q) {
+            let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+            for i in 0u64..q.len() {
+                let ev = q[i]
+                if pulled.is_none() && ev.id == target_id && ev.state == .Queued {
+                    pulled = .Some(ev)
+                } else {
+                    kept.push(ev)
+                }
+            }
+            state.delegate_pending.insert(tid, move kept)
+            del_sync_totals(mut state)
+        }
+        if pulled is .Some(ev) { del_redispatch(mut state, ev) }
+        return .Handled
+    }
+    let reg_cb = state.delegate_reg_receivers.lookup(tid)
+    let sh_cb = state.delegate_sh_receivers.lookup(tid)
+    let .Some(q) = state.delegate_pending.remove(tid) else { return .None }
+    let mode: u32 = 0u32 // 0=none, 1=deliver, 2=invoke
+    let deliv_msg = Msg.default()
+    let deliv_frame: u64 = 0u64
+    let deliv_dev: u32 = 0u32
+    let deliv_orig: u32 = 0u32
+    let inv_cb: u64 = 0u64
+    let inv_ctx: u64 = 0u64
+    for i in 0u64..q.len() {
+        let ev = q[i]
+        if ev.id == target_id && ev.state == .Queued && !ev.cancelled_discard {
+            deliv_msg = ev.msg
+            deliv_frame = ev.frame_id
+            deliv_dev = ev.source_device
+            deliv_orig = ev.source_origin
+            if !remove {
+                mode = 1u32
+            } else {
+                let (cb, ctx): (u64, u64) = match ev.kind {
+                    .ShellHandwriting => match sh_cb { .Some(r) => (r.callback, r.context), .None => (0u64, 0u64) }
+                    .Regular => match reg_cb { .Some(r) => (r.callback, r.context), .None => (0u64, 0u64) }
+                }
+                if cb == 0u64 {
+                    ev.state = .Deferred
+                    q[i] = ev
+                    mode = 1u32
+                } else {
+                    let depth = state.delegate_cb_depth.lookup(tid) ?? 0u32
+                    if depth >= MAX_CALLBACK_DEPTH {
+                        mode = 0u32
+                    } else {
+                        ev.state = .InCallback
+                        q[i] = ev
+                        inv_cb = cb
+                        inv_ctx = ctx
+                        mode = 2u32
+                    }
+                }
+            }
+            break
+        }
+    }
+    state.delegate_pending.insert(tid, move q)
+    if remove { del_sync_totals(mut state) }
+    if mode == 0u32 { return .None }
+    if mode == 1u32 {
+        return .Deliver { msg: deliv_msg, frame_id: deliv_frame, source_device: deliv_dev, source_origin: deliv_orig }
+    }
+    let prev_depth = state.delegate_cb_depth.lookup(tid) ?? 0u32
+    state.delegate_cb_depth.insert(tid, prev_depth + 1u32)
+    let action: u32 = if !Win32uDHost.can_invoke_guest_hooks() || !Win32uDHost.is_valid_delegate_callback(inv_cb) {
+        ACTION_RELEASE
+    } else {
+        let msg_va = scratch_alloc(mut state, 48u64, true)
+        if msg_va == 0u64 {
+            ACTION_RELEASE
+        } else {
+            let _ = wr_msg(msg_va, deliv_msg)
+            let act = Win32uDHost.call_delegate_callback(inv_cb, msg_va, inv_ctx, deliv_frame)
+            scratch_free(mut state, msg_va)
+            act
+        }
+    }
+    if prev_depth == 0u32 { let _ = state.delegate_cb_depth.remove(tid) } else { state.delegate_cb_depth.insert(tid, prev_depth) }
+    let fin_mode: u32 = 0u32 // 1=redispatch, 2=release
+    let fin_ev = PendingDelegatedEvent {
+        id: 0u64, kind: .Regular, hwnd: 0u64, hwnd_gen: 0u64, owner_tid: 0u32,
+        msg: Msg.default(), frame_id: 0u64, source_device: 0u32, source_origin: 0u32,
+        state: .Queued, cancelled_discard: false, undelegate_override: 0u32,
+    }
+    if state.delegate_pending.remove(tid) is .Some(q2) {
+        let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q2.len())
+        for i in 0u64..q2.len() {
+            let ev = q2[i]
+            if ev.id == target_id {
+                let eff = if ev.cancelled_discard {
+                    ACTION_RELEASE
+                } else if ev.undelegate_override != 0u32 {
+                    ev.undelegate_override
+                } else {
+                    action
+                }
+                if eff == ACTION_REASSIGN {
+                    fin_mode = 1u32
+                    fin_ev = ev
+                } else if eff == ACTION_RELEASE {
+                    if !ev.cancelled_discard {
+                        fin_mode = 2u32
+                        fin_ev = ev
+                    }
+                } else {
+                    ev.state = .Deferred
+                    kept.push(ev)
+                }
+            } else {
+                kept.push(ev)
+            }
+        }
+        state.delegate_pending.insert(tid, move kept)
+        del_sync_totals(mut state)
+    }
+    if fin_mode == 1u32 {
+        del_redispatch(mut state, fin_ev)
+    } else if fin_mode == 2u32 {
+        del_release_event(state, fin_ev)
+    }
+    .Handled
+}
+
+pub fn fn_nt_user_delegate_input(
+    mut state: Win32uDState,
+    target_tid: u32,
+    callback: u64,
+    context: u64,
+    hwnd: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if flags == 0u32 || (flags & (0xFFFF_FFFFu32 ^ DELEGATE_VALID_FLAGS)) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let receiver_tid: u32 = if target_tid == 0u32 {
+        Win32uDHost.current_queue_tid()
+    } else {
+        if !Win32uDHost.thread_is_live_gui(target_tid) { return fail_bool(ERR_INVALID_PARAMETER) }
+        target_tid
+    }
+    if receiver_tid == 0u32 || info.destroying { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !Win32uDHost.on_interactive_station() { return fail_bool(ERR_ACCESS_DENIED) }
+    if state.delegate_reg_windows.lookup(hwnd) is .Some(cur) {
+        if cur.hwnd_gen != info.gen_id || !Win32uDHost.thread_is_live_gui(cur.receiver_tid) {
+            del_prune_stale_window(mut state, hwnd, cur.hwnd_gen, cur.receiver_tid)
+        }
+    }
+    let recv_attached = Win32uDHost.queue_attached(receiver_tid)
+    let desktops_match = Win32uDHost.same_desktop(info.tid, receiver_tid)
+    let cb_ok = callback == 0u64 || (Win32uDHost.has_guest_dispatcher() && Win32uDHost.is_valid_delegate_callback(callback))
+    let .Some(live) = Win32uDHost.window_info(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if live.gen_id != info.gen_id || live.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if !Win32uDHost.thread_is_live_gui(receiver_tid) && target_tid != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if state.delegate_reg_windows.lookup(hwnd) is .Some(cur) {
+        let same_dup = context == 0u64 && cur.receiver_tid == receiver_tid && cur.flags == flags
+            && match state.delegate_reg_receivers.lookup(receiver_tid) {
+                .Some(r) => r.callback == callback && r.context == 0u64
+                .None => false
+            }
+        return fail_bool(if same_dup { ERR_ALREADY_REGISTERED } else { ERR_ACCESS_DENIED })
+    }
+    if info.tid == receiver_tid || recv_attached || !desktops_match {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if del_is_any_receiver(state, info.tid)
+        || del_is_any_source(state, receiver_tid)
+        || state.delegate_sh_receivers.contains(receiver_tid)
+    {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ DELEGATE_SUPPORTED_FLAGS)) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if !cb_ok { return fail_bool(ERR_INVALID_PARAMETER) }
+    if state.delegate_reg_windows.len() >= MAX_DELEGATED_WINDOWS {
+        return fail_bool(ERR_OUTOFMEMORY)
+    }
+    state.delegate_reg_windows.insert(hwnd, WindowDelegation {
+        hwnd_gen: info.gen_id
+        owner_tid: info.tid
+        receiver_tid: receiver_tid
+        flags: flags
+    })
+    let prev_cnt = match state.delegate_reg_receivers.lookup(receiver_tid) {
+        .Some(r) => r.count
+        .None => 0u64
+    }
+    state.delegate_reg_receivers.insert(receiver_tid, RegularReceiver {
+        callback: callback
+        context: context
+        count: prev_cnt + 1u64
+    })
+    WIN_TRUE
+}
+
+priv fn del_handle_input(
+    mut state: Win32uDState,
+    kind: DelegateKind,
+    msg_va: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if action != ACTION_REASSIGN && action != ACTION_RELEASE && action != ACTION_RETAIN {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let tid = current_tid()
+    let is_recv = match kind {
+        .Regular => state.delegate_reg_receivers.contains(tid)
+        .ShellHandwriting => state.delegate_sh_receivers.contains(tid)
+    }
+    if !is_recv { return fail_bool(ERR_ACCESS_DENIED) }
+    if action == ACTION_RETAIN { return WIN_TRUE }
+    if !guest_valid(msg_va, 48u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(copied) = rd_msg(msg_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if del_drain_prefix(mut state, tid, kind, action, copied) { WIN_TRUE } else { fail_bool(ERR_INVALID_PARAMETER) }
+}
+
+pub fn fn_nt_user_handle_delegated_input(
+    mut state: Win32uDState,
+    msg_va: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    del_handle_input(mut state, .Regular, msg_va, action)
+}
+
+pub fn fn_nt_user_undelegate_input(
+    mut state: Win32uDState,
+    hwnd: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(cur) = state.delegate_reg_windows.lookup(hwnd) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if cur.hwnd_gen != info.gen_id { return fail_bool(ERR_INVALID_PARAMETER) }
+    if action != ACTION_REASSIGN && action != ACTION_RELEASE {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let receiver_tid = cur.receiver_tid
+    let _ = state.delegate_reg_windows.remove(hwnd)
+    let receiver_cleared = del_dec_reg_receiver(mut state, receiver_tid)
+    let drained: Vec<PendingDelegatedEvent> = []
+    if state.delegate_pending.remove(receiver_tid) is .Some(q) {
+        let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+        for i in 0u64..q.len() {
+            let ev = q[i]
+            if ev.kind == .Regular && (ev.hwnd == hwnd || receiver_cleared) {
+                if ev.state == .InCallback {
+                    ev.undelegate_override = action
+                    kept.push(ev)
+                } else if !ev.cancelled_discard {
+                    drained.push(ev)
+                }
+            } else {
+                kept.push(ev)
+            }
+        }
+        state.delegate_pending.insert(receiver_tid, move kept)
+    }
+    del_sync_totals(mut state)
+    if action == ACTION_REASSIGN {
+        for i in 0u64..drained.len() { del_redispatch(mut state, drained[i]) }
+    } else if action == ACTION_RELEASE {
+        for i in 0u64..drained.len() { del_release_event(state, drained[i]) }
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_delegate_capture_pointers(
+    state: Win32uDState,
+    count: u32,
+    pids_va: u64,
+    frames_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let caller_tid = current_tid()
+    if !state.delegate_reg_receivers.contains(caller_tid) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if count == 0u32 || pids_va == 0u64 || frames_va == 0u64 || pids_va == frames_va {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let byte_len = count.to_u64() * 4u64
+    let .Some(pid_end) = checked_add64(pids_va, byte_len) else { return WIN_FALSE }
+    let .Some(frm_end) = checked_add64(frames_va, byte_len) else { return WIN_FALSE }
+    if (pids_va & 3u64) != 0u64 || (frames_va & 3u64) != 0u64 || pid_end > USER_ADDR_MAX || frm_end > USER_ADDR_MAX {
+        return WIN_FALSE
+    }
+    let alloc_bytes = count.to_u64() << 7u64
+    if alloc_bytes > 0xFFFF_FFFFu64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if alloc_bytes >= DELEGATE_CAPTURE_MAX_ALLOC_BYTES { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+    if !guest_valid(pids_va, byte_len, false) || !guest_valid(frames_va, byte_len, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(rp) = rd_bytes(pids_va, byte_len) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(rf) = rd_bytes(frames_va, byte_len) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let rpv = rp.view_of()
+    let rfv = rf.view_of()
+    let n = count.to_u64()
+    let pids: Vec<u16> = Vec.with_capacity<u16>(n)
+    let frms: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let p = le_u32(rpv, i * 4u64)
+        let f = le_u32(rfv, i * 4u64)
+        if p == 0u32 || (p >> 16u32) != 0u32 || f == 0u32 {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        pids.push((p & 0xFFFFu32).to_u16())
+        frms.push(f)
+    }
+    for i in 0u64..n {
+        del_capture_one(state, true, caller_tid, pids[i], frms[i])
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_sh_delegate_input(
+    mut state: Win32uDState,
+    target_tid: u32,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if target_tid == 0u32 || !Win32uDHost.thread_is_live_gui(target_tid) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let caller_tid = Win32uDHost.current_queue_tid()
+    if caller_tid == 0u32 || caller_tid == target_tid {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if (state.delegate_sh_sources.lookup(caller_tid) ?? 0u32) == target_tid {
+        if state.delegate_sh_receivers.lookup(target_tid) is .Some(r) {
+            if r.callback == callback && r.context == context {
+                return fail_bool(ERR_ALREADY_REGISTERED)
+            }
+        }
+    }
+    if !Win32uDHost.on_interactive_station()
+        || Win32uDHost.queue_attached(target_tid)
+        || !Win32uDHost.same_desktop(caller_tid, target_tid)
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let cb_ok = callback == 0u64 || (Win32uDHost.has_guest_dispatcher() && Win32uDHost.is_valid_delegate_callback(callback))
+    if !Win32uDHost.thread_is_live_gui(target_tid) { return fail_bool(ERR_INVALID_PARAMETER) }
+    if del_is_any_receiver(state, caller_tid)
+        || state.delegate_reg_receivers.contains(target_tid)
+        || del_is_any_source(state, target_tid)
+        || state.delegate_sh_sources.contains(caller_tid)
+    {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !cb_ok { return fail_bool(ERR_INVALID_PARAMETER) }
+    if state.delegate_sh_sources.len() >= MAX_SH_SOURCES { return fail_bool(ERR_OUTOFMEMORY) }
+    state.delegate_sh_sources.insert(caller_tid, target_tid)
+    state.delegate_sh_receivers.insert(target_tid, ShellHandwritingReceiver { callback, context })
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_sh_handle_delegated_input(
+    mut state: Win32uDState,
+    msg_va: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    del_handle_input(mut state, .ShellHandwriting, msg_va, action)
+}
+
+pub fn fn_nt_user_sh_undelegate_input(
+    mut state: Win32uDState,
+    receiver_tid: u32,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if receiver_tid == 0u32 || !Win32uDHost.thread_is_live_gui(receiver_tid) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !state.delegate_sh_receivers.contains(receiver_tid) || (action != ACTION_REASSIGN && action != ACTION_RELEASE) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let skeys = state.delegate_sh_sources.keys_view()
+    let rm: Vec<u32> = []
+    for i in 0u64..skeys.len() {
+        if (state.delegate_sh_sources.lookup(skeys[i]) ?? 0u32) == receiver_tid { rm.push(skeys[i]) }
+    }
+    for i in 0u64..rm.len() { let _ = state.delegate_sh_sources.remove(rm[i]) }
+    let _ = state.delegate_sh_receivers.remove(receiver_tid)
+    let drained: Vec<PendingDelegatedEvent> = []
+    if state.delegate_pending.remove(receiver_tid) is .Some(q) {
+        let kept: Vec<PendingDelegatedEvent> = Vec.with_capacity<PendingDelegatedEvent>(q.len())
+        for i in 0u64..q.len() {
+            let ev = q[i]
+            if ev.kind == .ShellHandwriting {
+                if ev.state == .InCallback {
+                    ev.undelegate_override = action
+                    kept.push(ev)
+                } else if !ev.cancelled_discard {
+                    drained.push(ev)
+                }
+            } else {
+                kept.push(ev)
+            }
+        }
+        state.delegate_pending.insert(receiver_tid, move kept)
+    }
+    del_sync_totals(mut state)
+    if action == ACTION_REASSIGN {
+        for i in 0u64..drained.len() { del_redispatch(mut state, drained[i]) }
+    }
+    WIN_TRUE
+}
+
+/// True iff `(hwnd, hwnd_gen)` currently has an active regular per-window delegation.
+pub fn delegate_is_window_delegated(mut state: Win32uDState, hwnd: u64, hwnd_gen: u64) -> bool needs { Win32uDHost } {
+    let .Some(cur) = state.delegate_reg_windows.lookup(hwnd) else { return false }
+    if cur.hwnd_gen != hwnd_gen || !Win32uDHost.thread_is_live_gui(cur.receiver_tid) {
+        del_prune_stale_window(mut state, hwnd, cur.hwnd_gen, cur.receiver_tid)
+        return false
+    }
+    cur.flags != 0u32
+}
+
+/// Leaf recheck (no host calls) for whether `(hwnd, hwnd_gen)` has an active entry.
+pub fn delegate_has_active_entry(state: Win32uDState, hwnd: u64, hwnd_gen: u64) -> bool {
+    match state.delegate_reg_windows.lookup(hwnd) {
+        .Some(cur) => cur.flags != 0u32 && cur.hwnd_gen == hwnd_gen
+        .None => false
+    }
+}

@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/groups282.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 `win32u.dll` window-group management and query syscalls
+/// (`4` exports + lifecycle hooks).
+namespace win32_win32u_d
+
+priv const SWMB_WINDOW_GROUPING: u32 = 0x80u32
+priv const SET_WINDOW_GROUP_OPTIONS_MASK: u32 = 0x3u32
+priv const GROUP_WINDOW_ROLE_MAX: u32 = 2u32
+priv const MAX_WINDOW_GROUPS: u64 = 65536u64
+
+priv fn wgrp_set_role(mut grp: WindowGroup, hwnd: u64, role: u32) {
+    let .Some(old_role) = grp.members.lookup(hwnd) else { return }
+    if old_role == role { return }
+    if old_role == 1u32 && grp.role_primary == hwnd { grp.role_primary = 0u64 }
+    if old_role == 2u32 && grp.role_secondary == hwnd { grp.role_secondary = 0u64 }
+    if role == 1u32 {
+        let prev = grp.role_primary
+        grp.role_primary = hwnd
+        if prev != 0u64 && grp.members.contains(prev) { grp.members.insert(prev, 0u32) }
+    } else if role == 2u32 {
+        let prev = grp.role_secondary
+        grp.role_secondary = hwnd
+        if prev != 0u64 && grp.members.contains(prev) { grp.members.insert(prev, 0u32) }
+    }
+    grp.members.insert(hwnd, role)
+}
+
+priv fn wgrp_remove_member(mut grp: WindowGroup, hwnd: u64) -> bool {
+    let .Some(old_role) = grp.members.remove(hwnd) else { return false }
+    if old_role == 1u32 && grp.role_primary == hwnd { grp.role_primary = 0u64 }
+    if old_role == 2u32 && grp.role_secondary == hwnd { grp.role_secondary = 0u64 }
+    true
+}
+
+priv fn wgrp_handle_destruction(mut grp: WindowGroup, hwnd: u64) {
+    let was_primary = (grp.members.lookup(hwnd) ?? 0u32) == 1u32
+    if !wgrp_remove_member(mut grp, hwnd) { return }
+    if was_primary && grp.role_secondary != 0u64 {
+        let sec = grp.role_secondary
+        wgrp_set_role(mut grp, sec, 1u32)
+    }
+}
+
+/// Enable `g_windowGroupManager` when `SWMB_WINDOW_GROUPING (0x80)` activates.
+pub fn initialize_window_grouping(mut state: Win32uDState) {
+    if !state.group_mgr.enabled {
+        state.group_mgr.enabled = true
+        state.group_mgr.next_group_id = 1u32
+        state.group_mgr.groups = Map.new()
+        state.group_mgr.window_group = Map.new()
+    }
+}
+
+/// Tear down `g_windowGroupManager` when `SWMB_WINDOW_GROUPING (0x80)` disables.
+pub fn uninitialize_window_grouping(mut state: Win32uDState) {
+    state.group_mgr.enabled = false
+    state.group_mgr.groups = Map.new()
+    state.group_mgr.window_group = Map.new()
+}
+
+/// Remove empty groups during `CleanupShellWindowManagement`.
+pub fn cleanup_empty_groups(mut state: Win32uDState) {
+    if !state.group_mgr.enabled { return }
+    let keys = state.group_mgr.groups.keys_view()
+    let dead: Vec<u32> = []
+    for i in 0u64..keys.len() {
+        let gid = keys[i]
+        let empty: bool = match state.group_mgr.groups.get_view(gid) {
+            .Some(g) => g.members.len() == 0u64
+            .None => true
+        }
+        if empty { dead.push(gid) }
+    }
+    for i in 0u64..dead.len() {
+        let _ = state.group_mgr.groups.remove(dead[i])
+    }
+}
+
+/// Remove a destroyed window from its group and promote secondary -> primary if needed.
+pub fn groups_on_window_destroyed(mut state: Win32uDState, hwnd: u64) {
+    let .Some(gid) = state.group_mgr.window_group.remove(hwnd) else { return }
+    let .Some(grp) = state.group_mgr.groups.remove(gid) else { return }
+    wgrp_handle_destruction(mut grp, hwnd)
+    state.group_mgr.groups.insert(gid, move grp)
+}
+
+pub fn fn_nt_user_create_window_group(
+    mut state: Win32uDState,
+    group_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let iam = Win32uDHost.iam_access(current_tid())
+    if !iam.granted { return fail_bool(ERR_ACCESS_DENIED) }
+    if (iam.behavior_mask & SWMB_WINDOW_GROUPING) == 0u32 || !state.group_mgr.enabled {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if !guest_valid_nonnull(group_id_va, 4u64, true) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    if state.group_mgr.groups.len() >= MAX_WINDOW_GROUPS {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let id = if state.group_mgr.next_group_id == 0u32 { 1u32 } else { state.group_mgr.next_group_id }
+    let start = id
+    while state.group_mgr.groups.contains(id) {
+        id = wrap_add_u32(id, 1u32)
+        if id == 0u32 { id = 1u32 }
+        if id == start { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+    }
+    if !wr_u32(group_id_va, id) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    state.group_mgr.groups.insert(id, WindowGroup {
+        members: Map.new()
+        role_primary: 0u64
+        role_secondary: 0u64
+    })
+    let next = wrap_add_u32(id, 1u32)
+    state.group_mgr.next_group_id = if next == 0u32 { 1u32 } else { next }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_delete_window_group(
+    mut state: Win32uDState,
+    group_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let iam = Win32uDHost.iam_access(current_tid())
+    if !iam.granted { return fail_bool(ERR_ACCESS_DENIED) }
+    if (iam.behavior_mask & SWMB_WINDOW_GROUPING) == 0u32 || !state.group_mgr.enabled {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if state.group_mgr.groups.remove(group_id) is .Some(removed) {
+        let keys = removed.members.keys_view()
+        for i in 0u64..keys.len() {
+            let _ = state.group_mgr.window_group.remove(keys[i])
+        }
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_set_window_group(
+    mut state: Win32uDState,
+    group_id: u32,
+    hwnd: u64,
+    options: u32,
+    role: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if hwnd == DESKTOP_HWND { return WIN_FALSE }
+    let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if info.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if info.message_only { return WIN_FALSE }
+    let iam = Win32uDHost.iam_access(current_tid())
+    if !iam.granted { return fail_bool(ERR_ACCESS_DENIED) }
+    let is_top_level = info.parent == 0u64 || info.parent == DESKTOP_HWND
+    if !is_top_level || info.owner != 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if (iam.behavior_mask & SWMB_WINDOW_GROUPING) == 0u32 || !state.group_mgr.enabled {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if role > GROUP_WINDOW_ROLE_MAX || (options & (0xFFFF_FFFFu32 ^ SET_WINDOW_GROUP_OPTIONS_MASK)) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if options != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if role == 2u32 { return WIN_TRUE }
+    let cur_gid = state.group_mgr.window_group.lookup(hwnd) ?? 0u32
+    if group_id == cur_gid {
+        if cur_gid == 0u32 || ((options & SET_WINDOW_GROUP_OPTIONS_MASK) == 0u32 && role == 0u32) {
+            return WIN_TRUE
+        }
+        let .Some(grp) = state.group_mgr.groups.remove(cur_gid) else {
+            return fail_bool(ERR_NOT_FOUND)
+        }
+        if !grp.members.contains(hwnd) {
+            state.group_mgr.groups.insert(cur_gid, move grp)
+            return fail_bool(ERR_NOT_FOUND)
+        }
+        if role != 0u32 { wgrp_set_role(mut grp, hwnd, role) }
+        state.group_mgr.groups.insert(cur_gid, move grp)
+        return WIN_TRUE
+    }
+    if state.group_mgr.groups.contains(group_id)
+        && cur_gid == 0u32
+        && state.group_mgr.window_group.len() >= MAX_WINDOW_GROUPS
+    {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    if cur_gid != 0u32 {
+        let .Some(old_grp) = state.group_mgr.groups.remove(cur_gid) else {
+            return fail_bool(ERR_NOT_FOUND)
+        }
+        let removed = wgrp_remove_member(mut old_grp, hwnd)
+        state.group_mgr.groups.insert(cur_gid, move old_grp)
+        if !removed { return fail_bool(ERR_NOT_FOUND) }
+        let _ = state.group_mgr.window_group.remove(hwnd)
+        if group_id == 0u32 { return WIN_TRUE }
+    }
+    let .Some(target) = state.group_mgr.groups.remove(group_id) else {
+        return fail_bool(ERR_NOT_FOUND)
+    }
+    target.members.insert(hwnd, 0u32)
+    if role != 0u32 { wgrp_set_role(mut target, hwnd, role) }
+    state.group_mgr.groups.insert(group_id, move target)
+    state.group_mgr.window_group.insert(hwnd, group_id)
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_get_window_group_id(
+    state: Win32uDState,
+    hwnd: u64,
+    group_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let gid: u32 = if hwnd == DESKTOP_HWND {
+        if !Win32uDHost.job_allows_session_handle(hwnd) {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        0u32
+    } else {
+        let .Some(info) = Win32uDHost.window_info(hwnd) else {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        if info.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+        state.group_mgr.window_group.lookup(hwnd) ?? 0u32
+    }
+    if !guest_valid_nonnull(group_id_va, 4u64, true) || !wr_u32(group_id_va, gid) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    WIN_TRUE
+}

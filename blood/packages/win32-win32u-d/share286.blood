@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/share286.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local DirectComposition shared resource handle producer
+/// (`NtDCompositionCreateSharedResourceHandle`) and shared-resource
+/// lease/trigger runtime hooks.
+namespace win32_win32u_d
+
+priv const MAX_SHARED_RESOURCES: u64 = 16_384u64
+priv const MAXIMUM_ALLOWED_ACCESS: u32 = 0x0200_0000u32
+
+priv fn shared_alloc_obj(
+    mut state: Win32uDState,
+    resource_type: u32,
+    writer_claimed: bool,
+    trigger_id: u64,
+) -> Result<u64, i32> {
+    if state.shared_objs.len() >= MAX_SHARED_RESOURCES {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let id = state.next_shared_obj_id
+    state.next_shared_obj_id = wrap_add_u64(id, 1u64)
+    state.shared_objs.insert(id, SharedResourceObj {
+        id: id
+        resource_type: resource_type
+        handles: 0u32
+        grants: 0u32
+        extra_refs: 0u32
+        writer_claimed: writer_claimed
+        read_state: 0u32
+        trigger_id: trigger_id
+    })
+    if trigger_id != 0u64 {
+        state.trigger_bridges.insert(trigger_id, id)
+    }
+    .Ok(id)
+}
+
+priv fn shared_maybe_drop_obj(mut state: Win32uDState, obj_id: u64) {
+    let .Some(obj) = state.shared_objs.get_view(obj_id) else { return }
+    if obj.handles == 0u32 && obj.grants == 0u32 && obj.extra_refs == 0u32 {
+        let tid = obj.trigger_id
+        let _ = state.shared_objs.remove(obj_id)
+        if tid != 0u64 { let _ = state.trigger_bridges.remove(tid) }
+    }
+}
+
+/// Export a fresh kernel handle for shared resource `obj_id` with `access`.
+pub fn shared_export_with_access(
+    mut state: Win32uDState,
+    obj_id: u64,
+    access: u32,
+) -> Result<u64, i32> needs { Win32uDHost } {
+    if !state.shared_objs.contains(obj_id) {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    let h = Win32uDHost.alloc_shared_resource_handle(obj_id, access)
+    if h == 0u64 {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    if state.shared_objs.remove(obj_id) is .Some(obj) {
+        let o = obj
+        o.handles = sat_add_u32(o.handles, 1u32)
+        o.grants = sat_add_u32(o.grants, 1u32)
+        state.shared_objs.insert(obj_id, o)
+    }
+    state.shared_handles.insert(h, SharedHandleGrant { obj_id: obj_id, access: access })
+    .Ok(h)
+}
+
+/// Create a channel-owned shared resource object with writer lease claimed.
+pub fn shared_create_resource(
+    mut state: Win32uDState,
+    resource_type: u32,
+) -> Result<u64, i32> needs { Win32uDHost } {
+    match resource_type {
+        MIL_RESOURCE_TYPE_CAPTURE_CONTROLLER
+        | MIL_RESOURCE_TYPE_REGION_GEOMETRY
+        | MIL_RESOURCE_TYPE_VISUAL_SURFACE
+        | MIL_RESOURCE_TYPE_VISUAL => shared_alloc_obj(mut state, resource_type, true, 0u64)
+        MIL_RESOURCE_TYPE_LEGACY_ANIMATION_TRIGGER => {
+            let trig = Win32uDHost.alloc_trigger_state()
+            if trig == 0u64 { return .Err(STATUS_NO_MEMORY) }
+            shared_alloc_obj(mut state, resource_type, true, trig)
+        }
+        0u32 => .Err(STATUS_INVALID_PARAMETER)
+        _ => .Err(STATUS_NOT_SUPPORTED)
+    }
+}
+
+/// Resolve a shared resource handle with required access bits.
+pub fn shared_resolve_with_access(
+    mut state: Win32uDState,
+    handle: u64,
+    required: u32,
+) -> Result<(u64, u32), i32> needs { Win32uDHost } {
+    if state.shared_handles.lookup(handle) is .Some(grant) {
+        if !state.shared_objs.contains(grant.obj_id) {
+            return .Err(STATUS_INVALID_HANDLE)
+        }
+        if (grant.access & required) != required {
+            return .Err(STATUS_ACCESS_DENIED)
+        }
+        return .Ok((grant.obj_id, grant.access))
+    }
+    match Win32uDHost.resolve_external_shared_handle(handle) {
+        .InvalidHandle => .Err(STATUS_INVALID_HANDLE)
+        .WrongType => .Err(STATUS_OBJECT_TYPE_MISMATCH)
+        .Trigger(trig_id) => {
+            if state.trigger_bridges.lookup(trig_id) is .Some(existing) {
+                if state.shared_objs.contains(existing) {
+                    return .Ok((existing, COMPOSITIONOBJECT_ALL_ACCESS))
+                }
+                let _ = state.trigger_bridges.remove(trig_id)
+            }
+            match shared_alloc_obj(mut state, MIL_RESOURCE_TYPE_LEGACY_ANIMATION_TRIGGER, true, trig_id) {
+                .Ok(id) => .Ok((id, COMPOSITIONOBJECT_ALL_ACCESS))
+                .Err(st) => .Err(st)
+            }
+        }
+    }
+}
+
+/// Return the `MIL_RESOURCE_TYPE` for `obj_id`, or `0` if absent.
+pub fn shared_resource_type(state: Win32uDState, obj_id: u64) -> u32 {
+    match state.shared_objs.get_view(obj_id) {
+        .Some(o) => o.resource_type
+        .None => 0u32
+    }
+}
+
+/// Notify `win32_win32u_d` that a shared-resource kernel handle was closed.
+pub fn shared_on_handle_close(mut state: Win32uDState, handle: u64) -> bool {
+    let .Some(grant) = state.shared_handles.remove(handle) else { return false }
+    if state.shared_objs.remove(grant.obj_id) is .Some(obj) {
+        let o = obj
+        o.handles = sat_sub_u32(o.handles, 1u32)
+        o.grants = sat_sub_u32(o.grants, 1u32)
+        state.shared_objs.insert(grant.obj_id, o)
+        shared_maybe_drop_obj(mut state, grant.obj_id)
+    }
+    true
+}
+
+/// Validate a `DuplicateHandle` access request for a shared-resource handle.
+pub fn shared_duplicate_access(state: Win32uDState, handle: u64, desired: u32) -> Result<(u64, u32), i32> {
+    let .Some(grant) = state.shared_handles.lookup(handle) else {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    if desired == MAXIMUM_ALLOWED_ACCESS || desired == grant.access {
+        return .Ok((grant.obj_id, grant.access))
+    }
+    if (desired & (0xFFFF_FFFFu32 ^ grant.access)) != 0u32 {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    .Ok((grant.obj_id, desired))
+}
+
+/// Return `(granted_access, handle_count, pointer_count)` for `NtQueryObject`.
+pub fn shared_basic_info(state: Win32uDState, handle: u64) -> Option<(u32, u32, u32)> {
+    let grant = state.shared_handles.lookup(handle)?
+    let obj = state.shared_objs.get_view(grant.obj_id)?
+    let ptrs = sat_add_u32(sat_add_u32(obj.extra_refs, obj.handles), 1u32)
+    .Some((grant.access, obj.handles, ptrs))
+}
+
+/// Exclusive single-writer acquisition.
+pub fn shared_try_claim_writer(mut state: Win32uDState, obj_id: u64) -> bool {
+    let .Some(obj) = state.shared_objs.remove(obj_id) else { return false }
+    if obj.writer_claimed {
+        state.shared_objs.insert(obj_id, obj)
+        return false
+    }
+    obj.writer_claimed = true
+    state.shared_objs.insert(obj_id, obj)
+    true
+}
+
+/// Release the exclusive writer lease.
+pub fn shared_release_writer(mut state: Win32uDState, obj_id: u64) {
+    let .Some(obj) = state.shared_objs.remove(obj_id) else { return }
+    obj.writer_claimed = false
+    state.shared_objs.insert(obj_id, obj)
+}
+
+/// Acquire a reader lease; returns previous `read_state` on success.
+pub fn shared_try_claim_reader(mut state: Win32uDState, obj_id: u64) -> Option<u32> {
+    let .Some(obj) = state.shared_objs.remove(obj_id) else { return .None }
+    if obj.resource_type == MIL_RESOURCE_TYPE_VISUAL {
+        let prev = obj.read_state
+        if prev == 0u32 || prev == 2u32 {
+            obj.read_state = 3u32
+            state.shared_objs.insert(obj_id, obj)
+            return .Some(prev)
+        }
+        state.shared_objs.insert(obj_id, obj)
+        return .None
+    }
+    let prev = obj.read_state
+    if prev == 0u32 || prev == 1u32 {
+        obj.read_state = 1u32
+        state.shared_objs.insert(obj_id, obj)
+        return .Some(prev)
+    }
+    state.shared_objs.insert(obj_id, obj)
+    .None
+}
+
+/// Release the exclusive `0xb5` visual reader slot (leaving `read_state = 2`).
+pub fn shared_release_reader(mut state: Win32uDState, obj_id: u64) {
+    let .Some(obj) = state.shared_objs.remove(obj_id) else { return }
+    if obj.resource_type == MIL_RESOURCE_TYPE_VISUAL {
+        obj.read_state = 2u32
+    }
+    state.shared_objs.insert(obj_id, obj)
+}
+
+/// Revert a reader claim during transactional rollback.
+pub fn shared_rollback_reader(mut state: Win32uDState, obj_id: u64, prev_state: u32) {
+    let .Some(obj) = state.shared_objs.remove(obj_id) else { return }
+    if obj.resource_type == MIL_RESOURCE_TYPE_VISUAL {
+        obj.read_state = prev_state
+    } else if prev_state == 0u32 && obj.read_state == 1u32 {
+        obj.read_state = 0u32
+    }
+    state.shared_objs.insert(obj_id, obj)
+}
+
+/// Retain an extra non-handle reference (e.g. a `VisualReaderLease`).
+pub fn shared_add_extra_ref(mut state: Win32uDState, obj_id: u64) {
+    if state.shared_objs.remove(obj_id) is .Some(obj) {
+        let o = obj
+        o.extra_refs = sat_add_u32(o.extra_refs, 1u32)
+        state.shared_objs.insert(obj_id, o)
+    }
+}
+
+/// Drop an extra non-handle reference and reclaim `obj_id` if unreferenced.
+pub fn shared_dec_extra_ref(mut state: Win32uDState, obj_id: u64) {
+    if state.shared_objs.remove(obj_id) is .Some(obj) {
+        let o = obj
+        o.extra_refs = sat_sub_u32(o.extra_refs, 1u32)
+        state.shared_objs.insert(obj_id, o)
+        shared_maybe_drop_obj(mut state, obj_id)
+    }
+}
+
+pub fn fn_nt_dcomp_create_shared_resource_handle(
+    mut state: Win32uDState,
+    resource_type: u32,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if resource_type != MIL_RESOURCE_TYPE_CAPTURE_CONTROLLER
+        && resource_type != MIL_RESOURCE_TYPE_REGION_GEOMETRY
+        && resource_type != MIL_RESOURCE_TYPE_VISUAL
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_valid_nonnull(out_handle_va, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let obj_id: u64 = match shared_alloc_obj(mut state, resource_type, false, 0u64) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let handle: u64 = match shared_export_with_access(mut state, obj_id, COMPOSITIONOBJECT_ALL_ACCESS) {
+        .Ok(h) => h
+        .Err(st) => {
+            shared_maybe_drop_obj(mut state, obj_id)
+            return st
+        }
+    }
+    if !wr_u64(out_handle_va, handle) {
+        let _ = shared_on_handle_close(mut state, handle)
+        Win32uDHost.kernel_close_handle(handle)
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}

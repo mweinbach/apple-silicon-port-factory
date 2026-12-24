@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/migrate376.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Asynchronous shell window monitor/work-area migration syscall
+/// (`NtUserShellMigrateWindow`) and target-thread continuation hook
+/// (`run_pending_migration`).
+namespace win32_win32u_d
+
+priv const SWMB_ARRANGEMENT_CALLOUT: u32 = 0x01u32
+priv const MAX_OWNER_DEPTH: u64 = 64u64
+priv const MAX_OWNED_POPUPS: u64 = 4096u64
+
+priv const MIGRATE_FLAG_CLAMP: u32 = 0x01u32
+priv const MIGRATE_FLAG_SNAP_LEFT: u32 = 0x02u32
+priv const MIGRATE_FLAG_SNAP_TOP: u32 = 0x04u32
+priv const MIGRATE_FLAG_SNAP_RIGHT: u32 = 0x08u32
+priv const MIGRATE_FLAG_SNAP_BOTTOM: u32 = 0x10u32
+priv const MIGRATE_EDGE_MASK: u32 = 0x1Eu32
+
+priv fn is_top_level_info(d: HostWindowInfo) -> bool {
+    !d.destroying
+        && !d.message_only
+        && (d.style & WS_CHILD) == 0u32
+        && (d.parent == 0u64 || d.parent == DESKTOP_HWND)
+}
+
+priv fn is_arranged_info(d: HostWindowInfo) -> bool {
+    !d.destroying && !d.minimized && !d.maximized && d.has_arranged && d.arranged == d.rect
+}
+
+priv fn grant_is_live(m: PendingMigration) -> bool needs { Win32uDHost } {
+    let cur_shell = Win32uDHost.window_get_shell()
+    if cur_shell == 0u64 || cur_shell != m.shell_hwnd { return false }
+    let .Some(sinfo) = Win32uDHost.window_info(cur_shell) else { return false }
+    if sinfo.gen_id != m.shell_gen || sinfo.destroying { return false }
+    let iam = Win32uDHost.iam_access(m.caller_tid)
+    iam.granted && iam.desktop_gen == m.desktop_gen
+}
+
+priv fn grant_swm_arrange_active(m: PendingMigration) -> bool needs { Win32uDHost } {
+    let iam = Win32uDHost.iam_access(m.caller_tid)
+    iam.granted && iam.desktop_gen == m.desktop_gen && (iam.behavior_mask & SWMB_ARRANGEMENT_CALLOUT) != 0u32
+}
+
+priv fn live_eligible_window(
+    hwnd: u64,
+    gen_id: u64,
+    require_current_thread: bool,
+) -> Option<HostWindowInfo> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Win32uDHost.job_allows_session_handle(hwnd) {
+        return .None
+    }
+    let info = Win32uDHost.window_info(hwnd)?
+    if info.gen_id != gen_id || !is_top_level_info(info) { return .None }
+    if require_current_thread && info.tid != current_tid() { return .None }
+    if Win32uDHost.window_is_hung(hwnd) || Win32uDHost.window_hung_from_ghost(hwnd) != 0u64 {
+        return .None
+    }
+    .Some(info)
+}
+
+priv fn monitor_geom_valid(hmon: u64) -> Option<HostMonitorGeom> needs { Win32uDHost } {
+    if hmon == 0u64 { return .None }
+    let g = Win32uDHost.monitor_geom(hmon)?
+    if checked_rect_size(g.rect).is_none() || checked_rect_size(g.work).is_none() {
+        return .None
+    }
+    .Some(g)
+}
+
+priv fn monitor_geom_for_rect(rc: Rect) -> Option<HostMonitorGeom> needs { Win32uDHost } {
+    let hmon = Win32uDHost.monitor_from_rect(rc, MONITOR_DEFAULTTONEAREST)
+    monitor_geom_valid(hmon)
+}
+
+priv fn root_owner_is(cand_hwnd: u64, cand_gen: u64, target_hwnd: u64, target_gen: u64) -> bool needs { Win32uDHost } {
+    if cand_hwnd == target_hwnd && cand_gen == target_gen { return false }
+    let cur_h = cand_hwnd
+    let cur_g = cand_gen
+    for _ in 0u64..MAX_OWNER_DEPTH {
+        let .Some(info) = Win32uDHost.window_info(cur_h) else { return false }
+        if info.gen_id != cur_g || info.destroying { return false }
+        if info.owner == 0u64 { break }
+        let next_h = info.owner
+        let resolved_h: u64 = 0u64
+        let resolved_g: u64 = 0u64
+        for _ in 0u64..MAX_OWNER_DEPTH {
+            let .Some(ni) = Win32uDHost.window_info(next_h) else { return false }
+            if ni.destroying { return false }
+            let is_child = (ni.style & WS_CHILD) != 0u32
+            if !is_child || ni.parent == 0u64 || ni.parent == DESKTOP_HWND {
+                resolved_h = next_h
+                resolved_g = ni.gen_id
+                break
+            }
+            next_h = ni.parent
+        }
+        if resolved_h == 0u64 { return false }
+        if resolved_h == cur_h && resolved_g == cur_g { break }
+        cur_h = resolved_h
+        cur_g = resolved_g
+    }
+    cur_h == target_hwnd && cur_g == target_gen
+}
+
+priv fn detect_work_edge_flags(rc: Rect, src_work: Rect) -> u32 {
+    let flags: u32 = 0u32
+    if rc.left == src_work.left { flags |= MIGRATE_FLAG_SNAP_LEFT }
+    if rc.top == src_work.top { flags |= MIGRATE_FLAG_SNAP_TOP }
+    if rc.right == src_work.right { flags |= MIGRATE_FLAG_SNAP_RIGHT }
+    if rc.bottom == src_work.bottom { flags |= MIGRATE_FLAG_SNAP_BOTTOM }
+    flags
+}
+
+priv fn clamp_rect_to_work(r: Rect, work: Rect, resizable: bool) -> Rect {
+    let left = r.left
+    let top = r.top
+    let right = r.right
+    let bottom = r.bottom
+    if right > work.right {
+        let shift = work.right.to_i64() - right.to_i64()
+        left = clamp_i64_to_i32(left.to_i64() + shift)
+        right = work.right
+    }
+    if left < work.left {
+        let shift = work.left.to_i64() - left.to_i64()
+        left = work.left
+        right = clamp_i64_to_i32(right.to_i64() + shift)
+    }
+    if bottom > work.bottom {
+        let shift = work.bottom.to_i64() - bottom.to_i64()
+        top = clamp_i64_to_i32(top.to_i64() + shift)
+        bottom = work.bottom
+    }
+    if top < work.top {
+        let shift = work.top.to_i64() - top.to_i64()
+        top = work.top
+        bottom = clamp_i64_to_i32(bottom.to_i64() + shift)
+    }
+    if resizable {
+        if right > work.right { right = work.right }
+        if bottom > work.bottom { bottom = work.bottom }
+    }
+    Rect { left, top, right, bottom }
+}
+
+priv fn transform_rect_to_monitor(
+    in_rect: Rect,
+    src_mon: HostMonitorGeom,
+    dst_mon: HostMonitorGeom,
+    resizable: bool,
+    window_dpi: u32,
+    pm_aware: bool,
+    flags: u32,
+) -> Option<Rect> {
+    let (orig_w, orig_h) = checked_rect_size(in_rect)?
+    let (src_w, src_h) = checked_rect_size(src_mon.rect)?
+    let (dst_w, dst_h) = checked_rect_size(dst_mon.rect)?
+    let (work_w, work_h) = checked_rect_size(dst_mon.work)?
+    let w = orig_w
+    let h = orig_h
+    if pm_aware && window_dpi > 0u32 && dst_mon.dpi > 0u32 && window_dpi != dst_mon.dpi {
+        w = max_i32(mul_div_round(w, dst_mon.dpi.cast_signed(), window_dpi.cast_signed()), 1i32)
+        h = max_i32(mul_div_round(h, dst_mon.dpi.cast_signed(), window_dpi.cast_signed()), 1i32)
+    }
+    if in_rect.left <= src_mon.rect.left
+        && in_rect.top <= src_mon.rect.top
+        && in_rect.right >= src_mon.rect.right
+        && in_rect.bottom >= src_mon.rect.bottom
+    {
+        return .Some(dst_mon.rect)
+    }
+    let dx = dst_mon.rect.left.to_i64() - src_mon.rect.left.to_i64()
+    let dy = dst_mon.rect.top.to_i64() - src_mon.rect.top.to_i64()
+    if dst_w != src_w || dst_h != src_h {
+        let rel_x = in_rect.left.to_i64() - src_mon.rect.left.to_i64()
+        let rel_y = in_rect.top.to_i64() - src_mon.rect.top.to_i64()
+        let sw = src_w.to_i64()
+        let sh = src_h.to_i64()
+        dx += (rel_x * (dst_w.to_i64() - sw) + (sw / 2i64)) / sw
+        dy += (rel_y * (dst_h.to_i64() - sh) + (sh / 2i64)) / sh
+    }
+    let left = clamp_i64_to_i32(in_rect.left.to_i64() + dx)
+    let top = clamp_i64_to_i32(in_rect.top.to_i64() + dy)
+    let rc = Rect { left, top, right: sat_add_i32(left, w), bottom: sat_add_i32(top, h) }
+    if (flags & MIGRATE_FLAG_CLAMP) != 0u32 {
+        rc = clamp_rect_to_work(rc, dst_mon.work, resizable)
+    }
+    if resizable && (flags & MIGRATE_EDGE_MASK) != 0u32 {
+        let cw = sat_sub_i32(rc.right, rc.left)
+        let ch = sat_sub_i32(rc.bottom, rc.top)
+        let sl = (flags & MIGRATE_FLAG_SNAP_LEFT) != 0u32
+        let sr = (flags & MIGRATE_FLAG_SNAP_RIGHT) != 0u32
+        let nl = rc.left
+        let nr = rc.right
+        if sl && sr {
+            nl = dst_mon.work.left
+            nr = dst_mon.work.right
+        } else if sl {
+            nl = dst_mon.work.left
+            nr = sat_add_i32(dst_mon.work.left, cw)
+        } else if sr {
+            nr = dst_mon.work.right
+            nl = sat_sub_i32(dst_mon.work.right, cw)
+        }
+        let st = (flags & MIGRATE_FLAG_SNAP_TOP) != 0u32
+        let sb = (flags & MIGRATE_FLAG_SNAP_BOTTOM) != 0u32
+        let nt = rc.top
+        let nb = rc.bottom
+        if st && sb {
+            nt = dst_mon.work.top
+            nb = dst_mon.work.bottom
+        } else if st {
+            nt = dst_mon.work.top
+            nb = sat_add_i32(dst_mon.work.top, ch)
+        } else if sb {
+            nb = dst_mon.work.bottom
+            nt = sat_sub_i32(dst_mon.work.bottom, ch)
+        }
+        rc = Rect { left: nl, top: nt, right: nr, bottom: nb }
+    }
+    if resizable
+        && rc.left <= dst_mon.work.left
+        && rc.top <= dst_mon.work.top
+        && rc.right >= dst_mon.work.right
+        && rc.bottom >= dst_mon.work.bottom
+        && work_w > 2i32
+        && work_h > 2i32
+    {
+        rc = Rect {
+            left: dst_mon.work.left + 1i32
+            top: dst_mon.work.top + 1i32
+            right: dst_mon.work.right - 1i32
+            bottom: dst_mon.work.bottom - 1i32
+        }
+    }
+    let _ = checked_rect_size(rc)?
+    .Some(rc)
+}
+
+priv fn migrate_rect_for_window(
+    in_rect: Rect,
+    dst_mon: HostMonitorGeom,
+    resizable: bool,
+    window_dpi: u32,
+    pm_aware: bool,
+    extra_edge_flags: bool,
+) -> Option<Rect> needs { Win32uDHost } {
+    let src_mon = monitor_geom_for_rect(in_rect)?
+    let flags = MIGRATE_FLAG_CLAMP | (if extra_edge_flags { detect_work_edge_flags(in_rect, src_mon.work) } else { 0u32 })
+    transform_rect_to_monitor(in_rect, src_mon, dst_mon, resizable, window_dpi, pm_aware, flags)
+}
+
+priv fn migrate_single_window(
+    hwnd: u64,
+    gen_id: u64,
+    dst_mon: HostMonitorGeom,
+    grant: PendingMigration,
+) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !grant_is_live(grant) { return }
+    let .Some(info) = live_eligible_window(hwnd, gen_id, true) else { return }
+    let resizable = (info.style & WS_THICKFRAME) != 0u32
+    let window_dpi = Win32uDHost.window_get_dpi(hwnd)
+    let pm_aware = Win32uDHost.window_is_pm_dpi_aware(hwnd)
+    if info.minimized {
+        let mn = migrate_rect_for_window(info.normal, dst_mon, resizable, window_dpi, pm_aware, false)
+        let ma: Option<Rect> = if info.has_arranged {
+            migrate_rect_for_window(info.arranged, dst_mon, resizable, window_dpi, pm_aware, true)
+        } else {
+            .None
+        }
+        if !grant_is_live(grant) || live_eligible_window(hwnd, gen_id, true).is_none() || monitor_geom_valid(dst_mon.hmon).is_none() {
+            return
+        }
+        let .Some(cur) = Win32uDHost.window_info(hwnd) else { return }
+        if cur.gen_id != gen_id || !cur.minimized || cur.destroying { return }
+        Win32uDHost.window_set_checkpoints(hwnd, mn.is_some(), mn ?? cur.normal, ma.is_some(), ma ?? cur.arranged, dst_mon.hmon)
+        return
+    }
+    if info.maximized {
+        let mn = migrate_rect_for_window(info.normal, dst_mon, resizable, window_dpi, pm_aware, false)
+        let prev_mon = info.inherited_monitor
+        Win32uDHost.window_set_inherited_monitor(hwnd, dst_mon.hmon)
+        let bounds = Win32uDHost.window_maximize_bounds(hwnd)
+        let still_ok = grant_is_live(grant) && live_eligible_window(hwnd, gen_id, true).is_some() && monitor_geom_valid(dst_mon.hmon).is_some()
+        if !still_ok {
+            if Win32uDHost.window_info(hwnd) is .Some(l) {
+                if l.gen_id == gen_id { Win32uDHost.window_set_inherited_monitor(hwnd, prev_mon) }
+            }
+            return
+        }
+        let .Some(cur) = Win32uDHost.window_info(hwnd) else { return }
+        let .Some(b) = bounds else {
+            Win32uDHost.window_set_inherited_monitor(hwnd, prev_mon)
+            return
+        }
+        let .Some((bw, bh)) = checked_rect_size(b) else {
+            Win32uDHost.window_set_inherited_monitor(hwnd, prev_mon)
+            return
+        }
+        if !cur.maximized {
+            Win32uDHost.window_set_inherited_monitor(hwnd, prev_mon)
+            return
+        }
+        let swp = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        if Win32uDHost.window_set_pos(hwnd, b.left, b.top, bw, bh, swp) == WIN_FALSE {
+            if Win32uDHost.window_info(hwnd) is .Some(l) {
+                if l.gen_id == gen_id && l.inherited_monitor == dst_mon.hmon {
+                    Win32uDHost.window_set_inherited_monitor(hwnd, prev_mon)
+                }
+            }
+            return
+        }
+        if grant_is_live(grant) {
+            if live_eligible_window(hwnd, gen_id, true) is .Some(after) {
+                if after.maximized && !after.minimized {
+                    let keep_mon = if after.inherited_monitor == 0u64 && Win32uDHost.monitor_from_window(hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon {
+                        dst_mon.hmon
+                    } else {
+                        after.inherited_monitor
+                    }
+                    Win32uDHost.window_set_checkpoints(hwnd, mn.is_some(), mn ?? after.normal, false, after.arranged, keep_mon)
+                }
+            }
+        }
+        return
+    }
+    let was_arranged = info.has_arranged && info.arranged == info.rect
+    if was_arranged && grant_swm_arrange_active(grant) { return }
+    let mn: Option<Rect> = if was_arranged {
+        migrate_rect_for_window(info.normal, dst_mon, resizable, window_dpi, pm_aware, false)
+    } else {
+        .None
+    }
+    let .Some(new_rect) = migrate_rect_for_window(info.rect, dst_mon, resizable, window_dpi, pm_aware, false) else { return }
+    let .Some((nw, nh)) = checked_rect_size(new_rect) else { return }
+    if !grant_is_live(grant) || live_eligible_window(hwnd, gen_id, true).is_none() || monitor_geom_valid(dst_mon.hmon).is_none() {
+        return
+    }
+    if Win32uDHost.window_set_pos(hwnd, new_rect.left, new_rect.top, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE) == WIN_FALSE {
+        return
+    }
+    if was_arranged {
+        if mn is .Some(rn) {
+            if grant_is_live(grant) {
+                if live_eligible_window(hwnd, gen_id, true) is .Some(after) {
+                    if !after.minimized && !after.maximized && after.has_arranged && after.arranged == after.rect {
+                        Win32uDHost.window_set_checkpoints(hwnd, true, rn, false, after.arranged, after.inherited_monitor)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Host continuation invoked on the target window's thread for `migration_id`
+/// previously submitted via `Win32uDHost.queue_thread_call`.
+pub fn run_pending_migration(
+    mut state: Win32uDState,
+    migration_id: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if state.destroyed { return }
+    let .Some(m) = state.pending_migrations.remove(migration_id) else { return }
+    if m.is_popup {
+        if !grant_is_live(m) { return }
+        if live_eligible_window(m.target_hwnd, m.target_gen, false).is_none() { return }
+        let .Some(dst_mon) = monitor_geom_valid(m.hmon) else { return }
+        if live_eligible_window(m.popup_hwnd, m.popup_gen, true).is_none() { return }
+        if !root_owner_is(m.popup_hwnd, m.popup_gen, m.target_hwnd, m.target_gen) { return }
+        migrate_single_window(m.popup_hwnd, m.popup_gen, dst_mon, m)
+        return
+    }
+    if !grant_is_live(m) { return }
+    if live_eligible_window(m.target_hwnd, m.target_gen, true).is_none() { return }
+    if monitor_geom_valid(m.hmon).is_none() { return }
+    let tops = Win32uDHost.window_top_level()
+    let popups_h: Vec<u64> = []
+    let popups_g: Vec<u64> = []
+    for i in 0u64..tops.len() {
+        if popups_h.len() >= MAX_OWNED_POPUPS { break }
+        let h = tops[i]
+        if h == 0u64 || h == DESKTOP_HWND || h == m.target_hwnd { continue }
+        let .Some(wi) = Win32uDHost.window_info(h) else { continue }
+        if !is_top_level_info(wi) { continue }
+        if root_owner_is(h, wi.gen_id, m.target_hwnd, m.target_gen) {
+            popups_h.push(h)
+            popups_g.push(wi.gen_id)
+        }
+    }
+    let cur_tid = current_tid()
+    for i in 0u64..popups_h.len() {
+        if !grant_is_live(m) || live_eligible_window(m.target_hwnd, m.target_gen, true).is_none() { return }
+        let .Some(dst_mon) = monitor_geom_valid(m.hmon) else { return }
+        let ph = popups_h[i]
+        let pg = popups_g[i]
+        let .Some(pi) = live_eligible_window(ph, pg, false) else { continue }
+        if !root_owner_is(ph, pg, m.target_hwnd, m.target_gen) { continue }
+        if pi.tid == cur_tid {
+            migrate_single_window(ph, pg, dst_mon, m)
+        } else {
+            let pid = state.next_migration_id
+            state.next_migration_id = wrap_add_u64(pid, 1u64)
+            let pm = PendingMigration {
+                target_hwnd: m.target_hwnd
+                target_gen: m.target_gen
+                popup_hwnd: ph
+                popup_gen: pg
+                is_popup: true
+                hmon: m.hmon
+                request_id: m.request_id
+                caller_tid: m.caller_tid
+                desktop_gen: m.desktop_gen
+                shell_hwnd: m.shell_hwnd
+                shell_gen: m.shell_gen
+            }
+            state.pending_migrations.insert(pid, move pm)
+            if !Win32uDHost.queue_thread_call(pi.tid, pid) {
+                let _ = state.pending_migrations.remove(pid)
+            }
+        }
+    }
+    if !grant_is_live(m) || live_eligible_window(m.target_hwnd, m.target_gen, true).is_none() { return }
+    let .Some(dst_mon) = monitor_geom_valid(m.hmon) else { return }
+    migrate_single_window(m.target_hwnd, m.target_gen, dst_mon, m)
+}
+
+pub fn fn_nt_user_shell_migrate_window(
+    mut state: Win32uDState,
+    hwnd: u64,
+    hmon: u64,
+    request_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let tid = current_tid()
+    let shell_hwnd = Win32uDHost.window_get_shell()
+    if shell_hwnd == 0u64 { return fail_bool(ERR_ACCESS_DENIED) }
+    let .Some(shell_info) = Win32uDHost.window_info(shell_hwnd) else {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if shell_info.destroying { return fail_bool(ERR_ACCESS_DENIED) }
+    let iam = Win32uDHost.iam_access(tid)
+    if !iam.granted { return fail_bool(ERR_ACCESS_DENIED) }
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Win32uDHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !is_top_level_info(info) || info.tid == tid {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if Win32uDHost.window_is_hung(hwnd) || Win32uDHost.window_hung_from_ghost(hwnd) != 0u64 {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if Win32uDHost.monitor_geom(hmon).is_none() {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if is_arranged_info(info) && (iam.behavior_mask & SWMB_ARRANGEMENT_CALLOUT) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    let m = PendingMigration {
+        target_hwnd: hwnd
+        target_gen: info.gen_id
+        popup_hwnd: 0u64
+        popup_gen: 0u64
+        is_popup: false
+        hmon: hmon
+        request_id: request_id
+        caller_tid: tid
+        desktop_gen: iam.desktop_gen
+        shell_hwnd: shell_hwnd
+        shell_gen: shell_info.gen_id
+    }
+    if !grant_is_live(m) { return fail_bool(ERR_ACCESS_DENIED) }
+    let mig_id = state.next_migration_id
+    state.next_migration_id = wrap_add_u64(mig_id, 1u64)
+    state.pending_migrations.insert(mig_id, move m)
+    if !Win32uDHost.queue_thread_call(info.tid, mig_id) {
+        let _ = state.pending_migrations.remove(mig_id)
+        return fail_bool(ERR_OUTOFMEMORY)
+    }
+    WIN_TRUE
+}

@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/mag68.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Screen Magnification kernel context syscalls (`3` exports:
+/// `NtUserMagControl`, `NtUserMagSetContextInformation`,
+/// `NtUserMagGetContextInformation`) and thread/window retirement hooks.
+namespace win32_win32u_d
+
+priv const MAG_FULLSCREEN_HWND: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+priv const MAG_CONTROL_INITIALIZE: u32 = 0u32
+priv const MAG_CONTROL_UNINITIALIZE: u32 = 1u32
+priv const MAG_CONTROL_COMPAT_2: u32 = 2u32
+priv const MAG_CONTROL_COMPAT_3: u32 = 3u32
+
+priv const MAG_INFO_CREATE: u32 = 0u32
+priv const MAG_INFO_DESTROY: u32 = 1u32
+priv const MAG_INFO_SOURCE_RECT: u32 = 2u32
+priv const MAG_INFO_TRANSFORM: u32 = 3u32
+priv const MAG_INFO_INPUT_TRANSFORM: u32 = 4u32
+priv const MAG_INFO_COLOR_EFFECT: u32 = 5u32
+priv const MAG_INFO_FILTER_LIST: u32 = 6u32
+priv const MAG_INFO_CLIP_LIST: u32 = 7u32
+priv const MAG_INFO_CAPTURE_IMAGE: u32 = 8u32
+priv const MAG_INFO_USE_IMAGE_FILTER: u32 = 9u32
+priv const MAG_INFO_BITMAP_SMOOTHING: u32 = 10u32
+priv const MAG_INFO_CLASS_LIMIT: i32 = 11i32
+
+priv const MAG_SOURCE_RECT_SIZE: u64 = 0x10u64
+priv const MAG_TRANSFORM_SIZE: u64 = 0x20u64
+priv const MAG_INPUT_TRANSFORM_SIZE: u64 = 0x24u64
+priv const MAG_COLOR_EFFECT_SIZE: u64 = 0x64u64
+priv const MAG_FILTER_MIN_SET: u64 = 0x10u64
+priv const MAG_FILTER_MIN_GET: u64 = 0x08u64
+priv const MAG_FILTER_MAX_COUNT: u32 = 25u32
+priv const MAG_FILTER_MAX_SIZE: u64 = 0xD0u64
+priv const MAG_CLIP_HEADER_SIZE: u64 = 0x10u64
+priv const MAG_CLIP_ENTRY_SIZE: u64 = 0x18u64
+priv const MAG_CLIP_MAX_COUNT: u32 = 6u32
+priv const MAG_CLIP_MAX_SIZE: u64 = 0xA0u64
+priv const MAG_CAPTURE_IMAGE_SIZE: u64 = 0x30u64
+priv const MAG_U32_SIZE: u64 = 0x04u64
+
+priv fn mag_identity_transform() -> Vec<u8> {
+    let b = Vec.zeroed_u8(MAG_TRANSFORM_SIZE)
+    put_le_u64(mut b.view_of_mut(), 0u64, 0x3FF0_0000_0000_0000u64) // 1.0f64
+    put_le_u64(mut b.view_of_mut(), 8u64, 0x3FF0_0000_0000_0000u64) // 1.0f64
+    move b
+}
+
+priv fn mag_identity_color_effect() -> Vec<u8> {
+    let b = Vec.zeroed_u8(MAG_COLOR_EFFECT_SIZE)
+    for i in 0u64..5u64 {
+        put_le_u32(mut b.view_of_mut(), (i * 6u64) * 4u64, 0x3F80_0000u32) // 1.0f32
+    }
+    move b
+}
+
+priv fn mag_default_object() -> MagObject {
+    MagObject {
+        source_rect: Rect.default()
+        has_transform: false
+        transform: mag_identity_transform()
+        has_color_effect: false
+        color_effect: mag_identity_color_effect()
+        filter_c1: 0u32
+        filter_c2: 0u32
+        filter_hwnds: []
+        clip_f1: 0u32
+        clip_f2: 0u32
+        clip_f3: 0u32
+        clip_entries: []
+        clip_count: 0u32
+        use_image_filter: false
+        bitmap_smoothing: 0u32
+    }
+}
+
+priv fn mag_fail_status(status: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if status == STATUS_DEVICE_NOT_READY {
+        set_last_status(status)
+    }
+    set_last_error(ntstatus_to_dos_mag(status))
+    WIN_FALSE
+}
+
+priv fn mag_is_live_hwnd(hwnd: u64) -> bool needs { Win32uDHost } {
+    if hwnd == DESKTOP_HWND { return true }
+    match Win32uDHost.window_info(hwnd) {
+        .Some(info) => !info.destroying
+        .None => false
+    }
+}
+
+priv fn mag_validate_target(hwnd: u64) -> Option<u64> needs { Win32uDHost } {
+    if hwnd == 0u64 || hwnd == MAG_FULLSCREEN_HWND || mag_is_live_hwnd(hwnd) {
+        return .Some(hwnd)
+    }
+    .None
+}
+
+priv fn mag_release_fs_owners(mut state: Win32uDState, tid: u32) {
+    if state.mag_fs_transform_owner == tid { state.mag_fs_transform_owner = 0u32 }
+    if state.mag_fs_color_owner == tid { state.mag_fs_color_owner = 0u32 }
+}
+
+priv fn mag_revoke_input_transform(mut state: Win32uDState, tid: u32) -> i32 {
+    let .Some(existing) = state.mag_input_transform else { return STATUS_UNSUCCESSFUL }
+    if existing.owner_tid != tid { return STATUS_UNSUCCESSFUL }
+    state.mag_input_transform = .None
+    STATUS_SUCCESS
+}
+
+/// Retire all magnification state owned by exiting thread `tid`.
+pub fn retire_magnification_thread(mut state: Win32uDState, tid: u32) {
+    if state.mag_contexts.remove(tid) is .Some(ctx) {
+        let keys = ctx.magnifiers.keys_view()
+        let filters: u32 = 0u32
+        for i in 0u64..keys.len() {
+            if ctx.magnifiers.get_view(keys[i]) is .Some(m) {
+                if m.use_image_filter { filters += 1u32 }
+            }
+        }
+        state.mag_active_filter_count = sat_sub_u32(state.mag_active_filter_count, filters)
+    }
+    mag_release_fs_owners(mut state, tid)
+    let _ = mag_revoke_input_transform(mut state, tid)
+}
+
+/// Retire any per-window magnification entries bound to destroyed `hwnd`.
+pub fn retire_magnification_window(mut state: Win32uDState, hwnd: u64) {
+    if hwnd == 0u64 || hwnd == MAG_FULLSCREEN_HWND { return }
+    let tids = clone_u32_vec(state.mag_contexts.keys_view())
+    let removed: u32 = 0u32
+    for i in 0u64..tids.len() {
+        let tid = tids[i]
+        if state.mag_contexts.remove(tid) is .Some(ctx) {
+            if ctx.magnifiers.remove(hwnd) is .Some(m) {
+                if m.use_image_filter { removed += 1u32 }
+            }
+            state.mag_contexts.insert(tid, move ctx)
+        }
+    }
+    state.mag_active_filter_count = sat_sub_u32(state.mag_active_filter_count, removed)
+}
+
+pub fn fn_nt_user_mag_control(
+    mut state: Win32uDState,
+    action: u32,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if hwnd != 0u64 && !mag_is_live_hwnd(hwnd) {
+        return mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+    let tid = current_tid()
+    match action {
+        MAG_CONTROL_INITIALIZE => {
+            if state.mag_contexts.remove(tid) is .Some(ctx) {
+                if ctx.refcount == 0xFFFF_FFFFu32 {
+                    state.mag_contexts.insert(tid, move ctx)
+                    return mag_fail_status(STATUS_UNSUCCESSFUL)
+                }
+                ctx.refcount += 1u32
+                state.mag_contexts.insert(tid, move ctx)
+            } else {
+                state.mag_contexts.insert(tid, ThreadMagContext { refcount: 1u32, magnifiers: Map.new() })
+            }
+            WIN_TRUE
+        }
+        MAG_CONTROL_UNINITIALIZE => {
+            let .Some(ctx) = state.mag_contexts.remove(tid) else {
+                return mag_fail_status(STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+            ctx.refcount = sat_sub_u32(ctx.refcount, 1u32)
+            let zero = ctx.refcount == 0u32
+            state.mag_contexts.insert(tid, move ctx)
+            if zero { retire_magnification_thread(mut state, tid) }
+            WIN_TRUE
+        }
+        MAG_CONTROL_COMPAT_2 | MAG_CONTROL_COMPAT_3 => WIN_TRUE
+        _ => mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+}
+
+priv fn mag_decode_rect(v: [u8], off: u64) -> Rect {
+    Rect { left: le_i32(v, off), top: le_i32(v, off + 4u64), right: le_i32(v, off + 8u64), bottom: le_i32(v, off + 12u64) }
+}
+
+priv fn mag_encode_rect(r: Rect) -> Vec<u8> {
+    let b = Vec.zeroed_u8(16u64)
+    put_le_u32(mut b.view_of_mut(), 0u64, r.left.cast_unsigned())
+    put_le_u32(mut b.view_of_mut(), 4u64, r.top.cast_unsigned())
+    put_le_u32(mut b.view_of_mut(), 8u64, r.right.cast_unsigned())
+    put_le_u32(mut b.view_of_mut(), 12u64, r.bottom.cast_unsigned())
+    move b
+}
+
+priv fn mag_read_io(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(va, len, false) { return .None }
+    rd_bytes(va, len)
+}
+
+priv enum MagSetPayload {
+    None
+    Bytes(Vec<u8>)
+    Filter { c1: u32, c2: u32, hwnds: Vec<u64> }
+    Clip { f1: u32, f2: u32, f3: u32, count: u32, entries: Vec<u8> }
+    U32(u32)
+}
+
+priv fn mag_marshal_set(
+    info_class: u32,
+    data_va: u64,
+    size: u32,
+) -> Result<MagSetPayload, i32> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let sz = size.to_u64()
+    match info_class {
+        MAG_INFO_CREATE | MAG_INFO_DESTROY => {
+            if data_va != 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            .Ok(.None)
+        }
+        MAG_INFO_SOURCE_RECT => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_SOURCE_RECT_SIZE { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(b) = mag_read_io(data_va, MAG_SOURCE_RECT_SIZE) else { return .Err(STATUS_INVALID_PARAMETER) }
+            .Ok(.Bytes(move b))
+        }
+        MAG_INFO_TRANSFORM => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_TRANSFORM_SIZE { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(b) = mag_read_io(data_va, MAG_TRANSFORM_SIZE) else { return .Err(STATUS_INVALID_PARAMETER) }
+            .Ok(.Bytes(move b))
+        }
+        MAG_INFO_INPUT_TRANSFORM => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_INPUT_TRANSFORM_SIZE { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(b) = mag_read_io(data_va, MAG_INPUT_TRANSFORM_SIZE) else { return .Err(STATUS_INVALID_PARAMETER) }
+            .Ok(.Bytes(move b))
+        }
+        MAG_INFO_COLOR_EFFECT => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_COLOR_EFFECT_SIZE { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(b) = mag_read_io(data_va, MAG_COLOR_EFFECT_SIZE) else { return .Err(STATUS_INVALID_PARAMETER) }
+            .Ok(.Bytes(move b))
+        }
+        MAG_INFO_FILTER_LIST => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_FILTER_MIN_SET { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(hdr) = mag_read_io(data_va, MAG_FILTER_MIN_SET) else { return .Err(STATUS_INVALID_PARAMETER) }
+            let hv = hdr.view_of()
+            let c1 = le_u32(hv, 0u64)
+            let c2 = le_u32(hv, 4u64)
+            if c1 > MAG_FILTER_MAX_COUNT || c2 > MAG_FILTER_MAX_COUNT { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let total = c1 + c2
+            if total > MAG_FILTER_MAX_COUNT { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let t64 = total.to_u64()
+            let hwnds: Vec<u64> = Vec.with_capacity<u64>(t64)
+            if t64 > 0u64 {
+                let .Some(raw) = mag_read_io(data_va + 8u64, t64 * 8u64) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let rv = raw.view_of()
+                for i in 0u64..t64 { hwnds.push(le_u64(rv, i * 8u64)) }
+            }
+            .Ok(.Filter { c1, c2, hwnds: move hwnds })
+        }
+        MAG_INFO_CLIP_LIST => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_CLIP_HEADER_SIZE { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(hdr) = mag_read_io(data_va, MAG_CLIP_HEADER_SIZE) else { return .Err(STATUS_INVALID_PARAMETER) }
+            let hv = hdr.view_of()
+            let count = le_u32(hv, 0u64)
+            if count > MAG_CLIP_MAX_COUNT { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let f1 = le_u32(hv, 4u64)
+            let f2 = le_u32(hv, 8u64)
+            let f3 = le_u32(hv, 12u64)
+            let ebytes = count.to_u64() * MAG_CLIP_ENTRY_SIZE
+            let entries: Vec<u8> = if ebytes > 0u64 {
+                let .Some(raw) = mag_read_io(data_va + MAG_CLIP_HEADER_SIZE, ebytes) else {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+                move raw
+            } else {
+                []
+            }
+            .Ok(.Clip { f1, f2, f3, count, entries: move entries })
+        }
+        MAG_INFO_CAPTURE_IMAGE => .Err(STATUS_INVALID_PARAMETER)
+        MAG_INFO_USE_IMAGE_FILTER | MAG_INFO_BITMAP_SMOOTHING => {
+            if data_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if sz < MAG_U32_SIZE { return .Err(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(raw) = mag_read_io(data_va, MAG_U32_SIZE) else { return .Err(STATUS_INVALID_PARAMETER) }
+            .Ok(.U32(le_u32(raw.view_of(), 0u64)))
+        }
+        _ => .Ok(.None)
+    }
+}
+
+pub fn fn_nt_user_mag_set_context_information(
+    mut state: Win32uDState,
+    hwnd: u64,
+    info_class: u32,
+    data_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(target) = mag_validate_target(hwnd) else {
+        return mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+    if info_class.cast_signed() >= MAG_INFO_CLASS_LIMIT {
+        return mag_fail_status(STATUS_INVALID_INFO_CLASS)
+    }
+    let payload: MagSetPayload = match mag_marshal_set(info_class, data_va, size) {
+        .Ok(p) => move p
+        .Err(st) => { return mag_fail_status(st) }
+    }
+    let tid = current_tid()
+    let dwm_enabled = Win32uDHost.dwm_is_composition_enabled()
+    let .Some(ctx) = state.mag_contexts.remove(tid) else {
+        return mag_fail_status(STATUS_DEVICE_NOT_READY)
+    }
+    let is_null = target == 0u64
+    let is_fs = target == MAG_FULLSCREEN_HWND
+    let status: i32 = match info_class {
+        MAG_INFO_CREATE => {
+            if is_null || ctx.magnifiers.contains(target) {
+                STATUS_INVALID_PARAMETER
+            } else {
+                ctx.magnifiers.insert(target, mag_default_object())
+                STATUS_SUCCESS
+            }
+        }
+        MAG_INFO_DESTROY => {
+            let _ = mag_revoke_input_transform(mut state, tid)
+            if is_null {
+                STATUS_INVALID_PARAMETER
+            } else if ctx.magnifiers.remove(target) is .Some(mag) {
+                if is_fs {
+                    mag_release_fs_owners(mut state, tid)
+                } else if mag.use_image_filter {
+                    state.mag_active_filter_count = sat_sub_u32(state.mag_active_filter_count, 1u32)
+                }
+                STATUS_SUCCESS
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_SOURCE_RECT => {
+            if is_null || is_fs {
+                STATUS_INVALID_PARAMETER
+            } else if ctx.magnifiers.remove(target) is .Some(mag) {
+                if payload is .Bytes(raw) { mag.source_rect = mag_decode_rect(raw.view_of(), 0u64) }
+                ctx.magnifiers.insert(target, move mag)
+                STATUS_SUCCESS
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_TRANSFORM => {
+            if is_null {
+                STATUS_INVALID_PARAMETER
+            } else if payload is .Bytes(raw) {
+                if is_fs {
+                    if !ctx.magnifiers.contains(target) {
+                        STATUS_INVALID_PARAMETER
+                    } else {
+                        let rv = raw.view_of()
+                        let sx = std.f64.from_bits(le_u64(rv, 0u64))
+                        let sy = std.f64.from_bits(le_u64(rv, 8u64))
+                        if sx != sy {
+                            STATUS_INVALID_PARAMETER
+                        } else if !dwm_enabled {
+                            STATUS_UNSUCCESSFUL
+                        } else if state.mag_fs_transform_owner != 0u32 && state.mag_fs_transform_owner != tid {
+                            STATUS_INVALID_PARAMETER
+                        } else {
+                            let ident = mag_identity_transform()
+                            if bytes_eq(rv, ident.view_of()) {
+                                if state.mag_fs_transform_owner == tid { state.mag_fs_transform_owner = 0u32 }
+                            } else {
+                                state.mag_fs_transform_owner = tid
+                            }
+                            if ctx.magnifiers.remove(target) is .Some(mag) {
+                                mag.transform = move raw
+                                mag.has_transform = true
+                                ctx.magnifiers.insert(target, move mag)
+                            }
+                            STATUS_SUCCESS
+                        }
+                    }
+                } else if ctx.magnifiers.remove(target) is .Some(mag) {
+                    mag.transform = move raw
+                    mag.has_transform = true
+                    ctx.magnifiers.insert(target, move mag)
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INVALID_PARAMETER
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_INPUT_TRANSFORM => {
+            if payload is .Bytes(raw) {
+                let rv = raw.view_of()
+                let src = mag_decode_rect(rv, 0u64)
+                let dst = mag_decode_rect(rv, 16u64)
+                let op = le_u32(rv, 32u64)
+                match op {
+                    0u32 => {
+                        if state.mag_input_transform.is_some() || rect_empty(src) || rect_empty(dst) {
+                            STATUS_UNSUCCESSFUL
+                        } else {
+                            state.mag_input_transform = .Some(DesktopInputTransform { owner_tid: tid, src, dst })
+                            STATUS_SUCCESS
+                        }
+                    }
+                    1u32 | 2u32 => {
+                        match state.mag_input_transform {
+                            .Some(ex) => {
+                                if ex.owner_tid != tid || rect_empty(src) || rect_empty(dst) {
+                                    STATUS_UNSUCCESSFUL
+                                } else {
+                                    let ndst = if op == 1u32 { dst } else { ex.dst }
+                                    state.mag_input_transform = .Some(DesktopInputTransform { owner_tid: tid, src, dst: ndst })
+                                    STATUS_SUCCESS
+                                }
+                            }
+                            .None => STATUS_UNSUCCESSFUL
+                        }
+                    }
+                    3u32 => mag_revoke_input_transform(mut state, tid)
+                    _ => STATUS_UNSUCCESSFUL
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_COLOR_EFFECT => {
+            if is_null {
+                STATUS_INVALID_PARAMETER
+            } else if payload is .Bytes(raw) {
+                if is_fs {
+                    if !ctx.magnifiers.contains(target) {
+                        STATUS_INVALID_PARAMETER
+                    } else if !dwm_enabled {
+                        STATUS_UNSUCCESSFUL
+                    } else if state.mag_fs_color_owner != 0u32 && state.mag_fs_color_owner != tid {
+                        STATUS_INVALID_PARAMETER
+                    } else {
+                        let ident = mag_identity_color_effect()
+                        if bytes_eq(raw.view_of(), ident.view_of()) {
+                            if state.mag_fs_color_owner == tid { state.mag_fs_color_owner = 0u32 }
+                        } else {
+                            state.mag_fs_color_owner = tid
+                        }
+                        if ctx.magnifiers.remove(target) is .Some(mag) {
+                            mag.color_effect = move raw
+                            mag.has_color_effect = true
+                            ctx.magnifiers.insert(target, move mag)
+                        }
+                        STATUS_SUCCESS
+                    }
+                } else if !dwm_enabled {
+                    STATUS_UNSUCCESSFUL
+                } else if ctx.magnifiers.remove(target) is .Some(mag) {
+                    mag.color_effect = move raw
+                    mag.has_color_effect = true
+                    ctx.magnifiers.insert(target, move mag)
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INVALID_PARAMETER
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_FILTER_LIST => {
+            if is_null || is_fs {
+                STATUS_INVALID_PARAMETER
+            } else if !dwm_enabled {
+                STATUS_UNSUCCESSFUL
+            } else if payload is .Filter { c1, c2, hwnds } {
+                if ctx.magnifiers.remove(target) is .Some(mag) {
+                    mag.filter_c1 = c1
+                    mag.filter_c2 = c2
+                    mag.filter_hwnds = move hwnds
+                    ctx.magnifiers.insert(target, move mag)
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INVALID_PARAMETER
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_CLIP_LIST => {
+            if is_null || is_fs {
+                STATUS_INVALID_PARAMETER
+            } else if !dwm_enabled {
+                STATUS_UNSUCCESSFUL
+            } else if payload is .Clip { f1, f2, f3, count, entries } {
+                if ctx.magnifiers.remove(target) is .Some(mag) {
+                    mag.clip_f1 = f1
+                    mag.clip_f2 = f2
+                    mag.clip_f3 = f3
+                    mag.clip_count = count
+                    mag.clip_entries = move entries
+                    ctx.magnifiers.insert(target, move mag)
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INVALID_PARAMETER
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_USE_IMAGE_FILTER => {
+            if is_null || is_fs {
+                STATUS_INVALID_PARAMETER
+            } else if payload is .U32(val) {
+                if (val & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 {
+                    STATUS_INVALID_PARAMETER
+                } else if ctx.magnifiers.remove(target) is .Some(mag) {
+                    let want = val != 0u32
+                    let prev = mag.use_image_filter
+                    mag.use_image_filter = want
+                    ctx.magnifiers.insert(target, move mag)
+                    if prev != want {
+                        if want {
+                            state.mag_active_filter_count = sat_add_u32(state.mag_active_filter_count, 1u32)
+                        } else {
+                            state.mag_active_filter_count = sat_sub_u32(state.mag_active_filter_count, 1u32)
+                        }
+                    }
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INVALID_PARAMETER
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        MAG_INFO_BITMAP_SMOOTHING => {
+            if is_null {
+                STATUS_INVALID_PARAMETER
+            } else if !dwm_enabled {
+                STATUS_UNSUCCESSFUL
+            } else if payload is .U32(val) {
+                if ctx.magnifiers.remove(target) is .Some(mag) {
+                    mag.bitmap_smoothing = val
+                    ctx.magnifiers.insert(target, move mag)
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INVALID_PARAMETER
+                }
+            } else {
+                STATUS_INVALID_PARAMETER
+            }
+        }
+        _ => STATUS_INVALID_PARAMETER
+    }
+    state.mag_contexts.insert(tid, move ctx)
+    if status < 0i32 { mag_fail_status(status) } else { WIN_TRUE }
+}
+
+priv fn mag_lookup_fs_tid(state: Win32uDState, owner: u32, tid: u32) -> u32 {
+    if owner != 0u32 {
+        if state.mag_contexts.get_view(owner) is .Some(c) {
+            if c.magnifiers.contains(MAG_FULLSCREEN_HWND) { return owner }
+        }
+    }
+    tid
+}
+
+pub fn fn_nt_user_mag_get_context_information(
+    state: Win32uDState,
+    hwnd: u64,
+    info_class: u32,
+    data_va: u64,
+    size_ptr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(target) = mag_validate_target(hwnd) else {
+        return mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+    if info_class.cast_signed() >= MAG_INFO_CLASS_LIMIT {
+        return mag_fail_status(STATUS_INVALID_INFO_CLASS)
+    }
+    if size_ptr_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+    let .Some(sz_raw) = mag_read_io(size_ptr_va, 4u64) else {
+        return mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+    let in_size = le_u32(sz_raw.view_of(), 0u64).to_u64()
+    let capture_in = Vec.zeroed_u8(MAG_CAPTURE_IMAGE_SIZE)
+    let cap_size: u64 = match info_class {
+        MAG_INFO_CREATE | MAG_INFO_DESTROY => { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+        MAG_INFO_SOURCE_RECT => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_SOURCE_RECT_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            MAG_SOURCE_RECT_SIZE
+        }
+        MAG_INFO_TRANSFORM => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_TRANSFORM_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            MAG_TRANSFORM_SIZE
+        }
+        MAG_INFO_INPUT_TRANSFORM => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_INPUT_TRANSFORM_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            MAG_INPUT_TRANSFORM_SIZE
+        }
+        MAG_INFO_COLOR_EFFECT => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_COLOR_EFFECT_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            MAG_COLOR_EFFECT_SIZE
+        }
+        MAG_INFO_FILTER_LIST => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_FILTER_MIN_GET { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            min_u64(in_size, MAG_FILTER_MAX_SIZE)
+        }
+        MAG_INFO_CLIP_LIST => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_CLIP_HEADER_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            min_u64(in_size, MAG_CLIP_MAX_SIZE)
+        }
+        MAG_INFO_CAPTURE_IMAGE => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_CAPTURE_IMAGE_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            let .Some(ci) = mag_read_io(data_va, MAG_CAPTURE_IMAGE_SIZE) else {
+                return mag_fail_status(STATUS_INVALID_PARAMETER)
+            }
+            capture_in = move ci
+            MAG_CAPTURE_IMAGE_SIZE
+        }
+        MAG_INFO_USE_IMAGE_FILTER | MAG_INFO_BITMAP_SMOOTHING => {
+            if data_va == 0u64 { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if in_size < MAG_U32_SIZE { return mag_fail_status(STATUS_INVALID_BUFFER_SIZE) }
+            MAG_U32_SIZE
+        }
+        _ => 0u64
+    }
+    let tid = current_tid()
+    let .Some(ctx) = state.mag_contexts.get_view(tid) else {
+        return mag_fail_status(STATUS_DEVICE_NOT_READY)
+    }
+    let is_null = target == 0u64
+    let is_fs = target == MAG_FULLSCREEN_HWND
+    let out_bytes: Vec<u8> = match info_class {
+        MAG_INFO_SOURCE_RECT => {
+            if is_null { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let owner_tid = if is_fs { mag_lookup_fs_tid(state, state.mag_fs_transform_owner, tid) } else { tid }
+            let .Some(oc) = state.mag_contexts.get_view(owner_tid) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = oc.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            mag_encode_rect(m.source_rect)
+        }
+        MAG_INFO_TRANSFORM => {
+            if is_null { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let owner_tid = if is_fs { mag_lookup_fs_tid(state, state.mag_fs_transform_owner, tid) } else { tid }
+            let .Some(oc) = state.mag_contexts.get_view(owner_tid) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = oc.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if m.has_transform { clone_u8_vec(m.transform.view_of()) } else { mag_identity_transform() }
+        }
+        MAG_INFO_INPUT_TRANSFORM => {
+            let .Some(it) = state.mag_input_transform else { return mag_fail_status(STATUS_UNSUCCESSFUL) }
+            let b = Vec.zeroed_u8(MAG_INPUT_TRANSFORM_SIZE)
+            let sr = mag_encode_rect(it.src)
+            let dr = mag_encode_rect(it.dst)
+            for i in 0u64..16u64 {
+                b[i] = sr[i]
+                b[16u64 + i] = dr[i]
+            }
+            move b
+        }
+        MAG_INFO_COLOR_EFFECT => {
+            if is_null { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let owner_tid = if is_fs { mag_lookup_fs_tid(state, state.mag_fs_color_owner, tid) } else { tid }
+            let .Some(oc) = state.mag_contexts.get_view(owner_tid) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = oc.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if m.has_color_effect { clone_u8_vec(m.color_effect.view_of()) } else { mag_identity_color_effect() }
+        }
+        MAG_INFO_FILTER_LIST => {
+            if is_null || is_fs { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = ctx.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let needed = MAG_FILTER_MIN_GET + (m.filter_hwnds.len() * 8u64)
+            if cap_size < needed { return mag_fail_status(STATUS_INFO_LENGTH_MISMATCH) }
+            let b = Vec.zeroed_u8(needed)
+            put_le_u32(mut b.view_of_mut(), 0u64, m.filter_c1)
+            put_le_u32(mut b.view_of_mut(), 4u64, m.filter_c2)
+            for i in 0u64..m.filter_hwnds.len() {
+                put_le_u64(mut b.view_of_mut(), 8u64 + (i * 8u64), m.filter_hwnds[i])
+            }
+            move b
+        }
+        MAG_INFO_CLIP_LIST => {
+            if is_null || is_fs { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = ctx.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let needed = MAG_CLIP_HEADER_SIZE + (m.clip_count.to_u64() * MAG_CLIP_ENTRY_SIZE)
+            if cap_size < needed { return mag_fail_status(STATUS_INFO_LENGTH_MISMATCH) }
+            let b = Vec.zeroed_u8(needed)
+            put_le_u32(mut b.view_of_mut(), 0u64, m.clip_count)
+            put_le_u32(mut b.view_of_mut(), 4u64, m.clip_f1)
+            put_le_u32(mut b.view_of_mut(), 8u64, m.clip_f2)
+            put_le_u32(mut b.view_of_mut(), 12u64, m.clip_f3)
+            for i in 0u64..m.clip_entries.len() {
+                b[MAG_CLIP_HEADER_SIZE + i] = m.clip_entries[i]
+            }
+            move b
+        }
+        MAG_INFO_CAPTURE_IMAGE => {
+            if is_null || is_fs { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = ctx.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            if m.clip_count != 0u32 { return mag_fail_status(STATUS_UNSUCCESSFUL) }
+            put_le_u32(mut capture_in.view_of_mut(), 0x00u64, 0u32)
+            put_le_u32(mut capture_in.view_of_mut(), 0x04u64, 0u32)
+            put_le_u32(mut capture_in.view_of_mut(), 0x08u64, 0u32)
+            put_le_u32(mut capture_in.view_of_mut(), 0x0Cu64, m.clip_f1)
+            put_le_u32(mut capture_in.view_of_mut(), 0x10u64, m.clip_f2)
+            put_le_u32(mut capture_in.view_of_mut(), 0x14u64, m.clip_f3)
+            put_le_u64(mut capture_in.view_of_mut(), 0x28u64, 0u64)
+            move capture_in
+        }
+        MAG_INFO_USE_IMAGE_FILTER => {
+            if is_null || is_fs { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = ctx.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let b = Vec.zeroed_u8(4u64)
+            put_le_u32(mut b.view_of_mut(), 0u64, if m.use_image_filter { 1u32 } else { 0u32 })
+            move b
+        }
+        MAG_INFO_BITMAP_SMOOTHING => {
+            if is_null { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let .Some(m) = ctx.magnifiers.get_view(target) else { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+            let b = Vec.zeroed_u8(4u64)
+            put_le_u32(mut b.view_of_mut(), 0u64, m.bitmap_smoothing)
+            move b
+        }
+        _ => { return mag_fail_status(STATUS_INVALID_PARAMETER) }
+    }
+    let blen = out_bytes.len()
+    if !guest_valid(data_va, blen, true) || !guest_valid(size_ptr_va, 4u64, true) {
+        return mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+    if !wr_bytes(data_va, out_bytes.view_of()) || !wr_u32(size_ptr_va, blen.to_u32()) {
+        return mag_fail_status(STATUS_INVALID_PARAMETER)
+    }
+    WIN_TRUE
+}

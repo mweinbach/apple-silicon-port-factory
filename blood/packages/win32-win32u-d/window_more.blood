@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/window_more.rs, System Informer
+// phnt/include/ntuser.h, ReactOS simplecall.c, and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest window state, shell associations, UIPI check, and Win10 20H1+ `SFI_*`
+/// `NtUserCallHwnd*` dispatchers (`15` exports).
+namespace win32_win32u_d
+
+priv const WFWIN40COMPAT: u32 = 0x0502u32
+priv const WFNOANIMATE: u32 = 0x0710u32
+
+priv const WEFWINDOWEDGE: u32 = 0x0901u32
+priv const WEFCLIENTEDGE: u32 = 0x0902u32
+priv const WEFSTATICEDGE: u32 = 0x0A02u32
+
+priv const BFRIGHTBUTTON: u32 = 0x0C20u32
+priv const BFRIGHT: u32 = 0x0D02u32
+priv const BFBOTTOM: u32 = 0x0D08u32
+priv const WFMAXBOX: u32 = 0x0E01u32
+priv const WFSYSMENU: u32 = 0x0E08u32
+priv const WFHSCROLL: u32 = 0x0E10u32
+priv const WFVSCROLL: u32 = 0x0E20u32
+priv const WFBORDER: u32 = 0x0E80u32
+priv const WFCLIPCHILDREN: u32 = 0x0F02u32
+
+priv const SFI_INITTHREADCOREMESSAGINGIOCP: u32 = 90u32
+priv const SFI_SCHEDULEDISPATCHNOTIFICATION: u32 = 91u32
+priv const SFI_SETPROGMANWINDOW: u32 = 92u32
+priv const SFI_SETTASKMANWINDOW: u32 = 93u32
+
+priv const SFI_ARRANGEICONICWINDOWS: u32 = 105u32
+priv const SFI_DRAWMENUBAR: u32 = 106u32
+priv const SFI_CHECKIMESHOWSTATUSINTHREAD: u32 = 107u32
+priv const SFI_GETSYSMENUOFFSET: u32 = 108u32
+priv const SFI_REDRAWFRAME: u32 = 109u32
+priv const SFI_REDRAWFRAMEANDHOOK: u32 = 110u32
+priv const SFI_SETDIALOGSYSTEMMENU: u32 = 111u32
+priv const SFI_SETFOREGROUNDWINDOW: u32 = 112u32
+priv const SFI_SETSYSMENU: u32 = 113u32
+priv const SFI_UPDATECLIENTRECT: u32 = 114u32
+priv const SFI_UPDATEWINDOW: u32 = 115u32
+priv const SFI_SETCANCELROTATIONDELAYHINTWINDOW: u32 = 116u32
+priv const SFI_GETWINDOWTRACKINFOASYNC: u32 = 117u32
+
+priv const SFI_BROADCASTIMESHOWSTATUSCHANGE: u32 = 118u32
+priv const SFI_SETMODERNAPPWINDOW: u32 = 119u32
+priv const SFI_REDRAWTITLE: u32 = 120u32
+priv const SFI_SHOWOWNEDPOPUPS: u32 = 121u32
+priv const SFI_SWITCHTOTHISWINDOW: u32 = 122u32
+priv const SFI_UPDATEWINDOWS: u32 = 123u32
+priv const SFI_VALIDATERGN: u32 = 124u32
+priv const SFI_ENABLEWINDOW: u32 = 125u32
+
+priv fn fail_u64(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u64
+}
+
+pub fn fn_nt_user_test_for_interactive_user(
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(id_va, 8u64, false) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(requested) = rd_u64(id_va) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    match Win32uDHost.guest_logon_session() {
+        .Some((auth, session)) => {
+            if auth == requested && session == Win32uDHost.active_console_session_id() {
+                STATUS_SUCCESS
+            } else {
+                STATUS_ACCESS_DENIED
+            }
+        }
+        .None => STATUS_ACCESS_DENIED
+    }
+}
+
+pub fn fn_nt_user_get_win_station_info(
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(out_va, 40u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if !Win32uDHost.on_interactive_station() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let info = Vec.zeroed_u8(40u64)
+    let console = win32_rt_base.utf8_to_utf16le("Console")
+    for i in 0u64..console.len() {
+        info[i] = console[i]
+    }
+    if !wr_bytes(out_va, info.view_of()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_dwm_validate_window(
+    hwnd: u64,
+    pid: i32,
+) -> i32 needs { Win32uDHost } {
+    let cur_pid = Win32uDHost.current_process_id()
+    if cur_pid == 0u32 { return WIN_FALSE }
+    ret_bool(pid.cast_unsigned() == cur_pid && Win32uDHost.dwm_live_window(hwnd).is_some())
+}
+
+priv fn mutate_window_state(
+    hwnd: u64,
+    flag: u32,
+    set: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let (is_ex, bit): (bool, u32) = match flag {
+        WEFWINDOWEDGE | WEFCLIENTEDGE | WEFSTATICEDGE => {
+            let off = ((flag >> 8u32) & 0xFFu32) - 0x08u32
+            (true, (flag & 0xFFu32) << (off * 8u32))
+        }
+        BFRIGHTBUTTON | BFRIGHT | BFBOTTOM | WFMAXBOX | WFSYSMENU
+        | WFHSCROLL | WFVSCROLL | WFBORDER | WFCLIPCHILDREN => {
+            let off = ((flag >> 8u32) & 0xFFu32) - 0x0Cu32
+            (false, (flag & 0xFFu32) << (off * 8u32))
+        }
+        WFWIN40COMPAT | WFNOANIMATE => { return fail_bool(ERR_NOT_SUPPORTED) }
+        _ => { return fail_bool(ERR_INVALID_PARAMETER) }
+    }
+    if info.destroying {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !Win32uDHost.window_set_style(hwnd, is_ex, bit, set) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_set_window_state(
+    hwnd: u64,
+    flag: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    mutate_window_state(hwnd, flag, true)
+}
+
+pub fn fn_nt_user_clear_window_state(
+    hwnd: u64,
+    flag: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    mutate_window_state(hwnd, flag, false)
+}
+
+priv fn prune_dead_modern_apps(mut state: Win32uDState) needs { Win32uDHost } {
+    let keys = state.modern_apps.keys_view()
+    let dead: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        let frame = keys[i]
+        let keep: bool = match state.modern_apps.lookup(frame) {
+            .Some(app) => Win32uDHost.window_exists(frame) && Win32uDHost.window_exists(app)
+            .None => false
+        }
+        if !keep { dead.push(frame) }
+    }
+    for i in 0u64..dead.len() {
+        let _ = state.modern_apps.remove(dead[i])
+    }
+}
+
+pub fn fn_nt_user_set_modern_app_window(
+    mut state: Win32uDState,
+    shell_frame: u64,
+    app: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(shell_frame) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if app == 0u64 {
+        prune_dead_modern_apps(mut state)
+        let _ = state.modern_apps.remove(shell_frame)
+        return WIN_TRUE
+    }
+    if !Win32uDHost.window_exists(app) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if app == shell_frame {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    prune_dead_modern_apps(mut state)
+    state.modern_apps.insert(shell_frame, app)
+    WIN_TRUE
+}
+
+pub fn fn_nt_user_get_modern_app_window(
+    mut state: Win32uDState,
+    shell_frame: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(shell_frame) {
+        return fail_u64(ERR_INVALID_WINDOW_HANDLE)
+    }
+    prune_dead_modern_apps(mut state)
+    state.modern_apps.lookup(shell_frame) ?? 0u64
+}
+
+pub fn fn_nt_user_register_sibling_frost_window(
+    hwnd_frost: u64,
+    hwnd: u64,
+) -> i32 needs { Win32uDHost } {
+    Win32uDHost.window_register_ghost(hwnd_frost, hwnd)
+}
+
+pub fn fn_nt_user_check_access_for_integrity_level(
+    pid_first: u32,
+    pid_second: u32,
+    granted_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if granted_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_valid(granted_va, 1u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let cur_pid = Win32uDHost.current_process_id()
+    if pid_first == 0u32 || pid_second == 0u32 || pid_first != cur_pid || pid_second != cur_pid {
+        return STATUS_INVALID_CID
+    }
+    if !wr_u8(granted_va, 1u8) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn fn_nt_user_call_hwnd_opt(
+    hwnd: u64,
+    xpfn_proc: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    match xpfn_proc {
+        SFI_SETPROGMANWINDOW => Win32uDHost.call_win32u(.SetProgmanWindow, hwnd, 0u64)
+        SFI_SETTASKMANWINDOW => Win32uDHost.call_win32u(.SetTaskmanWindow, hwnd, 0u64)
+        _ => fail_u64(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn fn_nt_user_call_hwnd_safe(
+    hwnd: u64,
+    xpfn_proc: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(hwnd) {
+        return fail_u64(ERR_INVALID_WINDOW_HANDLE)
+    }
+    match xpfn_proc {
+        SFI_SCHEDULEDISPATCHNOTIFICATION => Win32uDHost.call_win32u(.ScheduleDispatchNotification, hwnd, 0u64)
+        SFI_INITTHREADCOREMESSAGINGIOCP => Win32uDHost.call_win32u(.InitThreadCoreMessagingIocp, hwnd, 0u64)
+        _ => fail_u64(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn fn_nt_user_call_hwnd_lock(
+    hwnd: u64,
+    xpfn_proc: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(hwnd) && !(xpfn_proc == SFI_ARRANGEICONICWINDOWS && hwnd == DESKTOP_HWND) {
+        return fail_u64(ERR_INVALID_WINDOW_HANDLE)
+    }
+    match xpfn_proc {
+        SFI_ARRANGEICONICWINDOWS => Win32uDHost.call_win32u(.ArrangeIconicWindows, hwnd, 0u64)
+        SFI_DRAWMENUBAR => Win32uDHost.call_win32u(.DrawMenuBar, hwnd, 0u64)
+        SFI_CHECKIMESHOWSTATUSINTHREAD => Win32uDHost.call_win32u(.CheckImeShowStatusInThread, hwnd, 0u64)
+        SFI_REDRAWFRAME => Win32uDHost.call_win32u(.RedrawFrame, hwnd, 0u64)
+        SFI_REDRAWFRAMEANDHOOK => Win32uDHost.call_win32u(.RedrawFrameAndHook, hwnd, 0u64)
+        SFI_SETDIALOGSYSTEMMENU => Win32uDHost.call_win32u(.SetDialogSystemMenu, hwnd, 0u64)
+        SFI_SETFOREGROUNDWINDOW => Win32uDHost.call_win32u(.SetForegroundWindow, hwnd, 0u64)
+        SFI_SETSYSMENU => Win32uDHost.call_win32u(.SetSysMenu, hwnd, 0u64)
+        SFI_UPDATECLIENTRECT => Win32uDHost.call_win32u(.UpdateClientRect, hwnd, 0u64)
+        SFI_UPDATEWINDOW => Win32uDHost.call_win32u(.UpdateWindow, hwnd, 0u64)
+        SFI_GETSYSMENUOFFSET | SFI_SETCANCELROTATIONDELAYHINTWINDOW | SFI_GETWINDOWTRACKINFOASYNC => {
+            fail_u64(ERR_NOT_SUPPORTED)
+        }
+        _ => fail_u64(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn fn_nt_user_call_hwnd_lock_safe(
+    hwnd: u64,
+    xpfn_proc: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(hwnd) {
+        return fail_u64(ERR_INVALID_WINDOW_HANDLE)
+    }
+    match xpfn_proc {
+        SFI_CHECKIMESHOWSTATUSINTHREAD => Win32uDHost.call_win32u(.CheckImeShowStatusInThread, hwnd, 0u64)
+        _ => fail_u64(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn fn_nt_user_call_hwnd_param_lock(
+    mut state: Win32uDState,
+    hwnd: u64,
+    param: u64,
+    xpfn_proc: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(hwnd) && !(xpfn_proc == SFI_UPDATEWINDOWS && hwnd == DESKTOP_HWND) {
+        return fail_u64(ERR_INVALID_WINDOW_HANDLE)
+    }
+    match xpfn_proc {
+        SFI_BROADCASTIMESHOWSTATUSCHANGE => Win32uDHost.call_win32u(.BroadcastImeShowStatusChange, hwnd, param)
+        SFI_SETMODERNAPPWINDOW => ret_i32(fn_nt_user_set_modern_app_window(mut state, hwnd, param))
+        SFI_REDRAWTITLE => Win32uDHost.call_win32u(.RedrawTitle, hwnd, param)
+        SFI_SHOWOWNEDPOPUPS => Win32uDHost.call_win32u(.ShowOwnedPopups, hwnd, param)
+        SFI_SWITCHTOTHISWINDOW => Win32uDHost.call_win32u(.SwitchToThisWindow, hwnd, param)
+        SFI_UPDATEWINDOWS => Win32uDHost.call_win32u(.UpdateWindows, hwnd, param)
+        SFI_VALIDATERGN => Win32uDHost.call_win32u(.ValidateRgn, hwnd, param)
+        SFI_ENABLEWINDOW => Win32uDHost.call_win32u(.EnableWindow, hwnd, param)
+        _ => fail_u64(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn fn_nt_user_call_hwnd_param_lock_safe(
+    hwnd: u64,
+    param: u64,
+    xpfn_proc: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !Win32uDHost.window_exists(hwnd) {
+        return fail_u64(ERR_INVALID_WINDOW_HANDLE)
+    }
+    match xpfn_proc {
+        SFI_ENABLEWINDOW => Win32uDHost.call_win32u(.EnableWindow, hwnd, param)
+        _ => fail_u64(ERR_INVALID_PARAMETER)
+    }
+}

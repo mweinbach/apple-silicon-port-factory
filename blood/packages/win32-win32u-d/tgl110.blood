@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/tgl110.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// DirectComposition telemetry syscalls backed by guest-local ETW providers
+/// (`7` exports + `telemetry_retire_channel`).
+namespace win32_win32u_d
+
+priv const ANIMATION_PACKED_MIN_BYTES: u64 = 0x30u64
+priv const ANIMATION_PACKED_MAX_BYTES: u64 = 0xF0u64
+priv const ANIMATION_PACKED_VERSION: u16 = 0x1000u16
+priv const APP_ID_MAX_BYTES: u64 = 0x12Cu64
+priv const TOUCH_BEGIN_MAX_BYTES: u64 = 0xC8u64
+priv const TOUCH_BEGIN_HEADER_BYTES: u64 = 0x20u64
+priv const TOUCH_UPDATE_INFO_BYTES: u64 = 0x40u64
+priv const USER_ADDR_MAX: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+priv struct ParsedAnimScenario {
+    version: u16
+    priority: u16
+    flags: u16
+    qpc_initiate: u64
+    qpc_input: u64
+    ms_duration: u32
+    scenario_guid: Guid16
+    name: Vec<u16>
+    details: Vec<u16>
+}
+
+priv fn make_event_desc(id: u16, ver: u8, ch: u8, lvl: u8, op: u8, task: u16, kw: u64) -> Vec<u8> {
+    let b = Vec.zeroed_u8(16u64)
+    put_le_u16(mut b.view_of_mut(), 0u64, id)
+    b[2u64] = ver
+    b[3u64] = ch
+    b[4u64] = lvl
+    b[5u64] = op
+    put_le_u16(mut b.view_of_mut(), 6u64, task)
+    put_le_u64(mut b.view_of_mut(), 8u64, kw)
+    move b
+}
+
+priv fn ensure_etw_providers(mut state: Win32uDState) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if state.etw_initialized { return }
+    state.etw_initialized = true
+    let va = scratch_alloc(mut state, 32u64, true)
+    if va == 0u64 { return }
+    // Microsoft-Windows-Dwm-Core {9e9bba3c-2e38-40cb-99f4-9e8281425164}
+    let _ = wr_u64(va, 0x40CB_2E38_9E9B_BA3Cu64)
+    let _ = wr_u64(va + 8u64, 0x6451_4281_829E_F499u64)
+    state.etw_dwm_core = Win32uDHost.etw_register(va)
+    // Microsoft-Windows-DirectComposition {c44219d0-f344-11df-a5e2-b307dfd72085}
+    let _ = wr_u64(va + 16u64, 0x11DF_F344_C442_19D0u64)
+    let _ = wr_u64(va + 24u64, 0x8520_D7DF_07B3_E2A5u64)
+    state.etw_dcomp = Win32uDHost.etw_register(va + 16u64)
+    scratch_free(mut state, va)
+}
+
+priv fn nul_wstr_bytes(units: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u == 0u16 { break }
+        out.push_u16_le(u)
+    }
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tgl_read_exact(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(va, len, false) { return .None }
+    rd_bytes(va, len)
+}
+
+priv fn parse_anim_packed(buf: [u8]) -> Option<ParsedAnimScenario> {
+    if buf.len() < ANIMATION_PACKED_MIN_BYTES { return .None }
+    let version = le_u16(buf, 0x00u64)
+    if version != ANIMATION_PACKED_VERSION { return .None }
+    let packed_size = le_u16(buf, 0x02u64).to_u64()
+    if packed_size < ANIMATION_PACKED_MIN_BYTES || packed_size > buf.len() { return .None }
+    let guid_off = le_u16(buf, 0x20u64).to_u64()
+    let scenario_guid = Guid16.default()
+    if guid_off != 0u64 {
+        if (guid_off & 3u64) != 0u64 || (guid_off + 16u64) > packed_size { return .None }
+        scenario_guid = guid_from_slice(buf, guid_off)
+    }
+    let name_off = le_u16(buf, 0x22u64).to_u64()
+    let name_len = le_u16(buf, 0x24u64).to_u64()
+    let name: Vec<u16> = []
+    if name_off != 0u64 {
+        if (name_off & 1u64) != 0u64 { return .None }
+        let blen = (name_len + 1u64) * 2u64
+        if (name_off + blen) > packed_size { return .None }
+        if le_u16(buf, name_off + name_len * 2u64) != 0u16 { return .None }
+        for i in 0u64..name_len { name.push(le_u16(buf, name_off + i * 2u64)) }
+    }
+    let det_off = le_u16(buf, 0x26u64).to_u64()
+    let det_len = le_u16(buf, 0x28u64).to_u64()
+    let details: Vec<u16> = []
+    if det_off != 0u64 {
+        if (det_off & 1u64) != 0u64 { return .None }
+        let blen = (det_len + 1u64) * 2u64
+        if (det_off + blen) > packed_size { return .None }
+        if le_u16(buf, det_off + det_len * 2u64) != 0u16 { return .None }
+        for i in 0u64..det_len { details.push(le_u16(buf, det_off + i * 2u64)) }
+    }
+    .Some(ParsedAnimScenario {
+        version: version
+        priority: le_u16(buf, 0x04u64)
+        flags: le_u16(buf, 0x06u64)
+        qpc_initiate: le_u64(buf, 0x08u64)
+        qpc_input: le_u64(buf, 0x10u64)
+        ms_duration: le_u32(buf, 0x18u64)
+        scenario_guid: scenario_guid
+        name: move name
+        details: move details
+    })
+}
+
+priv fn parse_touch_begin_packed(buf: [u8]) -> Option<ParsedTouchBegin> {
+    if buf.len() < TOUCH_BEGIN_HEADER_BYTES { return .None }
+    let packed_size = le_u16(buf, 0x08u64).to_u64()
+    if packed_size < TOUCH_BEGIN_HEADER_BYTES || packed_size > buf.len() { return .None }
+    let app_off = le_u16(buf, 0x18u64).to_u64()
+    let app_len = le_u16(buf, 0x1Au64).to_u64()
+    let app: Vec<u16> = []
+    if app_off != 0u64 {
+        if (app_off & 1u64) != 0u64 { return .None }
+        let blen = (app_len + 1u64) * 2u64
+        if (app_off + blen) > packed_size { return .None }
+        if le_u16(buf, app_off + app_len * 2u64) != 0u16 { return .None }
+        for i in 0u64..app_len { app.push(le_u16(buf, app_off + i * 2u64)) }
+    }
+    .Some(ParsedTouchBegin {
+        unique_key: le_u64(buf, 0x00u64)
+        surface_width: le_u16(buf, 0x0Au64)
+        surface_height: le_u16(buf, 0x0Cu64)
+        app_user_model_id: move app
+    })
+}
+
+priv fn parse_touch_update(buf: [u8]) -> ParsedTouchUpdate {
+    ParsedTouchUpdate {
+        unique_key: le_u64(buf, 0x00u64)
+        qpc_kernel_input_start: le_u64(buf, 0x08u64)
+        qpc_interaction_lib_start: le_u64(buf, 0x10u64)
+        qpc_interaction_lib_stop: le_u64(buf, 0x18u64)
+        input_type: le_u32(buf, 0x20u64)
+        touch_points: le_u16(buf, 0x24u64)
+        manipulation_frame: le_u32(buf, 0x28u64)
+        pointer_frame: le_u32(buf, 0x2Cu64)
+        in_parallel_mode: le_u16(buf, 0x34u64)
+        batch_id: 0u32
+        update_qpc: 0u64
+    }
+}
+
+priv fn prune_stale_telemetry_channels(mut state: Win32uDState, keep_channel: u32) needs { Win32uDHost } {
+    let keys = state.telemetry_channels.keys_view()
+    let dead: Vec<u32> = []
+    for i in 0u64..keys.len() {
+        let cid = keys[i]
+        if cid != keep_channel && Win32uDHost.dcomp_channel_batch_id(cid).is_none() {
+            dead.push(cid)
+        }
+    }
+    for i in 0u64..dead.len() {
+        let _ = state.telemetry_channels.remove(dead[i])
+    }
+}
+
+/// Drop outstanding telemetry activities when the owning channel closes.
+pub fn telemetry_retire_channel(mut state: Win32uDState, channel: u32) {
+    let _ = state.telemetry_channels.remove(channel)
+}
+
+priv fn emit_etw_event(
+    mut state: Win32uDState,
+    handle: u64,
+    desc: [u8],
+    act: Guid16,
+    rel: Guid16,
+    payload: [u8],
+    field_lens: [u32],
+) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if handle == 0u64 { return }
+    let hdr_va = scratch_alloc(mut state, 16u64, true)
+    if hdr_va == 0u64 { return }
+    let _ = wr_bytes(hdr_va, desc)
+    let enabled = Win32uDHost.etw_enabled(handle, hdr_va)
+    scratch_free(mut state, hdr_va)
+    if !enabled { return }
+    let count = field_lens.len()
+    let total = 48u64 + (count * 16u64) + payload.len()
+    let va = scratch_alloc(mut state, total, true)
+    if va == 0u64 { return }
+    let _ = wr_bytes(va, desc)
+    let _ = wr_bytes(va + 16u64, guid_to_bytes(act).view_of())
+    let rel_va: u64 = if rel.is_zero() {
+        0u64
+    } else {
+        let _ = wr_bytes(va + 32u64, guid_to_bytes(rel).view_of())
+        va + 32u64
+    }
+    let items_va = va + 48u64
+    let data_va = items_va + (count * 16u64)
+    let _ = wr_bytes(data_va, payload)
+    let off: u64 = 0u64
+    for i in 0u64..count {
+        let flen = field_lens[i]
+        let slot = items_va + (i * 16u64)
+        let _ = wr_u64(slot, data_va + off)
+        let _ = wr_u32(slot + 8u64, flen)
+        let _ = wr_u32(slot + 12u64, 0u32)
+        off += flen.to_u64()
+    }
+    Win32uDHost.etw_write_transfer(handle, va, va + 16u64, rel_va, count.to_u32(), items_va)
+    scratch_free(mut state, va)
+}
+
+priv fn take_or_new_channel(mut state: Win32uDState, channel: u32) -> ChannelTelemetry {
+    match state.telemetry_channels.remove(channel) {
+        .Some(c) => move c
+        .None => ChannelTelemetry { app_id: [], animations: Map.new(), touches: Map.new() }
+    }
+}
+
+pub fn fn_nt_dcomp_telemetry_animation_scenario_begin(
+    mut state: Win32uDState,
+    channel: u32,
+    size: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if info_va == 0u64 || size < ANIMATION_PACKED_MIN_BYTES || size > ANIMATION_PACKED_MAX_BYTES || (size & 1u64) != 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (info_va & 7u64) != 0u64 { return STATUS_DATATYPE_MISALIGNMENT }
+    let .Some(end) = checked_add64(info_va, size) else { return STATUS_ACCESS_VIOLATION }
+    if end > USER_ADDR_MAX { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let .Some(raw) = tgl_read_exact(info_va, size) else { return STATUS_ACCESS_VIOLATION }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let .Some(parsed) = parse_anim_packed(raw.view_of()) else { return STATUS_SUCCESS }
+    let caller_act = Win32uDHost.etw_activity_get_id()
+    let act = Win32uDHost.etw_activity_create_id()
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let ch = take_or_new_channel(mut state, channel)
+    if ch.animations.len() >= 4096u64 && !ch.animations.contains(parsed.scenario_guid) {
+        state.telemetry_channels.insert(channel, move ch)
+        return STATUS_NO_MEMORY
+    }
+    ch.animations.insert(parsed.scenario_guid, AnimationScenarioState {
+        activity_id: act
+        related_activity_id: caller_act
+        ref_keys: Map.new()
+        total_refs: 0u32
+    })
+    state.telemetry_channels.insert(channel, move ch)
+    let dcomp_h = state.etw_dcomp
+    let name_w = nul_wstr_bytes(parsed.name.view_of())
+    let det_w = nul_wstr_bytes(parsed.details.view_of())
+    let pay = std.bytes.Bytes.new()
+    pay.push_u64_le(channel.to_u64())
+    pay.push_u32_le(channel)
+    pay.push_u16_le(parsed.version)
+    pay.push_u16_le(parsed.priority)
+    pay.push_u16_le(parsed.flags)
+    pay.push_u64_le(parsed.qpc_initiate)
+    pay.push_u64_le(parsed.qpc_input)
+    pay.push_u32_le(parsed.ms_duration)
+    pay.push_u64_le(parsed.scenario_guid.lo)
+    pay.push_u64_le(parsed.scenario_guid.hi)
+    pay.push_bytes(name_w.view_of())
+    pay.push_bytes(det_w.view_of())
+    let lens: [u32; 11] = [8u32, 4u32, 2u32, 2u32, 2u32, 8u32, 8u32, 4u32, 16u32, name_w.len().to_u32(), det_w.len().to_u32()]
+    let desc = make_event_desc(50u16, 0u8, 16u8, 5u8, 0u8, 37u16, 0x8000_0000_0000_0022u64)
+    emit_etw_event(mut state, dcomp_h, desc.view_of(), act, caller_act, pay.view_of(), lens)
+    STATUS_SUCCESS
+}
+
+priv fn emit_anim_ref_unref(
+    mut state: Win32uDState,
+    id: u16,
+    task: u16,
+    channel: u32,
+    guid: Guid16,
+    key: u64,
+    act: Guid16,
+    rel: Guid16,
+) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let dcomp_h = state.etw_dcomp
+    let pay = std.bytes.Bytes.new()
+    pay.push_u64_le(channel.to_u64())
+    pay.push_u32_le(channel)
+    pay.push_u64_le(guid.lo)
+    pay.push_u64_le(guid.hi)
+    pay.push_u64_le(key)
+    let lens: [u32; 4] = [8u32, 4u32, 16u32, 8u32]
+    let desc = make_event_desc(id, 0u8, 16u8, 5u8, 0u8, task, 0x8000_0000_0000_0022u64)
+    emit_etw_event(mut state, dcomp_h, desc.view_of(), act, rel, pay.view_of(), lens)
+}
+
+pub fn fn_nt_dcomp_telemetry_animation_scenario_reference(
+    mut state: Win32uDState,
+    channel: u32,
+    guid_va: u64,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if guid_va == 0u64 || key_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(kb) = tgl_read_exact(key_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(gb) = tgl_read_exact(guid_va, 16u64) else { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let key = le_u64(kb.view_of(), 0u64)
+    let guid = guid_from_slice(gb.view_of(), 0u64)
+    let caller_act = Win32uDHost.etw_activity_get_id()
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let ch = take_or_new_channel(mut state, channel)
+    if ch.animations.len() >= 4096u64 && !ch.animations.contains(guid) {
+        state.telemetry_channels.insert(channel, move ch)
+        return STATUS_NO_MEMORY
+    }
+    let entry: AnimationScenarioState = match ch.animations.remove(guid) {
+        .Some(e) => move e
+        .None => AnimationScenarioState {
+            activity_id: Win32uDHost.etw_activity_create_id()
+            related_activity_id: caller_act
+            ref_keys: Map.new()
+            total_refs: 0u32
+        }
+    }
+    if entry.total_refs >= 4096u32 {
+        ch.animations.insert(guid, move entry)
+        state.telemetry_channels.insert(channel, move ch)
+        return STATUS_NO_MEMORY
+    }
+    let prev = entry.ref_keys.lookup(key) ?? 0u32
+    entry.ref_keys.insert(key, prev + 1u32)
+    entry.total_refs += 1u32
+    let act = entry.activity_id
+    let rel = entry.related_activity_id
+    ch.animations.insert(guid, move entry)
+    state.telemetry_channels.insert(channel, move ch)
+    emit_anim_ref_unref(mut state, 51u16, 38u16, channel, guid, key, act, rel)
+    STATUS_SUCCESS
+}
+
+pub fn fn_nt_dcomp_telemetry_animation_scenario_unreference(
+    mut state: Win32uDState,
+    channel: u32,
+    guid_va: u64,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if guid_va == 0u64 || key_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(kb) = tgl_read_exact(key_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(gb) = tgl_read_exact(guid_va, 16u64) else { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let key = le_u64(kb.view_of(), 0u64)
+    let guid = guid_from_slice(gb.view_of(), 0u64)
+    let caller_act = Win32uDHost.etw_activity_get_id()
+    let .Some(ch) = state.telemetry_channels.remove(channel) else { return STATUS_SUCCESS }
+    let act = caller_act
+    let rel = Guid16.default()
+    if ch.animations.remove(guid) is .Some(entry) {
+        act = entry.activity_id
+        rel = entry.related_activity_id
+        let keep: bool = true
+        if entry.ref_keys.lookup(key) is .Some(cnt) {
+            if cnt <= 1u32 { let _ = entry.ref_keys.remove(key) } else { entry.ref_keys.insert(key, cnt - 1u32) }
+            entry.total_refs -= 1u32
+            if entry.total_refs == 0u32 { keep = false }
+        }
+        if keep { ch.animations.insert(guid, move entry) }
+    }
+    state.telemetry_channels.insert(channel, move ch)
+    emit_anim_ref_unref(mut state, 52u16, 39u16, channel, guid, key, act, rel)
+    STATUS_SUCCESS
+}
+
+pub fn fn_nt_dcomp_telemetry_set_application_id(
+    mut state: Win32uDState,
+    channel: u32,
+    size: u64,
+    app_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if app_id_va == 0u64 || size == 0u64 || (size & 1u64) != 0u64 || size > APP_ID_MAX_BYTES {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(raw) = tgl_read_exact(app_id_va, size) else { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let rv = raw.view_of()
+    let units_cnt = size / 2u64
+    let decoded: Vec<u16> = Vec.with_capacity<u16>(units_cnt)
+    for i in 0u64..units_cnt {
+        let u = le_u16(rv, i * 2u64)
+        if u == 0u16 { break }
+        decoded.push(u)
+    }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let ch = take_or_new_channel(mut state, channel)
+    ch.app_id = move decoded
+    state.telemetry_channels.insert(channel, move ch)
+    STATUS_SUCCESS
+}
+
+pub fn fn_nt_dcomp_telemetry_touch_interaction_begin(
+    mut state: Win32uDState,
+    channel: u32,
+    size: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if info_va == 0u64 || size == 0u64 || size > TOUCH_BEGIN_MAX_BYTES {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (info_va & 7u64) != 0u64 { return STATUS_DATATYPE_MISALIGNMENT }
+    let .Some(end) = checked_add64(info_va, size) else { return STATUS_ACCESS_VIOLATION }
+    if end > USER_ADDR_MAX { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let .Some(raw) = tgl_read_exact(info_va, size) else { return STATUS_ACCESS_VIOLATION }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let .Some(parsed) = parse_touch_begin_packed(raw.view_of()) else { return STATUS_SUCCESS }
+    let caller_act = Win32uDHost.etw_activity_get_id()
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let ch = take_or_new_channel(mut state, channel)
+    if ch.touches.len() >= 4096u64 && !ch.touches.contains(parsed.unique_key) {
+        state.telemetry_channels.insert(channel, move ch)
+        return STATUS_NO_MEMORY
+    }
+    let key = parsed.unique_key
+    if parsed.app_user_model_id.is_empty() {
+        parsed.app_user_model_id = clone_u16_vec(ch.app_id.view_of())
+    }
+    ch.touches.insert(key, TouchScenarioState {
+        begin: move parsed
+        has_update: false
+        last_update: ParsedTouchUpdate.default()
+        activity_id: Win32uDHost.etw_activity_create_id()
+        related_activity_id: caller_act
+    })
+    state.telemetry_channels.insert(channel, move ch)
+    STATUS_SUCCESS
+}
+
+pub fn fn_nt_dcomp_telemetry_touch_interaction_update(
+    mut state: Win32uDState,
+    channel: u32,
+    size: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if info_va == 0u64 || size != TOUCH_UPDATE_INFO_BYTES { return STATUS_INVALID_PARAMETER }
+    let .Some(raw) = tgl_read_exact(info_va, TOUCH_UPDATE_INFO_BYTES) else { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let upd = parse_touch_update(raw.view_of())
+    let .Some(batch) = Win32uDHost.dcomp_channel_batch_id(channel) else { return STATUS_ACCESS_DENIED }
+    if state.telemetry_channels.remove(channel) is .Some(ch) {
+        if ch.touches.remove(upd.unique_key) is .Some(entry) {
+            upd.batch_id = max_u32(wrap_add_u32(batch, 1u32), 1u32)
+            upd.update_qpc = Win32uDHost.qpc_now()
+            entry.has_update = true
+            entry.last_update = upd
+            ch.touches.insert(upd.unique_key, move entry)
+        }
+        state.telemetry_channels.insert(channel, move ch)
+    }
+    STATUS_SUCCESS
+}
+
+priv fn emit_confirmed_touch(
+    mut state: Win32uDState,
+    channel: u32,
+    ts: TouchScenarioState,
+) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !ts.has_update { return }
+    let upd = ts.last_update
+    let .Some(frame) = Win32uDHost.dcomp_confirmed_batch_frame(channel, upd.batch_id) else { return }
+    let .Some(start_time) = Win32uDHost.dcomp_frame_start_time(frame) else { return }
+    if start_time < upd.update_qpc || start_time == 0u64 { return }
+    let dwm_h = state.etw_dwm_core
+    if dwm_h == 0u64 { return }
+    let mon_cnt = Win32uDHost.get_system_metrics(80i32).cast_unsigned()
+    let luid = Win32uDHost.adapter_luid()
+    let in_par: u32 = if upd.in_parallel_mode != 0u16 { 1u32 } else { 0u32 }
+    let app_w = nul_wstr_bytes(ts.begin.app_user_model_id.view_of())
+
+    let pb = std.bytes.Bytes.new()
+    pb.push_u64_le(ts.begin.unique_key)
+    pb.push_u16_le(ts.begin.surface_width)
+    pb.push_u16_le(ts.begin.surface_height)
+    pb.push_u64_le(frame)
+    pb.push_u32_le(mon_cnt)
+    pb.push_u64_le(luid)
+    pb.push_u32_le(0u32)
+    pb.push_u32_le(in_par)
+    pb.push_bytes(app_w.view_of())
+    let lb: [u32; 9] = [8u32, 2u32, 2u32, 8u32, 4u32, 8u32, 4u32, 4u32, app_w.len().to_u32()]
+    let db = make_event_desc(173u16, 1u8, 16u8, 5u8, 0u8, 173u16, 0x8000_0000_0022_0001u64)
+    emit_etw_event(mut state, dwm_h, db.view_of(), ts.activity_id, ts.related_activity_id, pb.view_of(), lb)
+
+    let pu = std.bytes.Bytes.new()
+    pu.push_u64_le(upd.unique_key)
+    pu.push_u64_le(upd.qpc_kernel_input_start)
+    pu.push_u64_le(upd.qpc_interaction_lib_start)
+    pu.push_u64_le(upd.qpc_interaction_lib_stop)
+    pu.push_u64_le(start_time)
+    pu.push_u32_le(upd.input_type)
+    pu.push_u16_le(upd.touch_points)
+    pu.push_u32_le(upd.manipulation_frame)
+    pu.push_u32_le(upd.pointer_frame)
+    pu.push_u64_le(frame)
+    pu.push_u32_le(mon_cnt)
+    pu.push_u64_le(luid)
+    pu.push_u32_le(0u32)
+    pu.push_u32_le(in_par)
+    let lu: [u32; 14] = [8u32, 8u32, 8u32, 8u32, 8u32, 4u32, 2u32, 4u32, 4u32, 8u32, 4u32, 8u32, 4u32, 4u32]
+    let du = make_event_desc(174u16, 1u8, 16u8, 5u8, 0u8, 113u16, 0x8000_0000_0020_0001u64)
+    emit_etw_event(mut state, dwm_h, du.view_of(), ts.activity_id, ts.related_activity_id, pu.view_of(), lu)
+
+    let pe = std.bytes.Bytes.new()
+    pe.push_u64_le(ts.begin.unique_key)
+    pe.push_u64_le(frame)
+    let le: [u32; 2] = [8u32, 8u32]
+    let de = make_event_desc(178u16, 1u8, 16u8, 5u8, 0u8, 113u16, 0x8000_0000_0020_0001u64)
+    emit_etw_event(mut state, dwm_h, de.view_of(), ts.activity_id, ts.related_activity_id, pe.view_of(), le)
+}
+
+pub fn fn_nt_dcomp_telemetry_touch_interaction_end(
+    mut state: Win32uDState,
+    channel: u32,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if key_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(kb) = tgl_read_exact(key_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    ensure_etw_providers(mut state)
+    prune_stale_telemetry_channels(mut state, channel)
+    let key = le_u64(kb.view_of(), 0u64)
+    if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
+    let ch = take_or_new_channel(mut state, channel)
+    let retired = ch.touches.remove(key)
+    state.telemetry_channels.insert(channel, move ch)
+    if retired is .Some(touch) {
+        let saved = get_last_error()
+        emit_confirmed_touch(mut state, channel, touch)
+        set_last_error(saved)
+    }
+    STATUS_SUCCESS
+}

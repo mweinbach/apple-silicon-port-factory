@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ submodules and Wine 12.0-rc2
+// dlls/win32u/ (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard, 2011 Huw Davies,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared checked/wrapping/saturating arithmetic, exact 128-bit line-slope
+/// Euclidean division, unaligned-safe `port_guest_mem` (`align 1`) readers and
+/// writers, lazy `GuestHeap` scratch helpers, and TEB/PEB/LastError helpers
+/// for `win32_win32u_d`.
+namespace win32_win32u_d
+
+// ---------------------------------------------------------------------------
+// Arithmetic & integer helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 { return .None }
+    .Some(s.to_i32())
+}
+
+priv fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let d = a.to_i64() - b.to_i64()
+    if d < -2147483648i64 || d > 2147483647i64 { return .None }
+    .Some(d.to_i32())
+}
+
+priv fn checked_mul_i32(a: i32, b: i32) -> Option<i32> {
+    let p = a.to_i64() * b.to_i64()
+    if p < -2147483648i64 || p > 2147483647i64 { return .None }
+    .Some(p.to_i32())
+}
+
+priv fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s < -2147483648i64 { return std.i32.MIN }
+    if s > 2147483647i64 { return std.i32.MAX }
+    s.to_i32()
+}
+
+priv fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let d = a.to_i64() - b.to_i64()
+    if d < -2147483648i64 { return std.i32.MIN }
+    if d > 2147483647i64 { return std.i32.MAX }
+    d.to_i32()
+}
+
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v < -2147483648i64 { return std.i32.MIN }
+    if v > 2147483647i64 { return std.i32.MAX }
+    v.to_i32()
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { s.to_u32() }
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a <= b { 0u32 } else { a - b }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a <= b { 0u64 } else { a - b }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn abs_diff_i32(a: i32, b: i32) -> u64 {
+    let d = a.to_i64() - b.to_i64()
+    if d < 0i64 { (0i64 - d).to_u64() } else { d.to_u64() }
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_i64_to_u64(base: u64, offset: i64) -> u64 { base + offset.cast_unsigned() }
+
+priv fn ret_i32(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn ret_u32(v: u32) -> u64 { v.to_u64() }
+priv fn ret_bool(b: bool) -> i32 { if b { WIN_TRUE } else { WIN_FALSE } }
+priv fn lo_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn lo_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+
+/// Exact `64 x 64 -> 128` unsigned product `(hi, lo)`.
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask = 0xFFFF_FFFFu64
+    let a0 = a & mask
+    let a1 = a >> 32u64
+    let b0 = b & mask
+    let b1 = b >> 32u64
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32u64) + (p01 & mask) + (p10 & mask)
+    let lo = (p00 & mask) | ((mid & mask) << 32u64)
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+/// Add a `u64` into an unsigned 128-bit `(hi, lo)`.
+priv fn add_u128_u64(hi: u64, lo: u64, v: u64) -> (u64, u64) {
+    let nlo = wrap_add_u64(lo, v)
+    let carry: u64 = if nlo < lo { 1u64 } else { 0u64 }
+    (hi + carry, nlo)
+}
+
+/// Shift an unsigned 128-bit `(hi, lo)` left by 1 bit.
+priv fn shl1_u128(hi: u64, lo: u64) -> (u64, u64) {
+    let nhi = (hi << 1u64) | (lo >> 63u64)
+    let nlo = lo << 1u64
+    (nhi, nlo)
+}
+
+/// Subtract `v` from `(hi, lo)` assuming `(hi, lo) >= v`.
+priv fn sub_u128_u64(hi: u64, lo: u64, v: u64) -> (u64, u64) {
+    let borrow: u64 = if lo < v { 1u64 } else { 0u64 }
+    let nlo = wrap_sub_u64(lo, v)
+    (hi - borrow, nlo)
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+/// Exact quotient `floor((hi * 2^64 + lo) / d)` where `d > 0` and `hi < d`.
+priv fn div_u128_by_u64(hi: u64, lo: u64, d: u64) -> u64 {
+    let rem: u64 = hi
+    let q: u64 = 0u64
+    let cur_lo: u64 = lo
+    for _ in 0u64..64u64 {
+        let top_bit = rem >> 63u64
+        rem = (rem << 1u64) | (cur_lo >> 63u64)
+        cur_lo = cur_lo << 1u64
+        q = q << 1u64
+        if top_bit != 0u64 || rem >= d {
+            rem = wrap_sub_u64(rem, d)
+            q |= 1u64
+        }
+    }
+    q
+}
+
+/// Exact `i128` Euclidean division `(2 * distance * slope + length - 1).div_euclid(2 * length)`
+/// used by `NtGdiEngLineTo` (`raster.rs`). `distance <= length <= 0xFFFF_FFFF`, `|slope| <= 0xFFFF_FFFF`, `length > 0`.
+priv fn line_minor_delta(distance: u64, slope: i64, length: u64) -> i64 {
+    let den = length * 2u64
+    let bias = length - 1u64
+    if slope >= 0i64 {
+        let (phi, plo) = mul_u64_wide(distance, slope.to_u64())
+        let (dhi, dlo) = shl1_u128(phi, plo)
+        let (nhi, nlo) = add_u128_u64(dhi, dlo, bias)
+        return div_u128_by_u64(nhi, nlo, den).to_i64()
+    }
+    let abs_s = (0i64 - slope).to_u64()
+    let (phi, plo) = mul_u64_wide(distance, abs_s)
+    let (dhi, dlo) = shl1_u128(phi, plo)
+    if dhi == 0u64 && dlo <= bias {
+        return ((bias - dlo) / den).to_i64()
+    }
+    let (mhi, mlo) = sub_u128_u64(dhi, dlo, bias)
+    let (rhi, rlo) = add_u128_u64(mhi, mlo, den - 1u64)
+    let q = div_u128_by_u64(rhi, rlo, den).to_i64()
+    0i64 - q
+}
+
+/// Matching `moves294.rs` / `migrate376.rs` `mul_div_round`.
+priv fn mul_div_round(value: i32, numer: i32, denom: i32) -> i32 {
+    if denom == 0i32 { return value }
+    let prod = value.to_i64() * numer.to_i64()
+    let d = denom.to_i64()
+    let half = d / 2i64
+    let rounded = if prod >= 0i64 { (prod + half) / d } else { (prod - half) / d }
+    clamp_i64_to_i32(rounded)
+}
+
+/// Packed by-value Win64 `SIZE { cx: i32, cy: i32 }` passed in a single GPR.
+priv fn unpack_size(raw: u64) -> Size {
+    let cx = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cy = ((raw >> 32u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    Size { cx, cy }
+}
+
+priv fn checked_rect_size(r: Rect) -> Option<(i32, i32)> {
+    let w = checked_sub_i32(r.right, r.left)?
+    let h = checked_sub_i32(r.bottom, r.top)?
+    if w > 0i32 && h > 0i32 { .Some((w, h)) } else { .None }
+}
+
+priv fn rect_valid(r: Rect) -> bool { r.left <= r.right && r.top <= r.bottom }
+priv fn rect_empty(r: Rect) -> bool { r.left >= r.right || r.top >= r.bottom }
+
+priv fn rect_intersect(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: max_i32(a.left, b.left)
+        top: max_i32(a.top, b.top)
+        right: min_i32(a.right, b.right)
+        bottom: min_i32(a.bottom, b.bottom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice endian helpers & ASCII case folding
+// ---------------------------------------------------------------------------
+
+priv fn le_u16(b: [u8], off: u64) -> u16 { std.bytes.load_u16_le(b, off) }
+priv fn le_u32(b: [u8], off: u64) -> u32 { std.bytes.load_u32_le(b, off) }
+priv fn le_i32(b: [u8], off: u64) -> i32 { std.bytes.load_u32_le(b, off).cast_signed() }
+
+priv fn le_u64(b: [u8], off: u64) -> u64 {
+    let lo = std.bytes.load_u32_le(b, off).to_u64()
+    let hi = std.bytes.load_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn put_le_u16(mut b: [u8], off: u64, v: u16) { std.bytes.store_u16_le_slice(mut b, off, v) }
+priv fn put_le_u32(mut b: [u8], off: u64, v: u32) { std.bytes.store_u32_le_slice(mut b, off, v) }
+
+priv fn put_le_u64(mut b: [u8], off: u64, v: u64) {
+    std.bytes.store_u32_le_slice(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut b, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    if n == 0u64 { return [] }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push(src[i]) }
+    move out
+}
+
+priv fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let n = src.len()
+    if n == 0u64 { return [] }
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0u64..n { out.push(src[i]) }
+    move out
+}
+
+priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let n = src.len()
+    if n == 0u64 { return [] }
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { out.push(src[i]) }
+    move out
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn starts_with_ascii_prefix(s: str, prefix: str, insensitive: bool) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen { return false }
+    for i in 0u64..plen {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        if insensitive {
+            if ascii_lower_byte(a) != ascii_lower_byte(b) { return false }
+        } else if a != b {
+            return false
+        }
+    }
+    true
+}
+
+priv fn guid_to_bytes(g: Guid16) -> Vec<u8> {
+    let b = Vec.zeroed_u8(16u64)
+    put_le_u64(mut b.view_of_mut(), 0u64, g.lo)
+    put_le_u64(mut b.view_of_mut(), 8u64, g.hi)
+    move b
+}
+
+priv fn guid_from_slice(b: [u8], off: u64) -> Guid16 {
+    Guid16 { lo: le_u64(b, off), hi: le_u64(b, off + 8u64) }
+}
+
+// ---------------------------------------------------------------------------
+// TEB / PEB / LastError / LastStatus & NTSTATUS-to-DOS helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN_FALSE
+}
+
+priv fn set_last_status(status: i32) needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let _ = (try port_guest_mem.wr_u32(teb + win32_abi_core.TEB_LAST_STATUS, status.cast_unsigned())).is_ok()
+    }
+}
+
+priv fn current_tid() -> u32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let htid = Win32uDHost.current_thread_id()
+    if htid != 0u32 { return htid }
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return 0u32 }
+    (try port_guest_mem.rd_u32(teb + win32_abi_core.TEB_CLIENT_ID_THREAD)).ok() ?? 0u32
+}
+
+priv fn current_session_id() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return 0u32 }
+    let .Some(peb) = (try port_guest_mem.rd_u64(teb + win32_abi_core.TEB_PEB)).ok() else { return 0u32 }
+    if peb == 0u64 { return 0u32 }
+    (try port_guest_mem.rd_u32(peb + win32_abi_core.PEB_SESSION_ID)).ok() ?? 0u32
+}
+
+priv fn ntstatus_to_dos_mag(status: i32) -> u32 {
+    if status == STATUS_DEVICE_NOT_READY { return ERR_NOT_READY }
+    if status == STATUS_INVALID_INFO_CLASS { return ERR_INVALID_PARAMETER }
+    if status == STATUS_INVALID_PARAMETER { return ERR_INVALID_PARAMETER }
+    if status == STATUS_INVALID_BUFFER_SIZE { return ERR_INVALID_USER_BUFFER }
+    if status == STATUS_INFO_LENGTH_MISMATCH { return ERR_BAD_LENGTH }
+    if status == STATUS_OBJECT_NAME_NOT_FOUND { return ERR_FILE_NOT_FOUND }
+    if status == STATUS_UNSUCCESSFUL { return ERR_GEN_FAILURE }
+    if status == STATUS_ACCESS_DENIED { return ERR_ACCESS_DENIED }
+    if status == STATUS_NO_MEMORY { return ERR_NOT_ENOUGH_MEMORY }
+    ERR_GEN_FAILURE
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory access (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+priv fn rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(va)).ok()
+}
+
+priv fn rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(va)).ok()
+}
+
+priv fn rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(va)).ok()
+}
+
+priv fn rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(va)).ok()
+}
+
+priv fn wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u8(va, v)).is_ok()
+}
+
+priv fn wr_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u16(va, v)).is_ok()
+}
+
+priv fn wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u32(va, v)).is_ok()
+}
+
+priv fn wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u64(va, v)).is_ok()
+}
+
+priv fn rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if va == 0u64 { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(va, mut buf.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn wr_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if va == 0u64 { return false }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+priv fn guest_valid(va: u64, bytes: u64, write: bool) -> bool needs { Win32uDHost } {
+    if bytes == 0u64 { return true }
+    if va == 0u64 { return false }
+    if checked_add64(va, bytes).is_none() { return false }
+    Win32uDHost.is_accessible(va, bytes, write)
+}
+
+priv fn guest_valid_count(va: u64, count: u64, elem_size: u64, write: bool) -> bool needs { Win32uDHost } {
+    if count == 0u64 { return true }
+    if va == 0u64 { return false }
+    let .Some(bytes) = checked_mul64(count, elem_size) else { return false }
+    guest_valid(va, bytes, write)
+}
+
+priv fn guest_valid_nonnull(va: u64, bytes: u64, write: bool) -> bool needs { Win32uDHost } {
+    if va == 0u64 { return false }
+    if checked_add64(va, bytes).is_none() { return false }
+    Win32uDHost.is_accessible(va, bytes, write)
+}
+
+priv fn rd_rect(va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
+    let raw = rd_bytes(va, 16u64)?
+    let v = raw.view_of()
+    .Some(Rect { left: le_i32(v, 0u64), top: le_i32(v, 4u64), right: le_i32(v, 8u64), bottom: le_i32(v, 12u64) })
+}
+
+priv fn wr_rect(va: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = Vec.zeroed_u8(16u64)
+    put_le_u32(mut raw.view_of_mut(), 0u64, r.left.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 4u64, r.top.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 8u64, r.right.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 12u64, r.bottom.cast_unsigned())
+    wr_bytes(va, raw.view_of())
+}
+
+priv fn rd_size(va: u64) -> Option<Size> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid_nonnull(va, 8u64, false) { return .None }
+    let raw = rd_bytes(va, 8u64)?
+    let v = raw.view_of()
+    .Some(Size { cx: le_i32(v, 0u64), cy: le_i32(v, 4u64) })
+}
+
+priv fn rd_msg(va: u64) -> Option<Msg> needs { port_guest_mem.GuestMemSys } {
+    let raw = rd_bytes(va, 48u64)?
+    let v = raw.view_of()
+    .Some(Msg {
+        hwnd: le_u64(v, 0u64)
+        message: le_u32(v, 8u64)
+        wparam: le_u64(v, 16u64)
+        lparam: le_u64(v, 24u64).cast_signed()
+        time: le_u32(v, 32u64)
+        pt: Point { x: le_i32(v, 36u64), y: le_i32(v, 40u64) }
+        l_private: le_u32(v, 44u64)
+    })
+}
+
+priv fn wr_msg(va: u64, m: Msg) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = Vec.zeroed_u8(48u64)
+    put_le_u64(mut raw.view_of_mut(), 0u64, m.hwnd)
+    put_le_u32(mut raw.view_of_mut(), 8u64, m.message)
+    put_le_u32(mut raw.view_of_mut(), 12u64, 0u32)
+    put_le_u64(mut raw.view_of_mut(), 16u64, m.wparam)
+    put_le_u64(mut raw.view_of_mut(), 24u64, m.lparam.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 32u64, m.time)
+    put_le_u32(mut raw.view_of_mut(), 36u64, m.pt.x.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 40u64, m.pt.y.cast_unsigned())
+    put_le_u32(mut raw.view_of_mut(), 44u64, m.l_private)
+    wr_bytes(va, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Lazy owned GuestHeap scratch allocator
+// ---------------------------------------------------------------------------
+
+priv fn scratch_alloc(
+    mut state: Win32uDState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let size = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    if state.heap.is_none() {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64) else { return 0u64 }
+        state.heap = .Some(move h)
+    }
+    let .Some(h) = std.mem.take(mut state.heap) else { return 0u64 }
+    let res = try h.alloc(flags, size)
+    state.heap = .Some(move h)
+    res.ok() ?? 0u64
+}
+
+priv fn scratch_free(
+    mut state: Win32uDState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    let .Some(h) = std.mem.take(mut state.heap) else { return }
+    let _ = (try h.free(ptr)).is_ok()
+    state.heap = .Some(move h)
+}

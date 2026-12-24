@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ submodules and Wine 12.0-rc2
+// dlls/win32u/ (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`Win32uDHost`) routing cross-package
+/// memory-probe, GDI32, USER32, DWMAPI, DirectComposition, FlipManager, IAM,
+/// ETW, kernel handle/process/thread, and `win32u` sibling-slice calls out of
+/// the pure-Blood `win32_win32u_d` leaf package. `Win32uDHost.Unavailable`
+/// fails closed without fabricating success.
+namespace win32_win32u_d
+
+/// Window snapshot returned by `Win32uDHost.window_info`.
+@derive(Default, Eq, Show)
+pub struct HostWindowInfo {
+    /// Non-zero unique generation identity for the underlying `Window` object.
+    pub gen_id: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub parent: u64 = 0u64
+    pub owner: u64 = 0u64
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub destroying: bool = false
+    pub message_only: bool = false
+    pub native: bool = false
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub normal: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub has_arranged: bool = false
+    pub arranged: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub inherited_monitor: u64 = 0u64
+}
+
+/// Active IAM access grant snapshot returned by `Win32uDHost.iam_access`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostIamAccess {
+    pub granted: bool = false
+    pub desktop_gen: u64 = 0u64
+    pub behavior_mask: u32 = 0u32
+}
+
+/// Active SWM sizing callout snapshot returned by `Win32uDHost.swm_sizing_callout`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSizingCallout {
+    pub active: bool = false
+    pub callout_hwnd: u64 = 0u64
+    pub generation: u64 = 0u64
+    pub caller_granted: bool = false
+}
+
+/// Active cooperating resize drag session on a window.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSizingSession {
+    pub active: bool = false
+    pub drag_id: u64 = 0u64
+    pub start_monitor: u64 = 0u64
+    pub generation: u64 = 0u64
+}
+
+/// Live monitor geometry returned by `Win32uDHost.monitor_geom`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostMonitorGeom {
+    pub hmon: u64 = 0u64
+    pub rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub work: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub dpi: u32 = 0u32
+}
+
+/// Clipboard wire buffer record returned by `Win32uDHost.clipboard_wire_read`.
+pub struct HostClipboardWire {
+    pub has_wire: bool
+    pub bytes: Vec<u8>
+    pub sequence: u32
+    pub cached: bool
+}
+
+/// Result of `Win32uDHost.clipboard_lookup`.
+pub enum HostClipboardLookup {
+    Ok(HostClipboardWire)
+    Err(u32)
+}
+
+/// Shared trigger handle resolution returned by `Win32uDHost.resolve_external_shared_handle`.
+@derive(Copy, Eq, Show)
+pub enum HostHandleResolve {
+    InvalidHandle
+    WrongType
+    Trigger(u64)
+}
+
+/// Thumbnail endpoint/options passed to `Win32uDHost.dwm_insert_direct_thumbnail`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostThumbnailOptions {
+    pub has_destination: bool = false
+    pub destination: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub has_source: bool = false
+    pub source: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub opacity: u8 = 255u8
+    pub visible: bool = false
+    pub client_only: bool = false
+}
+
+/// Result of `Win32uDHost.station_open`.
+@derive(Copy, Eq, Show)
+pub enum StationRequestKind {
+    Open
+    OpenIf
+    Create
+}
+
+/// Result of `Win32uDHost.station_names`.
+pub enum HostStationNames {
+    Ok(Vec<str>)
+    Err(u32)
+}
+
+/// Result of `Win32uDHost.desktop_has_windows`.
+@derive(Copy, Eq, Show)
+pub enum HostDesktopHosting {
+    Ok(bool)
+    Err(u32)
+}
+
+/// Delegate-capture candidate returned by `Win32uDHost.delegate_peek_capture`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostCaptureCandidate {
+    pub hwnd: u64 = 0u64
+    pub hwnd_gen: u64 = 0u64
+    pub owner_tid: u32 = 0u32
+}
+
+/// Scalar `win32u` `SFI_*` dispatch targets called by `NtUserCallHwnd*`.
+@derive(Copy, Eq, Show)
+pub enum Win32uCallOp {
+    InitThreadCoreMessagingIocp
+    ScheduleDispatchNotification
+    SetProgmanWindow
+    SetTaskmanWindow
+    ArrangeIconicWindows
+    DrawMenuBar
+    CheckImeShowStatusInThread
+    RedrawFrame
+    RedrawFrameAndHook
+    SetDialogSystemMenu
+    SetForegroundWindow
+    SetSysMenu
+    UpdateClientRect
+    UpdateWindow
+    BroadcastImeShowStatusChange
+    RedrawTitle
+    ShowOwnedPopups
+    SwitchToThisWindow
+    UpdateWindows
+    ValidateRgn
+    EnableWindow
+}
+
+/// Host service provided by `port-runner` (or test fixtures) when dispatching
+/// `win32_win32u_d` exports. Every method defaults to fail-closed behavior in
+/// `Win32uDHost.Unavailable`.
+pub service Win32uDHost {
+    // Memory accessibility probe
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+
+    // Process / thread / security / time / adapter
+    fn current_thread_id() -> u32
+    fn current_process_id() -> u32
+    fn active_console_session_id() -> u32
+    fn guest_logon_session() -> Option<(u64, u32)>
+    fn job_allows_session_handle(hwnd: u64) -> bool
+    fn thread_is_live_gui(tid: u32) -> bool
+    fn thread_exists_or_has_queue(tid: u32) -> bool
+    fn current_queue_tid() -> u32
+    fn queue_thread_call(tid: u32, migration_id: u64) -> bool
+    fn wake_delegated_input(tid: u32)
+    fn qpc_now() -> u64
+    fn adapter_luid() -> u64
+    fn get_system_metrics(index: i32) -> i32
+
+    // Kernel handles & global memory
+    fn kernel_close_handle(handle: u64)
+    fn global_alloc_bytes(bytes: [u8]) -> u64
+    fn global_free(handle: u64)
+    fn global_size(handle: u64) -> u64
+    fn global_read_bytes(handle: u64, len: u64) -> Option<Vec<u8>>
+
+    // Clipboard (USER32)
+    fn clipboard_cache_data(format: u32, handle: u64, sequence: u32) -> bool
+    fn clipboard_global_bytes(format: u32) -> bool
+    fn clipboard_set_data(format: u32, stored: u64, has_wire: bool, wire_bytes: [u8], cached: bool) -> Result<u64, u32>
+    fn clipboard_get_data(format: u32) -> Result<u64, u32>
+    fn clipboard_lookup(format: u32, handle: u64) -> HostClipboardLookup
+
+    // CoreMessaging (min68)
+    fn coremsg_attach_slot(hwnd: u64, capacity: u32) -> Result<(u32, u64), u32>
+
+    // Window / station / desktop / monitor / input (USER32)
+    fn window_info(hwnd: u64) -> Option<HostWindowInfo>
+    fn window_exists(hwnd: u64) -> bool
+    fn window_is_child_of(child: u64, parent: u64) -> bool
+    fn window_non_immersive(hwnd: u64) -> bool
+    fn window_filter_disabled() -> bool
+    fn window_top_level() -> Vec<u64>
+    fn window_message_only() -> Vec<u64>
+    fn window_children(parent: u64) -> Vec<u64>
+    fn window_set_style(hwnd: u64, is_exstyle: bool, bit: u32, set: bool) -> bool
+    fn window_register_ghost(hwnd_frost: u64, hwnd: u64) -> i32
+    fn window_hung_from_ghost(hwnd: u64) -> u64
+    fn window_is_hung(hwnd: u64) -> bool
+    fn window_get_shell() -> u64
+    fn window_get_dpi(hwnd: u64) -> u32
+    fn window_is_pm_dpi_aware(hwnd: u64) -> bool
+    fn window_get_rect(hwnd: u64) -> Option<Rect>
+    fn window_set_pos(hwnd: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32
+    fn window_maximize_bounds(hwnd: u64) -> Option<Rect>
+    fn window_set_inherited_monitor(hwnd: u64, hmon: u64)
+    fn window_set_checkpoints(hwnd: u64, set_normal: bool, normal: Rect, set_arranged: bool, arranged: Rect, hmon: u64)
+    fn window_sizing_session(hwnd: u64) -> HostSizingSession
+    fn window_bind_sizing(hwnd: u64, drag_id: u64, start_monitor: u64, generation: u64)
+    fn window_update_drag_limits(hwnd: u64, drag_id: u64, max_pt: Point, min_pt: Point) -> bool
+    fn send_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64
+    fn monitor_from_rect(rc: Rect, flags: u32) -> u64
+    fn monitor_geom(hmon: u64) -> Option<HostMonitorGeom>
+    fn monitor_dpi_for_window(hwnd: u64) -> u32
+    fn monitor_work_area_for_window(hwnd: u64) -> Rect
+    fn on_interactive_station() -> bool
+    fn same_desktop(tid_a: u32, tid_b: u32) -> bool
+    fn station_open(name: str, desktop: bool, root: u64, req: StationRequestKind, insensitive: bool, inherit: bool, access: u32) -> u64
+    fn station_names(station: u64) -> HostStationNames
+    fn desktop_has_windows(desktop: u64) -> HostDesktopHosting
+    fn queue_attached(tid: u32) -> bool
+
+    // Input / cursor suppression / delegation helpers
+    fn ink_pen_cursor_force_hidden() -> bool
+    fn has_guest_dispatcher() -> bool
+    fn is_valid_delegate_callback(cb: u64) -> bool
+    fn can_invoke_guest_hooks() -> bool
+    fn call_delegate_callback(cb: u64, msg_va: u64, ctx: u64, frame_id: u64) -> u32
+    fn post_delegated_pointer(owner_tid: u32, msg: Msg, frame_id: u64)
+    fn pointer_down_frame_id(frame_id: u64, pointer_id: u32) -> u32
+    fn delegate_peek_capture(pointer_id: u16, down_frame_id: u32, has_caller: bool, caller_tid: u32) -> Option<HostCaptureCandidate>
+    fn delegate_commit_capture(owner_tid: u32, pointer_id: u16, down_frame_id: u32)
+
+    // GDI32 (gdi_ext)
+    fn has_gdi() -> bool
+    fn gdi_reserve_object_handle() -> u64
+    fn gdi_dc_for_bitmap(bitmap: u64) -> u64
+    fn gdi_brush_bitmap(brush: u64) -> Option<(u64, u32)>
+    fn gdi_get_object_type(handle: u64) -> u32
+    fn gdi_get_current_object(hdc: u64, obj_type: u32) -> u64
+    fn gdi_font_charset_and_codepage(hdc: u64) -> Option<(u8, u32)>
+    fn gdi_get_text_extent_point32_w(hdc: u64, text_va: u64, count: i32, size_va: u64) -> i32
+    fn gdi_get_text_extent_point_i(hdc: u64, glyphs_va: u64, count: i32, size_va: u64) -> i32
+    fn gdi_get_font_data(hdc: u64, table: u32, offset: u32, buf_va: u64, len: u32) -> u32
+    fn gdi_get_glyph_indices_w(hdc: u64, text_va: u64, count: i32, glyphs_va: u64, mode: u32) -> u32
+    fn gdi_poly_text_out_w(hdc: u64, records_va: u64, count: i32) -> i32
+    fn gdi_create_color_space_w(input_va: u64) -> u64
+    fn gdi_set_color_space(hdc: u64, space: u64) -> u64
+    fn gdi_get_font_resource_info_w(files_va: u64, cap_va: u64, out_va: u64, kind: u32) -> i32
+    fn gdi_create_server_metafile(kind: u32, size: u32, bytes_va: u64, mm: u32, x: u32, y: u32) -> u64
+    fn gdi_get_server_metafile_bits(handle: u64, size: u32, bytes_va: u64, kind_va: u64, mm_va: u64, x_va: u64, y_va: u64) -> u32
+    fn gdi_pat_blt_with_brush(hdc: u64, brush: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32
+    fn gdi_create_palette(logpal_va: u64) -> u64
+    fn gdi_delete_object(handle: u64) -> i32
+    fn gdi_set_icm_mode(hdc: u64, mode: i32) -> i32
+    fn gdi_check_print_abort(hdev: u64) -> bool
+
+    // DWMAPI / DirectComposition / FlipManager / IAM
+    fn dwm_enable_mmcss(enable: i32) -> i32
+    fn dwm_is_composition_enabled() -> bool
+    fn dwm_live_window(hwnd: u64) -> Option<HostWindowInfo>
+    fn dwm_prune_dead_thumbnails() -> Vec<u64>
+    fn dwm_preflight_direct_thumbnail(thumb_id: u64) -> i32
+    fn dwm_insert_direct_thumbnail(thumb_id: u64, dest_hwnd: u64, src_hwnd: u64, desktop: bool, opts: HostThumbnailOptions, lease_id: u64) -> Result<u64, i32>
+    fn dwm_rollback_direct_thumbnail(thumb_id: u64, identity: u64) -> bool
+    fn dwm_request_iconic_for_direct(dest_hwnd: u64, src_hwnd: u64, opts: HostThumbnailOptions)
+    fn dcomp_sync_create() -> u64
+    fn dcomp_sync_is_committed(sync_id: u64) -> bool
+    fn dcomp_sync_commit(sync_id: u64)
+    fn dcomp_sync_export_handle(sync_id: u64) -> u64
+    fn dcomp_channel_batch_id(channel: u32) -> Option<u32>
+    fn dcomp_dequeue_deleted_resources(channel: u32, max_count: u32) -> Vec<u64>
+    fn dcomp_restore_deleted_resources_front(channel: u32, tags: [u64])
+    fn dcomp_confirmed_batch_frame(channel: u32, batch_id: u32) -> Option<u64>
+    fn dcomp_frame_start_time(frame: u64) -> Option<u64>
+    fn alloc_shared_resource_handle(obj_id: u64, access: u32) -> u64
+    fn resolve_external_shared_handle(handle: u64) -> HostHandleResolve
+    fn alloc_trigger_state() -> u64
+    fn flip_set_max_backchannel_queue_depth(flip_handle: u64, max_depth: u32) -> i32
+    fn iam_access(tid: u32) -> HostIamAccess
+    fn swm_sizing_callout(caller_tid: u32) -> HostSizingCallout
+
+    // ETW (advapi32)
+    fn etw_register(guid_va: u64) -> u64
+    fn etw_enabled(reg_handle: u64, desc_va: u64) -> bool
+    fn etw_write_transfer(reg_handle: u64, desc_va: u64, act_va: u64, rel_va: u64, count: u32, items_va: u64)
+    fn etw_activity_get_id() -> Guid16
+    fn etw_activity_create_id() -> Guid16
+
+    // Sibling win32u SFI_* targets
+    fn call_win32u(op: Win32uCallOp, hwnd: u64, param: u64) -> u64
+}
+
+/// Fail-closed default `Win32uDHost` layer used when no runtime host is wired.
+pub layer Win32uDHost.Unavailable: Win32uDHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+
+    fn current_thread_id() -> u32 { 0u32 }
+    fn current_process_id() -> u32 { 0u32 }
+    fn active_console_session_id() -> u32 { 0u32 }
+    fn guest_logon_session() -> Option<(u64, u32)> { .None }
+    fn job_allows_session_handle(_hwnd: u64) -> bool { true }
+    fn thread_is_live_gui(_tid: u32) -> bool { false }
+    fn thread_exists_or_has_queue(_tid: u32) -> bool { false }
+    fn current_queue_tid() -> u32 { 0u32 }
+    fn queue_thread_call(_tid: u32, _migration_id: u64) -> bool { false }
+    fn wake_delegated_input(_tid: u32) {}
+    fn qpc_now() -> u64 { 0u64 }
+    fn adapter_luid() -> u64 { 0u64 }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+
+    fn kernel_close_handle(_handle: u64) {}
+    fn global_alloc_bytes(_bytes: [u8]) -> u64 { 0u64 }
+    fn global_free(_handle: u64) {}
+    fn global_size(_handle: u64) -> u64 { 0u64 }
+    fn global_read_bytes(_handle: u64, _len: u64) -> Option<Vec<u8>> { .None }
+
+    fn clipboard_cache_data(_format: u32, _handle: u64, _sequence: u32) -> bool { false }
+    fn clipboard_global_bytes(_format: u32) -> bool { false }
+    fn clipboard_set_data(_format: u32, _stored: u64, _has_wire: bool, _wire_bytes: [u8], _cached: bool) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn clipboard_get_data(_format: u32) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn clipboard_lookup(_format: u32, _handle: u64) -> HostClipboardLookup { .Err(ERR_NOT_FOUND) }
+
+    fn coremsg_attach_slot(_hwnd: u64, _capacity: u32) -> Result<(u32, u64), u32> { .Err(ERR_NOT_SUPPORTED) }
+
+    fn window_info(_hwnd: u64) -> Option<HostWindowInfo> { .None }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_is_child_of(_child: u64, _parent: u64) -> bool { false }
+    fn window_non_immersive(_hwnd: u64) -> bool { false }
+    fn window_filter_disabled() -> bool { false }
+    fn window_top_level() -> Vec<u64> { [] }
+    fn window_message_only() -> Vec<u64> { [] }
+    fn window_children(_parent: u64) -> Vec<u64> { [] }
+    fn window_set_style(_hwnd: u64, _is_exstyle: bool, _bit: u32, _set: bool) -> bool { false }
+    fn window_register_ghost(_hwnd_frost: u64, _hwnd: u64) -> i32 { WIN_FALSE }
+    fn window_hung_from_ghost(_hwnd: u64) -> u64 { 0u64 }
+    fn window_is_hung(_hwnd: u64) -> bool { false }
+    fn window_get_shell() -> u64 { 0u64 }
+    fn window_get_dpi(_hwnd: u64) -> u32 { 0u32 }
+    fn window_is_pm_dpi_aware(_hwnd: u64) -> bool { false }
+    fn window_get_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn window_set_pos(_hwnd: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { WIN_FALSE }
+    fn window_maximize_bounds(_hwnd: u64) -> Option<Rect> { .None }
+    fn window_set_inherited_monitor(_hwnd: u64, _hmon: u64) {}
+    fn window_set_checkpoints(_hwnd: u64, _set_normal: bool, _normal: Rect, _set_arranged: bool, _arranged: Rect, _hmon: u64) {}
+    fn window_sizing_session(_hwnd: u64) -> HostSizingSession { HostSizingSession.default() }
+    fn window_bind_sizing(_hwnd: u64, _drag_id: u64, _start_monitor: u64, _generation: u64) {}
+    fn window_update_drag_limits(_hwnd: u64, _drag_id: u64, _max_pt: Point, _min_pt: Point) -> bool { false }
+    fn send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn monitor_from_window(_hwnd: u64, _flags: u32) -> u64 { 0u64 }
+    fn monitor_from_rect(_rc: Rect, _flags: u32) -> u64 { 0u64 }
+    fn monitor_geom(_hmon: u64) -> Option<HostMonitorGeom> { .None }
+    fn monitor_dpi_for_window(_hwnd: u64) -> u32 { 0u32 }
+    fn monitor_work_area_for_window(_hwnd: u64) -> Rect { Rect.default() }
+    fn on_interactive_station() -> bool { false }
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { false }
+    fn station_open(_name: str, _desktop: bool, _root: u64, _req: StationRequestKind, _insensitive: bool, _inherit: bool, _access: u32) -> u64 { 0u64 }
+    fn station_names(_station: u64) -> HostStationNames { .Err(ERR_INVALID_HANDLE) }
+    fn desktop_has_windows(_desktop: u64) -> HostDesktopHosting { .Err(ERR_INVALID_HANDLE) }
+    fn queue_attached(_tid: u32) -> bool { false }
+
+    fn ink_pen_cursor_force_hidden() -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn is_valid_delegate_callback(_cb: u64) -> bool { false }
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn call_delegate_callback(_cb: u64, _msg_va: u64, _ctx: u64, _frame_id: u64) -> u32 { 2u32 }
+    fn post_delegated_pointer(_owner_tid: u32, _msg: Msg, _frame_id: u64) {}
+    fn pointer_down_frame_id(_frame_id: u64, _pointer_id: u32) -> u32 { 0u32 }
+    fn delegate_peek_capture(_pointer_id: u16, _down_frame_id: u32, _has_caller: bool, _caller_tid: u32) -> Option<HostCaptureCandidate> { .None }
+    fn delegate_commit_capture(_owner_tid: u32, _pointer_id: u16, _down_frame_id: u32) {}
+
+    fn has_gdi() -> bool { false }
+    fn gdi_reserve_object_handle() -> u64 { 0u64 }
+    fn gdi_dc_for_bitmap(_bitmap: u64) -> u64 { 0u64 }
+    fn gdi_brush_bitmap(_brush: u64) -> Option<(u64, u32)> { .None }
+    fn gdi_get_object_type(_handle: u64) -> u32 { 0u32 }
+    fn gdi_get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn gdi_font_charset_and_codepage(_hdc: u64) -> Option<(u8, u32)> { .None }
+    fn gdi_get_text_extent_point32_w(_hdc: u64, _text_va: u64, _count: i32, _size_va: u64) -> i32 { WIN_FALSE }
+    fn gdi_get_text_extent_point_i(_hdc: u64, _glyphs_va: u64, _count: i32, _size_va: u64) -> i32 { WIN_FALSE }
+    fn gdi_get_font_data(_hdc: u64, _table: u32, _offset: u32, _buf_va: u64, _len: u32) -> u32 { GDI_ERROR }
+    fn gdi_get_glyph_indices_w(_hdc: u64, _text_va: u64, _count: i32, _glyphs_va: u64, _mode: u32) -> u32 { GDI_ERROR }
+    fn gdi_poly_text_out_w(_hdc: u64, _records_va: u64, _count: i32) -> i32 { WIN_FALSE }
+    fn gdi_create_color_space_w(_input_va: u64) -> u64 { 0u64 }
+    fn gdi_set_color_space(_hdc: u64, _space: u64) -> u64 { 0u64 }
+    fn gdi_get_font_resource_info_w(_files_va: u64, _cap_va: u64, _out_va: u64, _kind: u32) -> i32 { WIN_FALSE }
+    fn gdi_create_server_metafile(_kind: u32, _size: u32, _bytes_va: u64, _mm: u32, _x: u32, _y: u32) -> u64 { 0u64 }
+    fn gdi_get_server_metafile_bits(_handle: u64, _size: u32, _bytes_va: u64, _kind_va: u64, _mm_va: u64, _x_va: u64, _y_va: u64) -> u32 { 0u32 }
+    fn gdi_pat_blt_with_brush(_hdc: u64, _brush: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> i32 { WIN_FALSE }
+    fn gdi_create_palette(_logpal_va: u64) -> u64 { 0u64 }
+    fn gdi_delete_object(_handle: u64) -> i32 { WIN_FALSE }
+    fn gdi_set_icm_mode(_hdc: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_check_print_abort(_hdev: u64) -> bool { false }
+
+    fn dwm_enable_mmcss(_enable: i32) -> i32 { HRESULT_ERROR_NOT_SUPPORTED }
+    fn dwm_is_composition_enabled() -> bool { false }
+    fn dwm_live_window(_hwnd: u64) -> Option<HostWindowInfo> { .None }
+    fn dwm_prune_dead_thumbnails() -> Vec<u64> { [] }
+    fn dwm_preflight_direct_thumbnail(_thumb_id: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn dwm_insert_direct_thumbnail(_thumb_id: u64, _dest_hwnd: u64, _src_hwnd: u64, _desktop: bool, _opts: HostThumbnailOptions, _lease_id: u64) -> Result<u64, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn dwm_rollback_direct_thumbnail(_thumb_id: u64, _identity: u64) -> bool { false }
+    fn dwm_request_iconic_for_direct(_dest_hwnd: u64, _src_hwnd: u64, _opts: HostThumbnailOptions) {}
+    fn dcomp_sync_create() -> u64 { 0u64 }
+    fn dcomp_sync_is_committed(_sync_id: u64) -> bool { false }
+    fn dcomp_sync_commit(_sync_id: u64) {}
+    fn dcomp_sync_export_handle(_sync_id: u64) -> u64 { 0u64 }
+    fn dcomp_channel_batch_id(_channel: u32) -> Option<u32> { .None }
+    fn dcomp_dequeue_deleted_resources(_channel: u32, _max_count: u32) -> Vec<u64> { [] }
+    fn dcomp_restore_deleted_resources_front(_channel: u32, _tags: [u64]) {}
+    fn dcomp_confirmed_batch_frame(_channel: u32, _batch_id: u32) -> Option<u64> { .None }
+    fn dcomp_frame_start_time(_frame: u64) -> Option<u64> { .None }
+    fn alloc_shared_resource_handle(_obj_id: u64, _access: u32) -> u64 { 0u64 }
+    fn resolve_external_shared_handle(_handle: u64) -> HostHandleResolve { .InvalidHandle }
+    fn alloc_trigger_state() -> u64 { 0u64 }
+    fn flip_set_max_backchannel_queue_depth(_flip_handle: u64, _max_depth: u32) -> i32 { STATUS_INVALID_HANDLE }
+    fn iam_access(_tid: u32) -> HostIamAccess { HostIamAccess.default() }
+    fn swm_sizing_callout(_caller_tid: u32) -> HostSizingCallout { HostSizingCallout.default() }
+
+    fn etw_register(_guid_va: u64) -> u64 { 0u64 }
+    fn etw_enabled(_reg_handle: u64, _desc_va: u64) -> bool { false }
+    fn etw_write_transfer(_reg_handle: u64, _desc_va: u64, _act_va: u64, _rel_va: u64, _count: u32, _items_va: u64) {}
+    fn etw_activity_get_id() -> Guid16 { Guid16.default() }
+    fn etw_activity_create_id() -> Guid16 { Guid16.default() }
+
+    fn call_win32u(_op: Win32uCallOp, _hwnd: u64, _param: u64) -> u64 { 0u64 }
+}

@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/clipboard.rs and Wine 12.0-rc2
+// private Win64 clipboard packets from include/ntuser.h,
+// dlls/win32u/clipboard.c and server/clipboard.c.
+// Copyright 1994 Martin Ayotte, 1996 Alex Korobka, 1999 Noel Borthwick,
+// 2002-03 Ulrich Czekalla for CodeWeavers, 2016 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `NtUserSetClipboardData` and `NtUserGetClipboardData` (`clipboard.rs`).
+namespace win32_win32u_d
+
+priv const SET_PARAMS_SIZE: u64 = 24u64
+priv const GET_PARAMS_SIZE: u64 = 32u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct SetClipboardParams {
+    data: u64 = 0u64
+    size: u64 = 0u64
+    cache_only: i32 = 0i32
+    sequence: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct GetClipboardParams {
+    data: u64 = 0u64
+    size: u64 = 0u64
+    data_size: u64 = 0u64
+    sequence: u32 = 0u32
+    data_only: i32 = 0i32
+}
+
+priv fn publish_clipboard(
+    format: u32,
+    handle: u64,
+    params: SetClipboardParams,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if params.cache_only != WIN_FALSE {
+        if Win32uDHost.clipboard_cache_data(format, handle, params.sequence) {
+            return STATUS_SUCCESS
+        }
+        return STATUS_UNSUCCESSFUL
+    }
+    let stored: u64 = 0u64
+    let has_wire: bool = false
+    let wire_bytes: Vec<u8> = []
+    let cached: bool = false
+    if params.data != 0u64 && params.size != 0u64 {
+        if params.size > 0xFFFF_FFFFu64 {
+            return STATUS_INVALID_PARAMETER
+        }
+        if !guest_valid(params.data, params.size, false) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let .Some(bytes) = rd_bytes(params.data, params.size) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        if handle != 0u64 {
+            stored = handle
+        } else {
+            if !Win32uDHost.clipboard_global_bytes(format) {
+                return STATUS_NOT_SUPPORTED
+            }
+            let global = Win32uDHost.global_alloc_bytes(bytes.view_of())
+            if global == 0u64 {
+                return STATUS_NO_MEMORY
+            }
+            stored = global
+        }
+        has_wire = true
+        cached = handle != 0u64
+        wire_bytes = move bytes
+    }
+    set_last_error(0u32)
+    let res = Win32uDHost.clipboard_set_data(format, stored, has_wire, wire_bytes.view_of(), cached)
+    match res {
+        .Ok(published) => {
+            if published != 0u64 || stored == 0u64 {
+                return STATUS_SUCCESS
+            }
+            if handle == 0u64 && stored != 0u64 {
+                Win32uDHost.global_free(stored)
+            }
+            let error = get_last_error()
+            if error != 0u32 {
+                (0xC001_0000u32 | error).cast_signed()
+            } else {
+                STATUS_UNSUCCESSFUL
+            }
+        }
+        .Err(error) => {
+            if handle == 0u64 && stored != 0u64 {
+                Win32uDHost.global_free(stored)
+            }
+            if error != 0u32 {
+                (0xC001_0000u32 | error).cast_signed()
+            } else {
+                STATUS_UNSUCCESSFUL
+            }
+        }
+    }
+}
+
+pub fn fn_nt_user_set_clipboard_data(
+    format: u32,
+    handle: u64,
+    params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let saved = get_last_error()
+    let status: i32 = if guest_valid(params_va, SET_PARAMS_SIZE, false) {
+        match rd_bytes(params_va, SET_PARAMS_SIZE) {
+            .Some(raw) => {
+                let v = raw.view_of()
+                let p = SetClipboardParams {
+                    data: le_u64(v, 0u64)
+                    size: le_u64(v, 8u64)
+                    cache_only: le_i32(v, 16u64)
+                    sequence: le_u32(v, 20u64)
+                }
+                publish_clipboard(format, handle, p)
+            }
+            .None => STATUS_ACCESS_VIOLATION
+        }
+    } else {
+        STATUS_ACCESS_VIOLATION
+    }
+    set_last_error(saved)
+    status
+}
+
+priv fn fetch_clipboard(
+    format: u32,
+    output_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid(output_va, GET_PARAMS_SIZE, false) || !guest_valid(output_va, GET_PARAMS_SIZE, true) {
+        return .Err(ERR_NOACCESS)
+    }
+    let .Some(raw) = rd_bytes(output_va, GET_PARAMS_SIZE) else {
+        return .Err(ERR_NOACCESS)
+    }
+    let v = raw.view_of()
+    let params = GetClipboardParams {
+        data: le_u64(v, 0u64)
+        size: le_u64(v, 8u64)
+        data_size: le_u64(v, 16u64)
+        sequence: le_u32(v, 24u64)
+        data_only: le_i32(v, 28u64)
+    }
+    set_last_error(0u32)
+    let got = Win32uDHost.clipboard_get_data(format)
+    let handle: u64 = match got {
+        .Ok(h) => h
+        .Err(err_code) => {
+            if !guest_valid(output_va, GET_PARAMS_SIZE, true) {
+                return .Err(ERR_NOACCESS)
+            }
+            if !wr_u64(output_va + 8u64, 0u64) {
+                return .Err(ERR_NOACCESS)
+            }
+            return .Err(err_code)
+        }
+    }
+    let error = get_last_error()
+    if !guest_valid(output_va, GET_PARAMS_SIZE, true) {
+        return .Err(ERR_NOACCESS)
+    }
+    if handle == 0u64 {
+        if !wr_u64(output_va + 8u64, 0u64) {
+            return .Err(ERR_NOACCESS)
+        }
+        if error == 0u32 { return .Ok(0u64) }
+        return .Err(error)
+    }
+    match Win32uDHost.clipboard_lookup(format, handle) {
+        .Err(e) => .Err(e)
+        .Ok(wire) => {
+            let length: u64 = if wire.has_wire {
+                wire.bytes.len()
+            } else if Win32uDHost.clipboard_global_bytes(format) {
+                Win32uDHost.global_size(handle)
+            } else if params.data_only == WIN_FALSE {
+                if !wr_u64(output_va + 8u64, 0u64) { return .Err(ERR_NOACCESS) }
+                return .Ok(handle)
+            } else {
+                return .Err(ERR_NOT_SUPPORTED)
+            }
+            if !wr_u64(output_va + 8u64, length) {
+                return .Err(ERR_NOACCESS)
+            }
+            if params.data_only == WIN_FALSE && (!wire.has_wire || wire.cached) {
+                return .Ok(handle)
+            }
+            if params.size < length {
+                if !wr_u64(output_va + 16u64, length) { return .Err(ERR_NOACCESS) }
+                return .Ok(0u64)
+            }
+            if length == 0u64 || !guest_valid(params.data, length, true) {
+                return .Err(ERR_NOACCESS)
+            }
+            if wire.has_wire {
+                if !wr_bytes(params.data, wire.bytes.view_of()) {
+                    return .Err(ERR_NOACCESS)
+                }
+                if params.data_only == WIN_FALSE {
+                    if !wr_u32(output_va + 24u64, wire.sequence) { return .Err(ERR_NOACCESS) }
+                    if !wr_u64(output_va + 16u64, 0xFFFF_FFFF_FFFF_FFFFu64) { return .Err(ERR_NOACCESS) }
+                    return .Ok(0u64)
+                }
+            } else {
+                let .Some(src_bytes) = Win32uDHost.global_read_bytes(handle, length) else {
+                    return .Err(ERR_INVALID_HANDLE)
+                }
+                if src_bytes.len() < length {
+                    return .Err(ERR_INVALID_HANDLE)
+                }
+                if !wr_bytes(params.data, src_bytes.view_of()) {
+                    return .Err(ERR_NOACCESS)
+                }
+            }
+            .Ok(params.data)
+        }
+    }
+}
+
+pub fn fn_nt_user_get_clipboard_data(
+    format: u32,
+    params_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    let saved = get_last_error()
+    match fetch_clipboard(format, params_va) {
+        .Ok(val) => {
+            set_last_error(saved)
+            val
+        }
+        .Err(error) => {
+            set_last_error(error)
+            0u64
+        }
+    }
+}

@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/shared296.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local DirectComposition shared-visual consumers (`3` exports:
+/// `NtDCompositionRegisterThumbnailVisual`,
+/// `NtDCompositionRegisterVirtualDesktopVisual`,
+/// `NtDCompositionSetChildRootVisual`) and `shared_visual_forget_window`.
+namespace win32_win32u_d
+
+priv const MAX_CHILD_ROOTS: u64 = 4096u64
+priv const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001u32
+priv const DWM_TNP_RECTSOURCE: u32 = 0x0000_0002u32
+priv const DWM_TNP_OPACITY: u32 = 0x0000_0004u32
+priv const DWM_TNP_VISIBLE: u32 = 0x0000_0008u32
+priv const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x0000_0010u32
+priv const DWM_TNP_PUBLIC_MASK: u32 = 0x0000_001Fu32
+priv const DWM_TNP_PRIVATE_3D_MASK: u32 = 0x0C00_0000u32
+
+priv const FLAG_DESKTOP_SOURCE: u32 = 0x0000_0001u32
+priv const FLAG_LAYERED: u32 = 0x0000_0002u32
+priv const FLAG_VISIBLE: u32 = 0x0000_0004u32
+priv const FLAG_CLIENT_ONLY: u32 = 0x0000_0008u32
+priv const FLAG_KNOWN_MASK: u32 = 0x0000_000Fu32
+
+priv fn valid_thumb_region(r: Rect) -> bool {
+    let .Some((w, h)) = checked_rect_size(r) else { return false }
+    if w > 32768i32 || h > 32768i32 { return false }
+    (w.to_i64() * h.to_i64()) <= (64i64 * 1024i64 * 1024i64)
+}
+
+priv fn capture_guest_top_level(hwnd: u64) -> Result<u64, i32> needs { Win32uDHost } {
+    if hwnd == DESKTOP_HWND { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(info) = Win32uDHost.dwm_live_window(hwnd) else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if info.destroying || (info.style & WS_CHILD) != 0u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if info.native { return .Err(STATUS_NOT_SUPPORTED) }
+    .Ok(info.gen_id)
+}
+
+priv fn acquire_visual_lease(mut state: Win32uDState, obj_id: u64) -> Result<VisualLeaseRecord, i32> {
+    let .Some(prev) = shared_try_claim_reader(mut state, obj_id) else {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    shared_add_extra_ref(mut state, obj_id)
+    .Ok(VisualLeaseRecord { obj_id: obj_id, previous_reader: prev, held: true })
+}
+
+priv fn release_visual_lease(mut state: Win32uDState, lease: VisualLeaseRecord) {
+    if lease.held {
+        shared_release_reader(mut state, lease.obj_id)
+        shared_dec_extra_ref(mut state, lease.obj_id)
+    }
+}
+
+priv fn rollback_visual_lease(mut state: Win32uDState, lease: VisualLeaseRecord) {
+    if lease.held {
+        shared_rollback_reader(mut state, lease.obj_id, lease.previous_reader)
+        shared_dec_extra_ref(mut state, lease.obj_id)
+    }
+}
+
+priv fn release_direct_thumb_leases(mut state: Win32uDState, retired_ids: [u64]) {
+    for i in 0u64..retired_ids.len() {
+        if state.direct_thumb_leases.remove(retired_ids[i]) is .Some(lease) {
+            release_visual_lease(mut state, lease)
+        }
+    }
+}
+
+/// Release a direct-thumbnail visual reader lease when the host unregisters `thumb_id`.
+pub fn shared_visual_release_thumbnail_lease(mut state: Win32uDState, lease_id: u64) {
+    if state.direct_thumb_leases.remove(lease_id) is .Some(lease) {
+        release_visual_lease(mut state, lease)
+    }
+}
+
+priv fn drain_dead_child_roots(mut state: Win32uDState) needs { Win32uDHost } {
+    let keys = state.child_roots.keys_view()
+    let dead: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        let hwnd = keys[i]
+        let alive: bool = match state.child_roots.get_view(hwnd) {
+            .Some(b) => match Win32uDHost.window_info(hwnd) {
+                .Some(info) => info.gen_id == b.owner_gen
+                .None => false
+            }
+            .None => false
+        }
+        if !alive { dead.push(hwnd) }
+    }
+    for i in 0u64..dead.len() {
+        if state.child_roots.remove(dead[i]) is .Some(b) {
+            release_visual_lease(mut state, b.lease)
+        }
+    }
+}
+
+priv fn endpoint_still_valid(hwnd: u64, gen_id: u64, desktop: bool) -> bool needs { Win32uDHost } {
+    if desktop { return true }
+    match Win32uDHost.dwm_live_window(hwnd) {
+        .Some(info) => !info.destroying && info.gen_id == gen_id
+        .None => false
+    }
+}
+
+priv fn register_direct_visual(
+    mut state: Win32uDState,
+    thumb_id: u64,
+    dest_hwnd: u64,
+    dest_gen: u64,
+    src_hwnd: u64,
+    src_gen: u64,
+    desktop: bool,
+    opts: HostThumbnailOptions,
+    obj_id: u64,
+) -> i32 needs { Win32uDHost } {
+    if thumb_id == 0u64 { return STATUS_INVALID_PARAMETER }
+    let retired1 = Win32uDHost.dwm_prune_dead_thumbnails()
+    release_direct_thumb_leases(mut state, retired1.view_of())
+    let pre = Win32uDHost.dwm_preflight_direct_thumbnail(thumb_id)
+    if pre != STATUS_SUCCESS { return pre }
+    let lease: VisualLeaseRecord = match acquire_visual_lease(mut state, obj_id) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    let lease_id = state.next_child_root_id
+    state.next_child_root_id = wrap_add_u64(lease_id, 1u64)
+    state.direct_thumb_leases.insert(lease_id, lease)
+    let identity: u64 = match Win32uDHost.dwm_insert_direct_thumbnail(thumb_id, dest_hwnd, src_hwnd, desktop, opts, lease_id) {
+        .Ok(id) => id
+        .Err(st) => {
+            if state.direct_thumb_leases.remove(lease_id) is .Some(l) {
+                rollback_visual_lease(mut state, l)
+            }
+            return st
+        }
+    }
+    if !endpoint_still_valid(dest_hwnd, dest_gen, false) || !endpoint_still_valid(src_hwnd, src_gen, desktop) {
+        if Win32uDHost.dwm_rollback_direct_thumbnail(thumb_id, identity) {
+            if state.direct_thumb_leases.remove(lease_id) is .Some(l) {
+                rollback_visual_lease(mut state, l)
+            }
+        }
+        return STATUS_INVALID_PARAMETER
+    }
+    if !desktop {
+        Win32uDHost.dwm_request_iconic_for_direct(dest_hwnd, src_hwnd, opts)
+    }
+    STATUS_SUCCESS
+}
+
+pub fn fn_nt_dcomp_register_thumbnail_visual(
+    mut state: Win32uDState,
+    hwnd_dest: u64,
+    hwnd_src: u64,
+    flags: u32,
+    thumb_flags: u32,
+    rc_dest_va: u64,
+    rc_src_va: u64,
+    opacity: u8,
+    thumb_id_va: u64,
+    shared_visual_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid_nonnull(thumb_id_va, 8u64, false) { return STATUS_INVALID_PARAMETER }
+    let .Some(thumb_id) = rd_u64(thumb_id_va) else { return STATUS_INVALID_PARAMETER }
+    if !guest_valid_nonnull(rc_dest_va, 16u64, false) { return STATUS_INVALID_PARAMETER }
+    let .Some(dst_rect) = rd_rect(rc_dest_va) else { return STATUS_INVALID_PARAMETER }
+    if !guest_valid_nonnull(rc_src_va, 16u64, false) { return STATUS_INVALID_PARAMETER }
+    let .Some(src_rect) = rd_rect(rc_src_va) else { return STATUS_INVALID_PARAMETER }
+    if (flags & (0xFFFF_FFFFu32 ^ FLAG_KNOWN_MASK)) != 0u32 { return STATUS_INVALID_PARAMETER }
+    if (flags & FLAG_LAYERED) != 0u32 { return STATUS_NOT_SUPPORTED }
+    let req_mask = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE
+    if (thumb_flags & req_mask) != req_mask
+        || (thumb_flags & (0xFFFF_FFFFu32 ^ (DWM_TNP_PUBLIC_MASK | DWM_TNP_PRIVATE_3D_MASK))) != 0u32
+        || (thumb_flags & DWM_TNP_PRIVATE_3D_MASK) == DWM_TNP_PRIVATE_3D_MASK
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (thumb_flags & DWM_TNP_PRIVATE_3D_MASK) != 0u32 { return STATUS_NOT_SUPPORTED }
+    if (thumb_flags & DWM_TNP_RECTSOURCE) != 0u32
+        && (src_rect.left < 0i32 || src_rect.top < 0i32 || !valid_thumb_region(src_rect))
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if dst_rect.left != 0i32 || dst_rect.top != 0i32 || !valid_thumb_region(dst_rect) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let source_is_desktop = (flags & FLAG_DESKTOP_SOURCE) != 0u32
+    if source_is_desktop {
+        if hwnd_src != 0u64 && hwnd_src != DESKTOP_HWND { return STATUS_INVALID_PARAMETER }
+        if (thumb_flags & (DWM_TNP_RECTSOURCE | DWM_TNP_SOURCECLIENTAREAONLY)) != 0u32 {
+            return STATUS_NOT_SUPPORTED
+        }
+    } else if lo_u16(hwnd_dest) == lo_u16(hwnd_src) || hwnd_dest == hwnd_src {
+        return STATUS_INVALID_PARAMETER
+    }
+    let obj_id: u64 = match shared_resolve_with_access(mut state, shared_visual_handle, COMPOSITIONOBJECT_READ) {
+        .Ok((id, _)) => id
+        .Err(st) => { return st }
+    }
+    if shared_resource_type(state, obj_id) != MIL_RESOURCE_TYPE_VISUAL {
+        return STATUS_INVALID_PARAMETER
+    }
+    if thumb_id == 0u64 { return STATUS_INVALID_PARAMETER }
+    let dest_gen: u64 = match capture_guest_top_level(hwnd_dest) {
+        .Ok(g) => g
+        .Err(st) => { return st }
+    }
+    let src_gen: u64 = if source_is_desktop {
+        0u64
+    } else {
+        match capture_guest_top_level(hwnd_src) {
+            .Ok(g) => g
+            .Err(st) => { return st }
+        }
+    }
+    let opts = HostThumbnailOptions {
+        has_destination: true
+        destination: dst_rect
+        has_source: (thumb_flags & DWM_TNP_RECTSOURCE) != 0u32
+        source: src_rect
+        opacity: if (thumb_flags & DWM_TNP_OPACITY) != 0u32 { opacity } else { 255u8 }
+        visible: (flags & FLAG_VISIBLE) != 0u32
+        client_only: (thumb_flags & DWM_TNP_SOURCECLIENTAREAONLY) != 0u32 && (flags & FLAG_CLIENT_ONLY) != 0u32
+    }
+    register_direct_visual(mut state, thumb_id, hwnd_dest, dest_gen, if source_is_desktop { DESKTOP_HWND } else { hwnd_src }, src_gen, source_is_desktop, opts, obj_id)
+}
+
+pub fn fn_nt_dcomp_register_virtual_desktop_visual(
+    mut state: Win32uDState,
+    hwnd_dest: u64,
+    thumb_id_va: u64,
+    shared_visual_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if !guest_valid_nonnull(thumb_id_va, 8u64, false) { return STATUS_INVALID_PARAMETER }
+    let .Some(thumb_id) = rd_u64(thumb_id_va) else { return STATUS_INVALID_PARAMETER }
+    let obj_id: u64 = match shared_resolve_with_access(mut state, shared_visual_handle, COMPOSITIONOBJECT_READ) {
+        .Ok((id, _)) => id
+        .Err(st) => { return st }
+    }
+    if shared_resource_type(state, obj_id) != MIL_RESOURCE_TYPE_VISUAL {
+        return STATUS_INVALID_PARAMETER
+    }
+    if thumb_id == 0u64 { return STATUS_INVALID_PARAMETER }
+    let dest_gen: u64 = match capture_guest_top_level(hwnd_dest) {
+        .Ok(g) => g
+        .Err(st) => { return st }
+    }
+    let opts = HostThumbnailOptions {
+        has_destination: false
+        destination: Rect.default()
+        has_source: false
+        source: Rect.default()
+        opacity: 255u8
+        visible: false
+        client_only: false
+    }
+    register_direct_visual(mut state, thumb_id, hwnd_dest, dest_gen, DESKTOP_HWND, 0u64, true, opts, obj_id)
+}
+
+pub fn fn_nt_dcomp_set_child_root_visual(
+    mut state: Win32uDState,
+    hwnd: u64,
+    shared_visual_handle: u64,
+) -> i32 needs { Win32uDHost } {
+    let new_obj_id: u64 = if shared_visual_handle == 0u64 {
+        0u64
+    } else {
+        let id: u64 = match shared_resolve_with_access(mut state, shared_visual_handle, COMPOSITIONOBJECT_READ) {
+            .Ok((i, _)) => i
+            .Err(st) => { return st }
+        }
+        if shared_resource_type(state, id) != MIL_RESOURCE_TYPE_VISUAL {
+            return STATUS_INVALID_PARAMETER
+        }
+        id
+    }
+    if hwnd == DESKTOP_HWND { return STATUS_INVALID_PARAMETER }
+    let .Some(info) = Win32uDHost.dwm_live_window(hwnd) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if info.native { return STATUS_NOT_SUPPORTED }
+    drain_dead_child_roots(mut state)
+    if new_obj_id == 0u64 {
+        if state.child_roots.remove(hwnd) is .Some(b) {
+            release_visual_lease(mut state, b.lease)
+        }
+        return STATUS_SUCCESS
+    }
+    let same: bool = match state.child_roots.get_view(hwnd) {
+        .Some(existing) => existing.owner_gen == info.gen_id && existing.lease.obj_id == new_obj_id
+        .None => false
+    }
+    if same {
+        let still_live = endpoint_still_valid(hwnd, info.gen_id, false)
+        if !still_live {
+            if state.child_roots.get_view(hwnd) is .Some(b) {
+                if b.owner_gen == info.gen_id {
+                    if state.child_roots.remove(hwnd) is .Some(rem) {
+                        release_visual_lease(mut state, rem.lease)
+                    }
+                }
+            }
+            return STATUS_INVALID_PARAMETER
+        }
+        return STATUS_SUCCESS
+    }
+    if !state.child_roots.contains(hwnd) && state.child_roots.len() >= MAX_CHILD_ROOTS {
+        return STATUS_NO_MEMORY
+    }
+    let lease: VisualLeaseRecord = match acquire_visual_lease(mut state, new_obj_id) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    let identity = state.next_child_root_id
+    state.next_child_root_id = wrap_add_u64(identity, 1u64)
+    let old = state.child_roots.remove(hwnd)
+    state.child_roots.insert(hwnd, ChildRootBinding {
+        identity: identity
+        owner_gen: info.gen_id
+        lease: lease
+    })
+    if !endpoint_still_valid(hwnd, info.gen_id, false) {
+        let is_ours: bool = match state.child_roots.get_view(hwnd) {
+            .Some(b) => b.identity == identity
+            .None => false
+        }
+        if is_ours {
+            if state.child_roots.remove(hwnd) is .Some(rem) {
+                rollback_visual_lease(mut state, rem.lease)
+            }
+        }
+        if old is .Some(prev) { release_visual_lease(mut state, prev.lease) }
+        return STATUS_INVALID_PARAMETER
+    }
+    if old is .Some(prev) { release_visual_lease(mut state, prev.lease) }
+    STATUS_SUCCESS
+}
+
+/// Tear down any child root visual bound to `hwnd` and release its `0xb5` lease.
+pub fn shared_visual_forget_window(mut state: Win32uDState, hwnd: u64) {
+    if state.child_roots.remove(hwnd) is .Some(b) {
+        release_visual_lease(mut state, b.lease)
+    }
+}
