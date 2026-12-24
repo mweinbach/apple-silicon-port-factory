@@ -286,6 +286,71 @@ pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.s
     }
 }
 
+priv const STATIC_EXE_BASE_PLIST_KEY: str = "PortStaticExeBase"
+priv const STATIC_EXE_BASE_MIN: u64 = 1u64 << 32
+priv const STATIC_EXE_BASE_MAX: u64 = 1u64 << 47
+priv const STATIC_EXE_BASE_ALIGN_MASK: u64 = 0xFFFFu64
+
+/// Strictly parse a `PortStaticExeBase` plist string: `0x`/`0X`-prefixed hex,
+/// 64 KiB-aligned, and in `[1 << 32, 1 << 47)` (matching `port-factory`).
+priv fn parse_plist_static_exe_base(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("0x") && !trimmed.starts_with("0X") {
+        return .None
+    }
+    let .Ok(val) = (try parse_hex_u64(trimmed, STATIC_EXE_BASE_PLIST_KEY)) else {
+        return .None
+    }
+    if val < STATIC_EXE_BASE_MIN || val >= STATIC_EXE_BASE_MAX || (val & STATIC_EXE_BASE_ALIGN_MASK) != 0u64 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Resolve the effective `static_exe_base` for a `port-runner` invocation.
+/// Explicit CLI `--static-exe-base` always wins over `Info.plist`. Otherwise,
+/// standalone `.app` launches (excluding `--ops-report --no-run`, `--prewarm-aot`,
+/// and `--emit-static-o`) read `PortStaticExeBase` from `Contents/Info.plist`.
+priv fn resolve_effective_static_exe_base(
+    cli_base: Option<u64>,
+    bundle_contents: Option<str>,
+    skip_bundle_plist: bool,
+    verbose: bool,
+) -> Option<u64> needs { std.sys.Fs, OutputSink } {
+    if cli_base.is_some() {
+        return cli_base
+    }
+    if skip_bundle_plist {
+        return .None
+    }
+    let .Some(bc) = bundle_contents else {
+        return .None
+    }
+    let plist_path = std.path.join(bc, "Info.plist")
+    let xml_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(plist_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(xml) = xml_opt else {
+        return .None
+    }
+    let .Some(raw) = factory_bundle.extract_plist_string(xml, STATIC_EXE_BASE_PLIST_KEY) else {
+        return .None
+    }
+    match parse_plist_static_exe_base(raw) {
+        .Some(base) => {
+            log_verbose(verbose, "using $STATIC_EXE_BASE_PLIST_KEY=${win32_abi_core.format_hex_u64(base)} from '$plist_path'")
+            .Some(base)
+        }
+        .None => {
+            emit_stderr_line("warning: ignoring invalid $STATIC_EXE_BASE_PLIST_KEY '$raw' in '$plist_path' (expected 64 KiB-aligned 0x address in [4 GiB, 128 TiB))")
+            .None
+        }
+    }
+}
+
 /// Resolve the virtual `C:\` host root with explicit precedence:
 /// `--drive-c` > `TRANSLATOR_HOME` > `AW2_DRIVE_C` > `<HOME>/Translator` > `fallback`.
 pub fn resolve_drive_c(explicit: Option<str>, env: RunnerEnv, fallback: str) -> str {

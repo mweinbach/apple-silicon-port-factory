@@ -288,6 +288,43 @@ priv fn effective_bundle_aot_threads(
     }
 }
 
+priv const STATIC_EXE_BASE_PLIST_KEY: str = "PortStaticExeBase"
+
+/// Insert/update `PortStaticAOTModules` and (when `.Some`) `PortStaticExeBase`
+/// in an Apple XML 1.0 `Info.plist` using `factory_doctor.plist_xml`.
+/// Stores `PortStaticExeBase` as a `<string>` (e.g. `"0x8140000000"`) so signed
+/// 64-bit plist `<integer>` overflow cannot occur.
+priv fn mark_bundle_static_aot_plist(
+    plist_xml: str,
+    static_dylib_count: u64,
+    static_exe_base: Option<str>,
+) -> str fails { CmdError } {
+    let updated = try {
+        factory_bundle.mark_plist_static_aot(plist_xml, static_dylib_count)?
+    } catch {
+        e => fail map_bundle(e)
+    }
+    let .Some(base) = static_exe_base else {
+        return updated
+    }
+    let val = try {
+        factory_doctor.plist_xml.parse_xml(updated)?
+    } catch {
+        e => fail map_doctor(e)
+    }
+    let dict = match val {
+        .Dictionary(d) => d
+        _ => fail runtime_error("Info.plist root must be a <dict>")
+    }
+    dict.insert(STATIC_EXE_BASE_PLIST_KEY.clone(), .String(base.clone()))
+    let wrapped = factory_doctor.plist_xml.PlistValue.Dictionary(move dict)
+    try {
+        wrapped.to_xml_string()?
+    } catch {
+        e => fail map_doctor(e)
+    }
+}
+
 /// Select the `--static-exe-base` for macOS `--static-aot` builds: honor an explicit
 /// override, otherwise query `factory_bundle.preferred_macos_exe_base_for_pe` (selecting
 /// `HIGH_MACOS_EXE_BASE` for large DIR64-relocatable EXEs, failing open to `.None`).
@@ -653,11 +690,11 @@ priv fn cmd_bundle_app(
             if static_dylib_count == 0u64 {
                 fail runtime_error("$cmd_label: --static-aot emitted zero .aot.o modules")
             }
-            let updated_plist = try {
-                factory_bundle.mark_plist_static_aot(plist_xml, static_dylib_count)?
-            } catch {
-                e => fail map_bundle(e)
-            }
+            let updated_plist = mark_bundle_static_aot_plist(
+                plist_xml,
+                static_dylib_count,
+                resolved_static_exe_base,
+            )?
             try { std.sys.write_text(plist_path, updated_plist)? } catch {
                 err => fail runtime_error("$cmd_label: update Info.plist with PortStaticAOTModules failed: ${err.kind}")
             }

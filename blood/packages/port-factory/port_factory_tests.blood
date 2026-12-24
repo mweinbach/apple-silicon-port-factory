@@ -2204,3 +2204,43 @@ test "aot-opt and aot-lse2 CLI parsing env defaults help and forwarding" {
         assert e_so.data.get("codegen_hash_hi") is .Some(v) && v.as_str() == .Some(factory_json.fmt_hex_prefixed(exp_cg[1u64], 16))
     }
 }
+
+test "mark_bundle_static_aot_plist writes PortStaticExeBase as XML string and preserves PortStaticAOTModules" {
+    let base_plist = factory_bundle.render_info_plist(factory_bundle.InfoPlistConfig {
+        platform: .MacOs
+        display_name: "StaticDemo"
+        executable: "StaticDemo"
+        bundle_id: "com.example.staticdemo"
+        min_os_version: "14.0"
+    })?
+
+    let with_base = mark_bundle_static_aot_plist(base_plist, 23u64, .Some("0x8140000000"))?
+    assert factory_bundle.extract_plist_string(with_base, factory_bundle.STATIC_AOT_PLIST_KEY) == .Some("23")
+    assert factory_bundle.extract_plist_string(with_base, STATIC_EXE_BASE_PLIST_KEY) == .Some("0x8140000000")
+    let parsed_with = factory_doctor.plist_xml.parse_xml(with_base)?
+    let .Some(dict_with) = parsed_with.as_dict() else {
+        assert false
+        return
+    }
+    assert dict_with.get(factory_bundle.STATIC_AOT_PLIST_KEY) is .Some(mv) && mv.as_str() == .Some("23")
+    assert dict_with.get(STATIC_EXE_BASE_PLIST_KEY) is .Some(bv) && bv.as_str() == .Some("0x8140000000")
+    assert dict_with.get("CFBundleExecutable") is .Some(ev) && ev.as_str() == .Some("StaticDemo")
+
+    // Re-marking updates both keys cleanly.
+    let updated = mark_bundle_static_aot_plist(with_base, 24u64, .Some("0x9000000000"))?
+    assert factory_bundle.extract_plist_string(updated, factory_bundle.STATIC_AOT_PLIST_KEY) == .Some("24")
+    assert factory_bundle.extract_plist_string(updated, STATIC_EXE_BASE_PLIST_KEY) == .Some("0x9000000000")
+
+    // Omitting `static_exe_base` omits `PortStaticExeBase` while preserving `PortStaticAOTModules`.
+    let without_base = mark_bundle_static_aot_plist(base_plist, 23u64, .None)?
+    assert !without_base.contains(STATIC_EXE_BASE_PLIST_KEY)
+    assert factory_bundle.extract_plist_string(without_base, factory_bundle.STATIC_AOT_PLIST_KEY) == .Some("23")
+    assert factory_bundle.extract_plist_string(without_base, STATIC_EXE_BASE_PLIST_KEY).is_none()
+    let parsed_without = factory_doctor.plist_xml.parse_xml(without_base)?
+    let .Some(dict_without) = parsed_without.as_dict() else {
+        assert false
+        return
+    }
+    assert dict_without.get(factory_bundle.STATIC_AOT_PLIST_KEY) is .Some(mv2) && mv2.as_str() == .Some("23")
+    assert dict_without.get(STATIC_EXE_BASE_PLIST_KEY).is_none()
+}

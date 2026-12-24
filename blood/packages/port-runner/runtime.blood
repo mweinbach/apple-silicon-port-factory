@@ -7843,8 +7843,14 @@ pub fn run_config(
         .Some(t) => t.manifest.preferred_base_retry ?? false
         .None => false
     }
+    let eff_static_exe_base = resolve_effective_static_exe_base(
+        cfg.static_exe_base,
+        env.bundle_contents,
+        offline_aot_mode || (cfg.no_run && cfg.ops_report),
+        verbose,
+    )
     if !(cfg.no_run && cfg.ops_report) {
-        if maybe_reexec_preferred_base(pe_bytes.view_of(), want_base_retry, cfg.static_exe_base, env, verbose) is .Some(out) {
+        if maybe_reexec_preferred_base(pe_bytes.view_of(), want_base_retry, eff_static_exe_base, env, verbose) is .Some(out) {
             return out
         }
     }
@@ -7970,7 +7976,7 @@ pub fn run_config(
     mcfg.stub_arch = .Arm64Dispatch
     mcfg.ntdll_ssns = win32_ntdll.standard_win10_ssns()
     mcfg.trap_handler_va = TRAP_HANDLER_VA
-    if cfg.static_exe_base is .Some(base) && base != 0u64 {
+    if eff_static_exe_base is .Some(base) && base != 0u64 {
         mcfg.forced_exe_base = .Some(base)
     }
     // Defer core builtin preloading until after `load_exe` discovers imports so
@@ -8044,16 +8050,28 @@ pub fn run_config(
     )
 
     if cfg.ops_report {
-        let (rep_text, _unres_n) = build_ops_report(pe_path, pe_bytes.view_of(), mapper.registry)
-        emit_stdout(rep_text)
-    }
-    if cfg.no_run && cfg.ops_report {
-        let _ = (try mapper.unload_all()).is_ok()
-        if report_json_path is .Some(rp) {
-            let js = format_report_json(pe_path, EXIT_OK, "ops-report", 0u64, 0u64, [], 0u64)
+        if cfg.no_run && report_json_path is .Some(rp) {
+            let (rep_text, unres_n, unresolved_list) = build_ops_report_with_list(pe_path, pe_bytes.view_of(), mapper.registry)
+            emit_stdout(rep_text)
+            let _ = (try mapper.unload_all()).is_ok()
+            let js = format_report_json(pe_path, EXIT_OK, "ops-report", 0u64, 0u64, unresolved_list.view_of(), 0u64)
             write_report_json_file(rp, js)
+            return RunOutput {
+                exit_code: EXIT_OK
+                unresolved_imports: unres_n
+                stop_reason: "ops-report"
+            }
         }
-        return RunOutput.with_code(EXIT_OK, "ops-report")
+        let (rep_text, unres_n) = build_ops_report(pe_path, pe_bytes.view_of(), mapper.registry)
+        emit_stdout(rep_text)
+        if cfg.no_run {
+            let _ = (try mapper.unload_all()).is_ok()
+            return RunOutput {
+                exit_code: EXIT_OK
+                unresolved_imports: unres_n
+                stop_reason: "ops-report"
+            }
+        }
     }
     register_mapper_builtin_exports_with_msvcp(mut mapper, fmode_va, byte_reverse_va)
     let kuser_va = mapper.kuser_shared_data_va()

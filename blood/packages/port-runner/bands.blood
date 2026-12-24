@@ -872,12 +872,14 @@ priv fn all_dispatch_vas() -> Vec<u64> {
     out
 }
 
-/// Audit a PE32+ executable's imports (against `reg`) and executable-section
-/// instructions (via `x86_decode_mini.decode`) and render a human-readable report.
-pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllRegistry) -> (str, u64) {
+/// Audit a PE32+ executable's imports (against builtins in `reg` only; on-disk
+/// DLLs are not mapped) and executable-section instructions, returning the
+/// rendered report text, unresolved count (or `1` on PE parse failure), and
+/// the list of unresolved `"dll!symbol"` labels (excluding `WineStub` entries).
+pub fn build_ops_report_with_list(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllRegistry) -> (str, u64, Vec<str>) {
     let pe = match (try pe_image.Pe.parse(pe_bytes)) {
         .Ok(p) => p
-        .Err(e) => return ("ops-report error: failed to parse PE '$pe_path': $e\n", 1u64)
+        .Err(e) => return ("ops-report error: failed to parse PE '$pe_path': $e\n", 1u64, [])
     }
     let total_imports: u64 = 0u64
     let resolved_imports: u64 = 0u64
@@ -950,9 +952,17 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
     out.push("image_base: ${win32_abi_core.format_hex_u64(pe.headers.image_base)}\n")
     out.push("entry_rva: ${win32_abi_core.format_hex_u64(pe.headers.entry_rva.to_u64())}\n")
     out.push("decoded_instructions: $decoded_insns (unique_mnemonics=$unique_mnemonics, decode_errors=$decode_errors)\n")
-    out.push("imports: $resolved_imports/$total_imports resolved ($wine_stub_count wine stubs, ${unresolved_list.len()} unresolved)\n")
+    let unres_n = unresolved_list.len()
+    out.push("imports: $resolved_imports/$total_imports resolved ($wine_stub_count wine stubs, $unres_n unresolved) [builtins only; on-disk DLLs not mapped]\n")
     for item in unresolved_list {
         out.push("  unresolved: $item\n")
     }
-    (out, unresolved_list.len())
+    (out, unres_n, move unresolved_list)
+}
+
+/// Audit a PE32+ executable's imports (against builtins in `reg` only) and
+/// executable-section instructions, rendering a human-readable report.
+pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllRegistry) -> (str, u64) {
+    let (out, unres_n, _unresolved) = build_ops_report_with_list(pe_path, pe_bytes, reg)
+    (out, unres_n)
 }

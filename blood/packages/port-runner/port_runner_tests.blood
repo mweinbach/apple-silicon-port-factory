@@ -2717,3 +2717,342 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         assert bytes_contain_u64_pair_le(obj_bytes.view_of(), both_cg128[0], both_cg128[1])
     }
 }
+
+priv fn make_test_info_plist(extra_entry: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleExecutable</key>\n\t<string>Demo</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>com.example.demo</string>\n$extra_entry</dict>\n</plist>\n"
+}
+
+priv linear struct TestStderrBuf {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<u8>>>
+}
+
+priv fn TestStderrBuf.new() -> TestStderrBuf {
+    TestStderrBuf { inner: std.sync.Shared.new_mutex(Vec.new()) }
+}
+
+priv fn TestStderrBuf.share(c: TestStderrBuf) -> TestStderrBuf {
+    TestStderrBuf { inner: std.sync.Shared.share(c.inner) }
+}
+
+priv fn TestStderrBuf.push(c: TestStderrBuf, bytes: [u8]) {
+    std.sync.Shared.with_mutex(c.inner) { mut out =>
+        for b in bytes { out.push(b) }
+    }
+}
+
+priv fn TestStderrBuf.snapshot(c: TestStderrBuf) -> str {
+    std.sync.Shared.with_mutex(c.inner) { mut out => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn TestStderrBuf.close(move c: TestStderrBuf) {
+    let TestStderrBuf { inner } = c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn close_test_stderr_mutex(move m: std.sync.Mutex<TestStderrBuf>) {
+    let c = std.sync.Mutex.into_inner(move m)
+    c.close()
+}
+
+priv layer TestStderrSink(move buf: std.sync.Mutex<TestStderrBuf>): OutputSink {
+    defer close_test_stderr_mutex(move buf)
+
+    fn write_stdout(_bytes: [u8]) {}
+    fn write_stderr(bytes: [u8]) { buf.with { c => c.push(bytes) } }
+}
+
+priv fn capture_resolve_static_exe_base(
+    cli_base: Option<u64>,
+    bundle_contents: Option<str>,
+    skip_bundle_plist: bool,
+    verbose: bool,
+) -> (Option<u64>, str) needs { std.sys.Fs } {
+    let buf = TestStderrBuf.new()
+    defer buf.close()
+    let val = provide { TestStderrSink(std.sync.Mutex.new(buf.share())) } {
+        resolve_effective_static_exe_base(cli_base, bundle_contents, skip_bundle_plist, verbose)
+    }
+    (val, buf.snapshot())
+}
+
+test "PortStaticExeBase bundle plist parsing, validation, CLI override, and launch base wiring" {
+    assert parse_plist_static_exe_base("0x8140000000") == .Some(0x81_4000_0000u64)
+    assert parse_plist_static_exe_base("0X8140000000") == .Some(0x81_4000_0000u64)
+    assert parse_plist_static_exe_base("  0x8140000000\n") == .Some(0x81_4000_0000u64)
+    assert parse_plist_static_exe_base("0x100000000") == .Some(1u64 << 32)
+    assert parse_plist_static_exe_base("0x7fffffff0000") == .Some((1u64 << 47) - 0x1_0000u64)
+    for bad in [
+        "",
+        "   ",
+        "0x",
+        "0x0",
+        "8140000000",
+        "555124523008",
+        "0xffff0000",
+        "0x80000000",
+        "0x800000000000",
+        "0xffffffffffff0000",
+        "0x8140001000",
+        "0x100000001",
+        "0x10000000000000000",
+        "0x8140zzzz00",
+        "-0x100000000",
+    ] {
+        assert parse_plist_static_exe_base(bad).is_none()
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/Contents")?
+        let plist_path = "/app/Contents/Info.plist"
+        // Missing Info.plist -> .None with no warning.
+        let (v_missing, err_missing) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), false, false)
+        assert v_missing.is_none() && err_missing.is_empty()
+
+        // Non-static Info.plist (key absent) -> .None with no warning.
+        std.sys.write_text(plist_path, make_test_info_plist(""))?
+        let (v_absent, err_absent) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), false, false)
+        assert v_absent.is_none() && err_absent.is_empty()
+
+        // Valid PortStaticExeBase -> parsed cleanly; CLI wins; skip flag and non-bundle ignore it.
+        std.sys.write_text(
+            plist_path,
+            make_test_info_plist("\t<key>PortStaticAOTModules</key>\n\t<string>23</string>\n\t<key>PortStaticExeBase</key>\n\t<string>0x8140000000</string>\n"),
+        )?
+        let (v_ok, err_ok) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), false, false)
+        assert v_ok == .Some(0x81_4000_0000u64) && err_ok.is_empty()
+        let (v_verb, err_verb) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), false, true)
+        assert v_verb == .Some(0x81_4000_0000u64) && err_verb.contains("PortStaticExeBase=")
+        let (v_cli, err_cli) = capture_resolve_static_exe_base(.Some(0x82_4000_0000u64), .Some("/app/Contents"), false, false)
+        assert v_cli == .Some(0x82_4000_0000u64) && err_cli.is_empty()
+        let (v_cli_zero, err_cli_zero) = capture_resolve_static_exe_base(.Some(0u64), .Some("/app/Contents"), false, false)
+        assert v_cli_zero == .Some(0u64) && err_cli_zero.is_empty()
+        let (v_skip, err_skip) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), true, false)
+        assert v_skip.is_none() && err_skip.is_empty()
+        let (v_nobundle, err_nobundle) = capture_resolve_static_exe_base(.None, .None, false, false)
+        assert v_nobundle.is_none() && err_nobundle.is_empty()
+
+        // Unaligned, out-of-range, and malformed string values -> .None + warning without crashing.
+        for bad in ["0x8140001000", "0x80000000", "0x800000000000", "555124523008", "not-hex"] {
+            std.sys.write_text(
+                plist_path,
+                make_test_info_plist("\t<key>PortStaticExeBase</key>\n\t<string>$bad</string>\n"),
+            )?
+            let (v_bad, err_bad) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), false, false)
+            assert v_bad.is_none()
+            assert err_bad.contains("warning:") && err_bad.contains("PortStaticExeBase")
+        }
+
+        // Malformed XML -> .None cleanly without crashing.
+        std.sys.write_text(plist_path, "<plist><dict><key>PortStaticExeBase")?
+        let (v_xml, err_xml) = capture_resolve_static_exe_base(.None, .Some("/app/Contents"), false, false)
+        assert v_xml.is_none() && err_xml.is_empty()
+    }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-plist-base-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let bc = std.path.join(tmp.path(), "Static.app/Contents")
+        std.sys.Fs.make_dir_all(bc)?
+        let plist_path = std.path.join(bc, "Info.plist")
+        let dc = std.path.join(tmp.path(), "drive_c")
+        let aot_dir = std.path.join(tmp.path(), "aot")
+        let obj_dir = std.path.join(tmp.path(), "obj")
+
+        // `lea rax, [rip - 7]; shr rax, 32; ret` returns `(exe_base >> 32) as u8`.
+        let code: Vec<u8> = [
+            0x48u8, 0x8Du8, 0x05u8, 0xF9u8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0x48u8, 0xC1u8, 0xE8u8, 0x20u8,
+            0xC3u8,
+        ]
+        let (pe_bytes, _) = build_synthetic_pe(code.view_of(), [], [])
+        let pe_path = std.path.join(tmp.path(), "base.exe")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        provide { OutputSink.Discard } {
+            assert maybe_reexec_preferred_base(
+                pe_bytes.view_of(),
+                true,
+                .Some(0x81_4000_0000u64),
+                RunnerEnv { allow_base_reexec: true },
+                false,
+            ).is_none()
+        }
+
+        std.sys.write_text(
+            plist_path,
+            make_test_info_plist("\t<key>PortStaticAOTModules</key>\n\t<string>1</string>\n\t<key>PortStaticExeBase</key>\n\t<string>0x8140000000</string>\n"),
+        )?
+        let b_env = RunnerEnv {
+            bundle_contents: .Some(bc.clone())
+            headless: .Some(true)
+            aot: .Some(false)
+        }
+        let r_plist = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--no-jit", "-v"], b_env.clone())
+        assert r_plist.exit_code == 0x81u8
+        assert r_plist.stderr.contains("PortStaticExeBase=")
+
+        let r_cli = run_args(
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--no-jit", "--static-exe-base", "0x8240000000"],
+            b_env.clone(),
+        )
+        assert r_cli.exit_code == 0x82u8
+
+        let r_cli_zero = run_args(
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--no-jit", "--static-exe-base", "0x0"],
+            b_env,
+        )
+        assert r_cli_zero.exit_code != 0x81u8 && !r_cli_zero.stderr.contains("error:")
+
+        // Invalid plist value warns on normal run, but is skipped for --ops-report --no-run,
+        // --prewarm-aot, and --emit-static-o.
+        std.sys.write_text(
+            plist_path,
+            make_test_info_plist("\t<key>PortStaticExeBase</key>\n\t<string>0x8140001000</string>\n"),
+        )?
+        let bad_env = RunnerEnv {
+            bundle_contents: .Some(bc)
+            headless: .Some(true)
+            aot: .Some(false)
+        }
+        let r_bad = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--no-jit"], bad_env.clone())
+        assert r_bad.stderr.contains("warning:") && r_bad.stderr.contains("PortStaticExeBase")
+        assert !r_bad.stderr.contains("error:")
+
+        let r_ops = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--ops-report", "--no-run"], bad_env.clone())
+        assert r_ops.exit_code == EXIT_OK && !r_ops.stderr.contains("PortStaticExeBase")
+
+        let r_pre = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--prewarm-aot", "--aot-dir", aot_dir], bad_env.clone())
+        assert r_pre.exit_code == EXIT_OK && !r_pre.stderr.contains("PortStaticExeBase")
+
+        let r_emit = run_args(["--pe", pe_path, "--drive-c", dc, "--emit-static-o", obj_dir], bad_env)
+        assert r_emit.exit_code == EXIT_OK && !r_emit.stderr.contains("PortStaticExeBase")
+    }
+}
+
+test "ops-report --no-run --report-json matches unresolved list and excludes WineStubs" {
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("kernel32.dll", .Name("OkApi"), .FnPtr(BAND_KERNEL32_BASE))
+    reg.register_export("sechost.dll", .Name("StubApi"), .WineStub {
+        module: "sechost"
+        key: .Name("StubApi")
+        syscall: false
+    })
+    let (unit_pe, _) = build_synthetic_pe(
+        [0xC3u8],
+        [
+            ("kernel32.dll", ["OkApi", "MissingA", "MissingB"]),
+            ("sechost.dll", ["StubApi"]),
+        ],
+        [],
+    )
+    let (u_rep, u_n, u_list) = build_ops_report_with_list("unit.exe", unit_pe.view_of(), reg)
+    let (u_rep2, u_n2) = build_ops_report("unit.exe", unit_pe.view_of(), reg)
+    assert u_rep == u_rep2 && u_n == u_n2 && u_n == 2u64
+    assert u_list == ["kernel32.dll!MissingA", "kernel32.dll!MissingB"]
+    assert u_rep.contains("1/4 resolved (1 wine stubs, 2 unresolved)")
+    assert u_rep.contains("builtins only")
+    assert !u_rep.contains("unresolved: sechost.dll!StubApi")
+
+    let (bad_rep, bad_n, bad_list) = build_ops_report_with_list("bad.exe", [0u8, 1u8, 2u8], reg)
+    assert bad_n == 1u64 && bad_list.is_empty() && bad_rep.contains("ops-report error:")
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-ops-json-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let wine_tsv = std.path.join(repo_dir, win32_rt_base.DEFAULT_WINE_EXPORTS_REL)
+        std.sys.Fs.make_dir_all(path_dirname(wine_tsv))?
+        std.sys.write_text(wine_tsv, "module\tsymbol\tordinal\troute\ttarget\nfakewinestub.dll\tStubOnly\t-\tstub\t=\n")?
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        let env = RunnerEnv { repo_root: .Some(repo_dir) }
+
+        let (pe_bytes, _) = build_synthetic_pe(
+            [0xC3u8],
+            [
+                ("kernel32.dll", ["GetCurrentProcessId", "NoSuchOne"]),
+                ("fakewinestub.dll", ["StubOnly"]),
+                ("missingmod.dll", ["NoSuchTwo"]),
+            ],
+            [],
+        )
+        let pe_path = std.path.join(tmp.path(), "ops_mix.exe")
+        let rep_path = std.path.join(tmp.path(), "ops_mix.json")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let rep = run_args(
+            ["--pe", pe_path, "--drive-c", drive_c.clone(), "--ops-report", "--no-run", "--report-json", rep_path.clone()],
+            env.clone(),
+        )
+        assert rep.exit_code == EXIT_OK
+        assert rep.stop_reason == "ops-report"
+        assert rep.unresolved_imports == 2u64
+        assert rep.stdout.contains("1/4 resolved (1 wine stubs, 2 unresolved)")
+        assert rep.stdout.contains("builtins only")
+        assert rep.stdout.contains("  unresolved: kernel32.dll!NoSuchOne\n")
+        assert rep.stdout.contains("  unresolved: missingmod.dll!NoSuchTwo\n")
+        assert !rep.stdout.contains("unresolved: fakewinestub.dll!StubOnly")
+        let js = std.sys.Fs.read_text(rep_path)?
+        assert js.contains("\"stop_reason\":\"ops-report\"")
+        assert js.contains("\"modules_loaded\":0")
+        assert js.contains("\"unresolved_count\":2")
+        assert js.contains("\"unresolved_imports\":[\"kernel32.dll!NoSuchOne\",\"missingmod.dll!NoSuchTwo\"]")
+        assert !js.contains("StubOnly")
+        assert !js.contains("GetCurrentProcessId")
+
+        // WineStub-only executable reports 0 unresolved in both stdout, RunOutput, and JSON.
+        let (stub_pe, _) = build_synthetic_pe([0xC3u8], [("fakewinestub.dll", ["StubOnly"])], [])
+        let stub_path = std.path.join(tmp.path(), "ops_stub.exe")
+        let stub_json = std.path.join(tmp.path(), "ops_stub.json")
+        std.sys.Fs.write(stub_path, stub_pe)?
+        let srep = run_args(
+            ["--pe", stub_path, "--drive-c", drive_c, "--ops-report", "--no-run", "--report-json", stub_json.clone()],
+            env,
+        )
+        assert srep.exit_code == EXIT_OK
+        assert srep.stop_reason == "ops-report"
+        assert srep.unresolved_imports == 0u64
+        assert srep.stdout.contains("0/1 resolved (1 wine stubs, 0 unresolved)")
+        let sjs = std.sys.Fs.read_text(stub_json)?
+        assert sjs.contains("\"modules_loaded\":0")
+        assert sjs.contains("\"unresolved_count\":0")
+        assert sjs.contains("\"unresolved_imports\":[]")
+    }
+}
