@@ -1,0 +1,1404 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/uxtheme.rs
+// and submodules (Wine 12.0-rc2 dlls/uxtheme/* and include/uxtheme.h).
+// Copyright (C) 2003-2004 Kevin Koltzau, 2008 Reece H. Dunn, 2021-2022 Zhiyi Zhang
+// for CodeWeavers, and the Wine project authors.
+
+/// Unit tests for `win32_uxtheme_ext` (slot `0x65`): catalog/ordinal/forward
+/// integrity (`98` `.FnPtr` + `4` `.Forward` = `102`, `37` ordinals, `0`
+/// overlap with `win32_shell_misc`), strict `.Ordinal(N)` registration for all
+/// `34` ordinal-only entries, lifecycle & fail-closed host, immersive colors &
+/// dark-mode services, buffered paint & linear fade animation, synthetic v3
+/// `.msstyles` PE parsing / file ops / properties / streams / bitmaps / drawing
+/// / text / icons / hit-testing / NC preview, INI parser & `#48` diagnostics,
+/// `theme71` historical ordinals (`#18/#19/#31/#32/#36/#63`), `retail` `#60`
+/// `CreateThemeDataFromObjects`, and `comctl32` compatibility exports.
+namespace win32_uxtheme_ext
+
+priv const TBUF_LEN: u64 = 131_072u64
+priv const MOCK_CB_ENUM: u64 = 0x0000_0001_9100_0100u64
+priv const MOCK_CB_INI: u64 = 0x0000_0001_9100_0200u64
+priv const MOCK_CB_TD: u64 = 0x0000_0001_9100_0300u64
+priv const MOCK_CB_TD_REJECT: u64 = 0x0000_0001_9100_0310u64
+priv const MOCK_CB_SC1: u64 = 0x0000_0001_9100_0400u64
+priv const MOCK_CB_SC2: u64 = 0x0000_0001_9100_0410u64
+priv const MOCK_ORIG_WNDPROC: u64 = 0x0000_0001_9100_0500u64
+priv const MOCK_THEME_PATH: str = r"C:\Windows\Resources\Themes\Aero\aero.msstyles"
+priv const MOCK_THEME_DIR: str = r"C:\Windows\Resources\Themes"
+priv const MOCK_DUMP_PATH: str = r"C:\Temp\dump.txt"
+priv const MOCK_INI_PATH: str = r"C:\Temp\style.ini"
+priv const MOCK_BAD_INI_PATH: str = r"C:\Temp\bad.ini"
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_args0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_args1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_args2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_args3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_args4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+
+priv fn t_args_stk(
+    a0: u64, a1: u64, a2: u64, a3: u64, stk: u64, extra: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(stk + i * 8u64, extra[i])
+    }
+    Win64Args.from_regs(a0, a1, a2, a3, stk)
+}
+
+priv fn t_call(mut st: UxthemeExtState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let id = export_id_by_name(name) ?? 9999u32
+    assert id < 98u32
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_call_ord(mut st: UxthemeExtState, ord: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let id = export_id_by_ordinal(ord) ?? 9999u32
+    assert id < 98u32
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+}
+
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..512u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        buf.push_u16_le(u)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(buf.view_of())).ok() ?? ""
+}
+
+priv fn t_wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+}
+
+priv fn t_wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v)
+}
+
+priv fn t_rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va)
+}
+
+priv fn t_rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va)
+}
+
+priv fn t_wr_rect(va: u64, l: i32, t: i32, r: i32, b: i32) needs { port_guest_mem.GuestMemSys } {
+    t_wr_u32(va, l.cast_unsigned())
+    t_wr_u32(va + 4u64, t.cast_unsigned())
+    t_wr_u32(va + 8u64, r.cast_unsigned())
+    t_wr_u32(va + 12u64, b.cast_unsigned())
+}
+
+priv fn t_rd_rect(va: u64) -> Rect needs { port_guest_mem.GuestMemSys } {
+    Rect.new(
+        t_rd_u32(va).cast_signed(),
+        t_rd_u32(va + 4u64).cast_signed(),
+        t_rd_u32(va + 8u64).cast_signed(),
+        t_rd_u32(va + 12u64).cast_signed(),
+    )
+}
+
+priv fn t_put_u16(mut v: Vec<u8>, off: u64, val: u16) {
+    let sl = v.items.slice_mut(0u64, v.len())
+    sl[off] = (val & 0xFFu16).to_u8()
+    sl[off + 1u64] = (val >> 8u16).to_u8()
+}
+
+priv fn t_put_u32(mut v: Vec<u8>, off: u64, val: u32) {
+    let sl = v.items.slice_mut(0u64, v.len())
+    sl[off] = (val & 0xFFu32).to_u8()
+    sl[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    sl[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    sl[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn t_put_bytes(mut v: Vec<u8>, off: u64, src: [u8]) {
+    let sl = v.items.slice_mut(0u64, v.len())
+    for i in 0u64..src.len() { sl[off + i] = src[i] }
+}
+
+priv fn t_utf16(s: str) -> Vec<u8> { win32_rt_base.utf8_to_utf16le(s) }
+priv fn t_utf16_zz(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let enc = win32_rt_base.utf8_to_utf16le(s)
+    b.push_bytes(enc.view_of())
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_build_msstyles(color_names: str, size_names: str, ini: str, stream_data: [u8], bmp_data: [u8]) -> Vec<u8> {
+    let img = Vec.zeroed_u8(0x4000u64)
+    let sl = img.items.slice_mut(0u64, img.len())
+    sl[0u64] = 0x4Du8
+    sl[1u64] = 0x5Au8
+    sl[0x80u64] = 0x50u8
+    sl[0x81u64] = 0x45u8
+    t_put_u32(mut img, 0x3Cu64, 0x80u32)
+    t_put_u16(mut img, 0x84u64, 0x8664u16)
+    t_put_u16(mut img, 0x86u64, 1u16)
+    t_put_u16(mut img, 0x94u64, 0xF0u16)
+    t_put_u16(mut img, 0x96u64, 0x2022u16)
+    t_put_u16(mut img, 0x98u64, 0x020Bu16)
+    t_put_u32(mut img, 0xB8u64, 0x1000u32)
+    t_put_u32(mut img, 0xBCu64, 0x200u32)
+    t_put_u32(mut img, 0xD0u64, 0x4000u32)
+    t_put_u32(mut img, 0xD4u64, 0x200u32)
+    t_put_u32(mut img, 0x104u64, 16u32)
+    t_put_u32(mut img, 0x118u64, 0x1000u32)
+    t_put_u32(mut img, 0x11Cu64, 0x3000u32)
+    t_put_u32(mut img, 0x190u64, 0x3000u32)
+    t_put_u32(mut img, 0x194u64, 0x1000u32)
+    t_put_u32(mut img, 0x198u64, 0x3000u32)
+    t_put_u32(mut img, 0x19Cu64, 0x1000u32)
+    let rbase = 0x1000u64
+    let count = 7u32
+    t_put_u32(mut img, rbase + 12u64, 6u32 | (1u32 << 16u32))
+    let cursor = 16u64 + count.to_u64() * 8u64
+    let ver: Vec<u8> = [3u8, 0u8]
+    let colors = t_utf16_zz(color_names)
+    let sizes = t_utf16_zz(size_names)
+    let fres = t_utf16_zz("STYLE_INI")
+    let ini_b = win32_rt_base.utf8_to_utf16le_z(ini)
+    let entries: Vec<(str, str, Vec<u8>)> = [
+        ("COLORNAMES", "", move colors),
+        ("FILERESNAMES", "", move fres),
+        ("PACKTHEM_VERSION", "", move ver),
+        ("SIZENAMES", "", move sizes),
+        ("TEXTFILE", "STYLE_INI", move ini_b),
+        ("STREAM", "ST1", slice_copy(stream_data, 0u64, stream_data.len()) ?? Vec.new()),
+        ("BITMAP", "BMP1", slice_copy(bmp_data, 0u64, bmp_data.len()) ?? Vec.new()),
+    ]
+    for i in 0u64..entries.len() {
+        let kind = entries[i].0.clone()
+        let ename = entries[i].1.clone()
+        let payload = entries[i].2.clone()
+        let type_id: u32 = if kind == "BITMAP" {
+            2u32
+        } else {
+            let kenc = t_utf16(kind)
+            let t_off = cursor
+            t_put_u16(mut img, rbase + t_off, (kenc.len() / 2u64).to_u16())
+            t_put_bytes(mut img, rbase + t_off + 2u64, kenc.view_of())
+            cursor = (t_off + 2u64 + kenc.len() + 3u64) & bitnot32(3u32).to_u64()
+            t_off.to_u32() | 0x8000_0000u32
+        }
+        let is_named = !ename.is_empty()
+        let name_id: u32 = if is_named {
+            let nenc = t_utf16(ename)
+            let n_off = cursor
+            t_put_u16(mut img, rbase + n_off, (nenc.len() / 2u64).to_u16())
+            t_put_bytes(mut img, rbase + n_off + 2u64, nenc.view_of())
+            cursor = (n_off + 2u64 + nenc.len() + 3u64) & bitnot32(3u32).to_u64()
+            n_off.to_u32() | 0x8000_0000u32
+        } else {
+            1u32
+        }
+        let node = cursor
+        let lang = node + 24u64
+        t_put_u32(mut img, rbase + 16u64 + i * 8u64, type_id)
+        t_put_u32(mut img, rbase + 20u64 + i * 8u64, node.to_u32() | 0x8000_0000u32)
+        t_put_u32(mut img, rbase + node + 12u64, if is_named { 1u32 } else { 0x0001_0000u32 })
+        t_put_u32(mut img, rbase + node + 16u64, name_id)
+        t_put_u32(mut img, rbase + node + 20u64, lang.to_u32() | 0x8000_0000u32)
+        t_put_u32(mut img, rbase + lang + 12u64, 0x0001_0000u32)
+        t_put_u32(mut img, rbase + lang + 20u64, (lang + 24u64).to_u32())
+        t_put_u32(mut img, rbase + lang + 24u64, (0x1000u64 + lang + 40u64).to_u32())
+        t_put_u32(mut img, rbase + lang + 28u64, payload.len().to_u32())
+        t_put_bytes(mut img, rbase + lang + 40u64, payload.view_of())
+        cursor = lang + 40u64 + ((payload.len() + 3u64) & bitnot32(3u32).to_u64())
+    }
+    move img
+}
+
+priv fn t_make_dib32(w: i32, h: i32, bgra: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(40u32)
+    b.push_u32_le(w.cast_unsigned())
+    b.push_u32_le((-h).cast_unsigned())
+    b.push_u16_le(1u16)
+    b.push_u16_le(32u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le((bgra.len() * 4u64).to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    for i in 0u64..bgra.len() { b.push_u32_le(bgra[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// MockUxHost backed by Shared<Mutex<MockState>>
+// ---------------------------------------------------------------------------
+
+priv struct MockState {
+    tid: u32 = 42u32
+    tick: u64 = 1000u64
+    has_dispatcher: bool = true
+    has_registrar: bool = true
+    cb_calls: Vec<u64> = Vec.new()
+    reg_next: u64 = 0x9000u64
+    reg_paths: Map<u64, str> = Map.new()
+    reg_keys: Map<str, bool> = Map.new()
+    reg_vals: Map<str, (u32, Vec<u8>)> = Map.new()
+    files: Map<str, Vec<u8>> = Map.new()
+    dirs: Map<str, Vec<DirEntryInfo>> = Map.new()
+    written_files: Map<str, Vec<u8>> = Map.new()
+    sections: Map<u64, (u64, u64, u32)> = Map.new()
+    mod_live: bool = false
+    mod_stream: Vec<u8> = Vec.new()
+    gdi_next: u64 = 0x2000u64
+    gdi_types: Map<u64, u32> = Map.new()
+    dc_bmp: Map<u64, u64> = Map.new()
+    bmp_meta: Map<u64, BitmapMeta> = Map.new()
+    bmp_pixels: Map<u64, Vec<u32>> = Map.new()
+    bmp_bytes: Map<u64, Vec<u8>> = Map.new()
+    next_dib_va: u64 = 0u64
+    fill_count: u32 = 0u32
+    blt_count: u32 = 0u32
+    alpha_count: u32 = 0u32
+    text_count: u32 = 0u32
+    icon_count: u32 = 0u32
+    deleted_gdi: u32 = 0u32
+    windows: Map<u64, WindowMeta> = Map.new()
+    win_parents: Map<u64, u64> = Map.new()
+    win_rects: Map<u64, Rect> = Map.new()
+    win_props: Map<u64, Map<u16, u64>> = Map.new()
+    atoms: Map<str, u16> = Map.new()
+    atom_names: Map<u16, str> = Map.new()
+    next_atom: u16 = 0xC001u16
+    next_timer: u64 = 100u64
+    timers: Map<u64, u64> = Map.new()
+    msgs: Vec<u32> = Vec.new()
+    def_calls: u32 = 0u32
+    call_wp_ret: i64 = 777i64
+    remote_session: bool = false
+    high_contrast: bool = false
+    flat_menus: bool = false
+    hooks_active: bool = false
+    td_next_hwnd: u64 = 0xD000u64
+    td_outcome: TaskDialogOutcome = .Unavailable
+    td_last_caption: str = ""
+    td_last_links: u64 = 0u64
+    td_updates: u32 = 0u32
+    td_destroyed: u32 = 0u32
+    shell_misc_mode: Option<i32> = .None
+    shell_misc_dark: Option<bool> = .None
+    strings: Map<u32, str> = Map.new()
+}
+
+priv fn mk_reg_path(root: u64, sub: str) -> str {
+    if sub.is_empty() { "${root}" } else { "${root}\\${to_ascii_upper(sub)}" }
+}
+
+priv fn mk_set_reg_sz(mut s: MockState, root: u64, sub: str, name: str, val: str) {
+    let kp = mk_reg_path(root, sub)
+    s.reg_keys.insert(kp.clone(), true)
+    let raw = win32_rt_base.utf8_to_utf16le_z(val)
+    s.reg_vals.insert("${kp}|${to_ascii_upper(name)}", (REG_SZ, move raw))
+}
+
+priv fn mk_set_reg_dw(mut s: MockState, root: u64, sub: str, name: str, val: u32) {
+    let kp = mk_reg_path(root, sub)
+    s.reg_keys.insert(kp.clone(), true)
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(val)
+    s.reg_vals.insert("${kp}|${to_ascii_upper(name)}", (REG_DWORD, std.bytes.Bytes.into_vec(move b)))
+}
+
+priv fn mk_add_win(mut s: MockState, hwnd: u64, wndproc: u64) {
+    s.windows.insert(hwnd, WindowMeta { tid: s.tid, generation: 1u64, message_only: false, destroying: false, wndproc })
+}
+
+priv fn mk_add_dc(mut s: MockState, dc: u64, bmp: u64) {
+    s.gdi_types.insert(dc, OBJ_MEMDC)
+    s.gdi_types.insert(bmp, OBJ_BITMAP)
+    s.dc_bmp.insert(dc, bmp)
+    if !s.bmp_meta.contains(bmp) {
+        s.bmp_meta.insert(bmp, BitmapMeta { width: 64i32, height: 64i32, stride: 256u64, byte_len: 16384u64, bits_va: 0u64, bpp: 32u16, top_down: true, is_dib: true })
+    }
+}
+
+priv layer MockUxHost(move ms: std.sync.Shared<std.sync.Mutex<MockState>>): UxthemeExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn guest_heap_size(_addr: u64) -> Option<u64> { .None }
+    fn current_thread_id() -> Option<u32> { .Some(std.sync.Shared.with_mutex(ms) { s => s.tid }) }
+    fn get_tick_count_64() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.tick } }
+    fn has_guest_dispatcher() -> bool { std.sync.Shared.with_mutex(ms) { s => s.has_dispatcher } }
+    fn has_native_va_registrar() -> bool { std.sync.Shared.with_mutex(ms) { s => s.has_registrar } }
+    fn register_native_va(_va: u64) {}
+    fn is_guest_callable(addr: u64) -> bool {
+        addr == MOCK_CB_ENUM || addr == MOCK_CB_INI || addr == MOCK_CB_TD
+            || addr == MOCK_CB_TD_REJECT || addr == MOCK_CB_SC1 || addr == MOCK_CB_SC2
+    }
+    fn call_guest8(entry: u64, _a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.cb_calls.push((entry & 0xFFFFu64) | (a1 << 16u64))
+        }
+        if entry == MOCK_CB_ENUM || entry == MOCK_CB_INI { return .Some(1u64) }
+        if entry == MOCK_CB_TD_REJECT && a1 == 2u64 { return .Some(1u64) }
+        if entry == MOCK_CB_SC1 { return .Some(0x1111u64) }
+        if entry == MOCK_CB_SC2 { return .Some(0x2222u64) }
+        .Some(0u64)
+    }
+
+    fn reg_open_key(root: u64, subkey: str, _access: u32) -> HostRegKeyResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let kp = mk_reg_path(root, subkey)
+            if !s.reg_keys.contains(kp) { return HostRegKeyResult.Err(ERROR_FILE_NOT_FOUND) }
+            let h = s.reg_next
+            s.reg_next += 4u64
+            s.reg_paths.insert(h, move kp)
+            HostRegKeyResult.Ok(h)
+        }
+    }
+    fn reg_create_key(root: u64, subkey: str, _access: u32) -> HostRegKeyResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let kp = mk_reg_path(root, subkey)
+            s.reg_keys.insert(kp.clone(), true)
+            let h = s.reg_next
+            s.reg_next += 4u64
+            s.reg_paths.insert(h, move kp)
+            HostRegKeyResult.Ok(h)
+        }
+    }
+    fn reg_close_key(key: u64) { std.sync.Shared.with_mutex(ms) { mut s => let _ = s.reg_paths.remove(key) } }
+    fn reg_query_value(key: u64, name: str) -> HostRegValResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let .Some(kp) = s.reg_paths.get_view(key) else { return HostRegValResult.Err(ERROR_INVALID_HANDLE) }
+            match s.reg_vals.get_view("${kp}|${to_ascii_upper(name)}") {
+                .Some(pair) => HostRegValResult.Ok { reg_type: pair.0, data: pair.1.clone() }
+                .None => HostRegValResult.Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn reg_get_expanded_string(root: u64, subkey: str, name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let fk = "${mk_reg_path(root, subkey)}|${to_ascii_upper(name)}"
+            match s.reg_vals.get_view(fk) {
+                .Some(pair) => if pair.0 == REG_SZ || pair.0 == REG_EXPAND_SZ {
+                    Option.Some(decode_wide_z_lossy(pair.1.view_of()))
+                } else { Option.None }
+                .None => Option.None
+            }
+        }
+    }
+    fn reg_set_value(key: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let .Some(kp) = s.reg_paths.get_view(key) else { return ERROR_INVALID_HANDLE }
+            let cp = slice_copy(data, 0u64, data.len()) ?? Vec.new()
+            s.reg_vals.insert("${kp}|${to_ascii_upper(name)}", (reg_type, move cp))
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_delete_value(key: u64, name: str) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let .Some(kp) = s.reg_paths.get_view(key) else { return ERROR_INVALID_HANDLE }
+            if s.reg_vals.remove("${kp}|${to_ascii_upper(name)}").is_some() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_enum_string_values(key: u64) -> Vec<RegStringValue> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let out: Vec<RegStringValue> = Vec.new()
+            let .Some(kp) = s.reg_paths.get_view(key) else { return move out }
+            let pfx = "${kp}|"
+            let keys = s.reg_vals.keys_view()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k.starts_with(pfx) {
+                    if s.reg_vals.get_view(k) is .Some(pair) {
+                        if pair.0 == REG_SZ || pair.0 == REG_EXPAND_SZ {
+                            out.push(RegStringValue {
+                                name: str_slice_owned(k, pfx.len(), k.len())
+                                value: decode_wide_z_lossy(pair.1.view_of())
+                            })
+                        }
+                    }
+                }
+            }
+            move out
+        }
+    }
+
+    fn file_size(win_path: str) -> HostFileSizeResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.files.get_view(to_ascii_upper(win_path)) {
+                .Some(b) => HostFileSizeResult.Ok(b.len())
+                .None => HostFileSizeResult.Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn read_file_range(win_path: str, offset: u64, len: u64) -> HostFileResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.files.get_view(to_ascii_upper(win_path)) {
+                .Some(b) => match slice_copy(b.view_of(), offset, len) {
+                    .Some(c) => HostFileResult.Ok(move c)
+                    .None => HostFileResult.Err(ERROR_READ_FAULT)
+                }
+                .None => HostFileResult.Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn read_disk_file(win_path: str, _max_bytes: u64) -> HostFileResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.files.get_view(to_ascii_upper(win_path)) {
+                .Some(b) => HostFileResult.Ok(slice_copy(b.view_of(), 0u64, b.len()) ?? Vec.new())
+                .None => HostFileResult.Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn write_disk_file(win_path: str, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let cp = slice_copy(data, 0u64, data.len()) ?? Vec.new()
+            s.written_files.insert(to_ascii_upper(win_path), move cp)
+            ERROR_SUCCESS
+        }
+    }
+    fn get_full_path_name(win_path: str) -> HostPathResult { HostPathResult.Ok(win_path.clone()) }
+    fn get_file_attributes(win_path: str) -> u32 {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.files.contains(to_ascii_upper(win_path)) { 0x20u32 } else { std.u32.MAX }
+        }
+    }
+    fn list_directory(win_dir: str) -> HostDirResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.dirs.lookup(to_ascii_upper(win_dir)) {
+                .Some(list) => HostDirResult.Ok(move list)
+                .None => HostDirResult.Err(ERROR_PATH_NOT_FOUND)
+            }
+        }
+    }
+    fn map_view_of_file(section: u64, _access: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { s => match s.sections.lookup(section) { .Some(t) => t.0, .None => 0u64 } }
+    }
+    fn unmap_view_of_file(_view: u64) {}
+    fn virtual_query(addr: u64) -> Option<MemBasicInfo> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let ks = s.sections.keys_view()
+            for i in 0u64..ks.len() {
+                if s.sections.lookup(ks[i]) is .Some(t) {
+                    if t.0 == addr { return Option.Some(MemBasicInfo { region_size: t.1, protect: t.2 }) }
+                }
+            }
+            Option.None
+        }
+    }
+    fn is_module_or_datafile_live(_hmod: u64) -> bool { std.sync.Shared.with_mutex(ms) { s => s.mod_live } }
+    fn module_resource_bytes(_hmod: u64, res_type: str, _res_id: u16, _res_name: str, _max: u64) -> Option<Vec<u8>> {
+        if res_type == "PACKTHEM_VERSION" { return Option.Some([3u8, 0u8]) }
+        std.sync.Shared.with_mutex(ms) { s => if s.mod_stream.is_empty() { Option.None } else { Option.Some(s.mod_stream.clone()) } }
+    }
+
+    fn gdi_get_object_type(obj: u64) -> u32 { std.sync.Shared.with_mutex(ms) { s => s.gdi_types.lookup(obj) ?? 0u32 } }
+    fn gdi_get_current_object(dc: u64, _ty: u32) -> u64 { std.sync.Shared.with_mutex(ms) { s => s.dc_bmp.lookup(dc) ?? 0u64 } }
+    fn gdi_create_compatible_dc(_dc: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.gdi_next
+            s.gdi_next += 4u64
+            s.gdi_types.insert(h, OBJ_MEMDC)
+            s.dc_bmp.insert(h, 1u64)
+            h
+        }
+    }
+    fn gdi_delete_dc(dc: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.deleted_gdi += 1u32
+            let _ = s.gdi_types.remove(dc)
+            let _ = s.dc_bmp.remove(dc)
+            true
+        }
+    }
+    fn gdi_create_compatible_bitmap(_dc: u64, w: i32, h: i32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let hb = s.gdi_next
+            s.gdi_next += 4u64
+            s.gdi_types.insert(hb, OBJ_BITMAP)
+            let n = (max_i32(w, 1i32) * max_i32(h, 1i32)).to_u64()
+            s.bmp_meta.insert(hb, BitmapMeta { width: w, height: h, stride: (w * 4i32).to_u64(), byte_len: n * 4u64, bits_va: 0u64, bpp: 32u16, top_down: false, is_dib: false })
+            s.bmp_bytes.insert(hb, Vec.zeroed_u8(n * 4u64))
+            hb
+        }
+    }
+    fn gdi_create_dib_section(_dc: u64, w: i32, signed_h: i32, bpp: u16) -> DibSectionResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = abs_i32_u32(signed_h).to_i32()
+            let stride = (w.to_u64() * (bpp.to_u64() / 8u64))
+            let blen = stride * h.to_u64()
+            let va = s.next_dib_va
+            if va != 0u64 { s.next_dib_va = va + blen + 16u64 }
+            let hb = s.gdi_next
+            s.gdi_next += 4u64
+            s.gdi_types.insert(hb, OBJ_BITMAP)
+            s.bmp_meta.insert(hb, BitmapMeta { width: w, height: h, stride, byte_len: blen, bits_va: va, bpp, top_down: signed_h < 0i32, is_dib: true })
+            s.bmp_bytes.insert(hb, Vec.zeroed_u8(blen))
+            DibSectionResult { hbitmap: hb, bits_va: va }
+        }
+    }
+    fn gdi_select_object(dc: u64, obj: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let prev = s.dc_bmp.lookup(dc) ?? 0u64
+            if (s.gdi_types.lookup(obj) ?? 0u32) == OBJ_BITMAP { s.dc_bmp.insert(dc, obj) }
+            prev
+        }
+    }
+    fn gdi_delete_object(obj: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.deleted_gdi += 1u32
+            let _ = s.gdi_types.remove(obj)
+            let _ = s.bmp_meta.remove(obj)
+            let _ = s.bmp_bytes.remove(obj)
+            true
+        }
+    }
+    fn gdi_set_system_object(_obj: u64, _is_sys: bool) {}
+    fn gdi_create_solid_brush(_c: u32) -> u64 { 0x6001u64 }
+    fn gdi_create_pen(_st: i32, _w: i32, _c: u32) -> u64 { 0x6005u64 }
+    fn gdi_get_stock_object(_i: i32) -> u64 { 0x6009u64 }
+    fn gdi_create_font_indirect_w(_lf: [u8]) -> u64 { 0x600Du64 }
+    fn gdi_save_dc(_dc: u64) -> i32 { 1i32 }
+    fn gdi_restore_dc(_dc: u64, _s: i32) -> bool { true }
+    fn gdi_set_window_org_ex(_dc: u64, _x: i32, _y: i32) -> bool { true }
+    fn gdi_offset_viewport_org_ex(_dc: u64, _dx: i32, _dy: i32) -> bool { true }
+    fn gdi_get_map_mode(_dc: u64) -> i32 { 1i32 }
+    fn gdi_get_graphics_mode(_dc: u64) -> i32 { 1i32 }
+    fn gdi_get_layout(_dc: u64) -> u32 { 0u32 }
+    fn gdi_get_device_caps(_dc: u64, _i: i32) -> i32 { 96i32 }
+    fn gdi_lp_to_dp(_dc: u64, pts: [Point]) -> Option<Vec<Point>> {
+        let out: Vec<Point> = Vec.with_capacity(pts.len())
+        for i in 0u64..pts.len() { out.push(pts[i]) }
+        Option.Some(move out)
+    }
+    fn gdi_dp_to_lp(_dc: u64, pts: [Point]) -> Option<Vec<Point>> {
+        let out: Vec<Point> = Vec.with_capacity(pts.len())
+        for i in 0u64..pts.len() { out.push(pts[i]) }
+        Option.Some(move out)
+    }
+    fn gdi_intersect_clip_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 2i32 }
+    fn gdi_exclude_clip_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 2i32 }
+    fn gdi_create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0x7001u64 }
+    fn gdi_create_round_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32, _rw: i32, _rh: i32) -> u64 { 0x7005u64 }
+    fn gdi_create_elliptic_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0x7009u64 }
+    fn gdi_create_rgn_from_rects(_b: Rect, _rs: [Rect]) -> u64 { 0x700Du64 }
+    fn gdi_create_rgn_from_contours(_b: Rect, _cs: Vec<Vec<Point>>) -> u64 { 0x7011u64 }
+    fn gdi_get_clip_rgn(_dc: u64, _hrgn: u64) -> i32 { 0i32 }
+    fn gdi_ext_select_clip_rgn(_dc: u64, _hrgn: u64, _m: i32) -> i32 { 2i32 }
+    fn gdi_offset_rgn(_hrgn: u64, _dx: i32, _dy: i32) -> i32 { 2i32 }
+    fn gdi_combine_rgn(_d: u64, _s1: u64, _s2: u64, _m: i32) -> i32 { 2i32 }
+    fn gdi_pt_in_region(_hrgn: u64, x: i32, y: i32) -> bool { x >= 0i32 && y >= 0i32 && x < 20i32 && y < 20i32 }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionSnapshot> { Option.Some(RegionSnapshot { rects: Vec.new() }) }
+    fn gdi_fill_rgn(_dc: u64, _hrgn: u64, _hb: u64) -> bool { true }
+    fn gdi_round_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _rw: i32, _rh: i32) -> bool { true }
+    fn gdi_ellipse(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> bool { true }
+    fn gdi_bit_blt(_d: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _s: u64, _sx: i32, _sy: i32, _r: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.blt_count += 1u32 }
+        true
+    }
+    fn gdi_stretch_blt(_d: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32, _s: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _r: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.blt_count += 1u32 }
+        true
+    }
+    fn gdi_alpha_blend(_d: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32, _s: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _bl: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.alpha_count += 1u32 }
+        true
+    }
+    fn gdi_gradient_fill_rect(_dc: u64, _r: Rect, _c0: u32, _c1: u32, _v: bool) -> bool { true }
+    fn gdi_bitmap_meta(hbm: u64) -> Option<BitmapMeta> { std.sync.Shared.with_mutex(ms) { s => s.bmp_meta.lookup(hbm) } }
+    fn gdi_read_bitmap_bytes(hbm: u64) -> Option<(u64, Vec<u8>)> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let .Some(m) = s.bmp_meta.lookup(hbm) else { return Option.None }
+            let .Some(b) = s.bmp_bytes.get_view(hbm) else { return Option.None }
+            Option.Some((m.stride, slice_copy(b.view_of(), 0u64, b.len()) ?? Vec.new()))
+        }
+    }
+    fn gdi_write_bitmap_bytes(hbm: u64, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let cp = slice_copy(data, 0u64, data.len()) ?? Vec.new()
+            s.bmp_bytes.insert(hbm, move cp)
+            true
+        }
+    }
+    fn gdi_get_bitmap_bits_bgra(hbm: u64, expected_len: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.bmp_bytes.get_view(hbm) {
+                .Some(b) => if b.len() >= expected_len { slice_copy(b.view_of(), 0u64, expected_len) } else { Option.None }
+                .None => Option.None
+            }
+        }
+    }
+    fn gdi_set_bitmap_bits_bgra(hbm: u64, _w: i32, _h: i32, pixels: [u32]) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let b = std.bytes.Bytes.with_capacity(pixels.len() * 4u64)
+            for i in 0u64..pixels.len() { b.push_u32_le(pixels[i]) }
+            s.bmp_bytes.insert(hbm, std.bytes.Bytes.into_vec(move b))
+            true
+        }
+    }
+    fn gdi_get_dibits_bgra(_dc: u64, hbm: u64, _w: i32, _h: i32) -> Option<Vec<u32>> {
+        std.sync.Shared.with_mutex(ms) { s => s.bmp_pixels.lookup(hbm) }
+    }
+    fn gdi_set_dibits_bgra(_dc: u64, hbm: u64, _w: i32, _h: i32, pixels: [u32]) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let out: Vec<u32> = Vec.with_capacity(pixels.len())
+            for i in 0u64..pixels.len() { out.push(pixels[i]) }
+            s.bmp_pixels.insert(hbm, move out)
+            true
+        }
+    }
+    fn gdi_set_text_color(_dc: u64, _c: u32) -> u32 { 0u32 }
+    fn gdi_get_text_color(_dc: u64) -> u32 { 0u32 }
+    fn gdi_get_bk_color(_dc: u64) -> u32 { 0x00FF_FFFFu32 }
+    fn gdi_set_bk_mode(_dc: u64, _m: i32) -> i32 { 2i32 }
+    fn gdi_set_text_align(_dc: u64, _a: u32) -> u32 { 0u32 }
+    fn gdi_get_text_extent_point_i(_dc: u64, _g: u16) -> Option<(i32, i32)> { Option.Some((8i32, 14i32)) }
+    fn gdi_ext_text_out_glyph(_dc: u64, _x: i32, _y: i32, _f: u32, _c: Rect, _g: u16) -> bool { true }
+    fn gdi_get_text_metrics_w(_dc: u64) -> Option<Vec<u8>> {
+        let v = Vec.zeroed_u8(60u64)
+        t_put_u32(mut v, 0u64, 16u32)
+        Option.Some(move v)
+    }
+
+    fn window_meta(hwnd: u64) -> Option<WindowMeta> { std.sync.Shared.with_mutex(ms) { s => s.windows.lookup(hwnd) } }
+    fn set_window_wndproc(hwnd: u64, wndproc: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.windows.lookup(hwnd) is .Some(m) {
+                s.windows.insert(hwnd, WindowMeta { tid: m.tid, generation: m.generation, message_only: m.message_only, destroying: m.destroying, wndproc })
+                true
+            } else { false }
+        }
+    }
+    fn get_parent(hwnd: u64) -> u64 { std.sync.Shared.with_mutex(ms) { s => s.win_parents.lookup(hwnd) ?? 0u64 } }
+    fn get_client_rect(hwnd: u64) -> Option<Rect> { std.sync.Shared.with_mutex(ms) { s => s.win_rects.lookup(hwnd) } }
+    fn map_window_points(_f: u64, _t: u64, r: Rect) -> Rect { r }
+    fn top_level_windows() -> Vec<u64> { Vec.new() }
+    fn window_children(_h: u64) -> Vec<u64> { Vec.new() }
+    fn get_menu(_h: u64) -> u64 { 0u64 }
+    fn existing_system_menu(_h: u64) -> u64 { 0u64 }
+    fn invalidate_frame(_h: u64) {}
+    fn invalidate_rect(_h: u64, _r: Rect, _e: bool) -> bool { true }
+    fn get_prop_atom(hwnd: u64, atom: u16) -> u64 {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.win_props.get_view(hwnd) { .Some(pm) => pm.lookup(atom) ?? 0u64, .None => 0u64 }
+        }
+    }
+    fn set_prop_atom(hwnd: u64, atom: u16, val: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let pm = s.win_props.remove(hwnd) ?? Map.new()
+            pm.insert(atom, val)
+            s.win_props.insert(hwnd, move pm)
+            true
+        }
+    }
+    fn global_add_atom(name: str) -> u16 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let k = to_ascii_upper(name)
+            if s.atoms.lookup(k) is .Some(a) { return a }
+            let a = s.next_atom
+            s.next_atom += 1u16
+            s.atoms.insert(move k, a)
+            s.atom_names.insert(a, name.clone())
+            a
+        }
+    }
+    fn delete_atom(_a: u16) {}
+    fn get_atom_name(a: u16) -> Option<str> { std.sync.Shared.with_mutex(ms) { s => s.atom_names.lookup(a) } }
+    fn send_message_w(_h: u64, msg: u32, _wp: u64, _lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.msgs.push(msg) }
+        1i64
+    }
+    fn post_message_w(_h: u64, msg: u32, _wp: u64, _lp: i64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.msgs.push(msg) }
+        true
+    }
+    fn def_window_proc_w(_h: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.def_calls += 1u32 }
+        0i64
+    }
+    fn call_window_proc_w(_prev: u64, _h: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { s => s.call_wp_ret }
+    }
+    fn set_timer(hwnd: u64, _id: u64, _ms: u32, _proc: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let t = s.next_timer
+            s.next_timer += 1u64
+            s.timers.insert(t, hwnd)
+            t
+        }
+    }
+    fn kill_timer(_h: u64, id: u64) { std.sync.Shared.with_mutex(ms) { mut s => let _ = s.timers.remove(id) } }
+    fn get_sys_color(index: i32) -> u32 { 0x0010_2030u32 + index.cast_unsigned() }
+    fn get_system_metrics(index: i32) -> i32 {
+        std.sync.Shared.with_mutex(ms) { s => if index == 0x1000i32 && s.remote_session { 1i32 } else { 16i32 } }
+    }
+    fn get_system_metrics_for_dpi(index: i32, _dpi: u32) -> i32 { 10i32 + index }
+    fn get_dpi_for_window(_h: u64) -> u32 { 96u32 }
+    fn get_dpi_for_system() -> u32 { 96u32 }
+    fn spi_get_flat_menus() -> bool { std.sync.Shared.with_mutex(ms) { s => s.flat_menus } }
+    fn spi_get_high_contrast() -> bool { std.sync.Shared.with_mutex(ms) { s => s.high_contrast } }
+    fn spi_get_icon_title_font(_dpi: u32) -> Option<Vec<u8>> {
+        let v = Vec.zeroed_u8(92u64)
+        t_put_u32(mut v, 0u64, 0xFFFF_FFF4u32)
+        Option.Some(move v)
+    }
+    fn spi_get_nonclient_metrics(_dpi: u32) -> Option<Vec<u8>> {
+        let v = Vec.zeroed_u8(504u64)
+        t_put_u32(mut v, 24u64, 0xFFFF_FFF5u32)
+        t_put_u32(mut v, 408u64, 0xFFFF_FFF6u32)
+        Option.Some(move v)
+    }
+    fn fill_rect(_dc: u64, _r: Rect, _hb: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.fill_count += 1u32 }
+        true
+    }
+    fn draw_edge(_dc: u64, r: Rect, _e: u32, _f: u32, _c: [Option<u32>; 5]) -> Option<(bool, Rect)> {
+        Option.Some((true, Rect.new(r.left + 2i32, r.top + 2i32, r.right - 2i32, r.bottom - 2i32)))
+    }
+    fn draw_text_w(_dc: u64, units: [u16], _c: i32, r: Rect, _f: u32) -> Option<(i32, Rect)> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.text_count += 1u32 }
+        Option.Some((16i32, Rect.new(r.left, r.top, r.left + (units.len() * 8u64).to_i32(), r.top + 16i32)))
+    }
+    fn load_string_w(_hinst: u64, id: u32) -> Option<str> {
+        std.sync.Shared.with_mutex(ms) { s => s.strings.lookup(id) }
+    }
+    fn create_virtual_dialog_hwnd(_cls: str, _cap: str, _par: u64, _wp: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.td_next_hwnd
+            s.td_next_hwnd += 4u64
+            h
+        }
+    }
+    fn destroy_window(_h: u64) { std.sync.Shared.with_mutex(ms) { mut s => s.td_destroyed += 1u32 } }
+    fn theme_hooks_active() -> bool { std.sync.Shared.with_mutex(ms) { s => s.hooks_active } }
+    fn install_theme_hooks() -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.hooks_active = true }
+        WIN32_TRUE
+    }
+    fn unregister_user_api_hook() { std.sync.Shared.with_mutex(ms) { mut s => s.hooks_active = false } }
+    fn image_list_draw_indirect(_req: ImageListDrawReq) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.icon_count += 1u32 }
+        true
+    }
+    fn present_task_dialog(req: TaskDialogRequest) -> TaskDialogOutcome {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.td_last_caption = req.caption.clone()
+            s.td_last_links = req.links.len()
+            s.td_outcome
+        }
+    }
+    fn task_dialog_live_update(_sid: u64, _upd: TaskDialogLiveUpdate) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.td_updates += 1u32 }
+    }
+    fn shell_misc_preferred_app_mode() -> Option<i32> { std.sync.Shared.with_mutex(ms) { s => s.shell_misc_mode } }
+    fn shell_misc_is_dark_mode_allowed(_h: u64) -> Option<bool> { std.sync.Shared.with_mutex(ms) { s => s.shell_misc_dark } }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog, strict ordinal-only registration, forwards, and disjointness
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext catalog ordinals forwards and shell misc disjointness" {
+    assert DISPATCH_BASE == 0xFFFF_4000_6500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 98u64
+    assert LOCAL_ORDINAL_ONLY_COUNT == 30u64
+    assert FORWARD_COUNT == 4u64
+    assert TOTAL_EXPORT_COUNT == 102u64
+    assert ORDINAL_COUNT == 37u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 98u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_END
+    assert all_internal_dispatch_vas().len() == 3u64
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(DISPATCH_BASE + 97u64 * 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert is_dispatch_va(ANIMATION_TIMER_PROC_VA)
+    assert is_dispatch_va(TASK_DIALOG_WNDPROC_VA)
+    assert is_dispatch_va(MASTER_SUBCLASS_WNDPROC_VA)
+    assert export_name_by_id(98u32).is_none()
+    assert export_token(98u32).is_none()
+    assert ordinal_for_id(98u32).is_none()
+    assert ordinal_exports().len() == 37u64
+    assert forward_exports().len() == 4u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(RegisterError.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(RegisterError.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(RegisterError.AddressOverflow)
+
+    // Pre-register the 4 user32 forward targets + all 17 win32-shell-misc exports.
+    reg.register_export(USER32_DLL, .Name("GetSystemMetrics"), .FnPtr(0x1000_0043u64))
+    reg.register_export(USER32_DLL, .Name("SystemParametersInfoA"), .FnPtr(0x1000_0044u64))
+    reg.register_export(USER32_DLL, .Name("SystemParametersInfoW"), .FnPtr(0x1000_0045u64))
+    reg.register_export(USER32_DLL, .Name("AdjustWindowRectEx"), .FnPtr(0x1000_0046u64))
+    let sm_names: [str; 12] = [
+        "IsThemeActive", "IsAppThemed", "GetThemeAppProperties", "SetThemeAppProperties",
+        "SetWindowTheme", "EnableThemeDialogTexture", "IsThemeDialogTextureEnabled",
+        "OpenThemeData", "OpenThemeDataEx", "OpenThemeDataForDpi", "CloseThemeData",
+        "IsCompositionActive",
+    ]
+    for i in 0u64..12u64 {
+        assert export_id_by_name(sm_names[i]).is_none()
+        reg.register_export(UXTHEME_DLL, .Name(sm_names[i].clone()), .FnPtr(0x2000_0000u64 + i * 16u64))
+    }
+    let sm_ords: [u16; 6] = [17u16, 61u16, 132u16, 133u16, 135u16, 136u16]
+    for i in 0u64..6u64 {
+        assert export_id_by_ordinal(sm_ords[i]).is_none()
+        reg.register_export(UXTHEME_DLL, .Ordinal(sm_ords[i]), .FnPtr(0x2001_0000u64 + i * 16u64))
+    }
+    // Seed 2 WineStub entries to prove upgrade + 1 concrete override to prove preservation.
+    reg.register_export(UXTHEME_DLL, .Ordinal(1u16), .WineStub { module: UXTHEME_DLL, key: .Ordinal(1u16), syscall: false })
+    reg.register_export(UXTHEME_DLL, .Ordinal(43u16), .WineStub { module: UXTHEME_DLL, key: .Ordinal(43u16), syscall: false })
+    reg.register_export(UXTHEME_DLL, .Name("InitCommonControls"), .FnPtr(0x3333_0000u64))
+
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 97u64 && s1.fwd_added == 4u64 && s1.ord_added == 37u64 && s1.skipped_existing == 1u64
+    assert (try reg.resolve_name(UXTHEME_DLL, "InitCommonControls")) == .Ok(.FnPtr(0x3333_0000u64))
+    assert (try reg.resolve_ordinal(UXTHEME_DLL, 1u16)) == .Ok(.FnPtr(DISPATCH_BASE))
+
+    // All 30 local ordinal-only entries resolve strictly via .Ordinal, NOT .Name("#N").
+    for i in 0u64..LOCAL_ORDINAL_ONLY_COUNT {
+        assert is_ordinal_only(i.to_u32())
+        let ord = EXPORT_ORDINALS[i]
+        assert ord != 0u16
+        assert !reg.contains_direct(UXTHEME_DLL, .Name("#${ord}"))
+        assert export_id_by_name("#${ord}").is_none()
+        assert (try reg.resolve_ordinal(UXTHEME_DLL, ord)) == .Ok(.FnPtr(DISPATCH_BASE + i * 16u64))
+    }
+    // Private Wine debug-symbol spellings must never be registered.
+    let priv_names: [str; 8] = [
+        "QueryThemeServices", "OpenThemeFile", "CreateThemeDataFromObjects",
+        "GetImmersiveColorTypeFromName", "IsDarkModeAllowedForWindow",
+        "ShouldSystemUseDarkMode", "MarkSection", "GetSystemMetrics",
+    ]
+    for i in 0u64..8u64 {
+        assert !reg.contains_direct(UXTHEME_DLL, .Name(priv_names[i].clone()))
+    }
+    // Dual ordinals #47, #95, #98 share exact VA with their .Name exports.
+    let duals: [(u16, str); 3] = [
+        (47u16, "DrawThemeBackgroundEx"),
+        (95u16, "GetImmersiveColorFromColorSetEx"),
+        (98u16, "GetImmersiveUserColorSetPreference"),
+    ]
+    for i in 0u64..3u64 {
+        let ord = duals[i].0
+        let nm = duals[i].1.clone()
+        assert (try reg.resolve_ordinal(UXTHEME_DLL, ord)) == (try reg.resolve_name(UXTHEME_DLL, nm))
+    }
+    // Forwarded ordinals #43..#46 resolve 1-hop to user32.dll and NOT via .Name("#N").
+    for i in 0u64..4u64 {
+        let ord = (43u64 + i).to_u16()
+        assert !reg.contains_direct(UXTHEME_DLL, .Name("#${ord}"))
+        let .Ok(rd) = try reg.resolve_detailed(UXTHEME_DLL, .Ordinal(ord)) else { assert false; return }
+        assert rd.hops == 1u64 && rd.target == .FnPtr(0x1000_0043u64 + i)
+    }
+    // 12 TSV stubs remain unregistered.
+    let stubs: [u16; 12] = [20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 30u16, 33u16, 62u16]
+    for i in 0u64..12u64 {
+        assert !reg.contains_direct(UXTHEME_DLL, .Ordinal(stubs[i]))
+    }
+    // Idempotent re-registration.
+    let s2 = register_exports(mut reg)
+    assert s2.fn_added == 0u64 && s2.fwd_added == 0u64 && s2.ord_added == 0u64 && s2.skipped_existing == 102u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lifecycle, fail-closed host, and dispatch entry points
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext lifecycle fail closed host and dispatch entry points" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else { assert false; return }
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_by_ordinal(mut st, 1u16, t_args0()) == .Some(0u64)
+        assert dispatch_by_ordinal(mut st, 32u16, t_args0()) == .Some(i32_to_rax(HR_NOT_SUPPORTED))
+        assert dispatch_by_name(mut st, "InitCommonControls", t_args0()) == .Some(0u64)
+        assert dispatch_by_name(mut st, "BufferedPaintInit", t_args0()) == .Some(0u64)
+        assert dispatch_by_name(mut st, "BufferedPaintUnInit", t_args0()) == .Some(0u64)
+        assert dispatch_by_name(mut st, "TaskDialogIndirect", t_args4(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(E_INVALIDARG))
+        t_wr_u32(buf, 160u32)
+        assert dispatch_by_name(mut st, "TaskDialogIndirect", t_args4(buf, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(HR_REQUIRES_INTERACTIVE_WINDOWSTATION))
+        let tok = export_token(89u32) ?? 0u64
+        assert dispatch_va(mut st, tok, t_args0()) == .Some(0u64)
+        assert dispatch_token(mut st, tok, t_args0()) == .Some(0u64)
+        assert dispatch_host_call(mut st, tok, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_va_at(mut st, 0x5000_0000u64, 32u64, 0x5000_0000u64 + 89u64 * 32u64, t_args0()) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_END, t_args0()).is_none()
+        assert dispatch_va(mut st, ANIMATION_TIMER_PROC_VA, t_args0()) == .Some(0u64)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, tok, t_args0()).is_none()
+        assert dispatch_by_name(mut st, "InitCommonControls", t_args0()).is_none()
+        assert dispatch_by_ordinal(mut st, 1u16, t_args0()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Immersive colors, dark mode, services, and nonclient flags
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext immersive colors dark mode and theme services" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockUxHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer destroy_with_host(mut st)
+            let hwnd = 0x1200u64
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                mk_add_win(mut s, hwnd, 0u64)
+                mk_set_reg_dw(mut s, HKEY_CURRENT_USER, PERSONALIZE_KEY, "AppsUseLightTheme", 0u32)
+                mk_set_reg_dw(mut s, HKEY_CURRENT_USER, PERSONALIZE_KEY, "SystemUsesLightTheme", 0u32)
+            }
+            assert t_call_ord(mut st, 1u16, t_args0()) == 0u64
+            assert t_call_ord(mut st, 34u16, t_args0()) == 1u64
+            assert t_call_ord(mut st, 35u16, t_args0()) == 1u64
+            assert t_call_ord(mut st, 138u16, t_args0()) == 1u64
+            set_last_error(0x1234u32)
+            let nt0 = t_call_ord(mut st, 100u16, t_args1(0u64))
+            assert nt0 != 0u64
+            assert t_rd_u32(nt0 + 8u64) == 0u32
+            assert t_rd_wide_z(t_rd_u64(nt0)) == "ApplicationText"
+            assert t_call_ord(mut st, 100u16, t_args1(10u64)) == 0u64
+            assert get_last_error() == 0x1234u32
+            t_wr_wide_z(buf, "ImmersiveSystemAccent")
+            assert t_call_ord(mut st, 96u16, t_args1(buf)) == 4u64
+            let pref = t_call(mut st, "GetImmersiveUserColorSetPreference", t_args2(1u64, 0u64))
+            let c_accent = t_call(mut st, "GetImmersiveColorFromColorSetEx", t_args4(pref, 4u64, 0u64, 0u64))
+            assert (c_accent & 0x00FF_FFFFu64) == ACCENT_PALETTE[3].to_u64()
+            let _ = t_call_ord(mut st, 104u16, t_args0())
+            let _ = set_preferred_app_mode(mut st, 2i32)
+            assert apps_use_dark_mode(st)
+            assert allow_dark_mode_for_window(mut st, hwnd, 1u8) == 1u8
+            assert t_call_ord(mut st, 137u16, t_args1(hwnd)) == 1u64
+            std.sync.Shared.with_mutex(mock) { mut s => s.shell_misc_dark = Option.Some(false) }
+            assert t_call_ord(mut st, 137u16, t_args1(hwnd)) == 0u64
+            // SetWindowThemeAttribute (WTA_NONCLIENT = 1)
+            t_wr_u32(buf + 64u64, 0x03u32)
+            t_wr_u32(buf + 68u64, 0x03u32)
+            assert t_call(mut st, "SetWindowThemeAttribute", t_args4(hwnd, 1u64, buf + 64u64, 8u64)) == 0u64
+            assert nonclient_flags(st, hwnd) == 0u32
+            assert t_call_ord(mut st, 34u16, t_args0()) == 1u64
+            assert nonclient_flags(st, hwnd) == 0x03u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Buffered paint and linear fade animation
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext buffered paint and linear fade animation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_dib_va: buf + 0x10000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockUxHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer destroy_with_host(mut st)
+            let hwnd = 0x1400u64
+            let dc = 0x1410u64
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                mk_add_win(mut s, hwnd, 0u64)
+                mk_add_dc(mut s, dc, 0x1414u64)
+            }
+            assert t_call(mut st, "BufferedPaintInit", t_args0()) == 0u64
+            // Odd-byte unaligned RECT + BP_PAINTPARAMS (cbSize=32, BPPF_ERASE=2)
+            let r_va = buf + 1u64
+            t_wr_rect(r_va, 0i32, 0i32, 4i32, 4i32)
+            let pp_va = buf + 32u64
+            t_wr_u32(pp_va, 24u32)
+            t_wr_u32(pp_va + 4u64, 0u32)
+            let out_dc_va = buf + 80u64
+            let hbp = t_call(mut st, "BeginBufferedPaint", t_args_stk(dc, r_va, 2u64, pp_va, buf + 128u64, [out_dc_va]))
+            assert hbp != 0u64
+            assert t_call(mut st, "GetBufferedPaintDC", t_args1(hbp)) == t_rd_u64(out_dc_va)
+            assert t_call(mut st, "GetBufferedPaintTargetDC", t_args1(hbp)) == dc
+            let tr_va = buf + 160u64
+            assert t_call(mut st, "GetBufferedPaintTargetRect", t_args2(hbp, tr_va)) == 0u64
+            assert t_rd_rect(tr_va) == Rect.new(0i32, 0i32, 4i32, 4i32)
+            let bits_va = buf + 192u64
+            let row_va = buf + 200u64
+            assert t_call(mut st, "GetBufferedPaintBits", t_args3(hbp, bits_va, row_va)) == 0u64
+            assert t_rd_u32(row_va) == 4u32
+            // Sentinel preservation on invalid handle
+            t_wr_u64(bits_va, 0xCAFEu64)
+            assert t_call(mut st, "GetBufferedPaintBits", t_args3(0x9999u64, bits_va, row_va)) != 0u64
+            assert t_rd_u64(bits_va) == 0xCAFEu64
+            assert t_call(mut st, "BufferedPaintClear", t_args2(hbp, 0u64)) == 0u64
+            assert t_call(mut st, "BufferedPaintSetAlpha", t_args3(hbp, 0u64, 0x80u64)) == 0u64
+            assert t_call(mut st, "EndBufferedPaint", t_args2(hbp, 1u64)) == 0u64
+
+            // Linear fade animation (BP_ANIMATIONPARAMS: cbSize=16, flags=0, style=1, dur=200)
+            let ap_va = buf + 256u64
+            t_wr_u32(ap_va, 16u32)
+            t_wr_u32(ap_va + 8u64, 1u32)
+            t_wr_u32(ap_va + 12u64, 200u32)
+            let fdc_va = buf + 280u64
+            let tdc_va = buf + 288u64
+            let hanim = t_call(mut st, "BeginBufferedAnimation", t_args_stk(hwnd, dc, r_va, 2u64, buf + 320u64, [0u64, ap_va, fdc_va, tdc_va]))
+            assert hanim != 0u64 && t_rd_u64(fdc_va) != 0u64 && t_rd_u64(tdc_va) != 0u64
+            assert t_call(mut st, "EndBufferedAnimation", t_args2(hanim, 1u64)) == 0u64
+            std.sync.Shared.with_mutex(mock) { mut s => s.tick = 1100u64 }
+            assert t_call(mut st, "BufferedPaintRenderAnimation", t_args2(hwnd, dc)) == 1u64
+            assert dispatch_va_with_host(mut st, ANIMATION_TIMER_PROC_VA, t_args0()) == .Some(0u64)
+            assert t_call(mut st, "BufferedPaintStopAllAnimations", t_args1(hwnd)) == 0u64
+            assert t_call(mut st, "BufferedPaintUnInit", t_args0()) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Synthetic v3 .msstyles: files, properties, stream, bitmap, draw, INI
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext msstyles files properties stream bitmap and drawing" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let ini = "[SysMetrics]\r\nCaptionBarHeight=28\r\nBtnFace=240 240 240\r\nFlatMenus=true\r\nCaptionFont=Segoe UI, 10\r\n"
+        let ini_full = "${ini}[Button]\r\nBgType=BorderFill\r\nFillColor=10 20 30\r\nBorderColor=40 50 60\r\nBorderSize=2\r\nContentMargins=4, 5, 6, 7\r\nTextColor=1 2 3\r\nAutoSize=true\r\nAlphaLevel=200\r\nDefaultPaneSize=0, 0, 50, 20\r\nTextShadowOffset=3, 4\r\nAlias=Btn\r\nImageFile=BMP1\r\nStream=ST1\r\nAtlasImage=ST1\r\nTransitionDurations=2, 10, 20, 30, 40\r\nBodyFont=Segoe UI, 9\r\n[Button.PushButton]\r\nFillColor=100 110 120\r\n[Window]\r\nBgType=BorderFill\r\nFillColor=200 200 200\r\n"
+        let dib = t_make_dib32(2i32, 2i32, [0xFFFF_0000u32, 0xFF00_FF00u32, 0xFF00_00FFu32, 0x80FF_FFFFu32])
+        let stream_bytes: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let pe = t_build_msstyles("NormalColor", "NormalSize", ini_full, stream_bytes, dib.view_of())
+        let mock = std.sync.Shared.new_mutex(MockState {
+            next_dib_va: buf + 0x10000u64
+            mod_live: true
+            mod_stream: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockUxHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer destroy_with_host(mut st)
+            let hwnd = 0x1500u64
+            let parent = 0x1504u64
+            let dc = 0x1510u64
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.files.insert(to_ascii_upper(MOCK_THEME_PATH), move pe)
+                s.files.insert(to_ascii_upper(MOCK_INI_PATH), std.bytes.of_str("[Button]\r\nFillColor=1 2 3\r\n"))
+                s.files.insert(to_ascii_upper(MOCK_BAD_INI_PATH), std.bytes.of_str("[Button]\r\nBogusProp=1\r\n"))
+                s.dirs.insert(to_ascii_upper(MOCK_THEME_DIR), [DirEntryInfo { name: "Aero", is_dir: true }])
+                s.dirs.insert(to_ascii_upper("${MOCK_THEME_DIR}\\Aero"), [DirEntryInfo { name: "aero.msstyles", is_dir: false }])
+                mk_add_win(mut s, hwnd, 0u64)
+                mk_add_win(mut s, parent, 0u64)
+                s.win_parents.insert(hwnd, parent)
+                s.win_rects.insert(hwnd, Rect.new(0i32, 0i32, 40i32, 20i32))
+                mk_add_dc(mut s, dc, 0x1514u64)
+            }
+            let p_va = buf + 0x100u64
+            let c_va = buf + 0x300u64
+            let s_va = buf + 0x400u64
+            let hf_va = buf + 0x500u64
+            t_wr_wide_z(p_va, MOCK_THEME_PATH)
+            t_wr_wide_z(c_va, "NormalColor")
+            t_wr_wide_z(s_va, "NormalSize")
+            assert t_call_ord(mut st, 29u16, t_args1(p_va)) == 0u64
+            assert t_call_ord(mut st, 7u16, t_args_stk(p_va, buf + 0x600u64, 64u64, buf + 0x700u64, buf + 0x800u64, [64u64])) == 0u64
+            assert t_rd_wide_z(buf + 0x600u64) == "NormalColor"
+            assert t_rd_wide_z(buf + 0x700u64) == "NormalSize"
+            assert t_call_ord(mut st, 9u16, t_args4(p_va, 0u64, 0u64, buf + 0x900u64)) == 0u64
+            assert t_call_ord(mut st, 10u16, t_args4(p_va, 0u64, 0u64, buf + 0x1200u64)) == 0u64
+            t_wr_wide_z(buf + 0x1B00u64, MOCK_THEME_DIR)
+            assert t_call_ord(mut st, 8u16, t_args3(buf + 0x1B00u64, MOCK_CB_ENUM, 0u64)) == 0u64
+            assert t_call_ord(mut st, 2u16, t_args_stk(p_va, c_va, s_va, hf_va, buf + 0x800u64, [0u64])) == 0u64
+            let hfile = t_rd_u64(hf_va)
+            assert hfile != 0u64
+            assert t_call_ord(mut st, 4u16, t_args3(hfile, 0u64, 0u64)) == 0u64
+            assert is_theme_active(mut st) == 1i32 && is_app_themed(mut st) == 1i32
+            assert t_call(mut st, "GetCurrentThemeName", t_args_stk(buf + 0x2000u64, 260u64, buf + 0x2400u64, 64u64, buf + 0x800u64, [buf + 0x2600u64, 64u64])) == 0u64
+            assert t_rd_wide_z(buf + 0x2400u64) == "NormalColor"
+            t_wr_wide_z(buf + 0x2800u64, MOCK_DUMP_PATH)
+            assert t_call_ord(mut st, 15u16, t_args4(hfile, buf + 0x2800u64, 1u64, 1u64)) == 0u64
+            assert t_call_ord(mut st, 14u16, t_args2(p_va, 1u64)) == 0u64
+            t_wr_wide_z(buf + 0x2900u64, "Button")
+            let ht = t_call_ord(mut st, 16u16, t_args4(hfile, hwnd, buf + 0x2900u64, 0u64))
+            assert ht != 0u64
+            assert open_theme_file_from_data(mut st, ht, buf + 0x508u64) == S_OK
+            assert t_call_ord(mut st, 3u16, t_args1(t_rd_u64(buf + 0x508u64))) == 0u64
+            assert t_call(mut st, "IsThemePartDefined", t_args3(ht, 1u64, 0u64)) == 1u64
+            // Properties
+            let out_va = buf + 0x3000u64
+            assert t_call(mut st, "GetThemeColor", t_args_stk(ht, 1u64, 0u64, 3802u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_rd_u32(out_va) == (100u32 | (110u32 << 8u32) | (120u32 << 16u32))
+            assert t_call(mut st, "GetThemeBool", t_args_stk(ht, 0u64, 0u64, 2202u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_rd_u32(out_va) == 1u32
+            assert t_call(mut st, "GetThemeInt", t_args_stk(ht, 0u64, 0u64, 2402u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_rd_u32(out_va) == 200u32
+            assert t_call(mut st, "GetThemeEnumValue", t_args_stk(ht, 0u64, 0u64, 4001u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_call(mut st, "GetThemeMargins", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [3602u64, 0u64, out_va])) == 0u64
+            assert t_rd_u32(out_va) == 4u32 && t_rd_u32(out_va + 4u64) == 5u32
+            assert t_call(mut st, "GetThemeRect", t_args_stk(ht, 0u64, 0u64, 5002u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_call(mut st, "GetThemePosition", t_args_stk(ht, 0u64, 0u64, 3402u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_call(mut st, "GetThemePropertyOrigin", t_args_stk(ht, 1u64, 0u64, 3802u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_call(mut st, "GetThemeIntList", t_args_stk(ht, 0u64, 0u64, 6000u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_call(mut st, "GetThemeFont", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [809u64, out_va])) == 0u64
+            assert t_call(mut st, "GetThemeString", t_args_stk(ht, 0u64, 0u64, 1404u64, buf + 0x800u64, [out_va, 32u64])) == 0u64
+            assert t_rd_wide_z(out_va) == "Btn"
+            assert t_call(mut st, "GetThemeSysSize", t_args2(ht, 31u64)) == 28u64
+            assert t_call_ord(mut st, 18u16, t_args2(ht, 31u64)) == 28u64
+            assert t_call_ord(mut st, 18u16, t_args2(ht, 2u64)) == 12u64
+            assert t_call_ord(mut st, 19u16, t_args3(ht, 801u64, out_va)) == 0u64
+            assert t_call_ord(mut st, 19u16, t_args3(ht, 806u64, out_va)) == 0u64
+            assert t_call(mut st, "GetThemeSysBool", t_args2(ht, 1001u64)) == 1u64
+            assert t_call(mut st, "GetThemeSysColor", t_args2(ht, 15u64)) == (240u64 | (240u64 << 8u64) | (240u64 << 16u64))
+            assert t_call(mut st, "GetThemeSysColorBrush", t_args2(ht, 15u64)) != 0u64
+            assert t_call(mut st, "GetThemeSysFont", t_args3(ht, 801u64, out_va)) == 0u64
+            let rc_va = buf + 0x3400u64
+            t_wr_rect(rc_va, 0i32, 0i32, 40i32, 20i32)
+            assert t_call(mut st, "GetThemeBackgroundRegion", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [rc_va, out_va])) == 0u64
+            assert t_call(mut st, "GetThemeMetric", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [2403u64, out_va])) == 0u64
+            assert t_call(mut st, "GetThemeFilename", t_args_stk(ht, 0u64, 0u64, 3001u64, buf + 0x800u64, [out_va, 64u64])) == 0u64
+            assert t_call(mut st, "GetThemeTransitionDuration", t_args_stk(ht, 0u64, 1u64, 2u64, buf + 0x800u64, [6000u64, out_va])) == 0u64
+            assert t_rd_u32(out_va) == 20u32
+            // GetThemeStream (Stream + DiskStream) & GetThemeBitmap (GBF_DIRECT)
+            assert t_call(mut st, "GetThemeStream", t_args_stk(ht, 0u64, 0u64, 214u64, buf + 0x800u64, [out_va, out_va + 8u64, 0u64])) == 0u64
+            assert t_rd_u32(out_va + 8u64) == 4u32
+            assert t_call(mut st, "GetThemeStream", t_args_stk(ht, 0u64, 0u64, 8000u64, buf + 0x800u64, [out_va, out_va + 8u64, 0x1000_0000u64])) == 0u64
+            assert t_call(mut st, "GetThemeBitmap", t_args_stk(ht, 0u64, 0u64, 2u64, buf + 0x800u64, [1u64, out_va])) == 0u64
+            assert t_rd_u64(out_va) != 0u64
+            assert t_call(mut st, "GetThemeBitmap", t_args_stk(ht, 0u64, 0u64, 2u64, buf + 0x800u64, [2u64, out_va + 8u64])) == 0u64
+            assert t_rd_u64(out_va + 8u64) != 0u64 && t_rd_u64(out_va + 8u64) != t_rd_u64(out_va)
+            // Drawing, hit-testing, text, icon, parent bg, #49, #13
+            assert t_call(mut st, "DrawThemeBackground", t_args_stk(ht, dc, 1u64, 0u64, buf + 0x800u64, [rc_va, 0u64])) == 0u64
+            assert t_call_ord(mut st, 47u16, t_args_stk(ht, dc, 1u64, 0u64, buf + 0x800u64, [rc_va, 0u64])) == 0u64
+            assert t_call(mut st, "GetThemeBackgroundContentRect", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [rc_va, out_va])) == 0u64
+            assert t_call(mut st, "GetThemeBackgroundExtent", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [rc_va, out_va])) == 0u64
+            assert t_call(mut st, "GetThemePartSize", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [0u64, 0u64, out_va])) == 0u64
+            assert t_call(mut st, "DrawThemeEdge", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [rc_va, 5u64, 15u64, out_va])) == 0u64
+            let pt_packed: u64 = 10u64 | (10u64 << 32u64)
+            assert t_call(mut st, "HitTestThemeBackground", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [0u64, rc_va, 0u64, pt_packed, out_va])) == 0u64
+            t_wr_wide_z(buf + 0x3500u64, "Hi")
+            assert t_call(mut st, "DrawThemeText", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [buf + 0x3500u64, 2u64, 0u64, 0u64, rc_va])) == 0u64
+            assert t_call(mut st, "DrawThemeTextEx", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [buf + 0x3500u64, 2u64, 0u64, rc_va, 0u64])) == 0u64
+            assert t_call(mut st, "GetThemeTextExtent", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [buf + 0x3500u64, 2u64, 0u64, 0u64, out_va])) == 0u64
+            assert t_call(mut st, "GetThemeTextMetrics", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [out_va])) == 0u64
+            assert t_call(mut st, "DrawThemeIcon", t_args_stk(ht, dc, 0u64, 0u64, buf + 0x800u64, [rc_va, 0x8888u64, 0u64])) == 0u64
+            assert t_call(mut st, "DrawThemeParentBackground", t_args3(hwnd, dc, rc_va)) == 0u64
+            let nc_ht = t_call_ord(mut st, 49u16, t_args2(hwnd, buf + 0x2900u64))
+            if nc_ht != 0u64 { assert close_theme_data(mut st, nc_ht) == S_OK }
+            assert t_call_ord(mut st, 13u16, t_args_stk(dc, 0u64, rc_va, p_va, buf + 0x800u64, [c_va, s_va, 0u64, 0u64])) == i32_to_rax(E_INVALIDARG)
+            assert t_call_ord(mut st, 13u16, t_args_stk(dc, 7u64, rc_va, p_va, buf + 0x800u64, [c_va, s_va, 0u64, 0u64])) == 0u64
+            assert close_theme_data(mut st, ht) == S_OK
+            assert t_call_ord(mut st, 3u16, t_args1(hfile)) == 0u64
+            assert t_call(mut st, "EnableTheming", t_args1(0u64)) == 0u64
+            // #11 ParseThemeIniFile & #48 GetThemeParseErrorInfo
+            let rsv = buf + 0x4000u64
+            t_wr_wide_z(rsv, "")
+            t_wr_wide_z(buf + 0x4010u64, MOCK_INI_PATH)
+            assert t_call_ord(mut st, 11u16, t_args4(buf + 0x4010u64, rsv, MOCK_CB_INI, 0u64)) == 0u64
+            let pei = buf + 0x5000u64
+            t_wr_u32(pei, 2092u32)
+            assert t_call_ord(mut st, 48u16, t_args1(pei)) == i32_to_rax(HR_NO_DIAGNOSTIC)
+            t_wr_wide_z(buf + 0x4010u64, MOCK_BAD_INI_PATH)
+            assert t_call_ord(mut st, 11u16, t_args4(buf + 0x4010u64, rsv, MOCK_CB_INI, 0u64)) == i32_to_rax(HR_UNKNOWN_PROPERTY)
+            assert t_call_ord(mut st, 48u16, t_args1(pei)) == 0u64
+            assert t_rd_u32(pei + 2088u64) == 2u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. theme71 (#18, #19, #31, #32, #36, #63) and retail #60
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext theme71 historical ordinals and retail object themes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockUxHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer destroy_with_host(mut st)
+            let dc = 0x1600u64
+            let hbm = 0x1604u64
+            let sec_va = buf + 0x100u64
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                mk_add_dc(mut s, dc, hbm)
+                s.bmp_meta.insert(hbm, BitmapMeta { width: 1i32, height: 1i32, stride: 4u64, byte_len: 4u64, bits_va: 0u64, bpp: 32u16, top_down: true, is_dib: true })
+                s.bmp_pixels.insert(hbm, [0x80FF_8040u32])
+                s.sections.insert(0x5555u64, (sec_va, 64u64, 0x04u32))
+                mk_set_reg_sz(mut s, HKEY_LOCAL_MACHINE, THEME_MANAGER_KEY, "LMVersion", "2")
+                mk_set_reg_sz(mut s, HKEY_LOCAL_MACHINE, THEME_MANAGER_KEY, "LMOverRide", "1")
+                mk_set_reg_sz(mut s, HKEY_LOCAL_MACHINE, THEME_MANAGER_KEY, "DllName", MOCK_THEME_PATH)
+                mk_set_reg_sz(mut s, HKEY_LOCAL_MACHINE, THEME_MANAGER_KEY, "LoadedBefore", "0")
+            }
+            // #32 InitUserRegistry & #31/#36 InitUserTheme
+            assert t_call_ord(mut st, 32u16, t_args0()) == 0u64
+            std.sync.Shared.with_mutex(mock) { s =>
+                let k = "${mk_reg_path(HKEY_CURRENT_USER, THEME_MANAGER_KEY)}|DLLNAME"
+                if s.reg_vals.get_view(k) is .Some(pair) {
+                    assert pair.0 == REG_EXPAND_SZ
+                } else { assert false }
+            }
+            assert t_call_ord(mut st, 31u16, t_args1(1u64)) == 0u64
+            assert t_call_ord(mut st, 36u16, t_args0()) == 0u64
+            // #63 MarkSection (BEGINTHM + 0x10006 + remove_flags=4)
+            let sig: [u8; 8] = [66u8, 69u8, 71u8, 73u8, 78u8, 84u8, 72u8, 77u8]
+            port_guest_mem.GuestMemSys.write_from(sec_va, sig, 8u64)
+            t_wr_u32(sec_va + 8u64, 0x0001_0006u32)
+            t_wr_u32(sec_va + 12u64, 0x0Cu32)
+            let _ = t_call_ord(mut st, 63u16, t_args3(0x5555u64, 0u64, 4u64))
+            assert t_rd_u32(sec_va + 12u64) == 0x08u32
+            // #18/#19 reject null/bogus
+            assert t_call_ord(mut st, 18u16, t_args2(0u64, 31u64)) == 0u64
+            assert get_last_error() == E_HANDLE.cast_unsigned()
+            assert t_call_ord(mut st, 19u16, t_args3(0u64, 801u64, buf + 0x200u64)) == i32_to_rax(E_HANDLE)
+
+            // #60 CreateThemeDataFromObjects: null/null -> E_POINTER, bg_type > 1 -> LastError 0
+            assert t_call_ord(mut st, 60u16, t_args3(0u64, 0u64, 0u64)) == 0u64
+            assert get_last_error() == E_POINTER.cast_unsigned()
+            let bad_obj = buf + 0x300u64
+            t_wr_u32(bad_obj, 5u32)
+            assert t_call_ord(mut st, 60u16, t_args3(bad_obj, 0u64, 0u64)) == 0u64
+            assert get_last_error() == 0u32
+            // CBorderFill + CTextDraw
+            let bf = buf + 0x400u64
+            t_wr_u32(bf, 1u32)
+            t_wr_u32(bf + 0x0Cu64, 0u32)
+            t_wr_u32(bf + 0x14u64, 2u32)
+            t_wr_u32(bf + 0x20u64, 0u32)
+            t_wr_u32(bf + 0x2Cu64, 3u32)
+            let td = buf + 0x500u64
+            t_wr_u32(td + 0x04u64, 0x0011_2233u32)
+            let hobj = t_call_ord(mut st, 60u16, t_args3(bf, td, 0u64))
+            assert hobj != 0u64
+            // #18/#19 must reject #60 object-backed handles
+            assert t_call_ord(mut st, 18u16, t_args2(hobj, 31u64)) == 0u64
+            assert get_last_error() == E_HANDLE.cast_unsigned()
+            let rc_va = buf + 0x600u64
+            let out_va = buf + 0x620u64
+            t_wr_rect(rc_va, 10i32, 10i32, 50i32, 30i32)
+            assert t_call(mut st, "GetThemeBackgroundContentRect", t_args_stk(hobj, dc, 0u64, 0u64, buf + 0x700u64, [rc_va, out_va])) == 0u64
+            assert t_rd_rect(out_va).left == 13i32
+            assert t_call(mut st, "DrawThemeBackground", t_args_stk(hobj, dc, 0u64, 0u64, buf + 0x700u64, [rc_va, 0u64])) == 0u64
+            assert t_call(mut st, "GetThemePartSize", t_args_stk(hobj, dc, 0u64, 0u64, buf + 0x700u64, [0u64, 0u64, out_va])) == 0u64
+            assert t_rd_u32(out_va) == 4u32
+            t_wr_wide_z(buf + 0x800u64, "OK")
+            let dtt = buf + 0x820u64
+            t_wr_u32(dtt, 72u32)
+            t_wr_u32(dtt + 4u64, 0x0201u32)
+            t_wr_u32(dtt + 8u64, 0x0044_5566u32)
+            assert t_call(mut st, "DrawThemeTextEx", t_args_stk(hobj, dc, 0u64, 0u64, buf + 0x700u64, [buf + 0x800u64, 2u64, 0u64, rc_va, dtt])) == 0u64
+            assert close_theme_data(mut st, hobj) == S_OK
+            assert close_theme_data(mut st, hobj) == E_HANDLE
+            // CImageFile exact alpha premultiply rounding
+            let img = buf + 0x900u64
+            t_wr_u32(img, 0u32)
+            t_wr_u64(img + 0x08u64, hbm)
+            t_wr_u32(img + 0x28u64, 1u32)
+            let himg = t_call_ord(mut st, 60u16, t_args3(img, 0u64, 0u64))
+            assert himg != 0u64
+            std.sync.Shared.with_mutex(mock) { s =>
+                let px = match s.bmp_pixels.get_view(hbm) { .Some(v) => v[0], .None => 0u32 }
+                // a=0x80: 0xFF->0x80, 0x80->0x40, 0x40->0x20
+                assert px == 0x8080_4020u32
+            }
+            assert t_call(mut st, "IsThemeBackgroundPartiallyTransparent", t_args3(himg, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, "DrawThemeBackground", t_args_stk(himg, dc, 0u64, 0u64, buf + 0x700u64, [rc_va, 0u64])) == 0u64
+            assert close_theme_data(mut st, himg) == S_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. comctl32 compat: TrackMouseEvent, TaskDialogIndirect, window subclassing
+// ---------------------------------------------------------------------------
+
+test "uxtheme ext comctl compat track mouse task dialog and subclass" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockUxHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer destroy_with_host(mut st)
+            let hwnd = 0x1800u64
+            std.sync.Shared.with_mutex(mock) { mut s => mk_add_win(mut s, hwnd, MOCK_ORIG_WNDPROC) }
+            // InitCommonControlsEx
+            assert t_call(mut st, "InitCommonControlsEx", t_args1(0u64)) == 0u64
+            t_wr_u32(buf, 8u32)
+            assert t_call(mut st, "InitCommonControlsEx", t_args1(buf)) == 1u64
+            // _TrackMouseEvent
+            let tme = buf + 0x40u64
+            t_wr_u32(tme, 24u32)
+            t_wr_u32(tme + 4u64, 3u32) // TME_HOVER | TME_LEAVE
+            t_wr_u64(tme + 8u64, hwnd)
+            t_wr_u32(tme + 16u64, 0xFFFF_FFFFu32)
+            assert t_call(mut st, "_TrackMouseEvent", t_args1(tme)) == 1u64
+            t_wr_u32(tme + 4u64, 0x4000_0000u32)
+            t_wr_u64(tme + 8u64, 0u64)
+            assert t_call(mut st, "_TrackMouseEvent", t_args1(tme)) == 1u64
+            assert t_rd_u32(tme + 4u64) == 3u32 && t_rd_u64(tme + 8u64) == hwnd && t_rd_u32(tme + 16u64) == 400u32
+            t_wr_u32(tme + 4u64, 0x8000_0003u32)
+            assert t_call(mut st, "_TrackMouseEvent", t_args1(tme)) == 1u64
+
+            // TaskDialogIndirect: headless single OK succeeds; headless multi-button fails closed
+            let cfg = buf + 0x100u64
+            let b_out = buf + 0x200u64
+            let r_out = buf + 0x204u64
+            let v_out = buf + 0x208u64
+            t_wr_u32(cfg, 160u32)
+            t_wr_u32(cfg + 24u64, 1u32) // OK only
+            assert t_call(mut st, "TaskDialogIndirect", t_args4(cfg, b_out, r_out, v_out)) == 0u64
+            assert t_rd_u32(b_out) == 1u32
+            t_wr_u32(cfg + 24u64, 9u32) // OK | CANCEL
+            assert t_call(mut st, "TaskDialogIndirect", t_args4(cfg, b_out, r_out, v_out)) == i32_to_rax(HR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            // Interactive with hyperlinks + callback + progress + radio + verification
+            t_wr_wide_z(buf + 0x300u64, "See <A HREF=\"https://example.invalid\">docs</A>")
+            t_wr_u32(cfg + 20u64, 0x0201u32) // TDF_ENABLE_HYPERLINKS | TDF_SHOW_PROGRESS_BAR
+            t_wr_u64(cfg + 52u64, buf + 0x300u64)
+            t_wr_u64(cfg + 140u64, MOCK_CB_TD)
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.td_outcome = TaskDialogOutcome.Completed { button_index: 1u64, has_radio: false, radio_index: 0u64, verified: false }
+            }
+            assert t_call(mut st, "TaskDialogIndirect", t_args4(cfg, b_out, r_out, v_out)) == 0u64
+            assert t_rd_u32(b_out) == 2u32
+            assert std.sync.Shared.with_mutex(mock) { s => s.td_last_links } == 1u64
+            // Direct TDM_* message smoke on synthetic TaskDialog wndproc
+            assert dispatch_va_with_host(mut st, TASK_DIALOG_WNDPROC_VA, t_args4(0xFFFFu64, (WM_USER + 106u32).to_u64(), 50u64, 0u64)) == .Some(0u64)
+
+            // Window subclassing: Set / Get / in-place update / LIFO dispatch / Remove / restore
+            assert t_call(mut st, "SetWindowSubclass", t_args4(hwnd, MOCK_CB_SC1, 1u64, 0xAAu64)) == 1u64
+            assert t_call(mut st, "SetWindowSubclass", t_args4(hwnd, MOCK_CB_SC1, 1u64, 0xBBu64)) == 1u64
+            let ref_out = buf + 0x400u64
+            assert t_call(mut st, "GetWindowSubclass", t_args4(hwnd, MOCK_CB_SC1, 1u64, ref_out)) == 1u64
+            assert t_rd_u64(ref_out) == 0xBBu64
+            assert t_call(mut st, "SetWindowSubclass", t_args4(hwnd, MOCK_CB_SC2, 2u64, 0xCCu64)) == 1u64
+            assert dispatch_va_with_host(mut st, MASTER_SUBCLASS_WNDPROC_VA, t_args4(hwnd, 0x000Fu64, 0u64, 0u64)) == .Some(0x2222u64)
+            assert t_call(mut st, "RemoveWindowSubclass", t_args3(hwnd, MOCK_CB_SC2, 2u64)) == 1u64
+            assert t_call(mut st, "RemoveWindowSubclass", t_args3(hwnd, MOCK_CB_SC1, 1u64)) == 1u64
+            assert (std.sync.Shared.with_mutex(mock) { s => s.windows.lookup(hwnd).map { move m => m.wndproc } }) == .Some(MOCK_ORIG_WNDPROC)
+            forget_window(mut st, hwnd)
+        }
+    }
+}

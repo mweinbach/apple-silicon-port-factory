@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme/theme71.rs (Wine 12.0-rc2
+// dlls/uxtheme/uxtheme.spec ordinal-only exports #18, #19, #31, #32, #36, #63).
+// Copyright (C) 2003-2004 Kevin Koltzau and the Wine project authors.
+
+/// Historical retail Windows `uxtheme.dll` ordinal-only (`-noname`) helpers:
+/// `#18` `GetThemeSysSize96`, `#19` `GetThemeSysFont96`, `#31` `InitUserTheme`,
+/// `#32` `InitUserRegistry`, `#36` `RefreshThemeForTS`, and `#63` `MarkSection`.
+namespace win32_uxtheme_ext
+
+priv const T71_SM_REMOTESESSION: i32 = 0x1000i32
+priv const T71_THEMEDATA_VERSION: u32 = 0x0001_0006u32
+priv const T71_SECTION_HASSTOCKOBJECTS: u32 = 0x0004u32
+
+priv fn t71_is_visual_theme(st: UxthemeExtState, theme: u64) -> bool {
+    if theme == 0u64 { return false }
+    match st.classes.get_view(theme) {
+        .Some(cls) => st.styles.contains(cls.style_id)
+        .None => false
+    }
+}
+
+priv fn t71_theme_size_metric(id: i32) -> Option<i32> {
+    match id {
+        2i32 => .Some(1202i32)
+        3i32 => .Some(1203i32)
+        30i32 => .Some(1204i32)
+        31i32 => .Some(1205i32)
+        32i32 => .Some(1201i32)
+        33i32 => .Some(1201i32)
+        52i32 => .Some(1206i32)
+        53i32 => .Some(1207i32)
+        54i32 => .Some(1208i32)
+        55i32 => .Some(1209i32)
+        _ => .None
+    }
+}
+
+/// Ordinal `#18` (`-noname`): `int WINAPI GetThemeSysSize96(HTHEME, int)`.
+pub fn get_theme_sys_size_96(
+    st: UxthemeExtState,
+    theme: u64,
+    id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    set_last_error(0u32)
+    if !t71_is_visual_theme(st, theme) {
+        set_last_error(E_HANDLE.cast_unsigned())
+        return 0i32
+    }
+    let .Some(metric) = t71_theme_size_metric(id) else {
+        set_last_error(E_INVALIDARG.cast_unsigned())
+        return 0i32
+    }
+    if system_metric_number(st, theme, metric) is .Some(v) {
+        return v
+    }
+    let val = UxthemeExtHost.get_system_metrics_for_dpi(id, 96u32)
+    set_last_error(0u32)
+    val
+}
+
+/// Ordinal `#19` (`-noname`): `HRESULT WINAPI GetThemeSysFont96(HTHEME, int, LOGFONTW *)`.
+pub fn get_theme_sys_font_96(
+    st: UxthemeExtState,
+    theme: u64,
+    id: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !t71_is_visual_theme(st, theme) {
+        return E_HANDLE
+    }
+    if out_va == 0u64 || !is_accessible(out_va, LOGFONTW_BYTES, true) {
+        return E_POINTER
+    }
+    if id < 801i32 || id > 806i32 {
+        return E_INVALIDARG
+    }
+    if system_metric_font(st, theme, id, true) is .Some(font) {
+        if font.len() < LOGFONTW_BYTES { return E_FAIL }
+        let .Some(part) = slice_copy(font.view_of(), 0u64, LOGFONTW_BYTES) else { return E_FAIL }
+        return if guest_out_bytes(out_va, part.view_of()) { S_OK } else { E_POINTER }
+    }
+    if id == 806i32 {
+        match UxthemeExtHost.spi_get_icon_title_font(96u32) {
+            .Some(font) => {
+                if font.len() < LOGFONTW_BYTES { return E_FAIL }
+                let .Some(part) = slice_copy(font.view_of(), 0u64, LOGFONTW_BYTES) else { return E_FAIL }
+                return if guest_out_bytes(out_va, part.view_of()) { S_OK } else { E_POINTER }
+            }
+            .None => return theme_error()
+        }
+    }
+    let offset: u64 = match id {
+        801i32 => 24u64
+        802i32 => 124u64
+        803i32 => 224u64
+        804i32 => 316u64
+        805i32 => 408u64
+        _ => return E_INVALIDARG
+    }
+    let .Some(ncm) = UxthemeExtHost.spi_get_nonclient_metrics(96u32) else {
+        return theme_error()
+    }
+    let .Some(part) = slice_copy(ncm.view_of(), offset, LOGFONTW_BYTES) else {
+        return E_FAIL
+    }
+    if guest_out_bytes(out_va, part.view_of()) { S_OK } else { E_POINTER }
+}
+
+priv fn t71_parse_registry_int_str(s: str) -> i32 {
+    let n = s.len()
+    let i = 0u64
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    let negative = false
+    if i < n {
+        let b = s.byte(i)
+        if b == 0x2Du8 {
+            negative = true
+            i += 1u64
+        } else if b == 0x2Bu8 {
+            i += 1u64
+        }
+    }
+    let acc: i64 = 0i64
+    let cap: i64 = 0x7FFF_FFFF_FFFF_FFFFi64 / 10i64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { break }
+        let d = (b - 0x30u8).to_i64()
+        if acc > cap {
+            acc = 0x7FFF_FFFF_FFFF_FFFFi64
+        } else {
+            acc = acc * 10i64 + d
+        }
+        i += 1u64
+    }
+    let signed = if negative { -acc } else { acc }
+    if signed < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else if signed > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        signed.to_i32()
+    }
+}
+
+priv fn t71_reg_read_int(key: u64, name: str) -> Option<i32> needs { UxthemeExtHost } {
+    match UxthemeExtHost.reg_query_value(key, name) {
+        .Ok { reg_type, data } => {
+            if reg_type == REG_DWORD {
+                slice_i32_le(data.view_of(), 0u64)
+            } else if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+                .Some(t71_parse_registry_int_str(decode_wide_z_lossy(data.view_of())))
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+        .Unavailable => .None
+    }
+}
+
+priv fn t71_reg_read_string(key: u64, name: str) -> Option<str> needs { UxthemeExtHost } {
+    match UxthemeExtHost.reg_query_value(key, name) {
+        .Ok { reg_type, data } => {
+            if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+                .Some(decode_wide_z_lossy(data.view_of()))
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+        .Unavailable => .None
+    }
+}
+
+priv fn t71_reg_write_string(key: u64, name: str, reg_type: u32, value: str) -> i32 needs { UxthemeExtHost } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(value)
+    let rc = UxthemeExtHost.reg_set_value(key, name, reg_type, raw.view_of())
+    if rc == ERROR_SUCCESS { S_OK } else { win32_hr(rc) }
+}
+
+priv fn t71_reg_write_int(key: u64, name: str, value: i32) -> i32 needs { UxthemeExtHost } {
+    t71_reg_write_string(key, name, REG_SZ, "${value}")
+}
+
+/// Ordinal `#32` (`-noname`): `HRESULT WINAPI InitUserRegistry(void)`.
+pub fn init_user_registry() -> i32 needs { UxthemeExtHost } {
+    let hklm = match UxthemeExtHost.reg_open_key(HKEY_LOCAL_MACHINE, THEME_MANAGER_KEY, KEY_READ_WRITE) {
+        .Ok(k) => k
+        .Err(_) => return S_OK
+        .Unavailable => return win32_hr(ERROR_NOT_SUPPORTED)
+    }
+    let hkcu = match UxthemeExtHost.reg_create_key(HKEY_CURRENT_USER, THEME_MANAGER_KEY, KEY_READ_WRITE) {
+        .Ok(k) => k
+        .Err(rc) => {
+            UxthemeExtHost.reg_close_key(hklm)
+            return win32_hr(rc)
+        }
+        .Unavailable => {
+            UxthemeExtHost.reg_close_key(hklm)
+            return win32_hr(ERROR_NOT_SUPPORTED)
+        }
+    }
+    let hr = S_OK
+    if t71_reg_read_int(hklm, "LMVersion") is .Some(lm_ver) {
+        let cu_ver = t71_reg_read_int(hkcu, "LMVersion") ?? 0i32
+        if lm_ver != cu_ver {
+            hr = t71_reg_write_int(hkcu, "LMVersion", lm_ver)
+            let lm_override = if hr >= 0i32 {
+                t71_reg_read_int(hklm, "LMOverRide") ?? 0i32
+            } else {
+                0i32
+            }
+            let cu_dll_empty = match t71_reg_read_string(hkcu, "DllName") {
+                .Some(s) => s.is_empty()
+                .None => true
+            }
+            if lm_override != 0i32 || cu_dll_empty {
+                let vals = UxthemeExtHost.reg_enum_string_values(hklm)
+                for i in 0u64..vals.len() {
+                    let item = vals[i].clone()
+                    if eq_ignore_ascii_case(item.name, "LMOverRide") {
+                        continue
+                    }
+                    let ty = if eq_ignore_ascii_case(item.name, "DllName") { REG_EXPAND_SZ } else { REG_SZ }
+                    hr = t71_reg_write_string(hkcu, item.name, ty, item.value)
+                    if hr < 0i32 { break }
+                }
+                let _ = UxthemeExtHost.reg_delete_value(hkcu, "ColorName")
+                let _ = UxthemeExtHost.reg_delete_value(hkcu, "SizeName")
+            }
+        }
+    }
+    if (t71_reg_read_int(hklm, "LoadedBefore") ?? 1i32) == 0i32 {
+        let _ = t71_reg_write_int(hkcu, "LoadedBefore", 0i32)
+        let _ = t71_reg_write_int(hklm, "LoadedBefore", 1i32)
+    }
+    UxthemeExtHost.reg_close_key(hkcu)
+    UxthemeExtHost.reg_close_key(hklm)
+    hr
+}
+
+priv fn t71_read_hkcu_theme_int(name: str) -> Option<i32> needs { UxthemeExtHost } {
+    let key = match UxthemeExtHost.reg_open_key(HKEY_CURRENT_USER, THEME_MANAGER_KEY, KEY_READ) {
+        .Ok(k) => k
+        .Err(_) => return .None
+        .Unavailable => return .None
+    }
+    let val = t71_reg_read_int(key, name)
+    UxthemeExtHost.reg_close_key(key)
+    val
+}
+
+priv fn t71_write_hkcu_policy_state(active: bool, dll_path: Option<str>) -> i32 needs { UxthemeExtHost } {
+    let key = match UxthemeExtHost.reg_create_key(HKEY_CURRENT_USER, THEME_MANAGER_KEY, KEY_READ_WRITE) {
+        .Ok(k) => k
+        .Err(rc) => return win32_hr(rc)
+        .Unavailable => return win32_hr(ERROR_NOT_SUPPORTED)
+    }
+    let hr = t71_reg_write_int(key, "ThemeActive", if active { 1i32 } else { 0i32 })
+    if hr >= 0i32 {
+        match dll_path {
+            .Some(raw_path) => {
+                let resolved = match UxthemeExtHost.get_full_path_name(raw_path) {
+                    .Ok(full) => {
+                        if !full.is_empty() && full.len() < 260u64 { move full } else { raw_path.clone() }
+                    }
+                    .Err(_) => raw_path.clone()
+                    .Unavailable => raw_path.clone()
+                }
+                hr = t71_reg_write_string(key, "DllName", REG_EXPAND_SZ, resolved)
+                let _ = UxthemeExtHost.reg_delete_value(key, "ColorName")
+                let _ = UxthemeExtHost.reg_delete_value(key, "SizeName")
+            }
+            .None => {
+                let _ = UxthemeExtHost.reg_delete_value(key, "ColorName")
+                let _ = UxthemeExtHost.reg_delete_value(key, "SizeName")
+            }
+        }
+    }
+    UxthemeExtHost.reg_close_key(key)
+    hr
+}
+
+priv fn t71_apply_visual_style_policy(currently_active: bool) -> bool needs { UxthemeExtHost } {
+    let .Some(policy_style) = UxthemeExtHost.reg_get_expanded_string(
+        HKEY_CURRENT_USER, POLICIES_SYSTEM_KEY, "SetVisualStyle",
+    ) else {
+        return false
+    }
+    if policy_style.is_empty() {
+        if !currently_active { return false }
+        let _ = t71_write_hkcu_policy_state(false, .None)
+        return true
+    }
+    let attrs = UxthemeExtHost.get_file_attributes(policy_style)
+    if attrs == std.u32.MAX || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+        return false
+    }
+    let hr = t71_write_hkcu_policy_state(true, .Some(policy_style.clone()))
+    !currently_active || hr == S_OK
+}
+
+priv fn t71_ensure_hkcu_theme_inactive() needs { UxthemeExtHost } {
+    if UxthemeExtHost.reg_open_key(HKEY_CURRENT_USER, THEME_MANAGER_KEY, KEY_READ_WRITE) is .Ok(key) {
+        if (t71_reg_read_int(key, "ThemeActive") ?? 0i32) != 0i32 {
+            let _ = t71_reg_write_int(key, "ThemeActive", 0i32)
+        }
+        UxthemeExtHost.reg_close_key(key)
+    }
+}
+
+/// Ordinal `#31` (`-noname`): `HRESULT WINAPI InitUserTheme(BOOL fPolicyCheckOnly)`.
+pub fn init_user_theme(
+    mut st: UxthemeExtState,
+    policy_check_only: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let remote_disabled = UxthemeExtHost.get_system_metrics(T71_SM_REMOTESESSION) != 0i32
+    let high_contrast = UxthemeExtHost.spi_get_high_contrast()
+    let theme_active = false
+    let policy_changed = false
+    if !remote_disabled && !high_contrast {
+        theme_active = (t71_read_hkcu_theme_int("ThemeActive") ?? 0i32) != 0i32
+        policy_changed = t71_apply_visual_style_policy(theme_active)
+        if policy_changed {
+            theme_active = (t71_read_hkcu_theme_int("ThemeActive") ?? 0i32) != 0i32
+        }
+    }
+    if policy_check_only != WIN32_FALSE && !policy_changed {
+        return S_OK
+    }
+    if theme_active {
+        let dll = UxthemeExtHost.reg_get_expanded_string(HKEY_CURRENT_USER, THEME_MANAGER_KEY, "DllName") ?? ""
+        if !dll.is_empty() {
+            let color = UxthemeExtHost.reg_get_expanded_string(HKEY_CURRENT_USER, THEME_MANAGER_KEY, "ColorName") ?? ""
+            let size = UxthemeExtHost.reg_get_expanded_string(HKEY_CURRENT_USER, THEME_MANAGER_KEY, "SizeName") ?? ""
+            let dll_va = stage_wstr_z(mut st, dll)
+            let color_va = if color.is_empty() { 0u64 } else { stage_wstr_z(mut st, color) }
+            let size_va = if size.is_empty() { 0u64 } else { stage_wstr_z(mut st, size) }
+            let hfile_va = heap_alloc_zero(mut st, 8u64)
+            let applied_ok = false
+            if dll_va != 0u64 && hfile_va != 0u64 {
+                let open_hr = open_theme_file(mut st, dll_va, color_va, size_va, hfile_va, 0u32)
+                if open_hr == S_OK {
+                    let hfile = guest_rd_u64(hfile_va) ?? 0u64
+                    if hfile != 0u64 {
+                        let apply_hr = apply_theme(mut st, hfile, 0u64, 0u64)
+                        let _ = close_theme_file(mut st, hfile)
+                        if apply_hr == S_OK {
+                            applied_ok = true
+                        }
+                    }
+                }
+            }
+            heap_free(mut st, hfile_va)
+            heap_free(mut st, size_va)
+            heap_free(mut st, color_va)
+            heap_free(mut st, dll_va)
+            if applied_ok { return S_OK }
+        }
+    }
+    let _ = enable_theming(mut st, WIN32_FALSE)
+    t71_ensure_hkcu_theme_inactive()
+    S_OK
+}
+
+/// Ordinal `#36` (`-noname`): `HRESULT WINAPI RefreshThemeForTS(void)`.
+pub fn refresh_theme_for_ts(
+    mut st: UxthemeExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    init_user_theme(mut st, WIN32_FALSE)
+}
+
+/// Ordinal `#63` (`-noname`, listed as `MarkSelection` in Wine 12 `uxtheme.spec`):
+/// `void WINAPI MarkSection(HANDLE hSection, DWORD dwAddFlags, DWORD dwRemoveFlags)`.
+pub fn mark_section(
+    section: u64,
+    _add_flags: u32,
+    remove_flags: u32,
+) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if section == 0u64 || section == INVALID_HANDLE_VALUE { return }
+    let view = UxthemeExtHost.map_view_of_file(section, FILE_MAP_WRITE)
+    if view == 0u64 { return }
+    if UxthemeExtHost.virtual_query(view) is .Some(mbi) {
+        let prot = mbi.protect & 0xFFu32
+        let writable = prot == 0x04u32 || prot == 0x08u32
+        if mbi.region_size >= 16u64 && writable && is_accessible(view, 16u64, true) {
+            if guest_in_bytes(view, 16u64) is .Some(hdr) {
+                let sig_ok = hdr[0] == 66u8
+                    && hdr[1] == 69u8
+                    && hdr[2] == 71u8
+                    && hdr[3] == 73u8
+                    && hdr[4] == 78u8
+                    && hdr[5] == 84u8
+                    && hdr[6] == 72u8
+                    && hdr[7] == 77u8
+                let ver = std.bytes.load_u32_le(hdr.view_of(), 8u64)
+                if sig_ok && ver == T71_THEMEDATA_VERSION && remove_flags == T71_SECTION_HASSTOCKOBJECTS {
+                    let flags = std.bytes.load_u32_le(hdr.view_of(), 12u64) & bitnot32(T71_SECTION_HASSTOCKOBJECTS)
+                    let _ = guest_out_u32(view + 12u64, flags)
+                }
+            }
+        }
+    }
+    UxthemeExtHost.unmap_view_of_file(view)
+}

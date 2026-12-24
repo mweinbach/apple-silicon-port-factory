@@ -1,0 +1,864 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme/buffered.rs and
+// crates/win32-rt/src/misc/uxtheme/buffered/animation.rs (adapted from Wine
+// 12.0-rc2 dlls/uxtheme/buffer.c, uxtheme.spec, and include/uxtheme.h).
+// Copyright (C) 2008 Reece H. Dunn, 2017 Nikolay Sivov for CodeWeavers,
+// and the Wine project authors.
+
+/// Double-buffered painting and linear-fade buffered animations (per-thread
+/// tables stored inside caller-owned `UxthemeExtState`): `BufferedPaintInit`,
+/// `BufferedPaintUnInit`, `BeginBufferedPaint`, `EndBufferedPaint`,
+/// `BufferedPaintClear`, `BufferedPaintSetAlpha`, `GetBufferedPaintBits`,
+/// `GetBufferedPaintDC`, `GetBufferedPaintTargetDC`, `GetBufferedPaintTargetRect`,
+/// `BeginBufferedAnimation`, `EndBufferedAnimation`,
+/// `BufferedPaintRenderAnimation`, `BufferedPaintStopAllAnimations`, and
+/// `animation_timer_proc` (`ANIMATION_TIMER_PROC_VA`).
+namespace win32_uxtheme_ext
+
+priv const BPBF_COMPATIBLEBITMAP: u32 = 0u32
+priv const BPBF_DIB: u32 = 1u32
+priv const BPBF_TOPDOWNDIB: u32 = 2u32
+priv const BPBF_TOPDOWNMONODIB: u32 = 3u32
+priv const BPPF_ERASE: u32 = 1u32
+priv const BPPF_NOCLIP: u32 = 2u32
+priv const BPPF_NONCLIENT: u32 = 4u32
+
+priv const BPAS_NONE: u32 = 0u32
+priv const BPAS_LINEAR: u32 = 1u32
+
+priv fn is_dc_handle(dc: u64) -> bool needs { UxthemeExtHost } {
+    let ty = UxthemeExtHost.gdi_get_object_type(dc)
+    ty == OBJ_DC || ty == OBJ_MEMDC
+}
+
+priv fn drop_paint_buffer(buf: PaintBuffer) needs { UxthemeExtHost } {
+    if buf.dc != 0u64 { let _ = UxthemeExtHost.gdi_delete_dc(buf.dc) }
+    if buf.bitmap != 0u64 { let _ = UxthemeExtHost.gdi_delete_object(buf.bitmap) }
+}
+
+priv fn drop_pending_anim(p: PendingAnim) needs { UxthemeExtHost } {
+    if p.has_from { drop_paint_buffer(p.from) }
+    drop_paint_buffer(p.to)
+}
+
+priv fn read_paint_options(raw_va: u64, rect: Rect, format: u32) -> Result<PaintOptions, u32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if raw_va == 0u64 { return .Ok(PaintOptions {}) }
+    let .Some(cb) = guest_in_u32(raw_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if cb != 24u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(flags) = guest_in_u32(raw_va + 4u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(excl_va) = guest_in_u64(raw_va + 8u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(blend_va) = guest_in_u64(raw_va + 16u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if (flags & bitnot32(BPPF_ERASE | BPPF_NOCLIP | BPPF_NONCLIENT)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let has_exclude = false
+    let exclude = Rect {}
+    if excl_va != 0u64 {
+        let .Some(er) = guest_in_rect(excl_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if rect.intersect(er) is .Some(inter) {
+            has_exclude = true
+            exclude = inter
+        }
+    }
+    let has_blend = false
+    let blend = 0u32
+    if blend_va != 0u64 {
+        let .Some(f) = guest_in_u32(blend_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if (f & bitnot32(0x00FF_0000u32 | AC_SRC_ALPHA)) != 0u32
+            || ((f & AC_SRC_ALPHA) != 0u32 && format == BPBF_TOPDOWNMONODIB)
+        {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        has_blend = true
+        blend = f
+    }
+    .Ok(PaintOptions { flags, has_exclude, exclude, has_blend, blend })
+}
+
+priv fn apply_target_clip(buf: PaintBuffer) -> Result<(), u32> needs { UxthemeExtHost } {
+    let r = buf.rect
+    if UxthemeExtHost.gdi_intersect_clip_rect(buf.dc, r.left, r.top, r.right, r.bottom) == 0i32 {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if (buf.options.flags & BPPF_NOCLIP) == 0u32 {
+        let clip = UxthemeExtHost.gdi_create_rect_rgn(0i32, 0i32, 0i32, 0i32)
+        let gr = UxthemeExtHost.gdi_get_clip_rgn(buf.target, clip)
+        if gr == 1i32 {
+            let mapped_rgn = clip
+            if UxthemeExtHost.gdi_get_map_mode(buf.target) == 1i32
+                && UxthemeExtHost.gdi_get_graphics_mode(buf.target) == 1i32
+            {
+                let pts: [Point; 1] = [Point { x: r.left, y: r.top }]
+                let .Some(dp) = UxthemeExtHost.gdi_lp_to_dp(buf.target, pts) else {
+                    let _ = UxthemeExtHost.gdi_delete_object(clip)
+                    return .Err(ERROR_INVALID_PARAMETER)
+                }
+                if dp.is_empty()
+                    || UxthemeExtHost.gdi_offset_rgn(clip, wrap_neg_i32(dp[0u64].x), wrap_neg_i32(dp[0u64].y)) == 0i32
+                {
+                    let _ = UxthemeExtHost.gdi_delete_object(clip)
+                    return .Err(ERROR_INVALID_PARAMETER)
+                }
+            } else {
+                let .Some(snap) = UxthemeExtHost.gdi_snapshot_region(clip) else {
+                    let _ = UxthemeExtHost.gdi_delete_object(clip)
+                    return .Err(ERROR_INVALID_HANDLE)
+                }
+                let _ = UxthemeExtHost.gdi_delete_object(clip)
+                let contours: Vec<Vec<Point>> = Vec.with_capacity(snap.rects.len())
+                for i in 0u64..snap.rects.len() {
+                    let rc = snap.rects[i]
+                    let corners: [Point; 4] = [
+                        Point { x: rc.left, y: rc.top },
+                        Point { x: rc.right, y: rc.top },
+                        Point { x: rc.right, y: rc.bottom },
+                        Point { x: rc.left, y: rc.bottom },
+                    ]
+                    let .Some(lp) = UxthemeExtHost.gdi_dp_to_lp(buf.target, corners) else {
+                        return .Err(ERROR_INVALID_PARAMETER)
+                    }
+                    let c: Vec<Point> = Vec.with_capacity(lp.len())
+                    for j in 0u64..lp.len() {
+                        c.push(Point { x: sat_sub_i32(lp[j].x, r.left), y: sat_sub_i32(lp[j].y, r.top) })
+                    }
+                    contours.push(move c)
+                }
+                let bounds = Rect.new(0i32, 0i32, r.right - r.left, r.bottom - r.top)
+                mapped_rgn = UxthemeExtHost.gdi_create_rgn_from_contours(bounds, contours)
+                if mapped_rgn == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            }
+            let sel = UxthemeExtHost.gdi_ext_select_clip_rgn(buf.dc, mapped_rgn, RGN_AND)
+            let _ = UxthemeExtHost.gdi_delete_object(mapped_rgn)
+            if sel == 0i32 { return .Err(ERROR_INVALID_PARAMETER) }
+        } else {
+            let _ = UxthemeExtHost.gdi_delete_object(clip)
+            if gr != 0i32 { return .Err(ERROR_INVALID_HANDLE) }
+        }
+    }
+    if buf.options.has_exclude {
+        let e = buf.options.exclude
+        if UxthemeExtHost.gdi_exclude_clip_rect(buf.dc, e.left, e.top, e.right, e.bottom) == 0i32 {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    .Ok(())
+}
+
+priv fn paint_buffer_create(target: u64, rect: Rect, format: u32, options: PaintOptions) -> Result<PaintBuffer, u32> needs { UxthemeExtHost } {
+    if !is_dc_handle(target) { return .Err(ERROR_INVALID_HANDLE) }
+    let .Some(w) = checked_sub_i32(rect.right, rect.left) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(h) = checked_sub_i32(rect.bottom, rect.top) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if w <= 0i32 || h <= 0i32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let bpp = if format == BPBF_COMPATIBLEBITMAP || format == BPBF_DIB || format == BPBF_TOPDOWNDIB {
+        32u16
+    } else if format == BPBF_TOPDOWNMONODIB {
+        1u16
+    } else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let stride = div_ceil_u64(w.to_u64() * bpp.to_u64(), 32u64) * 4u64
+    let .Some(total) = checked_mul64(stride, h.to_u64()) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if total > std.i32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let dc = UxthemeExtHost.gdi_create_compatible_dc(target)
+    if dc == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let bitmap = 0u64
+    let bits_va = 0u64
+    if format == BPBF_COMPATIBLEBITMAP {
+        bitmap = UxthemeExtHost.gdi_create_compatible_bitmap(target, w, h)
+    } else {
+        let sh = if format == BPBF_DIB { h } else { -h }
+        let dib = UxthemeExtHost.gdi_create_dib_section(dc, w, sh, bpp)
+        bitmap = dib.hbitmap
+        bits_va = dib.bits_va
+    }
+    let buf = PaintBuffer { target, dc, bitmap, bits_va, format, rect, options }
+    if bitmap == 0u64 {
+        drop_paint_buffer(buf)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if UxthemeExtHost.gdi_select_object(dc, bitmap) == 0u64
+        || !UxthemeExtHost.gdi_set_window_org_ex(dc, rect.left, rect.top)
+    {
+        drop_paint_buffer(buf)
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if apply_target_clip(buf) is .Err(code) {
+        drop_paint_buffer(buf)
+        return .Err(code)
+    }
+    .Ok(buf)
+}
+
+priv fn paint_buffer_selected(buf: PaintBuffer) -> bool needs { UxthemeExtHost } {
+    UxthemeExtHost.gdi_get_current_object(buf.dc, OBJ_BITMAP) == buf.bitmap
+}
+
+priv fn paint_buffer_change_pixels(buf: PaintBuffer, area_va: u64, has_alpha: bool, alpha_val: u8) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !paint_buffer_selected(buf) || (has_alpha && buf.format == BPBF_TOPDOWNMONODIB) {
+        return E_FAIL
+    }
+    let r = buf.rect
+    let sub_rect = if area_va == 0u64 {
+        r
+    } else {
+        let .Some(req) = guest_in_rect(area_va) else { return E_POINTER }
+        match r.intersect(req) {
+            .Some(clipped) => clipped
+            .None => return S_OK
+        }
+    }
+    let x0 = (sub_rect.left - r.left).to_u64()
+    let x1 = (sub_rect.right - r.left).to_u64()
+    let y0 = (sub_rect.top - r.top).to_u64()
+    let y1 = (sub_rect.bottom - r.top).to_u64()
+    let height = (r.bottom - r.top).to_u64()
+    let .Some((stride, raw)) = UxthemeExtHost.gdi_read_bitmap_bytes(buf.bitmap) else { return E_FAIL }
+    let mono = buf.format == BPBF_TOPDOWNMONODIB
+    let row_end = if mono { div_ceil_u64(x1, 8u64) } else { x1 * 4u64 }
+    let .Some(need) = checked_mul64(stride, height) else { return E_FAIL }
+    if row_end > stride || need > raw.len() { return E_FAIL }
+    for y in y0..y1 {
+        let phys = if buf.format == BPBF_DIB { height - 1u64 - y } else { y }
+        let row_off = phys * stride
+        if mono {
+            let i0 = x0 / 8u64
+            let i1 = div_ceil_u64(x1, 8u64)
+            for i in i0..i1 {
+                let lead = sat_sub_u64(x0, i * 8u64).to_u8()
+                let trail = (8u64 - min_u64(x1 - i * 8u64, 8u64)).to_u8()
+                let mask = (0xFFu8 >> lead) & (0xFFu8 << trail)
+                raw[row_off + i] = raw[row_off + i] & bitnot8(mask)
+            }
+        } else if has_alpha {
+            for x in x0..x1 {
+                raw[row_off + x * 4u64 + 3u64] = alpha_val
+            }
+        } else {
+            for x in x0..x1 {
+                let p = row_off + x * 4u64
+                raw[p] = 0u8
+                raw[p + 1u64] = 0u8
+                raw[p + 2u64] = 0u8
+                raw[p + 3u64] = 0u8
+            }
+        }
+    }
+    if UxthemeExtHost.gdi_write_bitmap_bytes(buf.bitmap, raw.view_of()) { S_OK } else { E_FAIL }
+}
+
+priv fn paint_buffer_copy_rect(buf: PaintBuffer, target: u64, r: Rect) -> i32 needs { UxthemeExtHost } {
+    if r.left >= r.right || r.top >= r.bottom { return S_OK }
+    let w = r.right - r.left
+    let h = r.bottom - r.top
+    let ok = if buf.options.has_blend {
+        UxthemeExtHost.gdi_alpha_blend(target, r.left, r.top, w, h, buf.dc, r.left, r.top, w, h, buf.options.blend)
+    } else {
+        UxthemeExtHost.gdi_bit_blt(target, r.left, r.top, w, h, buf.dc, r.left, r.top, SRCCOPY)
+    }
+    if ok { S_OK } else { E_FAIL }
+}
+
+priv fn paint_buffer_update(buf: PaintBuffer, target: u64) -> i32 needs { UxthemeExtHost } {
+    if !paint_buffer_selected(buf) || !is_dc_handle(target) { return E_HANDLE }
+    let tbm = UxthemeExtHost.gdi_get_current_object(target, OBJ_BITMAP)
+    if UxthemeExtHost.gdi_bitmap_meta(tbm).is_none() { return HR_NOT_SUPPORTED }
+    let r = buf.rect
+    if !buf.options.has_exclude {
+        return paint_buffer_copy_rect(buf, target, r)
+    }
+    let e = buf.options.exclude
+    let hr = paint_buffer_copy_rect(buf, target, Rect.new(r.left, r.top, r.right, e.top))
+    if hr < 0i32 { return hr }
+    hr = paint_buffer_copy_rect(buf, target, Rect.new(r.left, e.bottom, r.right, r.bottom))
+    if hr < 0i32 { return hr }
+    hr = paint_buffer_copy_rect(buf, target, Rect.new(r.left, e.top, e.left, e.bottom))
+    if hr < 0i32 { return hr }
+    paint_buffer_copy_rect(buf, target, Rect.new(e.right, e.top, r.right, e.bottom))
+}
+
+priv fn find_thread_paint_buffer(st: UxthemeExtState, handle: u64) -> Option<PaintBuffer> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let .Some(ps) = st.paint_by_tid.get_view(tid) else { return .None }
+    ps.buffers.lookup(handle)
+}
+
+/// `BufferedPaintInit() -> HRESULT`.
+pub fn buffered_paint_init(mut st: UxthemeExtState) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let ps = match st.paint_by_tid.remove(tid) {
+        .Some(existing) => move existing
+        .None => ThreadPaintState { refs: 0u32, buffers: Map.new() }
+    }
+    let .Some(nr) = checked_add32(ps.refs, 1u32) else {
+        st.paint_by_tid.insert(tid, move ps)
+        return E_OUTOFMEMORY
+    }
+    ps.refs = nr
+    st.paint_by_tid.insert(tid, move ps)
+    S_OK
+}
+
+/// `BufferedPaintUnInit() -> HRESULT`.
+pub fn buffered_paint_uninit(mut st: UxthemeExtState) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let .Some(ps) = st.paint_by_tid.remove(tid) else { return S_OK }
+    let cur = move ps
+    if cur.refs == 1u32 {
+        anim_uninitialize_thread(mut st, tid)
+    }
+    if cur.refs > 0u32 { cur.refs -= 1u32 }
+    if cur.refs > 0u32 || !cur.buffers.is_empty() {
+        st.paint_by_tid.insert(tid, move cur)
+    }
+    S_OK
+}
+
+/// `BeginBufferedPaint(HDC, const RECT *, BP_BUFFERFORMAT, BP_PAINTPARAMS *, HDC *) -> HPAINTBUFFER`.
+pub fn begin_buffered_paint(
+    mut st: UxthemeExtState,
+    target: u64,
+    area_va: u64,
+    format: u32,
+    params_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !guest_out_u64(out_va, 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !is_dc_handle(target) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(rect) = guest_in_rect(area_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let opts = match read_paint_options(params_va, rect, format) {
+        .Ok(o) => o
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let buf = match paint_buffer_create(target, rect, format, opts) {
+        .Ok(b) => b
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let .Some(h) = alloc_paint_handle(mut st) else {
+        drop_paint_buffer(buf)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if !guest_out_u64(out_va, buf.dc) {
+        drop_paint_buffer(buf)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let tid = current_tid_u32()
+    let ps = match st.paint_by_tid.remove(tid) {
+        .Some(existing) => move existing
+        .None => ThreadPaintState { refs: 0u32, buffers: Map.new() }
+    }
+    ps.buffers.insert(h, buf)
+    st.paint_by_tid.insert(tid, move ps)
+    h
+}
+
+/// `EndBufferedPaint(HPAINTBUFFER, BOOL) -> HRESULT`.
+pub fn end_buffered_paint(
+    mut st: UxthemeExtState,
+    handle: u64,
+    update: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let .Some(ps) = st.paint_by_tid.remove(tid) else { return E_INVALIDARG }
+    let cur = move ps
+    let removed = cur.buffers.remove(handle)
+    if cur.refs > 0u32 || !cur.buffers.is_empty() {
+        st.paint_by_tid.insert(tid, move cur)
+    }
+    let .Some(buf) = removed else { return E_INVALIDARG }
+    let hr = if update == WIN32_FALSE { S_OK } else { paint_buffer_update(buf, buf.target) }
+    drop_paint_buffer(buf)
+    hr
+}
+
+/// `BufferedPaintClear(HPAINTBUFFER, const RECT *) -> HRESULT`.
+pub fn buffered_paint_clear(
+    st: UxthemeExtState, handle: u64, area_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
+    paint_buffer_change_pixels(buf, area_va, false, 0u8)
+}
+
+/// `BufferedPaintSetAlpha(HPAINTBUFFER, const RECT *, BYTE) -> HRESULT`.
+pub fn buffered_paint_set_alpha(
+    st: UxthemeExtState, handle: u64, area_va: u64, alpha: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
+    paint_buffer_change_pixels(buf, area_va, true, (alpha & 0xFFu32).to_u8())
+}
+
+/// `GetBufferedPaintBits(HPAINTBUFFER, RGBQUAD **, int *) -> HRESULT`.
+pub fn get_buffered_paint_bits(
+    st: UxthemeExtState, handle: u64, bits_va: u64, width_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !is_accessible(bits_va, 8u64, true) || !is_accessible(width_va, 4u64, true) { return E_POINTER }
+    let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
+    if buf.bits_va == 0u64 || !paint_buffer_selected(buf) { return E_FAIL }
+    if guest_out_u64(bits_va, buf.bits_va) && guest_out_i32(width_va, buf.rect.right - buf.rect.left) {
+        S_OK
+    } else {
+        E_POINTER
+    }
+}
+
+/// `GetBufferedPaintDC(HPAINTBUFFER) -> HDC`.
+pub fn get_buffered_paint_dc(st: UxthemeExtState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    match find_thread_paint_buffer(st, handle) { .Some(b) => b.dc, .None => 0u64 }
+}
+
+/// `GetBufferedPaintTargetDC(HPAINTBUFFER) -> HDC`.
+pub fn get_buffered_paint_target_dc(st: UxthemeExtState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    match find_thread_paint_buffer(st, handle) { .Some(b) => b.target, .None => 0u64 }
+}
+
+/// `GetBufferedPaintTargetRect(HPAINTBUFFER, RECT *) -> HRESULT`.
+pub fn get_buffered_paint_target_rect(
+    st: UxthemeExtState, handle: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !is_accessible(out_va, 16u64, true) { return E_POINTER }
+    let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
+    if guest_out_rect(out_va, buf.rect) { S_OK } else { E_POINTER }
+}
+
+// ---------------------------------------------------------------------------
+// Buffered animations
+// ---------------------------------------------------------------------------
+
+priv fn check_anim_window(hwnd: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Some(meta) = UxthemeExtHost.window_meta(hwnd) else { return .Err(ERROR_INVALID_WINDOW_HANDLE) }
+    if meta.tid != current_tid_u32() { return .Err(ERROR_WINDOW_OF_OTHER_THREAD) }
+    .Ok(())
+}
+
+priv fn cancel_fade(mut fade: RunningFade) needs { UxthemeExtHost } {
+    if fade.timer != 0u64 {
+        UxthemeExtHost.kill_timer(0u64, fade.timer)
+        fade.timer = 0u64
+    }
+    drop_paint_buffer(fade.frame)
+}
+
+priv fn anim_uninitialize_thread(mut st: UxthemeExtState, tid: u32) needs { UxthemeExtHost } {
+    let .Some(ast) = st.anim_by_tid.remove(tid) else { return }
+    let cur = move ast
+    for fade in move cur.running {
+        cancel_fade(mut fade)
+    }
+    if !cur.drawing.is_empty() {
+        st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move cur.drawing, running: Vec.new() })
+    }
+}
+
+priv fn anim_forget_window(mut st: UxthemeExtState, hwnd: u64) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let .Some(ast) = st.anim_by_tid.remove(tid) else { return }
+    let cur = move ast
+    let dkeys = cur.drawing.keys()
+    for dk in move dkeys {
+        if cur.drawing.lookup(dk) is .Some(p) {
+            if p.window == hwnd {
+                let _ = cur.drawing.remove(dk)
+                drop_pending_anim(p)
+            }
+        }
+    }
+    let kept: Vec<RunningFade> = Vec.new()
+    for fade in move cur.running {
+        if fade.window == hwnd {
+            cancel_fade(mut fade)
+        } else {
+            kept.push(move fade)
+        }
+    }
+    if !cur.drawing.is_empty() || !kept.is_empty() {
+        st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move cur.drawing, running: move kept })
+    }
+}
+
+priv fn fade_capture(frame: PaintBuffer, source: PaintBuffer) -> Result<Vec<u8>, i32> needs { UxthemeExtHost } {
+    if !paint_buffer_selected(source) { return .Err(E_HANDLE) }
+    let r = frame.rect
+    let w = r.right - r.left
+    let h = r.bottom - r.top
+    let size = (w.to_u64() * h.to_u64()) * 4u64
+    let bm = if source.format == BPBF_TOPDOWNMONODIB {
+        if !UxthemeExtHost.gdi_bit_blt(frame.dc, r.left, r.top, w, h, source.dc, r.left, r.top, SRCCOPY) {
+            return .Err(E_FAIL)
+        }
+        frame.bitmap
+    } else {
+        source.bitmap
+    }
+    match UxthemeExtHost.gdi_get_bitmap_bits_bgra(bm, size) {
+        .Some(bytes) => if bytes.len() == size { .Ok(move bytes) } else { .Err(E_FAIL) }
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn fade_draw(fade: view RunningFade, target: u64, now: u64) -> i32 needs { UxthemeExtHost } {
+    let d = fade.duration.to_u64()
+    let elapsed = min_u64(sat_sub_u64(now, fade.started), d)
+    let weight = if d == 0u64 { 65536u32 } else { ((elapsed * 65536u64 + d / 2u64) / d).to_u32() }
+    let inv = 65536u32 - weight
+    let n = fade.from_pixels.len()
+    let out = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let f0 = fade.from_pixels[i].to_u32()
+        let f1 = fade.to_pixels[i].to_u32()
+        out.push(((f0 * inv + f1 * weight + 32768u32) >> 16u32).to_u8())
+    }
+    if !UxthemeExtHost.gdi_write_bitmap_bytes(fade.frame.bitmap, out.view_of()) {
+        return E_FAIL
+    }
+    paint_buffer_update(fade.frame, target)
+}
+
+/// Internal `TIMERPROC` dispatched at `ANIMATION_TIMER_PROC_VA`.
+pub fn animation_timer_proc(
+    mut st: UxthemeExtState,
+    _hwnd: u64,
+    msg: u32,
+    id: u64,
+    _time: u32,
+) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if msg != WM_TIMER || id == 0u64 { return }
+    let tid = current_tid_u32()
+    let .Some(ast) = st.anim_by_tid.remove(tid) else { return }
+    let cur = move ast
+    let now = get_tick_ms()
+    let found = false
+    let target_hwnd = 0u64
+    let target_rect = Rect {}
+    let next: Vec<RunningFade> = Vec.with_capacity(cur.running.len())
+    for fade in move cur.running {
+        if !found && fade.timer == id {
+            found = true
+            target_hwnd = fade.window
+            target_rect = fade.frame.rect
+            let t = fade.timer
+            if sat_sub_u64(now, fade.started) >= fade.duration.to_u64() {
+                UxthemeExtHost.kill_timer(0u64, t)
+                t = 0u64
+            }
+            next.push(RunningFade {
+                window: fade.window, timer: t, started: fade.started, duration: fade.duration,
+                from_pixels: move fade.from_pixels, to_pixels: move fade.to_pixels, frame: fade.frame,
+            })
+        } else {
+            next.push(move fade)
+        }
+    }
+    if !cur.drawing.is_empty() || !next.is_empty() {
+        st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move cur.drawing, running: move next })
+    }
+    if found {
+        if !UxthemeExtHost.invalidate_rect(target_hwnd, target_rect, false) {
+            forget_window(mut st, target_hwnd)
+        }
+    }
+}
+
+/// `BeginBufferedAnimation(HWND, HDC, const RECT *, BP_BUFFERFORMAT, BP_PAINTPARAMS *, BP_ANIMATIONPARAMS *, HDC *, HDC *) -> HANIMATIONBUFFER`.
+pub fn begin_buffered_animation(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    target: u64,
+    area_va: u64,
+    format: u32,
+    paint_va: u64,
+    anim_va: u64,
+    from_dc_va: u64,
+    to_dc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let vf = guest_out_u64(from_dc_va, 0u64)
+    let vt = guest_out_u64(to_dc_va, 0u64)
+    if !vf || !vt || from_dc_va == to_dc_va {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if check_anim_window(hwnd) is .Err(code) {
+        set_last_error(code)
+        return 0u64
+    }
+    let .Some(cb) = guest_in_u32(anim_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if cb != 16u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(aflags) = guest_in_u32(anim_va + 4u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(astyle) = guest_in_u32(anim_va + 8u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(adur) = guest_in_u32(anim_va + 12u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if aflags != 0u32 || astyle > 3u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let duration = if astyle == BPAS_NONE {
+        0u32
+    } else if astyle == BPAS_LINEAR {
+        adur
+    } else if adur == 0u32 {
+        0u32
+    } else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if !is_dc_handle(target) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(rect) = guest_in_rect(area_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let opts = match read_paint_options(paint_va, rect, format) {
+        .Ok(o) => o
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let to_buf = match paint_buffer_create(target, rect, format, opts) {
+        .Ok(b) => b
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let has_from = false
+    let from_buf = to_buf
+    if duration > 0u32 {
+        match paint_buffer_create(target, rect, format, opts) {
+            .Ok(b) => {
+                has_from = true
+                from_buf = b
+            }
+            .Err(code) => {
+                drop_paint_buffer(to_buf)
+                set_last_error(code)
+                return 0u64
+            }
+        }
+    }
+    let .Some(h) = alloc_anim_handle(mut st) else {
+        if has_from { drop_paint_buffer(from_buf) }
+        drop_paint_buffer(to_buf)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let from_dc = if has_from { from_buf.dc } else { 0u64 }
+    if !guest_out_u64(from_dc_va, from_dc) || !guest_out_u64(to_dc_va, to_buf.dc) {
+        let _ = guest_out_u64(from_dc_va, 0u64)
+        let _ = guest_out_u64(to_dc_va, 0u64)
+        if has_from { drop_paint_buffer(from_buf) }
+        drop_paint_buffer(to_buf)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let tid = current_tid_u32()
+    let ast = match st.anim_by_tid.remove(tid) {
+        .Some(existing) => move existing
+        .None => ThreadAnimState { drawing: Map.new(), running: Vec.new() }
+    }
+    ast.drawing.insert(h, PendingAnim { window: hwnd, duration, has_from, from: from_buf, to: to_buf })
+    st.anim_by_tid.insert(tid, move ast)
+    h
+}
+
+/// `EndBufferedAnimation(HANIMATIONBUFFER, BOOL) -> HRESULT`.
+pub fn end_buffered_animation(
+    mut st: UxthemeExtState,
+    handle: u64,
+    update: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let .Some(ast) = st.anim_by_tid.remove(tid) else { return E_INVALIDARG }
+    let cur = move ast
+    let removed = cur.drawing.remove(handle)
+    if !cur.drawing.is_empty() || !cur.running.is_empty() {
+        st.anim_by_tid.insert(tid, move cur)
+    }
+    let .Some(pending) = removed else { return E_INVALIDARG }
+    if update == WIN32_FALSE {
+        drop_pending_anim(pending)
+        return S_OK
+    }
+    if check_anim_window(pending.window) is .Err(code) {
+        drop_pending_anim(pending)
+        return win32_hr(code)
+    }
+    if !pending.has_from {
+        let hr = paint_buffer_update(pending.to, pending.to.target)
+        let win = pending.window
+        let rect = pending.to.rect
+        drop_pending_anim(pending)
+        if hr >= 0i32 {
+            if st.anim_by_tid.remove(tid) is .Some(a2) {
+                let c2 = move a2
+                let kept: Vec<RunningFade> = Vec.new()
+                for f in move c2.running {
+                    if f.window == win && f.frame.rect == rect {
+                        cancel_fade(mut f)
+                    } else {
+                        kept.push(move f)
+                    }
+                }
+                if !c2.drawing.is_empty() || !kept.is_empty() {
+                    st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move c2.drawing, running: move kept })
+                }
+            }
+        }
+        return hr
+    }
+    let noclip = PaintOptions { flags: BPPF_NOCLIP, has_exclude: false, exclude: Rect {}, has_blend: false, blend: 0u32 }
+    let frame = match paint_buffer_create(pending.to.target, pending.to.rect, BPBF_TOPDOWNDIB, noclip) {
+        .Ok(b) => PaintBuffer {
+            target: b.target, dc: b.dc, bitmap: b.bitmap, bits_va: b.bits_va,
+            format: b.format, rect: b.rect, options: pending.to.options,
+        }
+        .Err(code) => {
+            drop_pending_anim(pending)
+            return win32_hr(code)
+        }
+    }
+    let from_px = match fade_capture(frame, pending.from) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            drop_paint_buffer(frame)
+            drop_pending_anim(pending)
+            return hr
+        }
+    }
+    let to_px = match fade_capture(frame, pending.to) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            drop_paint_buffer(frame)
+            drop_pending_anim(pending)
+            return hr
+        }
+    }
+    let win = pending.window
+    let dur = pending.duration
+    drop_pending_anim(pending)
+    if UxthemeExtHost.has_guest_dispatcher() && !UxthemeExtHost.has_native_va_registrar() {
+        drop_paint_buffer(frame)
+        return HR_NOT_SUPPORTED
+    }
+    UxthemeExtHost.register_native_va(ANIMATION_TIMER_PROC_VA)
+    let timer = UxthemeExtHost.set_timer(0u64, 0u64, 16u32, ANIMATION_TIMER_PROC_VA)
+    if timer == 0u64 {
+        drop_paint_buffer(frame)
+        return E_FAIL
+    }
+    let started = get_tick_ms()
+    let fade = RunningFade {
+        window: win, timer, started, duration: dur,
+        from_pixels: move from_px, to_pixels: move to_px, frame,
+    }
+    let hr = fade_draw(fade, frame.target, started)
+    if hr < 0i32 {
+        cancel_fade(mut fade)
+        return hr
+    }
+    let a3 = match st.anim_by_tid.remove(tid) {
+        .Some(existing) => move existing
+        .None => ThreadAnimState { drawing: Map.new(), running: Vec.new() }
+    }
+    let kept: Vec<RunningFade> = Vec.new()
+    for old in move a3.running {
+        if old.window == win && old.frame.rect == frame.rect {
+            cancel_fade(mut old)
+        } else {
+            kept.push(move old)
+        }
+    }
+    kept.push(move fade)
+    st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move a3.drawing, running: move kept })
+    S_OK
+}
+
+/// `BufferedPaintRenderAnimation(HWND, HDC) -> BOOL`.
+pub fn buffered_paint_render_animation(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    target: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if check_anim_window(hwnd).is_err() { return WIN32_FALSE }
+    let tid = current_tid_u32()
+    let .Some(ast) = st.anim_by_tid.remove(tid) else { return WIN32_FALSE }
+    let cur = move ast
+    let now = get_tick_ms()
+    let painted = false
+    let kept: Vec<RunningFade> = Vec.new()
+    for fade in move cur.running {
+        if fade.window != hwnd {
+            kept.push(move fade)
+        } else {
+            let hr = fade_draw(fade, target, now)
+            if hr < 0i32 {
+                kept.push(move fade)
+            } else {
+                painted = true
+                if sat_sub_u64(now, fade.started) < fade.duration.to_u64() {
+                    kept.push(move fade)
+                } else {
+                    cancel_fade(mut fade)
+                }
+            }
+        }
+    }
+    if !cur.drawing.is_empty() || !kept.is_empty() {
+        st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move cur.drawing, running: move kept })
+    }
+    bool_to_win32(painted)
+}
+
+/// `BufferedPaintStopAllAnimations(HWND) -> HRESULT`.
+pub fn buffered_paint_stop_all_animations(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if check_anim_window(hwnd) is .Err(code) { return win32_hr(code) }
+    let tid = current_tid_u32()
+    let .Some(ast) = st.anim_by_tid.remove(tid) else { return S_OK }
+    let cur = move ast
+    let kept: Vec<RunningFade> = Vec.new()
+    for fade in move cur.running {
+        if fade.window == hwnd {
+            cancel_fade(mut fade)
+        } else {
+            kept.push(move fade)
+        }
+    }
+    if !cur.drawing.is_empty() || !kept.is_empty() {
+        st.anim_by_tid.insert(tid, ThreadAnimState { drawing: move cur.drawing, running: move kept })
+    }
+    S_OK
+}

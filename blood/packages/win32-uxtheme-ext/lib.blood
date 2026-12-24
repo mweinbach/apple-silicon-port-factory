@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme.rs and submodules (adapted from
+// Wine 12.0-rc2 dlls/uxtheme/* and include/{uxtheme,vssym32,vsstyle}.h).
+// Copyright (C) 2003-2004 Kevin Koltzau, 2008 Reece H. Dunn, 2011 Piotr Caban,
+// 2017 Nikolay Sivov for CodeWeavers, 2021-2022 Zhiyi Zhang for CodeWeavers,
+// 2023 Mohamad Al-Jaf, and the Wine project authors.
+
+/// Core state (`UxthemeExtState`), slot `0x65` dispatch band constants
+/// (`0xFFFF_4000_6500_0000`, stride `16`, 16 MiB band), shared Win32/UxTheme
+/// constants and types, `Win64Args`, lifecycle entry points (`new()`,
+/// `UxthemeExtState.destroy()`), and `forget_window()`.
+namespace win32_uxtheme_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const UXTHEME_DLL: str = "uxtheme.dll"
+/// Forward target DLL for classic unthemed ordinal-only exports `#43..#46`.
+pub const USER32_DLL: str = "user32.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_6500_0000, 0xFFFF_4000_6600_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x65` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_6600_0000u64
+/// Number of primary `uxtheme.dll` local `.FnPtr` exports (`0..98`).
+pub const EXPORT_COUNT: u64 = 98u64
+/// Number of ordinal-only local exports (`0..30`, registered strictly via `.Ordinal`).
+pub const LOCAL_ORDINAL_ONLY_COUNT: u64 = 30u64
+/// Number of ordinal-only `.Forward` entries (`#43..#46` -> `user32.dll`).
+pub const FORWARD_COUNT: u64 = 4u64
+/// Total `uxtheme.dll` TSV `impl` entries registered by this package (`98 + 4 = 102`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Total fixed PE32+ ordinal registrations (`30` local ordinal-only + `3` dual + `4` forwards).
+pub const ORDINAL_COUNT: u64 = 37u64
+/// Number of `DataPtr` exports (`uxtheme.dll` exports zero data globals).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `base` for internal guest-callable synthetic callback VAs.
+pub const INTERNAL_CB_OFFSET: u64 = 0x0001_0000u64
+/// Synthetic `TIMERPROC` token for buffered paint linear-fade animation ticks.
+pub const ANIMATION_TIMER_PROC_VA: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Synthetic `WNDPROC` token for active `TaskDialogIndirect` dialog windows.
+pub const TASK_DIALOG_WNDPROC_VA: u64 = DISPATCH_BASE + 0x0001_0010u64
+/// Synthetic `WNDPROC` token installed by `SetWindowSubclass` chains.
+pub const MASTER_SUBCLASS_WNDPROC_VA: u64 = DISPATCH_BASE + 0x0001_0020u64
+/// Number of internal guest-callable synthetic callback VAs.
+pub const INTERNAL_CB_COUNT: u64 = 3u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Dense 0x00-top-byte monotonic handle seeds (strictly u32, zero top-byte tags).
+priv const SEED_CLASS_HANDLE: u32 = 0x0065_0004u32
+priv const SEED_OBJECT_HANDLE: u32 = 0x0165_0004u32
+priv const SEED_FILE_HANDLE: u32 = 0x0265_0004u32
+priv const SEED_PAINT_HANDLE: u32 = 0x0365_0004u32
+priv const SEED_ANIM_HANDLE: u32 = 0x0465_0004u32
+priv const HANDLE_STRIDE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / Registry / UxTheme / GDI / User32 constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9i32 // 0x8003_0057
+pub const HR_BAD_FORMAT: i32 = -0x7FF8_FFF5i32 // 0x8007_000B
+pub const HR_NOT_SUPPORTED: i32 = -0x7FF8_FFCEi32 // 0x8007_0032
+pub const E_PROP_ID_UNSUPPORTED: i32 = -0x7FF8_FB70i32 // 0x8007_0490
+pub const HR_INVALID_WINDOW_HANDLE: i32 = -0x7FF8_FA88i32 // 0x8007_0578
+pub const HR_REQUIRES_INTERACTIVE_WINDOWSTATION: i32 = -0x7FF8_FA4Di32 // 0x8007_05B3
+pub const HR_UNKNOWN_PROPERTY: i32 = -0x7FF8_F9B8i32 // 0x8007_0648
+pub const HR_NO_DIAGNOSTIC: i32 = -0x7FF8_F8EAi32 // 0x8007_0716
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_READ_FAULT: u32 = 30u32
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_FILE_TOO_LARGE: u32 = 223u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_SET_VALUE: u32 = 0x0000_0002u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_READ_WRITE: u32 = 0x0002_001Fu32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+
+pub const THEME_MANAGER_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\ThemeManager"
+pub const POLICIES_SYSTEM_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System"
+pub const PERSONALIZE_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+pub const ACCENT_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+pub const FILE_MAP_WRITE: u32 = 0x0000_0002u32
+
+pub const OBJ_DC: u32 = 3u32
+pub const OBJ_FONT: u32 = 6u32
+pub const OBJ_BITMAP: u32 = 7u32
+pub const OBJ_REGION: u32 = 8u32
+pub const OBJ_MEMDC: u32 = 10u32
+pub const SRCCOPY: u32 = 0x00CC_0020u32
+pub const AC_SRC_ALPHA: u32 = 0x0100_0000u32
+pub const AC_SRC_OVER_ALPHA: u32 = 0x01FF_0000u32
+pub const RGN_AND: i32 = 1i32
+pub const RGN_DIFF: i32 = 4i32
+pub const PS_SOLID: i32 = 0i32
+pub const PS_NULL: i32 = 5i32
+pub const NULL_BRUSH: i32 = 5i32
+pub const TRANSPARENT_MODE: i32 = 1i32
+pub const LOGPIXELSY: i32 = 90i32
+
+pub const BT_IMAGEFILE: i32 = 0i32
+pub const BT_BORDERFILL: i32 = 1i32
+pub const BT_NONE: i32 = 2i32
+
+pub const DTBG_CLIPRECT: u32 = 0x01u32
+pub const DTBG_DRAWSOLID: u32 = 0x02u32
+pub const DTBG_OMITBORDER: u32 = 0x04u32
+pub const DTBG_OMITCONTENT: u32 = 0x08u32
+pub const DTBG_COMPUTINGREGION: u32 = 0x10u32
+pub const DTBG_MIRRORDC: u32 = 0x20u32
+pub const DTBG_NOMIRROR: u32 = 0x40u32
+pub const DTBG_VALID_MASK: u32 = 0x7Fu32
+
+pub const WM_SETTEXT: u32 = 0x000Cu32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const WM_PRINTCLIENT: u32 = 0x0318u32
+pub const WM_THEMECHANGED: u32 = 0x031Au32
+pub const WM_USER: u32 = 0x0400u32
+
+pub const LOGFONTW_BYTES: u64 = 92u64
+pub const TEXTMETRICW_BYTES: u64 = 60u64
+pub const TEXTMETRICW_DATA_BYTES: u64 = 57u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 32_768u64
+
+// Default Windows 10 Blue AccentPalette from Wine uisettings.c (RGB in low 24 bits).
+pub const ACCENT_PALETTE: [u32; 7] = [
+    0x00FF_D8A6u32
+    0x00ED_B976u32
+    0x00E3_9C42u32
+    0x00D7_7800u32
+    0x009E_5A00u32
+    0x0075_4200u32
+    0x0042_2600u32
+]
+
+// ---------------------------------------------------------------------------
+// Geometry, errors, ABI args, registration descriptors, and data exports
+// ---------------------------------------------------------------------------
+
+/// Win32 `RECT` (16 bytes, four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Construct a `Rect`.
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+/// Checked intersection of two `Rect`s (`.None` if empty).
+pub fn Rect.intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let r = if a.right < b.right { a.right } else { b.right }
+    let bt = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if l < r && t < bt { .Some(Rect { left: l, top: t, right: r, bottom: bt }) } else { .None }
+}
+
+/// True iff `(x, y)` lies within `[left, right) x [top, bottom)`.
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// Win32 `POINT` (8 bytes, two signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Initialization error for `UxthemeExtState.new()`.
+@derive(Copy, Eq, Show)
+pub enum UxthemeExtError {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// One fixed PE32+ ordinal entry registered by `register_exports`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    pub id: u32
+    pub label: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+}
+
+/// One ordinal-only forwarder entry (`uxtheme.dll!#ordinal -> target_dll!target_name`).
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub ordinal: u16
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Descriptor for a global `DataPtr` export (none in `win32_uxtheme_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from registers and stack-argument pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Internal owned records stored inside `UxthemeExtState`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct Selection {
+    file: str
+    color: str
+    size: str
+}
+
+priv struct ThemeProp {
+    kind: PropKind
+    raw: str
+}
+
+priv struct ThemeStyle {
+    refs: u64
+    selected: Selection
+    classes: Map<str, Map<u64, Map<i32, ThemeProp>>>
+    metrics: Map<i32, ThemeProp>
+    resources: PeResources
+    pinned_streams: Map<str, u64>
+}
+
+priv struct ActiveStyleCache {
+    request: Selection
+    style_id: u64
+}
+
+priv struct ThemeClass {
+    style_id: u64
+    key: str
+    dpi: u32
+    force_rect: bool
+    bitmap_cache: Map<str, u64>
+    bitmap_cache_bytes: u64
+}
+
+@derive(Copy)
+priv struct ObjectTheme {
+    draw_obj: u64
+    text_obj: u64
+    flags: u32
+}
+
+@derive(Copy, Default)
+priv struct PaintOptions {
+    flags: u32 = 0u32
+    has_exclude: bool = false
+    exclude: Rect = Rect {}
+    has_blend: bool = false
+    blend: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct PaintBuffer {
+    target: u64
+    dc: u64
+    bitmap: u64
+    bits_va: u64
+    format: u32
+    rect: Rect
+    options: PaintOptions
+}
+
+priv struct ThreadPaintState {
+    refs: u32
+    buffers: Map<u64, PaintBuffer>
+}
+
+@derive(Copy)
+priv struct PendingAnim {
+    window: u64
+    duration: u32
+    has_from: bool
+    from: PaintBuffer
+    to: PaintBuffer
+}
+
+priv struct RunningFade {
+    window: u64
+    timer: u64
+    started: u64
+    duration: u32
+    from_pixels: Vec<u8>
+    to_pixels: Vec<u8>
+    frame: PaintBuffer
+}
+
+priv struct ThreadAnimState {
+    drawing: Map<u64, PendingAnim>
+    running: Vec<RunningFade>
+}
+
+@derive(Copy)
+priv struct ImmersivePolicy {
+    set_id: i32
+    palette: [u32; 7]
+    start: u32
+    high_contrast: bool
+}
+
+priv struct ParseError {
+    description: str
+    file: str
+    line: str
+    number: i32
+}
+
+@derive(Copy, Default)
+priv struct MouseTrackEntry {
+    flags: u32 = 0u32
+    hover_time: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct SubclassNode {
+    shcore: bool
+    seq: u64
+    pfn: u64
+    id: u64
+    ref_data: u64
+}
+
+priv struct SubclassHeader {
+    orig_wndproc: u64
+    next_seq: u64
+    nodes: Vec<SubclassNode>
+    active_calls: u32
+}
+
+@derive(Copy)
+priv struct ActiveSubclassFrame {
+    hwnd: u64
+    last_seq: u64
+    orig_wndproc: u64
+}
+
+priv struct ParsedTaskDialogPage {
+    hwnd_parent: u64
+    hinst: u64
+    pf_callback: u64
+    lp_callback_data: i64
+    enable_hyperlinks: bool
+    allow_cancellation: bool
+    callback_timer: bool
+    has_progress: bool
+    progress: TaskDialogProgress
+    critical: bool
+    caption: str
+    main_inst: str
+    content: str
+    expanded: str
+    footer: str
+    buttons: Vec<(i32, str)>
+    has_default_button: bool
+    default_button_idx: u64
+    radios: Vec<(i32, str)>
+    has_selected_radio: bool
+    selected_radio_idx: u64
+    has_verification: bool
+    verification_text: str
+    verified: bool
+}
+
+priv struct ActiveTaskDialog {
+    session_id: u64
+    page_generation: u64
+    modal_open: bool
+    enable_hyperlinks: bool
+    allow_cancellation: bool
+    callback_timer: bool
+    reset_timer_on_present: bool
+    critical: bool
+    has_progress: bool
+    progress: TaskDialogProgress
+    hinst: u64
+    pf_callback: u64
+    lp_callback_data: i64
+    caption: str
+    main_inst: str
+    content: str
+    expanded: str
+    footer: str
+    buttons: Vec<(i32, str)>
+    button_enabled: Vec<bool>
+    has_default_button: bool
+    default_button_idx: u64
+    radios: Vec<(i32, str)>
+    radio_enabled: Vec<bool>
+    has_selected_radio: bool
+    selected_radio_idx: u64
+    has_verification: bool
+    verification_text: str
+    verification_out_provided: bool
+    verification_enabled: bool
+    verified: bool
+    has_pending_click: bool
+    pending_click_button: i32
+}
+
+/// Owned, global-free runtime state for `win32_uxtheme_ext` (one guest process).
+pub struct UxthemeExtState {
+    /// Owned 16-byte-aligned guest heap backing `#100` `NamedType` records,
+    /// pinned `GetThemeStream` buffers, and guest-callback staging buffers.
+    pub heap: win32_rt_base.GuestHeap
+    priv next_class_handle: u32
+    priv next_object_handle: u32
+    priv next_file_handle: u32
+    priv next_paint_handle: u32
+    priv next_anim_handle: u32
+    priv next_style_id: u64
+    priv next_td_session: u64
+    priv theme_keys_init: bool
+    priv theme_keys: [u16; 4]
+    priv theme_names: Map<u64, [u16; 2]>
+    priv nonclient_options: Map<u64, u32>
+    priv styles: Map<u64, ThemeStyle>
+    priv active_cache: Option<ActiveStyleCache>
+    priv classes: Map<u64, ThemeClass>
+    priv object_themes: Map<u64, ObjectTheme>
+    priv files: Map<u64, u64>
+    priv paint_by_tid: Map<u32, ThreadPaintState>
+    priv anim_by_tid: Map<u32, ThreadAnimState>
+    priv immersive_types_va: u64
+    priv immersive_policy: Option<ImmersivePolicy>
+    priv preferred_app_mode: i32
+    priv dark_allowed: Map<u64, u64>
+    priv parse_error_by_tid: Map<u32, ParseError>
+    priv mouse_track: Map<u64, MouseTrackEntry>
+    priv mouse_track_last: u64
+    priv subclasses: Map<u64, SubclassHeader>
+    priv subclass_frames_by_tid: Map<u32, Vec<ActiveSubclassFrame>>
+    priv task_dialogs: Map<u64, ActiveTaskDialog>
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `UxthemeExtState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn UxthemeExtState.new() -> UxthemeExtState needs { port_guest_mem.GuestMemSys } fails { UxthemeExtError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    UxthemeExtState {
+        heap: move heap
+        next_class_handle: SEED_CLASS_HANDLE
+        next_object_handle: SEED_OBJECT_HANDLE
+        next_file_handle: SEED_FILE_HANDLE
+        next_paint_handle: SEED_PAINT_HANDLE
+        next_anim_handle: SEED_ANIM_HANDLE
+        next_style_id: 1u64
+        next_td_session: 1u64
+        theme_keys_init: false
+        theme_keys: [0u16, 0u16, 0u16, 0u16]
+        theme_names: Map.new()
+        nonclient_options: Map.new()
+        styles: Map.new()
+        active_cache: .None
+        classes: Map.new()
+        object_themes: Map.new()
+        files: Map.new()
+        paint_by_tid: Map.new()
+        anim_by_tid: Map.new()
+        immersive_types_va: 0u64
+        immersive_policy: .None
+        preferred_app_mode: 0i32
+        dark_allowed: Map.new()
+        parse_error_by_tid: Map.new()
+        mouse_track: Map.new()
+        mouse_track_last: 0u64
+        subclasses: Map.new()
+        subclass_frames_by_tid: Map.new()
+        task_dialogs: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> UxthemeExtState needs { port_guest_mem.GuestMemSys } fails { UxthemeExtError } {
+    UxthemeExtState.new()?
+}
+
+/// Return `true` after `UxthemeExtState.destroy()` has run.
+pub fn UxthemeExtState.is_destroyed(st: UxthemeExtState) -> bool {
+    st.destroyed
+}
+
+/// Clear all tracked tables and unmap the owned `GuestHeap`. Idempotent.
+/// Note: callers that also want live GDI handles / timers released should call
+/// `destroy_with_host` while an active `UxthemeExtHost` is provided.
+pub fn UxthemeExtState.destroy(mut st: UxthemeExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { UxthemeExtHost.Unavailable } {
+        destroy_with_host(mut st)
+    }
+}
+
+/// Release cached GDI handles, buffered-paint surfaces, animation timers,
+/// theme atoms, all state tables, and the owned `GuestHeap`. Idempotent.
+pub fn destroy_with_host(
+    mut st: UxthemeExtState,
+) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let ckeys = st.classes.keys()
+    for h in move ckeys {
+        if st.classes.remove(h) is .Some(cls) {
+            release_class_bitmaps(cls)
+        }
+    }
+    let ptids = st.paint_by_tid.keys()
+    for tid in move ptids {
+        if st.paint_by_tid.remove(tid) is .Some(ps) {
+            let bkeys = ps.buffers.keys()
+            for bh in move bkeys {
+                if ps.buffers.remove(bh) is .Some(buf) {
+                    drop_paint_buffer(buf)
+                }
+            }
+        }
+    }
+    let atids = st.anim_by_tid.keys()
+    for tid in move atids {
+        if st.anim_by_tid.remove(tid) is .Some(ast) {
+            let dkeys = ast.drawing.keys()
+            for dh in move dkeys {
+                if ast.drawing.remove(dh) is .Some(p) {
+                    drop_pending_anim(p)
+                }
+            }
+            for fade in move ast.running {
+                if fade.timer != 0u64 {
+                    UxthemeExtHost.kill_timer(0u64, fade.timer)
+                }
+                drop_paint_buffer(fade.frame)
+            }
+        }
+    }
+    let nkeys = st.theme_names.keys()
+    for hwnd in move nkeys {
+        if st.theme_names.remove(hwnd) is .Some(atoms) {
+            if atoms[0] != 0u16 { UxthemeExtHost.delete_atom(atoms[0]) }
+            if atoms[1] != 0u16 { UxthemeExtHost.delete_atom(atoms[1]) }
+        }
+    }
+    st.nonclient_options.clear()
+    st.styles.clear()
+    st.active_cache = .None
+    st.object_themes.clear()
+    st.files.clear()
+    st.immersive_types_va = 0u64
+    st.immersive_policy = .None
+    st.preferred_app_mode = 0i32
+    st.dark_allowed.clear()
+    st.parse_error_by_tid.clear()
+    st.mouse_track.clear()
+    st.mouse_track_last = 0u64
+    st.subclasses.clear()
+    st.subclass_frames_by_tid.clear()
+    st.task_dialogs.clear()
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Return global `DataPtr` exports (`uxtheme.dll` has none in this slice).
+pub fn data_exports(_st: UxthemeExtState) -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Remove per-window buffered animations, dark-mode opt-in, nonclient flags,
+/// owned theme-name atom references, and subclass chains when `hwnd` is destroyed.
+pub fn forget_window(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if st.destroyed || hwnd == 0u64 { return }
+    anim_forget_window(mut st, hwnd)
+    let _ = st.dark_allowed.remove(hwnd)
+    let _ = st.nonclient_options.remove(hwnd)
+    if st.theme_names.remove(hwnd) is .Some(atoms) {
+        if atoms[0] != 0u16 { UxthemeExtHost.delete_atom(atoms[0]) }
+        if atoms[1] != 0u16 { UxthemeExtHost.delete_atom(atoms[1]) }
+    }
+    let _ = st.subclasses.remove(hwnd)
+}
+
+priv fn alloc_class_handle(mut st: UxthemeExtState) -> Option<u64> {
+    let cur = st.next_class_handle
+    let .Some(next) = checked_add32(cur, HANDLE_STRIDE) else { return .None }
+    if next >= SEED_OBJECT_HANDLE { return .None }
+    st.next_class_handle = next
+    .Some(cur.to_u64())
+}
+
+priv fn alloc_object_handle(mut st: UxthemeExtState) -> Option<u64> {
+    let cur = st.next_object_handle
+    let .Some(next) = checked_add32(cur, HANDLE_STRIDE) else { return .None }
+    if next >= SEED_FILE_HANDLE { return .None }
+    st.next_object_handle = next
+    .Some(cur.to_u64())
+}
+
+priv fn alloc_file_handle(mut st: UxthemeExtState) -> Option<u64> {
+    let cur = st.next_file_handle
+    let .Some(next) = checked_add32(cur, HANDLE_STRIDE) else { return .None }
+    if next >= SEED_PAINT_HANDLE { return .None }
+    st.next_file_handle = next
+    .Some(cur.to_u64())
+}
+
+priv fn alloc_paint_handle(mut st: UxthemeExtState) -> Option<u64> {
+    let cur = st.next_paint_handle
+    let .Some(next) = checked_add32(cur, HANDLE_STRIDE) else { return .None }
+    if next >= SEED_ANIM_HANDLE { return .None }
+    st.next_paint_handle = next
+    .Some(cur.to_u64())
+}
+
+priv fn alloc_anim_handle(mut st: UxthemeExtState) -> Option<u64> {
+    let cur = st.next_anim_handle
+    let .Some(next) = checked_add32(cur, HANDLE_STRIDE) else { return .None }
+    if next >= 0x0565_0000u32 { return .None }
+    st.next_anim_handle = next
+    .Some(cur.to_u64())
+}
+
+priv fn ensure_theme_keys(mut st: UxthemeExtState) -> [u16; 4] needs { UxthemeExtHost } {
+    if !st.theme_keys_init {
+        st.theme_keys = [
+            UxthemeExtHost.global_add_atom("ux_theme"),
+            UxthemeExtHost.global_add_atom("ux_subapp"),
+            UxthemeExtHost.global_add_atom("ux_subidlst"),
+            UxthemeExtHost.global_add_atom("ux_dialogtheme"),
+        ]
+        st.theme_keys_init = true
+    }
+    st.theme_keys
+}

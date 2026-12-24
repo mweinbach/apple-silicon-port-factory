@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme/visual/{ini,animation562}.rs
+// (adapted from Wine 12.0-rc2 dlls/uxtheme/{system.c,uxthemedll.h,uxini.c} and
+// ReactOS sdk/include/reactos/uxundoc.h).
+// Copyright (C) 2003 Kevin Koltzau, 2025 Katayama Hirofumi MZ (ReactOS),
+// and the Wine project authors.
+
+/// Visual-style compiler INI enumeration (`#11` `ParseThemeIniFile`), per-thread
+/// parse diagnostic (`#48` `GetThemeParseErrorInfo`), and `PACKTHEM_VERSION == 4`
+/// `CMAP`/`AMAP` animation duration reader (`animation_duration`).
+namespace win32_uxtheme_ext
+
+priv const PARSE_ERROR_INFO_BYTES: u64 = 8u64 + (520u64 + 260u64 + 260u64) * 2u64 + 4u64 // 2092
+priv const MAX_INI_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+priv const EV_THEME_NAME: u32 = 0u32
+priv const EV_COLOR_SCHEME: u32 = 1u32
+priv const EV_SIZE_NAME: u32 = 2u32
+priv const EV_FILENAME: u32 = 6u32
+priv const EV_DOC_PROPERTY: u32 = 7u32
+priv const EV_MIN_COLOR_DEPTH: u32 = 9u32
+priv const EV_FONT: u32 = 10u32
+priv const EV_MIRROR_IMAGE: u32 = 11u32
+
+priv fn record_unknown_parse_error(
+    mut st: UxthemeExtState,
+    file: str,
+    line: str,
+    number: i32,
+    key: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let desc = "Must be Primitive, enum, or type: "
+    desc.push(take_chars(key, 520u64))
+    st.parse_error_by_tid.insert(tid, ParseError {
+        description: move desc
+        file: take_chars(file, 260u64)
+        line: take_chars(line, 260u64)
+        number
+    })
+    HR_UNKNOWN_PROPERTY
+}
+
+/// Ordinal `#48` (`-noname`): `GetThemeParseErrorInfo(PARSE_ERROR_INFO *) -> HRESULT`.
+pub fn get_theme_parse_error_info(
+    st: UxthemeExtState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Some(cb) = guest_in_u32(out_va) else { return E_POINTER }
+    if cb.to_u64() != PARSE_ERROR_INFO_BYTES { return E_INVALIDARG }
+    let tid = current_tid_u32()
+    let .Some(err) = st.parse_error_by_tid.get_view(tid) else { return HR_NO_DIAGNOSTIC }
+    if !check_heap_valid_out(out_va, PARSE_ERROR_INFO_BYTES) { return E_POINTER }
+    if guest_out_u32(out_va + 4u64, 160u32)
+        && write_guest_wstr(out_va + 8u64, 520i32, err.description) == S_OK
+        && write_guest_wstr(out_va + 1048u64, 260i32, err.file) == S_OK
+        && write_guest_wstr(out_va + 1568u64, 260i32, err.line) == S_OK
+        && guest_out_i32(out_va + 2088u64, err.number)
+    {
+        S_OK
+    } else {
+        E_POINTER
+    }
+}
+
+priv fn decode_ini_bytes(bytes: [u8]) -> Result<str, i32> {
+    let n = bytes.len()
+    if (n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8)
+        || (n >= 2u64 && bytes[0u64] == 0x5Bu8 && bytes[1u64] == 0u8)
+    {
+        return match decode_wide_resource(bytes) {
+            .Some(s) => .Ok(move s)
+            .None => .Err(HR_BAD_FORMAT)
+        }
+    }
+    if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        let .Some(rest) = slice_copy(bytes, 3u64, n - 3u64) else { return .Err(HR_BAD_FORMAT) }
+        return match (try std.text.from_utf8(rest)) {
+            .Ok(s) => .Ok(move s)
+            .Err(_) => .Err(HR_BAD_FORMAT)
+        }
+    }
+    .Ok(decode_cp1252(bytes))
+}
+
+priv fn notify_ini_callback(
+    mut st: UxthemeExtState,
+    callback: u64,
+    data: u64,
+    event: u32,
+    value: str,
+    key: str,
+    section: str,
+    number: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let p_val = stage_wstr_z(mut st, value)
+    let p_key = stage_wstr_z(mut st, key)
+    let p_sec = stage_wstr_z(mut st, section)
+    let ok = false
+    if p_val != 0u64 && p_key != 0u64 && p_sec != 0u64 {
+        let ret = UxthemeExtHost.call_guest8(
+            callback, event.to_u64(), p_val, p_key, p_sec, number.to_u64(), data, 0u64, 0u64,
+        ) ?? 0u64
+        ok = low_u32(ret) != 0u32
+    }
+    heap_free(mut st, p_sec)
+    heap_free(mut st, p_key)
+    heap_free(mut st, p_val)
+    ok
+}
+
+/// Ordinal `#11` (`-noname`): `ParseThemeIniFile(LPCWSTR, LPWSTR, THEMECALLBACK, LPARAM) -> HRESULT`.
+pub fn parse_theme_ini_file(
+    mut st: UxthemeExtState,
+    file_va: u64,
+    reserved_va: u64,
+    callback: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if reserved_va == 0u64
+        || !is_accessible(reserved_va, 2u64, false)
+        || callback <= 0xFFFFu64
+        || !UxthemeExtHost.is_guest_callable(callback)
+    {
+        return E_POINTER
+    }
+    let name = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let bytes = match UxthemeExtHost.read_disk_file(name, MAX_INI_BYTES) {
+        .Ok(b) => move b
+        .Err(code) => return win32_hr(code)
+        .Unavailable => return win32_hr(ERROR_FILE_NOT_FOUND)
+    }
+    if bytes.len() > MAX_INI_BYTES { return win32_hr(ERROR_FILE_TOO_LARGE) }
+    let text = match decode_ini_bytes(bytes.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let tid = current_tid_u32()
+    let _ = st.parse_error_by_tid.remove(tid)
+    let group: str = ""
+    let source = strip_bom_and_nul(text)
+    let lines = source.lines()
+    for i in 0u64..lines.len() {
+        let raw = lines[i]
+        let line = match split_once_byte(raw, 0x3Bu8) {
+            .Some((head, _)) => head.trim()
+            .None => raw.trim()
+        }
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { return HR_BAD_FORMAT }
+            group = str_slice_owned(line, 1u64, line.len() - 1u64).trim()
+            if group.is_empty() { return HR_BAD_FORMAT }
+            continue
+        }
+        let .Some((lhs, rhs)) = split_once_byte(line, 0x3Du8) else { return HR_BAD_FORMAT }
+        let key = lhs.trim()
+        let value = rhs.trim()
+        if group.is_empty() || key.is_empty() { return HR_BAD_FORMAT }
+        if eq_ignore_ascii_case(key, "ThemeName") {
+            if !notify_ini_callback(mut st, callback, data, EV_THEME_NAME, value, key, group, 0u32) {
+                return HR_UNKNOWN_PROPERTY
+            }
+            continue
+        }
+        let .Some((id, kind)) = schema_property(to_ascii_upper(key)) else {
+            return record_unknown_parse_error(mut st, name, raw, (i + 1u64).to_i32(), key)
+        }
+        if id == 401i32 || id == 402i32 {
+            let ev = if id == 401i32 { EV_COLOR_SCHEME } else { EV_SIZE_NAME }
+            let parts = value.split(",")
+            for pi in 0u64..parts.len() {
+                let item = parts[pi].trim()
+                if item.is_empty() { return HR_BAD_FORMAT }
+                if !notify_ini_callback(mut st, callback, data, ev, item, key, group, 0u32) {
+                    return HR_UNKNOWN_PROPERTY
+                }
+            }
+            continue
+        }
+        let prop = ThemeProp { kind, raw: value.clone() }
+        if id >= 601i32 && id <= 608i32 {
+            if !notify_ini_callback(mut st, callback, data, EV_DOC_PROPERTY, value, key, group, 0u32) {
+                return HR_UNKNOWN_PROPERTY
+            }
+        } else if id == 1301i32 {
+            let .Some(depth) = parse_u32_strict(value) else { return HR_BAD_FORMAT }
+            if !notify_ini_callback(mut st, callback, data, EV_MIN_COLOR_DEPTH, value, key, group, depth) {
+                return HR_UNKNOWN_PROPERTY
+            }
+        } else if id == 2209i32 {
+            let .Some(flag) = prop_number(prop, id) else { return HR_BAD_FORMAT }
+            if !notify_ini_callback(mut st, callback, data, EV_MIRROR_IMAGE, value, key, group, flag.cast_unsigned()) {
+                return HR_UNKNOWN_PROPERTY
+            }
+        } else if kind == .FileName {
+            if value.is_empty() { return HR_BAD_FORMAT }
+            if !notify_ini_callback(mut st, callback, data, EV_FILENAME, value, key, group, 0u32) {
+                return HR_UNKNOWN_PROPERTY
+            }
+        } else if kind == .Font {
+            if prop_font(prop, 96u32).is_none() { return HR_BAD_FORMAT }
+            if !notify_ini_callback(mut st, callback, data, EV_FONT, value, key, group, 0u32) {
+                return HR_UNKNOWN_PROPERTY
+            }
+        } else if kind == .String {
+            continue
+        } else if kind == .Stream || kind == .DiskStream {
+            if value.is_empty() { return HR_BAD_FORMAT }
+            continue
+        } else if kind == .Rect || kind == .Margins {
+            if prop_coords4(value).is_none() { return HR_BAD_FORMAT }
+            continue
+        } else if kind == .Position {
+            if prop_coords2(value).is_none() { return HR_BAD_FORMAT }
+            continue
+        } else {
+            if prop_number(prop, id).is_none() { return HR_BAD_FORMAT }
+            continue
+        }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// PACKTHEM_VERSION == 4 animation duration reader (`CMAP`/`AMAP`)
+// ---------------------------------------------------------------------------
+
+priv const VSRECORD_HEADER_BYTES: u64 = 32u64
+priv const SYMBOL_ANIMATION: u32 = 20_000u32
+priv const TYPE_ANIMATION_DATA: u32 = 241u32
+priv const PAYLOAD_HEADER_BYTES: u64 = 12u64
+priv const PROP_MIN_BYTES: u64 = 8u64
+priv const MIN_TRANSFORM_ACTUAL_BYTES: u64 = 28u64
+priv const MIN_TRANSFORM_STRIDE_BYTES: u64 = 32u64
+
+priv fn align8(v: u64) -> Option<u64> {
+    let .Some(s) = checked_add64(v, 7u64) else { return .None }
+    .Some(s & (std.u64.MAX ^ 7u64))
+}
+
+priv fn transform_actual_size(ty: u32) -> Option<u64> {
+    match ty {
+        0u32 | 1u32 | 256u32 | 257u32 => .Some(44u64)
+        2u32 => .Some(28u64)
+        3u32 => .Some(52u64)
+        258u32 | 259u32 | 260u32 => .Some(56u64)
+        _ => .None
+    }
+}
+
+priv fn parse_cmap_animations_class(cmap: [u8]) -> Option<(i32, u64)> {
+    if cmap.is_empty() { return .None }
+    let target = "ANIMATIONS"
+    let pos = 0u64
+    let count = 0u64
+    let anim_idx = -1i32
+    while pos < cmap.len() {
+        let units = 0u64
+        let matches = true
+        let found_nul = false
+        let scan = pos
+        while slice_u16_le(cmap, scan) is .Some(u) {
+            let .Some(ns) = checked_add64(scan, 2u64) else { return .None }
+            scan = ns
+            if u == 0u16 {
+                found_nul = true
+                break
+            }
+            if matches {
+                matches = units < target.len()
+                    && u <= 0x7Fu16
+                    && ascii_upper_byte(u.to_u8()) == target.byte(units)
+            }
+            units += 1u64
+        }
+        if !found_nul || units == 0u64 { return .None }
+        if count > std.i32.MAX.to_u64() { return .None }
+        if matches && units == target.len() && anim_idx < 0i32 {
+            anim_idx = count.to_i32()
+        }
+        count += 1u64
+        let .Some(blen) = checked_mul64(units, 2u64) else { return .None }
+        let .Some(with_nul) = checked_add64(blen, 2u64) else { return .None }
+        let .Some(step) = align8(with_nul) else { return .None }
+        match checked_add64(pos, step) {
+            .Some(next) => if next < cmap.len() { pos = next } else { break }
+            .None => break
+        }
+    }
+    if anim_idx < 0i32 { .None } else { .Some((anim_idx, count)) }
+}
+
+priv fn find_animation_payload(
+    amap: [u8],
+    anim_class: i32,
+    class_count: u64,
+    part: i32,
+    state: i32,
+) -> Option<(u64, u64)> {
+    if amap.is_empty() { return .None }
+    let want_part = max_i32(part, 0i32)
+    let want_state = max_i32(state, 0i32)
+    let has_exact = false
+    let exact: (u64, u64) = (0u64, 0u64)
+    let has_part = false
+    let part_base: (u64, u64) = (0u64, 0u64)
+    let has_cls = false
+    let cls_base: (u64, u64) = (0u64, 0u64)
+    let pos = 0u64
+    while pos < amap.len() {
+        if amap.len() - pos < VSRECORD_HEADER_BYTES { return .None }
+        let .Some(sym) = slice_u32_le(amap, pos) else { return .None }
+        let .Some(ty) = slice_u32_le(amap, pos + 4u64) else { return .None }
+        let .Some(rcls) = slice_i32_le(amap, pos + 8u64) else { return .None }
+        let .Some(rpart) = slice_i32_le(amap, pos + 12u64) else { return .None }
+        let .Some(rstate) = slice_i32_le(amap, pos + 16u64) else { return .None }
+        let .Some(res_id) = slice_u32_le(amap, pos + 20u64) else { return .None }
+        let .Some(dlen_i32) = slice_i32_le(amap, pos + 28u64) else { return .None }
+        if rcls < 0i32 || rcls.to_u64() >= class_count { return .None }
+        let inline_len = if res_id == 0u32 {
+            if dlen_i32 < 0i32 { return .None }
+            dlen_i32.to_u64()
+        } else {
+            0u64
+        }
+        let .Some(pstart) = checked_add64(pos, VSRECORD_HEADER_BYTES) else { return .None }
+        let .Some(pend) = checked_add64(pstart, inline_len) else { return .None }
+        if pend > amap.len() { return .None }
+        if rcls == anim_class && sym == SYMBOL_ANIMATION && ty == TYPE_ANIMATION_DATA {
+            if res_id != 0u32 { return .None }
+            if rpart >= 0i32 && rstate >= 0i32 {
+                if rpart == want_part && rstate == want_state && !has_exact {
+                    has_exact = true
+                    exact = (pstart, inline_len)
+                } else if rpart == want_part && rstate == 0i32 && !has_part {
+                    has_part = true
+                    part_base = (pstart, inline_len)
+                } else if rpart == 0i32 && rstate == 0i32 && !has_cls {
+                    has_cls = true
+                    cls_base = (pstart, inline_len)
+                }
+            }
+        }
+        let .Some(tot) = checked_add64(VSRECORD_HEADER_BYTES, inline_len) else { return .None }
+        let .Some(step) = align8(tot) else { return .None }
+        match checked_add64(pos, step) {
+            .Some(next) => if next < amap.len() { pos = next } else { break }
+            .None => break
+        }
+    }
+    if has_exact {
+        .Some(exact)
+    } else if has_part {
+        .Some(part_base)
+    } else if has_cls {
+        .Some(cls_base)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_animation_payload_duration(amap: [u8], base: u64, plen: u64) -> Option<u32> {
+    if plen < PAYLOAD_HEADER_BYTES { return .None }
+    let .Some(cb_total_u) = slice_u32_le(amap, base) else { return .None }
+    let .Some(off_prop_u) = slice_u32_le(amap, base + 4u64) else { return .None }
+    let .Some(off_xform_u) = slice_u32_le(amap, base + 8u64) else { return .None }
+    let cb_total = cb_total_u.to_u64()
+    let off_prop = off_prop_u.to_u64()
+    let off_xform = off_xform_u.to_u64()
+    if cb_total < PAYLOAD_HEADER_BYTES || cb_total > plen { return .None }
+    let .Some(prop_end) = checked_add64(off_prop, PROP_MIN_BYTES) else { return .None }
+    if off_prop < PAYLOAD_HEADER_BYTES || prop_end > cb_total { return .None }
+    if off_xform > cb_total { return .None }
+    let .Some(count_u) = slice_u32_le(amap, base + off_prop + 4u64) else { return .None }
+    let count = count_u.to_u64()
+    if count == 0u64 { return .Some(0u32) }
+    if off_xform < PAYLOAD_HEADER_BYTES { return .None }
+    let .Some(min_stride_span) = checked_mul64(count - 1u64, MIN_TRANSFORM_STRIDE_BYTES) else { return .None }
+    let .Some(min_bytes) = checked_add64(min_stride_span, MIN_TRANSFORM_ACTUAL_BYTES) else { return .None }
+    let .Some(min_end) = checked_add64(off_xform, min_bytes) else { return .None }
+    if min_end > cb_total { return .None }
+    let cursor = off_xform
+    let max_end = 0u32
+    for i in 0u64..count {
+        let .Some(ty) = slice_u32_le(amap, base + cursor) else { return .None }
+        let .Some(actual) = transform_actual_size(ty) else { return .None }
+        let .Some(end) = checked_add64(cursor, actual) else { return .None }
+        if end > cb_total { return .None }
+        let .Some(start) = slice_u32_le(amap, base + cursor + 8u64) else { return .None }
+        let .Some(dur) = slice_u32_le(amap, base + cursor + 12u64) else { return .None }
+        max_end = max_u32(max_end, wrap_add32(start, dur))
+        if i + 1u64 < count {
+            let .Some(stride) = align8(actual) else { return .None }
+            let .Some(next) = checked_add64(cursor, stride) else { return .None }
+            cursor = next
+        }
+    }
+    .Some(max_end)
+}
+
+/// Compute the animation duration in milliseconds for `(part, state)` from a
+/// parsed `PACKTHEM_VERSION == 4` `PeResources` (`CMAP/CMAP` + `AMAP/AMAP`).
+pub fn animation_duration_from_resources(res: PeResources, part: i32, state: i32) -> Option<u32> {
+    let .Some(ver) = pe_resources_get(res, .Text("PACKTHEM_VERSION"), .Id(1u16)) else { return .None }
+    if ver.len() != 2u64 || ver[0u64] != 4u8 || ver[1u64] != 0u8 { return .None }
+    let .Some(cmap) = pe_resources_get(res, .Text("CMAP"), .Text("CMAP")) else { return .None }
+    let .Some(amap) = pe_resources_get(res, .Text("AMAP"), .Text("AMAP")) else { return .None }
+    let .Some((anim_cls, cls_count)) = parse_cmap_animations_class(cmap.view_of()) else { return .None }
+    let .Some((pbase, plen)) = find_animation_payload(amap.view_of(), anim_cls, cls_count, part, state) else { return .None }
+    parse_animation_payload_duration(amap.view_of(), pbase, plen)
+}
+
+/// Compute the animation duration in milliseconds for `(part, state)` from the
+/// active `ThemeManager` guest v4 visual-style PE, preserving `LastError`.
+pub fn animation_duration(part: i32, state: i32) -> Option<u32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let saved = get_last_error()
+    let out: Option<u32> = if configured_selection(true) is .Some(sel) {
+        if pe_resources_open(sel.file) is .Ok(res) {
+            animation_duration_from_resources(res, part, state)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    set_last_error(saved)
+    out
+}

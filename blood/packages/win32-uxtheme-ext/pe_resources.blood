@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/resources.rs and
+// crates/win32-rt/src/misc/uxtheme/visual.rs (adapted from Wine 12.0-rc2
+// dlls/user32/exticon.c and dlls/uxtheme/{msstyles,system,uxini}.c).
+// Copyright 2000 Juergen Schmied, 2003-2004 Kevin Koltzau, and the Wine project authors.
+
+/// Data-only PE32/PE32+ resource directory reader (never maps code or executes
+/// guest binaries) plus v3 `.msstyles` metadata and documentation helpers.
+namespace win32_uxtheme_ext
+
+priv const MAX_RSRC_BYTES: u64 = 80u64 * 1024u64 * 1024u64
+
+/// Resource directory entry lookup key (16-bit integer ID or Unicode name).
+@derive(Eq, Show)
+pub enum ResName {
+    Id(u16)
+    Text(str)
+}
+
+/// Read-only copy of a PE file's `.rsrc` data directory and its base RVA.
+pub struct PeResources {
+    pub bytes: Vec<u8>
+    pub rva: u64
+}
+
+priv fn pe_read_range(win_path: str, offset: u64, len: u64) -> Option<Vec<u8>> needs { UxthemeExtHost } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    match UxthemeExtHost.read_file_range(win_path, offset, len) {
+        .Ok(data) => if data.len() == len { .Some(move data) } else { .None }
+        _ => .None
+    }
+}
+
+/// Open and parse the resource directory of a guest PE file on disk (data-only).
+pub fn pe_resources_open(win_path: str) -> Result<PeResources, i32> needs { UxthemeExtHost } {
+    let size = match UxthemeExtHost.file_size(win_path) {
+        .Ok(sz) => sz
+        .Err(code) => return .Err(if code == ERROR_INVALID_DATA { HR_BAD_FORMAT } else { win32_hr(code) })
+        .Unavailable => return .Err(win32_hr(ERROR_FILE_NOT_FOUND))
+    }
+    let .Some(dos) = pe_read_range(win_path, 0u64, 64u64) else { return .Err(HR_BAD_FORMAT) }
+    if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return .Err(HR_BAD_FORMAT) }
+    let .Some(at_u32) = slice_u32_le(dos.view_of(), 60u64) else { return .Err(HR_BAD_FORMAT) }
+    let at = at_u32.to_u64()
+    let .Some(nt) = pe_read_range(win_path, at, 24u64) else { return .Err(HR_BAD_FORMAT) }
+    if nt[0u64] != 0x50u8 || nt[1u64] != 0x45u8 || nt[2u64] != 0u8 || nt[3u64] != 0u8 {
+        return .Err(HR_BAD_FORMAT)
+    }
+    let .Some(sections_u16) = slice_u16_le(nt.view_of(), 6u64) else { return .Err(HR_BAD_FORMAT) }
+    let .Some(opt_u16) = slice_u16_le(nt.view_of(), 20u64) else { return .Err(HR_BAD_FORMAT) }
+    let sections = sections_u16.to_u64()
+    let opt_size = opt_u16.to_u64()
+    let .Some(hdr_off) = checked_add64(at, 24u64) else { return .Err(HR_BAD_FORMAT) }
+    let .Some(sec_bytes) = checked_mul64(sections, 40u64) else { return .Err(HR_BAD_FORMAT) }
+    let .Some(hdr_len) = checked_add64(opt_size, sec_bytes) else { return .Err(HR_BAD_FORMAT) }
+    if hdr_len > 16u64 * 1024u64 * 1024u64 { return .Err(HR_BAD_FORMAT) }
+    let .Some(header) = pe_read_range(win_path, hdr_off, hdr_len) else { return .Err(HR_BAD_FORMAT) }
+    let .Some(magic) = slice_u16_le(header.view_of(), 0u64) else { return .Err(HR_BAD_FORMAT) }
+    let dirs: u64 = if magic == 0x010Bu16 {
+        96u64
+    } else if magic == 0x020Bu16 {
+        112u64
+    } else {
+        return .Err(HR_BAD_FORMAT)
+    }
+    if dirs + 24u64 > opt_size { return .Err(HR_BAD_FORMAT) }
+    let .Some(num_dirs) = slice_u32_le(header.view_of(), dirs - 4u64) else { return .Err(HR_BAD_FORMAT) }
+    if num_dirs < 3u32 { return .Err(HR_BAD_FORMAT) }
+    let .Some(rva_u32) = slice_u32_le(header.view_of(), dirs + 16u64) else { return .Err(HR_BAD_FORMAT) }
+    let .Some(len_u32) = slice_u32_le(header.view_of(), dirs + 20u64) else { return .Err(HR_BAD_FORMAT) }
+    let .Some(img_u32) = slice_u32_le(header.view_of(), 56u64) else { return .Err(HR_BAD_FORMAT) }
+    let rva = rva_u32.to_u64()
+    let rlen = len_u32.to_u64()
+    let img_size = img_u32.to_u64()
+    if rva == 0u64 || rlen < 16u64 || rlen > MAX_RSRC_BYTES { return .Err(HR_BAD_FORMAT) }
+    let .Some(rva_end) = checked_add64(rva, rlen) else { return .Err(HR_BAD_FORMAT) }
+    if rva_end > img_size { return .Err(HR_BAD_FORMAT) }
+    for i in 0u64..sections {
+        let soff = opt_size + i * 40u64
+        let .Some(s_rva_u) = slice_u32_le(header.view_of(), soff + 12u64) else { return .Err(HR_BAD_FORMAT) }
+        let .Some(s_raw_u) = slice_u32_le(header.view_of(), soff + 16u64) else { return .Err(HR_BAD_FORMAT) }
+        let .Some(s_ptr_u) = slice_u32_le(header.view_of(), soff + 20u64) else { return .Err(HR_BAD_FORMAT) }
+        let s_rva = s_rva_u.to_u64()
+        let s_raw = s_raw_u.to_u64()
+        let s_ptr = s_ptr_u.to_u64()
+        if rva < s_rva { continue }
+        let rel = rva - s_rva
+        let .Some(rel_end) = checked_add64(rel, rlen) else { continue }
+        if rel_end > s_raw { continue }
+        let .Some(foff) = checked_add64(s_ptr, rel) else { return .Err(HR_BAD_FORMAT) }
+        let .Some(fend) = checked_add64(foff, rlen) else { return .Err(HR_BAD_FORMAT) }
+        if fend > size { return .Err(HR_BAD_FORMAT) }
+        let .Some(bytes) = pe_read_range(win_path, foff, rlen) else { return .Err(HR_BAD_FORMAT) }
+        return .Ok(PeResources { bytes: move bytes, rva })
+    }
+    .Err(HR_BAD_FORMAT)
+}
+
+priv fn pe_dir_entries(bytes: [u8], dir_off: u64) -> Option<(u64, u64)> {
+    let .Some(named) = slice_u16_le(bytes, dir_off + 12u64) else { return .None }
+    let .Some(numbered) = slice_u16_le(bytes, dir_off + 14u64) else { return .None }
+    let count = named.to_u64() + numbered.to_u64()
+    let .Some(first) = checked_add64(dir_off, 16u64) else { return .None }
+    let .Some(span) = checked_mul64(count, 8u64) else { return .None }
+    let .Some(end) = checked_add64(first, span) else { return .None }
+    if end > bytes.len() { return .None }
+    .Some((first, count))
+}
+
+priv fn pe_entry_matches(bytes: [u8], entry_off: u64, key: ResName) -> bool {
+    let .Some(field_u32) = slice_u32_le(bytes, entry_off) else { return false }
+    let field = field_u32.to_u64()
+    match key {
+        .Id(id) => field == id.to_u64()
+        .Text(s) => {
+            if field < 0x8000_0000u64 { return false }
+            let at = field - 0x8000_0000u64
+            let .Some(len_u16) = slice_u16_le(bytes, at) else { return false }
+            let n = len_u16.to_u64()
+            let .Some(str_start) = checked_add64(at, 2u64) else { return false }
+            let .Some(str_bytes) = checked_mul64(n, 2u64) else { return false }
+            let .Some(str_end) = checked_add64(str_start, str_bytes) else { return false }
+            if str_end > bytes.len() { return false }
+            let all_ascii = true
+            for i in 0u64..s.len() {
+                if s.byte(i) > 0x7Fu8 {
+                    all_ascii = false
+                    break
+                }
+            }
+            if all_ascii {
+                if n != s.len() { return false }
+                for i in 0u64..n {
+                    let u = std.bytes.load_u16_le(bytes, str_start + i * 2u64)
+                    if u > 0x7Fu16 || ascii_upper_byte(u.to_u8()) != ascii_upper_byte(s.byte(i)) {
+                        return false
+                    }
+                }
+                true
+            } else {
+                let .Some(raw) = slice_copy(bytes, str_start, str_bytes) else { return false }
+                let .Some(decoded) = decode_wide_resource(raw.view_of()) else { return false }
+                eq_ignore_ascii_case(decoded, s)
+            }
+        }
+    }
+}
+
+priv fn pe_entry_children(bytes: [u8], entry_off: u64) -> Option<(u64, u64)> {
+    let .Some(off_u32) = slice_u32_le(bytes, entry_off + 4u64) else { return .None }
+    let off = off_u32.to_u64()
+    if off < 0x8000_0000u64 { return .None }
+    pe_dir_entries(bytes, off - 0x8000_0000u64)
+}
+
+/// Locate the byte range `(offset, len)` inside `res.bytes` for `(ty, name)`.
+pub fn pe_resources_span(res: PeResources, ty: ResName, name: ResName) -> Option<(u64, u64)> {
+    let bytes = res.bytes.view_of()
+    let .Some((t_first, t_count)) = pe_dir_entries(bytes, 0u64) else { return .None }
+    let t_match = std.u64.MAX
+    for i in 0u64..t_count {
+        let e = t_first + i * 8u64
+        if pe_entry_matches(bytes, e, ty) {
+            t_match = e
+            break
+        }
+    }
+    if t_match == std.u64.MAX { return .None }
+    let .Some((n_first, n_count)) = pe_entry_children(bytes, t_match) else { return .None }
+    let n_match = std.u64.MAX
+    for i in 0u64..n_count {
+        let e = n_first + i * 8u64
+        if pe_entry_matches(bytes, e, name) {
+            n_match = e
+            break
+        }
+    }
+    if n_match == std.u64.MAX { return .None }
+    let .Some((l_first, l_count)) = pe_entry_children(bytes, n_match) else { return .None }
+    if l_count == 0u64 { return .None }
+    let .Some(leaf_u32) = slice_u32_le(bytes, l_first + 4u64) else { return .None }
+    let leaf = leaf_u32.to_u64()
+    if (leaf & 0x8000_0000u64) != 0u64 { return .None }
+    let .Some(data_rva_u) = slice_u32_le(bytes, leaf) else { return .None }
+    let .Some(data_len_u) = slice_u32_le(bytes, leaf + 4u64) else { return .None }
+    let data_rva = data_rva_u.to_u64()
+    let data_len = data_len_u.to_u64()
+    let .Some(rel) = checked_sub64(data_rva, res.rva) else { return .None }
+    let .Some(end) = checked_add64(rel, data_len) else { return .None }
+    if end > bytes.len() { return .None }
+    .Some((rel, data_len))
+}
+
+/// Return an owned copy of resource `(ty, name)` if present.
+pub fn pe_resources_get(res: PeResources, ty: ResName, name: ResName) -> Option<Vec<u8>> {
+    let .Some((off, len)) = pe_resources_span(res, ty, name) else { return .None }
+    slice_copy(res.bytes.view_of(), off, len)
+}
+
+priv fn pe_name_list(res: PeResources, kind: str) -> Result<Vec<str>, i32> {
+    let .Some(data) = pe_resources_get(res, .Text(kind.clone()), .Id(1u16)) else {
+        return .Err(HR_BAD_FORMAT)
+    }
+    if data.len() > 1024u64 * 1024u64 { return .Err(HR_BAD_FORMAT) }
+    let .Some(list) = decode_wide_resource(data.view_of()) else { return .Err(HR_BAD_FORMAT) }
+    let n = list.len()
+    if n == 0u64 || list.byte(0u64) == 0u8 || list.byte(n - 1u64) != 0u8 {
+        return .Err(HR_BAD_FORMAT)
+    }
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0u64..n {
+        if list.byte(i) == 0u8 {
+            if i == start { break }
+            out.push(str_slice_owned(list, start, i))
+            start = i + 1u64
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn pe_v3_metadata(res: PeResources) -> Result<(Vec<str>, Vec<str>), i32> {
+    let .Some(ver) = pe_resources_get(res, .Text("PACKTHEM_VERSION"), .Id(1u16)) else {
+        return .Err(HR_BAD_FORMAT)
+    }
+    if ver.len() != 2u64 || ver[0u64] != 3u8 || ver[1u64] != 0u8 {
+        return .Err(HR_BAD_FORMAT)
+    }
+    let colors = match pe_name_list(res, "COLORNAMES") {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let sizes = match pe_name_list(res, "SIZENAMES") {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok((move colors, move sizes))
+}
+
+priv fn pe_ini_resource(res: PeResources, name: str) -> Option<str> {
+    let .Some(bytes) = pe_resources_get(res, .Text("TEXTFILE"), .Text(name.clone())) else { return .None }
+    if bytes.len() > 8u64 * 1024u64 * 1024u64 { return .None }
+    decode_wide_resource(bytes.view_of())
+}
+
+priv fn pe_resource_string(res: PeResources, index: u16) -> Option<str> {
+    let block_id = (index / 16u16) + 1u16
+    let .Some(block) = pe_resources_get(res, .Id(6u16), .Id(block_id)) else { return .None }
+    let pos = 0u64
+    let target = (index % 16u16).to_u64()
+    for i in 0u64..=target {
+        let .Some(ulen) = slice_u16_le(block.view_of(), pos) else { return .None }
+        let .Some(dstart) = checked_add64(pos, 2u64) else { return .None }
+        let .Some(dbytes) = checked_mul64(ulen.to_u64(), 2u64) else { return .None }
+        let .Some(dend) = checked_add64(dstart, dbytes) else { return .None }
+        if dend > block.len() { return .None }
+        if i == target {
+            if dbytes == 0u64 { return .None }
+            let .Some(raw) = slice_copy(block.view_of(), dstart, dbytes) else { return .None }
+            return decode_wide_resource(raw.view_of())
+        }
+        pos = dend
+    }
+    .None
+}
+
+priv fn pe_documentation(res: PeResources, key: str) -> Option<str> {
+    let upper = to_ascii_upper(key)
+    if schema_property(upper) is .Some((id, _)) {
+        if id >= 601i32 && id <= 608i32 {
+            let rid = (id - 601i32 + 5000i32).to_u16()
+            if pe_resource_string(res, rid) is .Some(val) {
+                return .Some(move val)
+            }
+        }
+    }
+    let .Some(ini) = pe_ini_resource(res, "THEMES_INI") else { return .None }
+    let body = strip_bom_and_nul(ini)
+    let in_doc = false
+    for raw_line in body.lines() {
+        let clean = match split_once_byte(raw_line, 0x3Bu8) {
+            .Some((head, _)) => head.trim()
+            .None => raw_line.trim()
+        }
+        if clean.is_empty() { continue }
+        if clean.starts_with("[") {
+            in_doc = eq_ignore_ascii_case(clean, "[documentation]")
+        } else if in_doc {
+            if split_once_byte(clean, 0x3Du8) is .Some((lhs, rhs)) {
+                if eq_ignore_ascii_case(lhs.trim(), key) {
+                    return .Some(rhs.trim())
+                }
+            }
+        }
+    }
+    .None
+}

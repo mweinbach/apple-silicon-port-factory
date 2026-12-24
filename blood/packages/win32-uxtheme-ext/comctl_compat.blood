@@ -1,0 +1,1449 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme.rs (adapted from Wine 12.0-rc2
+// dlls/comctl32/{commctrl,taskdialog}.c and include/commctrl.h).
+// Copyright (C) 2003-2004 Kevin Koltzau, 2009 Owen Rudge for CodeWeavers,
+// and the Wine project authors.
+
+/// Common-controls compatibility exports listed under `uxtheme.dll` in
+/// `db/win32_apis.tsv`: `InitCommonControls`, `InitCommonControlsEx`,
+/// `_TrackMouseEvent`, `TaskDialogIndirect` (with `TASK_DIALOG_WNDPROC_VA`),
+/// and `Set`/`Get`/`RemoveWindowSubclass` / `DefSubclassProc` (with
+/// `MASTER_SUBCLASS_WNDPROC_VA`).
+namespace win32_uxtheme_ext
+
+priv const TME_HOVER: u32 = 0x0000_0001u32
+priv const TME_LEAVE: u32 = 0x0000_0002u32
+priv const TME_NONCLIENT: u32 = 0x0000_0010u32
+priv const TME_QUERY: u32 = 0x4000_0000u32
+priv const TME_CANCEL: u32 = 0x8000_0000u32
+priv const TME_VALID_TRACK_MASK: u32 = TME_HOVER | TME_LEAVE | TME_NONCLIENT
+priv const HOVER_DEFAULT: u32 = 0xFFFF_FFFFu32
+priv const DEFAULT_HOVER_MS: u32 = 400u32
+
+priv const TDCBF_OK_BUTTON: u32 = 0x0001u32
+priv const TDCBF_YES_BUTTON: u32 = 0x0002u32
+priv const TDCBF_NO_BUTTON: u32 = 0x0004u32
+priv const TDCBF_CANCEL_BUTTON: u32 = 0x0008u32
+priv const TDCBF_RETRY_BUTTON: u32 = 0x0010u32
+priv const TDCBF_CLOSE_BUTTON: u32 = 0x0020u32
+
+priv const TDF_ENABLE_HYPERLINKS: u32 = 0x0001u32
+priv const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008u32
+priv const TDF_VERIFICATION_FLAG_CHECKED: u32 = 0x0100u32
+priv const TDF_SHOW_PROGRESS_BAR: u32 = 0x0200u32
+priv const TDF_SHOW_MARQUEE_PROGRESS_BAR: u32 = 0x0400u32
+priv const TDF_CALLBACK_TIMER: u32 = 0x0800u32
+priv const TDF_NO_DEFAULT_RADIO_BUTTON: u32 = 0x4000u32
+
+priv const TD_IDCANCEL: i32 = 2i32
+priv const TD_CONFIG_BYTES: u32 = 160u32
+priv const TD_BUTTON_BYTES: u64 = 12u64
+priv const TD_MAX_BUTTONS: u64 = 1024u64
+priv const TD_MAX_MODAL_ITERS: u64 = 4096u64
+
+priv const TDN_CREATED: u32 = 0u32
+priv const TDN_NAVIGATED: u32 = 1u32
+priv const TDN_BUTTON_CLICKED: u32 = 2u32
+priv const TDN_HYPERLINK_CLICKED: u32 = 3u32
+priv const TDN_TIMER: u32 = 4u32
+priv const TDN_DESTROYED: u32 = 5u32
+priv const TDN_RADIO_BUTTON_CLICKED: u32 = 6u32
+priv const TDN_DIALOG_CONSTRUCTED: u32 = 7u32
+priv const TDN_VERIFICATION_CLICKED: u32 = 8u32
+
+priv const TDM_NAVIGATE_PAGE: u32 = WM_USER + 101u32
+priv const TDM_CLICK_BUTTON: u32 = WM_USER + 102u32
+priv const TDM_SET_MARQUEE_PROGRESS_BAR: u32 = WM_USER + 103u32
+priv const TDM_SET_PROGRESS_BAR_STATE: u32 = WM_USER + 104u32
+priv const TDM_SET_PROGRESS_BAR_RANGE: u32 = WM_USER + 105u32
+priv const TDM_SET_PROGRESS_BAR_POS: u32 = WM_USER + 106u32
+priv const TDM_SET_PROGRESS_BAR_MARQUEE: u32 = WM_USER + 107u32
+priv const TDM_SET_ELEMENT_TEXT: u32 = WM_USER + 108u32
+priv const TDM_CLICK_RADIO_BUTTON: u32 = WM_USER + 110u32
+priv const TDM_ENABLE_BUTTON: u32 = WM_USER + 111u32
+priv const TDM_ENABLE_RADIO_BUTTON: u32 = WM_USER + 112u32
+priv const TDM_CLICK_VERIFICATION: u32 = WM_USER + 113u32
+priv const TDM_UPDATE_ELEMENT_TEXT: u32 = WM_USER + 114u32
+
+priv const PBST_NORMAL: u32 = 1u32
+priv const PBST_ERROR: u32 = 2u32
+priv const PBST_PAUSED: u32 = 3u32
+
+priv const TDE_CONTENT: u64 = 0u64
+priv const TDE_EXPANDED_INFORMATION: u64 = 1u64
+priv const TDE_FOOTER: u64 = 2u64
+priv const TDE_MAIN_INSTRUCTION: u64 = 3u64
+
+/// `void WINAPI InitCommonControls(void)`.
+pub fn init_common_controls() {}
+
+/// `BOOL WINAPI InitCommonControlsEx(const INITCOMMONCONTROLSEX *)`.
+pub fn init_common_controls_ex(
+    icce_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if icce_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(cb_size) = guest_in_u32(icce_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb_size < 8u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `BOOL WINAPI _TrackMouseEvent(LPTRACKMOUSEEVENT)` (x64, 24 bytes).
+pub fn track_mouse_event(
+    mut st: UxthemeExtState,
+    tme_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if tme_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = guest_in_bytes(tme_va, 24u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb_size = std.bytes.load_u32_le(raw.view_of(), 0u64)
+    if cb_size < 24u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let flags = std.bytes.load_u32_le(raw.view_of(), 4u64)
+    let hwnd = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    let hover_time = std.bytes.load_u32_le(raw.view_of(), 16u64)
+    if (flags & TME_QUERY) != 0u32 {
+        let query_hwnd = if hwnd != 0u64 { hwnd } else { st.mouse_track_last }
+        match st.mouse_track.lookup(query_hwnd) {
+            .Some(entry) => {
+                let _ = guest_out_u32(tme_va + 4u64, entry.flags)
+                let _ = guest_out_u64(tme_va + 8u64, query_hwnd)
+                let _ = guest_out_u32(tme_va + 16u64, entry.hover_time)
+            }
+            .None => {
+                let _ = guest_out_u32(tme_va + 4u64, 0u32)
+                let _ = guest_out_u32(tme_va + 16u64, 0u32)
+            }
+        }
+        return WIN32_TRUE
+    }
+    if hwnd == 0u64 {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let track_bits = flags & TME_VALID_TRACK_MASK
+    if (flags & TME_CANCEL) != 0u32 {
+        if st.mouse_track.lookup(hwnd) is .Some(entry) {
+            let nf = entry.flags & bitnot32(track_bits)
+            if nf == 0u32 {
+                let _ = st.mouse_track.remove(hwnd)
+                if st.mouse_track_last == hwnd {
+                    st.mouse_track_last = 0u64
+                }
+            } else {
+                st.mouse_track.insert(hwnd, MouseTrackEntry { flags: nf, hover_time: entry.hover_time })
+            }
+        }
+        return WIN32_TRUE
+    }
+    let eff_hover = if hover_time == HOVER_DEFAULT { DEFAULT_HOVER_MS } else { hover_time }
+    let prev = st.mouse_track.lookup(hwnd) ?? MouseTrackEntry {}
+    let next_hover = if (track_bits & TME_HOVER) != 0u32 { eff_hover } else { prev.hover_time }
+    st.mouse_track.insert(hwnd, MouseTrackEntry { flags: prev.flags | track_bits, hover_time: next_hover })
+    st.mouse_track_last = hwnd
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// TaskDialogIndirect (`#include <pshpack1.h>` 160-byte config, 12-byte button)
+// ---------------------------------------------------------------------------
+
+priv fn td_next_session(mut st: UxthemeExtState) -> u64 {
+    let s = st.next_td_session
+    st.next_td_session = wrap_add64(s, 1u64)
+    s
+}
+
+priv fn td_resolve_str(hinst: u64, ptr_va: u64) -> str needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if ptr_va == 0u64 { return "" }
+    if ptr_va <= 0xFFFFu64 {
+        return UxthemeExtHost.load_string_w(hinst, low_u32(ptr_va)) ?? ""
+    }
+    match read_guest_wstr(ptr_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+priv fn td_strip_ampersands(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_amp = false
+    for cp in s.chars() {
+        if prev_amp {
+            if cp == 0x26u32 {
+                out.push_byte(0x26u8)
+            } else {
+                push_utf8_cp(mut out, cp)
+            }
+            prev_amp = false
+        } else if cp == 0x26u32 {
+            prev_amp = true
+        } else {
+            push_utf8_cp(mut out, cp)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn td_extract_href(attrs: str) -> str {
+    let n = attrs.len()
+    let i = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+        let ns = i
+        while i < n && !is_ascii_ws(attrs.byte(i)) && attrs.byte(i) != 0x3Du8 { i += 1u64 }
+        let name = str_slice_owned(attrs, ns, i)
+        while i < n && is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+        if i < n && attrs.byte(i) == 0x3Du8 {
+            i += 1u64
+            while i < n && is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+            let val = ""
+            if i < n && (attrs.byte(i) == 0x22u8 || attrs.byte(i) == 0x27u8) {
+                let q = attrs.byte(i)
+                i += 1u64
+                let vs = i
+                while i < n && attrs.byte(i) != q { i += 1u64 }
+                val = str_slice_owned(attrs, vs, i)
+                if i < n { i += 1u64 }
+            } else {
+                let vs = i
+                while i < n && !is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+                val = str_slice_owned(attrs, vs, i)
+            }
+            if eq_ignore_ascii_case(name, "href") {
+                return move val
+            }
+        }
+    }
+    ""
+}
+
+priv fn td_parse_hyperlinks(input: str) -> (str, Vec<(str, str)>) {
+    let n = input.len()
+    let visible = std.bytes.Bytes.with_capacity(n)
+    let links: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let matched = false
+        if input.byte(i) == 0x3Cu8
+            && i + 2u64 < n
+            && ascii_upper_byte(input.byte(i + 1u64)) == 0x41u8
+            && (is_ascii_ws(input.byte(i + 2u64)) || input.byte(i + 2u64) == 0x3Eu8)
+        {
+            let j = i + 2u64
+            let quote = 0u8
+            while j < n {
+                let b = input.byte(j)
+                if quote != 0u8 {
+                    if b == quote { quote = 0u8 }
+                } else if b == 0x22u8 || b == 0x27u8 {
+                    quote = b
+                } else if b == 0x3Eu8 {
+                    break
+                }
+                j += 1u64
+            }
+            if j < n && input.byte(j) == 0x3Eu8 {
+                let attrs = str_slice_owned(input, i + 2u64, j)
+                let cs = j + 1u64
+                let k = cs
+                let close_end: Option<u64> = .None
+                while k + 3u64 < n {
+                    if input.byte(k) == 0x3Cu8
+                        && input.byte(k + 1u64) == 0x2Fu8
+                        && ascii_upper_byte(input.byte(k + 2u64)) == 0x41u8
+                    {
+                        let m = k + 3u64
+                        while m < n && is_ascii_ws(input.byte(m)) { m += 1u64 }
+                        if m < n && input.byte(m) == 0x3Eu8 {
+                            close_end = .Some(m + 1u64)
+                            break
+                        }
+                    }
+                    k += 1u64
+                }
+                if close_end is .Some(end_idx) {
+                    let href = td_extract_href(attrs)
+                    let label = str_slice_owned(input, cs, k)
+                    visible.push_str(label)
+                    let disp = if label.trim().is_empty() { href.clone() } else { label.clone() }
+                    links.push((move disp, move href))
+                    i = end_idx
+                    matched = true
+                }
+            }
+        }
+        if !matched {
+            visible.push_byte(input.byte(i))
+            i += 1u64
+        }
+    }
+    let vis_str = (try visible.to_str()).ok() ?? ""
+    (move vis_str, move links)
+}
+
+priv fn td_parse_config(
+    config_va: u64,
+) -> Result<ParsedTaskDialogPage, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if config_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(raw) = guest_in_bytes(config_va, TD_CONFIG_BYTES.to_u64()) else { return .Err(E_INVALIDARG) }
+    let v = raw.view_of()
+    let cb_size = std.bytes.load_u32_le(v, 0u64)
+    if cb_size != TD_CONFIG_BYTES { return .Err(E_INVALIDARG) }
+    let hwnd_parent = std.bytes.load_u64_le(v, 4u64)
+    let hinst = std.bytes.load_u64_le(v, 12u64)
+    let dw_flags = std.bytes.load_u32_le(v, 20u64)
+    let common = std.bytes.load_u32_le(v, 24u64)
+    let title_va = std.bytes.load_u64_le(v, 28u64)
+    let main_icon = std.bytes.load_u64_le(v, 36u64)
+    let main_inst_va = std.bytes.load_u64_le(v, 44u64)
+    let content_va = std.bytes.load_u64_le(v, 52u64)
+    let c_buttons = std.bytes.load_u32_le(v, 60u64).to_u64()
+    let p_buttons = std.bytes.load_u64_le(v, 64u64)
+    let n_default_button = std.bytes.load_u32_le(v, 72u64).cast_signed()
+    let c_radios = std.bytes.load_u32_le(v, 76u64).to_u64()
+    let p_radios = std.bytes.load_u64_le(v, 80u64)
+    let n_default_radio = std.bytes.load_u32_le(v, 88u64).cast_signed()
+    let ver_va = std.bytes.load_u64_le(v, 92u64)
+    let expanded_va = std.bytes.load_u64_le(v, 100u64)
+    let footer_va = std.bytes.load_u64_le(v, 132u64)
+    let pf_callback = std.bytes.load_u64_le(v, 140u64)
+    let lp_callback_data = std.bytes.load_u64_le(v, 148u64).cast_signed()
+    if (c_buttons > 0u64 && p_buttons == 0u64) || (c_radios > 0u64 && p_radios == 0u64) {
+        return .Err(E_INVALIDARG)
+    }
+    if c_buttons > TD_MAX_BUTTONS || c_radios > TD_MAX_BUTTONS {
+        return .Err(E_INVALIDARG)
+    }
+    let title = td_resolve_str(hinst, title_va)
+    let main_inst = td_resolve_str(hinst, main_inst_va)
+    let content = td_resolve_str(hinst, content_va)
+    let expanded = td_resolve_str(hinst, expanded_va)
+    let footer = td_resolve_str(hinst, footer_va)
+    let buttons: Vec<(i32, str)> = Vec.new()
+    for i in 0u64..c_buttons {
+        let .Some(off) = checked_mul64(i, TD_BUTTON_BYTES) else { return .Err(E_INVALIDARG) }
+        let .Some(addr) = checked_add64(p_buttons, off) else { return .Err(E_INVALIDARG) }
+        let .Some(br) = guest_in_bytes(addr, TD_BUTTON_BYTES) else { return .Err(E_POINTER) }
+        let bid = std.bytes.load_u32_le(br.view_of(), 0u64).cast_signed()
+        let txt_va = std.bytes.load_u64_le(br.view_of(), 4u64)
+        let lbl = td_strip_ampersands(td_resolve_str(hinst, txt_va))
+        let final_lbl = if lbl.is_empty() { "Button ${bid}" } else { move lbl }
+        buttons.push((bid, move final_lbl))
+    }
+    if (common & TDCBF_OK_BUTTON) != 0u32 { buttons.push((1i32, "OK")) }
+    if (common & TDCBF_YES_BUTTON) != 0u32 { buttons.push((6i32, "Yes")) }
+    if (common & TDCBF_NO_BUTTON) != 0u32 { buttons.push((7i32, "No")) }
+    if (common & TDCBF_RETRY_BUTTON) != 0u32 { buttons.push((4i32, "Retry")) }
+    if (common & TDCBF_CANCEL_BUTTON) != 0u32 { buttons.push((2i32, "Cancel")) }
+    if (common & TDCBF_CLOSE_BUTTON) != 0u32 { buttons.push((8i32, "Close")) }
+    if buttons.is_empty() { buttons.push((1i32, "OK")) }
+    let radios: Vec<(i32, str)> = Vec.with_capacity(c_radios)
+    for i in 0u64..c_radios {
+        let .Some(off) = checked_mul64(i, TD_BUTTON_BYTES) else { return .Err(E_INVALIDARG) }
+        let .Some(addr) = checked_add64(p_radios, off) else { return .Err(E_INVALIDARG) }
+        let .Some(rr) = guest_in_bytes(addr, TD_BUTTON_BYTES) else { return .Err(E_POINTER) }
+        let rid = std.bytes.load_u32_le(rr.view_of(), 0u64).cast_signed()
+        let txt_va = std.bytes.load_u64_le(rr.view_of(), 4u64)
+        let lbl = td_strip_ampersands(td_resolve_str(hinst, txt_va))
+        let final_lbl = if lbl.is_empty() { "Option ${rid}" } else { move lbl }
+        radios.push((rid, move final_lbl))
+    }
+    let has_sel_radio = false
+    let sel_radio_idx = 0u64
+    if !radios.is_empty() && (dw_flags & TDF_NO_DEFAULT_RADIO_BUTTON) == 0u32 {
+        has_sel_radio = true
+        sel_radio_idx = 0u64
+        if n_default_radio != 0i32 {
+            for i in 0u64..radios.len() {
+                if radios[i].0 == n_default_radio {
+                    sel_radio_idx = i
+                    break
+                }
+            }
+        }
+    }
+    let has_ver = ver_va != 0u64
+    let ver_text = ""
+    if has_ver {
+        let s = td_strip_ampersands(td_resolve_str(hinst, ver_va))
+        ver_text = if s.is_empty() { "Confirm" } else { move s }
+    }
+    let verified = has_ver && (dw_flags & TDF_VERIFICATION_FLAG_CHECKED) != 0u32
+    let critical = (main_icon & 0xFFFFu64) == 0xFFFEu64 && main_icon <= 0xFFFFu64
+    let caption = if title.is_empty() {
+        if critical { "Error" } else { "Notice" }
+    } else {
+        move title
+    }
+    let has_def_btn = false
+    let def_btn_idx = 0u64
+    if n_default_button != 0i32 {
+        for i in 0u64..buttons.len() {
+            if buttons[i].0 == n_default_button {
+                has_def_btn = true
+                def_btn_idx = i
+                break
+            }
+        }
+    }
+    let show_prog = (dw_flags & (TDF_SHOW_PROGRESS_BAR | TDF_SHOW_MARQUEE_PROGRESS_BAR)) != 0u32
+    let prog = TaskDialogProgress {
+        marquee: (dw_flags & TDF_SHOW_MARQUEE_PROGRESS_BAR) != 0u32
+        marquee_running: false
+        min_val: 0u16
+        max_val: 100u16
+        pos: 0i32
+        state: PBST_NORMAL
+    }
+    .Ok(ParsedTaskDialogPage {
+        hwnd_parent
+        hinst
+        pf_callback
+        lp_callback_data
+        enable_hyperlinks: (dw_flags & TDF_ENABLE_HYPERLINKS) != 0u32
+        allow_cancellation: (dw_flags & TDF_ALLOW_DIALOG_CANCELLATION) != 0u32
+        callback_timer: (dw_flags & TDF_CALLBACK_TIMER) != 0u32 && pf_callback != 0u64
+        has_progress: show_prog
+        progress: prog
+        critical
+        caption: move caption
+        main_inst: move main_inst
+        content: move content
+        expanded: move expanded
+        footer: move footer
+        buttons: move buttons
+        has_default_button: has_def_btn
+        default_button_idx: def_btn_idx
+        radios: move radios
+        has_selected_radio: has_sel_radio
+        selected_radio_idx: sel_radio_idx
+        has_verification: has_ver
+        verification_text: move ver_text
+        verified
+    })
+}
+
+priv fn td_bool_vec(n: u64, val: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(val) }
+    out
+}
+
+priv fn td_from_page(sid: u64, move page: ParsedTaskDialogPage, ver_out_provided: bool) -> ActiveTaskDialog {
+    let bn = page.buttons.len()
+    let rn = page.radios.len()
+    let hv = page.has_verification
+    ActiveTaskDialog {
+        session_id: sid
+        page_generation: 0u64
+        modal_open: false
+        enable_hyperlinks: page.enable_hyperlinks
+        allow_cancellation: page.allow_cancellation
+        callback_timer: page.callback_timer
+        reset_timer_on_present: false
+        critical: page.critical
+        has_progress: page.has_progress
+        progress: page.progress
+        hinst: page.hinst
+        pf_callback: page.pf_callback
+        lp_callback_data: page.lp_callback_data
+        caption: move page.caption
+        main_inst: move page.main_inst
+        content: move page.content
+        expanded: move page.expanded
+        footer: move page.footer
+        buttons: move page.buttons
+        button_enabled: td_bool_vec(bn, true)
+        has_default_button: page.has_default_button
+        default_button_idx: page.default_button_idx
+        radios: move page.radios
+        radio_enabled: td_bool_vec(rn, true)
+        has_selected_radio: page.has_selected_radio
+        selected_radio_idx: page.selected_radio_idx
+        has_verification: hv
+        verification_text: move page.verification_text
+        verification_out_provided: ver_out_provided
+        verification_enabled: hv && ver_out_provided
+        verified: page.verified
+        has_pending_click: false
+        pending_click_button: 0i32
+    }
+}
+
+priv fn td_apply_page(mut dlg: ActiveTaskDialog, move page: ParsedTaskDialogPage) {
+    let bn = page.buttons.len()
+    let rn = page.radios.len()
+    dlg.page_generation = wrap_add64(dlg.page_generation, 1u64)
+    dlg.enable_hyperlinks = page.enable_hyperlinks
+    dlg.allow_cancellation = page.allow_cancellation
+    dlg.callback_timer = page.callback_timer
+    dlg.reset_timer_on_present = true
+    dlg.critical = page.critical
+    dlg.has_progress = page.has_progress
+    dlg.progress = page.progress
+    dlg.hinst = page.hinst
+    dlg.pf_callback = page.pf_callback
+    dlg.lp_callback_data = page.lp_callback_data
+    dlg.caption = move page.caption
+    dlg.main_inst = move page.main_inst
+    dlg.content = move page.content
+    dlg.expanded = move page.expanded
+    dlg.footer = move page.footer
+    dlg.buttons = move page.buttons
+    dlg.button_enabled = td_bool_vec(bn, true)
+    dlg.has_default_button = page.has_default_button
+    dlg.default_button_idx = page.default_button_idx
+    dlg.radios = move page.radios
+    dlg.radio_enabled = td_bool_vec(rn, true)
+    dlg.has_selected_radio = page.has_selected_radio
+    dlg.selected_radio_idx = page.selected_radio_idx
+    dlg.has_verification = page.has_verification
+    dlg.verification_enabled = page.has_verification && dlg.verification_out_provided
+    dlg.verification_text = move page.verification_text
+    dlg.verified = page.verified
+    dlg.has_pending_click = false
+    dlg.pending_click_button = 0i32
+}
+
+priv fn td_compose_body_and_links(dlg: ActiveTaskDialog) -> (str, Vec<(str, str)>) {
+    let parts: Vec<str> = Vec.new()
+    let links: Vec<(str, str)> = Vec.new()
+    if !dlg.main_inst.is_empty() {
+        parts.push(dlg.main_inst.clone())
+    }
+    let raw_parts: [str; 3] = [dlg.content.clone(), dlg.expanded.clone(), dlg.footer.clone()]
+    for i in 0u64..3u64 {
+        let p = raw_parts[i].clone()
+        if p.is_empty() { continue }
+        if dlg.enable_hyperlinks {
+            let (plain, plinks) = td_parse_hyperlinks(p)
+            for j in 0u64..plinks.len() {
+                links.push((plinks[j].0.clone(), plinks[j].1.clone()))
+            }
+            if !plain.is_empty() {
+                parts.push(move plain)
+            }
+        } else {
+            parts.push(move p)
+        }
+    }
+    let body = std.text.join(parts, "\n\n")
+    (move body, move links)
+}
+
+priv fn td_live_update(
+    dlg: ActiveTaskDialog,
+    has_click: bool,
+    click_idx: u64,
+) -> Option<(u64, TaskDialogLiveUpdate)> {
+    if !dlg.modal_open { return .None }
+    let (text, links) = td_compose_body_and_links(dlg)
+    .Some((
+        dlg.session_id,
+        TaskDialogLiveUpdate {
+            caption: dlg.caption.clone()
+            text: move text
+            links: move links
+            has_progress: dlg.has_progress
+            progress: dlg.progress
+            button_enabled: dlg.button_enabled.clone()
+            radio_enabled: dlg.radio_enabled.clone()
+            has_selected_radio: dlg.has_selected_radio
+            selected_radio_idx: dlg.selected_radio_idx
+            has_verification: dlg.has_verification
+            verification_checked: dlg.verified
+            has_click_button: has_click
+            click_button_idx: click_idx
+            navigate_page: false
+        },
+    ))
+}
+
+priv fn td_notify(st: UxthemeExtState, hwnd: u64, msg: u32, wp: u64, lp: u64) -> i32 needs { UxthemeExtHost } {
+    let cb = 0u64
+    let ref_data = 0i64
+    if st.task_dialogs.get_view(hwnd) is .Some(dlg) {
+        cb = dlg.pf_callback
+        ref_data = dlg.lp_callback_data
+    }
+    if cb == 0u64 { return S_OK }
+    let raw = UxthemeExtHost.call_guest8(cb, hwnd, msg.to_u64(), wp, lp, ref_data.cast_unsigned(), 0u64, 0u64, 0u64) ?? 0u64
+    low_u32(raw).cast_signed()
+}
+
+/// Deliver a radio-button selection event from an interactive host alert.
+pub fn task_dialog_notify_radio(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    radio_idx: u64,
+) needs { UxthemeExtHost } {
+    let rid_opt: Option<i32> = .None
+    if st.task_dialogs.remove(hwnd) is .Some(dlg_val) {
+        let dlg = move dlg_val
+        if radio_idx < dlg.radios.len() {
+            dlg.has_selected_radio = true
+            dlg.selected_radio_idx = radio_idx
+            rid_opt = .Some(dlg.radios[radio_idx].0)
+        }
+        st.task_dialogs.insert(hwnd, move dlg)
+    }
+    if rid_opt is .Some(rid) {
+        let _ = td_notify(st, hwnd, TDN_RADIO_BUTTON_CLICKED, rid.cast_unsigned().to_u64(), 0u64)
+    }
+}
+
+/// Deliver a verification-checkbox toggle event from an interactive host alert.
+pub fn task_dialog_notify_verification(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    checked: bool,
+) needs { UxthemeExtHost } {
+    let fire = false
+    if st.task_dialogs.remove(hwnd) is .Some(dlg_val) {
+        let dlg = move dlg_val
+        if dlg.has_verification && dlg.verification_enabled {
+            dlg.verified = checked
+            fire = true
+        }
+        st.task_dialogs.insert(hwnd, move dlg)
+    }
+    if fire {
+        let _ = td_notify(st, hwnd, TDN_VERIFICATION_CLICKED, if checked { 1u64 } else { 0u64 }, 0u64)
+    }
+}
+
+/// Deliver a hyperlink-click event from an interactive host alert.
+pub fn task_dialog_notify_hyperlink(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    href: str,
+) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !st.task_dialogs.contains(hwnd) { return }
+    let va = stage_wstr_z(mut st, href)
+    let _ = td_notify(st, hwnd, TDN_HYPERLINK_CLICKED, 0u64, va)
+    heap_free(mut st, va)
+}
+
+/// Deliver a `TDN_TIMER` tick from an interactive host alert; returns `true`
+/// when the callback requested resetting the elapsed-time counter (`S_FALSE`).
+pub fn task_dialog_notify_timer(
+    st: UxthemeExtState,
+    hwnd: u64,
+    elapsed_ms: u32,
+) -> bool needs { UxthemeExtHost } {
+    td_notify(st, hwnd, TDN_TIMER, elapsed_ms.to_u64(), 0u64) == S_FALSE
+}
+
+/// Synthetic `WNDPROC` (`TASK_DIALOG_WNDPROC_VA`) for active `TaskDialogIndirect` windows.
+pub fn task_dialog_wndproc(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    u_msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if u_msg == WM_SETTEXT {
+        let res = UxthemeExtHost.def_window_proc_w(hwnd, u_msg, wp, lp)
+        let new_title = if lp == 0i64 {
+            ""
+        } else {
+            match read_guest_wstr(lp.cast_unsigned(), DEFAULT_MAX_STR_LEN) {
+                .Ok(s) => move s
+                .Err(_) => ""
+            }
+        }
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            dlg.caption = move new_title
+            push = td_live_update(dlg, false, 0u64)
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return res
+    }
+    if u_msg == TDM_SET_ELEMENT_TEXT || u_msg == TDM_UPDATE_ELEMENT_TEXT {
+        let hinst = match st.task_dialogs.get_view(hwnd) {
+            .Some(d) => d.hinst
+            .None => 0u64
+        }
+        let new_text = td_resolve_str(hinst, lp.cast_unsigned())
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if wp == TDE_CONTENT { dlg.content = move new_text }
+            else if wp == TDE_EXPANDED_INFORMATION { dlg.expanded = move new_text }
+            else if wp == TDE_FOOTER { dlg.footer = move new_text }
+            else if wp == TDE_MAIN_INSTRUCTION { dlg.main_inst = move new_text }
+            push = td_live_update(dlg, false, 0u64)
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return 0i64
+    }
+    if u_msg == TDM_NAVIGATE_PAGE {
+        let .Ok(page) = td_parse_config(lp.cast_unsigned()) else { return 0i64 }
+        if !st.task_dialogs.contains(hwnd) { return 0i64 }
+        let new_sid = td_next_session(mut st)
+        let new_caption = ""
+        let new_cb = 0u64
+        let new_ref = 0i64
+        let stop_old: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.modal_open {
+                let old_sid = dlg.session_id
+                dlg.session_id = new_sid
+                dlg.modal_open = false
+                stop_old = .Some((
+                    old_sid,
+                    TaskDialogLiveUpdate {
+                        caption: page.caption.clone()
+                        text: ""
+                        links: Vec.new()
+                        has_progress: false
+                        progress: TaskDialogProgress {}
+                        button_enabled: Vec.new()
+                        radio_enabled: Vec.new()
+                        has_selected_radio: false
+                        selected_radio_idx: 0u64
+                        has_verification: false
+                        verification_checked: false
+                        has_click_button: false
+                        click_button_idx: 0u64
+                        navigate_page: true
+                    },
+                ))
+            }
+            td_apply_page(mut dlg, move page)
+            new_caption = dlg.caption.clone()
+            new_cb = dlg.pf_callback
+            new_ref = dlg.lp_callback_data
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        let cap_va = stage_wstr_z(mut st, new_caption)
+        if cap_va != 0u64 {
+            let _ = UxthemeExtHost.def_window_proc_w(hwnd, WM_SETTEXT, 0u64, cap_va.cast_signed())
+            heap_free(mut st, cap_va)
+        }
+        if stop_old is .Some((osid, upd)) { UxthemeExtHost.task_dialog_live_update(osid, upd) }
+        if new_cb != 0u64 {
+            let _ = UxthemeExtHost.call_guest8(new_cb, hwnd, TDN_NAVIGATED.to_u64(), 0u64, 0u64, new_ref.cast_unsigned(), 0u64, 0u64, 0u64)
+        }
+        return 0i64
+    }
+    if u_msg == TDM_CLICK_BUTTON {
+        let bid = low_u32(wp).cast_signed()
+        let found = false
+        let cb = 0u64
+        let ref_data = 0i64
+        if st.task_dialogs.get_view(hwnd) is .Some(dlg) {
+            found = true
+            cb = dlg.pf_callback
+            ref_data = dlg.lp_callback_data
+        }
+        if !found { return 0i64 }
+        let cb_hr = if cb != 0u64 {
+            let raw = UxthemeExtHost.call_guest8(cb, hwnd, TDN_BUTTON_CLICKED.to_u64(), bid.to_i64().cast_unsigned(), 0u64, ref_data.cast_unsigned(), 0u64, 0u64, 0u64) ?? 0u64
+            low_u32(raw).cast_signed()
+        } else {
+            S_OK
+        }
+        if cb_hr == S_FALSE { return 0i64 }
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            dlg.has_pending_click = true
+            dlg.pending_click_button = bid
+            let has_idx = false
+            let bidx = 0u64
+            for i in 0u64..dlg.buttons.len() {
+                if dlg.buttons[i].0 == bid {
+                    has_idx = true
+                    bidx = i
+                    break
+                }
+            }
+            if !has_idx && !dlg.buttons.is_empty() {
+                has_idx = true
+                bidx = 0u64
+            }
+            push = td_live_update(dlg, has_idx, bidx)
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return 0i64
+    }
+    if u_msg == TDM_SET_MARQUEE_PROGRESS_BAR {
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.has_progress {
+                let p = dlg.progress
+                p.marquee = wp != 0u64
+                if !p.marquee { p.marquee_running = false }
+                dlg.progress = p
+                push = td_live_update(dlg, false, 0u64)
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return 0i64
+    }
+    if u_msg == TDM_SET_PROGRESS_BAR_STATE {
+        let prev = 0i64
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.has_progress {
+                let p = dlg.progress
+                let ns = low_u32(wp)
+                if ns == PBST_NORMAL || ns == PBST_ERROR || ns == PBST_PAUSED {
+                    prev = p.state.to_i64()
+                    p.state = ns
+                    dlg.progress = p
+                    push = td_live_update(dlg, false, 0u64)
+                }
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return prev
+    }
+    if u_msg == TDM_SET_PROGRESS_BAR_RANGE {
+        let prev = 0i64
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.has_progress {
+                let p = dlg.progress
+                prev = (p.min_val.to_u64() | (p.max_val.to_u64() << 16u64)).cast_signed()
+                let raw = lp.cast_unsigned()
+                let lo = low_u16(raw)
+                let hi = low_u16(raw >> 16u64)
+                p.min_val = lo
+                p.max_val = hi
+                let hi_eff = if hi > lo { hi.to_i32() } else { lo.to_i32() }
+                p.pos = clamp_i32(p.pos, lo.to_i32(), hi_eff)
+                dlg.progress = p
+                push = td_live_update(dlg, false, 0u64)
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return prev
+    }
+    if u_msg == TDM_SET_PROGRESS_BAR_POS {
+        let prev = 0i64
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.has_progress {
+                let p = dlg.progress
+                prev = p.pos.to_i64()
+                let hi_eff = if p.max_val > p.min_val { p.max_val.to_i32() } else { p.min_val.to_i32() }
+                p.pos = clamp_i32(low_u32(wp).cast_signed(), p.min_val.to_i32(), hi_eff)
+                dlg.progress = p
+                push = td_live_update(dlg, false, 0u64)
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return prev
+    }
+    if u_msg == TDM_SET_PROGRESS_BAR_MARQUEE {
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.has_progress {
+                let p = dlg.progress
+                p.marquee = true
+                p.marquee_running = wp != 0u64
+                dlg.progress = p
+                push = td_live_update(dlg, false, 0u64)
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return 0i64
+    }
+    if u_msg == TDM_CLICK_RADIO_BUTTON {
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        let fire_cb = 0u64
+        let fire_ref = 0i64
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            let rid = low_u32(wp).cast_signed()
+            for i in 0u64..dlg.radios.len() {
+                if dlg.radios[i].0 == rid {
+                    dlg.has_selected_radio = true
+                    dlg.selected_radio_idx = i
+                    fire_cb = dlg.pf_callback
+                    fire_ref = dlg.lp_callback_data
+                    break
+                }
+            }
+            push = td_live_update(dlg, false, 0u64)
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        if fire_cb != 0u64 {
+            let _ = UxthemeExtHost.call_guest8(fire_cb, hwnd, TDN_RADIO_BUTTON_CLICKED.to_u64(), wp, 0u64, fire_ref.cast_unsigned(), 0u64, 0u64, 0u64)
+        }
+        return 0i64
+    }
+    if u_msg == TDM_ENABLE_BUTTON {
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            let bid = low_u32(wp).cast_signed()
+            let enabled = lp != 0i64
+            for i in 0u64..dlg.buttons.len() {
+                if dlg.buttons[i].0 == bid {
+                    let bsl = dlg.button_enabled.items.slice_mut(0u64, dlg.button_enabled.len())
+                    bsl[i] = enabled
+                    push = td_live_update(dlg, false, 0u64)
+                    break
+                }
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return 0i64
+    }
+    if u_msg == TDM_ENABLE_RADIO_BUTTON {
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            let rid = low_u32(wp).cast_signed()
+            let enabled = lp != 0i64
+            for i in 0u64..dlg.radios.len() {
+                if dlg.radios[i].0 == rid {
+                    let rsl = dlg.radio_enabled.items.slice_mut(0u64, dlg.radio_enabled.len())
+                    rsl[i] = enabled
+                    push = td_live_update(dlg, false, 0u64)
+                    break
+                }
+            }
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        return 0i64
+    }
+    if u_msg == TDM_CLICK_VERIFICATION {
+        let push: Option<(u64, TaskDialogLiveUpdate)> = .None
+        let fire_cb = 0u64
+        let fire_ref = 0i64
+        let checked_u64 = 0u64
+        if st.task_dialogs.remove(hwnd) is .Some(d) {
+            let dlg = move d
+            if dlg.has_verification && dlg.verification_enabled {
+                let checked = wp != 0u64
+                dlg.verified = checked
+                fire_cb = dlg.pf_callback
+                fire_ref = dlg.lp_callback_data
+                checked_u64 = if checked { 1u64 } else { 0u64 }
+            }
+            push = td_live_update(dlg, false, 0u64)
+            st.task_dialogs.insert(hwnd, move dlg)
+        }
+        if push is .Some((sid, upd)) { UxthemeExtHost.task_dialog_live_update(sid, upd) }
+        if fire_cb != 0u64 {
+            let _ = UxthemeExtHost.call_guest8(fire_cb, hwnd, TDN_VERIFICATION_CLICKED.to_u64(), checked_u64, 0u64, fire_ref.cast_unsigned(), 0u64, 0u64, 0u64)
+        }
+        return 0i64
+    }
+    UxthemeExtHost.def_window_proc_w(hwnd, u_msg, wp, lp)
+}
+
+priv fn td_cleanup(mut st: UxthemeExtState, dialog_hwnd: u64) needs { UxthemeExtHost } {
+    let _ = td_notify(st, dialog_hwnd, TDN_DESTROYED, 0u64, 0u64)
+    let _ = st.task_dialogs.remove(dialog_hwnd)
+    UxthemeExtHost.destroy_window(dialog_hwnd)
+}
+
+/// `HRESULT WINAPI TaskDialogIndirect(const TASKDIALOGCONFIG *, int *, int *, BOOL *)`.
+pub fn task_dialog_indirect(
+    mut st: UxthemeExtState,
+    config_va: u64,
+    btn_va: u64,
+    radio_va: u64,
+    ver_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if btn_va != 0u64 { let _ = guest_out_i32(btn_va, 0i32) }
+    if radio_va != 0u64 { let _ = guest_out_i32(radio_va, 0i32) }
+    if ver_va != 0u64 { let _ = guest_out_i32(ver_va, WIN32_FALSE) }
+    let initial = match td_parse_config(config_va) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let session_id = td_next_session(mut st)
+    let dialog_hwnd = UxthemeExtHost.create_virtual_dialog_hwnd(
+        "#32770_TaskDialog",
+        initial.caption,
+        initial.hwnd_parent,
+        TASK_DIALOG_WNDPROC_VA,
+    )
+    if dialog_hwnd == 0u64 {
+        return HR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    }
+    st.task_dialogs.insert(dialog_hwnd, td_from_page(session_id, move initial, ver_va != 0u64))
+    let _ = td_notify(st, dialog_hwnd, TDN_DIALOG_CONSTRUCTED, 0u64, 0u64)
+    let _ = td_notify(st, dialog_hwnd, TDN_CREATED, 0u64, 0u64)
+    let chosen_id = 0i32
+    let iter = 0u64
+    while iter < TD_MAX_MODAL_ITERS {
+        iter += 1u64
+        let .Some(d_val) = st.task_dialogs.remove(dialog_hwnd) else {
+            UxthemeExtHost.destroy_window(dialog_hwnd)
+            return E_FAIL
+        }
+        let dlg = move d_val
+        let (body, links) = td_compose_body_and_links(dlg)
+        dlg.reset_timer_on_present = false
+        let prog_click: Option<i32> = if dlg.has_pending_click {
+            dlg.has_pending_click = false
+            .Some(dlg.pending_click_button)
+        } else {
+            dlg.modal_open = true
+            .None
+        }
+        let presented_gen = dlg.page_generation
+        let btn_ids: Vec<i32> = Vec.with_capacity(dlg.buttons.len())
+        let btn_labels: Vec<str> = Vec.with_capacity(dlg.buttons.len())
+        let has_cancel_idx = false
+        let cancel_idx = 0u64
+        for i in 0u64..dlg.buttons.len() {
+            btn_ids.push(dlg.buttons[i].0)
+            btn_labels.push(dlg.buttons[i].1.clone())
+            if !has_cancel_idx && dlg.buttons[i].0 == TD_IDCANCEL {
+                has_cancel_idx = true
+                cancel_idx = i
+            }
+        }
+        let radio_labels: Vec<str> = Vec.with_capacity(dlg.radios.len())
+        for i in 0u64..dlg.radios.len() {
+            radio_labels.push(dlg.radios[i].1.clone())
+        }
+        let has_sel_ctrls = !radio_labels.is_empty() || dlg.has_verification
+        let single_enabled = if dlg.button_enabled.is_empty() { true } else { dlg.button_enabled[0] }
+        let allow_cancel = dlg.allow_cancellation
+        let cb_timer = dlg.callback_timer
+        let has_prog = dlg.has_progress
+        let links_empty = links.is_empty()
+        let req = TaskDialogRequest {
+            session_id: dlg.session_id
+            hwnd: dialog_hwnd
+            caption: dlg.caption.clone()
+            body: move body
+            links: move links
+            has_progress: has_prog
+            progress: dlg.progress
+            button_labels: move btn_labels
+            button_enabled: dlg.button_enabled.clone()
+            has_default_button: dlg.has_default_button
+            default_button_idx: dlg.default_button_idx
+            has_cancel_button: has_cancel_idx
+            cancel_button_idx: cancel_idx
+            allow_cancellation: allow_cancel
+            radio_labels: move radio_labels
+            radio_enabled: dlg.radio_enabled.clone()
+            has_selected_radio: dlg.has_selected_radio
+            selected_radio_idx: dlg.selected_radio_idx
+            has_verification: dlg.has_verification
+            verification_text: dlg.verification_text.clone()
+            verified: dlg.verified
+            verification_enabled: dlg.verification_enabled
+            critical: dlg.critical
+            callback_timer: cb_timer
+        }
+        st.task_dialogs.insert(dialog_hwnd, move dlg)
+        if prog_click is .Some(bid) {
+            chosen_id = bid
+            break
+        }
+        let presented = UxthemeExtHost.present_task_dialog(req)
+        let navigated_while_open = false
+        let consumed_prog: Option<i32> = .None
+        if st.task_dialogs.remove(dialog_hwnd) is .Some(d2) {
+            let dlg2 = move d2
+            let navigated = dlg2.page_generation != presented_gen
+            dlg2.modal_open = false
+            if !navigated {
+                match presented {
+                    .Completed { button_index: _, has_radio, radio_index, verified } => {
+                        dlg2.has_selected_radio = has_radio
+                        dlg2.selected_radio_idx = radio_index
+                        if dlg2.has_verification && dlg2.verification_enabled {
+                            dlg2.verified = verified
+                        }
+                    }
+                    .Cancelled { has_radio, radio_index, verified } => {
+                        dlg2.has_selected_radio = has_radio
+                        dlg2.selected_radio_idx = radio_index
+                        if dlg2.has_verification && dlg2.verification_enabled {
+                            dlg2.verified = verified
+                        }
+                    }
+                    .Navigated => {}
+                    .Quit => {}
+                    .Unavailable => {}
+                }
+                if dlg2.has_pending_click {
+                    dlg2.has_pending_click = false
+                    consumed_prog = .Some(dlg2.pending_click_button)
+                }
+            } else {
+                navigated_while_open = true
+            }
+            st.task_dialogs.insert(dialog_hwnd, move dlg2)
+        }
+        if presented is .Quit {
+            chosen_id = 0i32
+            break
+        }
+        if consumed_prog is .Some(bid) {
+            chosen_id = bid
+            break
+        }
+        if presented is .Navigated || navigated_while_open {
+            continue
+        }
+        let bid = 0i32
+        let interactive = false
+        match presented {
+            .Completed { button_index, has_radio: _, radio_index: _, verified: _ } => {
+                bid = if button_index < btn_ids.len() { btn_ids[button_index] } else { btn_ids[0] }
+                interactive = true
+            }
+            .Cancelled { has_radio: _, radio_index: _, verified: _ } => {
+                bid = TD_IDCANCEL
+                interactive = true
+            }
+            .Unavailable => {
+                let cancel_adds = allow_cancel && !btn_ids.is_empty() && btn_ids[0] != TD_IDCANCEL
+                if btn_ids.len() == 1u64
+                    && !cancel_adds
+                    && !has_sel_ctrls
+                    && !cb_timer
+                    && links_empty
+                    && !has_prog
+                    && single_enabled
+                {
+                    bid = btn_ids[0]
+                    interactive = false
+                } else {
+                    td_cleanup(mut st, dialog_hwnd)
+                    return HR_REQUIRES_INTERACTIVE_WINDOWSTATION
+                }
+            }
+            .Navigated => continue
+            .Quit => break
+        }
+        let cb_hr = td_notify(st, dialog_hwnd, TDN_BUTTON_CLICKED, bid.to_i64().cast_unsigned(), 0u64)
+        if cb_hr == S_FALSE {
+            if interactive { continue }
+            td_cleanup(mut st, dialog_hwnd)
+            return HR_REQUIRES_INTERACTIVE_WINDOWSTATION
+        }
+        chosen_id = bid
+        break
+    }
+    let sel_radio = 0i32
+    let final_ver = false
+    if st.task_dialogs.get_view(dialog_hwnd) is .Some(d) {
+        if d.has_selected_radio && d.selected_radio_idx < d.radios.len() {
+            sel_radio = d.radios[d.selected_radio_idx].0
+        }
+        final_ver = d.verified
+    }
+    td_cleanup(mut st, dialog_hwnd)
+    if btn_va != 0u64 { let _ = guest_out_i32(btn_va, chosen_id) }
+    if radio_va != 0u64 { let _ = guest_out_i32(radio_va, sel_radio) }
+    if ver_va != 0u64 { let _ = guest_out_i32(ver_va, bool_to_win32(final_ver)) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// comctl32 window subclassing (ordinals 410..=413)
+// ---------------------------------------------------------------------------
+
+priv fn sc_restore_orig_if_master(hwnd: u64, orig_wndproc: u64) needs { UxthemeExtHost } {
+    if orig_wndproc == 0u64 { return }
+    if UxthemeExtHost.window_meta(hwnd) is .Some(meta) {
+        if meta.wndproc == MASTER_SUBCLASS_WNDPROC_VA {
+            let _ = UxthemeExtHost.set_window_wndproc(hwnd, orig_wndproc)
+        }
+    }
+}
+
+priv fn sc_try_detach(mut st: UxthemeExtState, hwnd: u64) -> Option<u64> {
+    let should = match st.subclasses.get_view(hwnd) {
+        .Some(hdr) => hdr.nodes.is_empty() && hdr.active_calls == 0u32
+        .None => false
+    }
+    if should {
+        if st.subclasses.remove(hwnd) is .Some(hdr) {
+            return .Some(hdr.orig_wndproc)
+        }
+    }
+    .None
+}
+
+/// Synthetic `WNDPROC` (`MASTER_SUBCLASS_WNDPROC_VA`) for `SetWindowSubclass`.
+pub fn master_subclass_wndproc(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    u_msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let orig_wndproc = 0u64
+    let found = false
+    if st.subclasses.remove(hwnd) is .Some(h_val) {
+        let hdr = move h_val
+        hdr.active_calls = if hdr.active_calls < std.u32.MAX { hdr.active_calls + 1u32 } else { std.u32.MAX }
+        orig_wndproc = hdr.orig_wndproc
+        found = true
+        st.subclasses.insert(hwnd, move hdr)
+    }
+    if !found {
+        return UxthemeExtHost.def_window_proc_w(hwnd, u_msg, wp, lp)
+    }
+    let tid = current_tid_u32()
+    let stack = st.subclass_frames_by_tid.remove(tid) ?? Vec.new()
+    stack.push(ActiveSubclassFrame { hwnd, last_seq: std.u64.MAX, orig_wndproc })
+    st.subclass_frames_by_tid.insert(tid, move stack)
+    let res = def_subclass_proc(mut st, hwnd, u_msg, wp, lp)
+    if st.subclass_frames_by_tid.remove(tid) is .Some(s_val) {
+        let s = move s_val
+        let _ = (try s.pop()).is_ok()
+        if !s.is_empty() {
+            st.subclass_frames_by_tid.insert(tid, move s)
+        }
+    }
+    if u_msg == WM_NCDESTROY {
+        let _ = st.subclasses.remove(hwnd)
+    } else if st.subclasses.remove(hwnd) is .Some(h2) {
+        let hdr2 = move h2
+        if hdr2.active_calls > 0u32 { hdr2.active_calls -= 1u32 }
+        st.subclasses.insert(hwnd, move hdr2)
+        if sc_try_detach(mut st, hwnd) is .Some(orig) {
+            sc_restore_orig_if_master(hwnd, orig)
+        }
+    }
+    res
+}
+
+/// `BOOL WINAPI SetWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR)`.
+pub fn set_window_subclass(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    pfn: u64,
+    id: u64,
+    ref_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if hwnd == 0u64 {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(meta) = UxthemeExtHost.window_meta(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let hdr = match st.subclasses.remove(hwnd) {
+        .Some(h) => move h
+        .None => {
+            let prev = meta.wndproc
+            let _ = UxthemeExtHost.set_window_wndproc(hwnd, MASTER_SUBCLASS_WNDPROC_VA)
+            SubclassHeader { orig_wndproc: prev, next_seq: 1u64, nodes: Vec.new(), active_calls: 0u32 }
+        }
+    }
+    let updated = false
+    let slice = hdr.nodes.items.slice_mut(0u64, hdr.nodes.len())
+    for node in mut slice {
+        if !node.shcore && node.pfn == pfn && node.id == id {
+            node.ref_data = ref_data
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        let seq = hdr.next_seq
+        hdr.next_seq = if hdr.next_seq < std.u64.MAX { hdr.next_seq + 1u64 } else { std.u64.MAX }
+        hdr.nodes.push(SubclassNode { shcore: false, seq, pfn, id, ref_data })
+    }
+    st.subclasses.insert(hwnd, move hdr)
+    WIN32_TRUE
+}
+
+/// `BOOL WINAPI GetWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR *)`.
+pub fn get_window_subclass(
+    st: UxthemeExtState,
+    hwnd: u64,
+    pfn: u64,
+    id: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if hwnd == 0u64 || UxthemeExtHost.window_meta(hwnd).is_none() {
+        if out_va != 0u64 { let _ = guest_out_u64(out_va, 0u64) }
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn == 0u64 {
+        if out_va != 0u64 { let _ = guest_out_u64(out_va, 0u64) }
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if st.subclasses.get_view(hwnd) is .Some(hdr) {
+        for i in 0u64..hdr.nodes.len() {
+            let node = hdr.nodes[i]
+            if !node.shcore && node.pfn == pfn && node.id == id {
+                if out_va != 0u64 { let _ = guest_out_u64(out_va, node.ref_data) }
+                return WIN32_TRUE
+            }
+        }
+    }
+    if out_va != 0u64 { let _ = guest_out_u64(out_va, 0u64) }
+    WIN32_FALSE
+}
+
+/// `BOOL WINAPI RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR)`.
+pub fn remove_window_subclass(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    pfn: u64,
+    id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if hwnd == 0u64 || UxthemeExtHost.window_meta(hwnd).is_none() {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(h_val) = st.subclasses.remove(hwnd) else { return WIN32_FALSE }
+    let hdr = move h_val
+    let new_nodes: Vec<SubclassNode> = Vec.with_capacity(hdr.nodes.len())
+    let removed = false
+    for i in 0u64..hdr.nodes.len() {
+        let node = hdr.nodes[i]
+        if !removed && !node.shcore && node.pfn == pfn && node.id == id {
+            removed = true
+        } else {
+            new_nodes.push(node)
+        }
+    }
+    hdr.nodes = move new_nodes
+    st.subclasses.insert(hwnd, move hdr)
+    if !removed { return WIN32_FALSE }
+    if sc_try_detach(mut st, hwnd) is .Some(orig) {
+        sc_restore_orig_if_master(hwnd, orig)
+    }
+    WIN32_TRUE
+}
+
+/// `LRESULT WINAPI DefSubclassProc(HWND, UINT, WPARAM, LPARAM)`.
+pub fn def_subclass_proc(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    u_msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let tid = current_tid_u32()
+    let found_idx: Option<u64> = .None
+    let saved_last_seq = 0u64
+    let frame_orig = 0u64
+    if st.subclass_frames_by_tid.get_view(tid) is .Some(stack) {
+        let n = stack.len()
+        for rev in 0u64..n {
+            let idx = n - 1u64 - rev
+            let f = stack[idx]
+            if f.hwnd == hwnd {
+                found_idx = .Some(idx)
+                saved_last_seq = f.last_seq
+                frame_orig = f.orig_wndproc
+                break
+            }
+        }
+    }
+    let .Some(frame_idx) = found_idx else {
+        return UxthemeExtHost.def_window_proc_w(hwnd, u_msg, wp, lp)
+    }
+    let next_node: Option<SubclassNode> = .None
+    if st.subclasses.get_view(hwnd) is .Some(hdr) {
+        let n = hdr.nodes.len()
+        for rev in 0u64..n {
+            let idx = n - 1u64 - rev
+            let node = hdr.nodes[idx]
+            if node.seq < saved_last_seq {
+                next_node = .Some(node)
+                break
+            }
+        }
+    }
+    let next_seq = match next_node {
+        .Some(node) => node.seq
+        .None => 0u64
+    }
+    if st.subclass_frames_by_tid.remove(tid) is .Some(s_val) {
+        let s = move s_val
+        if frame_idx < s.len() {
+            let old_f = s[frame_idx]
+            let fsl = s.items.slice_mut(0u64, s.len())
+            fsl[frame_idx] = ActiveSubclassFrame {
+                hwnd: old_f.hwnd, last_seq: next_seq, orig_wndproc: old_f.orig_wndproc,
+            }
+        }
+        st.subclass_frames_by_tid.insert(tid, move s)
+    }
+    let res = match next_node {
+        .Some(node) => {
+            let raw = UxthemeExtHost.call_guest8(
+                node.pfn, hwnd, u_msg.to_u64(), wp, lp.cast_unsigned(), node.id, node.ref_data, 0u64, 0u64,
+            ) ?? 0u64
+            raw.cast_signed()
+        }
+        .None => {
+            if frame_orig != 0u64 && frame_orig != MASTER_SUBCLASS_WNDPROC_VA {
+                UxthemeExtHost.call_window_proc_w(frame_orig, hwnd, u_msg, wp, lp)
+            } else {
+                UxthemeExtHost.def_window_proc_w(hwnd, u_msg, wp, lp)
+            }
+        }
+    }
+    if st.subclass_frames_by_tid.remove(tid) is .Some(s_val) {
+        let s = move s_val
+        if frame_idx < s.len() {
+            let old_f = s[frame_idx]
+            let fsl = s.items.slice_mut(0u64, s.len())
+            fsl[frame_idx] = ActiveSubclassFrame {
+                hwnd: old_f.hwnd, last_seq: saved_last_seq, orig_wndproc: old_f.orig_wndproc,
+            }
+        }
+        st.subclass_frames_by_tid.insert(tid, move s)
+    }
+    res
+}

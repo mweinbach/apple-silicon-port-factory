@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme/visual/draw/text.rs and
+// crates/win32-rt/src/misc/uxtheme/visual/draw/text/effects.rs (adapted from
+// Wine 12.0-rc2 dlls/uxtheme/draw.c and include/uxtheme.h).
+// Copyright (C) 2003 Kevin Koltzau, 2021 Zhiyi Zhang for CodeWeavers,
+// and the Wine project authors.
+
+/// Visual-style text rendering, outline/glow/shadow filters, measurements, and
+/// image-list drawing: `DrawThemeText`, `DrawThemeTextEx`, `GetThemeTextExtent`,
+/// `GetThemeTextMetrics`, and `DrawThemeIcon`.
+namespace win32_uxtheme_ext
+
+priv const DT_CALCRECT: u32 = 0x0400u32
+priv const DT_MODIFYSTRING: u32 = 0x0001_0000u32
+priv const DTT_TEXTCOLOR: u32 = 0x0001u32
+priv const DTT_BORDERCOLOR: u32 = 0x0002u32
+priv const DTT_SHADOWCOLOR: u32 = 0x0004u32
+priv const DTT_SHADOWTYPE: u32 = 0x0008u32
+priv const DTT_SHADOWOFFSET: u32 = 0x0010u32
+priv const DTT_BORDERSIZE: u32 = 0x0020u32
+priv const DTT_FONTPROP: u32 = 0x0040u32
+priv const DTT_COLORPROP: u32 = 0x0080u32
+priv const DTT_STATEID: u32 = 0x0100u32
+priv const DTT_CALCRECT: u32 = 0x0200u32
+priv const DTT_APPLYOVERLAY: u32 = 0x0400u32
+priv const DTT_GLOWSIZE: u32 = 0x0800u32
+priv const DTT_CALLBACK: u32 = 0x1000u32
+priv const DTT_COMPOSITED: u32 = 0x2000u32
+priv const DTT_SUPPORTED: u32 = 0x3FFFu32
+
+@derive(Copy, Default)
+priv struct TextOptions {
+    flags: u32 = 0u32
+    color: u32 = 0u32
+    border: u32 = 0u32
+    shadow: u32 = 0u32
+    shadow_type: i32 = 0i32
+    shadow_ox: i32 = 0i32
+    shadow_oy: i32 = 0i32
+    border_size: i32 = 0i32
+    font_prop: i32 = 0i32
+    color_prop: i32 = 0i32
+    state: i32 = 0i32
+    overlay: i32 = 0i32
+    glow: i32 = 0i32
+    callback: u64 = 0u64
+    param: i64 = 0i64
+}
+
+priv fn read_dttopts(raw_va: u64) -> Result<TextOptions, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if raw_va == 0u64 { return .Ok(TextOptions {}) }
+    let .Some(cb) = guest_in_u32(raw_va) else { return .Err(E_POINTER) }
+    if cb != 72u32 { return .Err(E_INVALIDARG) }
+    let .Some(b) = guest_in_bytes(raw_va, 72u64) else { return .Err(E_POINTER) }
+    let v = b.view_of()
+    let opts = TextOptions {
+        flags: std.bytes.load_u32_le(v, 4u64)
+        color: std.bytes.load_u32_le(v, 8u64)
+        border: std.bytes.load_u32_le(v, 12u64)
+        shadow: std.bytes.load_u32_le(v, 16u64)
+        shadow_type: std.bytes.load_u32_le(v, 20u64).cast_signed()
+        shadow_ox: std.bytes.load_u32_le(v, 24u64).cast_signed()
+        shadow_oy: std.bytes.load_u32_le(v, 28u64).cast_signed()
+        border_size: std.bytes.load_u32_le(v, 32u64).cast_signed()
+        font_prop: std.bytes.load_u32_le(v, 36u64).cast_signed()
+        color_prop: std.bytes.load_u32_le(v, 40u64).cast_signed()
+        state: std.bytes.load_u32_le(v, 44u64).cast_signed()
+        overlay: std.bytes.load_u32_le(v, 48u64).cast_signed()
+        glow: std.bytes.load_u32_le(v, 52u64).cast_signed()
+        callback: std.bytes.load_u64_le(v, 56u64)
+        param: std.bytes.load_u64_le(v, 64u64).cast_signed()
+    }
+    if (opts.flags & bitnot32(DTT_SUPPORTED)) != 0u32 { return .Err(E_INVALIDARG) }
+    if (opts.flags & DTT_CALLBACK) != 0u32 && (opts.callback <= 0xFFFFu64 || !UxthemeExtHost.is_guest_callable(opts.callback)) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(opts)
+}
+
+priv fn read_counted_text_units(text_va: u64, count: i32) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if text_va == 0u64 { return .Err(E_POINTER) }
+    if count == -1i32 {
+        return read_guest_units(text_va, DEFAULT_MAX_STR_LEN)
+    }
+    if count < 0i32 { return .Err(E_INVALIDARG) }
+    let n = count.to_u64()
+    if n > DEFAULT_MAX_STR_LEN { return .Err(E_INVALIDARG) }
+    let .Some(raw) = guest_in_bytes(text_va, n * 2u64) else { return .Err(E_POINTER) }
+    let units: Vec<u16> = Vec.with_capacity(n + 1u64)
+    for i in 0u64..n {
+        units.push(std.bytes.load_u16_le(raw.view_of(), i * 2u64))
+    }
+    .Ok(move units)
+}
+
+priv fn shift_rect(r: Rect, dx: i32, dy: i32) -> Result<Rect, i32> {
+    let .Some(l) = checked_add_i32(r.left, dx) else { return .Err(E_INVALIDARG) }
+    let .Some(t) = checked_add_i32(r.top, dy) else { return .Err(E_INVALIDARG) }
+    let .Some(ri) = checked_add_i32(r.right, dx) else { return .Err(E_INVALIDARG) }
+    let .Some(b) = checked_add_i32(r.bottom, dy) else { return .Err(E_INVALIDARG) }
+    .Ok(Rect.new(l, t, ri, b))
+}
+
+priv fn paint_text_once(
+    mut st: UxthemeExtState,
+    dc: u64,
+    units: [u16],
+    count: i32,
+    bounds: Rect,
+    format: u32,
+    opts: TextOptions,
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if (opts.flags & DTT_CALLBACK) != 0u32 {
+        let ubytes = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+        for i in 0u64..units.len() { ubytes.push_u16_le(units[i]) }
+        let p_text = heap_alloc_bytes(mut st, ubytes.view_of())
+        let p_rect = heap_alloc_zero(mut st, 16u64)
+        let res: Option<Rect> = .None
+        if p_text != 0u64 && p_rect != 0u64 && guest_out_rect(p_rect, bounds) {
+            let ret = UxthemeExtHost.call_guest8(
+                opts.callback,
+                dc,
+                p_text,
+                count.cast_unsigned().to_u64(),
+                p_rect,
+                format.to_u64(),
+                opts.param.cast_unsigned(),
+                0u64,
+                0u64,
+            ) ?? 0u64
+            if low_u32(ret).cast_signed() != 0i32 {
+                res = guest_in_rect(p_rect)
+            }
+        }
+        heap_free(mut st, p_rect)
+        heap_free(mut st, p_text)
+        res
+    } else {
+        match UxthemeExtHost.draw_text_w(dc, units, count, bounds, format) {
+            .Some((drawn, out_r)) => if drawn != 0i32 { .Some(out_r) } else { .None }
+            .None => .None
+        }
+    }
+}
+
+priv struct GlyphMask {
+    rect: Rect
+    w: u64
+    h: u64
+    coverage: Vec<u8>
+}
+
+priv fn capture_glyph_mask(
+    mut st: UxthemeExtState,
+    target_dc: u64,
+    bounds: Rect,
+    padding: i32,
+    border: i32,
+    units: [u16],
+    count: i32,
+    format: u32,
+    opts: TextOptions,
+) -> Result<GlyphMask, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let (cx, cy) = match rect_size(bounds) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+    let rect = match adjust_rect(bounds, [padding, padding, padding, padding], true) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr)
+    }
+    let (wi, hi) = match rect_size(rect) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+    let pixels = wi.to_i64() * hi.to_i64()
+    if pixels > (1i64 << 24i64) || pixels * (2i64 * border.to_i64() + 1i64) > (1i64 << 27i64) {
+        return .Err(E_OUTOFMEMORY)
+    }
+    if wi <= 0i32 || hi <= 0i32 { return .Err(HR_BAD_FORMAT) }
+    let zeros = Vec.zeroed_u8((wi.to_u64() * hi.to_u64()) * 4u64)
+    let hbm = match create_topdown_dib(target_dc, wi, hi, zeros.view_of()) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    let dc = UxthemeExtHost.gdi_create_compatible_dc(target_dc)
+    if dc == 0u64 {
+        let _ = UxthemeExtHost.gdi_delete_object(hbm)
+        return .Err(E_FAIL)
+    }
+    let local = Rect.new(padding, padding, padding + cx, padding + cy)
+    let ok = UxthemeExtHost.gdi_select_object(dc, hbm) != 0u64
+        && UxthemeExtHost.gdi_select_object(dc, UxthemeExtHost.gdi_get_current_object(target_dc, OBJ_FONT)) != 0u64
+        && UxthemeExtHost.gdi_set_bk_mode(dc, TRANSPARENT_MODE) != 0i32
+        && UxthemeExtHost.gdi_set_text_color(dc, 0x00FF_FFFFu32) != std.u32.MAX
+        && paint_text_once(mut st, dc, units, count, local, format, opts).is_some()
+    let _ = UxthemeExtHost.gdi_delete_dc(dc)
+    if !ok {
+        let _ = UxthemeExtHost.gdi_delete_object(hbm)
+        return .Err(E_FAIL)
+    }
+    let w = wi.to_u64()
+    let h = hi.to_u64()
+    let .Some((stride, raw)) = UxthemeExtHost.gdi_read_bitmap_bytes(hbm) else {
+        let _ = UxthemeExtHost.gdi_delete_object(hbm)
+        return .Err(E_FAIL)
+    }
+    let _ = UxthemeExtHost.gdi_delete_object(hbm)
+    if stride < 4u64 * w { return .Err(E_FAIL) }
+    let .Some(need) = checked_mul64(h, stride) else { return .Err(E_FAIL) }
+    if need > raw.len() { return .Err(E_FAIL) }
+    let cov = Vec.with_capacity(w * h)
+    for y in 0u64..h {
+        let row = y * stride
+        for x in 0u64..w {
+            cov.push(raw[row + x * 4u64 + 3u64])
+        }
+    }
+    .Ok(GlyphMask { rect, w, h, coverage: move cov })
+}
+
+priv fn blur_rows_transpose(input: [u8], mut output: Vec<u8>, width: u64, height: u64, r: u64) {
+    let denom = 2u64 * r + 1u64
+    let r_lim = min_u64(r, width)
+    for y in 0u64..height {
+        let row_off = y * width
+        let sum = 0u64
+        for x in 0u64..r_lim { sum += input[row_off + x].to_u64() }
+        for x in 0u64..width {
+            if x + r < width { sum += input[row_off + x + r].to_u64() }
+            if x > r { sum -= input[row_off + x - r - 1u64].to_u64() }
+            output[x * height + y] = ((sum + r) / denom).to_u8()
+        }
+    }
+}
+
+priv fn mask_blur(mask: GlyphMask, radius: u64) -> Vec<u8> {
+    let values = Vec.with_capacity(mask.coverage.len())
+    for i in 0u64..mask.coverage.len() { values.push(mask.coverage[i]) }
+    let scratch = Vec.zeroed_u8(values.len())
+    let r0 = div_ceil_u64(radius, 2u64)
+    let r1 = radius / 2u64
+    if r0 > 0u64 {
+        blur_rows_transpose(values.view_of(), mut scratch, mask.w, mask.h, r0)
+        blur_rows_transpose(scratch.view_of(), mut values, mask.h, mask.w, r0)
+    }
+    if r1 > 0u64 {
+        blur_rows_transpose(values.view_of(), mut scratch, mask.w, mask.h, r1)
+        blur_rows_transpose(scratch.view_of(), mut values, mask.h, mask.w, r1)
+    }
+    move values
+}
+
+priv fn mask_outline(mask: GlyphMask, radius: u64) -> Vec<u8> {
+    let output = Vec.zeroed_u8(mask.coverage.len())
+    let dq: Vec<u64> = Vec.with_capacity(mask.w)
+    for dy in 0u64..=radius {
+        let diff = (radius * radius) - (dy * dy)
+        let chord = std.f64.to_u32_sat(std.f64.floor(std.f64.sqrt(diff.to_f64()))).to_u64()
+        for y in 0u64..mask.h {
+            let row_off = y * mask.w
+            dq.clear()
+            let head = 0u64
+            let next = 0u64
+            for x in 0u64..mask.w {
+                while head < dq.len() && dq[head] + chord < x {
+                    head += 1u64
+                }
+                while next < mask.w && next <= x + chord {
+                    let nv = mask.coverage[row_off + next]
+                    while dq.len() > head && mask.coverage[row_off + dq[dq.len() - 1u64]] <= nv {
+                        let _ = (try dq.pop()).is_ok()
+                    }
+                    dq.push(next)
+                    next += 1u64
+                }
+                let val = mask.coverage[row_off + dq[head]]
+                if y >= dy {
+                    let idx = (y - dy) * mask.w + x
+                    if val > output[idx] { output[idx] = val }
+                }
+                if dy != 0u64 && y + dy < mask.h {
+                    let idx = (y + dy) * mask.w + x
+                    if val > output[idx] { output[idx] = val }
+                }
+            }
+        }
+    }
+    for i in 0u64..output.len() {
+        let ov = output[i]
+        let iv = mask.coverage[i]
+        output[i] = if ov > iv { ov - iv } else { 0u8 }
+    }
+    move output
+}
+
+priv fn mask_blend(mask: GlyphMask, dc: u64, alpha: [u8], color: u32, ox: i32, oy: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let dest = match shift_rect(mask.rect, ox, oy) { .Ok(r) => r, .Err(hr) => return .Err(hr) }
+    let r = (color & 0xFFu32).to_u16()
+    let g = ((color >> 8u32) & 0xFFu32).to_u16()
+    let b = ((color >> 16u32) & 0xFFu32).to_u16()
+    let buf = Vec.with_capacity(alpha.len() * 4u64)
+    for i in 0u64..alpha.len() {
+        let a = alpha[i]
+        let au = a.to_u16()
+        buf.push(((b * au + 127u16) / 255u16).to_u8())
+        buf.push(((g * au + 127u16) / 255u16).to_u8())
+        buf.push(((r * au + 127u16) / 255u16).to_u8())
+        buf.push(a)
+    }
+    overlay_bgra(dc, dest, buf.view_of())
+}
+
+priv fn render_theme_text(
+    mut st: UxthemeExtState,
+    p0: PartCtx,
+    dc: u64,
+    text_va: u64,
+    count: i32,
+    flags: u32,
+    rect0: Rect,
+    opts: TextOptions,
+    out_rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if (flags & DT_MODIFYSTRING) != 0u32 { return E_INVALIDARG }
+    let units = match read_counted_text_units(text_va, count) { .Ok(u) => move u, .Err(hr) => return hr }
+    units.push(0u16)
+    let p = PartCtx {
+        sid: p0.sid
+        class_key: p0.class_key.clone()
+        dpi: p0.dpi
+        force_rect: p0.force_rect
+        part: p0.part
+        state: if (opts.flags & DTT_STATEID) != 0u32 { opts.state } else { p0.state }
+    }
+    let font_id = if (opts.flags & DTT_FONTPROP) != 0u32 { opts.font_prop } else { 210i32 }
+    let color_prop = if (opts.flags & DTT_COLORPROP) != 0u32 { opts.color_prop } else { 3803i32 }
+    let format = if (opts.flags & DTT_CALCRECT) != 0u32 { flags | DT_CALCRECT } else { flags }
+    let measure = (format & DT_CALCRECT) != 0u32
+    if !measure {
+        let cur_bm = UxthemeExtHost.gdi_get_current_object(dc, OBJ_BITMAP)
+        if cur_bm == 0u64 { return E_HANDLE }
+        if (opts.flags & DTT_COMPOSITED) != 0u32 {
+            let .Some(bm) = UxthemeExtHost.gdi_bitmap_meta(cur_bm) else { return E_INVALIDARG }
+            if !bm.is_dib || !bm.top_down || bm.bpp != 32u16 { return E_INVALIDARG }
+        }
+    }
+    let saved = UxthemeExtHost.gdi_save_dc(dc)
+    if saved == 0i32 { return E_HANDLE }
+    let hfont = 0u64
+    if class_get_font(st, p.sid, p.class_key, p.dpi, p.part, p.state, font_id, dc) is .Some(fdata) {
+        hfont = UxthemeExtHost.gdi_create_font_indirect_w(fdata.view_of())
+        if hfont == 0u64 || UxthemeExtHost.gdi_select_object(dc, hfont) == 0u64 {
+            let _ = UxthemeExtHost.gdi_restore_dc(dc, saved)
+            if hfont != 0u64 { let _ = UxthemeExtHost.gdi_delete_object(hfont) }
+            return E_FAIL
+        }
+    }
+    let color = if (opts.flags & DTT_TEXTCOLOR) != 0u32 {
+        opts.color
+    } else {
+        match class_get_prop(st, p.sid, p.class_key, p.part, p.state, color_prop, .Color) {
+            .Some(cp) => prop_color(cp) ?? UxthemeExtHost.gdi_get_text_color(dc)
+            .None => UxthemeExtHost.gdi_get_text_color(dc)
+        }
+    }
+    let hr = S_OK
+    if UxthemeExtHost.gdi_set_bk_mode(dc, TRANSPARENT_MODE) == 0i32 {
+        hr = E_FAIL
+    }
+    if hr == S_OK && !measure {
+        let border = if (opts.flags & DTT_BORDERSIZE) != 0u32 {
+            opts.border_size
+        } else {
+            class_get_number(st, p.sid, p.class_key, p.part, p.state, 2414i32) ?? 0i32
+        }
+        let border_color = if (opts.flags & DTT_BORDERCOLOR) != 0u32 {
+            opts.border
+        } else {
+            match class_get_number(st, p.sid, p.class_key, p.part, p.state, 3817i32) {
+                .Some(c) => c.cast_unsigned()
+                .None => color
+            }
+        }
+        let glow = if (opts.flags & DTT_GLOWSIZE) != 0u32 {
+            opts.glow
+        } else if class_get_number(st, p.sid, p.class_key, p.part, p.state, 2217i32) == .Some(WIN32_FALSE) {
+            0i32
+        } else {
+            class_get_number(st, p.sid, p.class_key, p.part, p.state, 2425i32) ?? 0i32
+        }
+        let glow_color = match class_get_number(st, p.sid, p.class_key, p.part, p.state, 3816i32) {
+            .Some(c) => c.cast_unsigned()
+            .None => UxthemeExtHost.gdi_get_bk_color(dc)
+        }
+        let shadow = if (opts.flags & DTT_SHADOWTYPE) != 0u32 {
+            opts.shadow_type
+        } else {
+            class_get_number(st, p.sid, p.class_key, p.part, p.state, 4010i32) ?? 0i32
+        }
+        let shadow_color = if (opts.flags & DTT_SHADOWCOLOR) != 0u32 {
+            opts.shadow
+        } else {
+            (class_get_number(st, p.sid, p.class_key, p.part, p.state, 3818i32) ?? 0i32).cast_unsigned()
+        }
+        let sox = 0i32
+        let soy = 0i32
+        if (opts.flags & DTT_SHADOWOFFSET) != 0u32 {
+            sox = opts.shadow_ox
+            soy = opts.shadow_oy
+        } else if class_get_prop(st, p.sid, p.class_key, p.part, p.state, 3402i32, .Position) is .Some(sp) {
+            if prop_coords2(sp.raw) is .Some((ox, oy)) {
+                sox = ox
+                soy = oy
+            }
+        }
+        if border < 0i32 || glow < 0i32 || shadow < 0i32 || shadow > 2i32 {
+            hr = E_INVALIDARG
+        } else {
+            let padding = max_i32(max_i32(border, glow), if shadow == 2i32 { 1i32 } else { 0i32 })
+            let mask_opt: Option<GlyphMask> = .None
+            if padding > 0i32 {
+                match capture_glyph_mask(mut st, dc, rect0, padding, border, units.view_of(), count, format, opts) {
+                    .Ok(m) => { mask_opt = .Some(move m) }
+                    .Err(e) => { hr = e }
+                }
+            }
+            if hr == S_OK && glow > 0i32 {
+                if mask_opt is .Some(m) {
+                    let blurred = mask_blur(m, glow.to_u64())
+                    if mask_blend(m, dc, blurred.view_of(), glow_color, 0i32, 0i32) is .Err(e) { hr = e }
+                }
+            }
+            if hr == S_OK && shadow == 1i32 {
+                match shift_rect(rect0, sox, soy) {
+                    .Ok(shifted) => {
+                        let _ = UxthemeExtHost.gdi_set_text_color(dc, shadow_color)
+                        if paint_text_once(mut st, dc, units.view_of(), count, shifted, format, opts).is_none() {
+                            hr = E_FAIL
+                        }
+                    }
+                    .Err(e) => { hr = e }
+                }
+            }
+            if hr == S_OK && shadow == 2i32 {
+                if mask_opt is .Some(m) {
+                    let blurred = mask_blur(m, 1u64)
+                    if mask_blend(m, dc, blurred.view_of(), shadow_color, sox, soy) is .Err(e) { hr = e }
+                }
+            }
+            if hr == S_OK && border > 0i32 {
+                if mask_opt is .Some(m) {
+                    let outl = mask_outline(m, border.to_u64())
+                    if mask_blend(m, dc, outl.view_of(), border_color, 0i32, 0i32) is .Err(e) { hr = e }
+                }
+            }
+        }
+    }
+    let rect = rect0
+    if hr == S_OK {
+        let overlay = if (opts.flags & DTT_APPLYOVERLAY) != 0u32 {
+            opts.overlay != WIN32_FALSE
+        } else {
+            class_get_number(st, p.sid, p.class_key, p.part, p.state, 2216i32) != .Some(WIN32_FALSE)
+        }
+        if measure || overlay {
+            let _ = UxthemeExtHost.gdi_set_text_color(dc, color)
+            match paint_text_once(mut st, dc, units.view_of(), count, rect, format, opts) {
+                .Some(nr) => { rect = nr }
+                .None => { hr = E_FAIL }
+            }
+        }
+        if hr == S_OK && measure && out_rect_va != 0u64 {
+            if !guest_out_rect(out_rect_va, rect) { hr = E_POINTER }
+        }
+    }
+    let restored = UxthemeExtHost.gdi_restore_dc(dc, saved)
+    if hfont != 0u64 { let _ = UxthemeExtHost.gdi_delete_object(hfont) }
+    if restored { hr } else { E_FAIL }
+}
+
+/// `DrawThemeText(HTHEME, HDC, int, int, LPCWSTR, int, DWORD, DWORD, LPCRECT) -> HRESULT`.
+pub fn draw_theme_text(
+    mut st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32,
+    text_va: u64, count: i32, flags: u32, flags2: u32, rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if retail_draw_text(st, theme, dc, part, state, text_va, count, flags, flags2, rect_va) is .Some(hr) { return hr }
+    let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
+    let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
+    let opts = TextOptions {}
+    if (flags2 & 1u32) != 0u32 {
+        opts.flags = DTT_TEXTCOLOR
+        opts.color = UxthemeExtHost.get_sys_color(17i32) // COLOR_GRAYTEXT
+    }
+    let p = PartCtx { sid, class_key, dpi, force_rect, part, state }
+    render_theme_text(mut st, p, dc, text_va, count, flags, rect, opts, 0u64)
+}
+
+/// `DrawThemeTextEx(HTHEME, HDC, int, int, LPCWSTR, int, DWORD, LPRECT, const DTTOPTS *) -> HRESULT`.
+pub fn draw_theme_text_ex(
+    mut st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32,
+    text_va: u64, count: i32, flags: u32, rect_va: u64, opts_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if retail_draw_text_ex(st, theme, dc, part, state, text_va, count, flags, rect_va, opts_va) is .Some(hr) { return hr }
+    let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
+    let .Some(bounds) = guest_in_rect(rect_va) else { return E_POINTER }
+    let opts = match read_dttopts(opts_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let p = PartCtx { sid, class_key, dpi, force_rect, part, state }
+    render_theme_text(mut st, p, dc, text_va, count, flags, bounds, opts, rect_va)
+}
+
+/// `GetThemeTextExtent(HTHEME, HDC, int, int, LPCWSTR, int, DWORD, LPCRECT, LPRECT) -> HRESULT`.
+pub fn get_theme_text_extent(
+    mut st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32,
+    text_va: u64, count: i32, flags: u32, rect_va: u64, extent_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
+    if extent_va == 0u64 { return E_POINTER }
+    let bounds = if rect_va == 0u64 {
+        Rect.new(0i32, 0i32, 0xFFFFi32, 0xFFFFi32)
+    } else {
+        let .Some(r) = guest_in_rect(rect_va) else { return E_POINTER }
+        r
+    }
+    let p = PartCtx { sid, class_key, dpi, force_rect, part, state }
+    render_theme_text(mut st, p, dc, text_va, count, flags | DT_CALCRECT, bounds, TextOptions {}, extent_va)
+}
+
+/// `GetThemeTextMetrics(HTHEME, HDC, int, int, TEXTMETRICW *) -> HRESULT`.
+pub fn get_theme_text_metrics(
+    st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let (sid, class_key, dpi, _) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
+    if out_va == 0u64 { return E_POINTER }
+    let saved = UxthemeExtHost.gdi_save_dc(dc)
+    if saved == 0i32 { return E_HANDLE }
+    let hfont = 0u64
+    if class_get_font(st, sid, class_key, dpi, part, state, 210i32, dc) is .Some(fdata) {
+        hfont = UxthemeExtHost.gdi_create_font_indirect_w(fdata.view_of())
+        if hfont == 0u64 || UxthemeExtHost.gdi_select_object(dc, hfont) == 0u64 {
+            let _ = UxthemeExtHost.gdi_restore_dc(dc, saved)
+            if hfont != 0u64 { let _ = UxthemeExtHost.gdi_delete_object(hfont) }
+            return E_FAIL
+        }
+    }
+    let hr = match UxthemeExtHost.gdi_get_text_metrics_w(dc) {
+        .Some(raw) => {
+            if raw.len() < TEXTMETRICW_DATA_BYTES {
+                E_FAIL
+            } else {
+                let bytes = Vec.zeroed_u8(TEXTMETRICW_BYTES)
+                for i in 0u64..TEXTMETRICW_DATA_BYTES { bytes[i] = raw[i] }
+                if guest_out_bytes(out_va, bytes.view_of()) { S_OK } else { E_POINTER }
+            }
+        }
+        .None => E_FAIL
+    }
+    let restored = UxthemeExtHost.gdi_restore_dc(dc, saved)
+    if hfont != 0u64 { let _ = UxthemeExtHost.gdi_delete_object(hfont) }
+    if restored { hr } else { E_FAIL }
+}
+
+/// `DrawThemeIcon(HTHEME, HDC, int, int, LPCRECT, HIMAGELIST, int) -> HRESULT`.
+pub fn draw_theme_icon(
+    st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, rect_va: u64, himl: u64, index: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
+    let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
+    let (cx, cy) = match rect_size(rect) { .Ok(s) => s, .Err(hr) => return hr }
+    if himl == 0u64 || index < 0i32 { return E_INVALIDARG }
+    if UxthemeExtHost.gdi_get_current_object(dc, OBJ_BITMAP) == 0u64 { return E_HANDLE }
+    let p = PartCtx { sid, class_key, dpi, force_rect, part, state }
+    let effect = match part_value(st, p, 4009i32, 0i32) { .Ok(v) => v, .Err(hr) => return hr }
+    let f_state = 0u32
+    let frame = 0u32
+    if effect == 0i32 {
+        let _ = 0u8
+    } else if effect == 3i32 {
+        f_state = 4u32
+        frame = (class_get_number(st, sid, p.class_key, part, state, 2413i32) ?? 0i32).cast_unsigned()
+    } else if effect == 4i32 {
+        f_state = 8u32
+        frame = (class_get_number(st, sid, p.class_key, part, state, 2402i32) ?? 128i32).cast_unsigned()
+    } else {
+        return E_NOTIMPL
+    }
+    let req = ImageListDrawReq {
+        himl, index, hdc_dst: dc, x: rect.left, y: rect.top, cx, cy,
+        f_style: 1u32, dw_rop: SRCCOPY, f_state, frame,
+    }
+    if UxthemeExtHost.image_list_draw_indirect(req) { S_OK } else { E_FAIL }
+}

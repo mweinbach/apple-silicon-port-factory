@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme/{immersive,services}.rs
+// (adapted from Wine 12.0-rc2 dlls/uxtheme/system.c, dlls/user32/hook.c, and
+// dlls/windows.ui/uisettings.c).
+// Copyright (C) 2003 Kevin Koltzau, 2023 Mohamad Al-Jaf, and the Wine project authors.
+
+/// Win10 immersive color and dark-mode APIs (`#95` `GetImmersiveColorFromColorSetEx`,
+/// `#96` `GetImmersiveColorTypeFromName`, `#98` `GetImmersiveUserColorSetPreference`,
+/// `#100` `GetImmersiveColorNamedTypeByIndex`, `#104` `RefreshImmersiveColorPolicyState`,
+/// `#137` `IsDarkModeAllowedForWindow`, plus bridge helpers for `#132/#133/#135/#136`)
+/// and private theme service entry points (`#1` `QueryThemeServices`,
+/// `#34` `ThemeHooksInstall`, `#35` `ThemeHooksRemove`).
+namespace win32_uxtheme_ext
+
+priv const IMMERSIVE_NAMES: [str; 10] = [
+    "ApplicationText"
+    "SystemAccentLight3"
+    "SystemAccentLight2"
+    "SystemAccentLight1"
+    "SystemAccent"
+    "SystemAccentDark1"
+    "SystemAccentDark2"
+    "SystemAccentDark3"
+    "SystemText"
+    "StartBackground"
+]
+
+priv fn ensure_immersive_types_va(mut st: UxthemeExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.immersive_types_va != 0u64 { return st.immersive_types_va }
+    // Layout: 10 x NamedType { name: u64, kind: u32, reserved: u32 } (160 B)
+    // followed by 10 NUL-terminated UTF-16LE strings.
+    let strs: Vec<Vec<u8>> = Vec.with_capacity(10u64)
+    let total = 160u64
+    for i in 0u64..10u64 {
+        let enc = win32_rt_base.utf8_to_utf16le_z(IMMERSIVE_NAMES[i])
+        total += enc.len()
+        strs.push(move enc)
+    }
+    let base = heap_alloc_zero(mut st, total)
+    if base == 0u64 { return 0u64 }
+    let str_off = 160u64
+    for i in 0u64..10u64 {
+        let entry_va = base + i * 16u64
+        let str_va = base + str_off
+        port_guest_mem.GuestMemSys.wr_u64(entry_va, str_va)
+        port_guest_mem.GuestMemSys.wr_u32(entry_va + 8u64, i.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(entry_va + 12u64, 0u32)
+        let enc = strs[i].view_of()
+        port_guest_mem.GuestMemSys.write_from(str_va, enc, enc.len())
+        str_off += enc.len()
+    }
+    st.immersive_types_va = base
+    base
+}
+
+/// Ordinal `#100` (`-noname`): `GetImmersiveColorNamedTypeByIndex(DWORD) -> const LPCWSTR *`.
+/// Returns the address of the `LPCWSTR` pointer inside a 16-byte `NamedType`
+/// record valid for the lifetime of `UxthemeExtState`.
+pub fn get_immersive_color_named_type_by_index(
+    mut st: UxthemeExtState,
+    index: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if index >= 10u32 { return 0u64 }
+    let base = ensure_immersive_types_va(mut st)
+    if base == 0u64 { return 0u64 }
+    base + index.to_u64() * 16u64
+}
+
+/// Ordinal `#96` (`-noname`): `GetImmersiveColorTypeFromName(LPCWSTR) -> DWORD`.
+pub fn get_immersive_color_type_from_name(
+    name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Ok(units) = read_guest_units(name_va, 128u64) else { return std.u32.MAX }
+    let .Some(text) = units_to_utf8_strict(units.view_of()) else { return std.u32.MAX }
+    let prefix = "Immersive"
+    if !text.starts_with(prefix) { return std.u32.MAX }
+    let tail = str_slice_owned(text, prefix.len(), text.len())
+    for i in 0u64..10u64 {
+        if IMMERSIVE_NAMES[i] == tail { return i.to_u32() }
+    }
+    std.u32.MAX
+}
+
+priv fn accent_read_raw(name: str) -> HostRegValResult needs { UxthemeExtHost } {
+    let key = match UxthemeExtHost.reg_open_key(HKEY_CURRENT_USER, ACCENT_KEY, KEY_READ) {
+        .Ok(k) => k
+        .Err(rc) => return .Err(rc)
+        .Unavailable => return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    let res = UxthemeExtHost.reg_query_value(key, name)
+    UxthemeExtHost.reg_close_key(key)
+    res
+}
+
+priv fn accent_read_dword(name: str) -> Result<u32, u32> needs { UxthemeExtHost } {
+    match accent_read_raw(name) {
+        .Ok { reg_type, data } => {
+            if reg_type != REG_DWORD || data.len() != 4u64 {
+                .Err(ERROR_INVALID_DATA)
+            } else {
+                .Ok(std.bytes.load_u32_le(data.view_of(), 0u64))
+            }
+        }
+        .Err(rc) => .Err(rc)
+        .Unavailable => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+priv fn load_immersive_policy() -> ImmersivePolicy needs { UxthemeExtHost } {
+    let set_id = match accent_read_dword("ColorSet_Version3") {
+        .Ok(v) => if v <= 24u32 { v.to_i32() } else { -1i32 }
+        .Err(rc) => if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND { 0i32 } else { -1i32 }
+    }
+    let palette = ACCENT_PALETTE
+    if accent_read_raw("AccentPalette") is .Ok { reg_type, data } {
+        if reg_type == REG_BINARY && (data.len() == 28u64 || data.len() == 32u64) {
+            for i in 0u64..7u64 {
+                palette[i] = std.bytes.load_u32_le(data.view_of(), i * 4u64)
+            }
+        }
+    }
+    if accent_read_dword("AccentColorMenu") is .Ok(accent) {
+        palette[3u64] = accent
+    }
+    let start = match accent_read_dword("StartColorMenu") {
+        .Ok(v) => v
+        .Err(_) => palette[3u64]
+    }
+    ImmersivePolicy { set_id, palette, start, high_contrast: UxthemeExtHost.spi_get_high_contrast() }
+}
+
+priv fn current_immersive_policy(mut st: UxthemeExtState, force: bool) -> ImmersivePolicy needs { UxthemeExtHost } {
+    if !force {
+        if st.immersive_policy is .Some(p) { return p }
+    }
+    let loaded = load_immersive_policy()
+    st.immersive_policy = .Some(loaded)
+    loaded
+}
+
+/// Apply any `SetPreferredAppMode` override to the guest dark-mode preference (`#132`).
+pub fn apps_use_dark_mode(st: UxthemeExtState) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let mode = UxthemeExtHost.shell_misc_preferred_app_mode() ?? st.preferred_app_mode
+    if mode == 2i32 {
+        true
+    } else if mode == 3i32 {
+        false
+    } else {
+        should_apps_use_dark_mode() != 0u8
+    }
+}
+
+/// `GetImmersiveUserColorSetPreference(BOOL, BOOL) -> int` (also ordinal `#98`).
+pub fn get_immersive_user_color_set_preference(
+    mut st: UxthemeExtState,
+    force: i32,
+    skip_retry: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let saved = get_last_error()
+    let set_id = current_immersive_policy(mut st, force != WIN32_FALSE).set_id
+    let out = if set_id < 0i32 && skip_retry == WIN32_FALSE {
+        max_i32(current_immersive_policy(mut st, true).set_id, 0i32)
+    } else {
+        set_id
+    }
+    set_last_error(saved)
+    out
+}
+
+/// `GetImmersiveColorFromColorSetEx(UINT, UINT, BOOL, UINT) -> DWORD` (also ordinal `#95`).
+pub fn get_immersive_color_from_color_set_ex(
+    mut st: UxthemeExtState,
+    set_id: u32,
+    kind: u32,
+    ignore_high_contrast: i32,
+    cache_mode: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let saved = get_last_error()
+    let policy = current_immersive_policy(mut st, false)
+    let out = 0u32
+    if set_id == max_i32(policy.set_id, 0i32).to_u32() && kind < 10u32 {
+        let hc = if ignore_high_contrast != WIN32_FALSE {
+            false
+        } else if cache_mode == 1u32 {
+            let fresh = UxthemeExtHost.spi_get_high_contrast()
+            st.immersive_policy = .Some(ImmersivePolicy {
+                set_id: policy.set_id, palette: policy.palette, start: policy.start, high_contrast: fresh,
+            })
+            fresh
+        } else {
+            policy.high_contrast
+        }
+        if hc {
+            let idx = if kind == 0u32 || kind == 8u32 {
+                8i32
+            } else if kind >= 1u32 && kind <= 7u32 {
+                13i32
+            } else {
+                5i32
+            }
+            out = 0xFF00_0000u32 | UxthemeExtHost.get_sys_color(idx)
+        } else if kind == 0u32 {
+            out = if apps_use_dark_mode(st) { 0xFFFF_FFFFu32 } else { 0xFF00_0000u32 }
+        } else if kind >= 1u32 && kind <= 7u32 {
+            out = 0xFF00_0000u32 | policy.palette[(kind - 1u32).to_u64()]
+        } else if kind == 8u32 {
+            out = if should_system_use_dark_mode() != 0u8 { 0xFFFF_FFFFu32 } else { 0xFF00_0000u32 }
+        } else {
+            out = 0xFF00_0000u32 | policy.start
+        }
+    }
+    set_last_error(saved)
+    out
+}
+
+priv fn repaint_frames(menus_only: bool) needs { UxthemeExtHost } {
+    let wins = UxthemeExtHost.top_level_windows()
+    for hwnd in move wins {
+        if !menus_only
+            || UxthemeExtHost.get_menu(hwnd) != 0u64
+            || UxthemeExtHost.existing_system_menu(hwnd) != 0u64
+        {
+            UxthemeExtHost.invalidate_frame(hwnd)
+        }
+    }
+}
+
+/// Ordinal `#104` (`-noname`): `RefreshImmersiveColorPolicyState()`.
+pub fn refresh_immersive_color_policy_state(
+    mut st: UxthemeExtState,
+) needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let saved = get_last_error()
+    let _ = current_immersive_policy(mut st, true)
+    repaint_frames(false)
+    set_last_error(saved)
+}
+
+/// Bridge helper for `#135` `SetPreferredAppMode` (registered by `win32_shell_misc`).
+pub fn set_preferred_app_mode(
+    mut st: UxthemeExtState,
+    mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if mode < 0i32 || mode >= 4i32 { return st.preferred_app_mode }
+    let prev = st.preferred_app_mode
+    st.preferred_app_mode = mode
+    if mode != prev {
+        let saved = get_last_error()
+        repaint_frames(false)
+        set_last_error(saved)
+    }
+    prev
+}
+
+/// Bridge helper for `#136` `FlushMenuThemes` (registered by `win32_shell_misc`).
+pub fn flush_menu_themes() needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let saved = get_last_error()
+    repaint_frames(true)
+    set_last_error(saved)
+}
+
+/// Bridge helper for `#133` `AllowDarkModeForWindow` (registered by `win32_shell_misc`).
+pub fn allow_dark_mode_for_window(
+    mut st: UxthemeExtState,
+    hwnd: u64,
+    allow: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Some(meta) = UxthemeExtHost.window_meta(hwnd) else { return 0u8 }
+    if meta.message_only || meta.destroying { return 0u8 }
+    let changed = if allow == 0u8 {
+        st.dark_allowed.remove(hwnd).is_some()
+    } else {
+        let prev = st.dark_allowed.remove(hwnd)
+        st.dark_allowed.insert(hwnd, meta.generation)
+        match prev {
+            .Some(g) => g != meta.generation
+            .None => true
+        }
+    }
+    if changed {
+        let saved = get_last_error()
+        UxthemeExtHost.invalidate_frame(hwnd)
+        set_last_error(saved)
+    }
+    1u8
+}
+
+/// Ordinal `#137` (`-noname`): `IsDarkModeAllowedForWindow(HWND) -> BOOLEAN`.
+pub fn is_dark_mode_allowed_for_window(
+    st: UxthemeExtState,
+    hwnd: u64,
+) -> u8 needs { UxthemeExtHost } {
+    if UxthemeExtHost.shell_misc_is_dark_mode_allowed(hwnd) is .Some(v) {
+        return if v { 1u8 } else { 0u8 }
+    }
+    let .Some(meta) = UxthemeExtHost.window_meta(hwnd) else { return 0u8 }
+    if meta.message_only || meta.destroying { return 0u8 }
+    match st.dark_allowed.lookup(hwnd) {
+        .Some(gen) => if gen == meta.generation { 1u8 } else { 0u8 }
+        .None => 0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private theme services (#1, #34, #35)
+// ---------------------------------------------------------------------------
+
+/// Ordinal `#1` (`-noname`): `QueryThemeServices() -> DWORD`.
+pub fn query_theme_services() -> u32 needs { UxthemeExtHost } {
+    if UxthemeExtHost.theme_hooks_active() { 3u32 } else { 0u32 }
+}
+
+priv fn redraw_nonclient(st: UxthemeExtState) needs { UxthemeExtHost } {
+    let ks = st.nonclient_options.keys()
+    for hwnd in move ks {
+        UxthemeExtHost.invalidate_frame(hwnd)
+    }
+}
+
+/// Ordinal `#34` (`-noname`): `ThemeHooksInstall() -> BOOL`.
+pub fn theme_hooks_install(st: UxthemeExtState) -> i32 needs { UxthemeExtHost } {
+    let active = UxthemeExtHost.theme_hooks_active()
+    let res = UxthemeExtHost.install_theme_hooks()
+    if !active && res != WIN32_FALSE {
+        redraw_nonclient(st)
+    }
+    res
+}
+
+/// Ordinal `#35` (`-noname`): `ThemeHooksRemove() -> BOOL`.
+pub fn theme_hooks_remove(st: UxthemeExtState) -> i32 needs { UxthemeExtHost } {
+    let active = UxthemeExtHost.theme_hooks_active()
+    UxthemeExtHost.unregister_user_api_hook()
+    if active {
+        redraw_nonclient(st)
+    }
+    WIN32_TRUE
+}

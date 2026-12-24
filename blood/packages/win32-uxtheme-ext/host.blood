@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme.rs and submodules (adapted from
+// Wine 12.0-rc2 dlls/uxtheme/* and include/uxtheme.h).
+// Copyright (C) 2003-2004 Kevin Koltzau, 2008 Reece H. Dunn, 2017 Nikolay Sivov
+// for CodeWeavers, 2021-2022 Zhiyi Zhang for CodeWeavers, and the Wine project authors.
+
+/// Decoupled, fail-closed host service `UxthemeExtHost` (default `.Unavailable`)
+/// and host-boundary transfer structs for `win32_uxtheme_ext`.
+namespace win32_uxtheme_ext
+
+/// Result of `reg_open_key`.
+@derive(Copy, Eq, Show)
+pub enum HostRegKeyResult {
+    Ok(u64)
+    Err(u32)
+    Unavailable
+}
+
+/// Result of `reg_query_value` / `reg_get_value_expanded`.
+@derive(Eq, Show)
+pub enum HostRegValResult {
+    Ok { pub reg_type: u32, pub data: Vec<u8> }
+    Err(u32)
+    Unavailable
+}
+
+/// One enumerated registry string value returned by `reg_enum_string_values`.
+@derive(Eq, Show)
+pub struct RegStringValue {
+    pub name: str
+    pub value: str
+}
+
+/// Result of `read_disk_file` / `read_file_range`.
+@derive(Eq, Show)
+pub enum HostFileResult {
+    Ok(Vec<u8>)
+    Err(u32)
+    Unavailable
+}
+
+/// Result of `file_size`.
+@derive(Copy, Eq, Show)
+pub enum HostFileSizeResult {
+    Ok(u64)
+    Err(u32)
+    Unavailable
+}
+
+/// Result of `get_full_path_name`.
+@derive(Eq, Show)
+pub enum HostPathResult {
+    Ok(str)
+    Err(u32)
+    Unavailable
+}
+
+/// One directory entry from `find_dir_entries`.
+@derive(Eq, Show)
+pub struct DirEntryInfo {
+    pub name: str
+    pub is_dir: bool
+}
+
+/// Result of `find_dir_entries`.
+@derive(Eq, Show)
+pub enum HostDirResult {
+    Ok(Vec<DirEntryInfo>)
+    Err(u32)
+    Unavailable
+}
+
+/// Minimal `MEMORY_BASIC_INFORMATION` snapshot for `MarkSection` (`#63`).
+@derive(Copy, Default, Eq, Show)
+pub struct MemBasicInfo {
+    pub region_size: u64 = 0u64
+    pub protect: u32 = 0u32
+}
+
+/// Basic metadata for a live `HWND`.
+@derive(Copy, Default, Eq, Show)
+pub struct WindowMeta {
+    pub tid: u32 = 0u32
+    pub generation: u64 = 0u64
+    pub message_only: bool = false
+    pub destroying: bool = false
+    pub wndproc: u64 = 0u64
+}
+
+/// Result of `gdi_create_dib_section`.
+@derive(Copy, Default, Eq, Show)
+pub struct DibSectionResult {
+    pub hbitmap: u64 = 0u64
+    pub bits_va: u64 = 0u64
+}
+
+/// Dimensions and format metadata for a GDI `HBITMAP`.
+@derive(Copy, Default, Eq, Show)
+pub struct BitmapMeta {
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub stride: u64 = 0u64
+    pub byte_len: u64 = 0u64
+    pub bits_va: u64 = 0u64
+    pub bpp: u16 = 0u16
+    pub top_down: bool = false
+    pub is_dib: bool = false
+}
+
+/// Snapshot of a GDI `HRGN` as disjoint bounding rectangles.
+@derive(Eq, Show)
+pub struct RegionSnapshot {
+    pub rects: Vec<Rect>
+}
+
+/// Progress bar state for `TaskDialogIndirect`.
+@derive(Copy, Default, Eq, Show)
+pub struct TaskDialogProgress {
+    pub marquee: bool = false
+    pub marquee_running: bool = false
+    pub min_val: u16 = 0u16
+    pub max_val: u16 = 100u16
+    pub pos: i32 = 0i32
+    pub state: u32 = 1u32
+}
+
+/// Live update payload pushed to an active interactive `TaskDialogIndirect` alert.
+@derive(Eq, Show)
+pub struct TaskDialogLiveUpdate {
+    pub caption: str
+    pub text: str
+    pub links: Vec<(str, str)>
+    pub has_progress: bool
+    pub progress: TaskDialogProgress
+    pub button_enabled: Vec<bool>
+    pub radio_enabled: Vec<bool>
+    pub has_selected_radio: bool
+    pub selected_radio_idx: u64
+    pub has_verification: bool
+    pub verification_checked: bool
+    pub has_click_button: bool
+    pub click_button_idx: u64
+    pub navigate_page: bool
+}
+
+/// Request snapshot passed to `present_task_dialog`.
+@derive(Eq, Show)
+pub struct TaskDialogRequest {
+    pub session_id: u64
+    pub hwnd: u64
+    pub caption: str
+    pub body: str
+    pub links: Vec<(str, str)>
+    pub has_progress: bool
+    pub progress: TaskDialogProgress
+    pub button_labels: Vec<str>
+    pub button_enabled: Vec<bool>
+    pub has_default_button: bool
+    pub default_button_idx: u64
+    pub has_cancel_button: bool
+    pub cancel_button_idx: u64
+    pub allow_cancellation: bool
+    pub radio_labels: Vec<str>
+    pub radio_enabled: Vec<bool>
+    pub has_selected_radio: bool
+    pub selected_radio_idx: u64
+    pub has_verification: bool
+    pub verification_text: str
+    pub verified: bool
+    pub verification_enabled: bool
+    pub critical: bool
+    pub callback_timer: bool
+}
+
+/// Outcome returned by `present_task_dialog`.
+@derive(Copy, Eq, Show)
+pub enum TaskDialogOutcome {
+    Completed { pub button_index: u64, pub has_radio: bool, pub radio_index: u64, pub verified: bool }
+    Cancelled { pub has_radio: bool, pub radio_index: u64, pub verified: bool }
+    Navigated
+    Quit
+    Unavailable
+}
+
+/// `IMAGELISTDRAWPARAMS` snapshot for `DrawThemeIcon`.
+@derive(Copy, Default, Eq, Show)
+pub struct ImageListDrawReq {
+    pub himl: u64 = 0u64
+    pub index: i32 = 0i32
+    pub hdc_dst: u64 = 0u64
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+    pub f_style: u32 = 1u32
+    pub dw_rop: u32 = 0x00CC_0020u32
+    pub f_state: u32 = 0u32
+    pub frame: u32 = 0u32
+}
+
+/// Fail-closed host service bridging `win32_uxtheme_ext` to the runner's
+/// kernel32, advapi32/registry, gdi32, user32, comctl32, and optional native UI.
+///
+/// The default `UxthemeExtHost.Unavailable` layer fails closed (`.Unavailable`,
+/// `false`, `0`, `.None`, `ERROR_NOT_SUPPORTED`) and performs zero host I/O.
+pub service UxthemeExtHost default UxthemeExtHost.Unavailable {
+    // Memory, heap, thread, and clock
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn guest_heap_size(addr: u64) -> Option<u64>
+    fn current_thread_id() -> Option<u32>
+    fn get_tick_count_64() -> u64
+
+    // Guest Win64 callback dispatch
+    fn has_guest_dispatcher() -> bool
+    fn has_native_va_registrar() -> bool
+    fn register_native_va(va: u64)
+    fn is_guest_callable(addr: u64) -> bool
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Registry (HKCU / HKLM; guest registry only)
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> HostRegKeyResult
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> HostRegKeyResult
+    fn reg_close_key(key: u64)
+    fn reg_query_value(key: u64, name: str) -> HostRegValResult
+    fn reg_get_expanded_string(root: u64, subkey: str, name: str) -> Option<str>
+    fn reg_set_value(key: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(key: u64, name: str) -> u32
+    fn reg_enum_string_values(key: u64) -> Vec<RegStringValue>
+
+    // Filesystem, PE resource disk reads, sections, and loaded modules
+    fn file_size(win_path: str) -> HostFileSizeResult
+    fn read_file_range(win_path: str, offset: u64, len: u64) -> HostFileResult
+    fn read_disk_file(win_path: str, max_bytes: u64) -> HostFileResult
+    fn write_disk_file(win_path: str, data: [u8]) -> u32
+    fn get_full_path_name(win_path: str) -> HostPathResult
+    fn get_file_attributes(win_path: str) -> u32
+    fn list_directory(win_dir: str) -> HostDirResult
+    fn map_view_of_file(section: u64, access: u32) -> u64
+    fn unmap_view_of_file(view: u64)
+    fn virtual_query(addr: u64) -> Option<MemBasicInfo>
+    fn is_module_or_datafile_live(hmod: u64) -> bool
+    fn module_resource_bytes(hmod: u64, res_type: str, res_id: u16, res_name: str, max_bytes: u64) -> Option<Vec<u8>>
+
+    // GDI32
+    fn gdi_get_object_type(obj: u64) -> u32
+    fn gdi_get_current_object(dc: u64, obj_type: u32) -> u64
+    fn gdi_create_compatible_dc(dc: u64) -> u64
+    fn gdi_delete_dc(dc: u64) -> bool
+    fn gdi_create_compatible_bitmap(dc: u64, w: i32, h: i32) -> u64
+    fn gdi_create_dib_section(dc: u64, w: i32, signed_h: i32, bpp: u16) -> DibSectionResult
+    fn gdi_select_object(dc: u64, obj: u64) -> u64
+    fn gdi_delete_object(obj: u64) -> bool
+    fn gdi_set_system_object(obj: u64, is_sys: bool)
+    fn gdi_create_solid_brush(color: u32) -> u64
+    fn gdi_create_pen(style: i32, width: i32, color: u32) -> u64
+    fn gdi_get_stock_object(index: i32) -> u64
+    fn gdi_create_font_indirect_w(logfont_w: [u8]) -> u64
+    fn gdi_save_dc(dc: u64) -> i32
+    fn gdi_restore_dc(dc: u64, saved: i32) -> bool
+    fn gdi_set_window_org_ex(dc: u64, x: i32, y: i32) -> bool
+    fn gdi_offset_viewport_org_ex(dc: u64, dx: i32, dy: i32) -> bool
+    fn gdi_get_map_mode(dc: u64) -> i32
+    fn gdi_get_graphics_mode(dc: u64) -> i32
+    fn gdi_get_layout(dc: u64) -> u32
+    fn gdi_get_device_caps(dc: u64, index: i32) -> i32
+    fn gdi_lp_to_dp(dc: u64, pts: [Point]) -> Option<Vec<Point>>
+    fn gdi_dp_to_lp(dc: u64, pts: [Point]) -> Option<Vec<Point>>
+    fn gdi_intersect_clip_rect(dc: u64, l: i32, t: i32, r: i32, b: i32) -> i32
+    fn gdi_exclude_clip_rect(dc: u64, l: i32, t: i32, r: i32, b: i32) -> i32
+    fn gdi_create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64
+    fn gdi_create_round_rect_rgn(l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> u64
+    fn gdi_create_elliptic_rgn(l: i32, t: i32, r: i32, b: i32) -> u64
+    fn gdi_create_rgn_from_rects(bounds: Rect, rects: [Rect]) -> u64
+    fn gdi_create_rgn_from_contours(bounds: Rect, contours: Vec<Vec<Point>>) -> u64
+    fn gdi_get_clip_rgn(dc: u64, hrgn: u64) -> i32
+    fn gdi_ext_select_clip_rgn(dc: u64, hrgn: u64, mode: i32) -> i32
+    fn gdi_offset_rgn(hrgn: u64, dx: i32, dy: i32) -> i32
+    fn gdi_combine_rgn(dst: u64, s1: u64, s2: u64, mode: i32) -> i32
+    fn gdi_pt_in_region(hrgn: u64, x: i32, y: i32) -> bool
+    fn gdi_snapshot_region(hrgn: u64) -> Option<RegionSnapshot>
+    fn gdi_fill_rgn(dc: u64, hrgn: u64, hbrush: u64) -> bool
+    fn gdi_round_rect(dc: u64, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> bool
+    fn gdi_ellipse(dc: u64, l: i32, t: i32, r: i32, b: i32) -> bool
+    fn gdi_bit_blt(dst: u64, dx: i32, dy: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> bool
+    fn gdi_stretch_blt(dst: u64, dx: i32, dy: i32, dw: i32, dh: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> bool
+    fn gdi_alpha_blend(dst: u64, dx: i32, dy: i32, dw: i32, dh: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> bool
+    fn gdi_gradient_fill_rect(dc: u64, rect: Rect, c0: u32, c1: u32, vertical: bool) -> bool
+    fn gdi_bitmap_meta(hbm: u64) -> Option<BitmapMeta>
+    fn gdi_read_bitmap_bytes(hbm: u64) -> Option<(u64, Vec<u8>)>
+    fn gdi_write_bitmap_bytes(hbm: u64, data: [u8]) -> bool
+    fn gdi_get_bitmap_bits_bgra(hbm: u64, expected_len: u64) -> Option<Vec<u8>>
+    fn gdi_set_bitmap_bits_bgra(hbm: u64, width: i32, height: i32, pixels: [u32]) -> bool
+    fn gdi_get_dibits_bgra(dc: u64, hbm: u64, width: i32, height: i32) -> Option<Vec<u32>>
+    fn gdi_set_dibits_bgra(dc: u64, hbm: u64, width: i32, height: i32, pixels: [u32]) -> bool
+    fn gdi_set_text_color(dc: u64, color: u32) -> u32
+    fn gdi_get_text_color(dc: u64) -> u32
+    fn gdi_get_bk_color(dc: u64) -> u32
+    fn gdi_set_bk_mode(dc: u64, mode: i32) -> i32
+    fn gdi_set_text_align(dc: u64, align: u32) -> u32
+    fn gdi_get_text_extent_point_i(dc: u64, glyph: u16) -> Option<(i32, i32)>
+    fn gdi_ext_text_out_glyph(dc: u64, x: i32, y: i32, flags: u32, clip: Rect, glyph: u16) -> bool
+    fn gdi_get_text_metrics_w(dc: u64) -> Option<Vec<u8>>
+
+    // USER32 / Windows / Messages / Atoms / Theme API Hooks
+    fn window_meta(hwnd: u64) -> Option<WindowMeta>
+    fn set_window_wndproc(hwnd: u64, wndproc: u64) -> bool
+    fn get_parent(hwnd: u64) -> u64
+    fn get_client_rect(hwnd: u64) -> Option<Rect>
+    fn map_window_points(from_hwnd: u64, to_hwnd: u64, r: Rect) -> Rect
+    fn top_level_windows() -> Vec<u64>
+    fn window_children(hwnd: u64) -> Vec<u64>
+    fn get_menu(hwnd: u64) -> u64
+    fn existing_system_menu(hwnd: u64) -> u64
+    fn invalidate_frame(hwnd: u64)
+    fn invalidate_rect(hwnd: u64, rect: Rect, erase: bool) -> bool
+    fn get_prop_atom(hwnd: u64, atom: u16) -> u64
+    fn set_prop_atom(hwnd: u64, atom: u16, val: u64) -> bool
+    fn global_add_atom(name: str) -> u16
+    fn delete_atom(atom: u16)
+    fn get_atom_name(atom: u16) -> Option<str>
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn call_window_proc_w(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn set_timer(hwnd: u64, id: u64, elapse_ms: u32, proc_va: u64) -> u64
+    fn kill_timer(hwnd: u64, id: u64)
+    fn get_sys_color(index: i32) -> u32
+    fn get_system_metrics(index: i32) -> i32
+    fn get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32
+    fn get_dpi_for_window(hwnd: u64) -> u32
+    fn get_dpi_for_system() -> u32
+    fn spi_get_flat_menus() -> bool
+    fn spi_get_high_contrast() -> bool
+    fn spi_get_icon_title_font(dpi: u32) -> Option<Vec<u8>>
+    fn spi_get_nonclient_metrics(dpi: u32) -> Option<Vec<u8>>
+    fn fill_rect(dc: u64, rect: Rect, hbrush: u64) -> bool
+    fn draw_edge(dc: u64, rect: Rect, edge: u32, flags: u32, colors: [Option<u32>; 5]) -> Option<(bool, Rect)>
+    fn draw_text_w(dc: u64, units: [u16], count: i32, rect: Rect, flags: u32) -> Option<(i32, Rect)>
+    fn load_string_w(hinst: u64, id: u32) -> Option<str>
+    fn create_virtual_dialog_hwnd(cls: str, caption: str, parent: u64, wndproc: u64) -> u64
+    fn destroy_window(hwnd: u64)
+    fn theme_hooks_active() -> bool
+    fn install_theme_hooks() -> i32
+    fn unregister_user_api_hook()
+
+    // Comctl32 / ImageList & optional delegation
+    fn image_list_draw_indirect(req: ImageListDrawReq) -> bool
+    fn present_task_dialog(req: TaskDialogRequest) -> TaskDialogOutcome
+    fn task_dialog_live_update(session_id: u64, upd: TaskDialogLiveUpdate)
+
+    // Optional bridge to `win32_shell_misc` dark-mode state (#132/#133/#135)
+    fn shell_misc_preferred_app_mode() -> Option<i32>
+    fn shell_misc_is_dark_mode_allowed(hwnd: u64) -> Option<bool>
+}
+
+/// Default fail-closed `UxthemeExtHost` implementation.
+pub layer UxthemeExtHost.Unavailable: UxthemeExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn guest_heap_size(_addr: u64) -> Option<u64> { .None }
+    fn current_thread_id() -> Option<u32> { .None }
+    fn get_tick_count_64() -> u64 { 0u64 }
+
+    fn has_guest_dispatcher() -> bool { false }
+    fn has_native_va_registrar() -> bool { false }
+    fn register_native_va(_va: u64) {}
+    fn is_guest_callable(_addr: u64) -> bool { false }
+    fn call_guest8(
+        _entry: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> HostRegKeyResult { .Unavailable }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> HostRegKeyResult { .Unavailable }
+    fn reg_close_key(_key: u64) {}
+    fn reg_query_value(_key: u64, _name: str) -> HostRegValResult { .Unavailable }
+    fn reg_get_expanded_string(_root: u64, _subkey: str, _name: str) -> Option<str> { .None }
+    fn reg_set_value(_key: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value(_key: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_string_values(_key: u64) -> Vec<RegStringValue> { Vec.new() }
+
+    fn file_size(_win_path: str) -> HostFileSizeResult { .Unavailable }
+    fn read_file_range(_win_path: str, _offset: u64, _len: u64) -> HostFileResult { .Unavailable }
+    fn read_disk_file(_win_path: str, _max_bytes: u64) -> HostFileResult { .Unavailable }
+    fn write_disk_file(_win_path: str, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn get_full_path_name(_win_path: str) -> HostPathResult { .Unavailable }
+    fn get_file_attributes(_win_path: str) -> u32 { std.u32.MAX }
+    fn list_directory(_win_dir: str) -> HostDirResult { .Unavailable }
+    fn map_view_of_file(_section: u64, _access: u32) -> u64 { 0u64 }
+    fn unmap_view_of_file(_view: u64) {}
+    fn virtual_query(_addr: u64) -> Option<MemBasicInfo> { .None }
+    fn is_module_or_datafile_live(_hmod: u64) -> bool { false }
+    fn module_resource_bytes(_hmod: u64, _res_type: str, _res_id: u16, _res_name: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+
+    fn gdi_get_object_type(_obj: u64) -> u32 { 0u32 }
+    fn gdi_get_current_object(_dc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn gdi_create_compatible_dc(_dc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_dc: u64) -> bool { false }
+    fn gdi_create_compatible_bitmap(_dc: u64, _w: i32, _h: i32) -> u64 { 0u64 }
+    fn gdi_create_dib_section(_dc: u64, _w: i32, _signed_h: i32, _bpp: u16) -> DibSectionResult { DibSectionResult {} }
+    fn gdi_select_object(_dc: u64, _obj: u64) -> u64 { 0u64 }
+    fn gdi_delete_object(_obj: u64) -> bool { false }
+    fn gdi_set_system_object(_obj: u64, _is_sys: bool) {}
+    fn gdi_create_solid_brush(_color: u32) -> u64 { 0u64 }
+    fn gdi_create_pen(_style: i32, _width: i32, _color: u32) -> u64 { 0u64 }
+    fn gdi_get_stock_object(_index: i32) -> u64 { 0u64 }
+    fn gdi_create_font_indirect_w(_logfont_w: [u8]) -> u64 { 0u64 }
+    fn gdi_save_dc(_dc: u64) -> i32 { 0i32 }
+    fn gdi_restore_dc(_dc: u64, _saved: i32) -> bool { false }
+    fn gdi_set_window_org_ex(_dc: u64, _x: i32, _y: i32) -> bool { false }
+    fn gdi_offset_viewport_org_ex(_dc: u64, _dx: i32, _dy: i32) -> bool { false }
+    fn gdi_get_map_mode(_dc: u64) -> i32 { 0i32 }
+    fn gdi_get_graphics_mode(_dc: u64) -> i32 { 0i32 }
+    fn gdi_get_layout(_dc: u64) -> u32 { std.u32.MAX }
+    fn gdi_get_device_caps(_dc: u64, _index: i32) -> i32 { 0i32 }
+    fn gdi_lp_to_dp(_dc: u64, _pts: [Point]) -> Option<Vec<Point>> { .None }
+    fn gdi_dp_to_lp(_dc: u64, _pts: [Point]) -> Option<Vec<Point>> { .None }
+    fn gdi_intersect_clip_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 0i32 }
+    fn gdi_exclude_clip_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 0i32 }
+    fn gdi_create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0u64 }
+    fn gdi_create_round_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32, _rw: i32, _rh: i32) -> u64 { 0u64 }
+    fn gdi_create_elliptic_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0u64 }
+    fn gdi_create_rgn_from_rects(_bounds: Rect, _rects: [Rect]) -> u64 { 0u64 }
+    fn gdi_create_rgn_from_contours(_bounds: Rect, _contours: Vec<Vec<Point>>) -> u64 { 0u64 }
+    fn gdi_get_clip_rgn(_dc: u64, _hrgn: u64) -> i32 { -1i32 }
+    fn gdi_ext_select_clip_rgn(_dc: u64, _hrgn: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_offset_rgn(_hrgn: u64, _dx: i32, _dy: i32) -> i32 { 0i32 }
+    fn gdi_combine_rgn(_dst: u64, _s1: u64, _s2: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_pt_in_region(_hrgn: u64, _x: i32, _y: i32) -> bool { false }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionSnapshot> { .None }
+    fn gdi_fill_rgn(_dc: u64, _hrgn: u64, _hbrush: u64) -> bool { false }
+    fn gdi_round_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _rw: i32, _rh: i32) -> bool { false }
+    fn gdi_ellipse(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> bool { false }
+    fn gdi_bit_blt(_dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> bool { false }
+    fn gdi_stretch_blt(_dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32, _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _rop: u32) -> bool { false }
+    fn gdi_alpha_blend(_dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32, _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _blend: u32) -> bool { false }
+    fn gdi_gradient_fill_rect(_dc: u64, _rect: Rect, _c0: u32, _c1: u32, _vertical: bool) -> bool { false }
+    fn gdi_bitmap_meta(_hbm: u64) -> Option<BitmapMeta> { .None }
+    fn gdi_read_bitmap_bytes(_hbm: u64) -> Option<(u64, Vec<u8>)> { .None }
+    fn gdi_write_bitmap_bytes(_hbm: u64, _data: [u8]) -> bool { false }
+    fn gdi_get_bitmap_bits_bgra(_hbm: u64, _expected_len: u64) -> Option<Vec<u8>> { .None }
+    fn gdi_set_bitmap_bits_bgra(_hbm: u64, _width: i32, _height: i32, _pixels: [u32]) -> bool { false }
+    fn gdi_get_dibits_bgra(_dc: u64, _hbm: u64, _width: i32, _height: i32) -> Option<Vec<u32>> { .None }
+    fn gdi_set_dibits_bgra(_dc: u64, _hbm: u64, _width: i32, _height: i32, _pixels: [u32]) -> bool { false }
+    fn gdi_set_text_color(_dc: u64, _color: u32) -> u32 { std.u32.MAX }
+    fn gdi_get_text_color(_dc: u64) -> u32 { 0u32 }
+    fn gdi_get_bk_color(_dc: u64) -> u32 { 0u32 }
+    fn gdi_set_bk_mode(_dc: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_set_text_align(_dc: u64, _align: u32) -> u32 { std.u32.MAX }
+    fn gdi_get_text_extent_point_i(_dc: u64, _glyph: u16) -> Option<(i32, i32)> { .None }
+    fn gdi_ext_text_out_glyph(_dc: u64, _x: i32, _y: i32, _flags: u32, _clip: Rect, _glyph: u16) -> bool { false }
+    fn gdi_get_text_metrics_w(_dc: u64) -> Option<Vec<u8>> { .None }
+
+    fn window_meta(_hwnd: u64) -> Option<WindowMeta> { .None }
+    fn set_window_wndproc(_hwnd: u64, _wndproc: u64) -> bool { false }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_client_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn map_window_points(_from_hwnd: u64, _to_hwnd: u64, r: Rect) -> Rect { r }
+    fn top_level_windows() -> Vec<u64> { Vec.new() }
+    fn window_children(_hwnd: u64) -> Vec<u64> { Vec.new() }
+    fn get_menu(_hwnd: u64) -> u64 { 0u64 }
+    fn existing_system_menu(_hwnd: u64) -> u64 { 0u64 }
+    fn invalidate_frame(_hwnd: u64) {}
+    fn invalidate_rect(_hwnd: u64, _rect: Rect, _erase: bool) -> bool { false }
+    fn get_prop_atom(_hwnd: u64, _atom: u16) -> u64 { 0u64 }
+    fn set_prop_atom(_hwnd: u64, _atom: u16, _val: u64) -> bool { false }
+    fn global_add_atom(_name: str) -> u16 { 0u16 }
+    fn delete_atom(_atom: u16) {}
+    fn get_atom_name(_atom: u16) -> Option<str> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn call_window_proc_w(_prev: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn set_timer(_hwnd: u64, _id: u64, _elapse_ms: u32, _proc_va: u64) -> u64 { 0u64 }
+    fn kill_timer(_hwnd: u64, _id: u64) {}
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_system_metrics_for_dpi(_index: i32, _dpi: u32) -> i32 { 0i32 }
+    fn get_dpi_for_window(_hwnd: u64) -> u32 { 0u32 }
+    fn get_dpi_for_system() -> u32 { 96u32 }
+    fn spi_get_flat_menus() -> bool { false }
+    fn spi_get_high_contrast() -> bool { false }
+    fn spi_get_icon_title_font(_dpi: u32) -> Option<Vec<u8>> { .None }
+    fn spi_get_nonclient_metrics(_dpi: u32) -> Option<Vec<u8>> { .None }
+    fn fill_rect(_dc: u64, _rect: Rect, _hbrush: u64) -> bool { false }
+    fn draw_edge(_dc: u64, _rect: Rect, _edge: u32, _flags: u32, _colors: [Option<u32>; 5]) -> Option<(bool, Rect)> { .None }
+    fn draw_text_w(_dc: u64, _units: [u16], _count: i32, _rect: Rect, _flags: u32) -> Option<(i32, Rect)> { .None }
+    fn load_string_w(_hinst: u64, _id: u32) -> Option<str> { .None }
+    fn create_virtual_dialog_hwnd(_cls: str, _caption: str, _parent: u64, _wndproc: u64) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) {}
+    fn theme_hooks_active() -> bool { false }
+    fn install_theme_hooks() -> i32 { WIN32_FALSE }
+    fn unregister_user_api_hook() {}
+
+    fn image_list_draw_indirect(_req: ImageListDrawReq) -> bool { false }
+    fn present_task_dialog(_req: TaskDialogRequest) -> TaskDialogOutcome { .Unavailable }
+    fn task_dialog_live_update(_session_id: u64, _upd: TaskDialogLiveUpdate) {}
+
+    fn shell_misc_preferred_app_mode() -> Option<i32> { .None }
+    fn shell_misc_is_dark_mode_allowed(_hwnd: u64) -> Option<bool> { .None }
+}

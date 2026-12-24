@@ -1,0 +1,702 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme/visual/files.rs (adapted from
+// Wine 12.0-rc2 dlls/uxtheme/{system.c,msstyles.c,uxthemedll.h,uxtheme.spec}).
+// Copyright (C) 2003 Kevin Koltzau and the Wine project authors.
+
+/// Resource-only theme file handles and enumerators: `#2` `OpenThemeFile`,
+/// `#3` `CloseThemeFile`, `#4` `ApplyTheme`, `#7` `GetThemeDefaults`,
+/// `#8` `EnumThemes`, `#9` `EnumThemeColors`, `#10` `EnumThemeSizes`,
+/// `#14` `RegisterDefaultTheme`, `#15` `DumpLoadedThemeToTextFile`,
+/// `#16` `OpenThemeDataFromFile`, `#17` bridge helper `open_theme_file_from_data`,
+/// and `#29` `CheckThemeSignature`.
+namespace win32_uxtheme_ext
+
+priv const THEMENAMES_LEN: u64 = 261u64
+priv const THEMENAMES_BYTES: u64 = THEMENAMES_LEN * 3u64 * 2u64
+
+priv fn register_file_handle(mut st: UxthemeExtState, style_id: u64) -> Option<u64> {
+    let .Some(tok) = alloc_file_handle(mut st) else { return .None }
+    retain_style(mut st, style_id)
+    st.files.insert(tok, style_id)
+    .Some(tok)
+}
+
+priv fn opened_file_style(st: UxthemeExtState, handle: u64) -> Result<u64, i32> {
+    match st.files.lookup(handle) {
+        .Some(sid) => .Ok(sid)
+        .None => .Err(E_HANDLE)
+    }
+}
+
+priv fn optional_variant(va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if va == 0u64 { return .Ok("") }
+    let s = match read_guest_wstr(va, 261u64) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    if s.is_empty() { .Err(E_PROP_ID_UNSUPPORTED) } else { .Ok(move s) }
+}
+
+priv fn open_style_from_paths(
+    mut st: UxthemeExtState,
+    file_va: u64,
+    color_va: u64,
+    size_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let raw_path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    let full = match UxthemeExtHost.get_full_path_name(raw_path) {
+        .Ok(p) => move p
+        .Err(rc) => return .Err(win32_hr(rc))
+        .Unavailable => return .Err(win32_hr(ERROR_FILE_NOT_FOUND))
+    }
+    if win32_rt_base.utf16_code_unit_len(full) >= 260u64 {
+        return .Err(win32_hr(ERROR_FILENAME_EXCED_RANGE))
+    }
+    let color = match optional_variant(color_va) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    let size = match optional_variant(size_va) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    let res = match pe_resources_open(full) {
+        .Ok(r) => move r
+        .Err(hr) => return .Err(hr)
+    }
+    let style = match style_parse(move res, Selection { file: move full, color: move color, size: move size }) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    if win32_rt_base.utf16_code_unit_len(style.selected.color) >= 260u64
+        || win32_rt_base.utf16_code_unit_len(style.selected.size) >= 260u64
+    {
+        return .Err(HR_BAD_FORMAT)
+    }
+    .Ok(insert_style(mut st, move style))
+}
+
+priv fn check_style_from_paths(file_va: u64, color_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let raw_path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let full = match UxthemeExtHost.get_full_path_name(raw_path) {
+        .Ok(p) => move p
+        .Err(rc) => return win32_hr(rc)
+        .Unavailable => return win32_hr(ERROR_FILE_NOT_FOUND)
+    }
+    if win32_rt_base.utf16_code_unit_len(full) >= 260u64 {
+        return win32_hr(ERROR_FILENAME_EXCED_RANGE)
+    }
+    let color = match optional_variant(color_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let size = match optional_variant(size_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let res = match pe_resources_open(full) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let style = match style_parse(move res, Selection { file: move full, color: move color, size: move size }) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if win32_rt_base.utf16_code_unit_len(style.selected.color) >= 260u64
+        || win32_rt_base.utf16_code_unit_len(style.selected.size) >= 260u64
+    {
+        return HR_BAD_FORMAT
+    }
+    S_OK
+}
+
+/// Ordinal `#29` (`-noname`): `CheckThemeSignature(LPCWSTR) -> HRESULT`.
+pub fn check_theme_signature(file_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    check_style_from_paths(file_va, 0u64, 0u64)
+}
+
+/// Ordinal `#16` (`-noname`): `OpenThemeDataFromFile(HTHEMEFILE, HWND, LPCWSTR, DWORD) -> HTHEME`.
+pub fn open_theme_data_from_file(
+    mut st: UxthemeExtState,
+    handle: u64,
+    hwnd: u64,
+    list_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Ok(sid) = opened_file_style(st, handle) else {
+        set_last_error(E_HANDLE.cast_unsigned())
+        return 0u64
+    }
+    open_theme_for_window(mut st, hwnd, list_va, flags, .Some(sid))
+}
+
+/// Bridge helper for ordinal `#17` `OpenThemeFileFromData` (registered by
+/// `win32_shell_misc`; NOT registered by `win32_uxtheme_ext.register_exports`).
+pub fn open_theme_file_from_data(
+    mut st: UxthemeExtState,
+    theme: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !guest_out_u64(out_va, 0u64) { return E_POINTER }
+    let .Ok((sid, _, _, _)) = class_meta(st, theme) else { return E_HANDLE }
+    let .Some(tok) = register_file_handle(mut st, sid) else { return E_OUTOFMEMORY }
+    if !guest_out_u64(out_va, tok) {
+        let _ = close_theme_file(mut st, tok)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn reg_write_sz(key: u64, name: str, val: str) -> Result<(), i32> needs { UxthemeExtHost } {
+    let data = win32_rt_base.utf8_to_utf16le_z(val)
+    let rc = UxthemeExtHost.reg_set_value(key, name, REG_SZ, data.view_of())
+    if rc == ERROR_SUCCESS { .Ok(()) } else { .Err(win32_hr(rc)) }
+}
+
+priv fn register_default_inner(sel: Selection, override_existing: bool) -> Result<(bool, bool), i32> needs { UxthemeExtHost } {
+    if !override_existing {
+        if UxthemeExtHost.reg_get_expanded_string(HKEY_CURRENT_USER, THEME_MANAGER_KEY, "DllName") is .Some(v) {
+            if !v.is_empty() { return .Ok((false, false)) }
+        }
+    }
+    let existing_active = UxthemeExtHost.reg_get_expanded_string(HKEY_CURRENT_USER, THEME_MANAGER_KEY, "ThemeActive")
+    let has_existing = existing_active.is_some()
+    let was_active = match existing_active {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    let key = match UxthemeExtHost.reg_create_key(HKEY_CURRENT_USER, THEME_MANAGER_KEY, KEY_SET_VALUE) {
+        .Ok(k) => k
+        .Err(rc) => return .Err(win32_hr(rc))
+        .Unavailable => return .Err(win32_hr(ERROR_NOT_SUPPORTED))
+    }
+    let hr = S_OK
+    if was_active {
+        if reg_write_sz(key, "ThemeActive", "0") is .Err(e) { hr = e }
+    }
+    if hr == S_OK {
+        if reg_write_sz(key, "ColorName", sel.color) is .Err(e) { hr = e }
+    }
+    if hr == S_OK {
+        if reg_write_sz(key, "SizeName", sel.size) is .Err(e) { hr = e }
+    }
+    if hr == S_OK {
+        if reg_write_sz(key, "DllName", sel.file) is .Err(e) { hr = e }
+    }
+    if hr == S_OK {
+        if was_active {
+            if reg_write_sz(key, "ThemeActive", "1") is .Err(e) { hr = e }
+        } else if !has_existing {
+            if reg_write_sz(key, "ThemeActive", "0") is .Err(e) { hr = e }
+        }
+    }
+    UxthemeExtHost.reg_close_key(key)
+    if hr != S_OK { return .Err(hr) }
+    .Ok((true, was_active))
+}
+
+/// Ordinal `#14` (`-noname`, partial): `RegisterDefaultTheme(LPCWSTR, BOOL) -> HRESULT`.
+pub fn register_default_theme(
+    mut st: UxthemeExtState,
+    file_va: u64,
+    override_existing: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let sid = match open_style_from_paths(mut st, file_va, 0u64, 0u64) {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    let sel = match style_selection_copy(st, sid) {
+        .Some(s) => move s
+        .None => {
+            release_style(mut st, sid)
+            return E_FAIL
+        }
+    }
+    let (updated, was_active) = match register_default_inner(Selection {
+        file: sel.file.clone()
+        color: sel.color.clone()
+        size: sel.size.clone()
+    }, override_existing != WIN32_FALSE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            release_style(mut st, sid)
+            return hr
+        }
+    }
+    if updated {
+        if was_active {
+            set_active_cache(mut st, move sel, sid)
+        } else {
+            clear_active_cache(mut st)
+        }
+    }
+    release_style(mut st, sid)
+    if updated && was_active {
+        notify_theme_changed()
+    }
+    S_OK
+}
+
+priv fn sort_section_keys(mut keys: Vec<u64>) {
+    // Compare by signed (part, state) matching Rust's tuple Ord on (i32, i32).
+    let n = keys.len()
+    for i in 1u64..n {
+        let cur = keys[i]
+        let cp = low_u32(cur >> 32u64).cast_signed()
+        let cs = low_u32(cur).cast_signed()
+        let j = i
+        while j > 0u64 {
+            let prev = keys[j - 1u64]
+            let pp = low_u32(prev >> 32u64).cast_signed()
+            let ps = low_u32(prev).cast_signed()
+            if pp > cp || (pp == cp && ps > cs) {
+                keys[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        keys[j] = cur
+    }
+}
+
+priv fn format_theme_dump(style: view ThemeStyle, packed: bool, full_info: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if packed {
+        out.push_str("Theme|File=")
+        out.push_str(style.selected.file)
+        out.push_str("|Color=")
+        out.push_str(style.selected.color)
+        out.push_str("|Size=")
+        out.push_str(style.selected.size)
+        out.push_str("|Metrics=")
+        out.push_u64(style.metrics.len())
+        out.push_str("|Classes=")
+        out.push_u64(style.classes.len())
+        out.push_str("\r\n")
+    } else {
+        out.push_str("[Theme]\r\nFile=")
+        out.push_str(style.selected.file)
+        out.push_str("\r\nColor=")
+        out.push_str(style.selected.color)
+        out.push_str("\r\nSize=")
+        out.push_str(style.selected.size)
+        out.push_str("\r\nMetrics=")
+        out.push_u64(style.metrics.len())
+        out.push_str("\r\nClasses=")
+        out.push_u64(style.classes.len())
+        out.push_str("\r\n")
+    }
+    let class_keys: Vec<str> = Vec.new()
+    let ckv = style.classes.keys_view()
+    for i in 0u64..ckv.len() {
+        class_keys.push(ckv[i].clone())
+    }
+    class_keys.sort()
+
+    if full_info {
+        let mids: Vec<i32> = Vec.new()
+        let mkv = style.metrics.keys_view()
+        for i in 0u64..mkv.len() { mids.push(mkv[i]) }
+        mids.sort()
+        if !mids.is_empty() {
+            if packed {
+                out.push_str("SysMetrics|")
+                for i in 0u64..mids.len() {
+                    if i > 0u64 { out.push_str(";") }
+                    let id = mids[i]
+                    out.push_i64(id.to_i64())
+                    out.push_str("=")
+                    if style.metrics.get_view(id) is .Some(p) { out.push_str(p.raw) }
+                }
+                out.push_str("\r\n")
+            } else {
+                out.push_str("\r\n[SysMetrics]\r\n")
+                for i in 0u64..mids.len() {
+                    let id = mids[i]
+                    out.push_i64(id.to_i64())
+                    out.push_str("=")
+                    if style.metrics.get_view(id) is .Some(p) { out.push_str(p.raw) }
+                    out.push_str("\r\n")
+                }
+            }
+        }
+        for ci in 0u64..class_keys.len() {
+            let ck = class_keys[ci]
+            let .Some(secs) = style.classes.get_view(ck) else { continue }
+            let sks: Vec<u64> = Vec.new()
+            let skv = secs.keys_view()
+            for i in 0u64..skv.len() { sks.push(skv[i]) }
+            sort_section_keys(mut sks)
+            for si in 0u64..sks.len() {
+                let sk = sks[si]
+                let part = low_u32(sk >> 32u64).cast_signed()
+                let state = low_u32(sk).cast_signed()
+                let .Some(props) = secs.get_view(sk) else { continue }
+                let pids: Vec<i32> = Vec.new()
+                let pkv = props.keys_view()
+                for i in 0u64..pkv.len() { pids.push(pkv[i]) }
+                pids.sort()
+                if packed {
+                    out.push_str(ck)
+                    out.push_str(":")
+                    out.push_i64(part.to_i64())
+                    out.push_str(":")
+                    out.push_i64(state.to_i64())
+                    out.push_str("|")
+                    for pi in 0u64..pids.len() {
+                        if pi > 0u64 { out.push_str(";") }
+                        let id = pids[pi]
+                        out.push_i64(id.to_i64())
+                        out.push_str("=")
+                        if props.get_view(id) is .Some(p) { out.push_str(p.raw) }
+                    }
+                    out.push_str("\r\n")
+                } else {
+                    out.push_str("\r\n[")
+                    out.push_str(ck)
+                    out.push_str(":")
+                    out.push_i64(part.to_i64())
+                    out.push_str(":")
+                    out.push_i64(state.to_i64())
+                    out.push_str("]\r\n")
+                    for pi in 0u64..pids.len() {
+                        let id = pids[pi]
+                        out.push_i64(id.to_i64())
+                        out.push_str("=")
+                        if props.get_view(id) is .Some(p) { out.push_str(p.raw) }
+                        out.push_str("\r\n")
+                    }
+                }
+            }
+        }
+    } else if packed {
+        out.push_str("Classes|")
+        for ci in 0u64..class_keys.len() {
+            if ci > 0u64 { out.push_str(";") }
+            let ck = class_keys[ci]
+            let .Some(secs) = style.classes.get_view(ck) else { continue }
+            let pcount = 0u64
+            let skv = secs.keys_view()
+            for si in 0u64..skv.len() {
+                if secs.get_view(skv[si]) is .Some(pm) { pcount += pm.len() }
+            }
+            out.push_str(ck)
+            out.push_str("=")
+            out.push_u64(secs.len())
+            out.push_str(":")
+            out.push_u64(pcount)
+        }
+        out.push_str("\r\n")
+    } else {
+        out.push_str("\r\n[Classes]\r\n")
+        for ci in 0u64..class_keys.len() {
+            let ck = class_keys[ci]
+            let .Some(secs) = style.classes.get_view(ck) else { continue }
+            let pcount = 0u64
+            let skv = secs.keys_view()
+            for si in 0u64..skv.len() {
+                if secs.get_view(skv[si]) is .Some(pm) { pcount += pm.len() }
+            }
+            out.push_str(ck)
+            out.push_str("=")
+            out.push_u64(secs.len())
+            out.push_str(" sections, ")
+            out.push_u64(pcount)
+            out.push_str(" properties\r\n")
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Ordinal `#15` (`-noname`, partial): `DumpLoadedThemeToTextFile(HTHEMEFILE, LPCWSTR, BOOL, BOOL) -> HRESULT`.
+pub fn dump_loaded_theme_to_text_file(
+    st: UxthemeExtState,
+    handle: u64,
+    text_file_va: u64,
+    packed: i32,
+    full_info: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let .Ok(sid) = opened_file_style(st, handle) else { return E_HANDLE }
+    let path = match read_guest_wstr(text_file_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if path.is_empty() { return E_INVALIDARG }
+    let .Some(style) = st.styles.get_view(sid) else { return E_HANDLE }
+    let dump = format_theme_dump(style, packed != WIN32_FALSE, full_info != WIN32_FALSE)
+    let raw = std.bytes.of_str(dump)
+    let rc = UxthemeExtHost.write_disk_file(path, raw.view_of())
+    if rc == ERROR_SUCCESS { S_OK } else { win32_hr(rc) }
+}
+
+/// Ordinal `#2` (`-noname`): `OpenThemeFile(LPCWSTR, LPCWSTR, LPCWSTR, HTHEMEFILE *, DWORD) -> HRESULT`.
+pub fn open_theme_file(
+    mut st: UxthemeExtState,
+    file_va: u64,
+    color_va: u64,
+    size_va: u64,
+    out_va: u64,
+    _reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if !guest_out_u64(out_va, 0u64) { return E_POINTER }
+    let sid = match open_style_from_paths(mut st, file_va, color_va, size_va) {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    let .Some(tok) = register_file_handle(mut st, sid) else {
+        release_style(mut st, sid)
+        return E_OUTOFMEMORY
+    }
+    release_style(mut st, sid)
+    if !guest_out_u64(out_va, tok) {
+        let _ = close_theme_file(mut st, tok)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// Ordinal `#3` (`-noname`): `CloseThemeFile(HTHEMEFILE) -> HRESULT`.
+pub fn close_theme_file(mut st: UxthemeExtState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.files.remove(handle) is .Some(sid) {
+        release_style(mut st, sid)
+        S_OK
+    } else {
+        E_HANDLE
+    }
+}
+
+priv fn configure_theme_registry(sel_opt: Option<Selection>) -> i32 needs { UxthemeExtHost } {
+    let key = match UxthemeExtHost.reg_create_key(HKEY_CURRENT_USER, THEME_MANAGER_KEY, KEY_SET_VALUE) {
+        .Ok(k) => k
+        .Err(rc) => return win32_hr(rc)
+        .Unavailable => return win32_hr(ERROR_NOT_SUPPORTED)
+    }
+    let hr = match reg_write_sz(key, "ThemeActive", "0") {
+        .Ok(_) => S_OK
+        .Err(e) => e
+    }
+    if hr == S_OK {
+        match sel_opt {
+            .Some(sel) => {
+                if reg_write_sz(key, "ColorName", sel.color) is .Err(e) { hr = e }
+                if hr == S_OK { if reg_write_sz(key, "SizeName", sel.size) is .Err(e) { hr = e } }
+                if hr == S_OK { if reg_write_sz(key, "DllName", sel.file) is .Err(e) { hr = e } }
+                if hr == S_OK { if reg_write_sz(key, "LoadedBefore", "1") is .Err(e) { hr = e } }
+                if hr == S_OK { if reg_write_sz(key, "ThemeActive", "1") is .Err(e) { hr = e } }
+            }
+            .None => {
+                let names: [str; 4] = ["ColorName", "SizeName", "DllName", "LoadedBefore"]
+                for i in 0u64..4u64 {
+                    let rc = UxthemeExtHost.reg_delete_value(key, names[i])
+                    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                        hr = win32_hr(rc)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    UxthemeExtHost.reg_close_key(key)
+    hr
+}
+
+/// Ordinal `#4` (`-noname`): `ApplyTheme(HTHEMEFILE, LPCWSTR, HWND) -> HRESULT`.
+pub fn apply_theme(
+    mut st: UxthemeExtState,
+    handle: u64,
+    _reserved: u64,
+    _hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let sid_opt: Option<u64> = if handle == 0u64 {
+        .None
+    } else {
+        match opened_file_style(st, handle) {
+            .Ok(sid) => .Some(sid)
+            .Err(hr) => return hr
+        }
+    }
+    let sel_opt: Option<Selection> = match sid_opt {
+        .Some(sid) => style_selection_copy(st, sid)
+        .None => .None
+    }
+    let sel_copy: Option<Selection> = match sel_opt {
+        .Some(s) => .Some(Selection { file: s.file.clone(), color: s.color.clone(), size: s.size.clone() })
+        .None => .None
+    }
+    let hr = configure_theme_registry(sel_opt)
+    if hr != S_OK { return hr }
+    match sid_opt {
+        .Some(sid) => if sel_copy is .Some(sc) { set_active_cache(mut st, move sc, sid) }
+        .None => clear_active_cache(mut st)
+    }
+    notify_theme_changed()
+    S_OK
+}
+
+/// Ordinal `#7` (`-noname`): `GetThemeDefaults(LPCWSTR, LPWSTR, DWORD, LPWSTR, DWORD) -> HRESULT`.
+pub fn get_theme_defaults(
+    file_va: u64,
+    color_va: u64,
+    color_len: u32,
+    size_va: u64,
+    size_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let res = match pe_resources_open(path) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let (colors, sizes) = match pe_v3_metadata(res) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    if colors.is_empty() || sizes.is_empty() { return HR_BAD_FORMAT }
+    if color_va == 0u64 { return E_POINTER }
+    if color_len == 0u32 || color_len > std.i32.MAX.to_u32() { return E_INVALIDARG }
+    let hr1 = write_guest_wstr(color_va, color_len.cast_signed(), colors[0u64])
+    if hr1 != S_OK { return hr1 }
+    if size_va == 0u64 { return E_POINTER }
+    if size_len == 0u32 || size_len > std.i32.MAX.to_u32() { return E_INVALIDARG }
+    write_guest_wstr(size_va, size_len.cast_signed(), sizes[0u64])
+}
+
+priv fn enum_variant_impl(
+    file_va: u64,
+    filter_va: u64,
+    index: u32,
+    out_va: u64,
+    is_colors: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    let path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let res = match pe_resources_open(path) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let filter = match optional_variant(filter_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let (avail_colors, avail_sizes) = match pe_v3_metadata(res) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let list = if is_colors { avail_colors.clone() } else { avail_sizes.clone() }
+    let other = if is_colors { avail_sizes.clone() } else { avail_colors.clone() }
+    let base_id = if is_colors { 1000u32 } else { 3000u32 }
+    if !filter.is_empty() {
+        let found = false
+        for i in 0u64..other.len() {
+            if eq_ignore_ascii_case(other[i], filter) {
+                found = true
+                break
+            }
+        }
+        if !found { return E_PROP_ID_UNSUPPORTED }
+    }
+    let idx = index.to_u64()
+    if idx >= list.len() { return E_PROP_ID_UNSUPPORTED }
+    let name = list[idx]
+    if win32_rt_base.utf16_code_unit_len(name) >= THEMENAMES_LEN { return HR_BAD_FORMAT }
+    let .Some(rid32) = checked_add32(index, base_id) else { return HR_BAD_FORMAT }
+    if rid32 > std.u16.MAX.to_u32() { return HR_BAD_FORMAT }
+    let rid = rid32.to_u16()
+    if !is_accessible(out_va, THEMENAMES_BYTES, true) { return E_POINTER }
+    let display = pe_resource_string(res, rid) ?? ""
+    let tip = if rid <= std.u16.MAX - 1000u16 {
+        pe_resource_string(res, rid + 1000u16) ?? ""
+    } else {
+        ""
+    }
+    let hr = write_guest_wstr(out_va, THEMENAMES_LEN.to_i32(), name)
+    if hr != S_OK { return hr }
+    let hr2 = write_guest_wstr(out_va + THEMENAMES_LEN * 2u64, THEMENAMES_LEN.to_i32(), display)
+    if hr2 != S_OK { return hr2 }
+    write_guest_wstr(out_va + THEMENAMES_LEN * 4u64, THEMENAMES_LEN.to_i32(), tip)
+}
+
+/// Ordinal `#9` (`-noname`): `EnumThemeColors(LPCWSTR, LPCWSTR, DWORD, THEMENAMES *) -> HRESULT`.
+pub fn enum_theme_colors(file_va: u64, size_va: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    enum_variant_impl(file_va, size_va, index, out_va, true)
+}
+
+/// Ordinal `#10` (`-noname`): `EnumThemeSizes(LPCWSTR, LPCWSTR, DWORD, THEMENAMES *) -> HRESULT`.
+pub fn enum_theme_sizes(file_va: u64, color_va: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    enum_variant_impl(file_va, color_va, index, out_va, false)
+}
+
+priv fn is_safe_subdir_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x3Au8 { return false }
+    }
+    true
+}
+
+/// Ordinal `#8` (`-noname`): `EnumThemes(LPCWSTR, ENUMTHEMEPROC, LPARAM) -> HRESULT`.
+pub fn enum_themes(
+    mut st: UxthemeExtState,
+    dir_va: u64,
+    callback: u64,
+    param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    if callback <= 0xFFFFu64 || !UxthemeExtHost.is_guest_callable(callback) {
+        return E_POINTER
+    }
+    let dir = match read_guest_wstr(dir_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if !dir.is_empty() && !dir.ends_with("/") && !dir.ends_with("\\") {
+        dir.push("\\")
+    }
+    let entries = match UxthemeExtHost.list_directory(dir) {
+        .Ok(v) => move v
+        .Err(code) => {
+            if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND { return S_OK }
+            return win32_hr(code)
+        }
+        .Unavailable => return S_OK
+    }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if !ent.is_dir || !is_safe_subdir_name(ent.name) { continue }
+        let path = dir.clone()
+        path.push(ent.name)
+        path.push("\\")
+        path.push(ent.name)
+        path.push(".msstyles")
+        let .Ok(res) = pe_resources_open(path) else { continue }
+        if pe_v3_metadata(res) is .Err(_) { continue }
+        let .Some(dname) = pe_documentation(res, "displayname") else { continue }
+        let .Some(tip) = pe_documentation(res, "tooltip") else { continue }
+        let p_file = stage_wstr_z(mut st, path)
+        let p_name = stage_wstr_z(mut st, truncate_utf16_units(dname, 59u64))
+        let p_tip = stage_wstr_z(mut st, truncate_utf16_units(tip, 59u64))
+        let keep = true
+        if p_file != 0u64 && p_name != 0u64 && p_tip != 0u64 {
+            let ret = UxthemeExtHost.call_guest8(callback, 0u64, p_file, p_name, p_tip, 0u64, param, 0u64, 0u64) ?? 0u64
+            keep = low_u32(ret) != 0u32
+        } else {
+            keep = false
+        }
+        heap_free(mut st, p_tip)
+        heap_free(mut st, p_name)
+        heap_free(mut st, p_file)
+        if !keep { break }
+    }
+    S_OK
+}
