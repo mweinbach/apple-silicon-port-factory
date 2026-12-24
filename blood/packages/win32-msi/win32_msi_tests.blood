@@ -879,6 +879,7 @@ test "records, product catalog, UI level, file version, and unaligned Win64 disp
         assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(.ZeroStride)
         assert (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
         register_exports(mut reg)
+        let msi_ord_count: u64 = 0
         for i in 0u64..MSI_EXPORT_COUNT {
             let .Some(exp) = Export.from_index(i) else { assert false; break }
             assert exp.index() == i
@@ -888,8 +889,19 @@ test "records, product catalog, UI level, file version, and unaligned Win64 disp
             if exp.ordinal() is .Some(ord) {
                 assert Export.from_ordinal(ord) == .Some(exp)
                 assert reg.resolve_ordinal("msi.dll", ord)? == .FnPtr(exp.id())
+                msi_ord_count += 1
             }
         }
+        assert MSI_FIXED_ORDINAL_COUNT == 51u64
+        assert msi_ord_count == MSI_FIXED_ORDINAL_COUNT
+        assert Export.from_ordinal(0u16).is_none()
+        assert reg.resolve_ordinal("msi.dll", 7)? == reg.resolve_name("msi.dll", "MsiCloseAllHandles")?
+        assert reg.resolve_ordinal("msi.dll", 8)? == reg.resolve_name("msi.dll", "MsiCloseHandle")?
+        assert reg.resolve_ordinal("msi.dll", 17)? == reg.resolve_name("msi.dll", "MsiCreateRecord")?
+        assert reg.resolve_ordinal("msi.dll", 91)? == reg.resolve_name("msi.dll", "MsiOpenDatabaseA")?
+        assert reg.resolve_ordinal("msi.dll", 92)? == reg.resolve_name("msi.dll", "MsiOpenDatabaseW")?
+        assert reg.resolve_ordinal("msi.dll", 159)? == reg.resolve_name("msi.dll", "MsiViewExecute")?
+        assert reg.resolve_ordinal("msi.dll", 248)? == reg.resolve_name("msi.dll", "MsiGetProductInfoExW")?
         assert Export.from_id(DISPATCH_BASE + 1).is_none()
         assert Export.from_id(DISPATCH_END).is_none()
         assert reg.resolve_ordinal("msi.dll", 115)? == reg.resolve_name("msi.dll", "MsiRecordGetFieldCount")?

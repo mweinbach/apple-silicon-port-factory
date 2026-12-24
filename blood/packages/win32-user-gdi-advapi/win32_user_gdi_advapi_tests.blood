@@ -782,7 +782,8 @@ test "advapi32 token edge cases deny only primary rejection and stale handles" {
 test "unaligned plus one buffers and win64 dispatch with registry" {
     let reg = win32_abi_core.DllRegistry.new()
     assert register_exports(mut reg) == EXPORT_COUNT
-    assert reg.builtin_count() == EXPORT_COUNT
+    assert UGA_FIXED_ORDINAL_COUNT == 1u64
+    assert reg.builtin_count() == EXPORT_COUNT + UGA_FIXED_ORDINAL_COUNT
     assert reg.dll_count() == 3
 
     for i in 0..EXPORT_COUNT {
@@ -799,6 +800,8 @@ test "unaligned plus one buffers and win64 dispatch with registry" {
     assert reg.resolve_name("USER32", "RegisterClassW")? == .FnPtr(EXPORT_BASE_DEFAULT)
     assert reg.resolve_name("GDI32", "GetDeviceCaps")? == .FnPtr(EXPORT_BASE_DEFAULT + 13)
     assert reg.resolve_name("ADVAPI32", "CheckTokenMembership")? == .FnPtr(EXPORT_BASE_DEFAULT + 17)
+    assert ordinal_for_id(EXPORT_GET_PROCESS_UI_CONTEXT_INFO) == .Some(2521u16)
+    assert reg.resolve_ordinal("user32.dll", 2521u16)? == reg.resolve_name("user32.dll", "GetProcessUIContextInformation")?
     assert export_id_from_va(EXPORT_BASE_DEFAULT, 8, EXPORT_BASE_DEFAULT + 3) == .None
     assert export_id_from_va(EXPORT_BASE_DEFAULT, 1, EXPORT_BASE_DEFAULT + EXPORT_COUNT) == .None
     assert export_id_from_va(0, 1, 0) == .None

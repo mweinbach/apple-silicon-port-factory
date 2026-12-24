@@ -6,7 +6,7 @@
 /// unchanged so `port-runner` compiles without edits. The full Winsock2 catalog
 /// (95 direct exports + 5 extension-only = 100 slots, covering all 49 standard
 /// `db/win32_apis.tsv` ordinals including `1..=23`, `51..=57`, `101..=116`,
-/// `151`, `500`, and `wsock32` alias `1142`) is exposed via `export_entry`,
+/// `151`, `500`, and secondary `ws2_32.dll` alias `1142 -> getsockopt`) is exposed via `export_entry`,
 /// `export_ordinals`, `lookup_ordinal`, `register_all_exports*`, and
 /// `dispatch_ws2_by_id` / `dispatch_ws2_by_name` / `dispatch_ws2_by_ordinal`.
 namespace win32_ws2
@@ -291,8 +291,9 @@ pub struct Ws2ExportEntry {
 }
 
 /// One fixed ordinal mapping in `export_ordinals()`.
-/// `is_alias` is `true` for `1142 -> getsockopt` (the `wsock32.dll` alias row in
-/// `db/win32_apis.tsv`; `ws2_32.dll`'s own fixed-ordinal limit is `500`).
+/// `is_alias` is `true` for `1142 -> getsockopt` (secondary `ws2_32.dll` ordinal
+/// alias row in `db/win32_apis.tsv`, alongside primary `#7`; distinct from
+/// `wsock32.dll!#1142` `GetAcceptExSockaddrs`).
 @derive(Eq, Show)
 pub struct Ws2OrdinalEntry {
     pub ordinal: u16
@@ -473,10 +474,10 @@ pub fn all_exports() -> Vec<Ws2ExportEntry> {
 }
 
 /// Look up the catalog slot `id` for a `ws2_32.dll` ordinal (`1..=23`, `51..=57`,
-/// `101..=116`, `151`, `500`, and `wsock32` alias `1142 -> getsockopt`).
+/// `101..=116`, `151`, `500`, and secondary `ws2_32.dll` alias `1142 -> getsockopt`).
 pub fn lookup_ordinal(ord: u16) -> Option<u32> {
     if ord == 1142u16 {
-        return .Some(8u32) // getsockopt (`wsock32.dll` alias row in `db/win32_apis.tsv`)
+        return .Some(8u32) // getsockopt (secondary `ws2_32.dll` alias in `db/win32_apis.tsv`, not `wsock32.dll!#1142` `GetAcceptExSockaddrs`)
     }
     for i in 0u64..ALL_SLOT_COUNT {
         let id = i.to_u32()

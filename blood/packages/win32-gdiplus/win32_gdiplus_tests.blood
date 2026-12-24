@@ -179,16 +179,29 @@ test "registry exposes all 219 exports and validates dispatch band" {
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
     assert reg.dll_count() == 4u64
-    assert reg.builtin_count() == TOTAL_EXPORT_COUNT + 3u64
+    assert reg.builtin_count() == TOTAL_EXPORT_COUNT + GDIPLUS_FIXED_ORDINAL_COUNT
+    assert GDIPLUS_FIXED_ORDINAL_COUNT == 197u64
 
     // Confirm windowscodecs.dll and msimg32.dll are NOT registered here.
     assert (try reg.resolve_name("windowscodecs.dll", "DllGetClassObject")).is_err()
     assert (try reg.resolve_name("msimg32.dll", "AlphaBlend")).is_err()
 
+    let seen_ords: Set<u16> = Set.new()
     for i in 0u64..GDIPLUS_EXPORT_COUNT {
         let exp = DISPATCH_BASE + i * 16
         assert (try reg.resolve_name("GDIPLUS.DLL", GDIPLUS_EXPORT_NAMES[i])) == .Ok(.FnPtr(exp))
+        let .Some(ord) = gdiplus_ordinal_for_index(i) else { assert false; break }
+        assert seen_ords.insert(ord)
+        assert (try reg.resolve_ordinal("GDIPLUS.DLL", ord)) == .Ok(.FnPtr(exp))
     }
+    assert seen_ords.len() == GDIPLUS_FIXED_ORDINAL_COUNT
+    assert gdiplus_ordinal_for_index(GDIPLUS_EXPORT_COUNT) == .None
+    assert (try reg.resolve_ordinal("gdiplus.dll", 609u16)) == (try reg.resolve_name("gdiplus.dll", "GdiplusStartup"))
+    assert (try reg.resolve_ordinal("gdiplus.dll", 608u16)) == (try reg.resolve_name("gdiplus.dll", "GdiplusShutdown"))
+    assert (try reg.resolve_ordinal("gdiplus.dll", 34u16)) == (try reg.resolve_name("gdiplus.dll", "GdipAlloc"))
+    assert (try reg.resolve_ordinal("gdiplus.dll", 560u16)) == (try reg.resolve_name("gdiplus.dll", "GdipSetPenUnit"))
+    assert (try reg.resolve_ordinal("gdiplus.dll", 241u16)) == (try reg.resolve_name("gdiplus.dll", "GdipGetCustomLineCapStrokeCaps"))
+    assert (try reg.resolve_ordinal("gdiplus.dll", 249u16)) == (try reg.resolve_name("gdiplus.dll", "GdipGetEncoderParameterList"))
     for i in 0u64..DCOMP_EXPORT_COUNT {
         let exp = DISPATCH_BASE + (GDIPLUS_EXPORT_COUNT + i) * 16
         assert (try reg.resolve_name("dcomp.dll", DCOMP_EXPORT_NAMES[i])) == .Ok(.FnPtr(exp))

@@ -1074,8 +1074,30 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
         assert COM_SHELL_UNIQUE_EXPORT_COUNT == 154
         assert total == 174
-        assert reg.builtin_count() == 198
-        // Verify canonical oleaut32 ordinals.
+        assert COM_SHELL_FIXED_ORDINAL_COUNT == 34u64
+        assert reg.builtin_count() == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64() + COM_SHELL_FIXED_ORDINAL_COUNT
+        // Verify canonical oleaut32 and shell32 fixed ordinals (including newly bound ones).
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(3u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "SysReAllocString")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(4u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "SysAllocStringLen")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(7u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "SysStringLen")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(10u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "VariantCopy")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(131u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "VarUI1FromI4")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(149u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "SysStringByteLen")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(150u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "SysAllocStringByteLen")?
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(317u16))?
+            == reg.resolve_name(OLEAUT32_DLL, "VarR8Round")?
+        assert reg.resolve(SHELL32_DLL, .Ordinal(155u16))?
+            == reg.resolve_name(SHELL32_DLL, "ILFree")?
+        assert reg.resolve(SHELL32_DLL, .Ordinal(190u16))?
+            == reg.resolve_name(SHELL32_DLL, "ILCreateFromPathW")?
+        assert ordinal_for_id(COM_SHELL_UNIQUE_EXPORT_COUNT) == .None
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(2u16))?
             == .FnPtr(base + EXP_SYS_ALLOC_STRING.to_u64() * stride)
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(6u16))?
@@ -1095,6 +1117,7 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         // bcryptprimitives.dll canonicalizes into bcrypt.dll (8 canonical DLLs, 9 source DLL names).
         assert reg.dll_count() == 8
 
+        let bound_ords: u64 = 0
         for i in 0u64..COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
             let id = i.to_u32()
             let name = COM_SHELL_EXPORT_NAMES[i]
@@ -1102,7 +1125,12 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
             assert export_id_by_name(name) == .Some(id)
             assert export_name_by_id(id) == .Some(name.clone())
             assert reg.resolve_name(dll, name)? == .FnPtr(base + i * stride)
+            if ordinal_for_id(id) is .Some(ord) {
+                assert reg.resolve_ordinal(dll, ord)? == .FnPtr(base + i * stride)
+                bound_ords += 1
+            }
         }
+        assert bound_ords == COM_SHELL_FIXED_ORDINAL_COUNT
         for i in 0u64..COMBASE_EXPORT_COUNT.to_u64() {
             let id = COMBASE_EXPORT_IDS[i]
             let name = COM_SHELL_EXPORT_NAMES[id.to_u64()]
