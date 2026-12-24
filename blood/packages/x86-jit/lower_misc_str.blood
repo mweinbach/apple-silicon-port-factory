@@ -166,6 +166,12 @@ priv fn try_lower_misc_int(
             emit_bail_br(mut em, em.a.b(), ins.ip, done_count)
             .Some(.Continue)
         }
+        .Cpuid | .Xgetbv | .Rdrand | .Rdseed
+        | .Fxsave | .Fxsave64 | .Fxrstor | .Fxrstor64
+        | .Xsave | .Xsave64 | .Xsavec | .Xsavec64
+        | .Xsaveopt | .Xsaveopt64 | .Xrstor | .Xrstor64 => {
+            .Some(lower_sys_or_xstate(mut em, ins, done_count))
+        }
         _ => .None
     }
 }
@@ -1153,4 +1159,249 @@ priv fn lower_enter(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     }
     emit_store_gpr64_idx(mut em, rsp_idx, R_T1)
     .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Zero-reloc `sys_helper` / `avx512_helper` trampolines (16 legacy + 21 x87)
+// ---------------------------------------------------------------------------
+//
+// Host helper ABI (AAPCS64, `host_fpcr` active):
+// - `cpu.jx.sys_helpers`: `fn(cpu: *mut Cpu, op_id: u64, arg0: u64, arg1: u64) -> u64`
+//   (returns non-zero if handled, `0` to bail cleanly to `x86_interp` without mutating state).
+// - `cpu.jx.avx512_helper`: `fn(cpu: *mut Cpu, avx512_state: *mut Avx512State, meta: u64, ip: u64) -> u64`
+//   where `meta = (mnemonic.to_u16() << 32) | ins.flags` (returns non-zero if handled, `0` to bail).
+
+pub const SYS_OP_CPUID: u64 = 0x001u64
+pub const SYS_OP_XGETBV: u64 = 0x002u64
+pub const SYS_OP_RDRAND: u64 = 0x003u64
+pub const SYS_OP_RDSEED: u64 = 0x004u64
+pub const SYS_OP_FXSAVE: u64 = 0x010u64
+pub const SYS_OP_FXSAVE64: u64 = 0x011u64
+pub const SYS_OP_FXRSTOR: u64 = 0x012u64
+pub const SYS_OP_FXRSTOR64: u64 = 0x013u64
+pub const SYS_OP_XSAVE: u64 = 0x014u64
+pub const SYS_OP_XSAVE64: u64 = 0x015u64
+pub const SYS_OP_XSAVEC: u64 = 0x016u64
+pub const SYS_OP_XSAVEC64: u64 = 0x017u64
+pub const SYS_OP_XSAVEOPT: u64 = 0x018u64
+pub const SYS_OP_XSAVEOPT64: u64 = 0x019u64
+pub const SYS_OP_XRSTOR: u64 = 0x01Au64
+pub const SYS_OP_XRSTOR64: u64 = 0x01Bu64
+
+pub const SYS_OP_X87_F2XM1: u64 = 0x100u64
+pub const SYS_OP_X87_FCOS: u64 = 0x101u64
+pub const SYS_OP_X87_FSIN: u64 = 0x102u64
+pub const SYS_OP_X87_FSINCOS: u64 = 0x103u64
+pub const SYS_OP_X87_FPTAN: u64 = 0x104u64
+pub const SYS_OP_X87_FPATAN: u64 = 0x105u64
+pub const SYS_OP_X87_FPREM: u64 = 0x106u64
+pub const SYS_OP_X87_FPREM1: u64 = 0x107u64
+pub const SYS_OP_X87_FRNDINT: u64 = 0x108u64
+pub const SYS_OP_X87_FSCALE: u64 = 0x109u64
+pub const SYS_OP_X87_FXTRACT: u64 = 0x10Au64
+pub const SYS_OP_X87_FYL2X: u64 = 0x10Bu64
+pub const SYS_OP_X87_FYL2XP1: u64 = 0x10Cu64
+pub const SYS_OP_X87_FBLD: u64 = 0x10Du64
+pub const SYS_OP_X87_FBSTP: u64 = 0x10Eu64
+pub const SYS_OP_X87_FLDENV: u64 = 0x10Fu64
+pub const SYS_OP_X87_FNSTENV: u64 = 0x110u64
+pub const SYS_OP_X87_FRSTOR: u64 = 0x111u64
+pub const SYS_OP_X87_FNSAVE: u64 = 0x112u64
+
+/// Return `true` iff `mn` is one of the 16 legacy system/xstate trampoline mnemonics.
+priv fn is_sys_helper_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Cpuid | .Xgetbv | .Rdrand | .Rdseed
+        | .Fxsave | .Fxsave64 | .Fxrstor | .Fxrstor64
+        | .Xsave | .Xsave64 | .Xsavec | .Xsavec64
+        | .Xsaveopt | .Xsaveopt64 | .Xrstor | .Xrstor64 => true
+        _ => false
+    }
+}
+
+/// Emit the zero-reloc host helper call (`x1`, `x2`, `x3` preloaded by caller).
+/// Bails cleanly to `at_rip` if `[cpu + helper_cpu_off] == 0` or the helper returns `0`.
+priv fn emit_call_host_helper(
+    mut em: Emitter,
+    helper_cpu_off: u32,
+    ext_stub_ctx_off: u64,
+    spill_gprs: bool,
+    spill_xmm: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let cpu_r = em.cpu_reg()
+    let _ = spill_gprs
+    let _ = spill_xmm
+    // Guard helper pointer != 0 before flushing/spilling (preserves `NZCV` and `R_T1..R_T3`).
+    em.a.ldr(64u32, R_TMP, cpu_r, helper_cpu_off)
+    emit_bail_br(mut em, em.a.cbz(true, R_TMP), at_rip, done_count)
+    emit_x87_flush_top(mut em)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    if em.opts.pin_regs {
+        if em.opts.pin_ymm_hi {
+            for i in 0u32..4u32 {
+                let off = (x86_cpu.OFF_YMM_HI.to_u32() + i * 32u32).to_i32()
+                em.a.stp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, PINNED_CPU_REG, off)
+            }
+        }
+        // Prefer the bound `ExtPinnedStubBank` stub when `StubCtx` provides it.
+        em.a.ldr(64u32, R_TMP3, PINNED_CPU_REG, O_TABLE)
+        let no_ctx = em.a.cbz(true, R_TMP3)
+        em.a.ldr(64u32, R_TMP3, R_TMP3, ext_stub_ctx_off.to_u32())
+        let no_stub = em.a.cbz(true, R_TMP3)
+        em.a.blr(R_TMP3)
+        let after_call = em.a.b()
+
+        // Inline fallback when `ExtPinnedStubBank` is not yet bound (same AAPCS64 ABI).
+        em.a.bind(no_ctx)
+        em.a.bind(no_stub)
+        em.a.stp_pre(29u32, 30u32, R_SP, -48i32)
+        em.a.stp_x(8u32, 15u32, R_SP, 16i32)
+        for i in 0u64..8u64 {
+            let r0 = PINNED_GPR_MAP[i * 2u64]
+            let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
+            em.a.stp_x(r0, r1, PINNED_CPU_REG, (x86_cpu.OFF_GPR + i * 16u64).to_i32())
+        }
+        let skip_sx = em.a.tbnz(PINNED_BUDGET_REG, 2u32)
+        for i in 0u32..8u32 {
+            let off = (x86_cpu.OFF_XMM.to_u32() + i * 32u32).to_i32()
+            em.a.stp_q(PINNED_XMM_BASE + i * 2u32, PINNED_XMM_BASE + i * 2u32 + 1u32, PINNED_CPU_REG, off)
+        }
+        em.a.bind(skip_sx)
+        em.a.mov_rr(true, R_T0, PINNED_CPU_REG)
+        em.a.ldr(64u32, R_TMP2, PINNED_CPU_REG, helper_cpu_off)
+        em.a.call_with_host_fpcr(32u32, O_HOST_FPCR)
+        em.a.ldp_x(8u32, 15u32, R_SP, 16i32)
+        for i in 0u64..8u64 {
+            let r0 = PINNED_GPR_MAP[i * 2u64]
+            let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
+            em.a.ldp_x(r0, r1, PINNED_CPU_REG, (x86_cpu.OFF_GPR + i * 16u64).to_i32())
+        }
+        let skip_rx = em.a.tbnz(PINNED_BUDGET_REG, 2u32)
+        for i in 0u32..8u32 {
+            let off = (x86_cpu.OFF_XMM.to_u32() + i * 32u32).to_i32()
+            em.a.ldp_q(PINNED_XMM_BASE + i * 2u32, PINNED_XMM_BASE + i * 2u32 + 1u32, PINNED_CPU_REG, off)
+        }
+        em.a.bind(skip_rx)
+        emit_pinned_sync_xbud_ymm(mut em.a)
+        em.a.ldp_post(29u32, 30u32, R_SP, 48i32)
+
+        em.a.bind(after_call)
+        if em.opts.pin_ymm_hi {
+            for i in 0u32..4u32 {
+                let off = (x86_cpu.OFF_YMM_HI.to_u32() + i * 32u32).to_i32()
+                em.a.ldp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, PINNED_CPU_REG, off)
+            }
+        }
+    } else {
+        em.a.stp_pre(29u32, 30u32, R_SP, -32i32)
+        em.a.mov_rr(true, R_T0, R_CPU)
+        em.a.mov_rr(true, PINNED_CPU_REG, R_CPU)
+        em.a.ldr(64u32, R_TMP2, R_CPU, helper_cpu_off)
+        em.a.call_with_host_fpcr(16u32, O_HOST_FPCR)
+        em.a.ldp_post(29u32, 30u32, R_SP, 32i32)
+    }
+    emit_bail_br(mut em, em.a.cbz(true, R_T0), at_rip, done_count)
+}
+
+/// Invoke `cpu.jx.sys_helpers(cpu, op_id, arg0, arg1)` (with optional `arg0` in `R_T2`,
+/// `arg1` in `R_T3`), bailing cleanly to `at_rip` if unattached or `0` is returned.
+priv fn emit_invoke_sys_helper(
+    mut em: Emitter,
+    op_id: u64,
+    has_arg0: bool,
+    has_arg1: bool,
+    spill_gprs: bool,
+    spill_xmm: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.mov_imm(true, R_T1, op_id)
+    if !has_arg0 {
+        em.a.movz(true, R_T2, 0u32, 0u32)
+    }
+    if !has_arg1 {
+        em.a.movz(true, R_T3, 0u32, 0u32)
+    }
+    emit_call_host_helper(mut em, O_SYS_HELPERS, STUB_CTX_OFF_STUB_SYS_HELPER, spill_gprs, spill_xmm, at_rip, done_count)
+}
+
+/// Invoke `cpu.jx.avx512_helper(cpu, avx512_state, meta, ip)` (`R_T1..R_T3` preloaded),
+/// bailing cleanly to `at_rip` if unattached or `0` is returned.
+priv fn emit_invoke_avx512_helper(mut em: Emitter, at_rip: u64, done_count: u32) {
+    emit_call_host_helper(mut em, O_AVX512_HELPER, STUB_CTX_OFF_STUB_AVX512_HELPER, true, true, at_rip, done_count)
+    em.ymm_clean_mask = 0u16
+    em.zmm_clean_mask = 0u16
+    em.zmm_guard_checked = false
+    em.zmm_seen_evex = true
+}
+
+priv fn lower_sys_or_xstate(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> LowerStep {
+    match ins.mnemonic {
+        .Cpuid => {
+            if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+            emit_invoke_sys_helper(mut em, SYS_OP_CPUID, false, false, true, false, ins.ip, done_count)
+            .Continue
+        }
+        .Xgetbv => {
+            if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+            emit_invoke_sys_helper(mut em, SYS_OP_XGETBV, false, false, true, false, ins.ip, done_count)
+            .Continue
+        }
+        .Rdrand | .Rdseed => {
+            if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg || !ins.op(0u8).reg.is_gpr() {
+                return .Bailout(.UnsupportedOperand)
+            }
+            let r = ins.op(0u8).reg
+            let bits = r.bit_width().to_u32()
+            if bits != 16u32 && bits != 32u32 && bits != 64u32 {
+                return .Bailout(.UnsupportedWidth { bits })
+            }
+            let arg0 = r.index().to_u64() | (bits.to_u64() << 8u32)
+            em.a.mov_imm(true, R_T2, arg0)
+            let op_id = if ins.mnemonic == .Rdrand { SYS_OP_RDRAND } else { SYS_OP_RDSEED }
+            emit_invoke_sys_helper(mut em, op_id, true, false, true, false, ins.ip, done_count)
+            .Continue
+        }
+        _ => {
+            if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem {
+                return .Bailout(.UnsupportedOperand)
+            }
+            if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) {
+                return .Bailout(r)
+            }
+            let (op_id, is_restore): (u64, bool) = match ins.mnemonic {
+                .Fxsave => (SYS_OP_FXSAVE, false)
+                .Fxsave64 => (SYS_OP_FXSAVE64, false)
+                .Fxrstor => (SYS_OP_FXRSTOR, true)
+                .Fxrstor64 => (SYS_OP_FXRSTOR64, true)
+                .Xsave => (SYS_OP_XSAVE, false)
+                .Xsave64 => (SYS_OP_XSAVE64, false)
+                .Xsavec => (SYS_OP_XSAVEC, false)
+                .Xsavec64 => (SYS_OP_XSAVEC64, false)
+                .Xsaveopt => (SYS_OP_XSAVEOPT, false)
+                .Xsaveopt64 => (SYS_OP_XSAVEOPT64, false)
+                .Xrstor => (SYS_OP_XRSTOR, true)
+                _ => (SYS_OP_XRSTOR64, true)
+            }
+            emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+            emit_x87_flush_top(mut em)
+            emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_T2)
+            emit_invoke_sys_helper(mut em, op_id, true, false, true, true, ins.ip, done_count)
+            if is_restore {
+                em.mxcsr_checked = false
+                em.mxcsr_no_daz_checked = false
+                em.x87_top_known = X87_TOP_UNKNOWN
+                em.ymm_clean_mask = 0u16
+                em.zmm_clean_mask = 0u16
+                em.zmm_guard_checked = false
+            }
+            .Continue
+        }
+    }
 }

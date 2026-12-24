@@ -31,8 +31,46 @@ priv fn vec16_index(r: x86_ir.Reg, is_256: bool) -> Option<u8> {
     if is_256 { ymm16_index(r) } else { x86_interp.xmm16_index(r) }
 }
 
+priv fn vex_writes_vec_reg(ins: x86_ir.DecodedInsn) -> bool {
+    match ins.mnemonic {
+        .Vzeroupper | .Vzeroall
+        | .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpistrm => true
+        _ => ins.op_count >= 1u8
+            && ins.op(0u8).kind == .Reg
+            && (ins.op(0u8).reg.is_xmm() || ins.op(0u8).reg.is_ymm())
+            && ins.op(0u8).reg.index() < 16u8
+    }
+}
+
+priv fn vex_op_enabled(ins: x86_ir.DecodedInsn, opts: JitOptions) -> bool {
+    if !can_lower_mnemonic(ins.mnemonic) {
+        return false
+    }
+    match ins.mnemonic {
+        .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc | .Vaeskeygenassist => opts_has_aes(opts)
+        .Vpclmulqdq => opts_has_pmull(opts)
+        _ => true
+    }
+}
+
+priv fn emit_vex_zmm_guard(mut em: Emitter, at_rip: u64, done_count: u32) {
+    if em.zmm_seen_evex || em.zmm_guard_checked {
+        return
+    }
+    em.a.ldr(16u32, R_TMP, em.cpu_reg(), O_ZMM_HI_DIRTY)
+    emit_bail_br(mut em, em.a.cbnz(false, R_TMP), at_rip, done_count)
+    em.zmm_guard_checked = true
+    em.zmm_clean_mask = 0xFFFFu16
+}
+
 priv fn emit_clear_ymm_hi(mut em: Emitter, d: u8) {
+    if em.zmm_seen_evex {
+        emit_clear_zmm_hi_if_dirty(mut em, d)
+    }
     if em.opts.pin_regs {
+        if em.opts.pin_ymm_hi && d < 8u8 {
+            em.a.v_movi_16b(vy(d), 0u8)
+        }
         let bit = 1u16 << d.to_u16()
         if (em.ymm_clean_mask & bit) != 0u16 {
             return
@@ -58,6 +96,13 @@ priv fn emit_clear_ymm_hi(mut em: Emitter, d: u8) {
 /// Synchronize bit `d` of `Cpu.jx.ymm_dirty` directly from the already-loaded
 /// 128-bit upper half in NEON register `v_hi` (and sync `XBUD` bit 1 when pinned).
 priv fn emit_sync_ymm_dirty(mut em: Emitter, d: u8, v_hi: u32) {
+    if em.zmm_seen_evex {
+        emit_clear_zmm_hi_if_dirty(mut em, d)
+    }
+    emit_sync_ymm_dirty_only(mut em, d, v_hi)
+}
+
+priv fn emit_sync_ymm_dirty_only(mut em: Emitter, d: u8, v_hi: u32) {
     let mask = 1u32 << d.to_u32()
     let cpu_r = em.cpu_reg()
     em.ymm_clean_mask = em.ymm_clean_mask & (0xFFFFu16 ^ (1u16 << d.to_u16()))
@@ -175,7 +220,6 @@ priv fn lower_vmov_vec(
     }
     let op0 = ins.op(0u8)
     let op1 = ins.op(1u8)
-    let cpu_r = em.cpu_reg()
     if op0.kind == .Reg {
         let is_256 = op0.reg.is_ymm()
         let .Some(d) = vec16_index(op0.reg, is_256) else {
@@ -188,8 +232,8 @@ priv fn lower_vmov_vec(
             let vs = emit_read_xmm128_reg(mut em, s, V_T0)
             emit_store_xmm128(mut em, d, vs)
             if is_256 {
-                em.a.ldr_v(128u32, V_T1, cpu_r, ymm_off(s))
-                em.a.str_v(128u32, V_T1, cpu_r, ymm_off(d))
+                emit_read_ymm_hi(mut em, s, V_T1)
+                emit_write_ymm_hi(mut em, d, V_T1)
                 emit_sync_ymm_dirty(mut em, d, V_T1)
             } else {
                 emit_clear_ymm_hi(mut em, d)
@@ -203,7 +247,7 @@ priv fn lower_vmov_vec(
                 let lo_dst = if em.opts.pin_regs { vx(d) } else { V_T0 }
                 emit_load_mem256_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), lo_dst, V_T1, require_align, ins.ip, done_count)
                 emit_store_xmm128(mut em, d, lo_dst)
-                em.a.str_v(128u32, V_T1, cpu_r, ymm_off(d))
+                emit_write_ymm_hi(mut em, d, V_T1)
                 emit_sync_ymm_dirty(mut em, d, V_T1)
             } else {
                 let lo_dst = if em.opts.pin_regs { vx(d) } else { V_T0 }
@@ -225,7 +269,7 @@ priv fn lower_vmov_vec(
         }
         let vs = emit_read_xmm128_reg(mut em, s, V_T0)
         if is_256 {
-            em.a.ldr_v(128u32, V_T1, cpu_r, ymm_off(s))
+            emit_read_ymm_hi(mut em, s, V_T1)
             emit_store_mem256_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), vs, V_T1, require_align, ins.ip, done_count)
         } else {
             emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), vs, require_align, ins.ip, done_count)
@@ -336,7 +380,6 @@ priv fn lower_vbitwise(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lo
     let .Some(s1) = vec16_index(op1.reg, is_256) else {
         return .Bailout(.UnsupportedOperand)
     }
-    let cpu_r = em.cpu_reg()
     let lo_out = if em.opts.pin_regs { vx(d) } else { V_T0 }
     if op2.kind == .Reg {
         let .Some(s2) = vec16_index(op2.reg, is_256) else {
@@ -354,10 +397,10 @@ priv fn lower_vbitwise(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lo
         emit_vec_bitwise_op(mut em, kind, lo_out, vs1, vs2)
         emit_store_xmm128(mut em, d, lo_out)
         if is_256 {
-            em.a.ldr_v(128u32, V_T2, cpu_r, ymm_off(s1))
-            em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(s2))
+            emit_read_ymm_hi(mut em, s1, V_T2)
+            emit_read_ymm_hi(mut em, s2, V_T3)
             emit_vec_bitwise_op(mut em, kind, V_T2, V_T2, V_T3)
-            em.a.str_v(128u32, V_T2, cpu_r, ymm_off(d))
+            emit_write_ymm_hi(mut em, d, V_T2)
             emit_sync_ymm_dirty(mut em, d, V_T2)
         } else {
             emit_clear_ymm_hi(mut em, d)
@@ -370,11 +413,11 @@ priv fn lower_vbitwise(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lo
         if is_256 {
             emit_load_mem256_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), V_T1, V_T3, false, ins.ip, 0u32)
             let vs1 = emit_read_xmm128_reg(mut em, s1, V_T0)
-            em.a.ldr_v(128u32, V_T2, cpu_r, ymm_off(s1))
+            emit_read_ymm_hi(mut em, s1, V_T2)
             emit_vec_bitwise_op(mut em, kind, lo_out, vs1, V_T1)
             emit_vec_bitwise_op(mut em, kind, V_T2, V_T2, V_T3)
             emit_store_xmm128(mut em, d, lo_out)
-            em.a.str_v(128u32, V_T2, cpu_r, ymm_off(d))
+            emit_write_ymm_hi(mut em, d, V_T2)
             emit_sync_ymm_dirty(mut em, d, V_T2)
         } else {
             emit_load_mem128_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), V_T1, false, ins.ip, 0u32)
@@ -510,7 +553,15 @@ priv fn lower_vzeroupper(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep 
     if ins.op_count != 0u8 {
         return .Bailout(.UnsupportedOperand)
     }
+    if em.zmm_seen_evex {
+        emit_clear_zmm_hi_all_if_dirty(mut em)
+    }
     if em.opts.pin_regs {
+        if em.opts.pin_ymm_hi {
+            for i in 0u8..8u8 {
+                em.a.v_movi_16b(vy(i), 0u8)
+            }
+        }
         if em.ymm_clean_mask == 0xFFFFu16 {
             return .Continue
         }
@@ -690,6 +741,12 @@ priv fn try_lower_vex(
     ins: x86_ir.DecodedInsn,
     done_count: u32,
 ) -> Option<LowerStep> {
+    if ins.mnemonic == .Kmovw {
+        return .Some(lower_kmovw(mut em, ins, done_count))
+    }
+    if vex_writes_vec_reg(ins) && vex_op_enabled(ins, em.opts) {
+        emit_vex_zmm_guard(mut em, ins.ip, done_count)
+    }
     match ins.mnemonic {
         .Vmovups | .Vmovupd | .Vmovdqu => .Some(lower_vmov_vec(mut em, ins, false, done_count))
         .Vmovaps | .Vmovapd | .Vmovdqa => .Some(lower_vmov_vec(mut em, ins, true, done_count))

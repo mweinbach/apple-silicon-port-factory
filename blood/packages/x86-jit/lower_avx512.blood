@@ -1,0 +1,1000 @@
+/// Native ARM64/NEON JIT/AOT lowering for:
+/// - VEX `kmovw` (all 5 forms: `k,k`, `k,r32`, `r32,k`, `k,m16`, `m16,k`).
+/// - AMD XOP `vprotd`, `vprotq` (128-bit reg/mem, immediate and variable signed-byte count).
+/// - All 40 `db/isa_coverage.tsv` `lowering=Arm64` EVEX mnemonics (`128`/`256`/`512`-bit,
+///   `zmm0..zmm31`): inline ARM64/NEON for all unmasked non-broadcast non-SAE/rounding
+///   forms; masked/broadcast/SAE/rounding forms route through `Cpu.jx.avx512_helper`
+///   (or clean `emit_bail_br` to `x86_interp` when unattached).
+///
+/// Every op guards `Cpu.jx.avx512_state != 0` via `cbz` and bails out cleanly to
+/// `x86_interp` when unattached (matching `x86_interp/lib.blood:486`).
+namespace x86_jit
+
+// Byte layout matching `x86_avx512.Avx512State` (`0x640` bytes).
+priv const AVX512_OFF_ZMM_HI: u32 = 0x000u32
+priv const AVX512_OFF_ZMM_EXT: u32 = 0x200u32
+priv const AVX512_OFF_K: u32 = 0x600u32
+
+priv const UNSUPPORTED_EVEX_FLAGS: u32 = x86_ir.InsnFlags.LOCK
+    | x86_ir.InsnFlags.REP
+    | x86_ir.InsnFlags.REPNE
+    | x86_ir.InsnFlags.XACQUIRE
+    | x86_ir.InsnFlags.XRELEASE
+    | x86_ir.InsnFlags.VEX
+    | x86_ir.InsnFlags.XOP
+
+priv const UNSUPPORTED_XOP_FLAGS: u32 = (UNSUPPORTED_NON_LOCK_FLAGS | x86_ir.InsnFlags.LOCK)
+    ^ x86_ir.InsnFlags.XOP
+
+/// Return `true` iff `mn` is one of the 40 `Arm64` EVEX mnemonics lowered by `x86_jit`.
+priv fn is_supported_evex_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Vbroadcasti32x4 | .Vextracti32x4 | .Vextracti64x4
+        | .Vmovdqa32 | .Vmovdqa64 | .Vmovdqu32 | .Vmovdqu64 | .Vmovq
+        | .Vpaddd | .Vpaddq | .Vpandq | .Vpbroadcastd | .Vpbroadcastq
+        | .Vpermd | .Vpermpd | .Vpermps | .Vpermq
+        | .Vpmadd52huq | .Vpmadd52luq | .Vpminsq | .Vpmullq | .Vpmuludq
+        | .Vporq | .Vprold | .Vpshufd | .Vpslld | .Vpsllq | .Vpsllvq
+        | .Vpsrld | .Vpsrldq | .Vpsrlq | .Vpsrlvq
+        | .Vpunpckhdq | .Vpunpckhqdq | .Vpunpckldq | .Vpunpcklqdq
+        | .Vpxord | .Vpxorq | .Vshufi32x4 | .Vshufi64x2 => true
+        _ => false
+    }
+}
+
+/// Return `true` iff `mn` is one of the 2 supported AMD XOP mnemonics.
+priv fn is_supported_xop_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    mn == .Vprotd || mn == .Vprotq
+}
+
+priv fn avx512_k_index(op: x86_ir.Operand) -> Option<u8> {
+    if op.kind == .Reg && op.reg.is_k() {
+        let idx = op.reg.index()
+        if idx < 8u8 { .Some(idx) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn avx512_vec_bytes(r: x86_ir.Reg) -> u32 {
+    if r.is_zmm() { 64u32 } else if r.is_ymm() { 32u32 } else if r.is_xmm() { 16u32 } else { 0u32 }
+}
+
+priv fn emit_load_avx512_ptr_or_bail(mut em: Emitter, dst: u32, at_rip: u64, done_count: u32) {
+    em.a.ldr(64u32, dst, em.cpu_reg(), O_AVX512_STATE)
+    emit_bail_br(mut em, em.a.cbz(true, dst), at_rip, done_count)
+}
+
+/// Clear `Avx512State.zmm_hi[d]` (`d < 16`) and bit `d` of `cpu.jx.zmm_hi_dirty`
+/// whenever that bit is set. Clobbers `R_TMP`, `R_TMP2`; preserves `NZCV` and `R_T0..R_T5`.
+priv fn emit_clear_zmm_hi_if_dirty(mut em: Emitter, d: u8) {
+    if d >= 16u8 { return }
+    let bit = 1u16 << d.to_u16()
+    if (em.zmm_clean_mask & bit) != 0u16 {
+        return
+    }
+    let cpu_r = em.cpu_reg()
+    em.a.ldr(16u32, R_TMP, cpu_r, O_ZMM_HI_DIRTY)
+    let skip = em.a.tbz(R_TMP, d.to_u32())
+    em.a.ldr(64u32, R_TMP2, cpu_r, O_AVX512_STATE)
+    let no_st = em.a.cbz(true, R_TMP2)
+    let off = (AVX512_OFF_ZMM_HI + d.to_u32() * 32u32).to_i32()
+    em.a.stp_x(R_ZR, R_ZR, R_TMP2, off)
+    em.a.stp_x(R_ZR, R_ZR, R_TMP2, off + 16i32)
+    em.a.bind(no_st)
+    em.a.movz(false, R_TMP2, 0xFFFFu32 ^ (1u32 << d.to_u32()), 0u32)
+    em.a.logic_rr(false, 0u32, R_TMP, R_TMP, R_TMP2, 0u32, 0u32)
+    em.a.str(16u32, R_TMP, cpu_r, O_ZMM_HI_DIRTY)
+    em.a.bind(skip)
+    em.zmm_clean_mask = em.zmm_clean_mask | bit
+}
+
+/// Clear all 16 `Avx512State.zmm_hi[0..16]` halves when `zmm_hi_dirty != 0`
+/// (preserving `zmm16..31` and `k0..k7`). Clobbers `R_TMP`, `R_TMP2`; preserves `NZCV`.
+priv fn emit_clear_zmm_hi_all_if_dirty(mut em: Emitter) {
+    if em.zmm_clean_mask == 0xFFFFu16 {
+        return
+    }
+    let cpu_r = em.cpu_reg()
+    em.a.ldr(16u32, R_TMP, cpu_r, O_ZMM_HI_DIRTY)
+    let skip = em.a.cbz(false, R_TMP)
+    em.a.ldr(64u32, R_TMP2, cpu_r, O_AVX512_STATE)
+    let no_st = em.a.cbz(true, R_TMP2)
+    for i in 0u32..16u32 {
+        let off = (AVX512_OFF_ZMM_HI + i * 32u32).to_i32()
+        em.a.stp_x(R_ZR, R_ZR, R_TMP2, off)
+        em.a.stp_x(R_ZR, R_ZR, R_TMP2, off + 16i32)
+    }
+    em.a.bind(no_st)
+    em.a.str(16u32, R_ZR, cpu_r, O_ZMM_HI_DIRTY)
+    em.a.bind(skip)
+    em.zmm_clean_mask = 0xFFFFu16
+}
+
+/// Load 128-bit quarter `q` (`0..4`) of `zmm[reg]` (`0..32`) into `vd`.
+/// Clobbers `R_TMP` only when accessing `Avx512State`. Preserves `NZCV`.
+priv fn emit_zmm_load_q(mut em: Emitter, reg: u8, q: u32, vd: u32) {
+    if reg < 16u8 {
+        if q == 0u32 {
+            let vr = emit_read_xmm128_reg(mut em, reg, vd)
+            if vr != vd { em.a.v_mov(vd, vr) }
+        } else if q == 1u32 {
+            emit_read_ymm_hi(mut em, reg, vd)
+        } else {
+            em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_AVX512_STATE)
+            em.a.ldr_v(128u32, vd, R_TMP, AVX512_OFF_ZMM_HI + reg.to_u32() * 32u32 + (q - 2u32) * 16u32)
+        }
+    } else {
+        em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_AVX512_STATE)
+        em.a.ldr_v(128u32, vd, R_TMP, AVX512_OFF_ZMM_EXT + (reg - 16u8).to_u32() * 64u32 + q * 16u32)
+    }
+}
+
+/// Store `vs` into 128-bit quarter `q` (`0..4`) of `zmm[reg]` (`0..32`).
+/// Does NOT update `ymm_dirty`/`zmm_hi_dirty` yet (call `emit_zmm_sync_dirty`).
+priv fn emit_zmm_store_q(mut em: Emitter, reg: u8, q: u32, vs: u32) {
+    if reg < 16u8 {
+        if q == 0u32 {
+            emit_store_xmm128(mut em, reg, vs)
+        } else if q == 1u32 {
+            emit_write_ymm_hi(mut em, reg, vs)
+        } else {
+            em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_AVX512_STATE)
+            em.a.str_v(128u32, vs, R_TMP, AVX512_OFF_ZMM_HI + reg.to_u32() * 32u32 + (q - 2u32) * 16u32)
+        }
+    } else {
+        em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_AVX512_STATE)
+        em.a.str_v(128u32, vs, R_TMP, AVX512_OFF_ZMM_EXT + (reg - 16u8).to_u32() * 64u32 + q * 16u32)
+    }
+}
+
+/// Zero upper quarters `n128..4` of `zmm[reg]` and synchronize `ymm_dirty`/`zmm_hi_dirty`
+/// (and pinned `XBUD` bit 1). Clobbers `R_T0`, `R_T1`, `R_TMP`, `R_TMP2`, `V_T7`.
+priv fn emit_zmm_finish_vl(mut em: Emitter, reg: u8, n128: u32) {
+    if reg < 16u8 {
+        if n128 < 2u32 {
+            emit_clear_ymm_hi(mut em, reg)
+        } else {
+            emit_read_ymm_hi(mut em, reg, V_T7)
+            emit_sync_ymm_dirty_only(mut em, reg, V_T7)
+        }
+        if n128 < 4u32 {
+            emit_clear_zmm_hi_if_dirty(mut em, reg)
+        } else {
+            let cpu_r = em.cpu_reg()
+            let bit = 1u32 << reg.to_u32()
+            em.zmm_clean_mask = em.zmm_clean_mask & (0xFFFFu16 ^ (1u16 << reg.to_u16()))
+            em.zmm_seen_evex = true
+            em.a.ldr(64u32, R_TMP, cpu_r, O_AVX512_STATE)
+            let off = AVX512_OFF_ZMM_HI + reg.to_u32() * 32u32
+            em.a.ldp_x(R_T0, R_T1, R_TMP, off.to_i32())
+            em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
+            em.a.ldp_x(R_T1, R_TMP2, R_TMP, (off + 16u32).to_i32())
+            em.a.logic_rr(true, 1u32, R_T1, R_T1, R_TMP2, 0u32, 0u32)
+            em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
+            em.a.ldr(16u32, R_TMP, cpu_r, O_ZMM_HI_DIRTY)
+            em.a.movz(false, R_TMP2, 0xFFFFu32 ^ bit, 0u32)
+            em.a.logic_rr(false, 0u32, R_TMP, R_TMP, R_TMP2, 0u32, 0u32)
+            let is_z = em.a.cbz(true, R_T0)
+            em.a.movz(false, R_TMP2, bit, 0u32)
+            em.a.logic_rr(false, 1u32, R_TMP, R_TMP, R_TMP2, 0u32, 0u32)
+            em.a.bind(is_z)
+            em.a.str(16u32, R_TMP, cpu_r, O_ZMM_HI_DIRTY)
+        }
+    } else {
+        if n128 < 4u32 {
+            em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_AVX512_STATE)
+            let q = n128
+            while q < 4u32 {
+                let off = AVX512_OFF_ZMM_EXT + (reg - 16u8).to_u32() * 64u32 + q * 16u32
+                em.a.str(64u32, R_ZR, R_TMP, off)
+                em.a.str(64u32, R_ZR, R_TMP, off + 8u32)
+                q += 1u32
+            }
+        }
+    }
+}
+
+/// Load `n128` 128-bit quarters from guest memory operand `idx` into `[sp + sp_off]`
+/// (guarding `align_bytes` alignment before touching memory if `align_bytes > 1`).
+/// Note: caller must compute `R_ADDR` BEFORE adjusting `sp` so any bailout leaves `sp` intact;
+/// this helper reads from `[R_ADDR]`!
+priv fn emit_load_mem_vec_to_sp(mut em: Emitter, addr_r: u32, sp_off: u32, n128: u32, use_tso: bool) {
+    for q in 0u32..n128 {
+        em.a.ldr_v(128u32, V_T0, addr_r, q * 16u32)
+        em.a.str_v(128u32, V_T0, R_SP, sp_off + q * 16u32)
+    }
+    if use_tso {
+        em.a.dmb_ishld()
+    }
+}
+
+priv fn emit_load_zmm_to_sp(mut em: Emitter, reg: u8, sp_off: u32, n128: u32) {
+    for q in 0u32..n128 {
+        emit_zmm_load_q(mut em, reg, q, V_T0)
+        em.a.str_v(128u32, V_T0, R_SP, sp_off + q * 16u32)
+    }
+}
+
+priv fn emit_commit_sp_to_zmm(mut em: Emitter, reg: u8, sp_off: u32, n128: u32) {
+    for q in 0u32..n128 {
+        em.a.ldr_v(128u32, V_T0, R_SP, sp_off + q * 16u32)
+        emit_zmm_store_q(mut em, reg, q, V_T0)
+    }
+    emit_zmm_finish_vl(mut em, reg, n128)
+}
+
+priv fn emit_sub_sp(mut em: Emitter, bytes: u32) {
+    em.a.addsub_ri(.W64, .Sub, .No, R_SP, R_SP, bytes, .Lsl0)
+}
+
+priv fn emit_add_sp(mut em: Emitter, bytes: u32) {
+    em.a.addsub_ri(.W64, .Add, .No, R_SP, R_SP, bytes, .Lsl0)
+}
+
+// ---------------------------------------------------------------------------
+// VEX `kmovw`
+// ---------------------------------------------------------------------------
+
+priv fn lower_kmovw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if avx512_k_index(op0) is .Some(kd) {
+        if avx512_k_index(op1) is .Some(ks) {
+            emit_load_avx512_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            em.a.ldr(16u32, R_T0, R_ADDR, AVX512_OFF_K + ks.to_u32() * 8u32)
+            em.a.str(64u32, R_T0, R_ADDR, AVX512_OFF_K + kd.to_u32() * 8u32)
+            return .Continue
+        }
+        if op1.kind == .Reg && op1.reg.is_gpr() {
+            let bw = op1.reg.bit_width().to_u32()
+            if bw != 32u32 && bw != 64u32 { return .Bailout(.UnsupportedWidth { bits: bw }) }
+            emit_load_avx512_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            emit_load_gpr(mut em, op1.reg, R_T0)
+            em.a.ubfm(true, R_T0, R_T0, 0u32, 15u32)
+            em.a.str(64u32, R_T0, R_ADDR, AVX512_OFF_K + kd.to_u32() * 8u32)
+            return .Continue
+        }
+        if op1.kind == .Mem {
+            if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_load_avx512_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+            emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
+            em.a.ldr(64u32, R_ADDR, em.cpu_reg(), O_AVX512_STATE)
+            em.a.str(64u32, R_T0, R_ADDR, AVX512_OFF_K + kd.to_u32() * 8u32)
+            return .Continue
+        }
+        return .Bailout(.UnsupportedOperand)
+    }
+    if avx512_k_index(op1) is .Some(ks) {
+        if op0.kind == .Reg && op0.reg.is_gpr() {
+            let bw = op0.reg.bit_width().to_u32()
+            if bw != 32u32 && bw != 64u32 { return .Bailout(.UnsupportedWidth { bits: bw }) }
+            emit_load_avx512_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            em.a.ldr(16u32, R_T0, R_ADDR, AVX512_OFF_K + ks.to_u32() * 8u32)
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            return .Continue
+        }
+        if op0.kind == .Mem {
+            if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_load_avx512_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+            em.a.ldr(16u32, R_T0, R_T5, AVX512_OFF_K + ks.to_u32() * 8u32)
+            emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
+            return .Continue
+        }
+    }
+    .Bailout(.UnsupportedOperand)
+}
+
+// ---------------------------------------------------------------------------
+// AMD XOP `vprotd`, `vprotq`
+// ---------------------------------------------------------------------------
+
+priv fn try_lower_xop(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<LowerStep> {
+    if !is_supported_xop_mnemonic(ins.mnemonic) {
+        return .None
+    }
+    if !ins.is_valid() || ins.len == 0u8 {
+        return .Some(.Bailout(.InvalidInstruction))
+    }
+    if (ins.flags & UNSUPPORTED_XOP_FLAGS) != 0u32 {
+        return .Some(.Bailout(.UnsupportedPrefix { flags: ins.flags & UNSUPPORTED_XOP_FLAGS }))
+    }
+    if ins.rounding_control != x86_ir.ROUNDING_NONE || ins.op_count != 3u8 {
+        return .Some(.Bailout(.UnsupportedOperand))
+    }
+    if has_disallowed_gs(ins, em.opts, false) {
+        return .Some(.Bailout(.UnsupportedSegment { seg: .GS }))
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+    if op0.kind != .Reg || !op0.reg.is_xmm() {
+        return .Some(.Bailout(.UnsupportedOperand))
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Some(.Bailout(.UnsupportedOperand))
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Some(.Bailout(r))
+    }
+    let is_q = ins.mnemonic == .Vprotq
+    let ebits: u32 = if is_q { 64u32 } else { 32u32 }
+    // `x86_interp` requires `avx512_state != 0` for XOP; bail cleanly if unattached.
+    emit_load_avx512_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    if op2.kind == .Imm {
+        let rot = (op2.imm & 0xFFu64).to_u32() & (ebits - 1u32)
+        let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T0, false, done_count)
+        let out_v = if em.opts.pin_regs { vx(d) } else { V_T2 }
+        if rot == 0u32 {
+            em.a.v_mov(out_v, vs)
+        } else {
+            em.a.v_shl_i(ebits, V_T1, vs, rot)
+            em.a.v_shr_i(true, ebits, V_T3, vs, ebits - rot)
+            em.a.v_orr(out_v, V_T1, V_T3)
+        }
+        emit_store_xmm128(mut em, d, out_v)
+        emit_clear_ymm_hi(mut em, d)
+        emit_clear_zmm_hi_if_dirty(mut em, d)
+        return .Some(.Continue)
+    }
+    if validate_xmm_or_mem(ins, 2u8) is .Some(r) {
+        return .Some(.Bailout(r))
+    }
+    if op1.kind == .Mem && op2.kind == .Mem {
+        return .Some(.Bailout(.UnsupportedOperand))
+    }
+    let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T0, false, done_count)
+    if vs != V_T0 { em.a.v_mov(V_T0, vs) }
+    let vc = emit_load_xmm_or_mem128(mut em, ins, 2u8, V_T1, false, done_count)
+    if vc != V_T1 { em.a.v_mov(V_T1, vc) }
+    let lanes: u32 = if is_q { 2u32 } else { 4u32 }
+    let lg: u32 = if is_q { 3u32 } else { 2u32 }
+    for i in 0u32..lanes {
+        em.a.v_umov_elem(lg, R_T0, V_T0, i)
+        em.a.v_umov_elem(0u32, R_T1, V_T1, i * (if is_q { 8u32 } else { 4u32 }))
+        // Signed byte rotate-left == `rorv(x, -cnt_byte)` modulo `ebits`.
+        em.a.sbfm(is_q, R_T1, R_T1, 0u32, 7u32)
+        em.a.addsub_rr(if is_q { .W64 } else { .W32 }, .Sub, .No, R_T1, R_ZR, R_T1, 0u32)
+        em.a.rorv(is_q, R_T0, R_T0, R_T1)
+        em.a.v_ins_elem(lg, V_T2, i, R_T0)
+    }
+    emit_store_xmm128(mut em, d, V_T2)
+    emit_clear_ymm_hi(mut em, d)
+    emit_clear_zmm_hi_if_dirty(mut em, d)
+    .Some(.Continue)
+}
+
+// ---------------------------------------------------------------------------
+// 40 EVEX `Arm64` mnemonics
+// ---------------------------------------------------------------------------
+
+priv fn try_lower_evex(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<LowerStep> {
+    let mn = ins.mnemonic
+    if !is_supported_evex_mnemonic(mn) {
+        return .None
+    }
+    if !ins.is_valid() || ins.len == 0u8 || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+        return .Some(.Bailout(.InvalidInstruction))
+    }
+    if (ins.flags & UNSUPPORTED_EVEX_FLAGS) != 0u32 {
+        return .Some(.Bailout(.UnsupportedPrefix { flags: ins.flags & UNSUPPORTED_EVEX_FLAGS }))
+    }
+    if has_disallowed_gs(ins, em.opts, false) {
+        return .Some(.Bailout(.UnsupportedSegment { seg: .GS }))
+    }
+    // Guard `avx512_state != 0` up front (matches `x86_interp/lib.blood:486`).
+    emit_load_avx512_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+
+    // Masked / zeroing / broadcast / SAE / static-rounding forms route through `avx512_helper`
+    // (or bail cleanly to `x86_interp` when `cpu.jx.avx512_helper == 0`).
+    if ins.opmask_index() != 0u8
+        || ins.is_zeroing()
+        || ins.is_broadcast()
+        || ins.is_sae()
+        || ins.rounding_control != x86_ir.ROUNDING_NONE
+    {
+        return .Some(lower_evex_via_helper(mut em, ins, done_count))
+    }
+
+    match mn {
+        .Vmovdqa32 | .Vmovdqa64 => .Some(lower_evex_mov(mut em, ins, true, done_count))
+        .Vmovdqu32 | .Vmovdqu64 => .Some(lower_evex_mov(mut em, ins, false, done_count))
+        .Vmovq => .Some(lower_evex_movq(mut em, ins, done_count))
+        .Vpaddd | .Vpaddq | .Vpandq | .Vporq | .Vpxord | .Vpxorq
+        | .Vpmuludq | .Vpmullq | .Vpminsq | .Vpsllvq | .Vpsrlvq
+        | .Vpunpckldq | .Vpunpckhdq | .Vpunpcklqdq | .Vpunpckhqdq => {
+            .Some(lower_evex_bin_lane(mut em, ins, done_count))
+        }
+        .Vpmadd52luq | .Vpmadd52huq => .Some(lower_evex_pmadd52(mut em, ins, mn == .Vpmadd52huq, done_count))
+        .Vprold | .Vpslld | .Vpsrld | .Vpsllq | .Vpsrlq | .Vpsrldq | .Vpshufd => {
+            .Some(lower_evex_shift_shuf(mut em, ins, done_count))
+        }
+        .Vpbroadcastd | .Vpbroadcastq => .Some(lower_evex_pbroadcast(mut em, ins, mn == .Vpbroadcastq, done_count))
+        .Vbroadcasti32x4 => .Some(lower_evex_broadcasti32x4(mut em, ins, done_count))
+        .Vextracti32x4 | .Vextracti64x4 => .Some(lower_evex_extract(mut em, ins, mn == .Vextracti64x4, done_count))
+        .Vshufi32x4 | .Vshufi64x2 => .Some(lower_evex_shufi(mut em, ins, done_count))
+        .Vpermq | .Vpermpd | .Vpermd | .Vpermps => .Some(lower_evex_perm(mut em, ins, done_count))
+        _ => .Some(lower_evex_via_helper(mut em, ins, done_count))
+    }
+}
+
+priv fn lower_evex_via_helper(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    // Pack `(mnemonic_id << 32) | flags` in `x2` and `ins.ip` in `x3`; helper receives
+    // `(x0 = cpu, x1 = avx512_state, x2 = meta, x3 = ip)` and returns 1 on handled / 0 to bail.
+    em.a.ldr(64u32, R_T1, em.cpu_reg(), O_AVX512_STATE)
+    let meta = (ins.mnemonic.to_u16().to_u64() << 32) | ins.flags.to_u64()
+    em.a.mov_imm(true, R_T2, meta)
+    em.a.mov_imm(true, R_T3, ins.ip)
+    emit_invoke_avx512_helper(mut em, ins.ip, done_count)
+    .Continue
+}
+
+priv fn validate_evex_vec_reg(op: x86_ir.Operand, want_vl: u32) -> Option<u8> {
+    if op.kind != .Reg { return .None }
+    let .Some(idx) = op.reg.simd_index() else { return .None }
+    if idx >= 32u8 || avx512_vec_bytes(op.reg) != want_vl { return .None }
+    .Some(idx)
+}
+
+priv fn lower_evex_mov(mut em: Emitter, ins: x86_ir.DecodedInsn, aligned: bool, done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind == .Reg {
+        let .Some(d) = op0.reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+        let vl = avx512_vec_bytes(op0.reg)
+        if vl == 0u32 { return .Bailout(.UnsupportedOperand) }
+        let n128 = vl / 16u32
+        if op1.kind == .Reg {
+            let .Some(s) = validate_evex_vec_reg(op1, vl) else { return .Bailout(.UnsupportedOperand) }
+            for q in 0u32..n128 {
+                emit_zmm_load_q(mut em, s, q, V_T0)
+                emit_zmm_store_q(mut em, d, q, V_T0)
+            }
+            emit_zmm_finish_vl(mut em, d, n128)
+            return .Continue
+        }
+        if op1.kind == .Mem {
+            if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_x87_flush_top(mut em)
+            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+            if aligned {
+                emit_align_mask_guard(mut em, R_ADDR, (vl - 1u32).to_u64(), ins.ip, done_count)
+            }
+            let use_tso = em_needs_load_tso(em, op1.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+            // Stage all quarters into `V_T0..V_T3` before committing (fault-safe).
+            for q in 0u32..n128 {
+                em.a.ldr_v(128u32, V_T0 + q, R_ADDR, q * 16u32)
+            }
+            if use_tso { em.a.dmb_ishld() }
+            for q in 0u32..n128 {
+                emit_zmm_store_q(mut em, d, q, V_T0 + q)
+            }
+            emit_zmm_finish_vl(mut em, d, n128)
+            return .Continue
+        }
+        return .Bailout(.UnsupportedOperand)
+    }
+    if op0.kind == .Mem && op1.kind == .Reg {
+        if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+        let .Some(s) = op1.reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+        let vl = avx512_vec_bytes(op1.reg)
+        if vl == 0u32 { return .Bailout(.UnsupportedOperand) }
+        let n128 = vl / 16u32
+        emit_x87_flush_top(mut em)
+        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        if aligned {
+            emit_align_mask_guard(mut em, R_ADDR, (vl - 1u32).to_u64(), ins.ip, done_count)
+        }
+        let use_tso = em_needs_store_tso(em, op0.mem)
+        if use_tso { em.a.dmb_ishst() }
+        for q in 0u32..n128 {
+            emit_zmm_load_q(mut em, s, q, V_T0)
+            em.a.str_v(128u32, V_T0, R_ADDR, q * 16u32)
+        }
+        return .Continue
+    }
+    .Bailout(.UnsupportedOperand)
+}
+
+priv fn lower_evex_movq(mut em: Emitter, ins: x86_ir.DecodedInsn, _done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind == .Reg && op0.reg.is_xmm() {
+        let .Some(d) = op0.reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+        if op1.kind == .Reg && op1.reg.is_gpr() && op1.reg.bit_width() == 64u16 {
+            emit_load_gpr(mut em, op1.reg, R_T0)
+        } else if op1.kind == .Reg && op1.reg.is_xmm() {
+            let .Some(s) = op1.reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+            emit_zmm_load_q(mut em, s, 0u32, V_T0)
+            em.a.fmov_fg(true, R_T0, V_T0)
+        } else if op1.kind == .Mem {
+            if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_x87_flush_top(mut em)
+            emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T0)
+        } else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        em.a.fmov_gf(true, V_T0, R_T0)
+        emit_zmm_store_q(mut em, d, 0u32, V_T0)
+        emit_zmm_finish_vl(mut em, d, 1u32)
+        return .Continue
+    }
+    if op1.kind == .Reg && op1.reg.is_xmm() {
+        let .Some(s) = op1.reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+        emit_zmm_load_q(mut em, s, 0u32, V_T0)
+        em.a.fmov_fg(true, R_T0, V_T0)
+        if op0.kind == .Reg && op0.reg.is_gpr() && op0.reg.bit_width() == 64u16 {
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            return .Continue
+        }
+        if op0.kind == .Mem {
+            if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_x87_flush_top(mut em)
+            emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T0)
+            return .Continue
+        }
+    }
+    .Bailout(.UnsupportedOperand)
+}
+
+priv fn lower_evex_bin_lane(mut em: Emitter, ins: x86_ir.DecodedInsn, _done_count: u32) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl == 0u32 { return .Bailout(.UnsupportedOperand) }
+    let .Some(s1) = validate_evex_vec_reg(ins.op(1u8), vl) else { return .Bailout(.UnsupportedOperand) }
+    let op2 = ins.op(2u8)
+    let is_mem = op2.kind == .Mem
+    let s2: u8 = 0u8
+    if is_mem {
+        if validate_mem(ins, op2.mem, false) is .Some(r) { return .Bailout(r) }
+    } else {
+        let .Some(i2) = validate_evex_vec_reg(op2, vl) else { return .Bailout(.UnsupportedOperand) }
+        s2 = i2
+    }
+    let mn = ins.mnemonic
+    if mn == .Vpminsq {
+        flush_and_clobber_nzcv(mut em, em.cur_live_out)
+    }
+    let n128 = vl / 16u32
+    // Stage `s2` into `[sp, 64]` so memory faults happen before writing `dst` and `d == s2` is safe.
+    if is_mem {
+        emit_x87_flush_top(mut em)
+        emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T4)
+    }
+    emit_sub_sp(mut em, 128u32)
+    if is_mem {
+        let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+        emit_load_mem_vec_to_sp(mut em, R_T4, 0u32, n128, use_tso)
+    } else {
+        emit_load_zmm_to_sp(mut em, s2, 0u32, n128)
+    }
+    for q in 0u32..n128 {
+        emit_zmm_load_q(mut em, s1, q, V_T0)
+        em.a.ldr_v(128u32, V_T1, R_SP, q * 16u32)
+        match mn {
+            .Vpaddd => em.a.neon_3same(false, 2u32, 16u32, V_T4, V_T0, V_T1)
+            .Vpaddq => em.a.neon_3same(false, 3u32, 16u32, V_T4, V_T0, V_T1)
+            .Vpandq => em.a.v_and(V_T4, V_T0, V_T1)
+            .Vporq => em.a.v_orr(V_T4, V_T0, V_T1)
+            .Vpxord | .Vpxorq => em.a.v_eor(V_T4, V_T0, V_T1)
+            .Vpmuludq => emit_vint_ext_128(mut em, 7u8, V_T4, V_T0, V_T1)
+            .Vpsllvq => emit_vint_ext_128(mut em, 23u8, V_T4, V_T0, V_T1)
+            .Vpsrlvq => emit_vint_ext_128(mut em, 24u8, V_T4, V_T0, V_T1)
+            .Vpunpckldq => em.a.v_zip1(2u32, V_T4, V_T0, V_T1)
+            .Vpunpckhdq => em.a.v_zip2(2u32, V_T4, V_T0, V_T1)
+            .Vpunpcklqdq => em.a.v_zip1(3u32, V_T4, V_T0, V_T1)
+            .Vpunpckhqdq => em.a.v_zip2(3u32, V_T4, V_T0, V_T1)
+            .Vpmullq => {
+                for l in 0u32..2u32 {
+                    em.a.v_umov_d(R_T0, V_T0, l)
+                    em.a.v_umov_d(R_T1, V_T1, l)
+                    em.a.mul(true, R_T0, R_T0, R_T1)
+                    em.a.v_ins_d(V_T4, l, R_T0)
+                }
+            }
+            _ => { // .Vpminsq
+                for l in 0u32..2u32 {
+                    em.a.v_umov_d(R_T0, V_T0, l)
+                    em.a.v_umov_d(R_T1, V_T1, l)
+                    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T0, R_T1, 0u32)
+                    em.a.csel(true, R_T0, R_T0, R_T1, a64_encode.LT)
+                    em.a.v_ins_d(V_T4, l, R_T0)
+                }
+            }
+        }
+        em.a.str_v(128u32, V_T4, R_SP, 64u32 + q * 16u32)
+    }
+    emit_commit_sp_to_zmm(mut em, d, 64u32, n128)
+    emit_add_sp(mut em, 128u32)
+    .Continue
+}
+
+priv fn lower_evex_pmadd52(mut em: Emitter, ins: x86_ir.DecodedInsn, high: bool, _done_count: u32) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl == 0u32 { return .Bailout(.UnsupportedOperand) }
+    let .Some(s1) = validate_evex_vec_reg(ins.op(1u8), vl) else { return .Bailout(.UnsupportedOperand) }
+    let op2 = ins.op(2u8)
+    let is_mem = op2.kind == .Mem
+    let s2: u8 = 0u8
+    if is_mem {
+        if validate_mem(ins, op2.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T5)
+    } else {
+        let .Some(i2) = validate_evex_vec_reg(op2, vl) else { return .Bailout(.UnsupportedOperand) }
+        s2 = i2
+    }
+    let n128 = vl / 16u32
+    emit_sub_sp(mut em, 192u32)
+    emit_load_zmm_to_sp(mut em, d, 0u32, n128)
+    emit_load_zmm_to_sp(mut em, s1, 64u32, n128)
+    if is_mem {
+        let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+        emit_load_mem_vec_to_sp(mut em, R_T5, 128u32, n128, use_tso)
+    } else {
+        emit_load_zmm_to_sp(mut em, s2, 128u32, n128)
+    }
+    let nq = vl / 8u32
+    for i in 0u32..nq {
+        let off = i * 8u32
+        em.a.ldr(64u32, R_T0, R_SP, 64u32 + off)
+        em.a.ldr(64u32, R_T1, R_SP, 128u32 + off)
+        em.a.ubfm(true, R_T0, R_T0, 0u32, 51u32)
+        em.a.ubfm(true, R_T1, R_T1, 0u32, 51u32)
+        em.a.mul(true, R_T2, R_T0, R_T1)
+        if high {
+            em.a.umulh(R_T3, R_T0, R_T1)
+            em.a.lsr_i(true, R_T2, R_T2, 52u32)
+            em.a.logic_rr(true, 1u32, R_T2, R_T2, R_T3, 0u32, 12u32)
+        }
+        em.a.ubfm(true, R_T2, R_T2, 0u32, 51u32)
+        em.a.ldr(64u32, R_T4, R_SP, off)
+        em.a.addsub_rr(.W64, .Add, .No, R_T4, R_T4, R_T2, 0u32)
+        em.a.str(64u32, R_T4, R_SP, off)
+    }
+    emit_commit_sp_to_zmm(mut em, d, 0u32, n128)
+    emit_add_sp(mut em, 192u32)
+    .Continue
+}
+
+priv fn lower_evex_shift_shuf(mut em: Emitter, ins: x86_ir.DecodedInsn, _done_count: u32) -> LowerStep {
+    let mn = ins.mnemonic
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl == 0u32 { return .Bailout(.UnsupportedOperand) }
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+    let n128 = vl / 16u32
+
+    if op2.kind == .Imm {
+        let imm = (op2.imm & 0xFFu64).to_u32()
+        let is_mem = op1.kind == .Mem
+        let s1: u8 = 0u8
+        if is_mem {
+            if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_x87_flush_top(mut em)
+            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_T4)
+        } else {
+            let .Some(i1) = validate_evex_vec_reg(op1, vl) else { return .Bailout(.UnsupportedOperand) }
+            s1 = i1
+        }
+        emit_sub_sp(mut em, 128u32)
+        if is_mem {
+            let use_tso = em_needs_load_tso(em, op1.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+            emit_load_mem_vec_to_sp(mut em, R_T4, 0u32, n128, use_tso)
+        } else {
+            emit_load_zmm_to_sp(mut em, s1, 0u32, n128)
+        }
+        for q in 0u32..n128 {
+            em.a.ldr_v(128u32, V_T0, R_SP, q * 16u32)
+            match mn {
+                .Vprold => {
+                    let rot = imm & 31u32
+                    if rot == 0u32 {
+                        em.a.v_mov(V_T4, V_T0)
+                    } else {
+                        em.a.v_shl_i(32u32, V_T1, V_T0, rot)
+                        em.a.v_shr_i(true, 32u32, V_T2, V_T0, 32u32 - rot)
+                        em.a.v_orr(V_T4, V_T1, V_T2)
+                    }
+                }
+                .Vpslld => emit_pshift_imm_128(mut em, 32u32, .Shl, V_T4, V_T0, imm)
+                .Vpsrld => emit_pshift_imm_128(mut em, 32u32, .ShrLogical, V_T4, V_T0, imm)
+                .Vpsllq => emit_pshift_imm_128(mut em, 64u32, .Shl, V_T4, V_T0, imm)
+                .Vpsrlq => emit_pshift_imm_128(mut em, 64u32, .ShrLogical, V_T4, V_T0, imm)
+                .Vpsrldq => emit_pshift_dq_128(mut em, false, V_T4, V_T0, imm)
+                _ => emit_pshufd_128(mut em, V_T4, V_T0, imm)
+            }
+            em.a.str_v(128u32, V_T4, R_SP, 64u32 + q * 16u32)
+        }
+        emit_commit_sp_to_zmm(mut em, d, 64u32, n128)
+        emit_add_sp(mut em, 128u32)
+        return .Continue
+    }
+
+    // `vpsll{d,q}` / `vpsrl{d,q}` with `xmm/m128` count operand.
+    if mn != .Vpslld && mn != .Vpsrld && mn != .Vpsllq && mn != .Vpsrlq {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = validate_evex_vec_reg(op1, vl) else { return .Bailout(.UnsupportedOperand) }
+    let (sz, ebits, kind): (u32, u64, a64_encode.VecShiftKind) = match mn {
+        .Vpslld => (2u32, 32u64, .Shl)
+        .Vpsrld => (2u32, 32u64, .ShrLogical)
+        .Vpsllq => (3u32, 64u64, .Shl)
+        _ => (3u32, 64u64, .ShrLogical)
+    }
+    if op2.kind == .Reg {
+        let .Some(sc) = validate_evex_vec_reg(op2, 16u32) else { return .Bailout(.UnsupportedOperand) }
+        emit_zmm_load_q(mut em, sc, 0u32, V_T1)
+    } else if op2.kind == .Mem {
+        if validate_mem(ins, op2.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_load_mem128_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), V_T1, false, ins.ip, 0u32)
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    emit_sub_sp(mut em, 64u32)
+    for q in 0u32..n128 {
+        emit_zmm_load_q(mut em, s1, q, V_T0)
+        em.a.flush_flags_and_shift_vec(sz, ebits, kind)
+        em.a.str_v(128u32, V_T0, R_SP, q * 16u32)
+    }
+    emit_commit_sp_to_zmm(mut em, d, 0u32, n128)
+    emit_add_sp(mut em, 64u32)
+    .Continue
+}
+
+priv fn lower_evex_pbroadcast(mut em: Emitter, ins: x86_ir.DecodedInsn, is_q: bool, _done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl == 0u32 { return .Bailout(.UnsupportedOperand) }
+    let bits: u32 = if is_q { 64u32 } else { 32u32 }
+    let op1 = ins.op(1u8)
+    if op1.kind == .Reg {
+        if op1.reg.is_xmm() {
+            let .Some(s) = op1.reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+            emit_zmm_load_q(mut em, s, 0u32, V_T0)
+            em.a.fmov_fg(is_q, R_T0, V_T0)
+        } else if op1.reg.is_gpr() && op1.reg.bit_width().to_u32() == bits {
+            emit_load_gpr(mut em, op1.reg, R_T0)
+        } else {
+            return .Bailout(.UnsupportedOperand)
+        }
+    } else if op1.kind == .Mem {
+        if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    em.a.v_dup(if is_q { 3u32 } else { 2u32 }, V_T0, R_T0)
+    let n128 = vl / 16u32
+    for q in 0u32..n128 {
+        emit_zmm_store_q(mut em, d, q, V_T0)
+    }
+    emit_zmm_finish_vl(mut em, d, n128)
+    .Continue
+}
+
+priv fn lower_evex_broadcasti32x4(mut em: Emitter, ins: x86_ir.DecodedInsn, _done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl < 32u32 { return .Bailout(.UnsupportedOperand) }
+    let op1 = ins.op(1u8)
+    if op1.kind == .Reg {
+        let .Some(s) = validate_evex_vec_reg(op1, 16u32) else { return .Bailout(.UnsupportedOperand) }
+        emit_zmm_load_q(mut em, s, 0u32, V_T0)
+    } else if op1.kind == .Mem {
+        if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T0, false, ins.ip, 0u32)
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let n128 = vl / 16u32
+    for q in 0u32..n128 {
+        emit_zmm_store_q(mut em, d, q, V_T0)
+    }
+    emit_zmm_finish_vl(mut em, d, n128)
+    .Continue
+}
+
+priv fn lower_evex_extract(mut em: Emitter, ins: x86_ir.DecodedInsn, is_256: bool, _done_count: u32) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(1u8).kind != .Reg || ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s) = ins.op(1u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(1u8).reg)
+    let chunk: u32 = if is_256 { 32u32 } else { 16u32 }
+    if vl <= chunk { return .Bailout(.UnsupportedOperand) }
+    let n_chunks = vl / chunk
+    let sel = ins.op(2u8).imm.to_u32() & (n_chunks - 1u32)
+    let q_base = sel * (chunk / 16u32)
+    let op0 = ins.op(0u8)
+    if op0.kind == .Reg {
+        let .Some(d) = validate_evex_vec_reg(op0, chunk) else { return .Bailout(.UnsupportedOperand) }
+        emit_zmm_load_q(mut em, s, q_base, V_T0)
+        if is_256 {
+            emit_zmm_load_q(mut em, s, q_base + 1u32, V_T1)
+            emit_zmm_store_q(mut em, d, 0u32, V_T0)
+            emit_zmm_store_q(mut em, d, 1u32, V_T1)
+            emit_zmm_finish_vl(mut em, d, 2u32)
+        } else {
+            emit_zmm_store_q(mut em, d, 0u32, V_T0)
+            emit_zmm_finish_vl(mut em, d, 1u32)
+        }
+        return .Continue
+    }
+    if op0.kind == .Mem {
+        if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_zmm_load_q(mut em, s, q_base, V_T0)
+        if is_256 {
+            emit_zmm_load_q(mut em, s, q_base + 1u32, V_T1)
+            emit_store_mem256_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, V_T1, false, ins.ip, 0u32)
+        } else {
+            emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, false, ins.ip, 0u32)
+        }
+        return .Continue
+    }
+    .Bailout(.UnsupportedOperand)
+}
+
+priv fn lower_evex_shufi(mut em: Emitter, ins: x86_ir.DecodedInsn, _done_count: u32) -> LowerStep {
+    if ins.op_count != 4u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg || ins.op(3u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl != 32u32 && vl != 64u32 { return .Bailout(.UnsupportedOperand) }
+    let .Some(s1) = validate_evex_vec_reg(ins.op(1u8), vl) else { return .Bailout(.UnsupportedOperand) }
+    let op2 = ins.op(2u8)
+    let is_mem = op2.kind == .Mem
+    let s2: u8 = 0u8
+    if is_mem {
+        if validate_mem(ins, op2.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T4)
+    } else {
+        let .Some(i2) = validate_evex_vec_reg(op2, vl) else { return .Bailout(.UnsupportedOperand) }
+        s2 = i2
+    }
+    let imm = ins.op(3u8).imm.to_u32()
+    let n128 = vl / 16u32
+    emit_sub_sp(mut em, 128u32)
+    if is_mem {
+        let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+        emit_load_mem_vec_to_sp(mut em, R_T4, 0u32, n128, use_tso)
+    } else {
+        emit_load_zmm_to_sp(mut em, s2, 0u32, n128)
+    }
+    if vl == 32u32 {
+        emit_zmm_load_q(mut em, s1, imm & 1u32, V_T0)
+        em.a.str_v(128u32, V_T0, R_SP, 64u32)
+        em.a.ldr_v(128u32, V_T1, R_SP, ((imm >> 1) & 1u32) * 16u32)
+        em.a.str_v(128u32, V_T1, R_SP, 80u32)
+    } else {
+        for q in 0u32..4u32 {
+            let sel = (imm >> (q * 2u32)) & 3u32
+            if q < 2u32 {
+                emit_zmm_load_q(mut em, s1, sel, V_T0)
+            } else {
+                em.a.ldr_v(128u32, V_T0, R_SP, sel * 16u32)
+            }
+            em.a.str_v(128u32, V_T0, R_SP, 64u32 + q * 16u32)
+        }
+    }
+    emit_commit_sp_to_zmm(mut em, d, 64u32, n128)
+    emit_add_sp(mut em, 128u32)
+    .Continue
+}
+
+priv fn lower_evex_perm(mut em: Emitter, ins: x86_ir.DecodedInsn, _done_count: u32) -> LowerStep {
+    let mn = ins.mnemonic
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = ins.op(0u8).reg.simd_index() else { return .Bailout(.UnsupportedOperand) }
+    let vl = avx512_vec_bytes(ins.op(0u8).reg)
+    if vl < 32u32 { return .Bailout(.UnsupportedOperand) }
+    let is_q = mn == .Vpermq || mn == .Vpermpd
+    let n128 = vl / 16u32
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+
+    if is_q && op2.kind == .Imm {
+        let is_mem = op1.kind == .Mem
+        let s1: u8 = 0u8
+        if is_mem {
+            if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_x87_flush_top(mut em)
+            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_T4)
+        } else {
+            let .Some(i1) = validate_evex_vec_reg(op1, vl) else { return .Bailout(.UnsupportedOperand) }
+            s1 = i1
+        }
+        let imm = op2.imm.to_u32()
+        emit_sub_sp(mut em, 128u32)
+        if is_mem {
+            let use_tso = em_needs_load_tso(em, op1.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+            emit_load_mem_vec_to_sp(mut em, R_T4, 0u32, n128, use_tso)
+        } else {
+            emit_load_zmm_to_sp(mut em, s1, 0u32, n128)
+        }
+        let halves = vl / 32u32
+        for h in 0u32..halves {
+            let base = h * 32u32
+            for j in 0u32..4u32 {
+                let sel = (imm >> (j * 2u32)) & 3u32
+                em.a.ldr(64u32, R_T0, R_SP, base + sel * 8u32)
+                em.a.str(64u32, R_T0, R_SP, 64u32 + base + j * 8u32)
+            }
+        }
+        emit_commit_sp_to_zmm(mut em, d, 64u32, n128)
+        emit_add_sp(mut em, 128u32)
+        return .Continue
+    }
+
+    // Variable-index lane permute (`vpermd`, `vpermps`, `vpermq`, `vpermpd`).
+    let .Some(si_idx) = validate_evex_vec_reg(op1, vl) else { return .Bailout(.UnsupportedOperand) }
+    let is_mem = op2.kind == .Mem
+    let s2: u8 = 0u8
+    if is_mem {
+        if validate_mem(ins, op2.mem, false) is .Some(r) { return .Bailout(r) }
+        emit_x87_flush_top(mut em)
+        emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T4)
+    } else {
+        let .Some(i2) = validate_evex_vec_reg(op2, vl) else { return .Bailout(.UnsupportedOperand) }
+        s2 = i2
+    }
+    let eb: u32 = if is_q { 8u32 } else { 4u32 }
+    let ebits = eb * 8u32
+    let lanes = vl / eb
+    let lmask = (lanes - 1u32).to_u64()
+    emit_sub_sp(mut em, 192u32)
+    if is_mem {
+        let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
+        emit_load_mem_vec_to_sp(mut em, R_T4, 0u32, n128, use_tso)
+    } else {
+        emit_load_zmm_to_sp(mut em, s2, 0u32, n128)
+    }
+    emit_load_zmm_to_sp(mut em, si_idx, 64u32, n128)
+    // Compact loop over `i = 0..lanes`.
+    em.a.addsub_ri(.W64, .Add, .No, R_T3, R_SP, 0u32, .Lsl0) // R_T3 = sp (base of s2)
+    em.a.movz(true, R_T2, 0u32, 0u32)
+    let lp = em.a.pos()
+    em.a.addsub_ri(.W64, .Add, .No, R_T4, R_T3, 64u32, .Lsl0)
+    em.a.ldst_reg(.Load, ebits, R_T0, R_T4, R_T2, .Scaled)
+    emit_logic_imm(mut em, true, 0u32, R_T0, R_T0, lmask, R_TMP)
+    em.a.ldst_reg(.Load, ebits, R_T1, R_T3, R_T0, .Scaled)
+    em.a.addsub_ri(.W64, .Add, .No, R_T4, R_T3, 128u32, .Lsl0)
+    em.a.ldst_reg(.Store, ebits, R_T1, R_T4, R_T2, .Scaled)
+    em.a.addsub_ri(.W64, .Add, .No, R_T2, R_T2, 1u32, .Lsl0)
+    em.a.addsub_ri(.W64, .Sub, .No, R_T0, R_T2, lanes, .Lsl0)
+    let back = em.a.cbnz(true, R_T0)
+    em.a.patch(back, lp)
+    emit_commit_sp_to_zmm(mut em, d, 128u32, n128)
+    emit_add_sp(mut em, 192u32)
+    .Continue
+}

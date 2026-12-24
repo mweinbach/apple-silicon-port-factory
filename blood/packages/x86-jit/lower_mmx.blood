@@ -1,0 +1,555 @@
+/// Native ARM64/NEON JIT/AOT lowering for all 12 MMX-only `Arm64` mnemonics plus
+/// all shared legacy 64-bit `mm0..mm7` instruction forms (matching
+/// `x86_x87_sse/sse_ext_ops.blood` and `x86_cpu.X87State`).
+///
+/// Architectural contract:
+/// - `MM0..MM7` alias bytes `0..8` of physical `X87State.regs[0..8]` (NOT rotated by `TOP`).
+/// - Every write to `MMd` writes bytes `8..10 = 0xFFFF`, zeroes bytes `10..16`, sets
+///   `valid_mask = 0xFF`, resets `top = 0`, and clears `SW[13:11]`.
+/// - Read-only MMX ops (`movq2dq`, `movntq`, `maskmovq`, `movd`/`movq` from `mm`,
+///   `pmovmskb`, `pextrw`, `cvtpi2ps`/`cvtpi2pd` with `mm` source) also enter MMX mode
+///   (`valid_mask = 0xFF`, `top = 0`, `SW[13:11] = 0`) strictly after any memory store.
+/// - Memory-source `cvtpi2ps`/`cvtpi2pd` do NOT touch `X87State` (or require it attached).
+/// - `emms` sets `valid_mask = 0`, `top = 0`, and clears `SW[13:11]`.
+/// - Every `X87State`-accessing op guards `cpu.jx.x87_state != 0` via `cbz` and bails out
+///   cleanly to `x86_interp` when unattached.
+namespace x86_jit
+
+/// Return `true` iff `mn` is one of the 12 MMX-only `Arm64` mnemonics.
+priv fn is_mmx_only_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Emms | .Movdq2q | .Movq2dq | .Movntq | .Maskmovq | .Pshufw
+        | .Cvtps2pi | .Cvttps2pi | .Cvtpd2pi | .Cvttpd2pi | .Cvtpi2ps | .Cvtpi2pd => true
+        _ => false
+    }
+}
+
+priv fn mm_reg_index(op: x86_ir.Operand) -> Option<u8> {
+    if op.kind == .Reg && op.reg.is_mm() {
+        let idx = op.reg.index()
+        if idx < 8u8 { .Some(idx) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn mm_slot_off(idx: u8) -> u32 {
+    (idx & 7u8).to_u32() * 16u32
+}
+
+/// Transition `X87State` to MMX mode (`valid_mask = 0xFF`, `top = 0`, `SW[13:11] = 0`).
+/// Preserves `NZCV` and `R_T0..R_T2`. Clobbers `R_TMP`, `R_TMP2`.
+priv fn emit_mmx_enter_mode(mut em: Emitter, st_reg: u32) {
+    em.a.str(8u32, R_ZR, st_reg, O_X87_TOP)
+    em.a.movz(false, R_TMP, 0xFFu32, 0u32)
+    em.a.str(8u32, R_TMP, st_reg, O_X87_VALID)
+    em.a.ldr(16u32, R_TMP, st_reg, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, 0xFFFF_FFFFu64 ^ X87_SW_TOP_MASK, R_TMP2)
+    em.a.str(16u32, R_TMP, st_reg, O_X87_SW)
+    em.x87_top_known = 0u8
+    em.x87_top_dirty = false
+    em.x87_sw_top_dirty = false
+}
+
+/// Write `val_r` (64-bit) into `MM[idx]`, set bytes `8..10 = 0xFFFF`, zero `10..16`,
+/// and enter MMX mode. Reloads `X87State*` into `R_ADDR`. Clobbers `R_TMP`, `R_TMP2`, `R_ADDR`.
+priv fn emit_mmx_write(mut em: Emitter, idx: u8, val_r: u32) {
+    let off = mm_slot_off(idx)
+    emit_load_x87_ptr(mut em, R_ADDR)
+    em.a.str(64u32, val_r, R_ADDR, off)
+    em.a.movz(true, R_TMP, 0xFFFFu32, 0u32)
+    em.a.str(64u32, R_TMP, R_ADDR, off + 8u32)
+    emit_mmx_enter_mode(mut em, R_ADDR)
+}
+
+priv fn emit_mmx_write_v(mut em: Emitter, idx: u8, vs: u32) {
+    em.a.fmov_fg(true, R_T0, vs)
+    emit_mmx_write(mut em, idx, R_T0)
+}
+
+priv fn emit_mmx_load(mut em: Emitter, idx: u8, dst: u32) {
+    emit_load_x87_ptr(mut em, R_ADDR)
+    em.a.ldr(64u32, dst, R_ADDR, mm_slot_off(idx))
+}
+
+priv fn validate_mm_or_mem(ins: x86_ir.DecodedInsn, index: u8) -> Option<BailoutReason> {
+    let op = ins.op(index)
+    match op.kind {
+        .Reg => if mm_reg_index(op).is_some() { .None } else { .Some(.UnsupportedOperand) }
+        .Mem => validate_mem(ins, op.mem, false)
+        _ => .Some(.UnsupportedOperand)
+    }
+}
+
+priv fn emit_load_mm_or_mem(mut em: Emitter, ins: x86_ir.DecodedInsn, index: u8, bits: u32, dst: u32) {
+    let op = ins.op(index)
+    if op.kind == .Reg {
+        emit_mmx_load(mut em, op.reg.index(), dst)
+    } else {
+        emit_load_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, dst)
+    }
+}
+
+/// Attempt to lower an MMX-only instruction or a shared legacy instruction referencing
+/// `MM0..MM7`. Returns `.None` when `ins` is not MMX (so SSE/SSE2 handles XMM forms).
+priv fn try_lower_mmx(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<LowerStep> {
+    let mn = ins.mnemonic
+    let only = is_mmx_only_mnemonic(mn)
+    let has_mm = x86_interp.is_mmx_insn(ins)
+    if !only && !has_mm {
+        return .None
+    }
+    match mn {
+        .Emms => {
+            if ins.op_count != 0u8 { return .Some(.Bailout(.UnsupportedOperand)) }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            em.a.str(8u32, R_ZR, R_ADDR, O_X87_TOP)
+            em.a.str(8u32, R_ZR, R_ADDR, O_X87_VALID)
+            em.a.ldr(16u32, R_TMP, R_ADDR, O_X87_SW)
+            emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, 0xFFFF_FFFFu64 ^ X87_SW_TOP_MASK, R_TMP2)
+            em.a.str(16u32, R_TMP, R_ADDR, O_X87_SW)
+            em.x87_top_known = 0u8
+            em.x87_top_dirty = false
+            em.x87_sw_top_dirty = false
+            .Some(.Continue)
+        }
+        .Movdq2q => {
+            if ins.op_count != 2u8 || ins.op(1u8).kind != .Reg { return .Some(.Bailout(.UnsupportedOperand)) }
+            let .Some(d) = mm_reg_index(ins.op(0u8)) else { return .Some(.Bailout(.UnsupportedOperand)) }
+            let .Some(s) = x86_interp.xmm16_index(ins.op(1u8).reg) else { return .Some(.Bailout(.UnsupportedOperand)) }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            emit_load_xmm_scalar_gpr(mut em, s, true, R_T0)
+            emit_mmx_write(mut em, d, R_T0)
+            .Some(.Continue)
+        }
+        .Movq2dq => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .Some(.Bailout(.UnsupportedOperand)) }
+            let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else { return .Some(.Bailout(.UnsupportedOperand)) }
+            let .Some(s) = mm_reg_index(ins.op(1u8)) else { return .Some(.Bailout(.UnsupportedOperand)) }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            em.a.ldr(64u32, R_T0, R_ADDR, mm_slot_off(s))
+            emit_store_xmm_zero_hi(mut em, d, R_T0)
+            emit_mmx_enter_mode(mut em, R_ADDR)
+            .Some(.Continue)
+        }
+        .Movntq => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Mem { return .Some(.Bailout(.UnsupportedOperand)) }
+            let .Some(s) = mm_reg_index(ins.op(1u8)) else { return .Some(.Bailout(.UnsupportedOperand)) }
+            if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Some(.Bailout(r)) }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            emit_x87_flush_top(mut em)
+            em.a.ldr(64u32, R_T0, R_ADDR, mm_slot_off(s))
+            emit_store_mem_op(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T0)
+            emit_load_x87_ptr(mut em, R_ADDR)
+            emit_mmx_enter_mode(mut em, R_ADDR)
+            .Some(.Continue)
+        }
+        .Maskmovq => .Some(lower_mmx_maskmovq(mut em, ins, done_count))
+        .Pshufw => .Some(lower_mmx_pshufw(mut em, ins, done_count))
+        .Cvtps2pi => .Some(lower_mmx_cvtps2pi(mut em, ins, false, done_count))
+        .Cvttps2pi => .Some(lower_mmx_cvtps2pi(mut em, ins, true, done_count))
+        .Cvtpd2pi => .Some(lower_mmx_cvtpd2pi(mut em, ins, false, done_count))
+        .Cvttpd2pi => .Some(lower_mmx_cvtpd2pi(mut em, ins, true, done_count))
+        .Cvtpi2ps => .Some(lower_mmx_cvtpi2fp(mut em, ins, false, done_count))
+        .Cvtpi2pd => .Some(lower_mmx_cvtpi2fp(mut em, ins, true, done_count))
+        _ => .Some(lower_mmx_shared(mut em, ins, done_count))
+    }
+}
+
+priv fn lower_mmx_maskmovq(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    let has_mem_op = ins.op_count >= 3u8 && ins.op(0u8).kind == .Mem
+    let (data_i, mask_i): (u8, u8) = if has_mem_op { (1u8, 2u8) } else { (0u8, 1u8) }
+    if ins.op_count < mask_i + 1u8 { return .Bailout(.UnsupportedOperand) }
+    let .Some(si) = mm_reg_index(ins.op(data_i)) else { return .Bailout(.UnsupportedOperand) }
+    let .Some(mi) = mm_reg_index(ins.op(mask_i)) else { return .Bailout(.UnsupportedOperand) }
+    if has_mem_op {
+        if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Bailout(r) }
+    }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    em.a.ldr(64u32, R_T1, R_ADDR, mm_slot_off(si)) // data
+    em.a.ldr(64u32, R_T2, R_ADDR, mm_slot_off(mi)) // mask
+    if has_mem_op {
+        emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_T3)
+    } else {
+        emit_load_gpr(mut em, if ins.addr_size_bits == 32u8 { .EDI } else { .RDI }, R_T3)
+    }
+    let use_tso = if has_mem_op { em_needs_store_tso(em, ins.op(0u8).mem) } else { em.opts.tso }
+    for i in 0u32..8u32 {
+        let bit = i * 8u32 + 7u32
+        let skip = em.a.tbz(R_T2, bit)
+        if i == 0u32 {
+            em.a.mov_rr(false, R_T0, R_T1)
+        } else {
+            em.a.lsr_i(true, R_T0, R_T1, i * 8u32)
+        }
+        if use_tso {
+            em.a.addsub_ri(.W64, .Add, .No, R_T4, R_T3, i, .Lsl0)
+            em.a.stlr(8u32, R_T0, R_T4)
+        } else {
+            em.a.str(8u32, R_T0, R_T3, i)
+        }
+        em.a.bind(skip)
+    }
+    emit_load_x87_ptr(mut em, R_ADDR)
+    emit_mmx_enter_mode(mut em, R_ADDR)
+    .Continue
+}
+
+priv fn lower_mmx_pshufw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(2u8).kind != .Imm { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = mm_reg_index(ins.op(0u8)) else { return .Bailout(.UnsupportedOperand) }
+    if validate_mm_or_mem(ins, 1u8) is .Some(r) { return .Bailout(r) }
+    let imm = ins.op(2u8).imm.to_u32()
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    emit_load_mm_or_mem(mut em, ins, 1u8, 64u32, R_T1)
+    em.a.fmov_gf(true, V_T0, R_T1)
+    em.a.v_ins_lane(1u32, V_T2, 0u32, V_T0, imm & 3u32)
+    em.a.v_ins_lane(1u32, V_T2, 1u32, V_T0, (imm >> 2) & 3u32)
+    em.a.v_ins_lane(1u32, V_T2, 2u32, V_T0, (imm >> 4) & 3u32)
+    em.a.v_ins_lane(1u32, V_T2, 3u32, V_T0, (imm >> 6) & 3u32)
+    emit_mmx_write_v(mut em, d, V_T2)
+    .Continue
+}
+
+priv fn lower_mmx_cvtps2pi(mut em: Emitter, ins: x86_ir.DecodedInsn, trunc: bool, done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = mm_reg_index(ins.op(0u8)) else { return .Bailout(.UnsupportedOperand) }
+    if validate_xmm_or_mem_narrow(ins, 1u8) is .Some(r) { return .Bailout(r) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    let vs = emit_load_xmm_or_mem64(mut em, ins, 1u8, V_T1)
+    emit_cvtps2dq_128(mut em, trunc, V_T2, vs)
+    emit_mmx_write_v(mut em, d, V_T2)
+    .Continue
+}
+
+priv fn lower_mmx_cvtpd2pi(mut em: Emitter, ins: x86_ir.DecodedInsn, trunc: bool, done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = mm_reg_index(ins.op(0u8)) else { return .Bailout(.UnsupportedOperand) }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) { return .Bailout(r) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    // Legacy `cvtpd2pi`/`cvttpd2pi` `m128` requires strict 16-byte alignment (`sse_ext_ops.blood:532`).
+    let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    emit_cvtpd2dq_half(mut em, trunc, false, V_T2, vs)
+    emit_mmx_write_v(mut em, d, V_T2)
+    .Continue
+}
+
+priv fn lower_mmx_cvtpi2fp(mut em: Emitter, ins: x86_ir.DecodedInsn, is_pd: bool, done_count: u32) -> LowerStep {
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .Bailout(.UnsupportedOperand) }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else { return .Bailout(.UnsupportedOperand) }
+    let from_mm = ins.op(1u8).kind == .Reg
+    if validate_mm_or_mem(ins, 1u8) is .Some(r) { return .Bailout(r) }
+    if from_mm {
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    }
+    if !is_pd {
+        emit_mxcsr_rc_guard(mut em, ins.ip, done_count)
+    }
+    if from_mm {
+        emit_x87_flush_top(mut em)
+    }
+    emit_load_mm_or_mem(mut em, ins, 1u8, 64u32, R_T0)
+    em.a.fmov_gf(true, V_T1, R_T0)
+    if is_pd {
+        em.a.v_sxtl_s(false, V_T2, V_T1)
+        em.a.v_scvtf_2d(V_T2, V_T2)
+        emit_store_xmm128(mut em, d, V_T2)
+    } else {
+        em.a.v_scvtf_4s(V_T2, V_T1)
+        emit_store_xmm_scalar_preserve(mut em, d, true, V_T2)
+    }
+    if from_mm {
+        emit_load_x87_ptr(mut em, R_ADDR)
+        emit_mmx_enter_mode(mut em, R_ADDR)
+    }
+    .Continue
+}
+
+priv fn lower_mmx_shared(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    let mn = ins.mnemonic
+    if ins.op_count < 2u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+
+    if mn == .Movd || mn == .Movq {
+        if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+        let is_64 = mn == .Movq
+        let bits: u32 = if is_64 { 64u32 } else { 32u32 }
+        if mm_reg_index(op0) is .Some(d) {
+            if op1.kind == .Reg {
+                if is_64 && op1.reg.is_mm() {
+                    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+                    em.a.ldr(64u32, R_T0, R_ADDR, mm_slot_off(op1.reg.index()))
+                } else if op1.reg.is_gpr() && op1.reg.bit_width().to_u32() == bits {
+                    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+                    emit_load_gpr(mut em, op1.reg, R_T0)
+                } else {
+                    return .Bailout(.UnsupportedOperand)
+                }
+            } else if op1.kind == .Mem {
+                if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+                emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+                emit_x87_flush_top(mut em)
+                emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
+            } else {
+                return .Bailout(.UnsupportedOperand)
+            }
+            emit_mmx_write(mut em, d, R_T0)
+            return .Continue
+        }
+        let .Some(s) = mm_reg_index(op1) else { return .Bailout(.UnsupportedOperand) }
+        if op0.kind == .Reg {
+            if !op0.reg.is_gpr() || op0.reg.bit_width().to_u32() != bits {
+                return .Bailout(.UnsupportedOperand)
+            }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            em.a.ldr(bits, R_T0, R_ADDR, mm_slot_off(s))
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            emit_mmx_enter_mode(mut em, R_ADDR)
+            return .Continue
+        }
+        if op0.kind == .Mem {
+            if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            emit_x87_flush_top(mut em)
+            em.a.ldr(bits, R_T0, R_ADDR, mm_slot_off(s))
+            emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
+            emit_load_x87_ptr(mut em, R_ADDR)
+            emit_mmx_enter_mode(mut em, R_ADDR)
+            return .Continue
+        }
+        return .Bailout(.UnsupportedOperand)
+    }
+
+    if mn == .Pmovmskb {
+        if ins.op_count != 2u8 || op0.kind != .Reg || !op0.reg.is_gpr() {
+            return .Bailout(.UnsupportedOperand)
+        }
+        let .Some(s) = mm_reg_index(op1) else { return .Bailout(.UnsupportedOperand) }
+        let db = op0.reg.bit_width().to_u32()
+        if db != 32u32 && db != 64u32 { return .Bailout(.UnsupportedWidth { bits: db }) }
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        em.a.ldr(64u32, R_T1, R_ADDR, mm_slot_off(s))
+        em.a.fmov_gf(true, V_T0, R_T1)
+        emit_pmovmskb_128(mut em, V_T0, R_T0)
+        emit_store_gpr(mut em, op0.reg, R_T0)
+        emit_load_x87_ptr(mut em, R_ADDR)
+        emit_mmx_enter_mode(mut em, R_ADDR)
+        return .Continue
+    }
+
+    if mn == .Pextrw {
+        if ins.op_count != 3u8 || op0.kind != .Reg || !op0.reg.is_gpr() || ins.op(2u8).kind != .Imm {
+            return .Bailout(.UnsupportedOperand)
+        }
+        let .Some(s) = mm_reg_index(op1) else { return .Bailout(.UnsupportedOperand) }
+        let db = op0.reg.bit_width().to_u32()
+        if db != 32u32 && db != 64u32 { return .Bailout(.UnsupportedWidth { bits: db }) }
+        let sh = (ins.op(2u8).imm.to_u32() & 3u32) * 16u32
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        em.a.ldr(64u32, R_T0, R_ADDR, mm_slot_off(s))
+        em.a.ubfx(R_T0, R_T0, sh, 16u32)
+        emit_store_gpr(mut em, op0.reg, R_T0)
+        emit_mmx_enter_mode(mut em, R_ADDR)
+        return .Continue
+    }
+
+    // All remaining shared MMX instructions write `MM[d]` in `op0`.
+    let .Some(d) = mm_reg_index(op0) else { return .Bailout(.UnsupportedOperand) }
+
+    if mn == .Pinsrw {
+        if ins.op_count != 3u8 || ins.op(2u8).kind != .Imm { return .Bailout(.UnsupportedOperand) }
+        let sh = (ins.op(2u8).imm.to_u32() & 3u32) * 16u32
+        if op1.kind == .Reg {
+            if !op1.reg.is_gpr() { return .Bailout(.UnsupportedOperand) }
+        } else if op1.kind == .Mem {
+            if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
+        } else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        emit_x87_flush_top(mut em)
+        if op1.kind == .Reg {
+            emit_load_gpr(mut em, op1.reg, R_T1)
+        } else {
+            emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T1)
+        }
+        emit_mmx_load(mut em, d, R_T0)
+        em.a.ubfm(true, R_T1, R_T1, 0u32, 15u32)
+        let clr_mask = std.u64.MAX ^ (0xFFFFu64 << sh.to_u64())
+        emit_logic_imm(mut em, true, 0u32, R_T0, R_T0, clr_mask, R_T2)
+        if sh != 0u32 {
+            em.a.lsl_i(true, R_T1, R_T1, sh)
+        }
+        em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
+        emit_mmx_write(mut em, d, R_T0)
+        return .Continue
+    }
+
+    match mn {
+        .Psllw | .Psrlw | .Psraw | .Pslld | .Psrld | .Psrad | .Psllq | .Psrlq => {
+            if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+            let (sz, ebits, kind): (u32, u64, a64_encode.VecShiftKind) = match mn {
+                .Psllw => (1u32, 16u64, .Shl)
+                .Psrlw => (1u32, 16u64, .ShrLogical)
+                .Psraw => (1u32, 16u64, .ShrArith)
+                .Pslld => (2u32, 32u64, .Shl)
+                .Psrld => (2u32, 32u64, .ShrLogical)
+                .Psrad => (2u32, 32u64, .ShrArith)
+                .Psllq => (3u32, 64u64, .Shl)
+                _ => (3u32, 64u64, .ShrLogical)
+            }
+            if op1.kind == .Imm {
+                emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+                em.a.ldr(64u32, R_T0, R_ADDR, mm_slot_off(d))
+                em.a.fmov_gf(true, V_T0, R_T0)
+                emit_pshift_imm_128(mut em, ebits.to_u32(), kind, V_T2, V_T0, (op1.imm & 0xFFu64).to_u32())
+                emit_mmx_write_v(mut em, d, V_T2)
+                return .Continue
+            }
+            if validate_mm_or_mem(ins, 1u8) is .Some(r) { return .Bailout(r) }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            emit_x87_flush_top(mut em)
+            emit_load_mm_or_mem(mut em, ins, 1u8, 64u32, R_T1)
+            emit_mmx_load(mut em, d, R_T0)
+            em.a.fmov_gf(true, V_T0, R_T0)
+            em.a.fmov_gf(true, V_T1, R_T1)
+            em.a.flush_flags_and_shift_vec(sz, ebits, kind)
+            emit_mmx_write_v(mut em, d, V_T0)
+            return .Continue
+        }
+        .Punpcklbw | .Punpcklwd | .Punpckldq => {
+            if ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+            if validate_mm_or_mem(ins, 1u8) is .Some(r) { return .Bailout(r) }
+            let sz: u32 = if mn == .Punpcklbw { 0u32 } else if mn == .Punpcklwd { 1u32 } else { 2u32 }
+            emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+            emit_x87_flush_top(mut em)
+            // MMX `punpckl*` memory operand is 32-bit (`sse_ext_ops.blood:885`).
+            emit_load_mm_or_mem(mut em, ins, 1u8, 32u32, R_T1)
+            emit_mmx_load(mut em, d, R_T0)
+            em.a.fmov_gf(true, V_T0, R_T0)
+            em.a.fmov_gf(true, V_T1, R_T1)
+            em.a.v_zip1(sz, V_T2, V_T0, V_T1)
+            emit_mmx_write_v(mut em, d, V_T2)
+            return .Continue
+        }
+        _ => {}
+    }
+
+    if mn == .Palignr {
+        if ins.op_count != 3u8 || ins.op(2u8).kind != .Imm { return .Bailout(.UnsupportedOperand) }
+    } else if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_mm_or_mem(ins, 1u8) is .Some(r) { return .Bailout(r) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    emit_load_mm_or_mem(mut em, ins, 1u8, 64u32, R_T1)
+    emit_mmx_load(mut em, d, R_T0)
+    em.a.fmov_gf(true, V_T0, R_T0)
+    em.a.fmov_gf(true, V_T1, R_T1)
+
+    match mn {
+        .Pand => em.a.v_and(V_T2, V_T0, V_T1)
+        .Pandn => em.a.v_bic(V_T2, V_T1, V_T0)
+        .Por => em.a.v_orr(V_T2, V_T0, V_T1)
+        .Pxor => em.a.v_eor(V_T2, V_T0, V_T1)
+        .Paddb => em.a.neon_3same(false, 0u32, 16u32, V_T2, V_T0, V_T1)
+        .Paddw => em.a.neon_3same(false, 1u32, 16u32, V_T2, V_T0, V_T1)
+        .Paddd => em.a.neon_3same(false, 2u32, 16u32, V_T2, V_T0, V_T1)
+        .Paddq => em.a.neon_3same(false, 3u32, 16u32, V_T2, V_T0, V_T1)
+        .Psubb => em.a.neon_3same(true, 0u32, 16u32, V_T2, V_T0, V_T1)
+        .Psubw => em.a.neon_3same(true, 1u32, 16u32, V_T2, V_T0, V_T1)
+        .Psubd => em.a.neon_3same(true, 2u32, 16u32, V_T2, V_T0, V_T1)
+        .Psubq => em.a.neon_3same(true, 3u32, 16u32, V_T2, V_T0, V_T1)
+        .Paddsb => em.a.neon_3same(false, 0u32, 1u32, V_T2, V_T0, V_T1)
+        .Paddsw => em.a.neon_3same(false, 1u32, 1u32, V_T2, V_T0, V_T1)
+        .Paddusb => em.a.neon_3same(true, 0u32, 1u32, V_T2, V_T0, V_T1)
+        .Paddusw => em.a.neon_3same(true, 1u32, 1u32, V_T2, V_T0, V_T1)
+        .Psubsb => em.a.neon_3same(false, 0u32, 5u32, V_T2, V_T0, V_T1)
+        .Psubsw => em.a.neon_3same(false, 1u32, 5u32, V_T2, V_T0, V_T1)
+        .Psubusb => em.a.neon_3same(true, 0u32, 5u32, V_T2, V_T0, V_T1)
+        .Psubusw => em.a.neon_3same(true, 1u32, 5u32, V_T2, V_T0, V_T1)
+        .Pminub => em.a.neon_3same(true, 0u32, 13u32, V_T2, V_T0, V_T1)
+        .Pmaxub => em.a.neon_3same(true, 0u32, 12u32, V_T2, V_T0, V_T1)
+        .Pminsw => em.a.neon_3same(false, 1u32, 13u32, V_T2, V_T0, V_T1)
+        .Pmaxsw => em.a.neon_3same(false, 1u32, 12u32, V_T2, V_T0, V_T1)
+        .Pavgb => em.a.neon_3same(true, 0u32, 2u32, V_T2, V_T0, V_T1)
+        .Pavgw => em.a.neon_3same(true, 1u32, 2u32, V_T2, V_T0, V_T1)
+        .Pcmpeqb => em.a.neon_3same(true, 0u32, 17u32, V_T2, V_T0, V_T1)
+        .Pcmpeqw => em.a.neon_3same(true, 1u32, 17u32, V_T2, V_T0, V_T1)
+        .Pcmpeqd => em.a.neon_3same(true, 2u32, 17u32, V_T2, V_T0, V_T1)
+        .Pcmpgtb => em.a.neon_3same(false, 0u32, 6u32, V_T2, V_T0, V_T1)
+        .Pcmpgtw => em.a.neon_3same(false, 1u32, 6u32, V_T2, V_T0, V_T1)
+        .Pcmpgtd => em.a.neon_3same(false, 2u32, 6u32, V_T2, V_T0, V_T1)
+        .Pmullw => em.a.neon_3same(false, 1u32, 19u32, V_T2, V_T0, V_T1)
+        .Pmulhw => emit_vint_ext_128(mut em, 4u8, V_T2, V_T0, V_T1)
+        .Pmulhuw => emit_vint_ext_128(mut em, 5u8, V_T2, V_T0, V_T1)
+        .Pmulhrsw => emit_vint_ext_128(mut em, 6u8, V_T2, V_T0, V_T1)
+        .Pmuludq => emit_vint_ext_128(mut em, 7u8, V_T2, V_T0, V_T1)
+        .Pmaddwd => emit_vint_ext_128(mut em, 8u8, V_T2, V_T0, V_T1)
+        .Pmaddubsw => emit_vint_ext_128(mut em, 9u8, V_T2, V_T0, V_T1)
+        .Psadbw => emit_vint_ext_128(mut em, 10u8, V_T2, V_T0, V_T1)
+        .Psignb => emit_vint_ext_128(mut em, 17u8, V_T2, V_T0, V_T1)
+        .Psignw => emit_vint_ext_128(mut em, 18u8, V_T2, V_T0, V_T1)
+        .Psignd => emit_vint_ext_128(mut em, 19u8, V_T2, V_T0, V_T1)
+        .Pabsb => em.a.v_abs(0u32, V_T2, V_T1)
+        .Pabsw => em.a.v_abs(1u32, V_T2, V_T1)
+        .Pabsd => em.a.v_abs(2u32, V_T2, V_T1)
+        .Punpckhbw | .Punpckhwd | .Punpckhdq => {
+            let sz: u32 = if mn == .Punpckhbw { 0u32 } else if mn == .Punpckhwd { 1u32 } else { 2u32 }
+            em.a.lsr_i(true, R_T0, R_T0, 32u32)
+            em.a.lsr_i(true, R_T1, R_T1, 32u32)
+            em.a.fmov_gf(true, V_T0, R_T0)
+            em.a.fmov_gf(true, V_T1, R_T1)
+            em.a.v_zip1(sz, V_T2, V_T0, V_T1)
+        }
+        .Packsswb => {
+            em.a.v_ins_d(V_T0, 1u32, R_T1)
+            em.a.v_sqxtn(false, 0u32, V_T2, V_T0)
+        }
+        .Packuswb => {
+            em.a.v_ins_d(V_T0, 1u32, R_T1)
+            em.a.v_sqxtun(false, 0u32, V_T2, V_T0)
+        }
+        .Packssdw => {
+            em.a.v_ins_d(V_T0, 1u32, R_T1)
+            em.a.v_sqxtn(false, 1u32, V_T2, V_T0)
+        }
+        .Phaddw | .Phaddd | .Phaddsw | .Phsubw | .Phsubd | .Phsubsw => {
+            em.a.v_ins_d(V_T0, 1u32, R_T1)
+            let kind: u8 = match mn {
+                .Phaddw => 11u8
+                .Phaddd => 12u8
+                .Phaddsw => 13u8
+                .Phsubw => 14u8
+                .Phsubd => 15u8
+                _ => 16u8
+            }
+            emit_vint_ext_128(mut em, kind, V_T2, V_T0, V_T0)
+        }
+        .Pshufb => {
+            em.a.v_movi_16b(V_T3, 0x87u8)
+            em.a.v_and(V_T1, V_T1, V_T3)
+            em.a.v_tbl1(V_T2, V_T0, V_T1)
+        }
+        .Palignr => {
+            let imm = (ins.op(2u8).imm & 0xFFu64).to_u32()
+            em.a.v_ins_d(V_T1, 1u32, R_T0)
+            emit_pshift_dq_128(mut em, false, V_T2, V_T1, imm)
+        }
+        _ => return .Bailout(.UnsupportedMnemonic { mnemonic: mn })
+    }
+    emit_mmx_write_v(mut em, d, V_T2)
+    .Continue
+}

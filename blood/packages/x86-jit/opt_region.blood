@@ -32,6 +32,12 @@ pub const OPT_REGION_MAX_CLONED: u64 = 12u64
 /// Maximum total x86-64 instructions in an inlinable pure leaf callee (including `ret`).
 pub const OPT_LEAF_MAX_INSNS: u64 = 8u64
 
+/// Maximum total x86-64 instructions in an inlinable stack-frame leaf callee (including `ret`).
+pub const OPT_LEAF_FRAME_MAX_INSNS: u64 = 12u64
+
+/// Iteration window size for bounded predicated-update cycle acceleration (`opt_cycles`).
+pub const OPT_CYCLE_WINDOW: u32 = 256u32
+
 priv const NO_COPY_ROOT: u8 = 0xFFu8
 priv const RSP_IDX: u8 = 4u8
 
@@ -43,6 +49,8 @@ pub struct RegionBlock {
     pub exit_live_flags: u8 = FLAG_ALL
     /// `true` when supplied as an eligible standalone leaf-call target candidate.
     pub is_leaf_callee: bool = false
+    /// `true` when this leaf callee uses a stack frame (requires real guest `push`/`pop` + mismatch check).
+    pub is_frame_leaf: bool = false
 }
 
 /// Summary of optimization events fired during one region compilation (`40 B`, `Copy`).
@@ -275,6 +283,14 @@ priv fn insn_region_candidate_ok(ins: x86_ir.DecodedInsn) -> bool {
     if check_insn_common(ins).is_some() || ins.is_lock() {
         return false
     }
+    if is_jit_x87_mnemonic(ins.mnemonic)
+        || is_mmx_only_mnemonic(ins.mnemonic)
+        || x86_interp.is_mmx_insn(ins)
+        || is_sys_helper_mnemonic(ins.mnemonic)
+        || is_supported_xop_mnemonic(ins.mnemonic)
+    {
+        return false
+    }
     match ins.mnemonic {
         .Invalid | .Int3 | .Ud2 | .Hlt | .Syscall | .Cpuid | .Rdtsc | .Rdtscp
         | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg8b | .Cmpxchg16b
@@ -386,6 +402,299 @@ pub fn is_inlinable_leaf_callee(insns: [x86_ir.DecodedInsn]) -> bool {
     true
 }
 
+/// Return `true` iff `insns` is a bounded (`1..=12` insns) leaf callee with a balanced
+/// local stack frame (`push`/`pop`, `sub`/`add rsp, imm`, `mov rbp, rsp`, bounded
+/// `[rsp+disp]`/`[rbp+disp]` `|disp| <= 256` 32/64-bit `mov` locals, and pure leaf ops),
+/// ending in bare `ret` with net `rsp_delta == 0`.
+pub fn is_inlinable_frame_leaf_callee(insns: [x86_ir.DecodedInsn]) -> bool {
+    let n = insns.len()
+    if n == 0u64 || n > OPT_LEAF_FRAME_MAX_INSNS {
+        return false
+    }
+    let exp = insns[0u64].ip
+    let rsp_delta: i64 = 0i64
+    let rbp_is_frame = false
+    for i in 0u64..n {
+        let ins = insns[i]
+        if !ins.is_valid() || ins.len == 0u8 || ins.ip != exp {
+            return false
+        }
+        let nxt = ins.next_ip()
+        if nxt <= ins.ip {
+            return false
+        }
+        exp = nxt
+        if i + 1u64 == n {
+            if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != .Ret || ins.op_count != 0u8 {
+                return false
+            }
+            return rsp_delta == 0i64
+        }
+        if check_insn_common(ins).is_some() || ins.is_lock() || ins.flow != .Next {
+            return false
+        }
+        let mn = ins.mnemonic
+        if mn == .Push && ins.op_count == 1u8 && ins.op(0u8).kind == .Reg {
+            let r = ins.op(0u8).reg
+            if !r.is_gpr() || r.bit_width() != 64u16 || gpr_is_rsp(r) || rsp_delta <= -256i64 {
+                return false
+            }
+            rsp_delta -= 8i64
+            continue
+        }
+        if mn == .Pop && ins.op_count == 1u8 && ins.op(0u8).kind == .Reg {
+            let r = ins.op(0u8).reg
+            if !r.is_gpr() || r.bit_width() != 64u16 || gpr_is_rsp(r) || rsp_delta + 8i64 > 0i64 {
+                return false
+            }
+            if r.index() == x86_cpu.GPR_RBP.to_u8() {
+                rbp_is_frame = false
+            }
+            rsp_delta += 8i64
+            continue
+        }
+        if (mn == .Sub || mn == .Add) && ins.op_count == 2u8
+            && ins.op(0u8).kind == .Reg && ins.op(0u8).reg == .RSP
+            && ins.op(1u8).kind == .Imm
+        {
+            let imm = eval_imm(ins.op(1u8), 64u32)
+            if imm == 0u64 || imm > 256u64 || (imm & 7u64) != 0u64 {
+                return false
+            }
+            let d = imm.cast_signed()
+            if mn == .Sub {
+                if rsp_delta - d < -256i64 { return false }
+                rsp_delta -= d
+            } else {
+                if rsp_delta + d > 0i64 { return false }
+                rsp_delta += d
+            }
+            continue
+        }
+        if mn == .Mov && ins.op_count == 2u8 {
+            let o0 = ins.op(0u8)
+            let o1 = ins.op(1u8)
+            if o0.kind == .Reg && o0.reg == .RBP && o1.kind == .Reg && o1.reg == .RSP {
+                rbp_is_frame = true
+                continue
+            }
+            let check_slot = (o0.kind == .Reg && o1.kind == .Mem) || (o0.kind == .Mem && o1.kind == .Reg)
+            if check_slot {
+                let (rop, mop) = if o0.kind == .Reg { (o0, o1) } else { (o1, o0) }
+                let m = mop.mem
+                let bw = rop.reg.bit_width().to_u32()
+                let base_ok = m.base == .RSP || (rbp_is_frame && m.base == .RBP)
+                if rop.reg.is_gpr() && !gpr_is_rsp(rop.reg) && (bw == 32u32 || bw == 64u32)
+                    && ins.addr_size_bits == 64u8 && m.seg != .FS && m.seg != .GS
+                    && m.index.is_none() && base_ok && m.disp >= -256i64 && m.disp <= 256i64
+                {
+                    if o0.kind == .Reg && rop.reg.index() == x86_cpu.GPR_RBP.to_u8() {
+                        rbp_is_frame = false
+                    }
+                    continue
+                }
+                return false
+            }
+        }
+        if is_pure_leaf_body_insn(ins) {
+            if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg
+                && ins.op(0u8).reg.is_gpr() && ins.op(0u8).reg.index() == x86_cpu.GPR_RBP.to_u8()
+            {
+                rbp_is_frame = false
+            }
+            continue
+        }
+        return false
+    }
+    false
+}
+
+/// Detected bounded predicated-update cycle (`48` B, `Copy`) matching Rust `region/cycles.rs`:
+/// `head`: `test cnt, imm8; je/jne tail`; `body`: `add/sub dst, imm; dec/sub cnt, 1; jne head`;
+/// `tail`: `dec/sub cnt, 1; jne head`.
+@derive(Copy, Eq, Show)
+pub struct PredCyclePlan {
+    pub counter_reg: x86_ir.Reg
+    pub counter_bits: u8
+    pub dst_reg: x86_ir.Reg
+    pub dst_bits: u8
+    pub skip_on_zero: bool
+    pub mask_imm: u32
+    pub updates_per_window: u32
+    pub window_insns: u32
+    pub step_imm: u64
+}
+
+/// Detect a bounded 256-iteration predicated-update cycle inside `reg` (`blocks.len() == 3`).
+pub fn detect_pred_cycle(reg: Region, opts: JitOptions) -> Option<PredCyclePlan> {
+    if !opts.opt_region || !opts.opt_cycles || reg.blocks.len() != 3u64 {
+        return .None
+    }
+    let h = reg.blocks[0u64].insns.view_of()
+    if h.len() != 2u64 {
+        return .None
+    }
+    let h0 = h[0u64]
+    let h1 = h[1u64]
+    let head_rip = h0.ip
+    if check_insn_common(h0).is_some() || h0.is_lock() || h0.mnemonic != .Test || h0.op_count != 2u8 {
+        return .None
+    }
+    if h0.op(0u8).kind != .Reg || !h0.op(0u8).reg.is_gpr() || h0.op(1u8).kind != .Imm {
+        return .None
+    }
+    let cnt_reg = h0.op(0u8).reg
+    let cbits = cnt_reg.bit_width().to_u32()
+    if (cbits != 32u32 && cbits != 64u32) || cnt_reg.index() == RSP_IDX {
+        return .None
+    }
+    let mask_imm = eval_imm(h0.op(1u8), cbits)
+    if mask_imm == 0u64 || mask_imm >= OPT_CYCLE_WINDOW.to_u64() {
+        return .None
+    }
+    let cc = x86_interp.jcc_cond(h1.mnemonic)
+    if (cc != .E && cc != .NE) || h1.op_count != 1u8 {
+        return .None
+    }
+    let skip_on_zero = cc == .E
+    let fall_rip = h1.next_ip()
+    let tail_rip = h1.op(0u8).imm
+    if tail_rip <= fall_rip {
+        return .None
+    }
+    let .Some(bi) = region_find_block(reg.blocks.view_of(), fall_rip) else { return .None }
+    let .Some(ti) = region_find_block(reg.blocks.view_of(), tail_rip) else { return .None }
+    if bi == 0u64 || ti == 0u64 || bi == ti {
+        return .None
+    }
+    let b = reg.blocks[bi].insns.view_of()
+    let t = reg.blocks[ti].insns.view_of()
+    if t.len() != 2u64 || b.len() < 3u64 || b.len() > 6u64 {
+        return .None
+    }
+    let .Some((t_cnt, t_bits, t_sub, _, t_step)) = parse_iv_update(t[0u64]) else { return .None }
+    if !t_sub || t_step != 1u64 || t_cnt.index() != cnt_reg.index() || t_bits.to_u32() != cbits {
+        return .None
+    }
+    if t[1u64].mnemonic != .Jne || t[1u64].op_count != 1u8 || t[1u64].op(0u8).imm != head_rip {
+        return .None
+    }
+    let bn = b.len()
+    let .Some((b_cnt, b_bits, b_sub, _, b_step)) = parse_iv_update(b[bn - 2u64]) else { return .None }
+    if !b_sub || b_step != 1u64 || b_cnt.index() != cnt_reg.index() || b_bits.to_u32() != cbits {
+        return .None
+    }
+    if b[bn - 1u64].mnemonic != .Jne || b[bn - 1u64].op_count != 1u8 || b[bn - 1u64].op(0u8).imm != head_rip {
+        return .None
+    }
+    let dst_reg: x86_ir.Reg = .None
+    let dbits: u32 = 0u32
+    let step_imm: u64 = 0u64
+    for i in 0u64..(bn - 2u64) {
+        let ins = b[i]
+        if check_insn_common(ins).is_some() || ins.is_lock()
+            || (ins.mnemonic != .Add && ins.mnemonic != .Sub)
+            || ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Imm
+        {
+            return .None
+        }
+        let r = ins.op(0u8).reg
+        let bw = r.bit_width().to_u32()
+        if !r.is_gpr() || (bw != 32u32 && bw != 64u32) || r.index() == RSP_IDX || r.index() == cnt_reg.index() {
+            return .None
+        }
+        if i == 0u64 {
+            dst_reg = r
+            dbits = bw
+        } else if r.index() != dst_reg.index() || bw != dbits {
+            return .None
+        }
+        let imm = eval_imm(ins.op(1u8), bw)
+        if ins.mnemonic == .Add {
+            step_imm = std.u64.wrapping_add(step_imm, imm)
+        } else {
+            step_imm = std.u64.wrapping_sub(step_imm, imm)
+        }
+    }
+    if dbits == 32u32 {
+        step_imm = step_imm & 0xFFFF_FFFFu64
+    }
+    let pop: u32 = 0u32
+    let mv = mask_imm
+    while mv != 0u64 {
+        pop += (mv & 1u64).to_u32()
+        mv = mv >> 1u32
+    }
+    let zeros = OPT_CYCLE_WINDOW >> pop
+    let updates = if skip_on_zero { OPT_CYCLE_WINDOW - zeros } else { zeros }
+    let window_insns = updates * (2u32 + bn.to_u32()) + (OPT_CYCLE_WINDOW - updates) * (2u32 + 2u32)
+    .Some(PredCyclePlan {
+        counter_reg: cnt_reg
+        counter_bits: cbits.to_u8()
+        dst_reg
+        dst_bits: dbits.to_u8()
+        skip_on_zero
+        mask_imm: mask_imm.to_u32()
+        updates_per_window: updates
+        window_insns
+        step_imm
+    })
+}
+
+/// Emit O(1) 256-iteration window skipping prefix before `head` when `cnt > 256` and budget allows.
+priv fn emit_pred_cycle_prefix(mut em: Emitter, plan: PredCyclePlan, max_path: u32) {
+    let is_c64 = plan.counter_bits == 64u8
+    let crw: a64_encode.RegWidth = if is_c64 { .W64 } else { .W32 }
+    let is_d64 = plan.dst_bits == 64u8
+    let drw: a64_encode.RegWidth = if is_d64 { .W64 } else { .W32 }
+    emit_load_gpr(mut em, plan.counter_reg, R_T3)
+    em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, R_T3, OPT_CYCLE_WINDOW, .Lsl0)
+    let skip_cnt = em.a.bcond(a64_encode.LS)
+    if em.opts.pin_regs && em.budget_debited_at_entry {
+        em.a.asr_i(true, R_T0, PINNED_BUDGET_REG, 3u32)
+    } else if em.opts.pin_regs {
+        em.a.asr_i(true, R_T0, PINNED_BUDGET_REG, 3u32)
+        em.a.addsub_ri(.W64, .Sub, .No, R_T0, R_T0, max_path, .Lsl0)
+    } else {
+        em.a.addsub_ri(.W64, .Sub, .No, R_T0, R_BUDGET, max_path, .Lsl0)
+    }
+    em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, R_T0, plan.window_insns, .Lsl0)
+    let skip_bud = em.a.bcond(a64_encode.LT)
+    em.a.mov_imm(true, R_TMP, plan.window_insns.to_u64())
+    em.a.udiv(true, R_T0, R_T0, R_TMP) // max windows
+    em.a.addsub_ri(.W64, .Sub, .No, R_T1, R_T3, 1u32, .Lsl0)
+    em.a.lsr_i(true, R_T1, R_T1, 8u32) // (cnt - 1) / 256
+    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T1, R_T0, 0u32)
+    em.a.csel(true, R_T2, R_T1, R_T0, a64_encode.LO) // w = min
+    let skip_z = em.a.cbz(true, R_T2)
+
+    em.a.lsl_i(true, R_TMP, R_T2, 8u32)
+    em.a.addsub_rr(crw, .Sub, .No, R_T3, R_T3, R_TMP, 0u32)
+    emit_store_gpr(mut em, plan.counter_reg, R_T3)
+
+    let delta_per_win = std.u64.wrapping_mul(plan.updates_per_window.to_u64(), plan.step_imm)
+    if delta_per_win != 0u64 {
+        emit_load_gpr(mut em, plan.dst_reg, R_T4)
+        em.a.mov_imm(is_d64, R_TMP, delta_per_win)
+        em.a.mul(is_d64, R_TMP, R_T2, R_TMP)
+        em.a.addsub_rr(drw, .Add, .No, R_T4, R_T4, R_TMP, 0u32)
+        emit_store_gpr(mut em, plan.dst_reg, R_T4)
+    }
+
+    if em.opts.pin_regs {
+        em.a.mov_imm(true, R_TMP, plan.window_insns.to_u64() * 8u64)
+        em.a.mul(true, R_TMP, R_T2, R_TMP)
+        em.a.addsub_rr(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, R_TMP, 0u32)
+    } else {
+        em.a.mov_imm(true, R_TMP, plan.window_insns.to_u64())
+        em.a.mul(true, R_TMP, R_T2, R_TMP)
+        em.a.addsub_rr(.W64, .Sub, .No, R_BUDGET, R_BUDGET, R_TMP, 0u32)
+    }
+    em.a.bind(skip_cnt)
+    em.a.bind(skip_bud)
+    em.a.bind(skip_z)
+}
+
 priv fn find_candidate_idx(candidates: [RegionBlock], rip: u64) -> Option<u64> {
     for i in 0u64..candidates.len() {
         if candidates[i].entry_rip == rip && !candidates[i].insns.is_empty() {
@@ -444,6 +753,29 @@ pub fn build_forward_region(
     pdata_end: u64,
     skip_vas: [u64],
     exit_live_flags: u8,
+) -> Region {
+    build_forward_region_impl(entry_insns, candidates, pdata_end, skip_vas, exit_live_flags, false)
+}
+
+/// Like `build_forward_region`, additionally admitting bounded stack-frame leaf callees
+/// (`<= 12` insns, `is_inlinable_frame_leaf_callee`) for opt-in `JitOptions.opt_frame_leaf`.
+pub fn build_forward_region_with_frame_leaves(
+    entry_insns: [x86_ir.DecodedInsn],
+    candidates: [RegionBlock],
+    pdata_end: u64,
+    skip_vas: [u64],
+    exit_live_flags: u8,
+) -> Region {
+    build_forward_region_impl(entry_insns, candidates, pdata_end, skip_vas, exit_live_flags, true)
+}
+
+priv fn build_forward_region_impl(
+    entry_insns: [x86_ir.DecodedInsn],
+    candidates: [RegionBlock],
+    pdata_end: u64,
+    skip_vas: [u64],
+    exit_live_flags: u8,
+    allow_frame_leaves: bool,
 ) -> Region {
     let exit_mask = exit_live_flags & F_ALL
     if entry_insns.is_empty() {
@@ -518,12 +850,19 @@ pub fn build_forward_region(
                     if !region_has_rip(leaf_callees.view_of(), target) {
                         if find_candidate_idx(candidates, target) is .Some(ci) {
                             let c_view = candidates[ci].insns.view_of()
-                            let c_n = find_single_block_len(c_view, OPT_LEAF_MAX_INSNS.to_u32())
+                            let max_leaf = if allow_frame_leaves { OPT_LEAF_FRAME_MAX_INSNS } else { OPT_LEAF_MAX_INSNS }
+                            let c_n = find_single_block_len(c_view, max_leaf.to_u32())
                             let c_slice = c_view[0u64..c_n]
-                            if c_n >= 1u64
+                            let is_pure_leaf = c_n >= 1u64
                                 && c_n <= OPT_LEAF_MAX_INSNS
-                                && c_view[0u64].ip == target
                                 && is_inlinable_leaf_callee(c_slice)
+                            let is_frame = !is_pure_leaf
+                                && allow_frame_leaves
+                                && c_n >= 1u64
+                                && c_n <= OPT_LEAF_FRAME_MAX_INSNS
+                                && is_inlinable_frame_leaf_callee(c_slice)
+                            if (is_pure_leaf || is_frame)
+                                && c_view[0u64].ip == target
                                 && c_n <= std.u64.saturating_sub(OPT_REGION_MAX_INSNS, total_insns)
                                 && c_n <= std.u64.saturating_sub(OPT_REGION_MAX_CLONED, cloned_insns)
                             {
@@ -538,6 +877,7 @@ pub fn build_forward_region(
                                         insns: clone_insn_slice(c_slice, c_n)
                                         exit_live_flags: F_ALL
                                         is_leaf_callee: true
+                                        is_frame_leaf: is_frame
                                     })
                                     total_insns += c_n
                                     cloned_insns += c_n
@@ -2051,18 +2391,22 @@ priv fn region_uses_xmm(reg: Region) -> bool {
             if ins.mnemonic == .Vzeroupper {
                 continue
             }
-            if ins.mnemonic == .Vzeroall {
+            if ins.mnemonic == .Vzeroall || x86_interp.is_xstate_mnemonic(ins.mnemonic) {
                 return true
             }
             for oi in 0u8..ins.op_count {
                 let op = ins.op(oi)
                 if op.kind == .Reg
-                    && (x86_interp.xmm16_index(op.reg).is_some() || ymm16_index(op.reg).is_some())
+                    && (x86_interp.xmm16_index(op.reg).is_some()
+                        || ymm16_index(op.reg).is_some()
+                        || (op.reg.is_zmm() && op.reg.index() < 16u8))
                 {
                     return true
                 }
                 if op.kind == .Mem
-                    && (x86_interp.xmm16_index(op.mem.index).is_some() || ymm16_index(op.mem.index).is_some())
+                    && (x86_interp.xmm16_index(op.mem.index).is_some()
+                        || ymm16_index(op.mem.index).is_some()
+                        || (op.mem.index.is_zmm() && op.mem.index.index() < 16u8))
                 {
                     return true
                 }
@@ -2109,6 +2453,13 @@ priv struct PendingJump {
     target_blk: u64
 }
 
+@derive(Copy)
+priv struct FrameLeafMismatch {
+    br_pos: u64
+    flags: FlagState
+    delta: i64
+}
+
 priv fn emit_budget_adjust(mut em: Emitter, delta_insns: i64) {
     if delta_insns == 0i64 {
         return
@@ -2150,6 +2501,7 @@ priv fn emit_region_goto(
     mut pending: Vec<PendingJump>,
 ) {
     if dst_blk is .Some(db) {
+        emit_x87_flush_top(mut em)
         flush_and_clobber_nzcv(mut em, flush_mask)
         emit_budget_adjust(mut em, budget_delta)
         if next_emit_blk != .Some(db) {
@@ -2328,6 +2680,39 @@ priv fn compile_single_block_opt_with_trace(
                 }
             }
 
+            // Fuse adjacent 64-bit stack `[rsp+disp]` loads/stores into `ldp`/`stp`
+            // when pinned and `!tso || !stack_tso`.
+            if !skip_cmp
+                && opts.pin_regs
+                && (!opts.tso || !opts.stack_tso)
+                && i + 1u64 < slice_len
+                && count + 1u32 < opts.max_insns
+                && (count == 0u32 || ins.ip == expected_rip)
+            {
+                let ins2 = cur_slice[i + 1u64]
+                let ilen2 = ins2.len.to_u32()
+                if ilen <= std.u32.MAX - ilen2
+                    && guest_bytes <= std.u32.MAX - (ilen + ilen2)
+                    && ins.next_ip() == ins2.ip
+                    && ins2.next_ip() > ins2.ip
+                {
+                    let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+                    let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
+                    if try_lower_paired_stack_mov(mut em, ins, ins2, mut facts, mut stats) {
+                        if trace.enabled {
+                            pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
+                            trace.last_insn_rip = ins2.ip
+                            trace.last_insn_idx = count + 1u32
+                        }
+                        guest_bytes += ilen + ilen2
+                        count += 2u32
+                        expected_rip = ins2.next_ip()
+                        i += 2u64
+                        continue
+                    }
+                }
+            }
+
             let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
             let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
             let gb_before = if trace.enabled { em.guarded_call_bails.len() } else { 0u64 }
@@ -2431,6 +2816,16 @@ priv fn compile_single_block_opt_entry_with_trace(
     let single_len = find_single_block_len(insns, opts.max_insns)
     if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
         let single_slice = insns[0u64..single_len]
+        if detect_atomic_batch_loop(single_slice, opts) is .Some(aplan) {
+            if move compile_atomic_batch_loop_with_trace(single_slice, aplan, opts, exit_live_flags, stub_opts, mut trace) is .Some(cr) {
+                return .Compiled(move cr.stub_block)
+            }
+        }
+        if detect_arith_series_loop(single_slice, opts) is .Some(splan) {
+            if move compile_arith_series_loop_with_trace(single_slice, splan, opts, exit_live_flags, stub_opts, mut trace) is .Some(cr) {
+                return .Compiled(move cr.stub_block)
+            }
+        }
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
             if move compile_counted_loop_with_trace(single_slice, plan, opts, exit_live_flags, stub_opts, mut trace) is .Some(cr) {
                 return .Compiled(move cr.stub_block)
@@ -2499,8 +2894,12 @@ priv fn try_compile_multi_block_region_with_trace(
         }
     }
     for li in 0u64..l_view.len() {
-        let llen = l_view[li].insns.len()
-        if llen == 0u64 || llen > OPT_LEAF_MAX_INSNS || !is_inlinable_leaf_callee(l_view[li].insns.view_of()) {
+        let lv = l_view[li].insns.view_of()
+        let llen = lv.len()
+        let ok_pure = llen > 0u64 && llen <= OPT_LEAF_MAX_INSNS && is_inlinable_leaf_callee(lv)
+        let ok_frame = opts.opt_frame_leaf && l_view[li].is_frame_leaf
+            && llen > 0u64 && llen <= OPT_LEAF_FRAME_MAX_INSNS && is_inlinable_frame_leaf_callee(lv)
+        if !ok_pure && !ok_frame {
             return .None
         }
     }
@@ -2677,7 +3076,14 @@ priv fn try_compile_multi_block_region_with_trace(
     blk_has_facts[0u64] = true
 
     let pending: Vec<PendingJump> = []
+    let leaf_mismatches: Vec<FrameLeafMismatch> = []
     let stats = RegionStats {}
+    if opts.opt_cycles {
+        if detect_pred_cycle(reg, opts) is .Some(cplan) {
+            emit_pred_cycle_prefix(mut em, cplan, max_path)
+            stats.loops_unrolled += 1u32
+        }
+    }
     let entry_guest_bytes = insns_byte_span(b_view[0u64].insns.view_of(), b_view[0u64].insns.len())
     if entry_guest_bytes > std.u32.MAX.to_u64() {
         return .None
@@ -2742,6 +3148,9 @@ priv fn try_compile_multi_block_region_with_trace(
         em.mxcsr_checked = blk_mxcsr[bi]
         em.mxcsr_no_daz_checked = blk_nodaz[bi]
         em.ymm_clean_mask = blk_ymm[bi]
+        em.zmm_clean_mask = 0u16
+        em.zmm_guard_checked = false
+        em.zmm_seen_evex = false
 
         let term = terms[bi]
         let has_explicit_term = match term {
@@ -3159,9 +3568,15 @@ priv fn try_compile_multi_block_region_with_trace(
             .Call { ret_rip, .. } => {
                 let li = inline_leaf[bi]
                 if li != std.u64.MAX {
-                    // Inline pure non-faulting leaf callee without pushing/popping `[RSP]`.
+                    let is_frame = l_view[li].is_frame_leaf
                     facts.rsp_alias_mask = 0u16
                     em.rsp_alias_mask = 0u16
+                    if is_frame {
+                        // Frame leaf keeps the real guest `push ret_rip` and checks popped return address.
+                        flush_and_clobber_nzcv(mut em, F_ALL)
+                        emit_push_return_rip_reg(mut em, ret_rip, R_T2)
+                        facts = opt_facts_top()
+                    }
                     let dr_opt: Option<u64> = match region_find_block(b_view, ret_rip) {
                         .Some(d) if d > bi => .Some(d)
                         _ => .None
@@ -3169,17 +3584,22 @@ priv fn try_compile_multi_block_region_with_trace(
                     let ret_live = if dr_opt is .Some(d) { blk_live_in[d] } else { ext_live }
                     let leaf_insns = l_view[li].insns.view_of()
                     let leaf_body_n = leaf_insns.len() - 1u64
-                    let leaf_live = compute_leaf_body_liveness(leaf_insns, opts, ret_live)
+                    let leaf_live = compute_leaf_body_liveness(leaf_insns, opts, if is_frame { F_ALL } else { ret_live })
                     for lj in 0u64..leaf_body_n {
                         let lins = leaf_insns[lj]
                         let l_start = if trace.enabled { em.a.pos() } else { 0u64 }
                         let l_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
+                        let l_done_cur = if is_frame {
+                            bail_done_for(em, max_path, rem_max[bi], k_len.to_u32() + lj.to_u32())
+                        } else {
+                            0u32
+                        }
                         let step = opt_emit_non_term(
                             mut em,
                             lins,
                             leaf_live[lj + 1u64],
                             false,
-                            0u32,
+                            l_done_cur,
                             lins.ip,
                             mut facts,
                             mut stats,
@@ -3191,6 +3611,17 @@ priv fn try_compile_multi_block_region_with_trace(
                             let l_done = bail_done_for(em, max_path, rem_max[bi], k_len.to_u32() + lj.to_u32())
                             pc_trace_push(mut trace, l_start, em.a.pos(), lins.ip, l_done, l_fs)
                         }
+                    }
+                    if is_frame {
+                        emit_ret_pop(mut em, 0u64)
+                        em.a.mov_imm(true, R_T2, ret_rip)
+                        em.a.logic_rr(true, 2u32, R_T2, R_T0, R_T2, 0u32, 0u32)
+                        let mm_br = em.a.cbnz(true, R_T2)
+                        leaf_mismatches.push(FrameLeafMismatch {
+                            br_pos: mm_br
+                            flags: em.flags
+                            delta: edge_budget_delta(em, rem_max[bi], eff_k[bi], 0u32)
+                        })
                     }
                     stats.leaves_inlined += 1u32
                     stats.insns_cloned += leaf_insns.len().to_u32()
@@ -3285,6 +3716,19 @@ priv fn try_compile_multi_block_region_with_trace(
         em.a.patch(pj.br_pos, blk_pos[pj.target_blk])
     }
 
+    // 6b. Cold frame-leaf return-address mismatch exits (dispatch to actual popped `R_T0`).
+    for mm in leaf_mismatches {
+        em.a.bind(mm.br_pos)
+        em.flags = mm.flags
+        flush_and_clobber_nzcv(mut em, F_ALL)
+        emit_budget_adjust(mut em, mm.delta)
+        if em.stub_opts.mode != .None {
+            emit_stub_exit(mut em, .LookupRet, .Ret)
+        } else {
+            emit_dynamic_exit(mut em, .Ret)
+        }
+    }
+
     emit_epilogue_and_patch(mut em, max_path)
     if em.a.overflow() {
         return .None
@@ -3334,6 +3778,16 @@ priv fn compile_region_outcome_with_trace(
     let single_len = find_single_block_len(entry, opts.max_insns)
     if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
         let single_slice = entry[0u64..single_len]
+        if detect_atomic_batch_loop(single_slice, opts) is .Some(aplan) {
+            if move compile_atomic_batch_loop_with_trace(single_slice, aplan, opts, reg.exit_live_flags, eff_stub, mut trace) is .Some(cr) {
+                return .Compiled(move cr)
+            }
+        }
+        if detect_arith_series_loop(single_slice, opts) is .Some(splan) {
+            if move compile_arith_series_loop_with_trace(single_slice, splan, opts, reg.exit_live_flags, eff_stub, mut trace) is .Some(cr) {
+                return .Compiled(move cr)
+            }
+        }
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
             if move compile_counted_loop_with_trace(single_slice, plan, opts, reg.exit_live_flags, eff_stub, mut trace) is .Some(cr) {
                 return .Compiled(move cr)
@@ -3506,4 +3960,228 @@ pub fn compile_region(
         .Compiled(blk) => blk
         .Bailout { at_rip, reason } => fail .Bailout { at_rip, reason }
     }
+}
+
+/// Match `mov r64, [rsp+disp]` (is_load = true) or `mov [rsp+disp], r64` (is_load = false).
+priv fn parse_rsp_mov64(ins: x86_ir.DecodedInsn) -> Option<(bool, x86_ir.Reg, i64)> {
+    if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != .Mov
+        || ins.op_count != 2u8 || ins.addr_size_bits != 64u8
+    {
+        return .None
+    }
+    let o0 = ins.op(0u8)
+    let o1 = ins.op(1u8)
+    let (is_load, rop, mop) = if o0.kind == .Reg && o1.kind == .Mem {
+        (true, o0, o1)
+    } else if o0.kind == .Mem && o1.kind == .Reg {
+        (false, o1, o0)
+    } else {
+        return .None
+    }
+    if !rop.reg.is_gpr() || rop.reg.bit_width() != 64u16 {
+        return .None
+    }
+    let m = mop.mem
+    if m.base != .RSP || !m.index.is_none() || m.seg == .FS || m.seg == .GS {
+        return .None
+    }
+    if (m.disp & 7i64) != 0i64 || m.disp < -512i64 || m.disp > 512i64 {
+        return .None
+    }
+    .Some((is_load, rop.reg, m.disp))
+}
+
+/// Pair two adjacent 64-bit `[rsp+disp]` `mov` loads or stores into a single ARM64 `ldp`/`stp`
+/// (pinned mode with `!tso || !stack_tso`). Preserves `NZCV`.
+priv fn try_lower_paired_stack_mov(
+    mut em: Emitter,
+    ins0: x86_ir.DecodedInsn,
+    ins1: x86_ir.DecodedInsn,
+    mut facts: OptFacts,
+    mut stats: RegionStats,
+) -> bool {
+    let .Some((ld0, r0, d0)) = parse_rsp_mov64(ins0) else { return false }
+    let .Some((ld1, r1, d1)) = parse_rsp_mov64(ins1) else { return false }
+    if ld0 != ld1 {
+        return false
+    }
+    let (lo_r, hi_r, base_d) = if d1 == d0 + 8i64 {
+        (r0, r1, d0)
+    } else if d0 == d1 + 8i64 {
+        (r1, r0, d1)
+    } else {
+        return false
+    }
+    if base_d < -512i64 || base_d > 504i64 {
+        return false
+    }
+    if ld0 && (r0.index() == RSP_IDX || r0.index() == r1.index()) {
+        return false
+    }
+    let rsp_hr = hg(RSP_IDX)
+    if ld0 {
+        emit_ldp_gpr_pair(mut em, hg(lo_r.index()), hg(hi_r.index()), rsp_hr, base_d.to_i32())
+        emit_store_last_bits_if_tracked(mut em, lo_r.index(), 64u16, false)
+        emit_store_last_bits_if_tracked(mut em, hi_r.index(), 64u16, false)
+    } else {
+        emit_stp_gpr_pair(mut em, hg(lo_r.index()), hg(hi_r.index()), rsp_hr, base_d.to_i32())
+    }
+    facts_update(mut facts, ins0)
+    facts_update(mut facts, ins1)
+    stats.redundant_elided += 1u32
+    true
+}
+
+priv fn rd_le_u64_slice(bytes: [u8], off: u64, nbytes: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..nbytes {
+        v |= bytes[off + i].to_u64() << (i * 8u64).to_u32()
+    }
+    v
+}
+
+/// Additive block compiler that folds RIP-relative `mov r32/r64, [rip+disp]` loads
+/// strictly inside `[opts.ro_base, opts.ro_end)` using immutable ARM64 `ldr_lit`
+/// tail-pool entries (64-bit) or `mov_imm` (32-bit / small 64-bit) backed by `ro_bytes`.
+/// Delegates directly to `compile_block_outcome_with_live_out` when `ro_bytes` is empty
+/// or does not cover `[opts.ro_base, opts.ro_end)`.
+pub fn compile_block_outcome_with_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    ro_bytes: [u8],
+) -> CompileOutcome fails { JitError } {
+    if opts.ro_base >= opts.ro_end || ro_bytes.len() != opts.ro_end - opts.ro_base {
+        return compile_block_outcome_with_live_out(insns, opts, exit_live_flags)?
+    }
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 {
+        fail .InvalidOptions
+    }
+    if insns.is_empty() {
+        fail .EmptyBlock
+    }
+    // Check if any instruction in the block is a foldable RO RIP-relative `mov`.
+    let has_ro_mov = for ins in insns {
+        if ins.mnemonic == .Mov && ins.op_count == 2u8
+            && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem
+            && ins.op(0u8).reg.is_gpr()
+        {
+            let bw = ins.op(0u8).reg.bit_width().to_u32()
+            if (bw == 32u32 || bw == 64u32)
+                && is_ro_rip_mem(opts, ins.op(1u8).mem, ins.addr_size_bits, ins.next_ip(), (bw / 8u32).to_u64())
+            {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !has_ro_mov {
+        return compile_block_outcome_with_live_out(insns, opts, exit_live_flags)?
+    }
+    let exit_mask = exit_live_flags & F_ALL
+    let entry_rip = insns[0u64].ip
+    let live = compute_block_liveness(insns, opts, exit_mask)
+    let em = emitter_new(entry_rip, opts)
+    if opts.pin_regs {
+        let (uses_xmm, has_backedge) = prescan_pinned_block(insns, opts.max_insns)
+        emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
+    } else {
+        emit_prologue(mut em)
+    }
+    let count: u32 = 0u32
+    let guest_bytes: u32 = 0u32
+    let expected_rip = entry_rip
+    let terminated = false
+    let exit_reason: BlockExitReason = .Fallthrough
+    let next_rip = entry_rip
+    let branch_target: u64 = 0u64
+    let i: u64 = 0u64
+    while i < insns.len() && count < opts.max_insns {
+        let ins = insns[i]
+        let ilen = ins.len.to_u32()
+        if guest_bytes > std.u32.MAX - ilen {
+            break
+        }
+        let folded = false
+        if (count == 0u32 || ins.ip == expected_rip)
+            && check_insn_common(ins).is_none() && !ins.is_lock()
+            && ins.mnemonic == .Mov && ins.op_count == 2u8
+            && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem
+            && ins.op(0u8).reg.is_gpr()
+        {
+            let dst = ins.op(0u8).reg
+            let bw = dst.bit_width().to_u32()
+            let nb = (bw / 8u32).to_u64()
+            let m = ins.op(1u8).mem
+            if (bw == 32u32 || bw == 64u32) && is_ro_rip_mem(opts, m, ins.addr_size_bits, ins.next_ip(), nb) {
+                let va = if m.base == .EIP || ins.addr_size_bits == 32u8 {
+                    std.u64.wrapping_add(ins.next_ip(), m.disp.cast_unsigned()) & 0xFFFF_FFFFu64
+                } else {
+                    std.u64.wrapping_add(ins.next_ip(), m.disp.cast_unsigned())
+                }
+                let val = rd_le_u64_slice(ro_bytes, va - opts.ro_base, nb)
+                let target_r = if opts.pin_regs { hg(dst.index()) } else { R_T0 }
+                if bw == 64u32 && mov_imm_words(val, true) >= 3u32 {
+                    emit_ldr_lit_u64(mut em, target_r, val)
+                } else {
+                    em.a.mov_imm(bw == 64u32, target_r, val)
+                }
+                if opts.pin_regs {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), 64u16, false)
+                } else {
+                    emit_store_gpr(mut em, dst, target_r)
+                }
+                folded = true
+            }
+        }
+        if folded {
+            count += 1u32
+            guest_bytes += ilen
+            let nxt = ins.next_ip()
+            expected_rip = nxt
+            if nxt <= ins.ip { break }
+            i += 1u64
+            continue
+        }
+        em.cur_live_out = live[i + 1u64]
+        match lower_one_insn(mut em, ins, count, expected_rip) {
+            .Continue => {
+                count += 1u32
+                guest_bytes += ilen
+                let nxt = ins.next_ip()
+                expected_rip = nxt
+                if nxt <= ins.ip { break }
+            }
+            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                count += 1u32
+                guest_bytes += ilen
+                terminated = true
+                exit_reason = er
+                next_rip = nr
+                branch_target = bt
+                break
+            }
+            .Bailout(reason) => {
+                if count == 0u32 {
+                    return .Bailout { at_rip: ins.ip, reason }
+                }
+                break
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u32 {
+        return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
+    }
+    if !terminated {
+        let final_live = if i < insns.len() { F_ALL } else { live[count.to_u64()] }
+        flush_flags(mut em, exit_mask | final_live)
+        emit_sub_budget(mut em, count)
+        emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
+        next_rip = expected_rip
+    }
+    emit_epilogue_and_patch(mut em, count)
+    let meta = em.finish_block(guest_bytes, count, exit_reason, next_rip, branch_target)?
+    .Compiled(move meta.block)
 }

@@ -306,7 +306,7 @@ priv fn lower_vex_pshift(
         emit_pshift_imm_128(mut em, ebits.to_u32(), kind, lo_out, va, imm)
         emit_store_xmm128(mut em, d, lo_out)
         if is_256 {
-            em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+            emit_read_ymm_hi(mut em, s1, V_T0)
             emit_pshift_imm_128(mut em, ebits.to_u32(), kind, V_T2, V_T0, imm)
             emit_store_ymm_hi_sync(mut em, d, V_T2)
         } else {
@@ -330,7 +330,7 @@ priv fn lower_vex_pshift(
     em.a.flush_flags_and_shift_vec(size, ebits, kind)
     emit_store_xmm128(mut em, d, V_T0)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         em.a.flush_flags_and_shift_vec(size, ebits, kind)
         emit_store_ymm_hi_sync(mut em, d, V_T0)
     } else {
@@ -356,7 +356,7 @@ priv fn lower_vex_pshift_dq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_left: b
     emit_pshift_dq_128(mut em, is_left, lo_out, va, imm)
     emit_store_xmm128(mut em, d, lo_out)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         emit_pshift_dq_128(mut em, is_left, V_T2, V_T0, imm)
         emit_store_ymm_hi_sync(mut em, d, V_T2)
     } else {
@@ -532,7 +532,7 @@ priv fn lower_vex_vint_ext(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -
     emit_vint_ext_128(mut em, kind, V_T2, va, vb)
     emit_store_xmm128(mut em, d, V_T2)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         emit_vint_ext_128(mut em, kind, V_T2, V_T0, V_T4)
         emit_store_ymm_hi_sync(mut em, d, V_T2)
     } else {
@@ -596,7 +596,7 @@ priv fn lower_vex_mpsadbw(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep
     emit_mpsadbw_128(mut em, V_T5, va, vb, imm & 0x07u8)
     emit_store_xmm128(mut em, d, V_T5)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         emit_mpsadbw_128(mut em, V_T5, V_T0, V_T4, (imm >> 3) & 0x07u8)
         emit_store_ymm_hi_sync(mut em, d, V_T5)
     } else {
@@ -691,8 +691,8 @@ priv fn lower_vpdp(mut em: Emitter, ins: x86_ir.DecodedInsn, sub: u8) -> LowerSt
     emit_vnni_128(mut em, sub, V_T6, vacc, va, vb)
     emit_store_xmm128(mut em, d, V_T6)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
-        em.a.ldr_v(128u32, V_T5, em.cpu_reg(), ymm_off(d))
+        emit_read_ymm_hi(mut em, s1, V_T0)
+        emit_read_ymm_hi(mut em, d, V_T5)
         emit_vnni_128(mut em, sub, V_T6, V_T5, V_T0, V_T7)
         emit_store_ymm_hi_sync(mut em, d, V_T6)
     } else {
@@ -830,7 +830,7 @@ priv fn lower_vex_cmp_packed(
     emit_vcmp_pred_128(mut em, is_f64, pred, va, vb)
     emit_store_xmm128(mut em, d, V_T2)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         emit_vcmp_pred_128(mut em, is_f64, pred, V_T0, V_T4)
         emit_store_ymm_hi_sync(mut em, d, V_T2)
     } else {
@@ -937,11 +937,11 @@ priv fn lower_vex_fp_ext(
     emit_fp_ext_128(mut em, kind, is_f64, va, vb)
     emit_store_xmm128(mut em, d, V_T2)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         if is_mem {
             emit_restore_v128_from_gpr(mut em, V_T1, R_T4, R_T5)
         } else {
-            em.a.ldr_v(128u32, V_T1, em.cpu_reg(), ymm_off(s2))
+            emit_read_ymm_hi(mut em, s2, V_T1)
         }
         emit_fp_ext_128(mut em, kind, is_f64, V_T0, V_T1)
         emit_store_ymm_hi_sync(mut em, d, V_T2)
@@ -1041,11 +1041,11 @@ priv fn lower_vex_vdpps(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u3
     emit_dpps_128(mut em, va, vb, imm)
     emit_store_xmm128(mut em, d, V_T2)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         if is_mem {
             emit_restore_v128_from_gpr(mut em, V_T1, R_T4, R_T5)
         } else {
-            em.a.ldr_v(128u32, V_T1, em.cpu_reg(), ymm_off(s2))
+            emit_read_ymm_hi(mut em, s2, V_T1)
         }
         emit_dpps_128(mut em, V_T0, V_T1, imm)
         emit_store_ymm_hi_sync(mut em, d, V_T2)
@@ -1069,7 +1069,7 @@ priv fn lower_vtestp(mut em: Emitter, ins: x86_ir.DecodedInsn, is_f64: bool) -> 
     em.a.v_and(V_T2, V_T5, V_T6)
     em.a.v_bic(V_T3, V_T6, V_T5)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         em.a.v_and(V_T0, V_T0, V_T7)
         em.a.v_and(V_T4, V_T4, V_T7)
         em.a.v_and(V_T5, V_T0, V_T4)
@@ -1168,7 +1168,7 @@ priv fn lower_vpermil(mut em: Emitter, ins: x86_ir.DecodedInsn, is_f64: bool) ->
     emit_vpermil_var_128(mut em, is_f64, V_T5, va, vc)
     emit_store_xmm128(mut em, d, V_T5)
     if is_256 {
-        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_read_ymm_hi(mut em, s1, V_T0)
         emit_vpermil_var_128(mut em, is_f64, V_T5, V_T0, V_T4)
         emit_store_ymm_hi_sync(mut em, d, V_T5)
     } else {
@@ -1283,7 +1283,7 @@ priv fn lower_vex_rcp_rsqrt_packed(
         if is_mem {
             emit_restore_v128_from_gpr(mut em, V_T1, R_T4, R_T5)
         } else {
-            em.a.ldr_v(128u32, V_T1, em.cpu_reg(), ymm_off(s))
+            emit_read_ymm_hi(mut em, s, V_T1)
         }
         emit_rcp_rsqrt_128(mut em, is_rsqrt)
         emit_store_ymm_hi_sync(mut em, d, V_T2)

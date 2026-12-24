@@ -152,6 +152,7 @@ priv fn try_lower_fused_zero_jcc(
         emit_load_gpr(mut em, op0.reg, R_T0)
         R_T0
     }
+    emit_x87_flush_top(mut em)
     emit_sub_budget(mut em, done_count + 2u32)
     let is_x = bits == 64u32
     let taken_br = if cc == .E { em.a.cbz(is_x, cmp_reg) } else { em.a.cbnz(is_x, cmp_reg) }
@@ -185,6 +186,7 @@ priv fn lower_jcc(
     // (`cset`/`csinc`/`strb` and `emit_sub_budget` never clobber `NZCV` or `R_T2`).
     let cond = eval_cond_live(mut em, cc, R_T2)
     flush_flags(mut em, live_out)
+    emit_x87_flush_top(mut em)
     emit_sub_budget(mut em, total)
     match cond {
         .Const(true) => emit_static_exit(mut em, target, .CondBranch, .CondTaken)
@@ -270,6 +272,7 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
             // `W6-H3`: probe before touching `[RSP - 8 .. RSP)` or `RSP`; bail out
             // cleanly at `ins.ip` on miss (possible Win32 host hook or cold target).
             flush_and_clobber_nzcv(mut em, live_out)
+            emit_x87_flush_top(mut em)
             emit_load_ic_site_off(mut em, ins.ip)
             emit_stub_call_returning(mut em, .ProbeOnly)
             let cbz_pos = em.a.cbz(true, R_T3)
@@ -424,6 +427,7 @@ priv fn lower_jcxz(
         emit_load_gpr(mut em, if is_64 { .RCX } else { .ECX }, R_T0)
         R_T0
     }
+    emit_x87_flush_top(mut em)
     emit_sub_budget(mut em, done_count + 1u32)
     let taken_br = em.a.cbz(is_64, cmp_reg)
     emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
@@ -474,6 +478,7 @@ priv fn lower_loop(
         emit_store_gpr(mut em, rcx_reg, R_T0)
         R_T0
     }
+    emit_x87_flush_top(mut em)
     emit_sub_budget(mut em, done_count + 1u32)
     match zf_cond {
         .Const(false) => {

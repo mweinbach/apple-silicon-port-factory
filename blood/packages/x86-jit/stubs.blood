@@ -127,6 +127,18 @@ pub const STUB_CTX_OFF_FAST_OS_TID: u64 = 0xF0u64
 pub const STUB_CTX_OFF_FAST_TLS_MASK: u64 = 0xF8u64
 pub const STUB_CTX_OFF_FAST_LAST_ERR_DIRTY: u64 = 0x100u64
 
+/// Wave G2 additive extended pinned-ABI stub entry VAs inside the first 4 KiB `StubCtx` page
+/// (preserved across `StubRuntime.invalidate_all`).
+pub const STUB_CTX_OFF_STUB_SPILL_XMM: u64 = 0x110u64
+pub const STUB_CTX_OFF_STUB_SPILL_XMM_FULL: u64 = 0x118u64
+pub const STUB_CTX_OFF_STUB_PLAIN_CALL: u64 = 0x120u64
+pub const STUB_CTX_OFF_STUB_PLAIN_CALL_XMM: u64 = 0x128u64
+pub const STUB_CTX_OFF_STUB_AVX512_HELPER: u64 = 0x130u64
+pub const STUB_CTX_OFF_STUB_SYS_HELPER: u64 = 0x138u64
+pub const STUB_CTX_OFF_STUB_HOST_XFER: u64 = 0x140u64
+pub const STUB_CTX_OFF_STUB_ENTER_YMM: u64 = 0x148u64
+pub const STUB_CTX_EXT_BYTES: u64 = 0x150u64
+
 /// `ProbeTab` packed-metadata flag bit marking a register-pinned AOT block (must match `x86_jit_exec.PROBE_META_FLAG_PINNED`).
 priv const STUB_PROBE_META_PINNED_BIT: u32 = 51u32
 
@@ -144,13 +156,33 @@ pub const AOT_STUB_EXIT: u64 = 1u64
 pub const AOT_STUB_LOOKUP_RIP: u64 = 2u64
 pub const AOT_STUB_LOOKUP_JMP: u64 = 3u64
 pub const AOT_STUB_LOOKUP_CALL: u64 = 4u64
+pub const AOT_STUB_HOST_XFER: u64 = 5u64
 pub const AOT_STUB_RAS_MISS: u64 = 6u64
+pub const AOT_STUB_SPILL_XMM: u64 = 7u64
 pub const AOT_STUB_RELOAD_XMM: u64 = 8u64
 pub const AOT_STUB_CLEAR_YMM_HI: u64 = 9u64
 pub const AOT_STUB_LOOKUP_RIP_IC: u64 = 12u64
 pub const AOT_STUB_LOOKUP_JMP_IC: u64 = 13u64
 pub const AOT_STUB_LOOKUP_CALL_IC: u64 = 14u64
 pub const AOT_STUB_RAS_MISS_IC: u64 = 15u64
+pub const AOT_STUB_PLAIN_CALL_IC: u64 = 16u64
+pub const AOT_STUB_PLAIN_JMP_IC: u64 = 17u64
+
+/// Additive extended pinned-stub indices (`12..=17`, strictly appending after `PinnedStubBank` `0..=11`).
+pub const EXT_STUB_COUNT: u64 = 6u64
+pub const EXT_STUB_SPILL_XMM: u64 = 12u64
+pub const EXT_STUB_SPILL_XMM_FULL: u64 = 13u64
+pub const EXT_STUB_PLAIN_CALL: u64 = 14u64
+pub const EXT_STUB_PLAIN_CALL_XMM: u64 = 15u64
+pub const EXT_STUB_AVX512_HELPER: u64 = 16u64
+pub const EXT_STUB_SYS_HELPER: u64 = 17u64
+
+/// Byte offset in AOT bank 0 where the additive `ExtPinnedStubBank` may be placed
+/// (strictly after `PinnedStubBank` `[0..964]` and the `APFT` fast-thunk table `[1024..]`
+/// and strictly before the 3-word GOT veneer at `STATIC_FAST_THUNK_END_OFF = 4080`).
+pub const EXT_STUB_BANK_OFF: u32 = 3456u32
+pub const EXT_STUB_BANK_END_OFF: u32 = STATIC_FAST_THUNK_END_OFF
+pub const EXT_STUB_BANK_MAX_WORDS: u64 = ((EXT_STUB_BANK_END_OFF - EXT_STUB_BANK_OFF) / 4u32).to_u64()
 
 /// Logical identifier of one shared ARM64 stub inside a `StubBank` or `PinnedStubBank`.
 @repr(u8)
@@ -1488,4 +1520,416 @@ pub fn emit_pinned_stub_bank(
         e => fail .Exec(e)
     }
     PinnedStubBank.from_offsets(base, offs)
+}
+
+// ---------------------------------------------------------------------------
+// Wave G2: additive extended pinned stub bank (`12..=17` + `host_xfer` + `enter_ymm`)
+// ---------------------------------------------------------------------------
+//
+// Keeps `StubKind`, `StubBankOffsets`, and `PinnedStubBank` (`0..=11`, 241 words = 964 B)
+// 100% byte-identical and preserves full AAPCS64 callee-saved compliance (`x18` untouched,
+// `x19..x28`, `x29`, `x30`, `sp`, and `d8..d15` preserved across host calls).
+//
+// Calling conventions:
+// - `spill_xmm` (12): returning via `br x16`. Spills `v16..v31` -> `[x15 + OFF_XMM]` iff
+//   `XBUD` bit 2 is clear and sets `XBUD |= XBUD_FLAG_XMM_UNLOADED`. Preserves all GPRs
+//   except `x8` bit 2, and preserves `NZCV`.
+// - `spill_xmm_full` (13): returning via `br x16`. Spills `v8..v15` -> `[x15 + OFF_YMM_HI]`
+//   and falls through into `spill_xmm`.
+// - `plain_call` (14, `DF_PLAIN`): `blr` target with `x16 = host_fn`, `x0..x7` args.
+//   Saves `x29, x30, x8..x15`, saves `v16..v31` if loaded (reloading after so caller block
+//   never observes clobbered pinned XMMs), bumps `cpu.jx.plain_call_hits`, calls `host_fn`
+//   with `host_fpcr`, restores caller-saved pinned regs & `FPCR`, returns `x0`.
+// - `plain_call_xmm` (15, `DF_PLAIN_XMM`): alias of `plain_call` that additionally preserves
+//   and reloads full `v16..v31` via `cpu.xmm` and syncs `XBUD` bit 1 (`ymm_dirty`).
+// - `avx512_helper` (16): `blr` target with `x1 = avx512_state`, `x2 = meta`, `x3 = ip`.
+//   Loads `x16 = [x15 + OFF_AVX512_HELPER]` (returns `0` if null), spills `HG[0..15]` and
+//   loaded `v16..v31`, invokes `x16(cpu, x1, x2, x3) -> u64` with `host_fpcr`, reloads
+//   `HG[0..15]` and loaded `v16..v31`, syncs `XBUD` bit 1, returns `x0`.
+// - `sys_helper` (17): `blr` target with `x1 = op_id`, `x2 = arg0`, `x3 = arg1`.
+//   Same ABI as `avx512_helper`, loading `x16 = [x15 + OFF_SYS_HELPERS]`.
+// - `host_xfer`: `blr` target with caller-supplied `x16 = host_fn`, `x1..x3` args (shared
+//   with `avx512_helper` / `sys_helper`).
+// - `enter_ymm`: `fn(cpu: x0) -> u64`. Saves host `q8..q15` (128-bit) and `x19, x20, x29, x30`,
+//   loads `cpu.ymm_hi[0..7]` into `v8..v15`, invokes `[StubCtx + STUB_CTX_OFF_STUB_ENTER]`,
+//   spills `v8..v15` back to `cpu.ymm_hi[0..7]`, restores host `q8..q15` & callee-saved GPRs.
+
+/// Logical identifier of one additive extended pinned stub (`12..=17`).
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtStubKind {
+    SpillXmm
+    SpillXmmFull
+    PlainCall
+    PlainCallXmm
+    Avx512Helper
+    SysHelper
+}
+
+pub fn ExtStubKind.index(kind: ExtStubKind) -> u64 {
+    match kind {
+        .SpillXmm => EXT_STUB_SPILL_XMM
+        .SpillXmmFull => EXT_STUB_SPILL_XMM_FULL
+        .PlainCall => EXT_STUB_PLAIN_CALL
+        .PlainCallXmm => EXT_STUB_PLAIN_CALL_XMM
+        .Avx512Helper => EXT_STUB_AVX512_HELPER
+        .SysHelper => EXT_STUB_SYS_HELPER
+    }
+}
+
+pub fn ext_stub_ctx_off_for(kind: ExtStubKind) -> u32 {
+    match kind {
+        .SpillXmm => STUB_CTX_OFF_STUB_SPILL_XMM.to_u32()
+        .SpillXmmFull => STUB_CTX_OFF_STUB_SPILL_XMM_FULL.to_u32()
+        .PlainCall => STUB_CTX_OFF_STUB_PLAIN_CALL.to_u32()
+        .PlainCallXmm => STUB_CTX_OFF_STUB_PLAIN_CALL_XMM.to_u32()
+        .Avx512Helper => STUB_CTX_OFF_STUB_AVX512_HELPER.to_u32()
+        .SysHelper => STUB_CTX_OFF_STUB_SYS_HELPER.to_u32()
+    }
+}
+
+/// 32-bit word offsets of every emitted stub in an `ExtPinnedStubBank` (`36` bytes, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ExtStubBankOffsets {
+    pub spill_xmm: u32 = 0u32
+    pub spill_xmm_full: u32 = 0u32
+    pub plain_call: u32 = 0u32
+    pub plain_call_xmm: u32 = 0u32
+    pub avx512_helper: u32 = 0u32
+    pub sys_helper: u32 = 0u32
+    pub host_xfer: u32 = 0u32
+    pub enter_ymm: u32 = 0u32
+    pub total_words: u32 = 0u32
+}
+
+/// Pure, position-independent assembled extended stub-bank image (no `MAP_JIT` required).
+@derive(Eq)
+pub struct ExtStubBankImage {
+    pub words: Vec<u32>
+    pub offs: ExtStubBankOffsets
+}
+
+/// Executable additive extended pinned stub bank (`48` bytes, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ExtPinnedStubBank {
+    pub base: u64 = 0u64
+    pub offs: ExtStubBankOffsets = ExtStubBankOffsets {
+        spill_xmm: 0u32
+        spill_xmm_full: 0u32
+        plain_call: 0u32
+        plain_call_xmm: 0u32
+        avx512_helper: 0u32
+        sys_helper: 0u32
+        host_xfer: 0u32
+        enter_ymm: 0u32
+        total_words: 0u32
+    }
+}
+
+pub fn ExtPinnedStubBank.empty() -> ExtPinnedStubBank {
+    ExtPinnedStubBank.default()
+}
+
+pub fn ExtPinnedStubBank.from_offsets(base: u64, offs: ExtStubBankOffsets) -> ExtPinnedStubBank {
+    ExtPinnedStubBank { base, offs }
+}
+
+pub fn ExtPinnedStubBank.is_valid(bank: ExtPinnedStubBank) -> bool {
+    bank.base != 0u64 && bank.offs.total_words != 0u32
+}
+
+pub fn ExtPinnedStubBank.byte_len(bank: ExtPinnedStubBank) -> u64 {
+    bank.offs.total_words.to_u64() * 4u64
+}
+
+pub fn ExtPinnedStubBank.spill_xmm(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.spill_xmm) }
+pub fn ExtPinnedStubBank.spill_xmm_full(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.spill_xmm_full) }
+pub fn ExtPinnedStubBank.plain_call(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.plain_call) }
+pub fn ExtPinnedStubBank.plain_call_xmm(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.plain_call_xmm) }
+pub fn ExtPinnedStubBank.avx512_helper(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.avx512_helper) }
+pub fn ExtPinnedStubBank.sys_helper(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.sys_helper) }
+pub fn ExtPinnedStubBank.host_xfer(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.host_xfer) }
+pub fn ExtPinnedStubBank.enter_ymm(bank: ExtPinnedStubBank) -> u64 { pinned_va(bank.base, bank.offs.enter_ymm) }
+
+pub fn ExtPinnedStubBank.addr_for(bank: ExtPinnedStubBank, kind: ExtStubKind) -> u64 {
+    if !bank.is_valid() {
+        return 0u64
+    }
+    match kind {
+        .SpillXmm => bank.spill_xmm()
+        .SpillXmmFull => bank.spill_xmm_full()
+        .PlainCall => bank.plain_call()
+        .PlainCallXmm => bank.plain_call_xmm()
+        .Avx512Helper => bank.avx512_helper()
+        .SysHelper => bank.sys_helper()
+    }
+}
+
+/// Export the 18-slot `aot_format.STUB_*` address array merging `bank` and `ext`.
+pub fn PinnedStubBank.to_aot_stub_addrs_with_ext(
+    bank: PinnedStubBank,
+    ext: ExtPinnedStubBank,
+) -> [u64; 18] {
+    let addrs = bank.to_aot_stub_addrs()
+    if ext.is_valid() {
+        addrs[AOT_STUB_HOST_XFER] = ext.host_xfer()
+        addrs[AOT_STUB_SPILL_XMM] = ext.spill_xmm()
+        addrs[AOT_STUB_PLAIN_CALL_IC] = ext.plain_call()
+        addrs[AOT_STUB_PLAIN_JMP_IC] = ext.plain_call_xmm()
+    }
+    addrs
+}
+
+/// Export the combined 18-slot pinned stub table (`0..=11` in `StubKind` order,
+/// `12..=17` in `ExtStubKind` order).
+pub fn PinnedStubBank.to_full_stub_table(
+    bank: PinnedStubBank,
+    ext: ExtPinnedStubBank,
+) -> [u64; 18] {
+    let out: [u64; 18] = [0u64; 18]
+    if bank.is_valid() {
+        out[0u64] = bank.lookup_rip()
+        out[1u64] = bank.lookup_ret()
+        out[2u64] = bank.lookup_call()
+        out[3u64] = bank.ret_ras()
+        out[4u64] = bank.ras_push()
+        out[5u64] = bank.probe_only()
+        out[6u64] = bank.enter()
+        out[7u64] = bank.exit()
+        out[8u64] = bank.reload_xmm()
+        out[9u64] = bank.vzeroupper()
+        out[10u64] = bank.clear_ymm_hi()
+        out[11u64] = bank.budget_exit()
+    }
+    if ext.is_valid() {
+        out[EXT_STUB_SPILL_XMM] = ext.spill_xmm()
+        out[EXT_STUB_SPILL_XMM_FULL] = ext.spill_xmm_full()
+        out[EXT_STUB_PLAIN_CALL] = ext.plain_call()
+        out[EXT_STUB_PLAIN_CALL_XMM] = ext.plain_call_xmm()
+        out[EXT_STUB_AVX512_HELPER] = ext.avx512_helper()
+        out[EXT_STUB_SYS_HELPER] = ext.sys_helper()
+    }
+    out
+}
+
+/// Write all additive `ExtPinnedStubBank` entry VAs into `StubCtx` (`0x110..0x150`).
+pub fn StubRuntime.bind_ext_pinned_bank(
+    rt: StubRuntime,
+    ext: ExtPinnedStubBank,
+) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_SPILL_XMM, ext.spill_xmm())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_SPILL_XMM_FULL, ext.spill_xmm_full())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_PLAIN_CALL, ext.plain_call())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_PLAIN_CALL_XMM, ext.plain_call_xmm())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_AVX512_HELPER, ext.avx512_helper())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_SYS_HELPER, ext.sys_helper())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_HOST_XFER, ext.host_xfer())
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_ENTER_YMM, ext.enter_ymm())
+}
+
+/// Sync `XBUD` bit 1 from `[x15 + O_YMM_DIRTY]`. Clobbers `x17`. Preserves `x0..x7`, `NZCV`.
+priv fn emit_pinned_sync_xbud_ymm(mut a: a64_encode.Asm) {
+    a.ldr(16u32, 17u32, PINNED_CPU_REG, O_YMM_DIRTY)
+    let clean = a.cbz(false, 17u32)
+    stub_logic_imm64(mut a, 1u32, PINNED_BUDGET_REG, PINNED_BUDGET_REG, XBUD_FLAG_YMM_DIRTY)
+    let done = a.b()
+    a.bind(clean)
+    stub_logic_imm64(mut a, 0u32, PINNED_BUDGET_REG, PINNED_BUDGET_REG, std.u64.MAX ^ XBUD_FLAG_YMM_DIRTY)
+    a.bind(done)
+}
+
+/// Emit the additive extended pinned stub bank (`12..=17` + `host_xfer` + `enter_ymm`)
+/// into `a` starting at `a.pos()` and return word offsets relative to `start`.
+pub fn emit_ext_pinned_stub_bank_into(mut a: a64_encode.Asm) -> ExtStubBankOffsets {
+    let start = a.pos()
+
+    // 13. `spill_xmm_full` (`v8..v15` -> `cpu.ymm_hi[0..7]`, falls through to `spill_xmm`).
+    let spill_xmm_full_pos = a.pos()
+    for i in 0u32..4u32 {
+        let off = (x86_cpu.OFF_YMM_HI.to_u32() + i * 32u32).to_i32()
+        a.stp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, PINNED_CPU_REG, off)
+    }
+
+    // 12. `spill_xmm` (`v16..v31` -> `cpu.xmm[0..15]` iff `XBUD` bit 2 clear, sets bit 2, `br x16`).
+    let spill_xmm_pos = a.pos()
+    let skip_spill = a.tbnz(PINNED_BUDGET_REG, 2u32)
+    for i in 0u32..8u32 {
+        let off = (x86_cpu.OFF_XMM.to_u32() + i * 32u32).to_i32()
+        a.stp_q(PINNED_XMM_BASE + i * 2u32, PINNED_XMM_BASE + i * 2u32 + 1u32, PINNED_CPU_REG, off)
+    }
+    stub_logic_imm64(mut a, 1u32, PINNED_BUDGET_REG, PINNED_BUDGET_REG, XBUD_FLAG_XMM_UNLOADED)
+    a.bind(skip_spill)
+    a.br(16u32)
+
+    // Internal tiny reload helper (`v16..v31` <- `cpu.xmm[0..15]`, clears `XBUD` bit 2, `br x16`).
+    let reload_xmm_pos = a.pos()
+    emit_pinned_reload_xmm_body(mut a)
+    a.br(16u32)
+
+    // 14 & 15. `plain_call` / `plain_call_xmm` (`x16 = host_fn`, `x0..x7` = args, entered via `blr`).
+    // Stack frame: 112 B (`[0..16]=x29,x30`, `[16..80]=x8..x15`, `[80..96]=target,was_unloaded`, `[96..104]=fpcr`).
+    let plain_call_pos = a.pos()
+    let plain_call_xmm_pos = plain_call_pos
+    let plain_null = a.cbz(true, 16u32)
+    a.stp_pre(29u32, 30u32, R_SP, -112i32)
+    a.stp_x(8u32, 9u32, R_SP, 16i32)
+    a.stp_x(10u32, 11u32, R_SP, 32i32)
+    a.stp_x(12u32, 13u32, R_SP, 48i32)
+    a.stp_x(14u32, 15u32, R_SP, 64i32)
+    a.ubfx(17u32, PINNED_BUDGET_REG, 2u32, 1u32) // 1 if XMM was already unloaded
+    a.stp_x(16u32, 17u32, R_SP, 80i32)
+    let pc_adr_s = a.adr(16u32)
+    let pc_to_s = a.b()
+    a.patch(pc_to_s, spill_xmm_pos)
+    a.patch_adr(pc_adr_s, a.pos())
+    a.ldr(64u32, 17u32, PINNED_CPU_REG, O_PLAIN_CALL_HITS)
+    a.addsub_ri(.W64, .Add, .No, 17u32, 17u32, 1u32, .Lsl0)
+    a.str(64u32, 17u32, PINNED_CPU_REG, O_PLAIN_CALL_HITS)
+    a.ldr(64u32, 16u32, R_SP, 80u32)
+    a.call_with_host_fpcr(96u32, O_HOST_FPCR)
+    a.ldp_x(8u32, 9u32, R_SP, 16i32)
+    a.ldp_x(10u32, 11u32, R_SP, 32i32)
+    a.ldp_x(12u32, 13u32, R_SP, 48i32)
+    a.ldp_x(14u32, 15u32, R_SP, 64i32)
+    a.ldr(64u32, 17u32, R_SP, 88u32)
+    let pc_skip_r = a.cbnz(true, 17u32)
+    let pc_adr_r = a.adr(16u32)
+    let pc_to_r = a.b()
+    a.patch(pc_to_r, reload_xmm_pos)
+    a.patch_adr(pc_adr_r, a.pos())
+    a.bind(pc_skip_r)
+    emit_pinned_sync_xbud_ymm(mut a)
+    a.ldp_post(29u32, 30u32, R_SP, 112i32)
+    a.ret()
+
+    // 16. `avx512_helper` (`x1=avx512_state, x2=meta, x3=ip`).
+    let avx512_helper_pos = a.pos()
+    a.ldr(64u32, 16u32, PINNED_CPU_REG, O_AVX512_HELPER)
+    let to_hx_avx = a.b()
+
+    // 17. `sys_helper` (`x1=op_id, x2=arg0, x3=arg1`).
+    let sys_helper_pos = a.pos()
+    a.ldr(64u32, 16u32, PINNED_CPU_REG, O_SYS_HELPERS)
+
+    // `host_xfer`: `x16 = host_fn(cpu: x0, x1, x2, x3) -> u64`, entered via `blr`.
+    // Stack frame: 48 B (`[0..16]=x29,x30`, `[16..32]=x8,x15`, `[32..40]=target`, `[40..48]=fpcr`).
+    let host_xfer_pos = a.pos()
+    a.patch(to_hx_avx, host_xfer_pos)
+    let hx_null = a.cbz(true, 16u32)
+    a.stp_pre(29u32, 30u32, R_SP, -48i32)
+    a.stp_x(8u32, 15u32, R_SP, 16i32)
+    a.str(64u32, 16u32, R_SP, 32u32)
+    for i in 0u64..8u64 {
+        let r0 = PINNED_GPR_MAP[i * 2u64]
+        let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
+        a.stp_x(r0, r1, PINNED_CPU_REG, (x86_cpu.OFF_GPR + i * 16u64).to_i32())
+    }
+    let hx_adr_s = a.adr(16u32)
+    let hx_to_s = a.b()
+    a.patch(hx_to_s, spill_xmm_pos)
+    a.patch_adr(hx_adr_s, a.pos())
+    a.mov_rr(true, 0u32, PINNED_CPU_REG)
+    a.ldr(64u32, 16u32, R_SP, 32u32)
+    a.call_with_host_fpcr(40u32, O_HOST_FPCR)
+    a.ldp_x(8u32, 15u32, R_SP, 16i32)
+    for i in 0u64..8u64 {
+        let r0 = PINNED_GPR_MAP[i * 2u64]
+        let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
+        a.ldp_x(r0, r1, PINNED_CPU_REG, (x86_cpu.OFF_GPR + i * 16u64).to_i32())
+    }
+    let hx_skip_r = a.tbnz(PINNED_BUDGET_REG, 2u32)
+    let hx_adr_r = a.adr(16u32)
+    let hx_to_r = a.b()
+    a.patch(hx_to_r, reload_xmm_pos)
+    a.patch_adr(hx_adr_r, a.pos())
+    a.bind(hx_skip_r)
+    emit_pinned_sync_xbud_ymm(mut a)
+    a.ldp_post(29u32, 30u32, R_SP, 48i32)
+    a.ret()
+
+    a.bind(plain_null)
+    a.bind(hx_null)
+    a.movz(true, 0u32, 0u32, 0u32)
+    a.ret()
+
+    // `enter_ymm`: `fn(cpu: x0) -> u64` preserving host 128-bit `q8..q15` for `pin_ymm_hi`.
+    // Stack frame: 160 B (`[0..16]=x29,x30`, `[16..32]=x19,x20`, `[32..160]=q8..q15`).
+    let enter_ymm_pos = a.pos()
+    a.stp_pre(29u32, 30u32, R_SP, -160i32)
+    a.stp_x(19u32, 20u32, R_SP, 16i32)
+    for i in 0u32..4u32 {
+        a.stp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, R_SP, (32u32 + i * 32u32).to_i32())
+    }
+    a.mov_rr(true, 19u32, 0u32)
+    a.ldr(64u32, 16u32, 19u32, O_TABLE)
+    let ey_null0 = a.cbz(true, 16u32)
+    a.ldr(64u32, 16u32, 16u32, STUB_CTX_OFF_STUB_ENTER.to_u32())
+    let ey_null1 = a.cbz(true, 16u32)
+    for i in 0u32..4u32 {
+        let off = (x86_cpu.OFF_YMM_HI.to_u32() + i * 32u32).to_i32()
+        a.ldp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, 19u32, off)
+    }
+    a.blr(16u32)
+    for i in 0u32..4u32 {
+        let off = (x86_cpu.OFF_YMM_HI.to_u32() + i * 32u32).to_i32()
+        a.stp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, 19u32, off)
+    }
+    let ey_restore = a.b()
+    a.bind(ey_null0)
+    a.bind(ey_null1)
+    a.movn(true, 0u32, 0u32, 0u32)
+    a.movz(false, 17u32, BlockExitReason.Bailout.to_u64().to_u32(), 0u32)
+    a.str(64u32, 17u32, 19u32, O_TARGET)
+    a.bind(ey_restore)
+    for i in 0u32..4u32 {
+        a.ldp_q(PINNED_YMM_HI_BASE + i * 2u32, PINNED_YMM_HI_BASE + i * 2u32 + 1u32, R_SP, (32u32 + i * 32u32).to_i32())
+    }
+    a.ldp_x(19u32, 20u32, R_SP, 16i32)
+    a.ldp_post(29u32, 30u32, R_SP, 160i32)
+    a.ret()
+
+    let total = a.pos() - start
+    ExtStubBankOffsets {
+        spill_xmm: (spill_xmm_pos - start).to_u32()
+        spill_xmm_full: (spill_xmm_full_pos - start).to_u32()
+        plain_call: (plain_call_pos - start).to_u32()
+        plain_call_xmm: (plain_call_xmm_pos - start).to_u32()
+        avx512_helper: (avx512_helper_pos - start).to_u32()
+        sys_helper: (sys_helper_pos - start).to_u32()
+        host_xfer: (host_xfer_pos - start).to_u32()
+        enter_ymm: (enter_ymm_pos - start).to_u32()
+        total_words: total.to_u32()
+    }
+}
+
+/// Purely assemble an additive `ExtStubBankImage` anchored at `vbase` (no `MAP_JIT` required).
+pub fn emit_ext_pinned_stub_bank_words(vbase: u64) -> ExtStubBankImage fails { JitError } {
+    let a = a64_encode.Asm.new(vbase, EXT_STUB_BANK_MAX_WORDS)
+    let offs = emit_ext_pinned_stub_bank_into(mut a)
+    if a.overflow() || a.pos() == 0u64 || a.pos() > EXT_STUB_BANK_MAX_WORDS {
+        fail .AssemblerOverflow
+    }
+    ExtStubBankImage {
+        words: a.into_words()
+        offs
+    }
+}
+
+/// Emit a fresh additive `ExtPinnedStubBank` into `arena`'s active `MAP_JIT` slab.
+pub fn emit_ext_pinned_stub_bank(
+    mut arena: x86_exec.JitArena,
+) -> ExtPinnedStubBank needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let offs = ExtStubBankOffsets.default()
+    let base = try {
+        arena.build_a64(EXT_STUB_BANK_MAX_WORDS) { mut asm =>
+            offs = emit_ext_pinned_stub_bank_into(mut asm)
+        }?
+    } catch {
+        x86_exec.ExecError.AssemblerOverflow => fail .AssemblerOverflow
+        e => fail .Exec(e)
+    }
+    ExtPinnedStubBank.from_offsets(base, offs)
 }

@@ -41,6 +41,10 @@ pub const PINNED_BUDGET_REG: u32 = 8u32
 /// First caller-saved NEON register pinning `XMM0..15` (`v16..v31`).
 pub const PINNED_XMM_BASE: u32 = 16u32
 
+/// First NEON register pinning `ymm_hi[0..7]` (`v8..v15`) when `JitOptions.pin_ymm_hi` is `true`.
+/// Callers must enter via `ExtPinnedStubBank.enter_ymm` so host `q8..q15` (`d8..d15`) are preserved.
+pub const PINNED_YMM_HI_BASE: u32 = 8u32
+
 /// `XBUD` (`x8`) bit 1: set iff `cpu.jx.ymm_dirty != 0`.
 pub const XBUD_FLAG_YMM_DIRTY: u64 = 2u64
 
@@ -56,6 +60,10 @@ priv fn hg(idx: u8) -> u32 {
 
 priv fn vx(idx: u8) -> u32 {
     PINNED_XMM_BASE + (idx & 15u8).to_u32()
+}
+
+priv fn vy(idx: u8) -> u32 {
+    PINNED_YMM_HI_BASE + (idx & 7u8).to_u32()
 }
 
 // Caller-saved SIMD/FP scratch registers (`v0..v7`; `v8..v15` / `d8..d15` are untouched).
@@ -83,7 +91,16 @@ priv const O_CTX_ENTRY: u32 = x86_cpu.OFF_CTX_ENTRY.to_u32()
 priv const O_TEB: u32 = x86_cpu.OFF_TEB.to_u32()
 priv const O_TSC_MODE: u32 = x86_cpu.OFF_TSC_MODE.to_u32()
 priv const O_MXCSR: u32 = x86_cpu.OFF_MXCSR.to_u32()
+priv const O_HOST_FPCR: u32 = x86_cpu.OFF_HOST_FPCR.to_u32()
+priv const O_X87_STATE: u32 = x86_cpu.OFF_X87_STATE.to_u32()
+priv const O_X87_HELPERS: u32 = x86_cpu.OFF_X87_HELPERS.to_u32()
+priv const O_AVX512_STATE: u32 = x86_cpu.OFF_AVX512_STATE.to_u32()
+priv const O_AVX512_HELPER: u32 = x86_cpu.OFF_AVX512_HELPER.to_u32()
+priv const O_ENTROPY_FN: u32 = x86_cpu.OFF_ENTROPY_FN.to_u32()
+priv const O_SYS_HELPERS: u32 = x86_cpu.OFF_SYS_HELPERS.to_u32()
+priv const O_PLAIN_CALL_HITS: u32 = x86_cpu.OFF_PLAIN_CALL_HITS.to_u32()
 priv const O_YMM_DIRTY: u32 = x86_cpu.OFF_YMM_DIRTY.to_u32()
+priv const O_ZMM_HI_DIRTY: u32 = x86_cpu.OFF_ZMM_HI_DIRTY.to_u32()
 priv const O_SWITCH_YIELD_CTR: u32 = x86_cpu.OFF_SWITCH_YIELD_CTR.to_u32()
 
 /// Classification of a deferred runtime bailout emitted inside a compiled block.
@@ -117,6 +134,15 @@ priv struct BailSite {
     done_count: u32
     kind: RuntimeBailKind
     flags: FlagState
+    x87_top_known: u8
+    x87_top_dirty: bool
+    x87_sw_top_dirty: bool
+}
+
+@derive(Copy)
+priv struct LitPoolEnt {
+    at_pos: u64
+    val: u64
 }
 
 @derive(Copy)
@@ -172,6 +198,18 @@ pub struct Emitter {
     priv pinned_epi_jumps: Vec<u64>
     priv ymm_clears: Vec<YmmClearSite>
     priv ymm_clean_mask: u16
+    /// Deferred static x87 FPU `TOP` register (`0..=7`, or `X87_TOP_UNKNOWN = 0xFF`).
+    priv x87_top_known: u8
+    priv x87_top_dirty: bool
+    priv x87_sw_top_dirty: bool
+    /// Bitmask of `Avx512State.zmm_hi[0..16]` proven zero at the current point.
+    priv zmm_clean_mask: u16
+    /// `true` once the block has proved `cpu.jx.zmm_hi_dirty == 0` via the once-per-block VEX guard.
+    priv zmm_guard_checked: bool
+    /// `true` once an EVEX-512 write or `avx512_helper` call occurred in this block.
+    priv zmm_seen_evex: bool
+    /// Immutable 64-bit literals emitted at the block tail for `ldr_lit` folding.
+    priv lit_pool: Vec<LitPoolEnt>
     /// Bitmask of 64-bit GPRs (excluding `RSP`) currently proven equal to `RSP + k`
     /// during `opt_region` translation (always `0` when `opt_region` is `false`).
     /// Cleared immediately on any write to `RSP`, the register, or `CALL`.
@@ -226,6 +264,13 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         pinned_epi_jumps: []
         ymm_clears: []
         ymm_clean_mask: 0u16
+        x87_top_known: X87_TOP_UNKNOWN
+        x87_top_dirty: false
+        x87_sw_top_dirty: false
+        zmm_clean_mask: 0u16
+        zmm_guard_checked: false
+        zmm_seen_evex: false
+        lit_pool: []
         rsp_alias_mask: 0u16
     }
 }
@@ -339,6 +384,7 @@ priv fn emit_static_exit(
     reason: BlockExitReason,
     kind: LinkKind,
 ) {
+    emit_x87_flush_top(mut em)
     if em.opts.emit_chain_slots && !em.a.overflow() {
         let slot_pos = em.a.pos()
         em.a.emit(A64_NOP)
@@ -369,6 +415,7 @@ priv fn emit_static_exit(
 
 /// Emit a dynamic exit whose next guest `RIP` is already in `R_T0`.
 priv fn emit_dynamic_exit(mut em: Emitter, reason: BlockExitReason) {
+    emit_x87_flush_top(mut em)
     if em.opts.pin_regs {
         em.a.movz(false, 6u32, reason.to_u64().to_u32(), 0u32)
         emit_pinned_stub_exit(mut em, .Exit)
@@ -417,6 +464,7 @@ priv fn emit_stub_direct_slot(mut em: Emitter, kind: StubKind) {
 /// Emit a tail jump to `kind` (never returns to the block).
 /// In `StubEmitMode.Indirect`, falls back to `emit_dynamic_exit(reason)` if `StubCtx == 0`.
 priv fn emit_stub_exit(mut em: Emitter, kind: StubKind, reason: BlockExitReason) {
+    emit_x87_flush_top(mut em)
     let cpu_r = em.cpu_reg()
     match em.stub_opts.mode {
         .None => emit_dynamic_exit(mut em, reason)
@@ -606,13 +654,19 @@ priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
     // 5. Deferred runtime bailout stubs.
     if !em.bail_sites.is_empty() || !em.guarded_call_bails.is_empty() {
         let bail_epi_jumps: Vec<u64> = []
+        let total_bails = em.bail_sites.len() + em.guarded_call_bails.len()
+        let cur_b: u64 = 0u64
         for site in em.bail_sites {
             em.a.bind(site.branch_pos)
             let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, F_ALL, PINNED_CPU_REG)
+            emit_x87_flush_top_raw(mut em.a, PINNED_CPU_REG, site.x87_top_known, site.x87_top_dirty, site.x87_sw_top_dirty)
             emit_pinned_bail_budget_adjust(mut em, insn_count, site.done_count)
             em.a.mov_imm(true, R_TMP, site.at_rip)
-            let bj = em.a.b()
-            bail_epi_jumps.push(bj)
+            cur_b += 1u64
+            if cur_b < total_bails {
+                let bj = em.a.b()
+                bail_epi_jumps.push(bj)
+            }
         }
         for gb in em.guarded_call_bails {
             em.a.bind(gb.cbz_pos)
@@ -620,8 +674,11 @@ priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
             em.a.str(64u32, R_TMP, PINNED_CPU_REG, O_CTX_ENTRY)
             emit_pinned_bail_budget_adjust(mut em, insn_count, gb.done_count)
             em.a.mov_imm(true, R_TMP, gb.at_rip)
-            let bj = em.a.b()
-            bail_epi_jumps.push(bj)
+            cur_b += 1u64
+            if cur_b < total_bails {
+                let bj = em.a.b()
+                bail_epi_jumps.push(bj)
+            }
         }
         let bail_epi = em.a.pos()
         for bj in bail_epi_jumps {
@@ -641,6 +698,9 @@ priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         }
         let _ = emit_pinned_exit_body(mut em.a)
     }
+
+    // 7. Immutable 64-bit RO literal pool (emitted only when `emit_ldr_lit_u64` was used).
+    emit_lit_pool(mut em)
 }
 
 priv fn emit_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
@@ -720,6 +780,7 @@ priv fn emit_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         for site in em.bail_sites {
             em.a.bind(site.branch_pos)
             let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, F_ALL, R_CPU)
+            emit_x87_flush_top_raw(mut em.a, R_CPU, site.x87_top_known, site.x87_top_dirty, site.x87_sw_top_dirty)
             emit_sub_budget(mut em, site.done_count)
             em.a.mov_imm(true, R_TMP, site.at_rip)
             let bj = em.a.b()
@@ -746,6 +807,44 @@ priv fn emit_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         em.a.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
         em.a.ret()
     }
+
+    emit_lit_pool(mut em)
+}
+
+/// Queue an immutable 64-bit literal `val` in the block tail pool and emit `ldr dst, label`.
+priv fn emit_ldr_lit_u64(mut em: Emitter, dst: u32, val: u64) {
+    let at_pos = em.a.ldr_lit(dst)
+    em.lit_pool.push(LitPoolEnt { at_pos, val })
+}
+
+priv fn emit_lit_pool(mut em: Emitter) {
+    if em.lit_pool.is_empty() {
+        return
+    }
+    if (em.a.pos() & 1u64) != 0u64 {
+        em.a.emit(A64_NOP)
+    }
+    let ents = std.mem.replace(mut em.lit_pool, [])
+    let low_mask = std.u32.MAX.to_u64()
+    for ent in ents {
+        let target = em.a.pos()
+        em.a.patch_ldr_lit(ent.at_pos, target)
+        let lo = (ent.val & low_mask).to_u32()
+        let hi = (ent.val >> 32u32).to_u32()
+        em.a.emit(lo)
+        em.a.emit(hi)
+    }
+}
+
+/// Emit paired 64-bit load `ldp r1, r2, [base, #off]` (caller must guarantee `off` is
+/// 8-byte aligned and in `[-512, 504]`, with `r1 != r2` and neither equal to `base` if undesired).
+priv fn emit_ldp_gpr_pair(mut em: Emitter, r1: u32, r2: u32, base: u32, off: i32) {
+    em.a.ldp_x(r1, r2, base, off)
+}
+
+/// Emit paired 64-bit store `stp r1, r2, [base, #off]` (`off` 8-byte aligned in `[-512, 504]`).
+priv fn emit_stp_gpr_pair(mut em: Emitter, r1: u32, r2: u32, base: u32, off: i32) {
+    em.a.stp_x(r1, r2, base, off)
 }
 
 /// Emit a once-per-block check verifying `MXCSR` is compatible with the JIT block:
@@ -781,26 +880,14 @@ priv fn emit_mxcsr_default_guard(mut em: Emitter, at_rip: u64, done_count: u32) 
         let afp_mask = x86_cpu.FPCR_AH_BIT | x86_cpu.FPCR_FIZ_BIT
         emit_logic_imm(mut em, false, 0u32, R_TMP2, R_TMP2, afp_mask, R_TMP)
         let fail_br = em.a.cbz(false, R_TMP2)
-        em.bail_sites.push(BailSite {
-            branch_pos: fail_br
-            at_rip
-            done_count
-            kind: .MxcsrNonDefault
-            flags: em.flags
-        })
+        emit_bail_br_kind(mut em, fail_br, at_rip, done_count, .MxcsrNonDefault)
         em.a.bind(eq_ok)
         em.mxcsr_checked = true
         return
     }
     emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, x86_cpu.MXCSR_CTRL_MASK.to_u64(), R_TMP2)
     let fail_br = em.a.cbnz(false, R_TMP)
-    em.bail_sites.push(BailSite {
-        branch_pos: fail_br
-        at_rip
-        done_count
-        kind: .MxcsrNonDefault
-        flags: em.flags
-    })
+    emit_bail_br_kind(mut em, fail_br, at_rip, done_count, .MxcsrNonDefault)
     em.mxcsr_checked = true
 }
 
@@ -817,13 +904,7 @@ priv fn emit_mxcsr_rc_guard(mut em: Emitter, at_rip: u64, done_count: u32) {
     em.a.ldr(32u32, R_TMP, em.cpu_reg(), O_MXCSR)
     emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, x86_cpu.MXCSR_RC_MASK.to_u64(), R_TMP2)
     let fail_br = em.a.cbnz(false, R_TMP)
-    em.bail_sites.push(BailSite {
-        branch_pos: fail_br
-        at_rip
-        done_count
-        kind: .MxcsrNonDefault
-        flags: em.flags
-    })
+    emit_bail_br_kind(mut em, fail_br, at_rip, done_count, .MxcsrNonDefault)
 }
 
 /// Guard once per block that `MXCSR.DAZ == 0` when `opts.hw_fpcr` is `true`.
@@ -837,13 +918,7 @@ priv fn emit_mxcsr_no_daz_guard(mut em: Emitter, at_rip: u64, done_count: u32) {
     em.a.ldr(32u32, R_TMP, em.cpu_reg(), O_MXCSR)
     emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, x86_cpu.MXCSR_DAZ_BIT.to_u64(), R_TMP2)
     let fail_br = em.a.cbnz(false, R_TMP)
-    em.bail_sites.push(BailSite {
-        branch_pos: fail_br
-        at_rip
-        done_count
-        kind: .MxcsrNonDefault
-        flags: em.flags
-    })
+    emit_bail_br_kind(mut em, fail_br, at_rip, done_count, .MxcsrNonDefault)
     em.mxcsr_no_daz_checked = true
 }
 
@@ -874,13 +949,7 @@ priv fn emit_align_mask_guard_kind(
     }
     emit_logic_imm(mut em, true, 0u32, R_TMP, addr, mask, R_TMP2)
     let fail_br = em.a.cbnz(true, R_TMP)
-    em.bail_sites.push(BailSite {
-        branch_pos: fail_br
-        at_rip
-        done_count
-        kind
-        flags: em.flags
-    })
+    emit_bail_br_kind(mut em, fail_br, at_rip, done_count, kind)
 }
 
 priv fn emit_align_guard(
@@ -901,17 +970,30 @@ priv fn emit_align16_guard(mut em: Emitter, addr: u32, at_rip: u64, done_count: 
     emit_align_mask_guard_kind(mut em, addr, 15u64, at_rip, done_count, .AlignmentGp)
 }
 
-/// Record a deferred runtime bailout branch (`br_pos`) targeting `at_rip` after
-/// charging `done_count` instructions (reusing `RuntimeBailKind.MxcsrNonDefault`
-/// so external exhaustive matches on `RuntimeBailKind` remain untouched).
-priv fn emit_bail_br(mut em: Emitter, br_pos: u64, at_rip: u64, done_count: u32) {
+priv fn emit_bail_br_kind(
+    mut em: Emitter,
+    br_pos: u64,
+    at_rip: u64,
+    done_count: u32,
+    kind: RuntimeBailKind,
+) {
     em.bail_sites.push(BailSite {
         branch_pos: br_pos
         at_rip
         done_count
-        kind: .MxcsrNonDefault
+        kind
         flags: em.flags
+        x87_top_known: em.x87_top_known
+        x87_top_dirty: em.x87_top_dirty
+        x87_sw_top_dirty: em.x87_sw_top_dirty
     })
+}
+
+/// Record a deferred runtime bailout branch (`br_pos`) targeting `at_rip` after
+/// charging `done_count` instructions (reusing `RuntimeBailKind.MxcsrNonDefault`
+/// so external exhaustive matches on `RuntimeBailKind` remain untouched).
+priv fn emit_bail_br(mut em: Emitter, br_pos: u64, at_rip: u64, done_count: u32) {
+    emit_bail_br_kind(mut em, br_pos, at_rip, done_count, .MxcsrNonDefault)
 }
 
 // ---------------------------------------------------------------------------
@@ -1118,6 +1200,34 @@ priv fn emit_load_xmm_scalar_gpr(mut em: Emitter, idx: u8, is_64: bool, dst: u32
     } else {
         em.a.ldr(if is_64 { 64u32 } else { 32u32 }, dst, R_CPU, xmm_off(idx))
     }
+}
+
+/// Read the upper 128 bits of `YMM[idx]` (`idx < 16`) into `dst_v`.
+/// Uses live `v8..v15` when `pin_regs && pin_ymm_hi && idx < 8`; emits identical
+/// `ldr_v` from `[cpu + OFF_YMM_HI]` otherwise.
+priv fn emit_read_ymm_hi(mut em: Emitter, idx: u8, dst_v: u32) {
+    if em.opts.pin_regs && em.opts.pin_ymm_hi && idx < 8u8 {
+        let vr = vy(idx)
+        if dst_v != vr {
+            em.a.v_mov(dst_v, vr)
+        }
+        return
+    }
+    em.a.ldr_v(128u32, dst_v, em.cpu_reg(), ymm_off(idx))
+}
+
+/// Write `src_v` into the upper 128 bits of `YMM[idx]` (`idx < 16`).
+/// Uses live `v8..v15` when `pin_regs && pin_ymm_hi && idx < 8`; emits identical
+/// `str_v` to `[cpu + OFF_YMM_HI]` otherwise.
+priv fn emit_write_ymm_hi(mut em: Emitter, idx: u8, src_v: u32) {
+    if em.opts.pin_regs && em.opts.pin_ymm_hi && idx < 8u8 {
+        let vr = vy(idx)
+        if vr != src_v {
+            em.a.v_mov(vr, src_v)
+        }
+        return
+    }
+    em.a.str_v(128u32, src_v, em.cpu_reg(), ymm_off(idx))
 }
 
 // ---------------------------------------------------------------------------

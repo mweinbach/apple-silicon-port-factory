@@ -1,0 +1,1507 @@
+/// Native ARM64 JIT/AOT lowering for all 97 `db/isa_coverage.tsv` `lowering=Arm64`
+/// x87 FPU mnemonics (`f2xm1`..`fyl2xp1`, including `fisttp`, `fstpnce`, `fxam`,
+/// `fxch`, `fxtract`) with intra-block static `TOP` tracking.
+///
+/// Architecture:
+/// - Guest x87 state lives in `x86_cpu.X87State` addressed via `Cpu.jx.x87_state`
+///   (`160` bytes, 16-byte aligned). Every state-accessing instruction guards
+///   `x87_state != 0` via `cbz` and bails out cleanly to `x86_interp` when unattached.
+/// - When `em.x87_top_known != X87_TOP_UNKNOWN` (e.g. after `fninit`/`finit`, `emms`,
+///   or an MMX op), `ST(i)` slots are addressed at compile-time constant offsets and
+///   intermediate writes to `X87State.top` / `SW[13:11]` are deferred until an exit,
+///   deferred bailout, helper call, `fnstsw`/`fstsw`, or `fnclex`/`fclex`.
+/// - **76 inline ARM64 mnemonics:**
+///   - NOPs (4): `fnop`, `fndisi`, `fneni`, `fnsetpm`.
+///   - Control/status/stack/sign/classify (15): `fninit`, `finit`, `fnclex`, `fclex`,
+///     `fldcw`, `fnstcw`, `fstcw`, `fnstsw`, `fstsw`, `fincstp`, `fdecstp`, `ffree`,
+///     `ffreep`, `fxch`, `fabs`, `fchs`, `fxam` (17).
+///   - Constants (7): `fldz`, `fld1`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2`, `fldln2`
+///     (exact 80-bit significands honoring `CW.RC`).
+///   - Loads/stores/int conversions (8): `fld`, `fst`, `fstp`, `fstpnce`, `fild`,
+///     `fist`, `fistp`, `fisttp` (stores commit to memory before mutating `X87State`).
+///   - Arithmetic & sqrt (19): `fadd{,p}`, `fsub{,p,r,rp}`, `fmul{,p}`, `fdiv{,p,r,rp}`,
+///     `fiadd`, `fisub{,r}`, `fimul`, `fidiv{,r}`, `fsqrt` (native `f64` with saved/
+///     restored `FPCR`, exact `SW.PE`/`SW.C1` for `CW.PC == 53`, exact-result fast
+///     path for `CW.PC == 64`, clean bailout on 80-bit edge/subnormal/Inf/NaN/24-bit/
+///     inexact-64-bit/stack fault).
+///   - Compares & `fcmov*` (21): `fcom{,p,pp}`, `fucom{,p,pp}`, `ficom{,p}`, `ftst`,
+///     `fcomi{,p}`, `fucomi{,p}`, `fcmov{b,be,e,nb,nbe,ne,nu,u}`.
+/// - **21 helper-trampoline mnemonics** (routed through `Cpu.jx.sys_helpers` when
+///   non-zero, or clean `emit_bail_br` to `x86_interp` when `0`): `f2xm1`, `fcos`,
+///   `fsin`, `fsincos`, `fptan`, `fpatan`, `fprem`, `fprem1`, `frndint`, `fscale`,
+///   `fxtract`, `fyl2x`, `fyl2xp1`, `fbld`, `fbstp`, `fldenv`, `fnstenv`, `fstenv`,
+///   `frstor`, `fnsave`, `fsave`.
+namespace x86_jit
+
+priv const X87_TOP_UNKNOWN: u8 = 0xFFu8
+
+priv const O_X87_CW: u32 = x86_cpu.X87_OFF_CW.to_u32()
+priv const O_X87_SW: u32 = x86_cpu.X87_OFF_SW.to_u32()
+priv const O_X87_FOP: u32 = x86_cpu.X87_OFF_FOP.to_u32()
+priv const O_X87_TOP: u32 = x86_cpu.X87_OFF_TOP.to_u32()
+priv const O_X87_VALID: u32 = x86_cpu.X87_OFF_VALID_MASK.to_u32()
+priv const O_X87_FIP: u32 = x86_cpu.X87_OFF_FIP.to_u32()
+priv const O_X87_FDP: u32 = x86_cpu.X87_OFF_FDP.to_u32()
+
+priv const X87_SW_PE: u32 = x86_cpu.X87_SW_PE.to_u32()
+priv const X87_SW_C0: u32 = x86_cpu.X87_SW_C0.to_u32()
+priv const X87_SW_C1: u32 = x86_cpu.X87_SW_C1.to_u32()
+priv const X87_SW_C2: u32 = x86_cpu.X87_SW_C2.to_u32()
+priv const X87_SW_C3: u32 = x86_cpu.X87_SW_C3.to_u32()
+priv const X87_SW_C_MASK: u64 = x86_cpu.X87_SW_C_MASK.to_u64()
+priv const X87_SW_TOP_MASK: u64 = x86_cpu.X87_SW_TOP_MASK.to_u64()
+
+// Binary arithmetic opcodes matching `x86_x87_sse/x87_ops.blood`.
+priv const X87_OP_ADD: u8 = 0u8
+priv const X87_OP_SUB: u8 = 1u8
+priv const X87_OP_SUBR: u8 = 2u8
+priv const X87_OP_MUL: u8 = 3u8
+priv const X87_OP_DIV: u8 = 4u8
+priv const X87_OP_DIVR: u8 = 5u8
+
+/// Return `true` iff `mn` is one of the 97 `Arm64` x87 FPU mnemonics.
+priv fn is_jit_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .F2xm1 | .Fabs | .Fadd | .Faddp | .Fbld | .Fbstp | .Fchs | .Fclex
+        | .Fcmovb | .Fcmovbe | .Fcmove | .Fcmovnb | .Fcmovnbe | .Fcmovne | .Fcmovnu | .Fcmovu
+        | .Fcom | .Fcomi | .Fcomip | .Fcomp | .Fcompp | .Fcos | .Fdecstp | .Fdiv
+        | .Fdivp | .Fdivr | .Fdivrp | .Ffree | .Ffreep | .Fiadd | .Ficom | .Ficomp
+        | .Fidiv | .Fidivr | .Fild | .Fimul | .Fincstp | .Finit | .Fist | .Fistp
+        | .Fisttp | .Fisub | .Fisubr | .Fld | .Fld1 | .Fldcw | .Fldenv | .Fldl2e
+        | .Fldl2t | .Fldlg2 | .Fldln2 | .Fldpi | .Fldz | .Fmul | .Fmulp | .Fnclex
+        | .Fndisi | .Fneni | .Fninit | .Fnop | .Fnsave | .Fnsetpm | .Fnstcw | .Fnstenv
+        | .Fnstsw | .Fpatan | .Fprem | .Fprem1 | .Fptan | .Frndint | .Frstor | .Fsave
+        | .Fscale | .Fsin | .Fsincos | .Fsqrt | .Fst | .Fstcw | .Fstenv | .Fstp
+        | .Fstpnce | .Fstsw | .Fsub | .Fsubp | .Fsubr | .Fsubrp | .Ftst | .Fucom
+        | .Fucomi | .Fucomip | .Fucomp | .Fucompp | .Fxam | .Fxch | .Fxtract | .Fyl2x
+        | .Fyl2xp1 => true
+        _ => false
+    }
+}
+
+/// Return `true` iff `mn` is one of the 21 rare x87 mnemonics dispatched through
+/// `Cpu.jx.sys_helpers` (or clean `Bailout` when unattached).
+priv fn is_x87_helper_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .F2xm1 | .Fcos | .Fsin | .Fsincos | .Fptan | .Fpatan | .Fprem | .Fprem1
+        | .Frndint | .Fscale | .Fxtract | .Fyl2x | .Fyl2xp1 | .Fbld | .Fbstp
+        | .Fldenv | .Fnstenv | .Fstenv | .Frstor | .Fnsave | .Fsave => true
+        _ => false
+    }
+}
+
+/// Return the `X87State` helper opcode ID (`0x100..=0x114`) for rare x87 ops.
+priv fn x87_helper_op_id(mn: x86_ir.Mnemonic) -> u64 {
+    match mn {
+        .F2xm1 => SYS_OP_X87_F2XM1
+        .Fcos => SYS_OP_X87_FCOS
+        .Fsin => SYS_OP_X87_FSIN
+        .Fsincos => SYS_OP_X87_FSINCOS
+        .Fptan => SYS_OP_X87_FPTAN
+        .Fpatan => SYS_OP_X87_FPATAN
+        .Fprem => SYS_OP_X87_FPREM
+        .Fprem1 => SYS_OP_X87_FPREM1
+        .Frndint => SYS_OP_X87_FRNDINT
+        .Fscale => SYS_OP_X87_FSCALE
+        .Fxtract => SYS_OP_X87_FXTRACT
+        .Fyl2x => SYS_OP_X87_FYL2X
+        .Fyl2xp1 => SYS_OP_X87_FYL2XP1
+        .Fbld => SYS_OP_X87_FBLD
+        .Fbstp => SYS_OP_X87_FBSTP
+        .Fldenv => SYS_OP_X87_FLDENV
+        .Fnstenv | .Fstenv => SYS_OP_X87_FNSTENV
+        .Frstor => SYS_OP_X87_FRSTOR
+        _ => SYS_OP_X87_FNSAVE
+    }
+}
+
+/// Flush deferred static x87 `top` / `SW[13:11]` into `X87State` without touching
+/// `R_T0..R_T5`, `R_ADDR`, `NZCV`, or `v0..v31`. Clobbers only `R_TMP`, `R_TMP2`, `R_TMP3`.
+priv fn emit_x87_flush_top_raw(
+    mut a: a64_encode.Asm,
+    cpu_r: u32,
+    top_known: u8,
+    top_dirty: bool,
+    sw_top_dirty: bool,
+) {
+    if !top_dirty && !sw_top_dirty {
+        return
+    }
+    a.ldr(64u32, R_TMP3, cpu_r, O_X87_STATE)
+    let skip = a.cbz(true, R_TMP3)
+    if top_known != X87_TOP_UNKNOWN {
+        a.movz(false, R_TMP, (top_known & 7u8).to_u32(), 0u32)
+        if top_dirty {
+            a.str(8u32, R_TMP, R_TMP3, O_X87_TOP)
+        }
+    } else {
+        a.ldr(8u32, R_TMP, R_TMP3, O_X87_TOP)
+        a.ubfm(false, R_TMP, R_TMP, 0u32, 2u32)
+    }
+    if sw_top_dirty {
+        a.ldr(16u32, R_TMP2, R_TMP3, O_X87_SW)
+        if a64_encode.enc_logic_imm(0xFFFF_FFFFu64 ^ X87_SW_TOP_MASK, false) is .Some(enc) {
+            a.logic_ri(false, 0u32, R_TMP2, R_TMP2, enc)
+        }
+        a.logic_rr(false, 1u32, R_TMP2, R_TMP2, R_TMP, 0u32, 11u32)
+        a.str(16u32, R_TMP2, R_TMP3, O_X87_SW)
+    }
+    a.bind(skip)
+}
+
+/// Flush deferred static x87 `top` / `SW[13:11]` on `em` (preserving `x87_top_known`,
+/// `R_T0..R_T5`, `R_ADDR`, and `NZCV`).
+priv fn emit_x87_flush_top(mut em: Emitter) {
+    if !em.x87_top_dirty && !em.x87_sw_top_dirty {
+        return
+    }
+    let cpu_r = em.cpu_reg()
+    emit_x87_flush_top_raw(mut em.a, cpu_r, em.x87_top_known, em.x87_top_dirty, em.x87_sw_top_dirty)
+    em.x87_top_dirty = false
+    em.x87_sw_top_dirty = false
+}
+
+/// Load `Cpu.jx.x87_state` into `dst` and bail out to `at_rip` if null.
+/// Preserves `NZCV`.
+priv fn emit_load_x87_ptr_or_bail(mut em: Emitter, dst: u32, at_rip: u64, done_count: u32) {
+    em.a.ldr(64u32, dst, em.cpu_reg(), O_X87_STATE)
+    emit_bail_br(mut em, em.a.cbz(true, dst), at_rip, done_count)
+}
+
+priv fn emit_load_x87_ptr(mut em: Emitter, dst: u32) {
+    em.a.ldr(64u32, dst, em.cpu_reg(), O_X87_STATE)
+}
+
+priv fn st_reg_index(op: x86_ir.Operand) -> Option<u8> {
+    if op.kind == .Reg && op.reg.is_st() {
+        let idx = op.reg.index()
+        if idx < 8u8 { .Some(idx) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn x87_mem_size_bytes(ins: x86_ir.DecodedInsn, index: u8) -> u32 {
+    let op = ins.op(index)
+    if op.mem.size_bytes != 0u8 {
+        op.mem.size_bytes.to_u32()
+    } else if op.width_bits != 0u16 {
+        (op.width_bits / 8u16).to_u32()
+    } else if ins.op_size_bits != 0u16 {
+        (ins.op_size_bits / 8u16).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Compute physical slot index `p = (top + delta) & 7` into `idx_out` and
+/// `&st.regs[p]` into `ptr_out` (both must be distinct from `st_reg` and each other).
+/// Preserves `NZCV`.
+@overflow(wrap)
+priv fn emit_x87_slot(mut em: Emitter, st_reg: u32, delta: u8, ptr_out: u32, idx_out: u32) {
+    let d = delta & 7u8
+    if em.x87_top_known != X87_TOP_UNKNOWN {
+        let p = ((em.x87_top_known + d) & 7u8).to_u32()
+        em.a.movz(false, idx_out, p, 0u32)
+        if p == 0u32 {
+            em.a.mov_rr(true, ptr_out, st_reg)
+        } else {
+            em.a.addsub_ri(.W64, .Add, .No, ptr_out, st_reg, p * 16u32, .Lsl0)
+        }
+    } else {
+        em.a.ldr(8u32, idx_out, st_reg, O_X87_TOP)
+        if d != 0u8 {
+            em.a.addsub_ri(.W32, .Add, .No, idx_out, idx_out, d.to_u32(), .Lsl0)
+        }
+        em.a.ubfm(false, idx_out, idx_out, 0u32, 2u32)
+        em.a.addsub_rr(.W64, .Add, .No, ptr_out, st_reg, idx_out, 4u32)
+    }
+}
+
+/// Bail out if bit `idx_reg` (`0..7`) of `st.valid_mask` equals `bail_if_set`.
+/// Clobbers `tmp` only; preserves `NZCV`.
+priv fn emit_x87_check_valid(
+    mut em: Emitter,
+    st_reg: u32,
+    idx_reg: u32,
+    bail_if_set: bool,
+    tmp: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.ldr(8u32, tmp, st_reg, O_X87_VALID)
+    em.a.shiftv(false, 9u32, tmp, tmp, idx_reg) // lsrv
+    let br = if bail_if_set { em.a.tbnz(tmp, 0u32) } else { em.a.tbz(tmp, 0u32) }
+    emit_bail_br(mut em, br, at_rip, done_count)
+}
+
+/// Set or clear bit `idx_reg` (`0..7`) of `st.valid_mask`. Clobbers `t1`, `t2`.
+/// Preserves `NZCV`.
+priv fn emit_x87_set_valid(mut em: Emitter, st_reg: u32, idx_reg: u32, valid: bool, t1: u32, t2: u32) {
+    em.a.movz(false, t1, 1u32, 0u32)
+    em.a.shiftv(false, 8u32, t1, t1, idx_reg) // lslv
+    em.a.ldr(8u32, t2, st_reg, O_X87_VALID)
+    if valid {
+        em.a.logic_rr(false, 1u32, t2, t2, t1, 0u32, 0u32)
+    } else {
+        em.a.bic_rr(false, t2, t2, t1)
+    }
+    em.a.str(8u32, t2, st_reg, O_X87_VALID)
+}
+
+/// Clear `SW.C1` (`0x0200`) in `st.sw`. Clobbers `tmp`, `tmp2`. Preserves `NZCV`.
+priv fn emit_x87_clear_c1(mut em: Emitter, st_reg: u32, tmp: u32, tmp2: u32) {
+    em.a.ldr(16u32, tmp, st_reg, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, tmp, tmp, 0xFFFF_FFFFu64 ^ X87_SW_C1.to_u64(), tmp2)
+    em.a.str(16u32, tmp, st_reg, O_X87_SW)
+}
+
+/// Advance logical `TOP` by `step & 7` (`7` = push, `1` = pop, `2` = double pop).
+/// Zero memory writes when `em.x87_top_known != X87_TOP_UNKNOWN`. Preserves `NZCV`.
+@overflow(wrap)
+priv fn emit_x87_step_top(mut em: Emitter, st_reg: u32, step: u8, tmp: u32) {
+    let s = step & 7u8
+    if s == 0u8 {
+        return
+    }
+    if em.x87_top_known != X87_TOP_UNKNOWN {
+        em.x87_top_known = (em.x87_top_known + s) & 7u8
+        em.x87_top_dirty = true
+        em.x87_sw_top_dirty = true
+    } else {
+        em.a.ldr(8u32, tmp, st_reg, O_X87_TOP)
+        em.a.addsub_ri(.W32, .Add, .No, tmp, tmp, s.to_u32(), .Lsl0)
+        em.a.ubfm(false, tmp, tmp, 0u32, 2u32)
+        em.a.str(8u32, tmp, st_reg, O_X87_TOP)
+        em.x87_sw_top_dirty = true
+    }
+}
+
+/// Store `(sig, se16)` into physical slot at `ptr_reg`, zeroing padding bytes `10..15`.
+/// Note: `se_reg` must be zero-extended in its upper 48 bits.
+priv fn emit_x87_store_slot(mut em: Emitter, ptr_reg: u32, sig_reg: u32, se_reg: u32) {
+    em.a.stp_x(sig_reg, se_reg, ptr_reg, 0i32)
+}
+
+/// Convert `CW` (`cw_reg`, 16-bit) to ARM64 `FPCR` (`fpcr_reg`): `FZ=0, DN=0, AH=0, FIZ=0`,
+/// `RMode = swap_bits(cw[11:10]) << 22`. Clobbers `tmp`. Preserves `NZCV`.
+priv fn emit_cw_to_fpcr(mut em: Emitter, cw_reg: u32, fpcr_reg: u32, tmp: u32) {
+    em.a.ubfm(false, tmp, cw_reg, 10u32, 10u32)
+    em.a.ubfm(false, fpcr_reg, cw_reg, 11u32, 11u32)
+    em.a.logic_rr(false, 1u32, fpcr_reg, fpcr_reg, tmp, 0u32, 1u32)
+    em.a.lsl_i(true, fpcr_reg, fpcr_reg, 22u32)
+}
+
+/// Convert IEEE `f64` bits in `val_r` -> 80-bit `(sig_r, se_r)` (zero-extended 16-bit `se_r`).
+/// Bails out on subnormal, Inf, or NaN. All 6 regs must be distinct.
+priv fn emit_f64_to_f80_or_bail(
+    mut em: Emitter,
+    val_r: u32,
+    sig_r: u32,
+    se_r: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.ubfx(t1, val_r, 52u32, 11u32)
+    em.a.lsr_i(true, t2, val_r, 63u32)
+    em.a.addsub_ri(.W32, .Sub, .No, t3, t1, 0x7FFu32, .Lsl0)
+    emit_bail_br(mut em, em.a.cbz(false, t3), at_rip, done_count)
+    let is_norm = em.a.cbnz(false, t1)
+    em.a.lsl_i(true, t3, val_r, 1u32)
+    emit_bail_br(mut em, em.a.cbnz(true, t3), at_rip, done_count)
+    em.a.movz(true, sig_r, 0u32, 0u32)
+    em.a.lsl_i(false, se_r, t2, 15u32)
+    let done = em.a.b()
+    em.a.bind(is_norm)
+    em.a.movz(false, t3, 0x3C00u32, 0u32)
+    em.a.addsub_rr(.W32, .Add, .No, se_r, t1, t3, 0u32)
+    em.a.logic_rr(false, 1u32, se_r, se_r, t2, 0u32, 15u32)
+    em.a.lsl_i(true, sig_r, val_r, 11u32)
+    emit_logic_imm(mut em, true, 1u32, sig_r, sig_r, 1u64 << 63, t3)
+    em.a.bind(done)
+}
+
+/// Convert IEEE `f32` bits in `w(val_r)` -> 80-bit `(sig_r, se_r)`.
+/// Bails out on subnormal, Inf, or NaN. All 6 regs must be distinct.
+priv fn emit_f32_to_f80_or_bail(
+    mut em: Emitter,
+    val_r: u32,
+    sig_r: u32,
+    se_r: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.ubfm(false, t1, val_r, 23u32, 30u32)
+    em.a.lsr_i(false, t2, val_r, 31u32)
+    em.a.addsub_ri(.W32, .Sub, .No, t3, t1, 0xFFu32, .Lsl0)
+    emit_bail_br(mut em, em.a.cbz(false, t3), at_rip, done_count)
+    let is_norm = em.a.cbnz(false, t1)
+    em.a.lsl_i(false, t3, val_r, 1u32)
+    emit_bail_br(mut em, em.a.cbnz(false, t3), at_rip, done_count)
+    em.a.movz(true, sig_r, 0u32, 0u32)
+    em.a.lsl_i(false, se_r, t2, 15u32)
+    let done = em.a.b()
+    em.a.bind(is_norm)
+    em.a.movz(false, t3, 0x3F80u32, 0u32)
+    em.a.addsub_rr(.W32, .Add, .No, se_r, t1, t3, 0u32)
+    em.a.logic_rr(false, 1u32, se_r, se_r, t2, 0u32, 15u32)
+    em.a.ubfx(sig_r, val_r, 0u32, 23u32)
+    em.a.lsl_i(true, sig_r, sig_r, 40u32)
+    emit_logic_imm(mut em, true, 1u32, sig_r, sig_r, 1u64 << 63, t3)
+    em.a.bind(done)
+}
+
+/// Convert IEEE `f32` bits in `w(val_r)` -> `f64` bits in `out_r`.
+/// Bails out on subnormal, Inf, or NaN (so `DE`/NaN payload/Inf match `Fp80`).
+priv fn emit_f32_to_f64_norm_or_bail(
+    mut em: Emitter,
+    val_r: u32,
+    out_v: u32,
+    t1: u32,
+    t2: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.ubfm(false, t1, val_r, 23u32, 30u32)
+    em.a.addsub_ri(.W32, .Sub, .No, t2, t1, 0xFFu32, .Lsl0)
+    emit_bail_br(mut em, em.a.cbz(false, t2), at_rip, done_count)
+    let is_norm = em.a.cbnz(false, t1)
+    em.a.lsl_i(false, t2, val_r, 1u32)
+    emit_bail_br(mut em, em.a.cbnz(false, t2), at_rip, done_count)
+    em.a.bind(is_norm)
+    em.a.fmov_gf(false, out_v, val_r)
+    em.a.fcvt_d_s(out_v, out_v)
+}
+
+/// Convert 80-bit `(sig_r, se_r)` -> exact IEEE `f64` bits in `out_r`.
+/// Bails out on subnormal, unnormal, Inf, NaN, out-of-range, or non-zero low 11 bits.
+/// Preserves `NZCV`. `out_r`, `t1`, `t2` must be distinct from `sig_r`, `se_r` and each other.
+priv fn emit_f80_to_f64_exact_or_bail(
+    mut em: Emitter,
+    sig_r: u32,
+    se_r: u32,
+    out_r: u32,
+    t1: u32,
+    t2: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.ubfm(false, t1, se_r, 0u32, 14u32) // exp15
+    em.a.lsr_i(false, t2, se_r, 15u32) // sign (0/1, zero-ext)
+    let nz = em.a.cbnz(false, t1)
+    emit_bail_br(mut em, em.a.cbnz(true, sig_r), at_rip, done_count) // 80-bit subnormal
+    em.a.lsl_i(true, out_r, t2, 63u32)
+    let done = em.a.b()
+    em.a.bind(nz)
+    // Require integer bit 63 == 1.
+    emit_bail_br(mut em, em.a.tbz(sig_r, 63u32), at_rip, done_count)
+    // Require low 11 bits of sig == 0.
+    em.a.ubfx(out_r, sig_r, 0u32, 11u32)
+    emit_bail_br(mut em, em.a.cbnz(true, out_r), at_rip, done_count)
+    // exp64 = exp15 - 0x3C00; require 1 <= exp64 <= 0x7FE -> (exp64 - 1) < 0x7FE (unsigned).
+    em.a.movz(false, out_r, 0x3C00u32, 0u32)
+    em.a.addsub_rr(.W32, .Sub, .No, t1, t1, out_r, 0u32)
+    em.a.addsub_ri(.W32, .Sub, .No, out_r, t1, 1u32, .Lsl0)
+    // Check out_r >= 0x7FE (unsigned): out_r - 0x7FE is non-negative only when bit 31 is 0 (for < 2^31)
+    // and out_r >= 0x7FE iff (out_r >> 11) != 0 || out_r == 0x7FE || out_r == 0x7FF.
+    let hi_bits_check = out_r
+    em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, hi_bits_check, 0x7FEu32, .Lsl0)
+    emit_bail_br(mut em, em.a.bcond(a64_encode.HS), at_rip, done_count)
+    em.a.ubfx(out_r, sig_r, 11u32, 52u32)
+    em.a.logic_rr(true, 1u32, out_r, out_r, t1, 0u32, 52u32)
+    em.a.logic_rr(true, 1u32, out_r, out_r, t2, 0u32, 63u32)
+    em.a.bind(done)
+}
+
+/// Convert 80-bit `(sig_r, se_r)` -> exact IEEE `f32` bits in `w(out_r)`.
+/// Bails out on subnormal, unnormal, Inf, NaN, out-of-range, or non-zero low 40 bits.
+/// Caller MUST have already called `flush_and_clobber_nzcv(mut em, F_ALL)`!
+priv fn emit_f80_to_f32_exact_or_bail(
+    mut em: Emitter,
+    sig_r: u32,
+    se_r: u32,
+    out_r: u32,
+    t1: u32,
+    t2: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    em.a.ubfm(false, t1, se_r, 0u32, 14u32)
+    em.a.lsr_i(false, t2, se_r, 15u32)
+    let nz = em.a.cbnz(false, t1)
+    emit_bail_br(mut em, em.a.cbnz(true, sig_r), at_rip, done_count)
+    em.a.lsl_i(false, out_r, t2, 31u32)
+    let done = em.a.b()
+    em.a.bind(nz)
+    emit_bail_br(mut em, em.a.tbz(sig_r, 63u32), at_rip, done_count)
+    em.a.ubfx(out_r, sig_r, 0u32, 40u32)
+    emit_bail_br(mut em, em.a.cbnz(true, out_r), at_rip, done_count)
+    em.a.movz(false, out_r, 0x3F80u32, 0u32)
+    em.a.addsub_rr(.W32, .Sub, .No, t1, t1, out_r, 0u32)
+    em.a.addsub_ri(.W32, .Sub, .No, out_r, t1, 1u32, .Lsl0)
+    em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, out_r, 0xFEu32, .Lsl0)
+    emit_bail_br(mut em, em.a.bcond(a64_encode.HS), at_rip, done_count)
+    em.a.ubfx(out_r, sig_r, 40u32, 23u32)
+    em.a.logic_rr(false, 1u32, out_r, out_r, t1, 0u32, 23u32)
+    em.a.logic_rr(false, 1u32, out_r, out_r, t2, 0u32, 31u32)
+    em.a.bind(done)
+}
+
+/// Push `(sig_reg, se_reg)` (where `sig_reg` and `se_reg` are in `R_T0`, `R_T1`)
+/// onto `X87State` after checking `new_top` is empty. Uses `R_T2`, `R_T3`, `R_T4`, `R_TMP`.
+/// `st_reg` holds `X87State*`.
+priv fn emit_x87_push_sig_se(
+    mut em: Emitter,
+    st_reg: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    emit_x87_slot(mut em, st_reg, 7u8, R_T2, R_T3)
+    emit_x87_check_valid(mut em, st_reg, R_T3, true, R_T4, at_rip, done_count)
+    emit_x87_store_slot(mut em, R_T2, R_T0, R_T1)
+    emit_x87_set_valid(mut em, st_reg, R_T3, true, R_T4, R_TMP)
+    emit_x87_clear_c1(mut em, st_reg, R_T4, R_TMP)
+    emit_x87_step_top(mut em, st_reg, 7u8, R_T4)
+}
+
+/// Load a signed `16`/`32`/`64`-bit integer from `ins`'s memory operand `0` into `R_T0`,
+/// sign-extended to 64 bits.
+priv fn emit_x87_load_int_mem(mut em: Emitter, ins: x86_ir.DecodedInsn, sz: u32, dst: u32) {
+    let bits = sz * 8u32
+    emit_load_mem_op(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), bits, dst)
+    emit_sext64(mut em, dst, bits)
+}
+
+/// Attempt to lower an x87 FPU instruction. Returns `.None` when `ins.mnemonic` is not x87.
+priv fn try_lower_x87(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<LowerStep> {
+    let mn = ins.mnemonic
+    if !is_jit_x87_mnemonic(mn) {
+        return .None
+    }
+    match mn {
+        .Fnop | .Fndisi | .Fneni | .Fnsetpm => {
+            if ins.op_count != 0u8 { return .Some(.Bailout(.UnsupportedOperand)) }
+            .Some(.Continue)
+        }
+        .Fninit | .Finit => .Some(lower_x87_fninit(mut em, ins, done_count))
+        .Fnclex | .Fclex => .Some(lower_x87_fnclex(mut em, ins, done_count))
+        .Fldcw => .Some(lower_x87_fldcw(mut em, ins, done_count))
+        .Fnstcw | .Fstcw => .Some(lower_x87_fnstcw(mut em, ins, done_count))
+        .Fnstsw | .Fstsw => .Some(lower_x87_fnstsw(mut em, ins, done_count))
+        .Fincstp => .Some(lower_x87_incdecstp(mut em, ins, 1u8, done_count))
+        .Fdecstp => .Some(lower_x87_incdecstp(mut em, ins, 7u8, done_count))
+        .Ffree => .Some(lower_x87_ffree(mut em, ins, false, done_count))
+        .Ffreep => .Some(lower_x87_ffree(mut em, ins, true, done_count))
+        .Fxch => .Some(lower_x87_fxch(mut em, ins, done_count))
+        .Fabs => .Some(lower_x87_signop(mut em, ins, true, done_count))
+        .Fchs => .Some(lower_x87_signop(mut em, ins, false, done_count))
+        .Fxam => .Some(lower_x87_fxam(mut em, ins, done_count))
+        .Fldz => .Some(lower_x87_const(mut em, ins, 0u8, done_count))
+        .Fld1 => .Some(lower_x87_const(mut em, ins, 1u8, done_count))
+        .Fldpi => .Some(lower_x87_const(mut em, ins, 2u8, done_count))
+        .Fldl2e => .Some(lower_x87_const(mut em, ins, 3u8, done_count))
+        .Fldl2t => .Some(lower_x87_const(mut em, ins, 4u8, done_count))
+        .Fldlg2 => .Some(lower_x87_const(mut em, ins, 5u8, done_count))
+        .Fldln2 => .Some(lower_x87_const(mut em, ins, 6u8, done_count))
+        .Fld => .Some(lower_x87_fld(mut em, ins, done_count))
+        .Fst => .Some(lower_x87_fst(mut em, ins, false, done_count))
+        .Fstp | .Fstpnce => .Some(lower_x87_fst(mut em, ins, true, done_count))
+        .Fild => .Some(lower_x87_fild(mut em, ins, done_count))
+        .Fist => .Some(lower_x87_fist(mut em, ins, false, false, done_count))
+        .Fistp => .Some(lower_x87_fist(mut em, ins, true, false, done_count))
+        .Fisttp => .Some(lower_x87_fist(mut em, ins, true, true, done_count))
+        .Fadd => .Some(lower_x87_binop(mut em, ins, X87_OP_ADD, false, false, done_count))
+        .Faddp => .Some(lower_x87_binop(mut em, ins, X87_OP_ADD, true, false, done_count))
+        .Fiadd => .Some(lower_x87_binop(mut em, ins, X87_OP_ADD, false, true, done_count))
+        .Fsub => .Some(lower_x87_binop(mut em, ins, X87_OP_SUB, false, false, done_count))
+        .Fsubp => .Some(lower_x87_binop(mut em, ins, X87_OP_SUB, true, false, done_count))
+        .Fisub => .Some(lower_x87_binop(mut em, ins, X87_OP_SUB, false, true, done_count))
+        .Fsubr => .Some(lower_x87_binop(mut em, ins, X87_OP_SUBR, false, false, done_count))
+        .Fsubrp => .Some(lower_x87_binop(mut em, ins, X87_OP_SUBR, true, false, done_count))
+        .Fisubr => .Some(lower_x87_binop(mut em, ins, X87_OP_SUBR, false, true, done_count))
+        .Fmul => .Some(lower_x87_binop(mut em, ins, X87_OP_MUL, false, false, done_count))
+        .Fmulp => .Some(lower_x87_binop(mut em, ins, X87_OP_MUL, true, false, done_count))
+        .Fimul => .Some(lower_x87_binop(mut em, ins, X87_OP_MUL, false, true, done_count))
+        .Fdiv => .Some(lower_x87_binop(mut em, ins, X87_OP_DIV, false, false, done_count))
+        .Fdivp => .Some(lower_x87_binop(mut em, ins, X87_OP_DIV, true, false, done_count))
+        .Fidiv => .Some(lower_x87_binop(mut em, ins, X87_OP_DIV, false, true, done_count))
+        .Fdivr => .Some(lower_x87_binop(mut em, ins, X87_OP_DIVR, false, false, done_count))
+        .Fdivrp => .Some(lower_x87_binop(mut em, ins, X87_OP_DIVR, true, false, done_count))
+        .Fidivr => .Some(lower_x87_binop(mut em, ins, X87_OP_DIVR, false, true, done_count))
+        .Fsqrt => .Some(lower_x87_fsqrt(mut em, ins, done_count))
+        .Fcom => .Some(lower_x87_cmp(mut em, ins, 0u8, false, done_count))
+        .Fcomp => .Some(lower_x87_cmp(mut em, ins, 1u8, false, done_count))
+        .Fcompp => .Some(lower_x87_cmp(mut em, ins, 2u8, false, done_count))
+        .Fucom => .Some(lower_x87_cmp(mut em, ins, 0u8, false, done_count))
+        .Fucomp => .Some(lower_x87_cmp(mut em, ins, 1u8, false, done_count))
+        .Fucompp => .Some(lower_x87_cmp(mut em, ins, 2u8, false, done_count))
+        .Ficom => .Some(lower_x87_cmp(mut em, ins, 0u8, true, done_count))
+        .Ficomp => .Some(lower_x87_cmp(mut em, ins, 1u8, true, done_count))
+        .Ftst => .Some(lower_x87_ftst(mut em, ins, done_count))
+        .Fcomi | .Fucomi => .Some(lower_x87_fcomi(mut em, ins, false, done_count))
+        .Fcomip | .Fucomip => .Some(lower_x87_fcomi(mut em, ins, true, done_count))
+        .Fcmovb => .Some(lower_x87_fcmov(mut em, ins, .B, done_count))
+        .Fcmove => .Some(lower_x87_fcmov(mut em, ins, .E, done_count))
+        .Fcmovbe => .Some(lower_x87_fcmov(mut em, ins, .BE, done_count))
+        .Fcmovu => .Some(lower_x87_fcmov(mut em, ins, .P, done_count))
+        .Fcmovnb => .Some(lower_x87_fcmov(mut em, ins, .AE, done_count))
+        .Fcmovne => .Some(lower_x87_fcmov(mut em, ins, .NE, done_count))
+        .Fcmovnbe => .Some(lower_x87_fcmov(mut em, ins, .A, done_count))
+        .Fcmovnu => .Some(lower_x87_fcmov(mut em, ins, .NP, done_count))
+        _ => .Some(lower_x87_helper(mut em, ins, done_count))
+    }
+}
+
+priv fn lower_x87_fninit(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    // cw = 0x037F, sw = 0, fop = 0, top = 0, valid_mask = 0 (packed into one 64-bit store at 0x80).
+    em.a.movz(true, R_T0, x86_cpu.X87_CW_DEFAULT.to_u32(), 0u32)
+    em.a.str(64u32, R_T0, R_ADDR, O_X87_CW)
+    em.a.stp_x(R_ZR, R_ZR, R_ADDR, O_X87_FIP.to_i32())
+    em.x87_top_known = 0u8
+    em.x87_top_dirty = false
+    em.x87_sw_top_dirty = false
+    .Continue
+}
+
+priv fn lower_x87_fnclex(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    em.a.ldr(16u32, R_T0, R_ADDR, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T0, R_T0, 0x7F00u64, R_T1)
+    em.a.str(16u32, R_T0, R_ADDR, O_X87_SW)
+    .Continue
+}
+
+priv fn lower_x87_fldcw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem { return .Bailout(.UnsupportedOperand) }
+    if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Bailout(r) }
+    emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    emit_load_mem_op(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
+    emit_logic_imm(mut em, false, 0u32, R_T0, R_T0, x86_cpu.X87_CW_WRITE_MASK.to_u64(), R_T1)
+    emit_logic_imm(mut em, false, 1u32, R_T0, R_T0, x86_cpu.X87_CW_RESERVED_ONE.to_u64(), R_T1)
+    emit_load_x87_ptr(mut em, R_ADDR)
+    em.a.str(16u32, R_T0, R_ADDR, O_X87_CW)
+    .Continue
+}
+
+priv fn lower_x87_fnstcw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem { return .Bailout(.UnsupportedOperand) }
+    if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Bailout(r) }
+    emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    em.a.ldr(16u32, R_T0, R_T5, O_X87_CW)
+    emit_store_mem_op(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
+    .Continue
+}
+
+priv fn lower_x87_fnstsw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 1u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    if op0.kind == .Reg {
+        if op0.reg != .AX { return .Bailout(.UnsupportedOperand) }
+    } else if op0.kind == .Mem {
+        if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    em.a.ldr(16u32, R_T0, R_T5, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T0, R_T0, 0xFFFF_FFFFu64 ^ X87_SW_TOP_MASK, R_T1)
+    if em.x87_top_known != X87_TOP_UNKNOWN {
+        em.a.movz(false, R_T1, (em.x87_top_known & 7u8).to_u32(), 0u32)
+    } else {
+        em.a.ldr(8u32, R_T1, R_T5, O_X87_TOP)
+        em.a.ubfm(false, R_T1, R_T1, 0u32, 2u32)
+    }
+    em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T1, 0u32, 11u32)
+    if op0.kind == .Reg {
+        emit_store_gpr(mut em, .AX, R_T0)
+    } else {
+        emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
+    }
+    .Continue
+}
+
+priv fn lower_x87_incdecstp(mut em: Emitter, ins: x86_ir.DecodedInsn, step: u8, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_clear_c1(mut em, R_ADDR, R_T0, R_T1)
+    emit_x87_step_top(mut em, R_ADDR, step, R_T0)
+    .Continue
+}
+
+priv fn lower_x87_ffree(mut em: Emitter, ins: x86_ir.DecodedInsn, pop: bool, done_count: u32) -> LowerStep {
+    let idx: u8 = if ins.op_count == 0u8 {
+        0u8
+    } else if ins.op_count == 1u8 {
+        let .Some(i) = st_reg_index(ins.op(0u8)) else { return .Bailout(.UnsupportedOperand) }
+        i
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_slot(mut em, R_ADDR, idx, R_T0, R_T1)
+    emit_x87_set_valid(mut em, R_ADDR, R_T1, false, R_T2, R_T3)
+    if pop {
+        emit_x87_step_top(mut em, R_ADDR, 1u8, R_T2)
+    }
+    .Continue
+}
+
+priv fn lower_x87_fxch(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    let idx: u8 = if ins.op_count >= 2u8 && ins.op(1u8).kind == .Reg {
+        let .Some(i) = st_reg_index(ins.op(1u8)) else { return .Bailout(.UnsupportedOperand) }
+        i
+    } else if ins.op_count == 1u8 && ins.op(0u8).kind == .Reg {
+        let .Some(i) = st_reg_index(ins.op(0u8)) else { return .Bailout(.UnsupportedOperand) }
+        i
+    } else if ins.op_count == 0u8 {
+        1u8
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T0, R_T1)
+    emit_x87_check_valid(mut em, R_ADDR, R_T1, false, R_T4, ins.ip, done_count)
+    if idx == 0u8 {
+        emit_x87_clear_c1(mut em, R_ADDR, R_T4, R_TMP)
+        return .Continue
+    }
+    emit_x87_slot(mut em, R_ADDR, idx, R_T2, R_T3)
+    emit_x87_check_valid(mut em, R_ADDR, R_T3, false, R_T4, ins.ip, done_count)
+    em.a.ldr(64u32, R_T4, R_T0, 0u32)
+    em.a.ldr(16u32, R_T5, R_T0, 8u32)
+    em.a.ldr(64u32, R_TMP, R_T2, 0u32)
+    em.a.ldr(16u32, R_TMP2, R_T2, 8u32)
+    emit_x87_store_slot(mut em, R_T0, R_TMP, R_TMP2)
+    emit_x87_store_slot(mut em, R_T2, R_T4, R_T5)
+    emit_x87_clear_c1(mut em, R_ADDR, R_T4, R_TMP)
+    .Continue
+}
+
+priv fn lower_x87_signop(mut em: Emitter, ins: x86_ir.DecodedInsn, is_abs: bool, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T0, R_T1)
+    emit_x87_check_valid(mut em, R_ADDR, R_T1, false, R_T2, ins.ip, done_count)
+    em.a.ldr(8u32, R_T2, R_T0, 9u32)
+    if is_abs {
+        emit_logic_imm(mut em, false, 0u32, R_T2, R_T2, 0x7Fu64, R_T3)
+    } else {
+        emit_logic_imm(mut em, false, 2u32, R_T2, R_T2, 0x80u64, R_T3)
+    }
+    em.a.str(8u32, R_T2, R_T0, 9u32)
+    emit_x87_clear_c1(mut em, R_ADDR, R_T2, R_T3)
+    .Continue
+}
+
+priv fn lower_x87_fxam(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T0, R_T1)
+    // Load SW and clear C0|C1|C2|C3.
+    em.a.ldr(16u32, R_T2, R_ADDR, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T2, R_T2, 0xFFFF_FFFFu64 ^ X87_SW_C_MASK, R_T3)
+    // C1 = sign bit of ST(0) (even when empty, matching `x87_ops.blood:211`).
+    em.a.ldr(8u32, R_T3, R_T0, 9u32)
+    em.a.lsr_i(false, R_T3, R_T3, 7u32)
+    em.a.logic_rr(false, 1u32, R_T2, R_T2, R_T3, 0u32, 9u32)
+    // Check empty.
+    em.a.ldr(8u32, R_T3, R_ADDR, O_X87_VALID)
+    em.a.shiftv(false, 9u32, R_T3, R_T3, R_T1)
+    let is_valid = em.a.tbnz(R_T3, 0u32)
+    em.a.movz(false, R_T4, X87_SW_C3 | X87_SW_C0, 0u32)
+    let done_empty = em.a.b()
+
+    em.a.bind(is_valid)
+    em.a.ldr(64u32, R_T3, R_T0, 0u32) // sig
+    em.a.ldr(16u32, R_T5, R_T0, 8u32) // se
+    em.a.ubfm(false, R_T5, R_T5, 0u32, 14u32) // exp15
+    let exp_nz = em.a.cbnz(false, R_T5)
+    // exp15 == 0: zero if sig == 0, else denormal (C3|C2).
+    let is_denorm = em.a.cbnz(true, R_T3)
+    em.a.movz(false, R_T4, X87_SW_C3, 0u32)
+    let done_zero = em.a.b()
+    em.a.bind(is_denorm)
+    em.a.movz(false, R_T4, X87_SW_C3 | X87_SW_C2, 0u32)
+    let done_den = em.a.b()
+
+    em.a.bind(exp_nz)
+    // Check exp15 == 0x7FFF.
+    em.a.movz(false, R_TMP, 0x7FFFu32, 0u32)
+    em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T5, R_TMP, 0u32)
+    let is_max_exp = em.a.bcond(a64_encode.EQ)
+    // 1 <= exp15 <= 0x7FFE: if J-bit (bit 63) == 1 -> normal (C2), else unsupported (0).
+    let is_norm = em.a.tbnz(R_T3, 63u32)
+    em.a.movz(false, R_T4, 0u32, 0u32)
+    let done_unsup = em.a.b()
+    em.a.bind(is_norm)
+    em.a.movz(false, R_T4, X87_SW_C2, 0u32)
+    let done_norm = em.a.b()
+
+    em.a.bind(is_max_exp)
+    // J-bit == 0 -> unsupported (0); J-bit == 1 && low 63 == 0 -> Inf (C2|C0); else NaN (C0).
+    let max_j1 = em.a.tbnz(R_T3, 63u32)
+    em.a.movz(false, R_T4, 0u32, 0u32)
+    let done_munsup = em.a.b()
+    em.a.bind(max_j1)
+    em.a.lsl_i(true, R_TMP, R_T3, 1u32)
+    let is_nan = em.a.cbnz(true, R_TMP)
+    em.a.movz(false, R_T4, X87_SW_C2 | X87_SW_C0, 0u32)
+    let done_inf = em.a.b()
+    em.a.bind(is_nan)
+    em.a.movz(false, R_T4, X87_SW_C0, 0u32)
+
+    em.a.bind(done_empty)
+    em.a.bind(done_zero)
+    em.a.bind(done_den)
+    em.a.bind(done_unsup)
+    em.a.bind(done_norm)
+    em.a.bind(done_munsup)
+    em.a.bind(done_inf)
+    em.a.logic_rr(false, 1u32, R_T2, R_T2, R_T4, 0u32, 0u32)
+    em.a.str(16u32, R_T2, R_ADDR, O_X87_SW)
+    .Continue
+}
+
+priv fn lower_x87_const(mut em: Emitter, ins: x86_ir.DecodedInsn, id: u8, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    if id == 0u8 {
+        em.a.movz(true, R_T0, 0u32, 0u32)
+        em.a.movz(true, R_T1, 0u32, 0u32)
+    } else if id == 1u8 {
+        em.a.mov_imm(true, R_T0, 1u64 << 63)
+        em.a.movz(true, R_T1, 0x3FFFu32, 0u32)
+    } else {
+        // Exact 80-bit constants honoring `CW.RC` (matches `x86_cpu.X87State.push_const`).
+        let (se, sig_lo, sig_hi, is_l2t): (u32, u64, u64, bool) = match id {
+            2u8 => (0x4000u32, 0xC90F_DAA2_2168_C234u64, 0xC90F_DAA2_2168_C235u64, false)
+            3u8 => (0x3FFFu32, 0xB8AA_3B29_5C17_F0BBu64, 0xB8AA_3B29_5C17_F0BCu64, false)
+            4u8 => (0x4000u32, 0xD49A_784B_CD1B_8AFEu64, 0xD49A_784B_CD1B_8AFFu64, true)
+            5u8 => (0x3FFDu32, 0x9A20_9A84_FBCF_F798u64, 0x9A20_9A84_FBCF_F799u64, false)
+            _ => (0x3FFEu32, 0xB172_17F7_D1CF_79ABu64, 0xB172_17F7_D1CF_79ACu64, false)
+        }
+        em.a.ldr(16u32, R_T2, R_ADDR, O_X87_CW)
+        em.a.ubfm(false, R_T2, R_T2, 10u32, 11u32) // rc: 0=RN,1=RM,2=RP,3=RZ
+        em.a.mov_imm(true, R_T0, sig_hi)
+        if is_l2t {
+            // `sig_hi` iff `rc == RP (2)`, else `sig_lo`.
+            em.a.addsub_ri(.W32, .Sub, .No, R_T3, R_T2, 2u32, .Lsl0)
+            let keep_hi = em.a.cbz(false, R_T3)
+            em.a.mov_imm(true, R_T0, sig_lo)
+            em.a.bind(keep_hi)
+        } else {
+            // `sig_lo` iff `rc == RM (1) || rc == RZ (3)` (i.e. bit 0 of rc is 1).
+            let keep_hi = em.a.tbz(R_T2, 0u32)
+            em.a.mov_imm(true, R_T0, sig_lo)
+            em.a.bind(keep_hi)
+        }
+        em.a.movz(true, R_T1, se, 0u32)
+    }
+    emit_x87_push_sig_se(mut em, R_ADDR, ins.ip, done_count)
+    .Continue
+}
+
+priv fn lower_x87_fld(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 1u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    if op0.kind == .Reg {
+        let .Some(idx) = st_reg_index(op0) else { return .Bailout(.UnsupportedOperand) }
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        emit_x87_slot(mut em, R_ADDR, idx, R_T2, R_T3)
+        emit_x87_check_valid(mut em, R_ADDR, R_T3, false, R_T4, ins.ip, done_count)
+        em.a.ldr(64u32, R_T0, R_T2, 0u32)
+        em.a.ldr(16u32, R_T1, R_T2, 8u32)
+        emit_x87_push_sig_se(mut em, R_ADDR, ins.ip, done_count)
+        return .Continue
+    }
+    if op0.kind != .Mem { return .Bailout(.UnsupportedOperand) }
+    if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+    let sz = x87_mem_size_bytes(ins, 0u8)
+    if sz != 4u32 && sz != 8u32 && sz != 10u32 { return .Bailout(.UnsupportedWidth { bits: sz * 8u32 }) }
+    emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    if sz == 4u32 {
+        emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 32u32, R_T5)
+        emit_f32_to_f80_or_bail(mut em, R_T5, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    } else if sz == 8u32 {
+        emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T5)
+        emit_f64_to_f80_or_bail(mut em, R_T5, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    } else {
+        let use_tso = em_needs_load_tso(em, op0.mem, ins.addr_size_bits, ins.next_ip(), 10u64)
+        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        em.a.ldr(64u32, R_T0, R_ADDR, 0u32)
+        em.a.ldr(16u32, R_T1, R_ADDR, 8u32)
+        if use_tso { em.a.dmb_ishld() }
+    }
+    emit_load_x87_ptr(mut em, R_ADDR)
+    emit_x87_push_sig_se(mut em, R_ADDR, ins.ip, done_count)
+    .Continue
+}
+
+priv fn lower_x87_fst(mut em: Emitter, ins: x86_ir.DecodedInsn, pop: bool, done_count: u32) -> LowerStep {
+    if ins.op_count != 1u8 { return .Bailout(.UnsupportedOperand) }
+    let op0 = ins.op(0u8)
+    if op0.kind == .Reg {
+        let .Some(idx) = st_reg_index(op0) else { return .Bailout(.UnsupportedOperand) }
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        emit_x87_slot(mut em, R_ADDR, 0u8, R_T0, R_T1)
+        emit_x87_check_valid(mut em, R_ADDR, R_T1, false, R_T4, ins.ip, done_count)
+        if !(pop && idx == 0u8) {
+            em.a.ldr(64u32, R_T2, R_T0, 0u32)
+            em.a.ldr(16u32, R_T3, R_T0, 8u32)
+            emit_x87_slot(mut em, R_ADDR, idx, R_T4, R_T5)
+            emit_x87_store_slot(mut em, R_T4, R_T2, R_T3)
+            emit_x87_set_valid(mut em, R_ADDR, R_T5, true, R_TMP, R_TMP2)
+        }
+        if pop {
+            emit_x87_set_valid(mut em, R_ADDR, R_T1, false, R_TMP, R_TMP2)
+            emit_x87_step_top(mut em, R_ADDR, 1u8, R_TMP)
+        }
+        emit_x87_clear_c1(mut em, R_ADDR, R_TMP, R_TMP2)
+        return .Continue
+    }
+    if op0.kind != .Mem { return .Bailout(.UnsupportedOperand) }
+    if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+    let sz = x87_mem_size_bytes(ins, 0u8)
+    if sz != 4u32 && sz != 8u32 && sz != 10u32 { return .Bailout(.UnsupportedWidth { bits: sz * 8u32 }) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    if sz != 10u32 {
+        flush_and_clobber_nzcv(mut em, F_ALL)
+    }
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T4, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    if sz == 4u32 {
+        emit_f80_to_f32_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+        emit_x87_flush_top(mut em)
+        emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 32u32, R_T2)
+    } else if sz == 8u32 {
+        emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+        emit_x87_flush_top(mut em)
+        emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T2)
+    } else {
+        emit_x87_flush_top(mut em)
+        let use_tso = em_needs_store_tso(em, op0.mem)
+        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        if use_tso { em.a.dmb_ishst() }
+        em.a.str(64u32, R_T0, R_ADDR, 0u32)
+        em.a.str(16u32, R_T1, R_ADDR, 8u32)
+    }
+    emit_load_x87_ptr(mut em, R_ADDR)
+    emit_x87_clear_c1(mut em, R_ADDR, R_T0, R_T1)
+    if pop {
+        emit_x87_set_valid(mut em, R_ADDR, R_T5, false, R_T0, R_T1)
+        emit_x87_step_top(mut em, R_ADDR, 1u8, R_T0)
+    }
+    .Continue
+}
+
+priv fn lower_x87_fild(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem { return .Bailout(.UnsupportedOperand) }
+    if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Bailout(r) }
+    let sz = x87_mem_size_bytes(ins, 0u8)
+    if sz != 2u32 && sz != 4u32 && sz != 8u32 { return .Bailout(.UnsupportedWidth { bits: sz * 8u32 }) }
+    emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    emit_x87_load_int_mem(mut em, ins, sz, R_T2)
+    // Exact `i64 -> f80` (handles `0` and `i64::MIN` with zero edge cases; preserves `NZCV`).
+    let nz = em.a.cbnz(true, R_T2)
+    em.a.movz(true, R_T0, 0u32, 0u32)
+    em.a.movz(true, R_T1, 0u32, 0u32)
+    let done = em.a.b()
+    em.a.bind(nz)
+    em.a.lsr_i(true, R_T3, R_T2, 63u32) // sign (0/1)
+    let is_pos = em.a.tbz(R_T2, 63u32)
+    em.a.addsub_rr(.W64, .Sub, .No, R_T2, R_ZR, R_T2, 0u32) // mag = -v (wrapping)
+    em.a.bind(is_pos)
+    em.a.clz(true, R_T4, R_T2)
+    em.a.shiftv(true, 8u32, R_T0, R_T2, R_T4) // sig = mag << clz (bit 63 == 1)
+    em.a.movz(false, R_T1, 0x403Eu32, 0u32) // 16383 + 63
+    em.a.addsub_rr(.W32, .Sub, .No, R_T1, R_T1, R_T4, 0u32)
+    em.a.logic_rr(false, 1u32, R_T1, R_T1, R_T3, 0u32, 15u32)
+    em.a.bind(done)
+    emit_load_x87_ptr(mut em, R_ADDR)
+    emit_x87_push_sig_se(mut em, R_ADDR, ins.ip, done_count)
+    .Continue
+}
+
+priv fn lower_x87_fist(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    pop: bool,
+    trunc: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem { return .Bailout(.UnsupportedOperand) }
+    if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Bailout(r) }
+    let sz = x87_mem_size_bytes(ins, 0u8)
+    if sz != 2u32 && sz != 4u32 && sz != 8u32 { return .Bailout(.UnsupportedWidth { bits: sz * 8u32 }) }
+    let bits = sz * 8u32
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T4, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32) // sig
+    em.a.ldr(16u32, R_T1, R_T2, 8u32) // se
+    em.a.movz(false, R_T4, 0u32, 0u32) // R_T4 = pe_flag (0 or X87_SW_PE)
+    em.a.ubfm(false, R_T2, R_T1, 0u32, 14u32) // exp15
+    em.a.lsr_i(false, R_T3, R_T1, 15u32) // sign (0/1)
+    let exp_nz = em.a.cbnz(false, R_T2)
+    emit_bail_br(mut em, em.a.cbnz(true, R_T0), ins.ip, done_count) // subnormal -> bail
+    em.a.movz(true, R_T1, 0u32, 0u32) // result = 0
+    let have_val_zero = em.a.b()
+
+    em.a.bind(exp_nz)
+    emit_bail_br(mut em, em.a.tbz(R_T0, 63u32), ins.ip, done_count) // unnormal -> bail
+    em.a.movz(false, R_TMP, 16383u32, 0u32)
+    em.a.addsub_rr(.W32, .Sub, .No, R_T2, R_T2, R_TMP, 0u32) // uexp = exp15 - 16383
+    // If trunc and uexp < 0 (i.e. |x| < 1), result is 0 with PE = 1 (and C1 = 0).
+    let ge_zero = em.a.tbz(R_T2, 31u32)
+    if !trunc {
+        emit_bail_br(mut em, em.a.b(), ins.ip, done_count)
+    }
+    em.a.movz(true, R_T1, 0u32, 0u32)
+    em.a.movz(false, R_T4, X87_SW_PE, 0u32)
+    let have_val_tiny = em.a.b()
+
+    em.a.bind(ge_zero)
+    // Require 0 <= uexp <= 62 (else >= 2^63 -> bail for overflow / i64::MIN).
+    em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 63u32, .Lsl0)
+    emit_bail_br(mut em, em.a.bcond(a64_encode.HS), ins.ip, done_count)
+    // shift = 63 - uexp (1..=63); m = sig >> shift; frac = sig << (uexp + 1).
+    em.a.movz(false, R_TMP, 63u32, 0u32)
+    em.a.addsub_rr(.W32, .Sub, .No, R_TMP, R_TMP, R_T2, 0u32) // shift
+    em.a.shiftv(true, 9u32, R_T1, R_T0, R_TMP) // m = sig >> shift
+    em.a.addsub_ri(.W32, .Add, .No, R_TMP2, R_T2, 1u32, .Lsl0) // uexp + 1 (1..=63)
+    em.a.shiftv(true, 8u32, R_TMP, R_T0, R_TMP2) // frac
+    let exact = em.a.cbz(true, R_TMP)
+    if !trunc {
+        emit_bail_br(mut em, em.a.b(), ins.ip, done_count)
+    }
+    em.a.movz(false, R_T4, X87_SW_PE, 0u32)
+    em.a.bind(exact)
+    // Check signed range for `bits` (`16`/`32`/`64`).
+    let limit_pos = (1u64 << (bits - 1u32).to_u64()) - 1u64
+    let is_neg = em.a.cbnz(false, R_T3)
+    em.a.mov_imm(true, R_TMP, limit_pos)
+    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T1, R_TMP, 0u32)
+    emit_bail_br(mut em, em.a.bcond(a64_encode.HI), ins.ip, done_count)
+    let range_ok = em.a.b()
+    em.a.bind(is_neg)
+    em.a.mov_imm(true, R_TMP, limit_pos + 1u64)
+    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T1, R_TMP, 0u32)
+    emit_bail_br(mut em, em.a.bcond(a64_encode.HI), ins.ip, done_count)
+    em.a.addsub_rr(.W64, .Sub, .No, R_T1, R_ZR, R_T1, 0u32)
+    em.a.bind(range_ok)
+    em.a.bind(have_val_zero)
+    em.a.bind(have_val_tiny)
+    // Store to memory FIRST (so fault leaves X87State untouched).
+    emit_x87_flush_top(mut em)
+    emit_store_mem_op(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), bits, R_T1)
+    emit_load_x87_ptr(mut em, R_ADDR)
+    em.a.ldr(16u32, R_T0, R_ADDR, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T0, R_T0, 0xFFFF_FFFFu64 ^ X87_SW_C1.to_u64(), R_T2)
+    em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T4, 0u32, 0u32)
+    em.a.str(16u32, R_T0, R_ADDR, O_X87_SW)
+    if pop {
+        emit_x87_set_valid(mut em, R_ADDR, R_T5, false, R_T0, R_T1)
+        emit_x87_step_top(mut em, R_ADDR, 1u8, R_T0)
+    }
+    .Continue
+}
+
+/// Core `f64` execution + exact `SW.PE`/`SW.C1` computation for `fadd`/`fsub`/`fmul`/
+/// `fdiv`/`fsqrt`. Inputs: `V_T0 = lhs`, `V_T1 = rhs` (unused for sqrt), `op_code`
+/// (`0..=5` or `6 = sqrt`), `pd_idx_reg = R_T5` (physical dst slot), `R_ADDR = X87State*`.
+/// Caller MUST have already flushed `NZCV` and flushed/guarded `x87_state != 0`.
+priv fn emit_x87_exec_f64_and_commit(
+    mut em: Emitter,
+    op_code: u8,
+    pop: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    // Normalize reverse ops so `V_T0` is left operand and `V_T1` is right operand.
+    let eff_op: u8 = match op_code {
+        2u8 => {
+            em.a.fmov_s(true, V_T3, V_T0)
+            em.a.fmov_s(true, V_T0, V_T1)
+            em.a.fmov_s(true, V_T1, V_T3)
+            1u8
+        }
+        5u8 => {
+            em.a.fmov_s(true, V_T3, V_T0)
+            em.a.fmov_s(true, V_T0, V_T1)
+            em.a.fmov_s(true, V_T1, V_T3)
+            4u8
+        }
+        _ => op_code
+    }
+    em.a.ldr(16u32, R_T3, R_ADDR, O_X87_CW)
+    em.a.ubfm(false, R_T0, R_T3, 8u32, 9u32) // pc: 0=24, 2=53, 1/3=64
+    // Bail on 24-bit precision (rare).
+    emit_bail_br(mut em, em.a.cbz(false, R_T0), at_rip, done_count)
+    emit_cw_to_fpcr(mut em, R_T3, R_T1, R_T2)
+    // Save caller FPCR in `R_TMP2` (restored immediately before any bailout!).
+    em.a.mrs_fpcr(R_TMP2)
+    em.a.msr_fpcr(R_T1)
+    em.a.msr_fpsr(R_ZR)
+    match eff_op {
+        0u8 => em.a.s_fadd(true, V_T2, V_T0, V_T1)
+        1u8 => em.a.s_fsub(true, V_T2, V_T0, V_T1)
+        3u8 => em.a.s_fmul(true, V_T2, V_T0, V_T1)
+        4u8 => em.a.s_fdiv(true, V_T2, V_T0, V_T1)
+        _ => em.a.s_fsqrt(true, V_T2, V_T0)
+    }
+    em.a.mrs_fpsr(R_T4)
+    em.a.msr_fpcr(R_TMP2)
+
+    // Bail on IOC | DZC | OFC | UFC (bits 0..3).
+    emit_logic_imm(mut em, false, 0u32, R_T2, R_T4, 0x0Fu64, R_TMP)
+    emit_bail_br(mut em, em.a.cbnz(false, R_T2), at_rip, done_count)
+
+    // `R_T4` will hold extra SW flags (`0` if exact, else `PE | (C1 ? C1 : 0)`).
+    em.a.ubfm(false, R_T2, R_T4, 4u32, 4u32) // IXC
+    em.a.movz(false, R_T4, 0u32, 0u32)
+    let is_exact = em.a.cbz(false, R_T2)
+    // Inexact: require `pc == 2` (53-bit); bail on `pc == 64` (bits 10..0 matter!).
+    em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T0, 2u32, .Lsl0)
+    emit_bail_br(mut em, em.a.cbnz(false, R_T2), at_rip, done_count)
+    // Compute exact `SW.C1` for `pc == 53` inexact result.
+    em.a.movz(false, R_T4, X87_SW_PE, 0u32)
+    em.a.fmov_fg(true, R_T0, V_T2) // r_bits
+    em.a.ubfm(false, R_T1, R_T3, 10u32, 11u32) // rc: 0=RN,1=RM,2=RP,3=RZ
+    // RZ (3) -> C1 = 0.
+    em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T1, 3u32, .Lsl0)
+    let c1_done_rz = em.a.cbz(false, R_T2)
+    // RP (2) -> C1 = (r > 0) == ((r_bits >> 63) == 0).
+    em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T1, 2u32, .Lsl0)
+    let not_rp = em.a.cbnz(false, R_T2)
+    let rp_neg = em.a.tbnz(R_T0, 63u32)
+    emit_logic_imm(mut em, false, 1u32, R_T4, R_T4, X87_SW_C1.to_u64(), R_TMP)
+    let c1_done_rp = em.a.b()
+    // RM (1) -> C1 = (r < 0) == ((r_bits >> 63) == 1).
+    em.a.bind(not_rp)
+    em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T1, 1u32, .Lsl0)
+    let is_rn = em.a.cbnz(false, R_T2)
+    let rm_pos = em.a.tbz(R_T0, 63u32)
+    emit_logic_imm(mut em, false, 1u32, R_T4, R_T4, X87_SW_C1.to_u64(), R_TMP)
+    let c1_done_rm = em.a.b()
+    // RN (0): bail cleanly (avoids subnormal residual edge cases; exact `C1` via interp).
+    em.a.bind(is_rn)
+    // Fast inline exact `err = exact - r` under RN for mul/div/sqrt (and TwoSum for add/sub):
+    // Install RN-only FPCR (`0`), compute error term into `V_T3`, restore FPCR, bail if `err == 0`.
+    em.a.msr_fpcr(R_ZR)
+    match eff_op {
+        0u8 | 1u8 => {
+            if eff_op == 1u8 {
+                em.a.s_fneg(true, V_T1, V_T1)
+            }
+            // TwoSum: bv = r - a; av = r - bv; br = b - bv; ar = a - av; err = ar + br.
+            em.a.s_fsub(true, V_T4, V_T2, V_T0)
+            em.a.s_fsub(true, V_T5, V_T2, V_T4)
+            em.a.s_fsub(true, V_T6, V_T1, V_T4)
+            em.a.s_fsub(true, V_T3, V_T0, V_T5)
+            em.a.s_fadd(true, V_T3, V_T3, V_T6)
+        }
+        3u8 => {
+            // `err = a * b - r` = `fnmsub(a, b, r)`.
+            em.a.s_fnmsub(true, V_T3, V_T0, V_T1, V_T2)
+        }
+        4u8 => {
+            // `err_num = a - r * b` = `fmsub(r, b, a)`; `C1 = (sign(err_num) != sign(a))`.
+            em.a.s_fmsub(true, V_T3, V_T2, V_T1, V_T0)
+        }
+        _ => {
+            // `err_num = a - r * r` = `fmsub(r, r, a)`; `a >= 0`, `C1 = (err_num < 0)`.
+            em.a.s_fmsub(true, V_T3, V_T2, V_T2, V_T0)
+        }
+    }
+    em.a.msr_fpcr(R_TMP2)
+    em.a.fmov_fg(true, R_T1, V_T3)
+    em.a.lsl_i(true, R_T2, R_T1, 1u32)
+    emit_bail_br(mut em, em.a.cbz(true, R_T2), at_rip, done_count)
+    // Compare sign of residual against sign of reference (`r` for add/sub/mul, `a` for div/sqrt).
+    let ref_r: u32 = if eff_op == 4u8 || eff_op == 6u8 {
+        em.a.fmov_fg(true, R_T2, V_T0)
+        R_T2
+    } else {
+        R_T0
+    }
+    em.a.logic_rr(true, 2u32, R_T1, R_T1, ref_r, 0u32, 0u32)
+    let c1_zero = em.a.tbz(R_T1, 63u32)
+    emit_logic_imm(mut em, false, 1u32, R_T4, R_T4, X87_SW_C1.to_u64(), R_TMP)
+    em.a.bind(c1_zero)
+    em.a.bind(rp_neg)
+    em.a.bind(rm_pos)
+    em.a.bind(c1_done_rz)
+    em.a.bind(c1_done_rp)
+    em.a.bind(c1_done_rm)
+    em.a.bind(is_exact)
+
+    // Convert `V_T2` (`f64`) -> `f80` `(R_T0, R_T1)` (still bail-safe before mutating X87State!).
+    em.a.fmov_fg(true, R_TMP3, V_T2)
+    emit_f64_to_f80_or_bail(mut em, R_TMP3, R_T0, R_T1, R_T2, R_T3, R_TMP, at_rip, done_count)
+
+    // Commit result to `st.regs[R_T5]`, set valid, update `SW`, pop if requested.
+    em.a.addsub_rr(.W64, .Add, .No, R_T2, R_ADDR, R_T5, 4u32)
+    emit_x87_store_slot(mut em, R_T2, R_T0, R_T1)
+    emit_x87_set_valid(mut em, R_ADDR, R_T5, true, R_T2, R_T3)
+    em.a.ldr(16u32, R_T0, R_ADDR, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T0, R_T0, 0xFFFF_FFFFu64 ^ X87_SW_C1.to_u64(), R_T2)
+    em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T4, 0u32, 0u32)
+    em.a.str(16u32, R_T0, R_ADDR, O_X87_SW)
+    if pop {
+        emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T3)
+        emit_x87_set_valid(mut em, R_ADDR, R_T3, false, R_T0, R_T1)
+        emit_x87_step_top(mut em, R_ADDR, 1u8, R_T0)
+    }
+}
+
+priv fn lower_x87_binop(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    op_code: u8,
+    pop: bool,
+    is_int: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count == 0u8 {
+        if is_int { return .Bailout(.UnsupportedOperand) }
+        return lower_x87_binop_st(mut em, ins, op_code, 1u8, 0u8, pop, done_count)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind == .Mem {
+        if ins.op_count != 1u8 { return .Bailout(.UnsupportedOperand) }
+        if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+        let sz = x87_mem_size_bytes(ins, 0u8)
+        if is_int {
+            if sz != 2u32 && sz != 4u32 { return .Bailout(.UnsupportedWidth { bits: sz * 8u32 }) }
+        } else if sz != 4u32 && sz != 8u32 {
+            return .Bailout(.UnsupportedWidth { bits: sz * 8u32 })
+        }
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        flush_and_clobber_nzcv(mut em, F_ALL)
+        emit_x87_flush_top(mut em)
+        if is_int {
+            emit_x87_load_int_mem(mut em, ins, sz, R_T0)
+            em.a.scvtf_gp(.W32, .F64, V_T1, R_T0)
+        } else if sz == 4u32 {
+            emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 32u32, R_T0)
+            emit_f32_to_f64_norm_or_bail(mut em, R_T0, V_T1, R_T1, R_T2, ins.ip, done_count)
+        } else {
+            emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T0)
+            em.a.ubfx(R_T1, R_T0, 52u32, 11u32)
+            em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T1, 0x7FFu32, .Lsl0)
+            emit_bail_br(mut em, em.a.cbz(false, R_T2), ins.ip, done_count)
+            let nz = em.a.cbnz(false, R_T1)
+            em.a.lsl_i(true, R_T2, R_T0, 1u32)
+            emit_bail_br(mut em, em.a.cbnz(true, R_T2), ins.ip, done_count)
+            em.a.bind(nz)
+            em.a.fmov_gf(true, V_T1, R_T0)
+        }
+        emit_load_x87_ptr(mut em, R_ADDR)
+        emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+        emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T4, ins.ip, done_count)
+        em.a.ldr(64u32, R_T0, R_T2, 0u32)
+        em.a.ldr(16u32, R_T1, R_T2, 8u32)
+        emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+        em.a.fmov_gf(true, V_T0, R_T2)
+        emit_x87_exec_f64_and_commit(mut em, op_code, false, ins.ip, done_count)
+        return .Continue
+    }
+    if op0.kind == .Reg {
+        if is_int { return .Bailout(.UnsupportedOperand) }
+        let .Some(i0) = st_reg_index(op0) else { return .Bailout(.UnsupportedOperand) }
+        if ins.op_count >= 2u8 {
+            let .Some(i1) = st_reg_index(ins.op(1u8)) else { return .Bailout(.UnsupportedOperand) }
+            return lower_x87_binop_st(mut em, ins, op_code, i0, i1, pop, done_count)
+        } else if pop {
+            return lower_x87_binop_st(mut em, ins, op_code, i0, 0u8, true, done_count)
+        } else {
+            return lower_x87_binop_st(mut em, ins, op_code, 0u8, i0, false, done_count)
+        }
+    }
+    .Bailout(.UnsupportedOperand)
+}
+
+priv fn lower_x87_binop_st(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    op_code: u8,
+    dst_idx: u8,
+    src_idx: u8,
+    pop: bool,
+    done_count: u32,
+) -> LowerStep {
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, src_idx, R_T2, R_T4)
+    emit_x87_check_valid(mut em, R_ADDR, R_T4, false, R_T3, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T1, R_T2)
+
+    emit_x87_slot(mut em, R_ADDR, dst_idx, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T3, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T0, R_T2)
+
+    emit_x87_exec_f64_and_commit(mut em, op_code, pop, ins.ip, done_count)
+    .Continue
+}
+
+priv fn lower_x87_fsqrt(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T3, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T0, R_T2)
+    emit_x87_exec_f64_and_commit(mut em, 6u8, false, ins.ip, done_count)
+    .Continue
+}
+
+/// Emit `fcmp d0, d1` (both guaranteed finite exact `f64`) -> update `SW` C0/C1/C2/C3 and pop.
+priv fn emit_x87_commit_cmp_sw(mut em: Emitter, pops: u8) {
+    em.a.fcmp(true, V_T0, V_T1)
+    // GT -> 0, LT -> C0, EQ -> C3 (never unordered since both are finite exact `f64`).
+    em.a.movz(false, R_T0, 0u32, 0u32)
+    em.a.movz(false, R_T1, X87_SW_C0, 0u32)
+    em.a.csel(false, R_T0, R_T1, R_T0, a64_encode.LT)
+    em.a.movz(false, R_T1, X87_SW_C3, 0u32)
+    em.a.csel(false, R_T0, R_T1, R_T0, a64_encode.EQ)
+    em.a.ldr(16u32, R_T1, R_ADDR, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T1, R_T1, 0xFFFF_FFFFu64 ^ X87_SW_C_MASK, R_T2)
+    em.a.logic_rr(false, 1u32, R_T1, R_T1, R_T0, 0u32, 0u32)
+    em.a.str(16u32, R_T1, R_ADDR, O_X87_SW)
+    for _ in 0u8..pops {
+        emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T3)
+        emit_x87_set_valid(mut em, R_ADDR, R_T3, false, R_T0, R_T1)
+        emit_x87_step_top(mut em, R_ADDR, 1u8, R_T0)
+    }
+}
+
+priv fn lower_x87_cmp(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    pops: u8,
+    is_int: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count == 0u8 {
+        if is_int { return .Bailout(.UnsupportedOperand) }
+        return lower_x87_cmp_st(mut em, ins, 1u8, pops, false, done_count)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind == .Mem {
+        if ins.op_count != 1u8 { return .Bailout(.UnsupportedOperand) }
+        if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
+        let sz = x87_mem_size_bytes(ins, 0u8)
+        if is_int {
+            if sz != 2u32 && sz != 4u32 { return .Bailout(.UnsupportedWidth { bits: sz * 8u32 }) }
+        } else if sz != 4u32 && sz != 8u32 {
+            return .Bailout(.UnsupportedWidth { bits: sz * 8u32 })
+        }
+        emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+        flush_and_clobber_nzcv(mut em, F_ALL)
+        emit_x87_flush_top(mut em)
+        if is_int {
+            emit_x87_load_int_mem(mut em, ins, sz, R_T0)
+            em.a.scvtf_gp(.W32, .F64, V_T1, R_T0)
+        } else if sz == 4u32 {
+            emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 32u32, R_T0)
+            emit_f32_to_f64_norm_or_bail(mut em, R_T0, V_T1, R_T1, R_T2, ins.ip, done_count)
+        } else {
+            emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T0)
+            em.a.ubfx(R_T1, R_T0, 52u32, 11u32)
+            em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T1, 0x7FFu32, .Lsl0)
+            emit_bail_br(mut em, em.a.cbz(false, R_T2), ins.ip, done_count)
+            let nz = em.a.cbnz(false, R_T1)
+            em.a.lsl_i(true, R_T2, R_T0, 1u32)
+            emit_bail_br(mut em, em.a.cbnz(true, R_T2), ins.ip, done_count)
+            em.a.bind(nz)
+            em.a.fmov_gf(true, V_T1, R_T0)
+        }
+        emit_load_x87_ptr(mut em, R_ADDR)
+        emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+        emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T4, ins.ip, done_count)
+        em.a.ldr(64u32, R_T0, R_T2, 0u32)
+        em.a.ldr(16u32, R_T1, R_T2, 8u32)
+        emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+        em.a.fmov_gf(true, V_T0, R_T2)
+        emit_x87_commit_cmp_sw(mut em, pops)
+        return .Continue
+    }
+    if op0.kind == .Reg {
+        if is_int { return .Bailout(.UnsupportedOperand) }
+        let ri: u8 = if ins.op_count >= 2u8 && ins.op(1u8).kind == .Reg { 1u8 } else { 0u8 }
+        let .Some(idx) = st_reg_index(ins.op(ri)) else { return .Bailout(.UnsupportedOperand) }
+        return lower_x87_cmp_st(mut em, ins, idx, pops, false, done_count)
+    }
+    .Bailout(.UnsupportedOperand)
+}
+
+priv fn lower_x87_ftst(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T4, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T0, R_T2)
+    em.a.fmov_gf(true, V_T1, R_ZR)
+    emit_x87_commit_cmp_sw(mut em, 0u8)
+    .Continue
+}
+
+priv fn lower_x87_fcomi(mut em: Emitter, ins: x86_ir.DecodedInsn, pop: bool, done_count: u32) -> LowerStep {
+    let idx: u8 = if ins.op_count >= 2u8 && ins.op(1u8).kind == .Reg {
+        let .Some(i) = st_reg_index(ins.op(1u8)) else { return .Bailout(.UnsupportedOperand) }
+        i
+    } else if ins.op_count == 1u8 && ins.op(0u8).kind == .Reg {
+        let .Some(i) = st_reg_index(ins.op(0u8)) else { return .Bailout(.UnsupportedOperand) }
+        i
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    lower_x87_cmp_st(mut em, ins, idx, if pop { 1u8 } else { 0u8 }, true, done_count)
+}
+
+priv fn lower_x87_cmp_st(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    idx: u8,
+    pops: u8,
+    to_rflags: bool,
+    done_count: u32,
+) -> LowerStep {
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T3, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T0, R_T2)
+
+    emit_x87_slot(mut em, R_ADDR, idx, R_T2, R_T4)
+    emit_x87_check_valid(mut em, R_ADDR, R_T4, false, R_T3, ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T1, R_T2)
+
+    if to_rflags {
+        emit_x87_clear_c1(mut em, R_ADDR, R_T0, R_T1)
+        if pops != 0u8 {
+            emit_x87_set_valid(mut em, R_ADDR, R_T5, false, R_T0, R_T1)
+            emit_x87_step_top(mut em, R_ADDR, 1u8, R_T0)
+        }
+        em.a.fcmp(true, V_T0, V_T1)
+        em.flags = FlagState { src: .Fcmp, host: F_ALL, mem: 0u8 }
+    } else {
+        emit_x87_commit_cmp_sw(mut em, pops)
+    }
+    .Continue
+}
+
+priv fn lower_x87_fcmov(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    cc: x86_ir.CondCode,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 1u8 && ins.op_count != 2u8 { return .Bailout(.UnsupportedOperand) }
+    let ri: u8 = if ins.op_count >= 2u8 { 1u8 } else { 0u8 }
+    let .Some(idx) = st_reg_index(ins.op(ri)) else { return .Bailout(.UnsupportedOperand) }
+    // Keep `NZCV` live across bail checks (all use `cbz`/`tbz`).
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T0, R_T1)
+    emit_x87_check_valid(mut em, R_ADDR, R_T1, false, R_T4, ins.ip, done_count)
+    emit_x87_slot(mut em, R_ADDR, idx, R_T2, R_T3)
+    emit_x87_check_valid(mut em, R_ADDR, R_T3, false, R_T4, ins.ip, done_count)
+    emit_x87_clear_c1(mut em, R_ADDR, R_T4, R_TMP)
+    if idx == 0u8 {
+        return .Continue
+    }
+    let ec = eval_cond_live(mut em, cc, R_T4)
+    match ec {
+        .Const(false) => {}
+        .Const(true) => {
+            em.a.ldr(64u32, R_T4, R_T2, 0u32)
+            em.a.ldr(16u32, R_T5, R_T2, 8u32)
+            emit_x87_store_slot(mut em, R_T0, R_T4, R_T5)
+        }
+        .Host(a64_cc) => {
+            let skip = em.a.bcond(a64_cc ^ 1u32)
+            em.a.ldr(64u32, R_T4, R_T2, 0u32)
+            em.a.ldr(16u32, R_T5, R_T2, 8u32)
+            emit_x87_store_slot(mut em, R_T0, R_T4, R_T5)
+            em.a.bind(skip)
+        }
+        .Reg { reg, inv } => {
+            let skip = if inv { em.a.cbnz(false, reg) } else { em.a.cbz(false, reg) }
+            em.a.ldr(64u32, R_T4, R_T2, 0u32)
+            em.a.ldr(16u32, R_T5, R_T2, 8u32)
+            emit_x87_store_slot(mut em, R_T0, R_T4, R_T5)
+            em.a.bind(skip)
+        }
+    }
+    .Continue
+}
+
+priv fn lower_x87_helper(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    let mn = ins.mnemonic
+    let needs_mem = match mn {
+        .Fbld | .Fbstp | .Fldenv | .Fnstenv | .Fstenv | .Frstor | .Fnsave | .Fsave => true
+        _ => false
+    }
+    let arg1: u64 = ins.ip
+    if needs_mem {
+        if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem { return .Bailout(.UnsupportedOperand) }
+        if validate_mem(ins, ins.op(0u8).mem, false) is .Some(r) { return .Bailout(r) }
+        let msz = x87_mem_size_bytes(ins, 0u8).to_u64()
+        emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+        emit_x87_flush_top(mut em)
+        emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_T2)
+        em.a.mov_imm(true, R_T3, msz)
+        emit_invoke_sys_helper(mut em, x87_helper_op_id(mn), true, true, false, false, ins.ip, done_count)
+        em.x87_top_known = X87_TOP_UNKNOWN
+        return .Continue
+    }
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+    emit_x87_flush_top(mut em)
+    em.a.mov_imm(true, R_T2, arg1)
+    emit_invoke_sys_helper(mut em, x87_helper_op_id(mn), true, false, false, false, ins.ip, done_count)
+    em.x87_top_known = X87_TOP_UNKNOWN
+    .Continue
+}

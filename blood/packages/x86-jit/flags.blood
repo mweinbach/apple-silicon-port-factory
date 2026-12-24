@@ -209,8 +209,36 @@ priv fn insn_flag_effects(
     opts: JitOptions,
     mut mxcsr_checked: bool,
     mut mxcsr_no_daz_checked: bool,
+    mut zmm_checked: bool,
 ) -> (u8, u8, bool) {
-    if !ins.is_valid() || ins.len == 0u8 || ins.rounding_control != x86_ir.ROUNDING_NONE || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+    if !ins.is_valid() || ins.len == 0u8 || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+        return (F_ALL, 0u8, true)
+    }
+
+    // Supported EVEX subset (must match `try_lower_evex` in `lower_avx512.blood`).
+    if ins.is_evex() {
+        if is_supported_evex_mnemonic(ins.mnemonic)
+            && (ins.flags & UNSUPPORTED_EVEX_FLAGS) == 0u32
+            && !has_disallowed_gs(ins, opts, false)
+        {
+            zmm_checked = false
+            return (F_ALL, 0u8, false)
+        }
+        return (F_ALL, 0u8, true)
+    }
+
+    if ins.rounding_control != x86_ir.ROUNDING_NONE {
+        return (F_ALL, 0u8, true)
+    }
+
+    // Supported AMD XOP subset (`vprotd`/`vprotq`, matches `try_lower_xop`).
+    if (ins.flags & x86_ir.InsnFlags.XOP) != 0u32 {
+        if is_supported_xop_mnemonic(ins.mnemonic)
+            && (ins.flags & UNSUPPORTED_XOP_FLAGS) == 0u32
+            && !has_disallowed_gs(ins, opts, false)
+        {
+            return (0u8, 0u8, false)
+        }
         return (F_ALL, 0u8, true)
     }
 
@@ -219,7 +247,16 @@ priv fn insn_flag_effects(
         if (ins.flags & UNSUPPORTED_VEX_FLAGS) != 0u32 || has_disallowed_gs(ins, opts, false) {
             return (F_ALL, 0u8, true)
         }
-        return match ins.mnemonic {
+        if ins.mnemonic == .Kmovw {
+            return (F_ALL, 0u8, false)
+        }
+        let zmm_r: u8 = if !zmm_checked && vex_writes_vec_reg(ins) && vex_op_enabled(ins, opts) {
+            zmm_checked = true
+            F_ALL
+        } else {
+            0u8
+        }
+        let (vr, vk, vt): (u8, u8, bool) = match ins.mnemonic {
             .Vmovups | .Vmovupd | .Vmovdqu | .Vlddqu | .Vmovss | .Vmovsd | .Vmovd | .Vmovq
             | .Vmovhpd | .Vmovlpd | .Vmovhps | .Vmovlps | .Vmovlhps | .Vmovhlps
             | .Vxorps | .Vxorpd | .Vpxor | .Vandps | .Vandpd | .Vpand
@@ -363,6 +400,7 @@ priv fn insn_flag_effects(
             }
             _ => (F_ALL, 0u8, true)
         }
+        return (vr | zmm_r, vk, vt)
     }
 
     if is_string_op(ins) {
@@ -455,6 +493,29 @@ priv fn insn_flag_effects(
             }
             _ => (F_ALL, 0u8, true)
         }
+    }
+
+    // Non-LOCK x87, MMX, and system/xstate trampoline instructions.
+    if is_jit_x87_mnemonic(ins.mnemonic) {
+        return match ins.mnemonic {
+            .Fnop | .Fndisi | .Fneni | .Fnsetpm => (0u8, 0u8, false)
+            .Fcomi | .Fcomip | .Fucomi | .Fucomip => (F_ALL, F_ALL, false)
+            _ => (F_ALL, 0u8, false)
+        }
+    }
+    if is_mmx_only_mnemonic(ins.mnemonic) || x86_interp.is_mmx_insn(ins) {
+        return (F_ALL, 0u8, false)
+    }
+    if is_sys_helper_mnemonic(ins.mnemonic) {
+        match ins.mnemonic {
+            .Fxrstor | .Fxrstor64 | .Xrstor | .Xrstor64 => {
+                mxcsr_checked = false
+                mxcsr_no_daz_checked = false
+                zmm_checked = false
+            }
+            _ => {}
+        }
+        return (F_ALL, 0u8, false)
     }
 
     // Non-LOCK instructions.
@@ -783,6 +844,7 @@ priv fn compute_block_liveness(
     let expected_rip = insns[0u64].ip
     let mxcsr_checked = false
     let mxcsr_no_daz_checked = false
+    let zmm_checked = false
     let max_n = opts.max_insns.to_u64()
 
     let last_was_term = false
@@ -798,7 +860,7 @@ priv fn compute_block_liveness(
             live[limit] = F_ALL
             break
         }
-        let (r, k, is_term) = insn_flag_effects(ins, opts, mut mxcsr_checked, mut mxcsr_no_daz_checked)
+        let (r, k, is_term) = insn_flag_effects(ins, opts, mut mxcsr_checked, mut mxcsr_no_daz_checked, mut zmm_checked)
         reads.push(r)
         kills.push(k)
         limit += 1u64

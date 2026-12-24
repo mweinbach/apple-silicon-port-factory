@@ -109,7 +109,6 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
     let lanes: u32 = if is_256 { per_lane * 2u32 } else { per_lane }
     let op0 = ins.op(0u8)
     let op2 = ins.op(2u8)
-    let cpu_r = em.cpu_reg()
 
     if op0.kind == .Reg && op2.kind == .Mem {
         let .Some(d) = vec16_index(op0.reg, is_256) else {
@@ -123,7 +122,7 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
         let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
         em.a.v_mov(V_T2, vm_lo)
         if is_256 {
-            em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(m))
+            emit_read_ymm_hi(mut em, m, V_T3)
         }
         em.a.v_zero(V_T4)
         if is_256 {
@@ -167,8 +166,8 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
         let vs_lo = emit_read_xmm128_reg(mut em, s, V_T4)
         em.a.v_mov(V_T4, vs_lo)
         if is_256 {
-            em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(m))
-            em.a.ldr_v(128u32, V_T5, cpu_r, ymm_off(s))
+            emit_read_ymm_hi(mut em, m, V_T3)
+            emit_read_ymm_hi(mut em, s, V_T5)
         }
         for i in 0u32..lanes {
             let half = i / per_lane
@@ -271,23 +270,22 @@ priv fn lower_vgather(
     let is_a32 = ins.addr_size_bits == 32u8 || (!mem.base.is_none() && mem.base.bit_width() == 32u16)
     let x64 = !is_a32
     let aw: a64_encode.RegWidth = if is_a32 { .W32 } else { .W64 }
-    let cpu_r = em.cpu_reg()
 
     // Stage index (`V_T0..V_T1`), mask (`V_T2..V_T3`), and initial dest (`V_T4..V_T5`).
     let vv_lo = emit_read_xmm128_reg(mut em, v, V_T0)
     em.a.v_mov(V_T0, vv_lo)
     if v256 {
-        em.a.ldr_v(128u32, V_T1, cpu_r, ymm_off(v))
+        emit_read_ymm_hi(mut em, v, V_T1)
     }
     let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
     em.a.v_mov(V_T2, vm_lo)
     if m256 {
-        em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(m))
+        emit_read_ymm_hi(mut em, m, V_T3)
     }
     let vd_lo = emit_read_xmm128_reg(mut em, d, V_T4)
     em.a.v_mov(V_T4, vd_lo)
     if d256 {
-        em.a.ldr_v(128u32, V_T5, cpu_r, ymm_off(d))
+        emit_read_ymm_hi(mut em, d, V_T5)
     }
 
     // Precompute `base + disp` in `R_T5` (32-bit wrapped when `is_a32`).
@@ -318,7 +316,7 @@ priv fn lower_vgather(
         }
         em.a.addsub_rr(aw, .Add, .No, R_ADDR, R_T5, R_T1, scale_sh)
         if use_gs {
-            em.a.ldr(64u32, R_TMP, cpu_r, O_TEB)
+            em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_TEB)
             em.a.addsub_rr(.W64, .Add, .No, R_ADDR, R_ADDR, R_TMP, 0u32)
         }
         em.a.ldr(elem_bits, R_T0, R_ADDR, 0u32)

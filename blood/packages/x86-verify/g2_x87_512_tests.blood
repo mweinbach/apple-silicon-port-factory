@@ -1,0 +1,705 @@
+/// Wave G2 comprehensive differential verifier tests for x87 (76 inline + 21 helper),
+/// MMX (12 exclusive + shared 64-bit), VEX `kmovw`, AMD XOP `vprotd`/`vprotq`,
+/// all 40 `Arm64` EVEX mnemonics (128/256/512 + `zmm0..31` + `zmm_hi` clearing),
+/// 16 legacy system/xstate trampolines, `opt_loops` (atomic batch + arithmetic series),
+/// `opt_region` (stack-frame leaf inlining + mismatch, predicated-update cycle,
+/// `ldp`/`stp` pairing, RO `ldr_lit` folding), and exact `can_lower_mnemonic` counts.
+namespace x86_verify
+
+priv const G2_X87_BYTES: u64 = 0xA0u64
+priv const G2_AVX512_BYTES: u64 = 0x640u64
+
+priv struct ExtDiffCase {
+    name: str
+    code: Vec<u8>
+    cpu: x86_cpu.Cpu
+    scratch: Vec<u8>
+    scratch_regs: u16
+    flag_mask: FlagMask
+    attach_x87: bool
+    attach_avx512: bool
+    seed_x87_cw: u16
+    seed_avx512: bool
+    expect: u8
+    max_steps: u64
+    check_fip_fdp: bool
+}
+
+priv fn g2_vec(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(bytes.len())
+    for x in bytes {
+        v.push(x)
+    }
+    v
+}
+
+priv fn g2_wr_u16(mut s: Vec<u8>, off: u64, v: u16) {
+    s[off] = (v & 0xFFu16).to_u8()
+    s[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn g2_wr_u64(mut s: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        s[off + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn g2_init_x87_buf(buf: u64, cw: u16) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.zero(buf, G2_X87_BYTES)?
+    port_guest_mem.wr_u16(buf + x86_cpu.X87_OFF_CW, cw)?
+}
+
+priv fn g2_init_avx512_buf(buf: u64, seed: bool) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.zero(buf, G2_AVX512_BYTES)?
+    if !seed {
+        return
+    }
+    for r in 0u64..16u64 {
+        for q in 0u64..4u64 {
+            let v = 0x1020_3040_5060_7000u64 ^ std.u64.wrapping_mul(r, 0x0101_0101_0101_0101u64) ^ std.u64.wrapping_mul(q, 0x1111_2222_3333_4444u64)
+            port_guest_mem.wr_u64(buf + r * 32u64 + q * 8u64, v)?
+        }
+    }
+    for r in 0u64..16u64 {
+        for q in 0u64..8u64 {
+            let v = 0x8000_0001_7FFF_FFFEu64 ^ std.u64.wrapping_mul(r, 0x0203_0405_0607_0809u64) ^ std.u64.wrapping_mul(q, 0x0010_0020_0030_0040u64)
+            port_guest_mem.wr_u64(buf + 0x200u64 + r * 64u64 + q * 8u64, v)?
+        }
+    }
+    for k in 0u64..8u64 {
+        port_guest_mem.wr_u64(buf + 0x600u64 + k * 8u64, 0xA55Au64 ^ (k * 0x1111u64))?
+    }
+}
+
+priv fn g2_case(
+    name: str,
+    code: [u8],
+    move cpu: x86_cpu.Cpu,
+    move scratch: Vec<u8>,
+    scratch_regs: u16,
+    attach_x87: bool,
+    attach_avx512: bool,
+    expect: u8,
+) -> ExtDiffCase {
+    ExtDiffCase {
+        name: name.clone()
+        code: g2_vec(code)
+        cpu: move cpu
+        scratch: move scratch
+        scratch_regs
+        flag_mask: FlagMask.from_bits(0x0CD5u32)
+        attach_x87
+        attach_avx512
+        seed_x87_cw: x86_cpu.X87_CW_DEFAULT
+        seed_avx512: attach_avx512
+        expect
+        max_steps: 256u64
+        check_fip_fdp: true
+    }
+}
+
+priv fn g2_prep(
+    scratch_pg: u64,
+    stack_pg: u64,
+    stack_len: u64,
+    x87_buf: u64,
+    avx_buf: u64,
+    entry_va: u64,
+    c: ExtDiffCase,
+    sentinel: u64,
+) -> x86_cpu.Cpu needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.zero(scratch_pg, DEFAULT_SCRATCH_BYTES)?
+    if !c.scratch.is_empty() {
+        port_guest_mem.write_from(scratch_pg, c.scratch.view_of())?
+    }
+    let rsp_init = (stack_pg + stack_len - DEFAULT_STACK_HEADROOM) & (std.u64.MAX ^ 15u64)
+    port_guest_mem.wr_u64(rsp_init, sentinel)?
+    let cpu = clone_cpu(c.cpu)
+    cpu.rip = entry_va
+    for r in 0u64..16u64 {
+        if (c.scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+            cpu.gpr[r] = scratch_pg + cpu.gpr[r]
+        }
+    }
+    if cpu.gpr[x86_cpu.GPR_RSP] == 0u64 {
+        cpu.write_gpr(.RSP, rsp_init)
+    }
+    if c.attach_x87 {
+        g2_init_x87_buf(x87_buf, c.seed_x87_cw)?
+        cpu.jx.x87_state = x87_buf
+    } else {
+        cpu.jx.x87_state = 0u64
+    }
+    if c.attach_avx512 {
+        g2_init_avx512_buf(avx_buf, c.seed_avx512)?
+        cpu.jx.avx512_state = avx_buf
+    } else {
+        cpu.jx.avx512_state = 0u64
+    }
+    cpu
+}
+
+priv fn g2_run_ext_mode(
+    cases: [ExtDiffCase],
+    entries: [u64],
+    scratch_pg: u64,
+    stack_pg: u64,
+    stack_len: u64,
+    cpu_buf: u64,
+    x87_buf: u64,
+    avx_buf: u64,
+    mut arena: x86_exec.JitArena,
+    opts: x86_jit.JitOptions,
+    tag: str,
+) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError } {
+    let ctx = p1e_default_ctx(opts.tso)
+    let cfg = x86_jit.JitRunConfig.default()
+    cfg.opts = opts
+    let st = x86_jit_exec.JitExecState.with_ext(cfg, .Enabled, .Disabled)
+    let obs = st.share()
+    defer { obs.destroy() }
+    let hooks = x86_exec.HookRegistry.new()
+    let jdc = x86_exec.DecodeCache.new()
+    let imem: Vec<u8> = Vec.filled(DEFAULT_SCRATCH_BYTES, 0u8)
+    let jmem: Vec<u8> = Vec.filled(DEFAULT_SCRATCH_BYTES, 0u8)
+    let ix87: Vec<u8> = Vec.filled(G2_X87_BYTES, 0u8)
+    let jx87: Vec<u8> = Vec.filled(G2_X87_BYTES, 0u8)
+    let iavx: Vec<u8> = Vec.filled(G2_AVX512_BYTES, 0u8)
+    let javx: Vec<u8> = Vec.filled(G2_AVX512_BYTES, 0u8)
+    let orig_fpcr = port_guest_mem.read_fpcr()
+    provide { x86_jit_exec.JitRunnerLive(move st) } {
+        for i in 0u64..cases.len() {
+            let nm = cases[i].name
+            let icpu = g2_prep(scratch_pg, stack_pg, stack_len, x87_buf, avx_buf, entries[i], cases[i], ctx.return_sentinel)?
+            let istop = match (try p1e_run_interp_detail(mut icpu, ctx, cases[i].max_steps)) {
+                .Ok(r) => stop_from_step_stop(r)
+                .Err(e) => { std.r#test.assert_msg(false, "$nm ($tag): interp err ${e.to_string()}"); return }
+            }
+            port_guest_mem.read_into(scratch_pg, mut imem.items.slice_mut(0u64, DEFAULT_SCRATCH_BYTES))?
+            if cases[i].attach_x87 {
+                port_guest_mem.read_into(x87_buf, mut ix87.items.slice_mut(0u64, G2_X87_BYTES))?
+            }
+            if cases[i].attach_avx512 {
+                port_guest_mem.read_into(avx_buf, mut iavx.items.slice_mut(0u64, G2_AVX512_BYTES))?
+            }
+
+            let jcpu = g2_prep(scratch_pg, stack_pg, stack_len, x87_buf, avx_buf, entries[i], cases[i], ctx.return_sentinel)?
+            let out = x86_exec.JitRunner.run_burst(mut jcpu, ctx, cases[i].max_steps, cpu_buf, mut jdc, mut arena, hooks)
+            std.r#test.assert_msg(port_guest_mem.read_fpcr() == orig_fpcr, "$nm ($tag): FPCR leaked")
+            let (jstop, stats) = match out {
+                .Stopped { stop, stats, .. } => (stop_from_step_stop(stop), stats)
+                .NullRip { .. } => { std.r#test.assert_msg(false, "$nm ($tag): NullRip"); return }
+                .DecodeErr { err, .. } => { std.r#test.assert_msg(false, "$nm ($tag): DecodeErr ${std.text.show(err)}"); return }
+                .MemFault { err, .. } => { std.r#test.assert_msg(false, "$nm ($tag): MemFault ${std.text.show(err)}"); return }
+                .Error { err, .. } => { std.r#test.assert_msg(false, "$nm ($tag): Error ${err.to_string()}"); return }
+            }
+            port_guest_mem.read_into(scratch_pg, mut jmem.items.slice_mut(0u64, DEFAULT_SCRATCH_BYTES))?
+            if cases[i].attach_x87 {
+                port_guest_mem.read_into(x87_buf, mut jx87.items.slice_mut(0u64, G2_X87_BYTES))?
+            }
+            if cases[i].attach_avx512 {
+                port_guest_mem.read_into(avx_buf, mut javx.items.slice_mut(0u64, G2_AVX512_BYTES))?
+            }
+
+            if cases[i].expect == P1E_JIT {
+                std.r#test.assert_msg(
+                    stats.interp_insns == 0u64 && stats.jit_insns >= 1u64,
+                    "$nm ($tag): expected full JIT, got jit=${stats.jit_insns} interp=${stats.interp_insns} bail=${stats.bailouts}",
+                )
+            } else if cases[i].expect == P1E_BAIL {
+                std.r#test.assert_msg(
+                    stats.interp_insns >= 1u64,
+                    "$nm ($tag): expected bailout, got jit=${stats.jit_insns} interp=${stats.interp_insns} bail=${stats.bailouts}",
+                )
+            }
+            std.r#test.assert_msg(istop == jstop, "$nm ($tag): stop exp=${std.text.show(istop)} act=${std.text.show(jstop)}")
+            std.r#test.assert_msg(icpu.rip == jcpu.rip, "$nm ($tag): rip exp=${hex_u64(icpu.rip)} act=${hex_u64(jcpu.rip)}")
+            for r in 0u64..16u64 {
+                std.r#test.assert_msg(icpu.gpr[r] == jcpu.gpr[r], "$nm ($tag): gpr[$r] exp=${hex_u64(icpu.gpr[r])} act=${hex_u64(jcpu.gpr[r])}")
+            }
+            let fm = cases[i].flag_mask.effective_bits()
+            std.r#test.assert_msg(
+                (icpu.rflags() & fm) == (jcpu.rflags() & fm),
+                "$nm ($tag): rflags exp=${hex_u64((icpu.rflags() & fm).to_u64())} act=${hex_u64((jcpu.rflags() & fm).to_u64())}",
+            )
+            for r in 0u64..16u64 {
+                std.r#test.assert_msg(icpu.xmm_get(r.to_u8()) == jcpu.xmm_get(r.to_u8()), "$nm ($tag): xmm[$r] mismatch")
+                std.r#test.assert_msg(icpu.ymm_hi_get(r.to_u8()) == jcpu.ymm_hi_get(r.to_u8()), "$nm ($tag): ymm_hi[$r] mismatch")
+            }
+            std.r#test.assert_msg(
+                icpu.jx.zmm_hi_dirty == jcpu.jx.zmm_hi_dirty,
+                "$nm ($tag): zmm_hi_dirty exp=${hex_u64(icpu.jx.zmm_hi_dirty.to_u64())} act=${hex_u64(jcpu.jx.zmm_hi_dirty.to_u64())}",
+            )
+            for off in 0u64..DEFAULT_SCRATCH_BYTES {
+                if imem[off] != jmem[off] {
+                    std.r#test.assert_msg(false, "$nm ($tag): scratch[$off] exp=${hex_u8(imem[off])} act=${hex_u8(jmem[off])}")
+                }
+            }
+            if cases[i].attach_x87 {
+                let xend = if cases[i].check_fip_fdp { G2_X87_BYTES } else { x86_cpu.X87_OFF_FIP }
+                for off in 0u64..xend {
+                    if ix87[off] != jx87[off] {
+                        std.r#test.assert_msg(false, "$nm ($tag): x87[$off] exp=${hex_u8(ix87[off])} act=${hex_u8(jx87[off])}")
+                    }
+                }
+            }
+            if cases[i].attach_avx512 {
+                for off in 0u64..G2_AVX512_BYTES {
+                    if iavx[off] != javx[off] {
+                        std.r#test.assert_msg(false, "$nm ($tag): avx512[$off] exp=${hex_u8(iavx[off])} act=${hex_u8(javx[off])}")
+                    }
+                }
+            }
+        }
+        assert obs.ext_stats().ext_blocks_compiled == 0u64
+    }
+}
+
+priv fn g2_run_ext_suite(cases: [ExtDiffCase], opt_region: bool) needs { std.sys.Env, port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { x86_exec.ExecError, port_guest_mem.MemError } {
+    let avail = jit_available()
+    assert !require_jit_from_env() || avail
+    if !avail { return }
+    let ps = port_guest_mem.page_size()
+    let code_pg = port_guest_mem.vm_alloc(0u64, P1E_CODE_BYTES, port_guest_mem.PROT_RW, false)?
+    let scratch_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let cpu_buf = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let state_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let arena = x86_exec.JitArena.new(1024u64 * 1024u64)?
+    defer {
+        let _ = try arena.destroy()
+        let _ = try port_guest_mem.vm_free(code_pg, P1E_CODE_BYTES)
+        let _ = try port_guest_mem.vm_free(scratch_pg, ps)
+        let _ = try port_guest_mem.vm_free(stack_pg, ps)
+        let _ = try port_guest_mem.vm_free(cpu_buf, ps)
+        let _ = try port_guest_mem.vm_free(state_pg, ps)
+    }
+    port_guest_mem.fill(code_pg, 0xCCu8, P1E_CODE_BYTES)?
+    let entries: Vec<u64> = Vec.with_capacity(cases.len())
+    let off: u64 = 0u64
+    for i in 0u64..cases.len() {
+        let clen = cases[i].code.len()
+        assert off + clen <= P1E_CODE_BYTES
+        port_guest_mem.write_from(code_pg + off, cases[i].code.view_of())?
+        entries.push(code_pg + off)
+        off += ((clen + 15u64) / 16u64) * 16u64
+    }
+    let x87_buf = state_pg
+    let avx_buf = state_pg + 0x100u64
+    let u_opts = x86_jit.JitOptions.default()
+    u_opts.opt_region = opt_region
+    g2_run_ext_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, x87_buf, avx_buf, mut arena, u_opts, "unpinned")?
+    let p_opts = u_opts
+    p_opts.pin_regs = true
+    p_opts.use_stubs = true
+    g2_run_ext_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, x87_buf, avx_buf, mut arena, p_opts, "pinned")?
+}
+
+test "g2 exact can_lower_mnemonic and helper trampoline counts (942 Arm64 + 2 XOP = 944)" {
+    let lowered: u64 = 0u64
+    let helpers: u64 = 0u64
+    for id in 0u32..4096u32 {
+        if x86_ir.Mnemonic.from_u16(id.to_u16()) is .Some(mn) {
+            if x86_jit.can_lower_mnemonic(mn) {
+                lowered += 1u64
+            }
+            if x86_jit.is_helper_trampoline_mnemonic(mn) {
+                assert x86_jit.can_lower_mnemonic(mn)
+                helpers += 1u64
+            }
+        }
+    }
+    std.r#test.assert_msg(lowered == 944u64, "expected 944 lowered mnemonics, got $lowered")
+    std.r#test.assert_msg(helpers == 37u64, "expected 37 helper-trampoline mnemonics, got $helpers")
+    assert x86_jit.can_lower_mnemonic(.Vprotd) && x86_jit.can_lower_mnemonic(.Vprotq)
+    assert x86_jit.can_lower_mnemonic(.Fstpnce) && x86_jit.can_lower_mnemonic(.Ffreep)
+    assert x86_jit.can_lower_mnemonic(.Fndisi) && x86_jit.can_lower_mnemonic(.Fneni) && x86_jit.can_lower_mnemonic(.Fnsetpm)
+    assert x86_jit.can_lower_mnemonic(.Kmovw)
+    assert x86_jit.can_lower_mnemonic(.Vpmadd52luq) && x86_jit.can_lower_mnemonic(.Vpmadd52huq)
+    assert x86_jit.is_helper_trampoline_mnemonic(.Cpuid)
+    assert x86_jit.is_helper_trampoline_mnemonic(.Xrstor64)
+    assert x86_jit.is_helper_trampoline_mnemonic(.Fsin)
+    assert !x86_jit.is_helper_trampoline_mnemonic(.Faddp)
+    assert !x86_jit.is_helper_trampoline_mnemonic(.Fxam)
+    assert !x86_jit.is_helper_trampoline_mnemonic(.Vpmadd52luq)
+    assert !x86_jit.can_lower_mnemonic(.Vmcall)
+}
+
+test "g2 x87 inline ops static TOP rounding compares fcmov and bailouts" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let cases: Vec<ExtDiffCase> = []
+        let rdi_bit = 1u16 << x86_cpu.GPR_RDI.to_u16()
+        let c0 = p1e_base_cpu()
+        c0.gpr[x86_cpu.GPR_RDI] = 0x40u64
+
+        let s_const = Vec.filled(0x200u64, 0u8)
+        cases.push(g2_case("x87_consts_rn", [0xDBu8, 0xE3u8, 0xD9u8, 0xEEu8, 0xD9u8, 0xE8u8, 0xD9u8, 0xEBu8, 0xD9u8, 0xEAu8, 0xD9u8, 0xE9u8, 0xD9u8, 0xECu8, 0xD9u8, 0xEDu8, 0xC3u8], clone_cpu(c0), s_const.clone(), rdi_bit, true, false, P1E_JIT))
+        for rc in [0u16, 1u16, 2u16, 3u16] {
+            let sc = Vec.filled(0x200u64, 0u8)
+            let cw = 0x037Fu16 | (rc << 10u16)
+            g2_wr_u16(mut sc, 0x40u64, cw)
+            cases.push(g2_case("x87_consts_rc_$rc", [0xD9u8, 0x2Fu8, 0xD9u8, 0xEBu8, 0xD9u8, 0xEAu8, 0xD9u8, 0xE9u8, 0xD9u8, 0xECu8, 0xD9u8, 0xEDu8, 0xD9u8, 0x7Fu8, 0x10u8, 0xDDu8, 0x7Fu8, 0x18u8, 0xDFu8, 0xE0u8, 0xC3u8], clone_cpu(c0), move sc, rdi_bit, true, false, P1E_JIT))
+        }
+        cases.push(g2_case("x87_stack_ops", [0xDBu8, 0xE3u8, 0xD9u8, 0xE8u8, 0xD9u8, 0xEEu8, 0xD9u8, 0xC9u8, 0xD9u8, 0xE0u8, 0xD9u8, 0xE1u8, 0xD9u8, 0xE5u8, 0xDDu8, 0xC1u8, 0xD9u8, 0xF7u8, 0xD9u8, 0xF6u8, 0xD9u8, 0xD0u8, 0xDBu8, 0xE2u8, 0x9Bu8, 0xDBu8, 0xE2u8, 0x9Bu8, 0xDFu8, 0xE0u8, 0x9Bu8, 0xD9u8, 0x7Fu8, 0x10u8, 0xC3u8], clone_cpu(c0), s_const.clone(), rdi_bit, true, false, P1E_JIT))
+        // `ffreep st(1)` = DF C1, `fstpnce st(1)` = D9 D9, `fndisi` = DB E1, `fneni` = DB E0, `fnsetpm` = DB E4
+        cases.push(g2_case("x87_ffreep_fstpnce", [0xDBu8, 0xE3u8, 0xD9u8, 0xE8u8, 0xD9u8, 0xE8u8, 0xD9u8, 0xE8u8, 0xD9u8, 0xD9u8, 0xDFu8, 0xC1u8, 0xC3u8], clone_cpu(c0), s_const.clone(), rdi_bit, true, false, P1E_JIT))
+
+        let s_ls = Vec.filled(0x200u64, 0u8)
+        p1e_wr_u32_scratch(mut s_ls, 0x40u64, 3227516928u32)
+        g2_wr_u64(mut s_ls, 0x48u64, 4623085754984169472u64)
+        // 80-bit +2.5: sig = 0xA000_0000_0000_0000, exp = 0x4000
+        g2_wr_u64(mut s_ls, 0x50u64, 0xA000_0000_0000_0000u64)
+        g2_wr_u16(mut s_ls, 0x58u64, 0x4000u16)
+        cases.push(g2_case("x87_fld_fst_mem", [0xDBu8, 0xE3u8, 0xD9u8, 0x07u8, 0xDDu8, 0x47u8, 0x08u8, 0xDBu8, 0x6Fu8, 0x10u8, 0xDDu8, 0xD3u8, 0xD9u8, 0x57u8, 0x30u8, 0xDDu8, 0x5Fu8, 0x38u8, 0xDBu8, 0x7Fu8, 0x40u8, 0xDDu8, 0xD8u8, 0xC3u8], clone_cpu(c0), move s_ls, rdi_bit, true, false, P1E_JIT))
+
+        let s_fi = Vec.filled(0x200u64, 0u8)
+        g2_wr_u16(mut s_fi, 0x40u64, 0xFFFDu16) // -3
+        p1e_wr_u32_scratch(mut s_fi, 0x44u64, 123456u32)
+        g2_wr_u64(mut s_fi, 0x48u64, 0x8000_0000_0000_0000u64) // i64::MIN
+        g2_wr_u64(mut s_fi, 0x50u64, 42u64)
+        cases.push(g2_case("x87_fild_fist", [0xDBu8, 0xE3u8, 0xDFu8, 0x07u8, 0xDBu8, 0x47u8, 0x04u8, 0xDFu8, 0x6Fu8, 0x08u8, 0xDFu8, 0x6Fu8, 0x10u8, 0xDFu8, 0x57u8, 0x20u8, 0xDFu8, 0x7Fu8, 0x28u8, 0xDBu8, 0x5Fu8, 0x30u8, 0xDFu8, 0x5Fu8, 0x34u8, 0xDBu8, 0x4Fu8, 0x38u8, 0xC3u8], clone_cpu(c0), move s_fi, rdi_bit, true, false, P1E_ANY))
+
+        let s_ar = Vec.filled(0x200u64, 0u8)
+        g2_wr_u64(mut s_ar, 0x40u64, 4620693217682128896u64)
+        g2_wr_u64(mut s_ar, 0x48u64, 4616189618054758400u64)
+        g2_wr_u64(mut s_ar, 0x50u64, 4611686018427387904u64)
+        g2_wr_u64(mut s_ar, 0x58u64, 4626322717216342016u64)
+        cases.push(g2_case("x87_arith_exact", [0xDBu8, 0xE3u8, 0xDDu8, 0x07u8, 0xDDu8, 0x47u8, 0x08u8, 0xD8u8, 0xC1u8, 0xDCu8, 0xE9u8, 0xD8u8, 0xC9u8, 0xDCu8, 0x77u8, 0x10u8, 0xDCu8, 0x6Fu8, 0x18u8, 0xDCu8, 0x7Fu8, 0x10u8, 0xD9u8, 0xFAu8, 0xDEu8, 0xC1u8, 0xC3u8], clone_cpu(c0), move s_ar, rdi_bit, true, false, P1E_ANY))
+
+        for rc in [0u16, 1u16, 2u16, 3u16] {
+            let sp = Vec.filled(0x200u64, 0u8)
+            g2_wr_u16(mut sp, 0x40u64, 0x027Fu16 | (rc << 10u16)) // PC=53
+            g2_wr_u64(mut sp, 0x48u64, 4607182418800017408u64)
+            g2_wr_u64(mut sp, 0x50u64, 4613937818241073152u64)
+            g2_wr_u64(mut sp, 0x58u64, 4619848792751996928u64)
+            g2_wr_u64(mut sp, 0x60u64, 13845754104397168640u64)
+            cases.push(g2_case("x87_arith_pc53_rc_$rc", [0xD9u8, 0x2Fu8, 0xDDu8, 0x47u8, 0x08u8, 0xDDu8, 0x47u8, 0x10u8, 0xD8u8, 0xC1u8, 0xDEu8, 0xE9u8, 0xDCu8, 0x4Fu8, 0x18u8, 0xDCu8, 0x77u8, 0x20u8, 0xD9u8, 0xFAu8, 0xC3u8], clone_cpu(c0), move sp, rdi_bit, true, false, P1E_ANY))
+        }
+        // Pure exact PC=53 arithmetic (all inexact/PE/C1/signs, must JIT 100%):
+        for rc in [0u16, 1u16, 2u16, 3u16] {
+            let sp = Vec.filled(0x200u64, 0u8)
+            g2_wr_u16(mut sp, 0x40u64, 0x027Fu16 | (rc << 10u16))
+            g2_wr_u64(mut sp, 0x48u64, 4607182418800017408u64)
+            g2_wr_u64(mut sp, 0x50u64, 4613937818241073152u64)
+            g2_wr_u64(mut sp, 0x58u64, 4619567317775286272u64)
+            cases.push(g2_case("x87_pc53_jit_rc_$rc", [0xDBu8, 0xE3u8, 0xD9u8, 0x2Fu8, 0xDDu8, 0x47u8, 0x08u8, 0xDCu8, 0x77u8, 0x10u8, 0xDCu8, 0x47u8, 0x18u8, 0xDCu8, 0x4Fu8, 0x10u8, 0xD9u8, 0xFAu8, 0xC3u8], clone_cpu(c0), move sp, rdi_bit, true, false, P1E_JIT))
+        }
+
+        let s_ai = Vec.filled(0x200u64, 0u8)
+        g2_wr_u64(mut s_ai, 0x40u64, 4625196817309499392u64)
+        g2_wr_u16(mut s_ai, 0x50u64, 4u16)
+        p1e_wr_u32_scratch(mut s_ai, 0x54u64, 8u32)
+        g2_wr_u16(mut s_ai, 0x58u64, 2u16)
+        p1e_wr_u32_scratch(mut s_ai, 0x5Cu64, 4u32)
+        p1e_wr_u32_scratch(mut s_ai, 0x60u64, 32u32)
+        cases.push(g2_case("x87_arith_pop_int", [0xDBu8, 0xE3u8, 0xDDu8, 0x07u8, 0xDEu8, 0x47u8, 0x10u8, 0xDAu8, 0x47u8, 0x14u8, 0xDEu8, 0x67u8, 0x10u8, 0xDAu8, 0x6Fu8, 0x14u8, 0xDEu8, 0x4Fu8, 0x18u8, 0xDAu8, 0x77u8, 0x1Cu8, 0xDAu8, 0x7Fu8, 0x20u8, 0xD9u8, 0xE8u8, 0xDEu8, 0xE9u8, 0xD9u8, 0xE8u8, 0xDEu8, 0xE1u8, 0xD9u8, 0xE8u8, 0xDEu8, 0xC9u8, 0xD9u8, 0xE8u8, 0xDEu8, 0xF9u8, 0xC3u8], clone_cpu(c0), move s_ai, rdi_bit, true, false, P1E_ANY))
+
+        let s_cm = Vec.filled(0x200u64, 0u8)
+        g2_wr_u64(mut s_cm, 0x40u64, 4617315517961601024u64)
+        g2_wr_u64(mut s_cm, 0x48u64, 4613937818241073152u64)
+        p1e_wr_u32_scratch(mut s_cm, 0x50u64, 1084227584u32)
+        g2_wr_u16(mut s_cm, 0x58u64, 5u16)
+        p1e_wr_u32_scratch(mut s_cm, 0x5Cu64, 9u32)
+        cases.push(g2_case("x87_cmp_all", [0xDBu8, 0xE3u8, 0xDDu8, 0x07u8, 0xDDu8, 0x47u8, 0x08u8, 0xD8u8, 0xD1u8, 0xDDu8, 0x7Fu8, 0x40u8, 0xDDu8, 0xE1u8, 0xDDu8, 0x7Fu8, 0x42u8, 0xD8u8, 0x5Fu8, 0x10u8, 0xDDu8, 0x7Fu8, 0x44u8, 0xD9u8, 0xE4u8, 0xDDu8, 0x7Fu8, 0x46u8, 0xDEu8, 0x57u8, 0x18u8, 0xDDu8, 0x7Fu8, 0x48u8, 0xDAu8, 0x5Fu8, 0x1Cu8, 0xDDu8, 0x7Fu8, 0x4Au8, 0xD9u8, 0xE8u8, 0xD9u8, 0xEEu8, 0xDEu8, 0xD9u8, 0xDDu8, 0x7Fu8, 0x4Cu8, 0xD9u8, 0xE8u8, 0xD9u8, 0xEEu8, 0xDAu8, 0xE9u8, 0xDDu8, 0x7Fu8, 0x4Eu8, 0xC3u8], clone_cpu(c0), s_cm.clone(), rdi_bit, true, false, P1E_JIT))
+        cases.push(g2_case("x87_fcomi", [0xDBu8, 0xE3u8, 0xDDu8, 0x07u8, 0xDDu8, 0x47u8, 0x08u8, 0xDBu8, 0xF1u8, 0x9Cu8, 0x41u8, 0x58u8, 0xDBu8, 0xE9u8, 0x9Cu8, 0x41u8, 0x59u8, 0xDFu8, 0xF1u8, 0x9Cu8, 0x41u8, 0x5Au8, 0xD9u8, 0xE8u8, 0xDFu8, 0xE9u8, 0xC3u8], clone_cpu(c0), s_cm.clone(), rdi_bit, true, false, P1E_JIT))
+        for pair in [(1u64, 2u64), (2u64, 2u64), (5u64, 2u64)] {
+            let cf = clone_cpu(c0)
+            cf.gpr[x86_cpu.GPR_RAX] = pair.0
+            cf.gpr[x86_cpu.GPR_RBX] = pair.1
+            cases.push(g2_case("x87_fcmov_${pair.0}_${pair.1}", [0xDBu8, 0xE3u8, 0xDDu8, 0x07u8, 0xDDu8, 0x47u8, 0x08u8, 0x48u8, 0x39u8, 0xD8u8, 0xDAu8, 0xC1u8, 0xDAu8, 0xD1u8, 0xDAu8, 0xC9u8, 0xDBu8, 0xC1u8, 0xDBu8, 0xD1u8, 0xDBu8, 0xC9u8, 0xDBu8, 0xD9u8, 0xDAu8, 0xD9u8, 0xC3u8], move cf, s_cm.clone(), rdi_bit, true, false, P1E_JIT))
+        }
+        // Rare x87 helper bailout when `sys_helpers == 0` and unattached `x87_state == 0` bailout.
+        cases.push(g2_case("x87_rare_fsin_bail", [0xDBu8, 0xE3u8, 0xD9u8, 0xE8u8, 0xD9u8, 0xFEu8, 0xC3u8], clone_cpu(c0), s_const.clone(), rdi_bit, true, false, P1E_BAIL))
+        cases.push(g2_case("x87_rare_frndint_bail", [0xDBu8, 0xE3u8, 0xD9u8, 0xEBu8, 0xD9u8, 0xFCu8, 0xC3u8], clone_cpu(c0), s_const.clone(), rdi_bit, true, false, P1E_BAIL))
+        cases.push(g2_case("x87_unattached_bail", [0xD9u8, 0xE8u8, 0xC3u8], clone_cpu(c0), s_const.clone(), rdi_bit, false, false, P1E_BAIL))
+
+        g2_run_ext_suite(cases.view_of(), false)?
+    }
+}
+
+test "g2 mmx 12 exclusive and shared 64-bit ops parity" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let cases: Vec<ExtDiffCase> = []
+        let rdi_bit = 1u16 << x86_cpu.GPR_RDI.to_u16()
+        let c0 = p1e_base_cpu()
+        c0.gpr[x86_cpu.GPR_RDI] = 0x40u64
+        let pat = p1e_pattern_scratch(0x200u64)
+        // `maskmovq` writes to `[rdi]` based on MSB of mask bytes.
+        c0.xmm_set(1u8, 0x3FC0_0000_BF40_0000u64, 0x4020_0000_C050_0000u64)
+        c0.xmm_set(2u8, 4614500768194494464u64, 13843783779560194048u64)
+        cases.push(g2_case("mmx_only_core", [0xF2u8, 0x0Fu8, 0xD6u8, 0xC1u8, 0xF2u8, 0x0Fu8, 0xD6u8, 0xCAu8, 0xF3u8, 0x0Fu8, 0xD6u8, 0xD8u8, 0x0Fu8, 0xE7u8, 0x47u8, 0x40u8, 0x0Fu8, 0x70u8, 0xD1u8, 0x1Bu8, 0x0Fu8, 0x70u8, 0x5Fu8, 0x08u8, 0x4Eu8, 0x0Fu8, 0xF7u8, 0xC1u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, true, false, P1E_JIT))
+        cases.push(g2_case("mmx_cvt_reg", [0x0Fu8, 0x2Du8, 0xC1u8, 0x0Fu8, 0x2Cu8, 0xC9u8, 0x66u8, 0x0Fu8, 0x2Du8, 0xD2u8, 0x66u8, 0x0Fu8, 0x2Cu8, 0xDAu8, 0x0Fu8, 0x2Au8, 0xE0u8, 0x66u8, 0x0Fu8, 0x2Au8, 0xEAu8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, true, false, P1E_JIT))
+        let sc = pat.clone()
+        p1e_wr_u32_scratch(mut sc, 0x43u64, 1095237632u32)
+        p1e_wr_u32_scratch(mut sc, 0x47u64, 3230138368u32)
+        g2_wr_u64(mut sc, 0x50u64, 4636702106982547456u64)
+        g2_wr_u64(mut sc, 0x58u64, 13845331891932102656u64)
+        cases.push(g2_case("mmx_cvt_mem", [0x0Fu8, 0x2Du8, 0x47u8, 0x03u8, 0x0Fu8, 0x2Cu8, 0x4Fu8, 0x03u8, 0x66u8, 0x0Fu8, 0x2Du8, 0x57u8, 0x10u8, 0x66u8, 0x0Fu8, 0x2Cu8, 0x5Fu8, 0x10u8, 0x0Fu8, 0x2Au8, 0x67u8, 0x03u8, 0x66u8, 0x0Fu8, 0x2Au8, 0x6Fu8, 0x03u8, 0xC3u8], clone_cpu(c0), sc.clone(), rdi_bit, true, false, P1E_JIT))
+        // Mem-source `cvtpi2ps`/`cvtpi2pd` do NOT require `x87_state` attached!
+        cases.push(g2_case("mmx_cvtpi_mem_nox87", [0x0Fu8, 0x2Au8, 0x67u8, 0x03u8, 0x66u8, 0x0Fu8, 0x2Au8, 0x6Fu8, 0x03u8, 0xC3u8], clone_cpu(c0), sc.clone(), rdi_bit, false, false, P1E_JIT))
+        cases.push(g2_case("mmx_cvtpd_unal_bail", [0x66u8, 0x0Fu8, 0x2Du8, 0x57u8, 0x01u8, 0xC3u8], clone_cpu(c0), move sc, rdi_bit, true, false, P1E_BAIL))
+        cases.push(g2_case("mmx_emms", [0x0Fu8, 0x6Eu8, 0xC0u8, 0x0Fu8, 0x77u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, true, false, P1E_JIT))
+        cases.push(g2_case("mmx_nox87_bail", [0x0Fu8, 0x77u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, false, P1E_BAIL))
+        cases.push(g2_case("mmx_shared", [0x0Fu8, 0x6Eu8, 0xC0u8, 0x0Fu8, 0x7Eu8, 0xC3u8, 0x48u8, 0x0Fu8, 0x6Eu8, 0xC9u8, 0x48u8, 0x0Fu8, 0x7Eu8, 0xCAu8, 0x0Fu8, 0x6Fu8, 0x17u8, 0x0Fu8, 0x7Fu8, 0x57u8, 0x20u8, 0x0Fu8, 0xFCu8, 0xC1u8, 0x0Fu8, 0xFDu8, 0xC2u8, 0x0Fu8, 0xFEu8, 0xC1u8, 0x0Fu8, 0xD4u8, 0xC2u8, 0x0Fu8, 0xECu8, 0xC1u8, 0x0Fu8, 0xEDu8, 0xC2u8, 0x0Fu8, 0xDCu8, 0xC1u8, 0x0Fu8, 0xDDu8, 0xC2u8, 0x0Fu8, 0xF8u8, 0xCAu8, 0x0Fu8, 0xF9u8, 0xC8u8, 0x0Fu8, 0xFAu8, 0xCAu8, 0x0Fu8, 0xFBu8, 0xC8u8, 0x0Fu8, 0xE8u8, 0xCAu8, 0x0Fu8, 0xE9u8, 0xC8u8, 0x0Fu8, 0xD8u8, 0xCAu8, 0x0Fu8, 0xD9u8, 0xC8u8, 0x0Fu8, 0xDBu8, 0xD8u8, 0x0Fu8, 0xDFu8, 0xD9u8, 0x0Fu8, 0xEBu8, 0xDAu8, 0x0Fu8, 0xEFu8, 0xD8u8, 0x0Fu8, 0xD5u8, 0xE1u8, 0x0Fu8, 0xE5u8, 0xE2u8, 0x0Fu8, 0xE4u8, 0xE0u8, 0x0Fu8, 0xF4u8, 0xE1u8, 0x0Fu8, 0xF5u8, 0xEAu8, 0x0Fu8, 0xE0u8, 0xE8u8, 0x0Fu8, 0xE3u8, 0xE9u8, 0x0Fu8, 0xF6u8, 0xEAu8, 0x0Fu8, 0xDAu8, 0xF0u8, 0x0Fu8, 0xEAu8, 0xF1u8, 0x0Fu8, 0xDEu8, 0xF2u8, 0x0Fu8, 0xEEu8, 0xF0u8, 0x0Fu8, 0x74u8, 0xF8u8, 0x0Fu8, 0x75u8, 0xF9u8, 0x0Fu8, 0x76u8, 0xFAu8, 0x0Fu8, 0x64u8, 0xF9u8, 0x0Fu8, 0x65u8, 0xFAu8, 0x0Fu8, 0x66u8, 0xF8u8, 0x0Fu8, 0x71u8, 0xF0u8, 0x03u8, 0x0Fu8, 0x72u8, 0xF0u8, 0x05u8, 0x0Fu8, 0x73u8, 0xF0u8, 0x07u8, 0x0Fu8, 0x71u8, 0xD1u8, 0x02u8, 0x0Fu8, 0x72u8, 0xD1u8, 0x04u8, 0x0Fu8, 0x73u8, 0xD1u8, 0x06u8, 0x0Fu8, 0x71u8, 0xE2u8, 0x03u8, 0x0Fu8, 0x72u8, 0xE2u8, 0x05u8, 0x0Fu8, 0x60u8, 0x5Fu8, 0x08u8, 0x0Fu8, 0x61u8, 0x5Fu8, 0x08u8, 0x0Fu8, 0x62u8, 0x5Fu8, 0x08u8, 0x0Fu8, 0x68u8, 0xE0u8, 0x0Fu8, 0x69u8, 0xE1u8, 0x0Fu8, 0x6Au8, 0xE2u8, 0x0Fu8, 0x63u8, 0xE8u8, 0x0Fu8, 0x6Bu8, 0xE9u8, 0x0Fu8, 0x67u8, 0xEAu8, 0x0Fu8, 0x38u8, 0x00u8, 0xF0u8, 0x0Fu8, 0x3Au8, 0x0Fu8, 0xF1u8, 0x03u8, 0x44u8, 0x0Fu8, 0xD7u8, 0xC0u8, 0x44u8, 0x0Fu8, 0xC5u8, 0xC9u8, 0x02u8, 0x0Fu8, 0xC4u8, 0xD0u8, 0x01u8, 0xC3u8], move c0, move pat, rdi_bit, true, false, P1E_JIT))
+        g2_run_ext_suite(cases.view_of(), false)?
+    }
+}
+
+test "g2 kmovw xop and all 40 evex mnemonics parity and bailouts" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let cases: Vec<ExtDiffCase> = []
+        let rdi_bit = 1u16 << x86_cpu.GPR_RDI.to_u16()
+        let c0 = p1e_base_cpu()
+        c0.gpr[x86_cpu.GPR_RDI] = 0x40u64
+        c0.jx.zmm_hi_dirty = 0xFFFFu16
+        for r in 0u8..16u8 {
+            let k = r.to_u64()
+            c0.xmm_set(r, 0x0123_4567_89AB_CDE0u64 ^ std.u64.wrapping_mul(k, 0x1111_2222_3333_4444u64), 0x8000_0000_FFFF_FFFFu64 ^ std.u64.wrapping_mul(k, 0x0001_0002_0003_0004u64))
+            c0.ymm_hi_set(r, 0xFEDC_BA98_7654_3210u64 ^ std.u64.wrapping_mul(k, 0x0102_0304_0506_0708u64), 0x0000_0007_0000_0003u64 ^ std.u64.wrapping_mul(k, 0x0005_0005_0005_0005u64))
+        }
+        // XOP rotate counts: pos, neg, zero, > width.
+        c0.xmm_set(6u8, 0x0000_00FB_0000_0005u64, 0x0000_0040_0000_0000u64)
+        let pat = p1e_pattern_scratch(0x300u64)
+
+        cases.push(g2_case("kmovw_all", [0xC5u8, 0xF8u8, 0x92u8, 0xC8u8, 0xC5u8, 0xF8u8, 0x90u8, 0xD1u8, 0xC5u8, 0xF8u8, 0x93u8, 0xDAu8, 0xC5u8, 0xF8u8, 0x91u8, 0x57u8, 0x02u8, 0xC5u8, 0xF8u8, 0x90u8, 0x5Fu8, 0x02u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        let c_no = clone_cpu(c0)
+        c_no.jx.zmm_hi_dirty = 0u16
+        cases.push(g2_case("kmovw_noavx_bail", [0xC5u8, 0xF8u8, 0x92u8, 0xC8u8, 0xC3u8], clone_cpu(c_no), pat.clone(), rdi_bit, false, false, P1E_BAIL))
+        cases.push(g2_case("evex_noavx_bail", [0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xFEu8, 0xC2u8, 0xC3u8], clone_cpu(c_no), pat.clone(), rdi_bit, false, false, P1E_BAIL))
+        cases.push(g2_case("xop_vprotd_vprotq", [0x8Fu8, 0xE8u8, 0x78u8, 0xC2u8, 0xC1u8, 0x05u8, 0x8Fu8, 0xE8u8, 0x78u8, 0xC2u8, 0x57u8, 0x01u8, 0x1Fu8, 0x8Fu8, 0xE8u8, 0x78u8, 0xC3u8, 0xD9u8, 0x0Du8, 0x8Fu8, 0xE8u8, 0x78u8, 0xC3u8, 0x67u8, 0x01u8, 0x3Fu8, 0x8Fu8, 0xE9u8, 0x48u8, 0x92u8, 0xE9u8, 0x8Fu8, 0xE9u8, 0x48u8, 0x93u8, 0xF9u8, 0x8Fu8, 0x69u8, 0x48u8, 0x92u8, 0x47u8, 0x01u8, 0x8Fu8, 0x69u8, 0x48u8, 0x93u8, 0x4Fu8, 0x01u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        cases.push(g2_case("evex_mov", [0x62u8, 0xF1u8, 0x7Du8, 0x08u8, 0x6Fu8, 0xC1u8, 0x62u8, 0xF1u8, 0x7Du8, 0x28u8, 0x6Fu8, 0xD1u8, 0x62u8, 0xF1u8, 0x7Du8, 0x48u8, 0x6Fu8, 0xD9u8, 0x62u8, 0xE1u8, 0xFDu8, 0x48u8, 0x6Fu8, 0x07u8, 0x62u8, 0xE1u8, 0xFDu8, 0x48u8, 0x7Fu8, 0x47u8, 0x02u8, 0x62u8, 0xE1u8, 0x7Eu8, 0x48u8, 0x6Fu8, 0x8Fu8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xE1u8, 0xFEu8, 0x48u8, 0x7Fu8, 0x8Fu8, 0xC3u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xF1u8, 0x7Eu8, 0x28u8, 0x6Fu8, 0xA7u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xF1u8, 0xFEu8, 0x08u8, 0x6Fu8, 0xAFu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xE1u8, 0xFDu8, 0x08u8, 0x6Eu8, 0xD0u8, 0x62u8, 0xE1u8, 0xFDu8, 0x08u8, 0x7Eu8, 0xD3u8, 0x62u8, 0xE1u8, 0xFEu8, 0x08u8, 0x7Eu8, 0x9Fu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xE1u8, 0xFDu8, 0x08u8, 0xD6u8, 0x9Fu8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xA1u8, 0xFEu8, 0x08u8, 0x7Eu8, 0xE2u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        cases.push(g2_case("evex_alu_512", [0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xFEu8, 0xC2u8, 0x62u8, 0xE1u8, 0x75u8, 0x48u8, 0xFEu8, 0x87u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xD4u8, 0xDAu8, 0x62u8, 0xE1u8, 0xFDu8, 0x40u8, 0xD4u8, 0x8Fu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xDBu8, 0xE2u8, 0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xEBu8, 0xEAu8, 0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xEFu8, 0xF2u8, 0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xEFu8, 0xFAu8, 0x62u8, 0x71u8, 0xF5u8, 0x48u8, 0xF4u8, 0xC2u8, 0x62u8, 0x72u8, 0xF5u8, 0x48u8, 0x40u8, 0xCAu8, 0x62u8, 0x72u8, 0xF5u8, 0x48u8, 0x39u8, 0xD2u8, 0x62u8, 0x71u8, 0x75u8, 0x48u8, 0x62u8, 0xDAu8, 0x62u8, 0x71u8, 0x75u8, 0x48u8, 0x6Au8, 0xE2u8, 0x62u8, 0x71u8, 0xF5u8, 0x48u8, 0x6Cu8, 0xEAu8, 0x62u8, 0x71u8, 0xF5u8, 0x48u8, 0x6Du8, 0xF2u8, 0x62u8, 0x72u8, 0xF5u8, 0x48u8, 0x47u8, 0xFAu8, 0x62u8, 0xE2u8, 0xF5u8, 0x48u8, 0x45u8, 0xD2u8, 0x62u8, 0xE2u8, 0xF5u8, 0x48u8, 0xB4u8, 0xDAu8, 0x62u8, 0xE2u8, 0xF5u8, 0x48u8, 0xB5u8, 0xE2u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        cases.push(g2_case("evex_alu_128_256", [0x62u8, 0xE1u8, 0x75u8, 0x08u8, 0xFEu8, 0xC2u8, 0x62u8, 0xE1u8, 0xF5u8, 0x28u8, 0xD4u8, 0xCAu8, 0x62u8, 0xF1u8, 0x75u8, 0x28u8, 0xEFu8, 0xC2u8, 0x62u8, 0xE2u8, 0xF5u8, 0x08u8, 0x40u8, 0xD2u8, 0x62u8, 0xE2u8, 0xF5u8, 0x28u8, 0x39u8, 0xDAu8, 0x62u8, 0xE2u8, 0xF5u8, 0x08u8, 0xB4u8, 0xE2u8, 0x62u8, 0xE2u8, 0xF5u8, 0x28u8, 0xB5u8, 0xEAu8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        cases.push(g2_case("evex_shift_shuf_perm", [0x62u8, 0xF1u8, 0x7Du8, 0x48u8, 0x72u8, 0xC9u8, 0x07u8, 0x62u8, 0xF1u8, 0x7Du8, 0x20u8, 0x72u8, 0x8Fu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x13u8, 0x62u8, 0xF1u8, 0x75u8, 0x00u8, 0x72u8, 0xC9u8, 0x00u8, 0x62u8, 0xF1u8, 0x6Du8, 0x48u8, 0x72u8, 0xF1u8, 0x05u8, 0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xF2u8, 0xDAu8, 0x62u8, 0xF1u8, 0x5Du8, 0x48u8, 0x72u8, 0xD1u8, 0x09u8, 0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xD2u8, 0xEAu8, 0x62u8, 0xF1u8, 0xCDu8, 0x48u8, 0x73u8, 0xF1u8, 0x0Du8, 0x62u8, 0xF1u8, 0xF5u8, 0x48u8, 0xF3u8, 0xFAu8, 0x62u8, 0xF1u8, 0xBDu8, 0x48u8, 0x73u8, 0xD1u8, 0x11u8, 0x62u8, 0x71u8, 0xF5u8, 0x48u8, 0xD3u8, 0xCAu8, 0x62u8, 0xF1u8, 0x2Du8, 0x48u8, 0x73u8, 0xD9u8, 0x03u8, 0x62u8, 0x71u8, 0x7Du8, 0x48u8, 0x70u8, 0xD9u8, 0xB1u8, 0x62u8, 0xE1u8, 0x7Du8, 0x48u8, 0x70u8, 0x97u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x4Eu8, 0x62u8, 0x72u8, 0x7Du8, 0x48u8, 0x7Cu8, 0xE0u8, 0x62u8, 0xE2u8, 0x7Du8, 0x48u8, 0x58u8, 0x9Fu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0x72u8, 0xFDu8, 0x48u8, 0x7Cu8, 0xEBu8, 0x62u8, 0xE2u8, 0xFDu8, 0x48u8, 0x59u8, 0xE1u8, 0x62u8, 0x72u8, 0x7Du8, 0x48u8, 0x5Au8, 0xB7u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xE2u8, 0x7Du8, 0x28u8, 0x5Au8, 0xAFu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xD3u8, 0x7Du8, 0x48u8, 0x39u8, 0xCFu8, 0x03u8, 0x62u8, 0xF3u8, 0x7Du8, 0x48u8, 0x39u8, 0x8Fu8, 0x41u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x62u8, 0xB3u8, 0xFDu8, 0x48u8, 0x3Bu8, 0xCEu8, 0x01u8, 0x62u8, 0xF3u8, 0xFDu8, 0x48u8, 0x3Bu8, 0x8Fu8, 0x61u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x62u8, 0xE3u8, 0x75u8, 0x48u8, 0x43u8, 0xFAu8, 0x4Eu8, 0x62u8, 0x63u8, 0xF5u8, 0x48u8, 0x43u8, 0xC2u8, 0x93u8, 0x62u8, 0x63u8, 0xFDu8, 0x48u8, 0x00u8, 0xC9u8, 0x1Bu8, 0x62u8, 0x62u8, 0xEDu8, 0x48u8, 0x36u8, 0xD1u8, 0x62u8, 0x63u8, 0xFDu8, 0x48u8, 0x01u8, 0xD9u8, 0x4Eu8, 0x62u8, 0x62u8, 0xEDu8, 0x48u8, 0x16u8, 0xE1u8, 0x62u8, 0x62u8, 0x6Du8, 0x48u8, 0x36u8, 0xE9u8, 0x62u8, 0x62u8, 0x6Du8, 0x48u8, 0x16u8, 0xF1u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        cases.push(g2_case("evex_masked_bail", [0x62u8, 0xF1u8, 0x75u8, 0x49u8, 0xFEu8, 0xC2u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_BAIL))
+        cases.push(g2_case("evex_bcast_bail", [0x62u8, 0xF1u8, 0x75u8, 0x58u8, 0xFEu8, 0x07u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_BAIL))
+        // EVEX-512 followed by VEX-128 and `vzeroupper` in the same block must clear `zmm_hi` inline!
+        cases.push(g2_case("evex_then_vex_same_blk", [0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xFEu8, 0xC2u8, 0xC5u8, 0xE1u8, 0xEFu8, 0xC4u8, 0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xFEu8, 0xEAu8, 0xC5u8, 0xF8u8, 0x77u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_JIT))
+        // Separate VEX op with pre-existing `zmm_hi_dirty != 0` cleanly bails to clear `zmm_hi`.
+        cases.push(g2_case("vex_after_dirty_zmm_bail", [0xC5u8, 0xE1u8, 0xEFu8, 0xC4u8, 0xC3u8], clone_cpu(c0), pat.clone(), rdi_bit, false, true, P1E_BAIL))
+        // Legacy sys/xstate trampolines bail cleanly when `sys_helpers == 0`.
+        cases.push(g2_case("sys_cpuid", [0x31u8, 0xC0u8, 0x31u8, 0xC9u8, 0x0Fu8, 0xA2u8, 0xC3u8], clone_cpu(c_no), pat.clone(), rdi_bit, false, false, P1E_BAIL))
+        cases.push(g2_case("sys_xgetbv", [0x31u8, 0xC9u8, 0x0Fu8, 0x01u8, 0xD0u8, 0xC3u8], clone_cpu(c_no), pat.clone(), rdi_bit, false, false, P1E_BAIL))
+        let cx = clone_cpu(c_no)
+        cx.gpr[x86_cpu.GPR_RAX] = 7u64
+        cx.gpr[x86_cpu.GPR_RDX] = 0u64
+        cases.push(g2_case("sys_fxsave_rstor", [0x0Fu8, 0xAEu8, 0x07u8, 0x0Fu8, 0xAEu8, 0x0Fu8, 0xC3u8], clone_cpu(cx), pat.clone(), rdi_bit, true, false, P1E_BAIL))
+        cases.push(g2_case("sys_xsave_rstor", [0x0Fu8, 0xAEu8, 0x27u8, 0x0Fu8, 0xAEu8, 0x2Fu8, 0xC3u8], clone_cpu(cx), pat.clone(), rdi_bit, true, false, P1E_BAIL))
+        g2_run_ext_suite(cases.view_of(), false)?
+    }
+}
+
+test "g2 opt_loops atomic batch and arith series closed-form parity" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let cases: Vec<ExtDiffCase> = []
+        let rdi_bit = 1u16 << x86_cpu.GPR_RDI.to_u16()
+        let pat = Vec.filled(0x200u64, 0u8)
+        g2_wr_u64(mut pat, 0x40u64, 100u64)
+        p1e_wr_u32_scratch(mut pat, 0x48u64, 0xFFFF_FFF0u32)
+
+        let c_inc = p1e_base_cpu()
+        c_inc.gpr[x86_cpu.GPR_RDI] = 0x40u64
+        c_inc.gpr[x86_cpu.GPR_RCX] = 17u64
+        cases.push(g2_case("atomic_inc64_17", [0xF0u8, 0x48u8, 0xFFu8, 0x07u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF7u8, 0xC3u8], clone_cpu(c_inc), pat.clone(), rdi_bit, false, false, P1E_JIT))
+        let c_inc0 = clone_cpu(c_inc)
+        c_inc0.gpr[x86_cpu.GPR_RCX] = 0u64
+        let c_inc0_case = g2_case("atomic_inc64_wrap", [0xF0u8, 0x48u8, 0xFFu8, 0x07u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF7u8, 0xC3u8], move c_inc0, pat.clone(), rdi_bit, false, false, P1E_ANY)
+        c_inc0_case.max_steps = 30u64
+        cases.push(move c_inc0_case)
+        let c_add32 = clone_cpu(c_inc)
+        c_add32.gpr[x86_cpu.GPR_RCX] = 5u64
+        cases.push(g2_case("atomic_add32_cf", [0xF0u8, 0x83u8, 0x47u8, 0x08u8, 0x07u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF7u8, 0xC3u8], move c_add32, pat.clone(), rdi_bit, false, false, P1E_JIT))
+        let c_sub = clone_cpu(c_inc)
+        c_sub.gpr[x86_cpu.GPR_RCX] = 12u64
+        cases.push(g2_case("atomic_add64_sub", [0xF0u8, 0x48u8, 0x83u8, 0x07u8, 0x03u8, 0x48u8, 0x83u8, 0xE9u8, 0x01u8, 0x75u8, 0xF5u8, 0xC3u8], move c_sub, pat.clone(), rdi_bit, false, false, P1E_JIT))
+        let c_unal = clone_cpu(c_inc)
+        c_unal.gpr[x86_cpu.GPR_RDI] = 0x41u64
+        c_unal.gpr[x86_cpu.GPR_RCX] = 3u64
+        cases.push(g2_case("atomic_inc64_unal", [0xF0u8, 0x48u8, 0xFFu8, 0x07u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF7u8, 0xC3u8], move c_unal, pat.clone(), rdi_bit, false, false, P1E_BAIL))
+
+        for n in [1u64, 2u64, 7u64, 50u64] {
+            let cs = p1e_base_cpu()
+            cs.gpr[x86_cpu.GPR_RAX] = 0xFFFF_FFFF_FFFF_FFF0u64
+            cs.gpr[x86_cpu.GPR_RCX] = n
+            cases.push(g2_case("series_down_$n", [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8], clone_cpu(cs), pat.clone(), 0u16, false, false, P1E_JIT))
+            cases.push(g2_case("series_down_sub_$n", [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0x83u8, 0xE9u8, 0x01u8, 0x75u8, 0xF7u8, 0xC3u8], move cs, pat.clone(), 0u16, false, false, P1E_JIT))
+        }
+        let cu = p1e_base_cpu()
+        cu.gpr[x86_cpu.GPR_RAX] = 0u64
+        cu.gpr[x86_cpu.GPR_RCX] = 3u64
+        cu.gpr[x86_cpu.GPR_RDX] = 25u64
+        cases.push(g2_case("series_up_jb", [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8, 0x72u8, 0xF5u8, 0xC3u8], clone_cpu(cu), pat.clone(), 0u16, false, false, P1E_JIT))
+        cu.gpr[x86_cpu.GPR_RCX] = 0xFFFF_FFFCu64
+        cu.gpr[x86_cpu.GPR_RDX] = 5u64
+        cases.push(g2_case("series_up_jl32", [0x01u8, 0xC8u8, 0x83u8, 0xC1u8, 0x01u8, 0x39u8, 0xD1u8, 0x7Cu8, 0xF7u8, 0xC3u8], clone_cpu(cu), pat.clone(), 0u16, false, false, P1E_JIT))
+        cu.gpr[x86_cpu.GPR_RCX] = 90u64
+        cases.push(g2_case("series_up_jne", [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x83u8, 0xF9u8, 0x64u8, 0x75u8, 0xF4u8, 0xC3u8], move cu, pat.clone(), 0u16, false, false, P1E_JIT))
+        g2_run_ext_suite(cases.view_of(), true)?
+
+        // Verify `ldp`/`stp` pairing and RO `ldr_lit` folding.
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+        let pair_code: [u8; 41] = [0x48u8, 0x89u8, 0x44u8, 0x24u8, 0xF0u8, 0x48u8, 0x89u8, 0x5Cu8, 0x24u8, 0xF8u8, 0x48u8, 0x8Bu8, 0x4Cu8, 0x24u8, 0xF0u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0xF8u8, 0x48u8, 0x89u8, 0x4Cu8, 0x24u8, 0xE8u8, 0x48u8, 0x89u8, 0x54u8, 0x24u8, 0xE0u8, 0x4Cu8, 0x8Bu8, 0x44u8, 0x24u8, 0xE8u8, 0x4Cu8, 0x8Bu8, 0x4Cu8, 0x24u8, 0xE0u8, 0xC3u8]
+        port_guest_mem.write_from(pg, pair_code)?
+        let dc = x86_exec.DecodeCache.new()
+        let pins = x86_jit.decode_guest_block(pg, 32u32, 64u32, mut dc)?
+        let popts = x86_jit.JitOptions.new_pinned()
+        popts.opt_region = true
+        popts.stack_tso = false
+        let .Compiled(pblk) = x86_jit.compile_block_outcome(pins.view_of(), popts)? else { assert false; return }
+        let ldp_cnt: u64 = 0u64
+        let stp_cnt: u64 = 0u64
+        for w in pblk.aot_words {
+            if (w & 0xFFC0_0000u32) == 0xA940_0000u32 { ldp_cnt += 1u64 }
+            if (w & 0xFFC0_0000u32) == 0xA900_0000u32 { stp_cnt += 1u64 }
+        }
+        assert ldp_cnt >= 2u64 && stp_cnt >= 2u64
+
+        // RO `ldr_lit` folding (`mov rax, [rip+0x10]; mov ebx, [rip+0x18]; ret`).
+        let ro_code: [u8; 14] = [0x48u8, 0x8Bu8, 0x05u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x8Bu8, 0x1Du8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        port_guest_mem.write_from(pg + 0x100u64, ro_code)?
+        let rins = x86_jit.decode_guest_block(pg + 0x100u64, 16u32, 32u32, mut dc)?
+        let ro_data: Vec<u8> = Vec.filled(0x40u64, 0u8)
+        g2_wr_u64(mut ro_data, 0x17u64, 0x0123_4567_89AB_CDEFu64)
+        p1e_wr_u32_scratch(mut ro_data, 0x25u64, 0xCAFE_BABEu32)
+        let ropts = x86_jit.JitOptions.default()
+        ropts.ro_base = pg + 0x100u64
+        ropts.ro_end = pg + 0x140u64
+        let .Compiled(rblk) = x86_jit.compile_block_outcome_with_ro(rins.view_of(), ropts, x86_jit.FLAG_ALL, ro_data.view_of())? else { assert false; return }
+        let lit_cnt: u64 = 0u64
+        for w in rblk.aot_words {
+            if (w & 0xFF00_0000u32) == 0x5800_0000u32 { lit_cnt += 1u64 }
+        }
+        assert lit_cnt >= 1u64
+    }
+}
+
+test "g2 opt_region stack-frame leaf inlining mismatch and pred_cycle parity" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let avail = jit_available()
+        assert !require_jit_from_env() || avail
+        if !avail { return }
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let cpu_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer {
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(pg, ps)
+            let _ = try port_guest_mem.vm_free(stack_pg, ps)
+            let _ = try port_guest_mem.vm_free(cpu_pg, ps)
+        }
+        let dc = x86_exec.DecodeCache.new()
+        let no_s: [u64; 0] = []
+
+        // 1. Balanced 10-insn stack-frame leaf callee (`is_inlinable_frame_leaf_callee`).
+        let fl_code: [u8; 39] = [0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8, 0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x10u8, 0x48u8, 0x89u8, 0x7Du8, 0xF8u8, 0x48u8, 0x83u8, 0xC7u8, 0x0Bu8, 0x48u8, 0x8Bu8, 0x45u8, 0xF8u8, 0x48u8, 0x01u8, 0xF8u8, 0x48u8, 0x83u8, 0xC4u8, 0x10u8, 0x5Du8, 0xC3u8]
+        port_guest_mem.write_from(pg, fl_code)?
+        let b0 = x86_jit.decode_guest_block(pg, 16u32, 32u32, mut dc)? // call Lleaf
+        let ret_va = b0[0u64].next_ip()
+        let leaf_va = b0[0u64].op(0u8).imm
+        let b_ret = x86_jit.decode_guest_block(ret_va, 16u32, 32u32, mut dc)?
+        let b_leaf = x86_jit.decode_guest_block(leaf_va, 16u32, 64u32, mut dc)?
+        assert !x86_jit.is_inlinable_leaf_callee(b_leaf.view_of())
+        assert x86_jit.is_inlinable_frame_leaf_callee(b_leaf.view_of())
+        let cands: Vec<x86_jit.RegionBlock> = [
+            x86_jit.RegionBlock { entry_rip: ret_va, insns: move b_ret, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+            x86_jit.RegionBlock { entry_rip: leaf_va, insns: move b_leaf, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: true },
+        ]
+        let reg = x86_jit.build_forward_region_with_frame_leaves(b0.view_of(), cands.view_of(), pg + 0x100u64, no_s, x86_jit.FLAG_ALL)
+        assert reg.leaf_callees.len() == 1u64 && reg.leaf_callees[0u64].is_frame_leaf
+        let opts = x86_jit.JitOptions.default()
+        opts.opt_region = true
+        opts.opt_frame_leaf = true
+        let .Compiled(cr) = x86_jit.compile_region_outcome_with_stats(reg, opts, x86_jit.StubCompileOptions.default())? else { assert false; return }
+        assert cr.stats.leaves_inlined == 1u32
+        let blk = move cr.stub_block.block
+        let hva = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+        let rsp_top = (stack_pg + ps - 0x80u64) & (std.u64.MAX ^ 15u64)
+        let sentinel: u64 = 0xDEAD_1234_5678_0000u64
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cf = x86_cpu.Cpu.new()
+        cf.gpr[x86_cpu.GPR_RDI] = 100u64
+        cf.gpr[x86_cpu.GPR_RSP] = rsp_top
+        cf.jx.budget = 64i64
+        x86_exec.write_cpu_raw(cpu_pg, cf)?
+        let fr = port_guest_mem.call_jit(hva, cpu_pg)?
+        let cf_out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert fr == sentinel && cf_out.gpr[x86_cpu.GPR_RAX] == 212u64 && cf_out.gpr[x86_cpu.GPR_RSP] == rsp_top + 8u64
+
+        // 2. Frame-leaf return-address mismatch dispatches to actual popped `[rsp]`.
+        let flm_code: [u8; 31] = [0xE8u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0xB8u8, 0x11u8, 0x11u8, 0x00u8, 0x00u8, 0xC3u8, 0x53u8, 0x48u8, 0x89u8, 0x74u8, 0x24u8, 0x08u8, 0xB8u8, 0x22u8, 0x22u8, 0x00u8, 0x00u8, 0x5Bu8, 0xC3u8, 0x48u8, 0x05u8, 0x33u8, 0x33u8, 0x00u8, 0x00u8, 0xC3u8]
+        let base_m = pg + 0x200u64
+        port_guest_mem.write_from(base_m, flm_code)?
+        let m0 = x86_jit.decode_guest_block(base_m, 16u32, 32u32, mut dc)?
+        let m_ret_va = m0[0u64].next_ip()
+        let m_leaf_va = m0[0u64].op(0u8).imm
+        let m_ret = x86_jit.decode_guest_block(m_ret_va, 16u32, 32u32, mut dc)?
+        let m_leaf = x86_jit.decode_guest_block(m_leaf_va, 16u32, 64u32, mut dc)?
+        let alt_va = m_leaf[m_leaf.len() - 1u64].next_ip()
+        let mcands: Vec<x86_jit.RegionBlock> = [
+            x86_jit.RegionBlock { entry_rip: m_ret_va, insns: move m_ret, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+            x86_jit.RegionBlock { entry_rip: m_leaf_va, insns: move m_leaf, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: true },
+        ]
+        let mreg = x86_jit.build_forward_region_with_frame_leaves(m0.view_of(), mcands.view_of(), base_m + 0x100u64, no_s, x86_jit.FLAG_ALL)
+        let .Compiled(mcr) = x86_jit.compile_region_outcome_with_stats(mreg, opts, x86_jit.StubCompileOptions.default())? else { assert false; return }
+        assert mcr.stats.leaves_inlined == 1u32
+        let mblk = move mcr.stub_block.block
+        let mhva = x86_jit.emit_block_to_arena(mut mblk, mut arena)?
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cm = x86_cpu.Cpu.new()
+        cm.gpr[x86_cpu.GPR_RSI] = alt_va
+        cm.gpr[x86_cpu.GPR_RSP] = rsp_top
+        cm.jx.budget = 64i64
+        x86_exec.write_cpu_raw(cpu_pg, cm)?
+        let mr = port_guest_mem.call_jit(mhva, cpu_pg)?
+        let cm_out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert mr == alt_va && cm_out.gpr[x86_cpu.GPR_RAX] == 0x2222u64 && cm_out.gpr[x86_cpu.GPR_RSP] == rsp_top
+
+        // 3. Predicated-update cycle (`opt_cycles = true`, 256-iter O(1) window skip).
+        let pc_code: [u8; 25] = [0x48u8, 0xF7u8, 0xC1u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x74u8, 0x0Au8, 0x48u8, 0x83u8, 0xC0u8, 0x05u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xEEu8, 0xC3u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xE8u8, 0xC3u8]
+        let base_c = pg + 0x400u64
+        port_guest_mem.write_from(base_c, pc_code)?
+        let h_ins = x86_jit.decode_guest_block(base_c, 16u32, 32u32, mut dc)?
+        let body_va = h_ins[1u64].next_ip()
+        let tail_va = h_ins[1u64].op(0u8).imm
+        let b_ins = x86_jit.decode_guest_block(body_va, 16u32, 32u32, mut dc)?
+        let t_ins = x86_jit.decode_guest_block(tail_va, 16u32, 32u32, mut dc)?
+        let ccands: Vec<x86_jit.RegionBlock> = [
+            x86_jit.RegionBlock { entry_rip: body_va, insns: move b_ins, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+            x86_jit.RegionBlock { entry_rip: tail_va, insns: move t_ins, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+        ]
+        let creg = x86_jit.build_forward_region(h_ins.view_of(), ccands.view_of(), base_c + 0x100u64, no_s, x86_jit.FLAG_ALL)
+        let copts = x86_jit.JitOptions.default().with_opt_cycles(true)
+        copts.opt_region = true
+        assert x86_jit.detect_pred_cycle(creg, copts).is_some()
+        let .Compiled(ccr) = x86_jit.compile_region_outcome_with_stats(creg, copts, x86_jit.StubCompileOptions.default())? else { assert false; return }
+        assert ccr.stats.loops_unrolled >= 1u32
+        let cblk = move ccr.stub_block.block
+        let chva = x86_jit.emit_block_to_arena(mut cblk, mut arena)?
+        // Run 600 iterations: 2 full 256-iter windows skipped in O(1) (`600 -> 88`), then remainder finishes!
+        // Across `600, 599, ..., 1`, `3/4` of 600 = 450 have `(cnt & 3) != 0` -> `450 * 5 = 2250`.
+        // Total insns = `450 * 5 + 150 * 4 = 2250 + 600 = 2850` (plus 1 `ret` = 2851).
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cp = x86_cpu.Cpu.new()
+        cp.rip = base_c
+        cp.gpr[x86_cpu.GPR_RAX] = 0u64
+        cp.gpr[x86_cpu.GPR_RCX] = 600u64
+        cp.gpr[x86_cpu.GPR_RSP] = rsp_top
+        cp.jx.budget = 10_000i64
+        x86_exec.write_cpu_raw(cpu_pg, cp)?
+        let next = port_guest_mem.call_jit(chva, cpu_pg)?
+        let cp_mid = x86_exec.read_cpu_raw(cpu_pg)?
+        // First call skips 512 iters (`600 -> 88`) and runs 1 iteration (`88 -> 87`), `rax` gets `384 * 5 = 1920`.
+        assert next == base_c && cp_mid.gpr[x86_cpu.GPR_RCX] == 87u64 && cp_mid.gpr[x86_cpu.GPR_RAX] == 1920u64
+        // Exact budget debit for 512 windows (`384*5 + 128*4 = 2432`) + 1 tail iter (`4`) = `2436`.
+        assert cp_mid.jx.budget == 10_000i64 - 2436i64
+        // Finish the remaining 87 iters against `x86_interp` and verify total parity!
+        let ctx = p1e_default_ctx(true)
+        ctx.return_sentinel = sentinel
+        let stop_m = p1e_run_interp_detail(mut cp_mid, ctx, 1000u64)?
+        assert stop_m == .Returned && cp_mid.gpr[x86_cpu.GPR_RAX] == 2250u64 && cp_mid.gpr[x86_cpu.GPR_RCX] == 0u64
+    }
+}

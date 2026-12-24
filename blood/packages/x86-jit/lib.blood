@@ -241,6 +241,33 @@ pub struct JitOptions {
     /// and safe 2x counted-loop unrolling. Strictly preserves x86-64 TSO (never
     /// forwards stores to loads) and exact fault/bailout architectural state.
     pub opt_region: bool = false
+    /// Opt-in live pinning of `ymm_hi[0..7]` in ARM64 `v8..v15` (only when `pin_regs == true`).
+    /// Callers MUST enter blocks via `ExtPinnedStubBank.enter_ymm` so host `q8..q15` (`d8..d15`)
+    /// are preserved across bursts and guest `ymm_hi[0..7]` are loaded/spilled.
+    pub pin_ymm_hi: bool = false
+    /// Opt-in bounded predicated-update cycle acceleration in `opt_region` (requires `opt_region`).
+    pub opt_cycles: bool = false
+    /// Opt-in stack-frame leaf-call inlining (`<= 12` insns, preserving guest push/pop + mismatch
+    /// dispatch) in `opt_region` (requires `opt_region`).
+    pub opt_frame_leaf: bool = false
+}
+
+pub fn JitOptions.with_pin_ymm_hi(opts: JitOptions, enabled: bool) -> JitOptions {
+    let out = opts
+    out.pin_ymm_hi = enabled
+    out
+}
+
+pub fn JitOptions.with_opt_cycles(opts: JitOptions, enabled: bool) -> JitOptions {
+    let out = opts
+    out.opt_cycles = enabled
+    out
+}
+
+pub fn JitOptions.with_opt_frame_leaf(opts: JitOptions, enabled: bool) -> JitOptions {
+    let out = opts
+    out.opt_frame_leaf = enabled
+    out
 }
 
 priv fn opts_has_afp(opts: JitOptions) -> bool {
@@ -746,17 +773,21 @@ priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bo
         if gbytes > std.u32.MAX - ilen || (k > 0u64 && ins.ip != exp_rip) {
             break
         }
-        if !uses_xmm && ins.mnemonic == .Vzeroall {
+        if !uses_xmm && (ins.mnemonic == .Vzeroall || x86_interp.is_xstate_mnemonic(ins.mnemonic)) {
             uses_xmm = true
         } else if !uses_xmm && ins.mnemonic != .Vzeroupper {
             for oi in 0u8..ins.op_count {
                 let op = ins.op(oi)
                 if op.kind == .Reg
-                    && (x86_interp.xmm16_index(op.reg).is_some() || ymm16_index(op.reg).is_some())
+                    && (x86_interp.xmm16_index(op.reg).is_some()
+                        || ymm16_index(op.reg).is_some()
+                        || (op.reg.is_zmm() && op.reg.index() < 16u8))
                 {
                     uses_xmm = true
                 } else if op.kind == .Mem
-                    && (x86_interp.xmm16_index(op.mem.index).is_some() || ymm16_index(op.mem.index).is_some())
+                    && (x86_interp.xmm16_index(op.mem.index).is_some()
+                        || ymm16_index(op.mem.index).is_some()
+                        || (op.mem.index.is_zmm() && op.mem.index.index() < 16u8))
                 {
                     uses_xmm = true
                 }
@@ -1270,6 +1301,16 @@ priv fn lower_one_insn(
             return step
         }
     }
+    if ins.is_valid() && ins.len != 0u8 && (ins.flags & x86_ir.InsnFlags.XOP) != 0u32 {
+        if try_lower_xop(mut em, ins, done_count) is .Some(step) {
+            return step
+        }
+    }
+    if ins.is_valid() && ins.len != 0u8 && ins.is_evex() {
+        if try_lower_evex(mut em, ins, done_count) is .Some(step) {
+            return step
+        }
+    }
     if try_lower_string_op(mut em, ins, done_count) is .Some(step) {
         return step
     }
@@ -1292,6 +1333,12 @@ priv fn lower_one_insn(
         return step
     }
     if try_lower_misc_int(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_x87(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_mmx(mut em, ins, done_count) is .Some(step) {
         return step
     }
     if try_lower_int(mut em, ins) is .Some(step) {
@@ -1411,12 +1458,22 @@ priv fn eval_imm(op: x86_ir.Operand, dst_bits: u32) -> u64 {
     raw & x86_interp.width_mask(dst_bits)
 }
 
-/// Return `true` iff `mn` has a JIT lowering in `x86_jit` (including the 48
-/// `jcc`/`cmovcc`/`setcc` variants and optional host-feature-gated ops).
+/// Return `true` iff `mn` has a JIT lowering in `x86_jit` (all 942 `Arm64` mnemonics
+/// from `db/isa_coverage.tsv`, including the 48 `jcc`/`cmovcc`/`setcc` variants and
+/// optional host-feature-gated ops, plus 2 XOP mnemonics `vprotd`/`vprotq` = 944 total).
 pub fn can_lower_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     if !x86_interp.jcc_cond(mn).is_none()
         || !x86_interp.cmov_cond(mn).is_none()
         || !x86_interp.setcc_cond(mn).is_none()
+    {
+        return true
+    }
+    if is_jit_x87_mnemonic(mn)
+        || is_mmx_only_mnemonic(mn)
+        || is_sys_helper_mnemonic(mn)
+        || is_supported_evex_mnemonic(mn)
+        || is_supported_xop_mnemonic(mn)
+        || mn == .Kmovw
     {
         return true
     }
@@ -1517,4 +1574,11 @@ pub fn can_lower_mnemonic(mn: x86_ir.Mnemonic) -> bool {
         | .Xchg | .Xend | .Xlatb | .Xor | .Xorpd | .Xorps => true
         _ => false
     }
+}
+
+/// Return `true` iff `mn` is lowered via the zero-reloc host helper trampoline
+/// (`Cpu.jx.sys_helpers`, cleanly bailing to `x86_interp` when unattached) rather
+/// than an inline ARM64/NEON fast path (`16` legacy system/xstate + `21` rare x87 = `37`).
+pub fn is_helper_trampoline_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    is_sys_helper_mnemonic(mn) || is_x87_helper_mnemonic(mn)
 }
