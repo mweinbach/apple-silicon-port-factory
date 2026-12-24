@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/conditional.rs.
+// Specification: Microsoft AddConditionalAce, MS-DTYP 2.4.4.17.5-9 and SDDL 2.5.1.3.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest conditional ACE compiler (`AddConditionalAce`) and postfix `artx`
+/// membership evaluator (1 `advapi32.dll` export).
+namespace win32_advapi32_b
+
+priv const COND_MAX_NESTING: u64 = 32u64
+
+priv fn cond_sized(mut bytes: Vec<u8>, tag: u8, value: [u8]) {
+    bytes.push(tag)
+    push_u32_le(mut bytes, value.len().to_u32())
+    extend_bytes(mut bytes, value)
+}
+
+priv fn cond_wide(mut bytes: Vec<u8>, tag: u8, value: str) {
+    let raw = win32_rt_base.utf8_to_utf16le(value)
+    cond_sized(mut bytes, tag, raw.view_of())
+}
+
+priv struct CondParser {
+    input: str
+    pos: u64
+}
+
+priv fn cp_trim(mut p: CondParser) {
+    while p.pos < p.input.len() && is_ascii_ws(p.input.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn cp_take(mut p: CondParser, op: str) -> bool {
+    cp_trim(mut p)
+    if p.pos + op.len() > p.input.len() { return false }
+    for i in 0..op.len() {
+        if p.input.byte(p.pos + i) != op.byte(i) { return false }
+    }
+    p.pos += op.len()
+    true
+}
+
+priv fn is_cond_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 64u8 || b == 95u8 || b == 46u8 || b == 45u8 || b == 43u8
+}
+
+priv fn cp_word(mut p: CondParser) -> str fails { HostWin32Error } {
+    cp_trim(mut p)
+    let start = p.pos
+    while p.pos < p.input.len() && is_cond_word_byte(p.input.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    if p.pos == start { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+    str_slice(p.input, start, p.pos)
+}
+
+priv fn cond_attribute(name: str, mut bytes: Vec<u8>) -> u8 fails { HostWin32Error } {
+    let tag: u8 = 0xF8u8
+    let field: str = name.clone()
+    if !name.is_empty() && name.byte(0u64) == 64u8 {
+        let rest = str_slice(name, 1u64, name.len())
+        let .Some((scope, fld)) = split_once_byte(rest, 46u8) else {
+            fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+        }
+        let low = ascii_to_lower(scope)
+        if low == "user" {
+            tag = 0xF9u8
+        } else if low == "resource" {
+            tag = 0xFAu8
+        } else if low == "device" {
+            tag = 0xFBu8
+        } else {
+            fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+        }
+        field = move fld
+    }
+    if field.is_empty() || str_contains_byte(field, 64u8)
+        || field.byte(0u64) == 45u8 || field.byte(0u64) == 43u8
+    {
+        fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+    }
+    cond_wide(mut bytes, tag, field)
+    tag
+}
+
+priv fn cond_integer(word: str, mut bytes: Vec<u8>) fails { HostWin32Error } {
+    let sign: u8 = 3u8
+    let digits: str = word.clone()
+    if !word.is_empty() && word.byte(0u64) == 43u8 {
+        sign = 1u8
+        digits = str_slice(word, 1u64, word.len())
+    } else if !word.is_empty() && word.byte(0u64) == 45u8 {
+        sign = 2u8
+        digits = str_slice(word, 1u64, word.len())
+    }
+    let base: u8 = 2u8
+    let radix: u32 = 10u32
+    if digits.starts_with("0x") || digits.starts_with("0X") {
+        base = 3u8
+        radix = 16u32
+        digits = str_slice(digits, 2u64, digits.len())
+    } else if digits.starts_with("0") && digits.len() > 1u64 {
+        base = 1u8
+        radix = 8u32
+    }
+    if digits.is_empty() || digits.byte(0u64) == 45u8 || digits.byte(0u64) == 43u8 {
+        fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+    }
+    let .Some(mag) = parse_u64_radix(digits, radix) else {
+        fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+    }
+    let raw_bits: u64 = if sign == 2u8 {
+        if mag > 0x8000_0000_0000_0000u64 {
+            fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+        }
+        if mag == 0u64 { 0u64 } else { bnot64(mag) + 1u64 }
+    } else {
+        if mag > 0x7FFF_FFFF_FFFF_FFFFu64 {
+            fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+        }
+        mag
+    }
+    bytes.push(4u8)
+    push_u64_le(mut bytes, raw_bits)
+    bytes.push(sign)
+    bytes.push(base)
+}
+
+priv fn cp_literal(mut p: CondParser, mut bytes: Vec<u8>) -> u8 fails { HostWin32Error } {
+    if cp_take(mut p, "\"") {
+        let start = p.pos
+        while p.pos < p.input.len() && p.input.byte(p.pos) != 34u8 {
+            p.pos += 1u64
+        }
+        if p.pos >= p.input.len() { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        let val = str_slice(p.input, start, p.pos)
+        p.pos += 1u64
+        cond_wide(mut bytes, 0x10u8, val)
+        return 0x10u8
+    }
+    if cp_take(mut p, "#") {
+        let start = p.pos
+        while p.pos < p.input.len() && hex_nibble(p.input.byte(p.pos)).is_some() {
+            p.pos += 1u64
+        }
+        let n = p.pos - start
+        if n == 0u64 || (n % 2u64) != 0u64 {
+            fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+        }
+        let blob: Vec<u8> = Vec.with_capacity(n / 2u64)
+        let i: u64 = 0u64
+        while i < n {
+            let hi = hex_nibble(p.input.byte(start + i)) ?? 0u32
+            let lo = hex_nibble(p.input.byte(start + i + 1u64)) ?? 0u32
+            blob.push(((hi << 4) | lo).to_u8())
+            i += 2u64
+        }
+        cond_sized(mut bytes, 0x18u8, blob.view_of())
+        return 0x18u8
+    }
+    let word = cp_word(mut p)?
+    if ascii_eq_ci(word, "SID") && cp_take(mut p, "(") {
+        let name = cp_word(mut p)?
+        if !cp_take(mut p, ")") { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        let .Some(bin) = string_sid(name) else { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        cond_sized(mut bytes, 0x51u8, bin.view_of())
+        return 0x51u8
+    }
+    if word.byte(0u64) == 64u8 {
+        return cond_attribute(word, mut bytes)?
+    }
+    cond_integer(word, mut bytes)?
+    4u8
+}
+
+priv fn cp_operand(mut p: CondParser, mut bytes: Vec<u8>, membership: bool) -> u8 fails { HostWin32Error } {
+    if cp_take(mut p, "{") {
+        let group: Vec<u8> = Vec.new()
+        let has_kind: bool = false
+        let kind: u8 = 0u8
+        loop () {
+            let tag = cp_literal(mut p, mut group)?
+            if tag >= 0xF8u8 || (membership && tag != 0x51u8) || (has_kind && kind != tag) {
+                fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+            }
+            has_kind = true
+            kind = tag
+            if cp_take(mut p, "}") { break }
+            if !cp_take(mut p, ",") { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        }
+        cond_sized(mut bytes, 0x50u8, group.view_of())
+        return 0x50u8
+    }
+    let tag = cp_literal(mut p, mut bytes)?
+    if membership && tag != 0x51u8 { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+    tag
+}
+
+priv fn cp_term(mut p: CondParser, mut bytes: Vec<u8>, depth: u64) fails { HostWin32Error } {
+    if depth > COND_MAX_NESTING { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+    if cp_take(mut p, "(") {
+        cp_expr(mut p, mut bytes, depth + 1u64)?
+        if !cp_take(mut p, ")") { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        return
+    }
+    if cp_take(mut p, "!") {
+        cp_term(mut p, mut bytes, depth + 1u64)?
+        bytes.push(0xA2u8)
+        return
+    }
+    let name = cp_word(mut p)?
+    let low = ascii_to_lower(name)
+    let unary: u8 = match low {
+        "member_of" => 0x89u8
+        "device_member_of" => 0x8Au8
+        "member_of_any" => 0x8Bu8
+        "device_member_of_any" => 0x8Cu8
+        "not_member_of" => 0x90u8
+        "not_device_member_of" => 0x91u8
+        "not_member_of_any" => 0x92u8
+        "not_device_member_of_any" => 0x93u8
+        "exists" => 0x87u8
+        "not_exists" => 0x8Du8
+        _ => 0u8
+    }
+    if unary != 0u8 {
+        if unary == 0x87u8 || unary == 0x8Du8 {
+            let w = cp_word(mut p)?
+            let tag = cond_attribute(w, mut bytes)?
+            if tag != 0xF8u8 && tag != 0xFAu8 { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        } else {
+            let _ = cp_operand(mut p, mut bytes, true)?
+        }
+        bytes.push(unary)
+        return
+    }
+    let _ = cond_attribute(name, mut bytes)?
+    let opcode: u8 = if cp_take(mut p, "==") {
+        0x80u8
+    } else if cp_take(mut p, "!=") {
+        0x81u8
+    } else if cp_take(mut p, "<=") {
+        0x83u8
+    } else if cp_take(mut p, ">=") {
+        0x85u8
+    } else if cp_take(mut p, "<") {
+        0x82u8
+    } else if cp_take(mut p, ">") {
+        0x84u8
+    } else {
+        match ascii_to_lower(cp_word(mut p)?) {
+            "contains" => 0x86u8
+            "any_of" => 0x88u8
+            "not_contains" => 0x8Eu8
+            "not_any_of" => 0x8Fu8
+            _ => { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+        }
+    }
+    let rhs = cp_operand(mut p, mut bytes, false)?
+    if opcode >= 0x82u8 && opcode <= 0x85u8 && (rhs == 0x50u8 || rhs == 0x51u8) {
+        fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION }
+    }
+    bytes.push(opcode)
+}
+
+priv fn cp_and(mut p: CondParser, mut bytes: Vec<u8>, depth: u64) fails { HostWin32Error } {
+    cp_term(mut p, mut bytes, depth)?
+    while cp_take(mut p, "&&") {
+        cp_term(mut p, mut bytes, depth)?
+        bytes.push(0xA0u8)
+    }
+}
+
+priv fn cp_expr(mut p: CondParser, mut bytes: Vec<u8>, depth: u64) fails { HostWin32Error } {
+    cp_and(mut p, mut bytes, depth)?
+    while cp_take(mut p, "||") {
+        cp_and(mut p, mut bytes, depth)?
+        bytes.push(0xA1u8)
+    }
+}
+
+pub fn compile_ace_condition(input: str) -> Vec<u8> fails { HostWin32Error } {
+    let p = CondParser { input: input.clone(), pos: 0u64 }
+    let bytes: Vec<u8> = [97u8, 114u8, 116u8, 120u8] // "artx"
+    cp_expr(mut p, mut bytes, 0u64)?
+    cp_trim(mut p)
+    if p.pos < p.input.len() { fail HostWin32Error { code: ERROR_INVALID_ACE_CONDITION } }
+    pad_vec_to(mut bytes, 4u64)
+    bytes
+}
+
+pub fn add_conditional_ace(
+    mut state: Advapi32BState,
+    acl_ptr: u64,
+    revision: u32,
+    flags: u32,
+    kind: u8,
+    mask: u32,
+    principal: u64,
+    condition: u64,
+    length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if acl_ptr == 0u64 || length == 0u64
+        || (revision != 2u32 && revision != 4u32)
+        || (kind != 9u8 && kind != 10u8 && kind != 13u8)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let allowed_flags: u32 = if kind == 13u8 { 0xDFu32 } else { 0x1Fu32 }
+    if (flags & bnot32(allowed_flags)) != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let .Some(size) = acl_size(acl_ptr) else { return fail_bool(ERROR_INVALID_ACL) }
+    let ranges: Vec<(u64, u64)> = [(acl_ptr, size), (length, 4u64)]
+    if !valid_outputs(ranges.view_of()) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(layout) = parse_acl_layout(acl_ptr) else { return fail_bool(ERROR_INVALID_ACL) }
+    let .Ok(psid) = (try read_sid_bytes(principal)) else {
+        let code = if principal == 0u64 { ERROR_NOACCESS } else { ERROR_INVALID_SID }
+        return fail_bool(code)
+    }
+    let cond_str = match (try io_read_name(condition, true, 32768u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let data = match (try compile_ace_condition(cond_str)) {
+        .Ok(d) => move d
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let len = 8u64 + psid.len() + data.len()
+    let required = layout.used + len
+    if required > size {
+        let _ = guest_write_u32(length, required.to_u32())
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let ace: Vec<u8> = Vec.with_capacity(len)
+    ace.push(kind)
+    ace.push((flags & 0xFFu32).to_u8())
+    push_u16_le(mut ace, len.to_u16())
+    push_u32_le(mut ace, mask)
+    extend_bytes(mut ace, psid.view_of())
+    extend_bytes(mut ace, data.view_of())
+    let tmp = alloc_raw_heap(mut state, ace.len(), false)
+    if tmp == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    port_guest_mem.GuestMemSys.write_from(tmp, ace.view_of(), ace.len())
+    let st = rtl_add_ace(acl_ptr, revision, 0xFFFF_FFFFu32, tmp, ace.len().to_u32())
+    let _ = free_raw_heap(mut state, tmp)
+    if st != STATUS_SUCCESS { return fail_bool(ntstatus_to_win32_no_teb(st)) }
+    let _ = guest_write_u32(length, required.to_u32())
+    WIN32_TRUE
+}
+
+priv fn cond_read_item(expr: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos + 4u64 > expr.len() { return .None }
+    let sz = rd32(expr, pos).to_u64()
+    if pos + 4u64 + sz > expr.len() { return .None }
+    .Some((pos + 4u64, sz))
+}
+
+priv fn cond_extract_sid(buf: [u8], off: u64, len: u64) -> Option<Vec<u8>> {
+    if len < 8u64 || buf[off] != 1u8 || buf[off + 1u64] > 15u8 { return .None }
+    if len != 8u64 + (buf[off + 1u64].to_u64() * 4u64) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(buf[off + i]) }
+    .Some(move out)
+}
+
+/// Evaluate the supported `artx` membership subset against `subject`.
+pub fn eval_conditional_callback(
+    body: [u8],
+    subject: AccessSubject,
+) -> Option<(u32, Vec<u8>, bool)> {
+    if body.len() < 16u64 { return .None }
+    let mask = rd32(body, 0u64)
+    let boundary = 12u64 + (body[5u64].to_u64() * 4u64)
+    if boundary + 4u64 > body.len() { return .None }
+    let .Some(principal) = cond_extract_sid(body, 4u64, boundary - 4u64) else { return .None }
+    if body[boundary] != 97u8 || body[boundary + 1u64] != 114u8
+        || body[boundary + 2u64] != 116u8 || body[boundary + 3u64] != 120u8
+    {
+        return .None
+    }
+    let expr_start = boundary + 4u64
+    let expr_len = body.len() - expr_start
+    if (expr_len % 4u64) != 0u64 { return .None }
+    let pos = expr_start
+    let stack: Vec<bool> = Vec.new()
+    while pos < body.len() {
+        let op = body[pos]
+        pos += 1u64
+        if op == 0u8 {
+            let rem = body.len() - pos
+            if rem <= 2u64 {
+                let all_z: bool = true
+                for k in pos..body.len() { if body[k] != 0u8 { all_z = false } }
+                if all_z { break }
+            }
+            return .None
+        }
+        if op == 0x51u8 || op == 0x50u8 {
+            let .Some((ioff, ilen)) = cond_read_item(body, pos) else { return .None }
+            pos = ioff + ilen
+            let any: bool = false
+            let all: bool = true
+            if op == 0x50u8 {
+                if ilen == 0u64 { return .None }
+                let mpos = ioff
+                let mend = ioff + ilen
+                while mpos < mend {
+                    if body[mpos] != 0x51u8 { return .None }
+                    mpos += 1u64
+                    if mpos + 4u64 > mend { return .None }
+                    let slen = rd32(body, mpos).to_u64()
+                    mpos += 4u64
+                    if mpos + slen > mend { return .None }
+                    let .Some(s) = cond_extract_sid(body, mpos, slen) else { return .None }
+                    mpos += slen
+                    let a_yes = subject_matches(subject, s.view_of(), false)
+                    let d_yes = subject_matches(subject, s.view_of(), true)
+                    if a_yes != d_yes { return .None }
+                    if a_yes { any = true } else { all = false }
+                }
+            } else {
+                let .Some(s) = cond_extract_sid(body, ioff, ilen) else { return .None }
+                let a_yes = subject_matches(subject, s.view_of(), false)
+                let d_yes = subject_matches(subject, s.view_of(), true)
+                if a_yes != d_yes { return .None }
+                any = a_yes
+                all = a_yes
+            }
+            if pos >= body.len() { return .None }
+            let unary = body[pos]
+            pos += 1u64
+            if unary == 0x89u8 { stack.push(all) }
+            else if unary == 0x8Bu8 { stack.push(any) }
+            else if unary == 0x90u8 { stack.push(!all) }
+            else if unary == 0x92u8 { stack.push(!any) }
+            else { return .None }
+        } else if op == 0xA0u8 || op == 0xA1u8 {
+            if stack.len() < 2u64 { return .None }
+            let .Ok(rhs) = (try stack.pop()) else { return .None }
+            let .Ok(lhs) = (try stack.pop()) else { return .None }
+            stack.push(if op == 0xA0u8 { lhs && rhs } else { lhs || rhs })
+        } else if op == 0xA2u8 {
+            let .Ok(v) = (try stack.pop()) else { return .None }
+            stack.push(!v)
+        } else {
+            return .None
+        }
+    }
+    if stack.len() != 1u64 { return .None }
+    .Some((mask, move principal, stack[0u64]))
+}

@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/sid.rs and crates/win32-rt/src/advapi32.rs.
+// Adapted from Wine 12.0-rc2 dlls/{advapi32,kernelbase,sechost}/security.c and include/winnt.h.
+// Copyright 1999, 2000 Juergen Schmied, 2003 CodeWeavers Inc. (Ulrich Czekalla),
+// 2006 Robert Reif.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-owned SID helpers, well-known SID construction, SDDL SID aliases,
+/// GUID text formatting/parsing, and the 19 `advapi32.dll` SID exports not
+/// already registered by `win32-user-gdi-advapi`.
+namespace win32_advapi32_b
+
+// ---------------------------------------------------------------------------
+// SID constructors and validation
+// ---------------------------------------------------------------------------
+
+pub fn build_sid(authority: u8, subs: [u32]) -> Vec<u8> {
+    let n = if subs.len() > 15u64 { 15u64 } else { subs.len() }
+    let out: Vec<u8> = Vec.with_capacity(8u64 + (n * 4u64))
+    out.push(1u8)
+    out.push(n.to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(authority)
+    for i in 0..n {
+        push_u32_le(mut out, subs[i])
+    }
+    out
+}
+
+pub fn build_sid_0(authority: u8) -> Vec<u8> {
+    let empty: Vec<u32> = Vec.new()
+    build_sid(authority, empty.view_of())
+}
+
+pub fn build_sid_1(authority: u8, a: u32) -> Vec<u8> {
+    let subs: Vec<u32> = [a]
+    build_sid(authority, subs.view_of())
+}
+
+pub fn build_sid_2(authority: u8, a: u32, b: u32) -> Vec<u8> {
+    let subs: Vec<u32> = [a, b]
+    build_sid(authority, subs.view_of())
+}
+
+pub fn build_sid_3(authority: u8, a: u32, b: u32, c: u32) -> Vec<u8> {
+    let subs: Vec<u32> = [a, b, c]
+    build_sid(authority, subs.view_of())
+}
+
+pub fn is_valid_sid_slice(data: [u8]) -> bool {
+    if data.len() < 8u64 || data[0u64] != 1u8 || data[1u64] > 15u8 {
+        return false
+    }
+    data.len() == (8u64 + (data[1u64].to_u64() * 4u64))
+}
+
+pub fn rtl_valid_sid(sid: u64) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if sid == 0u64 || !guest_accessible(sid, 8u64, false) { return false }
+    let rev = port_guest_mem.GuestMemSys.rd_u8(sid)
+    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    if rev != 1u8 || cnt > 15u8 { return false }
+    let len = 8u64 + (cnt.to_u64() * 4u64)
+    guest_accessible(sid, len, false)
+}
+
+pub fn rtl_length_sid(sid: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if sid == 0u64 || !checked_va_span(sid, 2u64) { return 0u32 }
+    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    8u32 + (cnt.to_u32() * 4u32)
+}
+
+pub fn read_sid_bytes(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if sid == 0u64 { fail HostWin32Error { code: ERROR_INVALID_SID } }
+    if !guest_accessible(sid, 8u64, false) { fail HostWin32Error { code: ERROR_NOACCESS } }
+    let rev = port_guest_mem.GuestMemSys.rd_u8(sid)
+    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    if rev != 1u8 || cnt > 15u8 { fail HostWin32Error { code: ERROR_INVALID_SID } }
+    let len = 8u64 + (cnt.to_u64() * 4u64)
+    let .Some(bytes) = guest_read_vec(sid, len) else { fail HostWin32Error { code: ERROR_INVALID_SID } }
+    if bytes[0u64] != rev || bytes[1u64] != cnt { fail HostWin32Error { code: ERROR_INVALID_SID } }
+    bytes
+}
+
+pub fn read_sid_nt(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if sid == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    read_sid_bytes(sid)?
+}
+
+// ---------------------------------------------------------------------------
+// Exported SID & access-mask primitives
+// ---------------------------------------------------------------------------
+
+pub fn get_sid_length_required(count: u8) -> u32 {
+    8u32 + (count.to_u32() * 4u32)
+}
+
+pub fn get_sid_identifier_authority(sid: u64) -> u64 {
+    if sid == 0u64 { return 0u64 }
+    sid + 2u64
+}
+
+pub fn get_sid_sub_authority_count(sid: u64) -> u64 {
+    if sid == 0u64 { return 0u64 }
+    sid + 1u64
+}
+
+pub fn get_sid_sub_authority(sid: u64, index: u32) -> u64 {
+    if sid == 0u64 { return 0u64 }
+    sid + 8u64 + (index.to_u64() * 4u64)
+}
+
+pub fn initialize_sid(
+    sid: u64,
+    authority: u64,
+    count: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if count > 15u8 || sid == 0u64 || authority == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let len = 8u64 + (count.to_u64() * 4u64)
+    if !guest_accessible(sid, len, true) || !guest_accessible(authority, 6u64, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(auth) = guest_read_vec(authority, 6u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u8(sid, 1u8)
+    let _ = guest_write_u8(sid + 1u64, count)
+    let _ = guest_write_slice(sid + 2u64, auth.view_of())
+    let _ = guest_write_zero(sid + 8u64, count.to_u64() * 4u64)
+    WIN32_TRUE
+}
+
+pub fn rtl_equal_sid(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Ok(ba) = (try read_sid_bytes(a)) else { return false }
+    let .Ok(bb) = (try read_sid_bytes(b)) else { return false }
+    bytes_eq(ba.view_of(), bb.view_of())
+}
+
+pub fn equal_sid(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eq = rtl_equal_sid(a, b)
+    set_last_error(ERROR_SUCCESS)
+    if eq { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn equal_prefix_sid(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Ok(ba) = (try read_sid_bytes(a)) else { return WIN32_FALSE }
+    let .Ok(bb) = (try read_sid_bytes(b)) else { return WIN32_FALSE }
+    if ba[1u64] != bb[1u64] { return WIN32_FALSE }
+    if ba[1u64] == 0u8 { return WIN32_TRUE }
+    let prefix_len = 8u64 + ((ba[1u64].to_u64() - 1u64) * 4u64)
+    for i in 0..prefix_len {
+        if ba[i] != bb[i] { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+pub fn copy_sid(
+    size: u32,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if !rtl_valid_sid(src) { return fail_bool(ERROR_INVALID_SID) }
+    let .Ok(data) = (try read_sid_bytes(src)) else { return fail_bool(ERROR_INVALID_SID) }
+    if size.to_u64() < data.len() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    if dst == 0u64 || !guest_write_slice(dst, data.view_of()) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+pub fn apply_generic_map(mask: u32, gr: u32, gw: u32, gx: u32, ga: u32) -> u32 {
+    let v = mask
+    if (mask & 0x8000_0000u32) != 0u32 { v |= gr }
+    if (mask & 0x4000_0000u32) != 0u32 { v |= gw }
+    if (mask & 0x2000_0000u32) != 0u32 { v |= gx }
+    if (mask & 0x1000_0000u32) != 0u32 { v |= ga }
+    v & 0x0FFF_FFFFu32
+}
+
+pub fn map_generic_mask(mask_ptr: u64, mapping_ptr: u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if mask_ptr == 0u64 || mapping_ptr == 0u64 { return }
+    if !guest_accessible(mask_ptr, 4u64, true) || !guest_accessible(mapping_ptr, 16u64, false) { return }
+    let mask = port_guest_mem.GuestMemSys.rd_u32(mask_ptr)
+    let gr = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr)
+    let gw = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr + 4u64)
+    let gx = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr + 8u64)
+    let ga = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr + 12u64)
+    let _ = guest_write_u32(mask_ptr, apply_generic_map(mask, gr, gw, gx, ga))
+}
+
+pub fn are_all_accesses_granted(granted: u32, desired: u32) -> i32 {
+    if (granted & desired) == desired { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn are_any_accesses_granted(granted: u32, desired: u32) -> i32 {
+    if (granted & desired) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// Well-known SIDs and SDDL aliases
+// ---------------------------------------------------------------------------
+
+pub fn fixed_sid(kind: u32) -> Option<Vec<u8>> {
+    if kind <= 2u32 { return .Some(build_sid_1(kind.to_u8(), 0u32)) }
+    if kind >= 3u32 && kind <= 6u32 { return .Some(build_sid_1(3u8, kind - 3u32)) }
+    if kind == 7u32 { return .Some(build_sid_0(5u8)) }
+    if kind >= 8u32 && kind <= 11u32 { return .Some(build_sid_1(5u8, kind - 7u32)) }
+    if kind >= 12u32 && kind <= 20u32 { return .Some(build_sid_1(5u8, kind - 6u32)) }
+    if kind == 21u32 { return .Some(build_sid_3(5u8, 5u32, 0u32, 0u32)) }
+    if kind >= 22u32 && kind <= 24u32 { return .Some(build_sid_1(5u8, kind - 4u32)) }
+    if kind == 25u32 { return .Some(build_sid_1(5u8, 32u32)) }
+    if kind >= 26u32 && kind <= 34u32 { return .Some(build_sid_2(5u8, 32u32, 544u32 + (kind - 26u32))) }
+    if kind >= 35u32 && kind <= 37u32 { return .Some(build_sid_2(5u8, 32u32, 554u32 + (kind - 35u32))) }
+    if kind == 51u32 { return .Some(build_sid_2(5u8, 64u32, 10u32)) }
+    if kind == 52u32 { return .Some(build_sid_2(5u8, 64u32, 21u32)) }
+    if kind == 53u32 { return .Some(build_sid_2(5u8, 64u32, 14u32)) }
+    if kind == 54u32 { return .Some(build_sid_1(5u8, 15u32)) }
+    if kind == 55u32 { return .Some(build_sid_1(5u8, 1000u32)) }
+    if kind >= 56u32 && kind <= 61u32 { return .Some(build_sid_2(5u8, 32u32, 557u32 + (kind - 56u32))) }
+    if kind >= 66u32 && kind <= 69u32 { return .Some(build_sid_1(16u8, (kind - 65u32) * 0x1000u32)) }
+    if kind == 71u32 { return .Some(build_sid_1(3u8, 4u32)) }
+    if kind == 84u32 { return .Some(build_sid_2(15u8, 2u32, 1u32)) }
+    .None
+}
+
+pub fn relative_well_known_rid(kind: u32) -> Option<u32> {
+    if kind >= 38u32 && kind <= 40u32 { return .Some(500u32 + (kind - 38u32)) }
+    if kind >= 41u32 && kind <= 49u32 { return .Some(512u32 + (kind - 41u32)) }
+    if kind == 50u32 { return .Some(553u32) }
+    .None
+}
+
+pub fn create_well_known_sid(
+    kind: u32,
+    domain: u64,
+    out: u64,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if size_ptr == 0u64 || !guest_accessible(size_ptr, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if domain != 0u64 && !rtl_valid_sid(domain) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let data: Vec<u8> = match fixed_sid(kind) {
+        .Some(s) => move s
+        .None => {
+            let .Some(rid) = relative_well_known_rid(kind) else {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            if domain == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            let .Ok(ds) = (try read_sid_bytes(domain)) else {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            let sid = move ds
+            if sid[1u64] >= 15u8 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            sid[1u64] += 1u8
+            push_u32_le(mut sid, rid)
+            move sid
+        }
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_ptr)
+    if cap.to_u64() < data.len() {
+        let _ = guest_write_u32(size_ptr, data.len().to_u32())
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if out == 0u64 || !guest_write_slice(out, data.view_of()) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u32(size_ptr, data.len().to_u32())
+    WIN32_TRUE
+}
+
+pub fn is_well_known_sid(sid: u64, kind: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(target) = fixed_sid(kind) else { return WIN32_FALSE }
+    let .Ok(got) = (try read_sid_bytes(sid)) else {
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_SUCCESS)
+    if bytes_eq(got.view_of(), target.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn get_windows_account_domain_sid(
+    sid: u64,
+    domain: u64,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if !rtl_valid_sid(sid) { return fail_bool(ERROR_INVALID_SID) }
+    if size_ptr == 0u64 || !guest_accessible(size_ptr, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(data) = (try read_sid_bytes(sid)) else { return fail_bool(ERROR_INVALID_SID) }
+    if data[1u64] < 4u8 { return fail_bool(ERROR_INVALID_SID) }
+    let required = get_sid_length_required(4u8)
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_ptr)
+    let _ = guest_write_u32(size_ptr, required)
+    if domain == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if cap < required { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let out: Vec<u8> = [1u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+    for i in 8u64..24u64 {
+        out.push(data[i])
+    }
+    if !guest_write_slice(domain, out.view_of()) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    WIN32_TRUE
+}
+
+priv fn is_nt_authority(data: [u8]) -> bool {
+    data.len() >= 8u64
+        && data[2u64] == 0u8
+        && data[3u64] == 0u8
+        && data[4u64] == 0u8
+        && data[5u64] == 0u8
+        && data[6u64] == 0u8
+        && data[7u64] == 5u8
+}
+
+pub fn equal_domain_sid(
+    a: u64,
+    b: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if !rtl_valid_sid(a) || !rtl_valid_sid(b) { return fail_bool(ERROR_INVALID_SID) }
+    if out == 0u64 || !guest_accessible(out, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Ok(ba) = (try read_sid_bytes(a)) else { return fail_bool(ERROR_INVALID_SID) }
+    let .Ok(bb) = (try read_sid_bytes(b)) else { return fail_bool(ERROR_INVALID_SID) }
+    let equal: bool = if ba[1u64] >= 4u8 && bb[1u64] >= 4u8 {
+        let same: bool = true
+        for i in 8u64..24u64 {
+            if ba[i] != bb[i] { same = false }
+        }
+        same
+    } else {
+        if ba[1u64] == 0u8 || bb[1u64] == 0u8 || !is_nt_authority(ba.view_of()) || !is_nt_authority(bb.view_of()) {
+            return fail_bool(ERROR_NON_DOMAIN_SID)
+        }
+        let ra = rd32(ba.view_of(), 8u64)
+        let rb = rd32(bb.view_of(), 8u64)
+        if ra != 32u32 && rb != 32u32 {
+            return fail_bool(ERROR_NON_DOMAIN_SID)
+        }
+        bytes_eq(ba.view_of(), bb.view_of())
+    }
+    let _ = guest_write_u32(out, if equal { 1u32 } else { 0u32 })
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+pub const SDDL_ALIAS_COUNT: u64 = 32u64
+
+pub fn sddl_alias_at(idx: u64) -> Option<(str, u32)> {
+    match idx {
+        0u64 => .Some(("WD", 1u32))
+        1u64 => .Some(("CO", 3u32))
+        2u64 => .Some(("CG", 4u32))
+        3u64 => .Some(("OW", 71u32))
+        4u64 => .Some(("NU", 9u32))
+        5u64 => .Some(("IU", 11u32))
+        6u64 => .Some(("SU", 12u32))
+        7u64 => .Some(("AN", 13u32))
+        8u64 => .Some(("ED", 15u32))
+        9u64 => .Some(("PS", 16u32))
+        10u64 => .Some(("AU", 17u32))
+        11u64 => .Some(("RC", 18u32))
+        12u64 => .Some(("SY", 22u32))
+        13u64 => .Some(("LS", 23u32))
+        14u64 => .Some(("NS", 24u32))
+        15u64 => .Some(("BA", 26u32))
+        16u64 => .Some(("BU", 27u32))
+        17u64 => .Some(("BG", 28u32))
+        18u64 => .Some(("PU", 29u32))
+        19u64 => .Some(("AO", 30u32))
+        20u64 => .Some(("SO", 31u32))
+        21u64 => .Some(("PO", 32u32))
+        22u64 => .Some(("BO", 33u32))
+        23u64 => .Some(("RE", 34u32))
+        24u64 => .Some(("RU", 35u32))
+        25u64 => .Some(("RD", 36u32))
+        26u64 => .Some(("NO", 37u32))
+        27u64 => .Some(("LW", 66u32))
+        28u64 => .Some(("ME", 67u32))
+        29u64 => .Some(("HI", 68u32))
+        30u64 => .Some(("SI", 69u32))
+        31u64 => .Some(("AC", 84u32))
+        _ => .None
+    }
+}
+
+pub fn sddl_alias_for_sid(sid: [u8]) -> Option<str> {
+    for i in 0..SDDL_ALIAS_COUNT {
+        if sddl_alias_at(i) is .Some((key, kind)) {
+            if fixed_sid(kind) is .Some(b) {
+                if bytes_eq(b.view_of(), sid) { return .Some(key) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_string_sid(s: str) -> Option<Vec<u8>> {
+    if s.len() < 4u64 { return .None }
+    let b0 = s.byte(0u64)
+    if (b0 != 83u8 && b0 != 115u8) || s.byte(1u64) != 45u8 { return .None }
+    let rest = str_slice(s, 2u64, s.len())
+    let parts = rest.split("-")
+    if parts.len() < 2u64 { return .None }
+    let .Some(rev) = parse_u32_radix(parts[0u64], 10u32) else { return .None }
+    if rev != 1u32 { return .None }
+    let auth_str = parts[1u64]
+    let auth: u64 = if auth_str.starts_with("0x") || auth_str.starts_with("0X") {
+        let .Some(v) = parse_u64_radix(str_slice(auth_str, 2u64, auth_str.len()), 16u32) else { return .None }
+        v
+    } else {
+        let .Some(v) = parse_u64_radix(auth_str, 10u32) else { return .None }
+        v
+    }
+    if auth > 0x0000_FFFF_FFFF_FFFFu64 { return .None }
+    let sub_count = parts.len() - 2u64
+    if sub_count > 15u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(8u64 + (sub_count * 4u64))
+    out.push(1u8)
+    out.push(sub_count.to_u8())
+    out.push(((auth >> 40) & 0xFFu64).to_u8())
+    out.push(((auth >> 32) & 0xFFu64).to_u8())
+    out.push(((auth >> 24) & 0xFFu64).to_u8())
+    out.push(((auth >> 16) & 0xFFu64).to_u8())
+    out.push(((auth >> 8) & 0xFFu64).to_u8())
+    out.push((auth & 0xFFu64).to_u8())
+    for i in 2u64..parts.len() {
+        let .Some(sub) = parse_u32_radix(parts[i], 10u32) else { return .None }
+        push_u32_le(mut out, sub)
+    }
+    .Some(move out)
+}
+
+pub fn string_sid(text: str) -> Option<Vec<u8>> {
+    let t = trim_start_spaces(text)
+    if t.len() == 2u64 {
+        for i in 0..SDDL_ALIAS_COUNT {
+            if sddl_alias_at(i) is .Some((name, kind)) {
+                if ascii_eq_ci(t, name) { return fixed_sid(kind) }
+            }
+        }
+        return .None
+    }
+    let .Some(sid) = parse_string_sid(t) else { return .None }
+    if sid[1u64] == 0u8 || sid[2u64] != 0u8 || sid[3u64] != 0u8 { return .None }
+    .Some(move sid)
+}
+
+pub fn format_sid_text(sid: [u8]) -> str {
+    let auth: u64 = 0u64
+    for i in 2u64..8u64 {
+        auth = (auth << 8) | sid[i].to_u64()
+    }
+    let out: str = if auth > 0xFFFF_FFFFu64 {
+        let p: str = "S-1-0x"
+        p.push(u64_to_hex_lower_pad(auth, 12u64))
+        move p
+    } else {
+        let p: str = "S-1-"
+        p.push(u64_to_dec(auth))
+        move p
+    }
+    let cnt = sid[1u64].to_u64()
+    for i in 0..cnt {
+        out.push("-")
+        out.push(u32_to_dec(rd32(sid, 8u64 + (i * 4u64))))
+    }
+    out
+}
+
+priv fn parse_sid_into_heap(
+    mut state: Advapi32BState,
+    text: Option<str>,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(t) = text else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if out == 0u64 || !guest_accessible(out, 8u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(data) = string_sid(t) else { return fail_bool(ERROR_INVALID_SID) }
+    let p = alloc_local_bytes(mut state, data.view_of())
+    if p == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out, p)
+    WIN32_TRUE
+}
+
+pub fn convert_string_sid_to_sid_a(
+    mut state: Advapi32BState,
+    text: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    parse_sid_into_heap(mut state, read_opt_text(text, false), out)
+}
+
+pub fn convert_string_sid_to_sid_w(
+    mut state: Advapi32BState,
+    text: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    parse_sid_into_heap(mut state, read_opt_text(text, true), out)
+}
+
+pub fn convert_sid_to_string_sid_w(
+    mut state: Advapi32BState,
+    sid: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if out == 0u64 || !guest_accessible(out, 8u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !rtl_valid_sid(sid) { return fail_bool(ERROR_INVALID_SID) }
+    let .Ok(data) = (try read_sid_bytes(sid)) else { return fail_bool(ERROR_INVALID_SID) }
+    if data[2u64] != 0u8 || data[3u64] != 0u8 { return fail_bool(ERROR_INVALID_SID) }
+    let text = format_sid_text(data.view_of())
+    let wide = win32_rt_base.utf8_to_utf16le_z(text)
+    let p = alloc_local_bytes(mut state, wide.view_of())
+    if p == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out, p)
+    WIN32_TRUE
+}
+
+pub fn convert_sid_to_string_sid_a(
+    mut state: Advapi32BState,
+    sid: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if out == 0u64 || !guest_accessible(out, 8u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !rtl_valid_sid(sid) { return fail_bool(ERROR_INVALID_SID) }
+    let .Ok(data) = (try read_sid_bytes(sid)) else { return fail_bool(ERROR_INVALID_SID) }
+    if data[2u64] != 0u8 || data[3u64] != 0u8 { return fail_bool(ERROR_INVALID_SID) }
+    let text = format_sid_text(data.view_of())
+    let raw = encode_text_z(text, false)
+    let p = alloc_local_bytes(mut state, raw.view_of())
+    if p == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out, p)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// 16-byte GUID text parse/format (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
+// ---------------------------------------------------------------------------
+
+priv fn parse_hex_byte(s: str, off: u64) -> Option<u8> {
+    let .Some(hi) = hex_nibble(s.byte(off)) else { return .None }
+    let .Some(lo) = hex_nibble(s.byte(off + 1u64)) else { return .None }
+    .Some(((hi << 4) | lo).to_u8())
+}
+
+pub fn parse_guid_str(text: str) -> Option<Vec<u8>> {
+    if text.len() != 36u64 { return .None }
+    if text.byte(8u64) != 45u8 || text.byte(13u64) != 45u8
+        || text.byte(18u64) != 45u8 || text.byte(23u64) != 45u8
+    {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    let offs: Vec<u64> = [6u64, 4u64, 2u64, 0u64, 11u64, 9u64, 16u64, 14u64, 19u64, 21u64, 24u64, 26u64, 28u64, 30u64, 32u64, 34u64]
+    for i in 0..16u64 {
+        let .Some(b) = parse_hex_byte(text, offs[i]) else { return .None }
+        out.push(b)
+    }
+    .Some(move out)
+}
+
+pub fn format_guid_str(g: [u8]) -> str {
+    let hex: str = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(36u64)
+    let order: Vec<u64> = [3u64, 2u64, 1u64, 0u64, 5u64, 4u64, 7u64, 6u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            b.push_byte(45u8)
+        }
+        let v = g[order[i]].to_u64()
+        b.push_byte(hex.byte((v >> 4) & 0xFu64))
+        b.push_byte(hex.byte(v & 0xFu64))
+    }
+    (try b.to_str()).ok() ?? ""
+}

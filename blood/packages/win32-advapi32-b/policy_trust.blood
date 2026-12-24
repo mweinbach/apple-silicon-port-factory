@@ -1,0 +1,1053 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/policy/trust.rs.
+// Follows [MS-LSAD] sections 2.2.1.1.3, 2.2.7, 3.1.4.7.1, 3.1.4.7.2, 3.1.4.7.6,
+// and 3.1.4.7.10, Wine 12.0-rc2 dlls/advapi32/advapi32.spec and include/ntsecapi.h,
+// and Windows SDK / MinGW-w64 ntsecapi.h.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local LSA Trusted Domain Object (TDO) creation, opening, query,
+/// enumeration, update, and deletion (4 exports directly + helpers for
+/// `policy.blood`, `LsaDelete`, and `trust_outbound_names`).
+namespace win32_advapi32_b
+
+priv const TRUSTED_QUERY_DOMAIN_NAME: u32 = 0x0000_0001u32
+priv const TRUSTED_QUERY_CONTROLLERS: u32 = 0x0000_0002u32
+priv const TRUSTED_SET_CONTROLLERS: u32 = 0x0000_0004u32
+priv const TRUSTED_QUERY_POSIX: u32 = 0x0000_0008u32
+priv const TRUSTED_SET_POSIX: u32 = 0x0000_0010u32
+priv const TRUSTED_SET_AUTH: u32 = 0x0000_0020u32
+priv const TRUSTED_QUERY_AUTH: u32 = 0x0000_0040u32
+
+priv const TRUSTED_READ: u32 = LSA_READ_CONTROL | TRUSTED_QUERY_DOMAIN_NAME
+priv const TRUSTED_WRITE: u32 =
+    LSA_READ_CONTROL | TRUSTED_SET_CONTROLLERS | TRUSTED_SET_POSIX | TRUSTED_SET_AUTH
+priv const TRUSTED_EXECUTE: u32 =
+    LSA_READ_CONTROL | TRUSTED_QUERY_CONTROLLERS | TRUSTED_QUERY_POSIX
+priv const TRUSTED_ALL_ACCESS: u32 = LSA_STANDARD_RIGHTS_REQUIRED
+    | TRUSTED_QUERY_DOMAIN_NAME
+    | TRUSTED_QUERY_CONTROLLERS
+    | TRUSTED_SET_CONTROLLERS
+    | TRUSTED_QUERY_POSIX
+    | TRUSTED_SET_POSIX
+    | TRUSTED_SET_AUTH
+    | TRUSTED_QUERY_AUTH
+priv const TRUSTED_STANDARD_USER_ACCESS: u32 = TRUSTED_READ | TRUSTED_EXECUTE
+
+priv const TRUSTED_DOMAIN_NAME_INFORMATION: u32 = 1u32
+priv const TRUSTED_CONTROLLERS_INFORMATION: u32 = 2u32
+priv const TRUSTED_POSIX_OFFSET_INFORMATION: u32 = 3u32
+priv const TRUSTED_PASSWORD_INFORMATION: u32 = 4u32
+priv const TRUSTED_DOMAIN_INFORMATION_BASIC: u32 = 5u32
+priv const TRUSTED_DOMAIN_INFORMATION_EX: u32 = 6u32
+priv const TRUSTED_DOMAIN_AUTH_INFORMATION: u32 = 7u32
+priv const TRUSTED_DOMAIN_FULL_INFORMATION: u32 = 8u32
+priv const TRUSTED_DOMAIN_SUPPORTED_ENCRYPTION_TYPES: u32 = 13u32
+
+priv const TRUST_DIRECTION_OUTBOUND: u32 = 2u32
+priv const TRUST_DIRECTION_BIDIRECTIONAL: u32 = 3u32
+priv const TRUST_TYPE_DOWNLEVEL: u32 = 1u32
+priv const TRUST_TYPE_MIT: u32 = 3u32
+priv const TRUST_TYPE_AAD: u32 = 5u32
+priv const TRUST_ATTRIBUTES_VALID: u32 = 0xFF03_FFFFu32
+priv const TRUST_AUTH_TYPE_NONE: u32 = 0u32
+priv const TRUST_AUTH_TYPE_VERSION: u32 = 3u32
+
+priv const MAX_TRUSTED_DOMAINS: u64 = 256u64
+priv const MAX_TRUST_STRING_BYTES: u64 = 65_532u64
+priv const MAX_AUTH_INFOS: u64 = 64u64
+priv const MAX_AUTH_BLOB_BYTES: u64 = 65_536u64
+
+priv const LSA_TRUST_INFO_SIZE: u64 = 24u64
+priv const TRUSTED_NAME_INFO_SIZE: u64 = 16u64
+priv const TRUSTED_POSIX_INFO_SIZE: u64 = 4u64
+priv const TRUSTED_PASSWORD_INFO_SIZE: u64 = 32u64
+priv const TRUSTED_INFO_EX_SIZE: u64 = 56u64
+priv const LSA_AUTH_INFO_SIZE: u64 = 24u64
+priv const TRUSTED_AUTH_INFO_SIZE: u64 = 48u64
+priv const TRUSTED_FULL_INFO_SIZE: u64 = 112u64
+priv const TRUSTED_ENCTYPES_INFO_SIZE: u64 = 4u64
+
+priv fn empty_auth_data() -> TrustAuthData {
+    TrustAuthData {
+        incoming: Vec.new()
+        incoming_previous: Vec.new()
+        outgoing: Vec.new()
+        outgoing_previous: Vec.new()
+    }
+}
+
+priv fn clone_auth_list(src: [TrustAuthEntry]) -> Vec<TrustAuthEntry> {
+    let out: Vec<TrustAuthEntry> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(TrustAuthEntry {
+            last_update_time: src[i].last_update_time
+            auth_type: src[i].auth_type
+            auth_info: clone_bytes(src[i].auth_info.view_of())
+        })
+    }
+    out
+}
+
+priv fn clone_auth_data(d: TrustAuthData) -> TrustAuthData {
+    TrustAuthData {
+        incoming: clone_auth_list(d.incoming.view_of())
+        incoming_previous: clone_auth_list(d.incoming_previous.view_of())
+        outgoing: clone_auth_list(d.outgoing.view_of())
+        outgoing_previous: clone_auth_list(d.outgoing_previous.view_of())
+    }
+}
+
+priv fn clone_trust_record(r: TrustedDomainRecord) -> TrustedDomainRecord {
+    TrustedDomainRecord {
+        id: r.id
+        name: clone_u16s(r.name.view_of())
+        flat_name: clone_u16s(r.flat_name.view_of())
+        sid: clone_bytes(r.sid.view_of())
+        trust_direction: r.trust_direction
+        trust_type: r.trust_type
+        trust_attributes: r.trust_attributes
+        posix_offset: r.posix_offset
+        password: clone_u16s(r.password.view_of())
+        old_password: clone_u16s(r.old_password.view_of())
+        auth_info: clone_auth_data(r.auth_info)
+        supported_encryption_types: r.supported_encryption_types
+    }
+}
+
+priv fn wipe_trust_record(mut r: TrustedDomainRecord) {
+    wipe_u16_vec(mut r.password)
+    r.password.clear()
+    wipe_u16_vec(mut r.old_password)
+    r.old_password.clear()
+    wipe_auth_data(mut r.auth_info)
+}
+
+/// Expose flat names of directly outbound-trusted domains (for `netlogon` bridges).
+pub fn trust_outbound_names(state: Advapi32BState) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = Vec.new()
+    for i in 0..state.trusts.len() {
+        if (state.trusts[i].trust_direction & TRUST_DIRECTION_OUTBOUND) != 0u32 {
+            out.push(clone_u16s(state.trusts[i].flat_name.view_of()))
+        }
+    }
+    out
+}
+
+priv fn resolve_trusted_access(desired: u32, max_allowed: u32) -> (i32, u32) {
+    if (desired & LSA_ACCESS_SYSTEM_SECURITY) != 0u32 {
+        return (STATUS_PRIVILEGE_NOT_HELD, 0u32)
+    }
+    let want_max = (desired & LSA_MAXIMUM_ALLOWED) != 0u32
+    let mapped = desired
+        & bnot32(LSA_GENERIC_READ
+            | LSA_GENERIC_WRITE
+            | LSA_GENERIC_EXECUTE
+            | LSA_GENERIC_ALL
+            | LSA_MAXIMUM_ALLOWED)
+    if (desired & LSA_GENERIC_READ) != 0u32 { mapped |= TRUSTED_READ }
+    if (desired & LSA_GENERIC_WRITE) != 0u32 { mapped |= TRUSTED_WRITE }
+    if (desired & LSA_GENERIC_EXECUTE) != 0u32 { mapped |= TRUSTED_EXECUTE }
+    if (desired & LSA_GENERIC_ALL) != 0u32 { mapped |= TRUSTED_ALL_ACCESS }
+    if (mapped & bnot32(TRUSTED_ALL_ACCESS)) != 0u32 || (mapped & bnot32(max_allowed)) != 0u32 {
+        return (STATUS_ACCESS_DENIED, 0u32)
+    }
+    (STATUS_SUCCESS, if want_max { max_allowed } else { mapped })
+}
+
+priv fn fold_utf16(units: [u16]) -> str {
+    ascii_to_upper(decode_utf16_units_lossy(units))
+}
+
+priv fn read_required_trust_name(
+    addr: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(units) = lsa_read_unicode_units(addr) else { return .None }
+    if units.is_empty() || (units.len() * 2u64) > MAX_TRUST_STRING_BYTES {
+        return .None
+    }
+    for i in 0..units.len() {
+        if units[i] == 0u16 { return .None }
+    }
+    if decode_utf16_units_strict(units.view_of()).is_none() { return .None }
+    .Some(move units)
+}
+
+priv fn read_optional_trust_secret(
+    addr: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(units) = lsa_read_unicode_units(addr) else { return .None }
+    if (units.len() * 2u64) > MAX_TRUST_STRING_BYTES { return .None }
+    .Some(move units)
+}
+
+priv struct InfoExParsed {
+    name: Vec<u16>
+    flat_name: Vec<u16>
+    sid: Vec<u8>
+    trust_direction: u32
+    trust_type: u32
+    trust_attributes: u32
+}
+
+priv fn read_info_ex_create(
+    addr: u64,
+) -> (i32, Option<InfoExParsed>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(raw) = lsa_read_fixed(addr, TRUSTED_INFO_EX_SIZE) else {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let .Some(name) = read_required_trust_name(addr) else {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let .Some(flat_name) = read_required_trust_name(addr + 16u64) else {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let sid_ptr = rd64(raw.view_of(), 32u64)
+    let dir = rd32(raw.view_of(), 40u64)
+    let ty = rd32(raw.view_of(), 44u64)
+    let attrs = rd32(raw.view_of(), 48u64)
+    if dir > TRUST_DIRECTION_BIDIRECTIONAL
+        || ty < TRUST_TYPE_DOWNLEVEL
+        || ty > TRUST_TYPE_AAD
+        || (attrs & bnot32(TRUST_ATTRIBUTES_VALID)) != 0u32
+    {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let sid: Vec<u8> = Vec.new()
+    if sid_ptr == 0u64 {
+        if ty != TRUST_TYPE_MIT { return (STATUS_INVALID_PARAMETER, .None) }
+    } else {
+        let (sst, sb) = lsa_read_sid_param(sid_ptr)
+        if sst != STATUS_SUCCESS { return (sst, .None) }
+        sid = move sb
+    }
+    (STATUS_SUCCESS, .Some(InfoExParsed {
+        name: move name
+        flat_name: move flat_name
+        sid: move sid
+        trust_direction: dir
+        trust_type: ty
+        trust_attributes: attrs
+    }))
+}
+
+priv fn read_info_ex_update(
+    addr: u64,
+    expected_sid: [u8],
+) -> (i32, Option<InfoExParsed>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(raw) = lsa_read_fixed(addr, TRUSTED_INFO_EX_SIZE) else {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let .Some(name) = read_required_trust_name(addr) else {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let .Some(flat_name) = read_required_trust_name(addr + 16u64) else {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    let sid_ptr = rd64(raw.view_of(), 32u64)
+    if sid_ptr != 0u64 {
+        let (sst, sb) = lsa_read_sid_param(sid_ptr)
+        if sst != STATUS_SUCCESS { return (sst, .None) }
+        if !bytes_eq(sb.view_of(), expected_sid) {
+            return (STATUS_INVALID_PARAMETER, .None)
+        }
+    }
+    let dir = rd32(raw.view_of(), 40u64)
+    let ty = rd32(raw.view_of(), 44u64)
+    let attrs = rd32(raw.view_of(), 48u64)
+    if dir > TRUST_DIRECTION_BIDIRECTIONAL
+        || ty < TRUST_TYPE_DOWNLEVEL
+        || ty > TRUST_TYPE_AAD
+        || (attrs & bnot32(TRUST_ATTRIBUTES_VALID)) != 0u32
+    {
+        return (STATUS_INVALID_PARAMETER, .None)
+    }
+    (STATUS_SUCCESS, .Some(InfoExParsed {
+        name: move name
+        flat_name: move flat_name
+        sid: clone_bytes(expected_sid)
+        trust_direction: dir
+        trust_type: ty
+        trust_attributes: attrs
+    }))
+}
+
+priv fn read_auth_array(
+    count: u32,
+    ptr: u64,
+    allow_null: bool,
+) -> (i32, Vec<TrustAuthEntry>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let n = count.to_u64()
+    if n == 0u64 { return (STATUS_SUCCESS, Vec.new()) }
+    if n > MAX_AUTH_INFOS { return (STATUS_INVALID_PARAMETER, Vec.new()) }
+    if ptr == 0u64 {
+        if allow_null { return (STATUS_SUCCESS, Vec.new()) }
+        return (STATUS_INVALID_PARAMETER, Vec.new())
+    }
+    let out: Vec<TrustAuthEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Ok(ea) = (try port_bytes.checked_add_u64(ptr, i * LSA_AUTH_INFO_SIZE)) else {
+            return (STATUS_INVALID_PARAMETER, Vec.new())
+        }
+        let .Some(raw) = lsa_read_fixed(ea, LSA_AUTH_INFO_SIZE) else {
+            return (STATUS_INVALID_PARAMETER, Vec.new())
+        }
+        let ts = rd64(raw.view_of(), 0u64).cast_signed()
+        let aty = rd32(raw.view_of(), 8u64)
+        let alen = rd32(raw.view_of(), 12u64).to_u64()
+        let aptr = rd64(raw.view_of(), 16u64)
+        if aty > TRUST_AUTH_TYPE_VERSION
+            || alen > MAX_AUTH_BLOB_BYTES
+            || (aty == TRUST_AUTH_TYPE_NONE && alen != 0u64)
+        {
+            return (STATUS_INVALID_PARAMETER, Vec.new())
+        }
+        let blob: Vec<u8> = Vec.new()
+        if alen > 0u64 {
+            if aptr == 0u64 { return (STATUS_INVALID_PARAMETER, Vec.new()) }
+            let .Some(b) = guest_read_vec(aptr, alen) else {
+                return (STATUS_INVALID_PARAMETER, Vec.new())
+            }
+            blob = move b
+        }
+        out.push(TrustAuthEntry { last_update_time: ts, auth_type: aty, auth_info: move blob })
+    }
+    (STATUS_SUCCESS, move out)
+}
+
+priv fn read_auth_data(
+    addr: u64,
+) -> (i32, TrustAuthData) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(raw) = lsa_read_fixed(addr, TRUSTED_AUTH_INFO_SIZE) else {
+        return (STATUS_INVALID_PARAMETER, empty_auth_data())
+    }
+    let ic = rd32(raw.view_of(), 0u64)
+    let ip = rd64(raw.view_of(), 8u64)
+    let ipp = rd64(raw.view_of(), 16u64)
+    let oc = rd32(raw.view_of(), 24u64)
+    let op = rd64(raw.view_of(), 32u64)
+    let opp = rd64(raw.view_of(), 40u64)
+    let (s1, inc) = read_auth_array(ic, ip, false)
+    if s1 != STATUS_SUCCESS { return (s1, empty_auth_data()) }
+    let (s2, inc_prev) = read_auth_array(ic, ipp, true)
+    if s2 != STATUS_SUCCESS { return (s2, empty_auth_data()) }
+    let (s3, outg) = read_auth_array(oc, op, false)
+    if s3 != STATUS_SUCCESS { return (s3, empty_auth_data()) }
+    let (s4, outg_prev) = read_auth_array(oc, opp, true)
+    if s4 != STATUS_SUCCESS { return (s4, empty_auth_data()) }
+    (STATUS_SUCCESS, TrustAuthData {
+        incoming: move inc
+        incoming_previous: move inc_prev
+        outgoing: move outg
+        outgoing_previous: move outg_prev
+    })
+}
+
+priv fn trust_utf16_space(units: [u16]) -> u64 {
+    if units.len() == 0u64 { 0u64 } else { align_up((units.len() * 2u64) + 2u64, 8u64) }
+}
+
+priv fn trust_sid_space(sid: [u8]) -> u64 {
+    align_up(sid.len(), 8u64)
+}
+
+priv fn auth_array_space(entries: [TrustAuthEntry]) -> u64 {
+    if entries.len() == 0u64 { return 0u64 }
+    let total = entries.len() * LSA_AUTH_INFO_SIZE
+    for i in 0..entries.len() {
+        total += align_up(entries[i].auth_info.len(), 8u64)
+    }
+    total
+}
+
+priv fn auth_data_space(auth: TrustAuthData) -> u64 {
+    auth_array_space(auth.incoming.view_of())
+        + auth_array_space(auth.incoming_previous.view_of())
+        + auth_array_space(auth.outgoing.view_of())
+        + auth_array_space(auth.outgoing_previous.view_of())
+}
+
+priv fn put_trust_utf16(mut b: LsaBlock, field: u64, units: [u16]) {
+    if units.len() == 0u64 { return }
+    let bl = (units.len() * 2u64).to_u16()
+    lsa_block_u16(mut b, field, bl)
+    lsa_block_u16(mut b, field + 2u64, bl + 2u16)
+    let off = b.tail
+    lsa_block_ptr(mut b, field + 8u64, off)
+    for i in 0..units.len() {
+        lsa_block_u16(mut b, off + (i * 2u64), units[i])
+    }
+    b.tail = off + trust_utf16_space(units)
+}
+
+priv fn put_trust_sid_aligned(mut b: LsaBlock, field: u64, sid: [u8]) {
+    if sid.len() == 0u64 { return }
+    let off = b.tail
+    lsa_block_ptr(mut b, field, off)
+    lsa_block_put(mut b, off, sid)
+    b.tail = off + trust_sid_space(sid)
+}
+
+priv fn put_auth_array(mut b: LsaBlock, field: u64, entries: [TrustAuthEntry]) {
+    if entries.len() == 0u64 { return }
+    let base = b.tail
+    lsa_block_ptr(mut b, field, base)
+    b.tail = base + (entries.len() * LSA_AUTH_INFO_SIZE)
+    for i in 0..entries.len() {
+        let off = base + (i * LSA_AUTH_INFO_SIZE)
+        lsa_block_u64(mut b, off, entries[i].last_update_time.cast_unsigned())
+        lsa_block_u32(mut b, off + 8u64, entries[i].auth_type)
+        lsa_block_u32(mut b, off + 12u64, entries[i].auth_info.len().to_u32())
+        if entries[i].auth_info.len() > 0u64 {
+            let boff = b.tail
+            lsa_block_ptr(mut b, off + 16u64, boff)
+            lsa_block_put(mut b, boff, entries[i].auth_info.view_of())
+            b.tail = boff + align_up(entries[i].auth_info.len(), 8u64)
+        }
+    }
+}
+
+priv fn put_auth_data(mut b: LsaBlock, offset: u64, auth: TrustAuthData) {
+    lsa_block_u32(mut b, offset, auth.incoming.len().to_u32())
+    put_auth_array(mut b, offset + 8u64, auth.incoming.view_of())
+    put_auth_array(mut b, offset + 16u64, auth.incoming_previous.view_of())
+    lsa_block_u32(mut b, offset + 24u64, auth.outgoing.len().to_u32())
+    put_auth_array(mut b, offset + 32u64, auth.outgoing.view_of())
+    put_auth_array(mut b, offset + 40u64, auth.outgoing_previous.view_of())
+}
+
+priv fn put_info_ex(mut b: LsaBlock, offset: u64, rec: TrustedDomainRecord) {
+    put_trust_utf16(mut b, offset, rec.name.view_of())
+    put_trust_utf16(mut b, offset + 16u64, rec.flat_name.view_of())
+    put_trust_sid_aligned(mut b, offset + 32u64, rec.sid.view_of())
+    lsa_block_u32(mut b, offset + 40u64, rec.trust_direction)
+    lsa_block_u32(mut b, offset + 44u64, rec.trust_type)
+    lsa_block_u32(mut b, offset + 48u64, rec.trust_attributes)
+}
+
+priv fn has_trust_name_collision(
+    state: Advapi32BState,
+    ignore_id: u64,
+    name: [u16],
+    flat_name: [u16],
+) -> bool {
+    let wn = fold_utf16(name)
+    let wf = fold_utf16(flat_name)
+    for i in 0..state.trusts.len() {
+        if state.trusts[i].id == ignore_id { continue }
+        let en = fold_utf16(state.trusts[i].name.view_of())
+        let ef = fold_utf16(state.trusts[i].flat_name.view_of())
+        if en == wn || ef == wn || en == wf || ef == wf {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trust_matches_name(rec: TrustedDomainRecord, folded: str) -> bool {
+    fold_utf16(rec.name.view_of()) == folded || fold_utf16(rec.flat_name.view_of()) == folded
+}
+
+priv fn find_trust_index_by_id(state: Advapi32BState, id: u64) -> Option<u64> {
+    for i in 0..state.trusts.len() {
+        if state.trusts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_trust_id_target(
+    state: Advapi32BState,
+    by_name: bool,
+    ptr: u64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if !by_name {
+        let (sst, sid) = lsa_read_sid_param(ptr)
+        if sst != STATUS_SUCCESS { return (sst, 0u64) }
+        for i in 0..state.trusts.len() {
+            if bytes_eq(state.trusts[i].sid.view_of(), sid.view_of()) {
+                return (STATUS_SUCCESS, state.trusts[i].id)
+            }
+        }
+        (STATUS_OBJECT_NAME_NOT_FOUND, 0u64)
+    } else {
+        let .Some(units) = read_required_trust_name(ptr) else {
+            return (STATUS_INVALID_PARAMETER, 0u64)
+        }
+        let folded = fold_utf16(units.view_of())
+        for i in 0..state.trusts.len() {
+            if trust_matches_name(state.trusts[i], folded) {
+                return (STATUS_SUCCESS, state.trusts[i].id)
+            }
+        }
+        (STATUS_OBJECT_NAME_NOT_FOUND, 0u64)
+    }
+}
+
+priv fn serialize_trust_record(rec: TrustedDomainRecord, class: u32) -> (i32, Option<LsaBlock>) {
+    if class == TRUSTED_DOMAIN_NAME_INFORMATION {
+        let .Some(b) = lsa_block_new(TRUSTED_NAME_INFO_SIZE, trust_utf16_space(rec.name.view_of())) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        put_trust_utf16(mut b, 0u64, rec.name.view_of())
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    if class == TRUSTED_POSIX_OFFSET_INFORMATION {
+        let .Some(b) = lsa_block_new(TRUSTED_POSIX_INFO_SIZE, 0u64) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        lsa_block_u32(mut b, 0u64, rec.posix_offset)
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    if class == TRUSTED_PASSWORD_INFORMATION {
+        let tail = trust_utf16_space(rec.password.view_of()) + trust_utf16_space(rec.old_password.view_of())
+        let .Some(b) = lsa_block_new(TRUSTED_PASSWORD_INFO_SIZE, tail) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        put_trust_utf16(mut b, 0u64, rec.password.view_of())
+        put_trust_utf16(mut b, 16u64, rec.old_password.view_of())
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    if class == TRUSTED_DOMAIN_INFORMATION_EX {
+        let tail = trust_utf16_space(rec.name.view_of())
+            + trust_utf16_space(rec.flat_name.view_of())
+            + trust_sid_space(rec.sid.view_of())
+        let .Some(b) = lsa_block_new(TRUSTED_INFO_EX_SIZE, tail) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        put_info_ex(mut b, 0u64, rec)
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    if class == TRUSTED_DOMAIN_AUTH_INFORMATION {
+        let .Some(b) = lsa_block_new(TRUSTED_AUTH_INFO_SIZE, auth_data_space(rec.auth_info)) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        put_auth_data(mut b, 0u64, rec.auth_info)
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    if class == TRUSTED_DOMAIN_FULL_INFORMATION {
+        let tail = trust_utf16_space(rec.name.view_of())
+            + trust_utf16_space(rec.flat_name.view_of())
+            + trust_sid_space(rec.sid.view_of())
+            + auth_data_space(rec.auth_info)
+        let .Some(b) = lsa_block_new(TRUSTED_FULL_INFO_SIZE, tail) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        put_info_ex(mut b, 0u64, rec)
+        lsa_block_u32(mut b, TRUSTED_INFO_EX_SIZE, rec.posix_offset)
+        put_auth_data(mut b, 64u64, rec.auth_info)
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    if class == TRUSTED_DOMAIN_SUPPORTED_ENCRYPTION_TYPES {
+        let .Some(b) = lsa_block_new(TRUSTED_ENCTYPES_INFO_SIZE, 0u64) else {
+            return (STATUS_NO_MEMORY, .None)
+        }
+        lsa_block_u32(mut b, 0u64, rec.supported_encryption_types)
+        return (STATUS_SUCCESS, .Some(move b))
+    }
+    (STATUS_INVALID_INFO_CLASS, .None)
+}
+
+priv fn required_trust_set_access(class: u32) -> (i32, u32) {
+    match class {
+        TRUSTED_POSIX_OFFSET_INFORMATION
+        | TRUSTED_DOMAIN_INFORMATION_EX
+        | TRUSTED_DOMAIN_SUPPORTED_ENCRYPTION_TYPES => (STATUS_SUCCESS, TRUSTED_SET_POSIX)
+        TRUSTED_PASSWORD_INFORMATION | TRUSTED_DOMAIN_AUTH_INFORMATION => (STATUS_SUCCESS, TRUSTED_SET_AUTH)
+        TRUSTED_DOMAIN_FULL_INFORMATION => (STATUS_SUCCESS, TRUSTED_SET_POSIX | TRUSTED_SET_AUTH)
+        TRUSTED_DOMAIN_NAME_INFORMATION
+        | TRUSTED_CONTROLLERS_INFORMATION
+        | TRUSTED_DOMAIN_INFORMATION_BASIC => (STATUS_INVALID_PARAMETER, 0u32)
+        _ => (STATUS_INVALID_INFO_CLASS, 0u32)
+    }
+}
+
+priv fn apply_trust_set_info(
+    mut state: Advapi32BState,
+    id: u64,
+    class: u32,
+    addr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if class == TRUSTED_POSIX_OFFSET_INFORMATION {
+        let .Some(raw) = lsa_read_fixed(addr, TRUSTED_POSIX_INFO_SIZE) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        state.trusts[idx].posix_offset = rd32(raw.view_of(), 0u64)
+        return STATUS_SUCCESS
+    }
+    if class == TRUSTED_PASSWORD_INFORMATION {
+        if lsa_read_fixed(addr, TRUSTED_PASSWORD_INFO_SIZE).is_none() { return STATUS_INVALID_PARAMETER }
+        let .Some(pw) = read_optional_trust_secret(addr) else { return STATUS_INVALID_PARAMETER }
+        let .Some(old_pw) = read_optional_trust_secret(addr + 16u64) else { return STATUS_INVALID_PARAMETER }
+        let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        wipe_u16_vec(mut state.trusts[idx].password)
+        wipe_u16_vec(mut state.trusts[idx].old_password)
+        state.trusts[idx].password = move pw
+        state.trusts[idx].old_password = move old_pw
+        return STATUS_SUCCESS
+    }
+    if class == TRUSTED_DOMAIN_INFORMATION_EX {
+        let .Some(idx0) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        let expected_sid = clone_bytes(state.trusts[idx0].sid.view_of())
+        let (ust, uo) = read_info_ex_update(addr, expected_sid.view_of())
+        if ust != STATUS_SUCCESS { return ust }
+        let .Some(upd) = uo else { return STATUS_INVALID_PARAMETER }
+        if has_trust_name_collision(state, id, upd.name.view_of(), upd.flat_name.view_of()) {
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+        let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        state.trusts[idx].name = move upd.name
+        state.trusts[idx].flat_name = move upd.flat_name
+        state.trusts[idx].trust_direction = upd.trust_direction
+        state.trusts[idx].trust_type = upd.trust_type
+        state.trusts[idx].trust_attributes = upd.trust_attributes
+        return STATUS_SUCCESS
+    }
+    if class == TRUSTED_DOMAIN_AUTH_INFORMATION {
+        let (ast, auth) = read_auth_data(addr)
+        if ast != STATUS_SUCCESS { return ast }
+        let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        wipe_auth_data(mut state.trusts[idx].auth_info)
+        state.trusts[idx].auth_info = move auth
+        return STATUS_SUCCESS
+    }
+    if class == TRUSTED_DOMAIN_FULL_INFORMATION {
+        if lsa_read_fixed(addr, TRUSTED_FULL_INFO_SIZE).is_none() { return STATUS_INVALID_PARAMETER }
+        let .Some(idx0) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        let expected_sid = clone_bytes(state.trusts[idx0].sid.view_of())
+        let (ust, uo) = read_info_ex_update(addr, expected_sid.view_of())
+        if ust != STATUS_SUCCESS { return ust }
+        let .Some(upd) = uo else { return STATUS_INVALID_PARAMETER }
+        let .Some(praw) = lsa_read_fixed(addr + TRUSTED_INFO_EX_SIZE, TRUSTED_POSIX_INFO_SIZE) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        let posix_offset = rd32(praw.view_of(), 0u64)
+        let (ast, auth) = read_auth_data(addr + 64u64)
+        if ast != STATUS_SUCCESS { return ast }
+        if has_trust_name_collision(state, id, upd.name.view_of(), upd.flat_name.view_of()) {
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+        let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        state.trusts[idx].name = move upd.name
+        state.trusts[idx].flat_name = move upd.flat_name
+        state.trusts[idx].trust_direction = upd.trust_direction
+        state.trusts[idx].trust_type = upd.trust_type
+        state.trusts[idx].trust_attributes = upd.trust_attributes
+        state.trusts[idx].posix_offset = posix_offset
+        wipe_auth_data(mut state.trusts[idx].auth_info)
+        state.trusts[idx].auth_info = move auth
+        return STATUS_SUCCESS
+    }
+    if class == TRUSTED_DOMAIN_SUPPORTED_ENCRYPTION_TYPES {
+        let .Some(raw) = lsa_read_fixed(addr, TRUSTED_ENCTYPES_INFO_SIZE) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+        state.trusts[idx].supported_encryption_types = rd32(raw.view_of(), 0u64)
+        return STATUS_SUCCESS
+    }
+    STATUS_INVALID_INFO_CLASS
+}
+
+priv fn remove_trust_at(mut state: Advapi32BState, pos: u64) {
+    wipe_trust_record(mut state.trusts[pos])
+    let next: Vec<TrustedDomainRecord> = Vec.with_capacity(state.trusts.len())
+    let old = std.mem.replace(mut state.trusts, Vec.new())
+    let idx: u64 = 0u64
+    for r in old {
+        if idx != pos {
+            next.push(clone_trust_record(r))
+        }
+        idx += 1u64
+    }
+    state.trusts = move next
+}
+
+priv fn trust_open_target(
+    mut state: Advapi32BState,
+    policy: u64,
+    by_name: bool,
+    ptr: u64,
+    desired: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(out, 8u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(out, 0u64)
+    let pst = lsa_check_policy(state, policy, 0u32)
+    if pst != STATUS_SUCCESS { return pst }
+    let (fst, id) = find_trust_id_target(state, by_name, ptr)
+    if fst != STATUS_SUCCESS { return fst }
+    let max_allowed = if caller_is_admin(mut state) { TRUSTED_ALL_ACCESS } else { TRUSTED_STANDARD_USER_ACCESS }
+    let (ast, granted) = resolve_trusted_access(desired, max_allowed)
+    if ast != STATUS_SUCCESS { return ast }
+    let h = alloc_tagged_handle(mut state, LSA_TRUST_TAG)
+    state.trust_handles.insert(h, LsaObjHandle { access: granted, obj_id: id })
+    let _ = guest_write_u64(out, h)
+    STATUS_SUCCESS
+}
+
+priv fn trust_query_target(
+    mut state: Advapi32BState,
+    handle: u64,
+    by_name: bool,
+    ptr: u64,
+    class: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(out, 8u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(out, 0u64)
+    let req: u32 = match class {
+        TRUSTED_DOMAIN_NAME_INFORMATION
+        | TRUSTED_POSIX_OFFSET_INFORMATION
+        | TRUSTED_DOMAIN_INFORMATION_EX
+        | TRUSTED_DOMAIN_SUPPORTED_ENCRYPTION_TYPES => POLICY_VIEW_LOCAL_INFORMATION
+        TRUSTED_PASSWORD_INFORMATION
+        | TRUSTED_DOMAIN_AUTH_INFORMATION
+        | TRUSTED_DOMAIN_FULL_INFORMATION => POLICY_GET_PRIVATE_INFORMATION
+        _ => { return STATUS_INVALID_INFO_CLASS }
+    }
+    let pst = lsa_check_policy(state, handle, req)
+    if pst != STATUS_SUCCESS { return pst }
+    let (fst, id) = find_trust_id_target(state, by_name, ptr)
+    if fst != STATUS_SUCCESS { return fst }
+    let .Some(idx) = find_trust_index_by_id(state, id) else { return STATUS_OBJECT_NAME_NOT_FOUND }
+    let rec = clone_trust_record(state.trusts[idx])
+    let (sst, bo) = serialize_trust_record(rec, class)
+    if sst != STATUS_SUCCESS { return sst }
+    let .Some(b) = bo else { return STATUS_NO_MEMORY }
+    lsa_block_publish(mut state, b, out)
+}
+
+priv fn trust_set_target(
+    mut state: Advapi32BState,
+    handle: u64,
+    by_name: bool,
+    ptr: u64,
+    class: u32,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if data == 0u64 { return STATUS_INVALID_PARAMETER }
+    let pst = lsa_check_policy(state, handle, POLICY_TRUST_ADMIN)
+    if pst != STATUS_SUCCESS { return pst }
+    let (rst, _) = required_trust_set_access(class)
+    if rst != STATUS_SUCCESS { return rst }
+    let (fst, id) = find_trust_id_target(state, by_name, ptr)
+    if fst != STATUS_SUCCESS { return fst }
+    apply_trust_set_info(mut state, id, class, data)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers called from `policy.blood` and `LsaDelete`
+// ---------------------------------------------------------------------------
+
+pub fn trust_enumerate(
+    mut state: Advapi32BState,
+    handle: u64,
+    cursor: u64,
+    out: u64,
+    preferred: u32,
+    count: u64,
+    ex: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(cursor, 4u64), (out, 8u64), (count, 4u64)]
+    if cursor == 0u64 || out == 0u64 || count == 0u64 || !valid_outputs(outs.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(raw) = lsa_read_fixed(cursor, 4u64) else { return STATUS_INVALID_PARAMETER }
+    let start = rd32(raw.view_of(), 0u64).to_u64()
+    let _ = guest_write_u64(out, 0u64)
+    let _ = guest_write_u32(count, 0u32)
+    let pst = lsa_check_policy(state, handle, POLICY_VIEW_LOCAL_INFORMATION)
+    if pst != STATUS_SUCCESS { return pst }
+    let records: Vec<TrustedDomainRecord> = Vec.new()
+    for i in 0..state.trusts.len() {
+        if ex || !state.trusts[i].sid.is_empty() {
+            records.push(clone_trust_record(state.trusts[i]))
+        }
+    }
+    if start >= records.len() { return STATUS_NO_MORE_ENTRIES }
+    let entry_size = if ex { TRUSTED_INFO_EX_SIZE } else { LSA_TRUST_INFO_SIZE }
+    let pref = preferred.to_u64()
+    let taken: u64 = 0u64
+    let tail: u64 = 0u64
+    for i in start..records.len() {
+        taken += 1u64
+        if ex {
+            tail += trust_utf16_space(records[i].name.view_of())
+                + trust_utf16_space(records[i].flat_name.view_of())
+                + trust_sid_space(records[i].sid.view_of())
+        } else {
+            tail += trust_utf16_space(records[i].flat_name.view_of())
+                + trust_sid_space(records[i].sid.view_of())
+        }
+        if (taken * entry_size) + tail >= pref { break }
+    }
+    let .Some(b) = lsa_block_new(taken * entry_size, tail) else { return STATUS_NO_MEMORY }
+    let end = start + taken
+    for j in 0..taken {
+        let off = j * entry_size
+        if ex {
+            put_info_ex(mut b, off, records[start + j])
+        } else {
+            put_trust_utf16(mut b, off, records[start + j].flat_name.view_of())
+            put_trust_sid_aligned(mut b, off + 16u64, records[start + j].sid.view_of())
+        }
+    }
+    let pub_st = lsa_block_publish(mut state, b, out)
+    if pub_st != STATUS_SUCCESS { return pub_st }
+    let _ = guest_write_u32(count, taken.to_u32())
+    let _ = guest_write_u32(cursor, end.to_u32())
+    if end < records.len() { STATUS_MORE_ENTRIES } else { STATUS_SUCCESS }
+}
+
+pub fn trust_open_by_name(
+    mut state: Advapi32BState,
+    handle: u64,
+    name: u64,
+    access: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    trust_open_target(mut state, handle, true, name, access, out)
+}
+
+pub fn trust_query_by_sid(
+    mut state: Advapi32BState,
+    handle: u64,
+    sid: u64,
+    class: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    trust_query_target(mut state, handle, false, sid, class, out)
+}
+
+pub fn trust_query_by_name(
+    mut state: Advapi32BState,
+    handle: u64,
+    name: u64,
+    class: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    trust_query_target(mut state, handle, true, name, class, out)
+}
+
+pub fn trust_set_by_sid(
+    mut state: Advapi32BState,
+    handle: u64,
+    sid: u64,
+    class: u32,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    trust_set_target(mut state, handle, false, sid, class, data)
+}
+
+pub fn trust_set_by_name(
+    mut state: Advapi32BState,
+    handle: u64,
+    name: u64,
+    class: u32,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    trust_set_target(mut state, handle, true, name, class, data)
+}
+
+pub fn trust_delete_by_sid(
+    mut state: Advapi32BState,
+    handle: u64,
+    sid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if sid == 0u64 { return STATUS_INVALID_PARAMETER }
+    let pst = lsa_check_policy(state, handle, POLICY_TRUST_ADMIN)
+    if pst != STATUS_SUCCESS { return pst }
+    let (sst, sb) = lsa_read_sid_param(sid)
+    if sst != STATUS_SUCCESS { return sst }
+    for i in 0..state.trusts.len() {
+        if bytes_eq(state.trusts[i].sid.view_of(), sb.view_of()) {
+            remove_trust_at(mut state, i)
+            return STATUS_SUCCESS
+        }
+    }
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+pub fn trust_create_ex(
+    mut state: Advapi32BState,
+    handle: u64,
+    domain: u64,
+    auth: u64,
+    desired: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(out, 8u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(out, 0u64)
+    if domain == 0u64 || auth == 0u64 { return STATUS_INVALID_PARAMETER }
+    let pst = lsa_check_policy(state, handle, POLICY_TRUST_ADMIN)
+    if pst != STATUS_SUCCESS { return pst }
+    let (ist, io) = read_info_ex_create(domain)
+    if ist != STATUS_SUCCESS { return ist }
+    let .Some(info) = io else { return STATUS_INVALID_PARAMETER }
+    let (auth_st, auth_info) = read_auth_data(auth)
+    if auth_st != STATUS_SUCCESS { return auth_st }
+    let (ast, granted) = resolve_trusted_access(desired, TRUSTED_ALL_ACCESS)
+    if ast != STATUS_SUCCESS { return ast }
+    if !info.sid.is_empty() {
+        for i in 0..state.trusts.len() {
+            if bytes_eq(state.trusts[i].sid.view_of(), info.sid.view_of()) {
+                return STATUS_OBJECT_NAME_COLLISION
+            }
+        }
+    }
+    if has_trust_name_collision(state, 0u64, info.name.view_of(), info.flat_name.view_of()) {
+        return STATUS_OBJECT_NAME_COLLISION
+    }
+    if state.trusts.len() >= MAX_TRUSTED_DOMAINS { return STATUS_NO_MEMORY }
+    let id = alloc_obj_id(mut state)
+    state.trusts.push(TrustedDomainRecord {
+        id
+        name: move info.name
+        flat_name: move info.flat_name
+        sid: move info.sid
+        trust_direction: info.trust_direction
+        trust_type: info.trust_type
+        trust_attributes: info.trust_attributes
+        posix_offset: 0u32
+        password: Vec.new()
+        old_password: Vec.new()
+        auth_info: move auth_info
+        supported_encryption_types: 0u32
+    })
+    let h = alloc_tagged_handle(mut state, LSA_TRUST_TAG)
+    state.trust_handles.insert(h, LsaObjHandle { access: granted, obj_id: id })
+    let _ = guest_write_u64(out, h)
+    STATUS_SUCCESS
+}
+
+pub fn trust_delete_handle(mut state: Advapi32BState, handle: u64) -> Option<i32> {
+    let .Some(h) = state.trust_handles.lookup(handle) else { return .None }
+    if (h.access & LSA_DELETE_RIGHT) == 0u32 {
+        return .Some(STATUS_ACCESS_DENIED)
+    }
+    let .Some(pos) = find_trust_index_by_id(state, h.obj_id) else {
+        return .Some(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    remove_trust_at(mut state, pos)
+    if state.trust_handles.remove(handle).is_some() {
+        .Some(STATUS_SUCCESS)
+    } else {
+        .Some(STATUS_INVALID_HANDLE)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4 exported `advapi32.dll` trusted-domain entry points
+// ---------------------------------------------------------------------------
+
+pub fn lsa_create_trusted_domain(
+    mut state: Advapi32BState,
+    policy: u64,
+    info_ptr: u64,
+    desired: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(out, 8u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(out, 0u64)
+    if info_ptr == 0u64 { return STATUS_INVALID_PARAMETER }
+    let pst = lsa_check_policy(state, policy, POLICY_TRUST_ADMIN)
+    if pst != STATUS_SUCCESS { return pst }
+    let .Some(raw) = lsa_read_fixed(info_ptr, LSA_TRUST_INFO_SIZE) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(name) = read_required_trust_name(info_ptr) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let sid_ptr = rd64(raw.view_of(), 16u64)
+    let (sst, sid) = lsa_read_sid_param(sid_ptr)
+    if sst != STATUS_SUCCESS { return sst }
+    let (ast, granted) = resolve_trusted_access(desired, TRUSTED_ALL_ACCESS)
+    if ast != STATUS_SUCCESS { return ast }
+    for i in 0..state.trusts.len() {
+        if bytes_eq(state.trusts[i].sid.view_of(), sid.view_of()) {
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+    }
+    if has_trust_name_collision(state, 0u64, name.view_of(), name.view_of()) {
+        return STATUS_OBJECT_NAME_COLLISION
+    }
+    if state.trusts.len() >= MAX_TRUSTED_DOMAINS { return STATUS_NO_MEMORY }
+    let id = alloc_obj_id(mut state)
+    let flat = clone_u16s(name.view_of())
+    state.trusts.push(TrustedDomainRecord {
+        id
+        name: move name
+        flat_name: move flat
+        sid: move sid
+        trust_direction: TRUST_DIRECTION_OUTBOUND
+        trust_type: TRUST_TYPE_DOWNLEVEL
+        trust_attributes: 0u32
+        posix_offset: 0u32
+        password: Vec.new()
+        old_password: Vec.new()
+        auth_info: empty_auth_data()
+        supported_encryption_types: 0u32
+    })
+    let h = alloc_tagged_handle(mut state, LSA_TRUST_TAG)
+    state.trust_handles.insert(h, LsaObjHandle { access: granted, obj_id: id })
+    let _ = guest_write_u64(out, h)
+    STATUS_SUCCESS
+}
+
+pub fn lsa_open_trusted_domain(
+    mut state: Advapi32BState,
+    policy: u64,
+    sid: u64,
+    desired: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    trust_open_target(mut state, policy, false, sid, desired, out)
+}
+
+pub fn lsa_query_info_trusted_domain(
+    mut state: Advapi32BState,
+    handle: u64,
+    class: u32,
+    buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(buffer, 8u64)]
+    if buffer == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(buffer, 0u64)
+    let .Some(h) = state.trust_handles.lookup(handle) else { return STATUS_INVALID_HANDLE }
+    let req: u32 = match class {
+        TRUSTED_DOMAIN_NAME_INFORMATION | TRUSTED_DOMAIN_INFORMATION_EX => TRUSTED_QUERY_DOMAIN_NAME
+        TRUSTED_POSIX_OFFSET_INFORMATION | TRUSTED_DOMAIN_SUPPORTED_ENCRYPTION_TYPES => TRUSTED_QUERY_POSIX
+        TRUSTED_PASSWORD_INFORMATION | TRUSTED_DOMAIN_AUTH_INFORMATION => TRUSTED_QUERY_AUTH
+        TRUSTED_DOMAIN_FULL_INFORMATION =>
+            TRUSTED_QUERY_DOMAIN_NAME | TRUSTED_QUERY_POSIX | TRUSTED_QUERY_AUTH
+        _ => { return STATUS_INVALID_INFO_CLASS }
+    }
+    if (h.access & req) != req { return STATUS_ACCESS_DENIED }
+    let .Some(idx) = find_trust_index_by_id(state, h.obj_id) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    let rec = clone_trust_record(state.trusts[idx])
+    let (sst, bo) = serialize_trust_record(rec, class)
+    if sst != STATUS_SUCCESS { return sst }
+    let .Some(b) = bo else { return STATUS_NO_MEMORY }
+    lsa_block_publish(mut state, b, buffer)
+}
+
+pub fn lsa_set_information_trusted_domain(
+    mut state: Advapi32BState,
+    handle: u64,
+    class: u32,
+    buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if buffer == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(h) = state.trust_handles.lookup(handle) else { return STATUS_INVALID_HANDLE }
+    let (rst, req) = required_trust_set_access(class)
+    if rst != STATUS_SUCCESS { return rst }
+    if (h.access & req) != req { return STATUS_ACCESS_DENIED }
+    apply_trust_set_info(mut state, h.obj_id, class, buffer)
+}

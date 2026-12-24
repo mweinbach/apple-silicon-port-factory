@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/policy/accounts.rs.
+// Follows [MS-LSAD] sections 2.2.1.1.2, 2.2.1.2, 2.2.5.4, 3.1.4.5.1-3.1.4.5.8,
+// and 3.1.4.9.4, plus Windows SDK / MinGW-w64 winnt.h and ntsecapi.h.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local guest LSA Account object database and privilege/system-access
+/// APIs (4 exports directly + internal helpers for `policy.blood` and `LsaDelete`).
+namespace win32_advapi32_b
+
+priv const ACCOUNT_VIEW: u32 = 0x0000_0001u32
+priv const ACCOUNT_ADJUST_PRIVILEGES: u32 = 0x0000_0002u32
+priv const ACCOUNT_ADJUST_QUOTAS: u32 = 0x0000_0004u32
+priv const ACCOUNT_ADJUST_SYSTEM_ACCESS: u32 = 0x0000_0008u32
+
+priv const ACCOUNT_READ: u32 = LSA_READ_CONTROL | ACCOUNT_VIEW
+priv const ACCOUNT_WRITE: u32 =
+    LSA_READ_CONTROL | ACCOUNT_ADJUST_PRIVILEGES | ACCOUNT_ADJUST_QUOTAS | ACCOUNT_ADJUST_SYSTEM_ACCESS
+priv const ACCOUNT_EXECUTE: u32 = LSA_READ_CONTROL
+priv const ACCOUNT_ALL_ACCESS: u32 = LSA_STANDARD_RIGHTS_REQUIRED
+    | ACCOUNT_VIEW
+    | ACCOUNT_ADJUST_PRIVILEGES
+    | ACCOUNT_ADJUST_QUOTAS
+    | ACCOUNT_ADJUST_SYSTEM_ACCESS
+priv const ACCOUNT_STANDARD_USER_ACCESS: u32 = ACCOUNT_READ | ACCOUNT_EXECUTE
+
+priv const POLICY_MODE_ALL: u32 = 0x0000_0DD7u32
+priv const MAX_LSA_ACCOUNTS: u64 = 256u64
+priv const MAX_PRIVILEGES_PER_CALL: u64 = 256u64
+priv const LUID_AND_ATTRIBUTES_SIZE: u64 = 12u64
+
+pub const SYSTEM_ACCESS_RIGHT_COUNT: u64 = 10u64
+
+pub fn system_access_right_at(idx: u64) -> Option<(u32, str)> {
+    match idx {
+        0u64 => .Some((0x0000_0001u32, "SeInteractiveLogonRight"))
+        1u64 => .Some((0x0000_0002u32, "SeNetworkLogonRight"))
+        2u64 => .Some((0x0000_0004u32, "SeBatchLogonRight"))
+        3u64 => .Some((0x0000_0010u32, "SeServiceLogonRight"))
+        4u64 => .Some((0x0000_0040u32, "SeDenyInteractiveLogonRight"))
+        5u64 => .Some((0x0000_0080u32, "SeDenyNetworkLogonRight"))
+        6u64 => .Some((0x0000_0100u32, "SeDenyBatchLogonRight"))
+        7u64 => .Some((0x0000_0200u32, "SeDenyServiceLogonRight"))
+        8u64 => .Some((0x0000_0400u32, "SeRemoteInteractiveLogonRight"))
+        9u64 => .Some((0x0000_0800u32, "SeDenyRemoteInteractiveLogonRight"))
+        _ => .None
+    }
+}
+
+pub fn find_system_access_right_bit(name: str) -> Option<u32> {
+    for i in 0..SYSTEM_ACCESS_RIGHT_COUNT {
+        if system_access_right_at(i) is .Some((bit, r)) {
+            if ascii_eq_ci(r, name) { return .Some(bit) }
+        }
+    }
+    .None
+}
+
+priv fn ensure_accounts_seeded(mut state: Advapi32BState) {
+    if state.accounts_seeded { return }
+    state.accounts_seeded = true
+    let id = alloc_obj_id(mut state)
+    state.accounts.insert(id, LsaAccountObj {
+        id
+        sid: token_user_sid()
+        deleted: false
+        privileges: token_default_privileges()
+        system_access: 0u32
+    })
+    state.account_order.push(id)
+}
+
+priv fn find_account_id_by_sid(state: Advapi32BState, sid: [u8]) -> Option<u64> {
+    for i in 0..state.account_order.len() {
+        let id = state.account_order[i]
+        if state.accounts.get_view(id) is .Some(acc) {
+            if !acc.deleted && bytes_eq(acc.sid.view_of(), sid) {
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_account_access(desired: u32, max_allowed: u32) -> (i32, u32) {
+    if (desired & LSA_ACCESS_SYSTEM_SECURITY) != 0u32 {
+        return (STATUS_PRIVILEGE_NOT_HELD, 0u32)
+    }
+    let want_max = (desired & LSA_MAXIMUM_ALLOWED) != 0u32
+    let mapped = desired
+        & bnot32(LSA_GENERIC_READ
+            | LSA_GENERIC_WRITE
+            | LSA_GENERIC_EXECUTE
+            | LSA_GENERIC_ALL
+            | LSA_MAXIMUM_ALLOWED)
+    if (desired & LSA_GENERIC_READ) != 0u32 { mapped |= ACCOUNT_READ }
+    if (desired & LSA_GENERIC_WRITE) != 0u32 { mapped |= ACCOUNT_WRITE }
+    if (desired & LSA_GENERIC_EXECUTE) != 0u32 { mapped |= ACCOUNT_EXECUTE }
+    if (desired & LSA_GENERIC_ALL) != 0u32 { mapped |= ACCOUNT_ALL_ACCESS }
+    if (mapped & bnot32(ACCOUNT_ALL_ACCESS)) != 0u32 || (mapped & bnot32(max_allowed)) != 0u32 {
+        return (STATUS_ACCESS_DENIED, 0u32)
+    }
+    (STATUS_SUCCESS, if want_max { max_allowed } else { mapped })
+}
+
+priv fn resolve_account_handle(
+    state: Advapi32BState,
+    handle: u64,
+    required: u32,
+) -> (i32, u64) {
+    let .Some(h) = state.account_handles.lookup(handle) else {
+        return (STATUS_INVALID_HANDLE, 0u64)
+    }
+    if (h.access & required) != required {
+        return (STATUS_ACCESS_DENIED, 0u64)
+    }
+    (STATUS_SUCCESS, h.obj_id)
+}
+
+priv fn read_privilege_set(
+    addr: u64,
+) -> (i32, Vec<LuidAttr>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if addr == 0u64 { return (STATUS_INVALID_PARAMETER, Vec.new()) }
+    let .Some(hdr) = lsa_read_fixed(addr, 8u64) else {
+        return (STATUS_INVALID_PARAMETER, Vec.new())
+    }
+    let count = rd32(hdr.view_of(), 0u64).to_u64()
+    if count > MAX_PRIVILEGES_PER_CALL {
+        return (STATUS_INVALID_PARAMETER, Vec.new())
+    }
+    if count == 0u64 {
+        return (STATUS_SUCCESS, Vec.new())
+    }
+    let .Ok(entries_addr) = (try port_bytes.checked_add_u64(addr, 8u64)) else {
+        return (STATUS_INVALID_PARAMETER, Vec.new())
+    }
+    let total = count * LUID_AND_ATTRIBUTES_SIZE
+    let .Some(raw) = guest_read_vec(entries_addr, total) else {
+        return (STATUS_INVALID_PARAMETER, Vec.new())
+    }
+    let out: Vec<LuidAttr> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * LUID_AND_ATTRIBUTES_SIZE
+        let luid = rd64(raw.view_of(), off)
+        let attrs = rd32(raw.view_of(), off + 8u64)
+        if find_privilege_name(luid).is_none() {
+            return (STATUS_NO_SUCH_PRIVILEGE, Vec.new())
+        }
+        out.push(LuidAttr { luid, attrs })
+    }
+    (STATUS_SUCCESS, move out)
+}
+
+priv fn remove_account_order_id(mut state: Advapi32BState, id: u64) {
+    let next: Vec<u64> = Vec.with_capacity(state.account_order.len())
+    for i in 0..state.account_order.len() {
+        if state.account_order[i] != id {
+            next.push(state.account_order[i])
+        }
+    }
+    state.account_order = move next
+}
+
+// ---------------------------------------------------------------------------
+// 4 exported `advapi32.dll` account-object entry points
+// ---------------------------------------------------------------------------
+
+pub fn lsa_create_account(
+    mut state: Advapi32BState,
+    policy_handle: u64,
+    account_sid: u64,
+    desired_access: u32,
+    account_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(account_handle, 8u64)]
+    if account_handle == 0u64 || !valid_outputs(outs.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(account_handle, 0u64)
+    if account_sid == 0u64 { return STATUS_INVALID_PARAMETER }
+    let pst = lsa_check_policy(state, policy_handle, POLICY_CREATE_ACCOUNT)
+    if pst != STATUS_SUCCESS { return pst }
+    let (sst, sid) = lsa_read_sid_param(account_sid)
+    if sst != STATUS_SUCCESS { return sst }
+    let (ast, granted) = resolve_account_access(desired_access, ACCOUNT_ALL_ACCESS)
+    if ast != STATUS_SUCCESS { return ast }
+    ensure_accounts_seeded(mut state)
+    if find_account_id_by_sid(state, sid.view_of()).is_some() {
+        return STATUS_OBJECT_NAME_COLLISION
+    }
+    if state.account_order.len() >= MAX_LSA_ACCOUNTS {
+        return STATUS_NO_MEMORY
+    }
+    let obj_id = alloc_obj_id(mut state)
+    state.accounts.insert(obj_id, LsaAccountObj {
+        id: obj_id
+        sid: move sid
+        deleted: false
+        privileges: Vec.new()
+        system_access: 0u32
+    })
+    state.account_order.push(obj_id)
+    let h = alloc_tagged_handle(mut state, LSA_ACCOUNT_TAG)
+    state.account_handles.insert(h, LsaObjHandle { access: granted, obj_id })
+    let _ = guest_write_u64(account_handle, h)
+    STATUS_SUCCESS
+}
+
+pub fn lsa_add_privileges_to_account(
+    mut state: Advapi32BState,
+    account_handle: u64,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if privileges == 0u64 { return STATUS_INVALID_PARAMETER }
+    let (hst, obj_id) = resolve_account_handle(state, account_handle, ACCOUNT_ADJUST_PRIVILEGES)
+    if hst != STATUS_SUCCESS { return hst }
+    let (pst, entries) = read_privilege_set(privileges)
+    if pst != STATUS_SUCCESS { return pst }
+    let .Some(acc) = state.accounts.remove(obj_id) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if acc.deleted {
+        state.accounts.insert(obj_id, move acc)
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let updated = for j in 0..acc.privileges.len() {
+            if acc.privileges[j].luid == e.luid {
+                acc.privileges[j] = e
+                break true
+            }
+        } else { false }
+        if !updated {
+            acc.privileges.push(e)
+        }
+    }
+    state.accounts.insert(obj_id, move acc)
+    STATUS_SUCCESS
+}
+
+pub fn lsa_remove_privileges_from_account(
+    mut state: Advapi32BState,
+    account_handle: u64,
+    all_privileges: u8,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let remove_all = all_privileges != 0u8
+    if (remove_all && privileges != 0u64) || (!remove_all && privileges == 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let (hst, obj_id) = resolve_account_handle(state, account_handle, ACCOUNT_ADJUST_PRIVILEGES)
+    if hst != STATUS_SUCCESS { return hst }
+    let to_remove: Vec<LuidAttr> = Vec.new()
+    if !remove_all {
+        let (pst, entries) = read_privilege_set(privileges)
+        if pst != STATUS_SUCCESS { return pst }
+        to_remove = move entries
+    }
+    let .Some(acc) = state.accounts.remove(obj_id) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if acc.deleted {
+        state.accounts.insert(obj_id, move acc)
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if remove_all {
+        acc.privileges.clear()
+    } else {
+        let kept: Vec<LuidAttr> = Vec.with_capacity(acc.privileges.len())
+        for i in 0..acc.privileges.len() {
+            let p = acc.privileges[i]
+            let drop_it = for j in 0..to_remove.len() {
+                if to_remove[j].luid == p.luid {
+                    break true
+                }
+            } else { false }
+            if !drop_it { kept.push(p) }
+        }
+        acc.privileges = move kept
+    }
+    state.accounts.insert(obj_id, move acc)
+    STATUS_SUCCESS
+}
+
+pub fn lsa_set_system_access_account(
+    mut state: Advapi32BState,
+    account_handle: u64,
+    system_access: u32,
+) -> i32 {
+    let (hst, obj_id) = resolve_account_handle(state, account_handle, ACCOUNT_ADJUST_SYSTEM_ACCESS)
+    if hst != STATUS_SUCCESS { return hst }
+    if (system_access & bnot32(POLICY_MODE_ALL)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(acc) = state.accounts.remove(obj_id) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if acc.deleted {
+        state.accounts.insert(obj_id, move acc)
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    acc.system_access = system_access
+    state.accounts.insert(obj_id, move acc)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for `policy.blood` and `LsaDelete`
+// ---------------------------------------------------------------------------
+
+pub fn accounts_delete_handle(mut state: Advapi32BState, handle: u64) -> Option<i32> {
+    let .Some(h) = state.account_handles.lookup(handle) else { return .None }
+    if (h.access & LSA_DELETE_RIGHT) == 0u32 {
+        return .Some(STATUS_ACCESS_DENIED)
+    }
+    let .Some(acc) = state.accounts.remove(h.obj_id) else {
+        return .Some(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    if acc.deleted {
+        state.accounts.insert(h.obj_id, move acc)
+        return .Some(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    acc.deleted = true
+    acc.privileges.clear()
+    acc.system_access = 0u32
+    state.accounts.insert(h.obj_id, move acc)
+    remove_account_order_id(mut state, h.obj_id)
+    if state.account_handles.remove(handle).is_some() {
+        .Some(STATUS_SUCCESS)
+    } else {
+        .Some(STATUS_INVALID_HANDLE)
+    }
+}
+
+pub fn accounts_open_account(
+    mut state: Advapi32BState,
+    policy: u64,
+    sid: u64,
+    desired: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(out, 8u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(out, 0u64)
+    let pst = lsa_check_policy(state, policy, 0u32)
+    if pst != STATUS_SUCCESS { return pst }
+    let (sst, sid_bytes) = lsa_read_sid_param(sid)
+    if sst != STATUS_SUCCESS { return sst }
+    ensure_accounts_seeded(mut state)
+    let .Some(obj_id) = find_account_id_by_sid(state, sid_bytes.view_of()) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    let max_allowed = if caller_is_admin(mut state) { ACCOUNT_ALL_ACCESS } else { ACCOUNT_STANDARD_USER_ACCESS }
+    let (ast, granted) = resolve_account_access(desired, max_allowed)
+    if ast != STATUS_SUCCESS { return ast }
+    let h = alloc_tagged_handle(mut state, LSA_ACCOUNT_TAG)
+    state.account_handles.insert(h, LsaObjHandle { access: granted, obj_id })
+    let _ = guest_write_u64(out, h)
+    STATUS_SUCCESS
+}
+
+pub fn accounts_get_system_access(
+    state: Advapi32BState,
+    handle: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let (hst, obj_id) = resolve_account_handle(state, handle, ACCOUNT_VIEW)
+    if hst != STATUS_SUCCESS { return hst }
+    let outs: Vec<(u64, u64)> = [(out, 4u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let .Some(acc) = state.accounts.get_view(obj_id) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if acc.deleted { return STATUS_OBJECT_NAME_NOT_FOUND }
+    let _ = guest_write_u32(out, acc.system_access)
+    STATUS_SUCCESS
+}
+
+pub fn accounts_enumerate_privileges(
+    mut state: Advapi32BState,
+    handle: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(out, 8u64)]
+    if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_write_u64(out, 0u64)
+    let (hst, obj_id) = resolve_account_handle(state, handle, ACCOUNT_VIEW)
+    if hst != STATUS_SUCCESS { return hst }
+    let privs: Vec<LuidAttr> = if state.accounts.get_view(obj_id) is .Some(acc) {
+        if acc.deleted { return STATUS_OBJECT_NAME_NOT_FOUND }
+        clone_luid_attrs(acc.privileges.view_of())
+    } else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    let .Some(b) = lsa_block_new(8u64 + (LUID_AND_ATTRIBUTES_SIZE * privs.len()), 0u64) else {
+        return STATUS_NO_MEMORY
+    }
+    lsa_block_u32(mut b, 0u64, privs.len().to_u32())
+    for i in 0..privs.len() {
+        let p = privs[i]
+        let off = 8u64 + (i * LUID_AND_ATTRIBUTES_SIZE)
+        lsa_block_u64(mut b, off, p.luid)
+        lsa_block_u32(mut b, off + 8u64, p.attrs)
+    }
+    lsa_block_publish(mut state, b, out)
+}
+
+pub fn accounts_enumerate(
+    mut state: Advapi32BState,
+    handle: u64,
+    cursor: u64,
+    out: u64,
+    preferred: u32,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(cursor, 4u64), (out, 8u64), (count, 4u64)]
+    if cursor == 0u64 || out == 0u64 || count == 0u64 || !valid_outputs(outs.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(raw) = lsa_read_fixed(cursor, 4u64) else { return STATUS_INVALID_PARAMETER }
+    let start = rd32(raw.view_of(), 0u64).to_u64()
+    let _ = guest_write_u64(out, 0u64)
+    let _ = guest_write_u32(count, 0u32)
+    let pst = lsa_check_policy(state, handle, POLICY_VIEW_LOCAL_INFORMATION)
+    if pst != STATUS_SUCCESS { return pst }
+    ensure_accounts_seeded(mut state)
+    let sids: Vec<Vec<u8>> = Vec.new()
+    for i in 0..state.account_order.len() {
+        let id = state.account_order[i]
+        if state.accounts.get_view(id) is .Some(acc) {
+            if !acc.deleted {
+                sids.push(clone_bytes(acc.sid.view_of()))
+            }
+        }
+    }
+    if start >= sids.len() { return STATUS_NO_MORE_ENTRIES }
+    let pref = preferred.to_u64()
+    let take: u64 = 0u64
+    let tail: u64 = 0u64
+    for i in start..sids.len() {
+        take += 1u64
+        tail += sids[i].len()
+        if (take * 8u64) + tail >= pref { break }
+    }
+    let .Some(b) = lsa_block_new(take * 8u64, tail) else { return STATUS_NO_MEMORY }
+    let end = start + take
+    for j in 0..take {
+        lsa_block_sid(mut b, j * 8u64, sids[start + j].view_of())
+    }
+    let pub_st = lsa_block_publish(mut state, b, out)
+    if pub_st != STATUS_SUCCESS { return pub_st }
+    let _ = guest_write_u32(count, take.to_u32())
+    let _ = guest_write_u32(cursor, end.to_u32())
+    if end < sids.len() { STATUS_MORE_ENTRIES } else { STATUS_SUCCESS }
+}
+
+pub fn accounts_rights_for_sid(mut state: Advapi32BState, sid: [u8]) -> Option<Vec<str>> {
+    ensure_accounts_seeded(mut state)
+    let .Some(id) = find_account_id_by_sid(state, sid) else { return .None }
+    let .Some(acc) = state.accounts.get_view(id) else { return .None }
+    if acc.deleted { return .None }
+    let rights: Vec<str> = Vec.new()
+    for i in 0..acc.privileges.len() {
+        if find_privilege_name(acc.privileges[i].luid) is .Some(pname) {
+            rights.push(pname)
+        }
+    }
+    for i in 0..SYSTEM_ACCESS_RIGHT_COUNT {
+        if system_access_right_at(i) is .Some((bit, rname)) {
+            if (acc.system_access & bit) != 0u32 {
+                rights.push(rname)
+            }
+        }
+    }
+    .Some(move rights)
+}
+
+pub fn accounts_sids_with_user_right(
+    mut state: Advapi32BState,
+    right: Option<str>,
+) -> Vec<Vec<u8>> {
+    ensure_accounts_seeded(mut state)
+    let filter_luid: Option<u64> = if right is .Some(r) {
+        if find_privilege_luid(r) is .Some(id) { .Some(id.to_u64()) } else { .None }
+    } else {
+        .None
+    }
+    let filter_mode: Option<u32> = if right is .Some(r) {
+        find_system_access_right_bit(r)
+    } else {
+        .None
+    }
+    let out: Vec<Vec<u8>> = Vec.new()
+    for i in 0..state.account_order.len() {
+        let id = state.account_order[i]
+        if state.accounts.get_view(id) is .Some(acc) {
+            if acc.deleted { continue }
+            let matched = if right.is_none() {
+                true
+            } else {
+                let m = false
+                if filter_luid is .Some(lid) {
+                    for j in 0..acc.privileges.len() {
+                        if acc.privileges[j].luid == lid { m = true; break }
+                    }
+                }
+                if !m && filter_mode is .Some(bit) {
+                    if (acc.system_access & bit) != 0u32 { m = true }
+                }
+                m
+            }
+            if matched {
+                out.push(clone_bytes(acc.sid.view_of()))
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum LsaRightChangeOp {
+    Add
+    Remove
+    RemoveAll
+}
+
+pub fn accounts_change_rights(
+    mut state: Advapi32BState,
+    policy: u64,
+    move sid: Vec<u8>,
+    names: [str],
+    op: LsaRightChangeOp,
+) -> i32 needs { Advapi32BHost } {
+    let remove = op != .Add
+    let all = op == .RemoveAll
+    if !caller_is_admin(mut state) { return STATUS_ACCESS_DENIED }
+    let modes: u32 = 0u32
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..names.len() {
+        let n = names[i]
+        if find_system_access_right_bit(n) is .Some(bit) {
+            modes |= bit
+        } else if find_privilege_luid(n) is .Some(id) {
+            ids.push(id.to_u64())
+        } else {
+            return STATUS_NO_SUCH_PRIVILEGE
+        }
+    }
+    ensure_accounts_seeded(mut state)
+    let obj_id: u64 = 0u64
+    if find_account_id_by_sid(state, sid.view_of()) is .Some(found) {
+        obj_id = found
+    } else if remove {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    } else {
+        let cst = lsa_check_policy(state, policy, POLICY_CREATE_ACCOUNT)
+        if cst != STATUS_SUCCESS { return cst }
+        if state.account_order.len() >= MAX_LSA_ACCOUNTS { return STATUS_NO_MEMORY }
+        obj_id = alloc_obj_id(mut state)
+        state.accounts.insert(obj_id, LsaAccountObj {
+            id: obj_id
+            sid: move sid
+            deleted: false
+            privileges: Vec.new()
+            system_access: 0u32
+        })
+        state.account_order.push(obj_id)
+    }
+    let .Some(acc) = state.accounts.remove(obj_id) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if !remove {
+        acc.system_access |= modes
+        for i in 0..ids.len() {
+            let lid = ids[i]
+            let exists = for j in 0..acc.privileges.len() {
+                if acc.privileges[j].luid == lid { break true }
+            } else { false }
+            if !exists {
+                acc.privileges.push(LuidAttr { luid: lid, attrs: 0u32 })
+            }
+        }
+        state.accounts.insert(obj_id, move acc)
+    } else {
+        acc.system_access &= bnot32(modes)
+        let kept: Vec<LuidAttr> = Vec.with_capacity(acc.privileges.len())
+        for i in 0..acc.privileges.len() {
+            let p = acc.privileges[i]
+            let drop_it = for j in 0..ids.len() {
+                if ids[j] == p.luid { break true }
+            } else { false }
+            if !drop_it { kept.push(p) }
+        }
+        acc.privileges = move kept
+        if all || (acc.privileges.is_empty() && acc.system_access == 0u32) {
+            acc.deleted = true
+            acc.privileges.clear()
+            acc.system_access = 0u32
+            state.accounts.insert(obj_id, move acc)
+            remove_account_order_id(mut state, obj_id)
+        } else {
+            state.accounts.insert(obj_id, move acc)
+        }
+    }
+    STATUS_SUCCESS
+}

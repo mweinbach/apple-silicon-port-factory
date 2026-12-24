@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/private_object.rs.
+// ABI references: Wine 12.0-rc2 dlls/kernelbase/security.c (Copyright 1999,
+// 2000 Juergen Schmied, 2003 CodeWeavers Inc., Ulrich Czekalla, 2006 Robert
+// Reif), dlls/ntdll/sec.c (Copyright 1996-1998 Marcus Meissner, 2003
+// CodeWeavers Inc., Ulrich Czekalla), include/{winbase,winnt}.h.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Private, caller-owned security descriptor creation, inheritance, conversion,
+/// update, and destruction (7 `advapi32.dll` exports).
+namespace win32_advapi32_b
+
+priv const SEF_DACL_AUTO_INHERIT: u32 = 1u32
+priv const SEF_SACL_AUTO_INHERIT: u32 = 2u32
+priv const SEF_DEFAULT_DESCRIPTOR_FOR_OBJECT: u32 = 4u32
+priv const SEF_AVOID_PRIVILEGE_CHECK: u32 = 8u32
+priv const SEF_AVOID_OWNER_CHECK: u32 = 16u32
+priv const SEF_DEFAULT_OWNER_FROM_PARENT: u32 = 32u32
+priv const SEF_DEFAULT_GROUP_FROM_PARENT: u32 = 64u32
+priv const SEF_AVOID_OWNER_RESTRICTION: u32 = 0x1000u32
+priv const SEF_SKIP_CHECKS: u32 = SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK
+priv const SEF_KNOWN_FLAGS: u32 = SEF_SKIP_CHECKS
+    | SEF_DACL_AUTO_INHERIT
+    | SEF_SACL_AUTO_INHERIT
+    | SEF_DEFAULT_DESCRIPTOR_FOR_OBJECT
+    | SEF_DEFAULT_GROUP_FROM_PARENT
+    | SEF_DEFAULT_OWNER_FROM_PARENT
+    | SEF_AVOID_OWNER_RESTRICTION
+
+priv const PO_INHERITANCE: u8 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE
+priv const PO_GENERIC_RIGHTS: u32 = 0xF000_0000u32
+
+@derive(Copy, Eq, Show)
+priv struct AclKind {
+    is_sacl: bool
+    present: u16
+    defaulted: u16
+    auto: u32
+    inherited: u16
+    protected: u16
+}
+
+priv fn po_dacl_kind() -> AclKind {
+    AclKind { is_sacl: false, present: SE_DACL_PRESENT, defaulted: SE_DACL_DEFAULTED, auto: SEF_DACL_AUTO_INHERIT, inherited: 0x0400u16, protected: 0x1000u16 }
+}
+
+priv fn po_sacl_kind() -> AclKind {
+    AclKind { is_sacl: true, present: SE_SACL_PRESENT, defaulted: SE_SACL_DEFAULTED, auto: SEF_SACL_AUTO_INHERIT, inherited: 0x0800u16, protected: 0x2000u16 }
+}
+
+priv struct PrivDesc {
+    control: u16
+    owner: Vec<u8>
+    group: Vec<u8>
+    sacl: Vec<u8>
+    dacl: Vec<u8>
+}
+
+priv fn priv_desc_empty() -> PrivDesc {
+    PrivDesc { control: 0u16, owner: Vec.new(), group: Vec.new(), sacl: Vec.new(), dacl: Vec.new() }
+}
+
+priv fn priv_desc_read(ptr: u64) -> PrivDesc needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let .Some(parts) = sd_read_parts(ptr) else { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+    if (parts.control & SE_RM_CONTROL_VALID) != 0u16 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    PrivDesc { control: parts.control, owner: move parts.owner, group: move parts.group, sacl: move parts.sacl, dacl: move parts.dacl }
+}
+
+priv fn priv_desc_optional(ptr: u64) -> PrivDesc needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if ptr == 0u64 { return priv_desc_empty() }
+    priv_desc_read(ptr)?
+}
+
+priv fn priv_desc_acl_bytes(d: PrivDesc, kind: AclKind) -> Vec<u8> {
+    if kind.is_sacl { clone_bytes(d.sacl.view_of()) } else { clone_bytes(d.dacl.view_of()) }
+}
+
+priv fn priv_desc_entries(d: PrivDesc, kind: AclKind) -> (u8, Vec<ParsedAce>) fails { HostWin32Error } {
+    let data = priv_desc_acl_bytes(d, kind)
+    if data.is_empty() { return (ACL_REVISION, Vec.new()) }
+    parse_acl_slice(data.view_of())?
+}
+
+priv fn priv_desc_validate_owner(owner: [u8], flags: u32) fails { HostWin32Error } {
+    if owner.len() == 0u64 { fail HostWin32Error { code: ERROR_INVALID_OWNER } }
+    if (flags & SEF_AVOID_OWNER_CHECK) != 0u32 || bytes_eq(owner, token_user_sid().view_of()) {
+        return
+    }
+    let groups = token_default_groups()
+    for i in 0..groups.len() {
+        if bytes_eq(owner, groups[i].sid.view_of())
+            && (groups[i].attrs & (SE_GROUP_OWNER | SE_GROUP_USE_FOR_DENY_ONLY)) == SE_GROUP_OWNER
+        {
+            return
+        }
+    }
+    fail HostWin32Error { code: ERROR_INVALID_OWNER }
+}
+
+priv fn priv_desc_check_sacl(control: u16, flags: u32) fails { HostWin32Error } {
+    if (control & SE_SACL_PRESENT) != 0u16 && (flags & SEF_AVOID_PRIVILEGE_CHECK) == 0u32 {
+        let privs = token_default_privileges()
+        for i in 0..privs.len() {
+            if privs[i].luid == 8u64 && (privs[i].attrs & SE_PRIVILEGE_ENABLED) != 0u32 { return }
+        }
+        fail HostWin32Error { code: ERROR_PRIVILEGE_NOT_HELD }
+    }
+}
+
+priv fn po_validate_token(
+    mut state: Advapi32BState,
+    token: u64,
+    flags: u32,
+) needs { Advapi32BHost } fails { HostWin32Error } {
+    if (flags & bnot32(SEF_KNOWN_FLAGS)) != 0u32 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    if token == 0u64 {
+        if (flags & SEF_SKIP_CHECKS) == SEF_SKIP_CHECKS { return }
+        fail HostWin32Error { code: ERROR_NO_TOKEN }
+    }
+    let tok = resolve_token_handle(mut state, token, TOKEN_QUERY)?
+    if tok.token_type == TOKEN_IMPERSONATION && tok.imp_level == 0u32 {
+        fail HostWin32Error { code: ERROR_BAD_IMPERSONATION_LEVEL }
+    }
+}
+
+priv fn po_read_types(
+    many: bool,
+    ptr: u64,
+    count: u32,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let out: Vec<str> = Vec.new()
+    if !many {
+        if ptr == 0u64 { return out }
+        if !guest_accessible(ptr, 16u64, false) { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        let .Some(g) = guest_read_vec(ptr, 16u64) else { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        out.push(bytes_hex_key(g.view_of()))
+        return out
+    }
+    if count == 0u32 { return out }
+    let n = count.to_u64()
+    if ptr == 0u64 || !guest_accessible(ptr, n * 8u64, false) {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    for i in 0..n {
+        let addr = port_guest_mem.GuestMemSys.rd_u64(ptr + (i * 8u64))
+        if addr == 0u64 || !guest_accessible(addr, 16u64, false) {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+        let .Some(g) = guest_read_vec(addr, 16u64) else { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        out.push(bytes_hex_key(g.view_of()))
+    }
+    out
+}
+
+priv struct AceFields {
+    sid: Vec<u8>
+    mask: u32
+    has_applies_to: bool
+    applies_to: str
+    sid_offset: u64
+}
+
+priv fn po_ace_fields(ace: ParsedAce) -> AceFields fails { HostWin32Error } {
+    let t = ace.ace_type
+    if t <= 2u8 {
+        return AceFields { sid: clone_bytes(ace.sid.view_of()), mask: ace.mask, has_applies_to: false, applies_to: "", sid_offset: 0u64 }
+    }
+    if t >= 5u8 && t <= 7u8 {
+        let spec = parse_object_ace(ace)?
+        let has_at = (spec.flags & 2u32) != 0u32
+        let at_key = if has_at { bytes_hex_key(spec.inherited_guid.view_of()) } else { "" }
+        return AceFields { sid: move spec.sid, mask: spec.mask, has_applies_to: has_at, applies_to: move at_key, sid_offset: spec.sid_offset }
+    }
+    fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+}
+
+pub fn replace_ace_sid_mask(
+    ace: ParsedAce,
+    sid_offset: u64,
+    flags: u8,
+    mask: u32,
+    identity: [u8],
+) -> ParsedAce {
+    let copy = clone_parsed_ace(ace)
+    copy.ace_flags = flags
+    copy.mask = mask
+    copy.sid = clone_bytes(identity)
+    if copy.raw_body is .Some(raw) {
+        let nb: Vec<u8> = Vec.with_capacity(sid_offset + identity.len())
+        push_u32_le(mut nb, mask)
+        for i in 4u64..sid_offset { nb.push(raw[i]) }
+        extend_bytes(mut nb, identity)
+        copy.raw_body = .Some(move nb)
+    }
+    copy
+}
+
+priv fn po_effective_ace(
+    ace: ParsedAce,
+    old: AceFields,
+    flags: u8,
+    map: GenericMap,
+    owner: [u8],
+    group: [u8],
+) -> ParsedAce fails { HostWin32Error } {
+    let co = build_sid_1(3u8, 0u32)
+    let cg = build_sid_1(3u8, 1u32)
+    let is_co = bytes_eq(old.sid.view_of(), co.view_of())
+    let is_cg = bytes_eq(old.sid.view_of(), cg.view_of())
+    if is_co && owner.len() == 0u64 { fail HostWin32Error { code: ERROR_INVALID_OWNER } }
+    if is_cg && group.len() == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PRIMARY_GROUP } }
+    let mapped = generic_map_apply(map, old.mask)
+    if is_co {
+        replace_ace_sid_mask(ace, old.sid_offset, flags, mapped, owner)
+    } else if is_cg {
+        replace_ace_sid_mask(ace, old.sid_offset, flags, mapped, group)
+    } else {
+        replace_ace_sid_mask(ace, old.sid_offset, flags, mapped, old.sid.view_of())
+    }
+}
+
+priv fn po_parent_aces(
+    parent: PrivDesc,
+    kind: AclKind,
+    container: bool,
+    types: [str],
+    map: GenericMap,
+    owner: [u8],
+    group: [u8],
+) -> (u8, Vec<ParsedAce>, bool) fails { HostWin32Error } {
+    let (rev, list) = priv_desc_entries(parent, kind)?
+    let result: Vec<ParsedAce> = Vec.new()
+    let specific: bool = false
+    let co = build_sid_1(3u8, 0u32)
+    let cg = build_sid_1(3u8, 1u32)
+    for i in 0..list.len() {
+        let bits = list[i].ace_flags
+        let propagate = container && (bits & NO_PROPAGATE_INHERIT_ACE) == 0u8
+            && (bits & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) != 0u8
+        let eff_bit = if container { CONTAINER_INHERIT_ACE } else { OBJECT_INHERIT_ACE }
+        let effective = (bits & eff_bit) != 0u8
+        if !propagate && !effective { continue }
+        let old = po_ace_fields(list[i])?
+        if old.has_applies_to {
+            let found: bool = false
+            for t in 0..types.len() { if types[t] == old.applies_to { found = true } }
+            if !found { continue }
+            specific = true
+        }
+        let mappable = (old.mask & PO_GENERIC_RIGHTS) != 0u32
+            || bytes_eq(old.sid.view_of(), co.view_of())
+            || bytes_eq(old.sid.view_of(), cg.view_of())
+        if effective {
+            let inh = (bits & bnot8(PO_INHERITANCE)) | INHERITED_ACE
+            if propagate && !mappable { inh |= bits & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) }
+            result.push(po_effective_ace(list[i], old, inh, map, owner, group)?)
+        }
+        if propagate && (!effective || mappable) {
+            let next = clone_parsed_ace(list[i])
+            next.ace_flags |= INHERIT_ONLY_ACE | INHERITED_ACE
+            result.push(move next)
+        }
+    }
+    (rev, move result, specific)
+}
+
+priv fn po_explicit_aces(
+    list: [ParsedAce],
+    recompute: bool,
+    container: bool,
+    map: GenericMap,
+    owner: [u8],
+    group: [u8],
+) -> Vec<ParsedAce> fails { HostWin32Error } {
+    let result: Vec<ParsedAce> = Vec.new()
+    let co = build_sid_1(3u8, 0u32)
+    let cg = build_sid_1(3u8, 1u32)
+    for i in 0..list.len() {
+        let bits = list[i].ace_flags
+        if recompute && (bits & INHERITED_ACE) != 0u8 { continue }
+        let old = po_ace_fields(list[i])?
+        let flags = if recompute { bits & bnot8(INHERITED_ACE) } else { bits }
+        if (bits & INHERIT_ONLY_ACE) != 0u8 {
+            if container { result.push(clone_parsed_ace(list[i])) }
+            continue
+        }
+        let mappable = (old.mask & PO_GENERIC_RIGHTS) != 0u32
+            || bytes_eq(old.sid.view_of(), co.view_of())
+            || bytes_eq(old.sid.view_of(), cg.view_of())
+        let split = container && (bits & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) != 0u8
+            && (bits & NO_PROPAGATE_INHERIT_ACE) == 0u8 && mappable
+        let eff_flags = if split || !container { flags & bnot8(PO_INHERITANCE) } else { flags }
+        result.push(po_effective_ace(list[i], old, eff_flags, map, owner, group)?)
+        if split {
+            let inh = clone_parsed_ace(list[i])
+            inh.ace_flags |= INHERIT_ONLY_ACE
+            result.push(move inh)
+        }
+    }
+    result
+}
+
+priv fn po_acl_for_new(
+    kind: AclKind,
+    parent: PrivDesc,
+    creator: PrivDesc,
+    container: bool,
+    types: [str],
+    map: GenericMap,
+    flags: u32,
+    default_dacl: Option<Vec<u8>>,
+) -> (u16, Vec<u8>) fails { HostWin32Error } {
+    let auto = (flags & kind.auto) != 0u32
+    let explicit = (creator.control & kind.present) != 0u16
+    let control = creator.control & (kind.protected | kind.defaulted | kind.present)
+    if auto { control |= kind.inherited }
+    let recompute = auto && (control & kind.protected) == 0u16
+    if !kind.is_sacl && explicit && (flags & SEF_AVOID_OWNER_RESTRICTION) == 0u32 {
+        let or_sid = build_sid_1(3u8, 4u32)
+        let (_, paces) = priv_desc_entries(parent, po_dacl_kind())?
+        for i in 0..paces.len() {
+            let f = po_ace_fields(paces[i])?
+            if bytes_eq(f.sid.view_of(), or_sid.view_of()) {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+        }
+    }
+    let rev: u8 = ACL_REVISION
+    let inherited: Vec<ParsedAce> = Vec.new()
+    let specific: bool = false
+    if recompute {
+        let (r, inh, sp) = po_parent_aces(parent, kind, container, types, map, creator.owner.view_of(), creator.group.view_of())?
+        rev = r
+        inherited = move inh
+        specific = sp
+    }
+    let (crev, list) = priv_desc_entries(creator, kind)?
+    let use_explicit = explicit && !(specific && (flags & SEF_DEFAULT_DESCRIPTOR_FOR_OBJECT) != 0u32)
+    let result = if use_explicit {
+        po_explicit_aces(list.view_of(), recompute, container, map, creator.owner.view_of(), creator.group.view_of())?
+    } else {
+        Vec.new()
+    }
+    for i in 0..inherited.len() { result.push(clone_parsed_ace(inherited[i])) }
+    let creator_raw = priv_desc_acl_bytes(creator, kind)
+    if !result.is_empty() || (use_explicit && !creator_raw.is_empty()) {
+        let max_rev = if rev > crev { rev } else { crev }
+        return (control | kind.present, serialize_acl(max_rev, result.view_of())?)
+    }
+    if !explicit && !kind.is_sacl {
+        if default_dacl is .Some(dd) {
+            return (control | kind.present | kind.defaulted, clone_bytes(dd.view_of()))
+        }
+    }
+    (control, Vec.new())
+}
+
+priv fn po_alloc_desc(
+    mut state: Advapi32BState,
+    d: PrivDesc,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let bytes = pack_relative_default_order(d.control, d.owner.view_of(), d.group.view_of(), d.sacl.view_of(), d.dacl.view_of())
+    let p = alloc_local_bytes(mut state, bytes.view_of())
+    if p == 0u64 { fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY } }
+    p
+}
+
+priv fn po_create_impl(
+    mut state: Advapi32BState,
+    parent_ptr: u64,
+    creator_ptr: u64,
+    out: u64,
+    many: bool,
+    types_ptr: u64,
+    types_count: u32,
+    container: i32,
+    flags: u32,
+    token: u64,
+    mapping: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if out == 0u64 || !guest_accessible(out, 8u64, true) {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    po_validate_token(mut state, token, flags)?
+    let def_owner: Vec<u8> = Vec.new()
+    let def_group: Vec<u8> = Vec.new()
+    let def_dacl: Option<Vec<u8>> = .None
+    let has_defaults: bool = false
+    if token != 0u64 {
+        let tok = resolve_token_handle(mut state, token, TOKEN_QUERY)?
+        if snapshot_token_data(state, tok.data_id) is .Some(snap) {
+            def_owner = move snap.owner
+            def_group = move snap.primary_group
+            def_dacl = .Some(move snap.dacl)
+            has_defaults = true
+        }
+    }
+    let map = match (try read_generic_map(mapping)) {
+        .Ok(m) => m
+        .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    }
+    let types = po_read_types(many, types_ptr, types_count)?
+    let parent = priv_desc_optional(parent_ptr)?
+    let creator = priv_desc_optional(creator_ptr)?
+    if creator.owner.is_empty() {
+        if (flags & SEF_DEFAULT_OWNER_FROM_PARENT) != 0u32 {
+            creator.owner = clone_bytes(parent.owner.view_of())
+        } else if has_defaults {
+            creator.owner = move def_owner
+        }
+        creator.control |= SE_OWNER_DEFAULTED
+    }
+    if creator.owner.is_empty() { fail HostWin32Error { code: ERROR_INVALID_OWNER } }
+    if creator.group.is_empty() {
+        if (flags & SEF_DEFAULT_GROUP_FROM_PARENT) != 0u32 {
+            creator.group = clone_bytes(parent.group.view_of())
+        } else if has_defaults {
+            creator.group = move def_group
+        }
+        creator.control |= SE_GROUP_DEFAULTED
+    }
+    if creator.group.is_empty() { fail HostWin32Error { code: ERROR_INVALID_PRIMARY_GROUP } }
+    priv_desc_validate_owner(creator.owner.view_of(), flags)?
+    priv_desc_check_sacl(creator.control, flags)?
+    let is_cont = container != 0i32
+    let (dc, db) = po_acl_for_new(po_dacl_kind(), parent, creator, is_cont, types.view_of(), map, flags, def_dacl)?
+    let (sc, sb) = po_acl_for_new(po_sacl_kind(), parent, creator, is_cont, types.view_of(), map, flags, .None)?
+    let res = PrivDesc {
+        control: (creator.control & (SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED)) | dc | sc
+        owner: move creator.owner
+        group: move creator.group
+        sacl: move sb
+        dacl: move db
+    }
+    let p = po_alloc_desc(mut state, res)?
+    let _ = guest_write_u64(out, p)
+    p
+}
+
+pub fn create_private_object_security(
+    mut state: Advapi32BState,
+    parent: u64,
+    creator: u64,
+    out: u64,
+    container: i32,
+    token: u64,
+    mapping: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    create_private_object_security_ex(mut state, parent, creator, out, 0u64, container, 0u32, token, mapping)
+}
+
+pub fn create_private_object_security_ex(
+    mut state: Advapi32BState,
+    parent: u64,
+    creator: u64,
+    out: u64,
+    object_type: u64,
+    container: i32,
+    flags: u32,
+    token: u64,
+    mapping: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try po_create_impl(mut state, parent, creator, out, false, object_type, 0u32, container, flags, token, mapping)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn create_private_object_security_with_multiple_inheritance(
+    mut state: Advapi32BState,
+    parent: u64,
+    creator: u64,
+    out: u64,
+    types: u64,
+    count: u32,
+    container: i32,
+    flags: u32,
+    token: u64,
+    mapping: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try po_create_impl(mut state, parent, creator, out, true, types, count, container, flags, token, mapping)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn po_current_descriptor(
+    state: Advapi32BState,
+    slot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if slot == 0u64 || !guest_accessible(slot, 8u64, true) {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(slot)
+    if ptr == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let .Some(size) = query_heap_size(state, ptr) else {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let end = if ptr <= (std.u64.MAX - size) { ptr + size } else { std.u64.MAX }
+    if slot < end && ptr < slot + 8u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let sz32 = if size > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { size.to_u32() }
+    if !sd_valid_relative(ptr, sz32, 0u32) { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+    ptr
+}
+
+pub fn destroy_private_object_security(
+    mut state: Advapi32BState,
+    slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let ptr = match (try po_current_descriptor(state, slot)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if !free_local(mut state, ptr) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let _ = guest_write_u64(slot, 0u64)
+    WIN32_TRUE
+}
+
+priv fn po_inheritance_key(ace: ParsedAce) -> (str, u32) fails { HostWin32Error } {
+    let old = po_ace_fields(ace)?
+    let key: Vec<u8> = [ace.ace_type, ace.ace_flags & bnot8(INHERITED_ACE)]
+    if ace.raw_body is .Some(obj) {
+        for i in 4u64..obj.len() { key.push(obj[i]) }
+    } else {
+        extend_bytes(mut key, old.sid.view_of())
+    }
+    (bytes_hex_key(key.view_of()), old.mask)
+}
+
+priv fn po_convert_acl(
+    kind: AclKind,
+    current: PrivDesc,
+    inherited: [ParsedAce],
+) -> (u16, Vec<u8>) fails { HostWin32Error } {
+    let (rev, entries) = priv_desc_entries(current, kind)?
+    let expected: Map<str, u32> = Map.new()
+    for i in 0..inherited.len() {
+        let (k, m) = po_inheritance_key(inherited[i])?
+        let prev = expected.lookup(k) ?? 0u32
+        expected.insert(move k, prev | m)
+    }
+    let actual: Map<str, u32> = Map.new()
+    for i in 0..entries.len() {
+        let (k, m) = po_inheritance_key(entries[i])?
+        if expected.lookup(k) is .Some(want) {
+            if (m & bnot32(want)) == 0u32 {
+                let prev = actual.lookup(k) ?? 0u32
+                actual.insert(move k, prev | m)
+            }
+        }
+    }
+    let remaining: Map<str, u32> = Map.new()
+    for k in expected.keys_view() {
+        let em = expected.lookup(k) ?? 0u32
+        if actual.lookup(k) == .Some(em) {
+            remaining.insert(k.clone(), em)
+        }
+    }
+    let matched: bool = false
+    let inh_allow: bool = false
+    let inh_deny: bool = false
+    for i in 0..entries.len() {
+        let (k, m) = po_inheritance_key(entries[i])?
+        entries[i].ace_flags &= bnot8(INHERITED_ACE)
+        let at = entries[i].ace_type
+        let allow = at == 0u8 || at == 5u8
+        let deny = at == 1u8 || at == 6u8
+        let avail_opt = remaining.lookup(k)
+        if avail_opt is .Some(avail) && (m & bnot32(avail)) == 0u32 {
+            entries[i].ace_flags |= INHERITED_ACE
+            remaining.insert(move k, avail & bnot32(m))
+            matched = true
+            if allow { inh_allow = true }
+            if deny { inh_deny = true }
+        } else if !kind.is_sacl && ((allow && inh_deny) || (deny && inh_allow)) {
+            return (kind.inherited | kind.protected, priv_desc_acl_bytes(current, kind))
+        }
+    }
+    let ordered: Vec<ParsedAce> = Vec.with_capacity(entries.len())
+    if !kind.is_sacl {
+        for i in 0..entries.len() {
+            if (entries[i].ace_flags & INHERITED_ACE) == 0u8 { ordered.push(clone_parsed_ace(entries[i])) }
+        }
+        for i in 0..entries.len() {
+            if (entries[i].ace_flags & INHERITED_ACE) != 0u8 { ordered.push(clone_parsed_ace(entries[i])) }
+        }
+    } else {
+        for i in 0..entries.len() { ordered.push(clone_parsed_ace(entries[i])) }
+    }
+    let ctrl = kind.inherited | (if matched { 0u16 } else { kind.protected })
+    let raw = priv_desc_acl_bytes(current, kind)
+    let data = if raw.is_empty() { Vec.new() } else { serialize_acl(rev, ordered.view_of())? }
+    (ctrl, move data)
+}
+
+priv fn po_convert_impl(
+    mut state: Advapi32BState,
+    parent_ptr: u64,
+    current_ptr: u64,
+    out: u64,
+    object_type: u64,
+    container: u8,
+    mapping: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if out == 0u64 || !guest_accessible(out, 8u64, true) {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let parent = priv_desc_optional(parent_ptr)?
+    let current = priv_desc_read(current_ptr)?
+    let types = po_read_types(false, object_type, 0u32)?
+    let map = match (try read_generic_map(mapping)) {
+        .Ok(m) => m
+        .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    }
+    let is_cont = container != 0u8
+    let dk = po_dacl_kind()
+    let (_, dinh, _) = po_parent_aces(parent, dk, is_cont, types.view_of(), map, current.owner.view_of(), current.group.view_of())?
+    let (dc, db) = po_convert_acl(dk, current, dinh.view_of())?
+    current.dacl = move db
+    current.control = (current.control & bnot16((dk.protected | (dk.inherited >> 2)))) | dc
+    let sk = po_sacl_kind()
+    let (_, sinh, _) = po_parent_aces(parent, sk, is_cont, types.view_of(), map, current.owner.view_of(), current.group.view_of())?
+    let (sc, sb) = po_convert_acl(sk, current, sinh.view_of())?
+    current.sacl = move sb
+    current.control = (current.control & bnot16((sk.protected | (sk.inherited >> 2)))) | sc
+    let p = po_alloc_desc(mut state, current)?
+    let _ = guest_write_u64(out, p)
+}
+
+pub fn convert_to_auto_inherit_private_object_security(
+    mut state: Advapi32BState,
+    parent: u64,
+    current: u64,
+    out: u64,
+    object_type: u64,
+    container: u8,
+    mapping: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try po_convert_impl(mut state, parent, current, out, object_type, container, mapping)) {
+        .Ok(()) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn po_updated_acl(
+    kind: AclKind,
+    current: PrivDesc,
+    modification: PrivDesc,
+    map: GenericMap,
+    flags: u32,
+) -> (u16, Vec<u8>) fails { HostWin32Error } {
+    let control = modification.control & (kind.present | kind.defaulted | kind.protected)
+    let automatic = (flags & kind.auto) != 0u32
+    let preserve_inh = automatic && ((current.control | modification.control) & kind.protected) == 0u16
+    let (rev, changes) = priv_desc_entries(modification, kind)?
+    if automatic {
+        control |= kind.inherited
+        if (modification.control & kind.protected) != 0u16 {
+            for ace in mut changes { ace.ace_flags &= bnot8(INHERITED_ACE) }
+        }
+    }
+    let output = po_explicit_aces(changes.view_of(), preserve_inh, true, map, current.owner.view_of(), current.group.view_of())?
+    if preserve_inh {
+        let (old_rev, entries) = priv_desc_entries(current, kind)?
+        for i in 0..entries.len() {
+            if (entries[i].ace_flags & INHERITED_ACE) != 0u8 {
+                if old_rev > rev { rev = old_rev }
+                output.push(clone_parsed_ace(entries[i]))
+            }
+        }
+    }
+    let mod_raw = priv_desc_acl_bytes(modification, kind)
+    if output.is_empty() && mod_raw.is_empty() {
+        (control, Vec.new())
+    } else {
+        (control | kind.present, serialize_acl(rev, output.view_of())?)
+    }
+}
+
+priv fn po_modify_impl(
+    mut state: Advapi32BState,
+    info: u32,
+    modification: u64,
+    slot: u64,
+    flags: u32,
+    mapping: u64,
+    token: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if info == 0u32 || (info & bnot32(15u32)) != 0u32
+        || (flags & (bnot32(SEF_KNOWN_FLAGS) | SEF_DEFAULT_DESCRIPTOR_FOR_OBJECT)) != 0u32
+    {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    let original = po_current_descriptor(state, slot)?
+    let current = priv_desc_read(original)?
+    let changes = priv_desc_read(modification)?
+    let map = match (try read_generic_map(mapping)) {
+        .Ok(m) => m
+        .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    }
+    if token != 0u64 || (info & 9u32) != 0u32 { po_validate_token(mut state, token, flags)? }
+    if (info & 1u32) != 0u32 {
+        if changes.owner.is_empty() && (flags & SEF_DEFAULT_OWNER_FROM_PARENT) != 0u32 {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+        priv_desc_validate_owner(changes.owner.view_of(), flags)?
+        current.owner = clone_bytes(changes.owner.view_of())
+        current.control = (current.control & bnot16(SE_OWNER_DEFAULTED)) | (changes.control & SE_OWNER_DEFAULTED)
+    }
+    if (info & 2u32) != 0u32 {
+        if changes.group.is_empty() { fail HostWin32Error { code: ERROR_INVALID_PRIMARY_GROUP } }
+        current.group = clone_bytes(changes.group.view_of())
+        current.control = (current.control & bnot16(SE_GROUP_DEFAULTED)) | (changes.control & SE_GROUP_DEFAULTED)
+    }
+    if (info & 8u32) != 0u32 { priv_desc_check_sacl(changes.control, flags)? }
+    if (info & 4u32) != 0u32 {
+        let dk = po_dacl_kind()
+        let (c, b) = po_updated_acl(dk, current, changes, map, flags)?
+        current.control = (current.control & bnot16((dk.present | dk.defaulted | dk.inherited | dk.protected | (dk.inherited >> 2)))) | c
+        current.dacl = move b
+    }
+    if (info & 8u32) != 0u32 {
+        let sk = po_sacl_kind()
+        let (c, b) = po_updated_acl(sk, current, changes, map, flags)?
+        current.control = (current.control & bnot16((sk.present | sk.defaulted | sk.inherited | sk.protected | (sk.inherited >> 2)))) | c
+        current.sacl = move b
+    }
+    let next = po_alloc_desc(mut state, current)?
+    if !free_local(mut state, original) {
+        let _ = free_local(mut state, next)
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let _ = guest_write_u64(slot, next)
+}
+
+pub fn set_private_object_security(
+    mut state: Advapi32BState,
+    info: u32,
+    modification: u64,
+    slot: u64,
+    mapping: u64,
+    token: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    set_private_object_security_ex(mut state, info, modification, slot, 0u32, mapping, token)
+}
+
+pub fn set_private_object_security_ex(
+    mut state: Advapi32BState,
+    info: u32,
+    modification: u64,
+    slot: u64,
+    flags: u32,
+    mapping: u64,
+    token: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try po_modify_impl(mut state, info, modification, slot, flags, mapping, token)) {
+        .Ok(()) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}

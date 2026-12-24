@@ -1,0 +1,972 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/{token_state,token_native,dde_identity}.rs.
+// Reference layouts and errors from Wine 12.0-rc2 server/token.c,
+// dlls/kernelbase/security.c and include/winnt.h. Copyright 1998 Alexandre
+// Julliard, 2003 Mike McCormack, 2005 Robert Shearman, 1999-2000 Juergen
+// Schmied, 2003 CodeWeavers Inc., Ulrich Czekalla, 2006 Robert Reif.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned local Win64 access token state, thread impersonation tokens,
+/// `prepare_token_duplicate` / `compare_guest_tokens`, `DdeIdentity`, and the
+/// 6 exported `advapi32.dll` token-state functions (`AdjustTokenPrivileges` is
+/// owned by `win32-user-gdi-advapi`).
+namespace win32_advapi32_b
+
+// ---------------------------------------------------------------------------
+// Token initialization, resolution, and duplication
+// ---------------------------------------------------------------------------
+
+pub fn new_process_token_data(mut state: Advapi32BState) -> TokenData {
+    TokenData {
+        modified_id: alloc_luid(mut state)
+        user_attrs: 0u32
+        groups: token_default_groups()
+        privileges: token_default_privileges()
+        restricted: Vec.new()
+        filtered: false
+        write_restricted: false
+        mandatory_policy: TOKEN_MANDATORY_POLICY_NO_WRITE_UP
+        has_software_level: false
+        software_level: 0u32
+        owner: token_user_sid()
+        primary_group: token_primary_group_sid()
+        dacl: token_default_dacl()
+    }
+}
+
+pub fn ensure_process_token_data(mut state: Advapi32BState) -> u64 {
+    if state.process_token_inited {
+        return state.process_token_data_id
+    }
+    let data = new_process_token_data(mut state)
+    let id = alloc_obj_id(mut state)
+    state.token_datas.insert(id, move data)
+    state.process_token_data_id = id
+    state.process_token_inited = true
+    id
+}
+
+pub fn make_process_token_handle(mut state: Advapi32BState, access: u32) -> TokenHandle {
+    let data_id = ensure_process_token_data(mut state)
+    TokenHandle {
+        token_type: TOKEN_PRIMARY
+        imp_level: SECURITY_IMPERSONATION
+        access
+        token_id: 1u64
+        auth_id: 0x3E7u64
+        data_id
+        anonymous: false
+    }
+}
+
+pub fn current_thread_impersonation_token(
+    state: Advapi32BState,
+) -> Option<TokenHandle> needs { Advapi32BHost } {
+    let tid = Advapi32BHost.current_thread_id()
+    state.thread_tokens.lookup(tid)
+}
+
+pub fn set_current_thread_impersonation_token(
+    mut state: Advapi32BState,
+    tok: Option<TokenHandle>,
+) needs { Advapi32BHost } {
+    let tid = Advapi32BHost.current_thread_id()
+    match tok {
+        .Some(t) => { state.thread_tokens.insert(tid, t) }
+        .None => { let _ = state.thread_tokens.remove(tid) }
+    }
+}
+
+pub fn token_access_mask(request: u32) -> u32 {
+    if (request & (0x0200_0000u32 | 0x1000_0000u32)) != 0u32 {
+        return TOKEN_ALL_ACCESS
+    }
+    let mask = request & 0x0FFF_FFFFu32
+    if (request & 0x8000_0000u32) != 0u32 { mask |= 0x0002_0008u32 }
+    if (request & 0x4000_0000u32) != 0u32 { mask |= 0x0002_00E0u32 }
+    if (request & 0x2000_0000u32) != 0u32 { mask |= 0x0002_0000u32 }
+    mask
+}
+
+pub fn resolve_token_handle(
+    mut state: Advapi32BState,
+    handle: u64,
+    required_access: u32,
+) -> TokenHandle needs { Advapi32BHost } fails { HostWin32Error } {
+    let query = TOKEN_QUERY | TOKEN_QUERY_SOURCE
+    let tok: TokenHandle = if handle == CURRENT_PROCESS_TOKEN_HANDLE {
+        make_process_token_handle(mut state, query)
+    } else if handle == CURRENT_THREAD_TOKEN_HANDLE || handle == CURRENT_THREAD_EFFECTIVE_TOKEN_HANDLE {
+        if current_thread_impersonation_token(state) is .Some(active) {
+            if active.anonymous { fail HostWin32Error { code: ERROR_CANT_OPEN_ANONYMOUS } }
+            TokenHandle {
+                token_type: active.token_type
+                imp_level: active.imp_level
+                access: query
+                token_id: active.token_id
+                auth_id: active.auth_id
+                data_id: active.data_id
+                anonymous: false
+            }
+        } else if handle == CURRENT_THREAD_TOKEN_HANDLE {
+            fail HostWin32Error { code: ERROR_NO_TOKEN }
+        } else {
+            make_process_token_handle(mut state, query)
+        }
+    } else if state.token_handles.lookup(handle) is .Some(found) {
+        found
+    } else if Advapi32BHost.kernel_object_meta(handle) is .Some(km) && km.is_token {
+        make_process_token_handle(mut state, km.access)
+    } else {
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    if (tok.access & required_access) != required_access {
+        fail HostWin32Error { code: ERROR_ACCESS_DENIED }
+    }
+    tok
+}
+
+pub fn snapshot_token_data(state: Advapi32BState, data_id: u64) -> Option<TokenData> {
+    if state.token_datas.get_view(data_id) is .Some(v) {
+        return .Some(clone_token_data(v))
+    }
+    .None
+}
+
+pub fn duplicate_token_object(
+    mut state: Advapi32BState,
+    source: TokenHandle,
+    token_type: u32,
+    level: u32,
+    access: u32,
+    move data: TokenData,
+) -> TokenHandle {
+    let d = move data
+    d.modified_id = alloc_luid(mut state)
+    let new_data_id = alloc_obj_id(mut state)
+    state.token_datas.insert(new_data_id, move d)
+    TokenHandle {
+        token_type
+        imp_level: level
+        access
+        token_id: alloc_luid(mut state)
+        auth_id: source.auth_id
+        data_id: new_data_id
+        anonymous: source.anonymous
+    }
+}
+
+pub fn insert_token_handle(mut state: Advapi32BState, tok: TokenHandle) -> u64 {
+    let h = alloc_tagged_handle(mut state, ADVAPI32B_TOKEN_TAG)
+    state.token_handles.insert(h, tok)
+    h
+}
+
+pub fn token_integrity_sid_of(d: TokenData) -> Vec<u8> {
+    for i in 0..d.groups.len() {
+        if (d.groups[i].attrs & SE_GROUP_INTEGRITY) != 0u32 {
+            return clone_bytes(d.groups[i].sid.view_of())
+        }
+    }
+    Vec.new()
+}
+
+pub fn token_limit_to_user(mut d: TokenData) {
+    let admin = build_sid_2(5u8, 32u32, 544u32)
+    let power = build_sid_2(5u8, 32u32, 547u32)
+    for i in 0..d.groups.len() {
+        if bytes_eq(d.groups[i].sid.view_of(), admin.view_of())
+            || bytes_eq(d.groups[i].sid.view_of(), power.view_of())
+        {
+            d.groups[i].attrs &= bnot32(SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_OWNER)
+            d.groups[i].attrs |= SE_GROUP_USE_FOR_DENY_ONLY
+        }
+    }
+    let kept: Vec<LuidAttr> = Vec.new()
+    for i in 0..d.privileges.len() {
+        if d.privileges[i].luid == 23u64 {
+            kept.push(d.privileges[i])
+        }
+    }
+    d.privileges = move kept
+}
+
+pub fn caller_is_admin(mut state: Advapi32BState) -> bool needs { Advapi32BHost } {
+    let .Ok(tok) = (try resolve_token_handle(mut state, CURRENT_THREAD_EFFECTIVE_TOKEN_HANDLE, TOKEN_QUERY)) else {
+        return false
+    }
+    if tok.imp_level < SECURITY_IMPERSONATION || tok.anonymous { return false }
+    let .Some(d) = state.token_datas.get_view(tok.data_id) else { return false }
+    token_is_elevated(d)
+}
+
+pub fn caller_has_tcb_privilege(mut state: Advapi32BState) -> bool needs { Advapi32BHost } {
+    let .Ok(tok) = (try resolve_token_handle(mut state, CURRENT_THREAD_EFFECTIVE_TOKEN_HANDLE, TOKEN_QUERY)) else {
+        return false
+    }
+    if tok.imp_level < SECURITY_IMPERSONATION || tok.anonymous { return false }
+    let .Some(d) = state.token_datas.get_view(tok.data_id) else { return false }
+    for i in 0..d.privileges.len() {
+        if d.privileges[i].luid == 7u64 && (d.privileges[i].attrs & SE_PRIVILEGE_ENABLED) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Insert a custom token (e.g. elevated admin or `SeTcbPrivilege` test token) and return its handle.
+pub fn insert_custom_token(
+    mut state: Advapi32BState,
+    token_type: u32,
+    imp_level: u32,
+    access: u32,
+    move data: TokenData,
+) -> u64 {
+    let did = alloc_obj_id(mut state)
+    state.token_datas.insert(did, move data)
+    let tok = TokenHandle {
+        token_type
+        imp_level
+        access
+        token_id: alloc_luid(mut state)
+        auth_id: 0x3E7u64
+        data_id: did
+        anonymous: false
+    }
+    insert_token_handle(mut state, tok)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `advapi32.dll` token-state functions (6)
+// ---------------------------------------------------------------------------
+
+pub fn set_thread_token(
+    mut state: Advapi32BState,
+    thread_ptr: u64,
+    token: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if thread_ptr != 0u64 {
+        let .Ok(raw) = (try guest_read_vec_err(thread_ptr, 8u64)) else {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        let target = rd64(raw.view_of(), 0u64)
+        let id = Advapi32BHost.thread_id_from_handle(target)
+        if id == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
+        if id != Advapi32BHost.current_thread_id() { return fail_bool(ERROR_ACCESS_DENIED) }
+    }
+    if token == 0u64 {
+        set_current_thread_impersonation_token(mut state, .None)
+        return WIN32_TRUE
+    }
+    let orig = match (try resolve_token_handle(mut state, token, TOKEN_IMPERSONATE)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if orig.token_type != TOKEN_IMPERSONATION {
+        return fail_bool(ERROR_BAD_TOKEN_TYPE)
+    }
+    set_current_thread_impersonation_token(mut state, .Some(orig))
+    WIN32_TRUE
+}
+
+pub fn impersonate_self(
+    mut state: Advapi32BState,
+    level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if level > 3u32 { return fail_bool(ERROR_BAD_IMPERSONATION_LEVEL) }
+    let src = make_process_token_handle(mut state, TOKEN_ALL_ACCESS)
+    let .Some(snap) = snapshot_token_data(state, src.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let active = duplicate_token_object(mut state, src, TOKEN_IMPERSONATION, level, src.access, move snap)
+    set_current_thread_impersonation_token(mut state, .Some(active))
+    WIN32_TRUE
+}
+
+pub fn impersonate_anonymous_token(
+    mut state: Advapi32BState,
+    thread: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let id = Advapi32BHost.thread_id_from_handle(thread)
+    if id == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
+    if id != Advapi32BHost.current_thread_id() { return fail_bool(ERROR_ACCESS_DENIED) }
+    let anon = build_sid_1(5u8, 7u32)
+    let d = new_process_token_data(mut state)
+    d.owner = clone_bytes(anon.view_of())
+    d.primary_group = move anon
+    d.privileges = Vec.new()
+    d.groups = Vec.new()
+    let did = alloc_obj_id(mut state)
+    state.token_datas.insert(did, move d)
+    let tok = TokenHandle {
+        token_type: TOKEN_IMPERSONATION
+        imp_level: SECURITY_IMPERSONATION
+        access: 0u32
+        token_id: alloc_luid(mut state)
+        auth_id: 0x3E6u64
+        data_id: did
+        anonymous: true
+    }
+    set_current_thread_impersonation_token(mut state, .Some(tok))
+    WIN32_TRUE
+}
+
+priv fn read_sid_attr_list(
+    addr: u64,
+    count: u32,
+) -> Vec<SidAttr> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if count == 0u32 { return Vec.new() }
+    if count > 4096u32 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let ec = io_check(addr, count.to_u64() * 16u64, false)
+    if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+    let out: Vec<SidAttr> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() {
+        let row = guest_read_vec_err(addr + (i * 16u64), 16u64)?
+        let sp = rd64(row.view_of(), 0u64)
+        let attrs = rd32(row.view_of(), 8u64)
+        let sb = if sp == 0u64 {
+            fail HostWin32Error { code: ERROR_NOACCESS }
+        } else {
+            read_sid_bytes(sp)?
+        }
+        out.push(SidAttr { sid: move sb, attrs })
+    }
+    out
+}
+
+priv fn read_luid_attr_list(
+    addr: u64,
+    count: u32,
+) -> Vec<LuidAttr> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if count == 0u32 { return Vec.new() }
+    if count > 4096u32 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let ec = io_check(addr, count.to_u64() * 12u64, false)
+    if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+    let out: Vec<LuidAttr> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() {
+        let row = guest_read_vec_err(addr + (i * 12u64), 12u64)?
+        out.push(LuidAttr { luid: rd64(row.view_of(), 0u64), attrs: rd32(row.view_of(), 8u64) })
+    }
+    out
+}
+
+priv fn check_previous_slots(
+    previous: u64,
+    cap: u32,
+    returned: u64,
+    need: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if previous == 0u64 { return ERROR_SUCCESS }
+    if returned == 0u64 { return ERROR_INVALID_PARAMETER }
+    let sz = if need < cap.to_u64() { need } else { cap.to_u64() }
+    let ranges: Vec<(u64, u64)> = [(previous, sz), (returned, 4u64)]
+    if !valid_outputs(ranges.view_of()) { return ERROR_NOACCESS }
+    let _ = guest_write_u32(returned, need.to_u32())
+    if sz < need { return ERROR_INSUFFICIENT_BUFFER }
+    ERROR_SUCCESS
+}
+
+pub fn write_token_groups_buf(
+    groups: [SidAttr],
+    buf: u64,
+    buf_len: u32,
+    ret_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let entries_sz = groups.len() * 16u64
+    let sids_sz: u64 = 0u64
+    for i in 0..groups.len() { sids_sz += groups[i].sid.len() }
+    let need = 8u64 + entries_sz + sids_sz
+    let _ = guest_write_u32(ret_len, need.to_u32())
+    if buf == 0u64 || buf_len.to_u64() < need {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let _ = guest_write_zero(buf, need)
+    let _ = guest_write_u32(buf, groups.len().to_u32())
+    let sid_off = 8u64 + entries_sz
+    for i in 0..groups.len() {
+        let dst = buf + sid_off
+        let _ = guest_write_slice(dst, groups[i].sid.view_of())
+        let ent = buf + 8u64 + (i * 16u64)
+        let _ = guest_write_u64(ent, dst)
+        let _ = guest_write_u32(ent + 8u64, groups[i].attrs)
+        sid_off += groups[i].sid.len()
+    }
+    WIN32_TRUE
+}
+
+priv fn sid_attrs_eq(a: [SidAttr], b: [SidAttr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].attrs != b[i].attrs || !bytes_eq(a[i].sid.view_of(), b[i].sid.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn luid_attrs_eq(a: [LuidAttr], b: [LuidAttr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].luid != b[i].luid || a[i].attrs != b[i].attrs { return false }
+    }
+    true
+}
+
+/// Internal `AdjustTokenPrivileges` implementation (export is owned by `win32-user-gdi-advapi`).
+pub fn adjust_token_privileges_inner(
+    mut state: Advapi32BState,
+    token: u64,
+    disable_all: i32,
+    new_ptr: u64,
+    cap: u32,
+    previous: u64,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let needed = TOKEN_ADJUST_PRIVILEGES | (if previous == 0u64 { 0u32 } else { TOKEN_QUERY })
+    let tok = match (try resolve_token_handle(mut state, token, needed)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let requests: Vec<LuidAttr> = if disable_all == 0i32 {
+        let hdr = match (try guest_read_vec_err(new_ptr, 4u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let cnt = rd32(hdr.view_of(), 0u64)
+        match (try read_luid_attr_list(new_ptr + 4u64, cnt)) {
+            .Ok(l) => move l
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else {
+        Vec.new()
+    }
+    let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let complete: bool = true
+    for i in 0..requests.len() {
+        let found: bool = false
+        for j in 0..td.privileges.len() {
+            if td.privileges[j].luid == requests[i].luid { found = true }
+        }
+        if !found { complete = false }
+    }
+    let next: Vec<LuidAttr> = Vec.new()
+    let prior: Vec<LuidAttr> = Vec.new()
+    for i in 0..td.privileges.len() {
+        let cur = td.privileges[i]
+        let has_req: bool = disable_all != 0i32
+        let req_val: u32 = 0u32
+        if !has_req {
+            for j in 0..requests.len() {
+                if requests[j].luid == cur.luid {
+                    has_req = true
+                    req_val = requests[j].attrs
+                    break
+                }
+            }
+        }
+        if !has_req {
+            next.push(cur)
+            continue
+        }
+        if (req_val & SE_PRIVILEGE_REMOVED) != 0u32 { continue }
+        let changed = (cur.attrs & bnot32(SE_PRIVILEGE_ENABLED)) | (req_val & SE_PRIVILEGE_ENABLED)
+        if changed != cur.attrs { prior.push(cur) }
+        next.push(LuidAttr { luid: cur.luid, attrs: changed })
+    }
+    let ec = check_previous_slots(previous, cap, returned, 4u64 + (prior.len() * 12u64))
+    if ec != ERROR_SUCCESS { return fail_bool(ec) }
+    if previous != 0u64 {
+        let _ = guest_write_u32(previous, prior.len().to_u32())
+        for i in 0..prior.len() {
+            let p = previous + 4u64 + (i * 12u64)
+            let _ = guest_write_u64(p, prior[i].luid)
+            let _ = guest_write_u32(p + 8u64, prior[i].attrs)
+        }
+    }
+    if !luid_attrs_eq(td.privileges.view_of(), next.view_of()) {
+        td.privileges = move next
+        td.modified_id = alloc_luid(mut state)
+        state.token_datas.insert(tok.data_id, move td)
+    }
+    set_last_error(if complete { ERROR_SUCCESS } else { ERROR_NOT_ALL_ASSIGNED })
+    WIN32_TRUE
+}
+
+pub fn adjust_token_groups(
+    mut state: Advapi32BState,
+    token: u64,
+    reset: i32,
+    new_ptr: u64,
+    cap: u32,
+    previous: u64,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let needed = TOKEN_ADJUST_GROUPS | (if previous == 0u64 { 0u32 } else { TOKEN_QUERY })
+    let tok = match (try resolve_token_handle(mut state, token, needed)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let requests: Vec<SidAttr> = if reset == 0i32 {
+        let hdr = match (try guest_read_vec_err(new_ptr, 4u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let cnt = rd32(hdr.view_of(), 0u64)
+        match (try read_sid_attr_list(new_ptr + 8u64, cnt)) {
+            .Ok(l) => move l
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else {
+        Vec.new()
+    }
+    let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let complete: bool = true
+    for i in 0..requests.len() {
+        let found: bool = false
+        for j in 0..td.groups.len() {
+            if bytes_eq(td.groups[j].sid.view_of(), requests[i].sid.view_of()) { found = true }
+        }
+        if !found { complete = false }
+    }
+    let next = clone_sid_attrs(td.groups.view_of())
+    let prior: Vec<SidAttr> = Vec.new()
+    for i in 0..next.len() {
+        let has_req: bool = reset != 0i32
+        let enable: bool = (next[i].attrs & SE_GROUP_ENABLED_BY_DEFAULT) != 0u32
+        if reset == 0i32 {
+            for j in 0..requests.len() {
+                if bytes_eq(requests[j].sid.view_of(), next[i].sid.view_of()) {
+                    has_req = true
+                    enable = (requests[j].attrs & SE_GROUP_ENABLED) != 0u32
+                    break
+                }
+            }
+        }
+        if !has_req { continue }
+        let currently = (next[i].attrs & SE_GROUP_ENABLED) != 0u32
+        if enable == currently { continue }
+        if enable && (next[i].attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32 {
+            return fail_bool(ERROR_CANT_ENABLE_DENY_ONLY)
+        }
+        if !enable && (next[i].attrs & SE_GROUP_MANDATORY) != 0u32 {
+            return fail_bool(ERROR_CANT_DISABLE_MANDATORY)
+        }
+        if (next[i].attrs & SE_GROUP_INTEGRITY) != 0u32 {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        prior.push(SidAttr { sid: clone_bytes(next[i].sid.view_of()), attrs: next[i].attrs })
+        next[i].attrs ^= SE_GROUP_ENABLED
+    }
+    let need: u64 = 8u64
+    for i in 0..prior.len() { need += 16u64 + prior[i].sid.len() }
+    let ec = check_previous_slots(previous, cap, returned, need)
+    if ec != ERROR_SUCCESS { return fail_bool(ec) }
+    if previous != 0u64 {
+        let _ = write_token_groups_buf(prior.view_of(), previous, cap, returned)
+    }
+    if !sid_attrs_eq(td.groups.view_of(), next.view_of()) {
+        td.groups = move next
+        td.modified_id = alloc_luid(mut state)
+        state.token_datas.insert(tok.data_id, move td)
+    }
+    set_last_error(if complete { ERROR_SUCCESS } else { ERROR_NOT_ALL_ASSIGNED })
+    WIN32_TRUE
+}
+
+pub fn create_restricted_token(
+    mut state: Advapi32BState,
+    existing: u64,
+    flags: u32,
+    disabled_count: u32,
+    disabled: u64,
+    deleted_count: u32,
+    deleted: u64,
+    restricted_count: u32,
+    restricted: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if (flags & bnot32(0xFu32)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let obj = match (try resolve_token_handle(mut state, existing, TOKEN_DUPLICATE)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let oec = io_check(out, 8u64, true)
+    if oec != ERROR_SUCCESS { return fail_bool(oec) }
+    let disable = match (try read_sid_attr_list(disabled, disabled_count)) {
+        .Ok(l) => move l
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let remove: Vec<LuidAttr> = if (flags & 1u32) == 0u32 {
+        match (try read_luid_attr_list(deleted, deleted_count)) {
+            .Ok(l) => move l
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else {
+        Vec.new()
+    }
+    let limit = match (try read_sid_attr_list(restricted, restricted_count)) {
+        .Ok(l) => move l
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let .Some(td) = snapshot_token_data(state, obj.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if (flags & 4u32) != 0u32 { token_limit_to_user(mut td) }
+    if !limit.is_empty() {
+        td.write_restricted = (flags & 8u32) != 0u32 && (td.restricted.is_empty() || td.write_restricted)
+    }
+    let user_sid = token_user_sid()
+    for i in 0..disable.len() {
+        if bytes_eq(disable[i].sid.view_of(), user_sid.view_of()) {
+            td.user_attrs = SE_GROUP_USE_FOR_DENY_ONLY
+        } else {
+            for j in 0..td.groups.len() {
+                if bytes_eq(td.groups[j].sid.view_of(), disable[i].sid.view_of()) {
+                    if (td.groups[j].attrs & SE_GROUP_INTEGRITY) != 0u32 {
+                        return fail_bool(ERROR_INVALID_PARAMETER)
+                    }
+                    td.groups[j].attrs &= bnot32(SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_OWNER)
+                    td.groups[j].attrs |= SE_GROUP_USE_FOR_DENY_ONLY
+                    break
+                }
+            }
+        }
+    }
+    let kept_privs: Vec<LuidAttr> = Vec.new()
+    for i in 0..td.privileges.len() {
+        if (flags & 1u32) != 0u32 {
+            if td.privileges[i].luid == 23u64 { kept_privs.push(td.privileges[i]) }
+        } else {
+            let del: bool = false
+            for j in 0..remove.len() {
+                if remove[j].luid == td.privileges[i].luid { del = true }
+            }
+            if !del { kept_privs.push(td.privileges[i]) }
+        }
+    }
+    td.privileges = move kept_privs
+    if !limit.is_empty() {
+        let constrained: Vec<SidAttr> = Vec.new()
+        let attrs = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY
+        for i in 0..limit.len() {
+            let keep: bool = td.restricted.is_empty()
+            if !keep {
+                for j in 0..td.restricted.len() {
+                    if bytes_eq(td.restricted[j].sid.view_of(), limit[i].sid.view_of()) { keep = true }
+                }
+            }
+            if keep {
+                constrained.push(SidAttr { sid: clone_bytes(limit[i].sid.view_of()), attrs })
+            }
+        }
+        if constrained.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+        td.restricted = move constrained
+    }
+    td.filtered = true
+    let copy = duplicate_token_object(mut state, obj, obj.token_type, obj.imp_level, obj.access, move td)
+    let h = insert_token_handle(mut state, copy)
+    let _ = guest_write_u64(out, h)
+    WIN32_TRUE
+}
+
+priv fn read_default_acl(ptr: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if ptr == 0u64 { return Vec.new() }
+    let hdr = guest_read_vec_err(ptr, 8u64)?
+    let sz = rd16(hdr.view_of(), 2u64).to_u64()
+    if sz < 8u64 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let bytes = guest_read_vec_err(ptr, sz)?
+    if valid_acl_slice(bytes.view_of()) != .Some(sz) { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    bytes
+}
+
+pub fn set_token_information(
+    mut state: Advapi32BState,
+    token: u64,
+    class: u32,
+    data: u64,
+    len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let access = if class == 12u32 { TOKEN_ADJUST_SESSIONID } else { TOKEN_ADJUST_DEFAULT }
+    let tok = match (try resolve_token_handle(mut state, token, access)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let size: u32 = match class {
+        4u32 | 5u32 | 6u32 | 17u32 => 8u32
+        12u32 | 24u32 | 26u32 | 27u32 => 4u32
+        25u32 => 16u32
+        _ => { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if len < size { return fail_bool(ERROR_BAD_LENGTH) }
+    let ec = io_check(data, size.to_u64(), false)
+    if ec != ERROR_SUCCESS { return fail_bool(ec) }
+    if class == 12u32 || class == 17u32 { return fail_bool(ERROR_PRIVILEGE_NOT_HELD) }
+    if class == 25u32 {
+        let raw = match (try guest_read_vec_err(data, 12u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let addr = rd64(raw.view_of(), 0u64)
+        let attrs = rd32(raw.view_of(), 8u64)
+        let sid = match (try read_sid_bytes(addr)) {
+            .Ok(s) => move s
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if sid.len() != 12u64 || sid[0u64] != 1u8 || sid[1u64] != 1u8 || sid[7u64] != 16u8
+            || (attrs & SE_GROUP_INTEGRITY) == 0u32 || (attrs & bnot32(0x60u32)) != 0u32
+        {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+            return fail_bool(ERROR_INVALID_HANDLE)
+        }
+        let old = token_integrity_sid_of(td)
+        if old.len() != 12u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+        if rd32(sid.view_of(), 8u64) > rd32(old.view_of(), 8u64) {
+            return fail_bool(ERROR_PRIVILEGE_NOT_HELD)
+        }
+        if !bytes_eq(sid.view_of(), old.view_of()) {
+            for i in 0..td.groups.len() {
+                if (td.groups[i].attrs & SE_GROUP_INTEGRITY) != 0u32 {
+                    td.groups[i].sid = move sid
+                    td.modified_id = alloc_luid(mut state)
+                    state.token_datas.insert(tok.data_id, move td)
+                    break
+                }
+            }
+        }
+        return WIN32_TRUE
+    }
+    let val4 = port_guest_mem.GuestMemSys.rd_u32(data)
+    if class == 26u32 {
+        return if val4 == 0u32 { WIN32_TRUE } else { fail_bool(ERROR_PRIVILEGE_NOT_HELD) }
+    }
+    if class == 27u32 {
+        if (val4 & bnot32(3u32)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+            return fail_bool(ERROR_INVALID_HANDLE)
+        }
+        if (td.mandatory_policy & bnot32(val4)) != 0u32 { return fail_bool(ERROR_PRIVILEGE_NOT_HELD) }
+        if val4 != td.mandatory_policy {
+            td.mandatory_policy = val4
+            td.modified_id = alloc_luid(mut state)
+            state.token_datas.insert(tok.data_id, move td)
+        }
+        return WIN32_TRUE
+    }
+    if class == 24u32 {
+        return if val4 == 0u32 { WIN32_TRUE } else { fail_bool(ERROR_ACCESS_DENIED) }
+    }
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(data)
+    let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if class == 6u32 {
+        let acl = match (try read_default_acl(ptr)) {
+            .Ok(a) => move a
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if !bytes_eq(td.dacl.view_of(), acl.view_of()) {
+            td.dacl = move acl
+            td.modified_id = alloc_luid(mut state)
+            state.token_datas.insert(tok.data_id, move td)
+        }
+        return WIN32_TRUE
+    }
+    let sid = match (try read_sid_bytes(ptr)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if class == 4u32 {
+        if !bytes_eq(sid.view_of(), token_user_sid().view_of())
+            || (td.user_attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32
+        {
+            return fail_bool(ERROR_INVALID_OWNER)
+        }
+        if !bytes_eq(td.owner.view_of(), sid.view_of()) {
+            td.owner = move sid
+            td.modified_id = alloc_luid(mut state)
+            state.token_datas.insert(tok.data_id, move td)
+        }
+        return WIN32_TRUE
+    }
+    let ok_grp: bool = false
+    for i in 0..td.groups.len() {
+        if bytes_eq(td.groups[i].sid.view_of(), sid.view_of())
+            && (td.groups[i].attrs & (SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY)) == 0u32
+        {
+            ok_grp = true
+        }
+    }
+    if !ok_grp { return fail_bool(ERROR_INVALID_PRIMARY_GROUP) }
+    if !bytes_eq(td.primary_group.view_of(), sid.view_of()) {
+        td.primary_group = move sid
+        td.modified_id = alloc_luid(mut state)
+        state.token_datas.insert(tok.data_id, move td)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `token_native.rs` and `dde_identity.rs` helpers (0 direct exports)
+// ---------------------------------------------------------------------------
+
+pub fn duplicate_guest_token(
+    mut state: Advapi32BState,
+    existing: u64,
+    access: u32,
+    level_opt: Option<u32>,
+    effective_only: bool,
+    token_type: u32,
+) -> u64 needs { Advapi32BHost } fails { HostWin32Error } {
+    let src = resolve_token_handle(mut state, existing, TOKEN_DUPLICATE)?
+    if token_type != TOKEN_PRIMARY && token_type != TOKEN_IMPERSONATION {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let level = if level_opt is .Some(lv) {
+        lv
+    } else if src.token_type == TOKEN_IMPERSONATION {
+        src.imp_level
+    } else {
+        SECURITY_IMPERSONATION
+    }
+    if level > 3u32 || (src.token_type == TOKEN_IMPERSONATION
+        && ((token_type == TOKEN_PRIMARY && src.imp_level < SECURITY_IMPERSONATION)
+            || (token_type == TOKEN_IMPERSONATION && level > src.imp_level)))
+    {
+        fail HostWin32Error { code: ERROR_BAD_IMPERSONATION_LEVEL }
+    }
+    let requested = token_access_mask(access & bnot32(0x0200_0000u32))
+    if (requested & bnot32(src.access)) != 0u32 { fail HostWin32Error { code: ERROR_ACCESS_DENIED } }
+    let rights = if access == 0u32 || (access & 0x0200_0000u32) != 0u32 { src.access } else { requested }
+    let .Some(td) = snapshot_token_data(state, src.data_id) else {
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    if effective_only {
+        let fg: Vec<SidAttr> = Vec.new()
+        let keep_mask = SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY
+        for i in 0..td.groups.len() {
+            if (td.groups[i].attrs & keep_mask) != 0u32 {
+                fg.push(SidAttr { sid: clone_bytes(td.groups[i].sid.view_of()), attrs: td.groups[i].attrs })
+            }
+        }
+        td.groups = move fg
+        let fp: Vec<LuidAttr> = Vec.new()
+        for i in 0..td.privileges.len() {
+            if (td.privileges[i].attrs & SE_PRIVILEGE_ENABLED) != 0u32 { fp.push(td.privileges[i]) }
+        }
+        td.privileges = move fp
+    }
+    let dup = duplicate_token_object(mut state, src, token_type, level, rights, move td)
+    insert_token_handle(mut state, dup)
+}
+
+priv fn sid_attr_set_eq(a: [SidAttr], b: [SidAttr]) -> bool {
+    if a.len() != b.len() { return false }
+    let used: Vec<bool> = Vec.with_capacity(b.len())
+    for _ in 0..b.len() { used.push(false) }
+    for i in 0..a.len() {
+        let matched = for j in 0..b.len() {
+            if !used[j] && a[i].attrs == b[j].attrs && bytes_eq(a[i].sid.view_of(), b[j].sid.view_of()) {
+                used[j] = true
+                break true
+            }
+        } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn luid_attr_set_eq(a: [LuidAttr], b: [LuidAttr]) -> bool {
+    if a.len() != b.len() { return false }
+    let used: Vec<bool> = Vec.with_capacity(b.len())
+    for _ in 0..b.len() { used.push(false) }
+    for i in 0..a.len() {
+        let matched = for j in 0..b.len() {
+            if !used[j] && a[i].luid == b[j].luid && a[i].attrs == b[j].attrs {
+                used[j] = true
+                break true
+            }
+        } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+pub fn compare_guest_tokens(
+    mut state: Advapi32BState,
+    first: u64,
+    second: u64,
+) -> bool needs { Advapi32BHost } fails { HostWin32Error } {
+    let a = resolve_token_handle(mut state, first, TOKEN_QUERY)?
+    let b = resolve_token_handle(mut state, second, TOKEN_QUERY)?
+    if a.anonymous != b.anonymous { return false }
+    if a.data_id == b.data_id { return true }
+    let .Some(left) = snapshot_token_data(state, a.data_id) else { return false }
+    let .Some(right) = snapshot_token_data(state, b.data_id) else { return false }
+    left.user_attrs == right.user_attrs
+        && left.write_restricted == right.write_restricted
+        && left.mandatory_policy == right.mandatory_policy
+        && sid_attr_set_eq(left.groups.view_of(), right.groups.view_of())
+        && sid_attr_set_eq(left.restricted.view_of(), right.restricted.view_of())
+        && luid_attr_set_eq(left.privileges.view_of(), right.privileges.view_of())
+}
+
+@derive(Copy, Eq, Show)
+pub struct DdeCaptureOptions {
+    pub dynamic: bool
+    pub effective_only: bool
+}
+
+pub fn dde_identity_capture(
+    mut state: Advapi32BState,
+    level: u32,
+    opts: DdeCaptureOptions,
+) -> DdeIdentity needs { Advapi32BHost } fails { HostWin32Error } {
+    let dynamic = opts.dynamic
+    let effective_only = opts.effective_only
+    let src = match current_thread_impersonation_token(state) {
+        .Some(t) => t
+        .None => make_process_token_handle(mut state, TOKEN_QUERY)
+    }
+    if level == 0u32 || src.anonymous || level > SECURITY_IMPERSONATION || level > src.imp_level {
+        fail HostWin32Error { code: ERROR_BAD_IMPERSONATION_LEVEL }
+    }
+    let captured = if dynamic {
+        src
+    } else {
+        let .Some(snap) = snapshot_token_data(state, src.data_id) else {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        duplicate_token_object(mut state, src, TOKEN_IMPERSONATION, level, TOKEN_QUERY, move snap)
+    }
+    DdeIdentity { source: captured, level, effective_only }
+}
+
+pub fn dde_identity_apply(
+    mut state: Advapi32BState,
+    id: DdeIdentity,
+) needs { Advapi32BHost } {
+    let .Some(td) = snapshot_token_data(state, id.source.data_id) else { return }
+    if id.effective_only {
+        let fp: Vec<LuidAttr> = Vec.new()
+        for i in 0..td.privileges.len() {
+            if (td.privileges[i].attrs & SE_PRIVILEGE_ENABLED) != 0u32 { fp.push(td.privileges[i]) }
+        }
+        td.privileges = move fp
+        let fg: Vec<SidAttr> = Vec.new()
+        let keep_mask = SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY
+        for i in 0..td.groups.len() {
+            if (td.groups[i].attrs & keep_mask) != 0u32 {
+                fg.push(SidAttr { sid: clone_bytes(td.groups[i].sid.view_of()), attrs: td.groups[i].attrs })
+            }
+        }
+        td.groups = move fg
+    }
+    let tok = duplicate_token_object(mut state, id.source, TOKEN_IMPERSONATION, id.level, TOKEN_QUERY, move td)
+    set_current_thread_impersonation_token(mut state, .Some(tok))
+}

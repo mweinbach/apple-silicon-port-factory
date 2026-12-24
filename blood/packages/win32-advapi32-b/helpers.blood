@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32.rs and crates/win32-rt/src/advapi32/guest_io.rs
+// and Wine 12.0-rc2 dlls/{advapi32,kernelbase,ntdll}/.
+// Copyright the Wine project authors, including Marcus Meissner, Juergen Schmied,
+// Alexandre Julliard, Ulrich Czekalla (CodeWeavers Inc.), and Robert Reif.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Scalar conversions, TLS error helpers, unaligned-safe `port_guest_mem`
+/// accessors, byte/string utilities, NTSTATUS mapping, privilege catalog,
+/// and default standalone guest identity helpers for `win32_advapi32_b`.
+namespace win32_advapi32_b
+
+// ---------------------------------------------------------------------------
+// Scalar, TLS error, and unaligned-safe guest memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn bnot8(v: u8) -> u8 { v ^ 0xFFu8 }
+pub fn bnot16(v: u16) -> u16 { v ^ 0xFFFFu16 }
+pub fn bnot32(v: u32) -> u32 { v ^ 0xFFFF_FFFFu32 }
+pub fn bnot64(v: u64) -> u64 { v ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn bool_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn u8_to_rax(v: u8) -> u64 { v.to_u64() }
+pub fn status_to_rax(v: i32) -> u64 { v.to_i64().cast_unsigned() }
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+pub fn fail_u8(code: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u8
+}
+
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+pub fn guest_accessible(
+    addr: u64,
+    len: u64,
+    write: bool,
+) -> bool needs { Advapi32BHost } {
+    if !checked_va_span(addr, len) { return false }
+    if len == 0u64 { return true }
+    Advapi32BHost.is_accessible(addr, len, write)
+}
+
+pub fn guest_read_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn guest_read_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn guest_write_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn guest_write_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn guest_write_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn guest_write_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn guest_read_vec(
+    addr: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !guest_accessible(addr, len, false) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
+    .Some(move out)
+}
+
+pub fn guest_read_vec_err(
+    addr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if addr == 0u64 && len > 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    if len == 0u64 { return Vec.new() }
+    if !guest_accessible(addr, len, false) { fail HostWin32Error { code: ERROR_NOACCESS } }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
+    out
+}
+
+pub fn guest_write_slice(
+    addr: u64,
+    data: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if data.len() == 0u64 { return true }
+    if !guest_accessible(addr, data.len(), true) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, data, data.len())
+    true
+}
+
+pub fn guest_write_zero(
+    addr: u64,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if len == 0u64 { return true }
+    if !guest_accessible(addr, len, true) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+pub fn io_check(addr: u64, len: u64, write: bool) -> u32 needs { Advapi32BHost } {
+    if addr == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !guest_accessible(addr, len, write) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+/// Verify all non-zero `(addr, len)` output spans are writable and pairwise disjoint.
+pub fn valid_outputs(ranges: [(u64, u64)]) -> bool needs { Advapi32BHost } {
+    for i in 0..ranges.len() {
+        let (start, len) = ranges[i]
+        if start == 0u64 { continue }
+        let .Ok(end) = (try port_bytes.checked_add_u64(start, len)) else { return false }
+        if !guest_accessible(start, len, true) { return false }
+        for j in 0..i {
+            let (other, olen) = ranges[j]
+            if other == 0u64 { continue }
+            let .Ok(oend) = (try port_bytes.checked_add_u64(other, olen)) else { return false }
+            if other < end && start < oend { return false }
+        }
+    }
+    true
+}
+
+pub fn check_disjoint_outputs(ranges: [(u64, u64)]) -> u32 needs { Advapi32BHost } {
+    for i in 0..ranges.len() {
+        let (addr, len) = ranges[i]
+        if addr == 0u64 || len == 0u64 { continue }
+        let ec = io_check(addr, len, true)
+        if ec != ERROR_SUCCESS { return ec }
+        let .Ok(end) = (try port_bytes.checked_add_u64(addr, len)) else { return ERROR_NOACCESS }
+        for j in 0..i {
+            let (other, olen) = ranges[j]
+            if other == 0u64 || olen == 0u64 { continue }
+            let .Ok(oend) = (try port_bytes.checked_add_u64(other, olen)) else { return ERROR_NOACCESS }
+            if other < end && addr < oend { return ERROR_INVALID_PARAMETER }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Byte, vector, and string helpers
+// ---------------------------------------------------------------------------
+
+pub fn zeroize_bytes(mut buf: Vec<u8>) {
+    for b in mut buf {
+        b = 0u8
+    }
+}
+
+pub fn wipe_u16_vec(mut buf: Vec<u16>) {
+    for w in mut buf {
+        w = 0u16
+    }
+}
+
+pub fn wipe_auth_list(mut list: Vec<TrustAuthEntry>) {
+    for item in mut list {
+        zeroize_bytes(mut item.auth_info)
+        item.auth_info = Vec.new()
+    }
+    list.clear()
+}
+
+pub fn wipe_auth_data(mut d: TrustAuthData) {
+    wipe_auth_list(mut d.incoming)
+    wipe_auth_list(mut d.incoming_previous)
+    wipe_auth_list(mut d.outgoing)
+    wipe_auth_list(mut d.outgoing_previous)
+}
+
+pub fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn clone_u16s(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn ct_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0u8
+}
+
+pub fn extend_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+pub fn push_zeros(mut dst: Vec<u8>, count: u64) {
+    for _ in 0..count {
+        dst.push(0u8)
+    }
+}
+
+pub fn align_up(n: u64, align: u64) -> u64 {
+    if align <= 1u64 { return n }
+    let rem = n % align
+    if rem == 0u64 { n } else { n + (align - rem) }
+}
+
+pub fn pad_vec_to(mut dst: Vec<u8>, align: u64) {
+    let target = align_up(dst.len(), align)
+    if target > dst.len() {
+        push_zeros(mut dst, target - dst.len())
+    }
+}
+
+pub fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+pub fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8) & 0xFFu32).to_u8())
+    dst.push(((v >> 16) & 0xFFu32).to_u8())
+    dst.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+pub fn push_u64_le(mut dst: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        dst.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+pub fn set_u16_le(mut dst: Vec<u8>, off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8) & 0xFFu16).to_u8()
+}
+
+pub fn set_u32_le(mut dst: Vec<u8>, off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+pub fn set_u64_le(mut dst: Vec<u8>, off: u64, v: u64) {
+    for i in 0..8u64 {
+        dst[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+pub fn rd16(src: [u8], off: u64) -> u16 { std.bytes.load_u16_le(src, off) }
+pub fn rd32(src: [u8], off: u64) -> u32 { std.bytes.load_u32_le(src, off) }
+pub fn rd64(src: [u8], off: u64) -> u64 { std.bytes.load_u64_le(src, off) }
+
+/// Encode raw bytes as lowercase hex for deterministic `Map<str, _>` keys.
+pub fn bytes_hex_key(data: [u8]) -> str {
+    let hex: str = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let v = data[i].to_u64()
+        b.push_byte(hex.byte((v >> 4) & 0xFu64))
+        b.push_byte(hex.byte(v & 0xFu64))
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+pub fn ascii_to_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn str_is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 0x7Fu8 { return false }
+    }
+    true
+}
+
+pub fn str_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end > s.len() { s.len() } else { end }
+    s[start..e].clone()
+}
+
+pub fn trim_start_spaces(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 32u8 {
+        i += 1u64
+    }
+    str_slice(s, i, s.len())
+}
+
+pub fn trim_spaces(s: str) -> str {
+    let a: u64 = 0u64
+    while a < s.len() && s.byte(a) == 32u8 { a += 1u64 }
+    let b: u64 = s.len()
+    while b > a && s.byte(b - 1u64) == 32u8 { b -= 1u64 }
+    str_slice(s, a, b)
+}
+
+pub fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+pub fn is_ascii_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+pub fn is_ascii_alpha(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+pub fn is_ascii_alnum(c: u8) -> bool { is_ascii_digit(c) || is_ascii_alpha(c) }
+pub fn hex_nibble(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u32()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u32()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u32()) }
+    .None
+}
+
+pub fn parse_u64_radix(s: str, radix: u32) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let r = radix.to_u64()
+    for i in 0..s.len() {
+        let .Some(d) = hex_nibble(s.byte(i)) else { return .None }
+        if d >= radix { return .None }
+        let .Ok(m) = (try port_bytes.checked_mul_u64(acc, r)) else { return .None }
+        let .Ok(n) = (try port_bytes.checked_add_u64(m, d.to_u64())) else { return .None }
+        acc = n
+    }
+    .Some(acc)
+}
+
+pub fn parse_u32_radix(s: str, radix: u32) -> Option<u32> {
+    let .Some(v) = parse_u64_radix(s, radix) else { return .None }
+    if v > 0xFFFF_FFFFu64 { return .None }
+    .Some(v.to_u32())
+}
+
+pub fn u32_to_hex_lower(v: u32) -> str {
+    let hex: str = "0123456789abcdef"
+    if v == 0u32 { return "0" }
+    let tmp: Vec<u8> = Vec.new()
+    let x = v
+    while x != 0u32 {
+        tmp.push(hex.byte((x & 0xFu32).to_u64()))
+        x = x >> 4
+    }
+    let b = std.bytes.Bytes.with_capacity(tmp.len())
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        b.push_byte(tmp[i])
+    }
+    (try b.to_str()).ok() ?? "0"
+}
+
+pub fn u64_to_hex_lower_pad(v: u64, width: u64) -> str {
+    let hex: str = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(width)
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        let nib = if i >= 16u64 { 0u64 } else { (v >> (i * 4u64)) & 0xFu64 }
+        b.push_byte(hex.byte(nib))
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn u32_to_dec(v: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v.to_u64())
+    (try b.to_str()).ok() ?? "0"
+}
+
+pub fn u64_to_dec(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    (try b.to_str()).ok() ?? "0"
+}
+
+pub fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            return .Some((str_slice(s, 0u64, i), str_slice(s, i + 1u64, s.len())))
+        }
+    }
+    .None
+}
+
+pub fn str_contains_byte(s: str, ch: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == ch { return true }
+    }
+    false
+}
+
+pub fn encode_text_z(text: str, wide: bool) -> Vec<u8> {
+    if wide {
+        win32_rt_base.utf8_to_utf16le_z(text)
+    } else {
+        let out = clone_bytes(std.bytes.of_str(text).view_of())
+        out.push(0u8)
+        out
+    }
+}
+
+pub fn encode_u16_units_le(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0..units.len() {
+        push_u16_le(mut out, units[i])
+    }
+    out
+}
+
+pub fn decode_utf16_units_strict(units: [u16]) -> Option<str> {
+    let raw = encode_u16_units_le(units)
+    match (try win32_rt_base.utf16le_to_utf8(raw.view_of())) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+pub fn decode_utf16_units_lossy(units: [u16]) -> str {
+    let raw = encode_u16_units_le(units)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+pub fn readable_guest_name(
+    addr: u64,
+    ansi: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if addr == 0u64 { return false }
+    let stride: u64 = if ansi { 1u64 } else { 2u64 }
+    let verified: u64 = 0u64
+    for i in 0..DEFAULT_MAX_STR_LEN {
+        let at = i * stride
+        while at + stride > verified {
+            let .Ok(cur) = (try port_bytes.checked_add_u64(addr, verified)) else { return false }
+            let chunk = 4096u64 - (cur & 4095u64)
+            if !guest_accessible(cur, chunk, false) { return false }
+            verified += chunk
+        }
+        let .Ok(pos) = (try port_bytes.checked_add_u64(addr, at)) else { return false }
+        let ended = if ansi {
+            port_guest_mem.GuestMemSys.rd_u8(pos) == 0u8
+        } else {
+            port_guest_mem.GuestMemSys.rd_u16(pos) == 0u16
+        }
+        if ended { return true }
+    }
+    false
+}
+
+/// Read a NUL-terminated UTF-8 (ANSI) or UTF-16LE string bounded by `limit` code units.
+pub fn io_read_name(
+    addr: u64,
+    wide: bool,
+    limit: u64,
+) -> str needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if addr == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    if wide {
+        let raw: Vec<u8> = Vec.new()
+        let i: u64 = 0u64
+        while i < limit {
+            let .Ok(pos) = (try port_bytes.checked_add_u64(addr, i * 2u64)) else {
+                fail HostWin32Error { code: ERROR_NOACCESS }
+            }
+            if !guest_accessible(pos, 2u64, false) { fail HostWin32Error { code: ERROR_NOACCESS } }
+            let u = port_guest_mem.GuestMemSys.rd_u16(pos)
+            if u == 0u16 {
+                match (try win32_rt_base.utf16le_to_utf8(raw.view_of())) {
+                    .Ok(s) => { return s }
+                    .Err(_) => { fail HostWin32Error { code: ERROR_NO_UNICODE_TRANSLATION } }
+                }
+            }
+            push_u16_le(mut raw, u)
+            i += 1u64
+        }
+        fail HostWin32Error { code: ERROR_INSUFFICIENT_BUFFER }
+    } else {
+        let raw: Vec<u8> = Vec.new()
+        let i: u64 = 0u64
+        while i < limit {
+            let .Ok(pos) = (try port_bytes.checked_add_u64(addr, i)) else {
+                fail HostWin32Error { code: ERROR_NOACCESS }
+            }
+            if !guest_accessible(pos, 1u64, false) { fail HostWin32Error { code: ERROR_NOACCESS } }
+            let b = port_guest_mem.GuestMemSys.rd_u8(pos)
+            if b == 0u8 {
+                match (try std.text.from_utf8(raw)) {
+                    .Ok(s) => { return s }
+                    .Err(_) => { fail HostWin32Error { code: ERROR_NO_UNICODE_TRANSLATION } }
+                }
+            }
+            raw.push(b)
+            i += 1u64
+        }
+        fail HostWin32Error { code: ERROR_INSUFFICIENT_BUFFER }
+    }
+}
+
+pub fn read_terminated_raw(
+    addr: u64,
+    wide: bool,
+    limit: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if addr == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let raw: Vec<u8> = Vec.new()
+    let stride: u64 = if wide { 2u64 } else { 1u64 }
+    for i in 0..limit {
+        let .Ok(pos) = (try port_bytes.checked_add_u64(addr, i * stride)) else {
+            fail HostWin32Error { code: ERROR_NOACCESS }
+        }
+        if !guest_accessible(pos, stride, false) { fail HostWin32Error { code: ERROR_NOACCESS } }
+        if wide {
+            let u = port_guest_mem.GuestMemSys.rd_u16(pos)
+            if u == 0u16 { return raw }
+            push_u16_le(mut raw, u)
+        } else {
+            let b = port_guest_mem.GuestMemSys.rd_u8(pos)
+            if b == 0u8 { return raw }
+            raw.push(b)
+        }
+    }
+    fail HostWin32Error { code: ERROR_INSUFFICIENT_BUFFER }
+}
+
+pub fn read_opt_text(
+    addr: u64,
+    wide: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if addr == 0u64 { return .None }
+    match (try io_read_name(addr, wide, DEFAULT_MAX_STR_LEN)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+pub fn text_code_unit_len(text: str, wide: bool) -> u64 {
+    if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+}
+
+pub fn write_text_buf(
+    text: str,
+    out: u64,
+    cap: u64,
+    wide: bool,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        match (try win32_rt_base.write_wstr_u16(out, cap, text)) {
+            .Ok(written) => (true, written)
+            .Err(.InsufficientBuffer { required }) => (false, required)
+            .Err(_) => (false, win32_rt_base.utf16_code_unit_len(text) + 1u64)
+        }
+    } else {
+        match (try win32_rt_base.write_cstr_u8(out, cap, text)) {
+            .Ok(written) => (true, written)
+            .Err(.InsufficientBuffer { required }) => (false, required)
+            .Err(_) => (false, text.len() + 1u64)
+        }
+    }
+}
+
+pub fn host_computer_name() -> str needs { Advapi32BHost } {
+    Advapi32BHost.computer_name() ?? DEFAULT_COMPUTER_NAME
+}
+
+pub fn host_workgroup_name() -> str needs { Advapi32BHost } {
+    Advapi32BHost.workgroup_name() ?? DEFAULT_WORKGROUP_NAME
+}
+
+pub fn is_local_machine(machine: Option<str>) -> bool needs { Advapi32BHost } {
+    let .Some(m) = machine else { return true }
+    let trimmed = m.trim()
+    let i: u64 = 0u64
+    while i < trimmed.len() && trimmed.byte(i) == 92u8 { i += 1u64 }
+    let t = str_slice(trimmed, i, trimmed.len())
+    if t.is_empty() || t == "." || ascii_eq_ci(t, "localhost") {
+        return true
+    }
+    ascii_eq_ci(t, host_computer_name())
+}
+
+// ---------------------------------------------------------------------------
+// NTSTATUS -> Win32 error translation
+// ---------------------------------------------------------------------------
+
+pub fn ntstatus_to_win32_no_teb(status: i32) -> u32 {
+    if status == STATUS_SUCCESS { return ERROR_SUCCESS }
+    if status == STATUS_TIMEOUT { return ERROR_TIMEOUT }
+    if status == STATUS_PENDING { return ERROR_IO_PENDING }
+    if status == STATUS_MORE_ENTRIES { return ERROR_MORE_DATA }
+    if status == STATUS_SOME_NOT_MAPPED { return ERROR_SOME_NOT_MAPPED }
+    if status == STATUS_OBJECT_NAME_EXISTS { return ERROR_ALREADY_EXISTS }
+    if status == STATUS_BUFFER_OVERFLOW { return ERROR_MORE_DATA }
+    if status == STATUS_NO_MORE_FILES { return ERROR_NO_MORE_FILES }
+    if status == STATUS_NO_MORE_ENTRIES { return ERROR_NO_MORE_ITEMS }
+    if status == STATUS_UNSUCCESSFUL { return ERROR_GEN_FAILURE }
+    if status == STATUS_NOT_IMPLEMENTED { return ERROR_INVALID_FUNCTION }
+    if status == STATUS_INVALID_INFO_CLASS { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_INFO_LENGTH_MISMATCH { return ERROR_BAD_LENGTH }
+    if status == STATUS_ACCESS_VIOLATION { return ERROR_NOACCESS }
+    if status == STATUS_INVALID_HANDLE { return ERROR_INVALID_HANDLE }
+    if status == STATUS_INVALID_PARAMETER { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_NO_SUCH_FILE { return ERROR_FILE_NOT_FOUND }
+    if status == STATUS_INVALID_DEVICE_REQUEST { return ERROR_INVALID_FUNCTION }
+    if status == STATUS_END_OF_FILE { return ERROR_HANDLE_EOF }
+    if status == STATUS_NO_MEMORY { return ERROR_NOT_ENOUGH_MEMORY }
+    if status == STATUS_ACCESS_DENIED { return ERROR_ACCESS_DENIED }
+    if status == STATUS_BUFFER_TOO_SMALL { return ERROR_INSUFFICIENT_BUFFER }
+    if status == STATUS_OBJECT_TYPE_MISMATCH { return ERROR_INVALID_HANDLE }
+    if status == STATUS_OBJECT_NAME_INVALID { return ERROR_INVALID_NAME }
+    if status == STATUS_OBJECT_NAME_NOT_FOUND { return ERROR_FILE_NOT_FOUND }
+    if status == STATUS_OBJECT_NAME_COLLISION { return ERROR_ALREADY_EXISTS }
+    if status == STATUS_OBJECT_PATH_INVALID { return ERROR_BAD_PATHNAME }
+    if status == STATUS_OBJECT_PATH_NOT_FOUND { return ERROR_PATH_NOT_FOUND }
+    if status == STATUS_OBJECT_PATH_SYNTAX_BAD { return ERROR_BAD_PATHNAME }
+    if status == STATUS_SHARING_VIOLATION { return ERROR_SHARING_VIOLATION }
+    if status == STATUS_QUOTA_EXCEEDED { return ERROR_NOT_ENOUGH_QUOTA }
+    if status == STATUS_UNKNOWN_REVISION { return ERROR_UNKNOWN_REVISION }
+    if status == STATUS_REVISION_MISMATCH { return ERROR_REVISION_MISMATCH }
+    if status == STATUS_NO_SUCH_PRIVILEGE { return ERROR_NO_SUCH_PRIVILEGE }
+    if status == STATUS_PRIVILEGE_NOT_HELD { return ERROR_PRIVILEGE_NOT_HELD }
+    if status == STATUS_NONE_MAPPED { return ERROR_NONE_MAPPED }
+    if status == STATUS_INVALID_ACL { return ERROR_INVALID_ACL }
+    if status == STATUS_INVALID_SID { return ERROR_INVALID_SID }
+    if status == STATUS_INVALID_SECURITY_DESCR { return ERROR_INVALID_SECURITY_DESCR }
+    if status == STATUS_ALLOTTED_SPACE_EXCEEDED { return ERROR_ALLOTTED_SPACE_EXCEEDED }
+    if status == STATUS_CANT_OPEN_ANONYMOUS { return ERROR_CANT_OPEN_ANONYMOUS }
+    if status == STATUS_NOT_SUPPORTED { return ERROR_NOT_SUPPORTED }
+    if status == STATUS_TOO_MANY_NAMES { return ERROR_NOT_ENOUGH_MEMORY }
+    if status == STATUS_TOO_MANY_SIDS { return ERROR_NOT_ENOUGH_MEMORY }
+    if status == STATUS_NAME_TOO_LONG { return ERROR_FILENAME_EXCED_RANGE }
+    if status == STATUS_CANCELLED { return ERROR_OPERATION_ABORTED }
+    if status == STATUS_BAD_DESCRIPTOR_FORMAT { return ERROR_BAD_DESCRIPTOR_FORMAT }
+    if status == STATUS_NOT_FOUND { return ERROR_NOT_FOUND }
+    if status == RPC_NT_SERVER_UNAVAILABLE { return RPC_S_SERVER_UNAVAILABLE }
+    let raw = status.cast_unsigned()
+    if (raw & 0xFFFF_0000u32) == 0xC007_0000u32 || (raw & 0xFFFF_0000u32) == 0x8007_0000u32 {
+        return raw & 0xFFFFu32
+    }
+    ERROR_MR_MID_NOT_FOUND
+}
+
+pub fn ntstatus_to_win32(status: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        let _ = guest_write_u32(teb_va + win32_abi_core.TEB_LAST_STATUS, status.cast_unsigned())
+    }
+    ntstatus_to_win32_no_teb(status)
+}
+
+pub fn nt_to_bool(status: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if status == STATUS_SUCCESS {
+        WIN32_TRUE
+    } else {
+        fail_bool(ntstatus_to_win32_no_teb(status))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Well-known privilege catalog (`winnt.h`, LUIDs 2..=36)
+// ---------------------------------------------------------------------------
+
+pub const PRIVILEGE_COUNT: u64 = 35u64
+
+pub fn privilege_at(idx: u64) -> Option<(str, u32)> {
+    match idx {
+        0u64 => .Some(("SeCreateTokenPrivilege", 2u32))
+        1u64 => .Some(("SeAssignPrimaryTokenPrivilege", 3u32))
+        2u64 => .Some(("SeLockMemoryPrivilege", 4u32))
+        3u64 => .Some(("SeIncreaseQuotaPrivilege", 5u32))
+        4u64 => .Some(("SeMachineAccountPrivilege", 6u32))
+        5u64 => .Some(("SeTcbPrivilege", 7u32))
+        6u64 => .Some(("SeSecurityPrivilege", 8u32))
+        7u64 => .Some(("SeTakeOwnershipPrivilege", 9u32))
+        8u64 => .Some(("SeLoadDriverPrivilege", 10u32))
+        9u64 => .Some(("SeSystemProfilePrivilege", 11u32))
+        10u64 => .Some(("SeSystemtimePrivilege", 12u32))
+        11u64 => .Some(("SeProfileSingleProcessPrivilege", 13u32))
+        12u64 => .Some(("SeIncreaseBasePriorityPrivilege", 14u32))
+        13u64 => .Some(("SeCreatePagefilePrivilege", 15u32))
+        14u64 => .Some(("SeCreatePermanentPrivilege", 16u32))
+        15u64 => .Some(("SeBackupPrivilege", 17u32))
+        16u64 => .Some(("SeRestorePrivilege", 18u32))
+        17u64 => .Some(("SeShutdownPrivilege", 19u32))
+        18u64 => .Some(("SeDebugPrivilege", 20u32))
+        19u64 => .Some(("SeAuditPrivilege", 21u32))
+        20u64 => .Some(("SeSystemEnvironmentPrivilege", 22u32))
+        21u64 => .Some(("SeChangeNotifyPrivilege", 23u32))
+        22u64 => .Some(("SeRemoteShutdownPrivilege", 24u32))
+        23u64 => .Some(("SeUndockPrivilege", 25u32))
+        24u64 => .Some(("SeSyncAgentPrivilege", 26u32))
+        25u64 => .Some(("SeEnableDelegationPrivilege", 27u32))
+        26u64 => .Some(("SeManageVolumePrivilege", 28u32))
+        27u64 => .Some(("SeImpersonatePrivilege", 29u32))
+        28u64 => .Some(("SeCreateGlobalPrivilege", 30u32))
+        29u64 => .Some(("SeTrustedCredManAccessPrivilege", 31u32))
+        30u64 => .Some(("SeRelabelPrivilege", 32u32))
+        31u64 => .Some(("SeIncreaseWorkingSetPrivilege", 33u32))
+        32u64 => .Some(("SeTimeZonePrivilege", 34u32))
+        33u64 => .Some(("SeCreateSymbolicLinkPrivilege", 35u32))
+        34u64 => .Some(("SeDelegateSessionUserImpersonatePrivilege", 36u32))
+        _ => .None
+    }
+}
+
+pub fn find_privilege_luid(name: str) -> Option<u32> {
+    for i in 0..PRIVILEGE_COUNT {
+        if privilege_at(i) is .Some((n, id)) {
+            if ascii_eq_ci(n, name) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+pub fn find_privilege_name(luid: u64) -> Option<str> {
+    for i in 0..PRIVILEGE_COUNT {
+        if privilege_at(i) is .Some((n, id)) {
+            if id.to_u64() == luid { return .Some(n) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Default standalone guest identity & DACL helpers
+// ---------------------------------------------------------------------------
+
+pub fn token_user_sid() -> Vec<u8> { build_sid_1(5u8, 1000u32) }
+pub fn token_primary_group_sid() -> Vec<u8> { build_sid_2(5u8, 32u32, 545u32) }
+pub fn token_integrity_sid() -> Vec<u8> { build_sid_1(16u8, 0x2000u32) }
+
+pub fn account_domain_sid() -> Vec<u8> {
+    let subs: Vec<u32> = [21u32, 1000u32, 2000u32, 3000u32]
+    build_sid(5u8, subs.view_of())
+}
+
+pub fn token_default_dacl() -> Vec<u8> {
+    [ACL_REVISION, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub fn token_default_groups() -> Vec<SidAttr> {
+    let std_attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED
+    let out: Vec<SidAttr> = Vec.with_capacity(6u64)
+    out.push(SidAttr { sid: build_sid_2(5u8, 32u32, 545u32), attrs: std_attrs })
+    out.push(SidAttr { sid: build_sid_1(1u8, 0u32), attrs: std_attrs })
+    out.push(SidAttr { sid: build_sid_1(5u8, 4u32), attrs: std_attrs })
+    out.push(SidAttr { sid: build_sid_1(5u8, 11u32), attrs: std_attrs })
+    out.push(SidAttr { sid: build_sid_3(5u8, 5u32, 0u32, 1u32), attrs: std_attrs | SE_GROUP_LOGON_ID })
+    out.push(SidAttr { sid: token_integrity_sid(), attrs: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED })
+    out
+}
+
+pub fn token_default_privileges() -> Vec<LuidAttr> {
+    let out: Vec<LuidAttr> = Vec.with_capacity(1u64)
+    out.push(LuidAttr { luid: 23u64, attrs: SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED })
+    out
+}
+
+pub fn token_is_elevated(d: TokenData) -> bool {
+    if d.filtered { return false }
+    let admin = build_sid_2(5u8, 32u32, 544u32)
+    for i in 0..d.groups.len() {
+        let g = d.groups[i]
+        if bytes_eq(g.sid.view_of(), admin.view_of()) {
+            if (g.attrs & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY)) == SE_GROUP_ENABLED {
+                return true
+            }
+        }
+    }
+    false
+}

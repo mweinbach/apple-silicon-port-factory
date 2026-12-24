@@ -1,0 +1,1123 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/object_security.rs.
+// Contract and allocation layout from Wine 12.0-rc2 dlls/advapi32/security.c,
+// dlls/kernelbase/{security,registry}.c, dlls/sechost/service.c and
+// include/{aclapi,accctrl,winnt}.h. Copyright the Wine project authors,
+// including Marcus Meissner, Juergen Schmied and Robert Reif.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local security descriptors for guest files, registry keys, services,
+/// and kernel objects, `GetSecurityInfo*`/`SetSecurityInfo*`,
+/// `GetNamedSecurityInfoEx*`/`GetSecurityInfoEx*`, and `Tree*NamedSecurityInfoW`
+/// (22 `advapi32.dll` exports).
+namespace win32_advapi32_b
+
+priv const SI_OWNER: u32 = 1u32
+priv const SI_GROUP: u32 = 2u32
+priv const SI_DACL: u32 = 4u32
+priv const SI_SACL: u32 = 8u32
+priv const SI_PROTECTED: u32 = 0x8000_0000u32
+priv const SI_UNPROTECTED: u32 = 0x2000_0000u32
+priv const READ_CONTROL: u32 = 0x0002_0000u32
+priv const WRITE_DAC: u32 = 0x0004_0000u32
+priv const WRITE_OWNER: u32 = 0x0008_0000u32
+
+priv const ACTRL_ACCESS_ALLOWED: u32 = 1u32
+priv const ACTRL_ACCESS_DENIED: u32 = 2u32
+priv const ACTRL_ACCESS_PROTECTED: u32 = 1u32
+priv const TREE_SEC_INFO_SET: u32 = 1u32
+priv const TREE_SEC_INFO_RESET: u32 = 2u32
+priv const TREE_SEC_INFO_RESET_KEEP_EXPLICIT: u32 = 3u32
+priv const PROGRESS_CANCEL_OPERATION: u32 = 4u32
+priv const MAX_TREE_NODES: u64 = 4096u64
+
+priv fn obj_access_rights(info: u32, writing: bool) -> u32 fails { HostWin32Error } {
+    if (info & SI_SACL) != 0u32 { fail HostWin32Error { code: ERROR_PRIVILEGE_NOT_HELD } }
+    let flags = if writing { SI_PROTECTED | SI_UNPROTECTED } else { 0u32 }
+    if (info & bnot32((SI_OWNER | SI_GROUP | SI_DACL | flags))) != 0u32
+        || (info & 7u32) == 0u32
+        || ((info & flags) != 0u32 && ((info & SI_DACL) == 0u32 || (info & flags) == flags))
+    {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    if !writing { return READ_CONTROL }
+    let req: u32 = 0u32
+    if (info & (SI_OWNER | SI_GROUP)) != 0u32 { req |= WRITE_OWNER }
+    if (info & SI_DACL) != 0u32 { req |= WRITE_DAC }
+    req
+}
+
+priv fn obj_authorize(mask: u32, needed: u32) fails { HostWin32Error } {
+    let have = if (mask & 0xE000_0000u32) != 0u32 { mask | READ_CONTROL } else { mask }
+    if (have & 0x1200_0000u32) == 0u32 && (have & needed) != needed {
+        fail HostWin32Error { code: ERROR_ACCESS_DENIED }
+    }
+}
+
+pub fn default_security_obj() -> SecurityObj {
+    SecurityObj {
+        control: SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED | SE_DACL_PRESENT | SE_DACL_DEFAULTED
+        owner: token_user_sid()
+        group: token_primary_group_sid()
+        sacl: Vec.new()
+        dacl: token_default_dacl()
+    }
+}
+
+priv fn security_obj_read(sd: u64, info: u32) -> SecurityObj needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let _ = obj_access_rights(info, true)?
+    if sd == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let .Some(parts) = sd_read_parts(sd) else { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+    if (info & SI_OWNER) != 0u32 && !bytes_eq(parts.owner.view_of(), token_user_sid().view_of()) {
+        fail HostWin32Error { code: ERROR_INVALID_OWNER }
+    }
+    if (info & SI_GROUP) != 0u32 {
+        let groups = token_default_groups()
+        let ok: bool = false
+        for i in 0..groups.len() {
+            if bytes_eq(groups[i].sid.view_of(), parts.group.view_of())
+                && (groups[i].attrs & SE_GROUP_INTEGRITY) == 0u32
+            {
+                ok = true
+            }
+        }
+        if !ok { fail HostWin32Error { code: ERROR_INVALID_PRIMARY_GROUP } }
+    }
+    if (info & SI_DACL) != 0u32 && (parts.control & SE_DACL_PRESENT) == 0u16 {
+        fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR }
+    }
+    SecurityObj { control: parts.control, owner: move parts.owner, group: move parts.group, sacl: move parts.sacl, dacl: move parts.dacl }
+}
+
+priv fn security_obj_merge(mut dst: SecurityObj, info: u32, other: SecurityObj) {
+    if (info & SI_OWNER) != 0u32 {
+        dst.control = (dst.control & bnot16(SE_OWNER_DEFAULTED)) | (other.control & SE_OWNER_DEFAULTED)
+        dst.owner = clone_bytes(other.owner.view_of())
+    }
+    if (info & SI_GROUP) != 0u32 {
+        dst.control = (dst.control & bnot16(SE_GROUP_DEFAULTED)) | (other.control & SE_GROUP_DEFAULTED)
+        dst.group = clone_bytes(other.group.view_of())
+    }
+    if (info & SI_DACL) != 0u32 {
+        let mask = SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_PROTECTED
+        dst.control = (dst.control & bnot16(mask)) | (other.control & mask)
+        dst.dacl = clone_bytes(other.dacl.view_of())
+    }
+    if (info & SI_PROTECTED) != 0u32 {
+        dst.control |= SE_DACL_PROTECTED
+    } else if (info & SI_UNPROTECTED) != 0u32 {
+        dst.control &= bnot16(SE_DACL_PROTECTED)
+    }
+}
+
+priv fn security_obj_selected(sec: SecurityObj, info: u32) -> Vec<u8> {
+    let only = SecurityObj { control: 0u16, owner: Vec.new(), group: Vec.new(), sacl: Vec.new(), dacl: Vec.new() }
+    security_obj_merge(mut only, info, sec)
+    let ord: Vec<u64> = [0u64, 1u64, 3u64]
+    pack_relative_parts(only.control, only.owner.view_of(), only.group.view_of(), only.sacl.view_of(), only.dacl.view_of(), ord.view_of())
+}
+
+priv fn file_id_key(m: FileMeta) -> str {
+    let s = u64_to_dec(m.dev)
+    s.push(":")
+    s.push(u64_to_dec(m.ino))
+    s.push(":")
+    s.push(u64_to_dec(m.birth_ns))
+    s
+}
+
+priv enum SecTarget {
+    File { key: str }
+    Service { key: str }
+    KeyHandle { handle: u64 }
+    KeyNamed { path: str }
+    Kernel { id: u64 }
+    LocalToken { data_id: u64 }
+}
+
+priv fn join_reg_path(base: str, rest: str) -> str {
+    let b = ascii_to_lower(base)
+    let r = ascii_to_lower(rest)
+    if r.is_empty() { return b }
+    if b.is_empty() { return r }
+    b.push("\\")
+    b.push(r)
+    b
+}
+
+priv fn parse_reg_tree_root(raw_name: str, required: u32) -> str needs { Advapi32BHost } fails { HostWin32Error } {
+    let .Some((root_s, rest)) = split_once_byte(raw_name, 92u8) else {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let idx: u64 = match ascii_to_upper(root_s) {
+        "CLASSES_ROOT" => 0u64
+        "CURRENT_USER" => 1u64
+        "MACHINE" => 2u64
+        "USERS" => 3u64
+        _ => { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    }
+    let base = Advapi32BHost.reg_resolve_key(HKEY_CLASSES_ROOT_BASE + idx, required)?
+    join_reg_path(base, rest)
+}
+
+priv fn resolve_sec_handle(
+    state: Advapi32BState,
+    handle: u64,
+    kind: u32,
+    required: u32,
+) -> SecTarget needs { Advapi32BHost } fails { HostWin32Error } {
+    if handle == 0u64 { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    if kind == SE_FILE_OBJECT {
+        let fm = Advapi32BHost.file_query_by_handle(handle)?
+        obj_authorize(fm.access, required)?
+        return .File { key: file_id_key(fm.meta) }
+    }
+    if kind == SE_REGISTRY_KEY { return .KeyHandle { handle } }
+    if kind == SE_SERVICE {
+        let .Some(sm) = Advapi32BHost.service_resolve_handle(handle) else {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        obj_authorize(sm.access, required)?
+        return .Service { key: sm.service_key }
+    }
+    if kind == SE_KERNEL_OBJECT {
+        if (try Advapi32BHost.file_query_by_handle(handle)) is .Ok(fm) {
+            obj_authorize(fm.access, required)?
+            return .File { key: file_id_key(fm.meta) }
+        }
+        if state.token_handles.lookup(handle) is .Some(th) {
+            obj_authorize(th.access, required)?
+            return .LocalToken { data_id: th.data_id }
+        }
+        let .Some(km) = Advapi32BHost.kernel_object_meta(handle) else {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        if km.is_token { obj_authorize(km.access, required)? }
+        return .Kernel { id: km.object_id }
+    }
+    fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+}
+
+priv fn resolve_sec_named(
+    raw: u64,
+    wide: bool,
+    kind: u32,
+    required: u32,
+) -> SecTarget needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let name = io_read_name(raw, wide, 32768u64)?
+    if name.is_empty() { fail HostWin32Error { code: ERROR_INVALID_NAME } }
+    if kind == SE_FILE_OBJECT {
+        let fm = Advapi32BHost.file_query_meta(name, required != READ_CONTROL)?
+        return .File { key: file_id_key(fm) }
+    }
+    if kind == SE_REGISTRY_KEY {
+        return .KeyNamed { path: parse_reg_tree_root(name, required)? }
+    }
+    if kind == SE_SERVICE {
+        let low = ascii_to_lower(name)
+        if !Advapi32BHost.service_exists_by_name(low) {
+            fail HostWin32Error { code: ERROR_SERVICE_DOES_NOT_EXIST }
+        }
+        return .Service { key: move low }
+    }
+    fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+}
+
+priv fn run_sec_target(
+    mut state: Advapi32BState,
+    move target: SecTarget,
+    info: u32,
+    update: Option<SecurityObj>,
+) -> SecurityObj needs { Advapi32BHost } fails { HostWin32Error } {
+    match target {
+        .Service { key } => {
+            let cur = if state.service_security.get_view(key) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
+            if update is .Some(ch) {
+                security_obj_merge(mut cur, info, ch)
+                state.service_security.insert(move key, clone_security_obj(cur))
+            }
+            cur
+        }
+        .File { key } => {
+            let cur = if state.file_security.get_view(key) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
+            if update is .Some(ch) {
+                if state.file_security.len() >= 4096u64 && !state.file_security.contains(key) {
+                    fail HostWin32Error { code: ERROR_NOT_ENOUGH_QUOTA }
+                }
+                security_obj_merge(mut cur, info, ch)
+                state.file_security.insert(move key, clone_security_obj(cur))
+            }
+            cur
+        }
+        .Kernel { id } => {
+            let cur = if state.kernel_security.get_view(id) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
+            if update is .Some(ch) {
+                security_obj_merge(mut cur, info, ch)
+                state.kernel_security.insert(id, clone_security_obj(cur))
+            }
+            cur
+        }
+        .LocalToken { data_id } => {
+            let kid = 0x8000_0000_0000_0000u64 | data_id
+            let cur = if state.kernel_security.get_view(kid) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
+            if update is .Some(ch) {
+                security_obj_merge(mut cur, info, ch)
+                state.kernel_security.insert(kid, clone_security_obj(cur))
+            }
+            cur
+        }
+        .KeyHandle { handle } => {
+            let req = obj_access_rights(info, update.is_some())?
+            let kpath = Advapi32BHost.reg_resolve_key(handle, req)?
+            run_sec_reg_path(mut state, move kpath, info, update)?
+        }
+        .KeyNamed { path } => {
+            run_sec_reg_path(mut state, move path, info, update)?
+        }
+    }
+}
+
+priv fn run_sec_reg_path(
+    mut state: Advapi32BState,
+    move kpath: str,
+    info: u32,
+    update: Option<SecurityObj>,
+) -> SecurityObj needs { Advapi32BHost } fails { HostWin32Error } {
+    let low = ascii_to_lower(kpath)
+    if !Advapi32BHost.reg_key_exists(low) { fail HostWin32Error { code: ERROR_FILE_NOT_FOUND } }
+    let cur = if state.reg_security.get_view(low) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
+    if update is .Some(ch) {
+        security_obj_merge(mut cur, info, ch)
+        state.reg_security.insert(low.clone(), clone_security_obj(cur))
+        Advapi32BHost.reg_notify_security_change(low)
+    }
+    cur
+}
+
+priv fn query_sec_buf(
+    mut state: Advapi32BState,
+    move target: SecTarget,
+    info: u32,
+    buffer: u64,
+    capacity: u32,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let oec = io_check(size, 4u64, true)
+    if oec != ERROR_SUCCESS { fail HostWin32Error { code: oec } }
+    let sec = run_sec_target(mut state, move target, info, .None)?
+    let data = security_obj_selected(sec, info)
+    let need = data.len().to_u32()
+    if buffer != 0u64 && capacity >= need {
+        let bec = io_check(buffer, data.len(), true)
+        if bec != ERROR_SUCCESS { fail HostWin32Error { code: bec } }
+    }
+    let _ = guest_write_u32(size, need)
+    if buffer == 0u64 || capacity < need { fail HostWin32Error { code: ERROR_INSUFFICIENT_BUFFER } }
+    if !guest_write_slice(buffer, data.view_of()) { fail HostWin32Error { code: ERROR_NOACCESS } }
+}
+
+priv fn wrap_bool(res: Result<(), HostWin32Error>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(()) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn wrap_status(res: Result<(), HostWin32Error>) -> u32 {
+    match res {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(e) => e.code
+    }
+}
+
+pub fn get_file_security_a(mut state: Advapi32BState, name: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_named(name, false, SE_FILE_OBJECT, mask)?
+        query_sec_buf(mut state, move obj, info, out, cap, size)?
+    })
+}
+
+pub fn get_file_security_w(mut state: Advapi32BState, name: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_named(name, true, SE_FILE_OBJECT, mask)?
+        query_sec_buf(mut state, move obj, info, out, cap, size)?
+    })
+}
+
+pub fn get_kernel_object_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_handle(state, handle, SE_KERNEL_OBJECT, mask)?
+        query_sec_buf(mut state, move obj, info, out, cap, size)?
+    })
+}
+
+pub fn query_service_object_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_handle(state, handle, SE_SERVICE, mask)?
+        query_sec_buf(mut state, move obj, info, out, cap, size)?
+    })
+}
+
+pub fn reg_get_key_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_handle(state, handle, SE_REGISTRY_KEY, mask)?
+        let raw = guest_read_vec_err(size, 4u64)?
+        let cap = rd32(raw.view_of(), 0u64)
+        query_sec_buf(mut state, move obj, info, out, cap, size)?
+    })
+}
+
+pub fn set_file_security_a(mut state: Advapi32BState, name: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_named(name, false, SE_FILE_OBJECT, mask)?
+        let val = security_obj_read(sd, info)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+pub fn set_file_security_w(mut state: Advapi32BState, name: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_named(name, true, SE_FILE_OBJECT, mask)?
+        let val = security_obj_read(sd, info)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+pub fn set_kernel_object_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_handle(state, handle, SE_KERNEL_OBJECT, mask)?
+        let val = security_obj_read(sd, info)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+pub fn set_service_object_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_bool(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_handle(state, handle, SE_SERVICE, mask)?
+        let val = security_obj_read(sd, info)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+pub fn reg_set_key_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, true)?
+        if sd == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        let obj = resolve_sec_handle(state, handle, SE_REGISTRY_KEY, mask)?
+        let val = security_obj_read(sd, info)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+priv fn publish_sec_info(
+    mut state: Advapi32BState,
+    move target: SecTarget,
+    info: u32,
+    f0: u64,
+    f1: u64,
+    f2: u64,
+    f3: u64,
+    sd_out: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if sd_out != 0u64 {
+        let ec = io_check(sd_out, 8u64, true)
+        if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+    }
+    let fields: Vec<u64> = [f0, f1, f2, f3]
+    let bits: Vec<u32> = [SI_OWNER, SI_GROUP, SI_SACL, SI_DACL]
+    for i in 0..4u64 {
+        if fields[i] != 0u64 {
+            let ec = io_check(fields[i], 8u64, true)
+            if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+        } else if sd_out == 0u64 && (info & bits[i]) != 0u32 {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+    }
+    let sec = run_sec_target(mut state, move target, info, .None)?
+    let data = security_obj_selected(sec, info)
+    let base = alloc_local_bytes(mut state, data.view_of())
+    if base == 0u64 { fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY } }
+    for i in 0..4u64 {
+        if fields[i] != 0u64 {
+            let off = rd32(data.view_of(), 4u64 + (i * 4u64)).to_u64()
+            let ptr = if off == 0u64 { 0u64 } else { base + off }
+            let _ = guest_write_u64(fields[i], ptr)
+        }
+    }
+    if sd_out != 0u64 { let _ = guest_write_u64(sd_out, base) }
+}
+
+priv fn build_applied_security(
+    info: u32,
+    owner: u64,
+    group: u64,
+    sacl: u64,
+    dacl: u64,
+) -> SecurityObj needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let _ = obj_access_rights(info, true)?
+    let control: u16 = if (info & SI_DACL) != 0u32 { SE_DACL_PRESENT } else { 0u16 }
+    let ob: Vec<u8> = if (info & SI_OWNER) != 0u32 && owner != 0u64 {
+        match (try read_sid_bytes(owner)) {
+            .Ok(s) => move s
+            .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+        }
+    } else {
+        Vec.new()
+    }
+    let gb: Vec<u8> = if (info & SI_GROUP) != 0u32 && group != 0u64 {
+        match (try read_sid_bytes(group)) {
+            .Ok(s) => move s
+            .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+        }
+    } else {
+        Vec.new()
+    }
+    let sb: Vec<u8> = if (info & SI_SACL) != 0u32 && sacl != 0u64 {
+        let .Some(sz) = acl_size(sacl) else { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+        guest_read_vec(sacl, sz) ?? Vec.new()
+    } else {
+        Vec.new()
+    }
+    let db: Vec<u8> = if (info & SI_DACL) != 0u32 && dacl != 0u64 {
+        let .Some(sz) = acl_size(dacl) else { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+        guest_read_vec(dacl, sz) ?? Vec.new()
+    } else {
+        Vec.new()
+    }
+    if (info & SI_OWNER) != 0u32 && !bytes_eq(ob.view_of(), token_user_sid().view_of()) {
+        fail HostWin32Error { code: ERROR_INVALID_OWNER }
+    }
+    if (info & SI_GROUP) != 0u32 {
+        let groups = token_default_groups()
+        let ok: bool = false
+        for i in 0..groups.len() {
+            if bytes_eq(groups[i].sid.view_of(), gb.view_of())
+                && (groups[i].attrs & SE_GROUP_INTEGRITY) == 0u32
+            {
+                ok = true
+            }
+        }
+        if !ok { fail HostWin32Error { code: ERROR_INVALID_PRIMARY_GROUP } }
+    }
+    SecurityObj { control, owner: move ob, group: move gb, sacl: move sb, dacl: move db }
+}
+
+pub fn get_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_handle(state, h, kind, mask)?
+        publish_sec_info(mut state, move obj, info, o, g, s, d, sd)?
+    })
+}
+
+pub fn set_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_handle(state, h, kind, mask)?
+        let val = build_applied_security(info, o, g, s, d)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+pub fn get_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_named(name, false, kind, mask)?
+        publish_sec_info(mut state, move obj, info, o, g, s, d, sd)?
+    })
+}
+
+pub fn get_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_named(name, true, kind, mask)?
+        publish_sec_info(mut state, move obj, info, o, g, s, d, sd)?
+    })
+}
+
+pub fn set_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_named(name, false, kind, mask)?
+        let val = build_applied_security(info, o, g, s, d)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+pub fn set_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, true)?
+        let obj = resolve_sec_named(name, true, kind, mask)?
+        let val = build_applied_security(info, o, g, s, d)?
+        let _ = run_sec_target(mut state, move obj, info, .Some(move val))?
+    })
+}
+
+priv fn sid_to_account_name(state: Advapi32BState, data: [u8]) -> Option<(str, u32)> needs { Advapi32BHost } {
+    if bytes_eq(data, token_user_sid().view_of()) {
+        if Advapi32BHost.user_name() is .Some(n) && !n.is_empty() {
+            return .Some((n, 1u32))
+        }
+        return .None
+    }
+    let .Some((name, domain, usage)) = known_sid(state, data) else { return .None }
+    if domain.is_empty() {
+        .Some((name, usage))
+    } else {
+        let full = domain.clone()
+        full.push("\\")
+        full.push(name)
+        .Some((move full, usage))
+    }
+}
+
+priv struct ActrlRow {
+    form: u32
+    kind: u32
+    payload: Vec<u8>
+    access_flags: u32
+    access: u32
+    inheritance: u32
+}
+
+priv fn build_actrl_access(
+    mut state: Advapi32BState,
+    value: SecurityObj,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let list_flags = if (value.control & SE_DACL_PROTECTED) != 0u16 { ACTRL_ACCESS_PROTECTED } else { 0u32 }
+    if value.dacl.is_empty() {
+        let base = alloc_local_zeroed(mut state, 40u64)
+        if base == 0u64 { fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY } }
+        let _ = guest_write_u32(base, 1u32)
+        let _ = guest_write_u64(base + 8u64, base + 16u64)
+        let _ = guest_write_u32(base + 32u64, list_flags)
+        return base
+    }
+    let (_, aces) = parse_acl_slice(value.dacl.view_of())?
+    let rows: Vec<ActrlRow> = Vec.with_capacity(aces.len())
+    for i in 0..aces.len() {
+        let at = aces[i].ace_type
+        let aflags: u32 = if at == ACCESS_ALLOWED_ACE_TYPE || at == 5u8 {
+            ACTRL_ACCESS_ALLOWED
+        } else if at == ACCESS_DENIED_ACE_TYPE || at == 6u8 {
+            ACTRL_ACCESS_DENIED
+        } else {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+        let mask: u32 = aces[i].mask
+        let sid: Vec<u8> = if at == 5u8 || at == 6u8 {
+            let sp = parse_object_ace(aces[i])?
+            mask = sp.mask
+            move sp.sid
+        } else {
+            clone_bytes(aces[i].sid.view_of())
+        }
+        let (form, kind, payload) = match sid_to_account_name(state, sid.view_of()) {
+            .Some((nm, u)) => (TRUSTEE_IS_NAME, u, encode_text_z(nm, wide))
+            .None => (TRUSTEE_IS_SID, 0u32, move sid)
+        }
+        rows.push(ActrlRow { form, kind, payload, access_flags: aflags, access: mask, inheritance: (aces[i].ace_flags & 0x1Fu8).to_u32() })
+    }
+    let header_len: u64 = 56u64 // 16 + 24 + 16
+    let .Ok(entries_len) = (try port_bytes.checked_mul_u64(rows.len(), 56u64)) else {
+        fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY }
+    }
+    let .Ok(t0) = (try port_bytes.checked_add_u64(header_len, entries_len)) else {
+        fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY }
+    }
+    let total = t0
+    let offs: Vec<u64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let off = align_up(total, 8u64)
+        let .Ok(t1) = (try port_bytes.checked_add_u64(off, rows[i].payload.len())) else {
+            fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY }
+        }
+        total = t1
+        offs.push(off)
+    }
+    let base = alloc_local_zeroed(mut state, total)
+    if base == 0u64 { fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY } }
+    let prop_ptr = base + 16u64
+    let list_ptr = base + 40u64
+    let entries_ptr = if rows.is_empty() { 0u64 } else { base + header_len }
+    let _ = guest_write_u32(base, 1u32)
+    let _ = guest_write_u64(base + 8u64, prop_ptr)
+    let _ = guest_write_u64(prop_ptr + 8u64, list_ptr)
+    let _ = guest_write_u32(prop_ptr + 16u64, list_flags)
+    let _ = guest_write_u32(list_ptr, rows.len().to_u32())
+    let _ = guest_write_u64(list_ptr + 8u64, entries_ptr)
+    for i in 0..rows.len() {
+        let pptr = base + offs[i]
+        if !rows[i].payload.is_empty() { let _ = guest_write_slice(pptr, rows[i].payload.view_of()) }
+        let e = entries_ptr + (i * 56u64)
+        let _ = guest_write_u32(e + 12u64, rows[i].form)
+        let _ = guest_write_u32(e + 16u64, rows[i].kind)
+        let _ = guest_write_u64(e + 24u64, pptr)
+        let _ = guest_write_u32(e + 32u64, rows[i].access_flags)
+        let _ = guest_write_u32(e + 36u64, rows[i].access)
+        let _ = guest_write_u32(e + 44u64, rows[i].inheritance)
+    }
+    base
+}
+
+priv fn extended_sec_info(
+    mut state: Advapi32BState,
+    move target: SecTarget,
+    info: u32,
+    wide: bool,
+    provider: u64,
+    property: u64,
+    access_out: u64,
+    owner: u64,
+    group: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if provider != 0u64 {
+        let pv = io_read_name(provider, wide, 32768u64)?
+        if !pv.is_empty() { fail HostWin32Error { code: ERROR_BAD_PROVIDER } }
+    }
+    if property != 0u64 {
+        let pr = io_read_name(property, wide, 32768u64)?
+        if !pr.is_empty() { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    }
+    if (info & SI_DACL) != 0u32 {
+        let ec = io_check(access_out, 8u64, true)
+        if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+    }
+    if (info & SI_OWNER) != 0u32 {
+        let ec = io_check(owner, 8u64, true)
+        if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+    }
+    if (info & SI_GROUP) != 0u32 {
+        let ec = io_check(group, 8u64, true)
+        if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
+    }
+    let val = run_sec_target(mut state, move target, info, .None)?
+    let owner_bytes: Option<Vec<u8>> = if (info & SI_OWNER) != 0u32 {
+        let .Some((nm, _)) = sid_to_account_name(state, val.owner.view_of()) else {
+            fail HostWin32Error { code: ERROR_NONE_MAPPED }
+        }
+        .Some(encode_text_z(nm, wide))
+    } else {
+        .None
+    }
+    let group_bytes: Option<Vec<u8>> = if (info & SI_GROUP) != 0u32 {
+        let .Some((nm, _)) = sid_to_account_name(state, val.group.view_of()) else {
+            fail HostWin32Error { code: ERROR_NONE_MAPPED }
+        }
+        .Some(encode_text_z(nm, wide))
+    } else {
+        .None
+    }
+    let actrl_ptr: u64 = if (info & SI_DACL) != 0u32 {
+        build_actrl_access(mut state, val, wide)?
+    } else {
+        0u64
+    }
+    let owner_ptr: u64 = if owner_bytes is .Some(b) {
+        let p = alloc_local_bytes(mut state, b.view_of())
+        if p == 0u64 {
+            let _ = free_local(mut state, actrl_ptr)
+            fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY }
+        }
+        p
+    } else {
+        0u64
+    }
+    let group_ptr: u64 = if group_bytes is .Some(b) {
+        let p = alloc_local_bytes(mut state, b.view_of())
+        if p == 0u64 {
+            let _ = free_local(mut state, actrl_ptr)
+            let _ = free_local(mut state, owner_ptr)
+            fail HostWin32Error { code: ERROR_NOT_ENOUGH_MEMORY }
+        }
+        p
+    } else {
+        0u64
+    }
+    if (info & SI_DACL) != 0u32 { let _ = guest_write_u64(access_out, actrl_ptr) }
+    if (info & SI_OWNER) != 0u32 { let _ = guest_write_u64(owner, owner_ptr) }
+    if (info & SI_GROUP) != 0u32 { let _ = guest_write_u64(group, group_ptr) }
+}
+
+pub fn get_named_security_info_ex(mut state: Advapi32BState, name: u64, kind: u32, info: u32, prov: u64, prop: u64, acc: u64, owner: u64, group: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_named(name, wide, kind, mask)?
+        extended_sec_info(mut state, move obj, info, wide, prov, prop, acc, owner, group)?
+    })
+}
+
+pub fn get_security_info_ex(mut state: Advapi32BState, h: u64, kind: u32, info: u32, prov: u64, prop: u64, acc: u64, owner: u64, group: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    wrap_status(try {
+        let mask = obj_access_rights(info, false)?
+        let obj = resolve_sec_handle(state, h, kind, mask)?
+        extended_sec_info(mut state, move obj, info, wide, prov, prop, acc, owner, group)?
+    })
+}
+
+priv fn derive_inherited_dacl(
+    parent_dacl: [u8],
+    child: SecurityObj,
+    is_container: bool,
+    map: GenericMap,
+    keep_explicit: bool,
+) -> Vec<u8> fails { HostWin32Error } {
+    let child_rev: u8 = ACL_REVISION
+    let explicit: Vec<ParsedAce> = Vec.new()
+    if keep_explicit && !child.dacl.is_empty() {
+        let (r, aces) = parse_acl_slice(child.dacl.view_of())?
+        child_rev = r
+        for i in 0..aces.len() {
+            if (aces[i].ace_flags & INHERITED_ACE) == 0u8 { explicit.push(clone_parsed_ace(aces[i])) }
+        }
+    }
+    if parent_dacl.len() == 0u64 {
+        if explicit.is_empty() && (!keep_explicit || child.dacl.is_empty()) { return Vec.new() }
+        return serialize_acl(child_rev, explicit.view_of())?
+    }
+    let (parent_rev, paces) = parse_acl_slice(parent_dacl)?
+    let co = build_sid_1(3u8, 0u32)
+    let cg = build_sid_1(3u8, 1u32)
+    let inh_bits = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE
+    let inherited: Vec<ParsedAce> = Vec.new()
+    for i in 0..paces.len() {
+        let bits = paces[i].ace_flags
+        let propagate = is_container && (bits & NO_PROPAGATE_INHERIT_ACE) == 0u8
+            && (bits & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) != 0u8
+        let eff_bit = if is_container { CONTAINER_INHERIT_ACE } else { OBJECT_INHERIT_ACE }
+        let effective = (bits & eff_bit) != 0u8
+        if !propagate && !effective { continue }
+        let at = paces[i].ace_type
+        let mask: u32 = paces[i].mask
+        let sid_off: u64 = 0u64
+        let sid: Vec<u8> = if at <= 2u8 {
+            clone_bytes(paces[i].sid.view_of())
+        } else if at >= 5u8 && at <= 7u8 {
+            let sp = parse_object_ace(paces[i])?
+            mask = sp.mask
+            sid_off = sp.sid_offset
+            move sp.sid
+        } else {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+        let is_co = bytes_eq(sid.view_of(), co.view_of())
+        let is_cg = bytes_eq(sid.view_of(), cg.view_of())
+        let mappable = (mask & 0xF000_0000u32) != 0u32 || is_co || is_cg
+        if effective {
+            let flags = (bits & bnot8(inh_bits)) | INHERITED_ACE
+            if propagate && !mappable { flags |= bits & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) }
+            let mapped = generic_map_apply(map, mask)
+            if is_co {
+                if child.owner.is_empty() { fail HostWin32Error { code: ERROR_INVALID_OWNER } }
+                inherited.push(replace_ace_sid_mask(paces[i], sid_off, flags, mapped, child.owner.view_of()))
+            } else if is_cg {
+                if child.group.is_empty() { fail HostWin32Error { code: ERROR_INVALID_PRIMARY_GROUP } }
+                inherited.push(replace_ace_sid_mask(paces[i], sid_off, flags, mapped, child.group.view_of()))
+            } else {
+                inherited.push(replace_ace_sid_mask(paces[i], sid_off, flags, mapped, sid.view_of()))
+            }
+        }
+        if propagate && (!effective || mappable) {
+            let next = clone_parsed_ace(paces[i])
+            next.ace_flags |= INHERIT_ONLY_ACE | INHERITED_ACE
+            inherited.push(move next)
+        }
+    }
+    for i in 0..inherited.len() { explicit.push(clone_parsed_ace(inherited[i])) }
+    let rev = if parent_rev > child_rev { parent_rev } else { child_rev }
+    serialize_acl(rev, explicit.view_of())?
+}
+
+priv fn update_descendant_security(
+    mut current: SecurityObj,
+    incoming: SecurityObj,
+    parent: SecurityObj,
+    info: u32,
+    action: u32,
+    is_container: bool,
+    map: GenericMap,
+    parent_blocked: bool,
+) -> bool fails { HostWin32Error } {
+    if (info & (SI_OWNER | SI_GROUP)) != 0u32 {
+        security_obj_merge(mut current, info & (SI_OWNER | SI_GROUP), incoming)
+    }
+    if (info & SI_DACL) == 0u32 { return false }
+    if action == TREE_SEC_INFO_SET && (parent_blocked || (current.control & SE_DACL_PROTECTED) != 0u16) {
+        return true
+    }
+    if action != TREE_SEC_INFO_SET { current.control &= bnot16(SE_DACL_PROTECTED) }
+    let keep_explicit = action != TREE_SEC_INFO_RESET
+    current.dacl = derive_inherited_dacl(parent.dacl.view_of(), current, is_container, map, keep_explicit)?
+    current.control = (current.control & bnot16(SE_DACL_DEFAULTED)) | SE_DACL_PRESENT
+    false
+}
+
+priv fn invoke_tree_progress(
+    mut state: Advapi32BState,
+    progress: u64,
+    name_ptr: u64,
+    status: u32,
+    mut setting: u32,
+    args: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if progress != 0u64 && (setting == 2u32 || (setting == 3u32 && status != 0u32)) && name_ptr != 0u64 {
+        let cell = alloc_raw_heap(mut state, 4u64, false)
+        if cell != 0u64 {
+            let _ = guest_write_u32(cell, setting)
+            let ok_flag: u64 = if status == 0u32 { 1u64 } else { 0u64 }
+            let _ = (try Advapi32BHost.call_guest5(progress, name_ptr, status.to_u64(), cell, args, ok_flag)).is_ok()
+            setting = port_guest_mem.GuestMemSys.rd_u32(cell)
+            let _ = free_raw_heap(mut state, cell)
+        }
+    }
+    setting == PROGRESS_CANCEL_OPERATION
+}
+
+priv fn invoke_tree_progress_str(
+    mut state: Advapi32BState,
+    progress: u64,
+    display: str,
+    status: u32,
+    mut setting: u32,
+    args: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if progress == 0u64 { return setting == PROGRESS_CANCEL_OPERATION }
+    let wide = win32_rt_base.utf8_to_utf16le_z(display)
+    let p = alloc_raw_heap(mut state, wide.len(), false)
+    if p == 0u64 { return setting == PROGRESS_CANCEL_OPERATION }
+    port_guest_mem.GuestMemSys.write_from(p, wide.view_of(), wide.len())
+    let cancel = invoke_tree_progress(mut state, progress, p, status, mut setting, args)
+    let _ = free_raw_heap(mut state, p)
+    cancel
+}
+
+priv struct TreeNode {
+    key: str
+    is_dir: bool
+    has_parent: bool
+    parent_idx: u64
+    display: str
+}
+
+pub fn tree_set_named_security_info_w(
+    mut state: Advapi32BState,
+    name: u64,
+    kind: u32,
+    info: u32,
+    owner: u64,
+    group: u64,
+    dacl: u64,
+    sacl: u64,
+    action: u32,
+    progress: u64,
+    setting_in: u32,
+    args: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let setting = setting_in
+    if action < TREE_SEC_INFO_SET || action > TREE_SEC_INFO_RESET_KEEP_EXPLICIT
+        || (kind != SE_FILE_OBJECT && kind != SE_REGISTRY_KEY)
+        || (progress != 0u64 && (setting < 1u32 || setting > 3u32 || !Advapi32BHost.is_callable(progress)))
+        || ((info & SI_OWNER) != 0u32 && owner == 0u64)
+        || ((info & SI_GROUP) != 0u32 && group == 0u64)
+        || ((info & SI_DACL) != 0u32 && dacl == 0u64)
+        || ((info & SI_SACL) != 0u32 && sacl == 0u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let mask = match (try obj_access_rights(info, true)) {
+        .Ok(m) => m
+        .Err(e) => {
+            let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+            return e.code
+        }
+    }
+    let incoming = match (try build_applied_security(info, owner, group, sacl, dacl)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+            return e.code
+        }
+    }
+    let raw_name = match (try io_read_name(name, true, 32768u64)) {
+        .Ok(n) if !n.is_empty() => move n
+        .Ok(_) => {
+            let _ = invoke_tree_progress(mut state, progress, name, ERROR_INVALID_NAME, mut setting, args)
+            return ERROR_INVALID_NAME
+        }
+        .Err(e) => {
+            let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+            return e.code
+        }
+    }
+    let nodes: Vec<TreeNode> = Vec.new()
+    if kind == SE_REGISTRY_KEY {
+        let root_key = match (try parse_reg_tree_root(raw_name, mask)) {
+            .Ok(k) => move k
+            .Err(e) => {
+                let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+                return e.code
+            }
+        }
+        if !Advapi32BHost.reg_key_exists(root_key) {
+            let _ = invoke_tree_progress(mut state, progress, name, ERROR_FILE_NOT_FOUND, mut setting, args)
+            return ERROR_FILE_NOT_FOUND
+        }
+        nodes.push(TreeNode { key: move root_key, is_dir: true, has_parent: false, parent_idx: 0u64, display: move raw_name })
+        let cursor: u64 = 0u64
+        while cursor < nodes.len() {
+            let kp = nodes[cursor].key.clone()
+            let disp = nodes[cursor].display.clone()
+            let children = match (try Advapi32BHost.reg_list_subkeys(kp)) {
+                .Ok(c) => move c
+                .Err(e) => {
+                    let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+                    return e.code
+                }
+            }
+            children.sort()
+            for c in 0..children.len() {
+                if nodes.len() >= MAX_TREE_NODES {
+                    let _ = invoke_tree_progress(mut state, progress, name, ERROR_NOT_ENOUGH_QUOTA, mut setting, args)
+                    return ERROR_NOT_ENOUGH_QUOTA
+                }
+                let cd = disp.clone()
+                cd.push("\\")
+                cd.push(children[c])
+                nodes.push(TreeNode { key: join_reg_path(kp, children[c]), is_dir: true, has_parent: true, parent_idx: cursor, display: move cd })
+            }
+            cursor += 1u64
+        }
+    } else {
+        let rmeta = match (try Advapi32BHost.file_query_meta(raw_name, true)) {
+            .Ok(m) => m
+            .Err(e) => {
+                let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+                return e.code
+            }
+        }
+        nodes.push(TreeNode { key: file_id_key(rmeta), is_dir: rmeta.is_dir, has_parent: false, parent_idx: 0u64, display: move raw_name })
+        let cursor: u64 = 0u64
+        while cursor < nodes.len() {
+            if nodes[cursor].is_dir {
+                let disp = nodes[cursor].display.clone()
+                let children = match (try Advapi32BHost.file_list_dir(disp)) {
+                    .Ok(c) => move c
+                    .Err(e) => {
+                        let _ = invoke_tree_progress(mut state, progress, name, e.code, mut setting, args)
+                        return e.code
+                    }
+                }
+                children.sort()
+                for c in 0..children.len() {
+                    let cd = disp.clone()
+                    if !cd.ends_with("\\") { cd.push("\\") }
+                    cd.push(children[c])
+                    let .Ok(cm) = (try Advapi32BHost.file_query_meta(cd, true)) else { continue }
+                    if nodes.len() >= MAX_TREE_NODES {
+                        let _ = invoke_tree_progress(mut state, progress, name, ERROR_NOT_ENOUGH_QUOTA, mut setting, args)
+                        return ERROR_NOT_ENOUGH_QUOTA
+                    }
+                    nodes.push(TreeNode { key: file_id_key(cm), is_dir: cm.is_dir, has_parent: true, parent_idx: cursor, display: move cd })
+                }
+            }
+            cursor += 1u64
+        }
+    }
+    let gmap = if kind == SE_REGISTRY_KEY {
+        GenericMap { read: 0x0002_0019u32, write: 0x0002_0006u32, execute: 0x0002_0019u32, all: 0x000F_003Fu32 }
+    } else {
+        GenericMap { read: 0x0012_0089u32, write: 0x0012_0116u32, execute: 0x0012_00A0u32, all: 0x001F_01FFu32 }
+    }
+    let applied: Vec<Option<SecurityObj>> = Vec.with_capacity(nodes.len())
+    let blocked: Vec<bool> = Vec.with_capacity(nodes.len())
+    for _ in 0..nodes.len() {
+        applied.push(.None)
+        blocked.push(false)
+    }
+    let final_error: u32 = ERROR_SUCCESS
+    for i in 0..nodes.len() {
+        let st: u32 = ERROR_SUCCESS
+        let nk = nodes[i].key.clone()
+        let cur: SecurityObj = if kind == SE_REGISTRY_KEY {
+            if !Advapi32BHost.reg_key_exists(nk) {
+                st = ERROR_FILE_NOT_FOUND
+                default_security_obj()
+            } else if state.reg_security.get_view(nk) is .Some(v) {
+                clone_security_obj(v)
+            } else {
+                default_security_obj()
+            }
+        } else {
+            if state.file_security.len() >= 4096u64 && !state.file_security.contains(nk) {
+                st = ERROR_NOT_ENOUGH_QUOTA
+                default_security_obj()
+            } else if state.file_security.get_view(nk) is .Some(v) {
+                clone_security_obj(v)
+            } else {
+                default_security_obj()
+            }
+        }
+        if st == ERROR_SUCCESS {
+            let is_blk: bool = false
+            if !nodes[i].has_parent {
+                security_obj_merge(mut cur, info, incoming)
+            } else {
+                let pidx = nodes[i].parent_idx
+                if applied[pidx] is .Some(psec) {
+                    match (try update_descendant_security(mut cur, incoming, psec, info, action, nodes[i].is_dir, gmap, blocked[pidx])) {
+                        .Ok(b) => { is_blk = b }
+                        .Err(e) => { st = e.code }
+                    }
+                } else {
+                    st = ERROR_GEN_FAILURE
+                }
+            }
+            if st == ERROR_SUCCESS {
+                blocked[i] = is_blk
+                applied[i] = .Some(clone_security_obj(cur))
+                if kind == SE_REGISTRY_KEY {
+                    state.reg_security.insert(nk.clone(), move cur)
+                    Advapi32BHost.reg_notify_security_change(nk)
+                } else {
+                    state.file_security.insert(nk, move cur)
+                }
+            }
+        }
+        if st != ERROR_SUCCESS && final_error == ERROR_SUCCESS { final_error = st }
+        let cancel = if i == 0u64 {
+            invoke_tree_progress(mut state, progress, name, st, mut setting, args)
+        } else {
+            invoke_tree_progress_str(mut state, progress, nodes[i].display.clone(), st, mut setting, args)
+        }
+        if cancel { break }
+    }
+    final_error
+}
+
+pub fn tree_reset_named_security_info_w(
+    mut state: Advapi32BState,
+    name: u64,
+    kind: u32,
+    info: u32,
+    owner: u64,
+    group: u64,
+    dacl: u64,
+    sacl: u64,
+    keep: i32,
+    progress: u64,
+    setting: u32,
+    args: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let act = if keep == 0i32 { TREE_SEC_INFO_RESET } else { TREE_SEC_INFO_RESET_KEEP_EXPLICIT }
+    tree_set_named_security_info_w(mut state, name, kind, info, owner, group, dacl, sacl, act, progress, setting, args)
+}

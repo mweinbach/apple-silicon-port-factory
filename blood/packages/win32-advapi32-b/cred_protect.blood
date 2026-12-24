@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/credential_protection.rs.
+// Win64 ABI and CRED_PROTECTION_TYPE values follow Microsoft Learn wincred.h
+// (CredProtectA/W, CredUnprotectA/W, CredIsProtectedA/W).
+// Copyright Port Factory contributors. See LICENSE-LGPL-2.1.
+
+/// Process-local guest credential protection (`$PFCP1$` authenticated envelope
+/// using AES-256-GCM + HMAC-SHA256 routed exclusively through `Advapi32BHost`
+/// so no unaudited primitives are called; fails closed under `.Unavailable`).
+/// Implements 6 `advapi32.dll` exports (`CredProtect{A,W}`, `CredUnprotect{A,W}`,
+/// `CredIsProtected{A,W}`).
+namespace win32_advapi32_b
+
+priv const CRED_UNPROTECTED: u32 = 0u32
+priv const CRED_USER_PROTECTION: u32 = 1u32
+priv const INTEGRITY_MEDIUM_RID: u32 = 0x2000u32
+
+priv const PFCP_PREFIX: str = r"$PFCP1$"
+priv const PFCP_PREFIX_LEN: u64 = 7u64
+priv const PFCP_VERSION: u8 = 1u8
+priv const PFCP_HEADER_LEN: u64 = 40u64
+priv const PFCP_GCM_TAG_LEN: u64 = 16u64
+priv const PFCP_ENV_MAC_LEN: u64 = 16u64
+priv const PFCP_OVERHEAD: u64 = PFCP_HEADER_LEN + PFCP_GCM_TAG_LEN + PFCP_ENV_MAC_LEN
+
+priv const PFCP_MAX_CRED_CHARS: u64 = 65_536u64
+priv const PFCP_MAX_PLAIN_BYTES: u64 = PFCP_MAX_CRED_CHARS * 2u64
+priv const PFCP_MAX_PROTECTED_CHARS: u64 =
+    PFCP_PREFIX_LEN + (((PFCP_OVERHEAD + PFCP_MAX_PLAIN_BYTES) * 4u64) + 2u64) / 3u64 + 2u64
+
+priv const PFCP_B64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+// ---------------------------------------------------------------------------
+// Unpadded Base64url encoding/decoding with `$PFCP1$` prefix
+// ---------------------------------------------------------------------------
+
+priv fn pfcp_b64url_len(raw_len: u64) -> u64 {
+    ((raw_len * 4u64) + 2u64) / 3u64
+}
+
+priv fn pfcp_b64url_encode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(PFCP_PREFIX_LEN + pfcp_b64url_len(raw.len()))
+    for p in 0..PFCP_PREFIX_LEN {
+        out.push(PFCP_PREFIX.byte(p))
+    }
+    let i: u64 = 0u64
+    while i + 3u64 <= raw.len() {
+        let v = (raw[i].to_u32() << 16)
+            | (raw[i + 1u64].to_u32() << 8)
+            | raw[i + 2u64].to_u32()
+        out.push(PFCP_B64URL.byte(((v >> 18) & 63u32).to_u64()))
+        out.push(PFCP_B64URL.byte(((v >> 12) & 63u32).to_u64()))
+        out.push(PFCP_B64URL.byte(((v >> 6) & 63u32).to_u64()))
+        out.push(PFCP_B64URL.byte((v & 63u32).to_u64()))
+        i += 3u64
+    }
+    let rem = raw.len() - i
+    if rem == 1u64 {
+        let v = raw[i].to_u32() << 16
+        out.push(PFCP_B64URL.byte(((v >> 18) & 63u32).to_u64()))
+        out.push(PFCP_B64URL.byte(((v >> 12) & 63u32).to_u64()))
+    } else if rem == 2u64 {
+        let v = (raw[i].to_u32() << 16) | (raw[i + 1u64].to_u32() << 8)
+        out.push(PFCP_B64URL.byte(((v >> 18) & 63u32).to_u64()))
+        out.push(PFCP_B64URL.byte(((v >> 12) & 63u32).to_u64()))
+        out.push(PFCP_B64URL.byte(((v >> 6) & 63u32).to_u64()))
+    }
+    out
+}
+
+priv fn pfcp_b64url_val(b: u8) -> Option<u32> {
+    if b >= 65u8 && b <= 90u8 { return .Some((b - 65u8).to_u32()) }
+    if b >= 97u8 && b <= 122u8 { return .Some((b - 97u8 + 26u8).to_u32()) }
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8 + 52u8).to_u32()) }
+    if b == 45u8 { return .Some(62u32) }
+    if b == 95u8 { return .Some(63u32) }
+    .None
+}
+
+priv fn pfcp_b64url_decode(encoded: [u8]) -> Option<Vec<u8>> {
+    if encoded.len() <= PFCP_PREFIX_LEN { return .None }
+    for p in 0..PFCP_PREFIX_LEN {
+        if encoded[p] != PFCP_PREFIX.byte(p) { return .None }
+    }
+    let body_len = encoded.len() - PFCP_PREFIX_LEN
+    if body_len == 0u64 || (body_len % 4u64) == 1u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity((body_len * 3u64) / 4u64)
+    let i: u64 = 0u64
+    while i + 4u64 <= body_len {
+        let base = PFCP_PREFIX_LEN + i
+        let .Some(a) = pfcp_b64url_val(encoded[base]) else { return .None }
+        let .Some(b) = pfcp_b64url_val(encoded[base + 1u64]) else { return .None }
+        let .Some(c) = pfcp_b64url_val(encoded[base + 2u64]) else { return .None }
+        let .Some(d) = pfcp_b64url_val(encoded[base + 3u64]) else { return .None }
+        let v = (a << 18) | (b << 12) | (c << 6) | d
+        out.push(((v >> 16) & 0xFFu32).to_u8())
+        out.push(((v >> 8) & 0xFFu32).to_u8())
+        out.push((v & 0xFFu32).to_u8())
+        i += 4u64
+    }
+    let rem = body_len - i
+    let base = PFCP_PREFIX_LEN + i
+    if rem == 2u64 {
+        let .Some(a) = pfcp_b64url_val(encoded[base]) else { return .None }
+        let .Some(b) = pfcp_b64url_val(encoded[base + 1u64]) else { return .None }
+        if (b & 0x0Fu32) != 0u32 { return .None }
+        out.push((((a << 2) | (b >> 4)) & 0xFFu32).to_u8())
+    } else if rem == 3u64 {
+        let .Some(a) = pfcp_b64url_val(encoded[base]) else { return .None }
+        let .Some(b) = pfcp_b64url_val(encoded[base + 1u64]) else { return .None }
+        let .Some(c) = pfcp_b64url_val(encoded[base + 2u64]) else { return .None }
+        if (c & 0x03u32) != 0u32 { return .None }
+        out.push((((a << 2) | (b >> 4)) & 0xFFu32).to_u8())
+        out.push(((((b & 0x0Fu32) << 4) | (c >> 2)) & 0xFFu32).to_u8())
+    }
+    .Some(move out)
+}
+
+priv fn pfcp_protected_len(plain_bytes: u64) -> u64 {
+    PFCP_PREFIX_LEN + pfcp_b64url_len(PFCP_OVERHEAD + plain_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Caller identity binding and host-backed key derivation
+// ---------------------------------------------------------------------------
+
+priv fn pfcp_integrity_rid(sid: [u8]) -> Option<u32> {
+    if sid.len() < 12u64 || sid[0u64] != 1u8 { return .None }
+    let cnt = sid[1u64].to_u64()
+    if cnt == 0u64 || sid.len() != 8u64 + (cnt * 4u64) { return .None }
+    .Some(rd32(sid, sid.len() - 4u64))
+}
+
+priv fn pfcp_sid_lt(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+priv fn pfcp_caller_identity(
+    mut state: Advapi32BState,
+    as_self: i32,
+) -> (u32, Vec<u8>) needs { Advapi32BHost } {
+    let tok: TokenHandle = if as_self != 0i32 {
+        make_process_token_handle(mut state, TOKEN_QUERY)
+    } else if current_thread_impersonation_token(state) is .Some(t) {
+        t
+    } else {
+        make_process_token_handle(mut state, TOKEN_QUERY)
+    }
+    if tok.anonymous { return (ERROR_ACCESS_DENIED, Vec.new()) }
+    if tok.token_type == TOKEN_IMPERSONATION && tok.imp_level < SECURITY_IMPERSONATION {
+        return (ERROR_BAD_IMPERSONATION_LEVEL, Vec.new())
+    }
+    let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+        return (ERROR_ACCESS_DENIED, Vec.new())
+    }
+    if td.has_software_level && td.software_level <= SAFER_CONSTRAINED {
+        return (ERROR_ACCESS_DENIED, Vec.new())
+    }
+    if (td.user_attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32 {
+        return (ERROR_ACCESS_DENIED, Vec.new())
+    }
+    let int_sid = token_integrity_sid_of(td)
+    if pfcp_integrity_rid(int_sid.view_of()) is .Some(rid) {
+        if rid < INTEGRITY_MEDIUM_RID { return (ERROR_ACCESS_DENIED, Vec.new()) }
+    }
+    let user_sid = token_user_sid()
+    if !td.restricted.is_empty() {
+        let has_user = for i in 0..td.restricted.len() {
+            if bytes_eq(td.restricted[i].sid.view_of(), user_sid.view_of())
+                && (td.restricted[i].attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0u32
+            {
+                break true
+            }
+        } else { false }
+        if !has_user { return (ERROR_ACCESS_DENIED, Vec.new()) }
+    }
+    let restricted: Vec<Vec<u8>> = Vec.new()
+    for i in 0..td.restricted.len() {
+        if (td.restricted[i].attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0u32 {
+            restricted.push(clone_bytes(td.restricted[i].sid.view_of()))
+        }
+    }
+    for i in 1..restricted.len() {
+        let j = i
+        while j > 0u64 && pfcp_sid_lt(restricted[j].view_of(), restricted[j - 1u64].view_of()) {
+            let a = clone_bytes(restricted[j - 1u64].view_of())
+            let b = clone_bytes(restricted[j].view_of())
+            restricted[j - 1u64] = move b
+            restricted[j] = move a
+            j -= 1u64
+        }
+    }
+    let dedup: Vec<Vec<u8>> = Vec.new()
+    for i in 0..restricted.len() {
+        if dedup.is_empty() || !bytes_eq(dedup[dedup.len() - 1u64].view_of(), restricted[i].view_of()) {
+            dedup.push(clone_bytes(restricted[i].view_of()))
+        }
+    }
+    let id: Vec<u8> = Vec.with_capacity(32u64 + user_sid.len())
+    push_u32_le(mut id, user_sid.len().to_u32())
+    extend_bytes(mut id, user_sid.view_of())
+    push_u64_le(mut id, tok.auth_id)
+    push_u32_le(mut id, dedup.len().to_u32())
+    for i in 0..dedup.len() {
+        push_u32_le(mut id, dedup[i].len().to_u32())
+        extend_bytes(mut id, dedup[i].view_of())
+    }
+    (ERROR_SUCCESS, move id)
+}
+
+priv fn pfcp_ensure_keys(
+    mut state: Advapi32BState,
+) -> u32 needs { Advapi32BHost } {
+    if state.cred_protect_key.len() == 32u64 && state.cred_envelope_key.len() == 32u64 {
+        return ERROR_SUCCESS
+    }
+    let master: Vec<u8> = match (try Advapi32BHost.random_bytes(32u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE } }
+    }
+    if master.len() != 32u64 {
+        zeroize_bytes(mut master)
+        return ERROR_GEN_FAILURE
+    }
+    let label = std.bytes.of_str("pf-credprotect-envelope-v1")
+    let mac: Vec<u8> = match (try Advapi32BHost.hmac_sha256(master.view_of(), label.view_of())) {
+        .Ok(b) => move b
+        .Err(e) => {
+            zeroize_bytes(mut master)
+            return if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE }
+        }
+    }
+    if mac.len() < 32u64 {
+        zeroize_bytes(mut master)
+        zeroize_bytes(mut mac)
+        return ERROR_GEN_FAILURE
+    }
+    let env_key = clone_bytes(mac.view_of()[0..32])
+    zeroize_bytes(mut mac)
+    zeroize_bytes(mut state.cred_protect_key)
+    zeroize_bytes(mut state.cred_envelope_key)
+    state.cred_protect_key = move master
+    state.cred_envelope_key = move env_key
+    ERROR_SUCCESS
+}
+
+priv fn pfcp_derive_aead_key(
+    state: Advapi32BState,
+    protection_type: u8,
+    identity: [u8],
+    salt: [u8],
+) -> Vec<u8> needs { Advapi32BHost } fails { HostWin32Error } {
+    let input: Vec<u8> = Vec.with_capacity(24u64 + identity.len() + salt.len())
+    let tag = std.bytes.of_str("pf-credprotect-aead-v1")
+    extend_bytes(mut input, tag.view_of())
+    input.push(0u8)
+    input.push(protection_type)
+    extend_bytes(mut input, identity)
+    extend_bytes(mut input, salt)
+    let mac = Advapi32BHost.hmac_sha256(state.cred_protect_key.view_of(), input.view_of())?
+    zeroize_bytes(mut input)
+    if mac.len() < 32u64 {
+        zeroize_bytes(mut mac)
+        fail HostWin32Error { code: ERROR_GEN_FAILURE }
+    }
+    let key = clone_bytes(mac.view_of()[0..32])
+    zeroize_bytes(mut mac)
+    key
+}
+
+priv fn pfcp_build_aad(header: [u8], identity: [u8]) -> Vec<u8> {
+    let aad: Vec<u8> = Vec.with_capacity(header.len() + identity.len())
+    extend_bytes(mut aad, header)
+    extend_bytes(mut aad, identity)
+    aad
+}
+
+priv fn pfcp_compute_env_mac(
+    state: Advapi32BState,
+    body: [u8],
+) -> Vec<u8> needs { Advapi32BHost } fails { HostWin32Error } {
+    let full = Advapi32BHost.hmac_sha256(state.cred_envelope_key.view_of(), body)?
+    if full.len() < PFCP_ENV_MAC_LEN {
+        fail HostWin32Error { code: ERROR_GEN_FAILURE }
+    }
+    clone_bytes(full.view_of()[0..PFCP_ENV_MAC_LEN])
+}
+
+priv fn pfcp_seal_envelope(
+    mut state: Advapi32BState,
+    identity: [u8],
+    plain_bytes: [u8],
+) -> (u32, Vec<u8>) needs { Advapi32BHost } {
+    if plain_bytes.len() == 0u64
+        || (plain_bytes.len() & 1u64) != 0u64
+        || plain_bytes.len() > PFCP_MAX_PLAIN_BYTES
+    {
+        return (ERROR_INVALID_PARAMETER, Vec.new())
+    }
+    let ke = pfcp_ensure_keys(mut state)
+    if ke != ERROR_SUCCESS { return (ke, Vec.new()) }
+    let salt: Vec<u8> = match (try Advapi32BHost.random_bytes(16u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE }, Vec.new()) }
+    }
+    let nonce: Vec<u8> = match (try Advapi32BHost.random_bytes(12u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE }, Vec.new()) }
+    }
+    if salt.len() != 16u64 || nonce.len() != 12u64 {
+        return (ERROR_GEN_FAILURE, Vec.new())
+    }
+    let header: Vec<u8> = Vec.with_capacity(PFCP_HEADER_LEN)
+    header.push(80u8) // 'P'
+    header.push(70u8) // 'F'
+    header.push(67u8) // 'C'
+    header.push(80u8) // 'P'
+    header.push(PFCP_VERSION)
+    header.push(CRED_USER_PROTECTION.to_u8())
+    header.push(0u8)
+    header.push(0u8)
+    push_u32_le(mut header, plain_bytes.len().to_u32())
+    extend_bytes(mut header, salt.view_of())
+    extend_bytes(mut header, nonce.view_of())
+
+    let key: Vec<u8> = match (try pfcp_derive_aead_key(state, CRED_USER_PROTECTION.to_u8(), identity, salt.view_of())) {
+        .Ok(k) => move k
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE }, Vec.new()) }
+    }
+    let aad = pfcp_build_aad(header.view_of(), identity)
+    let seal_res = try Advapi32BHost.aes_gcm_seal(key.view_of(), nonce.view_of(), aad.view_of(), plain_bytes)
+    zeroize_bytes(mut key)
+    let ct_and_tag: Vec<u8> = match seal_res {
+        .Ok(b) => move b
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE }, Vec.new()) }
+    }
+    if ct_and_tag.len() != plain_bytes.len() + PFCP_GCM_TAG_LEN {
+        return (ERROR_GEN_FAILURE, Vec.new())
+    }
+    let raw: Vec<u8> = Vec.with_capacity(PFCP_OVERHEAD + plain_bytes.len())
+    extend_bytes(mut raw, header.view_of())
+    extend_bytes(mut raw, ct_and_tag.view_of())
+    let env_mac: Vec<u8> = match (try pfcp_compute_env_mac(state, raw.view_of())) {
+        .Ok(m) => move m
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_GEN_FAILURE }, Vec.new()) }
+    }
+    extend_bytes(mut raw, env_mac.view_of())
+    (ERROR_SUCCESS, pfcp_b64url_encode(raw.view_of()))
+}
+
+priv struct VerifiedEnvelope {
+    protection_type: u32
+    header: Vec<u8>
+    salt: Vec<u8>
+    nonce: Vec<u8>
+    ct_and_tag: Vec<u8>
+    plain_len: u64
+}
+
+priv fn pfcp_verify_envelope(
+    state: Advapi32BState,
+    encoded: [u8],
+) -> (u32, Option<VerifiedEnvelope>) needs { Advapi32BHost } {
+    let .Some(raw) = pfcp_b64url_decode(encoded) else {
+        return (ERROR_SUCCESS, .None)
+    }
+    if raw.len() < PFCP_OVERHEAD + 2u64 {
+        return (ERROR_SUCCESS, .None)
+    }
+    if state.cred_envelope_key.len() != 32u64 {
+        return (ERROR_SUCCESS, .None)
+    }
+    let body_end = raw.len() - PFCP_ENV_MAC_LEN
+    let expected: Vec<u8> = match (try pfcp_compute_env_mac(state, raw.view_of()[0..body_end])) {
+        .Ok(m) => move m
+        .Err(e) => { return (e.code, .None) }
+    }
+    if !ct_bytes_eq(expected.view_of(), raw.view_of()[body_end..raw.len()]) {
+        return (ERROR_SUCCESS, .None)
+    }
+    if raw[0u64] != 80u8
+        || raw[1u64] != 70u8
+        || raw[2u64] != 67u8
+        || raw[3u64] != 80u8
+        || raw[4u64] != PFCP_VERSION
+        || raw[6u64] != 0u8
+        || raw[7u64] != 0u8
+    {
+        return (ERROR_SUCCESS, .None)
+    }
+    let ptype = raw[5u64].to_u32()
+    if ptype != CRED_USER_PROTECTION {
+        return (ERROR_SUCCESS, .None)
+    }
+    let plain_len = rd32(raw.view_of(), 8u64).to_u64()
+    if plain_len == 0u64
+        || (plain_len & 1u64) != 0u64
+        || plain_len > PFCP_MAX_PLAIN_BYTES
+        || raw.len() != PFCP_OVERHEAD + plain_len
+    {
+        return (ERROR_SUCCESS, .None)
+    }
+    (ERROR_SUCCESS, .Some(VerifiedEnvelope {
+        protection_type: ptype
+        header: clone_bytes(raw.view_of()[0..PFCP_HEADER_LEN])
+        salt: clone_bytes(raw.view_of()[12..28])
+        nonce: clone_bytes(raw.view_of()[28..40])
+        ct_and_tag: clone_bytes(raw.view_of()[PFCP_HEADER_LEN..body_end])
+        plain_len
+    }))
+}
+
+priv fn pfcp_open_envelope(
+    state: Advapi32BState,
+    identity: [u8],
+    encoded: [u8],
+) -> (u32, Vec<u8>) needs { Advapi32BHost } {
+    if state.cred_protect_key.len() != 32u64 {
+        return (ERROR_INVALID_DATA, Vec.new())
+    }
+    let (ve, eo) = pfcp_verify_envelope(state, encoded)
+    if ve != ERROR_SUCCESS {
+        return (if ve == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_DATA }, Vec.new())
+    }
+    let .Some(env) = eo else { return (ERROR_INVALID_DATA, Vec.new()) }
+    let key: Vec<u8> = match (try pfcp_derive_aead_key(state, env.protection_type.to_u8(), identity, env.salt.view_of())) {
+        .Ok(k) => move k
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_DATA }, Vec.new()) }
+    }
+    let aad = pfcp_build_aad(env.header.view_of(), identity)
+    let open_res = try Advapi32BHost.aes_gcm_open(key.view_of(), env.nonce.view_of(), aad.view_of(), env.ct_and_tag.view_of())
+    zeroize_bytes(mut key)
+    let plain: Vec<u8> = match open_res {
+        .Ok(p) => move p
+        .Err(e) => { return (if e.code == ERROR_NOT_SUPPORTED { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_DATA }, Vec.new()) }
+    }
+    if plain.len() != env.plain_len || (plain.len() & 1u64) != 0u64 {
+        zeroize_bytes(mut plain)
+        return (ERROR_INVALID_DATA, Vec.new())
+    }
+    (ERROR_SUCCESS, move plain)
+}
+
+priv fn pfcp_ascii_from_guest_chars(raw: [u8], wide: bool) -> Option<Vec<u8>> {
+    if wide {
+        if (raw.len() & 1u64) != 0u64 { return .None }
+        let n = raw.len() / 2u64
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let u = rd16(raw, i * 2u64)
+            if u == 0u16 {
+                if i + 1u64 == n { break }
+                return .None
+            }
+            if u > 0x7Fu16 { return .None }
+            out.push(u.to_u8())
+        }
+        .Some(move out)
+    } else {
+        let n = raw.len()
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let b = raw[i]
+            if b == 0u8 {
+                if i + 1u64 == n { break }
+                return .None
+            }
+            if b > 0x7Fu8 { return .None }
+            out.push(b)
+        }
+        .Some(move out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core implementers & 6 exported `advapi32.dll` entry points
+// ---------------------------------------------------------------------------
+
+priv fn cred_protect_inner(
+    mut state: Advapi32BState,
+    as_self: i32,
+    credentials: u64,
+    cch_credentials: u32,
+    out: u64,
+    max_chars: u64,
+    protection_type: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if credentials == 0u64
+        || max_chars == 0u64
+        || cch_credentials == 0u32
+        || cch_credentials.to_u64() > PFCP_MAX_CRED_CHARS
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let ranges0: Vec<(u64, u64)> = [
+        (max_chars, 4u64),
+        (protection_type, if protection_type == 0u64 { 0u64 } else { 4u64 }),
+    ]
+    let d0 = check_disjoint_outputs(ranges0.view_of())
+    if d0 != ERROR_SUCCESS { return fail_bool(d0) }
+    let cap_raw: Vec<u8> = match (try guest_read_vec_err(max_chars, 4u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let cap = rd32(cap_raw.view_of(), 0u64).to_u64()
+    if out == 0u64 && cap != 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let input_len = cch_credentials.to_u64() * unit
+    let raw_input: Vec<u8> = match (try guest_read_vec_err(credentials, input_len)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let (ide, identity) = pfcp_caller_identity(mut state, as_self)
+    if ide != ERROR_SUCCESS {
+        zeroize_bytes(mut raw_input)
+        return fail_bool(ide)
+    }
+    let plain_bytes: Vec<u8> = if wide {
+        move raw_input
+    } else {
+        let s: str = match (try std.text.from_utf8_slice(raw_input.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => {
+                zeroize_bytes(mut raw_input)
+                return fail_bool(ERROR_NO_UNICODE_TRANSLATION)
+            }
+        }
+        zeroize_bytes(mut raw_input)
+        let u16_bytes = win32_rt_base.utf8_to_utf16le(s)
+        if u16_bytes.is_empty() || (u16_bytes.len() / 2u64) > PFCP_MAX_CRED_CHARS {
+            zeroize_bytes(mut u16_bytes)
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        move u16_bytes
+    }
+    let required_chars = pfcp_protected_len(plain_bytes.len()) + 1u64
+    if out == 0u64 || cap < required_chars {
+        zeroize_bytes(mut plain_bytes)
+        let _ = guest_write_u32(max_chars, required_chars.to_u32())
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let out_byte_len = required_chars * unit
+    let ranges1: Vec<(u64, u64)> = [
+        (out, out_byte_len),
+        (max_chars, 4u64),
+        (protection_type, if protection_type == 0u64 { 0u64 } else { 4u64 }),
+    ]
+    let d1 = check_disjoint_outputs(ranges1.view_of())
+    if d1 != ERROR_SUCCESS {
+        zeroize_bytes(mut plain_bytes)
+        return fail_bool(d1)
+    }
+    let (se, encoded) = pfcp_seal_envelope(mut state, identity.view_of(), plain_bytes.view_of())
+    zeroize_bytes(mut plain_bytes)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    let out_bytes: Vec<u8> = if wide {
+        let v: Vec<u8> = Vec.with_capacity((encoded.len() + 1u64) * 2u64)
+        for i in 0..encoded.len() { push_u16_le(mut v, encoded[i].to_u16()) }
+        push_u16_le(mut v, 0u16)
+        move v
+    } else {
+        encoded.push(0u8)
+        move encoded
+    }
+    if !guest_write_slice(out, out_bytes.view_of()) { return fail_bool(ERROR_NOACCESS) }
+    let _ = guest_write_u32(max_chars, required_chars.to_u32())
+    if protection_type != 0u64 {
+        let _ = guest_write_u32(protection_type, CRED_USER_PROTECTION)
+    }
+    WIN32_TRUE
+}
+
+priv fn cred_unprotect_inner(
+    mut state: Advapi32BState,
+    as_self: i32,
+    protected: u64,
+    cch_credentials: u32,
+    out: u64,
+    max_chars: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if protected == 0u64
+        || max_chars == 0u64
+        || cch_credentials == 0u32
+        || cch_credentials.to_u64() > PFCP_MAX_PROTECTED_CHARS
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let em = io_check(max_chars, 4u64, true)
+    if em != ERROR_SUCCESS { return fail_bool(em) }
+    let cap_raw: Vec<u8> = match (try guest_read_vec_err(max_chars, 4u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let cap = rd32(cap_raw.view_of(), 0u64).to_u64()
+    if out == 0u64 && cap != 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let input_len = cch_credentials.to_u64() * unit
+    let raw_input: Vec<u8> = match (try guest_read_vec_err(protected, input_len)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let (ide, identity) = pfcp_caller_identity(mut state, as_self)
+    if ide != ERROR_SUCCESS { return fail_bool(ide) }
+    let .Some(ascii) = pfcp_ascii_from_guest_chars(raw_input.view_of(), wide) else {
+        return fail_bool(ERROR_INVALID_DATA)
+    }
+    let (oe, plain_utf16) = pfcp_open_envelope(state, identity.view_of(), ascii.view_of())
+    if oe != ERROR_SUCCESS { return fail_bool(oe) }
+
+    let out_bytes: Vec<u8> = Vec.new()
+    let required_chars: u64 = 0u64
+    if wide {
+        required_chars = plain_utf16.len() / 2u64
+        out_bytes = move plain_utf16
+    } else {
+        let dec = try win32_rt_base.utf16le_to_utf8(plain_utf16.view_of())
+        zeroize_bytes(mut plain_utf16)
+        let s: str = match dec {
+            .Ok(v) => move v
+            .Err(_) => { return fail_bool(ERROR_NO_UNICODE_TRANSLATION) }
+        }
+        let ansi = clone_bytes(std.bytes.of_str(s).view_of())
+        required_chars = ansi.len()
+        out_bytes = move ansi
+    }
+    if out == 0u64 || cap < required_chars {
+        zeroize_bytes(mut out_bytes)
+        let _ = guest_write_u32(max_chars, required_chars.to_u32())
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let ranges: Vec<(u64, u64)> = [(out, out_bytes.len()), (max_chars, 4u64)]
+    let de = check_disjoint_outputs(ranges.view_of())
+    if de != ERROR_SUCCESS {
+        zeroize_bytes(mut out_bytes)
+        return fail_bool(de)
+    }
+    let wrote = guest_write_slice(out, out_bytes.view_of())
+    zeroize_bytes(mut out_bytes)
+    if !wrote { return fail_bool(ERROR_NOACCESS) }
+    let _ = guest_write_u32(max_chars, required_chars.to_u32())
+    WIN32_TRUE
+}
+
+priv fn cred_is_protected_inner(
+    state: Advapi32BState,
+    protected: u64,
+    protection_type: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if protected == 0u64 || protection_type == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let ep = io_check(protection_type, 4u64, true)
+    if ep != ERROR_SUCCESS { return fail_bool(ep) }
+    let kind = CRED_UNPROTECTED
+    match (try read_terminated_raw(protected, wide, PFCP_MAX_PROTECTED_CHARS)) {
+        .Ok(raw) => {
+            if pfcp_ascii_from_guest_chars(raw.view_of(), wide) is .Some(ascii) {
+                let (ve, eo) = pfcp_verify_envelope(state, ascii.view_of())
+                if ve != ERROR_SUCCESS { return fail_bool(ve) }
+                if eo is .Some(env) { kind = env.protection_type }
+            }
+        }
+        .Err(e) => {
+            if e.code != ERROR_INSUFFICIENT_BUFFER {
+                return fail_bool(e.code)
+            }
+        }
+    }
+    let _ = guest_write_u32(protection_type, kind)
+    WIN32_TRUE
+}
+
+pub fn cred_protect_a(
+    mut state: Advapi32BState,
+    as_self: i32,
+    credentials: u64,
+    cch_credentials: u32,
+    out: u64,
+    max_chars: u64,
+    protection_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_protect_inner(mut state, as_self, credentials, cch_credentials, out, max_chars, protection_type, false)
+}
+
+pub fn cred_protect_w(
+    mut state: Advapi32BState,
+    as_self: i32,
+    credentials: u64,
+    cch_credentials: u32,
+    out: u64,
+    max_chars: u64,
+    protection_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_protect_inner(mut state, as_self, credentials, cch_credentials, out, max_chars, protection_type, true)
+}
+
+pub fn cred_unprotect_a(
+    mut state: Advapi32BState,
+    as_self: i32,
+    protected: u64,
+    cch_credentials: u32,
+    out: u64,
+    max_chars: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_unprotect_inner(mut state, as_self, protected, cch_credentials, out, max_chars, false)
+}
+
+pub fn cred_unprotect_w(
+    mut state: Advapi32BState,
+    as_self: i32,
+    protected: u64,
+    cch_credentials: u32,
+    out: u64,
+    max_chars: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_unprotect_inner(mut state, as_self, protected, cch_credentials, out, max_chars, true)
+}
+
+pub fn cred_is_protected_a(
+    state: Advapi32BState,
+    protected: u64,
+    protection_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_is_protected_inner(state, protected, protection_type, false)
+}
+
+pub fn cred_is_protected_w(
+    state: Advapi32BState,
+    protected: u64,
+    protection_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_is_protected_inner(state, protected, protection_type, true)
+}

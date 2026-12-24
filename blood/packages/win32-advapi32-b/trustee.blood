@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/trustee.rs.
+// Adapted from Wine 12.0-rc2 dlls/advapi32/{security.c,tests/security.c},
+// include/{accctrl.h,aclapi.h}. Copyright 1999, 2000 Juergen Schmied,
+// 2003 CodeWeavers Inc. (Ulrich Czekalla), 2006 Robert Reif,
+// 2002 Alexandre Julliard, 2004 Mike McCormack, 2011 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-memory trustee builders, explicit access list extraction, security
+/// descriptor part lookup, and object ACE parsing (20 `advapi32.dll` exports).
+namespace win32_advapi32_b
+
+pub struct ObjectAce {
+    pub mask: u32
+    pub flags: u32
+    pub object_guid: Vec<u8>
+    pub inherited_guid: Vec<u8>
+    pub sid: Vec<u8>
+    pub sid_offset: u64
+}
+
+pub fn parse_object_ace(ace: ParsedAce) -> ObjectAce fails { HostWin32Error } {
+    let t = ace.ace_type
+    if t != ACCESS_ALLOWED_OBJECT_ACE_TYPE
+        && t != ACCESS_DENIED_OBJECT_ACE_TYPE
+        && t != SYSTEM_AUDIT_OBJECT_ACE_TYPE
+        && t != SYSTEM_ALARM_OBJECT_ACE_TYPE
+    {
+        fail HostWin32Error { code: ERROR_INVALID_ACL }
+    }
+    let .Some(data) = ace.raw_body else { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    if data.len() < 8u64 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let mask = rd32(data.view_of(), 0u64)
+    let flags = rd32(data.view_of(), 4u64)
+    if (flags & bnot32(3u32)) != 0u32 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let pos: u64 = 8u64
+    let object_guid: Vec<u8> = Vec.with_capacity(16u64)
+    if (flags & 1u32) != 0u32 {
+        if pos + 16u64 > data.len() { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        for i in 0..16u64 { object_guid.push(data[pos + i]) }
+        pos += 16u64
+    } else {
+        push_zeros(mut object_guid, 16u64)
+    }
+    let inherited_guid: Vec<u8> = Vec.with_capacity(16u64)
+    if (flags & 2u32) != 0u32 {
+        if pos + 16u64 > data.len() { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        for i in 0..16u64 { inherited_guid.push(data[pos + i]) }
+        pos += 16u64
+    } else {
+        push_zeros(mut inherited_guid, 16u64)
+    }
+    if pos + 8u64 > data.len() { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let rev = data[pos]
+    let cnt = data[pos + 1u64]
+    if rev != 1u8 || cnt > 15u8 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let slen = 8u64 + (4u64 * cnt.to_u64())
+    if pos + slen > data.len() { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let sid: Vec<u8> = Vec.with_capacity(slen)
+    for i in 0..slen { sid.push(data[pos + i]) }
+    ObjectAce { mask, flags, object_guid, inherited_guid, sid, sid_offset: pos }
+}
+
+priv fn write_trustee(out: u64, form: u32, kind: u32, value: u64) needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return }
+    let _ = guest_write_u64(out, 0u64)
+    let _ = guest_write_u32(out + 8u64, 0u32)
+    let _ = guest_write_u32(out + 12u64, form)
+    let _ = guest_write_u32(out + 16u64, kind)
+    let _ = guest_write_u32(out + 20u64, 0u32)
+    let _ = guest_write_u64(out + 24u64, value)
+}
+
+pub fn build_trustee_with_name_a(out: u64, name: u64) needs { port_guest_mem.GuestMemSys } {
+    write_trustee(out, TRUSTEE_IS_NAME, TRUSTEE_IS_UNKNOWN, name)
+}
+
+pub fn build_trustee_with_name_w(out: u64, name: u64) needs { port_guest_mem.GuestMemSys } {
+    write_trustee(out, TRUSTEE_IS_NAME, TRUSTEE_IS_UNKNOWN, name)
+}
+
+pub fn build_trustee_with_sid_a(out: u64, sid: u64) needs { port_guest_mem.GuestMemSys } {
+    write_trustee(out, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, sid)
+}
+
+pub fn build_trustee_with_sid_w(out: u64, sid: u64) needs { port_guest_mem.GuestMemSys } {
+    write_trustee(out, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, sid)
+}
+
+priv fn objects_present_bits(object: u64, inherited: u64) -> u32 {
+    let b: u32 = 0u32
+    if object != 0u64 { b |= 1u32 }
+    if inherited != 0u64 { b |= 2u32 }
+    b
+}
+
+pub fn build_trustee_with_objects_and_name(
+    out: u64,
+    objects: u64,
+    object_type: u32,
+    object: u64,
+    inherited: u64,
+    name: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || objects == 0u64 { return }
+    let _ = guest_write_u32(objects, objects_present_bits(object, inherited))
+    let _ = guest_write_u32(objects + 4u64, object_type)
+    let _ = guest_write_u64(objects + 8u64, object)
+    let _ = guest_write_u64(objects + 16u64, inherited)
+    let _ = guest_write_u64(objects + 24u64, name)
+    write_trustee(out, TRUSTEE_IS_OBJECTS_AND_NAME, TRUSTEE_IS_UNKNOWN, objects)
+}
+
+pub fn build_trustee_with_objects_and_sid(
+    out: u64,
+    objects: u64,
+    object: u64,
+    inherited: u64,
+    sid: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if out == 0u64 || objects == 0u64 { return }
+    let _ = guest_write_u32(objects, objects_present_bits(object, inherited))
+    if object != 0u64 {
+        if guest_read_vec(object, 16u64) is .Some(g) {
+            let _ = guest_write_slice(objects + 4u64, g.view_of())
+        }
+    } else {
+        let _ = guest_write_zero(objects + 4u64, 16u64)
+    }
+    if inherited != 0u64 {
+        if guest_read_vec(inherited, 16u64) is .Some(g) {
+            let _ = guest_write_slice(objects + 20u64, g.view_of())
+        }
+    } else {
+        let _ = guest_write_zero(objects + 20u64, 16u64)
+    }
+    let _ = guest_write_u32(objects + 36u64, 0u32)
+    let _ = guest_write_u64(objects + 40u64, sid)
+    write_trustee(out, TRUSTEE_IS_OBJECTS_AND_SID, TRUSTEE_IS_UNKNOWN, objects)
+}
+
+pub fn get_trustee_form(trustee: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if trustee == 0u64 { return TRUSTEE_BAD_FORM }
+    port_guest_mem.GuestMemSys.rd_u32(trustee + 12u64)
+}
+
+pub fn get_trustee_name(trustee: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if trustee == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.rd_u64(trustee + 24u64)
+}
+
+pub fn get_trustee_type(trustee: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if trustee == 0u64 { return TRUSTEE_IS_UNKNOWN }
+    port_guest_mem.GuestMemSys.rd_u32(trustee + 16u64)
+}
+
+pub fn build_explicit_access_with_name_a(
+    out: u64,
+    name: u64,
+    permissions: u32,
+    mode: u32,
+    inheritance: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return }
+    let _ = guest_write_u32(out, permissions)
+    let _ = guest_write_u32(out + 4u64, mode)
+    let _ = guest_write_u32(out + 8u64, inheritance)
+    let _ = guest_write_u32(out + 12u64, 0u32)
+    write_trustee(out + 16u64, TRUSTEE_IS_NAME, TRUSTEE_IS_UNKNOWN, name)
+}
+
+pub fn build_security_descriptor_a(
+    mut state: Advapi32BState,
+    owner: u64,
+    group: u64,
+    access_count: u32,
+    access: u64,
+    audit_count: u32,
+    audit: u64,
+    old: u64,
+    size: u64,
+    descriptor: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    build_security_descriptor_inner(mut state, owner, group, access_count, access, audit_count, audit, old, size, descriptor, true)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TrusteeOutput {
+    Sid
+    Ansi
+    Wide
+}
+
+priv fn account_name_for_trustee(
+    state: Advapi32BState,
+    sid: [u8],
+    output: TrusteeOutput,
+) -> (Vec<u8>, u32) fails { HostWin32Error } {
+    let .Some((name, domain, usage)) = known_sid(state, sid) else {
+        fail HostWin32Error { code: ERROR_NONE_MAPPED }
+    }
+    let text: str = if domain.is_empty() {
+        name.clone()
+    } else {
+        let s = domain.clone()
+        s.push("\\")
+        s.push(name)
+        move s
+    }
+    let bytes = encode_text_z(text, output == .Wide)
+    let kind: u32 = if usage >= 1u32 && usage <= 7u32 {
+        usage
+    } else if usage == 9u32 {
+        8u32
+    } else {
+        TRUSTEE_IS_UNKNOWN
+    }
+    (move bytes, kind)
+}
+
+priv fn alloc_named_trustee(
+    mut state: Advapi32BState,
+    sid: [u8],
+    output: TrusteeOutput,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if sid.len() == 0u64 { return 0u64 }
+    let (name_bytes, kind) = account_name_for_trustee(state, sid, output)?
+    let .Ok(size) = (try port_bytes.checked_add_u64(32u64, name_bytes.len())) else {
+        fail HostWin32Error { code: ERROR_OUTOFMEMORY }
+    }
+    let ptr = alloc_local_zeroed(mut state, size)
+    if ptr == 0u64 { fail HostWin32Error { code: ERROR_OUTOFMEMORY } }
+    let val_ptr = ptr + 32u64
+    let _ = guest_write_slice(val_ptr, name_bytes.view_of())
+    write_trustee(ptr, TRUSTEE_IS_NAME, kind, val_ptr)
+    ptr
+}
+
+priv struct PendingExplicit {
+    present: bool
+    permissions: u32
+    mode: u32
+    inheritance: u32
+    form: u32
+    kind: u32
+    has_obj: bool
+    obj_flags: u32
+    obj_guid: Vec<u8>
+    inh_guid: Vec<u8>
+    payload: Vec<u8>
+}
+
+priv fn prepare_explicit_entry(
+    state: Advapi32BState,
+    ace: ParsedAce,
+    revision: u8,
+    output: TrusteeOutput,
+) -> PendingExplicit fails { HostWin32Error } {
+    let empty = PendingExplicit {
+        present: false
+        permissions: 0u32
+        mode: 0u32
+        inheritance: 0u32
+        form: 0u32
+        kind: 0u32
+        has_obj: false
+        obj_flags: 0u32
+        obj_guid: Vec.new()
+        inh_guid: Vec.new()
+        payload: Vec.new()
+    }
+    let at = ace.ace_type
+    let is_obj = at == ACCESS_ALLOWED_OBJECT_ACE_TYPE
+        || at == ACCESS_DENIED_OBJECT_ACE_TYPE
+        || at == SYSTEM_AUDIT_OBJECT_ACE_TYPE
+    let oa_opt: Option<ObjectAce> = if is_obj {
+        if revision != ACL_REVISION_DS { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        .Some(parse_object_ace(ace)?)
+    } else {
+        .None
+    }
+    let inh = ace.ace_flags
+    let mode: u32 = if at == ACCESS_ALLOWED_ACE_TYPE || at == ACCESS_ALLOWED_OBJECT_ACE_TYPE {
+        GRANT_ACCESS
+    } else if at == ACCESS_DENIED_ACE_TYPE || at == ACCESS_DENIED_OBJECT_ACE_TYPE {
+        DENY_ACCESS
+    } else if at == SYSTEM_AUDIT_ACE_TYPE || at == SYSTEM_AUDIT_OBJECT_ACE_TYPE {
+        let a: u32 = NOT_USED_ACCESS
+        if (inh & SUCCESSFUL_ACCESS_ACE_FLAG) != 0u8 { a |= SET_AUDIT_SUCCESS }
+        if (inh & FAILED_ACCESS_ACE_FLAG) != 0u8 { a |= SET_AUDIT_FAILURE }
+        inh &= bnot8(SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG)
+        a
+    } else {
+        NOT_USED_ACCESS
+    }
+    if mode == NOT_USED_ACCESS {
+        if output == .Sid { return empty }
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    let perms: u32 = ace.mask
+    let sid_vec: Vec<u8> = clone_bytes(ace.sid.view_of())
+    let has_obj: bool = false
+    let obj_flags: u32 = 0u32
+    let obj_guid: Vec<u8> = Vec.new()
+    let inh_guid: Vec<u8> = Vec.new()
+    if oa_opt is .Some(oa) {
+        if output != .Sid { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+        perms = oa.mask
+        sid_vec = move oa.sid
+        has_obj = true
+        obj_flags = oa.flags
+        obj_guid = move oa.object_guid
+        inh_guid = move oa.inherited_guid
+    }
+    if output == .Sid {
+        let form = if has_obj { TRUSTEE_IS_OBJECTS_AND_SID } else { TRUSTEE_IS_SID }
+        return PendingExplicit {
+            present: true
+            permissions: perms
+            mode
+            inheritance: inh.to_u32()
+            form
+            kind: TRUSTEE_IS_UNKNOWN
+            has_obj
+            obj_flags
+            obj_guid
+            inh_guid
+            payload: move sid_vec
+        }
+    }
+    let (nbytes, kind) = account_name_for_trustee(state, sid_vec.view_of(), output)?
+    PendingExplicit {
+        present: true
+        permissions: perms
+        mode
+        inheritance: inh.to_u32()
+        form: TRUSTEE_IS_NAME
+        kind
+        has_obj: false
+        obj_flags: 0u32
+        obj_guid: Vec.new()
+        inh_guid: Vec.new()
+        payload: move nbytes
+    }
+}
+
+priv fn build_explicit_list(
+    mut state: Advapi32BState,
+    acl: [u8],
+    output: TrusteeOutput,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if acl.len() == 0u64 { return (0u32, 0u64) }
+    if acl.len() < 8u64 || rd16(acl, 2u64).to_u64() != acl.len() {
+        fail HostWin32Error { code: ERROR_INVALID_ACL }
+    }
+    let (rev, aces) = match (try parse_acl_slice(acl)) {
+        .Ok(p) => move p
+        .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    }
+    if aces.is_empty() { return (0u32, 0u64) }
+    let pending: Vec<PendingExplicit> = Vec.with_capacity(aces.len())
+    let objects: u64 = 0u64
+    let .Ok(size_init) = (try port_bytes.checked_mul_u64(aces.len(), 48u64)) else {
+        fail HostWin32Error { code: ERROR_OUTOFMEMORY }
+    }
+    let size = size_init
+    for i in 0..aces.len() {
+        let row = prepare_explicit_entry(state, aces[i], rev, output)?
+        if row.present {
+            if row.has_obj {
+                let .Ok(s1) = (try port_bytes.checked_add_u64(size, 48u64)) else {
+                    fail HostWin32Error { code: ERROR_OUTOFMEMORY }
+                }
+                size = s1
+                objects += 1u64
+            }
+            let .Ok(s2) = (try port_bytes.checked_add_u64(size, row.payload.len())) else {
+                fail HostWin32Error { code: ERROR_OUTOFMEMORY }
+            }
+            size = s2
+        }
+        pending.push(move row)
+    }
+    let block = alloc_local_zeroed(mut state, size)
+    if block == 0u64 { fail HostWin32Error { code: ERROR_OUTOFMEMORY } }
+    let nested = block + (aces.len() * 48u64)
+    let payload = nested + (objects * 48u64)
+    for i in 0..pending.len() {
+        if !pending[i].present { continue }
+        let plen = pending[i].payload.len()
+        if plen > 0u64 {
+            let _ = guest_write_slice(payload, pending[i].payload.view_of())
+        }
+        let val_ptr = if pending[i].has_obj {
+            let _ = guest_write_u32(nested, pending[i].obj_flags)
+            let _ = guest_write_slice(nested + 4u64, pending[i].obj_guid.view_of())
+            let _ = guest_write_slice(nested + 20u64, pending[i].inh_guid.view_of())
+            let _ = guest_write_u32(nested + 36u64, 0u32)
+            let _ = guest_write_u64(nested + 40u64, payload)
+            let v = nested
+            nested += 48u64
+            v
+        } else {
+            payload
+        }
+        let ent = block + (i * 48u64)
+        let _ = guest_write_u32(ent, pending[i].permissions)
+        let _ = guest_write_u32(ent + 4u64, pending[i].mode)
+        let _ = guest_write_u32(ent + 8u64, pending[i].inheritance)
+        let _ = guest_write_u32(ent + 12u64, 0u32)
+        write_trustee(ent + 16u64, pending[i].form, pending[i].kind, val_ptr)
+        payload += plen
+    }
+    (aces.len().to_u32(), block)
+}
+
+pub fn get_explicit_entries_from_acl(
+    mut state: Advapi32BState,
+    acl: u64,
+    count: u64,
+    list: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let ranges: Vec<(u64, u64)> = [(count, 4u64), (list, 8u64)]
+    if acl == 0u64 || count == 0u64 || list == 0u64 || !valid_outputs(ranges.view_of()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(len) = acl_size(acl) else { return ERROR_INVALID_ACL }
+    if len < 8u64 { return ERROR_INVALID_ACL }
+    let .Some(snap) = guest_read_vec(acl, len) else { return ERROR_INVALID_ACL }
+    match (try build_explicit_list(mut state, snap.view_of(), .Sid)) {
+        .Ok((n, ptr)) => {
+            let _ = guest_write_u32(count, n)
+            let _ = guest_write_u64(list, ptr)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e.code
+    }
+}
+
+priv fn lookup_sd_parts_inner(
+    mut state: Advapi32BState,
+    owner: u64,
+    group: u64,
+    access_count: u64,
+    access_list: u64,
+    audit_count: u64,
+    audit_list: u64,
+    sd: u64,
+    output: TrusteeOutput,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let ranges: Vec<(u64, u64)> = [
+        (owner, 8u64),
+        (group, 8u64),
+        (access_count, 4u64),
+        (access_list, 8u64),
+        (audit_count, 4u64),
+        (audit_list, 8u64),
+    ]
+    if sd == 0u64
+        || (access_count == 0u64) != (access_list == 0u64)
+        || (audit_count == 0u64) != (audit_list == 0u64)
+        || !valid_outputs(ranges.view_of())
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(parts) = sd_read_parts(sd) else { return ERROR_INVALID_SECURITY_DESCR }
+    if (parts.control & SE_SELF_RELATIVE) == 0u16 { return ERROR_INVALID_SECURITY_DESCR }
+    let owner_ptr: u64 = 0u64
+    let group_ptr: u64 = 0u64
+    let acc_cnt: u32 = 0u32
+    let acc_ptr: u64 = 0u64
+    let aud_cnt: u32 = 0u32
+    let aud_ptr: u64 = 0u64
+    if owner != 0u64 {
+        match (try alloc_named_trustee(mut state, parts.owner.view_of(), output)) {
+            .Ok(p) => { owner_ptr = p }
+            .Err(e) => { return e.code }
+        }
+    }
+    if group != 0u64 {
+        match (try alloc_named_trustee(mut state, parts.group.view_of(), output)) {
+            .Ok(p) => { group_ptr = p }
+            .Err(e) => {
+                let _ = free_local(mut state, owner_ptr)
+                return e.code
+            }
+        }
+    }
+    if access_list != 0u64 {
+        match (try build_explicit_list(mut state, parts.dacl.view_of(), output)) {
+            .Ok((c, p)) => {
+                acc_cnt = c
+                acc_ptr = p
+            }
+            .Err(e) => {
+                let _ = free_local(mut state, owner_ptr)
+                let _ = free_local(mut state, group_ptr)
+                return e.code
+            }
+        }
+    }
+    if audit_list != 0u64 {
+        match (try build_explicit_list(mut state, parts.sacl.view_of(), output)) {
+            .Ok((c, p)) => {
+                aud_cnt = c
+                aud_ptr = p
+            }
+            .Err(e) => {
+                let _ = free_local(mut state, owner_ptr)
+                let _ = free_local(mut state, group_ptr)
+                let _ = free_local(mut state, acc_ptr)
+                return e.code
+            }
+        }
+    }
+    if owner != 0u64 { let _ = guest_write_u64(owner, owner_ptr) }
+    if group != 0u64 { let _ = guest_write_u64(group, group_ptr) }
+    if access_list != 0u64 {
+        let _ = guest_write_u32(access_count, acc_cnt)
+        let _ = guest_write_u64(access_list, acc_ptr)
+    }
+    if audit_list != 0u64 {
+        let _ = guest_write_u32(audit_count, aud_cnt)
+        let _ = guest_write_u64(audit_list, aud_ptr)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn lookup_security_descriptor_parts_a(
+    mut state: Advapi32BState,
+    owner: u64,
+    group: u64,
+    access_count: u64,
+    access_list: u64,
+    audit_count: u64,
+    audit_list: u64,
+    sd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    lookup_sd_parts_inner(mut state, owner, group, access_count, access_list, audit_count, audit_list, sd, .Ansi)
+}
+
+pub fn lookup_security_descriptor_parts_w(
+    mut state: Advapi32BState,
+    owner: u64,
+    group: u64,
+    access_count: u64,
+    access_list: u64,
+    audit_count: u64,
+    audit_list: u64,
+    sd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    lookup_sd_parts_inner(mut state, owner, group, access_count, access_list, audit_count, audit_list, sd, .Wide)
+}

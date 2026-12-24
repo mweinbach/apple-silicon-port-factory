@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost/audit_catalog.rs (re-exported
+// on advapi32.dll via crates/win32-rt/src/advapi32/audit_policy.rs).
+// Category and subcategory GUIDs and Win64 prototypes follow Windows SDK
+// ntsecapi.h and Microsoft Learn documentation.
+// Copyright Port Factory contributors. See LICENSE-LGPL-2.1.
+
+/// Read-only Windows security audit category (9) and subcategory (59) metadata
+/// catalog and the 5 `Audit*` catalog/free exports re-exported on `advapi32.dll`.
+namespace win32_advapi32_b
+
+pub const AUDIT_CATEGORY_COUNT: u64 = 9u64
+pub const AUDIT_SUBCATEGORY_COUNT: u64 = 59u64
+
+priv fn make_audit_guid(d1: u32, d2: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    push_u32_le(mut out, d1)
+    push_u16_le(mut out, d2)
+    push_u16_le(mut out, 0x11D9u16)
+    out.push(0xBEu8)
+    out.push(0xD3u8)
+    out.push(0x50u8)
+    out.push(0x50u8)
+    out.push(0x54u8)
+    out.push(0x50u8)
+    out.push(0x30u8)
+    out.push(0x30u8)
+    out
+}
+
+priv fn audit_category_at(idx: u64) -> Option<(u32, str)> {
+    match idx {
+        0u64 => .Some((0x6997_9848u32, "System"))
+        1u64 => .Some((0x6997_9849u32, "Logon/Logoff"))
+        2u64 => .Some((0x6997_984Au32, "Object Access"))
+        3u64 => .Some((0x6997_984Bu32, "Privilege Use"))
+        4u64 => .Some((0x6997_984Cu32, "Detailed Tracking"))
+        5u64 => .Some((0x6997_984Du32, "Policy Change"))
+        6u64 => .Some((0x6997_984Eu32, "Account Management"))
+        7u64 => .Some((0x6997_984Fu32, "DS Access"))
+        8u64 => .Some((0x6997_9850u32, "Account Logon"))
+        _ => .None
+    }
+}
+
+priv fn audit_subcategory_at(idx: u64) -> Option<(u32, u64, str)> {
+    match idx {
+        // 0: System
+        0u64 => .Some((0x0CCE_9210u32, 0u64, "Security State Change"))
+        1u64 => .Some((0x0CCE_9211u32, 0u64, "Security System Extension"))
+        2u64 => .Some((0x0CCE_9212u32, 0u64, "System Integrity"))
+        3u64 => .Some((0x0CCE_9213u32, 0u64, "IPsec Driver"))
+        4u64 => .Some((0x0CCE_9214u32, 0u64, "Other System Events"))
+        // 1: Logon/Logoff
+        5u64 => .Some((0x0CCE_9215u32, 1u64, "Logon"))
+        6u64 => .Some((0x0CCE_9216u32, 1u64, "Logoff"))
+        7u64 => .Some((0x0CCE_9217u32, 1u64, "Account Lockout"))
+        8u64 => .Some((0x0CCE_9218u32, 1u64, "IPsec Main Mode"))
+        9u64 => .Some((0x0CCE_9219u32, 1u64, "IPsec Quick Mode"))
+        10u64 => .Some((0x0CCE_921Au32, 1u64, "IPsec Extended Mode"))
+        11u64 => .Some((0x0CCE_921Bu32, 1u64, "Special Logon"))
+        12u64 => .Some((0x0CCE_921Cu32, 1u64, "Other Logon/Logoff Events"))
+        13u64 => .Some((0x0CCE_9243u32, 1u64, "Network Policy Server"))
+        14u64 => .Some((0x0CCE_9247u32, 1u64, "User / Device Claims"))
+        15u64 => .Some((0x0CCE_9249u32, 1u64, "Group Membership"))
+        // 2: Object Access
+        16u64 => .Some((0x0CCE_921Du32, 2u64, "File System"))
+        17u64 => .Some((0x0CCE_921Eu32, 2u64, "Registry"))
+        18u64 => .Some((0x0CCE_921Fu32, 2u64, "Kernel Object"))
+        19u64 => .Some((0x0CCE_9220u32, 2u64, "SAM"))
+        20u64 => .Some((0x0CCE_9221u32, 2u64, "Certification Services"))
+        21u64 => .Some((0x0CCE_9222u32, 2u64, "Application Generated"))
+        22u64 => .Some((0x0CCE_9223u32, 2u64, "Handle Manipulation"))
+        23u64 => .Some((0x0CCE_9224u32, 2u64, "File Share"))
+        24u64 => .Some((0x0CCE_9225u32, 2u64, "Filtering Platform Packet Drop"))
+        25u64 => .Some((0x0CCE_9226u32, 2u64, "Filtering Platform Connection"))
+        26u64 => .Some((0x0CCE_9227u32, 2u64, "Other Object Access Events"))
+        27u64 => .Some((0x0CCE_9244u32, 2u64, "Detailed File Share"))
+        28u64 => .Some((0x0CCE_9245u32, 2u64, "Removable Storage"))
+        29u64 => .Some((0x0CCE_9246u32, 2u64, "Central Policy Staging"))
+        // 3: Privilege Use
+        30u64 => .Some((0x0CCE_9228u32, 3u64, "Sensitive Privilege Use"))
+        31u64 => .Some((0x0CCE_9229u32, 3u64, "Non Sensitive Privilege Use"))
+        32u64 => .Some((0x0CCE_922Au32, 3u64, "Other Privilege Use Events"))
+        // 4: Detailed Tracking
+        33u64 => .Some((0x0CCE_922Bu32, 4u64, "Process Creation"))
+        34u64 => .Some((0x0CCE_922Cu32, 4u64, "Process Termination"))
+        35u64 => .Some((0x0CCE_922Du32, 4u64, "DPAPI Activity"))
+        36u64 => .Some((0x0CCE_922Eu32, 4u64, "RPC Events"))
+        37u64 => .Some((0x0CCE_9248u32, 4u64, "Plug and Play Events"))
+        38u64 => .Some((0x0CCE_924Au32, 4u64, "Token Right Adjusted Events"))
+        // 5: Policy Change
+        39u64 => .Some((0x0CCE_922Fu32, 5u64, "Audit Policy Change"))
+        40u64 => .Some((0x0CCE_9230u32, 5u64, "Authentication Policy Change"))
+        41u64 => .Some((0x0CCE_9231u32, 5u64, "Authorization Policy Change"))
+        42u64 => .Some((0x0CCE_9232u32, 5u64, "MPSSVC Rule-Level Policy Change"))
+        43u64 => .Some((0x0CCE_9233u32, 5u64, "Filtering Platform Policy Change"))
+        44u64 => .Some((0x0CCE_9234u32, 5u64, "Other Policy Change Events"))
+        // 6: Account Management
+        45u64 => .Some((0x0CCE_9235u32, 6u64, "User Account Management"))
+        46u64 => .Some((0x0CCE_9236u32, 6u64, "Computer Account Management"))
+        47u64 => .Some((0x0CCE_9237u32, 6u64, "Security Group Management"))
+        48u64 => .Some((0x0CCE_9238u32, 6u64, "Distribution Group Management"))
+        49u64 => .Some((0x0CCE_9239u32, 6u64, "Application Group Management"))
+        50u64 => .Some((0x0CCE_923Au32, 6u64, "Other Account Management Events"))
+        // 7: DS Access
+        51u64 => .Some((0x0CCE_923Bu32, 7u64, "Directory Service Access"))
+        52u64 => .Some((0x0CCE_923Cu32, 7u64, "Directory Service Changes"))
+        53u64 => .Some((0x0CCE_923Du32, 7u64, "Directory Service Replication"))
+        54u64 => .Some((0x0CCE_923Eu32, 7u64, "Detailed Directory Service Replication"))
+        // 8: Account Logon
+        55u64 => .Some((0x0CCE_923Fu32, 8u64, "Credential Validation"))
+        56u64 => .Some((0x0CCE_9240u32, 8u64, "Kerberos Service Ticket Operations"))
+        57u64 => .Some((0x0CCE_9241u32, 8u64, "Other Account Logon Events"))
+        58u64 => .Some((0x0CCE_9242u32, 8u64, "Kerberos Authentication Service"))
+        _ => .None
+    }
+}
+
+pub fn audit_read_guid(
+    ptr: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if ptr == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let .Some(g) = guest_read_vec(ptr, 16u64) else {
+        fail HostWin32Error { code: ERROR_NOACCESS }
+    }
+    g
+}
+
+pub fn audit_category_guid_from_id(id: u32) -> Option<Vec<u8>> {
+    let .Some((d1, _)) = audit_category_at(id.to_u64()) else { return .None }
+    .Some(make_audit_guid(d1, 0x797Au16))
+}
+
+pub fn audit_category_id_from_guid(g: [u8]) -> Option<u32> {
+    if g.len() != 16u64 { return .None }
+    for i in 0..AUDIT_CATEGORY_COUNT {
+        if audit_category_at(i) is .Some((d1, _)) {
+            let cg = make_audit_guid(d1, 0x797Au16)
+            if bytes_eq(cg.view_of(), g) { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+pub fn audit_category_guid_for_subcategory(sub_g: [u8]) -> Option<Vec<u8>> {
+    if sub_g.len() != 16u64 { return .None }
+    for i in 0..AUDIT_SUBCATEGORY_COUNT {
+        if audit_subcategory_at(i) is .Some((d1, cat_idx, _)) {
+            let sg = make_audit_guid(d1, 0x69AEu16)
+            if bytes_eq(sg.view_of(), sub_g) {
+                return audit_category_guid_from_id(cat_idx.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+pub fn audit_category_name(g: [u8]) -> Option<str> {
+    let .Some(id) = audit_category_id_from_guid(g) else { return .None }
+    let .Some((_, name)) = audit_category_at(id.to_u64()) else { return .None }
+    .Some(name)
+}
+
+pub fn audit_subcategory_name(g: [u8]) -> Option<str> {
+    if g.len() != 16u64 { return .None }
+    for i in 0..AUDIT_SUBCATEGORY_COUNT {
+        if audit_subcategory_at(i) is .Some((d1, _, name)) {
+            let sg = make_audit_guid(d1, 0x69AEu16)
+            if bytes_eq(sg.view_of(), g) { return .Some(name) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 5 exported `advapi32.dll` catalog / free entry points
+// ---------------------------------------------------------------------------
+
+pub fn audit_free(
+    mut state: Advapi32BState,
+    buffer: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if buffer == 0u64 { return }
+    if state.audit_buffers.remove(buffer) {
+        let _ = free_raw_heap(mut state, buffer)
+    }
+}
+
+pub fn audit_enumerate_categories(
+    mut state: Advapi32BState,
+    categories: u64,
+    count_returned: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if categories == 0u64
+        || count_returned == 0u64
+        || !guest_accessible(categories, 8u64, true)
+        || !guest_accessible(count_returned, 4u64, true)
+    {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    let buf: Vec<u8> = Vec.with_capacity(AUDIT_CATEGORY_COUNT * 16u64)
+    for i in 0..AUDIT_CATEGORY_COUNT {
+        if audit_category_at(i) is .Some((d1, _)) {
+            let g = make_audit_guid(d1, 0x797Au16)
+            extend_bytes(mut buf, g.view_of())
+        }
+    }
+    let ptr = alloc_audit_bytes(mut state, buf.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(categories, ptr)
+    let _ = guest_write_u32(count_returned, AUDIT_CATEGORY_COUNT.to_u32())
+    1u8
+}
+
+pub fn audit_enumerate_sub_categories(
+    mut state: Advapi32BState,
+    category_guid: u64,
+    retrieve_all: u8,
+    subcategories: u64,
+    count_returned: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if subcategories == 0u64
+        || count_returned == 0u64
+        || !guest_accessible(subcategories, 8u64, true)
+        || !guest_accessible(count_returned, 4u64, true)
+    {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    let filter_idx: Option<u64> = .None
+    if retrieve_all == 0u8 {
+        let g: Vec<u8> = match (try audit_read_guid(category_guid)) {
+            .Ok(v) => move v
+            .Err(e) => { return fail_u8(e.code) }
+        }
+        let .Some(id) = audit_category_id_from_guid(g.view_of()) else {
+            return fail_u8(ERROR_INVALID_PARAMETER)
+        }
+        filter_idx = .Some(id.to_u64())
+    }
+    let buf: Vec<u8> = Vec.new()
+    let count: u32 = 0u32
+    for i in 0..AUDIT_SUBCATEGORY_COUNT {
+        if audit_subcategory_at(i) is .Some((d1, cat_idx, _)) {
+            let take = if filter_idx is .Some(fi) { fi == cat_idx } else { true }
+            if take {
+                let g = make_audit_guid(d1, 0x69AEu16)
+                extend_bytes(mut buf, g.view_of())
+                count += 1u32
+            }
+        }
+    }
+    let ptr = alloc_audit_bytes(mut state, buf.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(subcategories, ptr)
+    let _ = guest_write_u32(count_returned, count)
+    1u8
+}
+
+priv fn audit_lookup_name_w(
+    mut state: Advapi32BState,
+    target_guid: u64,
+    out_name: u64,
+    is_sub: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if out_name == 0u64 || !guest_accessible(out_name, 8u64, true) {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    let g: Vec<u8> = match (try audit_read_guid(target_guid)) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    let found = if is_sub {
+        audit_subcategory_name(g.view_of())
+    } else {
+        audit_category_name(g.view_of())
+    }
+    let .Some(name) = found else { return fail_u8(ERROR_FILE_NOT_FOUND) }
+    let bytes = win32_rt_base.utf8_to_utf16le_z(name)
+    let ptr = alloc_audit_bytes(mut state, bytes.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out_name, ptr)
+    1u8
+}
+
+pub fn audit_lookup_category_name_w(
+    mut state: Advapi32BState,
+    category_guid: u64,
+    category_name_out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_lookup_name_w(mut state, category_guid, category_name_out, false)
+}
+
+pub fn audit_lookup_sub_category_name_w(
+    mut state: Advapi32BState,
+    subcategory_guid: u64,
+    subcategory_name_out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_lookup_name_w(mut state, subcategory_guid, subcategory_name_out, true)
+}

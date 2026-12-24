@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/sddl.rs.
+// Adapted from Wine 12.0-rc2 dlls/sechost/security.c and
+// dlls/advapi32/{security.c,tests/security.c}, include/{sddl,winnt}.h.
+// Copyright 2003 CodeWeavers Inc. (Ulrich Czekalla), 1999, 2000 Juergen
+// Schmied, 2006 Robert Reif and Wine contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Security Descriptor Definition Language (SDDL) parser and formatter.
+/// Exports the 4 `advapi32.dll` `Convert*SecurityDescriptor*` functions, plus
+/// 4 `sechost.dll`-only `*Domain*` `pub fn` helpers (not registered on `advapi32.dll`).
+namespace win32_advapi32_b
+
+priv const SDDL_OBJECT_OFFSET: u8 = 5u8
+priv const SDDL_LABEL_TYPE: u8 = 17u8
+
+priv fn sddl_type_code(tok: str) -> Option<u8> {
+    match tok {
+        "A" => .Some(0u8)
+        "D" => .Some(1u8)
+        "AU" => .Some(2u8)
+        "AL" => .Some(3u8)
+        "OA" => .Some(5u8)
+        "OD" => .Some(6u8)
+        "OU" => .Some(7u8)
+        "OL" => .Some(8u8)
+        "ML" => .Some(SDDL_LABEL_TYPE)
+        "SP" => .Some(19u8)
+        "TL" => .Some(20u8)
+        _ => .None
+    }
+}
+
+priv fn sddl_type_name(kind: u8) -> Option<str> {
+    match kind {
+        0u8 => .Some("A")
+        1u8 => .Some("D")
+        2u8 => .Some("AU")
+        3u8 => .Some("AL")
+        5u8 => .Some("OA")
+        6u8 => .Some("OD")
+        7u8 => .Some("OU")
+        8u8 => .Some("OL")
+        17u8 => .Some("ML")
+        19u8 => .Some("SP")
+        20u8 => .Some("TL")
+        _ => .None
+    }
+}
+
+priv fn sddl_flag_prefix(s: str) -> Option<u8> {
+    if s.len() < 2u64 { return .None }
+    match str_slice(s, 0u64, 2u64) {
+        "OI" => .Some(1u8)
+        "CI" => .Some(2u8)
+        "NP" => .Some(4u8)
+        "IO" => .Some(8u8)
+        "ID" => .Some(16u8)
+        "SA" => .Some(64u8)
+        "FA" => .Some(128u8)
+        _ => .None
+    }
+}
+
+priv fn sddl_right_prefix(s: str) -> Option<u32> {
+    if s.len() < 2u64 { return .None }
+    match str_slice(s, 0u64, 2u64) {
+        "CC" => .Some(1u32)
+        "DC" => .Some(2u32)
+        "LC" => .Some(4u32)
+        "SW" => .Some(8u32)
+        "RP" => .Some(16u32)
+        "WP" => .Some(32u32)
+        "DT" => .Some(64u32)
+        "LO" => .Some(128u32)
+        "CR" => .Some(256u32)
+        "SD" => .Some(0x10000u32)
+        "RC" => .Some(0x20000u32)
+        "WD" => .Some(0x40000u32)
+        "WO" => .Some(0x80000u32)
+        "GA" => .Some(0x1000_0000u32)
+        "GX" => .Some(0x2000_0000u32)
+        "GW" => .Some(0x4000_0000u32)
+        "GR" => .Some(0x8000_0000u32)
+        "FA" => .Some(0x001F_01FFu32)
+        "FR" => .Some(0x0012_0089u32)
+        "FW" => .Some(0x0012_0116u32)
+        "FX" => .Some(0x0012_00A0u32)
+        "KA" => .Some(0x000F_003Fu32)
+        "KR" => .Some(0x0002_0019u32)
+        "KW" => .Some(0x0002_0006u32)
+        "KX" => .Some(0x0002_0019u32)
+        "NW" => .Some(1u32)
+        "NR" => .Some(2u32)
+        "NX" => .Some(4u32)
+        _ => .None
+    }
+}
+
+priv fn sddl_control_prefix(s: str) -> Option<(u64, u16)> {
+    if s.starts_with("AR") { return .Some((2u64, 0x100u16)) }
+    if s.starts_with("AI") { return .Some((2u64, 0x400u16)) }
+    if s.starts_with("P") { return .Some((1u64, 0x1000u16)) }
+    .None
+}
+
+priv fn sddl_domain_rid(alias: str) -> Option<u32> {
+    match ascii_to_upper(alias) {
+        "LA" => .Some(500u32)
+        "LG" => .Some(501u32)
+        "DA" => .Some(512u32)
+        "DU" => .Some(513u32)
+        "DG" => .Some(514u32)
+        "DC" => .Some(515u32)
+        "DD" => .Some(516u32)
+        "CA" => .Some(517u32)
+        "PA" => .Some(520u32)
+        "CN" => .Some(522u32)
+        "AP" => .Some(525u32)
+        "KA" => .Some(526u32)
+        "RS" => .Some(553u32)
+        _ => .None
+    }
+}
+
+priv fn sddl_root_rid(alias: str) -> Option<u32> {
+    match ascii_to_upper(alias) {
+        "RO" => .Some(498u32)
+        "SA" => .Some(518u32)
+        "EA" => .Some(519u32)
+        "EK" => .Some(527u32)
+        _ => .None
+    }
+}
+
+priv fn sddl_root_alias_for_rid(rid: u32) -> Option<str> {
+    match rid {
+        498u32 => .Some("RO")
+        518u32 => .Some("SA")
+        519u32 => .Some("EA")
+        527u32 => .Some("EK")
+        _ => .None
+    }
+}
+
+priv fn sddl_parse_number(s: str) -> (u32, u64) fails { HostWin32Error } {
+    let radix: u32 = 10u32
+    let prefix: u64 = 0u64
+    if s.starts_with("0x") || s.starts_with("0X") {
+        radix = 16u32
+        prefix = 2u64
+    } else if s.starts_with("0") {
+        radix = 8u32
+    }
+    let n: u64 = 0u64
+    while prefix + n < s.len() {
+        let .Some(d) = hex_nibble(s.byte(prefix + n)) else { break }
+        if d >= radix { break }
+        n += 1u64
+    }
+    if n == 0u64 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let .Some(val) = parse_u32_radix(str_slice(s, prefix, prefix + n), radix) else {
+        fail HostWin32Error { code: ERROR_INVALID_ACL }
+    }
+    (val, prefix + n)
+}
+
+priv fn sddl_parse_rights(input: str) -> u32 fails { HostWin32Error } {
+    let s = input.clone()
+    let val: u32 = 0u32
+    while !s.is_empty() {
+        if is_ascii_digit(s.byte(0u64)) {
+            let (bits, n) = sddl_parse_number(s)?
+            val |= bits
+            s = str_slice(s, n, s.len())
+        } else {
+            let .Some(bits) = sddl_right_prefix(s) else {
+                fail HostWin32Error { code: ERROR_INVALID_ACL }
+            }
+            val |= bits
+            s = str_slice(s, 2u64, s.len())
+        }
+    }
+    val
+}
+
+priv fn sddl_mask_text(mask: u32, is_label: bool) -> str {
+    if !is_label {
+        if mask == 0x001F_01FFu32 { return "FA" }
+        if mask == 0x0012_0089u32 { return "FR" }
+        if mask == 0x0012_0116u32 { return "FW" }
+        if mask == 0x0012_00A0u32 { return "FX" }
+        if mask == 0x000F_003Fu32 { return "KA" }
+        if mask == 0x0002_0019u32 { return "KR" }
+        if mask == 0x0002_0006u32 { return "KW" }
+    }
+    let rest = mask
+    let text: str = ""
+    if is_label {
+        if (rest & 1u32) != 0u32 { text.push("NW")
+            rest &= bnot32(1u32) }
+        if (rest & 2u32) != 0u32 { text.push("NR")
+            rest &= bnot32(2u32) }
+        if (rest & 4u32) != 0u32 { text.push("NX")
+            rest &= bnot32(4u32) }
+    } else {
+        let bits: Vec<(str, u32)> = [
+            ("CC", 1u32), ("DC", 2u32), ("LC", 4u32), ("SW", 8u32),
+            ("RP", 16u32), ("WP", 32u32), ("DT", 64u32), ("LO", 128u32),
+            ("CR", 256u32), ("SD", 0x10000u32), ("RC", 0x20000u32), ("WD", 0x40000u32),
+            ("WO", 0x80000u32), ("GA", 0x1000_0000u32), ("GX", 0x2000_0000u32),
+            ("GW", 0x4000_0000u32), ("GR", 0x8000_0000u32),
+        ]
+        for i in 0..bits.len() {
+            let (name, v) = bits[i]
+            if (rest & v) != 0u32 {
+                text.push(name)
+                rest &= bnot32(v)
+            }
+        }
+    }
+    if rest == 0u32 {
+        text
+    } else {
+        let hx: str = "0x"
+        hx.push(u32_to_hex_lower(mask))
+        hx
+    }
+}
+
+priv struct SddlDomains {
+    domain: Option<Vec<u8>>
+    root: Option<Vec<u8>>
+}
+
+priv fn sddl_sid_bytes(text: str, domains: SddlDomains) -> Vec<u8> fails { HostWin32Error } {
+    let t = trim_spaces(text)
+    if string_sid(t) is .Some(s) { return s }
+    if sddl_domain_rid(t) is .Some(rid) {
+        let .Some(base) = domains.domain else { fail HostWin32Error { code: ERROR_NONE_MAPPED } }
+        let out = clone_bytes(base.view_of())
+        if out[1u64] >= 15u8 { fail HostWin32Error { code: ERROR_INVALID_SID } }
+        out[1u64] += 1u8
+        push_u32_le(mut out, rid)
+        return out
+    }
+    if sddl_root_rid(t) is .Some(rid) {
+        let .Some(base) = domains.root else { fail HostWin32Error { code: ERROR_NONE_MAPPED } }
+        let out = clone_bytes(base.view_of())
+        if out[1u64] >= 15u8 { fail HostWin32Error { code: ERROR_INVALID_SID } }
+        out[1u64] += 1u8
+        push_u32_le(mut out, rid)
+        return out
+    }
+    fail HostWin32Error { code: ERROR_INVALID_SID }
+}
+
+priv fn sddl_sid_text(s: [u8], root: Option<Vec<u8>>) -> str fails { HostWin32Error } {
+    if !is_valid_sid_slice(s) || s[2u64] != 0u8 || s[3u64] != 0u8 {
+        fail HostWin32Error { code: ERROR_INVALID_SID }
+    }
+    if sddl_alias_for_sid(s) is .Some(alias) { return alias }
+    if root is .Some(base) {
+        if s.len() == base.len() + 4u64 {
+            let same: bool = true
+            for i in 2u64..base.len() {
+                if s[i] != base[i] { same = false }
+            }
+            if same {
+                let rid = rd32(s, base.len())
+                if sddl_root_alias_for_rid(rid) is .Some(alias) { return alias }
+            }
+        }
+    }
+    format_sid_text(s)
+}
+
+priv fn sddl_object_guid(text: str) -> Option<Vec<u8>> fails { HostWin32Error } {
+    if text.is_empty() { return .None }
+    let .Some(g) = parse_guid_str(text) else { fail HostWin32Error { code: RPC_S_INVALID_STRING_UUID } }
+    .Some(move g)
+}
+
+priv fn sddl_parse_ace(item: str, domains: SddlDomains) -> ParsedAce fails { HostWin32Error } {
+    let fields = item.split(";")
+    if fields.len() != 6u64 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    let token = trim_start_spaces(fields[0u64])
+    let kind: u8 = match sddl_type_code(token) {
+        .Some(k) => k
+        .None => {
+            if token == "XA" || token == "XD" || token == "XU" || token == "ZA" || token == "RA" || token == "FL" {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+            fail HostWin32Error { code: ERROR_INVALID_ACL }
+        }
+    }
+    let flags: u8 = 0u8
+    let bits = trim_start_spaces(fields[1u64])
+    while !bits.is_empty() {
+        let .Some(f) = sddl_flag_prefix(bits) else { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        flags |= f
+        bits = str_slice(bits, 2u64, bits.len())
+    }
+    let mask = sddl_parse_rights(trim_start_spaces(fields[2u64]))?
+    let obj = sddl_object_guid(trim_start_spaces(fields[3u64]))?
+    let inh = sddl_object_guid(trim_start_spaces(fields[4u64]))?
+    let sid = match (try sddl_sid_bytes(trim_start_spaces(fields[5u64]), domains)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            if e.code == ERROR_INVALID_SID { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+            fail e
+        }
+    }
+    if kind == SDDL_LABEL_TYPE {
+        if (mask & bnot32(7u32)) != 0u32 || sid[1u64] != 1u8
+            || sid[2u64] != 0u8 || sid[3u64] != 0u8 || sid[4u64] != 0u8
+            || sid[5u64] != 0u8 || sid[6u64] != 0u8 || sid[7u64] != 16u8
+        {
+            fail HostWin32Error { code: ERROR_INVALID_ACL }
+        }
+    }
+    let raw: Option<Vec<u8>> = .None
+    if kind >= 5u8 && kind <= 8u8 {
+        if obj.is_none() && inh.is_none() {
+            kind -= SDDL_OBJECT_OFFSET
+        } else {
+            let bytes: Vec<u8> = Vec.new()
+            push_u32_le(mut bytes, mask)
+            let present: u32 = (if obj.is_some() { 1u32 } else { 0u32 })
+                | (if inh.is_some() { 2u32 } else { 0u32 })
+            push_u32_le(mut bytes, present)
+            if obj is .Some(g) { extend_bytes(mut bytes, g.view_of()) }
+            if inh is .Some(g) { extend_bytes(mut bytes, g.view_of()) }
+            extend_bytes(mut bytes, sid.view_of())
+            raw = .Some(move bytes)
+        }
+    } else if obj.is_some() || inh.is_some() {
+        fail HostWin32Error { code: ERROR_INVALID_ACL }
+    }
+    ParsedAce { ace_type: kind, ace_flags: flags, mask, sid, raw_body: move raw }
+}
+
+priv fn sddl_parse_acl(input: str, sacl: bool, domains: SddlDomains) -> (u16, Vec<u8>) fails { HostWin32Error } {
+    let section = input.clone()
+    let flags: u16 = if sacl { SE_SACL_PRESENT } else { SE_DACL_PRESENT }
+    let shift: u16 = if sacl { 1u16 } else { 0u16 }
+    loop () {
+        section = trim_start_spaces(section)
+        let .Some((n, ctrl)) = sddl_control_prefix(section) else { break }
+        flags |= ctrl << shift
+        section = str_slice(section, n, section.len())
+    }
+    if section == "NO_ACCESS_CONTROL" { return (flags, Vec.new()) }
+    let entries: Vec<ParsedAce> = Vec.new()
+    let size: u64 = 8u64
+    while !section.is_empty() {
+        if section.byte(0u64) != 40u8 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        let body = str_slice(section, 1u64, section.len())
+        let .Some((item, rest)) = split_once_byte(body, 41u8) else {
+            fail HostWin32Error { code: ERROR_INVALID_ACL }
+        }
+        if str_contains_byte(item, 40u8) { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+        let entry = sddl_parse_ace(item, domains)?
+        let add_sz = match entry.raw_body {
+            .Some(v) => 4u64 + v.len()
+            .None => 8u64 + entry.sid.len()
+        }
+        size += add_sz
+        if size > 0xFFFFu64 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        entries.push(move entry)
+        section = trim_start_spaces(rest)
+    }
+    let out = match (try serialize_acl(ACL_REVISION, entries.view_of())) {
+        .Ok(b) => move b
+        .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    }
+    (flags, move out)
+}
+
+priv fn sddl_parse_with_domains(input: str, domains: SddlDomains) -> Vec<u8> fails { HostWin32Error } {
+    if !str_is_ascii(input) { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    let owner: Vec<u8> = Vec.new()
+    let group: Vec<u8> = Vec.new()
+    let sacl: Vec<u8> = Vec.new()
+    let dacl: Vec<u8> = Vec.new()
+    let order: Vec<u64> = Vec.with_capacity(4u64)
+    let flags: u16 = 0u16
+    let text = trim_spaces(input)
+    while !text.is_empty() {
+        if text.len() < 2u64 || text.byte(1u64) != 58u8 {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+        let name = text.byte(0u64)
+        let idx: u64 = if name == 79u8 {
+            0u64
+        } else if name == 71u8 {
+            1u64
+        } else if name == 83u8 {
+            2u64
+        } else if name == 68u8 {
+            3u64
+        } else {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+        if order.contains(idx) { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        order.push(idx)
+        let body = str_slice(text, 2u64, text.len())
+        let end: u64 = body.len()
+        for k in 0..body.len() {
+            if body.byte(k) == 58u8 {
+                if k == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+                end = k - 1u64
+                break
+            }
+        }
+        let section = trim_spaces(str_slice(body, 0u64, end))
+        text = str_slice(body, end, body.len())
+        if idx == 0u64 {
+            owner = sddl_sid_bytes(section, domains)?
+        } else if idx == 1u64 {
+            group = sddl_sid_bytes(section, domains)?
+        } else if idx == 2u64 {
+            let (c, a) = sddl_parse_acl(section, true, domains)?
+            flags |= c
+            sacl = move a
+        } else {
+            let (c, a) = sddl_parse_acl(section, false, domains)?
+            flags |= c
+            dacl = move a
+        }
+    }
+    pack_relative_parts(flags, owner.view_of(), group.view_of(), sacl.view_of(), dacl.view_of(), order.view_of())
+}
+
+pub fn parse_sddl(text: str) -> Vec<u8> fails { HostWin32Error } {
+    sddl_parse_with_domains(text, SddlDomains { domain: .None, root: .None })?
+}
+
+priv fn sddl_append_ace(
+    mut out: str,
+    entry: ParsedAce,
+    root: Option<Vec<u8>>,
+) fails { HostWin32Error } {
+    let kind = entry.ace_type
+    let .Some(token) = sddl_type_name(kind) else { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    if (entry.ace_flags & 0x20u8) != 0u8 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    let object: str = ""
+    let inherited: str = ""
+    let mask: u32 = entry.mask
+    let sid: Vec<u8> = Vec.new()
+    if kind <= 2u8 {
+        sid = clone_bytes(entry.sid.view_of())
+    } else if kind >= 5u8 && kind <= 8u8 {
+        let fields = parse_object_ace(entry)?
+        if (fields.flags & 1u32) != 0u32 { object = format_guid_str(fields.object_guid.view_of()) }
+        if (fields.flags & 2u32) != 0u32 { inherited = format_guid_str(fields.inherited_guid.view_of()) }
+        mask = fields.mask
+        sid = move fields.sid
+    } else {
+        let .Some(body) = entry.raw_body else { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        if body.len() < 4u64 { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+        mask = rd32(body.view_of(), 0u64)
+        for k in 4u64..body.len() { sid.push(body[k]) }
+    }
+    out.push("(")
+    out.push(token)
+    out.push(";")
+    if (entry.ace_flags & 1u8) != 0u8 { out.push("OI") }
+    if (entry.ace_flags & 2u8) != 0u8 { out.push("CI") }
+    if (entry.ace_flags & 4u8) != 0u8 { out.push("NP") }
+    if (entry.ace_flags & 8u8) != 0u8 { out.push("IO") }
+    if (entry.ace_flags & 16u8) != 0u8 { out.push("ID") }
+    if (entry.ace_flags & 64u8) != 0u8 { out.push("SA") }
+    if (entry.ace_flags & 128u8) != 0u8 { out.push("FA") }
+    out.push(";")
+    out.push(sddl_mask_text(mask, kind == SDDL_LABEL_TYPE))
+    out.push(";")
+    out.push(object)
+    out.push(";")
+    out.push(inherited)
+    out.push(";")
+    out.push(sddl_sid_text(sid.view_of(), root)?)
+    out.push(")")
+}
+
+priv fn sddl_append_acl_section(
+    mut out: str,
+    control: u16,
+    acl: [u8],
+    info: u32,
+    sacl: bool,
+    root: Option<Vec<u8>>,
+) fails { HostWin32Error } {
+    let bit: u32 = if sacl { 8u32 } else { 4u32 }
+    let key: str = if sacl { "S:" } else { "D:" }
+    let present: u16 = if sacl { SE_SACL_PRESENT } else { SE_DACL_PRESENT }
+    let label_only = sacl && (info & 8u32) == 0u32 && (info & 0x10u32) != 0u32
+    if (!label_only && (info & bit) == 0u32) || (control & present) == 0u16 {
+        return
+    }
+    if acl.len() == 0u64 {
+        if !label_only {
+            out.push(key)
+            out.push("NO_ACCESS_CONTROL")
+        }
+        return
+    }
+    let (_, aces) = match (try parse_acl_slice(acl)) {
+        .Ok(p) => move p
+        .Err(_) => { fail HostWin32Error { code: ERROR_INVALID_ACL } }
+    }
+    if label_only {
+        let has_label: bool = false
+        for i in 0..aces.len() {
+            if aces[i].ace_type == SDDL_LABEL_TYPE { has_label = true }
+        }
+        if !has_label { return }
+    }
+    out.push(key)
+    let shift: u16 = if sacl { 1u16 } else { 0u16 }
+    if (control & (0x1000u16 << shift)) != 0u16 { out.push("P") }
+    if (control & (0x100u16 << shift)) != 0u16 { out.push("AR") }
+    if (control & (0x400u16 << shift)) != 0u16 { out.push("AI") }
+    for i in 0..aces.len() {
+        if !label_only || aces[i].ace_type == SDDL_LABEL_TYPE {
+            let root_copy: Option<Vec<u8>> = if root is .Some(r) { .Some(clone_bytes(r.view_of())) } else { .None }
+            sddl_append_ace(mut out, aces[i], root_copy)?
+        }
+    }
+}
+
+priv fn format_sddl(
+    parts: SdParts,
+    info: u32,
+    root: Option<Vec<u8>>,
+) -> str fails { HostWin32Error } {
+    if (info & bnot32(0x1Fu32)) != 0u32 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    let out: str = ""
+    if (info & 1u32) != 0u32 && !parts.owner.is_empty() {
+        out.push("O:")
+        out.push(sddl_sid_text(parts.owner.view_of(), root)?)
+    }
+    if (info & 2u32) != 0u32 && !parts.group.is_empty() {
+        out.push("G:")
+        out.push(sddl_sid_text(parts.group.view_of(), root)?)
+    }
+    sddl_append_acl_section(mut out, parts.control, parts.dacl.view_of(), info, false, root)?
+    sddl_append_acl_section(mut out, parts.control, parts.sacl.view_of(), info, true, root)?
+    out
+}
+
+priv fn sddl_slots_ok(output: u64, size: u64) -> bool needs { Advapi32BHost } {
+    output != 0u64
+        && guest_accessible(output, 8u64, true)
+        && (size == 0u64 || guest_accessible(size, 4u64, true))
+}
+
+priv fn sddl_publish(
+    mut state: Advapi32BState,
+    bytes: [u8],
+    count: u64,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let ptr = alloc_local_bytes(mut state, bytes)
+    if ptr == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(output, ptr)
+    if size != 0u64 { let _ = guest_write_u32(size, count.to_u32()) }
+    WIN32_TRUE
+}
+
+priv fn sddl_decode_inner(
+    mut state: Advapi32BState,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if text == 0u64 || !sddl_slots_ok(output, size) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if revision != 1u32 { return fail_bool(ERROR_UNKNOWN_REVISION) }
+    if !readable_guest_name(text, !wide) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Ok(input) = (try io_read_name(text, wide, DEFAULT_MAX_STR_LEN)) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    match (try parse_sddl(input)) {
+        .Ok(bytes) => sddl_publish(mut state, bytes.view_of(), bytes.len(), output, size)
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn sddl_encode_inner(
+    mut state: Advapi32BState,
+    sd: u64,
+    revision: u32,
+    info: u32,
+    output: u64,
+    len: u64,
+    wide: bool,
+    root: Option<Vec<u8>>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if sd == 0u64 || !sddl_slots_ok(output, len) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if revision != 1u32 { return fail_bool(ERROR_UNKNOWN_REVISION) }
+    let .Some(parts) = sd_read_parts(sd) else { return fail_bool(ERROR_INVALID_SECURITY_DESCR) }
+    let text = match (try format_sddl(parts, info, root)) {
+        .Ok(t) => move t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let count = text.len() + 1u64
+    let bytes = encode_text_z(text, wide)
+    sddl_publish(mut state, bytes.view_of(), count, output, len)
+}
+
+pub fn convert_string_sd_to_sd_a(
+    mut state: Advapi32BState,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_decode_inner(mut state, text, revision, output, size, false)
+}
+
+pub fn convert_string_sd_to_sd_w(
+    mut state: Advapi32BState,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_decode_inner(mut state, text, revision, output, size, true)
+}
+
+pub fn convert_sd_to_string_sd_a(
+    mut state: Advapi32BState,
+    sd: u64,
+    revision: u32,
+    info: u32,
+    output: u64,
+    len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_encode_inner(mut state, sd, revision, info, output, len, false, .None)
+}
+
+pub fn convert_sd_to_string_sd_w(
+    mut state: Advapi32BState,
+    sd: u64,
+    revision: u32,
+    info: u32,
+    output: u64,
+    len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_encode_inner(mut state, sd, revision, info, output, len, true, .None)
+}
+
+// ---------------------------------------------------------------------------
+// `sechost.dll`-only scoped SDDL helpers (exposed as `pub fn`, not registered
+// on `advapi32.dll` because `db/win32_apis.tsv` lists them under `sechost.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn sddl_decode_scoped(
+    mut state: Advapi32BState,
+    has_domain: bool,
+    domain: u64,
+    root: u64,
+    text: u64,
+    wide: bool,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if text == 0u64 || !sddl_slots_ok(output, size) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let dom_opt: Option<Vec<u8>> = if has_domain {
+        let .Ok(d) = (try read_sid_bytes(domain)) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        .Some(move d)
+    } else {
+        .None
+    }
+    let root_opt: Option<Vec<u8>> = if root != 0u64 {
+        let .Ok(r) = (try read_sid_bytes(root)) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        .Some(move r)
+    } else {
+        .None
+    }
+    if revision != 1u32 { return fail_bool(ERROR_UNKNOWN_REVISION) }
+    let input = match (try io_read_name(text, wide, 65536u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    match (try sddl_parse_with_domains(input, SddlDomains { domain: move dom_opt, root: move root_opt })) {
+        .Ok(bytes) => {
+            let res = sddl_publish(mut state, bytes.view_of(), bytes.len(), output, size)
+            if res != WIN32_FALSE { set_last_error(ERROR_SUCCESS) }
+            res
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn convert_string_sd_to_sd_domain_a(
+    mut state: Advapi32BState,
+    domain: u64,
+    root: u64,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_decode_scoped(mut state, true, domain, root, text, false, revision, output, size)
+}
+
+pub fn convert_string_sd_to_sd_domain_w(
+    mut state: Advapi32BState,
+    domain: u64,
+    root: u64,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_decode_scoped(mut state, true, domain, root, text, true, revision, output, size)
+}
+
+pub fn convert_string_sd_to_sd_root_domain_w(
+    mut state: Advapi32BState,
+    root: u64,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    sddl_decode_scoped(mut state, false, 0u64, root, text, true, revision, output, size)
+}
+
+pub fn convert_sd_to_string_sd_root_domain_w(
+    mut state: Advapi32BState,
+    root: u64,
+    sd: u64,
+    revision: u32,
+    info: u32,
+    output: u64,
+    len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if info == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let root_opt: Option<Vec<u8>> = if root != 0u64 {
+        let .Ok(r) = (try read_sid_bytes(root)) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        .Some(move r)
+    } else {
+        .None
+    }
+    let res = sddl_encode_inner(mut state, sd, revision, info, output, len, true, root_opt)
+    if res != WIN32_FALSE { set_last_error(ERROR_SUCCESS) }
+    res
+}

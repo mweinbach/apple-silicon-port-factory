@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/credential_session.rs.
+// Win64 layout and marshaling adapted from Wine 12.0-rc2 include/wincred.h,
+// dlls/advapi32/{cred.c,tests/cred.c}, Copyright 2007 Robert Shearman for
+// CodeWeavers and Wine contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local guest session credentials, target information cache, and
+/// credential marshaling/unmarshaling (20 `advapi32.dll` exports).
+namespace win32_advapi32_b
+
+priv const CRED_TYPE_GENERIC: u32 = 1u32
+priv const CRED_TYPE_DOMAIN_PASSWORD: u32 = 2u32
+priv const CRED_TYPE_DOMAIN_CERT: u32 = 3u32
+priv const CRED_MAX_TARGET: u64 = 32_768u64
+priv const CRED_MAX_BLOB: u64 = 2_560u64
+priv const CRED_MAX_RESULT: u64 = 67_108_864u64
+priv const CRED_MARSHAL_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#-"
+
+priv fn cred_store_key(target: str, kind: u32) -> str {
+    let s = u32_to_dec(kind)
+    s.push(":")
+    s.push(ascii_to_lower(target))
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Single-allocation `CredPack` builder (`CredFree`-owned)
+// ---------------------------------------------------------------------------
+
+priv struct CredPack {
+    data: Vec<u8>
+    links: Vec<(u64, u64)>
+}
+
+priv fn cred_pack_new() -> CredPack {
+    CredPack { data: Vec.new(), links: Vec.new() }
+}
+
+priv fn cred_pack_space(mut p: CredPack, size: u64, align: u64) -> Option<u64> {
+    let off = align_up(p.data.len(), align)
+    let .Ok(end) = (try port_bytes.checked_add_u64(off, size)) else { return .None }
+    if end > CRED_MAX_RESULT { return .None }
+    if end > p.data.len() { push_zeros(mut p.data, end - p.data.len()) }
+    .Some(off)
+}
+
+priv fn cred_pack_put(mut p: CredPack, at: u64, bytes: [u8], align: u64) -> bool {
+    if bytes.len() == 0u64 { return true }
+    let .Some(off) = cred_pack_space(mut p, bytes.len(), align) else { return false }
+    for i in 0..bytes.len() { p.data[off + i] = bytes[i] }
+    p.links.push((at, off))
+    true
+}
+
+priv fn cred_pack_str(mut p: CredPack, at: u64, val: Option<str>, wide: bool) -> bool {
+    let .Some(s) = val else { return true }
+    let bytes = encode_text_z(s, wide)
+    cred_pack_put(mut p, at, bytes.view_of(), if wide { 2u64 } else { 1u64 })
+}
+
+priv fn cred_pack_finish(
+    mut state: Advapi32BState,
+    p: CredPack,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let base = alloc_cred_bytes(mut state, p.data.view_of())
+    if base == 0u64 { return 0u64 }
+    for i in 0..p.links.len() {
+        let (at, off) = p.links[i]
+        let _ = guest_write_u64(base + at, base + off)
+    }
+    base
+}
+
+priv fn cred_pack_record(mut p: CredPack, entry: StoredCredential, wide: bool) -> Option<u64> {
+    let .Some(base) = cred_pack_space(mut p, 80u64, 8u64) else { return .None }
+    set_u32_le(mut p.data, base, entry.flags)
+    set_u32_le(mut p.data, base + 4u64, entry.cred_type)
+    if !cred_pack_str(mut p, base + 8u64, .Some(entry.target_name.clone()), wide) { return .None }
+    let cmt: Option<str> = if entry.comment is .Some(s) { .Some(s.clone()) } else { .None }
+    if !cred_pack_str(mut p, base + 16u64, cmt, wide) { return .None }
+    set_u32_le(mut p.data, base + 24u64, entry.last_written_lo)
+    set_u32_le(mut p.data, base + 28u64, entry.last_written_hi)
+    if entry.cred_type == CRED_TYPE_GENERIC {
+        set_u32_le(mut p.data, base + 32u64, entry.blob.len().to_u32())
+        if !cred_pack_put(mut p, base + 40u64, entry.blob.view_of(), 1u64) { return .None }
+        if entry.attributes.len() > 0u64 {
+            let .Some(items) = cred_pack_space(mut p, entry.attributes.len() * 24u64, 8u64) else {
+                return .None
+            }
+            set_u32_le(mut p.data, base + 52u64, entry.attributes.len().to_u32())
+            p.links.push((base + 56u64, items))
+            for i in 0..entry.attributes.len() {
+                let at = items + (24u64 * i)
+                if !cred_pack_str(mut p, at, .Some(entry.attributes[i].keyword.clone()), wide) {
+                    return .None
+                }
+                set_u32_le(mut p.data, at + 8u64, entry.attributes[i].flags)
+                set_u32_le(mut p.data, at + 12u64, entry.attributes[i].value.len().to_u32())
+                if !cred_pack_put(mut p, at + 16u64, entry.attributes[i].value.view_of(), 1u64) {
+                    return .None
+                }
+            }
+        }
+    }
+    set_u32_le(mut p.data, base + 48u64, entry.persist)
+    let alias: Option<str> = if entry.target_alias is .Some(s) { .Some(s.clone()) } else { .None }
+    if !cred_pack_str(mut p, base + 64u64, alias, wide) { return .None }
+    let user: Option<str> = if entry.user_name is .Some(s) { .Some(s.clone()) } else { .None }
+    if !cred_pack_str(mut p, base + 72u64, user, wide) { return .None }
+    .Some(base)
+}
+
+// ---------------------------------------------------------------------------
+// Marshaling / unmarshaling (`@@B`, `@@C`, `@@D`)
+// ---------------------------------------------------------------------------
+
+priv fn cred_marshal_encode(bytes: [u8], mut out: std.bytes.Bytes) {
+    let pending: u16 = 0u16
+    let bits: u16 = 0u16
+    for i in 0..bytes.len() {
+        pending |= bytes[i].to_u16() << bits
+        bits += 8u16
+        while bits >= 6u16 {
+            out.push_byte(CRED_MARSHAL_TABLE.byte((pending & 63u16).to_u64()))
+            pending = pending >> 6
+            bits -= 6u16
+        }
+    }
+    if bits != 0u16 {
+        out.push_byte(CRED_MARSHAL_TABLE.byte(pending.to_u64()))
+    }
+}
+
+priv fn cred_marshal_digit(c: u8) -> Option<u16> {
+    if c >= 65u8 && c <= 90u8 { return .Some((c - 65u8).to_u16()) }
+    if c >= 97u8 && c <= 122u8 { return .Some((c - 97u8 + 26u8).to_u16()) }
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8 + 52u8).to_u16()) }
+    if c == 35u8 { return .Some(62u16) }
+    if c == 45u8 { return .Some(63u16) }
+    .None
+}
+
+priv fn cred_marshal_decode(s: str) -> Option<Vec<u8>> {
+    if (s.len() % 4u64) == 1u64 { return .None }
+    let pending: u16 = 0u16
+    let bits: u16 = 0u16
+    let raw: Vec<u8> = Vec.with_capacity((s.len() * 3u64) / 4u64)
+    for i in 0..s.len() {
+        let .Some(d) = cred_marshal_digit(s.byte(i)) else { return .None }
+        pending |= d << bits
+        bits += 6u16
+        if bits >= 8u16 {
+            raw.push((pending & 0xFFu16).to_u8())
+            bits -= 8u16
+            pending = pending >> 8
+        }
+    }
+    if pending != 0u16 { return .None }
+    .Some(move raw)
+}
+
+priv fn cred_marshal_inner(
+    mut state: Advapi32BState,
+    kind: u32,
+    source: u64,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_bool(eo) }
+    let name_b = std.bytes.Bytes.new()
+    name_b.push_str("@@")
+    if kind == 1u32 {
+        let data: Vec<u8> = match (try guest_read_vec_err(source, 24u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if rd32(data.view_of(), 0u64) < 24u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+        name_b.push_byte(66u8) // 'B'
+        cred_marshal_encode(data.view_of()[4..24], mut name_b)
+    } else if kind == 2u32 {
+        let ptr_raw: Vec<u8> = match (try guest_read_vec_err(source, 8u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let uptr = rd64(ptr_raw.view_of(), 0u64)
+        let user: str = match (try io_read_name(uptr, true, 514u64)) {
+            .Ok(s) => move s
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if user.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let data = win32_rt_base.utf8_to_utf16le(user)
+        let lb: Vec<u8> = Vec.with_capacity(4u64)
+        push_u32_le(mut lb, data.len().to_u32())
+        name_b.push_byte(67u8) // 'C'
+        cred_marshal_encode(lb.view_of(), mut name_b)
+        cred_marshal_encode(data.view_of(), mut name_b)
+    } else if kind == 3u32 {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let name = (try name_b.to_str()).ok() ?? ""
+    let pack = CredPack { data: encode_text_z(name, wide), links: Vec.new() }
+    let res = cred_pack_finish(mut state, pack)
+    if res == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out, res)
+    WIN32_TRUE
+}
+
+priv fn cred_parse_marshaled(
+    name: u64,
+    wide: bool,
+) -> (u32, u32, Option<CredPack>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let s: str = match (try io_read_name(name, wide, 2048u64)) {
+        .Ok(v) => move v
+        .Err(e) => { return (e.code, 0u32, .None) }
+    }
+    if s.len() < 3u64 || s.byte(0u64) != 64u8 || s.byte(1u64) != 64u8 {
+        return (ERROR_INVALID_PARAMETER, 0u32, .None)
+    }
+    let tag = s.byte(2u64)
+    let rest = str_slice(s, 3u64, s.len())
+    if tag == 66u8 && rest.len() == 27u64 {
+        let .Some(hash) = cred_marshal_decode(rest) else {
+            return (ERROR_INVALID_PARAMETER, 0u32, .None)
+        }
+        let pack = cred_pack_new()
+        push_u32_le(mut pack.data, 24u32)
+        extend_bytes(mut pack.data, hash.view_of())
+        return (ERROR_SUCCESS, 1u32, .Some(move pack))
+    }
+    if tag == 67u8 && rest.len() >= 9u64 {
+        let .Some(lb) = cred_marshal_decode(str_slice(rest, 0u64, 6u64)) else {
+            return (ERROR_INVALID_PARAMETER, 0u32, .None)
+        }
+        let size = rd32(lb.view_of(), 0u64).to_u64()
+        let .Some(val) = cred_marshal_decode(str_slice(rest, 6u64, rest.len())) else {
+            return (ERROR_INVALID_PARAMETER, 0u32, .None)
+        }
+        if size != val.len() || (size & 1u64) != 0u64 || size > 1026u64 {
+            return (ERROR_INVALID_PARAMETER, 0u32, .None)
+        }
+        let ucount = val.len() / 2u64
+        for i in 0..ucount {
+            if rd16(val.view_of(), i * 2u64) == 0u16 {
+                return (ERROR_INVALID_PARAMETER, 0u32, .None)
+            }
+        }
+        if (try win32_rt_base.utf16le_to_utf8(val.view_of())).is_err() {
+            return (ERROR_INVALID_PARAMETER, 0u32, .None)
+        }
+        val.push(0u8)
+        val.push(0u8)
+        let pack = cred_pack_new()
+        if cred_pack_space(mut pack, 8u64, 8u64).is_none() {
+            return (ERROR_NOT_ENOUGH_MEMORY, 0u32, .None)
+        }
+        if !cred_pack_put(mut pack, 0u64, val.view_of(), 2u64) {
+            return (ERROR_NOT_ENOUGH_MEMORY, 0u32, .None)
+        }
+        return (ERROR_SUCCESS, 2u32, .Some(move pack))
+    }
+    if tag == 68u8 {
+        return (ERROR_NOT_SUPPORTED, 0u32, .None)
+    }
+    (ERROR_INVALID_PARAMETER, 0u32, .None)
+}
+
+priv fn cred_check_pair_out(
+    a: u64,
+    b: u64,
+) -> bool needs { Advapi32BHost } {
+    let outs: Vec<(u64, u64)> = [(a, 4u64), (b, 8u64)]
+    a != 0u64 && b != 0u64 && valid_outputs(outs.view_of())
+}
+
+priv fn cred_unmarshal_inner(
+    mut state: Advapi32BState,
+    name: u64,
+    wide: bool,
+    kind: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if !cred_check_pair_out(kind, out) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let (err, id, po) = cred_parse_marshaled(name, wide)
+    if err != ERROR_SUCCESS { return fail_bool(err) }
+    let .Some(pack) = po else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let res = cred_pack_finish(mut state, pack)
+    if res == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u32(kind, id)
+    let _ = guest_write_u64(out, res)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Target information helpers (`CREDENTIAL_TARGET_INFORMATION`, 72B)
+// ---------------------------------------------------------------------------
+
+priv fn clone_cred_target(t: CredTargetInfo) -> CredTargetInfo {
+    let names: Vec<Option<str>> = Vec.with_capacity(t.names.len())
+    for i in 0..t.names.len() {
+        if t.names[i] is .Some(s) { names.push(.Some(s.clone())) } else { names.push(.None) }
+    }
+    let types: Vec<u32> = Vec.with_capacity(t.types.len())
+    for i in 0..t.types.len() { types.push(t.types[i]) }
+    CredTargetInfo { names: move names, flags: t.flags, types: move types }
+}
+
+priv fn read_cred_target_info(
+    info: u64,
+    wide: bool,
+) -> (u32, Option<CredTargetInfo>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let raw: Vec<u8> = match (try guest_read_vec_err(info, 72u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return (e.code, .None) }
+    }
+    let flags = rd32(raw.view_of(), 56u64)
+    if (flags & bnot32(0x3Fu32)) != 0u32 { return (ERROR_INVALID_FLAGS, .None) }
+    let names: Vec<Option<str>> = Vec.with_capacity(7u64)
+    for i in 0..7u64 {
+        let ptr = rd64(raw.view_of(), i * 8u64)
+        if ptr == 0u64 {
+            names.push(.None)
+        } else {
+            match (try io_read_name(ptr, wide, 1024u64)) {
+                .Ok(s) => names.push(.Some(move s))
+                .Err(e) => { return (e.code, .None) }
+            }
+        }
+    }
+    let count = rd32(raw.view_of(), 60u64).to_u64()
+    if count > 1007u64 { return (ERROR_INVALID_PARAMETER, .None) }
+    let filter = rd64(raw.view_of(), 64u64)
+    let types: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(filter, 4u64 * i)) else {
+            return (ERROR_NOACCESS, .None)
+        }
+        match (try guest_read_vec_err(addr, 4u64)) {
+            .Ok(b) => types.push(rd32(b.view_of(), 0u64))
+            .Err(e) => { return (e.code, .None) }
+        }
+    }
+    (ERROR_SUCCESS, .Some(CredTargetInfo { names: move names, flags, types: move types }))
+}
+
+priv fn cred_target_matches(t: CredTargetInfo, name: str, resolve: bool) -> bool {
+    let end: u64 = if resolve { 3u64 } else { 1u64 }
+    let limit = if end < t.names.len() { end } else { t.names.len() }
+    for i in 0..limit {
+        if t.names[i] is .Some(s) {
+            if !s.is_empty() && ascii_eq_ci(s, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn cred_target_cache(mut state: Advapi32BState, t: CredTargetInfo) -> u32 {
+    let key: str = if t.names.len() > 0u64 {
+        if t.names[0u64] is .Some(s) { s.clone() } else { "" }
+    } else {
+        ""
+    }
+    if key.is_empty() { return ERROR_INVALID_PARAMETER }
+    let next: Vec<CredTargetInfo> = Vec.new()
+    next.push(clone_cred_target(t))
+    for i in 0..state.cred_targets.len() {
+        if next.len() >= 128u64 { break }
+        if !cred_target_matches(state.cred_targets[i], key, false) {
+            next.push(clone_cred_target(state.cred_targets[i]))
+        }
+    }
+    state.cred_targets = move next
+    ERROR_SUCCESS
+}
+
+priv fn cred_target_publish(
+    mut state: Advapi32BState,
+    t: CredTargetInfo,
+    wide: bool,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let pack = cred_pack_new()
+    if cred_pack_space(mut pack, 72u64, 8u64).is_none() { return ERROR_NOT_ENOUGH_MEMORY }
+    for i in 0..t.names.len() {
+        let nm: Option<str> = if t.names[i] is .Some(s) { .Some(s.clone()) } else { .None }
+        if !cred_pack_str(mut pack, i * 8u64, nm, wide) { return ERROR_NOT_ENOUGH_MEMORY }
+    }
+    set_u32_le(mut pack.data, 56u64, t.flags)
+    set_u32_le(mut pack.data, 60u64, t.types.len().to_u32())
+    let tb: Vec<u8> = Vec.with_capacity(t.types.len() * 4u64)
+    for i in 0..t.types.len() { push_u32_le(mut tb, t.types[i]) }
+    if !cred_pack_put(mut pack, 64u64, tb.view_of(), 4u64) { return ERROR_NOT_ENOUGH_MEMORY }
+    let res = cred_pack_finish(mut state, pack)
+    if res == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_write_u64(out, res)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Session credential CRUD helpers
+// ---------------------------------------------------------------------------
+
+priv fn cred_generic_key(target: str, kind: u32) -> (u32, str) {
+    if target.is_empty()
+        || win32_rt_base.utf16_code_unit_len(target) >= CRED_MAX_TARGET
+        || kind < 1u32
+        || kind > 6u32
+    {
+        return (ERROR_INVALID_PARAMETER, "")
+    }
+    if kind != CRED_TYPE_GENERIC { return (ERROR_NOT_SUPPORTED, "") }
+    (ERROR_SUCCESS, cred_store_key(target, kind))
+}
+
+priv fn cred_read_opt_str(
+    ptr: u64,
+    wide: bool,
+    limit: u64,
+) -> (u32, Option<str>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if ptr == 0u64 { return (ERROR_SUCCESS, .None) }
+    match (try io_read_name(ptr, wide, limit)) {
+        .Ok(s) => (ERROR_SUCCESS, .Some(move s))
+        .Err(e) => (e.code, .None)
+    }
+}
+
+priv fn cred_read_bytes(
+    ptr: u64,
+    size: u32,
+    limit: u64,
+) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let sz = size.to_u64()
+    if sz == 0u64 { return (ERROR_SUCCESS, Vec.new()) }
+    if sz > limit { return (ERROR_INVALID_PARAMETER, Vec.new()) }
+    match (try guest_read_vec_err(ptr, sz)) {
+        .Ok(b) => (ERROR_SUCCESS, move b)
+        .Err(e) => (e.code, Vec.new())
+    }
+}
+
+priv fn cred_valid_domain_user(user: str) -> bool {
+    if user.is_empty() { return false }
+    let seps: u64 = 0u64
+    let seg_len: u64 = 0u64
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        if c == 47u8 || c == 58u8 || c == 42u8 || c == 63u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+            return false
+        }
+        if c == 92u8 || c == 64u8 {
+            if seg_len == 0u64 { return false }
+            seps += 1u64
+            if seps > 1u64 { return false }
+            seg_len = 0u64
+        } else {
+            seg_len += 1u64
+        }
+    }
+    seg_len > 0u64
+}
+
+priv fn cred_write_inner(
+    mut state: Advapi32BState,
+    source: u64,
+    flags: u32,
+    has_domain_info: bool,
+    domain_info: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    if (flags & bnot32(CRED_PRESERVE_CREDENTIAL_BLOB)) != 0u32 {
+        return fail_bool(ERROR_INVALID_FLAGS)
+    }
+    let data: Vec<u8> = match (try guest_read_vec_err(source, 80u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let cflags = rd32(data.view_of(), 0u64)
+    let kind = rd32(data.view_of(), 4u64)
+    let target: str = match (try io_read_name(rd64(data.view_of(), 8u64), wide, CRED_MAX_TARGET)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let key: str = ""
+    if has_domain_info {
+        let (te, tio) = read_cred_target_info(domain_info, wide)
+        if te != ERROR_SUCCESS { return fail_bool(te) }
+        let .Some(ti) = tio else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let matches_server = false
+        for i in 1..3u64 {
+            if i < ti.names.len() {
+                if ti.names[i] is .Some(sn) {
+                    if ascii_eq_ci(sn, target) { matches_server = true }
+                }
+            }
+        }
+        let type_ok = ti.types.is_empty()
+        if !type_ok {
+            for i in 0..ti.types.len() {
+                if ti.types[i] == kind { type_ok = true }
+            }
+        }
+        if (kind != CRED_TYPE_DOMAIN_PASSWORD && kind != CRED_TYPE_DOMAIN_CERT)
+            || target.is_empty()
+            || win32_rt_base.utf16_code_unit_len(target) > 337u64
+            || str_contains_byte(target, 42u8)
+            || !matches_server
+            || !type_ok
+        {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        if kind == CRED_TYPE_DOMAIN_CERT || cflags != 0u32 {
+            return fail_bool(ERROR_NOT_SUPPORTED)
+        }
+        key = cred_store_key(target, kind)
+    } else {
+        let (ke, k) = cred_generic_key(target, kind)
+        if ke != ERROR_SUCCESS { return fail_bool(ke) }
+        key = move k
+    }
+    let blob_sz = rd32(data.view_of(), 32u64)
+    let persist = rd32(data.view_of(), 48u64)
+    let attr_count = rd32(data.view_of(), 52u64)
+    if persist < 1u32
+        || persist > 3u32
+        || attr_count > CRED_MAX_ATTRIBUTES
+        || (cflags & bnot32(0xFu32)) != 0u32
+        || (flags != 0u32 && blob_sz != 0u32)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if persist != CRED_PERSIST_SESSION { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let attributes: Vec<StoredCredAttr> = Vec.with_capacity(attr_count.to_u64())
+    let attr_base = rd64(data.view_of(), 56u64)
+    if attr_count > 0u32 {
+        let ec = io_check(attr_base, attr_count.to_u64() * 24u64, false)
+        if ec != ERROR_SUCCESS { return fail_bool(ec) }
+    }
+    for i in 0..attr_count.to_u64() {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(attr_base, i * 24u64)) else {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        let item: Vec<u8> = match (try guest_read_vec_err(addr, 24u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let kw: str = match (try io_read_name(rd64(item.view_of(), 0u64), wide, 257u64)) {
+            .Ok(s) => move s
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if kw.is_empty() || rd32(item.view_of(), 8u64) != 0u32 {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let (ve, val) = cred_read_bytes(rd64(item.view_of(), 16u64), rd32(item.view_of(), 12u64), 256u64)
+        if ve != ERROR_SUCCESS { return fail_bool(ve) }
+        attributes.push(StoredCredAttr { keyword: move kw, flags: 0u32, value: move val })
+    }
+    let (ce, comment) = cred_read_opt_str(rd64(data.view_of(), 16u64), wide, 257u64)
+    if ce != ERROR_SUCCESS { return fail_bool(ce) }
+    let (be, blob) = cred_read_bytes(rd64(data.view_of(), 40u64), blob_sz, CRED_MAX_BLOB)
+    if be != ERROR_SUCCESS { return fail_bool(be) }
+    let (ae, alias) = cred_read_opt_str(rd64(data.view_of(), 64u64), wide, 257u64)
+    if ae != ERROR_SUCCESS { return fail_bool(ae) }
+    let (ue, user_name) = cred_read_opt_str(rd64(data.view_of(), 72u64), wide, 514u64)
+    if ue != ERROR_SUCCESS { return fail_bool(ue) }
+    if kind == CRED_TYPE_DOMAIN_PASSWORD {
+        let valid_u = if user_name is .Some(u) { cred_valid_domain_user(u) } else { false }
+        if !valid_u { return fail_bool(ERROR_BAD_USERNAME) }
+        if (blob.len() & 1u64) != 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if flags != 0u32 {
+        if state.creds.get_view(key) is .Some(existing) {
+            blob = clone_bytes(existing.blob.view_of())
+        } else {
+            return fail_bool(ERROR_NOT_FOUND)
+        }
+    }
+    let now = Advapi32BHost.now_filetime() ?? 0u64
+    let lo = (now & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((now >> 32) & 0xFFFF_FFFFu64).to_u32()
+    if state.creds.remove(key) is .Some(old) {
+        zeroize_bytes(mut old.blob)
+    }
+    state.creds.insert(move key, StoredCredential {
+        flags: cflags
+        cred_type: kind
+        target_name: move target
+        comment: move comment
+        last_written_lo: lo
+        last_written_hi: hi
+        blob: move blob
+        persist
+        attributes: move attributes
+        target_alias: move alias
+        user_name: move user_name
+    })
+    WIN32_TRUE
+}
+
+priv fn cred_read_inner(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    let eo = io_check(out, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_bool(eo) }
+    if flags != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let tname: str = match (try io_read_name(target, wide, CRED_MAX_TARGET)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let (ke, key) = cred_generic_key(tname, kind)
+    if ke != ERROR_SUCCESS { return fail_bool(ke) }
+    let pack = cred_pack_new()
+    if state.creds.get_view(key) is .Some(entry) {
+        if cred_pack_record(mut pack, entry, wide).is_none() {
+            return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    } else {
+        return fail_bool(ERROR_NOT_FOUND)
+    }
+    let res = cred_pack_finish(mut state, pack)
+    if res == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out, res)
+    WIN32_TRUE
+}
+
+priv fn cred_select_and_pack(
+    mut state: Advapi32BState,
+    keys: [str],
+    wide: bool,
+    count_out: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if keys.len() == 0u64 { return ERROR_NOT_FOUND }
+    let sorted: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+    sorted.sort()
+    let pack = cred_pack_new()
+    if cred_pack_space(mut pack, sorted.len() * 8u64, 8u64).is_none() {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    for i in 0..sorted.len() {
+        if state.creds.get_view(sorted[i]) is .Some(entry) {
+            let .Some(off) = cred_pack_record(mut pack, entry, wide) else {
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            pack.links.push((i * 8u64, off))
+        }
+    }
+    let res = cred_pack_finish(mut state, pack)
+    if res == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_write_u32(count_out, sorted.len().to_u32())
+    let _ = guest_write_u64(out, res)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 20 exported `advapi32.dll` credential entry points
+// ---------------------------------------------------------------------------
+
+pub fn cred_marshal_credential_a(
+    mut state: Advapi32BState,
+    kind: u32,
+    source: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_marshal_inner(mut state, kind, source, out, false)
+}
+
+pub fn cred_marshal_credential_w(
+    mut state: Advapi32BState,
+    kind: u32,
+    source: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_marshal_inner(mut state, kind, source, out, true)
+}
+
+pub fn cred_unmarshal_credential_a(
+    mut state: Advapi32BState,
+    name: u64,
+    kind: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_unmarshal_inner(mut state, name, false, kind, out)
+}
+
+pub fn cred_unmarshal_credential_w(
+    mut state: Advapi32BState,
+    name: u64,
+    kind: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_unmarshal_inner(mut state, name, true, kind, out)
+}
+
+pub fn cred_is_marshaled_credential_a(
+    name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let (e, _, _) = cred_parse_marshaled(name, false)
+    if e == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(e) }
+}
+
+pub fn cred_is_marshaled_credential_w(
+    name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let (e, _, _) = cred_parse_marshaled(name, true)
+    if e == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(e) }
+}
+
+pub fn cred_read_a(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_read_inner(mut state, target, kind, flags, out, false)
+}
+
+pub fn cred_find_best_credential_a(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_read_inner(mut state, target, kind, flags, out, false)
+}
+
+pub fn cred_find_best_credential_w(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_read_inner(mut state, target, kind, flags, out, true)
+}
+
+pub fn cred_write_a(
+    mut state: Advapi32BState,
+    source: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_write_inner(mut state, source, flags, false, 0u64, false)
+}
+
+pub fn cred_write_domain_credentials_a(
+    mut state: Advapi32BState,
+    info: u64,
+    source: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_write_inner(mut state, source, flags, true, info, false)
+}
+
+pub fn cred_write_domain_credentials_w(
+    mut state: Advapi32BState,
+    info: u64,
+    source: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_write_inner(mut state, source, flags, true, info, true)
+}
+
+pub fn cred_delete_a(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    if flags != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let name: str = match (try io_read_name(target, false, CRED_MAX_TARGET)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let key: str = if kind == CRED_TYPE_DOMAIN_PASSWORD && !name.is_empty() {
+        cred_store_key(name, kind)
+    } else {
+        let (ke, k) = cred_generic_key(name, kind)
+        if ke != ERROR_SUCCESS { return fail_bool(ke) }
+        move k
+    }
+    if state.creds.remove(key) is .Some(old) {
+        zeroize_bytes(mut old.blob)
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_NOT_FOUND)
+    }
+}
+
+pub fn cred_get_session_types(
+    state: Advapi32BState,
+    count: u32,
+    persist: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    if count > 1007u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if count == 0u32 { return WIN32_TRUE }
+    let n = count.to_u64()
+    let vals: Vec<u8> = Vec.with_capacity(n * 4u64)
+    push_zeros(mut vals, n * 4u64)
+    if count > CRED_TYPE_GENERIC {
+        set_u32_le(mut vals, CRED_TYPE_GENERIC.to_u64() * 4u64, CRED_PERSIST_SESSION)
+    }
+    if count > CRED_TYPE_DOMAIN_PASSWORD {
+        set_u32_le(mut vals, CRED_TYPE_DOMAIN_PASSWORD.to_u64() * 4u64, CRED_PERSIST_SESSION)
+    }
+    let ec = io_check(persist, vals.len(), true)
+    if ec != ERROR_SUCCESS { return fail_bool(ec) }
+    let _ = guest_write_slice(persist, vals.view_of())
+    WIN32_TRUE
+}
+
+priv fn cred_get_target_info_inner(
+    mut state: Advapi32BState,
+    target: u64,
+    flags: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    let eo = io_check(out, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_bool(eo) }
+    if (flags & bnot32(1u32)) != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let key: str = match (try io_read_name(target, wide, 1024u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if key.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let found: Option<CredTargetInfo> = .None
+    for i in 0..state.cred_targets.len() {
+        if cred_target_matches(state.cred_targets[i], key, false) {
+            found = .Some(clone_cred_target(state.cred_targets[i]))
+            break
+        }
+    }
+    if found.is_none() && flags == 1u32 {
+        for i in 0..state.cred_targets.len() {
+            if cred_target_matches(state.cred_targets[i], key, true) {
+                found = .Some(clone_cred_target(state.cred_targets[i]))
+                break
+            }
+        }
+    }
+    let .Some(info) = found else { return fail_bool(ERROR_NOT_FOUND) }
+    let pe = cred_target_publish(mut state, info, wide, out)
+    if pe == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(pe) }
+}
+
+pub fn cred_get_target_info_a(
+    mut state: Advapi32BState,
+    target: u64,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_get_target_info_inner(mut state, target, flags, out, false)
+}
+
+pub fn cred_get_target_info_w(
+    mut state: Advapi32BState,
+    target: u64,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_get_target_info_inner(mut state, target, flags, out, true)
+}
+
+priv fn cred_enumerate_inner(
+    mut state: Advapi32BState,
+    filter: u64,
+    wide: bool,
+    flags: u32,
+    count_out: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    if !cred_check_pair_out(count_out, out) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if flags != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let pattern: str = if filter == 0u64 {
+        "*"
+    } else {
+        match (try io_read_name(filter, wide, CRED_MAX_TARGET)) {
+            .Ok(s) => ascii_to_lower(s)
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    }
+    let trim_end = pattern.len()
+    while trim_end > 0u64 && pattern.byte(trim_end - 1u64) == 42u8 {
+        trim_end -= 1u64
+    }
+    if str_contains_byte(str_slice(pattern, 0u64, trim_end), 42u8) || pattern.ends_with("**") {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let has_star = pattern.ends_with("*")
+    let prefix = if has_star { str_slice(pattern, 0u64, pattern.len() - 1u64) } else { pattern.clone() }
+    let matched: Vec<str> = Vec.new()
+    for k in state.creds.keys_view() {
+        if state.creds.get_view(k) is .Some(entry) {
+            if entry.cred_type != CRED_TYPE_GENERIC { continue }
+            let t_lo = ascii_to_lower(entry.target_name)
+            let ok = if has_star { t_lo.starts_with(prefix) } else { t_lo == prefix }
+            if ok { matched.push(k.clone()) }
+        }
+    }
+    let pe = cred_select_and_pack(mut state, matched.view_of(), wide, count_out, out)
+    if pe == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(pe) }
+}
+
+pub fn cred_enumerate_a(
+    mut state: Advapi32BState,
+    filter: u64,
+    flags: u32,
+    count_out: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_enumerate_inner(mut state, filter, false, flags, count_out, out)
+}
+
+pub fn cred_enumerate_w(
+    mut state: Advapi32BState,
+    filter: u64,
+    flags: u32,
+    count_out: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_enumerate_inner(mut state, filter, true, flags, count_out, out)
+}
+
+priv fn cred_read_domain_inner(
+    mut state: Advapi32BState,
+    info: u64,
+    wide: bool,
+    flags: u32,
+    count_out: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let se = safer_data_access(state)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    if !cred_check_pair_out(count_out, out) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let _ = guest_write_u32(count_out, 0u32)
+    let _ = guest_write_u64(out, 0u64)
+    if (flags & bnot32(1u32)) != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let (te, tio) = read_cred_target_info(info, wide)
+    if te != ERROR_SUCCESS { return fail_bool(te) }
+    let .Some(target) = tio else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if flags == 1u32 {
+        let ce = cred_target_cache(mut state, target)
+        if ce != ERROR_SUCCESS { return fail_bool(ce) }
+    }
+    let matched: Vec<str> = Vec.new()
+    for k in state.creds.keys_view() {
+        if state.creds.get_view(k) is .Some(entry) {
+            let ty = entry.cred_type
+            if ty != CRED_TYPE_DOMAIN_PASSWORD && ty != CRED_TYPE_DOMAIN_CERT { continue }
+            let ty_ok = target.types.is_empty()
+            if !ty_ok {
+                for i in 0..target.types.len() {
+                    if target.types[i] == ty { ty_ok = true }
+                }
+            }
+            if ty_ok && cred_target_matches(target, ascii_to_lower(entry.target_name), true) {
+                matched.push(k.clone())
+            }
+        }
+    }
+    let pe = cred_select_and_pack(mut state, matched.view_of(), wide, count_out, out)
+    if pe == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(pe) }
+}
+
+pub fn cred_read_domain_credentials_a(
+    mut state: Advapi32BState,
+    info: u64,
+    flags: u32,
+    count_out: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_read_domain_inner(mut state, info, false, flags, count_out, out)
+}
+
+pub fn cred_read_domain_credentials_w(
+    mut state: Advapi32BState,
+    info: u64,
+    flags: u32,
+    count_out: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_read_domain_inner(mut state, info, true, flags, count_out, out)
+}

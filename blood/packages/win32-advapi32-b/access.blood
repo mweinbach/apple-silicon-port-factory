@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/access.rs.
+// References: MS-DTYP 2.5.3.2, Wine 12.0-rc2 server/token.c (Copyright 1998
+// Alexandre Julliard, 2003 Mike McCormack, 2005 Robert Shearman),
+// dlls/kernelbase/security.c (Copyright 1999-2000 Juergen Schmied, 2003
+// CodeWeavers Inc., Ulrich Czekalla, 2006 Robert Reif).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Read-only `AccessCheck` and `AccessCheckByType` evaluator against the guest
+/// token's user, groups, restricted SIDs, mandatory integrity, object-type tree,
+/// and conditional ACEs (2 `advapi32.dll` exports).
+namespace win32_advapi32_b
+
+priv const GENERIC_MASK: u32 = 0xF000_0000u32
+priv const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000u32
+priv const MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+priv const OWNER_ACCESS: u32 = 0x0006_0000u32
+priv const PRIVILEGE_SET_SIZE: u32 = 20u32
+
+pub struct AccessSubject {
+    pub user: Vec<u8>
+    pub groups: Vec<SidAttr>
+}
+
+pub fn subject_from_token(td: TokenData) -> AccessSubject {
+    let groups = clone_sid_attrs(td.groups.view_of())
+    let user = token_user_sid()
+    if (td.user_attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32 {
+        groups.push(SidAttr { sid: move user, attrs: SE_GROUP_USE_FOR_DENY_ONLY })
+        user = Vec.new()
+    }
+    AccessSubject { user, groups }
+}
+
+pub fn subject_matches(subj: AccessSubject, sid: [u8], deny: bool) -> bool {
+    if !subj.user.is_empty() && bytes_eq(sid, subj.user.view_of()) { return true }
+    for i in 0..subj.groups.len() {
+        if bytes_eq(sid, subj.groups[i].sid.view_of()) {
+            let attrs = subj.groups[i].attrs
+            if (attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32 {
+                if deny { return true }
+            } else if (attrs & SE_GROUP_ENABLED) != 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn subject_owns(subj: AccessSubject, owner: [u8]) -> bool {
+    if !subj.user.is_empty() && bytes_eq(owner, subj.user.view_of()) { return true }
+    for i in 0..subj.groups.len() {
+        if bytes_eq(owner, subj.groups[i].sid.view_of()) {
+            if (subj.groups[i].attrs & (SE_GROUP_OWNER | SE_GROUP_USE_FOR_DENY_ONLY)) == SE_GROUP_OWNER {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct GenericMap {
+    pub read: u32
+    pub write: u32
+    pub execute: u32
+    pub all: u32
+}
+
+pub fn read_generic_map(ptr: u64) -> GenericMap needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if ptr == 0u64 || !guest_accessible(ptr, 16u64, false) {
+        fail HostWin32Error { code: ERROR_NOACCESS }
+    }
+    GenericMap {
+        read: port_guest_mem.GuestMemSys.rd_u32(ptr)
+        write: port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)
+        execute: port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)
+        all: port_guest_mem.GuestMemSys.rd_u32(ptr + 12u64)
+    }
+}
+
+pub fn generic_map_apply(m: GenericMap, mask: u32) -> u32 {
+    apply_generic_map(mask, m.read, m.write, m.execute, m.all)
+}
+
+@derive(Copy, Eq, Show)
+priv struct LeafRange {
+    start: u64
+    end: u64
+}
+
+priv struct ObjectTree {
+    ranges: Map<str, LeafRange>
+    leaves: u64
+}
+
+priv fn read_object_tree(
+    list: u64,
+    count: u32,
+) -> ObjectTree needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    if list == 0u64 && count == 0u32 {
+        return ObjectTree { ranges: Map.new(), leaves: 1u64 }
+    }
+    if list == 0u64 || count == 0u32 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+    if count > 4096u32 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    let ranges: Map<str, LeafRange> = Map.new()
+    let anc_keys: Vec<str> = Vec.new()
+    let anc_starts: Vec<u64> = Vec.new()
+    let leaves: u64 = 0u64
+    for i in 0..count.to_u64() {
+        let item = guest_read_vec_err(list + (i * 16u64), 16u64)?
+        let level = rd16(item.view_of(), 0u64).to_u64()
+        if level > 4u64 || level > anc_keys.len() || (level == 0u64 && i != 0u64)
+            || item[2u64] != 0u8 || item[3u64] != 0u8
+        {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+        let ptr = rd64(item.view_of(), 8u64)
+        let .Some(guid) = guest_read_vec(ptr, 16u64) else {
+            fail HostWin32Error { code: ERROR_NOACCESS }
+        }
+        if ptr == 0u64 { fail HostWin32Error { code: ERROR_NOACCESS } }
+        let gkey = bytes_hex_key(guid.view_of())
+        if level < anc_keys.len() { leaves += 1u64 }
+        while anc_keys.len() > level {
+            let .Ok(fk) = (try anc_keys.pop()) else { break }
+            let .Ok(fs) = (try anc_starts.pop()) else { break }
+            ranges.insert(move fk, LeafRange { start: fs, end: leaves })
+        }
+        if ranges.contains(gkey) { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        for a in 0..anc_keys.len() {
+            if anc_keys[a] == gkey { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
+        }
+        anc_keys.push(move gkey)
+        anc_starts.push(leaves)
+    }
+    leaves += 1u64
+    while !anc_keys.is_empty() {
+        let .Ok(fk) = (try anc_keys.pop()) else { break }
+        let .Ok(fs) = (try anc_starts.pop()) else { break }
+        ranges.insert(move fk, LeafRange { start: fs, end: leaves })
+    }
+    ObjectTree { ranges, leaves }
+}
+
+@derive(Copy, Eq, Show)
+priv struct LeafRights {
+    allowed: u32
+    denied: u32
+    owner_override: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum AccessDecision {
+    Grant { mask: u32 }
+    Deny { code: u32 }
+}
+
+priv fn evaluate_dacl(
+    owner: [u8],
+    dacl: [u8],
+    subject: AccessSubject,
+    desired: u32,
+    map: GenericMap,
+    tree: ObjectTree,
+    principal_self: Option<Vec<u8>>,
+) -> AccessDecision fails { HostWin32Error } {
+    let maximum = (desired & MAXIMUM_ALLOWED) != 0u32
+    let specific = desired & bnot32(MAXIMUM_ALLOWED)
+    let is_owner = subject_owns(subject, owner)
+    let rights: Vec<LeafRights> = Vec.with_capacity(tree.leaves)
+    for _ in 0..tree.leaves {
+        rights.push(LeafRights { allowed: 0u32, denied: 0u32, owner_override: false })
+    }
+    let (_, aces) = parse_acl_slice(dacl)?
+    let owner_rights_sid = build_sid_1(3u8, 4u32)
+    let pself_sid = build_sid_1(5u8, 10u32)
+    for i in 0..aces.len() {
+        if (aces[i].ace_flags & INHERIT_ONLY_ACE) != 0u8 { continue }
+        let at = aces[i].ace_type
+        let mask: u32 = aces[i].mask
+        let sid: Vec<u8> = Vec.new()
+        let rstart: u64 = 0u64
+        let rend: u64 = tree.leaves
+        if at == 0u8 || at == 1u8 {
+            sid = clone_bytes(aces[i].sid.view_of())
+        } else if at == 5u8 || at == 6u8 {
+            let oa = parse_object_ace(aces[i])?
+            if (oa.flags & 1u32) != 0u32 {
+                if tree.ranges.len() == 0u64 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+                let gkey = bytes_hex_key(oa.object_guid.view_of())
+                let .Some(lr) = tree.ranges.lookup(gkey) else { continue }
+                rstart = lr.start
+                rend = lr.end
+            }
+            mask = oa.mask
+            sid = move oa.sid
+        } else if at == 9u8 || at == 10u8 {
+            let .Some(body) = aces[i].raw_body else {
+                fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR }
+            }
+            let .Some((cmask, csid, applies)) = eval_conditional_callback(body.view_of(), subject) else {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+            if !applies { continue }
+            mask = cmask
+            sid = move csid
+        } else {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+        let deny = at == 1u8 || at == 6u8 || at == 10u8
+        if bytes_eq(sid.view_of(), pself_sid.view_of()) {
+            if principal_self is .Some(ps) {
+                sid = clone_bytes(ps.view_of())
+            }
+        }
+        let is_owner_rights = bytes_eq(sid.view_of(), owner_rights_sid.view_of())
+        if is_owner_rights {
+            if !is_owner { continue }
+        } else if !subject_matches(subject, sid.view_of(), deny) {
+            continue
+        }
+        let mapped = generic_map_apply(map, mask) & bnot32((MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY))
+        for k in rstart..rend {
+            if is_owner_rights { rights[k].owner_override = true }
+            if deny {
+                let d = if maximum { mapped } else { mapped & bnot32(rights[k].allowed) }
+                rights[k].denied |= d
+            } else {
+                rights[k].allowed |= mapped & bnot32(rights[k].denied)
+            }
+        }
+    }
+    let allowed: u32 = 0xFFFF_FFFFu32
+    for k in 0..rights.len() {
+        let implied = if is_owner && !rights[k].owner_override { OWNER_ACCESS } else { 0u32 }
+        let eff = (rights[k].allowed & bnot32(rights[k].denied)) | implied
+        allowed &= eff
+    }
+    if (specific & bnot32(allowed)) != 0u32 || (maximum && allowed == 0u32) {
+        return .Deny { code: ERROR_ACCESS_DENIED }
+    }
+    .Grant { mask: if maximum { allowed } else { specific } }
+}
+
+priv fn apply_ceiling(mask: u32, ceiling: u32, maximum: bool) -> AccessDecision {
+    if maximum && mask != 0u32 && (mask & ceiling) == 0u32 {
+        .Deny { code: ERROR_ACCESS_DENIED }
+    } else {
+        .Grant { mask: mask & ceiling }
+    }
+}
+
+priv fn evaluate_sd_access(
+    sd: u64,
+    desired: u32,
+    map: GenericMap,
+    tree: ObjectTree,
+    principal: Option<Vec<u8>>,
+    td: TokenData,
+    object_rid: u32,
+) -> AccessDecision needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+    let .Some(parts) = sd_read_parts(sd) else {
+        fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR }
+    }
+    if parts.owner.is_empty() || parts.group.is_empty() {
+        fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR }
+    }
+    if !parts.sacl.is_empty() {
+        let (_, audit) = parse_acl_slice(parts.sacl.view_of())?
+        for i in 0..audit.len() {
+            if audit[i].ace_type != 2u8 && audit[i].ace_type != 7u8 {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+        }
+    }
+    let maximum = (desired & MAXIMUM_ALLOWED) != 0u32
+    let specific = desired & bnot32(MAXIMUM_ALLOWED)
+    let ceiling: u32 = 0xFFFF_FFFFu32
+    if (td.mandatory_policy & TOKEN_MANDATORY_POLICY_NO_WRITE_UP) != 0u32 {
+        let isid = token_integrity_sid_of(td)
+        let rid: u32 = if isid.is_empty() {
+            0u32
+        } else if isid.len() == 12u64 {
+            rd32(isid.view_of(), 8u64)
+        } else {
+            fail HostWin32Error { code: ERROR_INVALID_SID }
+        }
+        if rid < object_rid {
+            ceiling = generic_map_apply(map, 0xA000_0000u32) | 0x0012_0000u32
+            if (specific & bnot32(ceiling)) != 0u32 {
+                return .Deny { code: ERROR_ACCESS_DENIED }
+            }
+        }
+    }
+    if (desired & ACCESS_SYSTEM_SECURITY) != 0u32 {
+        return .Deny { code: ERROR_PRIVILEGE_NOT_HELD }
+    }
+    if parts.dacl.is_empty() {
+        let mapped = generic_map_apply(map, 0x1000_0000u32) & bnot32((MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY))
+        return apply_ceiling(if maximum { mapped | specific } else { specific }, ceiling, maximum)
+    }
+    let p_copy: Option<Vec<u8>> = if principal is .Some(p) { .Some(clone_bytes(p.view_of())) } else { .None }
+    let first_dec = evaluate_dacl(
+        parts.owner.view_of(),
+        parts.dacl.view_of(),
+        subject_from_token(td),
+        desired,
+        map,
+        tree,
+        p_copy,
+    )?
+    let first: u32 = match first_dec {
+        .Grant { mask } => mask
+        .Deny { code } => { return .Deny { code } }
+    }
+    if td.restricted.is_empty() {
+        return apply_ceiling(first, ceiling, maximum)
+    }
+    let rsubj = AccessSubject { user: Vec.new(), groups: clone_sid_attrs(td.restricted.view_of()) }
+    let checked = if td.write_restricted {
+        (generic_map_apply(map, 0x4000_0000u32) & bnot32(generic_map_apply(map, 0xA000_0000u32))) | 0x000D_0000u32
+    } else {
+        0xFFFF_FFFFu32
+    }
+    let p_copy2: Option<Vec<u8>> = if principal is .Some(p) { .Some(clone_bytes(p.view_of())) } else { .None }
+    let second_dec = evaluate_dacl(
+        parts.owner.view_of(),
+        parts.dacl.view_of(),
+        rsubj,
+        MAXIMUM_ALLOWED,
+        map,
+        tree,
+        p_copy2,
+    )?
+    let second: u32 = match second_dec {
+        .Grant { mask } => mask
+        .Deny { .. } => 0u32
+    }
+    let accepted = first & (bnot32(checked) | second)
+    if (specific & bnot32(accepted)) != 0u32 || (maximum && accepted == 0u32) {
+        return .Deny { code: ERROR_ACCESS_DENIED }
+    }
+    apply_ceiling(accepted, ceiling, maximum)
+}
+
+priv fn access_check_impl(
+    mut state: Advapi32BState,
+    sd: u64,
+    principal: u64,
+    token: u64,
+    desired: u32,
+    list: u64,
+    count: u32,
+    mapping: u64,
+    privileges: u64,
+    length: u64,
+    granted: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if length == 0u64 || !guest_accessible(length, 4u64, false) { return fail_bool(ERROR_NOACCESS) }
+    let size = port_guest_mem.GuestMemSys.rd_u32(length)
+    let pchk = if size < PRIVILEGE_SET_SIZE { size } else { PRIVILEGE_SET_SIZE }
+    let ranges: Vec<(u64, u64)> = [
+        (length, 4u64),
+        (granted, 4u64),
+        (status, 4u64),
+        (privileges, pchk.to_u64()),
+    ]
+    if granted == 0u64 || status == 0u64 || (size != 0u32 && privileges == 0u64) || !valid_outputs(ranges.view_of()) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let map = match (try read_generic_map(mapping)) {
+        .Ok(m) => m
+        .Err(_) => { return fail_bool(ERROR_NOACCESS) }
+    }
+    let tok = match (try resolve_token_handle(mut state, token, TOKEN_QUERY)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if tok.token_type != TOKEN_IMPERSONATION { return fail_bool(ERROR_NO_IMPERSONATION_TOKEN) }
+    if tok.imp_level == 0u32 { return fail_bool(ERROR_BAD_IMPERSONATION_LEVEL) }
+    let .Some(td) = snapshot_token_data(state, tok.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if (desired & GENERIC_MASK) != 0u32 { return fail_bool(ERROR_GENERIC_NOT_MAPPED) }
+    let tree = match (try read_object_tree(list, count)) {
+        .Ok(t) => move t
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let psel: Option<Vec<u8>> = if principal != 0u64 {
+        match (try read_sid_bytes(principal)) {
+            .Ok(s) => .Some(move s)
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else {
+        .None
+    }
+    let dec = match (try evaluate_sd_access(sd, desired, map, tree, psel, td, 0x2000u32)) {
+        .Ok(d) => d
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if size < PRIVILEGE_SET_SIZE {
+        let _ = guest_write_u32(length, PRIVILEGE_SET_SIZE)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let _ = guest_write_u32(privileges, 0u32)
+    match dec {
+        .Grant { mask } => {
+            let _ = guest_write_u32(granted, mask)
+            let _ = guest_write_u32(status, 1u32)
+        }
+        .Deny { code } => {
+            let _ = guest_write_u32(granted, 0u32)
+            let _ = guest_write_u32(status, 0u32)
+            set_last_error(code)
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn access_check(
+    mut state: Advapi32BState,
+    sd: u64,
+    token: u64,
+    desired: u32,
+    mapping: u64,
+    privileges: u64,
+    length: u64,
+    granted: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    access_check_impl(mut state, sd, 0u64, token, desired, 0u64, 0u32, mapping, privileges, length, granted, status)
+}
+
+pub fn access_check_by_type(
+    mut state: Advapi32BState,
+    sd: u64,
+    principal: u64,
+    token: u64,
+    desired: u32,
+    list: u64,
+    count: u32,
+    mapping: u64,
+    privileges: u64,
+    length: u64,
+    granted: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    access_check_impl(mut state, sd, principal, token, desired, list, count, mapping, privileges, length, granted, status)
+}

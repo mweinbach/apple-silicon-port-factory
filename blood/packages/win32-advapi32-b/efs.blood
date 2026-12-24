@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/encryption_status.rs and
+// crates/win32-rt/src/advapi32/efs.rs.
+// Status and flag values follow Wine 12.0-rc2 include/{winbase,winnt}.h and
+// Microsoft Learn FileEncryptionStatusW, EncryptFileW, DecryptFileW, and
+// *EncryptedFileRaw documentation.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Read-only EFS encryption status and honest non-EFS volume semantics
+/// (11 `advapi32.dll` exports).
+namespace win32_advapi32_b
+
+priv const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001u32
+priv const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004u32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400u32
+priv const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000u32
+priv const FILE_SUPPORTS_ENCRYPTION: u32 = 0x0002_0000u32
+
+priv const FILE_IS_ENCRYPTED: u32 = 1u32
+priv const FILE_SYSTEM_ATTR: u32 = 2u32
+priv const FILE_ROOT_DIR: u32 = 3u32
+priv const FILE_SYSTEM_DIR: u32 = 4u32
+priv const FILE_UNKNOWN: u32 = 5u32
+priv const FILE_SYSTEM_NOT_SUPPORT: u32 = 6u32
+priv const FILE_READ_ONLY: u32 = 8u32
+
+priv const EFS_WINDOWS_DIR: str = r"C:\Windows"
+priv const EFS_SYSTEM_DIR: str = r"C:\Windows\System32"
+
+priv fn efs_is_unsupported_prefix(win: str) -> bool {
+    let norm = safer_norm_win_slashes(win)
+    if norm.starts_with(r"\\.\") { return true }
+    if norm.starts_with(r"\\?\Volume{") { return true }
+    if norm.starts_with(r"\\?\volume{") { return true }
+    // UNC path: starts with `\\` and is not `\\?\X:\`
+    if norm.starts_with(r"\\") {
+        if norm.starts_with(r"\\?\") && norm.len() >= 7u64
+            && is_ascii_alpha(norm.byte(4u64))
+            && norm.byte(5u64) == 58u8
+            && norm.byte(6u64) == 92u8
+        {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn efs_classify(name: str, root: str, attrs: u32, volume: u32) -> u32 {
+    let dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    if (attrs & FILE_ATTRIBUTE_ENCRYPTED) != 0u32 {
+        FILE_IS_ENCRYPTED
+    } else if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        FILE_UNKNOWN
+    } else if dir && ascii_eq_ci(name, root) {
+        FILE_ROOT_DIR
+    } else if dir
+        && ((attrs & FILE_ATTRIBUTE_SYSTEM) != 0u32
+            || ascii_eq_ci(name, EFS_WINDOWS_DIR)
+            || ascii_eq_ci(name, EFS_SYSTEM_DIR))
+    {
+        FILE_SYSTEM_DIR
+    } else if (attrs & FILE_ATTRIBUTE_SYSTEM) != 0u32 {
+        FILE_SYSTEM_ATTR
+    } else if !dir && (attrs & FILE_ATTRIBUTE_READONLY) != 0u32 {
+        FILE_READ_ONLY
+    } else if (volume & FILE_SUPPORTS_ENCRYPTION) == 0u32 {
+        FILE_SYSTEM_NOT_SUPPORT
+    } else {
+        FILE_UNKNOWN
+    }
+}
+
+priv fn efs_query_status(win: str) -> (u32, u32) needs { Advapi32BHost } {
+    if win.is_empty() { return (ERROR_PATH_NOT_FOUND, 0u32) }
+    if efs_is_unsupported_prefix(win) { return (ERROR_NOT_SUPPORTED, 0u32) }
+    match (try Advapi32BHost.file_encryption_info(win)) {
+        .Ok(info) => (ERROR_SUCCESS, efs_classify(info.absolute_path, info.volume_root, info.attrs, info.volume_flags))
+        .Err(e) => (e.code, 0u32)
+    }
+}
+
+priv fn file_encryption_status_inner(
+    name: u64,
+    ansi: bool,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if name == 0u64 || out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(out, 4u64, true) || !readable_guest_name(name, ansi) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let text: str = match (try io_read_name(name, !ansi, DEFAULT_MAX_STR_LEN)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let (err, st) = efs_query_status(text)
+    if err != ERROR_SUCCESS { return fail_bool(err) }
+    let _ = guest_write_u32(out, st)
+    WIN32_TRUE
+}
+
+priv fn efs_transition(state: u32, encrypt: bool) -> u32 {
+    if state == FILE_IS_ENCRYPTED {
+        return if encrypt { ERROR_SUCCESS } else { ERROR_NO_EFS }
+    }
+    if state == FILE_UNKNOWN { return ERROR_NOT_SUPPORTED }
+    if state == FILE_READ_ONLY { return ERROR_FILE_READ_ONLY }
+    if !encrypt { return ERROR_SUCCESS }
+    if state >= 2u32 && state <= 4u32 { return ERROR_ACCESS_DENIED }
+    ERROR_NO_EFS
+}
+
+priv fn efs_is_reserved_device_seg(seg: str) -> bool {
+    let base = seg.clone()
+    if split_once_byte(seg, 46u8) is .Some((b, _)) { base = move b }
+    if ascii_eq_ci(base, "con")
+        || ascii_eq_ci(base, "prn")
+        || ascii_eq_ci(base, "aux")
+        || ascii_eq_ci(base, "nul")
+    {
+        return true
+    }
+    if base.len() == 4u64 {
+        let p = str_slice(base, 0u64, 3u64)
+        let d = base.byte(3u64)
+        if (ascii_eq_ci(p, "com") || ascii_eq_ci(p, "lpt")) && d >= 49u8 && d <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn efs_validate_local_name(name: str) -> u32 {
+    if name.is_empty() { return ERROR_INVALID_NAME }
+    if efs_is_unsupported_prefix(name) { return ERROR_NOT_SUPPORTED }
+    let norm = safer_norm_win_slashes(name)
+    let rest = if norm.len() >= 3u64
+        && is_ascii_alpha(norm.byte(0u64))
+        && norm.byte(1u64) == 58u8
+        && norm.byte(2u64) == 92u8
+    {
+        str_slice(norm, 3u64, norm.len())
+    } else {
+        norm.clone()
+    }
+    let start: u64 = 0u64
+    while start < rest.len() {
+        let end = start
+        while end < rest.len() && rest.byte(end) != 92u8 { end += 1u64 }
+        let seg = str_slice(rest, start, end)
+        if !seg.is_empty() {
+            for i in 0..seg.len() {
+                let c = seg.byte(i)
+                if c < 32u8 || c == 58u8 || c == 42u8 || c == 63u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+                    return ERROR_NOT_SUPPORTED
+                }
+            }
+            let last = seg.byte(seg.len() - 1u64)
+            if last == 46u8 || last == 32u8 { return ERROR_NOT_SUPPORTED }
+            if efs_is_reserved_device_seg(seg) { return ERROR_NOT_SUPPORTED }
+        }
+        start = end + 1u64
+    }
+    ERROR_SUCCESS
+}
+
+priv fn efs_transform(
+    name: u64,
+    wide: bool,
+    encrypt: bool,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if reserved != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let text: str = match (try io_read_name(name, wide, 32_768u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let ve = efs_validate_local_name(text)
+    if ve != ERROR_SUCCESS { return fail_bool(ve) }
+    let saved = get_last_error()
+    let (se, st) = efs_query_status(text)
+    if se != ERROR_SUCCESS { return fail_bool(se) }
+    let te = efs_transition(st, encrypt)
+    if te != ERROR_SUCCESS { return fail_bool(te) }
+    set_last_error(saved)
+    WIN32_TRUE
+}
+
+priv fn efs_open_raw(
+    name: u64,
+    wide: bool,
+    flags: u32,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if (flags & bnot32(7u32)) != 0u32 || (flags != 0u32 && (flags & 1u32) == 0u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let ec = io_check(context, 8u64, true)
+    if ec != ERROR_SUCCESS { return ec }
+    let text: str = match (try io_read_name(name, wide, 32_768u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return e.code }
+    }
+    let ve = efs_validate_local_name(text)
+    if ve != ERROR_SUCCESS { return ve }
+    if (flags & 1u32) != 0u32 {
+        let is_dir: bool = match (try Advapi32BHost.file_parent_is_dir(text)) {
+            .Ok(b) => b
+            .Err(e) => { return e.code }
+        }
+        return if is_dir { ERROR_NO_EFS } else { ERROR_PATH_NOT_FOUND }
+    }
+    let (se, st) = efs_query_status(text)
+    if se != ERROR_SUCCESS { return se }
+    if st == FILE_IS_ENCRYPTED { return ERROR_NO_EFS }
+    if st == FILE_UNKNOWN { return ERROR_NOT_SUPPORTED }
+    ERROR_FILE_NOT_ENCRYPTED
+}
+
+// ---------------------------------------------------------------------------
+// 11 exported `advapi32.dll` EFS entry points
+// ---------------------------------------------------------------------------
+
+pub fn file_encryption_status_a(
+    name: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    file_encryption_status_inner(name, true, out)
+}
+
+pub fn file_encryption_status_w(
+    name: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    file_encryption_status_inner(name, false, out)
+}
+
+pub fn encrypt_file_a(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    efs_transform(name, false, true, 0u32)
+}
+
+pub fn encrypt_file_w(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    efs_transform(name, true, true, 0u32)
+}
+
+pub fn decrypt_file_a(name: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    efs_transform(name, false, false, reserved)
+}
+
+pub fn decrypt_file_w(name: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    efs_transform(name, true, false, reserved)
+}
+
+pub fn open_encrypted_file_raw_a(
+    name: u64,
+    flags: u32,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    efs_open_raw(name, false, flags, context)
+}
+
+pub fn open_encrypted_file_raw_w(
+    name: u64,
+    flags: u32,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    efs_open_raw(name, true, flags, context)
+}
+
+pub fn read_encrypted_file_raw(callback: u64, context: u64) -> u32 {
+    if callback == 0u64 || context == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_INVALID_HANDLE }
+}
+
+pub fn write_encrypted_file_raw(callback: u64, context: u64) -> u32 {
+    if callback == 0u64 || context == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_INVALID_HANDLE }
+}
+
+pub fn close_encrypted_file_raw(_context: u64) {}

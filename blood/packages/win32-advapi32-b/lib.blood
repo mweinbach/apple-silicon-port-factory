@@ -1,0 +1,1206 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32.rs and crates/win32-rt/src/advapi32/
+// (including guest_io.rs) and Wine 12.0-rc2 dlls/{advapi32,kernelbase,ntdll}/.
+// Copyright the Wine project authors, including Marcus Meissner, Juergen Schmied,
+// Alexandre Julliard, Ulrich Czekalla (CodeWeavers Inc.), and Robert Reif.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Advapi32BState`), synthetic dispatch band constants, exclusive
+/// `0xA7`-prefixed handle tags, `Advapi32BHost` service contract (fail-closed
+/// `.Unavailable` default), `Win64Args`, Win32/NTSTATUS error codes, unaligned-
+/// safe `port_guest_mem` helpers, and shared privilege/identity tables for
+/// `win32_advapi32_b` (`advapi32.dll` part B).
+namespace win32_advapi32_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const ADVAPI32_DLL: str = "advapi32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x07`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of primary `FnPtr` exports registered on `advapi32.dll`.
+pub const EXPORT_COUNT: u64 = 257u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (after shadow home).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Exclusive top-byte `0xA7` handle tags (subdivided by distinct 32-bit prefix)
+// ---------------------------------------------------------------------------
+
+pub const HANDLE_PREFIX_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+pub const HANDLE_ID_MASK: u64 = 0x0000_0000_FFFF_FFFFu64
+
+/// `LSA_HANDLE` for an open policy object (`0xA7` + `"POL"`).
+pub const LSA_POLICY_TAG: u64 = 0xA750_4F4C_0000_0000u64
+/// `LSA_HANDLE` for an open account object (`0xA7` + `"ACC"`).
+pub const LSA_ACCOUNT_TAG: u64 = 0xA741_4343_0000_0000u64
+/// `LSA_HANDLE` for an open secret object (`0xA7` + `"SEC"`).
+pub const LSA_SECRET_TAG: u64 = 0xA753_4543_0000_0000u64
+/// `LSA_HANDLE` for an open trusted domain object (`0xA7` + `"TDO"`).
+pub const LSA_TRUST_TAG: u64 = 0xA754_444F_0000_0000u64
+/// `SAFER_LEVEL_HANDLE` (`0xA7` + `"SFR"`).
+pub const SAFER_LEVEL_TAG: u64 = 0xA753_4652_0000_0000u64
+/// Extended access token `HANDLE` (`0xA7` + `"TOK"`).
+pub const ADVAPI32B_TOKEN_TAG: u64 = 0xA754_4F4B_0000_0000u64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_TOO_MANY_OPEN_FILES: u32 = 4u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_NOT_SAME_DEVICE: u32 = 17u32
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
+pub const ERROR_BAD_LENGTH: u32 = 24u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+pub const ERROR_DISK_FULL: u32 = 112u32
+pub const ERROR_SEM_TIMEOUT: u32 = 121u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_PROC_NOT_FOUND: u32 = 127u32
+pub const ERROR_DIR_NOT_EMPTY: u32 = 145u32
+pub const ERROR_BAD_PATHNAME: u32 = 161u32
+pub const ERROR_INVALID_ORDINAL: u32 = 182u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_DIRECTORY: u32 = 267u32
+pub const ERROR_NOT_OWNER: u32 = 288u32
+pub const ERROR_TOO_MANY_POSTS: u32 = 298u32
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317u32
+pub const ERROR_INVALID_ADDRESS: u32 = 487u32
+pub const ERROR_CANT_ENABLE_DENY_ONLY: u32 = 629u32
+pub const ERROR_INVALID_ACE_CONDITION: u32 = 805u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_DLL_INIT_FAILED: u32 = 1114u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_BAD_PROVIDER: u32 = 1204u32
+pub const ERROR_NON_DOMAIN_SID: u32 = 1258u32
+pub const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344u32
+pub const ERROR_NOT_ALL_ASSIGNED: u32 = 1300u32
+pub const ERROR_UNKNOWN_REVISION: u32 = 1305u32
+pub const ERROR_REVISION_MISMATCH: u32 = 1306u32
+pub const ERROR_INVALID_OWNER: u32 = 1307u32
+pub const ERROR_INVALID_PRIMARY_GROUP: u32 = 1308u32
+pub const ERROR_NO_IMPERSONATION_TOKEN: u32 = 1309u32
+pub const ERROR_CANT_DISABLE_MANDATORY: u32 = 1310u32
+pub const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313u32
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERROR_NONE_MAPPED: u32 = 1332u32
+pub const ERROR_INVALID_ACL: u32 = 1336u32
+pub const ERROR_INVALID_SID: u32 = 1337u32
+pub const ERROR_INVALID_SECURITY_DESCR: u32 = 1338u32
+pub const ERROR_BAD_DESCRIPTOR_FORMAT: u32 = 1361u32
+pub const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346u32
+pub const ERROR_CANT_OPEN_ANONYMOUS: u32 = 1347u32
+pub const ERROR_BAD_TOKEN_TYPE: u32 = 1349u32
+pub const ERROR_GENERIC_NOT_MAPPED: u32 = 1360u32
+pub const ERROR_SOME_NOT_MAPPED: u32 = 1301u32
+pub const ERROR_NO_SYSTEM_RESOURCES: u32 = 1450u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+pub const RPC_S_INVALID_STRING_UUID: u32 = 1705u32
+pub const RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+pub const ERROR_BAD_USERNAME: u32 = 2202u32
+pub const ERROR_NO_EFS: u32 = 6004u32
+pub const ERROR_FILE_NOT_ENCRYPTED: u32 = 6007u32
+pub const ERROR_FILE_READ_ONLY: u32 = 6009u32
+
+// ---------------------------------------------------------------------------
+// NTSTATUS codes (stored as signed i32)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_WAIT_0: i32 = 0i32
+pub const STATUS_MORE_ENTRIES: i32 = 0x0000_0105i32
+pub const STATUS_SOME_NOT_MAPPED: i32 = 0x0000_0107i32
+pub const STATUS_TIMEOUT: i32 = 0x0000_0102i32
+pub const STATUS_PENDING: i32 = 0x0000_0103i32
+pub const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000i32
+pub const STATUS_BUFFER_OVERFLOW: i32 = -0x7FFF_FFFB // 0x8000_0005
+pub const STATUS_NO_MORE_FILES: i32 = -0x7FFF_FFFA   // 0x8000_0006
+pub const STATUS_NO_MORE_ENTRIES: i32 = -0x7FFF_FFE6 // 0x8000_001A
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFF    // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFE // 0xC000_0002
+pub const STATUS_INVALID_INFO_CLASS: i32 = -0x3FFF_FFFD // 0xC000_0003
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = -0x3FFF_FFFC // 0xC000_0004
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFB // 0xC000_0005
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8   // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3 // 0xC000_000D
+pub const STATUS_NO_SUCH_FILE: i32 = -0x3FFF_FFF1     // 0xC000_000F
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = -0x3FFF_FFF0 // 0xC000_0010
+pub const STATUS_END_OF_FILE: i32 = -0x3FFF_FFEF      // 0xC000_0011
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9        // 0xC000_0017
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDE    // 0xC000_0022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFF_FFDD // 0xC000_0023
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = -0x3FFF_FFDC // 0xC000_0024
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -0x3FFF_FFCD // 0xC000_0033
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCC // 0xC000_0034
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = -0x3FFF_FFCB // 0xC000_0035
+pub const STATUS_OBJECT_PATH_INVALID: i32 = -0x3FFF_FFC7 // 0xC000_0039
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -0x3FFF_FFC6 // 0xC000_003A
+pub const STATUS_OBJECT_PATH_SYNTAX_BAD: i32 = -0x3FFF_FFC5 // 0xC000_003B
+pub const STATUS_SHARING_VIOLATION: i32 = -0x3FFF_FFBD // 0xC000_0043
+pub const STATUS_QUOTA_EXCEEDED: i32 = -0x3FFF_FFBC   // 0xC000_0044
+pub const STATUS_UNKNOWN_REVISION: i32 = -0x3FFF_FFA8 // 0xC000_0058
+pub const STATUS_REVISION_MISMATCH: i32 = -0x3FFF_FFA7 // 0xC000_0059
+pub const STATUS_NO_SUCH_PRIVILEGE: i32 = -0x3FFF_FFA0 // 0xC000_0060
+pub const STATUS_PRIVILEGE_NOT_HELD: i32 = -0x3FFF_FF9F // 0xC000_0061
+pub const STATUS_NONE_MAPPED: i32 = -0x3FFF_FF8D      // 0xC000_0073
+pub const STATUS_INVALID_ACL: i32 = -0x3FFF_FF89      // 0xC000_0077
+pub const STATUS_INVALID_SID: i32 = -0x3FFF_FF88      // 0xC000_0078
+pub const STATUS_INVALID_SECURITY_DESCR: i32 = -0x3FFF_FF87 // 0xC000_0079
+pub const STATUS_ALLOTTED_SPACE_EXCEEDED: i32 = -0x3FFF_FF67 // 0xC000_0099
+pub const STATUS_CANT_OPEN_ANONYMOUS: i32 = -0x3FFF_FF5A // 0xC000_00A6
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45    // 0xC000_00BB
+pub const STATUS_TOO_MANY_NAMES: i32 = -0x3FFF_FF33   // 0xC000_00CD
+pub const STATUS_NAME_TOO_LONG: i32 = -0x3FFF_FEFA    // 0xC000_0106
+pub const STATUS_CANCELLED: i32 = -0x3FFF_FEE0        // 0xC000_0120
+pub const STATUS_TOO_MANY_SIDS: i32 = -0x3FFF_FE82    // 0xC000_017E
+pub const STATUS_BAD_DESCRIPTOR_FORMAT: i32 = -0x3FFF_FF1A // 0xC000_00E6
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB        // 0xC000_0225
+pub const RPC_NT_SERVER_UNAVAILABLE: i32 = -0x3FFD_FFE9 // 0xC002_0017
+
+// ---------------------------------------------------------------------------
+// Shared security constants (`winnt.h`, `accctrl.h`)
+// ---------------------------------------------------------------------------
+
+pub const ACL_REVISION: u8 = 2u8
+pub const ACL_REVISION_DS: u8 = 4u8
+
+pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0u8
+pub const ACCESS_DENIED_ACE_TYPE: u8 = 1u8
+pub const SYSTEM_AUDIT_ACE_TYPE: u8 = 2u8
+pub const SYSTEM_ALARM_ACE_TYPE: u8 = 3u8
+pub const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5u8
+pub const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6u8
+pub const SYSTEM_AUDIT_OBJECT_ACE_TYPE: u8 = 7u8
+pub const SYSTEM_ALARM_OBJECT_ACE_TYPE: u8 = 8u8
+pub const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11u8
+
+pub const OBJECT_INHERIT_ACE: u8 = 0x01u8
+pub const CONTAINER_INHERIT_ACE: u8 = 0x02u8
+pub const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04u8
+pub const INHERIT_ONLY_ACE: u8 = 0x08u8
+pub const INHERITED_ACE: u8 = 0x10u8
+pub const SUCCESSFUL_ACCESS_ACE_FLAG: u8 = 0x40u8
+pub const FAILED_ACCESS_ACE_FLAG: u8 = 0x80u8
+
+pub const SE_OWNER_DEFAULTED: u16 = 0x0001u16
+pub const SE_GROUP_DEFAULTED: u16 = 0x0002u16
+pub const SE_DACL_PRESENT: u16 = 0x0004u16
+pub const SE_DACL_DEFAULTED: u16 = 0x0008u16
+pub const SE_SACL_PRESENT: u16 = 0x0010u16
+pub const SE_SACL_DEFAULTED: u16 = 0x0020u16
+pub const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100u16
+pub const SE_SACL_AUTO_INHERIT_REQ: u16 = 0x0200u16
+pub const SE_DACL_AUTO_INHERITED: u16 = 0x0400u16
+pub const SE_SACL_AUTO_INHERITED: u16 = 0x0800u16
+pub const SE_DACL_PROTECTED: u16 = 0x1000u16
+pub const SE_SACL_PROTECTED: u16 = 0x2000u16
+pub const SE_RM_CONTROL_VALID: u16 = 0x4000u16
+pub const SE_SELF_RELATIVE: u16 = 0x8000u16
+
+pub const NOT_USED_ACCESS: u32 = 0u32
+pub const GRANT_ACCESS: u32 = 1u32
+pub const SET_ACCESS: u32 = 2u32
+pub const DENY_ACCESS: u32 = 3u32
+pub const REVOKE_ACCESS: u32 = 4u32
+pub const SET_AUDIT_SUCCESS: u32 = 5u32
+pub const SET_AUDIT_FAILURE: u32 = 6u32
+pub const SET_AUDIT_BOTH: u32 = 7u32
+
+pub const TRUSTEE_IS_SID: u32 = 0u32
+pub const TRUSTEE_IS_NAME: u32 = 1u32
+pub const TRUSTEE_BAD_FORM: u32 = 2u32
+pub const TRUSTEE_IS_OBJECTS_AND_SID: u32 = 3u32
+pub const TRUSTEE_IS_OBJECTS_AND_NAME: u32 = 4u32
+pub const TRUSTEE_IS_UNKNOWN: u32 = 0u32
+
+pub const TOKEN_PRIMARY: u32 = 1u32
+pub const TOKEN_IMPERSONATION: u32 = 2u32
+pub const SECURITY_ANONYMOUS: u32 = 0u32
+pub const SECURITY_IDENTIFICATION: u32 = 1u32
+pub const SECURITY_IMPERSONATION: u32 = 2u32
+pub const SECURITY_DELEGATION: u32 = 3u32
+
+pub const SE_GROUP_MANDATORY: u32 = 0x0000_0001u32
+pub const SE_GROUP_ENABLED_BY_DEFAULT: u32 = 0x0000_0002u32
+pub const SE_GROUP_ENABLED: u32 = 0x0000_0004u32
+pub const SE_GROUP_OWNER: u32 = 0x0000_0008u32
+pub const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010u32
+pub const SE_GROUP_INTEGRITY: u32 = 0x0000_0020u32
+pub const SE_GROUP_INTEGRITY_ENABLED: u32 = 0x0000_0040u32
+pub const SE_GROUP_LOGON_ID: u32 = 0xC000_0000u32
+
+pub const SE_PRIVILEGE_ENABLED_BY_DEFAULT: u32 = 0x0000_0001u32
+pub const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002u32
+pub const SE_PRIVILEGE_REMOVED: u32 = 0x0000_0004u32
+pub const SE_PRIVILEGE_USED_FOR_ACCESS: u32 = 0x8000_0000u32
+
+pub const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 1u32
+pub const TOKEN_DUPLICATE: u32 = 0x0002u32
+pub const TOKEN_IMPERSONATE: u32 = 0x0004u32
+pub const TOKEN_QUERY: u32 = 0x0008u32
+pub const TOKEN_QUERY_SOURCE: u32 = 0x0010u32
+pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020u32
+pub const TOKEN_ADJUST_GROUPS: u32 = 0x0040u32
+pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080u32
+pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100u32
+pub const TOKEN_ALL_ACCESS: u32 = 0x000F_01FFu32
+
+pub const CRED_MAX_ATTRIBUTES: u32 = 64u32
+pub const CRED_PERSIST_SESSION: u32 = 1u32
+pub const CRED_PRESERVE_CREDENTIAL_BLOB: u32 = 1u32
+
+pub const CURRENT_PROCESS_TOKEN_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFCu64
+pub const CURRENT_THREAD_TOKEN_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFBu64
+pub const CURRENT_THREAD_EFFECTIVE_TOKEN_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFAu64
+
+pub const HKEY_CLASSES_ROOT_BASE: u64 = 0x8000_0000u64
+
+pub const SE_FILE_OBJECT: u32 = 1u32
+pub const SE_SERVICE: u32 = 2u32
+pub const SE_REGISTRY_KEY: u32 = 4u32
+pub const SE_KERNEL_OBJECT: u32 = 6u32
+
+priv const DEFAULT_COMPUTER_NAME: str = "WIN64PORT"
+priv const DEFAULT_WORKGROUP_NAME: str = "WORKGROUP"
+priv const INITIAL_HEAP_BYTES: u64 = 262_144u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// Host service contract (`Advapi32BHost`, fail-closed `.Unavailable` default)
+// ---------------------------------------------------------------------------
+
+/// Win32 error returned by `Advapi32BHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostWin32Error {
+    pub code: u32
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// File identity and kind returned by `Advapi32BHost.file_query_meta`.
+@derive(Copy, Eq, Show)
+pub struct FileMeta {
+    pub dev: u64
+    pub ino: u64
+    pub birth_ns: u64
+    pub is_dir: bool
+}
+
+/// File handle metadata returned by `Advapi32BHost.file_query_by_handle`.
+@derive(Copy, Eq, Show)
+pub struct FileHandleMeta {
+    pub meta: FileMeta
+    pub access: u32
+}
+
+/// File attributes and volume flags returned by `Advapi32BHost.file_encryption_info`.
+@derive(Eq, Show)
+pub struct FileEncryptInfo {
+    pub absolute_path: str
+    pub volume_root: str
+    pub attrs: u32
+    pub volume_flags: u32
+}
+
+/// Registry value returned by `Advapi32BHost.reg_read_value`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Registry key entry returned by `Advapi32BHost.reg_list_descendants`.
+@derive(Eq, Show)
+pub struct RegKeyEntry {
+    pub rel_path: str
+    pub item_data: Option<RegValue>
+    pub has_values: bool
+}
+
+/// Service handle metadata returned by `Advapi32BHost.service_resolve_handle`.
+@derive(Eq, Show)
+pub struct ServiceMeta {
+    pub service_key: str
+    pub access: u32
+}
+
+/// Kernel synchronization object metadata (`Event`/`Semaphore`/`Mutex`).
+@derive(Copy, Eq, Show)
+pub struct KernelObjMeta {
+    pub object_id: u64
+    pub is_token: bool
+    pub access: u32
+}
+
+/// Optional host hooks connecting `win32_advapi32_b` to `port-runner` (guest
+/// heap, memory probing, environment, clock, threads, events, files, registry,
+/// services, kernel objects, callbacks, and audited Apple crypto).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Advapi32BHost default Advapi32BHost.Unavailable {
+    /// Allocate `bytes` from the guest process heap (`0` falls back to `state.heap`).
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    /// Free `ptr` returned by `heap_alloc`. Returns `true` if handled.
+    fn heap_free(ptr: u64) -> bool
+    /// Return allocation size of `ptr` in the process heap if known.
+    fn heap_size(ptr: u64) -> Option<u64>
+    /// Return `true` iff `[addr, addr + len)` is safely accessible (`write` = writable).
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Configured Windows `COMPUTERNAME`.
+    fn computer_name() -> Option<str>
+    /// Current `USERNAME` environment variable.
+    fn user_name() -> Option<str>
+    /// Initial `USERNAME` captured at process startup.
+    fn initial_user_name() -> Option<str>
+    /// Standalone workstation workgroup name.
+    fn workgroup_name() -> Option<str>
+    /// Current UTC time as 100-ns Windows `FILETIME` ticks since 1601-01-01.
+    fn now_filetime() -> Option<u64>
+    /// Process start UTC time as Windows `FILETIME`.
+    fn process_start_filetime() -> Option<u64>
+    /// Calling guest thread ID.
+    fn current_thread_id() -> u32
+    /// Resolve a `THREAD` handle (incl. `(HANDLE)-2`) to a thread ID (`0` = invalid).
+    fn thread_id_from_handle(handle: u64) -> u32
+    /// Resolve an `Event` handle to a stable object identity (`None` = invalid).
+    fn event_object_id(handle: u64) -> Option<u64>
+    /// Signal an `Event` by handle.
+    fn signal_event(handle: u64) -> bool
+    /// Query metadata of a bounded guest-local file path (no symlink traversal).
+    fn file_query_meta(path: str, write: bool) -> FileMeta fails { HostWin32Error }
+    /// Query metadata of an open disk file/directory handle.
+    fn file_query_by_handle(handle: u64) -> FileHandleMeta fails { HostWin32Error }
+    /// Return `true` iff the parent directory of `path` exists and is a directory.
+    fn file_parent_is_dir(path: str) -> bool fails { HostWin32Error }
+    /// List direct child entry names (excluding symlinks/specials) of a directory.
+    fn file_list_dir(path: str) -> Vec<str> fails { HostWin32Error }
+    /// Query file attributes and volume flags for `FileEncryptionStatus`.
+    fn file_encryption_info(path: str) -> FileEncryptInfo fails { HostWin32Error }
+    /// Resolve a registry `HKEY` with required access mask to a canonical lowercase path.
+    fn reg_resolve_key(handle: u64, access: u32) -> str fails { HostWin32Error }
+    /// Return `true` iff a canonical registry key exists.
+    fn reg_key_exists(canonical_path: str) -> bool
+    /// Read a registry value from a canonical key path (case-insensitive value name).
+    fn reg_read_value(canonical_path: str, value_name: str) -> Option<RegValue> fails { HostWin32Error }
+    /// List direct child subkey names under a canonical registry key path.
+    fn reg_list_subkeys(canonical_path: str) -> Vec<str> fails { HostWin32Error }
+    /// List descendant rule entries strictly below `canonical_prefix` (`key\sub`).
+    fn reg_list_descendants(canonical_prefix: str) -> Vec<RegKeyEntry> fails { HostWin32Error }
+    /// Signal `REG_NOTIFY_CHANGE_SECURITY` watchers for a canonical key path.
+    fn reg_notify_security_change(canonical_path: str)
+    /// Resolve a service handle to its lowercase service key and granted access mask.
+    fn service_resolve_handle(handle: u64) -> Option<ServiceMeta>
+    /// Return `true` iff a service with lowercase name exists.
+    fn service_exists_by_name(name: str) -> bool
+    /// Resolve a kernel object handle (event/semaphore/mutex/token) to metadata.
+    fn kernel_object_meta(handle: u64) -> Option<KernelObjMeta>
+    /// Return `true` iff `va` is a valid guest-callable callback address.
+    fn is_callable(va: u64) -> bool
+    /// Invoke a 5-argument Win64 guest callback (`FN_PROGRESS`).
+    fn call_guest5(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 fails { HostWin32Error }
+    /// Fill `len` cryptographically strong random bytes (e.g. `arc4random_buf`).
+    fn random_bytes(len: u64) -> Vec<u8> fails { HostWin32Error }
+    /// Compute 32-byte HMAC-SHA256 (audited CommonCrypto via `win32-bcrypt`).
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { HostWin32Error }
+    /// AES-256-GCM seal returning `ciphertext || tag` (16-byte tag).
+    fn aes_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { HostWin32Error }
+    /// AES-256-GCM open accepting `ciphertext || tag` (16-byte tag).
+    fn aes_gcm_open(key: [u8], nonce: [u8], aad: [u8], ct_and_tag: [u8]) -> Vec<u8> fails { HostWin32Error }
+}
+
+/// Fail-closed default `Advapi32BHost` layer.
+pub layer Advapi32BHost.Unavailable: Advapi32BHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn computer_name() -> Option<str> { .Some(DEFAULT_COMPUTER_NAME) }
+    fn user_name() -> Option<str> { .None }
+    fn initial_user_name() -> Option<str> { .None }
+    fn workgroup_name() -> Option<str> { .Some(DEFAULT_WORKGROUP_NAME) }
+    fn now_filetime() -> Option<u64> { .None }
+    fn process_start_filetime() -> Option<u64> { .None }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn thread_id_from_handle(handle: u64) -> u32 {
+        if handle == win32_abi_core.CURRENT_THREAD_HANDLE { 1u32 } else { 0u32 }
+    }
+    fn event_object_id(_handle: u64) -> Option<u64> { .None }
+    fn signal_event(_handle: u64) -> bool { false }
+    fn file_query_meta(_path: str, _write: bool) -> FileMeta fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_query_by_handle(_handle: u64) -> FileHandleMeta fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_parent_is_dir(_path: str) -> bool fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_list_dir(_path: str) -> Vec<str> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_encryption_info(_path: str) -> FileEncryptInfo fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn reg_resolve_key(_handle: u64, _access: u32) -> str fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn reg_key_exists(_canonical_path: str) -> bool { false }
+    fn reg_read_value(_canonical_path: str, _value_name: str) -> Option<RegValue> fails { HostWin32Error } {
+        .None
+    }
+    fn reg_list_subkeys(_canonical_path: str) -> Vec<str> fails { HostWin32Error } {
+        Vec.new()
+    }
+    fn reg_list_descendants(_canonical_prefix: str) -> Vec<RegKeyEntry> fails { HostWin32Error } {
+        Vec.new()
+    }
+    fn reg_notify_security_change(_canonical_path: str) {}
+    fn service_resolve_handle(_handle: u64) -> Option<ServiceMeta> { .None }
+    fn service_exists_by_name(_name: str) -> bool { false }
+    fn kernel_object_meta(_handle: u64) -> Option<KernelObjMeta> { .None }
+    fn is_callable(_va: u64) -> bool { false }
+    fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn random_bytes(_len: u64) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn hmac_sha256(_key: [u8], _data: [u8]) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn aes_gcm_seal(_key: [u8], _nonce: [u8], _aad: [u8], _plain: [u8]) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn aes_gcm_open(_key: [u8], _nonce: [u8], _aad: [u8], _ct_and_tag: [u8]) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 arguments envelope (`HostCall` convention: 5th arg at `[rsp + 0x20]`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    guest_read_u64(addr)
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => args.rcx
+        1u64 => args.rdx
+        2u64 => args.r8
+        3u64 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal record types stored inside `Advapi32BState`
+// ---------------------------------------------------------------------------
+
+pub struct SidAttr {
+    pub sid: Vec<u8>
+    pub attrs: u32
+}
+
+pub fn clone_sid_attrs(src: [SidAttr]) -> Vec<SidAttr> {
+    let out: Vec<SidAttr> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(SidAttr { sid: clone_bytes(src[i].sid.view_of()), attrs: src[i].attrs })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct LuidAttr {
+    pub luid: u64
+    pub attrs: u32
+}
+
+pub fn clone_luid_attrs(src: [LuidAttr]) -> Vec<LuidAttr> {
+    let out: Vec<LuidAttr> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub struct TokenData {
+    pub modified_id: u64
+    pub user_attrs: u32
+    pub groups: Vec<SidAttr>
+    pub privileges: Vec<LuidAttr>
+    pub restricted: Vec<SidAttr>
+    pub filtered: bool
+    pub write_restricted: bool
+    pub mandatory_policy: u32
+    pub has_software_level: bool
+    pub software_level: u32
+    pub owner: Vec<u8>
+    pub primary_group: Vec<u8>
+    pub dacl: Vec<u8>
+}
+
+pub fn clone_token_data(d: TokenData) -> TokenData {
+    TokenData {
+        modified_id: d.modified_id
+        user_attrs: d.user_attrs
+        groups: clone_sid_attrs(d.groups.view_of())
+        privileges: clone_luid_attrs(d.privileges.view_of())
+        restricted: clone_sid_attrs(d.restricted.view_of())
+        filtered: d.filtered
+        write_restricted: d.write_restricted
+        mandatory_policy: d.mandatory_policy
+        has_software_level: d.has_software_level
+        software_level: d.software_level
+        owner: clone_bytes(d.owner.view_of())
+        primary_group: clone_bytes(d.primary_group.view_of())
+        dacl: clone_bytes(d.dacl.view_of())
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenHandle {
+    pub token_type: u32
+    pub imp_level: u32
+    pub access: u32
+    pub token_id: u64
+    pub auth_id: u64
+    pub data_id: u64
+    pub anonymous: bool
+}
+
+/// Captured local DDE client effective identity (`dde_identity.rs`).
+@derive(Copy, Eq, Show)
+pub struct DdeIdentity {
+    pub source: TokenHandle
+    pub level: u32
+    pub effective_only: bool
+}
+
+pub struct ParsedAce {
+    pub ace_type: u8
+    pub ace_flags: u8
+    pub mask: u32
+    pub sid: Vec<u8>
+    pub raw_body: Option<Vec<u8>>
+}
+
+pub fn clone_parsed_ace(a: ParsedAce) -> ParsedAce {
+    let rb: Option<Vec<u8>> = if a.raw_body is .Some(b) { .Some(clone_bytes(b.view_of())) } else { .None }
+    ParsedAce {
+        ace_type: a.ace_type
+        ace_flags: a.ace_flags
+        mask: a.mask
+        sid: clone_bytes(a.sid.view_of())
+        raw_body: rb
+    }
+}
+
+pub struct SecurityObj {
+    pub control: u16
+    pub owner: Vec<u8>
+    pub group: Vec<u8>
+    pub sacl: Vec<u8>
+    pub dacl: Vec<u8>
+}
+
+pub fn clone_security_obj(s: SecurityObj) -> SecurityObj {
+    SecurityObj {
+        control: s.control
+        owner: clone_bytes(s.owner.view_of())
+        group: clone_bytes(s.group.view_of())
+        sacl: clone_bytes(s.sacl.view_of())
+        dacl: clone_bytes(s.dacl.view_of())
+    }
+}
+
+pub struct SidMapDomain {
+    pub name: str
+    pub sid: Vec<u8>
+}
+
+pub struct SidMapAccount {
+    pub domain: str
+    pub account: str
+    pub domain_key: str
+    pub account_key: str
+    pub sid: Vec<u8>
+}
+
+pub struct SidMapTarget {
+    pub is_domain: bool
+    pub domain_key: str
+    pub account_key: str
+}
+
+pub struct LsaAccountObj {
+    pub id: u64
+    pub sid: Vec<u8>
+    pub deleted: bool
+    pub privileges: Vec<LuidAttr>
+    pub system_access: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LsaObjHandle {
+    pub access: u32
+    pub obj_id: u64
+}
+
+pub struct LsaSecretObj {
+    pub id: u64
+    pub name: str
+    pub deleted: bool
+    pub has_current: bool
+    pub current_value: Vec<u8>
+    pub current_set_time: i64
+    pub has_old: bool
+    pub old_value: Vec<u8>
+    pub old_set_time: i64
+}
+
+pub struct TrustAuthEntry {
+    pub last_update_time: i64
+    pub auth_type: u32
+    pub auth_info: Vec<u8>
+}
+
+pub struct TrustAuthData {
+    pub incoming: Vec<TrustAuthEntry>
+    pub incoming_previous: Vec<TrustAuthEntry>
+    pub outgoing: Vec<TrustAuthEntry>
+    pub outgoing_previous: Vec<TrustAuthEntry>
+}
+
+pub struct TrustedDomainRecord {
+    pub id: u64
+    pub name: Vec<u16>
+    pub flat_name: Vec<u16>
+    pub sid: Vec<u8>
+    pub trust_direction: u32
+    pub trust_type: u32
+    pub trust_attributes: u32
+    pub posix_offset: u32
+    pub password: Vec<u16>
+    pub old_password: Vec<u16>
+    pub auth_info: TrustAuthData
+    pub supported_encryption_types: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotifyEntry {
+    pub object_id: u64
+    pub handle: u64
+}
+
+pub struct AuditSecurityObject {
+    pub control: u16
+    pub has_dacl: bool
+    pub dacl: Vec<u8>
+    pub has_sacl: bool
+    pub sacl: Vec<u8>
+}
+
+pub struct SaferLevel {
+    pub scope: u32
+    pub id: u32
+    pub name: str
+    pub description: str
+}
+
+pub struct StoredCredAttr {
+    pub keyword: str
+    pub flags: u32
+    pub value: Vec<u8>
+}
+
+pub struct StoredCredential {
+    pub flags: u32
+    pub cred_type: u32
+    pub target_name: str
+    pub comment: Option<str>
+    pub last_written_lo: u32
+    pub last_written_hi: u32
+    pub blob: Vec<u8>
+    pub persist: u32
+    pub attributes: Vec<StoredCredAttr>
+    pub target_alias: Option<str>
+    pub user_name: Option<str>
+}
+
+pub struct CredTargetInfo {
+    pub names: Vec<Option<str>> // length 7
+    pub flags: u32
+    pub types: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate runtime state (`Advapi32BState`)
+// ---------------------------------------------------------------------------
+
+pub struct Advapi32BState {
+    priv heap: Option<win32_rt_base.GuestHeap>
+    pub lsa_buffers: Set<u64>
+    pub audit_buffers: Set<u64>
+    pub local_buffers: Map<u64, u64>
+    pub cred_buffers: Set<u64>
+    pub next_handle_id: u32
+    pub next_obj_id: u64
+    pub next_luid: u64
+    // Tokens
+    pub process_token_inited: bool
+    pub process_token_data_id: u64
+    pub token_datas: Map<u64, TokenData>
+    pub token_handles: Map<u64, TokenHandle>
+    pub thread_tokens: Map<u32, TokenHandle>
+    // Object security metadata (process-local)
+    pub file_security: Map<str, SecurityObj>
+    pub reg_security: Map<str, SecurityObj>
+    pub service_security: Map<str, SecurityObj>
+    pub kernel_security: Map<u64, SecurityObj>
+    // LSA sidmap
+    pub sidmap_domains: Map<str, SidMapDomain>
+    pub sidmap_accounts: Map<str, SidMapAccount>
+    pub sidmap_by_sid: Map<str, SidMapTarget>
+    // LSA policy / notifications / accounts / secrets / trust
+    pub policy_handles: Map<u64, u32>
+    pub notify_by_class: Map<u32, Vec<NotifyEntry>>
+    pub observed_domain: Option<str>
+    pub accounts_seeded: bool
+    pub accounts: Map<u64, LsaAccountObj>
+    pub account_order: Vec<u64>
+    pub account_handles: Map<u64, LsaObjHandle>
+    pub secrets: Map<u64, LsaSecretObj>
+    pub secret_by_name: Map<str, u64>
+    pub secret_handles: Map<u64, LsaObjHandle>
+    pub trusts: Vec<TrustedDomainRecord>
+    pub trust_handles: Map<u64, LsaObjHandle>
+    // Audit policy state
+    pub audit_inited: bool
+    pub audit_system: Map<str, u32>
+    pub audit_per_user: Map<str, Map<str, u32>>
+    pub audit_per_user_sids: Map<str, Vec<u8>>
+    pub audit_security: AuditSecurityObject
+    pub audit_global_sacls: Map<str, Vec<u8>>
+    // SAFER
+    pub safer_levels: Map<u64, SaferLevel>
+    // Credentials
+    pub creds: Map<str, StoredCredential>
+    pub cred_targets: Vec<CredTargetInfo>
+    pub cred_protect_key: Vec<u8>
+    pub cred_envelope_key: Vec<u8>
+    pub destroyed: bool
+}
+
+/// Create a fresh, empty `Advapi32BState` (pure; guest heap is allocated lazily).
+pub fn Advapi32BState.new() -> Advapi32BState {
+    Advapi32BState {
+        heap: .None
+        lsa_buffers: Set.new()
+        audit_buffers: Set.new()
+        local_buffers: Map.new()
+        cred_buffers: Set.new()
+        next_handle_id: 4u32
+        next_obj_id: 1u64
+        next_luid: 0x1000u64
+        process_token_inited: false
+        process_token_data_id: 0u64
+        token_datas: Map.new()
+        token_handles: Map.new()
+        thread_tokens: Map.new()
+        file_security: Map.new()
+        reg_security: Map.new()
+        service_security: Map.new()
+        kernel_security: Map.new()
+        sidmap_domains: Map.new()
+        sidmap_accounts: Map.new()
+        sidmap_by_sid: Map.new()
+        policy_handles: Map.new()
+        notify_by_class: Map.new()
+        observed_domain: .None
+        accounts_seeded: false
+        accounts: Map.new()
+        account_order: Vec.new()
+        account_handles: Map.new()
+        secrets: Map.new()
+        secret_by_name: Map.new()
+        secret_handles: Map.new()
+        trusts: Vec.new()
+        trust_handles: Map.new()
+        audit_inited: false
+        audit_system: Map.new()
+        audit_per_user: Map.new()
+        audit_per_user_sids: Map.new()
+        audit_security: AuditSecurityObject {
+            control: 0u16
+            has_dacl: false
+            dacl: Vec.new()
+            has_sacl: false
+            sacl: Vec.new()
+        }
+        audit_global_sacls: Map.new()
+        safer_levels: Map.new()
+        creds: Map.new()
+        cred_targets: Vec.new()
+        cred_protect_key: Vec.new()
+        cred_envelope_key: Vec.new()
+        destroyed: false
+    }
+}
+
+pub fn Advapi32BState.is_destroyed(state: Advapi32BState) -> bool {
+    state.destroyed
+}
+
+/// Wipe all secrets, credentials, and keys, clear handle tables, and release
+/// the owned fallback `GuestHeap`. Strictly idempotent.
+pub fn Advapi32BState.destroy(
+    mut state: Advapi32BState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    zeroize_bytes(mut state.cred_protect_key)
+    zeroize_bytes(mut state.cred_envelope_key)
+    state.cred_protect_key = Vec.new()
+    state.cred_envelope_key = Vec.new()
+    let secret_keys: Vec<u64> = Vec.new()
+    for k in state.secrets.keys_view() {
+        secret_keys.push(k)
+    }
+    for k in secret_keys {
+        if state.secrets.remove(k) is .Some(sec) {
+            let s = move sec
+            zeroize_bytes(mut s.current_value)
+            zeroize_bytes(mut s.old_value)
+        }
+    }
+    let cred_keys: Vec<str> = Vec.new()
+    for k in state.creds.keys_view() {
+        cred_keys.push(k.clone())
+    }
+    for k in cred_keys {
+        if state.creds.remove(k) is .Some(c) {
+            let cr = move c
+            zeroize_bytes(mut cr.blob)
+        }
+    }
+    for t in mut state.trusts {
+        wipe_u16_vec(mut t.password)
+        wipe_u16_vec(mut t.old_password)
+        wipe_auth_data(mut t.auth_info)
+    }
+    state.trusts = Vec.new()
+    state.token_datas = Map.new()
+    state.token_handles = Map.new()
+    state.thread_tokens = Map.new()
+    state.process_token_inited = false
+    state.file_security = Map.new()
+    state.reg_security = Map.new()
+    state.service_security = Map.new()
+    state.kernel_security = Map.new()
+    state.sidmap_domains = Map.new()
+    state.sidmap_accounts = Map.new()
+    state.sidmap_by_sid = Map.new()
+    state.policy_handles = Map.new()
+    state.notify_by_class = Map.new()
+    state.observed_domain = .None
+    state.accounts = Map.new()
+    state.account_order = Vec.new()
+    state.account_handles = Map.new()
+    state.accounts_seeded = false
+    state.secrets = Map.new()
+    state.secret_by_name = Map.new()
+    state.secret_handles = Map.new()
+    state.trust_handles = Map.new()
+    state.audit_inited = false
+    state.audit_system = Map.new()
+    state.audit_per_user = Map.new()
+    state.audit_per_user_sids = Map.new()
+    state.audit_global_sacls = Map.new()
+    state.safer_levels = Map.new()
+    state.creds = Map.new()
+    state.cred_targets = Vec.new()
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let mut_h = move h
+        let _ = (try mut_h.destroy()).is_ok()
+    }
+    state.lsa_buffers = Set.new()
+    state.audit_buffers = Set.new()
+    state.local_buffers = Map.new()
+    state.cred_buffers = Set.new()
+}
+
+/// Close a token handle allocated under `ADVAPI32B_TOKEN_TAG` (`0xA754_4F4B`).
+pub fn Advapi32BState.try_close_token(mut state: Advapi32BState, handle: u64) -> bool {
+    if (handle & HANDLE_PREFIX_MASK) != ADVAPI32B_TOKEN_TAG {
+        return false
+    }
+    state.token_handles.remove(handle).is_some()
+}
+
+/// Free a buffer allocated from `state`'s fallback `GuestHeap` (for `LocalFree`/`CredFree` bridges).
+pub fn Advapi32BState.try_free_alloc(
+    mut state: Advapi32BState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if ptr == 0u64 { return false }
+    let _ = state.local_buffers.remove(ptr)
+    let _ = state.cred_buffers.remove(ptr)
+    free_raw_heap(mut state, ptr)
+}
+
+/// Return `true` iff `handle` carries `win32_advapi32_b`'s exclusive `0xA7` top byte.
+pub fn is_owned_handle_tag(handle: u64) -> bool {
+    ((handle >> 56) & 0xFFu64) == 0xA7u64
+}
+
+@overflow(wrap)
+pub fn alloc_tagged_handle(mut state: Advapi32BState, tag: u64) -> u64 {
+    let id = state.next_handle_id
+    state.next_handle_id = id + 4u32
+    if state.next_handle_id == 0u32 {
+        state.next_handle_id = 4u32
+    }
+    tag | id.to_u64()
+}
+
+pub fn alloc_obj_id(mut state: Advapi32BState) -> u64 {
+    let id = state.next_obj_id
+    state.next_obj_id += 1u64
+    id
+}
+
+pub fn alloc_luid(mut state: Advapi32BState) -> u64 {
+    let id = state.next_luid
+    state.next_luid += 1u64
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Heap allocation helpers (host heap with lazy owned `GuestHeap` fallback)
+// ---------------------------------------------------------------------------
+
+pub fn alloc_raw_heap(
+    mut state: Advapi32BState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if state.destroyed { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let hp = Advapi32BHost.heap_alloc(req, zero)
+    if hp != 0u64 {
+        return hp
+    }
+    if state.heap.is_none() {
+        let init = if req > INITIAL_HEAP_BYTES { req } else { INITIAL_HEAP_BYTES }
+        match (try win32_rt_base.GuestHeap.create(0u32, init, 0u64)) {
+            .Ok(h) => { state.heap = .Some(move h) }
+            .Err(_) => { return 0u64 }
+        }
+    }
+    let flags: u32 = if zero { 0x0000_0008u32 } else { 0u32 }
+    let taken = std.mem.replace(mut state.heap, .None)
+    if taken is .Some(h) {
+        let heap = move h
+        let res = try heap.alloc(flags, req)
+        state.heap = .Some(move heap)
+        match res {
+            .Ok(p) => p
+            .Err(_) => 0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+pub fn free_raw_heap(
+    mut state: Advapi32BState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if ptr == 0u64 { return true }
+    if Advapi32BHost.heap_free(ptr) {
+        return true
+    }
+    let taken = std.mem.replace(mut state.heap, .None)
+    if taken is .Some(h) {
+        let heap = move h
+        let ok = (try heap.free(ptr)).is_ok()
+        state.heap = .Some(move heap)
+        ok
+    } else {
+        false
+    }
+}
+
+pub fn query_heap_size(
+    state: Advapi32BState,
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if ptr == 0u64 { return .None }
+    if state.local_buffers.lookup(ptr) is .Some(sz) {
+        return .Some(sz)
+    }
+    Advapi32BHost.heap_size(ptr)
+}
+
+pub fn alloc_local_bytes(
+    mut state: Advapi32BState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let p = alloc_raw_heap(mut state, data.len(), false)
+    if p == 0u64 { return 0u64 }
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    state.local_buffers.insert(p, data.len())
+    p
+}
+
+pub fn alloc_local_zeroed(
+    mut state: Advapi32BState,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let p = alloc_raw_heap(mut state, len, true)
+    if p == 0u64 { return 0u64 }
+    state.local_buffers.insert(p, len)
+    p
+}
+
+pub fn free_local(
+    mut state: Advapi32BState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if ptr == 0u64 { return true }
+    let had = state.local_buffers.remove(ptr).is_some()
+    let freed = free_raw_heap(mut state, ptr)
+    had || freed
+}
+
+pub fn alloc_lsa_bytes(
+    mut state: Advapi32BState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let p = alloc_raw_heap(mut state, data.len(), false)
+    if p == 0u64 { return 0u64 }
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    let _ = state.lsa_buffers.insert(p)
+    p
+}
+
+pub fn alloc_cred_bytes(
+    mut state: Advapi32BState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let p = alloc_raw_heap(mut state, data.len(), false)
+    if p == 0u64 { return 0u64 }
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    let _ = state.cred_buffers.insert(p)
+    p
+}
+
+pub fn alloc_audit_bytes(
+    mut state: Advapi32BState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let p = alloc_raw_heap(mut state, data.len(), false)
+    if p == 0u64 { return 0u64 }
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    let _ = state.audit_buffers.insert(p)
+    p
+}
+
+pub fn alloc_audit_zeroed(
+    mut state: Advapi32BState,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let p = alloc_raw_heap(mut state, len, true)
+    if p == 0u64 { return 0u64 }
+    let _ = state.audit_buffers.insert(p)
+    p
+}
+

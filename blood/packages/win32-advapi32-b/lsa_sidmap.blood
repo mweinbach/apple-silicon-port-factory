@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/lsa_sidmap.rs.
+// Specification: Windows lsalookupi.h and [MS-LSAT] SID/name mapping contracts.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local reversible SID-to-name mapping table backing `LookupAccount*`,
+/// `LsaLookupNames*`, `LsaLookupSids`, and `sechost.dll!LsaLookupManageSidNameMapping`
+/// (exposed as `pub fn`, not registered on `advapi32.dll` because `db/win32_apis.tsv`
+/// lists it strictly under `sechost.dll`).
+namespace win32_advapi32_b
+
+priv const SNM_OP_ADD: u32 = 0u32
+priv const SNM_OP_REMOVE: u32 = 1u32
+priv const SNM_OP_ADD_MULTIPLE: u32 = 2u32
+
+priv const SNM_ERR_SUCCESS: u32 = 0u32
+priv const SNM_ERR_NAME_COLLISION: u32 = 2u32
+priv const SNM_ERR_SID_COLLISION: u32 = 3u32
+priv const SNM_ERR_DOMAIN_NOT_FOUND: u32 = 4u32
+priv const SNM_ERR_DOMAIN_SID_PREFIX_MISMATCH: u32 = 5u32
+priv const SNM_ERR_MAPPING_NOT_FOUND: u32 = 6u32
+
+priv const SNM_MAX_NAME_CHARS: u64 = 0x400u64
+priv const SNM_MAX_BATCH: u64 = 0x1000u64
+priv const SNM_MAX_TOTAL: u64 = 8192u64
+priv const SNM_ADD_SIZE: u64 = 48u64
+priv const SNM_REM_SIZE: u64 = 32u64
+priv const SNM_ADD_MULT_SIZE: u64 = 16u64
+
+priv fn snm_account_map_key(dk: str, ak: str) -> str {
+    let k = dk.clone()
+    k.push("\x00")
+    k.push(ak)
+    k
+}
+
+priv fn is_builtin_reserved_domain(dk: str) -> bool {
+    for i in 0..ACCOUNT_CATALOG_COUNT {
+        if account_catalog_at(i) is .Some((_, account, domain, _)) {
+            let target = if !domain.is_empty() { domain } else { account }
+            if ascii_eq_ci(target, dk) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_builtin_sid(sid: [u8]) -> bool {
+    for i in 0..ACCOUNT_CATALOG_COUNT {
+        if account_catalog_at(i) is .Some((kind, _, _, _)) {
+            if fixed_sid(kind) is .Some(b) {
+                if bytes_eq(b.view_of(), sid) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_allowed_sid_range(sid: [u8]) -> bool {
+    if sid.len() < 12u64 || sid[0u64] != 1u8 || sid[1u64] == 0u8 || sid[1u64] > 15u8 { return false }
+    if sid[2u64] != 0u8 || sid[3u64] != 0u8 || sid[4u64] != 0u8
+        || sid[5u64] != 0u8 || sid[6u64] != 0u8 || sid[7u64] != 5u8
+    {
+        return false
+    }
+    let first_rid = rd32(sid, 8u64)
+    first_rid >= 80u32 && first_rid <= 111u32
+}
+
+priv fn is_direct_child_sid(domain_sid: [u8], account_sid: [u8]) -> bool {
+    if domain_sid.len() < 12u64 || account_sid.len() != domain_sid.len() + 4u64 { return false }
+    if account_sid[0u64] != domain_sid[0u64] || account_sid[1u64] != domain_sid[1u64] + 1u8 { return false }
+    for i in 2u64..domain_sid.len() {
+        if account_sid[i] != domain_sid[i] { return false }
+    }
+    true
+}
+
+priv fn snm_read_name(addr: u64, allow_empty: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if addr == 0u64 || !guest_accessible(addr, 16u64, false) { return .None }
+    let len = port_guest_mem.GuestMemSys.rd_u16(addr).to_u64()
+    let max = port_guest_mem.GuestMemSys.rd_u16(addr + 2u64).to_u64()
+    let buf = port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+    if len > max || (len & 1u64) != 0u64 { return .None }
+    if len == 0u64 { return if allow_empty { .Some("") } else { .None } }
+    if buf == 0u64 || (len / 2u64) > SNM_MAX_NAME_CHARS { return .None }
+    let .Some(bytes) = guest_read_vec(buf, len) else { return .None }
+    let .Ok(text) = (try win32_rt_base.utf16le_to_utf8(bytes.view_of())) else { return .None }
+    if str_contains_byte(text, 0u8) || str_contains_byte(text, 92u8) { return .None }
+    .Some(move text)
+}
+
+priv struct ParsedSnmAdd {
+    domain: str
+    account: str
+    sid: Vec<u8>
+}
+
+priv fn snm_parse_add(addr: u64) -> Option<ParsedSnmAdd> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if addr == 0u64 || !guest_accessible(addr, SNM_ADD_SIZE, false) { return .None }
+    let .Some(domain) = snm_read_name(addr, false) else { return .None }
+    let .Some(account) = snm_read_name(addr + 16u64, true) else { return .None }
+    let sid_ptr = port_guest_mem.GuestMemSys.rd_u64(addr + 32u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+    if flags != 0u32 || sid_ptr == 0u64 { return .None }
+    let .Ok(sid) = (try read_sid_bytes(sid_ptr)) else { return .None }
+    if sid[1u64] == 0u8 { return .None }
+    .Some(ParsedSnmAdd { domain, account, sid })
+}
+
+/// Apply one add operation; returns `(ntstatus, op_error)`.
+priv fn snm_apply_add(
+    mut domains: Map<str, SidMapDomain>,
+    mut accounts: Map<str, SidMapAccount>,
+    mut by_sid: Map<str, SidMapTarget>,
+    item: ParsedSnmAdd,
+) -> (i32, u32) {
+    if domains.len() + accounts.len() >= SNM_MAX_TOTAL {
+        return (STATUS_NO_MEMORY, SNM_ERR_SUCCESS)
+    }
+    let dk = ascii_to_lower(item.domain)
+    let skey = bytes_hex_key(item.sid.view_of())
+    if item.account.is_empty() {
+        if is_builtin_reserved_domain(dk) || domains.contains(dk) {
+            return (STATUS_INVALID_PARAMETER, SNM_ERR_NAME_COLLISION)
+        }
+        if is_builtin_sid(item.sid.view_of()) || by_sid.contains(skey) {
+            return (STATUS_INVALID_PARAMETER, SNM_ERR_SID_COLLISION)
+        }
+        by_sid.insert(move skey, SidMapTarget { is_domain: true, domain_key: dk.clone(), account_key: "" })
+        domains.insert(move dk, SidMapDomain { name: item.domain.clone(), sid: clone_bytes(item.sid.view_of()) })
+        return (STATUS_SUCCESS, SNM_ERR_SUCCESS)
+    }
+    let .Some(dom_view) = domains.get_view(dk) else {
+        return (STATUS_INVALID_PARAMETER, SNM_ERR_DOMAIN_NOT_FOUND)
+    }
+    let dom_name = dom_view.name.clone()
+    let dom_sid = clone_bytes(dom_view.sid.view_of())
+    if !is_direct_child_sid(dom_sid.view_of(), item.sid.view_of()) {
+        return (STATUS_INVALID_PARAMETER, SNM_ERR_DOMAIN_SID_PREFIX_MISMATCH)
+    }
+    let ak = ascii_to_lower(item.account)
+    let akey = snm_account_map_key(dk, ak)
+    if accounts.contains(akey) { return (STATUS_INVALID_PARAMETER, SNM_ERR_NAME_COLLISION) }
+    if is_builtin_sid(item.sid.view_of()) || by_sid.contains(skey) {
+        return (STATUS_INVALID_PARAMETER, SNM_ERR_SID_COLLISION)
+    }
+    by_sid.insert(move skey, SidMapTarget { is_domain: false, domain_key: dk.clone(), account_key: ak.clone() })
+    accounts.insert(move akey, SidMapAccount {
+        domain: move dom_name
+        account: item.account.clone()
+        domain_key: move dk
+        account_key: move ak
+        sid: clone_bytes(item.sid.view_of())
+    })
+    (STATUS_SUCCESS, SNM_ERR_SUCCESS)
+}
+
+pub fn sidmap_lookup_sid(state: Advapi32BState, sid: [u8]) -> Option<(str, str, u32)> {
+    let skey = bytes_hex_key(sid)
+    let .Some(t) = state.sidmap_by_sid.get_view(skey) else { return .None }
+    if t.is_domain {
+        let .Some(dom) = state.sidmap_domains.get_view(t.domain_key) else { return .None }
+        return .Some((dom.name.clone(), dom.name.clone(), SID_TYPE_DOMAIN))
+    }
+    let akey = snm_account_map_key(t.domain_key, t.account_key)
+    let .Some(acc) = state.sidmap_accounts.get_view(akey) else { return .None }
+    .Some((acc.account.clone(), acc.domain.clone(), SID_TYPE_WELL_KNOWN_GROUP))
+}
+
+pub fn sidmap_lookup_account(state: Advapi32BState, value: str) -> Option<(Vec<u8>, str, u32)> {
+    if split_once_byte(value, 92u8) is .Some((qual, name)) {
+        let dk = ascii_to_lower(qual)
+        let ak = ascii_to_lower(name)
+        let akey = snm_account_map_key(dk, ak)
+        if state.sidmap_accounts.get_view(akey) is .Some(acc) {
+            return .Some((clone_bytes(acc.sid.view_of()), acc.domain.clone(), SID_TYPE_WELL_KNOWN_GROUP))
+        }
+        if dk == ak {
+            if state.sidmap_domains.get_view(dk) is .Some(dom) {
+                return .Some((clone_bytes(dom.sid.view_of()), dom.name.clone(), SID_TYPE_DOMAIN))
+            }
+        }
+        return .None
+    }
+    let key = ascii_to_lower(value)
+    if state.sidmap_domains.get_view(key) is .Some(dom) {
+        return .Some((clone_bytes(dom.sid.view_of()), dom.name.clone(), SID_TYPE_DOMAIN))
+    }
+    let found: bool = false
+    let out_sid: Vec<u8> = Vec.new()
+    let out_dom: str = ""
+    for k in state.sidmap_accounts.keys_view() {
+        if state.sidmap_accounts.get_view(k) is .Some(acc) {
+            if acc.account_key == key {
+                if found { return .None }
+                found = true
+                out_sid = clone_bytes(acc.sid.view_of())
+                out_dom = acc.domain.clone()
+            }
+        }
+    }
+    if found { .Some((move out_sid, move out_dom, SID_TYPE_WELL_KNOWN_GROUP)) } else { .None }
+}
+
+pub fn sidmap_lookup_domain_by_prefix(state: Advapi32BState, prefix: [u8]) -> Option<str> {
+    let skey = bytes_hex_key(prefix)
+    let .Some(t) = state.sidmap_by_sid.get_view(skey) else { return .None }
+    if !t.is_domain { return .None }
+    let .Some(dom) = state.sidmap_domains.get_view(t.domain_key) else { return .None }
+    .Some(dom.name.clone())
+}
+
+pub fn lsa_lookup_manage_sid_name_mapping(
+    mut state: Advapi32BState,
+    operation_type: u32,
+    operation_input: u64,
+    operation_output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let r: Vec<(u64, u64)> = [(operation_output, 8u64)]
+    if operation_output == 0u64 || !valid_outputs(r.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if operation_input == 0u64 {
+        let _ = guest_write_u64(operation_output, 0u64)
+        return STATUS_INVALID_PARAMETER
+    }
+    let adds: Vec<ParsedSnmAdd> = Vec.new()
+    let rem_dom: str = ""
+    let rem_acc: str = ""
+    if operation_type == SNM_OP_ADD {
+        let .Some(item) = snm_parse_add(operation_input) else {
+            let _ = guest_write_u64(operation_output, 0u64)
+            return STATUS_INVALID_PARAMETER
+        }
+        adds.push(move item)
+    } else if operation_type == SNM_OP_REMOVE {
+        if !guest_accessible(operation_input, SNM_REM_SIZE, false) {
+            let _ = guest_write_u64(operation_output, 0u64)
+            return STATUS_INVALID_PARAMETER
+        }
+        let .Some(d) = snm_read_name(operation_input, false) else {
+            let _ = guest_write_u64(operation_output, 0u64)
+            return STATUS_INVALID_PARAMETER
+        }
+        let .Some(a) = snm_read_name(operation_input + 16u64, true) else {
+            let _ = guest_write_u64(operation_output, 0u64)
+            return STATUS_INVALID_PARAMETER
+        }
+        rem_dom = move d
+        rem_acc = move a
+    } else if operation_type == SNM_OP_ADD_MULTIPLE {
+        if !guest_accessible(operation_input, SNM_ADD_MULT_SIZE, false) {
+            let _ = guest_write_u64(operation_output, 0u64)
+            return STATUS_INVALID_PARAMETER
+        }
+        let count = port_guest_mem.GuestMemSys.rd_u32(operation_input).to_u64()
+        let mptr = port_guest_mem.GuestMemSys.rd_u64(operation_input + 8u64)
+        if count == 0u64 || count > SNM_MAX_BATCH || mptr == 0u64
+            || !guest_accessible(mptr, count * SNM_ADD_SIZE, false)
+        {
+            let _ = guest_write_u64(operation_output, 0u64)
+            return STATUS_INVALID_PARAMETER
+        }
+        for i in 0..count {
+            let .Some(item) = snm_parse_add(mptr + (i * SNM_ADD_SIZE)) else {
+                let _ = guest_write_u64(operation_output, 0u64)
+                return STATUS_INVALID_PARAMETER
+            }
+            adds.push(move item)
+        }
+    } else {
+        let _ = guest_write_u64(operation_output, 0u64)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !caller_has_tcb_privilege(mut state) {
+        let _ = guest_write_u64(operation_output, 0u64)
+        return STATUS_PRIVILEGE_NOT_HELD
+    }
+    if operation_type != SNM_OP_REMOVE {
+        for i in 0..adds.len() {
+            if !is_allowed_sid_range(adds[i].sid.view_of()) {
+                let _ = guest_write_u64(operation_output, 0u64)
+                return STATUS_INVALID_PARAMETER
+            }
+        }
+    }
+    let out_buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let out_ptr = alloc_lsa_bytes(mut state, out_buf.view_of())
+    if out_ptr == 0u64 {
+        let _ = guest_write_u64(operation_output, 0u64)
+        return STATUS_NO_MEMORY
+    }
+    if operation_type == SNM_OP_REMOVE {
+        let dk = ascii_to_lower(rem_dom)
+        if rem_acc.is_empty() {
+            let .Some(dom) = state.sidmap_domains.remove(dk) else {
+                let _ = guest_write_u32(out_ptr, SNM_ERR_MAPPING_NOT_FOUND)
+                let _ = guest_write_u64(operation_output, out_ptr)
+                return STATUS_INVALID_PARAMETER
+            }
+            let _ = state.sidmap_by_sid.remove(bytes_hex_key(dom.sid.view_of()))
+            let to_rm: Vec<str> = Vec.new()
+            for k in state.sidmap_accounts.keys_view() {
+                if state.sidmap_accounts.get_view(k) is .Some(acc) && acc.domain_key == dk {
+                    to_rm.push(k.clone())
+                }
+            }
+            for k in to_rm {
+                if state.sidmap_accounts.remove(k) is .Some(acc) {
+                    let _ = state.sidmap_by_sid.remove(bytes_hex_key(acc.sid.view_of()))
+                }
+            }
+        } else {
+            let akey = snm_account_map_key(dk, ascii_to_lower(rem_acc))
+            let .Some(acc) = state.sidmap_accounts.remove(akey) else {
+                let _ = guest_write_u32(out_ptr, SNM_ERR_MAPPING_NOT_FOUND)
+                let _ = guest_write_u64(operation_output, out_ptr)
+                return STATUS_INVALID_PARAMETER
+            }
+            let _ = state.sidmap_by_sid.remove(bytes_hex_key(acc.sid.view_of()))
+        }
+        let _ = guest_write_u32(out_ptr, SNM_ERR_SUCCESS)
+        let _ = guest_write_u64(operation_output, out_ptr)
+        return STATUS_SUCCESS
+    }
+    // Stage add/add-multiple atomically into cloned maps.
+    let sdom: Map<str, SidMapDomain> = Map.new()
+    for k in state.sidmap_domains.keys_view() {
+        if state.sidmap_domains.get_view(k) is .Some(v) {
+            sdom.insert(k.clone(), SidMapDomain { name: v.name.clone(), sid: clone_bytes(v.sid.view_of()) })
+        }
+    }
+    let sacc: Map<str, SidMapAccount> = Map.new()
+    for k in state.sidmap_accounts.keys_view() {
+        if state.sidmap_accounts.get_view(k) is .Some(v) {
+            sacc.insert(k.clone(), SidMapAccount {
+                domain: v.domain.clone()
+                account: v.account.clone()
+                domain_key: v.domain_key.clone()
+                account_key: v.account_key.clone()
+                sid: clone_bytes(v.sid.view_of())
+            })
+        }
+    }
+    let ssid: Map<str, SidMapTarget> = Map.new()
+    for k in state.sidmap_by_sid.keys_view() {
+        if state.sidmap_by_sid.get_view(k) is .Some(v) {
+            ssid.insert(k.clone(), SidMapTarget {
+                is_domain: v.is_domain
+                domain_key: v.domain_key.clone()
+                account_key: v.account_key.clone()
+            })
+        }
+    }
+    for i in 0..adds.len() {
+        let (st, oe) = snm_apply_add(mut sdom, mut sacc, mut ssid, adds[i])
+        if st != STATUS_SUCCESS {
+            if st == STATUS_NO_MEMORY {
+                let _ = state.lsa_buffers.remove(out_ptr)
+                let _ = free_raw_heap(mut state, out_ptr)
+                let _ = guest_write_u64(operation_output, 0u64)
+                return STATUS_NO_MEMORY
+            }
+            let _ = guest_write_u32(out_ptr, oe)
+            let _ = guest_write_u64(operation_output, out_ptr)
+            return st
+        }
+    }
+    state.sidmap_domains = move sdom
+    state.sidmap_accounts = move sacc
+    state.sidmap_by_sid = move ssid
+    let _ = guest_write_u32(out_ptr, SNM_ERR_SUCCESS)
+    let _ = guest_write_u64(operation_output, out_ptr)
+    STATUS_SUCCESS
+}

@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/advapi32/ and
+// crates/win32-rt/src/misc/sechost/audit_{catalog,policy}.rs.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_advapi32_b`.
+///
+/// Covers dispatch registration/uniqueness, absence of the 6 `win32-user-gdi-advapi`
+/// duplicates and 5 `sechost.dll`-only symbols, unaligned `+1` guest buffers,
+/// SID/names/ACL/conditional/descriptor/trustee/SDDL/token/AccessCheck/private-object,
+/// LSA policy/accounts/secrets/trust/sidmap, audit alarms (fail-closed) and audit
+/// policy, SAFER, session credentials & marshaling, `CredProtect*` fail-closed under
+/// `.Unavailable` and round-trip + tamper rejection under a deterministic test-only
+/// mock `Advapi32BHost`, EFS status & non-EFS transitions, object security with mock
+/// host, and idempotent `Advapi32BState.destroy()`.
+namespace win32_advapi32_b
+
+priv const TEST_BUF_SIZE: u64 = 16_384u64
+priv const TEST_EVENT_HANDLE_A: u64 = 0x1000_0004u64
+priv const TEST_EVENT_HANDLE_B: u64 = 0x1000_0008u64
+priv const TEST_FILE_HANDLE: u64 = 0x2000_0004u64
+priv const TEST_REG_HANDLE: u64 = 0x3000_0004u64
+priv const TEST_SVC_HANDLE: u64 = 0x4000_0004u64
+priv const TEST_KERN_HANDLE: u64 = 0x5000_0004u64
+priv const TEST_FIXED_FILETIME: u64 = 133_000_000_000_000_000u64
+
+// Test-only deterministic mixer — NOT cryptographic; strictly exercises
+// CredProtect envelope framing, key derivation plumbing, AAD binding, and
+// tamper rejection against `Advapi32BHost`.
+@overflow(wrap)
+priv fn mock_mac32(key: [u8], data: [u8]) -> Vec<u8> {
+    let acc: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..32u64 {
+        let kb: u8 = if key.len() > 0u64 { key[i % key.len()] } else { 0x5Au8 }
+        acc.push(kb ^ ((i.to_u8() * 17u8) + 0xA3u8))
+    }
+    for i in 0..data.len() {
+        let lane = i & 31u64
+        let prev = acc[lane]
+        let mixed = (prev + data[i]) ^ ((i.to_u8() * 31u8) + 0x3Du8)
+        acc[lane] = mixed
+        acc[(lane + 7u64) & 31u64] = acc[(lane + 7u64) & 31u64] ^ (mixed + 13u8)
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn mock_aead_tag(key: [u8], nonce: [u8], aad: [u8], ct: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = Vec.with_capacity(nonce.len() + aad.len() + ct.len() + 4u64)
+    extend_bytes(mut msg, nonce)
+    msg.push(0xFEu8)
+    extend_bytes(mut msg, aad)
+    msg.push(0xEDu8)
+    extend_bytes(mut msg, ct)
+    let m = mock_mac32(key, msg.view_of())
+    clone_bytes(m.view_of()[0..16])
+}
+
+@overflow(wrap)
+priv fn mock_xor_stream(key: [u8], nonce: [u8], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    for i in 0..input.len() {
+        let k = if key.len() > 0u64 { key[i % key.len()] } else { 0u8 }
+        let n = if nonce.len() > 0u64 { nonce[i % nonce.len()] } else { 0u8 }
+        out.push(input[i] ^ k ^ n ^ (i.to_u8() * 29u8))
+    }
+    out
+}
+
+priv layer MockAdvapi32BHost: Advapi32BHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn user_name() -> Option<str> { .Some("Alice") }
+    fn initial_user_name() -> Option<str> { .Some("AliceInit") }
+    fn workgroup_name() -> Option<str> { .Some("WORKGROUP") }
+    fn now_filetime() -> Option<u64> { .Some(TEST_FIXED_FILETIME) }
+    fn process_start_filetime() -> Option<u64> { .Some(TEST_FIXED_FILETIME - 1000u64) }
+    fn current_thread_id() -> u32 { 7u32 }
+    fn thread_id_from_handle(handle: u64) -> u32 {
+        if handle == win32_abi_core.CURRENT_THREAD_HANDLE { 7u32 } else { 0u32 }
+    }
+    fn event_object_id(handle: u64) -> Option<u64> {
+        if handle == TEST_EVENT_HANDLE_A || handle == TEST_EVENT_HANDLE_B { .Some(99u64) } else { .None }
+    }
+    fn signal_event(handle: u64) -> bool {
+        handle == TEST_EVENT_HANDLE_A || handle == TEST_EVENT_HANDLE_B
+    }
+    fn file_query_meta(path: str, _write: bool) -> FileMeta fails { HostWin32Error } {
+        if ascii_eq_ci(path, r"C:\data\file.txt") {
+            return FileMeta { dev: 1u64, ino: 42u64, birth_ns: 100u64, is_dir: false }
+        }
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn file_query_by_handle(handle: u64) -> FileHandleMeta fails { HostWin32Error } {
+        if handle == TEST_FILE_HANDLE {
+            return FileHandleMeta {
+                meta: FileMeta { dev: 1u64, ino: 42u64, birth_ns: 100u64, is_dir: false }
+                access: 0x000F_0000u32
+            }
+        }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn file_parent_is_dir(path: str) -> bool fails { HostWin32Error } {
+        ascii_eq_ci(path, r"C:\data\new.efs")
+    }
+    fn file_list_dir(_path: str) -> Vec<str> fails { HostWin32Error } { Vec.new() }
+    fn file_encryption_info(path: str) -> FileEncryptInfo fails { HostWin32Error } {
+        if ascii_eq_ci(path, r"C:\") {
+            return FileEncryptInfo { absolute_path: r"C:\", volume_root: r"C:\", attrs: 0x10u32, volume_flags: 0u32 }
+        }
+        if ascii_eq_ci(path, r"C:\Windows\System32") {
+            return FileEncryptInfo { absolute_path: r"C:\Windows\System32", volume_root: r"C:\", attrs: 0x10u32, volume_flags: 0u32 }
+        }
+        if ascii_eq_ci(path, r"C:\data\plain.txt") {
+            return FileEncryptInfo { absolute_path: r"C:\data\plain.txt", volume_root: r"C:\", attrs: 0u32, volume_flags: 0u32 }
+        }
+        if ascii_eq_ci(path, r"C:\data\ro.txt") {
+            return FileEncryptInfo { absolute_path: r"C:\data\ro.txt", volume_root: r"C:\", attrs: 0x01u32, volume_flags: 0u32 }
+        }
+        if ascii_eq_ci(path, r"C:\data\enc.txt") {
+            return FileEncryptInfo { absolute_path: r"C:\data\enc.txt", volume_root: r"C:\", attrs: 0x4000u32, volume_flags: 0x20000u32 }
+        }
+        if ascii_eq_ci(path, r"C:\data\cap.txt") {
+            return FileEncryptInfo { absolute_path: r"C:\data\cap.txt", volume_root: r"C:\", attrs: 0u32, volume_flags: 0x20000u32 }
+        }
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn reg_resolve_key(handle: u64, _access: u32) -> str fails { HostWin32Error } {
+        if handle == TEST_REG_HANDLE { return r"hklm\software\demo" }
+        if handle == 0x8000_0002u64 { return "hklm" }
+        if handle == 0x8000_0001u64 { return "hkcu" }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn reg_key_exists(canonical_path: str) -> bool {
+        ascii_eq_ci(canonical_path, r"hklm\software\demo")
+    }
+    fn reg_read_value(canonical_path: str, value_name: str) -> Option<RegValue> fails { HostWin32Error } {
+        if ascii_eq_ci(canonical_path, r"hklm\software\policies\microsoft\windows\safer\codeidentifiers")
+            && ascii_eq_ci(value_name, "defaultlevel")
+        {
+            let d: Vec<u8> = [0x00u8, 0x00u8, 0x02u8, 0x00u8] // 0x20000 NORMAL
+            return .Some(RegValue { ty: 4u32, data: move d })
+        }
+        .None
+    }
+    fn reg_list_subkeys(_canonical_path: str) -> Vec<str> fails { HostWin32Error } { Vec.new() }
+    fn reg_list_descendants(canonical_prefix: str) -> Vec<RegKeyEntry> fails { HostWin32Error } {
+        if ascii_eq_ci(canonical_prefix, r"hklm\software\policies\microsoft\windows\safer\codeidentifiers\65536") {
+            let pat = win32_rt_base.utf8_to_utf16le_z(r"C:\blocked\*.exe")
+            let out: Vec<RegKeyEntry> = Vec.new()
+            out.push(RegKeyEntry {
+                rel_path: r"paths\{1111}"
+                item_data: .Some(RegValue { ty: 1u32, data: move pat })
+                has_values: true
+            })
+            return out
+        }
+        Vec.new()
+    }
+    fn reg_notify_security_change(_canonical_path: str) {}
+    fn service_resolve_handle(handle: u64) -> Option<ServiceMeta> {
+        if handle == TEST_SVC_HANDLE {
+            return .Some(ServiceMeta { service_key: "demosvc", access: 0x000F_0000u32 })
+        }
+        .None
+    }
+    fn service_exists_by_name(name: str) -> bool { ascii_eq_ci(name, "demosvc") }
+    fn kernel_object_meta(handle: u64) -> Option<KernelObjMeta> {
+        if handle == TEST_KERN_HANDLE {
+            return .Some(KernelObjMeta { object_id: 777u64, is_token: false, access: 0x000F_0000u32 })
+        }
+        .None
+    }
+    fn is_callable(_va: u64) -> bool { false }
+    fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn random_bytes(len: u64) -> Vec<u8> fails { HostWin32Error } {
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0..len {
+            out.push(((len + i * 7u64 + 0x11u64) & 0xFFu64).to_u8())
+        }
+        out
+    }
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { HostWin32Error } {
+        mock_mac32(key, data)
+    }
+    fn aes_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { HostWin32Error } {
+        let ct = mock_xor_stream(key, nonce, plain)
+        let tag = mock_aead_tag(key, nonce, aad, ct.view_of())
+        extend_bytes(mut ct, tag.view_of())
+        ct
+    }
+    fn aes_gcm_open(key: [u8], nonce: [u8], aad: [u8], ct_and_tag: [u8]) -> Vec<u8> fails { HostWin32Error } {
+        if ct_and_tag.len() < 16u64 { fail HostWin32Error { code: ERROR_INVALID_DATA } }
+        let split = ct_and_tag.len() - 16u64
+        let ct = ct_and_tag[0..split]
+        let tag = ct_and_tag[split..ct_and_tag.len()]
+        let expected = mock_aead_tag(key, nonce, aad, ct)
+        if !ct_bytes_eq(expected.view_of(), tag) {
+            fail HostWin32Error { code: ERROR_INVALID_DATA }
+        }
+        mock_xor_stream(key, nonce, ct)
+    }
+}
+
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn t_write_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = encode_text_z(s, false)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_write_lsa_str(struct_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le(s)
+    t_write_bytes(buf_va, raw.view_of())
+    let _ = guest_write_u16(struct_va, raw.len().to_u16())
+    let _ = guest_write_u16(struct_va + 2u64, raw.len().to_u16())
+    let _ = guest_write_u32(struct_va + 4u64, 0u32)
+    let _ = guest_write_u64(struct_va + 8u64, buf_va)
+}
+
+priv fn t_write_lsa_raw(struct_va: u64, buf_va: u64, raw: [u8]) needs { port_guest_mem.GuestMemSys } {
+    t_write_bytes(buf_va, raw)
+    let _ = guest_write_u16(struct_va, raw.len().to_u16())
+    let _ = guest_write_u16(struct_va + 2u64, raw.len().to_u16())
+    let _ = guest_write_u32(struct_va + 4u64, 0u32)
+    let _ = guest_write_u64(struct_va + 8u64, buf_va)
+}
+
+priv fn t_impersonate_admin(mut state: Advapi32BState, with_tcb: bool) needs { Advapi32BHost } {
+    let td = new_process_token_data(mut state)
+    td.groups.push(SidAttr {
+        sid: build_sid_2(5u8, 32u32, 544u32)
+        attrs: SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED | SE_GROUP_OWNER
+    })
+    if with_tcb {
+        td.privileges.push(LuidAttr { luid: 7u64, attrs: SE_PRIVILEGE_ENABLED })
+    }
+    let data_id = alloc_obj_id(mut state)
+    state.token_datas.insert(data_id, move td)
+    let tok = TokenHandle {
+        token_type: TOKEN_IMPERSONATION
+        imp_level: SECURITY_IMPERSONATION
+        access: TOKEN_ALL_ACCESS
+        token_id: alloc_luid(mut state)
+        auth_id: 0x3E7u64
+        data_id
+        anonymous: false
+    }
+    set_current_thread_impersonation_token(mut state, .Some(tok))
+}
+
+test "export registry count uniqueness bounds and exclusions" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_0700_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 257u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (257u64 * 16u64)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 257u64
+    assert reg.builtin_count() == 257u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else {
+            assert false
+            break
+        }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        let va = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert export_va_by_id(i) == .Some(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        assert is_dispatch_va(va)
+        assert reg.resolve_name(ADVAPI32_DLL, name)? == .FnPtr(va)
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    // 6 duplicates owned by win32-user-gdi-advapi must NOT be registered.
+    let uga_dups: Vec<str> = [
+        "AdjustTokenPrivileges",
+        "AllocateAndInitializeSid",
+        "FreeSid",
+        "GetLengthSid",
+        "IsValidSid",
+        "LookupPrivilegeValueA",
+    ]
+    for d in uga_dups {
+        assert export_id_by_name(d).is_none()
+    }
+    // 5 sechost.dll-only helpers must NOT be registered on advapi32.dll.
+    let sechost_only: Vec<str> = [
+        "ConvertStringSDToSDDomainA",
+        "ConvertStringSDToSDDomainW",
+        "ConvertStringSDToSDRootDomainW",
+        "ConvertSDToStringSDRootDomainW",
+        "LsaLookupManageSidNameMapping",
+    ]
+    for s in sechost_only {
+        assert export_id_by_name(s).is_none()
+    }
+    // CredIsMarshaledCredential{A,W} ARE registered on advapi32.dll (crypt-extra owns credui.dll).
+    assert export_id_by_name("CredIsMarshaledCredentialA").is_some()
+    assert export_id_by_name("CredIsMarshaledCredentialW").is_some()
+
+    // Error paths on register_exports_at.
+    let r2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut r2, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut r2, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut r2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+}
+
+test "sid names acl conditional descriptor trustee sddl round trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        set_last_error(0u32)
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = Advapi32BState.new()
+        provide { Advapi32BHost.Unavailable } {
+            // Unaligned +1 SID conversion & round-trip.
+            let sid_txt = page + 1u64
+            let sid_out = page + 65u64
+            let str_out = page + 81u64
+            t_write_ascii(sid_txt, "S-1-5-32-544")
+            assert convert_string_sid_to_sid_a(mut st, sid_txt, sid_out) == WIN32_TRUE
+            let sid_ptr = guest_read_u64(sid_out) ?? 0u64
+            assert sid_ptr != 0u64
+            assert convert_sid_to_string_sid_a(mut st, sid_ptr, str_out) == WIN32_TRUE
+            let sptr = guest_read_u64(str_out) ?? 0u64
+            assert sptr != 0u64
+            let back = (try io_read_name(sptr, false, 128u64)).ok() ?? ""
+            assert back == "S-1-5-32-544"
+            assert free_local(mut st, sid_ptr)
+            assert free_local(mut st, sptr)
+
+            // Well-known SID & generic mask.
+            let wk_out = page + 129u64
+            let wk_sz = page + 201u64
+            let _ = guest_write_u32(wk_sz, 64u32)
+            assert create_well_known_sid(1u32, 0u64, wk_out, wk_sz) == WIN32_TRUE // WorldSid
+            assert is_well_known_sid(wk_out, 1u32) == WIN32_TRUE
+            assert get_sid_length_required(1u8) == 12u32
+            assert are_all_accesses_granted(7u32, 3u32) == WIN32_TRUE
+            assert are_any_accesses_granted(4u32, 3u32) == WIN32_FALSE
+
+            // Privilege & account lookup.
+            let luid_va = page + 257u64
+            let _ = guest_write_u64(luid_va, 23u64)
+            let pname_va = page + 301u64
+            let psize_va = page + 401u64
+            let _ = guest_write_u32(psize_va, 64u32)
+            assert lookup_privilege_name_a(0u64, luid_va, pname_va, psize_va) == WIN32_TRUE
+            assert ((try io_read_name(pname_va, false, 64u64)).ok() ?? "") == "SeChangeNotifyPrivilege"
+
+            let aname_va = page + 451u64
+            let adom_va = page + 551u64
+            let asz_va = page + 651u64
+            let dsz_va = page + 657u64
+            let use_va = page + 663u64
+            let _ = guest_write_u32(asz_va, 64u32)
+            let _ = guest_write_u32(dsz_va, 64u32)
+            assert lookup_account_sid_local_a(st, wk_out, aname_va, asz_va, adom_va, dsz_va, use_va) == WIN32_TRUE
+            assert ((try io_read_name(aname_va, false, 64u64)).ok() ?? "") == "Everyone"
+
+            // ACL + ACE + conditional ACE + GetEffectiveRightsFromAcl.
+            let acl_va = page + 1025u64
+            assert initialize_acl(acl_va, 128u32, 2u32) == WIN32_TRUE
+            assert is_valid_acl(acl_va) == WIN32_TRUE
+            assert add_access_allowed_ace(acl_va, 2u32, 0x001F_01FFu32, wk_out) == WIN32_TRUE
+            let tr_va = page + 1201u64
+            build_trustee_with_sid_a(tr_va, wk_out)
+            assert get_trustee_form(tr_va) == TRUSTEE_IS_SID
+            assert get_trustee_name(tr_va) == wk_out
+            let eff_va = page + 1249u64
+            assert get_effective_rights_from_acl_a(st, acl_va, tr_va, eff_va) == ERROR_SUCCESS
+            assert (guest_read_u32(eff_va) ?? 0u32) == 0x001F_01FFu32
+
+            let cond_va = page + 1301u64
+            let cond_len = page + 1401u64
+            t_write_wide(cond_va, "(1 == 1)")
+            assert add_conditional_ace(mut st, acl_va, 2u32, 0u32, 9u8, 1u32, wk_out, cond_va, cond_len) == WIN32_TRUE
+            assert (guest_read_u32(cond_len) ?? 0u32) > 0u32
+
+            // GetExplicitEntriesFromAcl.
+            let ea_cnt = page + 1421u64
+            let ea_list = page + 1431u64
+            assert get_explicit_entries_from_acl(mut st, acl_va, ea_cnt, ea_list) == ERROR_SUCCESS
+            let ea_ptr = guest_read_u64(ea_list) ?? 0u64
+            assert (guest_read_u32(ea_cnt) ?? 0u32) >= 1u32
+            if ea_ptr != 0u64 { assert free_local(mut st, ea_ptr) }
+
+            // Descriptor & MakeSelfRelativeSD / MakeAbsoluteSD.
+            let sd_va = page + 1505u64
+            assert initialize_security_descriptor(sd_va, 1u32) == WIN32_TRUE
+            assert set_security_descriptor_owner(sd_va, wk_out, WIN32_FALSE) == WIN32_TRUE
+            assert set_security_descriptor_group(sd_va, wk_out, WIN32_FALSE) == WIN32_TRUE
+            assert set_security_descriptor_dacl(sd_va, WIN32_TRUE, acl_va, WIN32_FALSE) == WIN32_TRUE
+            assert is_valid_security_descriptor(sd_va) == WIN32_TRUE
+            let rel_va = page + 1601u64
+            let rel_sz = page + 2001u64
+            let _ = guest_write_u32(rel_sz, 0u32)
+            assert make_self_relative_sd(sd_va, 0u64, rel_sz) == WIN32_FALSE
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            let need_rel = guest_read_u32(rel_sz) ?? 0u32
+            assert need_rel > 20u32 && need_rel <= 256u32
+            assert make_self_relative_sd(sd_va, rel_va, rel_sz) == WIN32_TRUE
+            assert get_security_descriptor_length(rel_va) == need_rel
+
+            // SDDL round-trip + scoped sechost helper.
+            let sddl_in = page + 2101u64
+            let sddl_sd_out = page + 2201u64
+            let sddl_sz_out = page + 2211u64
+            let sddl_str_out = page + 2221u64
+            let sddl_len_out = page + 2231u64
+            t_write_ascii(sddl_in, "O:SYG:BAD:(A;;GR;;;WD)")
+            assert convert_string_sd_to_sd_a(mut st, sddl_in, 1u32, sddl_sd_out, sddl_sz_out) == WIN32_TRUE
+            let sds = guest_read_u64(sddl_sd_out) ?? 0u64
+            assert sds != 0u64
+            assert convert_sd_to_string_sd_a(mut st, sds, 1u32, 7u32, sddl_str_out, sddl_len_out) == WIN32_TRUE
+            let ssp = guest_read_u64(sddl_str_out) ?? 0u64
+            assert ((try io_read_name(ssp, false, 256u64)).ok() ?? "") == "O:SYG:BAD:(A;;GR;;;WD)"
+            assert free_local(mut st, sds)
+            assert free_local(mut st, ssp)
+
+            // AccessCheck + PrivateObjectSecurity.
+            let imp_res = impersonate_self(mut st, SECURITY_IMPERSONATION)
+            assert imp_res == WIN32_TRUE
+            let sddl_bytes = (try parse_sddl("O:SYG:BAD:(A;;0x1;;;WD)")).ok() ?? Vec.new()
+            let ac_sd = page + 2401u64
+            t_write_bytes(ac_sd, sddl_bytes.view_of())
+            let gm_va = page + 2601u64
+            let _ = guest_write_u32(gm_va, 1u32)
+            let _ = guest_write_u32(gm_va + 4u64, 2u32)
+            let _ = guest_write_u32(gm_va + 8u64, 4u32)
+            let _ = guest_write_u32(gm_va + 12u64, 7u32)
+            let ps_va = page + 2641u64
+            let ps_len = page + 2701u64
+            let _ = guest_write_u32(ps_len, 40u32)
+            let gr_va = page + 2711u64
+            let st_va = page + 2721u64
+            assert access_check(mut st, ac_sd, CURRENT_THREAD_TOKEN_HANDLE, 1u32, gm_va, ps_va, ps_len, gr_va, st_va) == WIN32_TRUE
+            assert (guest_read_u32(st_va) ?? 0u32) == 1u32
+            assert (guest_read_u32(gr_va) ?? 0u32) == 1u32
+            assert set_thread_token(mut st, 0u64, 0u64) == WIN32_TRUE
+
+            let po_slot = page + 2801u64
+            assert create_private_object_security(mut st, 0u64, ac_sd, po_slot, WIN32_FALSE, 0u64, gm_va) == WIN32_FALSE
+            assert get_last_error() == ERROR_NO_TOKEN
+            assert create_private_object_security(mut st, 0u64, ac_sd, po_slot, WIN32_FALSE, CURRENT_PROCESS_TOKEN_HANDLE, gm_va) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_OWNER
+            let own_sd_bytes = (try parse_sddl("O:S-1-5-1000G:BUD:(A;;0x1;;;WD)")).ok() ?? Vec.new()
+            let own_sd = page + 2901u64
+            t_write_bytes(own_sd, own_sd_bytes.view_of())
+            assert create_private_object_security(mut st, 0u64, own_sd, po_slot, WIN32_FALSE, CURRENT_PROCESS_TOKEN_HANDLE, gm_va) == WIN32_TRUE
+            assert (guest_read_u64(po_slot) ?? 0u64) != 0u64
+            assert destroy_private_object_security(mut st, po_slot) == WIN32_TRUE
+            assert (guest_read_u64(po_slot) ?? 1u64) == 0u64
+
+            // LsaNtStatusToWinError.
+            assert lsa_nt_status_to_win_error(STATUS_SUCCESS) == ERROR_SUCCESS
+            assert lsa_nt_status_to_win_error(STATUS_ACCESS_DENIED) == ERROR_ACCESS_DENIED
+            assert lsa_nt_status_to_win_error(STATUS_NONE_MAPPED) == ERROR_NONE_MAPPED
+        }
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+test "lsa policy accounts secrets trust and sidmap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = Advapi32BState.new()
+        provide { MockAdvapi32BHost } {
+            let attrs = page + 1u64
+            let pol_out = page + 65u64
+            // Non-admin denied POLICY_CREATE_SECRET.
+            assert lsa_open_policy(mut st, 0u64, attrs, POLICY_CREATE_SECRET, pol_out) == STATUS_ACCESS_DENIED
+            assert (guest_read_u64(pol_out) ?? 1u64) == 0u64
+            // Non-admin gets POLICY_EXECUTE.
+            assert lsa_open_policy(mut st, 0u64, attrs, POLICY_EXECUTE, pol_out) == STATUS_SUCCESS
+            let std_pol = guest_read_u64(pol_out) ?? 0u64
+            assert is_owned_handle_tag(std_pol)
+
+            // Query info policy classes 3, 5, 6, 8, 9.
+            let info_out = page + 81u64
+            assert lsa_query_information_policy(mut st, std_pol, 3u32, info_out) == STATUS_SUCCESS
+            let p3 = guest_read_u64(info_out) ?? 0u64
+            assert (lsa_read_unicode_string(p3) ?? "") == "WORKGROUP"
+            assert lsa_free_memory(mut st, p3) == STATUS_SUCCESS
+            assert lsa_free_memory(mut st, p3) == STATUS_INVALID_PARAMETER
+
+            assert lsa_query_information_policy(mut st, std_pol, 6u32, info_out) == STATUS_SUCCESS
+            let p6 = guest_read_u64(info_out) ?? 0u64
+            assert (guest_read_u32(p6) ?? 0u32) == 3u32
+            assert lsa_free_memory(mut st, p6) == STATUS_SUCCESS
+
+            // LsaGetUserName uses initial_user_name.
+            let u_out = page + 97u64
+            let d_out = page + 107u64
+            assert lsa_get_user_name(mut st, u_out, d_out) == STATUS_SUCCESS
+            let up = guest_read_u64(u_out) ?? 0u64
+            let dp = guest_read_u64(d_out) ?? 0u64
+            assert (lsa_read_unicode_string(up) ?? "") == "AliceInit"
+            assert (lsa_read_unicode_string(dp) ?? "") == "TESTBOX"
+            assert lsa_free_memory(mut st, up) == STATUS_SUCCESS
+            assert lsa_free_memory(mut st, dp) == STATUS_SUCCESS
+
+            // LsaEnumeratePrivileges & LsaLookupNames2.
+            let cur_va = page + 121u64
+            let buf_va = page + 131u64
+            let cnt_va = page + 141u64
+            let _ = guest_write_u32(cur_va, 0u32)
+            assert lsa_enumerate_privileges(mut st, std_pol, cur_va, buf_va, 0xFFFFu32, cnt_va) == STATUS_SUCCESS
+            assert (guest_read_u32(cnt_va) ?? 0u32) == PRIVILEGE_COUNT.to_u32()
+            assert lsa_free_memory(mut st, guest_read_u64(buf_va) ?? 0u64) == STATUS_SUCCESS
+
+            let ln_in = page + 161u64
+            t_write_lsa_str(ln_in, page + 201u64, "Everyone")
+            let doms_out = page + 241u64
+            let sids_out = page + 251u64
+            assert lsa_lookup_names_2(mut st, std_pol, 0u32, 1u32, ln_in, doms_out, sids_out) == STATUS_SUCCESS
+            assert lsa_free_memory(mut st, guest_read_u64(doms_out) ?? 0u64) == STATUS_SUCCESS
+            assert lsa_free_memory(mut st, guest_read_u64(sids_out) ?? 0u64) == STATUS_SUCCESS
+
+            // Policy change notifications deduplicate by event_object_id.
+            assert lsa_register_policy_change_notification(mut st, 2u32, TEST_EVENT_HANDLE_A) == STATUS_SUCCESS
+            assert lsa_register_policy_change_notification(mut st, 2u32, TEST_EVENT_HANDLE_B) == STATUS_SUCCESS
+            assert lsa_unregister_policy_change_notification(mut st, 2u32, TEST_EVENT_HANDLE_B) == STATUS_SUCCESS
+            assert lsa_unregister_policy_change_notification(mut st, 2u32, TEST_EVENT_HANDLE_A) == STATUS_OBJECT_NAME_NOT_FOUND
+
+            // LsaDelete rejects policy handle.
+            assert lsa_delete(mut st, std_pol) == STATUS_INVALID_PARAMETER
+            assert lsa_close(mut st, std_pol) == STATUS_SUCCESS
+
+            // Elevate to admin for accounts, secrets, trust, and fail-closed LsaSetInformationPolicy.
+            t_impersonate_admin(mut st, false)
+            assert lsa_open_policy(mut st, 0u64, attrs, POLICY_ALL_ACCESS, pol_out) == STATUS_SUCCESS
+            let adm_pol = guest_read_u64(pol_out) ?? 0u64
+            assert lsa_set_information_policy(st, adm_pol, 3u32, attrs) == STATUS_ACCESS_DENIED
+            assert lsa_set_information_policy(st, adm_pol, 99u32, attrs) == STATUS_INVALID_INFO_CLASS
+
+            // Account create / privileges / system access / delete.
+            let acc_subs: Vec<u32> = [21u32, 111u32, 222u32, 333u32, 4444u32]
+            let acc_sid = build_sid(5u8, acc_subs.view_of())
+            let acc_sid_va = page + 301u64
+            t_write_bytes(acc_sid_va, acc_sid.view_of())
+            let acc_out = page + 341u64
+            assert lsa_create_account(mut st, adm_pol, acc_sid_va, LSA_MAXIMUM_ALLOWED, acc_out) == STATUS_SUCCESS
+            let acc_h = guest_read_u64(acc_out) ?? 0u64
+            let pset_va = page + 361u64
+            let _ = guest_write_u32(pset_va, 1u32)
+            let _ = guest_write_u32(pset_va + 4u64, 0u32)
+            let _ = guest_write_u64(pset_va + 8u64, 17u64) // SeBackupPrivilege
+            let _ = guest_write_u32(pset_va + 16u64, 2u32)
+            assert lsa_add_privileges_to_account(mut st, acc_h, pset_va) == STATUS_SUCCESS
+            assert lsa_set_system_access_account(mut st, acc_h, 4u32) == STATUS_SUCCESS
+            let mask_va = page + 401u64
+            assert lsa_get_system_access_account(st, acc_h, mask_va) == STATUS_SUCCESS
+            assert (guest_read_u32(mask_va) ?? 0u32) == 4u32
+            assert lsa_delete(mut st, acc_h) == STATUS_SUCCESS
+            assert lsa_close(mut st, acc_h) == STATUS_INVALID_HANDLE
+
+            // Secret create / set binary odd-length / rotate / query / private data / delete.
+            let sec_name = page + 501u64
+            t_write_lsa_str(sec_name, page + 541u64, r"L$DemoSecret")
+            let sec_out = page + 601u64
+            assert lsa_create_secret(mut st, adm_pol, sec_name, LSA_MAXIMUM_ALLOWED, sec_out) == STATUS_SUCCESS
+            let sec_h = guest_read_u64(sec_out) ?? 0u64
+            let v1: Vec<u8> = [1u8, 0u8, 2u8, 0xFEu8, 0xFFu8]
+            t_write_lsa_raw(page + 621u64, page + 641u64, v1.view_of())
+            assert lsa_set_secret(mut st, sec_h, page + 621u64, 0u64) == STATUS_SUCCESS
+            t_write_lsa_str(page + 661u64, page + 681u64, "V2")
+            assert lsa_set_secret(mut st, sec_h, page + 661u64, 0u64) == STATUS_SUCCESS
+            let qcur = page + 721u64
+            let qold = page + 731u64
+            let qt = page + 741u64
+            assert lsa_query_secret(mut st, sec_h, qcur, qt, qold, 0u64) == STATUS_SUCCESS
+            let qc = guest_read_u64(qcur) ?? 0u64
+            let qo = guest_read_u64(qold) ?? 0u64
+            assert (guest_read_u16(qc) ?? 0u16) == 4u16
+            assert (guest_read_u16(qo) ?? 0u16) == 5u16
+            assert (guest_read_u64(qt) ?? 0u64) == TEST_FIXED_FILETIME
+            assert lsa_free_memory(mut st, qc) == STATUS_SUCCESS
+            assert lsa_free_memory(mut st, qo) == STATUS_SUCCESS
+            // Reserved M$ rejected.
+            t_write_lsa_str(page + 761u64, page + 781u64, r"M$Machine")
+            assert lsa_create_secret(mut st, adm_pol, page + 761u64, LSA_MAXIMUM_ALLOWED, sec_out) == STATUS_ACCESS_DENIED
+            assert lsa_delete(mut st, sec_h) == STATUS_SUCCESS
+
+            // Trusted domain create / query / set / enumerate / delete.
+            let tdo_info = page + 801u64
+            t_write_lsa_str(tdo_info, page + 841u64, "PARTNER")
+            let _ = guest_write_u64(tdo_info + 16u64, acc_sid_va)
+            let tdo_out = page + 901u64
+            assert lsa_create_trusted_domain(mut st, adm_pol, tdo_info, LSA_MAXIMUM_ALLOWED, tdo_out) == STATUS_SUCCESS
+            let tdo_h = guest_read_u64(tdo_out) ?? 0u64
+            assert trust_outbound_names(st).len() == 1u64
+            let posix_va = page + 921u64
+            let _ = guest_write_u32(posix_va, 0x0010_0000u32)
+            assert lsa_set_information_trusted_domain(mut st, tdo_h, 3u32, posix_va) == STATUS_SUCCESS
+            assert lsa_query_info_trusted_domain(mut st, tdo_h, 3u32, info_out) == STATUS_SUCCESS
+            let pq = guest_read_u64(info_out) ?? 0u64
+            assert (guest_read_u32(pq) ?? 0u32) == 0x0010_0000u32
+            assert lsa_free_memory(mut st, pq) == STATUS_SUCCESS
+            assert lsa_delete(mut st, tdo_h) == STATUS_SUCCESS
+
+            // Sidmap helper (sechost-only, not registered on advapi32).
+            let add_in = page + 1001u64
+            let snm_sid = build_sid_1(5u8, 90u32)
+            let snm_sid_va = page + 1161u64
+            t_write_bytes(snm_sid_va, snm_sid.view_of())
+            t_write_lsa_str(add_in, page + 1101u64, "CUSTOMDOM")
+            let _ = guest_write_u64(add_in + 32u64, snm_sid_va)
+            let add_out = page + 1201u64
+            assert lsa_lookup_manage_sid_name_mapping(mut st, 0u32, add_in, add_out) == STATUS_PRIVILEGE_NOT_HELD
+            t_impersonate_admin(mut st, true)
+            assert lsa_lookup_manage_sid_name_mapping(mut st, 0u32, add_in, add_out) == STATUS_SUCCESS
+            let mapped_out = guest_read_u64(add_out) ?? 0u64
+            if mapped_out != 0u64 { assert lsa_free_memory(mut st, mapped_out) == STATUS_SUCCESS }
+            assert sidmap_lookup_account(st, "CUSTOMDOM").is_some()
+
+            assert set_thread_token(mut st, 0u64, 0u64) == WIN32_TRUE
+            assert lsa_close(mut st, adm_pol) == STATUS_SUCCESS
+        }
+        st.destroy()
+    }
+}
+
+test "audit alarms catalog policy safer credentials protect efs and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = Advapi32BState.new()
+
+        // Fail-closed checks under Advapi32BHost.Unavailable.
+        provide { Advapi32BHost.Unavailable } {
+            let sub_a = page + 1u64
+            t_write_ascii(sub_a, "local")
+            assert object_close_audit_alarm_a(mut st, sub_a) == WIN32_FALSE
+            assert get_last_error() == ERROR_PRIVILEGE_NOT_HELD
+
+            // CredProtect fails closed under .Unavailable when sealing.
+            let plain_va = page + 65u64
+            t_write_ascii(plain_va, "secret")
+            let need_va = page + 101u64
+            let _ = guest_write_u32(need_va, 256u32)
+            assert cred_protect_a(mut st, WIN32_FALSE, plain_va, 6u32, page + 201u64, need_va, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+        }
+
+        // Full mock-host integration tests.
+        provide { MockAdvapi32BHost } {
+            // Audit catalog & policy.
+            let cats_out = page + 1001u64
+            let cnt_out = page + 1011u64
+            assert audit_enumerate_categories(mut st, cats_out, cnt_out) == 1u8
+            assert (guest_read_u32(cnt_out) ?? 0u32) == 9u32
+            audit_free(mut st, guest_read_u64(cats_out) ?? 0u64)
+
+            assert audit_enumerate_sub_categories(mut st, 0u64, 1u8, cats_out, cnt_out) == 1u8
+            assert (guest_read_u32(cnt_out) ?? 0u32) == 59u32
+            let sub_ptr = guest_read_u64(cats_out) ?? 0u64
+            let nm_out = page + 1021u64
+            assert audit_lookup_sub_category_name_a(mut st, sub_ptr, nm_out) == 1u8
+            let nmp = guest_read_u64(nm_out) ?? 0u64
+            assert ((try io_read_name(nmp, false, 128u64)).ok() ?? "") == "Security State Change"
+            audit_free(mut st, nmp)
+
+            let sub0 = guest_read_vec(sub_ptr, 16u64) ?? Vec.new()
+            let pol_in = page + 1101u64
+            t_write_bytes(pol_in, sub0.view_of())
+            let _ = guest_write_u32(pol_in + 16u64, 1u32) // SUCCESS
+            assert audit_set_system_policy(mut st, pol_in, 1u32) == 1u8
+            let usid = token_user_sid()
+            let usid_va = page + 1161u64
+            t_write_bytes(usid_va, usid.view_of())
+            let _ = guest_write_u32(pol_in + 16u64, 4u32) // FAILURE_INCLUDE
+            assert audit_set_per_user_policy(mut st, usid_va, pol_in, 1u32) == 1u8
+            let eff_out = page + 1201u64
+            assert audit_compute_effective_policy_by_token(mut st, CURRENT_PROCESS_TOKEN_HANDLE, sub_ptr, 1u32, eff_out) == 1u8
+            let ep = guest_read_u64(eff_out) ?? 0u64
+            assert (guest_read_u32(ep + 16u64) ?? 0u32) == 3u32
+            audit_free(mut st, ep)
+            audit_free(mut st, sub_ptr)
+
+            // Audit security & Global SACL.
+            let asd_out = page + 1221u64
+            assert audit_query_security(mut st, 4u32, asd_out) == 1u8
+            let asdp = guest_read_u64(asd_out) ?? 0u64
+            assert is_valid_security_descriptor(asdp) == WIN32_TRUE
+            audit_free(mut st, asdp)
+
+            let key_a = page + 1241u64
+            t_write_ascii(key_a, "Key")
+            let gs_out = page + 1261u64
+            assert audit_query_global_sacl_a(mut st, key_a, gs_out) == 1u8
+            assert (guest_read_u64(gs_out) ?? 1u64) == 0u64
+
+            // SAFER.
+            let lvl_out = page + 1301u64
+            assert safer_create_level(mut st, 2u32, SAFER_CONSTRAINED, 1u32, lvl_out, 0u64) == WIN32_TRUE
+            let lvl_h = guest_read_u64(lvl_out) ?? 0u64
+            let rtok_out = page + 1321u64
+            let rflg_out = page + 1331u64
+            assert safer_compute_token_from_level(mut st, lvl_h, 0u64, rtok_out, 8u32, rflg_out) == WIN32_TRUE
+            assert (guest_read_u32(rflg_out) ?? 0u32) == 5u32
+            let rtok = guest_read_u64(rtok_out) ?? 0u64
+            assert is_token_restricted(mut st, rtok) == WIN32_TRUE
+            assert st.try_close_token(rtok)
+            assert safer_close_level(mut st, lvl_h) == WIN32_TRUE
+
+            let exe_w = page + 1401u64
+            t_write_wide(exe_w, r"C:\blocked\App.ExE")
+            assert saferi_is_executable_file_type(exe_w, 0u8) == WIN32_TRUE
+            assert saferi_is_executable_file_type(exe_w, 1u8) == WIN32_FALSE
+            let props = page + 1501u64
+            let _ = guest_write_u32(props, 136u32)
+            let _ = guest_write_u32(props + 4u64, 1u32)
+            let _ = guest_write_u64(props + 8u64, exe_w)
+            assert safer_identify_level(mut st, 1u32, props, lvl_out, 0u64) == WIN32_TRUE
+            assert safer_close_level(mut st, guest_read_u64(lvl_out) ?? 0u64) == WIN32_TRUE
+
+            // Credential marshal / unmarshal round-trip (@@C).
+            let uinfo = page + 1701u64
+            let uname_w = page + 1721u64
+            t_write_wide(uname_w, "alice@demo")
+            let _ = guest_write_u64(uinfo, uname_w)
+            let marsh_out = page + 1801u64
+            assert cred_marshal_credential_a(mut st, 2u32, uinfo, marsh_out) == WIN32_TRUE
+            let mp = guest_read_u64(marsh_out) ?? 0u64
+            assert cred_is_marshaled_credential_a(mp) == WIN32_TRUE
+            let uk_out = page + 1821u64
+            let uo_out = page + 1831u64
+            assert cred_unmarshal_credential_a(mut st, mp, uk_out, uo_out) == WIN32_TRUE
+            assert (guest_read_u32(uk_out) ?? 0u32) == 2u32
+            assert st.try_free_alloc(mp)
+            assert st.try_free_alloc(guest_read_u64(uo_out) ?? 0u64)
+
+            // Session credential write / read / enumerate / delete.
+            let cred_va = page + 1901u64
+            let ctgt = page + 2001u64
+            let cblob = page + 2041u64
+            t_write_ascii(ctgt, "app.demo")
+            t_write_ascii(cblob, "pw123")
+            let _ = guest_write_u32(cred_va + 4u64, 1u32) // GENERIC
+            let _ = guest_write_u64(cred_va + 8u64, ctgt)
+            let _ = guest_write_u32(cred_va + 32u64, 5u32)
+            let _ = guest_write_u64(cred_va + 40u64, cblob)
+            let _ = guest_write_u32(cred_va + 48u64, CRED_PERSIST_SESSION)
+            assert cred_write_a(mut st, cred_va, 0u32) == WIN32_TRUE
+            let cr_out = page + 2101u64
+            assert cred_read_a(mut st, ctgt, 1u32, 0u32, cr_out) == WIN32_TRUE
+            let crp = guest_read_u64(cr_out) ?? 0u64
+            assert (guest_read_u32(crp + 32u64) ?? 0u32) == 5u32
+            assert st.try_free_alloc(crp)
+            assert cred_delete_a(mut st, ctgt, 1u32, 0u32) == WIN32_TRUE
+
+            // CredProtectW / CredIsProtectedW / CredUnprotectW round-trip + tamper rejection.
+            let cp_in = page + 2201u64
+            t_write_wide(cp_in, "TopSecret!")
+            let cp_need = page + 2301u64
+            let cp_kind = page + 2311u64
+            let _ = guest_write_u32(cp_need, 0u32)
+            assert cred_protect_w(mut st, WIN32_FALSE, cp_in, 10u32, 0u64, cp_need, cp_kind) == WIN32_FALSE
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            let need = guest_read_u32(cp_need) ?? 0u32
+            assert need > 10u32
+            let cp_out = page + 2401u64
+            assert cred_protect_w(mut st, WIN32_FALSE, cp_in, 10u32, cp_out, cp_need, cp_kind) == WIN32_TRUE
+            assert (guest_read_u32(cp_kind) ?? 0u32) == 1u32
+            let is_kind = page + 2321u64
+            assert cred_is_protected_w(st, cp_out, is_kind) == WIN32_TRUE
+            assert (guest_read_u32(is_kind) ?? 0u32) == 1u32
+            let cu_out = page + 3001u64
+            let cu_len = page + 2331u64
+            let _ = guest_write_u32(cu_len, 64u32)
+            assert cred_unprotect_w(mut st, WIN32_FALSE, cp_out, need, cu_out, cu_len) == WIN32_TRUE
+            assert (guest_read_u32(cu_len) ?? 0u32) == 10u32
+            // Flip one character in ciphertext -> rejected.
+            let orig_w = guest_read_u16(cp_out + 40u64) ?? 0u16
+            let _ = guest_write_u16(cp_out + 40u64, if orig_w == 65u16 { 66u16 } else { 65u16 })
+            assert cred_is_protected_w(st, cp_out, is_kind) == WIN32_TRUE
+            assert (guest_read_u32(is_kind) ?? 9u32) == 0u32
+            assert cred_unprotect_w(mut st, WIN32_FALSE, cp_out, need, cu_out, cu_len) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_DATA
+
+            // EFS status & non-EFS transitions.
+            let efs_p = page + 3201u64
+            let efs_st = page + 3301u64
+            t_write_ascii(efs_p, r"C:\")
+            assert file_encryption_status_a(efs_p, efs_st) == WIN32_TRUE
+            assert (guest_read_u32(efs_st) ?? 0u32) == 3u32 // FILE_ROOT_DIR
+            t_write_ascii(efs_p, r"C:\data\plain.txt")
+            set_last_error(0xFEEDu32)
+            assert decrypt_file_a(efs_p, 0u32) == WIN32_TRUE
+            assert get_last_error() == 0xFEEDu32
+            assert encrypt_file_a(efs_p) == WIN32_FALSE
+            assert get_last_error() == ERROR_NO_EFS
+            let efs_ctx = page + 3311u64
+            assert open_encrypted_file_raw_a(efs_p, 0u32, efs_ctx) == ERROR_FILE_NOT_ENCRYPTED
+            assert read_encrypted_file_raw(1u64, 1u64) == ERROR_INVALID_HANDLE
+            assert write_encrypted_file_raw(0u64, 1u64) == ERROR_INVALID_PARAMETER
+
+            // Object security (service handle + kernel handle).
+            let osd = page + 3401u64
+            let osz = page + 3601u64
+            assert query_service_object_security(mut st, TEST_SVC_HANDLE, 1u32, osd, 128u32, osz) == WIN32_TRUE
+            assert get_kernel_object_security(mut st, TEST_KERN_HANDLE, 1u32, osd, 128u32, osz) == WIN32_TRUE
+
+            // Dispatch VA via Win64Args & stack arg + post-destroy rejection.
+            let .Some(id) = export_id_by_name("LsaNtStatusToWinError") else {
+                assert false
+                return
+            }
+            let va = DISPATCH_BASE + (id * DISPATCH_STRIDE)
+            let args = Win64Args.from_regs(STATUS_ACCESS_DENIED.to_i64().cast_unsigned(), 0u64, 0u64, 0u64, 0u64)
+            assert dispatch_va_with_host(mut st, va, args) == .Some(ERROR_ACCESS_DENIED.to_u64())
+        }
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.cred_protect_key.is_empty()
+        assert st.cred_envelope_key.is_empty()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}

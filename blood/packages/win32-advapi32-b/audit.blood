@@ -1,0 +1,1050 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/audit.rs,
+// crates/win32-rt/src/advapi32/audit_policy.rs, and
+// crates/win32-rt/src/misc/sechost/audit_policy.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/security.c and
+// dlls/advapi32/{security.c,lsa.c}, plus Windows SDK ntsecapi.h and securitybaseapi.h.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Security audit alarm validators (11 fail-closed `BOOL` exports) and
+/// guest-local audit policy, per-user audit policy, audit security descriptor,
+/// and global SACL APIs (17 `BOOLEAN` exports). Total: 28 `advapi32.dll` exports.
+namespace win32_advapi32_b
+
+priv const SE_AUDIT_PRIVILEGE: u64 = 21u64
+
+priv const POLICY_AUDIT_EVENT_UNCHANGED: u32 = 0x0000_0000u32
+priv const POLICY_AUDIT_EVENT_SUCCESS: u32 = 0x0000_0001u32
+priv const POLICY_AUDIT_EVENT_FAILURE: u32 = 0x0000_0002u32
+priv const POLICY_AUDIT_EVENT_NONE: u32 = 0x0000_0004u32
+priv const POLICY_AUDIT_EVENT_MASK: u32 =
+    POLICY_AUDIT_EVENT_SUCCESS | POLICY_AUDIT_EVENT_FAILURE | POLICY_AUDIT_EVENT_NONE
+
+priv const PER_USER_POLICY_UNCHANGED: u32 = 0x0000_0000u32
+priv const PER_USER_AUDIT_SUCCESS_INCLUDE: u32 = 0x0000_0001u32
+priv const PER_USER_AUDIT_SUCCESS_EXCLUDE: u32 = 0x0000_0002u32
+priv const PER_USER_AUDIT_FAILURE_INCLUDE: u32 = 0x0000_0004u32
+priv const PER_USER_AUDIT_FAILURE_EXCLUDE: u32 = 0x0000_0008u32
+priv const PER_USER_AUDIT_NONE: u32 = 0x0000_0010u32
+priv const VALID_PER_USER_AUDIT_POLICY_FLAG: u32 = PER_USER_AUDIT_SUCCESS_INCLUDE
+    | PER_USER_AUDIT_SUCCESS_EXCLUDE
+    | PER_USER_AUDIT_FAILURE_INCLUDE
+    | PER_USER_AUDIT_FAILURE_EXCLUDE
+    | PER_USER_AUDIT_NONE
+
+priv const AUDIT_POLICY_INFO_SIZE: u64 = 36u64
+priv const POLICY_AUDIT_SID_ARRAY_SIZE: u64 = 16u64
+priv const MAX_AUDIT_POLICY_COUNT: u64 = 4096u64
+priv const MAX_AUDIT_PER_USER_SIDS: u64 = 4096u64
+
+priv const AUDIT_DACL_SECURITY_INFORMATION: u32 = 0x0000_0004u32
+priv const AUDIT_SACL_SECURITY_INFORMATION: u32 = 0x0000_0008u32
+priv const AUDIT_PROTECTED_DACL_INFO: u32 = 0x8000_0000u32
+priv const AUDIT_UNPROTECTED_DACL_INFO: u32 = 0x2000_0000u32
+priv const AUDIT_PROTECTED_SACL_INFO: u32 = 0x4000_0000u32
+priv const AUDIT_UNPROTECTED_SACL_INFO: u32 = 0x1000_0000u32
+priv const AUDIT_GENERIC_ALL: u32 = 0x000F_007Fu32
+
+// ---------------------------------------------------------------------------
+// Part 1: 11 fail-closed audit alarm exports (`advapi32/audit.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn audit_check_right(
+    mut state: Advapi32BState,
+) -> u32 needs { Advapi32BHost } {
+    let tok: TokenHandle = match (try resolve_token_handle(mut state, CURRENT_PROCESS_TOKEN_HANDLE, TOKEN_QUERY)) {
+        .Ok(t) => t
+        .Err(e) => { return e.code }
+    }
+    let has_audit = false
+    if snapshot_token_data(state, tok.data_id) is .Some(td) {
+        for i in 0..td.privileges.len() {
+            let p = td.privileges[i]
+            if p.luid == SE_AUDIT_PRIVILEGE && (p.attrs & SE_PRIVILEGE_ENABLED) != 0u32 {
+                has_audit = true
+                break
+            }
+        }
+    }
+    if !has_audit { return ERROR_PRIVILEGE_NOT_HELD }
+    ERROR_NOT_SUPPORTED
+}
+
+priv fn audit_check_name(
+    ptr: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try io_read_name(ptr, wide, 32_768u64)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e.code
+    }
+}
+
+priv fn audit_validate_privileges(
+    ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let hdr: Vec<u8> = match (try guest_read_vec_err(ptr, 4u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return e.code }
+    }
+    let count = rd32(hdr.view_of(), 0u64).to_u64()
+    let .Ok(bytes) = (try port_bytes.checked_mul_u64(count, 12u64)) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(size) = (try port_bytes.checked_add_u64(bytes, 8u64)) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if size > 0xFFFF_FFFFu64 { return ERROR_INVALID_PARAMETER }
+    io_check(ptr, size, false)
+}
+
+priv fn audit_validate_descriptor(
+    ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(parts) = sd_read_parts(ptr) else { return ERROR_INVALID_SECURITY_DESCR }
+    if parts.owner.is_empty() || parts.group.is_empty() {
+        return ERROR_INVALID_SECURITY_DESCR
+    }
+    ERROR_SUCCESS
+}
+
+priv fn audit_check_and_alarm_inner(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    kind: u64,
+    name: u64,
+    wide: bool,
+    sd: u64,
+    desired: u32,
+    mapping: u64,
+    granted: u64,
+    access: u64,
+    on_close: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if granted == 0u64 || access == 0u64 || on_close == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let outs: Vec<(u64, u64)> = [(granted, 4u64), (access, 4u64), (on_close, 4u64)]
+    if !valid_outputs(outs.view_of()) { return fail_bool(ERROR_NOACCESS) }
+    let e1 = audit_check_name(subsystem, wide)
+    if e1 != ERROR_SUCCESS { return fail_bool(e1) }
+    let e2 = audit_check_name(kind, wide)
+    if e2 != ERROR_SUCCESS { return fail_bool(e2) }
+    let e3 = audit_check_name(name, wide)
+    if e3 != ERROR_SUCCESS { return fail_bool(e3) }
+    let e4 = audit_validate_descriptor(sd)
+    if e4 != ERROR_SUCCESS { return fail_bool(e4) }
+    let e5 = io_check(mapping, 16u64, false)
+    if e5 != ERROR_SUCCESS { return fail_bool(e5) }
+    if (desired & 0xF000_0000u32) != 0u32 { return fail_bool(ERROR_GENERIC_NOT_MAPPED) }
+    let .Some(client) = current_thread_impersonation_token(state) else {
+        return fail_bool(ERROR_NO_IMPERSONATION_TOKEN)
+    }
+    if client.anonymous || client.imp_level == 0u32 {
+        return fail_bool(ERROR_BAD_IMPERSONATION_LEVEL)
+    }
+    fail_bool(audit_check_right(mut state))
+}
+
+priv fn audit_open_alarm_inner(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    kind: u64,
+    name: u64,
+    wide: bool,
+    sd: u64,
+    token: u64,
+    privileges: u64,
+    on_close: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try resolve_token_handle(mut state, token, TOKEN_QUERY)) {
+        .Ok(_) => {}
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let eo = io_check(on_close, 4u64, true)
+    if eo != ERROR_SUCCESS { return fail_bool(eo) }
+    let e1 = audit_check_name(subsystem, wide)
+    if e1 != ERROR_SUCCESS { return fail_bool(e1) }
+    let e2 = audit_check_name(kind, wide)
+    if e2 != ERROR_SUCCESS { return fail_bool(e2) }
+    let e3 = audit_check_name(name, wide)
+    if e3 != ERROR_SUCCESS { return fail_bool(e3) }
+    if sd != 0u64 {
+        let ed = audit_validate_descriptor(sd)
+        if ed != ERROR_SUCCESS { return fail_bool(ed) }
+    }
+    if privileges != 0u64 {
+        let ep = audit_validate_privileges(privileges)
+        if ep != ERROR_SUCCESS { return fail_bool(ep) }
+    }
+    fail_bool(audit_check_right(mut state))
+}
+
+priv fn audit_priv_alarm_inner(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    has_service: bool,
+    service: u64,
+    wide: bool,
+    token: u64,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    match (try resolve_token_handle(mut state, token, TOKEN_QUERY)) {
+        .Ok(_) => {}
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let e1 = audit_check_name(subsystem, wide)
+    if e1 != ERROR_SUCCESS { return fail_bool(e1) }
+    if has_service {
+        let e2 = audit_check_name(service, wide)
+        if e2 != ERROR_SUCCESS { return fail_bool(e2) }
+    }
+    let ep = audit_validate_privileges(privileges)
+    if ep != ERROR_SUCCESS { return fail_bool(ep) }
+    fail_bool(audit_check_right(mut state))
+}
+
+pub fn access_check_and_audit_alarm_a(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    kind: u64,
+    name: u64,
+    sd: u64,
+    desired: u32,
+    mapping: u64,
+    granted: u64,
+    access: u64,
+    on_close: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_check_and_alarm_inner(mut state, subsystem, kind, name, false, sd, desired, mapping, granted, access, on_close)
+}
+
+pub fn access_check_and_audit_alarm_w(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    kind: u64,
+    name: u64,
+    sd: u64,
+    desired: u32,
+    mapping: u64,
+    granted: u64,
+    access: u64,
+    on_close: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_check_and_alarm_inner(mut state, subsystem, kind, name, true, sd, desired, mapping, granted, access, on_close)
+}
+
+pub fn object_close_audit_alarm_a(
+    mut state: Advapi32BState,
+    subsystem: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let e = audit_check_name(subsystem, false)
+    if e != ERROR_SUCCESS { return fail_bool(e) }
+    fail_bool(audit_check_right(mut state))
+}
+
+pub fn object_close_audit_alarm_w(
+    mut state: Advapi32BState,
+    subsystem: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let e = audit_check_name(subsystem, true)
+    if e != ERROR_SUCCESS { return fail_bool(e) }
+    fail_bool(audit_check_right(mut state))
+}
+
+pub fn object_delete_audit_alarm_w(
+    mut state: Advapi32BState,
+    subsystem: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    object_close_audit_alarm_w(mut state, subsystem)
+}
+
+pub fn object_open_audit_alarm_a(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    kind: u64,
+    name: u64,
+    sd: u64,
+    token: u64,
+    privileges: u64,
+    on_close: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_open_alarm_inner(mut state, subsystem, kind, name, false, sd, token, privileges, on_close)
+}
+
+pub fn object_open_audit_alarm_w(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    kind: u64,
+    name: u64,
+    sd: u64,
+    token: u64,
+    privileges: u64,
+    on_close: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_open_alarm_inner(mut state, subsystem, kind, name, true, sd, token, privileges, on_close)
+}
+
+pub fn object_privilege_audit_alarm_a(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    token: u64,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_priv_alarm_inner(mut state, subsystem, false, 0u64, false, token, privileges)
+}
+
+pub fn object_privilege_audit_alarm_w(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    token: u64,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_priv_alarm_inner(mut state, subsystem, false, 0u64, true, token, privileges)
+}
+
+pub fn privileged_service_audit_alarm_a(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    service: u64,
+    token: u64,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_priv_alarm_inner(mut state, subsystem, true, service, false, token, privileges)
+}
+
+pub fn privileged_service_audit_alarm_w(
+    mut state: Advapi32BState,
+    subsystem: u64,
+    service: u64,
+    token: u64,
+    privileges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_priv_alarm_inner(mut state, subsystem, true, service, true, token, privileges)
+}
+
+// ---------------------------------------------------------------------------
+// Part 2: Audit policy state helpers (`sechost/audit_policy.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn append_default_audit_ace(mut acl: Vec<u8>, sid: [u8]) {
+    let ace_len = align_up(8u64 + sid.len(), 4u64)
+    let start = acl.len()
+    acl.push(ACCESS_ALLOWED_ACE_TYPE)
+    acl.push(0u8)
+    push_u16_le(mut acl, ace_len.to_u16())
+    push_u32_le(mut acl, AUDIT_GENERIC_ALL)
+    extend_bytes(mut acl, sid)
+    let target = start + ace_len
+    if target > acl.len() {
+        push_zeros(mut acl, target - acl.len())
+    }
+}
+
+priv fn ensure_audit_inited(mut state: Advapi32BState) {
+    if state.audit_inited { return }
+    state.audit_inited = true
+    let acl: Vec<u8> = Vec.with_capacity(96u64)
+    push_zeros(mut acl, 8u64)
+    let sys = build_sid_1(5u8, 18u32)
+    let adm = build_sid_2(5u8, 32u32, 544u32)
+    let usr = token_user_sid()
+    append_default_audit_ace(mut acl, sys.view_of())
+    append_default_audit_ace(mut acl, adm.view_of())
+    append_default_audit_ace(mut acl, usr.view_of())
+    acl[0u64] = ACL_REVISION
+    set_u16_le(mut acl, 2u64, acl.len().to_u16())
+    set_u16_le(mut acl, 4u64, 3u16)
+    state.audit_security = AuditSecurityObject {
+        control: SE_DACL_PRESENT | SE_DACL_DEFAULTED
+        has_dacl: true
+        dacl: move acl
+        has_sacl: false
+        sacl: Vec.new()
+    }
+}
+
+priv fn serialize_audit_security_sd(sec: AuditSecurityObject, relevant: u32) -> Vec<u8> {
+    let sd: Vec<u8> = Vec.with_capacity(128u64)
+    push_zeros(mut sd, 20u64)
+    sd[0u64] = 1u8
+    let ctrl = SE_SELF_RELATIVE
+    let sacl_off: u32 = 0u32
+    let dacl_off: u32 = 0u32
+    if (relevant & AUDIT_SACL_SECURITY_INFORMATION) != 0u32 {
+        ctrl |= sec.control & (SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_PROTECTED)
+        if (ctrl & SE_SACL_PRESENT) != 0u16 && sec.has_sacl {
+            sacl_off = sd.len().to_u32()
+            extend_bytes(mut sd, sec.sacl.view_of())
+            pad_vec_to(mut sd, 4u64)
+        }
+    }
+    if (relevant & AUDIT_DACL_SECURITY_INFORMATION) != 0u32 {
+        ctrl |= sec.control & (SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_PROTECTED)
+        if (ctrl & SE_DACL_PRESENT) != 0u16 && sec.has_dacl {
+            dacl_off = sd.len().to_u32()
+            extend_bytes(mut sd, sec.dacl.view_of())
+            pad_vec_to(mut sd, 4u64)
+        }
+    }
+    set_u16_le(mut sd, 2u64, ctrl)
+    set_u32_le(mut sd, 12u64, sacl_off)
+    set_u32_le(mut sd, 16u64, dacl_off)
+    sd
+}
+
+priv fn audit_read_sid_param(
+    sid: u64,
+) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if sid == 0u64 { return (ERROR_INVALID_PARAMETER, Vec.new()) }
+    if !guest_accessible(sid, 8u64, false) { return (ERROR_NOACCESS, Vec.new()) }
+    let rev = port_guest_mem.GuestMemSys.rd_u8(sid)
+    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    if rev != 1u8 || cnt > 15u8 { return (ERROR_INVALID_SID, Vec.new()) }
+    let len = 8u64 + (cnt.to_u64() * 4u64)
+    let .Some(bytes) = guest_read_vec(sid, len) else { return (ERROR_NOACCESS, Vec.new()) }
+    (ERROR_SUCCESS, move bytes)
+}
+
+priv struct AuditSubPair {
+    sub_guid: Vec<u8>
+    cat_guid: Vec<u8>
+}
+
+priv struct AuditPolicyEntry {
+    sub_guid: Vec<u8>
+    flags: u32
+}
+
+priv fn audit_read_sub_guids(
+    guids: u64,
+    count: u32,
+) -> (u32, Vec<AuditSubPair>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let n = count.to_u64()
+    if n == 0u64 || n > MAX_AUDIT_POLICY_COUNT || guids == 0u64 {
+        return (ERROR_INVALID_PARAMETER, Vec.new())
+    }
+    let total = n * 16u64
+    let .Some(raw) = guest_read_vec(guids, total) else {
+        return (ERROR_NOACCESS, Vec.new())
+    }
+    let out: Vec<AuditSubPair> = Vec.with_capacity(n)
+    for i in 0..n {
+        let off = i * 16u64
+        let sg = clone_bytes(raw.view_of()[off..(off + 16u64)])
+        let .Some(cg) = audit_category_guid_for_subcategory(sg.view_of()) else {
+            return (ERROR_INVALID_PARAMETER, Vec.new())
+        }
+        out.push(AuditSubPair { sub_guid: move sg, cat_guid: move cg })
+    }
+    (ERROR_SUCCESS, move out)
+}
+
+priv fn audit_read_policy_entries(
+    policy: u64,
+    count: u32,
+) -> (u32, Vec<AuditPolicyEntry>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let n = count.to_u64()
+    if n == 0u64 || n > MAX_AUDIT_POLICY_COUNT || policy == 0u64 {
+        return (ERROR_INVALID_PARAMETER, Vec.new())
+    }
+    let total = n * AUDIT_POLICY_INFO_SIZE
+    let .Some(raw) = guest_read_vec(policy, total) else {
+        return (ERROR_NOACCESS, Vec.new())
+    }
+    let out: Vec<AuditPolicyEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let off = i * AUDIT_POLICY_INFO_SIZE
+        let sg = clone_bytes(raw.view_of()[off..(off + 16u64)])
+        if audit_category_guid_for_subcategory(sg.view_of()).is_none() {
+            return (ERROR_INVALID_PARAMETER, Vec.new())
+        }
+        let flags = rd32(raw.view_of(), off + 16u64)
+        out.push(AuditPolicyEntry { sub_guid: move sg, flags })
+    }
+    (ERROR_SUCCESS, move out)
+}
+
+priv fn validate_system_audit_flags(flags: u32) -> bool {
+    if (flags & bnot32(POLICY_AUDIT_EVENT_MASK)) != 0u32 { return false }
+    if (flags & POLICY_AUDIT_EVENT_NONE) != 0u32 && flags != POLICY_AUDIT_EVENT_NONE { return false }
+    true
+}
+
+priv fn validate_per_user_audit_flags(flags: u32) -> bool {
+    if (flags & bnot32(VALID_PER_USER_AUDIT_POLICY_FLAG)) != 0u32 { return false }
+    if (flags & PER_USER_AUDIT_NONE) != 0u32 && flags != PER_USER_AUDIT_NONE { return false }
+    if (flags & PER_USER_AUDIT_SUCCESS_INCLUDE) != 0u32
+        && (flags & PER_USER_AUDIT_SUCCESS_EXCLUDE) != 0u32
+    {
+        return false
+    }
+    if (flags & PER_USER_AUDIT_FAILURE_INCLUDE) != 0u32
+        && (flags & PER_USER_AUDIT_FAILURE_EXCLUDE) != 0u32
+    {
+        return false
+    }
+    true
+}
+
+priv fn compute_effective_audit_flags(sys_flags: u32, user_flags: u32) -> u32 {
+    let eff: u32 = 0u32
+    if (user_flags & PER_USER_AUDIT_SUCCESS_INCLUDE) != 0u32 {
+        eff |= POLICY_AUDIT_EVENT_SUCCESS
+    } else if (user_flags & PER_USER_AUDIT_SUCCESS_EXCLUDE) == 0u32
+        && (sys_flags & POLICY_AUDIT_EVENT_SUCCESS) != 0u32
+    {
+        eff |= POLICY_AUDIT_EVENT_SUCCESS
+    }
+    if (user_flags & PER_USER_AUDIT_FAILURE_INCLUDE) != 0u32 {
+        eff |= POLICY_AUDIT_EVENT_FAILURE
+    } else if (user_flags & PER_USER_AUDIT_FAILURE_EXCLUDE) == 0u32
+        && (sys_flags & POLICY_AUDIT_EVENT_FAILURE) != 0u32
+    {
+        eff |= POLICY_AUDIT_EVENT_FAILURE
+    }
+    eff
+}
+
+priv fn audit_read_valid_acl(
+    acl: u64,
+) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if !guest_accessible(acl, 8u64, false) { return (ERROR_NOACCESS, Vec.new()) }
+    if rtl_valid_acl(acl) == 0u8 { return (ERROR_INVALID_ACL, Vec.new()) }
+    let size = port_guest_mem.GuestMemSys.rd_u16(acl + 2u64).to_u64()
+    if size < 8u64 { return (ERROR_INVALID_ACL, Vec.new()) }
+    let .Some(bytes) = guest_read_vec(acl, size) else { return (ERROR_NOACCESS, Vec.new()) }
+    (ERROR_SUCCESS, move bytes)
+}
+
+priv fn validate_global_sacl_aces(acl: [u8]) -> u32 {
+    if acl.len() < 8u64 { return ERROR_INVALID_ACL }
+    let ace_count = rd16(acl, 4u64).to_u64()
+    let pos: u64 = 8u64
+    for _ in 0..ace_count {
+        if pos + 4u64 > acl.len() { return ERROR_INVALID_ACL }
+        let ace_type = acl[pos]
+        let ace_size = rd16(acl, pos + 2u64).to_u64()
+        if ace_size < 4u64 || pos + ace_size > acl.len() { return ERROR_INVALID_ACL }
+        match ace_type {
+            0u8 | 1u8 | 5u8 | 6u8 | 9u8 | 10u8 | 11u8 | 12u8 => {
+                return ERROR_INVALID_PARAMETER
+            }
+            _ => {}
+        }
+        pos += ace_size
+    }
+    ERROR_SUCCESS
+}
+
+priv fn canonical_global_sacl_kind(name: str) -> Option<str> {
+    if ascii_eq_ci(name, "file") { return .Some("file") }
+    if ascii_eq_ci(name, "key") { return .Some("key") }
+    .None
+}
+
+priv fn compute_effective_for_sid_inner(
+    mut state: Advapi32BState,
+    sid: [u8],
+    sub_guids: u64,
+    count: u32,
+    out_policy: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_policy, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let (ge, req) = audit_read_sub_guids(sub_guids, count)
+    if ge != ERROR_SUCCESS { return fail_u8(ge) }
+    let skey = bytes_hex_key(sid)
+    let buf: Vec<u8> = Vec.with_capacity(req.len() * AUDIT_POLICY_INFO_SIZE)
+    for i in 0..req.len() {
+        let gkey = bytes_hex_key(req[i].sub_guid.view_of())
+        let sys_f = state.audit_system.lookup(gkey) ?? 0u32
+        let usr_f: u32 = if state.audit_per_user.get_view(skey) is .Some(umap) {
+            umap.lookup(gkey) ?? PER_USER_POLICY_UNCHANGED
+        } else {
+            PER_USER_POLICY_UNCHANGED
+        }
+        extend_bytes(mut buf, req[i].sub_guid.view_of())
+        push_u32_le(mut buf, compute_effective_audit_flags(sys_f, usr_f))
+        extend_bytes(mut buf, req[i].cat_guid.view_of())
+    }
+    let ptr = alloc_audit_bytes(mut state, buf.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out_policy, ptr)
+    1u8
+}
+
+priv fn query_global_sacl_by_name_inner(
+    mut state: Advapi32BState,
+    name: str,
+    out_acl: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_acl, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let .Some(kind) = canonical_global_sacl_kind(name) else {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    if state.audit_global_sacls.get_view(kind) is .Some(bytes) {
+        let copy = clone_bytes(bytes.view_of())
+        let ptr = alloc_local_bytes(mut state, copy.view_of())
+        if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+        let _ = guest_write_u64(out_acl, ptr)
+    } else {
+        let _ = guest_write_u64(out_acl, 0u64)
+    }
+    1u8
+}
+
+priv fn set_global_sacl_by_name_inner(
+    mut state: Advapi32BState,
+    name: str,
+    acl: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(kind) = canonical_global_sacl_kind(name) else {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    if acl == 0u64 {
+        let _ = state.audit_global_sacls.remove(kind)
+        return 1u8
+    }
+    let (ae, bytes) = audit_read_valid_acl(acl)
+    if ae != ERROR_SUCCESS { return fail_u8(ae) }
+    let ve = validate_global_sacl_aces(bytes.view_of())
+    if ve != ERROR_SUCCESS { return fail_u8(ve) }
+    state.audit_global_sacls.insert(kind, move bytes)
+    1u8
+}
+
+priv fn bytes_lex_lt(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+// ---------------------------------------------------------------------------
+// 17 exported `advapi32.dll` audit-policy entry points
+// ---------------------------------------------------------------------------
+
+pub fn audit_set_system_policy(
+    mut state: Advapi32BState,
+    audit_policy: u64,
+    policy_count: u32,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let (re, entries) = audit_read_policy_entries(audit_policy, policy_count)
+    if re != ERROR_SUCCESS { return fail_u8(re) }
+    for i in 0..entries.len() {
+        if !validate_system_audit_flags(entries[i].flags) {
+            return fail_u8(ERROR_INVALID_PARAMETER)
+        }
+    }
+    for i in 0..entries.len() {
+        let gkey = bytes_hex_key(entries[i].sub_guid.view_of())
+        let f = entries[i].flags
+        if f == POLICY_AUDIT_EVENT_NONE {
+            let _ = state.audit_system.remove(gkey)
+        } else if f != POLICY_AUDIT_EVENT_UNCHANGED {
+            state.audit_system.insert(move gkey, f)
+        }
+    }
+    1u8
+}
+
+pub fn audit_query_system_policy(
+    mut state: Advapi32BState,
+    sub_guids: u64,
+    policy_count: u32,
+    out_policy: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_policy, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let (ge, req) = audit_read_sub_guids(sub_guids, policy_count)
+    if ge != ERROR_SUCCESS { return fail_u8(ge) }
+    let buf: Vec<u8> = Vec.with_capacity(req.len() * AUDIT_POLICY_INFO_SIZE)
+    for i in 0..req.len() {
+        let gkey = bytes_hex_key(req[i].sub_guid.view_of())
+        let f = state.audit_system.lookup(gkey) ?? POLICY_AUDIT_EVENT_UNCHANGED
+        extend_bytes(mut buf, req[i].sub_guid.view_of())
+        push_u32_le(mut buf, f)
+        extend_bytes(mut buf, req[i].cat_guid.view_of())
+    }
+    let ptr = alloc_audit_bytes(mut state, buf.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out_policy, ptr)
+    1u8
+}
+
+pub fn audit_set_per_user_policy(
+    mut state: Advapi32BState,
+    sid: u64,
+    audit_policy: u64,
+    policy_count: u32,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let (se, sid_bytes) = audit_read_sid_param(sid)
+    if se != ERROR_SUCCESS { return fail_u8(se) }
+    let (re, entries) = audit_read_policy_entries(audit_policy, policy_count)
+    if re != ERROR_SUCCESS { return fail_u8(re) }
+    for i in 0..entries.len() {
+        if !validate_per_user_audit_flags(entries[i].flags) {
+            return fail_u8(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let skey = bytes_hex_key(sid_bytes.view_of())
+    let exists = state.audit_per_user.contains(skey)
+    if !exists && state.audit_per_user.len() >= MAX_AUDIT_PER_USER_SIDS {
+        return fail_u8(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let umap: Map<str, u32> = if state.audit_per_user.remove(skey) is .Some(m) {
+        move m
+    } else {
+        Map.new()
+    }
+    for i in 0..entries.len() {
+        let gkey = bytes_hex_key(entries[i].sub_guid.view_of())
+        let f = entries[i].flags
+        if f == PER_USER_AUDIT_NONE {
+            let _ = umap.remove(gkey)
+        } else if f != PER_USER_POLICY_UNCHANGED {
+            umap.insert(move gkey, f)
+        }
+    }
+    if umap.len() == 0u64 {
+        let _ = state.audit_per_user_sids.remove(skey)
+    } else {
+        state.audit_per_user_sids.insert(skey.clone(), move sid_bytes)
+        state.audit_per_user.insert(move skey, move umap)
+    }
+    1u8
+}
+
+pub fn audit_query_per_user_policy(
+    mut state: Advapi32BState,
+    sid: u64,
+    sub_guids: u64,
+    policy_count: u32,
+    out_policy: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_policy, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let (se, sid_bytes) = audit_read_sid_param(sid)
+    if se != ERROR_SUCCESS { return fail_u8(se) }
+    let (ge, req) = audit_read_sub_guids(sub_guids, policy_count)
+    if ge != ERROR_SUCCESS { return fail_u8(ge) }
+    let skey = bytes_hex_key(sid_bytes.view_of())
+    if !state.audit_per_user.contains(skey) {
+        return fail_u8(ERROR_FILE_NOT_FOUND)
+    }
+    let buf: Vec<u8> = Vec.with_capacity(req.len() * AUDIT_POLICY_INFO_SIZE)
+    for i in 0..req.len() {
+        let gkey = bytes_hex_key(req[i].sub_guid.view_of())
+        let f: u32 = if state.audit_per_user.get_view(skey) is .Some(umap) {
+            umap.lookup(gkey) ?? PER_USER_POLICY_UNCHANGED
+        } else {
+            PER_USER_POLICY_UNCHANGED
+        }
+        extend_bytes(mut buf, req[i].sub_guid.view_of())
+        push_u32_le(mut buf, f)
+        extend_bytes(mut buf, req[i].cat_guid.view_of())
+    }
+    let ptr = alloc_audit_bytes(mut state, buf.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out_policy, ptr)
+    1u8
+}
+
+pub fn audit_enumerate_per_user_policy(
+    mut state: Advapi32BState,
+    out_sid_array: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_sid_array, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let sids: Vec<Vec<u8>> = Vec.new()
+    for k in state.audit_per_user.keys_view() {
+        if state.audit_per_user_sids.get_view(k) is .Some(sb) {
+            sids.push(clone_bytes(sb.view_of()))
+        }
+    }
+    if sids.is_empty() {
+        let base = alloc_audit_zeroed(mut state, POLICY_AUDIT_SID_ARRAY_SIZE)
+        if base == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+        let _ = guest_write_u64(out_sid_array, base)
+        return 1u8
+    }
+    // Sort lexicographically by raw SID bytes (matches Rust BTreeMap order).
+    let n = sids.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 && bytes_lex_lt(sids[j].view_of(), sids[j - 1u64].view_of()) {
+            let a = clone_bytes(sids[j - 1u64].view_of())
+            let b = clone_bytes(sids[j].view_of())
+            sids[j - 1u64] = move b
+            sids[j] = move a
+            j -= 1u64
+        }
+    }
+    let ptr_table_off = POLICY_AUDIT_SID_ARRAY_SIZE
+    let sid_data_off = ptr_table_off + (n * 8u64)
+    let total = sid_data_off
+    for i in 0..n {
+        total += align_up(sids[i].len(), 4u64)
+    }
+    let base = alloc_audit_zeroed(mut state, total)
+    if base == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u32(base, n.to_u32())
+    let _ = guest_write_u64(base + 8u64, base + ptr_table_off)
+    let cursor = sid_data_off
+    for i in 0..n {
+        let dst = base + cursor
+        let _ = guest_write_slice(dst, sids[i].view_of())
+        let _ = guest_write_u64(base + ptr_table_off + (i * 8u64), dst)
+        cursor += align_up(sids[i].len(), 4u64)
+    }
+    let _ = guest_write_u64(out_sid_array, base)
+    1u8
+}
+
+pub fn audit_compute_effective_policy_by_sid(
+    mut state: Advapi32BState,
+    sid: u64,
+    sub_guids: u64,
+    policy_count: u32,
+    out_policy: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_policy, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let (se, sid_bytes) = audit_read_sid_param(sid)
+    if se != ERROR_SUCCESS { return fail_u8(se) }
+    compute_effective_for_sid_inner(mut state, sid_bytes.view_of(), sub_guids, policy_count, out_policy)
+}
+
+pub fn audit_compute_effective_policy_by_token(
+    mut state: Advapi32BState,
+    token_handle: u64,
+    sub_guids: u64,
+    policy_count: u32,
+    out_policy: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_policy, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let tok: TokenHandle = match (try resolve_token_handle(mut state, token_handle, TOKEN_QUERY)) {
+        .Ok(t) => t
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    let sid = if tok.anonymous { build_sid_1(5u8, 7u32) } else { token_user_sid() }
+    compute_effective_for_sid_inner(mut state, sid.view_of(), sub_guids, policy_count, out_policy)
+}
+
+pub fn audit_query_security(
+    mut state: Advapi32BState,
+    security_info: u32,
+    out_sd: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_sd, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let relevant = security_info & (AUDIT_DACL_SECURITY_INFORMATION | AUDIT_SACL_SECURITY_INFORMATION)
+    if relevant == 0u32 { return fail_u8(ERROR_INVALID_PARAMETER) }
+    ensure_audit_inited(mut state)
+    let sd_bytes = serialize_audit_security_sd(state.audit_security, relevant)
+    let ptr = alloc_audit_bytes(mut state, sd_bytes.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out_sd, ptr)
+    1u8
+}
+
+pub fn audit_set_security(
+    mut state: Advapi32BState,
+    security_info: u32,
+    sd: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let relevant = security_info & (AUDIT_DACL_SECURITY_INFORMATION | AUDIT_SACL_SECURITY_INFORMATION)
+    if relevant == 0u32 || sd == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(sd, 20u64, false) { return fail_u8(ERROR_NOACCESS) }
+    let .Some(parts) = sd_read_parts(sd) else { return fail_u8(ERROR_INVALID_SECURITY_DESCR) }
+    let in_ctrl = parts.control
+    let upd_dacl = false
+    let dacl_bits: u16 = 0u16
+    let dacl_has = false
+    let dacl_bytes: Vec<u8> = Vec.new()
+    if (relevant & AUDIT_DACL_SECURITY_INFORMATION) != 0u32 {
+        if (in_ctrl & SE_DACL_PRESENT) == 0u16 {
+            return fail_u8(ERROR_INVALID_SECURITY_DESCR)
+        }
+        upd_dacl = true
+        dacl_bits = SE_DACL_PRESENT
+        if (in_ctrl & SE_DACL_DEFAULTED) != 0u16 { dacl_bits |= SE_DACL_DEFAULTED }
+        if (security_info & AUDIT_PROTECTED_DACL_INFO) != 0u32 {
+            dacl_bits |= SE_DACL_PROTECTED
+        } else if (security_info & AUDIT_UNPROTECTED_DACL_INFO) == 0u32 {
+            dacl_bits |= in_ctrl & SE_DACL_PROTECTED
+        }
+        if !parts.dacl.is_empty() {
+            dacl_has = true
+            dacl_bytes = clone_bytes(parts.dacl.view_of())
+        }
+    }
+    let upd_sacl = false
+    let sacl_bits: u16 = 0u16
+    let sacl_has = false
+    let sacl_bytes: Vec<u8> = Vec.new()
+    if (relevant & AUDIT_SACL_SECURITY_INFORMATION) != 0u32 {
+        upd_sacl = true
+        if (in_ctrl & SE_SACL_PRESENT) != 0u16 {
+            sacl_bits = SE_SACL_PRESENT
+            if (in_ctrl & SE_SACL_DEFAULTED) != 0u16 { sacl_bits |= SE_SACL_DEFAULTED }
+            if (security_info & AUDIT_PROTECTED_SACL_INFO) != 0u32 {
+                sacl_bits |= SE_SACL_PROTECTED
+            } else if (security_info & AUDIT_UNPROTECTED_SACL_INFO) == 0u32 {
+                sacl_bits |= in_ctrl & SE_SACL_PROTECTED
+            }
+            if !parts.sacl.is_empty() {
+                sacl_has = true
+                sacl_bytes = clone_bytes(parts.sacl.view_of())
+            }
+        }
+    }
+    ensure_audit_inited(mut state)
+    if upd_dacl {
+        state.audit_security.control =
+            (state.audit_security.control & bnot16(SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_PROTECTED))
+                | dacl_bits
+        state.audit_security.has_dacl = dacl_has
+        state.audit_security.dacl = move dacl_bytes
+    }
+    if upd_sacl {
+        state.audit_security.control =
+            (state.audit_security.control & bnot16(SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_PROTECTED))
+                | sacl_bits
+        state.audit_security.has_sacl = sacl_has
+        state.audit_security.sacl = move sacl_bytes
+    }
+    1u8
+}
+
+pub fn audit_query_global_sacl_a(
+    mut state: Advapi32BState,
+    object_type_name: u64,
+    out_acl: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_acl, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
+    let name: str = match (try io_read_name(object_type_name, false, 256u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    query_global_sacl_by_name_inner(mut state, name, out_acl)
+}
+
+pub fn audit_query_global_sacl_w(
+    mut state: Advapi32BState,
+    object_type_name: u64,
+    out_acl: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_acl, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
+    let name: str = match (try io_read_name(object_type_name, true, 256u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    query_global_sacl_by_name_inner(mut state, name, out_acl)
+}
+
+pub fn audit_set_global_sacl_a(
+    mut state: Advapi32BState,
+    object_type_name: u64,
+    acl: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
+    let name: str = match (try io_read_name(object_type_name, false, 256u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    set_global_sacl_by_name_inner(mut state, name, acl)
+}
+
+pub fn audit_set_global_sacl_w(
+    mut state: Advapi32BState,
+    object_type_name: u64,
+    acl: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
+    let name: str = match (try io_read_name(object_type_name, true, 256u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    set_global_sacl_by_name_inner(mut state, name, acl)
+}
+
+priv fn audit_lookup_name_a(
+    mut state: Advapi32BState,
+    target_guid: u64,
+    out_name: u64,
+    is_sub: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_name, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let g: Vec<u8> = match (try audit_read_guid(target_guid)) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    let found = if is_sub {
+        audit_subcategory_name(g.view_of())
+    } else {
+        audit_category_name(g.view_of())
+    }
+    let .Some(name) = found else { return fail_u8(ERROR_FILE_NOT_FOUND) }
+    let bytes = encode_text_z(name, false)
+    let ptr = alloc_audit_bytes(mut state, bytes.view_of())
+    if ptr == 0u64 { return fail_u8(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_write_u64(out_name, ptr)
+    1u8
+}
+
+pub fn audit_lookup_category_name_a(
+    mut state: Advapi32BState,
+    category_guid: u64,
+    category_name_out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_lookup_name_a(mut state, category_guid, category_name_out, false)
+}
+
+pub fn audit_lookup_sub_category_name_a(
+    mut state: Advapi32BState,
+    subcategory_guid: u64,
+    subcategory_name_out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    audit_lookup_name_a(mut state, subcategory_guid, subcategory_name_out, true)
+}
+
+pub fn audit_lookup_category_guid_from_category_id(
+    category_id: u32,
+    out_guid: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_guid, 16u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let .Some(g) = audit_category_guid_from_id(category_id) else {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_slice(out_guid, g.view_of())
+    1u8
+}
+
+pub fn audit_lookup_category_id_from_category_guid(
+    category_guid: u64,
+    out_id: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let eo = io_check(out_id, 4u64, true)
+    if eo != ERROR_SUCCESS { return fail_u8(eo) }
+    let g: Vec<u8> = match (try audit_read_guid(category_guid)) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_u8(e.code) }
+    }
+    let .Some(id) = audit_category_id_from_guid(g.view_of()) else {
+        return fail_u8(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u32(out_id, id)
+    1u8
+}

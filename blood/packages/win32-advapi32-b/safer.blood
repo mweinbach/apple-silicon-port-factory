@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/safer.rs.
+// ABI and constants follow Wine 12.0-rc2 include/winsafer.h and winnt.h, and
+// Microsoft Learn Safer* documentation.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Software Restriction Policy (SAFER) levels for the guest's standalone
+/// policy store (7 `advapi32.dll` exports + `safer_data_access` and
+/// `wildcard_match_ci`).
+namespace win32_advapi32_b
+
+priv const SAFER_POLICY_SUB: str = r"software\policies\microsoft\windows\safer\codeidentifiers"
+pub const SAFER_DISALLOWED: u32 = 0u32
+pub const SAFER_UNTRUSTED: u32 = 0x1000u32
+pub const SAFER_CONSTRAINED: u32 = 0x10000u32
+pub const SAFER_NORMAL: u32 = 0x20000u32
+pub const SAFER_FULL: u32 = 0x40000u32
+
+priv const REG_SZ_TY: u32 = 1u32
+priv const REG_DWORD_TY: u32 = 4u32
+priv const REG_MULTI_SZ_TY: u32 = 7u32
+priv const HKEY_CURRENT_USER_VAL: u64 = 0x8000_0001u64
+priv const HKEY_LOCAL_MACHINE_VAL: u64 = 0x8000_0002u64
+
+priv fn safer_is_valid_level(id: u32) -> bool {
+    id == SAFER_DISALLOWED
+        || id == SAFER_UNTRUSTED
+        || id == SAFER_CONSTRAINED
+        || id == SAFER_NORMAL
+        || id == SAFER_FULL
+}
+
+priv fn safer_level_at(idx: u64) -> u32 {
+    match idx {
+        0u64 => SAFER_DISALLOWED
+        1u64 => SAFER_UNTRUSTED
+        2u64 => SAFER_CONSTRAINED
+        3u64 => SAFER_NORMAL
+        _ => SAFER_FULL
+    }
+}
+
+priv fn safer_scope_machine(scope_id: u32) -> Option<bool> {
+    if scope_id == 1u32 { .Some(true) } else if scope_id == 2u32 { .Some(false) } else { .None }
+}
+
+priv fn safer_resolve_hive(machine: bool, access: u32) -> str needs { Advapi32BHost } fails { HostWin32Error } {
+    let hive = if machine { HKEY_LOCAL_MACHINE_VAL } else { HKEY_CURRENT_USER_VAL }
+    match (try Advapi32BHost.reg_resolve_key(hive, access)) {
+        .Ok(p) => move p
+        .Err(e) => {
+            if e.code == ERROR_NOT_SUPPORTED {
+                if machine { "hklm" } else { "hkcu" }
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+priv fn safer_join_reg(base: str, sub: str) -> str {
+    let b = std.bytes.Bytes.new()
+    if !base.is_empty() { b.push_str(ascii_to_lower(base)) }
+    if !sub.is_empty() {
+        if !base.is_empty() { b.push_byte(92u8) }
+        b.push_str(ascii_to_lower(sub))
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn safer_reg_dword(
+    machine: bool,
+    field: str,
+) -> Option<u32> needs { Advapi32BHost } fails { HostWin32Error } {
+    let root = safer_resolve_hive(machine, 1u32)?
+    let key = safer_join_reg(root, SAFER_POLICY_SUB)
+    let .Some(val) = Advapi32BHost.reg_read_value(key, ascii_to_lower(field))? else {
+        return .None
+    }
+    if val.ty != REG_DWORD_TY || val.data.len() != 4u64 {
+        fail HostWin32Error { code: ERROR_INVALID_DATA }
+    }
+    .Some(rd32(val.data.view_of(), 0u64))
+}
+
+priv fn safer_reg_multi_sz(
+    machine: bool,
+    field: str,
+) -> Option<Vec<u16>> needs { Advapi32BHost } fails { HostWin32Error } {
+    let root = safer_resolve_hive(machine, 1u32)?
+    let key = safer_join_reg(root, SAFER_POLICY_SUB)
+    let .Some(val) = Advapi32BHost.reg_read_value(key, ascii_to_lower(field))? else {
+        return .None
+    }
+    if val.ty != REG_MULTI_SZ_TY || (val.data.len() & 1u64) != 0u64 {
+        fail HostWin32Error { code: ERROR_INVALID_DATA }
+    }
+    let count = val.data.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        units.push(rd16(val.data.view_of(), i * 2u64))
+    }
+    .Some(move units)
+}
+
+priv fn safer_default_level(machine: bool) -> u32 needs { Advapi32BHost } fails { HostWin32Error } {
+    let id = (safer_reg_dword(machine, "DefaultLevel")?) ?? SAFER_FULL
+    if !safer_is_valid_level(id) {
+        fail HostWin32Error { code: ERROR_INVALID_DATA }
+    }
+    id
+}
+
+pub fn safer_data_access(state: Advapi32BState) -> u32 needs { Advapi32BHost } {
+    if current_thread_impersonation_token(state) is .Some(tok) {
+        if tok.anonymous { return ERROR_ACCESS_DENIED }
+        if snapshot_token_data(state, tok.data_id) is .Some(td) {
+            if td.has_software_level && td.software_level <= SAFER_CONSTRAINED {
+                return ERROR_ACCESS_DENIED
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// Case-insensitive `*` and `?` wildcard matching (iterative two-pointer, linear-space).
+pub fn wildcard_match_ci(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: u64 = 0u64
+    let has_star = false
+    let star_t: u64 = 0u64
+    while ti < text.len() {
+        if pi < pattern.len()
+            && (pattern.byte(pi) == 63u8
+                || ascii_lower_byte(pattern.byte(pi)) == ascii_lower_byte(text.byte(ti)))
+        {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pattern.len() && pattern.byte(pi) == 42u8 {
+            has_star = true
+            star_p = pi
+            star_t = ti
+            pi += 1u64
+        } else if has_star {
+            pi = star_p + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == pattern.len()
+}
+
+priv fn safer_sid_attrs_eq(a: [SidAttr], b: [SidAttr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].attrs != b[i].attrs || !bytes_eq(a[i].sid.view_of(), b[i].sid.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn safer_issue(
+    mut state: Advapi32BState,
+    scope_id: u32,
+    id: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if safer_scope_machine(scope_id).is_none() || !safer_is_valid_level(id) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let eo = io_check(out, 8u64, true)
+    if eo != ERROR_SUCCESS { return eo }
+    let h = alloc_tagged_handle(mut state, SAFER_LEVEL_TAG)
+    state.safer_levels.insert(h, SaferLevel { scope: scope_id, id, name: "", description: "" })
+    if !guest_write_u64(out, h) {
+        let _ = state.safer_levels.remove(h)
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+priv fn safer_filter_token(mut td: TokenData, id: u32) -> (u32, bool, u32) {
+    if id != SAFER_NORMAL && id != SAFER_UNTRUSTED && id != SAFER_CONSTRAINED {
+        return (ERROR_INVALID_PARAMETER, false, 0u32)
+    }
+    let prior = clone_token_data(td)
+    token_limit_to_user(mut td)
+    let cur = if td.has_software_level { td.software_level } else { SAFER_FULL }
+    let applied = if id < cur { id } else { cur }
+    td.has_software_level = true
+    td.software_level = applied
+    if applied <= SAFER_CONSTRAINED {
+        let allowed: Vec<Vec<u8>> = Vec.new()
+        allowed.push(build_sid_1(5u8, 12u32))
+        if applied == SAFER_UNTRUSTED {
+            allowed.push(build_sid_1(1u8, 0u32))
+            allowed.push(build_sid_2(5u8, 32u32, 545u32))
+            td.user_attrs = SE_GROUP_USE_FOR_DENY_ONLY
+            for i in 0..td.groups.len() {
+                let attrs = td.groups[i].attrs
+                let in_allowed = for j in 0..allowed.len() {
+                    if bytes_eq(td.groups[i].sid.view_of(), allowed[j].view_of()) {
+                        break true
+                    }
+                } else { false }
+                if !in_allowed && (attrs & SE_GROUP_INTEGRITY) == 0u32 {
+                    td.groups[i].attrs = (attrs & bnot32(14u32)) | 16u32
+                }
+            }
+        }
+        if !td.restricted.is_empty() {
+            let kept: Vec<Vec<u8>> = Vec.new()
+            for i in 0..allowed.len() {
+                let ok = for j in 0..td.restricted.len() {
+                    if bytes_eq(allowed[i].view_of(), td.restricted[j].sid.view_of()) {
+                        break true
+                    }
+                } else { false }
+                if ok { kept.push(clone_bytes(allowed[i].view_of())) }
+            }
+            allowed = move kept
+        }
+        if allowed.is_empty() {
+            return (ERROR_ACCESS_DENIED, false, 0u32)
+        }
+        td.write_restricted = false
+        let new_r: Vec<SidAttr> = Vec.with_capacity(allowed.len())
+        for i in 0..allowed.len() {
+            new_r.push(SidAttr { sid: clone_bytes(allowed[i].view_of()), attrs: 7u32 })
+        }
+        td.restricted = move new_r
+    }
+    let modified = !safer_sid_attrs_eq(td.groups.view_of(), prior.groups.view_of())
+        || td.user_attrs != prior.user_attrs
+        || !safer_sid_attrs_eq(td.restricted.view_of(), prior.restricted.view_of())
+        || !luid_attrs_eq(td.privileges.view_of(), prior.privileges.view_of())
+        || td.write_restricted != prior.write_restricted
+    td.filtered = td.filtered || modified
+    (ERROR_SUCCESS, modified, 5u32)
+}
+
+priv fn safer_is_default_exec_ext(ext: str) -> bool {
+    let list: str = "ade adp bas bat chm cmd com cpl crt exe hlp hta inf ins isp js jse lnk mdb mde msc msi msp mst pcd pif pl reg scr shs url vb vbe vbs wsc wsf wsh"
+    let start: u64 = 0u64
+    while start < list.len() {
+        let end = start
+        while end < list.len() && list.byte(end) != 32u8 { end += 1u64 }
+        if ascii_eq_ci(str_slice(list, start, end), ext) { return true }
+        start = end + 1u64
+    }
+    false
+}
+
+priv fn safer_leaf_name(file: str) -> str {
+    let i = file.len()
+    while i > 0u64 {
+        let c = file.byte(i - 1u64)
+        if c == 92u8 || c == 47u8 { return str_slice(file, i, file.len()) }
+        i -= 1u64
+    }
+    file.clone()
+}
+
+priv fn safer_norm_win_slashes(p: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        b.push_byte(if c == 47u8 { 92u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? p.clone()
+}
+
+priv fn safer_policy_level(
+    machine: bool,
+    image: str,
+) -> u32 needs { Advapi32BHost } fails { HostWin32Error } {
+    let def_level = safer_default_level(machine)?
+    let hive = safer_resolve_hive(machine, 1u32 | 8u32)?
+    let root = safer_join_reg(hive, SAFER_POLICY_SUB)
+    let absolute = safer_norm_win_slashes(image)
+    let abs_upper = ascii_to_upper(absolute)
+    let leaf = safer_leaf_name(absolute)
+    let leaf_upper = ascii_to_upper(leaf)
+    let has_best = false
+    let best_spec: u64 = 0u64
+    let best_id: u32 = def_level
+    for li in 0..5u64 {
+        let id = safer_level_at(li)
+        let prefix = safer_join_reg(root, u32_to_dec(id))
+        let entries = Advapi32BHost.reg_list_descendants(prefix)?
+        for ei in 0..entries.len() {
+            let has_vals = entries[ei].has_values
+            if !has_vals { continue }
+            let rel = ascii_to_lower(entries[ei].rel_path)
+            if !rel.starts_with(r"paths\") {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+            let .Some(data) = entries[ei].item_data else {
+                fail HostWin32Error { code: ERROR_INVALID_DATA }
+            }
+            if data.ty != REG_SZ_TY || (data.data.len() & 1u64) != 0u64 || data.data.len() > 65_536u64 {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+            let ucount = data.data.len() / 2u64
+            let units: Vec<u16> = Vec.with_capacity(ucount)
+            for ui in 0..ucount {
+                units.push(rd16(data.data.view_of(), ui * 2u64))
+            }
+            if units.len() > 0u64 && units[units.len() - 1u64] == 0u16 {
+                let _ = (try units.pop()).is_ok()
+            }
+            let .Some(pat_raw) = decode_utf16_units_strict(units.view_of()) else {
+                fail HostWin32Error { code: ERROR_INVALID_DATA }
+            }
+            if pat_raw.is_empty() || str_contains_byte(pat_raw, 0u8) || str_contains_byte(pat_raw, 37u8) {
+                fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+            }
+            let pattern = safer_norm_win_slashes(pat_raw)
+            let has_slash = str_contains_byte(pattern, 92u8)
+            let pat_upper_slash = ascii_to_upper(pattern)
+            pat_upper_slash.push(r"\")
+            let matched = if has_slash {
+                wildcard_match_ci(pattern, absolute) || abs_upper.starts_with(pat_upper_slash)
+            } else {
+                wildcard_match_ci(pattern, leaf) || leaf_upper.starts_with(pat_upper_slash)
+            }
+            if matched {
+                let spec: u64 = 0u64
+                for ci in pattern.chars() {
+                    if ci != 42u32 && ci != 63u32 { spec += 1u64 }
+                }
+                if !has_best || spec > best_spec {
+                    has_best = true
+                    best_spec = spec
+                    best_id = id
+                }
+            }
+        }
+    }
+    best_id
+}
+
+// ---------------------------------------------------------------------------
+// 7 exported `advapi32.dll` SAFER entry points
+// ---------------------------------------------------------------------------
+
+pub fn safer_get_policy_information(
+    scope_id: u32,
+    class: u32,
+    size: u32,
+    buffer: u64,
+    bytes: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if reserved != 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(machine) = safer_scope_machine(scope_id) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let vals: Vec<u32> = Vec.new()
+    if class == 1u32 {
+        for i in 0..5u64 { vals.push(safer_level_at(i)) }
+    } else if class == 2u32 {
+        match (try safer_reg_dword(machine, "TransparentEnabled")) {
+            .Ok(v) => vals.push(v ?? 0u32)
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else if class == 3u32 {
+        match (try safer_default_level(machine)) {
+            .Ok(v) => vals.push(v)
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else if class == 4u32 {
+        match (try safer_reg_dword(machine, "EvaluateUserScope")) {
+            .Ok(v) => vals.push(v ?? 0u32)
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else if class == 5u32 {
+        match (try safer_reg_dword(machine, "PolicyScope")) {
+            .Ok(v) => vals.push(v ?? 0u32)
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let data: Vec<u8> = Vec.with_capacity(vals.len() * 4u64)
+    for i in 0..vals.len() { push_u32_le(mut data, vals[i]) }
+    let outs: Vec<(u64, u64)> = [(buffer, data.len()), (bytes, 4u64)]
+    if buffer != 0u64 && size.to_u64() >= data.len() && !valid_outputs(outs.view_of()) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let eb = io_check(bytes, 4u64, true)
+    if eb != ERROR_SUCCESS { return fail_bool(eb) }
+    let _ = guest_write_u32(bytes, data.len().to_u32())
+    if buffer == 0u64 || size.to_u64() < data.len() {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let ed = io_check(buffer, data.len(), true)
+    if ed != ERROR_SUCCESS { return fail_bool(ed) }
+    let _ = guest_write_slice(buffer, data.view_of())
+    WIN32_TRUE
+}
+
+pub fn safer_create_level(
+    mut state: Advapi32BState,
+    scope_id: u32,
+    id: u32,
+    flags: u32,
+    out: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if flags != 1u32 || reserved != 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let e = safer_issue(mut state, scope_id, id, out)
+    if e == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(e) }
+}
+
+pub fn safer_close_level(
+    mut state: Advapi32BState,
+    level: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.safer_levels.remove(level).is_none() {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    WIN32_TRUE
+}
+
+pub fn safer_set_level_information(
+    mut state: Advapi32BState,
+    level: u64,
+    class: u32,
+    buffer: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let .Some(entry) = state.safer_levels.remove(level) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if class < 1u32 || class > 4u32 || buffer == 0u64 {
+        state.safer_levels.insert(level, move entry)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if entry.scope == 1u32 {
+        state.safer_levels.insert(level, move entry)
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    if class == 1u32 || class == 2u32 {
+        if size != 4u32 {
+            state.safer_levels.insert(level, move entry)
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let raw: Vec<u8> = match (try guest_read_vec_err(buffer, 4u64)) {
+            .Ok(b) => move b
+            .Err(e) => {
+                state.safer_levels.insert(level, move entry)
+                return fail_bool(e.code)
+            }
+        }
+        let val = rd32(raw.view_of(), 0u64)
+        if class == 1u32 {
+            if !safer_is_valid_level(val) {
+                state.safer_levels.insert(level, move entry)
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            if val > entry.id {
+                state.safer_levels.insert(level, move entry)
+                return fail_bool(ERROR_ACCESS_DENIED)
+            }
+            entry.id = val
+        } else if val != entry.scope {
+            let valid = safer_scope_machine(val).is_some()
+            state.safer_levels.insert(level, move entry)
+            return fail_bool(if valid { ERROR_ACCESS_DENIED } else { ERROR_INVALID_PARAMETER })
+        }
+    } else {
+        if size < 2u32 || size > 65_536u32 || (size & 1u32) != 0u32 {
+            state.safer_levels.insert(level, move entry)
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let text: str = match (try io_read_name(buffer, true, (size / 2u32).to_u64())) {
+            .Ok(s) => move s
+            .Err(e) => {
+                state.safer_levels.insert(level, move entry)
+                return fail_bool(e.code)
+            }
+        }
+        if class == 3u32 { entry.name = move text } else { entry.description = move text }
+    }
+    state.safer_levels.insert(level, move entry)
+    WIN32_TRUE
+}
+
+pub fn safer_compute_token_from_level(
+    mut state: Advapi32BState,
+    level: u64,
+    input: u64,
+    out: u64,
+    flags: u32,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let id: u32 = if state.safer_levels.get_view(level) is .Some(e) {
+        e.id
+    } else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if (flags & bnot32(15u32)) != 0u32 || ((flags & 10u32) != 0u32) != (reserved != 0u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & 2u32) == 0u32 || out != 0u64 {
+        let eo = io_check(out, 8u64, true)
+        if eo != ERROR_SUCCESS { return fail_bool(eo) }
+    }
+    if reserved != 0u64 {
+        let er = io_check(reserved, 4u64, true)
+        if er != ERROR_SUCCESS { return fail_bool(er) }
+        let outs: Vec<(u64, u64)> = [(out, 8u64), (reserved, 4u64)]
+        if !valid_outputs(outs.view_of()) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    let source: TokenHandle = if input == 0u64 {
+        let tok: TokenHandle = if current_thread_impersonation_token(state) is .Some(t) {
+            t
+        } else {
+            make_process_token_handle(mut state, TOKEN_ALL_ACCESS)
+        }
+        if tok.anonymous { return fail_bool(ERROR_CANT_OPEN_ANONYMOUS) }
+        tok
+    } else {
+        match (try resolve_token_handle(mut state, input, TOKEN_DUPLICATE | TOKEN_QUERY)) {
+            .Ok(t) => t
+            .Err(e) => { return fail_bool(e.code) }
+        }
+    }
+    let .Some(td) = snapshot_token_data(state, source.data_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let (fe, modified, used) = safer_filter_token(mut td, id)
+    if fe != ERROR_SUCCESS { return fail_bool(fe) }
+    if (flags & 2u32) != 0u32 {
+        let _ = guest_write_u32(reserved, if modified { 0xFFFF_FFFFu32 } else { 0u32 })
+        return WIN32_TRUE
+    }
+    if (flags & 8u32) != 0u32 {
+        let _ = guest_write_u32(reserved, used)
+    }
+    let result: u64 = if !modified && (flags & 1u32) != 0u32 {
+        0u64
+    } else {
+        let dup = duplicate_token_object(mut state, source, source.token_type, source.imp_level, source.access, move td)
+        insert_token_handle(mut state, dup)
+    }
+    if !guest_write_u64(out, result) {
+        if result != 0u64 { let _ = state.token_handles.remove(result) }
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+pub fn saferi_is_executable_file_type(
+    name: u64,
+    from_shell: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    let file: str = match (try io_read_name(name, true, 32_768u64)) {
+        .Ok(s) => move s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let leaf = safer_leaf_name(file)
+    let dot: Option<u64> = .None
+    let i = leaf.len()
+    while i > 0u64 {
+        if leaf.byte(i - 1u64) == 46u8 {
+            dot = .Some(i - 1u64)
+            break
+        }
+        i -= 1u64
+    }
+    let .Some(dpos) = dot else { return WIN32_FALSE }
+    let ext = str_slice(leaf, dpos + 1u64, leaf.len())
+    if ext.is_empty() || (from_shell != 0u8 && ascii_eq_ci(ext, "exe")) {
+        return WIN32_FALSE
+    }
+    let reg_list: Option<Vec<u16>> = match (try safer_reg_multi_sz(true, "ExecutableTypes")) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if reg_list is .Some(list) {
+        if list.len() < 2u64 || list[list.len() - 1u64] != 0u16 || list[list.len() - 2u64] != 0u16 {
+            return fail_bool(ERROR_INVALID_DATA)
+        }
+        let pos: u64 = 0u64
+        while pos < list.len() {
+            let start = pos
+            while pos < list.len() && list[pos] != 0u16 { pos += 1u64 }
+            if pos == start { break }
+            let seg = clone_u16s(list.view_of()[start..pos])
+            let .Some(item) = decode_utf16_units_strict(seg.view_of()) else {
+                return fail_bool(ERROR_INVALID_DATA)
+            }
+            let k: u64 = 0u64
+            while k < item.len() && item.byte(k) == 46u8 { k += 1u64 }
+            if ascii_eq_ci(str_slice(item, k, item.len()), ext) {
+                return WIN32_TRUE
+            }
+            pos += 1u64
+        }
+        return WIN32_FALSE
+    }
+    if safer_is_default_exec_ext(ext) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn safer_identify_level(
+    mut state: Advapi32BState,
+    count: u32,
+    properties: u64,
+    out: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if reserved != 0u64 || count == 0u32 || count > 4096u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let eo = io_check(out, 8u64, true)
+    if eo != ERROR_SUCCESS { return fail_bool(eo) }
+    let eval_user: bool = match (try safer_reg_dword(true, "EvaluateUserScope")) {
+        .Ok(v) => (v ?? 0u32) != 0u32
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let cursor = properties
+    let sel_level = SAFER_FULL
+    let sel_scope: u32 = 1u32
+    for _ in 0..count.to_u64() {
+        let hdr: Vec<u8> = match (try guest_read_vec_err(cursor, 24u64)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let sz = rd32(hdr.view_of(), 0u64)
+        let flags = rd32(hdr.view_of(), 4u64)
+        if (sz != 136u32 && sz != 176u32) || (flags & bnot32(0x101Fu32)) != 0u32 {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let ec = io_check(cursor, sz.to_u64(), false)
+        if ec != ERROR_SUCCESS { return fail_bool(ec) }
+        if (flags & 1u32) == 0u32 || (flags & bnot32(3u32)) != 0u32 {
+            return fail_bool(ERROR_NOT_SUPPORTED)
+        }
+        let ptr = rd64(hdr.view_of(), 8u64)
+        let name: str = match (try io_read_name(ptr, true, 32_768u64)) {
+            .Ok(s) => move s
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if name.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let m_lvl: u32 = match (try safer_policy_level(true, name)) {
+            .Ok(v) => v
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        if m_lvl < sel_level || (m_lvl == sel_level && 1u32 < sel_scope) {
+            sel_level = m_lvl
+            sel_scope = 1u32
+        }
+        if eval_user {
+            let u_lvl: u32 = match (try safer_policy_level(false, name)) {
+                .Ok(v) => v
+                .Err(e) => { return fail_bool(e.code) }
+            }
+            if u_lvl < sel_level {
+                sel_level = u_lvl
+                sel_scope = 2u32
+            }
+        }
+        let .Ok(next) = (try port_bytes.checked_add_u64(cursor, sz.to_u64())) else {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        cursor = next
+    }
+    let ie = safer_issue(mut state, sel_scope, sel_level, out)
+    if ie == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(ie) }
+}
