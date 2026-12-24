@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/columns.rs (clean-room
+// implementation following Microsoft ESE jethdr.w and JetSetColumns /
+// JetRetrieveColumns contracts, MIT).
+
+/// Column value validation, staging, and retrieval (`JetSetColumn`,
+/// `JetSetColumns`, `JetRetrieveColumn`, `JetRetrieveColumns`).
+namespace win32_esent_ext
+
+priv const COL_SET_APPEND: u32 = 1u32
+priv const COL_SET_OVERWRITE: u32 = 4u32
+priv const COL_SET_SIZE: u32 = 8u32
+priv const COL_SET_EMPTY: u32 = 0x20u32
+priv const COL_SET_UNIQUE: u32 = 0x80u32
+priv const COL_SET_REVERT: u32 = 0x200u32
+priv const COL_SET_INTRINSIC: u32 = 0x400u32
+priv const COL_RET_COPY: u32 = 1u32
+priv const COL_RET_TAG: u32 = 8u32
+priv const COL_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv const SET_COL_SIZE: u64 = 40u64
+priv const GET_COL_SIZE: u64 = 48u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct SetColReq {
+    column: u32 = 0u32
+    data: u64 = 0u64
+    size: u32 = 0u32
+    flags: u32 = 0u32
+    offset: u32 = 0u32
+    sequence: u32 = 0u32
+    error: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct GetColReq {
+    column: u32 = 0u32
+    data: u64 = 0u64
+    size: u32 = 0u32
+    actual: u32 = 0u32
+    flags: u32 = 0u32
+    offset: u32 = 0u32
+    sequence: u32 = 0u32
+    next_tag: u32 = 0u32
+    error: i32 = 0i32
+}
+
+priv struct StagedGet {
+    req: GetColReq
+    bytes: Vec<u8>
+}
+
+pub fn col_fixed_width(ty: u32) -> Option<u64> {
+    match ty {
+        1u32 => .Some(1u64)
+        2u32 => .Some(1u64)
+        3u32 => .Some(2u64)
+        4u32 => .Some(4u64)
+        5u32 => .Some(8u64)
+        6u32 => .Some(4u64)
+        7u32 => .Some(8u64)
+        8u32 => .Some(8u64)
+        14u32 => .Some(4u64)
+        15u32 => .Some(8u64)
+        16u32 => .Some(16u64)
+        17u32 => .Some(2u64)
+        18u32 => .Some(8u64)
+        _ => .None
+    }
+}
+
+pub fn col_is_valid_type(ty: u32) -> bool {
+    (ty >= 1u32 && ty <= 12u32) || (ty >= 14u32 && ty <= 18u32)
+}
+
+pub fn col_is_long(ty: u32) -> bool {
+    ty == 11u32 || ty == 12u32
+}
+
+pub fn col_check_value(def: JetColumnDef, size: u64) -> Result<(), i32> {
+    if col_fixed_width(def.coltyp) is .Some(w) {
+        if size != w { return .Err(JET_ERR_INVALID_BUFFER_SIZE) }
+    }
+    if size > COL_MAX_BYTES || (def.cb_max != 0u32 && size > def.cb_max.to_u64()) {
+        return .Err(JET_ERR_COLUMN_TOO_BIG)
+    }
+    .Ok(())
+}
+
+priv fn read_set_req(addr: u64) -> SetColReq needs { port_guest_mem.GuestMemSys } {
+    SetColReq {
+        column: guest_rd_u32(addr) ?? 0u32,
+        data: guest_rd_u64(addr + 8u64) ?? 0u64,
+        size: guest_rd_u32(addr + 16u64) ?? 0u32,
+        flags: guest_rd_u32(addr + 20u64) ?? 0u32,
+        offset: guest_rd_u32(addr + 24u64) ?? 0u32,
+        sequence: guest_rd_u32(addr + 28u64) ?? 0u32,
+        error: (guest_rd_u32(addr + 32u64) ?? 0u32).cast_signed(),
+    }
+}
+
+priv fn read_get_req(addr: u64) -> GetColReq needs { port_guest_mem.GuestMemSys } {
+    GetColReq {
+        column: guest_rd_u32(addr) ?? 0u32,
+        data: guest_rd_u64(addr + 8u64) ?? 0u64,
+        size: guest_rd_u32(addr + 16u64) ?? 0u32,
+        actual: guest_rd_u32(addr + 20u64) ?? 0u32,
+        flags: guest_rd_u32(addr + 24u64) ?? 0u32,
+        offset: guest_rd_u32(addr + 28u64) ?? 0u32,
+        sequence: guest_rd_u32(addr + 32u64) ?? 0u32,
+        next_tag: guest_rd_u32(addr + 36u64) ?? 0u32,
+        error: (guest_rd_u32(addr + 40u64) ?? 0u32).cast_signed(),
+    }
+}
+
+priv fn stage_one(
+    table: JetTable,
+    prep: u32,
+    mut row: JetRow,
+    item: SetColReq,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let ci = match table.column_idx(item.column) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let def = table.columns[ci].def
+    let flags = item.flags
+    let is_long = col_is_long(def.coltyp)
+    let multi = (def.grbit & COLUMN_MULTI) != 0u32
+    let mode = flags & (COL_SET_APPEND | COL_SET_OVERWRITE | COL_SET_SIZE)
+    let allowed = COL_SET_APPEND
+        | COL_SET_OVERWRITE
+        | COL_SET_SIZE
+        | COL_SET_EMPTY
+        | COL_SET_UNIQUE
+        | COL_SET_REVERT
+        | COL_SET_INTRINSIC
+    if (flags & bitnot_u32(allowed)) != 0u32
+        || (mode != 0u32 && (!is_long || std.u32.popcount(mode) > 1u32 || (flags & COL_SET_EMPTY) != 0u32))
+        || ((flags & COL_SET_UNIQUE) != 0u32 && !multi)
+        || ((flags & COL_SET_INTRINSIC) != 0u32 && !is_long)
+    {
+        return .Err(JET_ERR_INVALID_GRBIT)
+    }
+    if (def.grbit & COLUMN_AUTOINCREMENT) != 0u32
+        || ((def.grbit & COLUMN_VERSION) != 0u32 && prep != JET_PREP_INSERT)
+    {
+        return .Err(JET_ERR_INVALID_COLUMN_TYPE)
+    }
+    let count = item.size.to_u64()
+    if count > COL_MAX_BYTES { return .Err(JET_ERR_COLUMN_TOO_BIG) }
+    if mode != COL_SET_SIZE && count > 0u64 && !valid_bytes(item.data, count, false) {
+        return .Err(JET_ERR_INVALID_PARAMETER)
+    }
+    let values = row.cols.remove(item.column) ?? ValueList { items: [] }
+    if !multi && item.sequence > 1u32 {
+        if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+        return .Err(JET_ERR_INVALID_PARAMETER)
+    }
+    let index = if multi && item.sequence == 0u32 {
+        values.items.len()
+    } else {
+        sat_sub_u32(item.sequence, 1u32).to_u64()
+    }
+    if index > values.items.len() {
+        if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+        return .Err(JET_ERR_INVALID_PARAMETER)
+    }
+    if count == 0u64 && (flags & COL_SET_EMPTY) == 0u32 && mode == 0u32 {
+        if (def.grbit & COLUMN_NOT_NULL) != 0u32 {
+            if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+            return .Err(JET_ERR_NULL_INVALID)
+        }
+        if index < values.items.len() {
+            let _ = (try values.items.remove(index)).is_ok()
+        }
+        if values.items.len() == 0u64 {
+            if (flags & COL_SET_REVERT) != 0u32 {
+                if table.columns[ci].default_val is .Some(dv) {
+                    values.items.push(clone_u8_vec(dv.view_of()))
+                    row.cols.insert(item.column, move values)
+                }
+            }
+        } else {
+            row.cols.insert(item.column, move values)
+        }
+        return .Ok(JET_ERR_SUCCESS)
+    }
+    let status = JET_ERR_SUCCESS
+    if (def.coltyp == 9u32 || def.coltyp == 10u32) && (def.grbit & COLUMN_FIXED) == 0u32 {
+        let max_len = if def.cb_max == 0u32 { 255u64 } else { min_u32(def.cb_max, 255u32).to_u64() }
+        if count > max_len {
+            count = max_len
+            status = JET_WRN_COLUMN_MAX_TRUNCATED
+        }
+    }
+    let value: Vec<u8> = if mode == 0u32 {
+        []
+    } else if index < values.items.len() {
+        clone_u8_vec(values.items[index].view_of())
+    } else {
+        []
+    }
+    let start = if mode == COL_SET_APPEND {
+        value.len()
+    } else if mode == COL_SET_OVERWRITE {
+        item.offset.to_u64()
+    } else {
+        0u64
+    }
+    let .Some(end) = checked_add_u64(start, count) else {
+        if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+        return .Err(JET_ERR_COLUMN_TOO_BIG)
+    }
+    if start > value.len() {
+        if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+        return .Err(JET_ERR_INVALID_PARAMETER)
+    }
+    let new_len = if mode == COL_SET_OVERWRITE { max_u64(value.len(), end) } else { end }
+    if (flags & COL_SET_INTRINSIC) != 0u32 && new_len > 1024u64 {
+        if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+        return .Err(JET_ERR_COLUMN_TOO_BIG)
+    }
+    if col_check_value(def, new_len) is .Err(e) {
+        if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+        return .Err(e)
+    }
+    value.resize_u8(new_len, 0u8)
+    if count > 0u64 && mode != COL_SET_SIZE {
+        let .Some(src) = guest_read_bytes(item.data, count) else {
+            if values.items.len() > 0u64 { row.cols.insert(item.column, move values) }
+            return .Err(JET_ERR_INVALID_PARAMETER)
+        }
+        for bi in 0u64..count {
+            value[start + bi] = src[bi]
+        }
+    }
+    if (flags & COL_SET_UNIQUE) != 0u32 {
+        for vi in 0u64..values.items.len() {
+            if vi != index && bytes_eq(values.items[vi].view_of(), value.view_of()) {
+                row.cols.insert(item.column, move values)
+                return .Err(JET_ERR_MULTI_VALUED_DUPLICATE)
+            }
+        }
+    }
+    if index == values.items.len() {
+        values.items.push(move value)
+    } else {
+        values.items[index] = move value
+    }
+    row.cols.insert(item.column, move values)
+    .Ok(status)
+}
+
+pub fn columns_set_batch(
+    mut st: EsentExtState,
+    sesid: u64,
+    tid: u64,
+    requests_va: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(requests_va, SET_COL_SIZE, count, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sesid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let prep_copy: Option<PendingUpdate> = if st.cursors.get_view(tid) is .Some(c) {
+        if c.pending_update is .Some(pu) {
+            .Some(PendingUpdate { prep: pu.prep, row: clone_row(pu.row) })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(staged) = prep_copy else {
+        put_table(mut st, move taken)
+        return JET_ERR_UPDATE_NOT_PREPARED
+    }
+    let last = JET_ERR_SUCCESS
+    let failed = for i in 0u64..count {
+        let field_va = requests_va + (i * SET_COL_SIZE)
+        let req = read_set_req(field_va)
+        last = match stage_one(taken.table, staged.prep, mut staged.row, req) {
+            .Ok(s) => s
+            .Err(e) => e
+        }
+        let _ = guest_wr_u32(field_va + 32u64, last.cast_unsigned())
+        if last < 0i32 {
+            break true
+        }
+    } else { false }
+    put_table(mut st, move taken)
+    if failed { return last }
+    if st.cursors.remove(tid) is .Some(c) {
+        c.pending_update = .Some(move staged)
+        st.cursors.insert(tid, move c)
+    }
+    last
+}
+
+pub fn columns_set_one(
+    mut st: EsentExtState,
+    sesid: u64,
+    tid: u64,
+    column: u32,
+    data: u64,
+    size: u32,
+    flags: u32,
+    info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let offset = 0u32
+    let sequence = 1u32
+    if info != 0u64 {
+        if !valid_bytes(info, 12u64, false) { return JET_ERR_INVALID_PARAMETER }
+        let cb = guest_rd_u32(info) ?? 0u32
+        if cb != 12u32 { return JET_ERR_INVALID_PARAMETER }
+        offset = guest_rd_u32(info + 4u64) ?? 0u32
+        sequence = guest_rd_u32(info + 8u64) ?? 0u32
+    }
+    let taken = match take_table_ro(mut st, sesid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let prep_copy: Option<PendingUpdate> = if st.cursors.get_view(tid) is .Some(c) {
+        if c.pending_update is .Some(pu) {
+            .Some(PendingUpdate { prep: pu.prep, row: clone_row(pu.row) })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(staged) = prep_copy else {
+        put_table(mut st, move taken)
+        return JET_ERR_UPDATE_NOT_PREPARED
+    }
+    let req = SetColReq { column, data, size, flags, offset, sequence, error: 0i32 }
+    let res = match stage_one(taken.table, staged.prep, mut staged.row, req) {
+        .Ok(s) => s
+        .Err(e) => e
+    }
+    put_table(mut st, move taken)
+    if res < 0i32 { return res }
+    if st.cursors.remove(tid) is .Some(c) {
+        c.pending_update = .Some(move staged)
+        st.cursors.insert(tid, move c)
+    }
+    res
+}
+
+pub fn api_jet_set_columns(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    requests: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    columns_set_batch(mut st, sesid, tableid, requests, count.to_u64())
+}
+
+priv fn requested_value(
+    table: JetTable,
+    cursor: JetCursor,
+    mut item: GetColReq,
+) -> Result<Vec<u8>, i32> {
+    if (item.flags & bitnot_u32(COL_RET_COPY | COL_RET_TAG)) != 0u32 {
+        return .Err(JET_ERR_INVALID_GRBIT)
+    }
+    let ci = match table.column_idx(item.column) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let def = table.columns[ci].def
+    let use_pending = (item.flags & COL_RET_COPY) != 0u32 && cursor.pending_update.is_some()
+    let found_row = if use_pending {
+        true
+    } else if cursor.pos is .Some(rid) {
+        table.records.contains(rid)
+    } else {
+        false
+    }
+    if !found_row { return .Err(JET_ERR_NO_CURRENT_RECORD) }
+    item.actual = 0u32
+    item.error = JET_ERR_SUCCESS
+    let val_count: u32 = if use_pending {
+        if cursor.pending_update is .Some(pu) {
+            if pu.row.cols.get_view(item.column) is .Some(vl) { vl.items.len().to_u32() } else { 0u32 }
+        } else { 0u32 }
+    } else if cursor.pos is .Some(rid) {
+        if table.records.get_view(rid) is .Some(row) {
+            if row.cols.get_view(item.column) is .Some(vl) { vl.items.len().to_u32() } else { 0u32 }
+        } else { 0u32 }
+    } else { 0u32 }
+    if item.sequence == 0u32 {
+        item.sequence = val_count
+        return .Ok([])
+    }
+    let idx = (item.sequence - 1u32).to_u64()
+    if idx >= val_count.to_u64() {
+        item.error = JET_WRN_COLUMN_NULL
+        return .Ok([])
+    }
+    let raw: Vec<u8> = if use_pending {
+        if cursor.pending_update is .Some(pu) {
+            if pu.row.cols.get_view(item.column) is .Some(vl) {
+                clone_u8_vec(vl.items[idx].view_of())
+            } else { [] }
+        } else { [] }
+    } else if cursor.pos is .Some(rid) {
+        if table.records.get_view(rid) is .Some(row) {
+            if row.cols.get_view(item.column) is .Some(vl) {
+                clone_u8_vec(vl.items[idx].view_of())
+            } else { [] }
+        } else { [] }
+    } else { [] }
+    let offset = if col_is_long(def.coltyp) { item.offset.to_u64() } else { 0u64 }
+    let tail = if offset < raw.len() { slice_u8(raw.view_of(), offset, raw.len()) } else { [] }
+    item.actual = tail.len().to_u32()
+    if item.actual > item.size {
+        if (def.grbit & COLUMN_ESCROW) != 0u32 {
+            return .Err(JET_ERR_INVALID_BUFFER_SIZE)
+        }
+        item.error = JET_WRN_BUFFER_TRUNCATED
+    }
+    let copy_len = min_u64(tail.len(), item.size.to_u64())
+    .Ok(slice_u8(tail.view_of(), 0u64, copy_len))
+}
+
+pub fn columns_get_batch(
+    mut st: EsentExtState,
+    sesid: u64,
+    tid: u64,
+    requests_va: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(requests_va, GET_COL_SIZE, count, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sesid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let staged: Vec<StagedGet> = Vec.with_capacity(count)
+    let rc = JET_ERR_SUCCESS
+    let err_out: Option<i32> = .None
+    if st.cursors.get_view(tid) is .Some(cursor) {
+        for i in 0u64..count {
+            let req = read_get_req(requests_va + (i * GET_COL_SIZE))
+            if req.size != 0u32 && !valid_bytes(req.data, req.size.to_u64(), true) {
+                err_out = .Some(JET_ERR_INVALID_PARAMETER)
+                break
+            }
+            match requested_value(taken.table, cursor, mut req) {
+                .Ok(bytes) => {
+                    if req.error == JET_WRN_BUFFER_TRUNCATED {
+                        rc = JET_WRN_BUFFER_TRUNCATED
+                    }
+                    staged.push(StagedGet { req, bytes: move bytes })
+                }
+                .Err(e) => {
+                    err_out = .Some(e)
+                    break
+                }
+            }
+        }
+    } else {
+        err_out = .Some(JET_ERR_INVALID_TABLE_ID)
+    }
+    put_table(mut st, move taken)
+    if err_out is .Some(e) { return e }
+    for i in 0u64..staged.len() {
+        let dst = requests_va + (i * GET_COL_SIZE)
+        let req = staged[i].req
+        if staged[i].bytes.len() > 0u64 {
+            let _ = guest_write_bytes(req.data, staged[i].bytes.view_of())
+        }
+        let _ = guest_wr_u32(dst + 20u64, req.actual)
+        let _ = guest_wr_u32(dst + 32u64, req.sequence)
+        let _ = guest_wr_u32(dst + 40u64, req.error.cast_unsigned())
+    }
+    rc
+}
+
+pub fn columns_get_one(
+    mut st: EsentExtState,
+    sesid: u64,
+    tid: u64,
+    column: u32,
+    data: u64,
+    size: u32,
+    actual: u64,
+    flags: u32,
+    info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if actual != 0u64 && !valid_array(actual, 4u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let offset = 0u32
+    let sequence = 1u32
+    let next_tag = 0u32
+    if info != 0u64 {
+        if !valid_bytes(info, 16u64, true) { return JET_ERR_INVALID_PARAMETER }
+        let cb = guest_rd_u32(info) ?? 0u32
+        if cb < 16u32 { return JET_ERR_INVALID_PARAMETER }
+        offset = guest_rd_u32(info + 4u64) ?? 0u32
+        sequence = guest_rd_u32(info + 8u64) ?? 0u32
+        next_tag = guest_rd_u32(info + 12u64) ?? 0u32
+    }
+    if sequence == 0u32 { return JET_ERR_INVALID_PARAMETER }
+    if size != 0u32 && !valid_bytes(data, size.to_u64(), true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sesid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let req = GetColReq {
+        column,
+        data,
+        size,
+        actual: 0u32,
+        flags,
+        offset,
+        sequence,
+        next_tag,
+        error: 0i32,
+    }
+    let res: Result<Vec<u8>, i32> = if st.cursors.get_view(tid) is .Some(cursor) {
+        requested_value(taken.table, cursor, mut req)
+    } else {
+        .Err(JET_ERR_INVALID_TABLE_ID)
+    }
+    put_table(mut st, move taken)
+    match res {
+        .Err(e) => e
+        .Ok(bytes) => {
+            if bytes.len() > 0u64 {
+                let _ = guest_write_bytes(data, bytes.view_of())
+            }
+            if actual != 0u64 {
+                let _ = guest_wr_u32(actual, req.actual)
+            }
+            if info != 0u64 && (flags & COL_RET_TAG) != 0u32 {
+                let _ = guest_wr_u32(info + 8u64, req.sequence)
+            }
+            req.error
+        }
+    }
+}
+
+pub fn api_jet_retrieve_columns(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    requests: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    columns_get_batch(mut st, sesid, tableid, requests, count.to_u64())
+}

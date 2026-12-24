@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/ese53.rs (clean-room
+// implementation following Microsoft x64 esent.dll crash-dump contract, MIT).
+
+/// ESE crash-dump process configuration (`JetConfigureProcessForCrashDump`).
+namespace win32_esent_ext
+
+priv const JET_BIT_CONFIG_DUMP_MINIMUM: u32 = 0x0000_0001u32
+priv const JET_BIT_CONFIG_DUMP_MAXIMUM: u32 = 0x0000_0002u32
+priv const JET_BIT_CONFIG_DUMP_CACHE_MINIMUM: u32 = 0x0000_0004u32
+priv const JET_BIT_CONFIG_DUMP_CACHE_MAXIMUM: u32 = 0x0000_0008u32
+priv const JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_DIRTY_PAGES: u32 = 0x0000_0010u32
+priv const JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_CACHED_PAGES: u32 = 0x0000_0020u32
+priv const JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_CORRUPTED_PAGES: u32 = 0x0000_0040u32
+priv const JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_ACTIVE_PAGES: u32 = 0x0000_0080u32
+priv const JET_BIT_CONFIG_DUMP_FORCE: u32 = 0x8000_0000u32
+
+priv const VALID_CONFIG_DUMP_MASK: u32 = 0x8000_00FFu32
+
+priv const DUMP_HEADER_VERSION: u32 = 1u32
+priv const DUMP_HEADER_BYTES: u64 = 48u64
+priv const DUMP_ENTRY_BYTES: u64 = 64u64
+priv const MAX_DUMP_DB_ENTRIES: u64 = 256u64
+
+priv const DB_FLAG_DIRTY: u32 = 1u32
+priv const DB_FLAG_READ_ONLY: u32 = 2u32
+priv const DB_FLAG_IN_USE: u32 = 4u32
+priv const DB_FLAG_FROZEN: u32 = 8u32
+
+@derive(Copy)
+priv struct DbDumpEntry {
+    flags: u32
+    page_size: u32
+    reserved_pages: u32
+    used_pages: u32
+    table_count: u32
+    record_count: u32
+    path_tag: [u8; 40]
+}
+
+priv fn normalize_dump_grbit(grbit: u32) -> Option<u32> {
+    if grbit == 0u32 || (grbit & bitnot_u32(VALID_CONFIG_DUMP_MASK)) != 0u32 {
+        return .None
+    }
+    let effective = grbit
+    if (effective & JET_BIT_CONFIG_DUMP_MAXIMUM) != 0u32 {
+        effective = effective | JET_BIT_CONFIG_DUMP_CACHE_MAXIMUM
+    } else if (effective & JET_BIT_CONFIG_DUMP_MINIMUM) != 0u32 {
+        effective = effective | JET_BIT_CONFIG_DUMP_CACHE_MINIMUM
+    }
+    .Some(effective)
+}
+
+priv fn encode_path_tag(path: str) -> [u8; 40] {
+    let out: [u8; 40] = [0u8; 40]
+    let copy_len = min_u64(path.len(), 39u64)
+    for i in 0u64..copy_len {
+        out[i] = path.byte(i)
+    }
+    out
+}
+
+priv fn collect_dump_block(st: EsentExtState, raw_grbit: u32, effective_grbit: u32) -> Option<Vec<u8>> {
+    let init_ids: Vec<u64> = []
+    let iks = st.instances.keys_view()
+    let ivs = st.instances.values_view()
+    for i in 0u64..iks.len() {
+        if ivs[i].initialized { init_ids.push(iks[i]) }
+    }
+    if init_ids.len() == 0u64 { return .None }
+    init_ids.sort_u64()
+
+    let include_all = (effective_grbit & (
+        JET_BIT_CONFIG_DUMP_CACHE_MAXIMUM
+            | JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_CACHED_PAGES
+            | JET_BIT_CONFIG_DUMP_CACHE_MINIMUM
+            | JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_ACTIVE_PAGES
+            | JET_BIT_CONFIG_DUMP_FORCE
+    )) != 0u32
+    let include_dirty = (effective_grbit & JET_BIT_CONFIG_DUMP_CACHE_INCLUDE_DIRTY_PAGES) != 0u32
+
+    let attached_databases = 0u32
+    let dirty_sessions = 0u32
+    let total_reserved_pages = 0u64
+    let total_used_pages = 0u64
+    let entries: Vec<DbDumpEntry> = []
+
+    for ii in 0u64..init_ids.len() {
+        let inst_id = init_ids[ii]
+        let .Some(inst) = st.instances.get_view(inst_id) else { continue }
+        let inst_cat = inst.cat_id
+        let is_frozen = inst.frozen_by_snapshot.is_some()
+        let dirty_db_keys: Set<str> = Set.new()
+
+        let sks = st.sessions.keys_view()
+        let svs = st.sessions.values_view()
+        for si in 0u64..sks.len() {
+            let sid = sks[si]
+            let s = svs[si]
+            if s.instance_id != inst_id || s.depth() == 0u32 || s.read_only() { continue }
+            if active_cat_id(st, sid) is .Ok(scat) {
+                if scat != inst_cat {
+                    dirty_sessions = sat_add_u32(dirty_sessions, 1u32)
+                    let ovs = s.open_dbs.values_view()
+                    for oi in 0u64..ovs.len() {
+                        let _ = dirty_db_keys.insert(ovs[oi].clone())
+                    }
+                    if st.catalog_pool.get_view(scat) is .Some(sslot) {
+                        let dks = sslot.dbs.keys_view()
+                        for di in 0u64..dks.len() {
+                            if !cat_contains_db(st, inst_cat, dks[di]) {
+                                let _ = dirty_db_keys.insert(dks[di].clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let keys: Vec<str> = []
+        if st.catalog_pool.get_view(inst_cat) is .Some(islot) {
+            let dks = islot.dbs.keys_view()
+            let dvs = islot.dbs.values_view()
+            for di in 0u64..dks.len() {
+                if dvs[di].attached { keys.push(dks[di].clone()) }
+            }
+        }
+        keys.sort()
+
+        for ki in 0u64..keys.len() {
+            let key = keys[ki]
+            let .Some(islot) = st.catalog_pool.get_view(inst_cat) else { break }
+            let .Some(db) = islot.dbs.get_view(key) else { continue }
+            attached_databases = sat_add_u32(attached_databases, 1u32)
+            let reserved = db.space.reserved_count
+            let used = space_used_pages(db.space, db_payload_size(db))
+            total_reserved_pages = sat_add_u64(total_reserved_pages, reserved.to_u64())
+            total_used_pages = sat_add_u64(total_used_pages, used.to_u64())
+
+            let is_dirty = dirty_db_keys.contains(key)
+            let used_by_sess = db_in_use(st, inst_id, key)
+            let qualifies = include_all || (include_dirty && is_dirty)
+            if qualifies && entries.len() < MAX_DUMP_DB_ENTRIES {
+                let flags = 0u32
+                if is_dirty { flags = flags | DB_FLAG_DIRTY }
+                if db.read_only { flags = flags | DB_FLAG_READ_ONLY }
+                if used_by_sess { flags = flags | DB_FLAG_IN_USE }
+                if is_frozen { flags = flags | DB_FLAG_FROZEN }
+                let table_count = min_u64(db.tables.len(), std.u32.MAX.to_u64()).to_u32()
+                let record_count = 0u32
+                let tvs = db.tables.values_view()
+                for ti in 0u64..tvs.len() {
+                    let rc = min_u64(tvs[ti].records.len(), std.u32.MAX.to_u64()).to_u32()
+                    record_count = sat_add_u32(record_count, rc)
+                }
+                entries.push(DbDumpEntry {
+                    flags,
+                    page_size: db.space.page_size,
+                    reserved_pages: reserved,
+                    used_pages: used,
+                    table_count,
+                    record_count,
+                    path_tag: encode_path_tag(db.path),
+                })
+            }
+        }
+    }
+
+    let max_entries = sat_sub_u64(WER_MAX_MEM_BLOCK_SIZE, DUMP_HEADER_BYTES) / DUMP_ENTRY_BYTES
+    if entries.len() > max_entries {
+        entries.truncate(max_entries)
+    }
+
+    let total_bytes = DUMP_HEADER_BYTES + (entries.len() * DUMP_ENTRY_BYTES)
+    let buf: Vec<u8> = Vec.with_capacity(total_bytes)
+    buf.push_str("ESED")
+    buf.push_u32_le(DUMP_HEADER_VERSION)
+    buf.push_u32_le(raw_grbit)
+    buf.push_u32_le(effective_grbit)
+    buf.push_u32_le(min_u64(init_ids.len(), std.u32.MAX.to_u64()).to_u32())
+    buf.push_u32_le(attached_databases)
+    buf.push_u32_le(dirty_sessions)
+    buf.push_u32_le(entries.len().to_u32())
+    buf.push_u64_le(total_reserved_pages)
+    buf.push_u64_le(total_used_pages)
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.flags)
+        buf.push_u32_le(e.page_size)
+        buf.push_u32_le(e.reserved_pages)
+        buf.push_u32_le(e.used_pages)
+        buf.push_u32_le(e.table_count)
+        buf.push_u32_le(e.record_count)
+        for j in 0u64..40u64 {
+            buf.push(e.path_tag[j])
+        }
+    }
+    .Some(move buf)
+}
+
+/// Configure ESE buffer-cache inclusion for process crash dumps.
+pub fn api_jet_configure_process_for_crash_dump(
+    mut st: EsentExtState,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let .Some(effective) = normalize_dump_grbit(grbit) else {
+        return JET_ERR_INVALID_GRBIT
+    }
+    let next_block = collect_dump_block(st, grbit, effective)
+    if st.crash_dump.registered_va != 0u64 {
+        let old_va = st.crash_dump.registered_va
+        st.crash_dump.registered_va = 0u64
+        st.crash_dump.registered_len = 0u32
+        let _ = EsentExtHost.wer_unregister_memory_block(old_va)
+        free_temp_va(mut st, old_va)
+    }
+    if next_block is .Some(new_block) {
+        let len = new_block.len()
+        if len == 0u64 || len > WER_MAX_MEM_BLOCK_SIZE {
+            return JET_ERR_OUT_OF_MEMORY
+        }
+        let .Some(va) = stage_temp_bytes(mut st, new_block.view_of()) else {
+            return JET_ERR_OUT_OF_MEMORY
+        }
+        let hr = EsentExtHost.wer_register_memory_block(va, len.to_u32())
+        if hr != HR_S_OK {
+            free_temp_va(mut st, va)
+            return JET_ERR_OUT_OF_MEMORY
+        }
+        st.crash_dump.registered_va = va
+        st.crash_dump.registered_len = len.to_u32()
+    }
+    st.crash_dump.last_raw_grbit = grbit
+    st.crash_dump.last_effective_grbit = effective
+    JET_ERR_SUCCESS
+}

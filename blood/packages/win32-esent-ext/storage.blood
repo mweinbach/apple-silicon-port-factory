@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/storage.rs (clean-room
+// implementation; internal `ESE0`/`ESB0` page-aligned wire format).
+
+/// Deterministic local database and backup serialization (`ESE0` / `ESB0`)
+/// and confined guest VFS helpers routed through `EsentExtHost`.
+namespace win32_esent_ext
+
+priv const FORMAT_VERSION: u32 = 1u32
+priv const STORAGE_MAX_ITEMS: u64 = 1u64 << 20u64
+priv const STORAGE_MAX_BLOB: u64 = 64u64 << 20u64
+
+pub struct BackupManifestEntry {
+    pub orig_win_path: str
+    pub rel_filename: str
+}
+
+pub struct BackupManifest {
+    pub gen_low: u32
+    pub gen_high: u32
+    pub base_name: [u8; 3]
+    pub signature: [u8; 28]
+    pub databases: Vec<BackupManifestEntry>
+}
+
+@derive(Copy)
+pub struct DecodedTableAutoinc {
+    pub identity: u64
+    pub value: u64
+}
+
+pub struct DecodedDatabase {
+    pub db: JetDatabase
+    pub next_identity: u64
+    pub autoincs: Vec<DecodedTableAutoinc>
+}
+
+pub fn fnv1a32(data: [u8]) -> u32 {
+    let h = 0x811C_9DC5u32
+    for i in 0u64..data.len() {
+        h = std.u32.wrapping_mul(h ^ data[i].to_u32(), 0x0100_0193u32)
+    }
+    h
+}
+
+priv fn push_len_bytes(mut buf: Vec<u8>, data: [u8]) {
+    buf.push_u32_le(data.len().to_u32())
+    buf.push_bytes(data)
+}
+
+priv fn push_len_str(mut buf: Vec<u8>, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv struct BinReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn BinReader.take_check(mut r: BinReader, n: u64) -> Result<u64, i32> {
+    let .Some(end) = checked_add_u64(r.pos, n) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    if end > r.data.len() { return .Err(JET_ERR_INVALID_BACKUP) }
+    let start = r.pos
+    r.pos = end
+    .Ok(start)
+}
+
+priv fn BinReader.rd_u8(mut r: BinReader) -> Result<u8, i32> {
+    let .Ok(s) = r.take_check(1u64) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    .Ok(r.data[s])
+}
+
+priv fn BinReader.rd_u16(mut r: BinReader) -> Result<u16, i32> {
+    let .Ok(s) = r.take_check(2u64) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    .Ok(std.bytes.load_u16_le(r.data.view_of(), s))
+}
+
+priv fn BinReader.rd_u32(mut r: BinReader) -> Result<u32, i32> {
+    let .Ok(s) = r.take_check(4u64) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    .Ok(std.bytes.load_u32_le(r.data.view_of(), s))
+}
+
+priv fn BinReader.rd_u64(mut r: BinReader) -> Result<u64, i32> {
+    let .Ok(s) = r.take_check(8u64) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    .Ok(std.bytes.load_u64_le(r.data.view_of(), s))
+}
+
+priv fn BinReader.rd_bytes(mut r: BinReader) -> Result<Vec<u8>, i32> {
+    let .Ok(len32) = r.rd_u32() else { return .Err(JET_ERR_INVALID_BACKUP) }
+    let len = len32.to_u64()
+    if len > STORAGE_MAX_BLOB { return .Err(JET_ERR_INVALID_BACKUP) }
+    let .Ok(s) = r.take_check(len) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    .Ok(slice_u8(r.data.view_of(), s, s + len))
+}
+
+priv fn BinReader.rd_str(mut r: BinReader) -> Result<str, i32> {
+    let .Ok(raw) = r.rd_bytes() else { return .Err(JET_ERR_INVALID_BACKUP) }
+    let .Ok(s) = (try std.text.from_utf8(raw)) else { return .Err(JET_ERR_INVALID_BACKUP) }
+    .Ok(s)
+}
+
+pub fn encode_database(db: JetDatabase, table_autoinc: Map<u64, u64>) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push_str("ESE0")
+    buf.push_u32_le(FORMAT_VERSION)
+    buf.push_u32_le(0u32) // placeholder for payload_len
+    buf.push_u32_le(db.space.page_size)
+    buf.push_u32_le(db.space.max)
+    buf.push_u32_le(db.space.reserved_count)
+
+    let tkeys: Vec<str> = db.tables.keys()
+    tkeys.sort_by { a, b => std.text.cmp(ascii_lower(a), ascii_lower(b)) }
+    buf.push_u32_le(tkeys.len().to_u32())
+    for ti in 0u64..tkeys.len() {
+        let .Some(table) = db.tables.get_view(tkeys[ti]) else { continue }
+        push_len_str(mut buf, table.name)
+        buf.push_u32_le(table.next_col_id)
+        buf.push_u32_le(table.next_row_id)
+        let ai = table_autoinc.lookup(table.identity) ?? 1u64
+        buf.push_u64_le(ai)
+        buf.push_u32_le(table.next_index)
+        buf.push_u32_le(table.columns.len().to_u32())
+        for ci in 0u64..table.columns.len() {
+            let col = table.columns[ci]
+            push_len_str(mut buf, col.name)
+            buf.push_u32_le(col.def.cb_struct)
+            buf.push_u32_le(col.def.columnid)
+            buf.push_u32_le(col.def.coltyp)
+            buf.push_u16_le(col.def.w_country)
+            buf.push_u16_le(col.def.langid)
+            buf.push_u16_le(col.def.cp)
+            buf.push_u16_le(col.def.w_collate)
+            buf.push_u32_le(col.def.cb_max)
+            buf.push_u32_le(col.def.grbit)
+            if col.default_val is .Some(dv) {
+                buf.push(1u8)
+                push_len_bytes(mut buf, dv.view_of())
+            } else {
+                buf.push(0u8)
+            }
+        }
+        buf.push_u32_le(table.indexes.len().to_u32())
+        for ii in 0u64..table.indexes.len() {
+            let idx = table.indexes[ii]
+            buf.push_u32_le(idx.id)
+            push_len_str(mut buf, idx.name)
+            buf.push_u32_le(idx.flags)
+            buf.push_u32_le(idx.density)
+            buf.push_u16_le(idx.max)
+            buf.push_u16_le(idx.max_segment)
+            buf.push_u32_le(idx.locale)
+            buf.push_u32_le(idx.parts.len().to_u32())
+            for pi in 0u64..idx.parts.len() {
+                buf.push_u32_le(idx.parts[pi].id)
+                buf.push(if idx.parts[pi].descending { 1u8 } else { 0u8 })
+            }
+        }
+        let rids: Vec<u32> = table.records.keys()
+        rids.sort()
+        buf.push_u32_le(rids.len().to_u32())
+        for ri in 0u64..rids.len() {
+            let rid = rids[ri]
+            let .Some(row) = table.records.get_view(rid) else { continue }
+            buf.push_u32_le(rid)
+            let cids: Vec<u32> = row.cols.keys()
+            cids.sort()
+            buf.push_u32_le(cids.len().to_u32())
+            for fi in 0u64..cids.len() {
+                let cid = cids[fi]
+                let .Some(vl) = row.cols.get_view(cid) else { continue }
+                buf.push_u32_le(cid)
+                buf.push_u32_le(vl.items.len().to_u32())
+                for vi in 0u64..vl.items.len() {
+                    push_len_bytes(mut buf, vl.items[vi].view_of())
+                }
+            }
+        }
+    }
+    let payload_len = buf.len().to_u32()
+    buf[8u64] = (payload_len & 0xFFu32).to_u8()
+    buf[9u64] = ((payload_len >> 8u32) & 0xFFu32).to_u8()
+    buf[10u64] = ((payload_len >> 16u32) & 0xFFu32).to_u8()
+    buf[11u64] = ((payload_len >> 24u32) & 0xFFu32).to_u8()
+    let csum = fnv1a32(buf.view_of())
+    buf.push_u32_le(csum)
+    let align = max_u64(db.space.page_size.to_u64(), 4096u64)
+    let rem = buf.len() % align
+    if rem != 0u64 {
+        let new_len = buf.len() + (align - rem)
+        buf.resize_u8(new_len, 0u8)
+    }
+    move buf
+}
+
+pub fn decode_database(bytes: [u8], path: str, start_identity: u64) -> Result<DecodedDatabase, i32> {
+    if bytes.len() < 16u64 { return .Err(JET_ERR_BAD_BACKUP_DATABASE_SIZE) }
+    if bytes[0u64] != 69u8 || bytes[1u64] != 83u8 || bytes[2u64] != 69u8 || bytes[3u64] != 48u8 {
+        return .Err(JET_ERR_INVALID_BACKUP)
+    }
+    if std.bytes.load_u32_le(bytes, 4u64) != FORMAT_VERSION {
+        return .Err(JET_ERR_INVALID_BACKUP)
+    }
+    let payload_len = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    if payload_len < 24u64 { return .Err(JET_ERR_BAD_BACKUP_DATABASE_SIZE) }
+    let .Some(end_csum) = checked_add_u64(payload_len, 4u64) else {
+        return .Err(JET_ERR_BAD_BACKUP_DATABASE_SIZE)
+    }
+    if end_csum > bytes.len() { return .Err(JET_ERR_BAD_BACKUP_DATABASE_SIZE) }
+    let stored = std.bytes.load_u32_le(bytes, payload_len)
+    let body = slice_u8(bytes, 0u64, payload_len)
+    if fnv1a32(body.view_of()) != stored { return .Err(JET_ERR_INVALID_BACKUP) }
+
+    let r = BinReader { data: move body, pos: 12u64 }
+    let page_size = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let max_pages = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let reserved_pages = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let space = match space_from_saved(page_size, max_pages, reserved_pages) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let table_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if table_count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+
+    let tables: Map<str, JetTable> = Map.new()
+    let autoincs: Vec<DecodedTableAutoinc> = []
+    let next_id = start_identity
+    for _ in 0u64..table_count {
+        let name = match r.rd_str() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let next_col_id = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let next_row_id = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let auto_inc = match r.rd_u64() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let next_index = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let col_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        if col_count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+        let columns: Vec<JetColumn> = Vec.with_capacity(col_count)
+        for _ in 0u64..col_count {
+            let cname = match r.rd_str() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let cb_struct = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let columnid = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let coltyp = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let w_country = match r.rd_u16() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let langid = match r.rd_u16() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let cp = match r.rd_u16() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let w_collate = match r.rd_u16() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let cb_max = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let grbit = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let has_default = match r.rd_u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let default_val: Option<Vec<u8>> = if has_default == 0u8 {
+                .None
+            } else if has_default == 1u8 {
+                match r.rd_bytes() { .Ok(v) => .Some(move v), .Err(e) => return .Err(e) }
+            } else {
+                return .Err(JET_ERR_INVALID_BACKUP)
+            }
+            columns.push(JetColumn {
+                name: cname,
+                def: JetColumnDef { cb_struct, columnid, coltyp, w_country, langid, cp, w_collate, cb_max, grbit },
+                default_val: move default_val,
+            })
+        }
+        let idx_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        if idx_count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+        let indexes: Vec<JetIndex> = Vec.with_capacity(idx_count)
+        for _ in 0u64..idx_count {
+            let id = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let iname = match r.rd_str() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let flags = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let density = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let max = match r.rd_u16() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let max_segment = match r.rd_u16() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let locale = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let part_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            if part_count > 64u64 { return .Err(JET_ERR_INVALID_BACKUP) }
+            let parts: Vec<IndexPart> = Vec.with_capacity(part_count)
+            for _ in 0u64..part_count {
+                let pid = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let desc = match r.rd_u8() { .Ok(v) => v != 0u8, .Err(e) => return .Err(e) }
+                parts.push(IndexPart { id: pid, descending: desc })
+            }
+            indexes.push(JetIndex {
+                id,
+                name: iname,
+                parts: move parts,
+                flags,
+                density,
+                max,
+                max_segment,
+                locale,
+                stats_pages: 0u32,
+            })
+        }
+        let rec_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        if rec_count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+        let records: Map<u32, JetRow> = Map.new()
+        for _ in 0u64..rec_count {
+            let row_id = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let field_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            if field_count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+            let row = JetRow.new()
+            for _ in 0u64..field_count {
+                let col_id = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let val_count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+                if val_count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+                let vals: Vec<Vec<u8>> = Vec.with_capacity(val_count)
+                for _ in 0u64..val_count {
+                    let vb = match r.rd_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    vals.push(move vb)
+                }
+                row.cols.insert(col_id, ValueList { items: move vals })
+            }
+            records.insert(row_id, move row)
+        }
+        let identity = next_id
+        next_id = next_nonzero_u64(next_id)
+        autoincs.push(DecodedTableAutoinc { identity, value: auto_inc })
+        let key = ascii_lower(name)
+        tables.insert(key, JetTable {
+            name,
+            next_col_id,
+            columns: move columns,
+            identity,
+            records: move records,
+            next_row_id,
+            next_index,
+            indexes: move indexes,
+            stats_pages: 0u32,
+            revision: 0u64,
+        })
+    }
+    .Ok(DecodedDatabase {
+        db: JetDatabase { path: path.clone(), attached: false, read_only: false, space, tables: move tables },
+        next_identity: next_id,
+        autoincs: move autoincs,
+    })
+}
+
+pub fn apply_decoded_autoincs(mut st: EsentExtState, items: [DecodedTableAutoinc]) {
+    for i in 0u64..items.len() {
+        st.table_autoinc.insert(items[i].identity, items[i].value)
+    }
+}
+
+pub fn encode_manifest(m: BackupManifest) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push_str("ESB0")
+    buf.push_u32_le(FORMAT_VERSION)
+    buf.push_u32_le(m.gen_low)
+    buf.push_u32_le(m.gen_high)
+    buf.push(m.base_name[0u64])
+    buf.push(m.base_name[1u64])
+    buf.push(m.base_name[2u64])
+    buf.push(0u8)
+    for i in 0u64..28u64 {
+        buf.push(m.signature[i])
+    }
+    buf.push_u32_le(m.databases.len().to_u32())
+    for i in 0u64..m.databases.len() {
+        push_len_str(mut buf, m.databases[i].orig_win_path)
+        push_len_str(mut buf, m.databases[i].rel_filename)
+    }
+    let csum = fnv1a32(buf.view_of())
+    buf.push_u32_le(csum)
+    move buf
+}
+
+pub fn decode_manifest(bytes: [u8]) -> Result<BackupManifest, i32> {
+    if bytes.len() < 48u64 { return .Err(JET_ERR_INVALID_BACKUP) }
+    if bytes[0u64] != 69u8 || bytes[1u64] != 83u8 || bytes[2u64] != 66u8 || bytes[3u64] != 48u8 {
+        return .Err(JET_ERR_INVALID_BACKUP)
+    }
+    let body_len = bytes.len() - 4u64
+    let stored = std.bytes.load_u32_le(bytes, body_len)
+    let body = slice_u8(bytes, 0u64, body_len)
+    if fnv1a32(body.view_of()) != stored { return .Err(JET_ERR_INVALID_BACKUP) }
+    let r = BinReader { data: move body, pos: 4u64 }
+    let ver = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ver != FORMAT_VERSION { return .Err(JET_ERR_INVALID_BACKUP) }
+    let gen_low = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let gen_high = match r.rd_u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let b0 = match r.take_check(4u64) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let base_name: [u8; 3] = [r.data[b0], r.data[b0 + 1u64], r.data[b0 + 2u64]]
+    let s0 = match r.take_check(28u64) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let sig: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        sig[i] = r.data[s0 + i]
+    }
+    let count = match r.rd_u32() { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if count > STORAGE_MAX_ITEMS { return .Err(JET_ERR_INVALID_BACKUP) }
+    let dbs: Vec<BackupManifestEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let orig = match r.rd_str() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rel = match r.rd_str() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        dbs.push(BackupManifestEntry { orig_win_path: orig, rel_filename: rel })
+    }
+    .Ok(BackupManifest { gen_low, gen_high, base_name, signature: sig, databases: move dbs })
+}
+
+// ---------------------------------------------------------------------------
+// Confined guest VFS helpers (routed through `EsentExtHost`)
+// ---------------------------------------------------------------------------
+
+pub fn resolve_guest_path(win_path: str) -> Result<str, i32> needs { EsentExtHost } {
+    if win_path.is_empty() { return .Err(JET_ERR_INVALID_PATH) }
+    if !EsentExtHost.vfs_is_mapped(win_path) { return .Err(JET_ERR_INVALID_FILENAME) }
+    .Ok(win_path.clone())
+}
+
+pub fn write_guest_file(win_path: str, bytes: [u8]) -> Result<(), i32> needs { EsentExtHost } {
+    let rc = EsentExtHost.vfs_write_file(win_path, bytes)
+    if rc == 0i32 { .Ok(()) } else { .Err(rc) }
+}
+
+pub fn read_guest_file(win_path: str) -> Result<Vec<u8>, i32> needs { EsentExtHost } {
+    EsentExtHost.vfs_read_file(win_path)
+}
+
+pub fn ensure_backup_dir(win_dir: str, create_if_missing: bool) -> Result<(), i32> needs { EsentExtHost } {
+    let rc = EsentExtHost.vfs_ensure_dir(win_dir, create_if_missing)
+    if rc == 0i32 { .Ok(()) } else { .Err(rc) }
+}
+
+pub fn dir_is_empty(win_dir: str) -> Result<bool, i32> needs { EsentExtHost } {
+    EsentExtHost.vfs_dir_is_empty(win_dir)
+}
+
+pub fn is_safe_rel_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 { return false }
+    }
+    true
+}
+
+pub fn trim_trailing_seps(p: str) -> str {
+    let end = p.len()
+    while end > 0u64 {
+        let b = p.byte(end - 1u64)
+        if b == 92u8 || b == 47u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let raw: Vec<u8> = Vec.with_capacity(end)
+    for i in 0u64..end { raw.push(p.byte(i)) }
+    (try std.text.from_utf8(raw)).ok() ?? ""
+}
+
+pub fn win_basename(win_path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0u64..win_path.len() {
+        let b = win_path.byte(i)
+        if b == 92u8 || b == 47u8 { last_sep = .Some(i) }
+    }
+    let start = if last_sep is .Some(s) { s + 1u64 } else { 0u64 }
+    if start >= win_path.len() { return "database.edb" }
+    let raw: Vec<u8> = Vec.with_capacity(win_path.len() - start)
+    for i in start..win_path.len() { raw.push(win_path.byte(i)) }
+    let out = (try std.text.from_utf8(raw)).ok() ?? ""
+    if out.is_empty() { "database.edb" } else { out }
+}
+
+pub fn win_parent(win_path: str) -> Option<str> {
+    let trimmed = trim_trailing_seps(win_path)
+    if trimmed.is_empty() { return .None }
+    let last_sep: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 92u8 || b == 47u8 { last_sep = .Some(i) }
+    }
+    let .Some(pos) = last_sep else { return .None }
+    if pos == 0u64 { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(pos)
+    for i in 0u64..pos { raw.push(trimmed.byte(i)) }
+    let out = (try std.text.from_utf8(raw)).ok() ?? ""
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn join_win_path(dir: str, file: str) -> str {
+    let trimmed = trim_trailing_seps(dir)
+    if trimmed.is_empty() {
+        file.clone()
+    } else {
+        "$trimmed\\$file"
+    }
+}
+
+pub fn try_load_from_vfs(
+    win_path: str,
+    start_identity: u64,
+) -> Option<Result<DecodedDatabase, i32>> needs { EsentExtHost } {
+    if !EsentExtHost.vfs_is_mapped(win_path) { return .None }
+    if EsentExtHost.vfs_stat(win_path) != .File { return .None }
+    let bytes = match read_guest_file(win_path) {
+        .Ok(b) => b
+        .Err(e) => return .Some(.Err(e))
+    }
+    .Some(decode_database(bytes.view_of(), win_path, start_identity))
+}
+
+pub fn try_sync_to_vfs(
+    db: JetDatabase,
+    table_autoinc: Map<u64, u64>,
+) -> Result<bool, i32> needs { EsentExtHost } {
+    if !EsentExtHost.vfs_is_mapped(db.path) { return .Ok(false) }
+    let bytes = encode_database(db, table_autoinc)
+    if write_guest_file(db.path, bytes.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(true)
+}

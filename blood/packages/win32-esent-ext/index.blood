@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/index.rs (clean-room
+// implementation following Microsoft ESE fldnorm.cxx and jethdr.w, MIT).
+
+/// Ordered normalized ESE keys, index definitions, and index DDL/query APIs.
+namespace win32_esent_ext
+
+priv const CREATE_IDX_SIZE: u64 = 80u64
+
+@derive(Default, Eq, Show)
+priv struct CreateIndexReq {
+    cb: u32 = 0u32
+    name: u64 = 0u64
+    key: u64 = 0u64
+    cb_key: u32 = 0u32
+    flags: u32 = 0u32
+    density: u32 = 0u32
+    locale: u64 = 0u64
+    max_segment: u64 = 0u64
+    conditional: u64 = 0u64
+    c_conditional: u32 = 0u32
+    error: i32 = 0i32
+    max: u32 = 0u32
+}
+
+pub fn index_secondary(idx: JetIndex) -> Option<u32> {
+    if (idx.flags & IDX_PRIMARY) == 0u32 { .Some(idx.id) } else { .None }
+}
+
+pub fn index_unique(idx: JetIndex) -> bool {
+    (idx.flags & (IDX_PRIMARY | IDX_UNIQUE)) != 0u32
+}
+
+pub fn index_opaque_id(idx: JetIndex, table_identity: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(20u64)
+    out.push_u32_le(20u32)
+    out.push_u32_le(low_u32(table_identity))
+    out.push_u32_le(low_u32(table_identity >> 32u64))
+    out.push_u32_le(idx.id)
+    out.push_u32_le(0u32)
+    move out
+}
+
+pub fn index_encode_segment(
+    idx: JetIndex,
+    table: JetTable,
+    ordinal: u64,
+    value_opt: Option<[u8]>,
+    mut key: Vec<u8>,
+) -> Result<(), i32> {
+    if ordinal >= idx.parts.len() { return .Err(JET_ERR_KEY_IS_MADE) }
+    let part = idx.parts[ordinal]
+    let ci = match table.column_idx(part.id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let col = table.columns[ci].def
+    let start = key.len()
+    let limit = min_u64(idx.max.to_u64(), start + idx.max_segment.to_u64())
+    if value_opt is .Some(value) {
+        if col_fixed_width(col.coltyp) is .Some(w) {
+            if value.len() != w { return .Err(JET_ERR_INVALID_BUFFER_SIZE) }
+        }
+        if value.len() == 0u64 {
+            key.push(0x40u8)
+        } else {
+            key.push(0x7Fu8)
+            let ct = col.coltyp
+            if ct == 1u32 {
+                key.push(if value[0u64] == 0u8 { 0u8 } else { 0xFFu8 })
+            } else if (ct >= 2u32 && ct <= 8u32) || ct == 14u32 || ct == 15u32 || ct == 17u32 || ct == 18u32 {
+                let n = value.len()
+                for ri in 0u64..n {
+                    key.push(value[n - 1u64 - ri])
+                }
+                let first_off = start + 1u64
+                if (ct >= 6u32 && ct <= 8u32) && (key[first_off] & 0x80u8) != 0u8 {
+                    for bi in first_off..key.len() {
+                        key[bi] = bitnot_u8(key[bi])
+                    }
+                } else if (ct >= 3u32 && ct <= 8u32) || ct == 15u32 {
+                    key[first_off] = key[first_off] ^ 0x80u8
+                }
+            } else if ct == 9u32 && (col.grbit & COLUMN_FIXED) != 0u32 {
+                let n = col.cb_max.to_u64()
+                if n == 0u64 || n > 255u64 || value.len() > n {
+                    return .Err(JET_ERR_INVALID_BUFFER_SIZE)
+                }
+                key.push_bytes(value)
+                key.resize_u8(start + 1u64 + n, 0u8)
+            } else if ct == 9u32 || ct == 11u32 {
+                let pos = 0u64
+                while pos < value.len() {
+                    if key.len() > limit { break }
+                    let chunk_len = min_u64(8u64, value.len() - pos)
+                    for bi in 0u64..chunk_len {
+                        key.push(value[pos + bi])
+                    }
+                    for _ in chunk_len..8u64 {
+                        key.push(0u8)
+                    }
+                    key.push(if pos + chunk_len < value.len() { 9u8 } else { chunk_len.to_u8() })
+                    pos += chunk_len
+                }
+            } else if (ct == 10u32 || ct == 12u32) && (col.cp == 0u16 || col.cp == 1252u16) && is_ascii_bytes(value) {
+                let taken = 0u64
+                for bi in 0u64..value.len() {
+                    let b = value[bi]
+                    if b == 0u8 || taken >= limit + 1u64 { break }
+                    let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+                    key.push(up)
+                    taken += 1u64
+                }
+                key.push(0u8)
+            } else if ct == 16u32 {
+                let order: [u64; 16] = if (idx.flags & IDX_DOTNET_GUID) != 0u32 {
+                    [3u64, 2u64, 1u64, 0u64, 5u64, 4u64, 7u64, 6u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+                } else {
+                    [10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 8u64, 9u64, 6u64, 7u64, 4u64, 5u64, 0u64, 1u64, 2u64, 3u64]
+                }
+                for gi in 0u64..16u64 {
+                    key.push(value[order[gi]])
+                }
+            } else {
+                return .Err(JET_ERR_FEATURE_NOT_AVAILABLE)
+            }
+        }
+    } else {
+        key.push(if (idx.flags & IDX_NULLS_HIGH) != 0u32 { 0xC0u8 } else { 0u8 })
+    }
+    if key.len() > limit {
+        if (idx.flags & IDX_DISALLOW_TRUNCATION) != 0u32 {
+            return .Err(JET_ERR_KEY_TRUNCATED)
+        }
+        key.truncate(limit)
+    }
+    if part.descending {
+        for bi in start..key.len() {
+            key[bi] = bitnot_u8(key[bi])
+        }
+    }
+    .Ok(())
+}
+
+pub fn index_encode_key(idx: JetIndex, table: JetTable, row: JetRow) -> Result<Option<Vec<u8>>, i32> {
+    let out: Vec<u8> = []
+    let nulls = 0u64
+    for i in 0u64..idx.parts.len() {
+        let part = idx.parts[i]
+        let has_val = if row.cols.get_view(part.id) is .Some(vl) { vl.items.len() > 0u64 } else { false }
+        if !has_val {
+            if (idx.flags & IDX_DISALLOW_NULL) != 0u32 { return .Err(JET_ERR_NULL_KEY_DISALLOWED) }
+            if (idx.flags & IDX_IGNORE_ANY_NULL) != 0u32
+                || ((idx.flags & IDX_IGNORE_FIRST_NULL) != 0u32 && i == 0u64)
+            {
+                return .Ok(.None)
+            }
+            nulls += 1u64
+            if index_encode_segment(idx, table, i, .None, mut out) is .Err(e) { return .Err(e) }
+        } else {
+            let vbytes = if row.cols.get_view(part.id) is .Some(vl) {
+                clone_u8_vec(vl.items[0u64].view_of())
+            } else { [] }
+            if index_encode_segment(idx, table, i, .Some(vbytes.view_of()), mut out) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+    if (idx.flags & IDX_IGNORE_NULL) != 0u32 && nulls == idx.parts.len() {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(move out))
+    }
+}
+
+pub fn table_index_pos(table: JetTable, secondary: Option<u32>) -> Option<u64> {
+    for i in 0u64..table.indexes.len() {
+        if index_secondary(table.indexes[i]) == secondary { return .Some(i) }
+    }
+    .None
+}
+
+pub fn table_index_max_key(table: JetTable, secondary: Option<u32>) -> u32 {
+    if table_index_pos(table, secondary) is .Some(pos) {
+        table.indexes[pos].max.to_u32()
+    } else {
+        4u32
+    }
+}
+
+pub fn table_bookmark(table: JetTable, row: JetRow, row_id: u32) -> Result<Vec<u8>, i32> {
+    if table_index_pos(table, .None) is .Some(pos) {
+        match index_encode_key(table.indexes[pos], table, row) {
+            .Ok(.Some(k)) => .Ok(move k)
+            .Ok(.None) => .Err(JET_ERR_NULL_KEY_DISALLOWED)
+            .Err(e) => .Err(e)
+        }
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(4u64)
+        out.push_u32_be(row_id)
+        .Ok(move out)
+    }
+}
+
+pub fn table_entry(table: JetTable, row_id: u32, secondary: Option<u32>) -> Result<IndexEntry, i32> {
+    let .Some(row) = table.records.get_view(row_id) else {
+        return .Err(JET_ERR_NO_CURRENT_RECORD)
+    }
+    let bookmark = match table_bookmark(table, row, row_id) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let key = if secondary.is_some() {
+        let .Some(pos) = table_index_pos(table, secondary) else {
+            return .Err(JET_ERR_INDEX_NOT_FOUND)
+        }
+        match index_encode_key(table.indexes[pos], table, row) {
+            .Ok(.Some(k)) => k
+            .Ok(.None) => return .Err(JET_ERR_NO_CURRENT_RECORD)
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        clone_u8_vec(bookmark.view_of())
+    }
+    .Ok(IndexEntry { key: move key, bookmark: move bookmark, id: row_id })
+}
+
+pub fn cmp_index_entry(a: IndexEntry, b: IndexEntry) -> Ordering {
+    let ck = std.bytes.cmp(a.key.view_of(), b.key.view_of())
+    if ck != .Equal { return ck }
+    let cb = std.bytes.cmp(a.bookmark.view_of(), b.bookmark.view_of())
+    if cb != .Equal { return cb }
+    if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+}
+
+pub fn table_scan(table: JetTable, secondary: Option<u32>) -> Result<Vec<IndexEntry>, i32> {
+    let entries: Vec<IndexEntry> = Vec.with_capacity(table.records.len())
+    let rks = table.records.keys_view()
+    for i in 0u64..rks.len() {
+        match table_entry(table, rks[i], secondary) {
+            .Ok(e) => entries.push(move e)
+            .Err(e) => {
+                if e == JET_ERR_NO_CURRENT_RECORD && secondary.is_some() {
+                    continue
+                }
+                return .Err(e)
+            }
+        }
+    }
+    entries.sort_unstable_by { a, b => cmp_index_entry(a, b) }
+    .Ok(move entries)
+}
+
+pub fn table_first_row(table: JetTable) -> Option<u32> {
+    if table.records.len() == 0u64 { return .None }
+    if table_index_pos(table, .None).is_none() {
+        let rks = table.records.keys_view()
+        let best = rks[0u64]
+        for i in 1u64..rks.len() {
+            if rks[i] < best { best = rks[i] }
+        }
+        return .Some(best)
+    }
+    let .Ok(entries) = table_scan(table, .None) else { return .None }
+    if entries.len() == 0u64 { .None } else { .Some(entries[0u64].id) }
+}
+
+pub fn table_check_row(table: JetTable, row_id: u32, row: JetRow) -> Result<(), i32> {
+    for i in 0u64..table.columns.len() {
+        let col = table.columns[i]
+        if (col.def.grbit & COLUMN_NOT_NULL) != 0u32 && !row.cols.contains(col.def.columnid) {
+            return .Err(JET_ERR_NULL_INVALID)
+        }
+    }
+    let rks = table.records.keys_view()
+    let rvs = table.records.values_view()
+    for ii in 0u64..table.indexes.len() {
+        let idx = table.indexes[ii]
+        let key_opt = match index_encode_key(idx, table, row) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let .Some(key) = key_opt else { continue }
+        if !index_unique(idx) { continue }
+        for ri in 0u64..rks.len() {
+            let other_id = rks[ri]
+            let other_key_opt = match index_encode_key(idx, table, rvs[ri]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let same = if other_key_opt is .Some(ok) {
+                bytes_eq(ok.view_of(), key.view_of())
+            } else { false }
+            if other_id == row_id {
+                if !same && (idx.flags & IDX_PRIMARY) != 0u32 {
+                    return .Err(JET_ERR_RECORD_PRIMARY_CHANGED)
+                }
+            } else if same {
+                return .Err(JET_ERR_KEY_DUPLICATE)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_index_parts(
+    table: JetTable,
+    key_va: u64,
+    cb: u32,
+    wide: bool,
+) -> Result<Vec<IndexPart>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if cb < 4u32 || cb > 8192u32 || (wide && (cb % 2u32) != 0u32) || !valid_bytes(key_va, cb.to_u64(), false) {
+        return .Err(JET_ERR_INDEX_INVALID_DEF)
+    }
+    let .Some(raw) = guest_read_bytes(key_va, cb.to_u64()) else {
+        return .Err(JET_ERR_INDEX_INVALID_DEF)
+    }
+    let text = if wide {
+        let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else {
+            return .Err(JET_ERR_INDEX_INVALID_DEF)
+        }
+        s
+    } else {
+        let .Ok(s) = (try std.text.from_utf8(raw)) else {
+            return .Err(JET_ERR_INDEX_INVALID_DEF)
+        }
+        s
+    }
+    if text.len() < 2u64 || text.byte(text.len() - 1u64) != 0u8 || text.byte(text.len() - 2u64) != 0u8 {
+        return .Err(JET_ERR_INDEX_INVALID_DEF)
+    }
+    let body_len = text.len() - 2u64
+    let fields: Vec<IndexPart> = []
+    let pos = 0u64
+    loop {
+        let end = pos
+        while end < body_len && text.byte(end) != 0u8 {
+            end += 1u64
+        }
+        if end == pos { return .Err(JET_ERR_INDEX_INVALID_DEF) }
+        let sign = text.byte(pos)
+        let descending = if sign == 43u8 {
+            false
+        } else if sign == 45u8 {
+            true
+        } else {
+            return .Err(JET_ERR_INDEX_INVALID_DEF)
+        }
+        let cname_bytes: Vec<u8> = Vec.with_capacity(end - (pos + 1u64))
+        for bi in (pos + 1u64)..end {
+            cname_bytes.push(text.byte(bi))
+        }
+        let cname = (try std.text.from_utf8(cname_bytes)).ok() ?? ""
+        let ci = match table.column_by_name(cname) {
+            .Ok(i) => i
+            .Err(e) => return .Err(e)
+        }
+        let def = table.columns[ci].def
+        if (def.grbit & COLUMN_MULTI) != 0u32
+            || ((def.coltyp == 10u32 || def.coltyp == 12u32) && def.cp != 0u16 && def.cp != 1252u16)
+        {
+            return .Err(JET_ERR_FEATURE_NOT_AVAILABLE)
+        }
+        if fields.len() >= 16u64 { return .Err(JET_ERR_INDEX_INVALID_DEF) }
+        for fi in 0u64..fields.len() {
+            if fields[fi].id == def.columnid { return .Err(JET_ERR_INDEX_INVALID_DEF) }
+        }
+        fields.push(IndexPart { id: def.columnid, descending })
+        if end >= body_len { break }
+        pos = end + 1u64
+    }
+    .Ok(move fields)
+}
+
+priv fn build_index_def(
+    table: JetTable,
+    indexes: [JetIndex],
+    id: u32,
+    req: CreateIndexReq,
+    wide: bool,
+) -> Result<JetIndex, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let name = match object_name(req.name, wide) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let flags = req.flags
+    let omit = IDX_IGNORE_NULL | IDX_IGNORE_ANY_NULL | IDX_IGNORE_FIRST_NULL
+    let allowed = IDX_PRIMARY
+        | IDX_UNIQUE
+        | IDX_DISALLOW_NULL
+        | omit
+        | 0x80u32
+        | IDX_NULLS_HIGH
+        | IDX_KEY_MOST
+        | IDX_DISALLOW_TRUNCATION
+        | IDX_DOTNET_GUID
+    if (flags & bitnot_u32(allowed)) != 0u32 || req.c_conditional != 0u32 {
+        return .Err(JET_ERR_FEATURE_NOT_AVAILABLE)
+    }
+    if ((flags & (IDX_PRIMARY | IDX_DISALLOW_NULL)) != 0u32 && (flags & omit) != 0u32) || req.density > 100u32 {
+        return .Err(JET_ERR_INDEX_INVALID_DEF)
+    }
+    for i in 0u64..indexes.len() {
+        if ascii_eq_ignore_case(indexes[i].name, name) {
+            return .Err(JET_ERR_INDEX_DUPLICATE)
+        }
+    }
+    if (flags & IDX_PRIMARY) != 0u32 {
+        for i in 0u64..indexes.len() {
+            if (indexes[i].flags & IDX_PRIMARY) != 0u32 {
+                return .Err(JET_ERR_INDEX_HAS_PRIMARY)
+            }
+        }
+        if table.records.len() > 0u64 { return .Err(JET_ERR_TABLE_NOT_EMPTY) }
+    }
+    let max_k = if (flags & IDX_KEY_MOST) != 0u32 { req.max } else { 255u32 }
+    let max_seg = low_u32(req.max_segment)
+    if max_k < 1u32 || max_k > 2000u32 || max_seg > max_k {
+        return .Err(JET_ERR_INDEX_INVALID_DEF)
+    }
+    let parts = match parse_index_parts(table, req.key, req.cb_key, wide) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let idx = JetIndex {
+        id,
+        name,
+        parts: move parts,
+        flags,
+        density: if req.density == 0u32 { 80u32 } else { req.density },
+        max: max_k.to_u16(),
+        max_segment: if max_seg == 0u32 { max_k.to_u16() } else { max_seg.to_u16() },
+        locale: low_u32(req.locale),
+        stats_pages: 0u32,
+    }
+    let seen: Set<Vec<u8>> = Set.new()
+    let rvs = table.records.values_view()
+    for i in 0u64..rvs.len() {
+        let k_opt = match index_encode_key(idx, table, rvs[i]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if k_opt is .Some(k) {
+            if index_unique(idx) && !seen.insert(move k) {
+                return .Err(JET_ERR_KEY_DUPLICATE)
+            }
+        }
+    }
+    .Ok(move idx)
+}
+
+priv fn read_create_req(src: u64, stride: u64) -> CreateIndexReq needs { port_guest_mem.GuestMemSys } {
+    CreateIndexReq {
+        cb: guest_rd_u32(src) ?? 0u32,
+        name: guest_rd_u64(src + 8u64) ?? 0u64,
+        key: guest_rd_u64(src + 16u64) ?? 0u64,
+        cb_key: guest_rd_u32(src + 24u64) ?? 0u32,
+        flags: guest_rd_u32(src + 28u64) ?? 0u32,
+        density: guest_rd_u32(src + 32u64) ?? 0u32,
+        locale: guest_rd_u64(src + 40u64) ?? 0u64,
+        max_segment: guest_rd_u64(src + 48u64) ?? 0u64,
+        conditional: guest_rd_u64(src + 56u64) ?? 0u64,
+        c_conditional: guest_rd_u32(src + 64u64) ?? 0u32,
+        error: (guest_rd_u32(src + 68u64) ?? 0u32).cast_signed(),
+        max: if stride >= CREATE_IDX_SIZE { guest_rd_u32(src + 72u64) ?? 0u32 } else { 0u32 },
+    }
+}
+
+priv fn index_create_batch_on_table(
+    mut table: JetTable,
+    reqs_va: u64,
+    count: u32,
+    latest: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if count == 0u32 || !valid_bytes(reqs_va, 4u64, false) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let stride = (guest_rd_u32(reqs_va) ?? 0u32).to_u64()
+    let stride_ok = if latest { stride == 88u64 } else { stride == 72u64 || stride == 80u64 }
+    if !stride_ok || !valid_array(reqs_va, stride, count.to_u64(), true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let indexes: Vec<JetIndex> = Vec.with_capacity(table.indexes.len() + count.to_u64())
+    for i in 0u64..table.indexes.len() {
+        indexes.push(clone_index(table.indexes[i]))
+    }
+    let next_id = table.next_index
+    for i in 0u64..count.to_u64() {
+        let src = reqs_va + (i * stride)
+        if (guest_rd_u32(src) ?? 0u32).to_u64() != stride {
+            return JET_ERR_INVALID_PARAMETER
+        }
+        if latest && (guest_rd_u64(src + 80u64) ?? 0u64) != 0u64 {
+            return JET_ERR_FEATURE_NOT_AVAILABLE
+        }
+        let req = read_create_req(src, stride)
+        match build_index_def(table, indexes.view_of(), next_id, req, wide) {
+            .Ok(idx) => {
+                let _ = guest_wr_u32(src + 68u64, 0u32)
+                indexes.push(move idx)
+                let .Some(ni) = checked_add_u32(next_id, 1u32) else {
+                    return JET_ERR_TOO_MANY_INDEXES
+                }
+                next_id = ni
+            }
+            .Err(e) => {
+                let _ = guest_wr_u32(src + 68u64, e.cast_unsigned())
+                return e
+            }
+        }
+    }
+    table.indexes = move indexes
+    table.next_index = next_id
+    table.changed()
+    JET_ERR_SUCCESS
+}
+
+pub fn index_create_one(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    name: u64,
+    flags: u32,
+    key: u64,
+    cb: u32,
+    density: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let taken = match take_table_mut(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let req = CreateIndexReq {
+        cb: 80u32,
+        name,
+        key,
+        cb_key: cb,
+        flags,
+        density,
+        locale: 0u64,
+        max_segment: 0u64,
+        conditional: 0u64,
+        c_conditional: 0u32,
+        error: 0i32,
+        max: 0u32,
+    }
+    let res = build_index_def(taken.table, taken.table.indexes.view_of(), taken.table.next_index, req, wide)
+    let rc = match res {
+        .Ok(idx) => {
+            if checked_add_u32(taken.table.next_index, 1u32) is .Some(ni) {
+                taken.table.indexes.push(move idx)
+                taken.table.next_index = ni
+                taken.table.changed()
+                JET_ERR_SUCCESS
+            } else {
+                JET_ERR_TOO_MANY_INDEXES
+            }
+        }
+        .Err(e) => e
+    }
+    put_table(mut st, move taken)
+    rc
+}
+
+priv fn index_create_batch(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    items: u64,
+    count: u32,
+    latest: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let taken = match take_table_mut(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let rc = index_create_batch_on_table(mut taken.table, items, count, latest, wide)
+    put_table(mut st, move taken)
+    rc
+}
+
+pub fn index_delete(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let pos_opt: Option<u64> = .None
+    for i in 0u64..taken.table.indexes.len() {
+        if ascii_eq_ignore_case(taken.table.indexes[i].name, name) {
+            pos_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = pos_opt else {
+        put_table(mut st, move taken)
+        return JET_ERR_INDEX_NOT_FOUND
+    }
+    let sec_opt = index_secondary(taken.table.indexes[pos])
+    let tident = taken.table.identity
+    put_table(mut st, move taken)
+    let .Some(sec_id) = sec_opt else { return JET_ERR_INDEX_MUST_STAY }
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cvs.len() {
+        if cvs[i].identity == tident && cvs[i].nav.secondary == .Some(sec_id) {
+            return JET_ERR_INDEX_IN_USE
+        }
+    }
+    let wtaken = match take_table_mut(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let _ = (try wtaken.table.indexes.remove(pos)).is_ok()
+    wtaken.table.changed()
+    put_table(mut st, move wtaken)
+    JET_ERR_SUCCESS
+}
+
+pub fn index_select(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    name_va: u64,
+    index_id_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(2u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let target_sec: Option<u32> = .None
+    let err_out: Option<i32> = .None
+    if index_id_va != 0u64 {
+        if !valid_bytes(index_id_va, 20u64, false) {
+            err_out = .Some(JET_ERR_INVALID_INDEX_ID)
+        } else {
+            let want = guest_read_bytes(index_id_va, 20u64) ?? []
+            let found = for i in 0u64..taken.table.indexes.len() {
+                let oid = index_opaque_id(taken.table.indexes[i], taken.table.identity)
+                if bytes_eq(oid.view_of(), want.view_of()) {
+                    target_sec = index_secondary(taken.table.indexes[i])
+                    break true
+                }
+            } else { false }
+            if !found { err_out = .Some(JET_ERR_INVALID_INDEX_ID) }
+        }
+    } else if name_va != 0u64 {
+        match read_object_name(name_va, wide, true) {
+            .Err(e) => { err_out = .Some(e) }
+            .Ok(name) => {
+                if !name.is_empty() {
+                    let found = for i in 0u64..taken.table.indexes.len() {
+                        if ascii_eq_ignore_case(taken.table.indexes[i].name, name) {
+                            target_sec = index_secondary(taken.table.indexes[i])
+                            break true
+                        }
+                    } else { false }
+                    if !found { err_out = .Some(JET_ERR_INDEX_NOT_FOUND) }
+                }
+            }
+        }
+    }
+    if err_out is .Some(e) {
+        put_table(mut st, move taken)
+        return e
+    }
+    let (cur_sec, cur_pos) = if st.cursors.get_view(tid) is .Some(c) {
+        (c.nav.secondary, c.pos)
+    } else {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    if cur_sec == target_sec {
+        put_table(mut st, move taken)
+        return JET_ERR_SUCCESS
+    }
+    let new_pos: Option<u32> = if (flags & 2u32) != 0u32 {
+        let .Some(rid) = cur_pos else {
+            put_table(mut st, move taken)
+            return JET_ERR_NO_CURRENT_RECORD
+        }
+        if table_entry(taken.table, rid, target_sec) is .Err(e) {
+            put_table(mut st, move taken)
+            return e
+        }
+        .Some(rid)
+    } else {
+        match table_scan(taken.table, target_sec) {
+            .Err(e) => {
+                put_table(mut st, move taken)
+                return e
+            }
+            .Ok(entries) => if entries.len() > 0u64 { .Some(entries[0u64].id) } else { .None }
+        }
+    }
+    put_table(mut st, move taken)
+    if st.cursors.remove(tid) is .Some(c) {
+        c.pending_update = .None
+        c.pos = new_pos
+        c.nav.select(target_sec)
+        st.cursors.insert(tid, move c)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn index_current(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    buf_va: u64,
+    count: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let sec: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.nav.secondary } else { .None }
+    let name = if table_index_pos(taken.table, sec) is .Some(p) {
+        taken.table.indexes[p].name.clone()
+    } else { "" }
+    put_table(mut st, move taken)
+    if count == 0u32 { return JET_WRN_BUFFER_TRUNCATED }
+    let unit = if wide { 2u64 } else { 1u64 }
+    if !valid_bytes(buf_va, count.to_u64() * unit, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if wide {
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(buf_va, count.to_u64(), name)).is_ok()
+    } else {
+        let _ = (try win32_rt_base.write_cstr_u8_trunc(buf_va, count.to_u64(), name)).is_ok()
+    }
+    JET_ERR_SUCCESS
+}
+
+priv fn index_get_info_on_table(
+    mut st: EsentExtState,
+    sid: u64,
+    table: JetTable,
+    name_va: u64,
+    out_va: u64,
+    bytes: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if level == 7u32 {
+        return jet_info_out_u32(out_va, bytes, table.indexes.len().to_u32())
+    }
+    let idx_pos: Option<u64> = if name_va == 0u64 {
+        table_index_pos(table, .None)
+    } else {
+        let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
+        let found: Option<u64> = .None
+        for i in 0u64..table.indexes.len() {
+            if ascii_eq_ignore_case(table.indexes[i].name, name) {
+                found = .Some(i)
+                break
+            }
+        }
+        found
+    }
+    if level == 0u32 || level == 1u32 {
+        if name_va != 0u64 && idx_pos.is_none() { return JET_ERR_INDEX_NOT_FOUND }
+        let only_id: Option<u32> = if name_va != 0u64 {
+            if idx_pos is .Some(p) { .Some(table.indexes[p].id) } else { .None }
+        } else { .None }
+        let rows = match temp_index_rows(table, only_id) { .Ok(r) => r, .Err(e) => return e }
+        return temp_publish_indexes(mut st, sid, move rows, out_va, bytes)
+    }
+    let .Some(pos) = idx_pos else { return JET_ERR_INDEX_NOT_FOUND }
+    let idx = table.indexes[pos]
+    match level {
+        5u32 => jet_info_out_u32(out_va, bytes, idx.density)
+        6u32 => jet_info_out_u32(out_va, bytes, idx.locale)
+        8u32 => jet_info_out_u16(out_va, bytes, if idx.max_segment == idx.max { 0u16 } else { idx.max_segment })
+        9u32 => {
+            let oid = index_opaque_id(idx, table.identity)
+            jet_info_out_bytes(out_va, bytes, oid.view_of())
+        }
+        10u32 => jet_info_out_u16(out_va, bytes, idx.max)
+        _ => JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+}
+
+pub fn index_get_table_info(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    name_va: u64,
+    out_va: u64,
+    bytes: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let rc = index_get_info_on_table(mut st, sid, taken.table, name_va, out_va, bytes, level, wide)
+    put_table(mut st, move taken)
+    rc
+}
+
+pub fn index_get_named_info(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    table_name_va: u64,
+    name_va: u64,
+    out_va: u64,
+    bytes: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let tkey = match object_name(table_name_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, cat_id, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+    let tbl_opt = db.tables.remove(tkey.clone())
+    put_db_into_cat(mut st, cat_id, db_key, move db)
+    let .Some(tbl) = tbl_opt else { return JET_ERR_OBJECT_NOT_FOUND }
+    let rc = index_get_info_on_table(mut st, sid, tbl, name_va, out_va, bytes, level, wide)
+    if take_db_from_cat(mut st, cat_id, db_key) is .Some(db2) {
+        db2.tables.insert(tkey, move tbl)
+        put_db_into_cat(mut st, cat_id, db_key, move db2)
+    }
+    rc
+}

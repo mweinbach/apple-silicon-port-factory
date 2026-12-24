@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/pages.rs (part 1: ESE page/header
+// checksum & ECC engine, JetGetPageInfo*, JetGetLogFileInfo*, JetRemoveLogfile*;
+// clean-room implementation following Microsoft ESE checksum.cxx / io.cxx / log.hxx, MIT).
+
+/// ESE page checksum & ECC verification/repair (`JetGetPageInfo`,
+/// `JetGetPageInfo2`), log header inspection (`JetGetLogFileInfo*`), and
+/// dirty-shutdown logfile removal (`JetRemoveLogfile*`).
+namespace win32_esent_ext
+
+priv const JET_PAGE_INFO_LVL: u32 = 0u32
+priv const JET_PAGE_INFO2_LVL: u32 = 1u32
+priv const JET_BIT_PAGE_INFO_NO_STRUCT_CSUM: u32 = 1u32
+
+priv const JET_LOG_INFO_MISC: u32 = 0u32
+priv const JET_LOG_INFO_MISC2: u32 = 1u32
+priv const JET_LOG_INFO_MISC3: u32 = 2u32
+
+priv const DBTIME_INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+priv const PAGE_FLAG_NEW_CHECKSUM_FORMAT: u32 = 0x2000u32
+priv const NEW_CHECKSUM_FLAG_BIT_OFFSET: u64 = (9u64 * 32u64) + 13u64
+
+pub fn checksum_old_format(data: [u8]) -> u32 {
+    let cs = 0x89AB_CDEFu32
+    let pos = 4u64
+    while pos + 4u64 <= data.len() {
+        cs = cs ^ std.bytes.load_u32_le(data, pos)
+        pos += 4u64
+    }
+    cs
+}
+
+pub fn checksum_new_format(block: [u8], off_base: u64, len: u64, pgno: u32, is_header_block: bool) -> u64 {
+    let c_row = (len / 4u64).to_u32()
+    let col_parity = 0u32
+    let p = 0u32
+    let q = 0u32
+    let start: u32 = if is_header_block { 2u32 } else { 0u32 }
+    let i_row = start
+    while i_row < c_row {
+        let off = off_base + (i_row.to_u64() * 4u64)
+        let dw_row = std.bytes.load_u32_le(block, off)
+        col_parity = col_parity ^ dw_row
+        let mask_row = if (std.u32.popcount(dw_row) & 1u32) != 0u32 { std.u32.MAX } else { 0u32 }
+        p = p ^ (mask_row & i_row)
+        q = q ^ (mask_row & bitnot_u32(i_row))
+        i_row += 1u32
+    }
+    let r = 0u32
+    let s = 0u32
+    let i_col = 0u32
+    while i_col < 32u32 {
+        let mask_col = if (col_parity & (1u32 << i_col)) != 0u32 { std.u32.MAX } else { 0u32 }
+        r = r ^ (mask_col & i_col)
+        s = s ^ (mask_col & bitnot_u32(i_col))
+        i_col += 1u32
+    }
+    let row_mask = c_row - 1u32
+    let ul_ecc = ((q & row_mask) << 21u32) | ((s & 31u32) << 16u32) | ((p & row_mask) << 5u32) | (r & 31u32)
+    let low = (col_parity ^ pgno).to_u64()
+    (ul_ecc.to_u64() << 32u64) | low
+}
+
+priv fn is_small_page(cb: u64) -> bool { cb <= 8192u64 }
+
+priv fn block_size_for_page(cb: u64) -> u64 {
+    if is_small_page(cb) { cb }
+    else if cb <= 16384u64 { 4096u64 }
+    else { 8192u64 }
+}
+
+priv fn ecc_correctable_bit(cb_block: u64, expected: u64, actual: u64) -> Option<u64> {
+    if expected == actual { return .None }
+    let dw_ecc = low_u32(actual >> 32u64) ^ low_u32(expected >> 32u64)
+    let ul_mask = ((cb_block << 3u64) - 1u64).to_u32()
+    let ul_x = ((dw_ecc >> 16u32) ^ dw_ecc) & ul_mask
+    if ul_x != ul_mask { return .None }
+    let dw_xor = low_u32(actual) ^ low_u32(expected)
+    if std.u32.popcount(dw_xor) != 1u32 { return .None }
+    let ibit = (dw_ecc & 0xFFFFu32).to_u64()
+    if ibit < cb_block * 8u64 { .Some(ibit) } else { .None }
+}
+
+priv fn stored_page_checksums(page: [u8], is_header: bool) -> [u64; 4] {
+    if is_header {
+        [std.bytes.load_u32_le(page, 0u64).to_u64(), 0u64, 0u64, 0u64]
+    } else if is_small_page(page.len()) {
+        [std.bytes.load_u64_le(page, 0u64), 0u64, 0u64, 0u64]
+    } else {
+        [
+            std.bytes.load_u64_le(page, 0u64),
+            std.bytes.load_u64_le(page, 40u64),
+            std.bytes.load_u64_le(page, 48u64),
+            std.bytes.load_u64_le(page, 56u64),
+        ]
+    }
+}
+
+priv fn compute_page_checksums(page: [u8], is_header: bool, pgno: u32) -> [u64; 4] {
+    if is_header {
+        return [checksum_old_format(page).to_u64(), 0u64, 0u64, 0u64]
+    }
+    let has_new = (std.bytes.load_u32_le(page, 36u64) & PAGE_FLAG_NEW_CHECKSUM_FORMAT) != 0u32
+    if !has_new {
+        let short_cs = checksum_old_format(page).to_u64()
+        return [(pgno.to_u64() << 32u64) | short_cs, 0u64, 0u64, 0u64]
+    }
+    let out: [u64; 4] = [0u64; 4]
+    let cb = page.len()
+    let cb_blk = block_size_for_page(cb)
+    out[0u64] = checksum_new_format(page, 0u64, cb_blk, pgno, true)
+    if !is_small_page(cb) {
+        let off = cb_blk
+        let idx = 1u64
+        while off < cb && idx < 4u64 {
+            let len = min_u64(cb - off, cb_blk)
+            out[idx] = checksum_new_format(page, off, len, pgno, false)
+            off += len
+            idx += 1u64
+        }
+    }
+    out
+}
+
+priv fn csum4_eq(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+priv fn try_ecc_correct_page(cb: u64, expected: [u64; 4], actual: [u64; 4]) -> Option<Vec<u64>> {
+    let cb_blk = block_size_for_page(cb)
+    let flips: Vec<u64> = []
+    let off = 0u64
+    let blk = 0u64
+    while off < cb && blk < 4u64 {
+        let len = min_u64(cb - off, cb_blk)
+        if expected[blk] != actual[blk] {
+            let .Some(ibit) = ecc_correctable_bit(len, expected[blk], actual[blk]) else {
+                return .None
+            }
+            if blk == 0u64 && ibit == NEW_CHECKSUM_FLAG_BIT_OFFSET { return .None }
+            flips.push((off * 8u64) + ibit)
+        }
+        off += len
+        blk += 1u64
+    }
+    if flips.len() > 0u64 { .Some(move flips) } else { .None }
+}
+
+priv fn global_page_size(st: EsentExtState) -> u64 {
+    let sz = st.global_params_num.lookup(JET_PARAM_DATABASE_PAGE_SIZE) ?? 4096u64
+    if is_valid_page_size(sz) { sz } else { 4096u64 }
+}
+
+pub fn get_page_info_inner(
+    st: EsentExtState,
+    pv_pages: u64,
+    cb_data: u32,
+    rg_page_info: u64,
+    cb_page_info: u32,
+    grbit: u32,
+    ul_info_level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let cb_struct = if ul_info_level == JET_PAGE_INFO_LVL {
+        48u64
+    } else if ul_info_level == JET_PAGE_INFO2_LVL {
+        96u64
+    } else {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if pv_pages == 0u64 || cb_data == 0u32 || rg_page_info == 0u64 || cb_page_info == 0u32 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if (grbit & bitnot_u32(JET_BIT_PAGE_INFO_NO_STRUCT_CSUM)) != 0u32 {
+        return JET_ERR_INVALID_GRBIT
+    }
+    let page_size = global_page_size(st)
+    let cb_data_u = cb_data.to_u64()
+    let cb_info_u = cb_page_info.to_u64()
+    if (cb_data_u % page_size) != 0u64 || (cb_info_u % cb_struct) != 0u64 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let count = cb_info_u / cb_struct
+    if (cb_data_u / page_size) != count || (pv_pages % page_size) != 0u64 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if !valid_bytes(pv_pages, cb_data_u, false) || !valid_bytes(rg_page_info, cb_info_u, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let can_fix = valid_bytes(pv_pages, cb_data_u, true)
+    let compute_struct = (grbit & JET_BIT_PAGE_INFO_NO_STRUCT_CSUM) == 0u32
+    let err = JET_ERR_SUCCESS
+
+    for i in 0u64..count {
+        let info_va = rg_page_info + (i * cb_struct)
+        let pgno_in = guest_rd_u32(info_va) ?? 0u32
+        let flags_bits = 0u32
+        let csum_actual = 0u64
+        let csum_expected = 0u64
+        let dbtime = DBTIME_INVALID
+        let struct_csum = 0u64
+        let ext_actual: [u64; 3] = [0u64; 3]
+        let ext_expected: [u64; 3] = [0u64; 3]
+
+        let page_va = pv_pages + (i * page_size)
+        let .Some(page) = guest_read_bytes(page_va, page_size) else {
+            return JET_ERR_INVALID_PARAMETER
+        }
+        let initialized = for bi in 0u64..page.len() {
+            if page[bi] != 0u8 { break true }
+        } else { false }
+        if initialized {
+            flags_bits = flags_bits | 1u32
+            let pv = page.view_of()
+            let dw1 = std.bytes.load_u32_le(pv, 4u64)
+            let dw2 = std.bytes.load_u32_le(pv, 8u64)
+            let dw3 = std.bytes.load_u32_le(pv, 12u64)
+            let dw6 = std.bytes.load_u32_le(pv, 24u64)
+            let is_header = (dw1 == 0u32 && dw2 == 0u32 && dw3 == 0u32 && dw6 == 0u32)
+                || pgno_in == 0u32
+                || pgno_in == std.u32.MAX
+            let eff_pgno = if is_header { 0u32 } else { pgno_in }
+            let expected = stored_page_checksums(pv, is_header)
+            let actual = compute_page_checksums(pv, is_header, eff_pgno)
+            csum_expected = expected[0u64]
+            csum_actual = actual[0u64]
+            ext_expected[0u64] = expected[1u64]
+            ext_expected[1u64] = expected[2u64]
+            ext_expected[2u64] = expected[3u64]
+            ext_actual[0u64] = actual[1u64]
+            ext_actual[1u64] = actual[2u64]
+            ext_actual[2u64] = actual[3u64]
+
+            if !csum4_eq(expected, actual) {
+                if !is_header && (std.bytes.load_u32_le(pv, 36u64) & PAGE_FLAG_NEW_CHECKSUM_FORMAT) != 0u32 {
+                    if try_ecc_correct_page(page_size, expected, actual) is .Some(flips) {
+                        flags_bits = flags_bits | 2u32
+                        if can_fix {
+                            for fi in 0u64..flips.len() {
+                                let ibit = flips[fi]
+                                let bva = page_va + (ibit / 8u64)
+                                let cur = guest_rd_u8(bva) ?? 0u8
+                                let _ = guest_wr_u8(bva, cur ^ (1u8 << (ibit % 8u64).to_u8()))
+                            }
+                        }
+                    }
+                }
+                err = JET_ERR_READ_VERIFY_FAILURE
+            } else if is_header {
+                dbtime = std.bytes.load_u64_le(pv, 16u64)
+                if compute_struct { struct_csum = csum_actual }
+            } else {
+                dbtime = std.bytes.load_u64_le(pv, 8u64)
+                if compute_struct { struct_csum = csum_actual }
+            }
+        }
+        let _ = guest_wr_u32(info_va, pgno_in)
+        let _ = guest_wr_u32(info_va + 4u64, flags_bits)
+        let _ = guest_wr_u64(info_va + 8u64, csum_actual)
+        let _ = guest_wr_u64(info_va + 16u64, csum_expected)
+        let _ = guest_wr_u64(info_va + 24u64, dbtime)
+        let _ = guest_wr_u64(info_va + 32u64, struct_csum)
+        let _ = guest_wr_u64(info_va + 40u64, 0u64)
+        if ul_info_level == JET_PAGE_INFO2_LVL {
+            let _ = guest_wr_u64(info_va + 48u64, ext_actual[0u64])
+            let _ = guest_wr_u64(info_va + 56u64, ext_actual[1u64])
+            let _ = guest_wr_u64(info_va + 64u64, ext_actual[2u64])
+            let _ = guest_wr_u64(info_va + 72u64, ext_expected[0u64])
+            let _ = guest_wr_u64(info_va + 80u64, ext_expected[1u64])
+            let _ = guest_wr_u64(info_va + 88u64, ext_expected[2u64])
+        }
+    }
+    err
+}
+
+// ---------------------------------------------------------------------------
+// `JetGetLogFileInfo{,A,W}` (4 KiB ESE `LGFILEHDR`)
+// ---------------------------------------------------------------------------
+
+pub fn validate_lgfilehdr(buf: [u8]) -> Result<(), i32> {
+    if buf.len() < 4096u64 { return .Err(JET_ERR_LOG_FILE_CORRUPT) }
+    let hdr = slice_u8(buf, 0u64, 4096u64)
+    let hv = hdr.view_of()
+    let expected = std.bytes.load_u32_le(hv, 0u64)
+    if expected != checksum_old_format(hv) { return .Err(JET_ERR_LOG_FILE_CORRUPT) }
+    let w24 = std.bytes.load_i32_le(hv, 24u64)
+    let w28 = std.bytes.load_i32_le(hv, 28u64)
+    let w32 = std.bytes.load_i32_le(hv, 32u64)
+    if w24 == 4i32 && (w28 == 909i32 || w28 == 995i32) && w32 == 0i32 {
+        return .Err(JET_ERR_DATABASE_500_FORMAT)
+    }
+    if std.bytes.load_i32_le(hv, 20u64) == 443i32 && w24 == 0i32 && w28 == 0i32 {
+        return .Err(JET_ERR_DATABASE_400_FORMAT)
+    }
+    .Ok(())
+}
+
+priv fn fill_log_info_from_hdr(
+    hdr: [u8],
+    pv_result: u64,
+    cb_max: u32,
+    info_level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let ul_gen = std.bytes.load_u32_le(hdr, 4u64)
+    let cb_sec = std.bytes.load_u16_le(hdr, 8u64).to_u32()
+    let cb_hdr = std.bytes.load_u16_le(hdr, 10u64).to_u32()
+    let cb_file = std.bytes.load_u16_le(hdr, 12u64).to_u32()
+    let cb_pg = std.bytes.load_u16_le(hdr, 14u64).to_u32()
+    let ver_maj = std.bytes.load_u32_le(hdr, 32u64)
+    let ver_min = std.bytes.load_u32_le(hdr, 36u64)
+    let ver_up_maj = std.bytes.load_u32_le(hdr, 40u64)
+    let ul_flags = hdr[639u64].to_u32()
+    let ver_up_min = std.bytes.load_u32_le(hdr, 648u64)
+    let csum_prev = std.bytes.load_u64_le(hdr, 653u64)
+    let needed: u32 = if info_level == JET_LOG_INFO_MISC {
+        80u32
+    } else if info_level == JET_LOG_INFO_MISC2 {
+        88u32
+    } else if info_level == JET_LOG_INFO_MISC3 {
+        104u32
+    } else {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if cb_max != needed { return JET_ERR_INVALID_BUFFER_SIZE }
+    if !valid_bytes(pv_result, needed.to_u64(), true) { return JET_ERR_INVALID_PARAMETER }
+    let out: Vec<u8> = Vec.with_capacity(needed.to_u64())
+    out.push_u32_le(ul_gen)
+    for i in 44u64..72u64 { out.push(hdr[i]) }
+    for i in 16u64..24u64 { out.push(hdr[i]) }
+    for i in 24u64..32u64 { out.push(hdr[i]) }
+    out.push_u32_le(ul_flags)
+    out.push_u32_le(ver_maj)
+    if info_level == JET_LOG_INFO_MISC3 {
+        out.push_u32_le(ver_up_maj)
+        out.push_u32_le(ver_up_min)
+    } else {
+        out.push_u32_le(ver_min)
+        out.push_u32_le(ver_up_maj)
+    }
+    out.push_u32_le(cb_sec)
+    out.push_u32_le(cb_hdr)
+    out.push_u32_le(cb_file)
+    out.push_u32_le(cb_pg)
+    if info_level == JET_LOG_INFO_MISC2 || info_level == JET_LOG_INFO_MISC3 {
+        for i in 640u64..648u64 { out.push(hdr[i]) }
+    }
+    if info_level == JET_LOG_INFO_MISC3 {
+        out.push_u32_le(ver_min)
+        out.push_u32_le(0u32)
+        out.push_u64_le(csum_prev)
+    }
+    let _ = guest_write_bytes(pv_result, out.view_of())
+    JET_ERR_SUCCESS
+}
+
+pub fn get_log_file_info_inner(
+    sz_log: u64,
+    pv_result: u64,
+    cb_max: u32,
+    info_level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if info_level != JET_LOG_INFO_MISC && info_level != JET_LOG_INFO_MISC2 && info_level != JET_LOG_INFO_MISC3 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if pv_result == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    let log_win = match db_filename(sz_log, wide) { .Ok(v) => v, .Err(e) => return e }
+    let log_root = match resolve_guest_path(log_win) { .Ok(v) => v, .Err(e) => return e }
+    let bytes = match read_guest_file(log_root) { .Ok(b) => b, .Err(e) => return e }
+    if validate_lgfilehdr(bytes.view_of()) is .Err(e) { return e }
+    let hdr = slice_u8(bytes.view_of(), 0u64, 4096u64)
+    fill_log_info_from_hdr(hdr.view_of(), pv_result, cb_max, info_level)
+}
+
+// ---------------------------------------------------------------------------
+// `JetRemoveLogfile{A,W}`
+// ---------------------------------------------------------------------------
+
+priv fn possibly_zero_bkinfo(mut hdr: Vec<u8>, bk_off: u64, type_off: u64, l_gen: i32) {
+    if std.bytes.load_i32_le(hdr.view_of(), bk_off + 4u64) == l_gen {
+        for i in 0u64..24u64 { hdr[bk_off + i] = 0u8 }
+        for i in 0u64..4u64 { hdr[type_off + i] = 0u8 }
+    }
+}
+
+pub fn remove_logfile_inner(
+    sz_database: u64,
+    sz_logfile: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if grbit != 0u32 { return JET_ERR_INVALID_PARAMETER }
+    let .Ok(db_win) = db_filename(sz_database, wide) else { return JET_ERR_INVALID_PARAMETER }
+    let .Ok(log_win) = db_filename(sz_logfile, wide) else { return JET_ERR_INVALID_PARAMETER }
+    let db_root = match resolve_guest_path(db_win) { .Ok(v) => v, .Err(e) => return e }
+    let log_root = match resolve_guest_path(log_win) { .Ok(v) => v, .Err(e) => return e }
+    let db_bytes = match read_guest_file(db_root) { .Ok(b) => b, .Err(e) => return e }
+    let log_bytes = match read_guest_file(log_root) { .Ok(b) => b, .Err(e) => return e }
+    if validate_lgfilehdr(log_bytes.view_of()) is .Err(e) { return e }
+    if db_bytes.len() < 4096u64 { return JET_ERR_READ_VERIFY_FAILURE }
+    let ps_field = std.bytes.load_u32_le(db_bytes.view_of(), 236u64).to_u64()
+    let page_size = if ps_field == 0u64 {
+        4096u64
+    } else if is_valid_page_size(ps_field) {
+        ps_field
+    } else {
+        return JET_ERR_READ_VERIFY_FAILURE
+    }
+    if db_bytes.len() < page_size { return JET_ERR_READ_VERIFY_FAILURE }
+
+    let hdr = slice_u8(db_bytes.view_of(), 0u64, page_size)
+    if std.bytes.load_u32_le(hdr.view_of(), 0u64) != checksum_old_format(hdr.view_of()) {
+        if db_bytes.len() >= 2u64 * page_size {
+            let shadow = slice_u8(db_bytes.view_of(), page_size, 2u64 * page_size)
+            if std.bytes.load_u32_le(shadow.view_of(), 0u64) == checksum_old_format(shadow.view_of()) {
+                hdr = move shadow
+            } else {
+                return JET_ERR_READ_VERIFY_FAILURE
+            }
+        } else {
+            return JET_ERR_READ_VERIFY_FAILURE
+        }
+    }
+    if std.bytes.load_u32_le(hdr.view_of(), 52u64) != 2u32 { return JET_ERR_INVALID_PARAMETER }
+    for i in 0u64..28u64 {
+        if hdr[108u64 + i] != log_bytes[44u64 + i] { return JET_ERR_INVALID_PARAMETER }
+    }
+    let l_gen = std.bytes.load_i32_le(log_bytes.view_of(), 4u64)
+    let gen_max_committed = std.bytes.load_i32_le(hdr.view_of(), 416u64)
+    let gen_max_required = std.bytes.load_i32_le(hdr.view_of(), 300u64)
+    if l_gen > gen_max_committed { return JET_ERR_SUCCESS }
+    if l_gen < gen_max_committed || l_gen <= gen_max_required { return JET_ERR_INVALID_PARAMETER }
+
+    possibly_zero_bkinfo(mut hdr, 136u64, 356u64, l_gen)
+    possibly_zero_bkinfo(mut hdr, 160u64, 360u64, l_gen)
+    possibly_zero_bkinfo(mut hdr, 420u64, 468u64, l_gen)
+    possibly_zero_bkinfo(mut hdr, 444u64, 472u64, l_gen)
+
+    let next_gen = (gen_max_committed - 1i32).cast_unsigned()
+    hdr[416u64] = (next_gen & 0xFFu32).to_u8()
+    hdr[417u64] = ((next_gen >> 8u32) & 0xFFu32).to_u8()
+    hdr[418u64] = ((next_gen >> 16u32) & 0xFFu32).to_u8()
+    hdr[419u64] = ((next_gen >> 24u32) & 0xFFu32).to_u8()
+    for i in 536u64..540u64 { hdr[i] = 0u8 }
+    for i in 348u64..356u64 { hdr[i] = 0u8 }
+    let new_csum = checksum_old_format(hdr.view_of())
+    hdr[0u64] = (new_csum & 0xFFu32).to_u8()
+    hdr[1u64] = ((new_csum >> 8u32) & 0xFFu32).to_u8()
+    hdr[2u64] = ((new_csum >> 16u32) & 0xFFu32).to_u8()
+    hdr[3u64] = ((new_csum >> 24u32) & 0xFFu32).to_u8()
+
+    for i in 0u64..page_size { db_bytes[i] = hdr[i] }
+    if db_bytes.len() >= 2u64 * page_size {
+        for i in 0u64..page_size { db_bytes[page_size + i] = hdr[i] }
+    }
+    if write_guest_file(db_root, db_bytes.view_of()) is .Err(e) { return e }
+    JET_ERR_SUCCESS
+}

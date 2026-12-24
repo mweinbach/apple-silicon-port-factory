@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `EsentExtHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_esent_ext`. All guest-memory probing, Win64 guest
+// callback invocation, confined guest VFS I/O, WER crash-dump memory-block
+// registration, thread ID, process ID, computer name, and wall-clock queries
+// route through this service so `win32_esent_ext` remains strictly `caps: []`
+// with `ffi: Ffi { symbols: [] }`.
+
+namespace win32_esent_ext
+
+/// Classification of a Windows guest path in the confined host VFS.
+@derive(Copy, Eq, Show)
+pub enum VfsStat {
+    Unmapped
+    Missing
+    File
+    Dir
+    Error
+}
+
+/// Timestamp payload used to build a 28-byte ESE `JET_SIGNATURE` / `JET_LOGTIME`.
+@derive(Copy, Default, Eq, Show)
+pub struct SignatureTime {
+    pub unix_nanos: u64 = 0u64
+    pub sec: u8 = 0u8
+    pub min: u8 = 0u8
+    pub hour: u8 = 0u8
+    pub day: u8 = 0u8
+    pub month: u8 = 0u8
+    pub year_since_1900: u8 = 0u8
+}
+
+/// Decoupled host interface for `win32_esent_ext`.
+/// Defaults to `EsentExtHost.Unavailable` (fail-closed; never fabricates success).
+pub service EsentExtHost default EsentExtHost.Unavailable {
+    // --- Guest memory validation & callbacks ---
+    /// Return `true` iff `[addr, addr + len)` is inaccessible for `write`.
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool
+    /// Return `true` iff `addr` is a non-null registered guest/native callback VA
+    /// (i.e. NOT inside unregistered host text).
+    fn is_valid_callback(addr: u64) -> bool
+    /// Invoke a Win64 guest callback taking up to 8 integer arguments.
+    /// Returns `.None` when callback dispatch is unavailable or fails.
+    fn call_guest8(
+        addr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // --- Process/thread identity & clock ---
+    /// Current Win32 thread ID (used to scope `JetGetThreadStats` and trace
+    /// filtering/reentrancy without allocating a new `port_guest_mem` TLS slot).
+    fn current_tid() -> u32
+    /// Current process ID (used to disambiguate `JET_SIGNATURE` and atomic staging dirs).
+    fn process_id() -> u32
+    /// Configured guest NetBIOS computer name (truncated to 15 ASCII bytes in `JET_SIGNATURE`).
+    fn computer_name() -> Option<str>
+    /// Current local wall-clock timestamp for `JET_SIGNATURE`.
+    fn now_signature_time() -> Option<SignatureTime>
+
+    // --- WER crash-dump registration (`JetConfigureProcessForCrashDump`) ---
+    /// Register guest buffer `[addr, addr + size)` via `WerRegisterMemoryBlock`.
+    /// Returns `0` (`S_OK`) on success, negative `HRESULT` on failure.
+    fn wer_register_memory_block(addr: u64, size: u32) -> i32
+    /// Unregister guest buffer `addr` via `WerUnregisterMemoryBlock`.
+    fn wer_unregister_memory_block(addr: u64) -> i32
+
+    // --- Confined guest VFS (Windows guest paths only; host enforces mount + protection) ---
+    /// Return `true` iff `win_path` maps inside an active guest VFS mount.
+    fn vfs_is_mapped(win_path: str) -> bool
+    /// Return `true` iff writing to `win_path` is blocked by host-write protection.
+    fn vfs_is_protected(win_path: str) -> bool
+    /// Inspect `win_path` in the confined guest VFS.
+    fn vfs_stat(win_path: str) -> VfsStat
+    /// Read the full contents of a confined guest file, returning a `JET_ERR` on error.
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, i32>
+    /// Write `data` to a confined guest file (creating parent dirs if needed,
+    /// rejecting protected paths), returning `0` or a `JET_ERR`.
+    fn vfs_write_file(win_path: str, data: [u8]) -> i32
+    /// Ensure a confined backup directory exists (rejecting protected paths / files).
+    fn vfs_ensure_dir(win_path: str, create_if_missing: bool) -> i32
+    /// Return `Ok(true)` iff confined directory `win_path` is empty.
+    fn vfs_dir_is_empty(win_path: str) -> Result<bool, i32>
+    /// Remove a confined guest file. Returns `0` on success.
+    fn vfs_remove_file(win_path: str) -> i32
+    /// Recursively remove a confined staging directory. Returns `0` on success.
+    fn vfs_remove_dir_all(win_path: str) -> i32
+    /// Rename/swap a confined directory or file. Returns `0` on success.
+    fn vfs_rename(src_win_path: str, dst_win_path: str) -> i32
+}
+
+/// Fail-closed default `EsentExtHost` layer used when no host is wired.
+pub layer EsentExtHost.Unavailable: EsentExtHost {
+    fn guest_inaccessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return false }
+        if addr <= 0xFFFFu64 { return true }
+        checked_add_u64(addr, len).is_none()
+    }
+
+    fn is_valid_callback(_addr: u64) -> bool {
+        false
+    }
+
+    fn call_guest8(
+        _addr: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+
+    fn current_tid() -> u32 { 0u32 }
+    fn process_id() -> u32 { 0u32 }
+    fn computer_name() -> Option<str> { .None }
+    fn now_signature_time() -> Option<SignatureTime> { .None }
+
+    fn wer_register_memory_block(_addr: u64, _size: u32) -> i32 { HR_E_NOTIMPL }
+    fn wer_unregister_memory_block(_addr: u64) -> i32 { HR_E_NOTIMPL }
+
+    fn vfs_is_mapped(_win_path: str) -> bool { false }
+    fn vfs_is_protected(_win_path: str) -> bool { true }
+    fn vfs_stat(_win_path: str) -> VfsStat { .Unmapped }
+    fn vfs_read_file(_win_path: str) -> Result<Vec<u8>, i32> { .Err(JET_ERR_INVALID_FILENAME) }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> i32 { JET_ERR_INVALID_FILENAME }
+    fn vfs_ensure_dir(_win_path: str, _create_if_missing: bool) -> i32 { JET_ERR_INVALID_FILENAME }
+    fn vfs_dir_is_empty(_win_path: str) -> Result<bool, i32> { .Err(JET_ERR_FILE_ACCESS_DENIED) }
+    fn vfs_remove_file(_win_path: str) -> i32 { JET_ERR_FILE_ACCESS_DENIED }
+    fn vfs_remove_dir_all(_win_path: str) -> i32 { JET_ERR_FILE_ACCESS_DENIED }
+    fn vfs_rename(_src_win_path: str, _dst_win_path: str) -> i32 { JET_ERR_FILE_ACCESS_DENIED }
+}

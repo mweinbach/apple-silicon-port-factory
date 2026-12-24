@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Host-backed and fail-closed unit tests for `win32_esent_ext` (slot `0x85`).
+
+/// Fail-closed `.Unavailable` and mock-host (`MockEsentHost`) tests covering
+/// backup/restore, external backup/restore, OS snapshots, callbacks, local
+/// storage, 10-arg `JetEnumerateColumns`, maintenance, tracing, pages/ECC,
+/// incremental reseed, log info, `JetDBUtilities`, and WER crash dumps.
+namespace win32_esent_ext
+
+priv const CB_ALLOC_VA: u64 = 0x0000_0001_4000_1000u64
+priv const CB_STATUS_VA: u64 = 0x0000_0001_4000_2000u64
+priv const CB_TABLE_VA: u64 = 0x0000_0001_4000_3000u64
+priv const CB_RUNTIME_VA: u64 = 0x0000_0001_4000_4000u64
+priv const CB_SCAN_VA: u64 = 0x0000_0001_4000_5000u64
+priv const CB_TRACE_REG_VA: u64 = 0x0000_0001_4000_6000u64
+priv const CB_TRACE_EMIT_VA: u64 = 0x0000_0001_4000_7000u64
+priv const CB_SPACE_VA: u64 = 0x0000_0001_4000_8000u64
+
+priv struct MockEsentState {
+    tid: u32
+    pid: u32
+    comp_name: Option<str>
+    sig_time: Option<SignatureTime>
+    mapped_prefix: str
+    protected_paths: Set<str>
+    files: Map<str, Vec<u8>>
+    dirs: Set<str>
+    valid_cbs: Set<u64>
+    bump_ptr: u64
+    bump_end: u64
+    alloc_limit: u32
+    alloc_count: u32
+    alloc_frees: Vec<u64>
+    status_calls: u32
+    table_cb_types: Vec<u32>
+    table_cb_abort_before_insert: bool
+    runtime_cb_types: Vec<u32>
+    runtime_cb_arg1: Vec<u64>
+    scan_calls: u32
+    trace_reg_calls: u32
+    trace_emit_calls: u32
+    space_calls: u32
+    wer_registered: Vec<u64>
+    wer_unregistered: Vec<u64>
+    wer_active: u64
+    wer_active_size: u32
+    wer_fail: bool
+    readonly_lo: u64
+    readonly_hi: u64
+}
+
+priv fn norm_win(p: str) -> str {
+    let raw = std.bytes.of_str(p)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let c = if b == 47u8 { 92u8 }
+            else if b >= 65u8 && b <= 90u8 { b + 32u8 }
+            else { b }
+        out.push(c)
+    }
+    while out.len() > 3u64 && out[out.len() - 1u64] == 92u8 {
+        let _ = (try out.pop()).is_ok()
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn make_mock_state(bump_ptr: u64, bump_len: u64) -> MockEsentState {
+    let cbs: Set<u64> = Set.new()
+    let _ = cbs.insert(CB_ALLOC_VA)
+    let _ = cbs.insert(CB_STATUS_VA)
+    let _ = cbs.insert(CB_TABLE_VA)
+    let _ = cbs.insert(CB_RUNTIME_VA)
+    let _ = cbs.insert(CB_SCAN_VA)
+    let _ = cbs.insert(CB_TRACE_REG_VA)
+    let _ = cbs.insert(CB_TRACE_EMIT_VA)
+    let _ = cbs.insert(CB_SPACE_VA)
+    let dirs: Set<str> = Set.new()
+    let _ = dirs.insert("c:\\")
+    let _ = dirs.insert("c:\\ese")
+    MockEsentState {
+        tid: 101u32,
+        pid: 4242u32,
+        comp_name: .Some("TESTHOST1234567890"),
+        sig_time: .Some(SignatureTime {
+            unix_nanos: 1_700_000_000_123_456_789u64,
+            sec: 12u8,
+            min: 34u8,
+            hour: 10u8,
+            day: 5u8,
+            month: 7u8,
+            year_since_1900: 126u8,
+        }),
+        mapped_prefix: "c:\\",
+        protected_paths: Set.new(),
+        files: Map.new(),
+        dirs: move dirs,
+        valid_cbs: move cbs,
+        bump_ptr,
+        bump_end: bump_ptr + bump_len,
+        alloc_limit: 0xFFFF_FFFFu32,
+        alloc_count: 0u32,
+        alloc_frees: [],
+        status_calls: 0u32,
+        table_cb_types: [],
+        table_cb_abort_before_insert: false,
+        runtime_cb_types: [],
+        runtime_cb_arg1: [],
+        scan_calls: 0u32,
+        trace_reg_calls: 0u32,
+        trace_emit_calls: 0u32,
+        space_calls: 0u32,
+        wer_registered: [],
+        wer_unregistered: [],
+        wer_active: 0u64,
+        wer_active_size: 0u32,
+        wer_fail: false,
+        readonly_lo: 0u64,
+        readonly_hi: 0u64,
+    }
+}
+
+priv fn add_parent_dirs(mut dirs: Set<str>, key: str) {
+    let cur = key.clone()
+    while true {
+        let .Some(p) = win_parent(cur) else { break }
+        if p.is_empty() || p == cur { break }
+        let _ = dirs.insert(p.clone())
+        cur = p
+    }
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockEsentState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer MockEsentHost(
+    move shared: std.sync.Shared<std.sync.Mutex<MockEsentState>>,
+): EsentExtHost {
+    defer release_mock(move shared)
+
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return false }
+        if addr <= 0xFFFFu64 { return true }
+        let .Some(end) = checked_add_u64(addr, len) else { return true }
+        if write {
+            return std.sync.Shared.with_mutex(shared) { mut s =>
+                s.readonly_lo < s.readonly_hi && addr < s.readonly_hi && end > s.readonly_lo
+            }
+        }
+        false
+    }
+
+    fn is_valid_callback(addr: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.valid_cbs.contains(addr) }
+    }
+
+    fn call_guest8(
+        addr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        let _ = a0
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if addr == CB_ALLOC_VA {
+                if a1 != 0u64 && a2 == 0u64 {
+                    s.alloc_frees.push(a1)
+                    return .Some(0u64)
+                }
+                if s.alloc_count >= s.alloc_limit {
+                    return .Some(0u64)
+                }
+                let aligned = (a2 + 7u64) & (7u64 ^ std.u64.MAX)
+                if s.bump_ptr == 0u64 || s.bump_ptr + aligned > s.bump_end {
+                    return .Some(0u64)
+                }
+                let p = s.bump_ptr
+                s.bump_ptr += aligned
+                s.alloc_count += 1u32
+                return .Some(p)
+            }
+            if addr == CB_STATUS_VA {
+                s.status_calls += 1u32
+                return .Some(0u64)
+            }
+            if addr == CB_TABLE_VA {
+                let cbtyp = low_u32(a3)
+                s.table_cb_types.push(cbtyp)
+                if s.table_cb_abort_before_insert && cbtyp == 2u32 {
+                    return .Some(i32_to_rax(JET_ERR_CALLBACK_FAILED))
+                }
+                return .Some(0u64)
+            }
+            if addr == CB_RUNTIME_VA {
+                s.runtime_cb_types.push(low_u32(a3))
+                s.runtime_cb_arg1.push(a4)
+                return .Some(0u64)
+            }
+            if addr == CB_SCAN_VA {
+                s.scan_calls += 1u32
+                return .Some(0u64)
+            }
+            if addr == CB_TRACE_REG_VA {
+                s.trace_reg_calls += 1u32
+                return .Some(0u64)
+            }
+            if addr == CB_TRACE_EMIT_VA {
+                s.trace_emit_calls += 1u32
+                return .Some(0u64)
+            }
+            if addr == CB_SPACE_VA {
+                s.space_calls += 1u32
+                return .Some(0u64)
+            }
+            .None
+        }
+    }
+
+    fn current_tid() -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.tid }
+    }
+
+    fn process_id() -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.pid }
+    }
+
+    fn computer_name() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.comp_name is .Some(n) { .Some(n.clone()) } else { .None }
+        }
+    }
+
+    fn now_signature_time() -> Option<SignatureTime> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.sig_time }
+    }
+
+    fn wer_register_memory_block(addr: u64, size: u32) -> i32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.wer_fail { return HR_E_NOTIMPL }
+            s.wer_registered.push(addr)
+            s.wer_active = addr
+            s.wer_active_size = size
+            HR_S_OK
+        }
+    }
+
+    fn wer_unregister_memory_block(addr: u64) -> i32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.wer_unregistered.push(addr)
+            if s.wer_active == addr {
+                s.wer_active = 0u64
+                s.wer_active_size = 0u32
+            }
+            HR_S_OK
+        }
+    }
+
+    fn vfs_is_mapped(win_path: str) -> bool {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s => k.starts_with(s.mapped_prefix) }
+    }
+
+    fn vfs_is_protected(win_path: str) -> bool {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let ps = s.protected_paths.items_view()
+            for i in 0u64..ps.len() {
+                if k == ps[i] || k.starts_with("${ps[i]}\\") { break true }
+            } else { false }
+        }
+    }
+
+    fn vfs_stat(win_path: str) -> VfsStat {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !k.starts_with(s.mapped_prefix) { return .Unmapped }
+            if s.files.contains(k) { return .File }
+            if s.dirs.contains(k) { return .Dir }
+            .Missing
+        }
+    }
+
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, i32> {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !k.starts_with(s.mapped_prefix) { return .Err(JET_ERR_INVALID_FILENAME) }
+            if s.files.get_view(k) is .Some(b) {
+                .Ok(clone_u8_vec(b.view_of()))
+            } else {
+                .Err(JET_ERR_FILE_NOT_FOUND)
+            }
+        }
+    }
+
+    fn vfs_write_file(win_path: str, data: [u8]) -> i32 {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !k.starts_with(s.mapped_prefix) { return JET_ERR_INVALID_FILENAME }
+            if s.dirs.contains(k) { return JET_ERR_FILE_ACCESS_DENIED }
+            add_parent_dirs(mut s.dirs, k)
+            s.files.insert(k, clone_u8_vec(data))
+            JET_ERR_SUCCESS
+        }
+    }
+
+    fn vfs_ensure_dir(win_path: str, create_if_missing: bool) -> i32 {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !k.starts_with(s.mapped_prefix) { return JET_ERR_INVALID_FILENAME }
+            if s.files.contains(k) { return JET_ERR_INVALID_PATH }
+            if s.dirs.contains(k) { return JET_ERR_SUCCESS }
+            if !create_if_missing { return JET_ERR_NO_BACKUP_DIRECTORY }
+            add_parent_dirs(mut s.dirs, k)
+            let _ = s.dirs.insert(k)
+            JET_ERR_SUCCESS
+        }
+    }
+
+    fn vfs_dir_is_empty(win_path: str) -> Result<bool, i32> {
+        let k = norm_win(win_path)
+        let prefix = if k.ends_with("\\") { k.clone() } else { "$k\\" }
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !s.dirs.contains(k) { return .Err(JET_ERR_NO_BACKUP_DIRECTORY) }
+            let fks = s.files.keys_view()
+            let has_file = for i in 0u64..fks.len() {
+                if fks[i].starts_with(prefix) { break true }
+            } else { false }
+            if has_file { return .Ok(false) }
+            let dks = s.dirs.items_view()
+            let has_dir = for i in 0u64..dks.len() {
+                if dks[i].starts_with(prefix) { break true }
+            } else { false }
+            .Ok(!has_dir)
+        }
+    }
+
+    fn vfs_remove_file(win_path: str) -> i32 {
+        let k = norm_win(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.files.remove(k).is_some() { JET_ERR_SUCCESS } else { JET_ERR_FILE_NOT_FOUND }
+        }
+    }
+
+    fn vfs_remove_dir_all(win_path: str) -> i32 {
+        let k = norm_win(win_path)
+        let prefix = "$k\\"
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let drop_f: Vec<str> = []
+            let fks = s.files.keys_view()
+            for i in 0u64..fks.len() {
+                if fks[i] == k || fks[i].starts_with(prefix) { drop_f.push(fks[i].clone()) }
+            }
+            for i in 0u64..drop_f.len() { let _ = s.files.remove(drop_f[i]) }
+            let drop_d: Vec<str> = []
+            let dks = s.dirs.items_view()
+            for i in 0u64..dks.len() {
+                if dks[i] == k || dks[i].starts_with(prefix) { drop_d.push(dks[i].clone()) }
+            }
+            for i in 0u64..drop_d.len() { let _ = s.dirs.remove(drop_d[i]) }
+            JET_ERR_SUCCESS
+        }
+    }
+
+    fn vfs_rename(src_win_path: str, dst_win_path: str) -> i32 {
+        let src = norm_win(src_win_path)
+        let dst = norm_win(dst_win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.files.remove(src) is .Some(data) {
+                add_parent_dirs(mut s.dirs, dst)
+                s.files.insert(dst, move data)
+                return JET_ERR_SUCCESS
+            }
+            if !s.dirs.contains(src) { return JET_ERR_FILE_NOT_FOUND }
+            let sp = "$src\\"
+            let move_f: Vec<str> = []
+            let fks = s.files.keys_view()
+            for i in 0u64..fks.len() {
+                if fks[i].starts_with(sp) { move_f.push(fks[i].clone()) }
+            }
+            let _ = s.dirs.remove(src)
+            add_parent_dirs(mut s.dirs, dst)
+            let _ = s.dirs.insert(dst.clone())
+            for i in 0u64..move_f.len() {
+                let fk = move_f[i]
+                if s.files.remove(fk) is .Some(data) {
+                    let suffix = fk[sp.len()..fk.len()].clone()
+                    let nk = "$dst\\$suffix"
+                    add_parent_dirs(mut s.dirs, nk)
+                    s.files.insert(nk, move data)
+                }
+            }
+            JET_ERR_SUCCESS
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Fail-closed `EsentExtHost.Unavailable` behavior
+// ---------------------------------------------------------------------------
+
+test "host-backed exports fail closed under unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        // With zero initialized instances, crash dump config succeeds without WER
+        assert jcall_unavail(mut st, "JetConfigureProcessForCrashDump", [1u64]) == 0i32
+
+        let (inst, sid, dbid) = provide { EsentExtHost.Unavailable } {
+            open_basic_env(mut st, mut h, "fc", "C:\\fc.edb")
+        }
+        let p_tid = halloc(mut h, 8u64)
+        assert jcall_unavail(mut st, "JetCreateTable", [sid, dbid.to_u64(), hcstr(mut h, "T"), 1u64, 80u64, p_tid]) == 0i32
+        let tid = guest_rd_u64(p_tid) ?? 0u64
+
+        assert jcall_unavail(mut st, "JetBackupInstanceA", [inst, hcstr(mut h, "C:\\bak"), 0u64, 0u64]) == JET_ERR_INVALID_FILENAME
+        assert jcall_unavail(mut st, "JetRestoreInstanceA", [inst, hcstr(mut h, "C:\\bak"), 0u64, 0u64]) == JET_ERR_INVALID_FILENAME
+        let rmap_fc = halloc(mut h, 16u64)
+        let _ = guest_wr_u64(rmap_fc, hwstr(mut h, "C:\\bak\\app.edb"))
+        let _ = guest_wr_u64(rmap_fc + 8u64, hwstr(mut h, "C:\\dst\\app.edb"))
+        assert jcall_unavail(mut st, "JetExternalRestore2W", [0u64, 0u64, rmap_fc, 1u64, 0u64, 0u64, hwstr(mut h, "fresh_fc"), 0u64, 0u64, 0u64]) == JET_ERR_INVALID_FILENAME
+        let linfo = halloc(mut h, 80u64)
+        assert jcall_unavail(mut st, "JetGetLogFileInfoW", [hwstr(mut h, "C:\\edb.log"), linfo, 80u64, 0u64]) == JET_ERR_INVALID_FILENAME
+        assert jcall_unavail(mut st, "JetRemoveLogfileW", [hwstr(mut h, "edb"), hwstr(mut h, "C:\\edb00001.log"), 0u64]) == JET_ERR_INVALID_FILENAME
+        assert jcall_unavail(mut st, "JetConfigureProcessForCrashDump", [1u64]) == JET_ERR_OUT_OF_MEMORY
+        let p_h = halloc(mut h, 8u64)
+        assert jcall_unavail(mut st, "JetRegisterCallback", [sid, tid, 2u64, CB_TABLE_VA, 0u64, p_h]) == JET_ERR_INVALID_PARAMETER
+        assert jcall_unavail(mut st, "JetEnumerateColumns", [sid, tid, 0u64, 0u64, halloc(mut h, 4u64), halloc(mut h, 8u64), CB_ALLOC_VA, 0u64, 0u64, 0u64]) == JET_ERR_INVALID_PARAMETER
+
+        assert jcall_unavail(mut st, "JetTerm", [inst]) == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Mock host: backup/restore, external backup/restore, OS snapshots
+// ---------------------------------------------------------------------------
+
+test "backup restore external backup 10-arg external restore and os snapshots" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            st.destroy()
+            assert false
+            return
+        }
+        defer { let _ = (try h.destroy()).is_ok() }
+        let shared = std.sync.Shared.new_mutex(make_mock_state(0u64, 0u64))
+        defer release_mock(move shared)
+
+        provide { MockEsentHost(shared.share()) } {
+            let (inst, sid, dbid) = open_basic_env(mut st, mut h, "bk", "C:\\ese\\app.edb")
+            let p_tid = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetCreateTable", [sid, dbid.to_u64(), hcstr(mut h, "K"), 1u64, 80u64, p_tid]) == 0i32
+            let tid = guest_rd_u64(p_tid) ?? 0u64
+            let cdef = halloc(mut h, 28u64)
+            let p_cid = halloc(mut h, 4u64)
+            write_coldef_buf(cdef, 4u32, 0u16, 4u32, 0u32)
+            assert jcall(mut st, "JetAddColumnA", [sid, tid, hcstr(mut h, "v"), cdef, 0u64, 0u64, p_cid]) == 0i32
+            let cid = guest_rd_u32(p_cid) ?? 0u32
+            assert jcall(mut st, "JetPrepareUpdate", [sid, tid, 0u64]) == 0i32
+            assert jcall(mut st, "JetSetColumn", [sid, tid, cid.to_u64(), hu32(mut h, 99u32), 4u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetCloseTable", [sid, tid]) == 0i32
+
+            // Normal + atomic backup
+            let bak1 = hcstr(mut h, "C:\\ese\\bak1")
+            assert jcall(mut st, "JetBackupInstanceA", [inst, bak1, 0u64, CB_STATUS_VA]) == 0i32
+            let bak2 = hcstr(mut h, "C:\\ese\\bak2")
+            assert jcall(mut st, "JetBackupInstanceA", [inst, bak2, BAK_BIT_ATOMIC.to_u64(), CB_STATUS_VA]) == 0i32
+            assert jcall(mut st, "JetStopBackupInstance", [inst]) == 0i32
+
+            // Restore into a fresh uninitialized instance
+            let p_i2 = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetCreateInstanceA", [p_i2, hcstr(mut h, "rst")]) == 0i32
+            let i2 = guest_rd_u64(p_i2) ?? 0u64
+            let dst_dir = hcstr(mut h, "C:\\ese\\restored")
+            assert jcall(mut st, "JetRestoreInstanceA", [i2, bak1, dst_dir, CB_STATUS_VA]) == 0i32
+            assert jcall(mut st, "JetInit", [p_i2]) == 0i32
+            let p_s2 = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetBeginSessionA", [i2, p_s2, 0u64, 0u64]) == 0i32
+            let s2 = guest_rd_u64(p_s2) ?? 0u64
+            let p_d2 = halloc(mut h, 4u64)
+            assert jcall(mut st, "JetAttachDatabaseA", [s2, hcstr(mut h, "C:\\ese\\restored\\app.edb"), 0u64]) == 0i32
+            assert jcall(mut st, "JetOpenDatabaseA", [s2, hcstr(mut h, "C:\\ese\\restored\\app.edb"), 0u64, p_d2, 0u64]) == 0i32
+            assert jcall(mut st, "JetTerm", [i2]) == 0i32
+
+            // External backup lifecycle
+            assert jcall(mut st, "JetBeginExternalBackupInstance", [inst, 0u64]) == 0i32
+            let szz = halloc(mut h, 512u64)
+            let p_act = halloc(mut h, 4u64)
+            assert jcall(mut st, "JetGetAttachInfoInstanceA", [inst, szz, 512u64, p_act]) == 0i32
+            assert (guest_rd_u32(p_act) ?? 0u32) > 2u32
+            assert jcall(mut st, "JetGetLogInfoInstanceA", [inst, szz, 512u64, p_act]) == 0i32
+            let p_hf = halloc(mut h, 8u64)
+            let p_low = halloc(mut h, 4u64)
+            let p_high = halloc(mut h, 4u64)
+            assert jcall(mut st, "JetOpenFileInstanceA", [inst, hcstr(mut h, "C:\\ese\\app.edb"), p_hf, p_low, p_high]) == 0i32
+            let hf = guest_rd_u64(p_hf) ?? 0u64
+            let fbuf = halloc_page_aligned(mut h, 2u64)
+            assert jcall(mut st, "JetReadFileInstance", [inst, hf, fbuf, 4096u64, p_act]) == 0i32
+            assert (guest_rd_u32(p_act) ?? 0u32) > 0u32
+            assert jcall(mut st, "JetCloseFileInstance", [inst, hf]) == 0i32
+            assert jcall(mut st, "JetGetTruncateLogInfoInstanceA", [inst, szz, 512u64, p_act]) == 0i32
+            assert jcall(mut st, "JetTruncateLogInstance", [inst]) == 0i32
+            assert jcall(mut st, "JetEndExternalBackupInstance2", [inst, BAK_BIT_END_NORMAL.to_u64()]) == 0i32
+
+            // Surrogate backup
+            assert jcall(mut st, "JetBeginSurrogateBackup", [inst, 0u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetEndSurrogateBackup", [inst, 1u64]) == 0i32
+
+            // 10-arg JetExternalRestore2W via Win64 stack frame
+            let rmap = halloc(mut h, 16u64)
+            let _ = guest_wr_u64(rmap, hwstr(mut h, "C:\\ese\\restored\\app.edb"))
+            let _ = guest_wr_u64(rmap + 8u64, hwstr(mut h, "C:\\ese\\ext_out.edb"))
+            assert jcall(mut st, "JetExternalRestore2W", [
+                0u64,
+                0u64,
+                rmap,
+                1u64,
+                0u64,
+                0u64,
+                hwstr(mut h, "ext_inst"),
+                0u64,
+                0u64,
+                CB_STATUS_VA,
+            ]) == 0i32
+
+            // OS snapshot: freeze blocks writes (-2403), thaw then truncate log then end
+            let p_snap = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetOSSnapshotPrepare", [p_snap, SNAP_BIT_CONTINUE_AFTER_THAW.to_u64()]) == 0i32
+            let snap = guest_rd_u64(p_snap) ?? 0u64
+            assert jcall(mut st, "JetOSSnapshotPrepareInstance", [snap, inst, 0u64]) == 0i32
+            let p_fc = halloc(mut h, 4u64)
+            let p_fa = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetOSSnapshotFreeze", [snap, p_fc, p_fa, 0u64]) == 0i32
+            assert (guest_rd_u32(p_fc) ?? 0u32) == 1u32
+            assert jcall(mut st, "JetBackupInstanceA", [inst, hcstr(mut h, "C:\\ese\\bak3"), 0u64, 0u64]) == JET_ERR_OS_SNAPSHOT_NOT_ALLOWED
+            let p_gi = halloc(mut h, 4u64)
+            let p_ga = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetOSSnapshotGetFreezeInfo", [snap, p_gi, p_ga, 0u64]) == 0i32
+            assert jcall(mut st, "JetOSSnapshotThaw", [snap, 0u64]) == 0i32
+            assert jcall(mut st, "JetOSSnapshotTruncateLog", [snap, 0u64]) == 0i32
+            assert jcall(mut st, "JetOSSnapshotEnd", [snap, 0u64]) == 0i32
+
+            let fbuf1 = guest_rd_u64(p_fa) ?? 0u64
+            let fbuf2 = guest_rd_u64(p_ga) ?? 0u64
+            if fbuf1 != 0u64 { let _ = jcall(mut st, "JetFreeBuffer", [fbuf1]) }
+            if fbuf2 != 0u64 { let _ = jcall(mut st, "JetFreeBuffer", [fbuf2]) }
+            assert jcall(mut st, "JetTerm", [inst]) == 0i32
+            st.destroy_with_host()
+        }
+        let sc = std.sync.Shared.with_mutex(shared) { mut s => s.status_calls }
+        assert sc >= 4u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Mock host: callbacks, LS, enumerate (10-arg), tagged list, record size
+// ---------------------------------------------------------------------------
+
+test "callbacks local storage 10-arg enumerate columns and record size" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            st.destroy()
+            assert false
+            return
+        }
+        defer { let _ = (try h.destroy()).is_ok() }
+        let arena_base = halloc(mut h, 16384u64)
+        let shared = std.sync.Shared.new_mutex(make_mock_state(arena_base, 16384u64))
+        defer release_mock(move shared)
+
+        provide { MockEsentHost(shared.share()) } {
+            let p_inst = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetCreateInstanceA", [p_inst, hcstr(mut h, "cb")]) == 0i32
+            let inst = guest_rd_u64(p_inst) ?? 0u64
+            assert jcall(mut st, "JetSetSystemParameterA", [p_inst, 0u64, JET_PARAM_RUNTIME_CALLBACK.to_u64(), CB_RUNTIME_VA, 0u64]) == 0i32
+            assert jcall(mut st, "JetInit", [p_inst]) == 0i32
+            let p_sid = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetBeginSessionA", [inst, p_sid, 0u64, 0u64]) == 0i32
+            let sid = guest_rd_u64(p_sid) ?? 0u64
+            let p_db = halloc(mut h, 4u64)
+            assert jcall(mut st, "JetCreateDatabaseA", [sid, hcstr(mut h, "C:\\ese\\cb.edb"), 0u64, p_db, 0u64]) == 0i32
+            let dbid = guest_rd_u32(p_db) ?? 0u32
+            let p_tid = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetCreateTable", [sid, dbid.to_u64(), hcstr(mut h, "E"), 1u64, 80u64, p_tid]) == 0i32
+            let tid = guest_rd_u64(p_tid) ?? 0u64
+
+            let cdef = halloc(mut h, 28u64)
+            let p_cid = halloc(mut h, 4u64)
+            write_coldef_buf(cdef, 4u32, 0u16, 4u32, COLUMN_TAGGED)
+            assert jcall(mut st, "JetAddColumnA", [sid, tid, hcstr(mut h, "t"), cdef, 0u64, 0u64, p_cid]) == 0i32
+            let cid = guest_rd_u32(p_cid) ?? 0u32
+
+            // Register callback: before-insert abort, then allow + after-insert
+            let p_hcb = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetRegisterCallback", [sid, tid, 0x06u64, CB_TABLE_VA, 0u64, p_hcb]) == 0i32
+            let hcb = guest_rd_u64(p_hcb) ?? 0u64
+            std.sync.Shared.with_mutex(shared) { mut s => s.table_cb_abort_before_insert = true }
+            assert jcall(mut st, "JetPrepareUpdate", [sid, tid, 0u64]) == 0i32
+            assert jcall(mut st, "JetSetColumn", [sid, tid, cid.to_u64(), hu32(mut h, 55u32), 4u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == JET_ERR_CALLBACK_FAILED
+            std.sync.Shared.with_mutex(shared) { mut s => s.table_cb_abort_before_insert = false }
+            assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetUnregisterCallback", [sid, tid, 0x06u64, hcb]) == 0i32
+
+            assert jcall(mut st, "JetMove", [sid, tid, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+
+            // 10-arg JetEnumerateColumns (compressed single value)
+            let p_ce = halloc(mut h, 4u64)
+            let p_rg = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetEnumerateColumns", [sid, tid, 0u64, 0u64, p_ce, p_rg, CB_ALLOC_VA, 0u64, 0u64, 0x80000u64]) == 0i32
+            assert (guest_rd_u32(p_ce) ?? 0u32) == 1u32
+            let rg = guest_rd_u64(p_rg) ?? 0u64
+            assert (guest_rd_u32(rg + 4u64) ?? 0u32) == JET_WRN_COLUMN_SINGLE_VALUE.cast_unsigned()
+            let val_va = guest_rd_u64(rg + 16u64) ?? 0u64
+            assert (guest_rd_u32(val_va) ?? 0u32) == 55u32
+
+            // Allocator failure triggers rollback of earlier allocation
+            std.sync.Shared.with_mutex(shared) { mut s =>
+                s.alloc_limit = s.alloc_count + 1u32
+            }
+            assert jcall(mut st, "JetEnumerateColumns", [sid, tid, 0u64, 0u64, p_ce, p_rg, CB_ALLOC_VA, 0u64, 0u64, 0x80000u64]) == JET_ERR_OUT_OF_MEMORY
+            let frees = std.sync.Shared.with_mutex(shared) { mut s => s.alloc_frees.len() }
+            assert frees >= 1u64
+
+            // Tagged column list & record size
+            let p_tag_c = halloc(mut h, 4u64)
+            let tag_buf = halloc(mut h, 64u64)
+            assert jcall(mut st, "JetRetrieveTaggedColumnList", [sid, tid, p_tag_c, tag_buf, 64u64, 0u64, 0u64]) == 0i32
+            assert (guest_rd_u32(p_tag_c) ?? 0u32) == 1u32
+            let rsz = halloc(mut h, 80u64)
+            assert jcall(mut st, "JetGetRecordSize2", [sid, tid, rsz, 0u64]) == 0i32
+            assert (guest_rd_u64(rsz) ?? 0u64) >= 4u64
+
+            // SetLS / GetLS (grbit 2 = JET_bitLSCursor; 1 = reset) and flush on close
+            assert jcall(mut st, "JetSetLS", [sid, tid, 0xDEAD_BEEFu64, 2u64]) == 0i32
+            let p_ls = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetGetLS", [sid, tid, p_ls, 2u64]) == 0i32
+            assert (guest_rd_u64(p_ls) ?? 0u64) == 0xDEAD_BEEFu64
+            assert jcall(mut st, "JetCloseTable", [sid, tid]) == 0i32
+
+            assert jcall(mut st, "JetTerm", [inst]) == 0i32
+            st.destroy_with_host()
+        }
+        let (rt_len, tb_len) = std.sync.Shared.with_mutex(shared) { mut s =>
+            (s.runtime_cb_types.len(), s.table_cb_types.len())
+        }
+        assert rt_len >= 1u64
+        assert tb_len >= 3u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Mock host: maintenance, tracing, pages/ECC, reseed, logs, dbutil, WER
+// ---------------------------------------------------------------------------
+
+test "maintenance tracing pages ecc reseed logs dbutil and crash dump wer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            st.destroy()
+            assert false
+            return
+        }
+        defer { let _ = (try h.destroy()).is_ok() }
+        let shared = std.sync.Shared.new_mutex(make_mock_state(0u64, 0u64))
+        defer release_mock(move shared)
+
+        provide { MockEsentHost(shared.share()) } {
+            let (inst, sid, dbid) = open_basic_env(mut st, mut h, "mt", "C:\\ese\\mt.edb")
+            let p_tid = halloc(mut h, 8u64)
+            assert jcall(mut st, "JetCreateTable", [sid, dbid.to_u64(), hcstr(mut h, "M"), 1u64, 80u64, p_tid]) == 0i32
+            let tid = guest_rd_u64(p_tid) ?? 0u64
+
+            // Instance signature includes truncated computer name
+            let sig = halloc(mut h, 28u64)
+            assert jcall(mut st, "JetGetInstanceMiscInfo", [inst, sig, 28u64, 0u64]) == 0i32
+            assert (guest_rd_u8(sig + 12u64) ?? 0u8) == 84u8
+
+            // Thread stats (32B & 48B), cursor info, compute stats
+            let ts32 = halloc(mut h, 48u64)
+            assert jcall(mut st, "JetGetThreadStats", [ts32, 32u64]) == 0i32
+            assert jcall(mut st, "JetGetThreadStats", [ts32, 48u64]) == 0i32
+            assert (guest_rd_u32(ts32) ?? 0u32) == 48u32
+            assert jcall(mut st, "JetGetCursorInfo", [sid, tid, halloc(mut h, 8u64), 0u64, 0u64]) == JET_ERR_NO_CURRENT_RECORD
+            assert jcall(mut st, "JetComputeStats", [sid, tid]) == 0i32
+
+            // Defragment, database scan (compact requires closed/unused db below)
+            let p_p = hu32(mut h, 1u32)
+            assert jcall(mut st, "JetDefragment3A", [sid, hcstr(mut h, "C:\\ese\\mt.edb"), 0u64, p_p, 0u64, 0u64, CB_STATUS_VA, 1u64]) == 0i32
+            assert jcall(mut st, "JetDatabaseScan", [sid, dbid.to_u64(), 0u64, 0u64, CB_SCAN_VA, 0x10u64]) == 0i32
+
+            // Tracing + DebugExtensionInitialize
+            assert jcall(mut st, "JetTracing", [7u64, 0u64, CB_TRACE_EMIT_VA]) == 0i32
+            assert jcall(mut st, "JetTracing", [4u64, 0u64, hcstr(mut h, "pfx")]) == 0i32
+            assert jcall(mut st, "JetTracing", [5u64, JET_TRACETAG_API.to_u64(), CB_TRACE_REG_VA]) == 0i32
+            assert jcall(mut st, "JetTracing", [2u64, JET_TRACETAG_API.to_u64(), 1u64]) == 0i32
+            assert jcall(mut st, "JetTracing", [8u64, 0u64, 101u64]) == 0i32
+            assert jcall(mut st, "JetTracing", [9u64, 0u64, 0x7FFF_FFFFu64]) == 0i32
+            assert jcall(mut st, "JetTracing", [1u64, 0u64, 1u64]) == 0i32
+            assert jcall(mut st, "JetGetVersion", [sid, halloc(mut h, 4u64)]) == 0i32
+            assert jcall(mut st, "JetTracing", [1u64, 0u64, 0u64]) == 0i32
+            let p_dver = halloc(mut h, 4u64)
+            let p_dflg = halloc(mut h, 4u64)
+            assert jcall(mut st, "DebugExtensionInitialize", [p_dver, p_dflg]) == HR_S_OK
+            assert (guest_rd_u32(p_dver) ?? 0u32) == 0x000A_0000u32
+
+            // JetGetPageInfo2: uninitialized page & new-format checksum + single-bit ECC repair
+            let pg = halloc_page_aligned(mut h, 1u64)
+            let pi = halloc(mut h, 96u64)
+            assert jcall(mut st, "JetGetPageInfo2", [pg, 4096u64, pi, 96u64, 0u64, 1u64]) == 0i32
+            assert (guest_rd_u32(pi + 4u64) ?? 0u32) == 0u32
+
+            let _ = guest_wr_u32(pg + 36u64, PAGE_FLAG_NEW_CHECKSUM_FORMAT)
+            let _ = guest_wr_u64(pg + 8u64, 0x1122_3344u64)
+            let _ = guest_wr_u32(pg + 100u64, 0xA5A5_5A5Au32)
+            let _ = guest_wr_u32(pi, 1u32)
+            let pbytes = guest_read_bytes(pg, 4096u64) ?? []
+            let csum = checksum_new_format(pbytes.view_of(), 0u64, 4096u64, 1u32, true)
+            let _ = guest_wr_u64(pg, csum)
+            assert jcall(mut st, "JetGetPageInfo2", [pg, 4096u64, pi, 96u64, 0u64, 1u64]) == 0i32
+            assert ((guest_rd_u32(pi + 4u64) ?? 0u32) & 1u32) != 0u32
+            assert (guest_rd_u64(pi + 24u64) ?? 0u64) == 0x1122_3344u64
+
+            // Flip 1 bit in payload -> detected and repaired in place
+            let orig_b = guest_rd_u8(pg + 100u64) ?? 0u8
+            let _ = guest_wr_u8(pg + 100u64, orig_b ^ 0x04u8)
+            assert jcall(mut st, "JetGetPageInfo2", [pg, 4096u64, pi, 96u64, 0u64, 1u64]) == JET_ERR_READ_VERIFY_FAILURE
+            assert (guest_rd_u8(pg + 100u64) ?? 0u8) == orig_b
+
+            // JetGetDatabasePages + incremental reseed round-trip
+            let dp_buf = halloc_page_aligned(mut h, 2u64)
+            let p_dpa = halloc(mut h, 4u64)
+            assert jcall(mut st, "JetGetDatabasePages", [sid, dbid.to_u64(), 1u64, 1u64, dp_buf, 4096u64, p_dpa, 0u64]) == 0i32
+            let dpa = guest_rd_u32(p_dpa) ?? 0u32
+            assert dpa == 4096u32
+            assert jcall(mut st, "JetCloseTable", [sid, tid]) == 0i32
+            assert jcall(mut st, "JetCloseDatabase", [sid, dbid.to_u64(), 0u64]) == 0i32
+            assert jcall(mut st, "JetCompactA", [sid, hcstr(mut h, "C:\\ese\\mt.edb"), hcstr(mut h, "C:\\ese\\mt_c.edb"), CB_STATUS_VA, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetDetachDatabaseA", [sid, hcstr(mut h, "C:\\ese\\mt.edb")]) == 0i32
+            let p_rs = hcstr(mut h, "C:\\ese\\mt.edb")
+            assert jcall(mut st, "JetBeginDatabaseIncrementalReseedA", [inst, p_rs, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetPatchDatabasePagesA", [inst, p_rs, 1u64, 1u64, dp_buf, 4096u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetEndDatabaseIncrementalReseedA", [inst, p_rs, 1u64, 1u64, 1u64, 0u64]) == 0i32
+
+            // Log file info & remove logfile
+            let lhdr = make_valid_log_header(7u32)
+            assert EsentExtHost.vfs_write_file("C:\\ese\\edb00007.log", lhdr.view_of()) == 0i32
+            let linfo = halloc(mut h, 104u64)
+            assert jcall(mut st, "JetGetLogFileInfoW", [hwstr(mut h, "C:\\ese\\edb00007.log"), linfo, 80u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetGetLogFileInfoW", [hwstr(mut h, "C:\\ese\\edb00007.log"), linfo, 88u64, 1u64]) == 0i32
+            assert jcall(mut st, "JetGetLogFileInfoW", [hwstr(mut h, "C:\\ese\\edb00007.log"), linfo, 104u64, 2u64]) == 0i32
+            let dbh: Vec<u8> = Vec.zeroed_u8(4096u64)
+            dbh[52u64] = 2u8
+            dbh[300u64] = 5u8
+            dbh[416u64] = 7u8
+            let dcsum = checksum_old_format(dbh.view_of())
+            dbh[0u64] = (dcsum & 0xFFu32).to_u8()
+            dbh[1u64] = ((dcsum >> 8u32) & 0xFFu32).to_u8()
+            dbh[2u64] = ((dcsum >> 16u32) & 0xFFu32).to_u8()
+            dbh[3u64] = ((dcsum >> 24u32) & 0xFFu32).to_u8()
+            assert EsentExtHost.vfs_write_file("C:\\ese\\rawdb.edb", dbh.view_of()) == 0i32
+            assert jcall(mut st, "JetRemoveLogfileW", [hwstr(mut h, "C:\\ese\\rawdb.edb"), hwstr(mut h, "C:\\ese\\edb00007.log"), 0u64]) == 0i32
+            let updated_db = EsentExtHost.vfs_read_file("C:\\ese\\rawdb.edb").ok() ?? []
+            assert updated_db.len() == 4096u64 && updated_db[416u64] == 6u8
+
+            // JetDBUtilitiesA: consistency (0), checksum log from memory (23), dump space category (27)
+            let dbu = halloc(mut h, 136u64)
+            let _ = guest_wr_u32(dbu, 136u32)
+            let _ = guest_wr_u64(dbu + 8u64, sid)
+            let _ = guest_wr_u32(dbu + 32u64, 0u32)
+            let _ = guest_wr_u64(dbu + 48u64, p_rs)
+            assert jcall(mut st, "JetDBUtilitiesA", [dbu]) == 0i32
+
+            let lva = hbytes(mut h, lhdr.view_of())
+            let _ = guest_wr_u32(dbu + 32u64, 23u32)
+            let _ = guest_wr_u64(dbu + 64u64, lva)
+            let _ = guest_wr_u32(dbu + 72u64, 4096u32)
+            assert jcall(mut st, "JetDBUtilitiesA", [dbu]) == 0i32
+
+            let _ = guest_wr_u32(dbu + 32u64, 27u32)
+            let _ = guest_wr_u64(dbu + 48u64, p_rs)
+            let _ = guest_wr_u32(dbu + 56u64, 1u32)
+            let _ = guest_wr_u32(dbu + 60u64, 3u32)
+            let _ = guest_wr_u64(dbu + 64u64, CB_SPACE_VA)
+            assert jcall(mut st, "JetDBUtilitiesA", [dbu]) == 0i32
+
+            // WER crash dump register, replace, and unregister on destroy_with_host
+            assert jcall(mut st, "JetConfigureProcessForCrashDump", [1u64]) == 0i32
+            let w1 = std.sync.Shared.with_mutex(shared) { mut s => s.wer_active }
+            assert w1 != 0u64
+            assert (guest_rd_u32(w1) ?? 0u32) == 0x4445_5345u32
+            assert jcall(mut st, "JetConfigureProcessForCrashDump", [2u64]) == 0i32
+            let w2 = std.sync.Shared.with_mutex(shared) { mut s => s.wer_active }
+            assert w2 != 0u64
+            st.destroy_with_host()
+            let wa = std.sync.Shared.with_mutex(shared) { mut s => s.wer_active }
+            assert wa == 0u64
+        }
+        let (tr, te, sp, wr, wu) = std.sync.Shared.with_mutex(shared) { mut s =>
+            (s.trace_reg_calls, s.trace_emit_calls, s.space_calls, s.wer_registered.len(), s.wer_unregistered.len())
+        }
+        assert tr == 1u32
+        assert te >= 1u32
+        assert sp == 3u32
+        assert wr == 2u64
+        assert wu == 2u64
+    }
+}

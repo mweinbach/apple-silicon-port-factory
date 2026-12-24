@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unaligned-safe guest memory access (`port_guest_mem`), string encoding and
+// bounded reading/writing, byte-vector helpers, and integer/bit helpers for
+// `win32_esent_ext`.
+
+namespace win32_esent_ext
+
+// ---------------------------------------------------------------------------
+// Scalar, checked, wrapping, and saturating integer helpers
+// ---------------------------------------------------------------------------
+
+pub fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+pub fn bitnot_u32(v: u32) -> u32 { v ^ 0xFFFF_FFFFu32 }
+pub fn bitnot_u8(v: u8) -> u8 { v ^ 0xFFu8 }
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    (try std.u32.checked_add(a, b)).ok()
+}
+
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    std.u32.saturating_add(a, b)
+}
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    std.u32.saturating_sub(a, b)
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { return 0u64 }
+    ((a - 1u64) / b) + 1u64
+}
+
+pub fn next_nonzero_u64(cur: u64) -> u64 {
+    let n = std.u64.wrapping_add(cur, 1u64)
+    if n == 0u64 { 1u64 } else { n }
+}
+
+pub fn next_nonzero_u32(cur: u32) -> u32 {
+    let n = std.u32.wrapping_add(cur, 1u32)
+    if n == 0u32 { 1u32 } else { n }
+}
+
+pub fn is_valid_page_size(sz: u64) -> bool {
+    sz == 2048u64 || sz == 4096u64 || sz == 8192u64 || sz == 16384u64 || sz == 32768u64
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` reads & writes (align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+pub fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    let out = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut out.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(move out)
+}
+
+pub fn valid_bytes(addr: u64, bytes: u64, write: bool) -> bool needs { EsentExtHost } {
+    if bytes == 0u64 { return true }
+    if addr == 0u64 { return false }
+    !EsentExtHost.guest_inaccessible(addr, bytes, write)
+}
+
+pub fn valid_array(addr: u64, elem_size: u64, count: u64, write: bool) -> bool needs { EsentExtHost } {
+    let .Some(n) = checked_mul_u64(count, elem_size) else { return false }
+    valid_bytes(addr, n, write)
+}
+
+// ---------------------------------------------------------------------------
+// `JET_COLUMNDEF` and `JetObjectInfo` unaligned guest read/write
+// ---------------------------------------------------------------------------
+
+pub fn read_columndef(addr: u64) -> Option<JetColumnDef> needs { port_guest_mem.GuestMemSys } {
+    let cb_struct = guest_rd_u32(addr) ?? return .None
+    let columnid = guest_rd_u32(addr + 4u64) ?? return .None
+    let coltyp = guest_rd_u32(addr + 8u64) ?? return .None
+    let w_country = guest_rd_u16(addr + 12u64) ?? return .None
+    let langid = guest_rd_u16(addr + 14u64) ?? return .None
+    let cp = guest_rd_u16(addr + 16u64) ?? return .None
+    let w_collate = guest_rd_u16(addr + 18u64) ?? return .None
+    let cb_max = guest_rd_u32(addr + 20u64) ?? return .None
+    let grbit = guest_rd_u32(addr + 24u64) ?? return .None
+    .Some(JetColumnDef { cb_struct, columnid, coltyp, w_country, langid, cp, w_collate, cb_max, grbit })
+}
+
+pub fn write_columndef(addr: u64, def: JetColumnDef) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, def.cb_struct)
+        && guest_wr_u32(addr + 4u64, def.columnid)
+        && guest_wr_u32(addr + 8u64, def.coltyp)
+        && guest_wr_u16(addr + 12u64, def.w_country)
+        && guest_wr_u16(addr + 14u64, def.langid)
+        && guest_wr_u16(addr + 16u64, def.cp)
+        && guest_wr_u16(addr + 18u64, def.w_collate)
+        && guest_wr_u32(addr + 20u64, def.cb_max)
+        && guest_wr_u32(addr + 24u64, def.grbit)
+}
+
+pub fn write_object_info(
+    addr: u64,
+    objtyp: u32,
+    grbit: u32,
+    flags: u32,
+    records: u32,
+    pages: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, 40u32)
+        && guest_wr_u32(addr + 4u64, objtyp)
+        && guest_wr_u64(addr + 8u64, 0u64)
+        && guest_wr_u64(addr + 16u64, 0u64)
+        && guest_wr_u32(addr + 24u64, grbit)
+        && guest_wr_u32(addr + 28u64, flags)
+        && guest_wr_u32(addr + 32u64, records)
+        && guest_wr_u32(addr + 36u64, pages)
+}
+
+pub fn jet_info_out_u16(dst: u64, cb: u32, v: u16) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    if cb < 2u32 { return JET_ERR_INVALID_BUFFER_SIZE }
+    if !valid_bytes(dst, 2u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let _ = guest_wr_u16(dst, v)
+    JET_ERR_SUCCESS
+}
+
+pub fn jet_info_out_u32(dst: u64, cb: u32, v: u32) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    if cb < 4u32 { return JET_ERR_INVALID_BUFFER_SIZE }
+    if !valid_bytes(dst, 4u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(dst, v)
+    JET_ERR_SUCCESS
+}
+
+pub fn jet_info_out_bytes(dst: u64, cb: u32, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    if cb.to_u64() < data.len() { return JET_ERR_INVALID_BUFFER_SIZE }
+    if !valid_bytes(dst, data.len(), true) { return JET_ERR_INVALID_PARAMETER }
+    let _ = guest_write_bytes(dst, data)
+    JET_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Bounded guest string reading/writing & ASCII/object-name helpers
+// ---------------------------------------------------------------------------
+
+pub fn decode_latin1_or_utf8(raw: [u8]) -> str {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(s) {
+        return s
+    }
+    let out = ""
+    for i in 0u64..raw.len() {
+        out.push_scalar(raw[i].to_u32())
+    }
+    out
+}
+
+/// Read a NUL-terminated ANSI or UTF-16LE string requiring the terminator
+/// within `max_units` code units and validating each unit against `EsentExtHost`.
+pub fn read_terminated_text(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if addr == 0u64 || max_units == 0u64 { return .None }
+    let unit_sz = if wide { 2u64 } else { 1u64 }
+    let raw: Vec<u8> = []
+    for i in 0u64..max_units {
+        let off = i * unit_sz
+        let .Some(p) = checked_add_u64(addr, off) else { return .None }
+        if EsentExtHost.guest_inaccessible(p, unit_sz, false) { return .None }
+        if wide {
+            let u = guest_rd_u16(p) ?? return .None
+            if u == 0u16 {
+                return (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+            }
+            raw.push_u16_le(u)
+        } else {
+            let b = guest_rd_u8(p) ?? return .None
+            if b == 0u8 {
+                return .Some(decode_latin1_or_utf8(raw.view_of()))
+            }
+            raw.push(b)
+        }
+    }
+    .None
+}
+
+/// Read an ANSI or UTF-16LE string stopping at NUL, `max_units`, or invalid address.
+pub fn read_z_lossy(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> str needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if addr == 0u64 || max_units == 0u64 { return "" }
+    let unit_sz = if wide { 2u64 } else { 1u64 }
+    let raw: Vec<u8> = []
+    for i in 0u64..max_units {
+        let .Some(p) = checked_add_u64(addr, i * unit_sz) else { break }
+        if EsentExtHost.guest_inaccessible(p, unit_sz, false) { break }
+        if wide {
+            let .Some(u) = guest_rd_u16(p) else { break }
+            if u == 0u16 { break }
+            raw.push_u16_le(u)
+        } else {
+            let .Some(b) = guest_rd_u8(p) else { break }
+            if b == 0u8 { break }
+            raw.push(b)
+        }
+    }
+    if wide {
+        (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+    } else {
+        decode_latin1_or_utf8(raw.view_of())
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            raw.push(b + 32u8)
+        } else {
+            raw.push(b)
+        }
+    }
+    (try std.text.from_utf8(raw)).ok() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            raw.push(b - 32u8)
+        } else {
+            raw.push(b)
+        }
+    }
+    (try std.text.from_utf8(raw)).ok() ?? s.clone()
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn is_ascii_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+pub fn is_ascii_bytes(data: [u8]) -> bool {
+    for i in 0u64..data.len() {
+        if data[i] >= 0x80u8 { return false }
+    }
+    true
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn read_object_name(
+    ptr: u64,
+    wide: bool,
+    allow_empty: bool,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if ptr == 0u64 { return .Err(JET_ERR_INVALID_PARAMETER) }
+    let .Some(value) = read_terminated_text(ptr, wide, 65u64) else {
+        return .Err(JET_ERR_INVALID_NAME)
+    }
+    if (value.is_empty() && !allow_empty) || !is_ascii_str(value) {
+        return .Err(JET_ERR_INVALID_NAME)
+    }
+    if !value.is_empty() && value.byte(0u64) == 32u8 {
+        return .Err(JET_ERR_INVALID_NAME)
+    }
+    let first_space: Option<u64> = .None
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == 46u8 || b == 33u8 || b == 91u8 || b == 93u8 {
+            return .Err(JET_ERR_INVALID_NAME)
+        }
+        if b == 32u8 && first_space.is_none() {
+            first_space = .Some(i)
+        }
+    }
+    if first_space is .Some(sp) {
+        let head: Vec<u8> = Vec.with_capacity(sp)
+        for i in 0u64..sp {
+            head.push(value.byte(i))
+        }
+        return .Ok((try std.text.from_utf8(head)).ok() ?? "")
+    }
+    .Ok(value)
+}
+
+pub fn object_name(ptr: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    read_object_name(ptr, wide, false)
+}
+
+/// Write a NUL-terminated string only if the entire string + NUL fits in `cb` bytes.
+pub fn jet_name_out(
+    dst: u64,
+    cb: u32,
+    name: str,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    let raw = text_z(name, wide)
+    if cb.to_u64() < raw.len() { return JET_ERR_BUFFER_TOO_SMALL }
+    if !valid_bytes(dst, raw.len(), true) { return JET_ERR_INVALID_PARAMETER }
+    let _ = guest_write_bytes(dst, raw.view_of())
+    JET_ERR_SUCCESS
+}
+
+/// Encode `value` as NUL-terminated UTF-8/ANSI or UTF-16LE bytes.
+pub fn text_z(value: str, wide: bool) -> Vec<u8> {
+    if wide {
+        win32_rt_base.utf8_to_utf16le_z(value)
+    } else {
+        let out = std.bytes.of_str(value)
+        out.push(0u8)
+        move out
+    }
+}
+
+/// Encode a double-NUL-terminated multi-string (ANSI or UTF-16LE).
+pub fn encode_szz(items: [str], wide: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if wide {
+        for i in 0u64..items.len() {
+            let enc = win32_rt_base.utf8_to_utf16le(items[i])
+            out.push_bytes(enc.view_of())
+            out.push_u16_le(0u16)
+        }
+        if items.len() == 0u64 {
+            out.push_u16_le(0u16)
+        }
+        out.push_u16_le(0u16)
+    } else {
+        for i in 0u64..items.len() {
+            out.push_str(items[i])
+            out.push(0u8)
+        }
+        if items.len() == 0u64 {
+            out.push(0u8)
+        }
+        out.push(0u8)
+    }
+    move out
+}
+
+/// Write a double-NUL-terminated multi-string following `JetGetAttachInfo` /
+/// `JetGetLogInfo` contract (returns `JET_ERR_SUCCESS` even when truncated,
+/// reporting required byte length in `pcb_actual`).
+pub fn write_szz_out(
+    dst: u64,
+    cb_max: u32,
+    pcb_actual: u64,
+    items: [str],
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if pcb_actual != 0u64 && !valid_array(pcb_actual, 4u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if cb_max > 0u32 && !valid_bytes(dst, cb_max.to_u64(), true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let bytes = encode_szz(items, wide)
+    if pcb_actual != 0u64 {
+        let _ = guest_wr_u32(pcb_actual, bytes.len().to_u32())
+    }
+    if dst != 0u64 && cb_max > 0u32 {
+        if wide {
+            let cap = cb_max.to_u64() & (std.u64.MAX ^ 1u64)
+            if cap >= bytes.len() {
+                let _ = guest_write_bytes(dst, bytes.view_of())
+            } else if cap >= 4u64 {
+                let prefix = bytes.slice(0u64, cap - 4u64)
+                let _ = guest_write_bytes(dst, prefix.view_of())
+                let _ = guest_zero(dst + cap - 4u64, 4u64)
+            } else if cap == 2u64 {
+                let _ = guest_zero(dst, 2u64)
+            }
+        } else {
+            let cap = cb_max.to_u64()
+            if cap >= bytes.len() {
+                let _ = guest_write_bytes(dst, bytes.view_of())
+            } else if cap >= 2u64 {
+                let prefix = bytes.slice(0u64, cap - 2u64)
+                let _ = guest_write_bytes(dst, prefix.view_of())
+                let _ = guest_zero(dst + cap - 2u64, 2u64)
+            } else if cap == 1u64 {
+                let _ = guest_zero(dst, 1u64)
+            }
+        }
+    }
+    JET_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Byte-vector helpers
+// ---------------------------------------------------------------------------
+
+pub fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    out.push_bytes(src)
+    move out
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    std.bytes.cmp(a, b) == .Equal
+}
+
+pub fn bytes_lt(a: [u8], b: [u8]) -> bool {
+    std.bytes.cmp(a, b) == .Less
+}
+
+pub fn bytes_le(a: [u8], b: [u8]) -> bool {
+    let c = std.bytes.cmp(a, b)
+    c == .Less || c == .Equal
+}
+
+pub fn bytes_gt(a: [u8], b: [u8]) -> bool {
+    std.bytes.cmp(a, b) == .Greater
+}
+
+pub fn slice_u8(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    if from >= to || from >= src.len() { return [] }
+    let end = min_u64(to, src.len())
+    let out: Vec<u8> = Vec.with_capacity(end - from)
+    for i in from..end {
+        out.push(src[i])
+    }
+    move out
+}

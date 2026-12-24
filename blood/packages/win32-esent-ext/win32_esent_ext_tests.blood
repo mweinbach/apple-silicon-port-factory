@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_esent_ext` (slot `0x85`, 316 `esent.dll` exports).
+
+/// Comprehensive unit tests covering the `win32_esent_ext` registry contract,
+/// Win64 dispatch paths, lifecycle/idempotent destroy, core ESE engine
+/// semantics, fail-closed `.Unavailable` defaults, and mock-host VFS/callback/
+/// WER/snapshot/maintenance/tracing/page/reseed/dbutil workflows.
+namespace win32_esent_ext
+
+// ---------------------------------------------------------------------------
+// Deterministic mock `EsentExtHost` + scratch Win64 call helpers
+// ---------------------------------------------------------------------------
+
+priv fn halloc(mut h: win32_rt_base.GuestHeap, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, max_u64(n, 1u64))).ok() ?? 0u64
+}
+
+priv fn halloc_page_aligned(
+    mut h: win32_rt_base.GuestHeap,
+    pages: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = halloc(mut h, (pages + 1u64) * 4096u64)
+    (raw + 4095u64) & (4095u64 ^ std.u64.MAX)
+}
+
+priv fn hcstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    let p = halloc(mut h, b.len())
+    let _ = guest_write_bytes(p, b.view_of())
+    p
+}
+
+priv fn hwstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = halloc(mut h, b.len())
+    let _ = guest_write_bytes(p, b.view_of())
+    p
+}
+
+priv fn hbytes(mut h: win32_rt_base.GuestHeap, b: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = halloc(mut h, b.len())
+    let _ = guest_write_bytes(p, b)
+    p
+}
+
+priv fn hu32(mut h: win32_rt_base.GuestHeap, v: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = halloc(mut h, 4u64)
+    let _ = guest_wr_u32(p, v)
+    p
+}
+
+priv fn va_of(name: str) -> u64 {
+    export_va_by_id(export_id_by_name(name) ?? std.u64.MAX) ?? 0u64
+}
+
+priv fn jcall(
+    mut st: EsentExtState,
+    name: str,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let va = va_of(name)
+    assert va != 0u64
+    let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+    let rdx = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+    let r8 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+    let r9 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+    let rsp = if args.len() > 4u64 {
+        let fsz = 0x20u64 + ((args.len() - 4u64) * 8u64)
+        let frame = (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, fsz)).ok() ?? 0u64
+        for i in 4u64..args.len() {
+            let _ = guest_wr_u64(frame + 0x20u64 + ((i - 4u64) * 8u64), args[i])
+        }
+        frame
+    } else { 0u64 }
+    let res = dispatch_host_call_with_host(mut st, va, rcx, rdx, r8, r9, rsp)
+    if rsp != 0u64 {
+        free_temp_va(mut st, rsp)
+    }
+    let .Some(rax) = res else {
+        assert false
+        return -99999i32
+    }
+    low_i32(rax)
+}
+
+priv fn jcall_unavail(
+    mut st: EsentExtState,
+    name: str,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        jcall(mut st, name, args)
+    }
+}
+
+priv fn write_coldef_buf(p: u64, coltyp: u32, cp: u16, cb_max: u32, grbit: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(p, 28u32)
+    let _ = guest_wr_u32(p + 4u64, 0u32)
+    let _ = guest_wr_u32(p + 8u64, coltyp)
+    let _ = guest_wr_u16(p + 12u64, 0u16)
+    let _ = guest_wr_u16(p + 14u64, 0u16)
+    let _ = guest_wr_u16(p + 16u64, cp)
+    let _ = guest_wr_u16(p + 18u64, 0u16)
+    let _ = guest_wr_u32(p + 20u64, cb_max)
+    let _ = guest_wr_u32(p + 24u64, grbit)
+}
+
+priv fn open_basic_env(
+    mut st: EsentExtState,
+    mut h: win32_rt_base.GuestHeap,
+    inst_name: str,
+    db_path: str,
+) -> (u64, u64, u32) needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let p_inst = halloc(mut h, 8u64)
+    let nm = hcstr(mut h, inst_name)
+    assert jcall(mut st, "JetCreateInstanceA", [p_inst, nm]) == 0i32
+    let inst = guest_rd_u64(p_inst) ?? 0u64
+    assert jcall(mut st, "JetInit", [p_inst]) == 0i32
+    let p_sid = halloc(mut h, 8u64)
+    assert jcall(mut st, "JetBeginSessionA", [inst, p_sid, 0u64, 0u64]) == 0i32
+    let sid = guest_rd_u64(p_sid) ?? 0u64
+    let dp = hcstr(mut h, db_path)
+    let p_db = halloc(mut h, 4u64)
+    assert jcall(mut st, "JetCreateDatabaseA", [sid, dp, 0u64, p_db, 0u64]) == 0i32
+    let dbid = guest_rd_u32(p_db) ?? 0u32
+    (inst, sid, dbid)
+}
+
+priv fn make_valid_log_header(gen: u32) -> Vec<u8> {
+    let hdr: Vec<u8> = []
+    hdr.resize_u8(4096u64, 0u8)
+    hdr[4u64] = (gen & 0xFFu32).to_u8()
+    hdr[5u64] = ((gen >> 8u32) & 0xFFu32).to_u8()
+    hdr[8u64] = 0x00u8
+    hdr[9u64] = 0x02u8
+    hdr[12u64] = 0x00u8
+    hdr[13u64] = 0x04u8
+    hdr[14u64] = 0x00u8
+    hdr[15u64] = 0x10u8
+    hdr[32u64] = 0x20u8
+    hdr[33u64] = 0x06u8
+    let csum = checksum_old_format(hdr.view_of())
+    hdr[0u64] = (csum & 0xFFu32).to_u8()
+    hdr[1u64] = ((csum >> 8u32) & 0xFFu32).to_u8()
+    hdr[2u64] = ((csum >> 16u32) & 0xFFu32).to_u8()
+    hdr[3u64] = ((csum >> 24u32) & 0xFFu32).to_u8()
+    hdr
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registry contract, band bounds, lookup, and upgrade rules
+// ---------------------------------------------------------------------------
+
+test "export band constants and lookup tables cover all 316 exports" {
+    assert ABI_VERSION == 1u32
+    assert ESENT_DLL == "esent.dll"
+    assert NEW_BUILTIN_DLL_NAMES[0u64] == "esent.dll"
+    assert DISPATCH_BASE == 0xFFFF_4000_8500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 316u64
+    assert DISPATCH_END == DISPATCH_BASE + (316u64 * 16u64)
+    assert DISPATCH_END <= DISPATCH_BAND_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert data_exports().is_empty()
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; break }
+        assert export_id_by_name(name) == .Some(i)
+        assert ordinal_for_id(i).is_none()
+        let .Some(va) = export_va_by_id(i) else { assert false; break }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        if i > 0u64 {
+            assert std.text.cmp(EXPORT_NAMES[i - 1u64], name) is .Less
+        }
+    }
+    assert export_name_by_id(316u64).is_none()
+    assert export_va_by_id(316u64).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_from_va(0u64, 16u64, 0u64).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE).is_none()
+    assert export_id_by_name("JetTest").is_none()
+    assert export_id_by_name("JetEnableFaultInjection").is_none()
+    assert export_id_by_name("DebugExtensionNotify").is_none()
+}
+
+test "register_exports validates bounds preserves concrete and upgrades placeholders" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).err() == .Some(.AddressOverflow)
+
+    reg.register_export(ESENT_DLL, .Name("JetInit"), .FnPtr(0x1111_2222u64))
+    reg.register_export(ESENT_DLL, .Name("JetTerm"), .DataPtr(0x3333_4444u64))
+    reg.register_export(
+        ESENT_DLL,
+        .Name("JetIdle"),
+        .WineStub { module: "esent", key: .Name("JetIdle"), syscall: false },
+    )
+    reg.register_export(
+        ESENT_DLL,
+        .Name("JetMove"),
+        .Forward { dll: "other.dll", key: .Name("JetMove") },
+    )
+
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 314u64
+    assert s1.data_added == 0u64
+    assert s1.forward_added == 0u64
+    assert s1.ordinal_added == 0u64
+    assert s1.skipped_existing == 2u64
+
+    let r_init = (try reg.resolve_detailed(ESENT_DLL, .Name("JetInit"))).ok()
+    assert r_init is .Some(ri) && ri.target is .FnPtr(0x1111_2222u64)
+    let r_term = (try reg.resolve_detailed(ESENT_DLL, .Name("JetTerm"))).ok()
+    assert r_term is .Some(rt) && rt.target is .DataPtr(0x3333_4444u64)
+    let r_idle = (try reg.resolve_detailed(ESENT_DLL, .Name("JetIdle"))).ok()
+    assert r_idle is .Some(rd) && rd.target is .FnPtr(v) && v == va_of("JetIdle")
+    let r_move = (try reg.resolve_detailed(ESENT_DLL, .Name("JetMove"))).ok()
+    assert r_move is .Some(rm) && rm.target is .FnPtr(v) && v == va_of("JetMove")
+
+    let s2 = register_exports(mut reg)
+    assert s2.fn_added == 0u64
+    assert s2.skipped_existing == 316u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lifecycle, idempotent destroy, dispatch wrappers, catalog pool cleanup
+// ---------------------------------------------------------------------------
+
+test "state lifecycle destroy is idempotent and releases catalog pool" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            st.destroy()
+            assert false
+            return
+        }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        assert !st.is_destroyed()
+        assert st.catalog_pool_len() == 0u64
+        assert st.owned_buffer_count() == 0u64
+
+        let va_ver = va_of("JetGetVersion")
+        assert dispatch_by_name(mut st, "NoSuchExport", Win64Args.zero()).is_none()
+        assert dispatch_by_id(mut st, 316u64, Win64Args.zero()).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args.zero()).is_none()
+
+        // Negative JET_ERR is zero-extended u32 into RAX
+        let rax_err = dispatch_token(mut st, va_ver, Win64Args.zero())
+        assert rax_err == .Some(JET_ERR_INVALID_PARAMETER.cast_unsigned().to_u64())
+
+        // Callee-entry stack offset (+0x28) check via dispatch_va
+        let frame = halloc(mut h, 0x40u64)
+        let _ = guest_wr_u64(frame + 0x28u64, 0xABCDu64)
+        let ce = Win64Args.from_callee_entry(1u64, 2u64, 3u64, 4u64, frame)
+        assert ce.arg(4u64) == 0xABCDu64
+
+        // Context dispatch writes RAX on hit and leaves false on miss
+        let ctx = win32_abi_core.Context.zeroed()
+        assert !dispatch_context(mut st, 0x1000u64, mut ctx)
+        assert dispatch_context(mut st, va_of("JetStopService"), mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == 0u64
+
+        provide { EsentExtHost.Unavailable } {
+            let (inst, sid, _dbid) = open_basic_env(mut st, mut h, "life", "C:\\life.edb")
+            assert jcall(mut st, "JetBeginTransaction", [sid]) == 0i32
+            assert jcall(mut st, "JetBeginTransaction", [sid]) == 0i32
+            assert jcall(mut st, "JetRollback", [sid, 0u64]) == 0i32
+            assert jcall(mut st, "JetCommitTransaction", [sid, 0u64]) == 0i32
+            assert jcall(mut st, "JetTerm", [inst]) == 0i32
+            assert st.catalog_pool_len() == 0u64
+        }
+
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, va_ver, Win64Args.zero()).is_none()
+        assert dispatch_by_id(mut st, 0u64, Win64Args.zero()).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Instance/session/resource params and unaligned outputs
+// ---------------------------------------------------------------------------
+
+test "instances system params resource params and sessions with unaligned outputs" {
+    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        let p_inst = halloc(mut h, 16u64) + 1u64
+        let nm = hcstr(mut h, "instA")
+        assert jcall(mut st, "JetCreateInstanceA", [p_inst, nm]) == 0i32
+        assert jcall(mut st, "JetCreateInstanceA", [p_inst, nm]) == JET_ERR_INSTANCE_NAME_IN_USE
+        let inst = guest_rd_u64(p_inst) ?? 0u64
+
+        let p_inst_w = halloc(mut h, 8u64)
+        let nm_w = hwstr(mut h, "instW")
+        let disp_w = hwstr(mut h, "Display W")
+        assert jcall(mut st, "JetCreateInstance2W", [p_inst_w, nm_w, disp_w, 0u64]) == 0i32
+        let inst_w = guest_rd_u64(p_inst_w) ?? 0u64
+
+        // System parameter set/get (numeric + string)
+        let base_s = hcstr(mut h, "edb")
+        assert jcall(mut st, "JetSetSystemParameterA", [p_inst, 0u64, JET_PARAM_BASE_NAME.to_u64(), 0u64, base_s]) == 0i32
+        let out_s = halloc(mut h, 16u64)
+        let out_n = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetGetSystemParameterA", [inst, 0u64, JET_PARAM_BASE_NAME.to_u64(), out_n, out_s, 16u64]) == 0i32
+        assert (guest_rd_u8(out_s) ?? 0u8) == 101u8
+
+        // Resource param supports MAX_USE + SCB before init (PIB returns FEATURE_NOT_AVAILABLE)
+        assert jcall(mut st, "JetSetResourceParam", [inst, JET_RESOPER_MAX_USE.to_u64(), JET_RESID_PIB.to_u64(), 64u64]) == JET_ERR_FEATURE_NOT_AVAILABLE
+        assert jcall(mut st, "JetSetSystemParameterA", [p_inst, 0u64, JET_PARAM_ENABLE_ADVANCED.to_u64(), 1u64, 0u64]) == 0i32
+        assert jcall(mut st, "JetSetResourceParam", [inst, JET_RESOPER_MAX_USE.to_u64(), JET_RESID_SCB.to_u64(), 64u64]) == 0i32
+        let p_res = halloc(mut h, 16u64) + 3u64
+        assert jcall(mut st, "JetGetResourceParam", [inst, JET_RESOPER_MAX_USE.to_u64(), JET_RESID_SCB.to_u64(), p_res]) == 0i32
+        assert (guest_rd_u64(p_res) ?? 0u64) == 64u64
+
+        assert jcall(mut st, "JetInit", [p_inst]) == 0i32
+        assert jcall(mut st, "JetSetResourceParam", [inst, JET_RESOPER_MAX_USE.to_u64(), JET_RESID_SCB.to_u64(), 32u64]) == JET_ERR_ALREADY_INITIALIZED
+
+        let p_sid = halloc(mut h, 16u64) + 1u64
+        assert jcall(mut st, "JetBeginSessionA", [inst, p_sid, 0u64, 0u64]) == 0i32
+        let sid = guest_rd_u64(p_sid) ?? 0u64
+        let p_sid2 = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetDupSession", [sid, p_sid2]) == 0i32
+        let sid2 = guest_rd_u64(p_sid2) ?? 0u64
+
+        // Scoped PIB current use == 2
+        assert jcall(mut st, "JetGetResourceParam", [inst, JET_RESOPER_CURRENT_USE.to_u64(), JET_RESID_PIB.to_u64(), p_res]) == 0i32
+        assert (guest_rd_u64(p_res) ?? 0u64) == 2u64
+
+        // Version (unaligned out)
+        let p_ver = halloc(mut h, 16u64) + 1u64
+        assert jcall(mut st, "JetGetVersion", [sid, p_ver]) == 0i32
+        assert (guest_rd_u32(p_ver) ?? 0u32) == 0x0500_0000u32
+
+        // Session context, info, idle, stop service instance, enable multi-instance
+        assert jcall(mut st, "JetSetSessionContext", [sid, 0xCAFE_BABEu64]) == 0i32
+        let p_sinfo = halloc(mut h, 24u64)
+        assert jcall(mut st, "JetGetSessionInfo", [sid, p_sinfo, 24u64, 0u64]) == 0i32
+        assert (guest_rd_u64(p_sinfo + 16u64) ?? 0u64) == 0xCAFE_BABEu64
+        assert jcall(mut st, "JetResetSessionContext", [sid]) == 0i32
+        assert jcall(mut st, "JetIdle", [sid, 0u64]) == 0i32
+        assert jcall(mut st, "JetStopServiceInstance", [inst]) == 0i32
+        let p_cparam = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetEnableMultiInstanceA", [0u64, 0u64, p_cparam]) == 0i32
+
+        assert jcall(mut st, "JetEndSession", [sid2, 0u64]) == 0i32
+        assert jcall(mut st, "JetTerm", [inst_w]) == 0i32
+        assert jcall(mut st, "JetTerm", [inst]) == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. CRUD, batch columns, long/multi-valued columns, metadata queries
+// ---------------------------------------------------------------------------
+
+test "crud batch columns long values multi values and metadata queries" {
+    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        let (inst, sid, dbid) = open_basic_env(mut st, mut h, "crud", "C:\\crud.edb")
+        let tname = hcstr(mut h, "Items")
+        let p_tid = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetCreateTable", [sid, dbid.to_u64(), tname, 1u64, 80u64, p_tid]) == 0i32
+        let tid = guest_rd_u64(p_tid) ?? 0u64
+
+        let cdef = halloc(mut h, 28u64)
+        let p_cid = halloc(mut h, 4u64)
+        // id: Long(4) + autoincrement
+        write_coldef_buf(cdef, 4u32, 0u16, 4u32, COLUMN_AUTOINCREMENT)
+        let cn_id = hcstr(mut h, "id")
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, cn_id, cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cid_id = guest_rd_u32(p_cid) ?? 0u32
+
+        // note: LongText(12), cp=1252
+        write_coldef_buf(cdef, 12u32, 1252u16, 1024u32, 0u32)
+        let cn_note = hcstr(mut h, "note")
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, cn_note, cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cid_note = guest_rd_u32(p_cid) ?? 0u32
+
+        // tag: Long(4) + tagged + multi
+        write_coldef_buf(cdef, 4u32, 0u16, 4u32, COLUMN_TAGGED | COLUMN_MULTI)
+        let cn_tag = hcstr(mut h, "tag")
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, cn_tag, cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cid_tag = guest_rd_u32(p_cid) ?? 0u32
+
+        // Insert with append, overwrite, multi-value + duplicate rejection
+        assert jcall(mut st, "JetPrepareUpdate", [sid, tid, JET_PREP_INSERT.to_u64()]) == 0i32
+        let s_hi = hcstr(mut h, "hello")
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_note.to_u64(), s_hi, 5u64, 0u64, 0u64]) == 0i32
+        let s_wo = hcstr(mut h, " world")
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_note.to_u64(), s_wo, 6u64, 1u64, 0u64]) == 0i32
+        let s_big = hcstr(mut h, "W")
+        let setinfo = halloc(mut h, 12u64)
+        let _ = guest_wr_u32(setinfo, 12u32)
+        let _ = guest_wr_u32(setinfo + 4u64, 6u32)
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_note.to_u64(), s_big, 1u64, 4u64, setinfo]) == 0i32
+
+        let v10 = hu32(mut h, 10u32)
+        let v20 = hu32(mut h, 20u32)
+        let _ = guest_wr_u32(setinfo + 4u64, 0u32)
+        let _ = guest_wr_u32(setinfo + 8u64, 0u32)
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_tag.to_u64(), v10, 4u64, 0x80u64, setinfo]) == 0i32
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_tag.to_u64(), v10, 4u64, 0x80u64, setinfo]) == JET_ERR_MULTI_VALUED_DUPLICATE
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_tag.to_u64(), v20, 4u64, 0x80u64, setinfo]) == 0i32
+
+        // Atomic JetSetColumns failure does not mutate staged row
+        let sc = halloc(mut h, 80u64)
+        let _ = guest_wr_u32(sc, cid_note)
+        let _ = guest_wr_u64(sc + 8u64, s_hi)
+        let _ = guest_wr_u32(sc + 16u64, 5u32)
+        let _ = guest_wr_u32(sc + 40u64, 9999u32)
+        let _ = guest_wr_u64(sc + 48u64, v10)
+        let _ = guest_wr_u32(sc + 56u64, 4u32)
+        assert jcall(mut st, "JetSetColumns", [sid, tid, sc, 2u64]) == JET_ERR_COLUMN_NOT_FOUND
+
+        assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == 0i32
+
+        // Move & retrieve (plus truncation & sequence==0 count)
+        assert jcall(mut st, "JetMove", [sid, tid, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        let out_buf = halloc(mut h, 32u64)
+        let p_act = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetRetrieveColumn", [sid, tid, cid_id.to_u64(), out_buf, 4u64, p_act, 0u64, 0u64]) == 0i32
+        assert (guest_rd_u32(out_buf) ?? 0u32) == 1u32
+        assert jcall(mut st, "JetRetrieveColumn", [sid, tid, cid_note.to_u64(), out_buf, 5u64, p_act, 0u64, 0u64]) == JET_WRN_BUFFER_TRUNCATED
+        assert (guest_rd_u32(p_act) ?? 0u32) == 11u32
+        assert jcall(mut st, "JetRetrieveColumn", [sid, tid, cid_note.to_u64(), out_buf, 32u64, p_act, 0u64, 0u64]) == 0i32
+        assert (guest_rd_u8(out_buf + 6u64) ?? 0u8) == 87u8
+
+        let rc_arr = halloc(mut h, 48u64)
+        let _ = guest_wr_u32(rc_arr, cid_tag)
+        let _ = guest_wr_u32(rc_arr + 24u64, 0u32)
+        let _ = guest_wr_u32(rc_arr + 32u64, 0u32)
+        assert jcall(mut st, "JetRetrieveColumns", [sid, tid, rc_arr, 1u64]) == 0i32
+        assert (guest_rd_u32(rc_arr + 32u64) ?? 0u32) == 2u32
+
+        // Metadata queries (unaligned output + integer columnid + buffer-too-small)
+        let small = halloc(mut h, 8u64)
+        let _ = guest_wr_u8(small, 0xAAu8)
+        assert jcall(mut st, "JetGetDatabaseInfoA", [sid, dbid.to_u64(), small, 2u64, 0u64]) == JET_ERR_BUFFER_TOO_SMALL
+        assert (guest_rd_u8(small) ?? 0u8) == 0xAAu8
+        let cinfo = halloc(mut h, 64u64) + 1u64
+        assert jcall(mut st, "JetGetTableColumnInfoA", [sid, tid, hu32(mut h, cid_note), cinfo, 28u64, 6u64]) == 0i32
+        assert (guest_rd_u32(cinfo + 8u64) ?? 0u32) == 12u32
+        assert jcall(mut st, "JetGetColumnInfoA", [sid, dbid.to_u64(), tname, cn_id, cinfo, 28u64, 0u64]) == 0i32
+        assert (guest_rd_u32(cinfo + 4u64) ?? 0u32) == cid_id
+        let p_ti = halloc(mut h, 40u64)
+        assert jcall(mut st, "JetGetTableInfoA", [sid, tid, p_ti, 40u64, 0u64]) == 0i32
+
+        // Dup cursor & count
+        let p_dup = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetDupCursor", [sid, tid, p_dup, 0u64]) == 0i32
+        let dup = guest_rd_u64(p_dup) ?? 0u64
+        let p_cnt = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetIndexRecordCount", [sid, dup, p_cnt, 0u64]) == 0i32
+        assert (guest_rd_u32(p_cnt) ?? 0u32) == 1u32
+        assert jcall(mut st, "JetCloseTable", [sid, dup]) == 0i32
+
+        // Delete & verify empty
+        assert jcall(mut st, "JetDelete", [sid, tid]) == 0i32
+        assert jcall(mut st, "JetMove", [sid, tid, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == JET_ERR_NO_CURRENT_RECORD
+
+        // Read-only table open rejects insert
+        let p_ro = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetOpenTableA", [sid, dbid.to_u64(), tname, 0u64, 0u64, 4u64, p_ro]) == 0i32
+        let ro = guest_rd_u64(p_ro) ?? 0u64
+        assert jcall(mut st, "JetPrepareUpdate", [sid, ro, JET_PREP_INSERT.to_u64()]) == JET_ERR_PERMISSION_DENIED
+        assert jcall(mut st, "JetCloseTable", [sid, ro]) == 0i32
+        assert jcall(mut st, "JetTerm", [inst]) == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Indexes, navigation, ranges, bookmarks, positions, preread
+// ---------------------------------------------------------------------------
+
+test "indexes navigation seek range bookmarks and positions" {
+    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        let (inst, sid, dbid) = open_basic_env(mut st, mut h, "nav", "C:\\nav.edb")
+        let tname = hcstr(mut h, "T")
+        let p_tid = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetCreateTable", [sid, dbid.to_u64(), tname, 1u64, 80u64, p_tid]) == 0i32
+        let tid = guest_rd_u64(p_tid) ?? 0u64
+
+        let cdef = halloc(mut h, 28u64)
+        let p_cid = halloc(mut h, 4u64)
+        write_coldef_buf(cdef, 4u32, 0u16, 4u32, 0u32)
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, hcstr(mut h, "k"), cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cid_k = guest_rd_u32(p_cid) ?? 0u32
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, hcstr(mut h, "s"), cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cid_s = guest_rd_u32(p_cid) ?? 0u32
+
+        let pk_key = hbytes(mut h, [43u8, 107u8, 0u8, 0u8])
+        assert jcall(mut st, "JetCreateIndex", [sid, tid, hcstr(mut h, "pk"), (IDX_PRIMARY | IDX_UNIQUE).to_u64(), pk_key, 4u64, 80u64]) == 0i32
+        let sk_key = hbytes(mut h, [45u8, 115u8, 0u8, 0u8])
+        assert jcall(mut st, "JetCreateIndex", [sid, tid, hcstr(mut h, "by_s_desc"), 0u64, sk_key, 4u64, 80u64]) == 0i32
+
+        let ks: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+        let ss: [u32; 4] = [10u32, 30u32, 20u32, 20u32]
+        for i in 0u64..4u64 {
+            assert jcall(mut st, "JetPrepareUpdate", [sid, tid, 0u64]) == 0i32
+            assert jcall(mut st, "JetSetColumn", [sid, tid, cid_k.to_u64(), hu32(mut h, ks[i]), 4u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetSetColumn", [sid, tid, cid_s.to_u64(), hu32(mut h, ss[i]), 4u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == 0i32
+        }
+
+        // Duplicate primary key rejected
+        assert jcall(mut st, "JetPrepareUpdate", [sid, tid, 0u64]) == 0i32
+        assert jcall(mut st, "JetSetColumn", [sid, tid, cid_k.to_u64(), hu32(mut h, 2u32), 4u64, 0u64, 0u64]) == 0i32
+        assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == JET_ERR_KEY_DUPLICATE
+        assert jcall(mut st, "JetPrepareUpdate", [sid, tid, JET_PREP_CANCEL.to_u64()]) == 0i32
+
+        // Switch to descending secondary index
+        assert jcall(mut st, "JetSetCurrentIndex", [sid, tid, hcstr(mut h, "by_s_desc")]) == 0i32
+        assert jcall(mut st, "JetMove", [sid, tid, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        let out_v = halloc(mut h, 4u64)
+        let p_act = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetRetrieveColumn", [sid, tid, cid_s.to_u64(), out_v, 4u64, p_act, 0u64, 0u64]) == 0i32
+        assert (guest_rd_u32(out_v) ?? 0u32) == 30u32
+
+        // Seek EQ 20 + range + secondary bookmark round-trip
+        assert jcall(mut st, "JetMakeKey", [sid, tid, hu32(mut h, 20u32), 4u64, 1u64]) == 0i32
+        assert jcall(mut st, "JetSeek", [sid, tid, 1u64]) == 0i32
+        assert jcall(mut st, "JetMakeKey", [sid, tid, hu32(mut h, 20u32), 4u64, 1u64]) == 0i32
+        assert jcall(mut st, "JetSetIndexRange", [sid, tid, 1u64 | 2u64]) == 0i32
+        let p_cnt = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetIndexRecordCount", [sid, tid, p_cnt, 0u64]) == 0i32
+        assert (guest_rd_u32(p_cnt) ?? 0u32) == 2u32
+
+        let sec_k = halloc(mut h, 32u64)
+        let pri_bm = halloc(mut h, 32u64)
+        let p_sk = halloc(mut h, 4u64)
+        let p_pb = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetGetSecondaryIndexBookmark", [sid, tid, sec_k, 32u64, p_sk, pri_bm, 32u64, p_pb, 0u64]) == 0i32
+        assert jcall(mut st, "JetSetIndexRange", [sid, tid, 8u64]) == 0i32
+        assert jcall(mut st, "JetMove", [sid, tid, JET_MOVE_LAST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        let sk_len = (guest_rd_u32(p_sk) ?? 0u32).to_u64()
+        let pb_len = (guest_rd_u32(p_pb) ?? 0u32).to_u64()
+        assert jcall(mut st, "JetGotoSecondaryIndexBookmark", [sid, tid, sec_k, sk_len, pri_bm, pb_len, 0u64]) == 0i32
+
+        // RetrieveKey, GetBookmark, GotoBookmark, Get/GotoRecordPosition, Sequential, PrereadKeys
+        let kbuf = halloc(mut h, 32u64)
+        assert jcall(mut st, "JetRetrieveKey", [sid, tid, kbuf, 32u64, p_act, 0u64]) == 0i32
+        let bbuf = halloc(mut h, 32u64)
+        assert jcall(mut st, "JetGetBookmark", [sid, tid, bbuf, 32u64, p_act]) == 0i32
+        assert jcall(mut st, "JetGotoBookmark", [sid, tid, bbuf, (guest_rd_u32(p_act) ?? 0u32).to_u64()]) == 0i32
+        let rpos = halloc(mut h, 16u64)
+        let _ = guest_wr_u32(rpos, 16u32)
+        assert jcall(mut st, "JetGetRecordPosition", [sid, tid, rpos, 16u64]) == 0i32
+        assert (guest_rd_u32(rpos + 12u64) ?? 0u32) == 4u32
+        assert jcall(mut st, "JetGotoPosition", [sid, tid, rpos]) == 0i32
+        assert jcall(mut st, "JetSetTableSequential", [sid, tid, 0u64]) == 0i32
+        assert jcall(mut st, "JetResetTableSequential", [sid, tid, 0u64]) == 0i32
+        let rgpv = halloc(mut h, 8u64)
+        let _ = guest_wr_u64(rgpv, kbuf)
+        let rgcb = hu32(mut h, guest_rd_u32(p_act) ?? 0u32)
+        let p_pr = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetPrereadKeys", [sid, tid, rgpv, rgcb, 1u64, p_pr, 1u64]) == 0i32
+
+        assert jcall(mut st, "JetGetCurrentIndexA", [sid, tid, kbuf, 32u64]) == 0i32
+        assert jcall(mut st, "JetSetCurrentIndex", [sid, tid, 0u64]) == 0i32
+        assert jcall(mut st, "JetDeleteIndexA", [sid, tid, hcstr(mut h, "by_s_desc")]) == 0i32
+        assert jcall(mut st, "JetTerm", [inst]) == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Schema DDL, combined create, temp tables, intersect, ConvertDDL
+// ---------------------------------------------------------------------------
+
+test "schema ddl combined create temporary tables intersect and convert ddl" {
+    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        let (inst, sid, dbid) = open_basic_env(mut st, mut h, "ddl", "C:\\ddl.edb")
+
+        // Combined create: JET_TABLECREATE_A (80B) with 1 columncreate (56B)
+        let cc = halloc(mut h, 56u64)
+        let _ = guest_wr_u32(cc, 56u32)
+        let _ = guest_wr_u64(cc + 8u64, hcstr(mut h, "num"))
+        let _ = guest_wr_u32(cc + 16u64, 3u32)
+        let _ = guest_wr_u32(cc + 20u64, 2u32)
+        let tc = halloc(mut h, 80u64)
+        let _ = guest_wr_u32(tc, 80u32)
+        let _ = guest_wr_u64(tc + 8u64, hcstr(mut h, "Comb"))
+        let _ = guest_wr_u32(tc + 28u64, 80u32)
+        let _ = guest_wr_u64(tc + 32u64, cc)
+        let _ = guest_wr_u32(tc + 40u64, 1u32)
+        assert jcall(mut st, "JetCreateTableColumnIndexA", [sid, dbid.to_u64(), tc]) == 0i32
+        let ctid = guest_rd_u64(tc + 64u64) ?? 0u64
+        assert ctid != 0u64
+        assert jcall(mut st, "JetCloseTable", [sid, ctid]) == 0i32
+
+        // JetConvertDDLA: widen Short(3) -> Long(4), reject shrink Long(4) -> Short(3)
+        let op2 = halloc(mut h, 24u64)
+        let _ = guest_wr_u64(op2, hcstr(mut h, "Comb"))
+        let _ = guest_wr_u64(op2 + 8u64, hcstr(mut h, "num"))
+        let _ = guest_wr_u32(op2 + 16u64, 4u32)
+        assert jcall(mut st, "JetConvertDDLA", [sid, dbid.to_u64(), 2u64, op2, 24u64]) == 0i32
+        let _ = guest_wr_u32(op2 + 16u64, 3u32)
+        assert jcall(mut st, "JetConvertDDLA", [sid, dbid.to_u64(), 2u64, op2, 24u64]) < 0i32
+
+        // Rename table & column, default value, GetObjectInfo, delete column
+        assert jcall(mut st, "JetRenameTableA", [sid, dbid.to_u64(), hcstr(mut h, "Comb"), hcstr(mut h, "Comb2")]) == 0i32
+        assert jcall(mut st, "JetRenameColumnA", [sid, 0u64, 0u64, 0u64, 0u64]) == JET_ERR_INVALID_PARAMETER
+        let p_tid = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetOpenTableA", [sid, dbid.to_u64(), hcstr(mut h, "Comb2"), 0u64, 0u64, 0u64, p_tid]) == 0i32
+        let tid = guest_rd_u64(p_tid) ?? 0u64
+        assert jcall(mut st, "JetRenameColumnA", [sid, tid, hcstr(mut h, "num"), hcstr(mut h, "val"), 0u64]) == 0i32
+        assert jcall(mut st, "JetSetColumnDefaultValueA", [sid, dbid.to_u64(), hcstr(mut h, "Comb2"), hcstr(mut h, "val"), hu32(mut h, 77u32), 4u64, 0u64]) == 0i32
+        let objinfo = halloc(mut h, 64u64)
+        assert jcall(mut st, "JetGetObjectInfoA", [sid, dbid.to_u64(), 1u64, 0u64, hcstr(mut h, "Comb2"), objinfo, 40u64, 0u64]) == 0i32
+        assert jcall(mut st, "JetDeleteColumnA", [sid, tid, hcstr(mut h, "val")]) == 0i32
+
+        // JetOpenTemporaryTable (64B struct)
+        let tcols = halloc(mut h, 28u64)
+        write_coldef_buf(tcols, 4u32, 0u16, 4u32, COLUMN_FIXED)
+        let tcids = halloc(mut h, 4u64)
+        let ot = halloc(mut h, 64u64)
+        let _ = guest_wr_u32(ot, 64u32)
+        let _ = guest_wr_u64(ot + 8u64, tcols)
+        let _ = guest_wr_u32(ot + 16u64, 1u32)
+        let _ = guest_wr_u64(ot + 40u64, tcids)
+        assert jcall(mut st, "JetOpenTemporaryTable", [sid, ot]) == 0i32
+        let tmp_tid = guest_rd_u64(ot + 56u64) ?? 0u64
+        assert tmp_tid != 0u64
+        assert jcall(mut st, "JetCloseTable", [sid, tmp_tid]) == 0i32
+
+        // Intersect two secondary index ranges on same table
+        let cdef = halloc(mut h, 28u64)
+        let p_cid = halloc(mut h, 4u64)
+        write_coldef_buf(cdef, 4u32, 0u16, 4u32, 0u32)
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, hcstr(mut h, "a"), cdef, 0u64, 0u64, p_cid]) == 0i32
+        let ca = guest_rd_u32(p_cid) ?? 0u32
+        assert jcall(mut st, "JetAddColumnA", [sid, tid, hcstr(mut h, "b"), cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cb = guest_rd_u32(p_cid) ?? 0u32
+        assert jcall(mut st, "JetCreateIndex", [sid, tid, hcstr(mut h, "ia"), 0u64, hbytes(mut h, [43u8, 97u8, 0u8, 0u8]), 4u64, 80u64]) == 0i32
+        assert jcall(mut st, "JetCreateIndex", [sid, tid, hcstr(mut h, "ib"), 0u64, hbytes(mut h, [43u8, 98u8, 0u8, 0u8]), 4u64, 80u64]) == 0i32
+        // OP_DDL_CHANGE_INDEX_DENSITY (6)
+        let op6 = halloc(mut h, 24u64)
+        let _ = guest_wr_u64(op6, hcstr(mut h, "Comb2"))
+        let _ = guest_wr_u64(op6 + 8u64, hcstr(mut h, "ia"))
+        let _ = guest_wr_u32(op6 + 16u64, 70u32)
+        assert jcall(mut st, "JetConvertDDLA", [sid, dbid.to_u64(), 6u64, op6, 24u64]) == 0i32
+
+        let avs: [u32; 2] = [1u32, 1u32]
+        let bvs: [u32; 2] = [2u32, 3u32]
+        for i in 0u64..2u64 {
+            assert jcall(mut st, "JetPrepareUpdate", [sid, tid, 0u64]) == 0i32
+            assert jcall(mut st, "JetSetColumn", [sid, tid, ca.to_u64(), hu32(mut h, avs[i]), 4u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetSetColumn", [sid, tid, cb.to_u64(), hu32(mut h, bvs[i]), 4u64, 0u64, 0u64]) == 0i32
+            assert jcall(mut st, "JetUpdate", [sid, tid, 0u64, 0u64, 0u64]) == 0i32
+        }
+        let p_c2 = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetDupCursor", [sid, tid, p_c2, 0u64]) == 0i32
+        let c2 = guest_rd_u64(p_c2) ?? 0u64
+        assert jcall(mut st, "JetSetCurrentIndex", [sid, tid, hcstr(mut h, "ia")]) == 0i32
+        assert jcall(mut st, "JetMove", [sid, tid, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        assert jcall(mut st, "JetMakeKey", [sid, tid, hu32(mut h, 1u32), 4u64, 1u64]) == 0i32
+        assert jcall(mut st, "JetSetIndexRange", [sid, tid, 3u64]) == 0i32
+        assert jcall(mut st, "JetSetCurrentIndex", [sid, c2, hcstr(mut h, "ib")]) == 0i32
+        assert jcall(mut st, "JetMakeKey", [sid, c2, hu32(mut h, 3u32), 4u64, 1u64]) == 0i32
+        assert jcall(mut st, "JetSeek", [sid, c2, 1u64]) == 0i32
+        assert jcall(mut st, "JetMakeKey", [sid, c2, hu32(mut h, 3u32), 4u64, 1u64]) == 0i32
+        assert jcall(mut st, "JetSetIndexRange", [sid, c2, 3u64]) == 0i32
+
+        let rng = halloc(mut h, 48u64)
+        let _ = guest_wr_u32(rng, 24u32)
+        let _ = guest_wr_u64(rng + 8u64, tid)
+        let _ = guest_wr_u32(rng + 16u64, 1u32)
+        let _ = guest_wr_u32(rng + 24u64, 24u32)
+        let _ = guest_wr_u64(rng + 32u64, c2)
+        let _ = guest_wr_u32(rng + 40u64, 1u32)
+        let rlist = halloc(mut h, 24u64)
+        let _ = guest_wr_u32(rlist, 24u32)
+        assert jcall(mut st, "JetIntersectIndexes", [sid, rng, 2u64, rlist, 0u64]) == 0i32
+        assert (guest_rd_u32(rlist + 16u64) ?? 0u32) == 1u32
+        assert jcall(mut st, "JetTerm", [inst]) == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Transactions, savepoints, write conflict, autoinc, locks, escrow
+// ---------------------------------------------------------------------------
+
+test "transactions savepoints conflict isolation autoinc lock and escrow" {
+    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        let (inst, s1, db1) = open_basic_env(mut st, mut h, "tx", "C:\\tx.edb")
+        let p_t1 = halloc(mut h, 8u64)
+        let tn = hcstr(mut h, "Acc")
+        assert jcall(mut st, "JetCreateTable", [s1, db1.to_u64(), tn, 1u64, 80u64, p_t1]) == 0i32
+        let t1 = guest_rd_u64(p_t1) ?? 0u64
+
+        let cdef = halloc(mut h, 28u64)
+        let p_cid = halloc(mut h, 4u64)
+        write_coldef_buf(cdef, 4u32, 0u16, 4u32, COLUMN_AUTOINCREMENT)
+        assert jcall(mut st, "JetAddColumnA", [s1, t1, hcstr(mut h, "id"), cdef, 0u64, 0u64, p_cid]) == 0i32
+        let cid_id = guest_rd_u32(p_cid) ?? 0u32
+        write_coldef_buf(cdef, 4u32, 0u16, 4u32, COLUMN_FIXED | COLUMN_ESCROW | COLUMN_DELETE_ON_ZERO)
+        assert jcall(mut st, "JetAddColumnA", [s1, t1, hcstr(mut h, "refc"), cdef, hu32(mut h, 1u32), 4u64, p_cid]) == 0i32
+        let cid_ref = guest_rd_u32(p_cid) ?? 0u32
+
+        // Rolled-back insert still advances autoinc
+        assert jcall(mut st, "JetBeginTransaction", [s1]) == 0i32
+        assert jcall(mut st, "JetPrepareUpdate", [s1, t1, 0u64]) == 0i32
+        assert jcall(mut st, "JetUpdate", [s1, t1, 0u64, 0u64, 0u64]) == 0i32
+        assert jcall(mut st, "JetRollback", [s1, 0u64]) == 0i32
+
+        // Second insert commits with id == 2
+        assert jcall(mut st, "JetPrepareUpdate", [s1, t1, 0u64]) == 0i32
+        assert jcall(mut st, "JetUpdate", [s1, t1, 0u64, 0u64, 0u64]) == 0i32
+        assert jcall(mut st, "JetMove", [s1, t1, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        let out_id = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetRetrieveColumn", [s1, t1, cid_id.to_u64(), out_id, 4u64, halloc(mut h, 4u64), 0u64, 0u64]) == 0i32
+        assert (guest_rd_u32(out_id) ?? 0u32) == 2u32
+
+        // Two-session write conflict + read-only tx
+        let p_s2 = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetBeginSessionA", [inst, p_s2, 0u64, 0u64]) == 0i32
+        let s2 = guest_rd_u64(p_s2) ?? 0u64
+        let p_db2 = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetOpenDatabaseA", [s2, hcstr(mut h, "C:\\tx.edb"), 0u64, p_db2, 0u64]) == 0i32
+        let db2 = guest_rd_u32(p_db2) ?? 0u32
+        let p_t2 = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetOpenTableA", [s2, db2.to_u64(), tn, 0u64, 0u64, 0u64, p_t2]) == 0i32
+        let t2 = guest_rd_u64(p_t2) ?? 0u64
+
+        assert jcall(mut st, "JetBeginTransaction", [s1]) == 0i32
+        assert jcall(mut st, "JetBeginTransaction", [s2]) == 0i32
+        assert jcall(mut st, "JetPrepareUpdate", [s1, t1, 0u64]) == 0i32
+        assert jcall(mut st, "JetUpdate", [s1, t1, 0u64, 0u64, 0u64]) == 0i32
+        assert jcall(mut st, "JetCommitTransaction", [s1, 0u64]) == 0i32
+        assert jcall(mut st, "JetPrepareUpdate", [s2, t2, 0u64]) == JET_ERR_WRITE_CONFLICT
+        assert jcall(mut st, "JetRollback", [s2, 1u64]) == 0i32
+
+        assert jcall(mut st, "JetBeginTransaction2", [s2, 1u64]) == 0i32
+        assert jcall(mut st, "JetPrepareUpdate", [s2, t2, 0u64]) == JET_ERR_TRANS_READ_ONLY
+        assert jcall(mut st, "JetRollback", [s2, 0u64]) == 0i32
+
+        // Lock & escrow update (9 args; decrement 1 -> 0 deletes row)
+        assert jcall(mut st, "JetBeginTransaction", [s1]) == 0i32
+        assert jcall(mut st, "JetMove", [s1, t1, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        assert jcall(mut st, "JetGetLock", [s1, t1, 1u64]) == 0i32
+        let delta = hu32(mut h, (-1i32).cast_unsigned())
+        let prev = halloc(mut h, 4u64)
+        let pact = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetEscrowUpdate", [s1, t1, cid_ref.to_u64(), delta, 4u64, prev, 4u64, pact, 0u64]) == 0i32
+        assert (guest_rd_u32(prev) ?? 0u32) == 1u32
+        assert jcall(mut st, "JetCommitTransaction", [s1, 0u64]) == 0i32
+        let p_cnt = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetMove", [s1, t1, JET_MOVE_FIRST.cast_unsigned().to_u64(), 0u64]) == 0i32
+        assert jcall(mut st, "JetIndexRecordCount", [s1, t1, p_cnt, 0u64]) == 0i32
+        assert (guest_rd_u32(p_cnt) ?? 0u32) == 1u32
+
+        assert jcall(mut st, "JetTerm", [inst]) == 0i32
+        assert st.catalog_pool_len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Database sizing, info, JetGetInstanceInfo, and JetFreeBuffer
+// ---------------------------------------------------------------------------
+
+test "database sizing file info instance info and free buffer" {
+    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        defer st.destroy()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+
+        let (inst, sid, dbid) = open_basic_env(mut st, mut h, "sz", "C:\\sz.edb")
+        assert jcall(mut st, "JetSetMaxDatabaseSize", [sid, dbid.to_u64(), 1024u64, 0u64]) == 0i32
+        let p_max = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetGetMaxDatabaseSize", [sid, dbid.to_u64(), p_max, 0u64]) == 0i32
+        assert (guest_rd_u32(p_max) ?? 0u32) == 1024u32
+        let p_act = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetGrowDatabase", [sid, dbid.to_u64(), 512u64, p_act]) == 0i32
+        assert (guest_rd_u32(p_act) ?? 0u32) >= 512u32
+        let p_pg = halloc(mut h, 4u64)
+        assert jcall(mut st, "JetGetDatabaseFileInfoA", [hcstr(mut h, "C:\\sz.edb"), p_pg, 4u64, 17u64]) == 0i32
+        assert (guest_rd_u32(p_pg) ?? 0u32) == 4096u32
+
+        let p_n = halloc(mut h, 4u64)
+        let p_arr = halloc(mut h, 8u64)
+        assert jcall(mut st, "JetGetInstanceInfo", [p_n, p_arr]) == 0i32
+        assert (guest_rd_u32(p_n) ?? 0u32) == 1u32
+        let buf = guest_rd_u64(p_arr) ?? 0u64
+        assert buf != 0u64
+        assert st.owned_buffer_count() == 1u64
+        assert jcall(mut st, "JetFreeBuffer", [buf]) == 0i32
+        assert st.owned_buffer_count() == 0u64
+        assert jcall(mut st, "JetFreeBuffer", [buf]) == JET_ERR_INVALID_PARAMETER
+        assert jcall(mut st, "JetFreeBuffer", [0x1234_5678u64]) == JET_ERR_INVALID_PARAMETER
+
+        assert jcall(mut st, "JetTerm", [inst]) == 0i32
+    }
+}

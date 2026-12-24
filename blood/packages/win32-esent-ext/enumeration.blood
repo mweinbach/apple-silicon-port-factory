@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/enumeration.rs (clean-room
+// implementation following Microsoft ESE fldenum.cxx and jethdr.w, MIT).
+
+/// Column enumeration (`JetEnumerateColumns`, `JetRetrieveTaggedColumnList`)
+/// and record size calculation (`JetGetRecordSize`, `JetGetRecordSize2`).
+namespace win32_esent_ext
+
+priv const ENUM_COPY: u32 = 1u32
+priv const ENUM_IGNORE_DEFAULT: u32 = 0x20u32
+priv const ENUM_PRESENCE: u32 = 0x20000u32
+priv const ENUM_TAGGED: u32 = 0x40000u32
+priv const ENUM_COMPRESS: u32 = 0x80000u32
+priv const ENUM_IGNORE_USER_DEFAULT: u32 = 0x100000u32
+priv const ENUM_IN_RECORD_ONLY: u32 = 0x200000u32
+priv const ENUM_MAX_SLOTS: u64 = 1u64 << 20u64
+
+priv struct EnumPlan {
+    column: u32
+    status: i32
+    tags: Vec<u32>
+    all: bool
+}
+
+priv struct EnumSnapshot {
+    row: JetRow
+    plans: Vec<EnumPlan>
+}
+
+priv fn col_is_tagged(def: JetColumnDef) -> bool {
+    (def.grbit & COLUMN_TAGGED) != 0u32 || col_is_long(def.coltyp)
+}
+
+priv fn write_enum_elem(addr: u64, id: u32, status: i32, count: u32, data: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(addr, id)
+    let _ = guest_wr_u32(addr + 4u64, status.cast_unsigned())
+    let _ = guest_wr_u32(addr + 8u64, count)
+    let _ = guest_wr_u32(addr + 12u64, 0u32)
+    let _ = guest_wr_u64(addr + 16u64, data)
+}
+
+priv fn enum_snapshot(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    count: u32,
+    requests_va: u64,
+    flags: u32,
+) -> Result<EnumSnapshot, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let allowed = ENUM_COPY
+        | ENUM_IGNORE_DEFAULT
+        | ENUM_PRESENCE
+        | ENUM_TAGGED
+        | ENUM_COMPRESS
+        | ENUM_IGNORE_USER_DEFAULT
+        | ENUM_IN_RECORD_ONLY
+    if (flags & bitnot_u32(allowed)) != 0u32 || ((flags & ENUM_TAGGED) != 0u32 && count > 0u32) {
+        return .Err(JET_ERR_INVALID_GRBIT)
+    }
+    if !valid_array(requests_va, 16u64, count.to_u64(), false) {
+        return .Err(JET_ERR_INVALID_PARAMETER)
+    }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let copy_flag = (flags & ENUM_COPY) != 0u32
+    let src_row_opt: Option<JetRow> = if st.cursors.get_view(tid) is .Some(c) {
+        if copy_flag {
+            if c.pending_update is .Some(pu) {
+                .Some(clone_row(pu.row))
+            } else if c.pos is .Some(pid) {
+                if taken.table.records.get_view(pid) is .Some(r) { .Some(clone_row(r)) } else { .None }
+            } else { .None }
+        } else if c.pos is .Some(pid) {
+            if taken.table.records.get_view(pid) is .Some(r) { .Some(clone_row(r)) } else { .None }
+        } else { .None }
+    } else { .None }
+    let .Some(src_row) = src_row_opt else {
+        put_table(mut st, move taken)
+        return .Err(JET_ERR_NO_CURRENT_RECORD)
+    }
+    let n = if count == 0u32 { taken.table.columns.len() } else { count.to_u64() }
+    let slots = n
+    if slots > ENUM_MAX_SLOTS {
+        put_table(mut st, move taken)
+        return .Err(JET_ERR_OUT_OF_MEMORY)
+    }
+    let plans: Vec<EnumPlan> = []
+    let values = JetRow.new()
+    let err_out: Option<i32> = .None
+    for i in 0u64..n {
+        let (req_col, req_cnt, req_tags) = if count == 0u32 {
+            let col = taken.table.columns[i]
+            if (flags & ENUM_TAGGED) != 0u32 && !col_is_tagged(col.def) { continue }
+            if !src_row.cols.contains(col.def.columnid)
+                && (col_is_tagged(col.def) || (flags & ENUM_IGNORE_DEFAULT) != 0u32)
+            {
+                continue
+            }
+            (col.def.columnid, 0u32, 0u64)
+        } else {
+            let p = requests_va + (i * 16u64)
+            (guest_rd_u32(p) ?? 0u32, guest_rd_u32(p + 4u64) ?? 0u32, guest_rd_u64(p + 8u64) ?? 0u64)
+        }
+        let all = req_cnt == 0u32
+        let status = 0i32
+        let tags: Vec<u32> = []
+        if req_col == 0u32 {
+            status = JET_WRN_COLUMN_SKIPPED
+        } else if taken.table.column_idx(req_col).is_err() {
+            status = if req_col == std.u32.MAX { JET_ERR_BAD_COLUMN_ID } else { JET_ERR_COLUMN_NOT_FOUND }
+        } else {
+            let vlen = if src_row.cols.get_view(req_col) is .Some(vl) { vl.items.len() } else { 0u64 }
+            let tn = if all { vlen } else { req_cnt.to_u64() }
+            slots += tn
+            if slots > ENUM_MAX_SLOTS {
+                err_out = .Some(JET_ERR_OUT_OF_MEMORY)
+                break
+            }
+            if !all && !valid_array(req_tags, 4u64, tn, false) {
+                err_out = .Some(JET_ERR_INVALID_PARAMETER)
+                break
+            }
+            if all && tn == 0u64 {
+                status = JET_WRN_COLUMN_NULL
+            } else if all && (flags & ENUM_PRESENCE) != 0u32 {
+                status = JET_WRN_COLUMN_PRESENT
+            } else {
+                if !values.cols.contains(req_col) {
+                    if src_row.cols.get_view(req_col) is .Some(vl) {
+                        values.cols.insert(req_col, clone_value_list(vl))
+                    }
+                }
+                if all {
+                    for ti in 0u64..tn { tags.push((ti + 1u64).to_u32()) }
+                } else {
+                    for ti in 0u64..tn {
+                        tags.push(guest_rd_u32(req_tags + (ti * 4u64)) ?? 0u32)
+                    }
+                }
+            }
+        }
+        plans.push(EnumPlan { column: req_col, status, tags: move tags, all })
+    }
+    put_table(mut st, move taken)
+    if err_out is .Some(e) { return .Err(e) }
+    .Ok(EnumSnapshot { row: move values, plans: move plans })
+}
+
+priv struct GuestArena {
+    callback: u64
+    context: u64
+    allocations: Vec<u64>
+    seen: Set<u64>
+}
+
+priv fn GuestArena.alloc(mut a: GuestArena, len: u64) -> Result<u64, i32> needs { EsentExtHost } {
+    if len == 0u64 { return .Ok(0u64) }
+    if len > std.u32.MAX.to_u64() { return .Err(JET_ERR_OUT_OF_MEMORY) }
+    let p = EsentExtHost.call_guest8(a.callback, a.context, 0u64, len, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    if p == 0u64 || !a.seen.insert(p) { return .Err(JET_ERR_OUT_OF_MEMORY) }
+    a.allocations.push(p)
+    if !valid_bytes(p, len, true) { return .Err(JET_ERR_INVALID_PARAMETER) }
+    .Ok(p)
+}
+
+priv fn GuestArena.rollback(mut a: GuestArena) needs { EsentExtHost } {
+    let n = a.allocations.len()
+    for i in 0u64..n {
+        let p = a.allocations[n - 1u64 - i]
+        let _ = EsentExtHost.call_guest8(a.callback, a.context, p, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    a.allocations.clear()
+}
+
+pub fn api_jet_enumerate_columns(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    count: u32,
+    requests_va: u64,
+    actual_va: u64,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    _cb_data_most: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(actual_va, 4u64, 1u64, true) || !valid_array(out_va, 8u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u32(actual_va, 0u32)
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !valid_callback(callback) { return JET_ERR_INVALID_PARAMETER }
+    let snap = match enum_snapshot(mut st, sid, tid, count, requests_va, flags) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let arena = GuestArena { callback, context, allocations: [], seen: Set.new() }
+    let out_arr = match arena.alloc(snap.plans.len() * 24u64) {
+        .Ok(p) => p
+        .Err(e) => { arena.rollback(); return e }
+    }
+    let result = JET_ERR_SUCCESS
+    for i in 0u64..snap.plans.len() {
+        let plan = snap.plans[i]
+        let col_status = plan.status
+        let col_count = 0u32
+        let col_data = 0u64
+        if plan.status < 0i32 && result == 0i32 { result = plan.status }
+        if plan.status == 0i32 {
+            let vlen = if snap.row.cols.get_view(plan.column) is .Some(vl) { vl.items.len() } else { 0u64 }
+            if (flags & ENUM_COMPRESS) != 0u32 && plan.all && plan.tags.len() == 1u64 {
+                if vlen == 0u64 {
+                    arena.rollback()
+                    return JET_ERR_COLUMN_NOT_FOUND
+                }
+                col_status = JET_WRN_COLUMN_SINGLE_VALUE
+                let bytes = if snap.row.cols.get_view(plan.column) is .Some(vl) {
+                    clone_u8_vec(vl.items[0u64].view_of())
+                } else { [] }
+                col_count = bytes.len().to_u32()
+                let p = match arena.alloc(bytes.len()) {
+                    .Ok(v) => v
+                    .Err(e) => { arena.rollback(); return e }
+                }
+                if bytes.len() > 0u64 { let _ = guest_write_bytes(p, bytes.view_of()) }
+                col_data = p
+            } else {
+                col_count = plan.tags.len().to_u32()
+                let list_va = match arena.alloc(plan.tags.len() * 24u64) {
+                    .Ok(v) => v
+                    .Err(e) => { arena.rollback(); return e }
+                }
+                col_data = list_va
+                for j in 0u64..plan.tags.len() {
+                    let tag_seq = plan.tags[j]
+                    let vstatus = 0i32
+                    let vcount = 0u32
+                    let vdata = 0u64
+                    if tag_seq == 0u32 {
+                        vstatus = JET_WRN_COLUMN_SKIPPED
+                    } else if (tag_seq - 1u32).to_u64() < vlen {
+                        if (flags & ENUM_PRESENCE) != 0u32 {
+                            vstatus = JET_WRN_COLUMN_PRESENT
+                        } else {
+                            let bytes = if snap.row.cols.get_view(plan.column) is .Some(vl) {
+                                clone_u8_vec(vl.items[(tag_seq - 1u32).to_u64()].view_of())
+                            } else { [] }
+                            vcount = bytes.len().to_u32()
+                            let p = match arena.alloc(bytes.len()) {
+                                .Ok(v) => v
+                                .Err(e) => { arena.rollback(); return e }
+                            }
+                            if bytes.len() > 0u64 { let _ = guest_write_bytes(p, bytes.view_of()) }
+                            vdata = p
+                        }
+                    } else {
+                        vstatus = JET_WRN_COLUMN_NULL
+                    }
+                    write_enum_elem(list_va + (j * 24u64), tag_seq, vstatus, vcount, vdata)
+                }
+            }
+        }
+        write_enum_elem(out_arr + (i * 24u64), plan.column, col_status, col_count, col_data)
+    }
+    if !valid_array(actual_va, 4u64, 1u64, true) || !valid_array(out_va, 8u64, 1u64, true) {
+        arena.rollback()
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(out_va, out_arr)
+    let _ = guest_wr_u32(actual_va, snap.plans.len().to_u32())
+    arena.allocations.clear()
+    result
+}
+
+pub fn api_jet_retrieve_tagged_column_list(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    actual_va: u64,
+    out_va: u64,
+    cap: u32,
+    start: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(ENUM_COPY | ENUM_IGNORE_DEFAULT | 0x10u32)) != 0u32 {
+        return JET_ERR_INVALID_GRBIT
+    }
+    if !valid_array(actual_va, 4u64, 1u64, true)
+        || !valid_bytes(out_va, cap.to_u64(), true)
+        || (cap > 0u32 && cap < 8u32)
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let copy_flag = (flags & ENUM_COPY) != 0u32
+    let row_opt: Option<JetRow> = if st.cursors.get_view(tid) is .Some(c) {
+        if copy_flag {
+            if c.pending_update is .Some(pu) { .Some(clone_row(pu.row)) }
+            else if c.pos is .Some(pid) {
+                if taken.table.records.get_view(pid) is .Some(r) { .Some(clone_row(r)) } else { .None }
+            } else { .None }
+        } else if c.pos is .Some(pid) {
+            if taken.table.records.get_view(pid) is .Some(r) { .Some(clone_row(r)) } else { .None }
+        } else { .None }
+    } else { .None }
+    let .Some(row) = row_opt else {
+        put_table(mut st, move taken)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    let written = 0u64
+    let max_items = (cap / 8u32).to_u64()
+    for i in 0u64..taken.table.columns.len() {
+        let def = taken.table.columns[i].def
+        let id = def.columnid
+        if !col_is_tagged(def) || id < start { continue }
+        let .Some(vl) = row.cols.get_view(id) else { continue }
+        let is_long = col_is_long(def.coltyp)
+        let bits: u16 = (if is_long { 1u16 } else { 0u16 })
+            | (if vl.items.len() == 0u64 { 4u16 } else { 0u16 })
+        if cap != 0u32 {
+            let item_va = out_va + (written * 8u64)
+            let _ = guest_wr_u32(item_va, id)
+            let _ = guest_wr_u16(item_va + 4u64, vl.items.len().to_u16())
+            let _ = guest_wr_u16(item_va + 6u64, bits)
+        }
+        written += 1u64
+        if cap != 0u32 && written == max_items { break }
+    }
+    put_table(mut st, move taken)
+    let _ = guest_wr_u32(actual_va, written.to_u32())
+    JET_ERR_SUCCESS
+}
+
+pub fn enum_record_size(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out_va: u64,
+    flags: u32,
+    words: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(7u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if !valid_bytes(out_va, words * 8u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let copy_flag = (flags & ENUM_COPY) != 0u32
+    let (dbid, pos_opt, row_opt) = if st.cursors.get_view(tid) is .Some(c) {
+        let ro: Option<JetRow> = if copy_flag {
+            if c.pending_update is .Some(pu) { .Some(clone_row(pu.row)) }
+            else if c.pos is .Some(pid) {
+                if taken.table.records.get_view(pid) is .Some(r) { .Some(clone_row(r)) } else { .None }
+            } else { .None }
+        } else if c.pos is .Some(pid) {
+            if taken.table.records.get_view(pid) is .Some(r) { .Some(clone_row(r)) } else { .None }
+        } else { .None }
+        (c.dbid, c.pos, ro)
+    } else {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    let .Some(row) = row_opt else {
+        put_table(mut st, move taken)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    let large = if dbid != 0u32 {
+        let dk = match session_db_key(st, sid, dbid) {
+            .Ok(k) => k
+            .Err(e) => { put_table(mut st, move taken); return e }
+        }
+        let cid = match active_cat_id(st, sid) {
+            .Ok(v) => v
+            .Err(e) => { put_table(mut st, move taken); return e }
+        }
+        if st.catalog_pool.get_view(cid) is .Some(slot) {
+            if slot.dbs.get_view(dk) is .Some(db) { db.space.page_size > 8192u32 } else { false }
+        } else { false }
+    } else { false }
+    let bm = match table_bookmark(taken.table, row, pos_opt ?? taken.table.next_row_id) {
+        .Ok(b) => b
+        .Err(e) => { put_table(mut st, move taken); return e }
+    }
+    let sizes: [u64; 10] = [0u64; 10]
+    sizes[2u64] = 10u64 + bm.len()
+    let fixed = 0u64
+    let variable = 0u64
+    for i in 0u64..taken.table.columns.len() {
+        let def = taken.table.columns[i].def
+        let .Some(vl) = row.cols.get_view(def.columnid) else { continue }
+        let cnt = vl.items.len()
+        let vlen = 0u64
+        for j in 0u64..cnt { vlen += vl.items[j].len() }
+        sizes[0u64] += vlen
+        if col_is_tagged(def) {
+            sizes[5u64] += 1u64
+            sizes[7u64] += sat_sub_u64(cnt, 1u64)
+            let is_long = col_is_long(def.coltyp)
+            let extra = if cnt <= 1u64 {
+                if is_long || large { 1u64 } else { 0u64 }
+            } else if cnt == 2u64 && !is_long && !large {
+                2u64
+            } else {
+                1u64 + (2u64 * cnt)
+            }
+            sizes[2u64] += 4u64 + extra
+        } else if col_fixed_width(def.coltyp).is_some() || (def.grbit & COLUMN_FIXED) != 0u32 {
+            fixed += 1u64
+        } else {
+            variable += 1u64
+        }
+    }
+    put_table(mut st, move taken)
+    sizes[2u64] += div_ceil_u64(fixed, 8u64) + (2u64 * variable)
+    sizes[4u64] = fixed + variable
+    sizes[8u64] = sizes[0u64]
+    for i in 0u64..words {
+        let fva = out_va + (i * 8u64)
+        let base = if (flags & 2u32) == 0u32 { 0u64 } else { guest_rd_u64(fva) ?? 0u64 }
+        let _ = guest_wr_u64(fva, std.u64.wrapping_add(sizes[i], base))
+    }
+    JET_ERR_SUCCESS
+}

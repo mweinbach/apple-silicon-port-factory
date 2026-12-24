@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export inventory: Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// (Wine project authors, LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. The in-memory implementations below follow Microsoft's ESE API
+// reference and Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w (MIT).
+// Ported from crates/win32-rt/src/misc/esent.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core ESE instance, system parameter, resource parameter, session, version,
+/// transaction, database, table, cursor, and service-control entry points.
+namespace win32_esent_ext
+
+// ---------------------------------------------------------------------------
+// Instance & System Parameter APIs
+// ---------------------------------------------------------------------------
+
+priv fn create_instance_inner(
+    mut st: EsentExtState,
+    name: str,
+    display: str,
+) -> Result<u64, i32> needs { EsentExtHost } {
+    if !name.is_empty() {
+        let ivs = st.instances.values_view()
+        for i in 0u64..ivs.len() {
+            if ascii_eq_ignore_case(ivs[i].name, name) {
+                return .Err(JET_ERR_INSTANCE_NAME_IN_USE)
+            }
+        }
+    }
+    .Ok(alloc_instance(mut st, name, display))
+}
+
+pub fn api_jet_create_instance(
+    mut st: EsentExtState,
+    pinstance: u64,
+    sz_name: u64,
+    sz_disp: u64,
+    _grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(pinstance, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let name = if sz_name == 0u64 { "" } else { read_z_lossy(sz_name, wide, 1024u64) }
+    let disp = if sz_disp == 0u64 { name.clone() } else { read_z_lossy(sz_disp, wide, 1024u64) }
+    match create_instance_inner(mut st, name, disp) {
+        .Ok(id) => {
+            let _ = guest_wr_u64(pinstance, id)
+            JET_ERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn api_jet_init(
+    mut st: EsentExtState,
+    pinstance: u64,
+    _prst_info: u64,
+    _grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let req = if pinstance == 0u64 {
+        0u64
+    } else if valid_array(pinstance, 8u64, 1u64, false) {
+        guest_rd_u64(pinstance) ?? 0u64
+    } else {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let inst_id = if resolve_instance(st, req) is .Some(existing) {
+        existing
+    } else {
+        alloc_instance(mut st, "default", "default")
+    }
+    if st.instances.remove(inst_id) is .Some(inst) {
+        inst.initialized = true
+        st.instances.insert(inst_id, move inst)
+    }
+    if pinstance != 0u64 && valid_array(pinstance, 8u64, 1u64, true) {
+        let _ = guest_wr_u64(pinstance, inst_id)
+    }
+    tracing_emit(mut st, JET_TRACETAG_INSTANCES, .None, "JetInit")
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_term(
+    mut st: EsentExtState,
+    instance: u64,
+    _grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_SUCCESS }
+    let inst_cat: Option<u64> = if st.instances.remove(id) is .Some(inst) {
+        .Some(inst.cat_id)
+    } else { .None }
+    snapshot_on_instance_terminated(mut st, id)
+    let dead_sessions: Vec<u64> = []
+    let sks = st.sessions.keys_view()
+    let svs = st.sessions.values_view()
+    for i in 0u64..sks.len() {
+        if svs[i].instance_id == id { dead_sessions.push(sks[i]) }
+    }
+    let dead_set: Set<u64> = Set.new()
+    for i in 0u64..dead_sessions.len() {
+        let sid = dead_sessions[i]
+        let _ = dead_set.insert(sid)
+        if st.sessions.remove(sid) is .Some(sess) {
+            for ti in 0u64..sess.transactions.len() {
+                cat_release(mut st, sess.transactions[ti].cat_id)
+            }
+        }
+    }
+    if inst_cat is .Some(cid) { cat_release(mut st, cid) }
+    let drop_c: Vec<u64> = []
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if dead_set.contains(cvs[i].sesid) { drop_c.push(cks[i]) }
+    }
+    for i in 0u64..drop_c.len() {
+        let _ = st.cursors.remove(drop_c[i])
+    }
+    if st.default_instance == .Some(id) {
+        let iks = st.instances.keys_view()
+        st.default_instance = if iks.len() > 0u64 { .Some(iks[0u64]) } else { .None }
+    }
+    callbacks_flush(mut st)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_set_system_parameter(
+    mut st: EsentExtState,
+    pinstance: u64,
+    _sesid: u64,
+    paramid: u32,
+    lparam: u64,
+    sz_param: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let sval: Option<str> = if sz_param == 0u64 { .None } else { .Some(read_z_lossy(sz_param, wide, 4096u64)) }
+    let inst_id: Option<u64> = if pinstance == 0u64 || !valid_array(pinstance, 8u64, 1u64, false) {
+        .None
+    } else {
+        resolve_instance(st, guest_rd_u64(pinstance) ?? 0u64)
+    }
+    if inst_id is .Some(id) {
+        if st.instances.remove(id) is .Some(inst) {
+            inst.params_num.insert(paramid, lparam)
+            if sval is .Some(s) { inst.params_str.insert(paramid, s) }
+            st.instances.insert(id, move inst)
+            return JET_ERR_SUCCESS
+        }
+    }
+    st.global_params_num.insert(paramid, lparam)
+    if sval is .Some(s) { st.global_params_str.insert(paramid, s) }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_get_system_parameter(
+    st: EsentExtState,
+    instance: u64,
+    _sesid: u64,
+    paramid: u32,
+    plparam: u64,
+    sz_param: u64,
+    cb_max: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let (nval, sval) = if resolve_instance(st, instance) is .Some(id) {
+        (get_param_num(st, id, paramid), get_param_str(st, id, paramid))
+    } else {
+        (st.global_params_num.lookup(paramid), st.global_params_str.lookup(paramid))
+    }
+    if plparam != 0u64 && valid_array(plparam, 8u64, 1u64, true) {
+        let _ = guest_wr_u64(plparam, nval ?? 0u64)
+    }
+    if sz_param != 0u64 {
+        let s = sval ?? ""
+        if wide && cb_max >= 2u32 && valid_bytes(sz_param, cb_max.to_u64(), true) {
+            let _ = (try win32_rt_base.write_wstr_u16_trunc(sz_param, (cb_max / 2u32).to_u64(), s)).is_ok()
+        } else if !wide && cb_max >= 1u32 && valid_bytes(sz_param, cb_max.to_u64(), true) {
+            let _ = (try win32_rt_base.write_cstr_u8_trunc(sz_param, cb_max.to_u64(), s)).is_ok()
+        }
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_set_resource_param(
+    mut st: EsentExtState,
+    instance: u64,
+    operation: u32,
+    resource: u32,
+    value: u64,
+) -> i32 {
+    if operation == 0u32 || resource == 0u32 { return JET_ERR_INVALID_PARAMETER }
+    if operation != JET_RESOPER_MAX_USE
+        || resource != JET_RESID_SCB
+        || instance == 0u64
+        || instance == JET_INSTANCE_NIL
+    {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    let global_adv = st.global_params_num.lookup(JET_PARAM_ENABLE_ADVANCED)
+    let .Some(inst) = st.instances.remove(instance) else { return JET_ERR_INVALID_INSTANCE }
+    let adv = inst.params_num.lookup(JET_PARAM_ENABLE_ADVANCED) ?? (global_adv ?? 1u64)
+    let rc = if adv == 0u64 {
+        JET_ERR_SUCCESS
+    } else if inst.initialized {
+        JET_ERR_ALREADY_INITIALIZED
+    } else if value > 0x7FFF_FFFFu64 {
+        JET_ERR_INVALID_PARAMETER
+    } else {
+        inst.params_num.insert(JET_PARAM_MAX_TEMPORARY_TABLES, value)
+        JET_ERR_SUCCESS
+    }
+    st.instances.insert(instance, move inst)
+    rc
+}
+
+pub fn api_jet_get_resource_param(
+    st: EsentExtState,
+    instance: u64,
+    operation: u32,
+    resource: u32,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(value_va, 8u64, 1u64, true) || operation == 0u32 || resource == 0u32 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if instance == 0u64 || instance == JET_INSTANCE_NIL {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    if !st.instances.contains(instance) { return JET_ERR_INVALID_INSTANCE }
+    let count: u64 = if operation == JET_RESOPER_MAX_USE && resource == JET_RESID_SCB {
+        let .Some(lim) = temporary_limit(st, instance) else { return JET_ERR_FEATURE_NOT_AVAILABLE }
+        lim
+    } else if operation == JET_RESOPER_CURRENT_USE && resource == JET_RESID_PIB {
+        let n = 0u64
+        let svs = st.sessions.values_view()
+        for i in 0u64..svs.len() { if svs[i].instance_id == instance { n += 1u64 } }
+        n
+    } else if operation == JET_RESOPER_CURRENT_USE && resource == JET_RESID_SCB {
+        temporary_count(st, instance)
+    } else if operation == JET_RESOPER_CURRENT_USE && resource == JET_RESID_FUCB {
+        let n = 0u64
+        let cvs = st.cursors.values_view()
+        for i in 0u64..cvs.len() {
+            if st.sessions.get_view(cvs[i].sesid) is .Some(s) {
+                if s.instance_id == instance { n += 1u64 }
+            }
+        }
+        n
+    } else {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    let _ = guest_wr_u64(value_va, count)
+    JET_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Session, Version, and Transaction APIs
+// ---------------------------------------------------------------------------
+
+pub fn api_jet_begin_session(
+    mut st: EsentExtState,
+    instance: u64,
+    psesid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(psesid, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_NOT_INITIALIZED }
+    let is_init = if st.instances.get_view(id) is .Some(inst) { inst.initialized } else { false }
+    if !is_init { return JET_ERR_NOT_INITIALIZED }
+    let sid = st.next_sesid
+    st.next_sesid = next_nonzero_u64(sid)
+    st.sessions.insert(sid, JetSession {
+        instance_id: id,
+        transactions: [],
+        temporary: Map.new(),
+        db_options: Map.new(),
+        open_dbs: Map.new(),
+        context: 0u64,
+    })
+    let _ = guest_wr_u64(psesid, sid)
+    tracing_emit(mut st, JET_TRACETAG_SESSIONS, .None, "JetBeginSession")
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_dup_session(
+    mut st: EsentExtState,
+    sesid: u64,
+    psesid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(psesid, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
+    let sid = st.next_sesid
+    st.next_sesid = next_nonzero_u64(sid)
+    st.sessions.insert(sid, JetSession {
+        instance_id: inst_id,
+        transactions: [],
+        temporary: Map.new(),
+        db_options: Map.new(),
+        open_dbs: Map.new(),
+        context: 0u64,
+    })
+    let _ = guest_wr_u64(psesid, sid)
+    tracing_emit(mut st, JET_TRACETAG_SESSIONS, .None, "JetBeginSession")
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_end_session(
+    mut st: EsentExtState,
+    sesid: u64,
+    _grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let .Some(sess) = st.sessions.remove(sesid) else { return JET_ERR_INVALID_SESID }
+    for ti in 0u64..sess.transactions.len() {
+        cat_release(mut st, sess.transactions[ti].cat_id)
+    }
+    let drop_c: Vec<u64> = []
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if cvs[i].sesid == sesid { drop_c.push(cks[i]) }
+    }
+    for i in 0u64..drop_c.len() { let _ = st.cursors.remove(drop_c[i]) }
+    callbacks_flush(mut st)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_get_version(
+    mut st: EsentExtState,
+    sesid: u64,
+    pw_version: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(pw_version, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    if !st.sessions.contains(sesid) { return JET_ERR_INVALID_SESID }
+    let _ = guest_wr_u32(pw_version, 0x0500_0000u32)
+    tracing_emit(mut st, JET_TRACETAG_API, .None, "JetGetVersion")
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_set_session_context(mut st: EsentExtState, sesid: u64, context: u64) -> i32 {
+    let .Some(s) = st.sessions.remove(sesid) else { return JET_ERR_INVALID_SESID }
+    s.context = context
+    st.sessions.insert(sesid, move s)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_begin_transaction(
+    mut st: EsentExtState,
+    sesid: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let rc = tx_begin(mut st, sesid, grbit)
+    if rc == JET_ERR_SUCCESS {
+        tracing_emit(mut st, JET_TRACETAG_TRANSACTIONS, .None, "JetBeginTransaction")
+    }
+    rc
+}
+
+pub fn api_jet_commit_transaction(
+    mut st: EsentExtState,
+    sesid: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let rc = tx_commit(mut st, sesid, grbit)
+    if rc == JET_ERR_SUCCESS {
+        tracing_emit(mut st, JET_TRACETAG_TRANSACTIONS, .None, "JetCommitTransaction")
+    }
+    rc
+}
+
+pub fn api_jet_rollback(
+    mut st: EsentExtState,
+    sesid: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let rc = tx_rollback(mut st, sesid, grbit)
+    if rc == JET_ERR_SUCCESS {
+        tracing_emit(mut st, JET_TRACETAG_TRANSACTIONS, .None, "JetRollback")
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Database, Table, Cursor, and Service APIs
+// ---------------------------------------------------------------------------
+
+pub fn api_jet_create_database2(
+    mut st: EsentExtState,
+    sesid: u64,
+    sz_filename: u64,
+    cpg_max: u32,
+    pdbid: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let rc = db_create(mut st, sesid, sz_filename, cpg_max, pdbid, grbit, wide)
+    if rc == JET_ERR_SUCCESS && pdbid != 0u64 {
+        let dbid = guest_rd_u32(pdbid) ?? 0u32
+        tracing_emit(mut st, JET_TRACETAG_DATABASES, .Some(dbid), "JetCreateDatabase")
+    }
+    rc
+}
+
+pub fn api_jet_close_database(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    _grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let .Some(s) = st.sessions.remove(sesid) else { return JET_ERR_INVALID_SESID }
+    let inst_id = s.instance_id
+    let .Some(db_key) = s.open_dbs.remove(dbid) else {
+        st.sessions.insert(sesid, move s)
+        return JET_ERR_INVALID_DATABASE_ID
+    }
+    let _ = s.db_options.remove(dbid)
+    st.sessions.insert(sesid, move s)
+    if !db_in_use(st, inst_id, db_key) {
+        if st.instances.remove(inst_id) is .Some(inst) {
+            let _ = inst.scan_active.remove(db_key)
+            st.instances.insert(inst_id, move inst)
+        }
+    }
+    let drop_c: Vec<u64> = []
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if cvs[i].sesid == sesid && cvs[i].dbid == dbid { drop_c.push(cks[i]) }
+    }
+    for i in 0u64..drop_c.len() { let _ = st.cursors.remove(drop_c[i]) }
+    callbacks_flush(mut st)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_open_table(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    sz_table_name: u64,
+    _pv_params: u64,
+    _cb_params: u32,
+    grbit: u32,
+    ptableid: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if sz_table_name == 0u64 || !valid_array(ptableid, 8u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let tkey = ascii_lower(read_z_lossy(sz_table_name, wide, 1024u64))
+    let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let (identity, pos) = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            if db.tables.get_view(tkey) is .Some(tbl) {
+                (tbl.identity, table_first_row(tbl))
+            } else { return JET_ERR_OBJECT_NOT_FOUND }
+        } else { return JET_ERR_INVALID_DATABASE_ID }
+    } else { return JET_ERR_INVALID_DATABASE_ID }
+    let read_only = (grbit & 4u32) != 0u32 || (session_db_opt(st, sesid, dbid) & 1u32) != 0u32
+    let depth = if st.sessions.get_view(sesid) is .Some(s) { s.depth() } else { 0u32 }
+    let tid = st.next_tableid
+    st.next_tableid = next_nonzero_u64(tid)
+    st.cursors.insert(tid, JetCursor {
+        sesid,
+        dbid,
+        read_only,
+        opened_at: depth,
+        identity,
+        pos,
+        pending_update: .None,
+        nav: Navigation.empty(),
+    })
+    let _ = guest_wr_u64(ptableid, tid)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_close_table(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+) -> i32 needs { EsentExtHost } {
+    if check_cursor_meta(st, sesid, tableid) is .Err(e) { return e }
+    let _ = st.cursors.remove(tableid)
+    release_temporary(mut st, sesid)
+    callbacks_flush(mut st)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_delete_table(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    sz_table_name: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let key = match object_name(sz_table_name, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
+    let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let tident = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            if db.tables.get_view(key) is .Some(tbl) { tbl.identity }
+            else { return JET_ERR_OBJECT_NOT_FOUND }
+        } else { return JET_ERR_INVALID_DATABASE_ID }
+    } else { return JET_ERR_INVALID_DATABASE_ID }
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cvs.len() {
+        if cvs[i].identity == tident { return JET_ERR_TABLE_IN_USE }
+    }
+    if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+    let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+    let _ = db.tables.remove(key)
+    put_db_into_cat(mut st, wcat, db_key, move db)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_dup_cursor(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    out_va: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(out_va, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
+    let first = table_first_row(taken.table)
+    let tident = taken.table.identity
+    put_table(mut st, move taken)
+    let (dbid, ro) = if st.cursors.get_view(tableid) is .Some(c) {
+        (c.dbid, c.read_only)
+    } else { return JET_ERR_INVALID_TABLE_ID }
+    let depth = if st.sessions.get_view(sesid) is .Some(s) { s.depth() } else { 0u32 }
+    let tid = st.next_tableid
+    st.next_tableid = next_nonzero_u64(tid)
+    st.cursors.insert(tid, JetCursor {
+        sesid,
+        dbid,
+        read_only: ro,
+        opened_at: depth,
+        identity: tident,
+        pos: first,
+        pending_update: .None,
+        nav: Navigation.empty(),
+    })
+    let _ = guest_wr_u64(out_va, tid)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_update(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    pv_bm: u64,
+    cb_bm: u32,
+    pcb_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let rc = nav_update(mut st, sesid, tableid, pv_bm, cb_bm, pcb_actual)
+    if rc >= 0i32 { stats_record_dirty(mut st, 1u32) }
+    rc
+}
+
+pub fn api_jet_retrieve_column(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    columnid: u32,
+    pv_data: u64,
+    cb_data: u32,
+    pcb_actual: u64,
+    grbit: u32,
+    pretinfo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let rc = columns_get_one(mut st, sesid, tableid, columnid, pv_data, cb_data, pcb_actual, grbit, pretinfo)
+    if rc >= 0i32 { stats_record_read(mut st, 1u32) }
+    rc
+}
+
+pub fn api_jet_move(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    c_row: i32,
+    grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let rc = nav_move_cursor(mut st, sesid, tableid, c_row, grbit)
+    if rc >= 0i32 { stats_record_read(mut st, 1u32) }
+    rc
+}
+
+pub fn api_jet_delete(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+) -> i32 needs { EsentExtHost } {
+    let rc = nav_delete(mut st, sesid, tableid)
+    if rc >= 0i32 { stats_record_dirty(mut st, 1u32) }
+    rc
+}
+
+pub fn api_jet_idle(st: EsentExtState, sesid: u64, _grbit: u32) -> i32 {
+    if !st.sessions.contains(sesid) { return JET_ERR_INVALID_SESID }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_stop_service() -> i32 {
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_stop_service_instance(st: EsentExtState, instance: u64) -> i32 {
+    if resolve_instance(st, instance).is_none() { return JET_ERR_INVALID_INSTANCE }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_enable_multi_instance(
+    _pset: u64,
+    _cset: u32,
+    pcsetsucceed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if pcsetsucceed != 0u64 && valid_array(pcsetsucceed, 4u64, 1u64, true) {
+        let _ = guest_wr_u32(pcsetsucceed, 0u32)
+    }
+    JET_ERR_SUCCESS
+}

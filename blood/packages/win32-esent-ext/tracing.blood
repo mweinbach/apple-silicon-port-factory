@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/tracing.rs (clean-room
+// implementation following Microsoft ESE jethdr.w, jetapi.cxx, trace.cxx,
+// and edbg.cxx, MIT).
+
+/// ESE tracing controller (`JetTracing`) and WinDbg debugger extension
+/// initialization handshake (`DebugExtensionInitialize`).
+namespace win32_esent_ext
+
+priv const JET_TRACEOP_SET_GLOBAL: u32 = 1u32
+priv const JET_TRACEOP_SET_TAG: u32 = 2u32
+priv const JET_TRACEOP_SET_ALL_TAGS: u32 = 3u32
+priv const JET_TRACEOP_SET_MESSAGE_PREFIX: u32 = 4u32
+priv const JET_TRACEOP_REGISTER_TAG: u32 = 5u32
+priv const JET_TRACEOP_REGISTER_ALL_TAGS: u32 = 6u32
+priv const JET_TRACEOP_SET_EMIT_CALLBACK: u32 = 7u32
+priv const JET_TRACEOP_SET_THREADID_FILTER: u32 = 8u32
+priv const JET_TRACEOP_SET_DBID_FILTER: u32 = 9u32
+
+priv const DBID_FILTER_ALL: u32 = 0x7FFF_FFFFu32
+
+priv const TRACE_DESCS: [str; 60] = [
+    "Null",
+    "Information",
+    "Errors",
+    "Asserts",
+    "API",
+    "InitTerm",
+    "BufferManager",
+    "BufferManagerHashedLatches",
+    "IO",
+    "Memory",
+    "VersionStore",
+    "VersionStoreOOM",
+    "VersionCleanup",
+    "Catalog",
+    "DDLRead",
+    "DDLWrite",
+    "DMLRead",
+    "DMLWrite",
+    "DMLConflicts",
+    "Instances",
+    "Databases",
+    "Sessions",
+    "Cursors",
+    "CursorNavigation",
+    "CursorPageRefs",
+    "Btree",
+    "Space",
+    "FCBs",
+    "Transactions",
+    "Logging",
+    "Recovery",
+    "Backup",
+    "Restore",
+    "OLD",
+    "Eventlog",
+    "BufferManagerMaintTasks",
+    "SpaceManagement",
+    "SpaceInternal",
+    "IOQueue",
+    "DiskVolumeManagement",
+    "Callbacks",
+    "IOProblems",
+    "Upgrade",
+    "RecoveryValidation",
+    "BufferManagerBufferCacheState",
+    "BufferManagerBufferDirtyState",
+    "TimerQueue",
+    "SortPerf",
+    "OLDRegistration",
+    "OLDWork",
+    "SysInitTerm",
+    "VersionAndStagingChecks",
+    "File",
+    "FlushFileBuffers",
+    "CheckpointUpdate",
+    "Diagnostics",
+    "BlockCache",
+    "RBS",
+    "RBSCleaner",
+    "BlockCacheOperations",
+]
+
+/// Emit a trace message to the registered guest `JET_PFNTRACEEMIT` callback if
+/// tracing is enabled and the tag, thread ID, and DBID filters all pass.
+pub fn tracing_emit(
+    mut st: EsentExtState,
+    tag_id: u32,
+    dbid: Option<u32>,
+    message: str,
+) needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let idx = tag_id.to_u64()
+    if idx == 0u64 || idx >= JET_TRACETAG_MAX { return }
+    if !st.tracing.global_enabled || !st.tracing.tag_enabled[idx] || st.tracing.emit_callback == 0u64 {
+        return
+    }
+    let tid = EsentExtHost.current_tid()
+    if st.tracing.in_emit.contains(tid) { return }
+    if st.tracing.threadid_filter != 0u32 {
+        if st.tracing.threadid_filter == std.u32.MAX || st.tracing.threadid_filter != tid {
+            return
+        }
+    }
+    if dbid is .Some(id) {
+        if st.tracing.dbid_filter != DBID_FILTER_ALL
+            && (st.tracing.dbid_filter == JET_DBID_NIL || st.tracing.dbid_filter != id)
+        {
+            return
+        }
+    }
+    let cb = st.tracing.emit_callback
+    let ul = st.tracing.tag_data[idx]
+    if !valid_callback(cb) { return }
+    let prefix_copy: Option<Vec<u8>> = if st.tracing.prefix is .Some(pbuf) {
+        .Some(clone_u8_vec(pbuf.view_of()))
+    } else {
+        .None
+    }
+    let msg_bytes = text_z(message, false)
+    let .Some(msg_va) = stage_temp_bytes(mut st, msg_bytes.view_of()) else { return }
+    let prefix_va = if prefix_copy is .Some(pc) {
+        stage_temp_bytes(mut st, pc.view_of()) ?? 0u64
+    } else {
+        0u64
+    }
+    let _ = st.tracing.in_emit.insert(tid)
+    let _ = EsentExtHost.call_guest8(
+        cb,
+        tag_id.to_u64(),
+        prefix_va,
+        msg_va,
+        ul,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    let _ = st.tracing.in_emit.remove(tid)
+    free_temp_va(mut st, msg_va)
+    free_temp_va(mut st, prefix_va)
+}
+
+priv fn register_single_tag(
+    mut st: EsentExtState,
+    tag_id: u32,
+    cb: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let idx = tag_id.to_u64()
+    if idx == 0u64 || idx >= JET_TRACETAG_MAX || !valid_callback(cb) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let desc_bytes = text_z(TRACE_DESCS[idx], false)
+    let .Some(desc_va) = stage_temp_bytes(mut st, desc_bytes.view_of()) else {
+        return JET_ERR_OUT_OF_MEMORY
+    }
+    let zero8: [u8; 8] = [0u8; 8]
+    let .Some(reg_va) = stage_temp_bytes(mut st, zero8) else {
+        free_temp_va(mut st, desc_va)
+        return JET_ERR_OUT_OF_MEMORY
+    }
+    let _ = EsentExtHost.call_guest8(
+        cb,
+        tag_id.to_u64(),
+        desc_va,
+        reg_va,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    let registered = guest_rd_u64(reg_va) ?? 0u64
+    free_temp_va(mut st, desc_va)
+    free_temp_va(mut st, reg_va)
+    st.tracing.tag_data[idx] = registered
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_tracing(
+    mut st: EsentExtState,
+    traceop: u32,
+    tracetag: u32,
+    ul: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    match traceop {
+        1u32 => {
+            st.tracing.global_enabled = ul != 0u64
+            JET_ERR_SUCCESS
+        }
+        2u32 => {
+            let idx = tracetag.to_u64()
+            if idx == 0u64 || idx >= JET_TRACETAG_MAX { return JET_ERR_INVALID_PARAMETER }
+            st.tracing.tag_enabled[idx] = ul != 0u64
+            JET_ERR_SUCCESS
+        }
+        3u32 => {
+            for i in 1u64..JET_TRACETAG_MAX {
+                st.tracing.tag_enabled[i] = ul != 0u64
+            }
+            JET_ERR_SUCCESS
+        }
+        4u32 => {
+            if ul == 0u64 {
+                st.tracing.prefix = .None
+            } else {
+                let .Some(text) = read_terminated_text(ul, false, 256u64) else {
+                    return JET_ERR_INVALID_PARAMETER
+                }
+                st.tracing.prefix = .Some(text_z(text, false))
+            }
+            JET_ERR_SUCCESS
+        }
+        5u32 => register_single_tag(mut st, tracetag, ul)
+        6u32 => {
+            if !valid_callback(ul) { return JET_ERR_INVALID_PARAMETER }
+            for i in 1u64..JET_TRACETAG_MAX {
+                let rc = register_single_tag(mut st, i.to_u32(), ul)
+                if rc < 0i32 { return rc }
+            }
+            JET_ERR_SUCCESS
+        }
+        7u32 => {
+            if ul != 0u64 && !valid_callback(ul) { return JET_ERR_INVALID_PARAMETER }
+            st.tracing.emit_callback = ul
+            JET_ERR_SUCCESS
+        }
+        8u32 => {
+            st.tracing.threadid_filter = low_u32(ul)
+            JET_ERR_SUCCESS
+        }
+        9u32 => {
+            st.tracing.dbid_filter = low_u32(ul)
+            JET_ERR_SUCCESS
+        }
+        _ => JET_ERR_INVALID_PARAMETER
+    }
+}
+
+/// WinDbg debugger extension initialization handshake (`DEBUG_EXTENSION_VERSION(10, 0)`).
+pub fn api_debug_extension_initialize(
+    version: u64,
+    flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(version, 4u64, 1u64, true) || !valid_array(flags, 4u64, 1u64, true) {
+        return HR_E_INVALIDARG
+    }
+    let _ = guest_wr_u32(version, 10u32 << 16u32)
+    let _ = guest_wr_u32(flags, 0u32)
+    HR_S_OK
+}

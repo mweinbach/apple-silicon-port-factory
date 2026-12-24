@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// Copyright (C) Wine project authors (LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. Cross-checked against db/win32_apis.tsv (316 impl exports).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synthetic export registry (`316` concrete `esent.dll` `.FnPtr` exports,
+/// zero overlap with existing packages, zero fixed ordinals, zero `.DataPtr`
+/// exports, zero `.Forward` exports) and uniform Win64 `HostCall` dispatcher
+/// for `win32_esent_ext` (Wave W5 slot `0x85`).
+namespace win32_esent_ext
+
+// ---------------------------------------------------------------------------
+// Export lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact case-sensitive `esent.dll` export name for dense ID `0..316`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+/// Look up the dense concrete export ID (`0..316`) for an exact symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        match std.text.cmp(EXPORT_NAMES[mid], name) {
+            .Equal => return .Some(mid)
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for dense ID `id`, if any (always `.None` — all
+/// `336` rows in Wine 12 `dlls/esent/esent.spec` use `@`).
+pub fn ordinal_for_id(_id: u64) -> Option<u16> {
+    .None
+}
+
+/// Return `.DataPtr` exports (`esent.dll` has none).
+pub fn data_exports() -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..316`.
+pub fn export_va_by_id(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Decode a synthetic export VA relative to `(base_va, stride)` into `0..316`.
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the `316` default export tokens.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(ESENT_DLL, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(ESENT_DLL, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+/// Atomically validate `(base_va, stride)` and register all `316` concrete
+/// `.FnPtr` exports on `esent.dll`, preserving existing direct concrete
+/// entries and upgrading `.WineStub` / `.Forward` placeholders.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base_va, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(ESENT_DLL, .Name(name.clone()), .FnPtr(base_va + (i * stride)))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `316` concrete `.FnPtr` exports on `esent.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// Split Win64 dispatch tables (106 / 106 / 104 arms + `_`, strictly <= 128)
+// ---------------------------------------------------------------------------
+
+
+priv fn dispatch_0(
+    mut st: EsentExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    match id {
+        0u64 => .Some(api_debug_extension_initialize(a.rcx, a.rdx)) // DebugExtensionInitialize
+        1u64 => .Some(schema_add_column(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), false)) // JetAddColumn
+        2u64 => .Some(schema_add_column(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), false)) // JetAddColumnA
+        3u64 => .Some(schema_add_column(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), true)) // JetAddColumnW
+        4u64 => .Some(db_attach(mut st, a.rcx, a.rdx, 0u32, low_u32(a.r8), false)) // JetAttachDatabase
+        5u64 => .Some(db_attach(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetAttachDatabase2
+        6u64 => .Some(db_attach(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetAttachDatabase2A
+        7u64 => .Some(db_attach(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true)) // JetAttachDatabase2W
+        8u64 => .Some(db_attach(mut st, a.rcx, a.rdx, 0u32, low_u32(a.r8), false)) // JetAttachDatabaseA
+        9u64 => .Some(db_attach(mut st, a.rcx, a.rdx, 0u32, low_u32(a.r8), true)) // JetAttachDatabaseW
+        10u64 => .Some(backup_instance_inner(mut st, 0u64, a.rcx, low_u32(a.rdx), a.r8, false)) // JetBackup
+        11u64 => .Some(backup_instance_inner(mut st, 0u64, a.rcx, low_u32(a.rdx), a.r8, false)) // JetBackupA
+        12u64 => .Some(backup_instance_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetBackupInstance
+        13u64 => .Some(backup_instance_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetBackupInstanceA
+        14u64 => .Some(backup_instance_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true)) // JetBackupInstanceW
+        15u64 => .Some(backup_instance_inner(mut st, 0u64, a.rcx, low_u32(a.rdx), a.r8, true)) // JetBackupW
+        16u64 => .Some(begin_inc_reseed_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetBeginDatabaseIncrementalReseed
+        17u64 => .Some(begin_inc_reseed_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetBeginDatabaseIncrementalReseedA
+        18u64 => .Some(begin_inc_reseed_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true)) // JetBeginDatabaseIncrementalReseedW
+        19u64 => .Some(api_jet_begin_external_backup_instance(mut st, 0u64, low_u32(a.rcx))) // JetBeginExternalBackup
+        20u64 => .Some(api_jet_begin_external_backup_instance(mut st, a.rcx, low_u32(a.rdx))) // JetBeginExternalBackupInstance
+        21u64 => .Some(api_jet_begin_session(mut st, a.rcx, a.rdx)) // JetBeginSession
+        22u64 => .Some(api_jet_begin_session(mut st, a.rcx, a.rdx)) // JetBeginSessionA
+        23u64 => .Some(api_jet_begin_session(mut st, a.rcx, a.rdx)) // JetBeginSessionW
+        24u64 => .Some(api_jet_begin_surrogate_backup(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))) // JetBeginSurrogateBackup
+        25u64 => .Some(api_jet_begin_transaction(mut st, a.rcx, 0u32)) // JetBeginTransaction
+        26u64 => .Some(api_jet_begin_transaction(mut st, a.rcx, low_u32(a.rdx))) // JetBeginTransaction2
+        27u64 => .Some(api_jet_close_database(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8))) // JetCloseDatabase
+        28u64 => .Some(api_jet_close_file_instance(mut st, 0u64, a.rcx)) // JetCloseFile
+        29u64 => .Some(api_jet_close_file_instance(mut st, a.rcx, a.rdx)) // JetCloseFileInstance
+        30u64 => .Some(api_jet_close_table(mut st, a.rcx, a.rdx)) // JetCloseTable
+        31u64 => .Some(api_jet_commit_transaction(mut st, a.rcx, low_u32(a.rdx))) // JetCommitTransaction
+        32u64 => .Some(compact_inner(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), false)) // JetCompact
+        33u64 => .Some(compact_inner(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), false)) // JetCompactA
+        34u64 => .Some(compact_inner(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), true)) // JetCompactW
+        35u64 => .Some(api_jet_compute_stats(mut st, a.rcx, a.rdx)) // JetComputeStats
+        36u64 => .Some(api_jet_configure_process_for_crash_dump(mut st, low_u32(a.rcx))) // JetConfigureProcessForCrashDump
+        37u64 => .Some(ddl_convert(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.u32(4u64), false)) // JetConvertDDL
+        38u64 => .Some(ddl_convert(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.u32(4u64), false)) // JetConvertDDLA
+        39u64 => .Some(ddl_convert(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.u32(4u64), true)) // JetConvertDDLW
+        40u64 => .Some(api_jet_create_database2(mut st, a.rcx, a.rdx, 0u32, a.r9, a.u32(4u64), false)) // JetCreateDatabase
+        41u64 => .Some(api_jet_create_database2(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64), false)) // JetCreateDatabase2
+        42u64 => .Some(api_jet_create_database2(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64), false)) // JetCreateDatabase2A
+        43u64 => .Some(api_jet_create_database2(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64), true)) // JetCreateDatabase2W
+        44u64 => .Some(api_jet_create_database2(mut st, a.rcx, a.rdx, 0u32, a.r9, a.u32(4u64), false)) // JetCreateDatabaseA
+        45u64 => .Some(api_jet_create_database2(mut st, a.rcx, a.rdx, 0u32, a.r9, a.u32(4u64), true)) // JetCreateDatabaseW
+        46u64 => .Some(index_create_one(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetCreateIndex
+        47u64 => .Some(index_create_batch(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false, false)) // JetCreateIndex2
+        48u64 => .Some(index_create_batch(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false, false)) // JetCreateIndex2A
+        49u64 => .Some(index_create_batch(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false, true)) // JetCreateIndex2W
+        50u64 => .Some(index_create_batch(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true, false)) // JetCreateIndex3A
+        51u64 => .Some(index_create_batch(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true, true)) // JetCreateIndex3W
+        52u64 => .Some(index_create_one(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetCreateIndexA
+        53u64 => .Some(index_create_one(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64), true)) // JetCreateIndexW
+        54u64 => .Some(api_jet_create_instance(mut st, a.rcx, a.rdx, a.rdx, 0u32, false)) // JetCreateInstance
+        55u64 => .Some(api_jet_create_instance(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetCreateInstance2
+        56u64 => .Some(api_jet_create_instance(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetCreateInstance2A
+        57u64 => .Some(api_jet_create_instance(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true)) // JetCreateInstance2W
+        58u64 => .Some(api_jet_create_instance(mut st, a.rcx, a.rdx, a.rdx, 0u32, false)) // JetCreateInstanceA
+        59u64 => .Some(api_jet_create_instance(mut st, a.rcx, a.rdx, a.rdx, 0u32, true)) // JetCreateInstanceW
+        60u64 => .Some(schema_create_named(mut st, a.rcx, low_u32(a.rdx), a.r8, a.u32(4u64), a.arg(5u64), false)) // JetCreateTable
+        61u64 => .Some(schema_create_named(mut st, a.rcx, low_u32(a.rdx), a.r8, a.u32(4u64), a.arg(5u64), false)) // JetCreateTableA
+        62u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 1u32, false)) // JetCreateTableColumnIndex
+        63u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 2u32, false)) // JetCreateTableColumnIndex2
+        64u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 2u32, false)) // JetCreateTableColumnIndex2A
+        65u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 2u32, true)) // JetCreateTableColumnIndex2W
+        66u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 3u32, false)) // JetCreateTableColumnIndex3A
+        67u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 3u32, true)) // JetCreateTableColumnIndex3W
+        68u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 1u32, false)) // JetCreateTableColumnIndexA
+        69u64 => .Some(schema_combined(mut st, a.rcx, low_u32(a.rdx), a.r8, 1u32, true)) // JetCreateTableColumnIndexW
+        70u64 => .Some(schema_create_named(mut st, a.rcx, low_u32(a.rdx), a.r8, a.u32(4u64), a.arg(5u64), true)) // JetCreateTableW
+        71u64 => .Some(dbutilities_inner(mut st, a.rcx, false)) // JetDBUtilities
+        72u64 => .Some(dbutilities_inner(mut st, a.rcx, false)) // JetDBUtilitiesA
+        73u64 => .Some(dbutilities_inner(mut st, a.rcx, true)) // JetDBUtilitiesW
+        74u64 => .Some(api_jet_database_scan(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64))) // JetDatabaseScan
+        75u64 => .Some(defragment_inner(mut st, a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), 0u64, 0u64, a.u32(5u64), false)) // JetDefragment
+        76u64 => .Some(defragment_inner(mut st, a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), a.arg(5u64), 0u64, a.u32(6u64), false)) // JetDefragment2
+        77u64 => .Some(defragment_inner(mut st, a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), a.arg(5u64), 0u64, a.u32(6u64), false)) // JetDefragment2A
+        78u64 => .Some(defragment_inner(mut st, a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), a.arg(5u64), 0u64, a.u32(6u64), true)) // JetDefragment2W
+        79u64 => .Some(defragment_inner(mut st, a.rcx, false, 0u32, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), false)) // JetDefragment3
+        80u64 => .Some(defragment_inner(mut st, a.rcx, false, 0u32, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), false)) // JetDefragment3A
+        81u64 => .Some(defragment_inner(mut st, a.rcx, false, 0u32, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), true)) // JetDefragment3W
+        82u64 => .Some(defragment_inner(mut st, a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), 0u64, 0u64, a.u32(5u64), false)) // JetDefragmentA
+        83u64 => .Some(defragment_inner(mut st, a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), 0u64, 0u64, a.u32(5u64), true)) // JetDefragmentW
+        84u64 => .Some(api_jet_delete(mut st, a.rcx, a.rdx)) // JetDelete
+        85u64 => .Some(schema_delete_column(mut st, a.rcx, a.rdx, a.r8, 0u32, false)) // JetDeleteColumn
+        86u64 => .Some(schema_delete_column(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetDeleteColumn2
+        87u64 => .Some(schema_delete_column(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetDeleteColumn2A
+        88u64 => .Some(schema_delete_column(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true)) // JetDeleteColumn2W
+        89u64 => .Some(schema_delete_column(mut st, a.rcx, a.rdx, a.r8, 0u32, false)) // JetDeleteColumnA
+        90u64 => .Some(schema_delete_column(mut st, a.rcx, a.rdx, a.r8, 0u32, true)) // JetDeleteColumnW
+        91u64 => .Some(index_delete(mut st, a.rcx, a.rdx, a.r8, false)) // JetDeleteIndex
+        92u64 => .Some(index_delete(mut st, a.rcx, a.rdx, a.r8, false)) // JetDeleteIndexA
+        93u64 => .Some(index_delete(mut st, a.rcx, a.rdx, a.r8, true)) // JetDeleteIndexW
+        94u64 => .Some(api_jet_delete_table(mut st, a.rcx, low_u32(a.rdx), a.r8, false)) // JetDeleteTable
+        95u64 => .Some(api_jet_delete_table(mut st, a.rcx, low_u32(a.rdx), a.r8, false)) // JetDeleteTableA
+        96u64 => .Some(api_jet_delete_table(mut st, a.rcx, low_u32(a.rdx), a.r8, true)) // JetDeleteTableW
+        97u64 => .Some(db_detach(mut st, a.rcx, a.rdx, 0u32, false)) // JetDetachDatabase
+        98u64 => .Some(db_detach(mut st, a.rcx, a.rdx, low_u32(a.r8), false)) // JetDetachDatabase2
+        99u64 => .Some(db_detach(mut st, a.rcx, a.rdx, low_u32(a.r8), false)) // JetDetachDatabase2A
+        100u64 => .Some(db_detach(mut st, a.rcx, a.rdx, low_u32(a.r8), true)) // JetDetachDatabase2W
+        101u64 => .Some(db_detach(mut st, a.rcx, a.rdx, 0u32, false)) // JetDetachDatabaseA
+        102u64 => .Some(db_detach(mut st, a.rcx, a.rdx, 0u32, true)) // JetDetachDatabaseW
+        103u64 => .Some(api_jet_dup_cursor(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetDupCursor
+        104u64 => .Some(api_jet_dup_session(mut st, a.rcx, a.rdx)) // JetDupSession
+        105u64 => .Some(api_jet_enable_multi_instance(a.rcx, low_u32(a.rdx), a.r8)) // JetEnableMultiInstance
+        _ => .None
+    }
+}
+
+priv fn dispatch_1(
+    mut st: EsentExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    match id {
+        106u64 => .Some(api_jet_enable_multi_instance(a.rcx, low_u32(a.rdx), a.r8)) // JetEnableMultiInstanceA
+        107u64 => .Some(api_jet_enable_multi_instance(a.rcx, low_u32(a.rdx), a.r8)) // JetEnableMultiInstanceW
+        108u64 => .Some(end_inc_reseed_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.u32(4u64), a.u32(5u64), false)) // JetEndDatabaseIncrementalReseed
+        109u64 => .Some(end_inc_reseed_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.u32(4u64), a.u32(5u64), false)) // JetEndDatabaseIncrementalReseedA
+        110u64 => .Some(end_inc_reseed_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.u32(4u64), a.u32(5u64), true)) // JetEndDatabaseIncrementalReseedW
+        111u64 => .Some(api_jet_end_external_backup_instance2(mut st, 0u64, BAK_BIT_END_NORMAL)) // JetEndExternalBackup
+        112u64 => .Some(api_jet_end_external_backup_instance2(mut st, a.rcx, BAK_BIT_END_NORMAL)) // JetEndExternalBackupInstance
+        113u64 => .Some(api_jet_end_external_backup_instance2(mut st, a.rcx, low_u32(a.rdx))) // JetEndExternalBackupInstance2
+        114u64 => .Some(api_jet_end_session(mut st, a.rcx, low_u32(a.rdx))) // JetEndSession
+        115u64 => .Some(api_jet_end_surrogate_backup(mut st, a.rcx, low_u32(a.rdx))) // JetEndSurrogateBackup
+        116u64 => .Some(api_jet_enumerate_columns(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64), a.u32(9u64))) // JetEnumerateColumns
+        117u64 => .Some(api_jet_escrow_update(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64), a.u32(8u64))) // JetEscrowUpdate
+        118u64 => .Some(external_restore_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), a.i32(5u64), a.i32(6u64), 0u64, 0u64, 0u64, 0u64, a.arg(7u64), false)) // JetExternalRestore
+        119u64 => .Some(external_restore_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), 0i32, 0i32, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), false)) // JetExternalRestore2
+        120u64 => .Some(external_restore_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), 0i32, 0i32, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), false)) // JetExternalRestore2A
+        121u64 => .Some(external_restore_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), 0i32, 0i32, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), true)) // JetExternalRestore2W
+        122u64 => .Some(external_restore_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), a.i32(5u64), a.i32(6u64), 0u64, 0u64, 0u64, 0u64, a.arg(7u64), false)) // JetExternalRestoreA
+        123u64 => .Some(external_restore_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), a.i32(5u64), a.i32(6u64), 0u64, 0u64, 0u64, 0u64, a.arg(7u64), true)) // JetExternalRestoreW
+        124u64 => .Some(db_release_buffer(mut st, a.rcx)) // JetFreeBuffer
+        125u64 => .Some(attach_info_inner(st, 0u64, a.rcx, low_u32(a.rdx), a.r8, false)) // JetGetAttachInfo
+        126u64 => .Some(attach_info_inner(st, 0u64, a.rcx, low_u32(a.rdx), a.r8, false)) // JetGetAttachInfoA
+        127u64 => .Some(attach_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetGetAttachInfoInstance
+        128u64 => .Some(attach_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetGetAttachInfoInstanceA
+        129u64 => .Some(attach_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true)) // JetGetAttachInfoInstanceW
+        130u64 => .Some(attach_info_inner(st, 0u64, a.rcx, low_u32(a.rdx), a.r8, true)) // JetGetAttachInfoW
+        131u64 => .Some(api_jet_get_bookmark(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))) // JetGetBookmark
+        132u64 => .Some(api_jet_get_column_info(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetGetColumnInfo
+        133u64 => .Some(api_jet_get_column_info(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetGetColumnInfoA
+        134u64 => .Some(api_jet_get_column_info(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), true)) // JetGetColumnInfoW
+        135u64 => .Some(index_current(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetGetCurrentIndex
+        136u64 => .Some(index_current(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetGetCurrentIndexA
+        137u64 => .Some(index_current(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true)) // JetGetCurrentIndexW
+        138u64 => .Some(api_jet_get_cursor_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64))) // JetGetCursorInfo
+        139u64 => .Some(db_file_info(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetGetDatabaseFileInfo
+        140u64 => .Some(db_file_info(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetGetDatabaseFileInfoA
+        141u64 => .Some(db_file_info(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true)) // JetGetDatabaseFileInfoW
+        142u64 => .Some(api_jet_get_database_info(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32(4u64), false)) // JetGetDatabaseInfo
+        143u64 => .Some(api_jet_get_database_info(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32(4u64), false)) // JetGetDatabaseInfoA
+        144u64 => .Some(api_jet_get_database_info(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32(4u64), true)) // JetGetDatabaseInfoW
+        145u64 => .Some(api_jet_get_database_pages(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.arg(6u64), a.u32(7u64))) // JetGetDatabasePages
+        146u64 => .Some(index_get_named_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetGetIndexInfo
+        147u64 => .Some(index_get_named_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetGetIndexInfoA
+        148u64 => .Some(index_get_named_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), true)) // JetGetIndexInfoW
+        149u64 => .Some(db_instance_info(mut st, a.rcx, a.rdx, false)) // JetGetInstanceInfo
+        150u64 => .Some(db_instance_info(mut st, a.rcx, a.rdx, false)) // JetGetInstanceInfoA
+        151u64 => .Some(db_instance_info(mut st, a.rcx, a.rdx, true)) // JetGetInstanceInfoW
+        152u64 => .Some(api_jet_get_instance_misc_info(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))) // JetGetInstanceMiscInfo
+        153u64 => .Some(api_jet_get_ls(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetGetLS
+        154u64 => .Some(api_jet_get_lock(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetGetLock
+        155u64 => .Some(get_log_file_info_inner(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetGetLogFileInfo
+        156u64 => .Some(get_log_file_info_inner(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)) // JetGetLogFileInfoA
+        157u64 => .Some(get_log_file_info_inner(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true)) // JetGetLogFileInfoW
+        158u64 => .Some(log_info_inner(st, 0u64, a.rcx, low_u32(a.rdx), a.r8, 0u64, false)) // JetGetLogInfo
+        159u64 => .Some(log_info_inner(st, 0u64, a.rcx, low_u32(a.rdx), a.r8, 0u64, false)) // JetGetLogInfoA
+        160u64 => .Some(log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, false)) // JetGetLogInfoInstance
+        161u64 => .Some(log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false)) // JetGetLogInfoInstance2
+        162u64 => .Some(log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false)) // JetGetLogInfoInstance2A
+        163u64 => .Some(log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true)) // JetGetLogInfoInstance2W
+        164u64 => .Some(log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, false)) // JetGetLogInfoInstanceA
+        165u64 => .Some(log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, true)) // JetGetLogInfoInstanceW
+        166u64 => .Some(log_info_inner(st, 0u64, a.rcx, low_u32(a.rdx), a.r8, 0u64, true)) // JetGetLogInfoW
+        167u64 => .Some(api_jet_get_max_database_size(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))) // JetGetMaxDatabaseSize
+        168u64 => .Some(schema_get_object(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64), false)) // JetGetObjectInfo
+        169u64 => .Some(schema_get_object(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64), false)) // JetGetObjectInfoA
+        170u64 => .Some(schema_get_object(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64), true)) // JetGetObjectInfoW
+        171u64 => .Some(if a.u32(5u64) != 0u32 { JET_ERR_INVALID_PARAMETER } else { get_page_info_inner(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32(4u64), 0u32) }) // JetGetPageInfo
+        172u64 => .Some(get_page_info_inner(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32(4u64), a.u32(5u64))) // JetGetPageInfo2
+        173u64 => .Some(api_jet_get_record_position(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetGetRecordPosition
+        174u64 => .Some(enum_record_size(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), 8u64)) // JetGetRecordSize
+        175u64 => .Some(enum_record_size(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), 10u64)) // JetGetRecordSize2
+        176u64 => .Some(api_jet_get_resource_param(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)) // JetGetResourceParam
+        177u64 => .Some(api_jet_get_secondary_index_bookmark(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64), a.u32(8u64))) // JetGetSecondaryIndexBookmark
+        178u64 => .Some(api_jet_get_session_info(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))) // JetGetSessionInfo
+        179u64 => .Some(api_jet_get_system_parameter(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.u32(5u64), false)) // JetGetSystemParameter
+        180u64 => .Some(api_jet_get_system_parameter(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.u32(5u64), false)) // JetGetSystemParameterA
+        181u64 => .Some(api_jet_get_system_parameter(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.u32(5u64), true)) // JetGetSystemParameterW
+        182u64 => .Some(api_jet_get_table_column_info(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), false)) // JetGetTableColumnInfo
+        183u64 => .Some(api_jet_get_table_column_info(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), false)) // JetGetTableColumnInfoA
+        184u64 => .Some(api_jet_get_table_column_info(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), true)) // JetGetTableColumnInfoW
+        185u64 => .Some(index_get_table_info(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), false)) // JetGetTableIndexInfo
+        186u64 => .Some(index_get_table_info(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), false)) // JetGetTableIndexInfoA
+        187u64 => .Some(index_get_table_info(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), true)) // JetGetTableIndexInfoW
+        188u64 => .Some(api_jet_get_table_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64), false)) // JetGetTableInfo
+        189u64 => .Some(api_jet_get_table_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64), false)) // JetGetTableInfoA
+        190u64 => .Some(api_jet_get_table_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64), true)) // JetGetTableInfoW
+        191u64 => .Some(api_jet_get_thread_stats(st, a.rcx, low_u32(a.rdx))) // JetGetThreadStats
+        192u64 => .Some(truncate_log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetGetTruncateLogInfoInstance
+        193u64 => .Some(truncate_log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetGetTruncateLogInfoInstanceA
+        194u64 => .Some(truncate_log_info_inner(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true)) // JetGetTruncateLogInfoInstanceW
+        195u64 => .Some(api_jet_get_version(mut st, a.rcx, a.rdx)) // JetGetVersion
+        196u64 => .Some(api_jet_goto_bookmark(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetGotoBookmark
+        197u64 => .Some(api_jet_goto_position(mut st, a.rcx, a.rdx, a.r8)) // JetGotoPosition
+        198u64 => .Some(api_jet_goto_secondary_index_bookmark(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64))) // JetGotoSecondaryIndexBookmark
+        199u64 => .Some(api_jet_grow_database(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)) // JetGrowDatabase
+        200u64 => .Some(api_jet_idle(st, a.rcx, low_u32(a.rdx))) // JetIdle
+        201u64 => .Some(nav_count(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetIndexRecordCount
+        202u64 => .Some(api_jet_init(mut st, a.rcx, 0u64, 0u32)) // JetInit
+        203u64 => .Some(api_jet_init(mut st, a.rcx, 0u64, low_u32(a.rdx))) // JetInit2
+        204u64 => .Some(api_jet_init(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetInit3
+        205u64 => .Some(api_jet_init(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetInit3A
+        206u64 => .Some(api_jet_init(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetInit3W
+        207u64 => .Some(api_jet_intersect_indexes(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64))) // JetIntersectIndexes
+        208u64 => .Some(nav_make_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64))) // JetMakeKey
+        209u64 => .Some(api_jet_move(mut st, a.rcx, a.rdx, low_i32(a.r8), low_u32(a.r9))) // JetMove
+        210u64 => .Some(api_jet_os_snapshot_abort(mut st, a.rcx, low_u32(a.rdx))) // JetOSSnapshotAbort
+        211u64 => .Some(api_jet_os_snapshot_end(mut st, a.rcx, low_u32(a.rdx))) // JetOSSnapshotEnd
+        _ => .None
+    }
+}
+
+priv fn dispatch_2(
+    mut st: EsentExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    match id {
+        212u64 => .Some(snapshot_freeze(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetOSSnapshotFreeze
+        213u64 => .Some(snapshot_freeze(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetOSSnapshotFreezeA
+        214u64 => .Some(snapshot_freeze(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true)) // JetOSSnapshotFreezeW
+        215u64 => .Some(snapshot_get_freeze_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetOSSnapshotGetFreezeInfo
+        216u64 => .Some(snapshot_get_freeze_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)) // JetOSSnapshotGetFreezeInfoA
+        217u64 => .Some(snapshot_get_freeze_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true)) // JetOSSnapshotGetFreezeInfoW
+        218u64 => .Some(api_jet_os_snapshot_prepare(mut st, a.rcx, low_u32(a.rdx))) // JetOSSnapshotPrepare
+        219u64 => .Some(api_jet_os_snapshot_prepare_instance(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetOSSnapshotPrepareInstance
+        220u64 => .Some(api_jet_os_snapshot_thaw(mut st, a.rcx, low_u32(a.rdx))) // JetOSSnapshotThaw
+        221u64 => .Some(api_jet_os_snapshot_truncate_log(mut st, a.rcx, low_u32(a.rdx))) // JetOSSnapshotTruncateLog
+        222u64 => .Some(api_jet_os_snapshot_truncate_log_instance(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetOSSnapshotTruncateLogInstance
+        223u64 => .Some(db_open(mut st, a.rcx, a.rdx, a.r9, a.u32(4u64), false)) // JetOpenDatabase
+        224u64 => .Some(db_open(mut st, a.rcx, a.rdx, a.r9, a.u32(4u64), false)) // JetOpenDatabaseA
+        225u64 => .Some(db_open(mut st, a.rcx, a.rdx, a.r9, a.u32(4u64), true)) // JetOpenDatabaseW
+        226u64 => .Some(open_file_inner(mut st, 0u64, a.rcx, a.rdx, a.r8, a.r9, false, 0u64)) // JetOpenFile
+        227u64 => .Some(open_file_inner(mut st, 0u64, a.rcx, a.rdx, a.r8, a.r9, false, 0u64)) // JetOpenFileA
+        228u64 => .Some(open_file_inner(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, 0u64)) // JetOpenFileInstance
+        229u64 => .Some(open_file_inner(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, 0u64)) // JetOpenFileInstanceA
+        230u64 => .Some(open_file_inner(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true, 0u64)) // JetOpenFileInstanceW
+        231u64 => .Some(open_file_section_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.i32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false)) // JetOpenFileSectionInstance
+        232u64 => .Some(open_file_section_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.i32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false)) // JetOpenFileSectionInstanceA
+        233u64 => .Some(open_file_section_inner(mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.i32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), true)) // JetOpenFileSectionInstanceW
+        234u64 => .Some(open_file_inner(mut st, 0u64, a.rcx, a.rdx, a.r8, a.r9, true, 0u64)) // JetOpenFileW
+        235u64 => .Some(api_jet_open_table(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64), false)) // JetOpenTable
+        236u64 => .Some(api_jet_open_table(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64), false)) // JetOpenTableA
+        237u64 => .Some(api_jet_open_table(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64), true)) // JetOpenTableW
+        238u64 => .Some(temp_open(mut st, a.rcx, a.rdx, low_u32(a.r8), 0u32, 0u64, low_u32(a.r9), a.arg(4u64), a.arg(5u64), 0u32, 0u32)) // JetOpenTempTable
+        239u64 => .Some(temp_open(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), 0u64, a.u32(4u64), a.arg(5u64), a.arg(6u64), 0u32, 0u32)) // JetOpenTempTable2
+        240u64 => .Some(temp_open(mut st, a.rcx, a.rdx, low_u32(a.r8), 0u32, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), 0u32, 0u32)) // JetOpenTempTable3
+        241u64 => .Some(api_jet_open_temporary_table(mut st, a.rcx, a.rdx)) // JetOpenTemporaryTable
+        242u64 => .Some(patch_database_pages_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetPatchDatabasePages
+        243u64 => .Some(patch_database_pages_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetPatchDatabasePagesA
+        244u64 => .Some(patch_database_pages_inner(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.u32(6u64), true)) // JetPatchDatabasePagesW
+        245u64 => .Some(tx_prepare(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetPrepareUpdate
+        246u64 => .Some(api_jet_preread_keys(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32(4u64), a.arg(5u64), a.u32(6u64))) // JetPrereadKeys
+        247u64 => .Some(api_jet_read_file_instance(mut st, 0u64, a.rcx, a.rdx, low_u32(a.r8), a.r9)) // JetReadFile
+        248u64 => .Some(api_jet_read_file_instance(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))) // JetReadFileInstance
+        249u64 => .Some(api_jet_register_callback(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64))) // JetRegisterCallback
+        250u64 => .Some(remove_logfile_inner(a.rcx, a.rdx, low_u32(a.r8), false)) // JetRemoveLogfileA
+        251u64 => .Some(remove_logfile_inner(a.rcx, a.rdx, low_u32(a.r8), true)) // JetRemoveLogfileW
+        252u64 => .Some(schema_rename_column(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false)) // JetRenameColumn
+        253u64 => .Some(schema_rename_column(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false)) // JetRenameColumnA
+        254u64 => .Some(schema_rename_column(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), true)) // JetRenameColumnW
+        255u64 => .Some(schema_rename_table(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, false)) // JetRenameTable
+        256u64 => .Some(schema_rename_table(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, false)) // JetRenameTableA
+        257u64 => .Some(schema_rename_table(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, true)) // JetRenameTableW
+        258u64 => .Some(api_jet_set_session_context(mut st, a.rcx, 0u64)) // JetResetSessionContext
+        259u64 => .Some(api_jet_reset_table_sequential(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetResetTableSequential
+        260u64 => .Some(restore_instance_inner(mut st, 0u64, true, a.rcx, 0u64, a.rdx, false)) // JetRestore
+        261u64 => .Some(restore_instance_inner(mut st, 0u64, true, a.rcx, a.rdx, a.r8, false)) // JetRestore2
+        262u64 => .Some(restore_instance_inner(mut st, 0u64, true, a.rcx, a.rdx, a.r8, false)) // JetRestore2A
+        263u64 => .Some(restore_instance_inner(mut st, 0u64, true, a.rcx, a.rdx, a.r8, true)) // JetRestore2W
+        264u64 => .Some(restore_instance_inner(mut st, 0u64, true, a.rcx, 0u64, a.rdx, false)) // JetRestoreA
+        265u64 => .Some(restore_instance_inner(mut st, a.rcx, false, a.rdx, a.r8, a.r9, false)) // JetRestoreInstance
+        266u64 => .Some(restore_instance_inner(mut st, a.rcx, false, a.rdx, a.r8, a.r9, false)) // JetRestoreInstanceA
+        267u64 => .Some(restore_instance_inner(mut st, a.rcx, false, a.rdx, a.r8, a.r9, true)) // JetRestoreInstanceW
+        268u64 => .Some(restore_instance_inner(mut st, 0u64, true, a.rcx, 0u64, a.rdx, true)) // JetRestoreW
+        269u64 => .Some(api_jet_retrieve_column(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64))) // JetRetrieveColumn
+        270u64 => .Some(api_jet_retrieve_columns(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetRetrieveColumns
+        271u64 => .Some(api_jet_retrieve_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64))) // JetRetrieveKey
+        272u64 => .Some(api_jet_retrieve_tagged_column_list(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.u32(6u64))) // JetRetrieveTaggedColumnList
+        273u64 => .Some(api_jet_rollback(mut st, a.rcx, low_u32(a.rdx))) // JetRollback
+        274u64 => .Some(nav_seek(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetSeek
+        275u64 => .Some(columns_set_one(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64))) // JetSetColumn
+        276u64 => .Some(schema_set_default(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetSetColumnDefaultValue
+        277u64 => .Some(schema_set_default(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), false)) // JetSetColumnDefaultValueA
+        278u64 => .Some(schema_set_default(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), true)) // JetSetColumnDefaultValueW
+        279u64 => .Some(api_jet_set_columns(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetSetColumns
+        280u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, 0u32, false)) // JetSetCurrentIndex
+        281u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, low_u32(a.r9), false)) // JetSetCurrentIndex2
+        282u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, low_u32(a.r9), false)) // JetSetCurrentIndex2A
+        283u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, low_u32(a.r9), true)) // JetSetCurrentIndex2W
+        284u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, low_u32(a.r9), false)) // JetSetCurrentIndex3
+        285u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, low_u32(a.r9), false)) // JetSetCurrentIndex3A
+        286u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, low_u32(a.r9), true)) // JetSetCurrentIndex3W
+        287u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false)) // JetSetCurrentIndex4
+        288u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false)) // JetSetCurrentIndex4A
+        289u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), true)) // JetSetCurrentIndex4W
+        290u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, 0u32, false)) // JetSetCurrentIndexA
+        291u64 => .Some(index_select(mut st, a.rcx, a.rdx, a.r8, 0u64, 0u32, true)) // JetSetCurrentIndexW
+        292u64 => .Some(db_set_size(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetSetDatabaseSize
+        293u64 => .Some(db_set_size(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) // JetSetDatabaseSizeA
+        294u64 => .Some(db_set_size(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true)) // JetSetDatabaseSizeW
+        295u64 => .Some(api_jet_set_index_range(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetSetIndexRange
+        296u64 => .Some(api_jet_set_ls(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // JetSetLS
+        297u64 => .Some(api_jet_set_max_database_size(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))) // JetSetMaxDatabaseSize
+        298u64 => .Some(api_jet_set_resource_param(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)) // JetSetResourceParam
+        299u64 => .Some(api_jet_set_session_context(mut st, a.rcx, a.rdx)) // JetSetSessionContext
+        300u64 => .Some(api_jet_set_system_parameter(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false)) // JetSetSystemParameter
+        301u64 => .Some(api_jet_set_system_parameter(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false)) // JetSetSystemParameterA
+        302u64 => .Some(api_jet_set_system_parameter(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true)) // JetSetSystemParameterW
+        303u64 => .Some(api_jet_set_table_sequential(mut st, a.rcx, a.rdx, low_u32(a.r8))) // JetSetTableSequential
+        304u64 => .Some(api_jet_stop_backup_instance(mut st, 0u64)) // JetStopBackup
+        305u64 => .Some(api_jet_stop_backup_instance(mut st, a.rcx)) // JetStopBackupInstance
+        306u64 => .Some(api_jet_stop_service()) // JetStopService
+        307u64 => .Some(api_jet_stop_service_instance(st, a.rcx)) // JetStopServiceInstance
+        308u64 => .Some(api_jet_term(mut st, a.rcx, 0u32)) // JetTerm
+        309u64 => .Some(api_jet_term(mut st, a.rcx, low_u32(a.rdx))) // JetTerm2
+        310u64 => .Some(api_jet_tracing(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8)) // JetTracing
+        311u64 => .Some(api_jet_truncate_log_instance(mut st, 0u64)) // JetTruncateLog
+        312u64 => .Some(api_jet_truncate_log_instance(mut st, a.rcx)) // JetTruncateLogInstance
+        313u64 => .Some(api_jet_unregister_callback(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)) // JetUnregisterCallback
+        314u64 => .Some(api_jet_update(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))) // JetUpdate
+        315u64 => .Some(api_jet_update(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))) // JetUpdate2
+        _ => .None
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Top-level uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense export ID `0..316` using the active `EsentExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: EsentExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if st.destroyed || id >= EXPORT_COUNT { return .None }
+    let res = if id < 106u64 {
+        dispatch_0(mut st, id, a)
+    } else if id < 212u64 {
+        dispatch_1(mut st, id, a)
+    } else {
+        dispatch_2(mut st, id, a)
+    }
+    if res is .Some(code) { .Some(i32_to_rax(code)) } else { .None }
+}
+
+/// Dispatch dense export ID `0..316` using `EsentExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: EsentExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch an export VA relative to `(base_va, stride)` with active `EsentExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: EsentExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an export VA relative to `(base_va, stride)` using `EsentExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: EsentExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `EsentExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: EsentExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` using `EsentExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: EsentExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: EsentExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: EsentExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an export by exact case-sensitive name with active `EsentExtHost`.
+pub fn dispatch_by_name_with_host(
+    mut st: EsentExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an export by exact case-sensitive name using `EsentExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: EsentExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, a)
+    }
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using the active `EsentExtHost`.
+pub fn dispatch_host_call_with_host(
+    mut st: EsentExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    dispatch_token_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using `EsentExtHost.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: EsentExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_token(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` with active `EsentExtHost`,
+/// writing `RAX` on hit.
+pub fn dispatch_context_with_host(
+    mut st: EsentExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using `EsentExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: EsentExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/temporary.rs (clean-room
+// implementation following Microsoft's ESE temporary table contract, MIT).
+
+/// Session-private materialized temporary tables, `JetOpenTempTable*`,
+/// `JetOpenTemporaryTable`, `JetIntersectIndexes`, and `JET_OBJECTLIST` /
+/// `JET_INDEXLIST` result-cursor builders.
+namespace win32_esent_ext
+
+priv const TT_FORWARD_ONLY: u32 = 0x40u32
+priv const TT_KEY: u32 = 0x40u32
+priv const TT_DESCENDING: u32 = 0x80u32
+
+pub fn temporary_count(st: EsentExtState, inst_id: u64) -> u64 {
+    let total = 0u64
+    let svs = st.sessions.values_view()
+    for i in 0u64..svs.len() {
+        if svs[i].instance_id == inst_id {
+            total += svs[i].temporary.len()
+        }
+    }
+    total
+}
+
+pub fn temporary_limit(st: EsentExtState, inst_id: u64) -> Option<u64> {
+    get_param_num(st, inst_id, JET_PARAM_MAX_TEMPORARY_TABLES)
+}
+
+pub fn release_temporary(mut st: EsentExtState, sid: u64) {
+    let .Some(s) = st.sessions.remove(sid) else { return }
+    let drop_ids: Vec<u64> = []
+    let tks = s.temporary.keys_view()
+    for i in 0u64..tks.len() {
+        let id = tks[i]
+        let alive = false
+        let cvs = st.cursors.values_view()
+        for j in 0u64..cvs.len() {
+            if cvs[j].identity == id {
+                alive = true
+                break
+            }
+        }
+        if !alive { drop_ids.push(id) }
+    }
+    for i in 0u64..drop_ids.len() {
+        let _ = s.temporary.remove(drop_ids[i])
+    }
+    st.sessions.insert(sid, move s)
+}
+
+pub fn publish_temporary(
+    mut st: EsentExtState,
+    sid: u64,
+    move table: JetTable,
+    read_only: bool,
+) -> Result<u64, i32> {
+    let (inst_id, depth) = if st.sessions.get_view(sid) is .Some(s) {
+        (s.instance_id, s.depth())
+    } else { return .Err(JET_ERR_INVALID_SESID) }
+    if temporary_limit(st, inst_id) is .Some(max_n) {
+        if temporary_count(st, inst_id) >= max_n { return .Err(JET_ERR_TOO_MANY_SORTS) }
+    }
+    let tid = st.next_tableid
+    table.identity = tid
+    let first = table_first_row(table)
+    st.next_tableid = next_nonzero_u64(tid)
+    if st.sessions.remove(sid) is .Some(s) {
+        s.temporary.insert(tid, move table)
+        st.sessions.insert(sid, move s)
+    }
+    st.cursors.insert(tid, JetCursor {
+        sesid: sid,
+        dbid: 0u32,
+        read_only,
+        opened_at: depth,
+        identity: tid,
+        pos: first,
+        pending_update: .None,
+        nav: Navigation.empty(),
+    })
+    .Ok(tid)
+}
+
+pub fn temp_open(
+    mut st: EsentExtState,
+    sid: u64,
+    defs_va: u64,
+    count: u32,
+    locale_in: u32,
+    unicode_va: u64,
+    flags: u32,
+    out_va: u64,
+    cols_va: u64,
+    key_max: u32,
+    segment_max: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if count == 0u32
+        || !valid_array(defs_va, JET_COLUMNDEF_SIZE, count.to_u64(), false)
+        || !valid_array(cols_va, 4u64, count.to_u64(), true)
+        || !valid_array(out_va, 8u64, 1u64, true)
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if count > 65535u32 { return JET_ERR_TOO_MANY_COLUMNS }
+    if (flags & bitnot_u32(0x1FFu32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if (flags & TT_FORWARD_ONLY) != 0u32 { return JET_ERR_CANNOT_MATERIALIZE_FORWARD_ONLY }
+    let max_k = if key_max == 0u32 { 255u32 } else { key_max }
+    if max_k > 2000u32 || segment_max > max_k { return JET_ERR_INDEX_INVALID_DEF }
+    let (locale, normalization) = if unicode_va == 0u64 {
+        (locale_in, 0u32)
+    } else {
+        if !valid_array(unicode_va, 4u64, 2u64, false) { return JET_ERR_INVALID_PARAMETER }
+        (guest_rd_u32(unicode_va) ?? 0u32, guest_rd_u32(unicode_va + 4u64) ?? 0u32)
+    }
+    let table = JetTable.new("", 0u64)
+    let parts: Vec<IndexPart> = []
+    for i in 0u64..count.to_u64() {
+        let .Some(def) = read_columndef(defs_va + (i * JET_COLUMNDEF_SIZE)) else {
+            return JET_ERR_INVALID_PARAMETER
+        }
+        if def.cb_struct != 28u32 { return JET_ERR_INVALID_PARAMETER }
+        if !col_is_valid_type(def.coltyp) { return JET_ERR_INVALID_COLUMN_TYPE }
+        if (def.coltyp == 10u32 || def.coltyp == 12u32) && def.cp != 0u16 && def.cp != 1200u16 && def.cp != 1252u16 {
+            return JET_ERR_INVALID_CODE_PAGE
+        }
+        let id = (i + 1u64).to_u32()
+        if (def.grbit & TT_KEY) != 0u32 && parts.len() < 16u64 {
+            if (def.coltyp == 10u32 || def.coltyp == 12u32)
+                && (def.cp == 1200u16 || normalization != 0u32 || (locale != 0u32 && locale != 0x409u32))
+            {
+                return JET_ERR_FEATURE_NOT_AVAILABLE
+            }
+            parts.push(IndexPart { id, descending: (def.grbit & TT_DESCENDING) != 0u32 })
+        }
+        def.grbit = def.grbit & 3u32
+        def.columnid = id
+        if col_fixed_width(def.coltyp) is .Some(w) { def.cb_max = w.to_u32() }
+        table.columns.push(JetColumn { name: "", def, default_val: .None })
+    }
+    table.next_col_id = count + 1u32
+    if parts.len() > 0u64 {
+        let sort_flag = if (flags & 0x10u32) != 0u32 { IDX_NULLS_HIGH } else { 0u32 }
+        let guid_flag = if (flags & 0x100u32) != 0u32 { IDX_DOTNET_GUID } else { 0u32 }
+        table.indexes.push(JetIndex {
+            id: 1u32,
+            name: "",
+            parts: move parts,
+            flags: IDX_PRIMARY | IDX_UNIQUE | sort_flag | guid_flag,
+            density: 80u32,
+            max: max_k.to_u16(),
+            max_segment: if segment_max == 0u32 { max_k.to_u16() } else { segment_max.to_u16() },
+            locale,
+            stats_pages: 0u32,
+        })
+        table.next_index = 2u32
+    }
+    let tid = match publish_temporary(mut st, sid, move table, false) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    for i in 0u64..count.to_u64() {
+        let _ = guest_wr_u32(cols_va + (i * 4u64), (i + 1u64).to_u32())
+    }
+    let _ = guest_wr_u64(out_va, tid)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_open_temporary_table(
+    mut st: EsentExtState,
+    sid: u64,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_bytes(req_va, 64u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let cb = guest_rd_u32(req_va) ?? 0u32
+    if cb != 64u32 { return JET_ERR_INVALID_PARAMETER }
+    temp_open(
+        mut st,
+        sid,
+        guest_rd_u64(req_va + 8u64) ?? 0u64,
+        guest_rd_u32(req_va + 16u64) ?? 0u32,
+        0u32,
+        guest_rd_u64(req_va + 24u64) ?? 0u64,
+        guest_rd_u32(req_va + 32u64) ?? 0u32,
+        req_va + 56u64,
+        guest_rd_u64(req_va + 40u64) ?? 0u64,
+        guest_rd_u32(req_va + 48u64) ?? 0u32,
+        guest_rd_u32(req_va + 52u64) ?? 0u32,
+    )
+}
+
+pub fn api_jet_intersect_indexes(
+    mut st: EsentExtState,
+    sid: u64,
+    ranges_va: u64,
+    count: u32,
+    list_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if count < 1u32
+        || count > 64u32
+        || !valid_array(ranges_va, 24u64, count.to_u64(), false)
+        || !valid_bytes(list_va, 24u64, true)
+        || (guest_rd_u32(list_va) ?? 0u32) != 24u32
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let table_id: Option<u64> = .None
+    let seen_indexes: Set<u32> = Set.new()
+    let has_result = false
+    let result_set: Set<Vec<u8>> = Set.new()
+    for i in 0u64..count.to_u64() {
+        let p = ranges_va + (i * 24u64)
+        let cb = guest_rd_u32(p) ?? 0u32
+        let rtid = guest_rd_u64(p + 8u64) ?? 0u64
+        let rflags = guest_rd_u32(p + 16u64) ?? 0u32
+        if cb != 24u32 { return JET_ERR_INVALID_PARAMETER }
+        if rflags != 1u32 { return JET_ERR_INVALID_GRBIT }
+        let identity = match check_cursor_meta(st, sid, rtid) {
+            .Ok((_, id, _)) => id
+            .Err(e) => return e
+        }
+        let sec_opt: Option<u32> = if st.cursors.get_view(rtid) is .Some(c) { c.nav.secondary } else { .None }
+        let .Some(sec) = sec_opt else { return JET_ERR_INVALID_PARAMETER }
+        if !seen_indexes.insert(sec) { return JET_ERR_INVALID_PARAMETER }
+        if table_id is .Some(tid0) {
+            if tid0 != identity { return JET_ERR_INVALID_PARAMETER }
+        } else {
+            table_id = .Some(identity)
+        }
+        let scan = match acquire_ordered(mut st, sid, rtid, false) { .Ok(s) => s, .Err(e) => return e }
+        let bms: Set<Vec<u8>> = Set.new()
+        if st.cursors.get_view(rtid) is .Some(c) {
+            let start = if c.pos is .Some(pid) {
+                find_entry_pos_pub(scan.entries.view_of(), pid) ?? scan.entries.len()
+            } else {
+                scan.entries.len()
+            }
+            for ei in start..scan.entries.len() {
+                if !nav_contains(c.nav, scan.entries[ei]) { break }
+                let _ = bms.insert(clone_u8_vec(scan.entries[ei].bookmark.view_of()))
+            }
+        }
+        release_ordered(mut st, rtid, move scan)
+        if !has_result {
+            result_set = move bms
+            has_result = true
+        } else {
+            let next_set: Set<Vec<u8>> = Set.new()
+            let iv = result_set.items_view()
+            for bi in 0u64..iv.len() {
+                if bms.contains(iv[bi]) {
+                    let _ = next_set.insert(clone_u8_vec(iv[bi].view_of()))
+                }
+            }
+            result_set = move next_set
+        }
+    }
+    let sorted: Vec<Vec<u8>> = []
+    let iv = result_set.items_view()
+    for i in 0u64..iv.len() { sorted.push(clone_u8_vec(iv[i].view_of())) }
+    sorted.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    let tys: [u32; 1] = [11u32]
+    let rows = result_table(tys)
+    for i in 0u64..sorted.len() {
+        let fields: Vec<Option<Vec<u8>>> = []
+        fields.push(.Some(clone_u8_vec(sorted[i].view_of())))
+        push_row(mut rows, move fields)
+    }
+    publish_list(mut st, sid, move rows, list_va, 24u32, 24u32)
+}
+
+pub fn find_entry_pos_pub(entries: [IndexEntry], row_id: u32) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].id == row_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn result_table(types: [u32]) -> JetTable {
+    let table = JetTable.new("", 0u64)
+    for i in 0u64..types.len() {
+        let ty = types[i]
+        let id = (i + 1u64).to_u32()
+        let def = JetColumnDef {
+            cb_struct: 28u32,
+            columnid: id,
+            coltyp: ty,
+            w_country: 0u16,
+            langid: 0u16,
+            cp: if ty == 10u32 { 1252u16 } else { 0u16 },
+            w_collate: 0u16,
+            cb_max: if col_fixed_width(ty) is .Some(w) { w.to_u32() } else { 0u32 },
+            grbit: 0u32,
+        }
+        table.columns.push(JetColumn { name: "", def, default_val: .None })
+        table.next_col_id = id + 1u32
+    }
+    move table
+}
+
+priv fn push_row(mut table: JetTable, move data: Vec<Option<Vec<u8>>>) {
+    let row = JetRow.new()
+    for i in 0u64..data.len() {
+        let opt = std.mem.replace(mut data[i], .None)
+        if opt is .Some(v) {
+            let items: Vec<Vec<u8>> = []
+            items.push(move v)
+            row.cols.insert((i + 1u64).to_u32(), ValueList { items: move items })
+        }
+    }
+    table.records.insert(table.next_row_id, move row)
+    table.next_row_id += 1u32
+}
+
+priv fn publish_list(
+    mut st: EsentExtState,
+    sid: u64,
+    move table: JetTable,
+    out_va: u64,
+    cb: u32,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if cb < size { return JET_ERR_BUFFER_TOO_SMALL }
+    if !valid_bytes(out_va, size.to_u64(), true) { return JET_ERR_INVALID_PARAMETER }
+    let count = table.records.len().to_u32()
+    let cols = table.columns.len()
+    let tid = match publish_temporary(mut st, sid, move table, true) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let _ = guest_wr_u32(out_va, size)
+    let _ = guest_wr_u64(out_va + 8u64, tid)
+    let _ = guest_wr_u32(out_va + 16u64, count)
+    for i in 0u64..cols {
+        let _ = guest_wr_u32(out_va + 20u64 + (i * 4u64), (i + 1u64).to_u32())
+    }
+    JET_ERR_SUCCESS
+}
+
+priv fn opt_long(v: u32) -> Option<Vec<u8>> {
+    let b: Vec<u8> = []
+    b.push_u32_le(v)
+    .Some(move b)
+}
+
+priv fn opt_short(v: u16) -> Option<Vec<u8>> {
+    let b: Vec<u8> = []
+    b.push_u16_le(v)
+    .Some(move b)
+}
+
+priv struct ObjRowSnap {
+    name: str
+    records: u32
+    pages: u32
+}
+
+pub fn temp_objects(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    out_va: u64,
+    cb: u32,
+    stats: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let updatable = if (session_db_opt(st, sid, dbid) & 1u32) == 0u32 { 1u32 } else { 0u32 }
+    let tkeys: Vec<str> = []
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            tkeys = db.tables.keys()
+        } else { return JET_ERR_INVALID_DATABASE_ID }
+    } else { return JET_ERR_INVALID_DATABASE_ID }
+    tkeys.sort()
+    let snaps: Vec<ObjRowSnap> = []
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            for i in 0u64..tkeys.len() {
+                if db.tables.get_view(tkeys[i]) is .Some(tbl) {
+                    snaps.push(ObjRowSnap {
+                        name: tbl.name.clone(),
+                        records: tbl.records.len().to_u32(),
+                        pages: tbl.stats_pages,
+                    })
+                }
+            }
+        }
+    }
+    let tys: [u32; 9] = [10u32, 10u32, 4u32, 8u32, 8u32, 4u32, 4u32, 4u32, 4u32]
+    let rows = result_table(tys)
+    for i in 0u64..snaps.len() {
+        let sn = snaps[i]
+        let fields: Vec<Option<Vec<u8>>> = []
+        fields.push(.None)
+        fields.push(.Some(std.bytes.of_str(sn.name)))
+        fields.push(opt_long(1u32))
+        fields.push(.None)
+        fields.push(.None)
+        fields.push(opt_long(updatable))
+        fields.push(opt_long(0u32))
+        fields.push(if stats { opt_long(sn.records) } else { .None })
+        fields.push(if stats { opt_long(sn.pages) } else { .None })
+        push_row(mut rows, move fields)
+    }
+    publish_list(mut st, sid, move rows, out_va, cb, 56u32)
+}
+
+pub fn temp_index_rows(table: JetTable, only_id: Option<u32>) -> Result<JetTable, i32> {
+    let tys: [u32; 16] = [10u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 3u32, 3u32, 3u32, 3u32, 4u32, 10u32, 4u32]
+    let rows = result_table(tys)
+    for ii in 0u64..table.indexes.len() {
+        let idx = table.indexes[ii]
+        if only_id is .Some(oid) {
+            if oid != idx.id { continue }
+        }
+        let entries = match table_scan(table, index_secondary(idx)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let distinct_set: Set<Vec<u8>> = Set.new()
+        for ei in 0u64..entries.len() {
+            let _ = distinct_set.insert(clone_u8_vec(entries[ei].key.view_of()))
+        }
+        let distinct = distinct_set.len().to_u32()
+        for pi in 0u64..idx.parts.len() {
+            let part = idx.parts[pi]
+            let ci = match table.column_idx(part.id) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let col = table.columns[ci]
+            let def = col.def
+            let fields: Vec<Option<Vec<u8>>> = []
+            fields.push(.Some(std.bytes.of_str(idx.name)))
+            fields.push(opt_long(idx.flags))
+            fields.push(opt_long(distinct))
+            fields.push(opt_long(entries.len().to_u32()))
+            fields.push(opt_long(idx.stats_pages))
+            fields.push(opt_long(idx.parts.len().to_u32()))
+            fields.push(opt_long(pi.to_u32()))
+            fields.push(opt_long(part.id))
+            fields.push(opt_long(def.coltyp))
+            fields.push(opt_short(def.w_country))
+            fields.push(opt_short(def.langid))
+            fields.push(opt_short(def.cp))
+            fields.push(opt_short(def.w_collate))
+            fields.push(opt_long(if part.descending { 1u32 } else { 0u32 }))
+            fields.push(.Some(std.bytes.of_str(col.name)))
+            fields.push(opt_long(0u32))
+            push_row(mut rows, move fields)
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn temp_publish_indexes(
+    mut st: EsentExtState,
+    sid: u64,
+    move rows: JetTable,
+    out_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    publish_list(mut st, sid, move rows, out_va, cb, 88u32)
+}

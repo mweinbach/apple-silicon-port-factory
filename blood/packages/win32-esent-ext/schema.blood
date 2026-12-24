@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/schema.rs (clean-room
+// implementation following Microsoft's ESE table/column DDL contract, MIT).
+
+/// Table and column DDL (`JetCreateTable*`, `JetCreateTableColumnIndex*`,
+/// `JetAddColumn*`, `JetRenameTable*`, `JetRenameColumn*`, `JetDeleteColumn*`,
+/// `JetSetColumnDefaultValue*`, `JetGetObjectInfo*`).
+namespace win32_esent_ext
+
+priv const CREATE_COL_SIZE: u64 = 56u64
+
+priv fn publish_table(mut st: EsentExtState, sid: u64, dbid: u32, move table: JetTable) -> Result<u64, i32> {
+    let key = ascii_lower(table.name)
+    let tid = table.identity
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return .Err(e) }
+    if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 { return .Err(JET_ERR_PERMISSION_DENIED) }
+    let wcat = match ensure_writable_cat(mut st, sid) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else {
+        return .Err(JET_ERR_INVALID_DATABASE_ID)
+    }
+    if db.tables.contains(key) {
+        put_db_into_cat(mut st, wcat, db_key, move db)
+        return .Err(JET_ERR_TABLE_DUPLICATE)
+    }
+    db.tables.insert(key, move table)
+    put_db_into_cat(mut st, wcat, db_key, move db)
+    st.next_tableid = next_nonzero_u64(tid)
+    let depth = if st.sessions.get_view(sid) is .Some(s) { s.depth() } else { 0u32 }
+    st.cursors.insert(tid, JetCursor {
+        sesid: sid,
+        dbid,
+        read_only: false,
+        opened_at: depth,
+        identity: tid,
+        pos: .None,
+        pending_update: .None,
+        nav: Navigation.empty(),
+    })
+    .Ok(tid)
+}
+
+pub fn schema_create_named(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    name_va: u64,
+    density: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(out, 8u64, 1u64, true) || density > 100u32 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let table = JetTable.new(name, st.next_tableid)
+    match publish_table(mut st, sid, dbid, move table) {
+        .Ok(tid) => {
+            let _ = guest_wr_u64(out, tid)
+            JET_ERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn read_default_value(
+    def: JetColumnDef,
+    ptr: u64,
+    cb: u32,
+) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if cb == 0u32 { return .Ok(.None) }
+    let size = if col_is_long(def.coltyp) { min_u32(cb, 255u32).to_u64() } else { cb.to_u64() }
+    if size > 255u64 { return .Err(JET_ERR_COLUMN_TOO_BIG) }
+    if !valid_bytes(ptr, size, false) { return .Err(JET_ERR_INVALID_PARAMETER) }
+    if col_check_value(def, size) is .Err(e) { return .Err(e) }
+    let .Some(b) = guest_read_bytes(ptr, size) else { return .Err(JET_ERR_INVALID_PARAMETER) }
+    .Ok(.Some(move b))
+}
+
+pub fn table_add_column(
+    mut table: JetTable,
+    name: str,
+    mut def: JetColumnDef,
+    default_ptr: u64,
+    cb: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if table.column_by_name(name).is_ok() { return .Err(JET_ERR_COLUMN_DUPLICATE) }
+    if !col_is_valid_type(def.coltyp) { return .Err(JET_ERR_INVALID_COLUMN_TYPE) }
+    let flags = def.grbit
+    let allowed = COLUMN_FIXED
+        | COLUMN_TAGGED
+        | COLUMN_NOT_NULL
+        | COLUMN_VERSION
+        | COLUMN_AUTOINCREMENT
+        | COLUMN_MULTI
+        | COLUMN_ESCROW
+        | COLUMN_DELETE_ON_ZERO
+    if (flags & bitnot_u32(allowed)) != 0u32 { return .Err(JET_ERR_FEATURE_NOT_AVAILABLE) }
+    if (flags & COLUMN_TAGGED) != 0u32
+        && (flags & (COLUMN_VERSION | COLUMN_AUTOINCREMENT | COLUMN_ESCROW)) != 0u32
+    {
+        return .Err(JET_ERR_INVALID_GRBIT)
+    }
+    if (flags & COLUMN_MULTI) != 0u32 && (flags & COLUMN_TAGGED) == 0u32 {
+        return .Err(JET_ERR_COLUMN_MUST_BE_TAGGED)
+    }
+    if ((flags & COLUMN_FIXED) != 0u32 && (flags & COLUMN_TAGGED) != 0u32)
+        || ((flags & COLUMN_DELETE_ON_ZERO) != 0u32 && (flags & COLUMN_ESCROW) == 0u32)
+        || std.u32.popcount(flags & (COLUMN_VERSION | COLUMN_AUTOINCREMENT | COLUMN_ESCROW)) > 1u32
+    {
+        return .Err(JET_ERR_INVALID_GRBIT)
+    }
+    if ((flags & (COLUMN_AUTOINCREMENT | COLUMN_ESCROW)) != 0u32 && def.coltyp != 4u32 && def.coltyp != 15u32)
+        || ((flags & COLUMN_VERSION) != 0u32 && def.coltyp != 4u32)
+        || ((flags & COLUMN_ESCROW) != 0u32 && cb == 0u32)
+        || ((flags & (COLUMN_AUTOINCREMENT | COLUMN_VERSION)) != 0u32 && cb != 0u32)
+    {
+        return .Err(JET_ERR_INVALID_COLUMN_TYPE)
+    }
+    for i in 0u64..table.columns.len() {
+        if (table.columns[i].def.grbit & flags & (COLUMN_AUTOINCREMENT | COLUMN_VERSION)) != 0u32 {
+            return .Err(JET_ERR_COLUMN_REDUNDANT)
+        }
+    }
+    if (def.coltyp == 10u32 || def.coltyp == 12u32) && def.cp != 0u16 && def.cp != 1252u16 && def.cp != 1200u16 {
+        return .Err(JET_ERR_INVALID_CODE_PAGE)
+    }
+    if col_fixed_width(def.coltyp) is .Some(w) {
+        def.cb_max = w.to_u32()
+    } else if def.coltyp == 9u32 || def.coltyp == 10u32 {
+        def.cb_max = if def.cb_max == 0u32 { 255u32 } else { min_u32(def.cb_max, 255u32) }
+    }
+    let default_val = match read_default_value(def, default_ptr, cb) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if table.records.len() > 0u64
+        && default_val.is_none()
+        && (flags & (COLUMN_NOT_NULL | COLUMN_VERSION | COLUMN_AUTOINCREMENT)) != 0u32
+    {
+        return .Err(JET_ERR_TABLE_NOT_EMPTY)
+    }
+    let id = table.next_col_id
+    let .Some(next_id) = checked_add_u32(id, 1u32) else { return .Err(JET_ERR_TOO_MANY_COLUMNS) }
+    table.next_col_id = next_id
+    def.columnid = id
+    def.w_collate = 0u16
+    if default_val is .Some(dv) {
+        let rks = table.records.keys()
+        for i in 0u64..rks.len() {
+            let rk = rks[i]
+            if table.records.remove(rk) is .Some(row) {
+                let items: Vec<Vec<u8>> = []
+                items.push(clone_u8_vec(dv.view_of()))
+                row.cols.insert(id, ValueList { items: move items })
+                table.records.insert(rk, move row)
+            }
+        }
+    }
+    table.columns.push(JetColumn { name: name.clone(), def, default_val: move default_val })
+    table.changed()
+    .Ok(id)
+}
+
+pub fn schema_add_column(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    name_va: u64,
+    def_va: u64,
+    default_ptr: u64,
+    cb: u32,
+    id_out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(def_va, JET_COLUMNDEF_SIZE, 1u64, false)
+        || (id_out != 0u64 && !valid_array(id_out, 4u64, 1u64, true))
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let .Some(def) = read_columndef(def_va) else { return JET_ERR_INVALID_PARAMETER }
+    if def.cb_struct != 28u32 { return JET_ERR_INVALID_PARAMETER }
+    let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let rows = taken.table.records.len()
+    put_table(mut st, move taken)
+    if rows != 0u64 && cb != 0u32 {
+        let blen = match read_default_value(def, default_ptr, cb) {
+            .Ok(.Some(v)) => v.len()
+            .Ok(.None) => 0u64
+            .Err(e) => return e
+        }
+        if reserve_payload(mut st, sid, tid, sat_mul_u64(rows, blen)) is .Err(e) { return e }
+    }
+    let wtaken = match take_table_mut(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let res = table_add_column(mut wtaken.table, name, mut def, default_ptr, cb)
+    put_table(mut st, move wtaken)
+    match res {
+        .Ok(new_id) => {
+            if id_out != 0u64 { let _ = guest_wr_u32(id_out, new_id) }
+            JET_ERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn schema_combined(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    tc_va: u64,
+    version: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let (size, off_flags, off_id): (u64, u64, u64) = if version == 1u32 {
+        (80u64, 60u64, 64u64)
+    } else if version == 2u32 {
+        (96u64, 76u64, 80u64)
+    } else {
+        (120u64, 76u64, 104u64)
+    }
+    if !valid_bytes(tc_va, size, true) || (guest_rd_u32(tc_va) ?? 0u32).to_u64() != size {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let req_name = guest_rd_u64(tc_va + 8u64) ?? 0u64
+    let req_template = guest_rd_u64(tc_va + 16u64) ?? 0u64
+    let req_density = guest_rd_u32(tc_va + 28u64) ?? 0u32
+    let req_cols = guest_rd_u64(tc_va + 32u64) ?? 0u64
+    let req_c_cols = guest_rd_u32(tc_va + 40u64) ?? 0u32
+    let req_idxs = guest_rd_u64(tc_va + 48u64) ?? 0u64
+    let req_c_idxs = guest_rd_u32(tc_va + 56u64) ?? 0u32
+    if req_density > 100u32 || !valid_array(req_cols, CREATE_COL_SIZE, req_c_cols.to_u64(), true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if req_template != 0u64 || (guest_rd_u32(tc_va + off_flags) ?? 0u32) != 0u32 {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    if version > 1u32
+        && ((guest_rd_u64(tc_va + 64u64) ?? 0u64) != 0u64 || (guest_rd_u32(tc_va + 72u64) ?? 0u32) != 0u32)
+    {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    if version == 3u32
+        && ((guest_rd_u64(tc_va + 80u64) ?? 0u64) != 0u64
+            || (guest_rd_u64(tc_va + 88u64) ?? 0u64) != 0u64
+            || (guest_rd_u32(tc_va + 96u64) ?? 0u32) != 0u32)
+    {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    let name = match object_name(req_name, wide) { .Ok(n) => n, .Err(e) => return e }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let dup = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            db.tables.contains(ascii_lower(name))
+        } else { return JET_ERR_INVALID_DATABASE_ID }
+    } else { return JET_ERR_INVALID_DATABASE_ID }
+    if dup { return JET_ERR_TABLE_DUPLICATE }
+    let table = JetTable.new(name, st.next_tableid)
+    for i in 0u64..req_c_cols.to_u64() {
+        let p = req_cols + (i * CREATE_COL_SIZE)
+        let cb = guest_rd_u32(p) ?? 0u32
+        let cp = guest_rd_u32(p + 44u64) ?? 0u32
+        if cb != 56u32 || cp > std.u16.MAX.to_u32() { return JET_ERR_INVALID_PARAMETER }
+        let def = JetColumnDef {
+            cb_struct: 28u32,
+            columnid: 0u32,
+            coltyp: guest_rd_u32(p + 16u64) ?? 0u32,
+            w_country: 0u16,
+            langid: 0u16,
+            cp: cp.to_u16(),
+            w_collate: 0u16,
+            cb_max: guest_rd_u32(p + 20u64) ?? 0u32,
+            grbit: guest_rd_u32(p + 24u64) ?? 0u32,
+        }
+        let cname_va = guest_rd_u64(p + 8u64) ?? 0u64
+        let cdef_va = guest_rd_u64(p + 32u64) ?? 0u64
+        let ccb_def = guest_rd_u32(p + 40u64) ?? 0u32
+        let res: Result<u32, i32> = match object_name(cname_va, wide) {
+            .Ok(cn) => table_add_column(mut table, cn, mut def, cdef_va, ccb_def)
+            .Err(e) => .Err(e)
+        }
+        match res {
+            .Ok(cid) => {
+                let _ = guest_wr_u32(p + 52u64, 0u32)
+                let _ = guest_wr_u32(p + 48u64, cid)
+            }
+            .Err(e) => {
+                let _ = guest_wr_u32(p + 52u64, e.cast_unsigned())
+                return e
+            }
+        }
+    }
+    if req_c_idxs > 0u32 {
+        let rc = index_create_batch_on_table(mut table, req_idxs, req_c_idxs, version == 3u32, wide)
+        if rc < 0i32 { return rc }
+    }
+    let tid = match publish_table(mut st, sid, dbid, move table) { .Ok(t) => t, .Err(e) => return e }
+    let _ = guest_wr_u64(tc_va + off_id, tid)
+    let _ = guest_wr_u32(tc_va + off_id + 8u64, 1u32 + req_c_cols + req_c_idxs)
+    JET_ERR_SUCCESS
+}
+
+pub fn schema_rename_table(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    old_va: u64,
+    new_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let old_k = match object_name(old_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
+    let new_name = match object_name(new_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let new_k = ascii_lower(new_name)
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+    let wcat = match ensure_writable_cat(mut st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else {
+        return JET_ERR_INVALID_DATABASE_ID
+    }
+    if !db.tables.contains(old_k) {
+        put_db_into_cat(mut st, wcat, db_key, move db)
+        return JET_ERR_OBJECT_NOT_FOUND
+    }
+    if old_k != new_k && db.tables.contains(new_k) {
+        put_db_into_cat(mut st, wcat, db_key, move db)
+        return JET_ERR_TABLE_DUPLICATE
+    }
+    if db.tables.remove(old_k) is .Some(tbl) {
+        tbl.name = new_name
+        db.tables.insert(new_k, move tbl)
+    }
+    put_db_into_cat(mut st, wcat, db_key, move db)
+    JET_ERR_SUCCESS
+}
+
+pub fn schema_rename_column(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    old_va: u64,
+    new_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let old_name = match object_name(old_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let new_name = match object_name(new_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let depth = if st.sessions.get_view(sid) is .Some(s) { s.depth() } else { return JET_ERR_INVALID_SESID }
+    if depth != 0u32 { return JET_ERR_IN_TRANSACTION }
+    let wtaken = match take_table_mut(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let rc = match wtaken.table.column_by_name(old_name) {
+        .Err(e) => e
+        .Ok(idx) => {
+            let dup = match wtaken.table.column_by_name(new_name) {
+                .Ok(other) => other != idx
+                .Err(_) => false
+            }
+            if dup {
+                JET_ERR_COLUMN_DUPLICATE
+            } else {
+                wtaken.table.columns[idx].name = new_name
+                JET_ERR_SUCCESS
+            }
+        }
+    }
+    put_table(mut st, move wtaken)
+    rc
+}
+
+pub fn schema_delete_column(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    name_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let (ci, cid, indexed, tident) = match taken.table.column_by_name(name) {
+        .Err(e) => {
+            put_table(mut st, move taken)
+            return e
+        }
+        .Ok(i) => {
+            let id = taken.table.columns[i].def.columnid
+            (i, id, taken.table.indexed(id), taken.table.identity)
+        }
+    }
+    put_table(mut st, move taken)
+    if indexed { return JET_ERR_COLUMN_IN_USE }
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cvs.len() {
+        if cvs[i].identity == tident && cvs[i].pending_update.is_some() {
+            return JET_ERR_COLUMN_IN_USE
+        }
+    }
+    let wtaken = match take_table_mut(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let _ = (try wtaken.table.columns.remove(ci)).is_ok()
+    let rks = wtaken.table.records.keys()
+    for i in 0u64..rks.len() {
+        let rk = rks[i]
+        if wtaken.table.records.remove(rk) is .Some(row) {
+            let _ = row.cols.remove(cid)
+            wtaken.table.records.insert(rk, move row)
+        }
+    }
+    wtaken.table.changed()
+    put_table(mut st, move wtaken)
+    JET_ERR_SUCCESS
+}
+
+pub fn schema_set_default(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    table_va: u64,
+    col_va: u64,
+    data_va: u64,
+    cb: u32,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if cb == 0u32 || data_va == 0u64 { return JET_ERR_NULL_INVALID }
+    let tkey = match object_name(table_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
+    let cname = match object_name(col_va, wide) { .Ok(n) => n, .Err(e) => return e }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+    let wcat = match ensure_writable_cat(mut st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else {
+        return JET_ERR_INVALID_DATABASE_ID
+    }
+    let .Some(tbl) = db.tables.remove(tkey.clone()) else {
+        put_db_into_cat(mut st, wcat, db_key, move db)
+        return JET_ERR_OBJECT_NOT_FOUND
+    }
+    let rc = match tbl.column_by_name(cname) {
+        .Err(e) => e
+        .Ok(ci) => {
+            let def = tbl.columns[ci].def
+            if tbl.indexed(def.columnid) {
+                JET_ERR_COLUMN_IN_USE
+            } else if (def.grbit & (COLUMN_VERSION | COLUMN_AUTOINCREMENT)) != 0u32 {
+                JET_ERR_INVALID_COLUMN_TYPE
+            } else {
+                match read_default_value(def, data_va, cb) {
+                    .Ok(nv) => {
+                        tbl.columns[ci].default_val = move nv
+                        JET_ERR_SUCCESS
+                    }
+                    .Err(e) => e
+                }
+            }
+        }
+    }
+    db.tables.insert(tkey, move tbl)
+    put_db_into_cat(mut st, wcat, db_key, move db)
+    rc
+}
+
+pub fn schema_get_object(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    kind: u32,
+    container_va: u64,
+    name_va: u64,
+    out_va: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if kind > 1u32 || container_va != 0u64 || out_va == 0u64 {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if level == 1u32 || level == 2u32 {
+        if name_va != 0u64 {
+            let n = match read_object_name(name_va, wide, true) { .Ok(v) => v, .Err(e) => return e }
+            if !n.is_empty() { return JET_ERR_INVALID_PARAMETER }
+        }
+        return temp_objects(mut st, sid, dbid, out_va, cb, level == 2u32)
+    }
+    if level != 0u32 && level != 5u32 {
+        return if level == 8u32 { JET_ERR_FEATURE_NOT_AVAILABLE } else { JET_ERR_INVALID_PARAMETER }
+    }
+    let tkey = match object_name(name_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let (recs, pages) = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            if db.tables.get_view(tkey) is .Some(tbl) {
+                (tbl.records.len().to_u32(), tbl.stats_pages)
+            } else { return JET_ERR_OBJECT_NOT_FOUND }
+        } else { return JET_ERR_INVALID_DATABASE_ID }
+    } else { return JET_ERR_INVALID_DATABASE_ID }
+    if cb < 40u32 { return JET_ERR_BUFFER_TOO_SMALL }
+    if !valid_bytes(out_va, 40u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let _ = write_object_info(
+        out_va,
+        1u32,
+        1u32,
+        0u32,
+        if level == 0u32 { recs } else { 0u32 },
+        if level == 0u32 { pages } else { 0u32 },
+    )
+    JET_ERR_SUCCESS
+}

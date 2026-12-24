@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/database.rs (clean-room
+// implementation following Microsoft's ESE database lifecycle contract, MIT).
+
+/// Instance-local database creation, attach/detach, open/close, logical page
+/// quotas, `JetGetDatabaseFileInfo*`, `JetGetInstanceInfo*`, and `JetFreeBuffer`.
+namespace win32_esent_ext
+
+pub fn space_new(page_size: u32, max_pages: u32) -> Result<Space, i32> {
+    if max_pages != 0u32 && max_pages < MIN_DB_PAGES {
+        return .Err(JET_ERR_INVALID_PAGES)
+    }
+    let sp = Space { page_size, max: max_pages, reserved_count: 0u32 }
+    if space_grow(mut sp, MIN_DB_PAGES) is .Err(e) { return .Err(e) }
+    .Ok(sp)
+}
+
+pub fn space_grow(mut sp: Space, count: u32) -> Result<u32, i32> {
+    if sp.max != 0u32 && count > sp.max { return .Err(JET_ERR_OUT_OF_SPACE) }
+    if count > MAX_DB_PAGES { return .Err(JET_ERR_OUT_OF_MEMORY) }
+    if count > sp.reserved_count {
+        sp.reserved_count = count
+    }
+    .Ok(sp.reserved_count)
+}
+
+pub fn space_set_max(mut sp: Space, max_pages: u32) -> Result<(), i32> {
+    if max_pages != 0u32 && max_pages < sp.reserved_count {
+        return .Err(JET_ERR_INVALID_PAGES)
+    }
+    sp.max = max_pages
+    .Ok(())
+}
+
+pub fn space_from_saved(page_size: u32, max_pages: u32, reserved: u32) -> Result<Space, i32> {
+    if !is_valid_page_size(page_size.to_u64()) { return .Err(JET_ERR_INVALID_PARAMETER) }
+    let sp = match space_new(page_size, max_pages) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if reserved > MIN_DB_PAGES {
+        if space_grow(mut sp, reserved) is .Err(e) { return .Err(e) }
+    }
+    .Ok(sp)
+}
+
+pub fn space_compact(mut sp: Space, payload_bytes: u64) {
+    let ps = max_u64(sp.page_size.to_u64(), 1u64)
+    let needed = max_u32(div_ceil_u64(payload_bytes, ps).to_u32(), MIN_DB_PAGES)
+    sp.reserved_count = needed
+}
+
+pub fn space_used_pages(sp: Space, bytes: u64) -> u32 {
+    if bytes == 0u64 { return 0u32 }
+    let ps = max_u64(sp.page_size.to_u64(), 1u64)
+    let p = div_ceil_u64(bytes, ps).to_u32()
+    min_u32(p, sp.reserved_count)
+}
+
+pub fn row_bytes(row: JetRow) -> u64 {
+    let total = 0u64
+    let vs = row.cols.values_view()
+    for i in 0u64..vs.len() {
+        for j in 0u64..vs[i].items.len() {
+            total += vs[i].items[j].len()
+        }
+    }
+    total
+}
+
+pub fn db_payload_size(db: JetDatabase) -> u64 {
+    let total = 0u64
+    let tvs = db.tables.values_view()
+    for i in 0u64..tvs.len() {
+        let rvs = tvs[i].records.values_view()
+        for j in 0u64..rvs.len() {
+            total += row_bytes(rvs[j])
+        }
+    }
+    total
+}
+
+pub fn db_free_pages(db: JetDatabase) -> u32 {
+    sat_sub_u32(db.space.reserved_count, space_used_pages(db.space, db_payload_size(db)))
+}
+
+pub fn reserve_payload(mut st: EsentExtState, sid: u64, tid: u64, additional: u64) -> Result<(), i32> {
+    let dbid = match check_cursor_meta(st, sid, tid) {
+        .Ok((d, _, _)) => d
+        .Err(e) => return .Err(e)
+    }
+    if additional == 0u64 || dbid == 0u32 { return .Ok(()) }
+    let db_key = match session_db_key(st, sid, dbid) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let (cur_bytes, cur_end, page_size) = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let .Some(db) = slot.dbs.get_view(db_key) else { return .Err(JET_ERR_INVALID_DATABASE_ID) }
+        let ps = db.space.page_size.to_u64()
+        (db_payload_size(db), db.space.reserved_count.to_u64() * ps, ps)
+    } else {
+        return .Err(JET_ERR_INVALID_DATABASE_ID)
+    }
+    let .Some(total) = checked_add_u64(cur_bytes, additional) else {
+        return .Err(JET_ERR_OUT_OF_SPACE)
+    }
+    if total > cur_end {
+        let req64 = div_ceil_u64(total, max_u64(page_size, 1u64))
+        if req64 > std.u32.MAX.to_u64() { return .Err(JET_ERR_OUT_OF_SPACE) }
+        if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 {
+            return .Err(JET_ERR_PERMISSION_DENIED)
+        }
+        let wcat = match ensure_writable_cat(mut st, sid) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else {
+            return .Err(JET_ERR_INVALID_DATABASE_ID)
+        }
+        let rc = space_grow(mut db.space, req64.to_u32())
+        put_db_into_cat(mut st, wcat, db_key, move db)
+        if rc is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+pub fn reserve_row(mut st: EsentExtState, sid: u64, tid: u64, row_id: u32, next: JetRow) -> Result<(), i32> {
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let old = if taken.table.records.get_view(row_id) is .Some(r) { row_bytes(r) } else { 0u64 }
+    put_table(mut st, move taken)
+    reserve_payload(mut st, sid, tid, sat_sub_u64(row_bytes(next), old))
+}
+
+pub fn db_in_use(st: EsentExtState, inst_id: u64, key: str) -> bool {
+    let svs = st.sessions.values_view()
+    for i in 0u64..svs.len() {
+        if svs[i].instance_id == inst_id {
+            let ovs = svs[i].open_dbs.values_view()
+            for j in 0u64..ovs.len() {
+                if ovs[j] == key { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn open_db_handle(mut st: EsentExtState, sid: u64, key: str, flags: u32) -> u32 {
+    let id = st.next_dbid
+    st.next_dbid = next_nonzero_u32(id)
+    if st.sessions.remove(sid) is .Some(s) {
+        s.open_dbs.insert(id, key.clone())
+        s.db_options.insert(id, flags)
+        st.sessions.insert(sid, move s)
+    }
+    id
+}
+
+pub fn db_filename(ptr: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let .Some(p) = read_terminated_text(ptr, wide, 4096u64) else {
+        return .Err(JET_ERR_INVALID_PATH)
+    }
+    if p.is_empty() { return .Err(JET_ERR_INVALID_PATH) }
+    .Ok(p)
+}
+
+pub fn db_create(
+    mut st: EsentExtState,
+    sid: u64,
+    name: u64,
+    max_pages: u32,
+    out: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(out, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    if (flags & bitnot_u32(0x208u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let path = match db_filename(name, wide) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let key = ascii_upper(path)
+    let inst_id = if st.sessions.get_view(sid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if cat_contains_db(st, cat_id, key) {
+        if (flags & 0x200u32) == 0u32 { return JET_ERR_DATABASE_DUPLICATE }
+        if db_in_use(st, inst_id, key) { return JET_ERR_DATABASE_IN_USE }
+    }
+    let page_size = get_param_num(st, inst_id, JET_PARAM_DATABASE_PAGE_SIZE) ?? 4096u64
+    if !is_valid_page_size(page_size) { return JET_ERR_INVALID_PARAMETER }
+    let sp = match space_new(page_size.to_u32(), max_pages) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let wcat = match ensure_writable_cat(mut st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    put_db_into_cat(mut st, wcat, key, JetDatabase {
+        path,
+        attached: true,
+        read_only: false,
+        space: sp,
+        tables: Map.new(),
+    })
+    let dbid = open_db_handle(mut st, sid, key, 0u32)
+    let _ = guest_wr_u32(out, dbid)
+    JET_ERR_SUCCESS
+}
+
+pub fn db_open(
+    mut st: EsentExtState,
+    sid: u64,
+    name: u64,
+    out: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(out, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    if (flags & bitnot_u32(3u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let key = match db_filename(name, wide) {
+        .Ok(p) => ascii_upper(p)
+        .Err(e) => return e
+    }
+    let inst_id = if st.sessions.get_view(sid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let (attached, read_only) = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(key) is .Some(db) { (db.attached, db.read_only) } else { (false, false) }
+    } else { (false, false) }
+    if !attached { return JET_ERR_DATABASE_NOT_FOUND }
+    let sks = st.sessions.keys_view()
+    let svs = st.sessions.values_view()
+    for i in 0u64..sks.len() {
+        if sks[i] != sid && svs[i].instance_id == inst_id {
+            let dks = svs[i].open_dbs.keys_view()
+            let dvs = svs[i].open_dbs.values_view()
+            for j in 0u64..dks.len() {
+                if dvs[j] == key {
+                    let opt = svs[i].db_options.lookup(dks[j]) ?? 0u32
+                    if (opt & 2u32) != 0u32 { return JET_ERR_DATABASE_LOCKED }
+                    if (flags & 2u32) != 0u32 { return JET_ERR_DATABASE_IN_USE }
+                }
+            }
+        }
+    }
+    let ro_bit = if read_only { 1u32 } else { 0u32 }
+    let dbid = open_db_handle(mut st, sid, key, flags | ro_bit)
+    let _ = guest_wr_u32(out, dbid)
+    if read_only && (flags & 1u32) == 0u32 { JET_WRN_FILE_OPEN_READ_ONLY } else { JET_ERR_SUCCESS }
+}
+
+pub fn db_attach(
+    mut st: EsentExtState,
+    sid: u64,
+    name: u64,
+    max_pages: u32,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let path = match db_filename(name, wide) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let key = ascii_upper(path)
+    let depth = if st.sessions.get_view(sid) is .Some(s) { s.depth() } else { return JET_ERR_INVALID_SESID }
+    if depth > 0u32 { return JET_ERR_IN_TRANSACTION }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if !cat_contains_db(st, cat_id, key) {
+        let .Some(loaded_res) = try_load_from_vfs(path, st.next_tableid) else {
+            return JET_ERR_FILE_NOT_FOUND
+        }
+        let loaded = match loaded_res {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let wcat = match ensure_writable_cat(mut st, sid) {
+            .Ok(c) => c
+            .Err(e) => return e
+        }
+        st.next_tableid = loaded.next_identity
+        apply_decoded_autoincs(mut st, loaded.autoincs.view_of())
+        put_db_into_cat(mut st, wcat, key, move loaded.db)
+        cat_id = wcat
+    }
+    let attached_opt: Option<bool> = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(key) is .Some(db) { .Some(db.attached) } else { .None }
+    } else { .None }
+    let .Some(is_att) = attached_opt else { return JET_ERR_FILE_NOT_FOUND }
+    if is_att { return JET_WRN_DATABASE_ATTACHED }
+    let wcat = match ensure_writable_cat(mut st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let .Some(db) = take_db_from_cat(mut st, wcat, key) else {
+        return JET_ERR_FILE_NOT_FOUND
+    }
+    let rc = if max_pages != 0u32 {
+        match space_set_max(mut db.space, max_pages) {
+            .Ok(_) => JET_ERR_SUCCESS
+            .Err(e) => e
+        }
+    } else {
+        JET_ERR_SUCCESS
+    }
+    if rc == JET_ERR_SUCCESS {
+        db.attached = true
+        db.read_only = (flags & 1u32) != 0u32
+    }
+    put_db_into_cat(mut st, wcat, key, move db)
+    rc
+}
+
+pub fn db_detach(
+    mut st: EsentExtState,
+    sid: u64,
+    name: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(3u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if flags != 0u32 { return JET_ERR_FORCE_DETACH_NOT_ALLOWED }
+    let key_opt: Option<str> = if name == 0u64 {
+        .None
+    } else {
+        match db_filename(name, wide) {
+            .Ok(p) => .Some(ascii_upper(p))
+            .Err(e) => return e
+        }
+    }
+    let (inst_id, depth) = if st.sessions.get_view(sid) is .Some(s) {
+        (s.instance_id, s.depth())
+    } else {
+        return JET_ERR_INVALID_SESID
+    }
+    if depth > 0u32 { return JET_ERR_IN_TRANSACTION }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if key_opt is .Some(k) {
+        let ok = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+            if slot.dbs.get_view(k) is .Some(db) { db.attached } else { false }
+        } else { false }
+        if !ok { return JET_ERR_DATABASE_NOT_FOUND }
+    }
+    let keys_to_detach: Vec<str> = []
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let dks = slot.dbs.keys_view()
+        let dvs = slot.dbs.values_view()
+        for i in 0u64..dks.len() {
+            let matches = if key_opt is .Some(k) { k == dks[i] } else { true }
+            if matches {
+                if dvs[i].attached && db_in_use(st, inst_id, dks[i]) {
+                    return JET_ERR_DATABASE_IN_USE
+                }
+                keys_to_detach.push(dks[i].clone())
+            }
+        }
+    }
+    let wcat = match ensure_writable_cat(mut st, sid) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    for i in 0u64..keys_to_detach.len() {
+        let k = keys_to_detach[i]
+        if take_db_from_cat(mut st, wcat, k) is .Some(db) {
+            db.attached = false
+            put_db_into_cat(mut st, wcat, k, move db)
+        }
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_set_max_database_size(mut st: EsentExtState, sid: u64, dbid: u32, pages: u32, flags: u32) -> i32 {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+    let wcat = match ensure_writable_cat(mut st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+    let rc = match space_set_max(mut db.space, pages) { .Ok(_) => JET_ERR_SUCCESS, .Err(e) => e }
+    put_db_into_cat(mut st, wcat, db_key, move db)
+    rc
+}
+
+pub fn api_jet_get_max_database_size(
+    st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    pages: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if !valid_array(pages, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let max_v = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) { db.space.max } else { return JET_ERR_INVALID_DATABASE_ID }
+    } else { return JET_ERR_INVALID_DATABASE_ID }
+    let _ = guest_wr_u32(pages, max_v)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_grow_database(
+    mut st: EsentExtState,
+    sid: u64,
+    dbid: u32,
+    pages: u32,
+    actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(actual, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+    let wcat = match ensure_writable_cat(mut st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+    let res = space_grow(mut db.space, pages)
+    put_db_into_cat(mut st, wcat, db_key, move db)
+    match res {
+        .Ok(n) => {
+            let _ = guest_wr_u32(actual, n)
+            JET_ERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn db_set_size(
+    mut st: EsentExtState,
+    sid: u64,
+    name: u64,
+    pages: u32,
+    actual: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(actual, 4u64, 1u64, true) || pages < MIN_DB_PAGES {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let key = match db_filename(name, wide) { .Ok(p) => ascii_upper(p), .Err(e) => return e }
+    let (inst_id, depth) = if st.sessions.get_view(sid) is .Some(s) {
+        (s.instance_id, s.depth())
+    } else { return JET_ERR_INVALID_SESID }
+    if depth != 0u32 { return JET_ERR_IN_TRANSACTION }
+    if db_in_use(st, inst_id, key) { return JET_ERR_DATABASE_IN_USE }
+    let wcat = match ensure_writable_cat(mut st, sid) { .Ok(c) => c, .Err(e) => return e }
+    let .Some(db) = take_db_from_cat(mut st, wcat, key) else { return JET_ERR_FILE_NOT_FOUND }
+    if db.attached && db.read_only {
+        put_db_into_cat(mut st, wcat, key, move db)
+        return JET_ERR_PERMISSION_DENIED
+    }
+    let res = space_grow(mut db.space, pages)
+    put_db_into_cat(mut st, wcat, key, move db)
+    match res {
+        .Ok(n) => {
+            let _ = guest_wr_u32(actual, n)
+            JET_ERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn db_file_info(
+    st: EsentExtState,
+    name: u64,
+    out: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let key = match db_filename(name, wide) { .Ok(p) => ascii_upper(p), .Err(e) => return e }
+    let matches = 0u64
+    let attached = false
+    let page_size = 4096u32
+    let ivs = st.instances.values_view()
+    for i in 0u64..ivs.len() {
+        if st.catalog_pool.get_view(ivs[i].cat_id) is .Some(slot) {
+            if slot.dbs.get_view(key) is .Some(db) {
+                matches += 1u64
+                if matches > 1u64 { return JET_ERR_DATABASE_DUPLICATE }
+                attached = db.attached
+                page_size = db.space.page_size
+            }
+        }
+    }
+    if matches == 0u64 { return JET_ERR_FILE_NOT_FOUND }
+    match level {
+        15u32 => jet_info_out_u32(out, cb, if attached { 1u32 } else { 0u32 })
+        17u32 => jet_info_out_u32(out, cb, page_size)
+        19u32 => jet_info_out_u32(out, cb, 1u32)
+        _ => JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+}
+
+pub fn db_release_buffer(mut st: EsentExtState, ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 {
+        if !st.owned_buffers.remove(ptr) { return JET_ERR_INVALID_PARAMETER }
+        let _ = (try st.heap.free(ptr)).is_ok()
+    }
+    JET_ERR_SUCCESS
+}
+
+priv struct BuiltInstEntry {
+    id: u64
+    name_off: Option<u64>
+    path_offs: Vec<u64>
+}
+
+/// Allocate a single guest buffer holding `JET_INSTANCE_INFO_{A,W}[count]`,
+/// all three per-database pointer arrays, and all NUL-terminated strings.
+pub fn db_instance_array(
+    mut st: EsentExtState,
+    count_va: u64,
+    out_va: u64,
+    wide: bool,
+    instances: [InstanceInfoItem],
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(count_va, 4u64, 1u64, true) || !valid_array(out_va, 8u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if instances.len() == 0u64 {
+        let _ = guest_wr_u32(count_va, 0u32)
+        let _ = guest_wr_u64(out_va, 0u64)
+        return JET_ERR_SUCCESS
+    }
+    let all: Vec<BuiltInstEntry> = []
+    let names: Vec<u8> = []
+    let pointers = instances.len() * 6u64
+    for i in 0u64..instances.len() {
+        let item = instances[i]
+        let name_off: Option<u64> = if item.name.is_empty() {
+            .None
+        } else {
+            let n = names.len()
+            let enc = text_z(item.name, wide)
+            names.push_bytes(enc.view_of())
+            .Some(n)
+        }
+        let path_offs: Vec<u64> = []
+        for j in 0u64..item.paths.len() {
+            path_offs.push(names.len())
+            let enc = text_z(item.paths[j], wide)
+            names.push_bytes(enc.view_of())
+        }
+        pointers += item.paths.len() * 3u64
+        all.push(BuiltInstEntry { id: item.id, name_off, path_offs: move path_offs })
+    }
+    let .Some(ptr_bytes) = checked_mul_u64(pointers, 8u64) else { return JET_ERR_OUT_OF_MEMORY }
+    let .Some(total_size) = checked_add_u64(ptr_bytes, names.len()) else { return JET_ERR_OUT_OF_MEMORY }
+    let .Ok(data_va) = (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, total_size)) else {
+        return JET_ERR_OUT_OF_MEMORY
+    }
+    let strings_va = data_va + ptr_bytes
+    if names.len() > 0u64 {
+        let _ = guest_write_bytes(strings_va, names.view_of())
+    }
+    let arrays_va = data_va + (instances.len() * 48u64)
+    for i in 0u64..all.len() {
+        let e = all[i]
+        let fields_va = data_va + (i * 48u64)
+        let _ = guest_wr_u64(fields_va, e.id)
+        if e.name_off is .Some(off) {
+            let _ = guest_wr_u64(fields_va + 8u64, strings_va + off)
+        }
+        let np = e.path_offs.len()
+        let _ = guest_wr_u64(fields_va + 16u64, np)
+        if np > 0u64 {
+            let _ = guest_wr_u64(fields_va + 24u64, arrays_va)
+            let _ = guest_wr_u64(fields_va + 32u64, arrays_va + (np * 8u64))
+            let _ = guest_wr_u64(fields_va + 40u64, arrays_va + (np * 16u64))
+            for pi in 0u64..np {
+                let _ = guest_wr_u64(arrays_va + (pi * 8u64), strings_va + e.path_offs[pi])
+            }
+            arrays_va += np * 24u64
+        }
+    }
+    let _ = st.owned_buffers.insert(data_va)
+    let _ = guest_wr_u64(out_va, data_va)
+    let _ = guest_wr_u32(count_va, instances.len().to_u32())
+    JET_ERR_SUCCESS
+}
+
+pub fn active_instances(st: EsentExtState) -> Vec<InstanceInfoItem> {
+    let ids: Vec<u64> = []
+    let iks = st.instances.keys_view()
+    let ivs = st.instances.values_view()
+    for i in 0u64..iks.len() {
+        if ivs[i].initialized { ids.push(iks[i]) }
+    }
+    ids.sort_u64()
+    let out: Vec<InstanceInfoItem> = []
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(inst) = st.instances.get_view(id) else { continue }
+        let paths: Vec<str> = []
+        if st.catalog_pool.get_view(inst.cat_id) is .Some(slot) {
+            let dvs = slot.dbs.values_view()
+            for j in 0u64..dvs.len() {
+                if dvs[j].attached { paths.push(dvs[j].path.clone()) }
+            }
+        }
+        paths.sort()
+        out.push(InstanceInfoItem { id, name: inst.name.clone(), paths: move paths })
+    }
+    move out
+}
+
+pub fn db_instance_info(
+    mut st: EsentExtState,
+    count_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let active = active_instances(st)
+    db_instance_array(mut st, count_va, out_va, wide, active.view_of())
+}

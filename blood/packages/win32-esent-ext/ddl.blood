@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/ddl.rs (clean-room
+// implementation following Microsoft ESE jethdr.w, jetapi.cxx, and cat.cxx, MIT).
+
+/// Live schema DDL conversions (`JetConvertDDL`, `JetConvertDDLA`, `JetConvertDDLW`).
+namespace win32_esent_ext
+
+priv const DENSITY_MIN: u32 = 20u32
+priv const DENSITY_MAX: u32 = 100u32
+priv const JET_CB_COLUMN_MOST: u32 = 255u32
+
+pub fn ddl_convert(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    convtyp: u32,
+    pv_data: u64,
+    cb_data: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if pv_data == 0u64 || cb_data == 0u32 { return JET_ERR_INVALID_PARAMETER }
+    let rc = match convtyp {
+        2u32 => {
+            // OP_DDL_CHANGE_COLUMN (24B)
+            if cb_data != 24u32 || !valid_bytes(pv_data, 24u64, false) { return JET_ERR_INVALID_PARAMETER }
+            let tname = match object_name(guest_rd_u64(pv_data) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+            let cname = match object_name(guest_rd_u64(pv_data + 8u64) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+            let coltyp_new = guest_rd_u32(pv_data + 16u64) ?? 0u32
+            let grbit_new = guest_rd_u32(pv_data + 20u64) ?? 0u32
+            if !col_is_valid_type(coltyp_new) { return JET_ERR_INVALID_COLUMN_TYPE }
+            let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return e }
+            let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+            let tkey = ascii_lower(tname)
+            let .Some(tbl) = db.tables.remove(tkey.clone()) else {
+                put_db_into_cat(mut st, wcat, db_key, move db)
+                return JET_ERR_OBJECT_NOT_FOUND
+            }
+            let r = match tbl.column_by_name(cname) {
+                .Err(e) => e
+                .Ok(ci) => {
+                    let old_coltyp = tbl.columns[ci].def.coltyp
+                    let col_id = tbl.columns[ci].def.columnid
+                    let old_fixed = col_fixed_width(old_coltyp)
+                    let new_fixed = col_fixed_width(coltyp_new)
+                    let shrink = if old_fixed is .Some(ow) {
+                        if new_fixed is .Some(nw) { nw < ow } else { false }
+                    } else { false }
+                    if shrink {
+                        JET_ERR_INVALID_COLUMN_TYPE
+                    } else {
+                        if old_fixed is .Some(ow) {
+                            if new_fixed is .Some(nw) {
+                                if nw > ow {
+                                    let rks = tbl.records.keys()
+                                    for ri in 0u64..rks.len() {
+                                        let rk = rks[ri]
+                                        if tbl.records.remove(rk) is .Some(row) {
+                                            if row.cols.remove(col_id) is .Some(vl) {
+                                                for vi in 0u64..vl.items.len() {
+                                                    if vl.items[vi].len() == ow {
+                                                        vl.items[vi].resize_u8(nw, 0u8)
+                                                    }
+                                                }
+                                                row.cols.insert(col_id, move vl)
+                                            }
+                                            tbl.records.insert(rk, move row)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tbl.columns[ci].def.coltyp = coltyp_new
+                        tbl.columns[ci].def.grbit = grbit_new
+                        if new_fixed is .Some(nw) { tbl.columns[ci].def.cb_max = nw.to_u32() }
+                        tbl.changed()
+                        JET_ERR_SUCCESS
+                    }
+                }
+            }
+            db.tables.insert(tkey, move tbl)
+            put_db_into_cat(mut st, wcat, db_key, move db)
+            r
+        }
+        5u32 => {
+            // OP_DDL_INCREASE_MAX_COLUMN_SIZE (24B)
+            if cb_data != 24u32 || !valid_bytes(pv_data, 24u64, false) { return JET_ERR_INVALID_PARAMETER }
+            let tname = match object_name(guest_rd_u64(pv_data) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+            let cname = match object_name(guest_rd_u64(pv_data + 8u64) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+            let cb_max = guest_rd_u32(pv_data + 16u64) ?? 0u32
+            let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return e }
+            let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+            let tkey = ascii_lower(tname)
+            let .Some(tbl) = db.tables.remove(tkey.clone()) else {
+                put_db_into_cat(mut st, wcat, db_key, move db)
+                return JET_ERR_OBJECT_NOT_FOUND
+            }
+            let r = match tbl.column_by_name(cname) {
+                .Err(e) => e
+                .Ok(ci) => {
+                    let def = tbl.columns[ci].def
+                    let type_ok = if def.coltyp == 11u32 || def.coltyp == 12u32 {
+                        true
+                    } else if def.coltyp == 9u32 || def.coltyp == 10u32 {
+                        (def.grbit & COLUMN_FIXED) == 0u32 && cb_max <= JET_CB_COLUMN_MOST
+                    } else { false }
+                    if !type_ok || (cb_max > 0u32 && (def.cb_max == 0u32 || def.cb_max > cb_max)) {
+                        JET_ERR_INVALID_PARAMETER
+                    } else {
+                        tbl.columns[ci].def.cb_max = cb_max
+                        tbl.changed()
+                        JET_ERR_SUCCESS
+                    }
+                }
+            }
+            db.tables.insert(tkey, move tbl)
+            put_db_into_cat(mut st, wcat, db_key, move db)
+            r
+        }
+        6u32 => {
+            // OP_DDL_CHANGE_INDEX_DENSITY (24B)
+            if cb_data != 24u32 || !valid_bytes(pv_data, 24u64, false) { return JET_ERR_INVALID_PARAMETER }
+            let ul_density = guest_rd_u32(pv_data + 16u64) ?? 0u32
+            if ul_density < DENSITY_MIN || ul_density > DENSITY_MAX { return JET_ERR_DENSITY_INVALID }
+            let tname = match object_name(guest_rd_u64(pv_data) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+            let iname_va = guest_rd_u64(pv_data + 8u64) ?? 0u64
+            let iname_opt: Option<str> = if iname_va == 0u64 {
+                .None
+            } else {
+                match object_name(iname_va, wide) { .Ok(v) => .Some(v), .Err(e) => return e }
+            }
+            let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return e }
+            let .Some(db) = take_db_from_cat(mut st, wcat, db_key) else { return JET_ERR_INVALID_DATABASE_ID }
+            let tkey = ascii_lower(tname)
+            let .Some(tbl) = db.tables.remove(tkey.clone()) else {
+                put_db_into_cat(mut st, wcat, db_key, move db)
+                return JET_ERR_OBJECT_NOT_FOUND
+            }
+            let r = if iname_opt is .Some(iname) {
+                let found = for i in 0u64..tbl.indexes.len() {
+                    if ascii_eq_ignore_case(tbl.indexes[i].name, iname) {
+                        tbl.indexes[i].density = ul_density
+                        break true
+                    }
+                } else { false }
+                if found { tbl.changed(); JET_ERR_SUCCESS } else { JET_ERR_INDEX_NOT_FOUND }
+            } else {
+                for i in 0u64..tbl.indexes.len() {
+                    if (tbl.indexes[i].flags & IDX_PRIMARY) != 0u32 {
+                        tbl.indexes[i].density = ul_density
+                        break
+                    }
+                }
+                tbl.changed()
+                JET_ERR_SUCCESS
+            }
+            db.tables.insert(tkey, move tbl)
+            put_db_into_cat(mut st, wcat, db_key, move db)
+            r
+        }
+        1u32 => {
+            if cb_data != 24u32 || !valid_bytes(pv_data, 24u64, false) { return JET_ERR_INVALID_PARAMETER }
+            if object_name(guest_rd_u64(pv_data) ?? 0u64, wide) is .Err(e) { return e }
+            if (guest_rd_u64(pv_data + 8u64) ?? 0u64) == 0u64 { return JET_ERR_INVALID_PARAMETER }
+            if session_db_key(st, sesid, dbid) is .Err(e) { return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            if ensure_writable_cat(mut st, sesid) is .Err(e) { return e }
+            JET_ERR_FEATURE_NOT_AVAILABLE
+        }
+        3u32 => {
+            if cb_data != 24u32 || !valid_bytes(pv_data, 24u64, false) { return JET_ERR_INVALID_PARAMETER }
+            if object_name(guest_rd_u64(pv_data) ?? 0u64, wide) is .Err(e) { return e }
+            let rg = guest_rd_u64(pv_data + 8u64) ?? 0u64
+            let c = guest_rd_u32(pv_data + 16u64) ?? 0u32
+            if c > 0u32 && rg == 0u64 { return JET_ERR_INVALID_PARAMETER }
+            if session_db_key(st, sesid, dbid) is .Err(e) { return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            if ensure_writable_cat(mut st, sesid) is .Err(e) { return e }
+            JET_ERR_FEATURE_NOT_AVAILABLE
+        }
+        4u32 => {
+            if cb_data != 40u32 || !valid_bytes(pv_data, 40u64, false) { return JET_ERR_INVALID_PARAMETER }
+            if object_name(guest_rd_u64(pv_data) ?? 0u64, wide) is .Err(e) { return e }
+            if object_name(guest_rd_u64(pv_data + 8u64) ?? 0u64, wide) is .Err(e) { return e }
+            if (guest_rd_u64(pv_data + 16u64) ?? 0u64) == 0u64 { return JET_ERR_INVALID_PARAMETER }
+            if session_db_key(st, sesid, dbid) is .Err(e) { return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            if ensure_writable_cat(mut st, sesid) is .Err(e) { return e }
+            JET_ERR_FEATURE_NOT_AVAILABLE
+        }
+        7u32 => {
+            if cb_data != 16u32 || !valid_bytes(pv_data, 16u64, false) { return JET_ERR_INVALID_PARAMETER }
+            if (guest_rd_u64(pv_data) ?? 0u64) == 0u64 || (guest_rd_u64(pv_data + 8u64) ?? 0u64) == 0u64 {
+                return JET_ERR_INVALID_PARAMETER
+            }
+            if session_db_key(st, sesid, dbid) is .Err(e) { return e }
+            if (session_db_opt(st, sesid, dbid) & 1u32) != 0u32 { return JET_ERR_PERMISSION_DENIED }
+            if ensure_writable_cat(mut st, sesid) is .Err(e) { return e }
+            JET_ERR_FEATURE_NOT_AVAILABLE
+        }
+        _ => JET_ERR_INVALID_PARAMETER
+    }
+    if rc == JET_ERR_SUCCESS {
+        tracing_emit(mut st, JET_TRACETAG_DDL_WRITE, .Some(dbid), "JetConvertDDL")
+    }
+    rc
+}

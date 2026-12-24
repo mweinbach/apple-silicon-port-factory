@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export inventory: Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// (Wine project authors, LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. The in-memory implementations below follow Microsoft's ESE API
+// reference and Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w (MIT).
+// Ported from crates/win32-rt/src/misc/esent.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Metadata query APIs (`JetGetDatabaseInfo*`, `JetGetTableInfo*`,
+/// `JetGetTableColumnInfo*`, `JetGetColumnInfo*`).
+namespace win32_esent_ext
+
+pub fn api_jet_get_database_info(
+    st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    out: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !st.sessions.contains(sesid) { return JET_ERR_INVALID_SESID }
+    let db_key = match session_db_key(st, sesid, dbid) {
+        .Ok(k) => k
+        .Err(e) => return if e == JET_ERR_INVALID_DATABASE_ID { JET_ERR_INVALID_PARAMETER } else { e }
+    }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let (path, reserved, free_p, attached, page_size) = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            (db.path.clone(), db.space.reserved_count, db_free_pages(db), db.attached, db.space.page_size)
+        } else { return JET_ERR_INVALID_PARAMETER }
+    } else { return JET_ERR_INVALID_PARAMETER }
+    let opts = session_db_opt(st, sesid, dbid)
+    match level {
+        0u32 => jet_name_out(out, cb, path, wide)
+        6u32 => jet_info_out_u32(out, cb, opts)
+        11u32 => jet_info_out_u32(out, cb, reserved)
+        12u32 => jet_info_out_u32(out, cb, free_p)
+        15u32 => jet_info_out_u32(out, cb, if attached { 1u32 } else { 0u32 })
+        17u32 => jet_info_out_u32(out, cb, page_size)
+        19u32 => jet_info_out_u32(out, cb, 1u32)
+        _ => JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+}
+
+pub fn api_jet_get_table_info(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    out: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
+    let tname = taken.table.name.clone()
+    let recs = taken.table.records.len().to_u32()
+    let pages = taken.table.stats_pages
+    put_table(mut st, move taken)
+    let (dbid, ro) = if st.cursors.get_view(tableid) is .Some(c) {
+        (c.dbid, c.read_only)
+    } else { return JET_ERR_INVALID_TABLE_ID }
+    match level {
+        0u32 => {
+            if out == 0u64 { return JET_ERR_INVALID_PARAMETER }
+            if cb < 40u32 { return JET_ERR_INVALID_BUFFER_SIZE }
+            if !valid_bytes(out, 40u64, true) { return JET_ERR_INVALID_PARAMETER }
+            let _ = write_object_info(out, 1u32, if ro { 0u32 } else { 1u32 }, 0u32, recs, pages)
+            JET_ERR_SUCCESS
+        }
+        1u32 => jet_name_out(out, cb, tname, wide)
+        2u32 => {
+            let buf: Vec<u8> = Vec.with_capacity(8u64)
+            buf.push_u32_le(dbid)
+            buf.push_u32_le(dbid)
+            jet_info_out_bytes(out, cb, buf.view_of())
+        }
+        4u32 => JET_ERR_QUERY_NOT_SUPPORTED
+        12u32 => jet_name_out(out, cb, "", wide)
+        _ => JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+}
+
+priv fn column_info_on_table(
+    table: JetTable,
+    column_va: u64,
+    out: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if level != 0u32 && level != 4u32 && level != 6u32 && level != 8u32 {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    if column_va == 0u64 || out == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    let is_base = level == 4u32 || level == 8u32
+    let needed = if !is_base {
+        JET_COLUMNDEF_SIZE
+    } else if wide {
+        JET_COLUMNBASE_W_SIZE
+    } else {
+        JET_COLUMNBASE_A_SIZE
+    }
+    if cb.to_u64() < needed { return JET_ERR_INVALID_PARAMETER }
+    let found_idx: Option<u64> = if level == 6u32 || level == 8u32 {
+        if !valid_array(column_va, 4u64, 1u64, false) { return JET_ERR_INVALID_PARAMETER }
+        let id = guest_rd_u32(column_va) ?? 0u32
+        (table.column_idx(id)).ok()
+    } else {
+        let name = read_z_lossy(column_va, wide, 1024u64)
+        (table.column_by_name(name)).ok()
+    }
+    let .Some(ci) = found_idx else { return JET_ERR_COLUMN_NOT_FOUND }
+    let col = table.columns[ci]
+    let def = col.def
+    def.cb_struct = needed.to_u32()
+    if !is_base {
+        if !valid_bytes(out, JET_COLUMNDEF_SIZE, true) { return JET_ERR_INVALID_PARAMETER }
+        let _ = write_columndef(out, def)
+        return JET_ERR_SUCCESS
+    }
+    if wide {
+        let tlen = win32_rt_base.utf16_code_unit_len(table.name)
+        let clen = win32_rt_base.utf16_code_unit_len(col.name)
+        if tlen >= 256u64 || clen >= 256u64 { return JET_ERR_INVALID_NAME }
+        if !valid_bytes(out, JET_COLUMNBASE_W_SIZE, true) { return JET_ERR_INVALID_PARAMETER }
+        let _ = write_columndef(out, def)
+        let _ = guest_zero(out + 28u64, 1024u64)
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(out + 28u64, 256u64, table.name)).is_ok()
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(out + 540u64, 256u64, col.name)).is_ok()
+        JET_ERR_SUCCESS
+    } else {
+        if table.name.len() >= 256u64 || col.name.len() >= 256u64 { return JET_ERR_INVALID_NAME }
+        if !valid_bytes(out, JET_COLUMNBASE_A_SIZE, true) { return JET_ERR_INVALID_PARAMETER }
+        let _ = write_columndef(out, def)
+        let _ = guest_zero(out + 28u64, 512u64)
+        let _ = (try win32_rt_base.write_cstr_u8_trunc(out + 28u64, 256u64, table.name)).is_ok()
+        let _ = (try win32_rt_base.write_cstr_u8_trunc(out + 284u64, 256u64, col.name)).is_ok()
+        JET_ERR_SUCCESS
+    }
+}
+
+pub fn api_jet_get_table_column_info(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    column_va: u64,
+    out: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
+    let rc = column_info_on_table(taken.table, column_va, out, cb, level, wide)
+    put_table(mut st, move taken)
+    rc
+}
+
+pub fn api_jet_get_column_info(
+    st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    table_va: u64,
+    column_va: u64,
+    out: u64,
+    cb: u32,
+    level: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if table_va == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    let tkey = ascii_lower(read_z_lossy(table_va, wide, 1024u64))
+    let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(db_key) is .Some(db) {
+            if db.tables.get_view(tkey) is .Some(tbl) {
+                return column_info_on_table(tbl, column_va, out, cb, level, wide)
+            }
+            return JET_ERR_OBJECT_NOT_FOUND
+        }
+    }
+    JET_ERR_INVALID_DATABASE_ID
+}

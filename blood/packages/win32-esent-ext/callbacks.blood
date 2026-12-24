@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/callbacks.rs (clean-room
+// implementation following Microsoft's ESE API reference, MIT).
+
+/// Process-local ESE callback registration (`JetRegisterCallback`,
+/// `JetUnregisterCallback`) and local storage (`JetGetLS`, `JetSetLS`).
+namespace win32_esent_ext
+
+priv const CB_BEFORE_INSERT: u32 = 2u32
+priv const CB_BEFORE_REPLACE: u32 = 8u32
+priv const CB_BEFORE_DELETE: u32 = 32u32
+priv const CB_ALL_MUTATIONS: u32 = 0x7Eu32
+priv const CB_FREE_CURSOR: u32 = 0x200u32
+priv const CB_FREE_TABLE: u32 = 0x400u32
+
+pub fn valid_callback(callback: u64) -> bool needs { EsentExtHost } {
+    callback != 0u64 && EsentExtHost.is_valid_callback(callback) && valid_bytes(callback, 1u64, false)
+}
+
+pub fn api_jet_register_callback(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    flags: u32,
+    callback: u64,
+    context: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags == 0u32 || !valid_callback(callback) || !valid_array(out, 8u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if (flags & bitnot_u32(CB_ALL_MUTATIONS)) != 0u32 {
+        return JET_ERR_INVALID_GRBIT
+    }
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let table_id = taken.table.identity
+    put_table(mut st, move taken)
+    let .Some(id) = checked_add_u64(st.callbacks.next, 1u64) else {
+        return JET_ERR_OUT_OF_MEMORY
+    }
+    st.callbacks.next = id
+    st.callbacks.entries.insert(id, CallbackReg {
+        table: table_id,
+        flags,
+        callback,
+        context,
+    })
+    let _ = guest_wr_u64(out, id)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_unregister_callback(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    flags: u32,
+    id: u64,
+) -> i32 {
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let table_id = taken.table.identity
+    put_table(mut st, move taken)
+    let .Some(item) = st.callbacks.entries.remove(id) else {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if flags == 0u32 || item.table != table_id || (flags & bitnot_u32(item.flags)) != 0u32 {
+        st.callbacks.entries.insert(id, item)
+        return JET_ERR_INVALID_PARAMETER
+    }
+    item.flags = item.flags & bitnot_u32(flags)
+    if item.flags != 0u32 {
+        st.callbacks.entries.insert(id, item)
+    }
+    JET_ERR_SUCCESS
+}
+
+priv fn ls_key(identity: u64, tid: u64, flags: u32) -> Result<LocalKey, i32> {
+    if (flags & bitnot_u32(7u32)) != 0u32 || (flags & 6u32) == 6u32 {
+        return .Err(JET_ERR_INVALID_GRBIT)
+    }
+    if (flags & 4u32) != 0u32 {
+        .Ok(LocalKey { kind: CB_FREE_TABLE, id: identity })
+    } else {
+        .Ok(LocalKey { kind: CB_FREE_CURSOR, id: tid })
+    }
+}
+
+pub fn api_jet_get_ls(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(out, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let identity = match check_cursor_meta(st, sid, tid) {
+        .Ok((_, id, _)) => id
+        .Err(e) => return e
+    }
+    let k = match ls_key(identity, tid, flags) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let value = if (flags & 1u32) != 0u32 {
+        if st.callbacks.locals.remove(k) is .Some(lv) { lv.value } else { LS_NIL }
+    } else {
+        let .Some(lv) = st.callbacks.locals.lookup(k) else { return JET_ERR_LS_NOT_SET }
+        lv.value
+    }
+    let _ = guest_wr_u64(out, value)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_set_ls(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    value: u64,
+    flags: u32,
+) -> i32 needs { EsentExtHost } {
+    let identity = match check_cursor_meta(st, sid, tid) {
+        .Ok((_, id, _)) => id
+        .Err(e) => return e
+    }
+    let k = match ls_key(identity, tid, flags) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let inst_id = if st.sessions.get_view(sid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
+    let callback = get_param_num(st, inst_id, JET_PARAM_RUNTIME_CALLBACK) ?? 0u64
+    if !valid_callback(callback) { return JET_ERR_NO_RUNTIME_CALLBACK }
+    if (flags & 1u32) != 0u32 || value == LS_NIL {
+        let _ = st.callbacks.locals.remove(k)
+    } else {
+        if st.callbacks.locals.contains(k) { return JET_ERR_LS_ALREADY_SET }
+        st.callbacks.locals.insert(k, LocalVal { callback, value })
+    }
+    JET_ERR_SUCCESS
+}
+
+priv fn any_cursor_for_table(st: EsentExtState, table_id: u64) -> bool {
+    let vs = st.cursors.values_view()
+    for i in 0u64..vs.len() {
+        if vs[i].identity == table_id { return true }
+    }
+    false
+}
+
+/// Evict callback registrations and local-storage entries whose owning cursor
+/// or table has no remaining open cursors, firing the stored callback for each.
+pub fn callbacks_flush(mut st: EsentExtState) needs { EsentExtHost } {
+    if st.callbacks.locals.len() == 0u64 && st.callbacks.entries.len() == 0u64 {
+        return
+    }
+    let drop_entries: Vec<u64> = []
+    let eks = st.callbacks.entries.keys_view()
+    let evs = st.callbacks.entries.values_view()
+    for i in 0u64..eks.len() {
+        if !any_cursor_for_table(st, evs[i].table) {
+            drop_entries.push(eks[i])
+        }
+    }
+    for i in 0u64..drop_entries.len() {
+        let _ = st.callbacks.entries.remove(drop_entries[i])
+    }
+
+    let drop_locals: Vec<LocalKey> = []
+    let lks = st.callbacks.locals.keys_view()
+    for i in 0u64..lks.len() {
+        let k = lks[i]
+        let retained = if k.kind == CB_FREE_CURSOR {
+            st.cursors.contains(k.id)
+        } else {
+            any_cursor_for_table(st, k.id)
+        }
+        if !retained {
+            drop_locals.push(k)
+        }
+    }
+    // Sort deterministically by (kind, id) to match Rust BTreeMap iteration order.
+    drop_locals.sort_by { a, b =>
+        if a.kind < b.kind { .Less }
+        else if a.kind > b.kind { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    let release_kinds: Vec<u32> = []
+    let release_vals: Vec<LocalVal> = []
+    for i in 0u64..drop_locals.len() {
+        let k = drop_locals[i]
+        if st.callbacks.locals.remove(k) is .Some(lv) {
+            release_kinds.push(k.kind)
+            release_vals.push(lv)
+        }
+    }
+    for i in 0u64..release_vals.len() {
+        let lv = release_vals[i]
+        if valid_callback(lv.callback) {
+            let _ = EsentExtHost.call_guest8(
+                lv.callback,
+                JET_SESID_NIL,
+                JET_DBID_NIL.to_u64(),
+                JET_TABLEID_NIL,
+                release_kinds[i].to_u64(),
+                lv.value,
+                0u64,
+                0u64,
+                0u64,
+            )
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallbackEvent {
+    pub sid: u64
+    pub tid: u64
+    pub dbid: u32
+    pub table: u64
+    pub reason: u32
+    pub position: Option<u32>
+    pub active: bool
+}
+
+priv fn callback_event_emit(
+    mut st: EsentExtState,
+    ev: CallbackEvent,
+    reason: u32,
+    stop_on_error: bool,
+) -> Result<(), i32> needs { EsentExtHost } {
+    if !ev.active { return .Ok(()) }
+    let ids: Vec<u64> = []
+    let eks = st.callbacks.entries.keys_view()
+    let evs = st.callbacks.entries.values_view()
+    for i in 0u64..eks.len() {
+        if evs[i].table == ev.table && (evs[i].flags & reason) != 0u32 {
+            ids.push(eks[i])
+        }
+    }
+    ids.sort_by { a, b =>
+        if a > b { .Less } else if a < b { .Greater } else { .Equal }
+    }
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(r) = st.callbacks.entries.lookup(id) else { continue }
+        if (r.flags & reason) == 0u32 { continue }
+        let rc = if valid_callback(r.callback) {
+            if EsentExtHost.call_guest8(
+                r.callback,
+                ev.sid,
+                ev.dbid.to_u64(),
+                ev.tid,
+                reason.to_u64(),
+                0u64,
+                0u64,
+                r.context,
+                0u64,
+            ) is .Some(raw) {
+                low_i32(raw)
+            } else {
+                JET_ERR_CALLBACK_FAILED
+            }
+        } else {
+            JET_ERR_CALLBACK_FAILED
+        }
+        if stop_on_error && rc < 0i32 {
+            return .Err(rc)
+        }
+    }
+    .Ok(())
+}
+
+pub fn callback_before(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    delete: bool,
+) -> Result<CallbackEvent, i32> needs { EsentExtHost } {
+    if !st.sessions.contains(sid) { return .Err(JET_ERR_INVALID_SESID) }
+    let (dbid, table, pos, reason, ro) = {
+        let .Some(c) = st.cursors.get_view(tid) else { return .Err(JET_ERR_INVALID_TABLE_ID) }
+        if c.sesid != sid { return .Err(JET_ERR_SESID_TABLE_ID_MISMATCH) }
+        let r = if delete {
+            if c.pos.is_none() { return .Err(JET_ERR_NO_CURRENT_RECORD) }
+            CB_BEFORE_DELETE
+        } else {
+            let .Some(pu) = c.pending_update else { return .Err(JET_ERR_UPDATE_NOT_PREPARED) }
+            if pu.prep == JET_PREP_INSERT { CB_BEFORE_INSERT } else { CB_BEFORE_REPLACE }
+        }
+        (c.dbid, c.identity, c.pos, r, c.read_only)
+    }
+    if ro { return .Err(JET_ERR_PERMISSION_DENIED) }
+    let mask = reason | (reason << 1u32)
+    let active = false
+    let evs = st.callbacks.entries.values_view()
+    for i in 0u64..evs.len() {
+        if evs[i].table == table && (evs[i].flags & mask) != 0u32 {
+            active = true
+            break
+        }
+    }
+    if st.callbacks.active.contains(tid) {
+        return .Err(JET_ERR_CALLBACK_FAILED)
+    }
+    let ev = CallbackEvent { sid, tid, dbid, table, reason, position: pos, active }
+    if active {
+        let _ = st.callbacks.active.insert(tid)
+    }
+    if callback_event_emit(mut st, ev, reason, true) is .Err(e) {
+        if active {
+            let _ = st.callbacks.active.remove(tid)
+        }
+        return .Err(e)
+    }
+    .Ok(ev)
+}
+
+pub fn callback_confirm(c: JetCursor, ev: CallbackEvent) -> Result<(), i32> {
+    if c.identity != ev.table || c.pos != ev.position {
+        return .Err(JET_ERR_CALLBACK_FAILED)
+    }
+    if ev.reason != CB_BEFORE_DELETE {
+        let ok = if c.pending_update is .Some(pu) {
+            (pu.prep == JET_PREP_INSERT) == (ev.reason == CB_BEFORE_INSERT)
+        } else {
+            false
+        }
+        if !ok { return .Err(JET_ERR_UPDATE_NOT_PREPARED) }
+    }
+    .Ok(())
+}
+
+pub fn callback_after(mut st: EsentExtState, ev: CallbackEvent) needs { EsentExtHost } {
+    let _ = callback_event_emit(mut st, ev, ev.reason << 1u32, false)
+}
+
+pub fn callback_finish(mut st: EsentExtState, ev: CallbackEvent) {
+    if ev.active {
+        let _ = st.callbacks.active.remove(ev.tid)
+    }
+}

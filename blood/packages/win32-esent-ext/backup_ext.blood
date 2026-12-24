@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/backup.rs (part 2: streaming
+// external backup, surrogate backup, attach/log/truncate queries, file
+// handle reads, and external restore; clean-room implementation, MIT).
+
+/// External streaming backup, surrogate backup, `JetOpenFile*`/`JetReadFile*`/
+/// `JetCloseFile*`, `JetGetAttachInfo*`/`JetGetLogInfo*`/`JetTruncateLog*`,
+/// and `JetExternalRestore*`.
+namespace win32_esent_ext
+
+priv struct RstMapPair {
+    old_p: str
+    new_p: str
+}
+
+pub fn api_jet_begin_external_backup_instance(mut st: EsentExtState, instance: u64, grbit: u32) -> i32 {
+    if (grbit & bitnot_u32(BAK_BIT_INCREMENTAL)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if (grbit & BAK_BIT_INCREMENTAL) != 0u32 { return JET_ERR_FEATURE_NOT_AVAILABLE }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let base_name = instance_base_name(st, id)
+    let cat_id = if st.instances.get_view(id) is .Some(inst) {
+        if !inst.initialized { return JET_ERR_NOT_INITIALIZED }
+        if inst.frozen_by_snapshot.is_some() { return JET_ERR_OS_SNAPSHOT_NOT_ALLOWED }
+        if inst.backup_active || inst.ext_backup.is_some() { return JET_ERR_BACKUP_IN_PROGRESS }
+        inst.cat_id
+    } else { return JET_ERR_INVALID_INSTANCE }
+    let dbs: Vec<JetDatabase> = []
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let dvs = slot.dbs.values_view()
+        for i in 0u64..dvs.len() {
+            if dvs[i].attached { dbs.push(clone_database(dvs[i])) }
+        }
+    }
+    dbs.sort_by { a, b => std.text.cmp(ascii_upper(a.path), ascii_upper(b.path)) }
+    let db_files: Vec<SnapshotFile> = []
+    for i in 0u64..dbs.len() {
+        db_files.push(SnapshotFile {
+            path: dbs[i].path.clone(),
+            page_size: dbs[i].space.page_size,
+            data: encode_database(dbs[i], st.table_autoinc),
+        })
+    }
+    if st.instances.remove(id) is .Some(inst) {
+        inst.backup_abort = false
+        inst.ext_backup = .Some(ExternalBackup {
+            base_name,
+            db_files: move db_files,
+            open_files: Map.new(),
+            surrogate: false,
+            surrogate_gen_first: 0u32,
+            surrogate_gen_last: 0u32,
+        })
+        st.instances.insert(id, move inst)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_end_external_backup_instance2(mut st: EsentExtState, instance: u64, grbit: u32) -> i32 {
+    let valid_mask = BAK_BIT_END_NORMAL | BAK_BIT_END_ABORT | BAK_BIT_TRUNCATE_DONE
+    if (grbit & bitnot_u32(valid_mask)) != 0u32
+        || (grbit & (BAK_BIT_END_NORMAL | BAK_BIT_END_ABORT)) == (BAK_BIT_END_NORMAL | BAK_BIT_END_ABORT)
+    {
+        return JET_ERR_INVALID_GRBIT
+    }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    if inst.ext_backup.is_none() {
+        st.instances.insert(id, move inst)
+        return JET_ERR_NO_BACKUP
+    }
+    let aborted = inst.backup_abort && (grbit & BAK_BIT_END_ABORT) == 0u32
+    inst.ext_backup = .None
+    inst.backup_abort = false
+    st.instances.insert(id, move inst)
+    if aborted { JET_ERR_BACKUP_ABORT_BY_SERVER } else { JET_ERR_SUCCESS }
+}
+
+pub fn api_jet_begin_surrogate_backup(
+    mut st: EsentExtState,
+    instance: u64,
+    lgen_first: u32,
+    lgen_last: u32,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (grbit & bitnot_u32(BAK_BIT_INCREMENTAL)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if lgen_first > lgen_last { return JET_ERR_INVALID_PARAMETER }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let circular = (get_param_num(st, id, JET_PARAM_CIRCULAR_LOG) ?? 0u64) != 0u64
+    let base_name = instance_base_name(st, id)
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    let err_opt: Option<i32> = if !inst.initialized {
+        .Some(JET_ERR_NOT_INITIALIZED)
+    } else if circular {
+        .Some(JET_ERR_INVALID_BACKUP)
+    } else if lgen_last > inst.log_gen_high {
+        .Some(JET_ERR_INVALID_PARAMETER)
+    } else if inst.frozen_by_snapshot.is_some() {
+        .Some(JET_ERR_OS_SNAPSHOT_NOT_ALLOWED)
+    } else if inst.backup_active || inst.ext_backup.is_some() {
+        .Some(JET_ERR_BACKUP_IN_PROGRESS)
+    } else {
+        inst.backup_abort = false
+        inst.ext_backup = .Some(ExternalBackup {
+            base_name,
+            db_files: [],
+            open_files: Map.new(),
+            surrogate: true,
+            surrogate_gen_first: lgen_first,
+            surrogate_gen_last: lgen_last,
+        })
+        .None
+    }
+    st.instances.insert(id, move inst)
+    if err_opt is .Some(e) { return e }
+    tracing_emit(mut st, JET_TRACETAG_BACKUP, .None, "JetBeginSurrogateBackup")
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_end_surrogate_backup(
+    mut st: EsentExtState,
+    instance: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let valid_mask = BAK_BIT_END_NORMAL | BAK_BIT_END_ABORT | BAK_BIT_TRUNCATE_DONE
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let normal = (grbit & BAK_BIT_END_NORMAL) != 0u32
+    let abort = (grbit & BAK_BIT_END_ABORT) != 0u32
+    if normal == abort { return JET_ERR_INVALID_PARAMETER }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    let ext_opt = std.mem.replace(mut inst.ext_backup, .None)
+    let .Some(ext) = ext_opt else {
+        st.instances.insert(id, move inst)
+        return JET_ERR_NO_BACKUP
+    }
+    if !ext.surrogate {
+        inst.ext_backup = .Some(move ext)
+        st.instances.insert(id, move inst)
+        return JET_ERR_NO_BACKUP
+    }
+    let server_aborted = inst.backup_abort
+    inst.backup_abort = false
+    let rc = if normal {
+        if server_aborted {
+            JET_ERR_BACKUP_ABORT_BY_SERVER
+        } else {
+            let target_low = min_u32(ext.surrogate_gen_last, inst.log_gen_high)
+            if target_low >= ext.surrogate_gen_first {
+                inst.log_gen_low = max_u32(inst.log_gen_low, target_low)
+            }
+            JET_ERR_SUCCESS
+        }
+    } else {
+        JET_ERR_SUCCESS
+    }
+    st.instances.insert(id, move inst)
+    if rc == JET_ERR_SUCCESS {
+        tracing_emit(mut st, JET_TRACETAG_BACKUP, .None, "JetEndSurrogateBackup")
+    }
+    rc
+}
+
+pub fn attach_info_inner(
+    st: EsentExtState,
+    instance: u64,
+    szz: u64,
+    cb_max: u32,
+    pcb_actual: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let items: Vec<str> = []
+    if st.instances.get_view(id) is .Some(inst) {
+        if inst.ext_backup is .Some(ext) {
+            for i in 0u64..ext.db_files.len() {
+                items.push(ext.db_files[i].path.clone())
+            }
+        } else { return JET_ERR_NO_BACKUP }
+    } else { return JET_ERR_INVALID_INSTANCE }
+    write_szz_out(szz, cb_max, pcb_actual, items.view_of(), wide)
+}
+
+pub fn log_info_inner(
+    st: EsentExtState,
+    instance: u64,
+    szz: u64,
+    cb_max: u32,
+    pcb_actual: u64,
+    plog_info: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if plog_info != 0u64 {
+        let needed = if wide { 20u64 } else { 16u64 }
+        if !valid_bytes(plog_info, needed, true) { return JET_ERR_INVALID_PARAMETER }
+    }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let base_name: [u8; 3] = if st.instances.get_view(id) is .Some(inst) {
+        if inst.ext_backup is .Some(ext) { ext.base_name } else { return JET_ERR_NO_BACKUP }
+    } else { return JET_ERR_INVALID_INSTANCE }
+    let empty: Vec<str> = []
+    let rc = write_szz_out(szz, cb_max, pcb_actual, empty.view_of(), wide)
+    if rc != JET_ERR_SUCCESS { return rc }
+    if plog_info != 0u64 {
+        if wide {
+            let _ = guest_wr_u32(plog_info, 20u32)
+            let _ = guest_wr_u32(plog_info + 4u64, 0u32)
+            let _ = guest_wr_u32(plog_info + 8u64, 0u32)
+            let _ = guest_wr_u16(plog_info + 12u64, base_name[0u64].to_u16())
+            let _ = guest_wr_u16(plog_info + 14u64, base_name[1u64].to_u16())
+            let _ = guest_wr_u16(plog_info + 16u64, base_name[2u64].to_u16())
+            let _ = guest_wr_u16(plog_info + 18u64, 0u16)
+        } else {
+            let _ = guest_wr_u32(plog_info, 16u32)
+            let _ = guest_wr_u32(plog_info + 4u64, 0u32)
+            let _ = guest_wr_u32(plog_info + 8u64, 0u32)
+            let _ = guest_wr_u8(plog_info + 12u64, base_name[0u64])
+            let _ = guest_wr_u8(plog_info + 13u64, base_name[1u64])
+            let _ = guest_wr_u8(plog_info + 14u64, base_name[2u64])
+            let _ = guest_wr_u8(plog_info + 15u64, 0u8)
+        }
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn truncate_log_info_inner(
+    st: EsentExtState,
+    instance: u64,
+    szz: u64,
+    cb_max: u32,
+    pcb_actual: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    if st.instances.get_view(id) is .Some(inst) {
+        if inst.ext_backup.is_none() { return JET_ERR_NO_BACKUP }
+    } else { return JET_ERR_INVALID_INSTANCE }
+    let empty: Vec<str> = []
+    write_szz_out(szz, cb_max, pcb_actual, empty.view_of(), wide)
+}
+
+pub fn api_jet_truncate_log_instance(mut st: EsentExtState, instance: u64) -> i32 {
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    let rc = if inst.ext_backup.is_none() {
+        JET_ERR_NO_BACKUP
+    } else {
+        inst.log_gen_low = inst.log_gen_high
+        JET_ERR_SUCCESS
+    }
+    st.instances.insert(id, move inst)
+    rc
+}
+
+pub fn open_file_inner(
+    mut st: EsentExtState,
+    instance: u64,
+    sz_file_name: u64,
+    phf_file: u64,
+    pul_low: u64,
+    pul_high: u64,
+    wide: bool,
+    offset: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(phf_file, 8u64, 1u64, true)
+        || (pul_low != 0u64 && !valid_array(pul_low, 4u64, 1u64, true))
+        || (pul_high != 0u64 && !valid_array(pul_high, 4u64, 1u64, true))
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let path = match db_filename(sz_file_name, wide) { .Ok(p) => p, .Err(e) => return e }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    let ext_opt = std.mem.replace(mut inst.ext_backup, .None)
+    let .Some(ext) = ext_opt else {
+        st.instances.insert(id, move inst)
+        return JET_ERR_NO_BACKUP
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..ext.db_files.len() {
+        if ascii_eq_ignore_case(ext.db_files[i].path, path) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else {
+        inst.ext_backup = .Some(move ext)
+        st.instances.insert(id, move inst)
+        return JET_ERR_FILE_NOT_FOUND
+    }
+    let page = ext.db_files[fi].page_size.to_u64()
+    let data_len = ext.db_files[fi].data.len()
+    if offset != 0u64 && (offset < (3u64 * page) || (offset % page) != 0u64 || offset > data_len) {
+        inst.ext_backup = .Some(move ext)
+        st.instances.insert(id, move inst)
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let hf = st.next_file_handle
+    st.next_file_handle = next_nonzero_u64(hf)
+    ext.open_files.insert(hf, OpenBackupFile { file_idx: fi, offset })
+    inst.ext_backup = .Some(move ext)
+    st.instances.insert(id, move inst)
+    let _ = guest_wr_u64(phf_file, hf)
+    if pul_low != 0u64 { let _ = guest_wr_u32(pul_low, low_u32(data_len)) }
+    if pul_high != 0u64 { let _ = guest_wr_u32(pul_high, low_u32(data_len >> 32u64)) }
+    JET_ERR_SUCCESS
+}
+
+pub fn open_file_section_inner(
+    mut st: EsentExtState,
+    instance: u64,
+    name: u64,
+    handle: u64,
+    _index: i32,
+    sections: i32,
+    offset: u64,
+    low: u64,
+    high: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if sections > 1i32 { return JET_WRN_NYI }
+    open_file_inner(mut st, instance, name, handle, low, high, wide, offset)
+}
+
+pub fn api_jet_read_file_instance(
+    mut st: EsentExtState,
+    instance: u64,
+    hf_file: u64,
+    pv: u64,
+    cb: u32,
+    pcb_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(pcb_actual, 4u64, 1u64, true) || !valid_bytes(pv, cb.to_u64(), true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    if inst.backup_abort {
+        st.instances.insert(id, move inst)
+        return JET_ERR_BACKUP_ABORT_BY_SERVER
+    }
+    let ext_opt = std.mem.replace(mut inst.ext_backup, .None)
+    let .Some(ext) = ext_opt else {
+        st.instances.insert(id, move inst)
+        return JET_ERR_NO_BACKUP
+    }
+    let .Some(of) = ext.open_files.remove(hf_file) else {
+        inst.ext_backup = .Some(move ext)
+        st.instances.insert(id, move inst)
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let data_len = ext.db_files[of.file_idx].data.len()
+    let remaining = sat_sub_u64(data_len, of.offset)
+    let to_copy = min_u64(remaining, cb.to_u64())
+    let chunk = if to_copy > 0u64 {
+        slice_u8(ext.db_files[of.file_idx].data.view_of(), of.offset, of.offset + to_copy)
+    } else { [] }
+    of.offset += to_copy
+    ext.open_files.insert(hf_file, of)
+    inst.ext_backup = .Some(move ext)
+    st.instances.insert(id, move inst)
+    if to_copy > 0u64 {
+        let _ = guest_write_bytes(pv, chunk.view_of())
+        stats_record_read(mut st, 1u32)
+    }
+    let _ = guest_wr_u32(pcb_actual, to_copy.to_u32())
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_close_file_instance(mut st: EsentExtState, instance: u64, hf_file: u64) -> i32 {
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    let ext_opt = std.mem.replace(mut inst.ext_backup, .None)
+    let .Some(ext) = ext_opt else {
+        st.instances.insert(id, move inst)
+        return JET_ERR_NO_BACKUP
+    }
+    let removed = ext.open_files.remove(hf_file).is_some()
+    inst.ext_backup = .Some(move ext)
+    st.instances.insert(id, move inst)
+    if removed { JET_ERR_SUCCESS } else { JET_ERR_INVALID_PARAMETER }
+}
+
+priv fn find_instance_by_opt_name(st: EsentExtState, target_name: Option<str>) -> Option<u64> {
+    if target_name is .Some(name) {
+        let iks = st.instances.keys_view()
+        let ivs = st.instances.values_view()
+        for i in 0u64..iks.len() {
+            if ascii_eq_ignore_case(ivs[i].name, name) { return .Some(iks[i]) }
+        }
+        .None
+    } else {
+        st.default_instance
+    }
+}
+
+priv fn fail_ext_restore(
+    mut st: EsentExtState,
+    pfn: u64,
+    err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let _ = invoke_status(mut st, pfn, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_FAIL, .None)
+    err
+}
+
+pub fn external_restore_inner(
+    mut st: EsentExtState,
+    sz_ckpt: u64,
+    sz_log: u64,
+    rgrstmap: u64,
+    crstfilemap: i32,
+    sz_bak_log: u64,
+    gen_low: i32,
+    gen_high: i32,
+    plog_info: u64,
+    sz_target_inst: u64,
+    sz_target_log: u64,
+    sz_target_ckpt: u64,
+    pfn_status: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if crstfilemap < 0i32
+        || (crstfilemap > 0i32 && !valid_array(rgrstmap, 16u64, crstfilemap.cast_unsigned().to_u64(), false))
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if pfn_status != 0u64 && !valid_callback(pfn_status) { return JET_ERR_INVALID_PARAMETER }
+    let ckpt = match read_opt_path(sz_ckpt, wide) { .Ok(v) => v, .Err(e) => return e }
+    let log = match read_opt_path(sz_log, wide) { .Ok(v) => v, .Err(e) => return e }
+    let bak_log = match read_opt_path(sz_bak_log, wide) { .Ok(v) => v, .Err(e) => return e }
+    let target_name = match read_opt_path(sz_target_inst, wide) { .Ok(v) => v, .Err(e) => return e }
+    let target_log = match read_opt_path(sz_target_log, wide) { .Ok(v) => v, .Err(e) => return e }
+    let target_ckpt = match read_opt_path(sz_target_ckpt, wide) { .Ok(v) => v, .Err(e) => return e }
+
+    let has_log_range = if plog_info != 0u64 {
+        let min_cb: u32 = if wide { 20u32 } else { 16u32 }
+        if !valid_bytes(plog_info, min_cb.to_u64(), false) { return JET_ERR_INVALID_PARAMETER }
+        let cb_size = guest_rd_u32(plog_info) ?? 0u32
+        let lo = guest_rd_u32(plog_info + 4u64) ?? 0u32
+        let hi = guest_rd_u32(plog_info + 8u64) ?? 0u32
+        if cb_size < min_cb || lo > hi { return JET_ERR_INVALID_PARAMETER }
+        lo != 0u32 || hi != 0u32
+    } else {
+        if gen_low < 0i32 || gen_high < gen_low { return JET_ERR_INVALID_PARAMETER }
+        gen_low != 0i32 || gen_high != 0i32
+    }
+
+    if ckpt.is_some()
+        || log.is_some()
+        || bak_log.is_some()
+        || target_log.is_some()
+        || target_ckpt.is_some()
+        || has_log_range
+        || crstfilemap == 0i32
+    {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+
+    let n = crstfilemap.cast_unsigned().to_u64()
+    let pairs: Vec<RstMapPair> = []
+    for i in 0u64..n {
+        let p = rgrstmap + (i * 16u64)
+        let old_p = match db_filename(guest_rd_u64(p) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+        let new_p = match db_filename(guest_rd_u64(p + 8u64) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => return e }
+        pairs.push(RstMapPair { old_p, new_p })
+    }
+
+    if find_instance_by_opt_name(st, target_name) is .Some(tid0) {
+        if st.instances.get_view(tid0) is .Some(inst) {
+            if inst.initialized { return JET_ERR_ALREADY_INITIALIZED }
+        }
+    }
+
+    let rc0 = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_BEGIN, .None)
+    if rc0 < 0i32 { return fail_ext_restore(mut st, pfn_status, rc0) }
+
+    let total = max_u32(pairs.len().to_u32(), 1u32)
+    let validated: Vec<ValidatedRestoreFile> = []
+    for i in 0u64..pairs.len() {
+        let old_p = pairs[i].old_p
+        let new_p = pairs[i].new_p
+        let new_root = match resolve_guest_path(new_p) {
+            .Ok(h) => h
+            .Err(e) => return fail_ext_restore(mut st, pfn_status, e)
+        }
+        let (raw, copy_to): (Vec<u8>, Option<str>) = if EsentExtHost.vfs_stat(new_root) == .File {
+            match read_guest_file(new_root) {
+                .Ok(b) => (move b, .None)
+                .Err(e) => return fail_ext_restore(mut st, pfn_status, e)
+            }
+        } else if resolve_guest_path(old_p) is .Ok(old_root) {
+            match read_guest_file(old_root) {
+                .Ok(b) => (move b, .Some(new_root))
+                .Err(e) => return fail_ext_restore(mut st, pfn_status, e)
+            }
+        } else {
+            return fail_ext_restore(mut st, pfn_status, JET_ERR_FILE_NOT_FOUND)
+        }
+        if decode_database(raw.view_of(), new_p, 1u64) is .Err(e) {
+            return fail_ext_restore(mut st, pfn_status, e)
+        }
+        validated.push(ValidatedRestoreFile { target_win: new_p.clone(), out_win: copy_to, raw: move raw })
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total }
+        let rcp = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_PROGRESS, .Some(prog))
+        if rcp < 0i32 { return fail_ext_restore(mut st, pfn_status, rcp) }
+    }
+
+    for i in 0u64..validated.len() {
+        if validated[i].out_win is .Some(dest) {
+            if write_guest_file(dest, validated[i].raw.view_of()) is .Err(e) {
+                return fail_ext_restore(mut st, pfn_status, e)
+            }
+        }
+    }
+
+    let next_id = st.next_tableid
+    let decoded_keys: Vec<str> = []
+    let decoded_dbs: Vec<DecodedDatabase> = []
+    for i in 0u64..validated.len() {
+        let tw = validated[i].target_win
+        match decode_database(validated[i].raw.view_of(), tw, next_id) {
+            .Ok(dec) => {
+                next_id = dec.next_identity
+                decoded_keys.push(ascii_upper(tw))
+                decoded_dbs.push(move dec)
+            }
+            .Err(e) => return fail_ext_restore(mut st, pfn_status, e)
+        }
+    }
+    st.next_tableid = next_id
+    if find_instance_by_opt_name(st, target_name) is .Some(tid0) {
+        if st.instances.get_view(tid0) is .Some(inst) {
+            if inst.initialized { return fail_ext_restore(mut st, pfn_status, JET_ERR_ALREADY_INITIALIZED) }
+        }
+        if ensure_inst_cat_unique(mut st, tid0) is .Some(cat_id) {
+            for i in 0u64..decoded_dbs.len() {
+                apply_decoded_autoincs(mut st, decoded_dbs[i].autoincs.view_of())
+                put_db_into_cat(mut st, cat_id, decoded_keys[i].clone(), clone_database(decoded_dbs[i].db))
+            }
+        }
+    }
+    let _ = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_COMPLETE, .None)
+    JET_ERR_SUCCESS
+}

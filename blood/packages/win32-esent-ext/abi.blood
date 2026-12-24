@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent.rs and submodules (clean-room
+// implementation following Microsoft's ESE API reference and
+// Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w, MIT).
+
+/// Dispatch band constants (slot `0x85`), Win64 ABI argument wrapper,
+/// `DllRegistry` registration statistics/errors, JET error/flag constants,
+/// and fixed ABI struct definitions for `win32_esent_ext`.
+namespace win32_esent_ext
+
+// ---------------------------------------------------------------------------
+// Package contract and synthetic dispatch band (slot 0x85, 16 MiB)
+// ---------------------------------------------------------------------------
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const ESENT_DLL: str = "esent.dll"
+
+/// Built-in DLL name not yet listed in `port-runner`'s `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 1] = [
+    "esent.dll",
+]
+
+/// Default synthetic dispatch base (Wave W5 slot `0x85`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8500_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of concrete `.FnPtr` exports registered on `esent.dll` (`0..316`).
+pub const EXPORT_COUNT: u64 = 316u64
+
+/// Exclusive upper bound of the exported-function dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exclusive upper limit of the 16 MiB slot `0x85` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_8600_0000u64
+
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Number of fixed-ordinal exports (`0`; all rows use `@`).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (past shadow space).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Byte offset from raw Win64 callee entry `rsp` to the 5th argument (past return VA + shadow space).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Dense 0x00-top-byte initial handle IDs (never 0, never u64::MAX, no *_TAG)
+// ---------------------------------------------------------------------------
+
+pub const INIT_INSTANCE_ID: u64 = 0x0000_0000_E5E0_0001u64
+pub const INIT_SESID: u64 = 0x0000_0000_E5E1_0001u64
+pub const INIT_TABLEID: u64 = 0x0000_0000_E5E2_0001u64
+pub const INIT_FILE_HANDLE: u64 = 0x0000_0000_E5E3_0001u64
+pub const INIT_SNAPSHOT_ID: u64 = 0x0000_0000_E5E5_0001u64
+
+// ---------------------------------------------------------------------------
+// JET sentinel handles
+// ---------------------------------------------------------------------------
+
+pub const JET_INSTANCE_NIL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const JET_SESID_NIL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const JET_DBID_NIL: u32 = 0xFFFF_FFFFu32
+pub const JET_TABLEID_NIL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const LS_NIL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// JET warnings & errors (`esent.h` / `jethdr.w`)
+// ---------------------------------------------------------------------------
+
+pub const JET_ERR_SUCCESS: i32 = 0i32
+pub const JET_WRN_UNIQUE_KEY: i32 = 345i32
+pub const JET_WRN_COLUMN_NULL: i32 = 1004i32
+pub const JET_WRN_BUFFER_TRUNCATED: i32 = 1006i32
+pub const JET_WRN_DATABASE_ATTACHED: i32 = 1007i32
+pub const JET_WRN_SEEK_NOT_EQUAL: i32 = 1039i32
+pub const JET_WRN_COLUMN_MAX_TRUNCATED: i32 = 1512i32
+pub const JET_WRN_COLUMN_SKIPPED: i32 = 1531i32
+pub const JET_WRN_COLUMN_PRESENT: i32 = 1535i32
+pub const JET_WRN_COLUMN_SINGLE_VALUE: i32 = 1536i32
+pub const JET_WRN_FILE_OPEN_READ_ONLY: i32 = 1813i32
+pub const JET_WRN_DEFRAG_ALREADY_RUNNING: i32 = 2000i32
+pub const JET_WRN_DEFRAG_NOT_RUNNING: i32 = 2001i32
+pub const JET_WRN_DATABASE_SCAN_ALREADY_RUNNING: i32 = 2002i32
+pub const JET_WRN_DATABASE_SCAN_NOT_RUNNING: i32 = 2003i32
+
+pub const JET_WRN_NYI: i32 = -1i32
+pub const JET_ERR_KEY_TRUNCATED: i32 = -346i32
+pub const JET_ERR_LOG_FILE_CORRUPT: i32 = -501i32
+pub const JET_ERR_NO_BACKUP_DIRECTORY: i32 = -503i32
+pub const JET_ERR_BACKUP_DIRECTORY_NOT_EMPTY: i32 = -504i32
+pub const JET_ERR_BACKUP_IN_PROGRESS: i32 = -505i32
+pub const JET_ERR_DATABASE_400_FORMAT: i32 = -515i32
+pub const JET_ERR_DATABASE_500_FORMAT: i32 = -516i32
+pub const JET_ERR_NO_BACKUP: i32 = -520i32
+pub const JET_ERR_MAKE_BACKUP_DIRECTORY_FAIL: i32 = -525i32
+pub const JET_ERR_INVALID_BACKUP: i32 = -526i32
+pub const JET_ERR_BAD_BACKUP_DATABASE_SIZE: i32 = -561i32
+pub const JET_ERR_BACKUP_ABORT_BY_SERVER: i32 = -801i32
+pub const JET_ERR_INVALID_GRBIT: i32 = -900i32
+pub const JET_ERR_FEATURE_NOT_AVAILABLE: i32 = -1001i32
+pub const JET_ERR_INVALID_NAME: i32 = -1002i32
+pub const JET_ERR_INVALID_PARAMETER: i32 = -1003i32
+pub const JET_ERR_INVALID_DATABASE_ID: i32 = -1010i32
+pub const JET_ERR_OUT_OF_MEMORY: i32 = -1011i32
+pub const JET_ERR_OUT_OF_SPACE: i32 = -1012i32
+pub const JET_ERR_TOO_MANY_INDEXES: i32 = -1015i32
+pub const JET_ERR_RECORD_DELETED: i32 = -1017i32
+pub const JET_ERR_READ_VERIFY_FAILURE: i32 = -1018i32
+pub const JET_ERR_NOT_INITIALIZED: i32 = -1029i32
+pub const JET_ERR_ALREADY_INITIALIZED: i32 = -1030i32
+pub const JET_ERR_FILE_ACCESS_DENIED: i32 = -1032i32
+pub const JET_ERR_QUERY_NOT_SUPPORTED: i32 = -1034i32
+pub const JET_ERR_BUFFER_TOO_SMALL: i32 = -1038i32
+pub const JET_ERR_TOO_MANY_COLUMNS: i32 = -1040i32
+pub const JET_ERR_INVALID_FILENAME: i32 = -1044i32
+pub const JET_ERR_INVALID_BOOKMARK: i32 = -1045i32
+pub const JET_ERR_COLUMN_IN_USE: i32 = -1046i32
+pub const JET_ERR_INVALID_BUFFER_SIZE: i32 = -1047i32
+pub const JET_ERR_INDEX_IN_USE: i32 = -1051i32
+pub const JET_ERR_NULL_KEY_DISALLOWED: i32 = -1053i32
+pub const JET_ERR_NOT_IN_TRANSACTION: i32 = -1054i32
+pub const JET_ERR_INVALID_CODE_PAGE: i32 = -1063i32
+pub const JET_ERR_OUT_OF_AUTOINC: i32 = -1076i32
+pub const JET_ERR_OUT_OF_SEQ_VALUES: i32 = -1078i32
+pub const JET_ERR_INSTANCE_NAME_IN_USE: i32 = -1086i32
+pub const JET_ERR_WRITE_CONFLICT: i32 = -1102i32
+pub const JET_ERR_TRANS_TOO_DEEP: i32 = -1103i32
+pub const JET_ERR_INVALID_SESID: i32 = -1104i32
+pub const JET_ERR_IN_TRANSACTION: i32 = -1108i32
+pub const JET_ERR_TRANS_READ_ONLY: i32 = -1110i32
+pub const JET_ERR_SESSION_WRITE_CONFLICT: i32 = -1111i32
+pub const JET_ERR_CANNOT_MATERIALIZE_FORWARD_ONLY: i32 = -1113i32
+pub const JET_ERR_SESID_TABLE_ID_MISMATCH: i32 = -1114i32
+pub const JET_ERR_INVALID_INSTANCE: i32 = -1115i32
+pub const JET_ERR_DATABASE_DUPLICATE: i32 = -1201i32
+pub const JET_ERR_DATABASE_IN_USE: i32 = -1202i32
+pub const JET_ERR_DATABASE_NOT_FOUND: i32 = -1203i32
+pub const JET_ERR_INVALID_PAGES: i32 = -1205i32
+pub const JET_ERR_DATABASE_LOCKED: i32 = -1207i32
+pub const JET_ERR_INVALID_PATH: i32 = -1217i32
+pub const JET_ERR_FORCE_DETACH_NOT_ALLOWED: i32 = -1219i32
+pub const JET_ERR_DATABASE_INVALID_INCREMENTAL_RESEED: i32 = -1227i32
+pub const JET_ERR_TABLE_DUPLICATE: i32 = -1303i32
+pub const JET_ERR_TABLE_IN_USE: i32 = -1304i32
+pub const JET_ERR_OBJECT_NOT_FOUND: i32 = -1305i32
+pub const JET_ERR_DENSITY_INVALID: i32 = -1307i32
+pub const JET_ERR_TABLE_NOT_EMPTY: i32 = -1308i32
+pub const JET_ERR_INVALID_TABLE_ID: i32 = -1310i32
+pub const JET_ERR_INDEX_HAS_PRIMARY: i32 = -1402i32
+pub const JET_ERR_INDEX_DUPLICATE: i32 = -1403i32
+pub const JET_ERR_INDEX_NOT_FOUND: i32 = -1404i32
+pub const JET_ERR_INDEX_MUST_STAY: i32 = -1405i32
+pub const JET_ERR_INDEX_INVALID_DEF: i32 = -1406i32
+pub const JET_ERR_INVALID_INDEX_ID: i32 = -1416i32
+pub const JET_ERR_NULL_INVALID: i32 = -1504i32
+pub const JET_ERR_COLUMN_TOO_BIG: i32 = -1506i32
+pub const JET_ERR_COLUMN_NOT_FOUND: i32 = -1507i32
+pub const JET_ERR_COLUMN_DUPLICATE: i32 = -1508i32
+pub const JET_ERR_COLUMN_MUST_BE_TAGGED: i32 = -1509i32
+pub const JET_ERR_COLUMN_REDUNDANT: i32 = -1510i32
+pub const JET_ERR_INVALID_COLUMN_TYPE: i32 = -1511i32
+pub const JET_ERR_NO_INDEX: i32 = -1515i32
+pub const JET_ERR_KEY_IS_MADE: i32 = -1516i32
+pub const JET_ERR_BAD_COLUMN_ID: i32 = -1517i32
+pub const JET_ERR_MULTI_VALUED_DUPLICATE: i32 = -1525i32
+pub const JET_ERR_RECORD_NOT_FOUND: i32 = -1601i32
+pub const JET_ERR_NO_CURRENT_RECORD: i32 = -1603i32
+pub const JET_ERR_RECORD_PRIMARY_CHANGED: i32 = -1604i32
+pub const JET_ERR_KEY_DUPLICATE: i32 = -1605i32
+pub const JET_ERR_ALREADY_PREPARED: i32 = -1607i32
+pub const JET_ERR_KEY_NOT_MADE: i32 = -1608i32
+pub const JET_ERR_UPDATE_NOT_PREPARED: i32 = -1609i32
+pub const JET_ERR_TOO_MANY_SORTS: i32 = -1701i32
+pub const JET_ERR_PERMISSION_DENIED: i32 = -1809i32
+pub const JET_ERR_FILE_NOT_FOUND: i32 = -1811i32
+pub const JET_ERR_INVALID_OPERATION: i32 = -1906i32
+pub const JET_ERR_CALLBACK_FAILED: i32 = -2101i32
+pub const JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE: i32 = -2401i32
+pub const JET_ERR_OS_SNAPSHOT_NOT_ALLOWED: i32 = -2403i32
+pub const JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID: i32 = -2404i32
+pub const JET_ERR_NO_RUNTIME_CALLBACK: i32 = -3000i32
+pub const JET_ERR_LS_ALREADY_SET: i32 = -3001i32
+pub const JET_ERR_LS_NOT_SET: i32 = -3002i32
+
+// Win32 / HRESULT values used by DebugExtensionInitialize & WER host
+pub const HR_S_OK: i32 = 0i32
+pub const HR_E_NOTIMPL: i32 = -2147467263i32
+pub const HR_E_INVALIDARG: i32 = -2147024809i32
+pub const WER_MAX_MEM_BLOCK_SIZE: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// JET column, prep, move, param, and index flags
+// ---------------------------------------------------------------------------
+
+pub const COLUMN_FIXED: u32 = 1u32
+pub const COLUMN_TAGGED: u32 = 2u32
+pub const COLUMN_NOT_NULL: u32 = 4u32
+pub const COLUMN_VERSION: u32 = 8u32
+pub const COLUMN_AUTOINCREMENT: u32 = 0x10u32
+pub const COLUMN_MULTI: u32 = 0x400u32
+pub const COLUMN_ESCROW: u32 = 0x800u32
+pub const COLUMN_DELETE_ON_ZERO: u32 = 0x20000u32
+
+pub const JET_PREP_INSERT: u32 = 0u32
+pub const JET_PREP_REPLACE: u32 = 2u32
+pub const JET_PREP_CANCEL: u32 = 3u32
+pub const JET_PREP_REPLACE_NO_LOCK: u32 = 4u32
+pub const JET_PREP_INSERT_COPY: u32 = 5u32
+
+pub const JET_MOVE_FIRST: i32 = -2147483648i32
+pub const JET_MOVE_PREVIOUS: i32 = -1i32
+pub const JET_MOVE_NEXT: i32 = 1i32
+pub const JET_MOVE_LAST: i32 = 2147483647i32
+
+pub const JET_PARAM_BASE_NAME: u32 = 3u32
+pub const JET_PARAM_MAX_TEMPORARY_TABLES: u32 = 10u32
+pub const JET_PARAM_CIRCULAR_LOG: u32 = 17u32
+pub const JET_PARAM_DATABASE_PAGE_SIZE: u32 = 64u32
+pub const JET_PARAM_RUNTIME_CALLBACK: u32 = 73u32
+pub const JET_PARAM_CREATE_PATH_IF_NOT_EXIST: u32 = 100u32
+pub const JET_PARAM_ENABLE_ADVANCED: u32 = 130u32
+
+pub const JET_RESOPER_MAX_USE: u32 = 5u32
+pub const JET_RESOPER_CURRENT_USE: u32 = 7u32
+pub const JET_RESID_FUCB: u32 = 2u32
+pub const JET_RESID_PIB: u32 = 5u32
+pub const JET_RESID_SCB: u32 = 6u32
+
+pub const IDX_UNIQUE: u32 = 1u32
+pub const IDX_PRIMARY: u32 = 2u32
+pub const IDX_DISALLOW_NULL: u32 = 4u32
+pub const IDX_IGNORE_NULL: u32 = 8u32
+pub const IDX_IGNORE_ANY_NULL: u32 = 0x20u32
+pub const IDX_IGNORE_FIRST_NULL: u32 = 0x40u32
+pub const IDX_NULLS_HIGH: u32 = 0x400u32
+pub const IDX_KEY_MOST: u32 = 0x8000u32
+pub const IDX_DISALLOW_TRUNCATION: u32 = 0x10000u32
+pub const IDX_DOTNET_GUID: u32 = 0x40000u32
+
+pub const JET_TRACETAG_API: u32 = 4u32
+pub const JET_TRACETAG_DDL_WRITE: u32 = 15u32
+pub const JET_TRACETAG_INSTANCES: u32 = 19u32
+pub const JET_TRACETAG_DATABASES: u32 = 20u32
+pub const JET_TRACETAG_SESSIONS: u32 = 21u32
+pub const JET_TRACETAG_TRANSACTIONS: u32 = 28u32
+pub const JET_TRACETAG_BACKUP: u32 = 31u32
+pub const JET_TRACETAG_MAX: u64 = 60u64
+
+pub const MIN_DB_PAGES: u32 = 256u32
+pub const MAX_DB_PAGES: u32 = 1u32 << 22u32
+
+pub const JET_COLUMNDEF_SIZE: u64 = 28u64
+pub const JET_COLUMNBASE_A_SIZE: u64 = 540u64
+pub const JET_COLUMNBASE_W_SIZE: u64 = 1052u64
+pub const JET_OBJECTINFO_SIZE: u64 = 40u64
+
+// ---------------------------------------------------------------------------
+// Package error, registration, data export, and Win64 argument types
+// ---------------------------------------------------------------------------
+
+/// Construction error returned by `EsentExtState.new()` / `new()`.
+@derive(Copy, Eq, Show)
+pub enum EsentExtError {
+    OutOfMemory
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary of `DllRegistry` updates performed by `register_exports*`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub forward_added: u64 = 0u64
+    pub ordinal_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for a `.DataPtr` export (`esent.dll` exports none).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 `JET_COLUMNDEF` (28 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct JetColumnDef {
+    pub cb_struct: u32 = 0u32
+    pub columnid: u32 = 0u32
+    pub coltyp: u32 = 0u32
+    pub w_country: u16 = 0u16
+    pub langid: u16 = 0u16
+    pub cp: u16 = 0u16
+    pub w_collate: u16 = 0u16
+    pub cb_max: u32 = 0u32
+    pub grbit: u32 = 0u32
+}
+
+/// Win64 `JET_SNPROG` (12 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct JetSnprog {
+    pub cb_struct: u32 = 12u32
+    pub cunit_done: u32 = 0u32
+    pub cunit_total: u32 = 0u32
+}
+
+/// Captured Win64 calling-convention integer arguments and stack-args base VA.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of the 5th argument (`rsp + 0x20` at `HostCall`, `rsp + 0x28` at callee entry).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct zeroed `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` from a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add_u64(rsp, WIN64_STACK_ARG_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add_u64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (`HostCall` convention).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read 0-based Win64 argument `index` (unaligned-safe for stack args `>= 4`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul_u64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add_u64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read 0-based Win64 argument `index` narrowed to `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read 0-based Win64 argument `index` narrowed to `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}

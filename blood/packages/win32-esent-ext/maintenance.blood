@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/maintenance.rs (clean-room
+// implementation following Microsoft ESE jethdr.w, jetapi.cxx, and dbscan.cxx, MIT).
+
+/// ESE compaction (`JetCompact*`), online defragmentation (`JetDefragment*`),
+/// statistics (`JetComputeStats`, `JetGetThreadStats`), cursor conflict check
+/// (`JetGetCursorInfo`), instance log signature (`JetGetInstanceMiscInfo`),
+/// and online database scan (`JetDatabaseScan`).
+namespace win32_esent_ext
+
+priv const SCAN_BIT_BATCH_START: u32 = 0x10u32
+priv const SCAN_BIT_BATCH_STOP: u32 = 0x20u32
+priv const SCAN_BIT_ZERO_PAGES: u32 = 0x40u32
+priv const SCAN_BIT_CONTINUOUS: u32 = 0x80u32
+priv const CBTYP_SCAN_COMPLETED: u32 = 0x8000u32
+
+priv const COMPACT_BIT_STATS: u32 = 0x20u32
+priv const COMPACT_BIT_REPAIR: u32 = 0x40u32
+
+priv const DEFRAG_BIT_BATCH_START: u32 = 1u32
+priv const DEFRAG_BIT_BATCH_STOP: u32 = 2u32
+priv const DEFRAG_BIT_AVAIL_SPACE_ONLY: u32 = 0x40u32
+priv const DEFRAG_BIT_NO_PARTIAL_MERGES: u32 = 0x80u32
+priv const DEFRAG_BIT_BTREE: u32 = 0x100u32
+priv const CBTYP_ONLINE_DEFRAG_COMPLETED: u32 = 0x100u32
+
+pub fn stats_record_read(mut st: EsentExtState, pages: u32) needs { EsentExtHost } {
+    let tid = EsentExtHost.current_tid()
+    let c = st.thread_stats.lookup(tid) ?? ThreadCounters.default()
+    c.referenced = sat_add_u32(c.referenced, pages)
+    c.read = sat_add_u32(c.read, pages)
+    st.thread_stats.insert(tid, c)
+}
+
+pub fn stats_record_dirty(mut st: EsentExtState, pages: u32) needs { EsentExtHost } {
+    let tid = EsentExtHost.current_tid()
+    let c = st.thread_stats.lookup(tid) ?? ThreadCounters.default()
+    c.referenced = sat_add_u32(c.referenced, pages)
+    if c.dirtied > 0u32 {
+        c.redirtied = sat_add_u32(c.redirtied, pages)
+    }
+    c.dirtied = sat_add_u32(c.dirtied, pages)
+    st.thread_stats.insert(tid, c)
+}
+
+pub fn stats_record_log(mut st: EsentExtState, records: u32, bytes: u32) needs { EsentExtHost } {
+    let tid = EsentExtHost.current_tid()
+    let c = st.thread_stats.lookup(tid) ?? ThreadCounters.default()
+    c.log_records = sat_add_u32(c.log_records, records)
+    c.log_bytes = sat_add_u32(c.log_bytes, bytes)
+    st.thread_stats.insert(tid, c)
+}
+
+pub fn make_instance_signature(seed: u32) -> [u8; 28] needs { EsentExtHost } {
+    let sig: [u8; 28] = [0u8; 28]
+    let tm = EsentExtHost.now_signature_time() ?? SignatureTime.default()
+    let pid = EsentExtHost.process_id().to_u64()
+    let mix = std.u64.wrapping_mul(seed.to_u64(), 0x9E37_79B9_7F4A_7C15u64)
+        ^ tm.unix_nanos
+        ^ (pid << 17u64)
+    let rand32 = max_u32(low_u32(mix ^ (mix >> 32u64)), 1u32)
+    sig[0u64] = (rand32 & 0xFFu32).to_u8()
+    sig[1u64] = ((rand32 >> 8u32) & 0xFFu32).to_u8()
+    sig[2u64] = ((rand32 >> 16u32) & 0xFFu32).to_u8()
+    sig[3u64] = ((rand32 >> 24u32) & 0xFFu32).to_u8()
+    sig[4u64] = tm.sec
+    sig[5u64] = tm.min
+    sig[6u64] = tm.hour
+    sig[7u64] = tm.day
+    sig[8u64] = tm.month
+    sig[9u64] = tm.year_since_1900
+    let host = EsentExtHost.computer_name() ?? ""
+    let copy_len = min_u64(host.len(), 15u64)
+    for i in 0u64..copy_len {
+        sig[12u64 + i] = host.byte(i)
+    }
+    sig
+}
+
+pub fn api_jet_get_thread_stats(
+    st: EsentExtState,
+    pv_result: u64,
+    cb_max: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if pv_result == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    if cb_max != 32u32 && cb_max != 48u32 { return JET_ERR_INVALID_BUFFER_SIZE }
+    if !valid_bytes(pv_result, cb_max.to_u64(), true) { return JET_ERR_INVALID_PARAMETER }
+    let tid = EsentExtHost.current_tid()
+    let s = st.thread_stats.lookup(tid) ?? ThreadCounters.default()
+    let _ = guest_wr_u32(pv_result, cb_max)
+    let _ = guest_wr_u32(pv_result + 4u64, s.referenced)
+    let _ = guest_wr_u32(pv_result + 8u64, s.read)
+    let _ = guest_wr_u32(pv_result + 12u64, s.preread)
+    let _ = guest_wr_u32(pv_result + 16u64, s.dirtied)
+    let _ = guest_wr_u32(pv_result + 20u64, s.redirtied)
+    let _ = guest_wr_u32(pv_result + 24u64, s.log_records)
+    let _ = guest_wr_u32(pv_result + 28u64, s.log_bytes)
+    if cb_max == 48u32 {
+        let _ = guest_wr_u64(pv_result + 32u64, 0u64)
+        let _ = guest_wr_u32(pv_result + 40u64, 0u32)
+        let _ = guest_wr_u32(pv_result + 44u64, 0u32)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_get_instance_misc_info(
+    st: EsentExtState,
+    instance: u64,
+    pv_result: u64,
+    cb_max: u32,
+    info_level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if info_level != 0u32 || pv_result == 0u64 { return JET_ERR_INVALID_PARAMETER }
+    if cb_max != 28u32 { return JET_ERR_INVALID_BUFFER_SIZE }
+    if !valid_bytes(pv_result, 28u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.get_view(id) else { return JET_ERR_INVALID_INSTANCE }
+    if !inst.initialized { return JET_ERR_NOT_INITIALIZED }
+    for i in 0u64..28u64 {
+        let _ = guest_wr_u8(pv_result + i, inst.signature[i])
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_get_cursor_info(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+    pv_result: u64,
+    cb_max: u32,
+    info_level: u32,
+) -> i32 needs { EsentExtHost } {
+    if info_level != 0u32 { return JET_ERR_INVALID_PARAMETER }
+    if pv_result != 0u64 && cb_max > 0u32 && !valid_bytes(pv_result, cb_max.to_u64(), true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if check_cursor_meta(st, sesid, tableid) is .Err(e) { return e }
+    let pos_opt: Option<u32> = if st.cursors.get_view(tableid) is .Some(c) { c.pos } else { .None }
+    let .Some(pos) = pos_opt else { return JET_ERR_NO_CURRENT_RECORD }
+    let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
+    let has_row = taken.table.records.contains(pos)
+    put_table(mut st, move taken)
+    if !has_row { return JET_ERR_NO_CURRENT_RECORD }
+    if check_lock(st, sesid, tableid, pos, 2u32) is .Err(e) { return e }
+    if check_write_conflict(st, sesid) is .Err(e) { return e }
+    JET_ERR_SUCCESS
+}
+
+@derive(Copy, Eq, Show)
+priv struct IdxStatPair {
+    id: u32
+    pages: u32
+}
+
+pub fn api_jet_compute_stats(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+) -> i32 needs { EsentExtHost } {
+    let (dbid, _, ro) = match check_cursor_meta(st, sesid, tableid) { .Ok(m) => m, .Err(e) => return e }
+    if ro { return JET_ERR_PERMISSION_DENIED }
+    if check_writable(st, sesid) is .Err(e) { return e }
+    let page_size = if dbid == 0u32 {
+        4096u64
+    } else {
+        let dk = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+        let cid = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+        if st.catalog_pool.get_view(cid) is .Some(slot) {
+            if slot.dbs.get_view(dk) is .Some(db) { max_u32(db.space.page_size, 1u32).to_u64() }
+            else { return JET_ERR_INVALID_DATABASE_ID }
+        } else { return JET_ERR_INVALID_DATABASE_ID }
+    }
+    let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
+    let table_payload = 0u64
+    let rvs = taken.table.records.values_view()
+    for i in 0u64..rvs.len() { table_payload += row_bytes(rvs[i]) }
+    let table_pages = if taken.table.records.len() == 0u64 {
+        0u32
+    } else {
+        max_u32(div_ceil_u64(table_payload, page_size).to_u32(), 1u32)
+    }
+    let index_count = max_u32(taken.table.indexes.len().to_u32(), 1u32)
+    let pages_touched = max_u32(table_pages, 1u32)
+    let idx_stats: Vec<IdxStatPair> = []
+    for i in 0u64..taken.table.indexes.len() {
+        let idx = taken.table.indexes[i]
+        let entries = match table_scan(taken.table, index_secondary(idx)) {
+            .Ok(v) => v
+            .Err(e) => { put_table(mut st, move taken); return e }
+        }
+        let ibytes = 0u64
+        for ei in 0u64..entries.len() {
+            ibytes += entries[ei].key.len() + entries[ei].bookmark.len()
+        }
+        let ipages = if entries.len() == 0u64 {
+            0u32
+        } else {
+            max_u32(div_ceil_u64(ibytes, page_size).to_u32(), 1u32)
+        }
+        pages_touched = sat_add_u32(pages_touched, max_u32(entries.len().to_u32(), 1u32))
+        idx_stats.push(IdxStatPair { id: idx.id, pages: ipages })
+    }
+    put_table(mut st, move taken)
+    let wtaken = match take_table_mut(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
+    wtaken.table.stats_pages = table_pages
+    for i in 0u64..idx_stats.len() {
+        for j in 0u64..wtaken.table.indexes.len() {
+            if wtaken.table.indexes[j].id == idx_stats[i].id {
+                wtaken.table.indexes[j].stats_pages = idx_stats[i].pages
+                break
+            }
+        }
+    }
+    wtaken.table.changed()
+    put_table(mut st, move wtaken)
+    stats_record_read(mut st, max_u32(pages_touched, index_count))
+    stats_record_dirty(mut st, index_count)
+    JET_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Offline Compaction (`JetCompact*`)
+// ---------------------------------------------------------------------------
+
+priv fn fail_compact(
+    mut st: EsentExtState,
+    pfn: u64,
+    sesid: u64,
+    err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let _ = invoke_status(mut st, pfn, sesid, JET_SNP_COMPACT, JET_SNT_FAIL, .None)
+    err
+}
+
+pub fn compact_inner(
+    mut st: EsentExtState,
+    sesid: u64,
+    sz_src: u64,
+    sz_dest: u64,
+    pfn_status: u64,
+    pconvert: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (grbit & bitnot_u32(COMPACT_BIT_STATS | COMPACT_BIT_REPAIR)) != 0u32 {
+        return JET_ERR_INVALID_GRBIT
+    }
+    if (grbit & COMPACT_BIT_REPAIR) != 0u32 || pconvert != 0u64 {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    if pfn_status != 0u64 && !valid_callback(pfn_status) { return JET_ERR_INVALID_PARAMETER }
+    let src_win = match db_filename(sz_src, wide) { .Ok(v) => v, .Err(e) => return e }
+    let dest_win = match db_filename(sz_dest, wide) { .Ok(v) => v, .Err(e) => return e }
+    let src_key = ascii_upper(src_win)
+    let dest_key = ascii_upper(dest_win)
+    if src_key == dest_key { return JET_ERR_DATABASE_DUPLICATE }
+
+    let (inst_id, depth) = if st.sessions.get_view(sesid) is .Some(s) {
+        (s.instance_id, s.depth())
+    } else { return JET_ERR_INVALID_SESID }
+    if depth != 0u32 { return JET_ERR_IN_TRANSACTION }
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.frozen_by_snapshot.is_some() { return JET_ERR_OS_SNAPSHOT_NOT_ALLOWED }
+    } else { return JET_ERR_INVALID_INSTANCE }
+    if db_in_use(st, inst_id, src_key) { return JET_ERR_DATABASE_IN_USE }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    if cat_contains_db(st, cat_id, dest_key) { return JET_ERR_DATABASE_DUPLICATE }
+
+    let existing_opt: Option<JetDatabase> = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(src_key) is .Some(db) { .Some(clone_database(db)) } else { .None }
+    } else { .None }
+    let compacted = if existing_opt is .Some(db) {
+        move db
+    } else {
+        let .Some(loaded_res) = try_load_from_vfs(src_win, st.next_tableid) else {
+            return JET_ERR_FILE_NOT_FOUND
+        }
+        let loaded = match loaded_res { .Ok(v) => v, .Err(e) => return e }
+        st.next_tableid = loaded.next_identity
+        apply_decoded_autoincs(mut st, loaded.autoincs.view_of())
+        move loaded.db
+    }
+
+    let rc0 = invoke_status(mut st, pfn_status, sesid, JET_SNP_COMPACT, JET_SNT_BEGIN, .None)
+    if rc0 < 0i32 { return fail_compact(mut st, pfn_status, sesid, rc0) }
+
+    let payload = db_payload_size(compacted)
+    compacted.path = dest_win.clone()
+    compacted.attached = false
+    compacted.read_only = false
+    space_compact(mut compacted.space, payload)
+
+    let tkeys = compacted.tables.keys()
+    tkeys.sort_by { a, b => std.text.cmp(ascii_lower(a), ascii_lower(b)) }
+    let total = max_u32(tkeys.len().to_u32(), 1u32)
+    let stats_report = ""
+    for i in 0u64..tkeys.len() {
+        if compacted.tables.get_view(tkeys[i]) is .Some(tbl) {
+            let line = "${tbl.name}\trecords=${tbl.records.len()}\tindexes=${tbl.indexes.len()}\n"
+            stats_report.push(line)
+        }
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total }
+        let rcp = invoke_status(mut st, pfn_status, sesid, JET_SNP_COMPACT, JET_SNT_PROGRESS, .Some(prog))
+        if rcp < 0i32 { return fail_compact(mut st, pfn_status, sesid, rcp) }
+    }
+
+    if EsentExtHost.vfs_is_mapped(dest_win) {
+        let ds = EsentExtHost.vfs_stat(dest_win)
+        if ds == .File || ds == .Dir {
+            return fail_compact(mut st, pfn_status, sesid, JET_ERR_DATABASE_DUPLICATE)
+        }
+        let encoded = encode_database(compacted, st.table_autoinc)
+        if write_guest_file(dest_win, encoded.view_of()) is .Err(e) {
+            return fail_compact(mut st, pfn_status, sesid, e)
+        }
+        if (grbit & COMPACT_BIT_STATS) != 0u32 {
+            if win_parent(dest_win) is .Some(parent) {
+                let sbytes = std.bytes.of_str(stats_report)
+                if write_guest_file(join_win_path(parent, "DFRGINFO.TXT"), sbytes.view_of()) is .Err(e) {
+                    return fail_compact(mut st, pfn_status, sesid, e)
+                }
+            }
+        }
+    }
+
+    let .Some(inst) = st.instances.get_view(inst_id) else { return JET_ERR_INVALID_INSTANCE }
+    if inst.frozen_by_snapshot.is_some() {
+        return fail_compact(mut st, pfn_status, sesid, JET_ERR_OS_SNAPSHOT_NOT_ALLOWED)
+    }
+    let .Some(wcat) = ensure_inst_cat_unique(mut st, inst_id) else { return JET_ERR_INVALID_INSTANCE }
+    if cat_contains_db(st, wcat, dest_key) {
+        return fail_compact(mut st, pfn_status, sesid, JET_ERR_DATABASE_DUPLICATE)
+    }
+    put_db_into_cat(mut st, wcat, dest_key, move compacted)
+    stats_record_read(mut st, total)
+    stats_record_dirty(mut st, total)
+    let _ = invoke_status(mut st, pfn_status, sesid, JET_SNP_COMPACT, JET_SNT_COMPLETE, .None)
+    JET_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Online Defragmentation (`JetDefragment{,2,3}{,A,W}`)
+// ---------------------------------------------------------------------------
+
+priv fn defragment_inner(
+    mut st: EsentExtState,
+    sesid: u64,
+    by_dbid: bool,
+    dbid_in: u32,
+    sz_db_name: u64,
+    sz_table_name: u64,
+    pc_passes: u64,
+    pc_seconds: u64,
+    callback: u64,
+    pv_context: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let valid_mask = DEFRAG_BIT_BATCH_START
+        | DEFRAG_BIT_BATCH_STOP
+        | DEFRAG_BIT_AVAIL_SPACE_ONLY
+        | DEFRAG_BIT_NO_PARTIAL_MERGES
+        | DEFRAG_BIT_BTREE
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let start = (grbit & DEFRAG_BIT_BATCH_START) != 0u32
+    let stop = (grbit & DEFRAG_BIT_BATCH_STOP) != 0u32
+    if start == stop { return JET_ERR_INVALID_GRBIT }
+    if (grbit & (DEFRAG_BIT_AVAIL_SPACE_ONLY | DEFRAG_BIT_NO_PARTIAL_MERGES | DEFRAG_BIT_BTREE)) != 0u32 {
+        return JET_ERR_FEATURE_NOT_AVAILABLE
+    }
+    if (pc_passes != 0u64 && !valid_array(pc_passes, 4u64, 1u64, stop))
+        || (pc_seconds != 0u64 && !valid_array(pc_seconds, 4u64, 1u64, stop))
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if callback != 0u64 && !valid_callback(callback) { return JET_ERR_INVALID_PARAMETER }
+    let run_pass = if start {
+        let p_zero = pc_passes != 0u64 && (guest_rd_u32(pc_passes) ?? 1u32) == 0u32
+        let s_zero = pc_seconds != 0u64 && (guest_rd_u32(pc_seconds) ?? 1u32) == 0u32
+        !p_zero && !s_zero
+    } else { false }
+    let table_filter: Option<str> = if sz_table_name == 0u64 {
+        .None
+    } else {
+        match object_name(sz_table_name, wide) { .Ok(n) => .Some(ascii_lower(n)), .Err(e) => return e }
+    }
+    let db_name_key = if by_dbid {
+        ""
+    } else {
+        match db_filename(sz_db_name, wide) { .Ok(p) => ascii_upper(p), .Err(e) => return e }
+    }
+    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let (db_key, dbid_for_cb) = if by_dbid {
+        let k = match session_db_key(st, sesid, dbid_in) { .Ok(v) => v, .Err(e) => return e }
+        (k, dbid_in)
+    } else {
+        let att = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+            if slot.dbs.get_view(db_name_key) is .Some(db) { db.attached } else { false }
+        } else { false }
+        if !att { return JET_ERR_DATABASE_NOT_FOUND }
+        (db_name_key, JET_DBID_NIL)
+    }
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let .Some(db) = slot.dbs.get_view(db_key) else { return JET_ERR_DATABASE_NOT_FOUND }
+        if db.read_only { return JET_ERR_PERMISSION_DENIED }
+        if table_filter is .Some(tf) {
+            if !db.tables.contains(tf) { return JET_ERR_OBJECT_NOT_FOUND }
+        }
+    } else { return JET_ERR_DATABASE_NOT_FOUND }
+
+    if stop {
+        let removed = if st.instances.remove(inst_id) is .Some(inst) {
+            let r = inst.defrag_active.remove(db_key)
+            st.instances.insert(inst_id, move inst)
+            r
+        } else { false }
+        if !removed { return JET_WRN_DEFRAG_NOT_RUNNING }
+        if pc_passes != 0u64 { let _ = guest_wr_u32(pc_passes, 1u32) }
+        if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
+        return JET_ERR_SUCCESS
+    }
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.defrag_active.contains(db_key) { return JET_WRN_DEFRAG_ALREADY_RUNNING }
+    }
+    let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    if run_pass {
+        if take_db_from_cat(mut st, wcat, db_key) is .Some(db) {
+            let payload = db_payload_size(db)
+            space_compact(mut db.space, payload)
+            let tks = db.tables.keys()
+            for i in 0u64..tks.len() {
+                let tk = tks[i]
+                let matches = if table_filter is .Some(tf) { tk == tf } else { true }
+                if matches {
+                    if db.tables.remove(tk) is .Some(tbl) {
+                        tbl.changed()
+                        db.tables.insert(tk.clone(), move tbl)
+                    }
+                }
+            }
+            put_db_into_cat(mut st, wcat, db_key, move db)
+        }
+    }
+    if st.instances.remove(inst_id) is .Some(inst) {
+        let _ = inst.defrag_active.insert(db_key.clone())
+        st.instances.insert(inst_id, move inst)
+    }
+    if run_pass {
+        stats_record_read(mut st, 1u32)
+        stats_record_dirty(mut st, 1u32)
+    }
+    if callback != 0u64 {
+        let _ = EsentExtHost.call_guest8(
+            callback,
+            sesid,
+            dbid_for_cb.to_u64(),
+            JET_TABLEID_NIL,
+            CBTYP_ONLINE_DEFRAG_COMPLETED.to_u64(),
+            0u64,
+            0u64,
+            pv_context,
+            0u64,
+        )
+    }
+    if st.instances.remove(inst_id) is .Some(inst) {
+        let _ = inst.defrag_active.remove(db_key)
+        st.instances.insert(inst_id, move inst)
+    }
+    JET_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Online Database Scan (`JetDatabaseScan`)
+// ---------------------------------------------------------------------------
+
+pub fn api_jet_database_scan(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    pc_seconds: u64,
+    _cmsec_sleep: u32,
+    pfn_callback: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let valid_mask = SCAN_BIT_BATCH_START
+        | SCAN_BIT_BATCH_STOP
+        | SCAN_BIT_ZERO_PAGES
+        | SCAN_BIT_CONTINUOUS
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let start = (grbit & SCAN_BIT_BATCH_START) != 0u32
+    let stop = (grbit & SCAN_BIT_BATCH_STOP) != 0u32
+    let continuous = (grbit & SCAN_BIT_CONTINUOUS) != 0u32
+    let mode_cnt = (if start { 1u32 } else { 0u32 })
+        + (if stop { 1u32 } else { 0u32 })
+        + (if continuous { 1u32 } else { 0u32 })
+    if mode_cnt != 1u32 { return JET_ERR_INVALID_GRBIT }
+    if pc_seconds != 0u64 && !valid_array(pc_seconds, 4u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if pfn_callback != 0u64 && !valid_callback(pfn_callback) { return JET_ERR_INVALID_PARAMETER }
+
+    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
+    let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    if !cat_contains_db(st, cat_id, db_key) { return JET_ERR_DATABASE_NOT_FOUND }
+
+    if stop {
+        let removed = if st.instances.remove(inst_id) is .Some(inst) {
+            let r = inst.scan_active.remove(db_key)
+            st.instances.insert(inst_id, move inst)
+            r
+        } else { false }
+        if !removed { return JET_WRN_DATABASE_SCAN_NOT_RUNNING }
+        if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
+        return JET_ERR_SUCCESS
+    }
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.scan_active.contains(db_key) { return JET_WRN_DATABASE_SCAN_ALREADY_RUNNING }
+    }
+    let cpg_pass = 1u32
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let .Some(db) = slot.dbs.get_view(db_key) else { return JET_ERR_DATABASE_NOT_FOUND }
+        if verify_ese0_db(db) is .Err(e) { return e }
+        cpg_pass = max_u32(db.space.reserved_count, 1u32)
+    }
+    if st.instances.remove(inst_id) is .Some(inst) {
+        let _ = inst.scan_active.insert(db_key.clone())
+        st.instances.insert(inst_id, move inst)
+    }
+    stats_record_read(mut st, cpg_pass)
+    if start {
+        if pfn_callback != 0u64 {
+            let arg_buf: Vec<u8> = Vec.with_capacity(12u64)
+            arg_buf.push_u64_le(0u64)
+            arg_buf.push_u32_le(cpg_pass)
+            if stage_temp_bytes(mut st, arg_buf.view_of()) is .Some(ava) {
+                let _ = EsentExtHost.call_guest8(
+                    pfn_callback,
+                    sesid,
+                    dbid.to_u64(),
+                    JET_TABLEID_NIL,
+                    CBTYP_SCAN_COMPLETED.to_u64(),
+                    ava,
+                    ava + 8u64,
+                    0u64,
+                    0u64,
+                )
+                free_temp_va(mut st, ava)
+            }
+        }
+        if st.instances.remove(inst_id) is .Some(inst) {
+            let _ = inst.scan_active.remove(db_key)
+            st.instances.insert(inst_id, move inst)
+        }
+        if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
+    }
+    tracing_emit(mut st, JET_TRACETAG_API, .Some(dbid), "JetDatabaseScan")
+    JET_ERR_SUCCESS
+}

@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/backup.rs (part 1: status
+// callback staging, local directory backup/stop, and local directory restore;
+// clean-room implementation, MIT).
+
+/// Local ESE directory backup (`JetBackup*`, `JetBackupInstance*`),
+/// `JetStopBackup*`, and directory restore (`JetRestore*`, `JetRestoreInstance*`).
+namespace win32_esent_ext
+
+pub const BAK_BIT_INCREMENTAL: u32 = 1u32
+pub const BAK_BIT_ATOMIC: u32 = 4u32
+pub const BAK_BIT_END_NORMAL: u32 = 1u32
+pub const BAK_BIT_END_ABORT: u32 = 2u32
+pub const BAK_BIT_TRUNCATE_DONE: u32 = 0x100u32
+
+pub const JET_SNP_COMPACT: u32 = 4u32
+pub const JET_SNP_RESTORE: u32 = 8u32
+pub const JET_SNP_BACKUP: u32 = 9u32
+pub const JET_SNT_PROGRESS: u32 = 0u32
+pub const JET_SNT_FAIL: u32 = 3u32
+pub const JET_SNT_BEGIN: u32 = 5u32
+pub const JET_SNT_COMPLETE: u32 = 6u32
+
+priv const MANIFEST_FILE: str = "ese_backup.chk"
+
+/// Invoke a guest `JET_PFNSTATUS` callback, staging optional `JET_SNPROG` (12B)
+/// into `st.heap` so the guest receives a valid unaligned-safe guest VA.
+pub fn invoke_status(
+    mut st: EsentExtState,
+    pfn: u64,
+    sesid: u64,
+    snp: u32,
+    snt: u32,
+    prog_opt: Option<JetSnprog>,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if pfn == 0u64 { return JET_ERR_SUCCESS }
+    if !valid_callback(pfn) { return JET_ERR_INVALID_PARAMETER }
+    let pv = if prog_opt is .Some(prog) {
+        let buf: Vec<u8> = Vec.with_capacity(12u64)
+        buf.push_u32_le(prog.cb_struct)
+        buf.push_u32_le(prog.cunit_done)
+        buf.push_u32_le(prog.cunit_total)
+        stage_temp_bytes(mut st, buf.view_of()) ?? return JET_ERR_OUT_OF_MEMORY
+    } else {
+        0u64
+    }
+    let res = EsentExtHost.call_guest8(
+        pfn,
+        sesid,
+        snp.to_u64(),
+        snt.to_u64(),
+        pv,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    free_temp_va(mut st, pv)
+    if res is .Some(raw) { low_i32(raw) } else { JET_ERR_CALLBACK_FAILED }
+}
+
+pub fn instance_base_name(st: EsentExtState, inst_id: u64) -> [u8; 3] {
+    let raw = get_param_str(st, inst_id, JET_PARAM_BASE_NAME) ?? "edb"
+    let out: [u8; 3] = [101u8, 100u8, 98u8] // "edb"
+    if raw.len() >= 3u64
+        && is_ascii_alnum(raw.byte(0u64))
+        && is_ascii_alnum(raw.byte(1u64))
+        && is_ascii_alnum(raw.byte(2u64))
+    {
+        out[0u64] = raw.byte(0u64)
+        out[1u64] = raw.byte(1u64)
+        out[2u64] = raw.byte(2u64)
+    }
+    out
+}
+
+pub fn read_opt_path(
+    ptr: u64,
+    wide: bool,
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if ptr == 0u64 { return .Ok(.None) }
+    let .Some(text) = read_terminated_text(ptr, wide, 4096u64) else {
+        return .Err(JET_ERR_INVALID_PATH)
+    }
+    if text.is_empty() { .Ok(.None) } else { .Ok(.Some(text)) }
+}
+
+priv struct DbSnapPair {
+    orig_path: str
+    db: JetDatabase
+}
+
+priv fn is_backup_aborted(st: EsentExtState, inst_id: u64) -> bool {
+    if st.instances.get_view(inst_id) is .Some(inst) { inst.backup_abort } else { true }
+}
+
+priv fn finish_backup(
+    mut st: EsentExtState,
+    inst_id: u64,
+    pfn_status: u64,
+    err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if st.instances.remove(inst_id) is .Some(inst) {
+        inst.backup_active = false
+        inst.backup_abort = false
+        st.instances.insert(inst_id, move inst)
+    }
+    let snt = if err >= 0i32 { JET_SNT_COMPLETE } else { JET_SNT_FAIL }
+    let _ = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, snt, .None)
+    err
+}
+
+priv fn cleanup_backup_outputs(
+    stage_dir_opt: Option<str>,
+    written_files: [str],
+) needs { EsentExtHost } {
+    if stage_dir_opt is .Some(sdir) {
+        let _ = EsentExtHost.vfs_remove_dir_all(sdir)
+    } else {
+        for i in 0u64..written_files.len() {
+            let _ = EsentExtHost.vfs_remove_file(written_files[i])
+        }
+    }
+}
+
+pub fn backup_instance_inner(
+    mut st: EsentExtState,
+    instance: u64,
+    sz_backup_path: u64,
+    grbit: u32,
+    pfn_status: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let valid_mask = BAK_BIT_INCREMENTAL | BAK_BIT_ATOMIC
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 || (grbit & valid_mask) == valid_mask {
+        return JET_ERR_INVALID_GRBIT
+    }
+    if (grbit & BAK_BIT_INCREMENTAL) != 0u32 { return JET_ERR_FEATURE_NOT_AVAILABLE }
+    if pfn_status != 0u64 && !valid_callback(pfn_status) { return JET_ERR_INVALID_PARAMETER }
+    let backup_win = match db_filename(sz_backup_path, wide) { .Ok(p) => p, .Err(e) => return e }
+    let backup_root = match resolve_guest_path(backup_win) { .Ok(p) => p, .Err(e) => return e }
+    let atomic = (grbit & BAK_BIT_ATOMIC) != 0u32
+
+    let .Some(inst_id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let create_dir = (get_param_num(st, inst_id, JET_PARAM_CREATE_PATH_IF_NOT_EXIST) ?? 1u64) != 0u64
+    let base_name = instance_base_name(st, inst_id)
+    let .Some(inst) = st.instances.remove(inst_id) else { return JET_ERR_INVALID_INSTANCE }
+    if !inst.initialized {
+        st.instances.insert(inst_id, move inst)
+        return JET_ERR_NOT_INITIALIZED
+    }
+    if inst.frozen_by_snapshot.is_some() {
+        st.instances.insert(inst_id, move inst)
+        return JET_ERR_OS_SNAPSHOT_NOT_ALLOWED
+    }
+    if inst.backup_active || inst.ext_backup.is_some() {
+        st.instances.insert(inst_id, move inst)
+        return JET_ERR_BACKUP_IN_PROGRESS
+    }
+    let sig = inst.signature
+    let gen_low = inst.log_gen_low
+    let gen_high = inst.log_gen_high
+    let cat_id = inst.cat_id
+    inst.backup_active = true
+    inst.backup_abort = false
+    st.instances.insert(inst_id, move inst)
+
+    let db_snapshots: Vec<DbSnapPair> = []
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let dvs = slot.dbs.values_view()
+        for i in 0u64..dvs.len() {
+            if dvs[i].attached {
+                db_snapshots.push(DbSnapPair { orig_path: dvs[i].path.clone(), db: clone_database(dvs[i]) })
+            }
+        }
+    }
+    db_snapshots.sort_by { a, b => std.text.cmp(ascii_upper(a.orig_path), ascii_upper(b.orig_path)) }
+
+    let rc0 = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, JET_SNT_BEGIN, .None)
+    if rc0 < 0i32 { return finish_backup(mut st, inst_id, pfn_status, rc0) }
+
+    let clean_target = trim_trailing_seps(backup_root)
+    if clean_target.is_empty() { return finish_backup(mut st, inst_id, pfn_status, JET_ERR_INVALID_PATH) }
+    if EsentExtHost.vfs_is_protected(clean_target) {
+        return finish_backup(mut st, inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+    }
+
+    let write_dir = clean_target.clone()
+    let stage_dir_opt: Option<str> = .None
+    let prev_dir_opt: Option<str> = .None
+    if atomic {
+        let st_kind = EsentExtHost.vfs_stat(clean_target)
+        if st_kind == .File || st_kind == .Error {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_INVALID_PATH)
+        }
+        if st_kind == .Missing && !create_dir {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_NO_BACKUP_DIRECTORY)
+        }
+        if st_kind == .Unmapped {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_INVALID_FILENAME)
+        }
+        let .Some(parent) = win_parent(clean_target) else {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_INVALID_PATH)
+        }
+        if EsentExtHost.vfs_is_protected(parent) {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+        }
+        if ensure_backup_dir(parent, create_dir) is .Err(e) {
+            return finish_backup(mut st, inst_id, pfn_status, e)
+        }
+        let seq = st.next_stage_seq
+        st.next_stage_seq = next_nonzero_u64(seq)
+        let pid = EsentExtHost.process_id()
+        let stage_dir = join_win_path(parent, ".ese_atomic_stage_${pid}_${seq}")
+        let prev_dir = join_win_path(parent, ".ese_atomic_prev_${pid}_${seq}")
+        if EsentExtHost.vfs_is_protected(stage_dir) || EsentExtHost.vfs_is_protected(prev_dir) {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+        }
+        if ensure_backup_dir(stage_dir, true) is .Err(_) {
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_MAKE_BACKUP_DIRECTORY_FAIL)
+        }
+        write_dir = stage_dir.clone()
+        stage_dir_opt = .Some(stage_dir)
+        prev_dir_opt = .Some(prev_dir)
+    } else {
+        if ensure_backup_dir(clean_target, create_dir) is .Err(e) {
+            return finish_backup(mut st, inst_id, pfn_status, e)
+        }
+        match dir_is_empty(clean_target) {
+            .Ok(true) => {}
+            .Ok(false) => return finish_backup(mut st, inst_id, pfn_status, JET_ERR_BACKUP_DIRECTORY_NOT_EMPTY)
+            .Err(e) => return finish_backup(mut st, inst_id, pfn_status, e)
+        }
+    }
+
+    let written_files: Vec<str> = []
+    let total_steps = sat_add_u32(db_snapshots.len().to_u32(), 1u32)
+    let manifest_entries: Vec<BackupManifestEntry> = []
+    let used_names: Set<str> = Set.new()
+    for i in 0u64..db_snapshots.len() {
+        if is_backup_aborted(st, inst_id) {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_BACKUP_ABORT_BY_SERVER)
+        }
+        let orig_path = db_snapshots[i].orig_path
+        let base = win_basename(orig_path)
+        let rel = if used_names.insert(ascii_lower(base)) {
+            base
+        } else {
+            "${i}_${base}"
+        }
+        let encoded = encode_database(db_snapshots[i].db, st.table_autoinc)
+        let out_file = join_win_path(write_dir, rel)
+        if write_guest_file(out_file, encoded.view_of()) is .Err(e) {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup(mut st, inst_id, pfn_status, e)
+        }
+        written_files.push(out_file)
+        let read_p = max_u32(min_u32(db_snapshots[i].db.space.reserved_count, 8u32), 1u32)
+        stats_record_read(mut st, read_p)
+        manifest_entries.push(BackupManifestEntry { orig_win_path: orig_path.clone(), rel_filename: rel })
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total_steps }
+        let rcp = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, JET_SNT_PROGRESS, .Some(prog))
+        if rcp < 0i32 {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup(mut st, inst_id, pfn_status, rcp)
+        }
+        if is_backup_aborted(st, inst_id) {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_BACKUP_ABORT_BY_SERVER)
+        }
+    }
+
+    let manifest = BackupManifest {
+        gen_low,
+        gen_high,
+        base_name,
+        signature: sig,
+        databases: move manifest_entries,
+    }
+    let mbytes = encode_manifest(manifest)
+    let mfile = join_win_path(write_dir, MANIFEST_FILE)
+    if write_guest_file(mfile, mbytes.view_of()) is .Err(e) {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return finish_backup(mut st, inst_id, pfn_status, e)
+    }
+    written_files.push(mfile)
+    let prog_end = JetSnprog { cb_struct: 12u32, cunit_done: total_steps, cunit_total: total_steps }
+    let rce = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, JET_SNT_PROGRESS, .Some(prog_end))
+    if rce < 0i32 {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return finish_backup(mut st, inst_id, pfn_status, rce)
+    }
+    if is_backup_aborted(st, inst_id) {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return finish_backup(mut st, inst_id, pfn_status, JET_ERR_BACKUP_ABORT_BY_SERVER)
+    }
+
+    if stage_dir_opt is .Some(stage_dir) {
+        let prev_dir = prev_dir_opt ?? ""
+        let cur_stat = EsentExtHost.vfs_stat(clean_target)
+        if cur_stat == .Dir || cur_stat == .File {
+            if EsentExtHost.vfs_rename(clean_target, prev_dir) != 0i32 {
+                let _ = EsentExtHost.vfs_remove_dir_all(stage_dir)
+                return finish_backup(mut st, inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+            }
+            if EsentExtHost.vfs_rename(stage_dir, clean_target) != 0i32 {
+                let _ = EsentExtHost.vfs_rename(prev_dir, clean_target)
+                let _ = EsentExtHost.vfs_remove_dir_all(stage_dir)
+                return finish_backup(mut st, inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+            }
+            let _ = EsentExtHost.vfs_remove_dir_all(prev_dir)
+        } else if EsentExtHost.vfs_rename(stage_dir, clean_target) != 0i32 {
+            let _ = EsentExtHost.vfs_remove_dir_all(stage_dir)
+            return finish_backup(mut st, inst_id, pfn_status, JET_ERR_MAKE_BACKUP_DIRECTORY_FAIL)
+        }
+    }
+    finish_backup(mut st, inst_id, pfn_status, JET_ERR_SUCCESS)
+}
+
+pub fn api_jet_stop_backup_instance(mut st: EsentExtState, instance: u64) -> i32 {
+    let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    let .Some(inst) = st.instances.remove(id) else { return JET_ERR_INVALID_INSTANCE }
+    let rc = if !inst.initialized {
+        JET_ERR_NOT_INITIALIZED
+    } else {
+        if inst.backup_active || inst.ext_backup.is_some() {
+            inst.backup_abort = true
+        }
+        JET_ERR_SUCCESS
+    }
+    st.instances.insert(id, move inst)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Directory Restore
+// ---------------------------------------------------------------------------
+
+pub struct ValidatedRestoreFile {
+    pub target_win: str
+    pub out_win: Option<str>
+    pub raw: Vec<u8>
+}
+
+priv fn fail_restore(
+    mut st: EsentExtState,
+    pfn: u64,
+    err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let _ = invoke_status(mut st, pfn, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_FAIL, .None)
+    err
+}
+
+priv fn restore_instance_inner(
+    mut st: EsentExtState,
+    instance: u64,
+    allow_default_create: bool,
+    sz_source: u64,
+    sz_dest: u64,
+    pfn_status: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if pfn_status != 0u64 && !valid_callback(pfn_status) { return JET_ERR_INVALID_PARAMETER }
+    let src_win = match db_filename(sz_source, wide) { .Ok(p) => p, .Err(e) => return e }
+    let dest_win = match read_opt_path(sz_dest, wide) { .Ok(p) => p, .Err(e) => return e }
+    let src_root = match resolve_guest_path(src_win) { .Ok(p) => p, .Err(e) => return e }
+    if EsentExtHost.vfs_stat(src_root) != .Dir { return JET_ERR_FILE_NOT_FOUND }
+    let dest_root_opt: Option<str> = if dest_win is .Some(d) {
+        let dr = match resolve_guest_path(d) { .Ok(p) => p, .Err(e) => return e }
+        if ensure_backup_dir(dr, true) is .Err(e) { return e }
+        .Some(dr)
+    } else { .None }
+
+    let inst_id = if resolve_instance(st, instance) is .Some(existing) {
+        existing
+    } else if allow_default_create && (instance == 0u64 || instance == JET_INSTANCE_NIL) {
+        alloc_instance(mut st, "default", "default")
+    } else {
+        return JET_ERR_INVALID_INSTANCE
+    }
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.initialized { return JET_ERR_ALREADY_INITIALIZED }
+    } else { return JET_ERR_INVALID_INSTANCE }
+
+    let mraw = match read_guest_file(join_win_path(src_root, MANIFEST_FILE)) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    let manifest = match decode_manifest(mraw.view_of()) { .Ok(m) => m, .Err(e) => return e }
+
+    let rc0 = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_BEGIN, .None)
+    if rc0 < 0i32 { return fail_restore(mut st, pfn_status, rc0) }
+
+    let total = max_u32(manifest.databases.len().to_u32(), 1u32)
+    let validated: Vec<ValidatedRestoreFile> = []
+    for i in 0u64..manifest.databases.len() {
+        let orig_path = manifest.databases[i].orig_win_path
+        let rel_name = manifest.databases[i].rel_filename
+        if !is_safe_rel_filename(rel_name) {
+            return fail_restore(mut st, pfn_status, JET_ERR_INVALID_BACKUP)
+        }
+        let raw = match read_guest_file(join_win_path(src_root, rel_name)) {
+            .Ok(b) => b
+            .Err(e) => return fail_restore(mut st, pfn_status, e)
+        }
+        let target_win = if dest_win is .Some(d) {
+            join_win_path(d, win_basename(orig_path))
+        } else { orig_path.clone() }
+        if decode_database(raw.view_of(), target_win, 1u64) is .Err(e) {
+            return fail_restore(mut st, pfn_status, e)
+        }
+        let out_win: Option<str> = if dest_root_opt is .Some(dr) {
+            .Some(join_win_path(dr, win_basename(orig_path)))
+        } else if EsentExtHost.vfs_is_mapped(target_win) {
+            .Some(target_win.clone())
+        } else { .None }
+        validated.push(ValidatedRestoreFile { target_win, out_win, raw: move raw })
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total }
+        let rcp = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_PROGRESS, .Some(prog))
+        if rcp < 0i32 { return fail_restore(mut st, pfn_status, rcp) }
+    }
+
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.initialized { return fail_restore(mut st, pfn_status, JET_ERR_ALREADY_INITIALIZED) }
+    } else { return fail_restore(mut st, pfn_status, JET_ERR_INVALID_INSTANCE) }
+
+    for i in 0u64..validated.len() {
+        if validated[i].out_win is .Some(ow) {
+            if write_guest_file(ow, validated[i].raw.view_of()) is .Err(e) {
+                return fail_restore(mut st, pfn_status, e)
+            }
+        }
+    }
+
+    let next_id = st.next_tableid
+    let decoded_keys: Vec<str> = []
+    let decoded_dbs: Vec<DecodedDatabase> = []
+    for i in 0u64..validated.len() {
+        let tw = validated[i].target_win
+        match decode_database(validated[i].raw.view_of(), tw, next_id) {
+            .Ok(dec) => {
+                next_id = dec.next_identity
+                decoded_keys.push(ascii_upper(tw))
+                decoded_dbs.push(move dec)
+            }
+            .Err(e) => return fail_restore(mut st, pfn_status, e)
+        }
+    }
+    let .Some(inst) = st.instances.remove(inst_id) else {
+        return fail_restore(mut st, pfn_status, JET_ERR_INVALID_INSTANCE)
+    }
+    if inst.initialized {
+        st.instances.insert(inst_id, move inst)
+        return fail_restore(mut st, pfn_status, JET_ERR_ALREADY_INITIALIZED)
+    }
+    inst.signature = manifest.signature
+    inst.log_gen_low = max_u32(manifest.gen_low, 1u32)
+    inst.log_gen_high = max_u32(manifest.gen_high, inst.log_gen_low)
+    st.instances.insert(inst_id, move inst)
+    st.next_tableid = next_id
+    let .Some(cat_id) = ensure_inst_cat_unique(mut st, inst_id) else {
+        return fail_restore(mut st, pfn_status, JET_ERR_INVALID_INSTANCE)
+    }
+    for i in 0u64..decoded_dbs.len() {
+        let k = decoded_keys[i]
+        let dec = decoded_dbs[i]
+        apply_decoded_autoincs(mut st, dec.autoincs.view_of())
+        put_db_into_cat(mut st, cat_id, k, clone_database(dec.db))
+    }
+    let _ = invoke_status(mut st, pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_COMPLETE, .None)
+    JET_ERR_SUCCESS
+}

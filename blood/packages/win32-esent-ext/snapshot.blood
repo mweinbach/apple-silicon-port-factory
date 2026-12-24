@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/snapshot.rs (clean-room
+// implementation following Microsoft's ESE OS-snapshot API contract, MIT).
+
+/// Local ESE OS-snapshot (VSS freeze/thaw) state machine (`JetOSSnapshot*`).
+namespace win32_esent_ext
+
+priv const SNAP_BIT_INCREMENTAL: u32 = 1u32
+priv const SNAP_BIT_COPY: u32 = 2u32
+priv const SNAP_BIT_CONTINUE_AFTER_THAW: u32 = 4u32
+priv const SNAP_BIT_ALL_DBS: u32 = 1u32
+priv const SNAP_BIT_ABORT: u32 = 1u32
+
+pub fn snapshot_on_instance_terminated(mut st: EsentExtState, inst_id: u64) {
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    if active is .Some(snap) {
+        let sel: Vec<u64> = []
+        for i in 0u64..snap.selected.len() {
+            if snap.selected[i] != inst_id { sel.push(snap.selected[i]) }
+        }
+        snap.selected = move sel
+        let fids: Vec<u64> = []
+        for i in 0u64..snap.frozen_ids.len() {
+            if snap.frozen_ids[i] != inst_id { fids.push(snap.frozen_ids[i]) }
+        }
+        snap.frozen_ids = move fids
+        let finfo: Vec<InstanceInfoItem> = []
+        for i in 0u64..snap.frozen_info.len() {
+            if snap.frozen_info[i].id != inst_id {
+                let ps: Vec<str> = []
+                for j in 0u64..snap.frozen_info[i].paths.len() {
+                    ps.push(snap.frozen_info[i].paths[j].clone())
+                }
+                finfo.push(InstanceInfoItem {
+                    id: snap.frozen_info[i].id,
+                    name: snap.frozen_info[i].name.clone(),
+                    paths: move ps,
+                })
+            }
+        }
+        snap.frozen_info = move finfo
+        st.snapshots.active = .Some(move snap)
+    }
+}
+
+priv fn unfreeze_instances(mut st: EsentExtState, ids: [u64], snap_id: Option<u64>) {
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if st.instances.remove(id) is .Some(inst) {
+            let clear = if snap_id is .Some(sid) {
+                inst.frozen_by_snapshot == .Some(sid)
+            } else { true }
+            if clear { inst.frozen_by_snapshot = .None }
+            st.instances.insert(id, move inst)
+        }
+    }
+}
+
+priv fn rollback_freeze(mut st: EsentExtState, snap_id: u64, ids: [u64]) {
+    unfreeze_instances(mut st, ids, .Some(snap_id))
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    if active is .Some(snap) {
+        if snap.id == snap_id && snap.phase == .Frozen {
+            snap.phase = .Prepared
+            snap.frozen_ids.clear()
+            snap.frozen_info.clear()
+        }
+        st.snapshots.active = .Some(move snap)
+    }
+}
+
+pub fn api_jet_os_snapshot_prepare(
+    mut st: EsentExtState,
+    psnap_id: u64,
+    grbit: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(psnap_id, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let valid_mask = SNAP_BIT_INCREMENTAL | SNAP_BIT_COPY | SNAP_BIT_CONTINUE_AFTER_THAW
+    if (grbit & bitnot_u32(valid_mask)) != 0u32
+        || (grbit & (SNAP_BIT_INCREMENTAL | SNAP_BIT_COPY)) == (SNAP_BIT_INCREMENTAL | SNAP_BIT_COPY)
+    {
+        return JET_ERR_INVALID_GRBIT
+    }
+    if (grbit & SNAP_BIT_INCREMENTAL) != 0u32 { return JET_ERR_FEATURE_NOT_AVAILABLE }
+    if st.snapshots.active.is_some() { return JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE }
+    let id = st.snapshots.next_id
+    st.snapshots.next_id = next_nonzero_u64(id)
+    st.snapshots.active = .Some(ActiveSnapshot {
+        id,
+        grbit,
+        phase: .Prepared,
+        selected: [],
+        frozen_ids: [],
+        frozen_info: [],
+    })
+    let _ = guest_wr_u64(psnap_id, id)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_os_snapshot_prepare_instance(
+    mut st: EsentExtState,
+    snap_id: u64,
+    instance: u64,
+    grbit: u32,
+) -> i32 {
+    if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let .Some(inst_id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if !inst.initialized { return JET_ERR_NOT_INITIALIZED }
+        if inst.backup_active || inst.ext_backup.is_some() { return JET_ERR_BACKUP_IN_PROGRESS }
+    } else { return JET_ERR_INVALID_INSTANCE }
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    let .Some(snap) = active else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    let rc = if snap.id != snap_id {
+        JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID
+    } else if snap.phase != .Prepared || snap.selected.contains(inst_id) {
+        JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE
+    } else {
+        snap.selected.push(inst_id)
+        JET_ERR_SUCCESS
+    }
+    st.snapshots.active = .Some(move snap)
+    rc
+}
+
+pub fn snapshot_freeze(
+    mut st: EsentExtState,
+    snap_id: u64,
+    pc_info: u64,
+    pa_info: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if !valid_array(pc_info, 4u64, 1u64, true) || !valid_array(pa_info, 8u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    let .Some(snap) = active else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    if snap.id != snap_id {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID
+    }
+    if snap.phase != .Prepared {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE
+    }
+    let target_ids: Vec<u64> = []
+    if snap.selected.len() == 0u64 {
+        let iks = st.instances.keys_view()
+        let ivs = st.instances.values_view()
+        for i in 0u64..iks.len() {
+            if ivs[i].initialized { target_ids.push(iks[i]) }
+        }
+    } else {
+        for i in 0u64..snap.selected.len() { target_ids.push(snap.selected[i]) }
+    }
+    target_ids.sort_u64()
+    for i in 0u64..target_ids.len() {
+        let id = target_ids[i]
+        let .Some(inst) = st.instances.get_view(id) else {
+            st.snapshots.active = .Some(move snap)
+            return JET_ERR_INVALID_INSTANCE
+        }
+        if !inst.initialized {
+            st.snapshots.active = .Some(move snap)
+            return JET_ERR_NOT_INITIALIZED
+        }
+        if inst.backup_active || inst.ext_backup.is_some() {
+            st.snapshots.active = .Some(move snap)
+            return JET_ERR_BACKUP_IN_PROGRESS
+        }
+    }
+    let info: Vec<InstanceInfoItem> = []
+    let sync_list: Vec<JetDatabase> = []
+    for i in 0u64..target_ids.len() {
+        let id = target_ids[i]
+        let .Some(inst) = st.instances.remove(id) else { continue }
+        inst.frozen_by_snapshot = .Some(snap_id)
+        let iname = inst.name.clone()
+        let cat_id = inst.cat_id
+        st.instances.insert(id, move inst)
+        let paths: Vec<str> = []
+        if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+            let dvs = slot.dbs.values_view()
+            for j in 0u64..dvs.len() {
+                if dvs[j].attached {
+                    paths.push(dvs[j].path.clone())
+                    sync_list.push(clone_database(dvs[j]))
+                }
+            }
+        }
+        paths.sort()
+        info.push(InstanceInfoItem { id, name: iname, paths: move paths })
+    }
+    let fids_copy: Vec<u64> = []
+    for i in 0u64..target_ids.len() { fids_copy.push(target_ids[i]) }
+    snap.phase = .Frozen
+    snap.frozen_ids = move fids_copy
+    snap.frozen_info = clone_instance_info_list(info.view_of())
+    st.snapshots.active = .Some(move snap)
+
+    for i in 0u64..sync_list.len() {
+        if try_sync_to_vfs(sync_list[i], st.table_autoinc) is .Err(e) {
+            rollback_freeze(mut st, snap_id, target_ids.view_of())
+            return e
+        }
+    }
+    let rc = db_instance_array(mut st, pc_info, pa_info, wide, info.view_of())
+    if rc < 0i32 {
+        rollback_freeze(mut st, snap_id, target_ids.view_of())
+    }
+    rc
+}
+
+pub fn snapshot_get_freeze_info(
+    mut st: EsentExtState,
+    snap_id: u64,
+    pc_info: u64,
+    pa_info: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if !valid_array(pc_info, 4u64, 1u64, true) || !valid_array(pa_info, 8u64, 1u64, true) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let info_opt: Result<Vec<InstanceInfoItem>, i32> = if st.snapshots.active is .Some(snap) {
+        if snap.id != snap_id {
+            .Err(JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID)
+        } else if snap.phase == .Prepared {
+            .Err(JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE)
+        } else {
+            .Ok(clone_instance_info_list(snap.frozen_info.view_of()))
+        }
+    } else {
+        .Err(JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID)
+    }
+    match info_opt {
+        .Err(e) => e
+        .Ok(info) => db_instance_array(mut st, pc_info, pa_info, wide, info.view_of())
+    }
+}
+
+pub fn api_jet_os_snapshot_thaw(mut st: EsentExtState, snap_id: u64, grbit: u32) -> i32 {
+    if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    let .Some(snap) = active else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    if snap.id != snap_id {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID
+    }
+    if snap.phase != .Frozen {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE
+    }
+    let continue_after = (snap.grbit & SNAP_BIT_CONTINUE_AFTER_THAW) != 0u32
+    let fids: Vec<u64> = []
+    for i in 0u64..snap.frozen_ids.len() { fids.push(snap.frozen_ids[i]) }
+    if continue_after {
+        snap.phase = .Thawed
+        st.snapshots.active = .Some(move snap)
+    }
+    unfreeze_instances(mut st, fids.view_of(), .Some(snap_id))
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_os_snapshot_truncate_log(mut st: EsentExtState, snap_id: u64, grbit: u32) -> i32 {
+    if (grbit & bitnot_u32(SNAP_BIT_ALL_DBS)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let fids: Vec<u64> = []
+    if st.snapshots.active is .Some(snap) {
+        if snap.id != snap_id { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+        if snap.phase != .Thawed { return JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE }
+        if (snap.grbit & SNAP_BIT_COPY) != 0u32 { return JET_ERR_OS_SNAPSHOT_NOT_ALLOWED }
+        for i in 0u64..snap.frozen_ids.len() { fids.push(snap.frozen_ids[i]) }
+    } else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    for i in 0u64..fids.len() {
+        let id = fids[i]
+        if st.instances.remove(id) is .Some(inst) {
+            inst.log_gen_low = inst.log_gen_high
+            st.instances.insert(id, move inst)
+        }
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_os_snapshot_truncate_log_instance(
+    mut st: EsentExtState,
+    snap_id: u64,
+    instance: u64,
+    grbit: u32,
+) -> i32 {
+    if (grbit & bitnot_u32(SNAP_BIT_ALL_DBS)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let .Some(inst_id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
+    if st.snapshots.active is .Some(snap) {
+        if snap.id != snap_id { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+        if snap.phase != .Thawed { return JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE }
+        if (snap.grbit & SNAP_BIT_COPY) != 0u32 { return JET_ERR_OS_SNAPSHOT_NOT_ALLOWED }
+        if !snap.frozen_ids.contains(inst_id) { return JET_ERR_INVALID_INSTANCE }
+    } else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    if st.instances.remove(inst_id) is .Some(inst) {
+        inst.log_gen_low = inst.log_gen_high
+        st.instances.insert(inst_id, move inst)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_os_snapshot_end(mut st: EsentExtState, snap_id: u64, grbit: u32) -> i32 {
+    if (grbit & bitnot_u32(SNAP_BIT_ABORT)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    let .Some(snap) = active else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    if snap.id != snap_id {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID
+    }
+    if (grbit & SNAP_BIT_ABORT) == 0u32 && snap.phase != .Thawed {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SEQUENCE
+    }
+    unfreeze_instances(mut st, snap.frozen_ids.view_of(), .Some(snap_id))
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_os_snapshot_abort(mut st: EsentExtState, snap_id: u64, grbit: u32) -> i32 {
+    if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let active = std.mem.replace(mut st.snapshots.active, .None)
+    let .Some(snap) = active else { return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID }
+    if snap.id != snap_id {
+        st.snapshots.active = .Some(move snap)
+        return JET_ERR_OS_SNAPSHOT_INVALID_SNAP_ID
+    }
+    unfreeze_instances(mut st, snap.frozen_ids.view_of(), .Some(snap_id))
+    JET_ERR_SUCCESS
+}

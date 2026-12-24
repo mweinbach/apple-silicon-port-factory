@@ -1,0 +1,1003 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/navigation.rs (clean-room
+// implementation following Microsoft's ESE cursor/navigation contract, MIT).
+
+/// In-memory cursor positioning, range limits, bookmarks, update/delete,
+/// `JetMakeKey`/`JetSeek`, and `JetPrereadKeys`.
+namespace win32_esent_ext
+
+priv const NAV_MAX_BOOKMARK: u64 = 2000u64
+
+pub fn limit_contains(lim: RangeLimit, entry: IndexEntry) -> bool {
+    let in_dir = if lim.upper {
+        bytes_lt(entry.key.view_of(), lim.key.view_of())
+    } else {
+        bytes_gt(entry.key.view_of(), lim.key.view_of())
+    }
+    in_dir || (lim.inclusive && bytes_eq(entry.key.view_of(), lim.key.view_of()))
+}
+
+pub fn nav_contains(nav: Navigation, entry: IndexEntry) -> bool {
+    if nav.limit is .Some(lim) { limit_contains(lim, entry) } else { true }
+}
+
+pub fn cursor_clear_navigation(mut c: JetCursor) {
+    c.pending_update = .None
+    c.nav.search = .None
+    c.nav.limit = .None
+}
+
+pub fn cursor_set_position(mut c: JetCursor, id: Option<u32>) {
+    c.pos = id
+    c.nav.anchor = .None
+    c.nav.after_last = false
+}
+
+pub struct OrderedScan {
+    pub rev: u64
+    pub entries: Vec<IndexEntry>
+    pub should_cache: bool
+}
+
+/// Acquire the sorted index entry list for cursor `tid` (reusing its cached
+/// `NavCache` without cloning when the table revision matches). Call
+/// `release_ordered` when done.
+pub fn acquire_ordered(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    preread: bool,
+) -> Result<OrderedScan, i32> {
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let rev = taken.table.revision
+    let .Some(c) = st.cursors.remove(tid) else {
+        put_table(mut st, move taken)
+        return .Err(JET_ERR_INVALID_TABLE_ID)
+    }
+    let sec = c.nav.secondary
+    let seq = c.nav.sequential
+    let had_cache = c.nav.cache.is_some()
+    let cached = c.nav.cache
+    c.nav.cache = .None
+    st.cursors.insert(tid, move c)
+    if cached is .Some(nc) {
+        if nc.rev == rev {
+            put_table(mut st, move taken)
+            return .Ok(OrderedScan { rev, entries: move nc.entries, should_cache: true })
+        }
+    }
+    let res = table_scan(taken.table, sec)
+    put_table(mut st, move taken)
+    let entries = match res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(OrderedScan { rev, entries: move entries, should_cache: preread || seq || had_cache })
+}
+
+pub fn release_ordered(mut st: EsentExtState, tid: u64, move scan: OrderedScan) {
+    if !scan.should_cache { return }
+    if st.cursors.remove(tid) is .Some(c) {
+        c.nav.cache = .Some(NavCache { rev: scan.rev, entries: move scan.entries })
+        st.cursors.insert(tid, move c)
+    }
+}
+
+priv fn valid_out(out: u64, cap: u32, actual: u64) -> bool needs { EsentExtHost } {
+    valid_bytes(out, cap.to_u64(), true) && (actual == 0u64 || valid_array(actual, 4u64, 1u64, true))
+}
+
+priv fn copy_key(
+    data: [u8],
+    out: u64,
+    cap: u32,
+    actual: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = min_u64(data.len(), cap.to_u64())
+    if n > 0u64 {
+        let slice = slice_u8(data, 0u64, n)
+        let _ = guest_write_bytes(out, slice.view_of())
+    }
+    if actual != 0u64 {
+        let _ = guest_wr_u32(actual, data.len().to_u32())
+    }
+    n == data.len()
+}
+
+priv fn read_key(ptr: u64, n: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if n == 0u32 || n.to_u64() > NAV_MAX_BOOKMARK || !valid_bytes(ptr, n.to_u64(), false) {
+        return .Err(JET_ERR_INVALID_BOOKMARK)
+    }
+    let .Some(b) = guest_read_bytes(ptr, n.to_u64()) else {
+        return .Err(JET_ERR_INVALID_BOOKMARK)
+    }
+    .Ok(move b)
+}
+
+priv fn find_entry_pos(entries: [IndexEntry], row_id: u32) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].id == row_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lower_bound_key(entries: [IndexEntry], key: [u8]) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        if bytes_lt(entries[mid].key.view_of(), key) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn upper_bound_key(entries: [IndexEntry], key: [u8]) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        if bytes_le(entries[mid].key.view_of(), key) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn lower_bound_anchor(entries: [IndexEntry], key: [u8], bm: [u8]) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let ck = std.bytes.cmp(entries[mid].key.view_of(), key)
+        let less = if ck == .Less {
+            true
+        } else if ck == .Greater {
+            false
+        } else {
+            bytes_lt(entries[mid].bookmark.view_of(), bm)
+        }
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn nav_update(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    cap: u32,
+    actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_out(out, cap, actual) { return JET_ERR_INVALID_PARAMETER }
+    let ev = match callback_before(mut st, sid, tid, false) {
+        .Ok(e) => e
+        .Err(e) => return e
+    }
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => {
+            callback_finish(mut st, ev)
+            return e
+        }
+    }
+    let c_opt = st.cursors.get_view(tid)
+    let (confirm_err, pending_copy, cur_pos): (Option<i32>, Option<PendingUpdate>, Option<u32>) = if c_opt is .Some(c) {
+        let ce: Option<i32> = match callback_confirm(c, ev) { .Ok(_) => .None, .Err(e) => .Some(e) }
+        let pc: Option<PendingUpdate> = if c.pending_update is .Some(pu) {
+            .Some(PendingUpdate { prep: pu.prep, row: clone_row(pu.row) })
+        } else { .None }
+        (ce, pc, c.pos)
+    } else {
+        (.Some(JET_ERR_INVALID_TABLE_ID), .None, .None)
+    }
+    if confirm_err is .Some(e) {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return e
+    }
+    let .Some(pu) = pending_copy else {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return JET_ERR_UPDATE_NOT_PREPARED
+    }
+    let is_insert = pu.prep == JET_PREP_INSERT
+    let row_id = if is_insert {
+        if taken.table.next_row_id == std.u32.MAX {
+            put_table(mut st, move taken)
+            callback_finish(mut st, ev)
+            return JET_ERR_OUT_OF_SEQ_VALUES
+        }
+        taken.table.next_row_id
+    } else {
+        let .Some(pid) = cur_pos else {
+            put_table(mut st, move taken)
+            callback_finish(mut st, ev)
+            return JET_ERR_NO_CURRENT_RECORD
+        }
+        if !taken.table.records.contains(pid) {
+            put_table(mut st, move taken)
+            callback_finish(mut st, ev)
+            return JET_ERR_NO_CURRENT_RECORD
+        }
+        pid
+    }
+    if !is_insert {
+        if check_lock(st, sid, tid, row_id, 2u32) is .Err(e) {
+            put_table(mut st, move taken)
+            callback_finish(mut st, ev)
+            return e
+        }
+    }
+    if table_check_row(taken.table, row_id, pu.row) is .Err(e) {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return e
+    }
+    let bookmark = match table_bookmark(taken.table, pu.row, row_id) {
+        .Ok(b) => b
+        .Err(e) => {
+            put_table(mut st, move taken)
+            callback_finish(mut st, ev)
+            return e
+        }
+    }
+    put_table(mut st, move taken)
+    if out != 0u64 && cap.to_u64() < bookmark.len() {
+        if actual != 0u64 {
+            let _ = guest_wr_u32(actual, bookmark.len().to_u32())
+        }
+        callback_finish(mut st, ev)
+        return JET_ERR_BUFFER_TOO_SMALL
+    }
+    if reserve_row(mut st, sid, tid, row_id, pu.row) is .Err(e) {
+        callback_finish(mut st, ev)
+        return e
+    }
+    let wtaken = match take_table_mut(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => {
+            callback_finish(mut st, ev)
+            return e
+        }
+    }
+    wtaken.table.records.insert(row_id, move pu.row)
+    if is_insert {
+        wtaken.table.next_row_id += 1u32
+    }
+    wtaken.table.changed()
+    put_table(mut st, move wtaken)
+    if st.cursors.remove(tid) is .Some(c) {
+        c.pending_update = .None
+        if !is_insert { cursor_set_position(mut c, .Some(row_id)) }
+        st.cursors.insert(tid, move c)
+    }
+    let _ = copy_key(bookmark.view_of(), out, cap, actual)
+    callback_after(mut st, ev)
+    callback_finish(mut st, ev)
+    JET_ERR_SUCCESS
+}
+
+priv struct DeletedCursorPos {
+    tid: u64
+    anchor: Option<NavAnchor>
+}
+
+pub fn remove_row(mut st: EsentExtState, sid: u64, tid: u64, row_id: u32) -> Result<(), i32> {
+    if check_lock(st, sid, tid, row_id, 2u32) is .Err(e) { return .Err(e) }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let tident = taken.table.identity
+    let positions: Vec<DeletedCursorPos> = []
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if cvs[i].identity == tident && cvs[i].pos == .Some(row_id) && same_view(st, sid, cvs[i].sesid) {
+            let anc: Option<NavAnchor> = match table_entry(taken.table, row_id, cvs[i].nav.secondary) {
+                .Ok(e) => .Some(NavAnchor { key: move e.key, bookmark: move e.bookmark })
+                .Err(_) => .None
+            }
+            positions.push(DeletedCursorPos { tid: cks[i], anchor: move anc })
+        }
+    }
+    put_table(mut st, move taken)
+    let wtaken = match take_table_mut(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let _ = wtaken.table.records.remove(row_id)
+    wtaken.table.changed()
+    put_table(mut st, move wtaken)
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        if st.cursors.remove(p.tid) is .Some(c) {
+            c.pos = .None
+            c.pending_update = .None
+            c.nav.anchor = if p.anchor is .Some(a) {
+                .Some(NavAnchor { key: clone_u8_vec(a.key.view_of()), bookmark: clone_u8_vec(a.bookmark.view_of()) })
+            } else { .None }
+            st.cursors.insert(p.tid, move c)
+        }
+    }
+    .Ok(())
+}
+
+pub fn nav_delete(mut st: EsentExtState, sid: u64, tid: u64) -> i32 needs { EsentExtHost } {
+    let ev = match callback_before(mut st, sid, tid, true) {
+        .Ok(e) => e
+        .Err(e) => return e
+    }
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => {
+            callback_finish(mut st, ev)
+            return e
+        }
+    }
+    let (confirm_err, ro, pos_opt): (Option<i32>, bool, Option<u32>) = if st.cursors.get_view(tid) is .Some(c) {
+        let ce: Option<i32> = match callback_confirm(c, ev) { .Ok(_) => .None, .Err(e) => .Some(e) }
+        (ce, c.read_only, c.pos)
+    } else {
+        (.Some(JET_ERR_INVALID_TABLE_ID), false, .None)
+    }
+    if confirm_err is .Some(e) {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return e
+    }
+    if ro {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return JET_ERR_PERMISSION_DENIED
+    }
+    let .Some(row_id) = pos_opt else {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    let has_row = taken.table.records.contains(row_id)
+    put_table(mut st, move taken)
+    if !has_row {
+        callback_finish(mut st, ev)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    if remove_row(mut st, sid, tid, row_id) is .Err(e) {
+        callback_finish(mut st, ev)
+        return e
+    }
+    callback_after(mut st, ev)
+    callback_finish(mut st, ev)
+    JET_ERR_SUCCESS
+}
+
+pub fn nav_move_cursor(mut st: EsentExtState, sid: u64, tid: u64, delta: i32, flags: u32) -> i32 {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let scan = match acquire_ordered(mut st, sid, tid, false) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    let .Some(c) = st.cursors.remove(tid) else {
+        release_ordered(mut st, tid, move scan)
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    c.pending_update = .None
+    let n = scan.entries.len()
+    let early_no_rec = false
+    let target: Option<u32> = if delta == JET_MOVE_FIRST || delta == JET_MOVE_LAST {
+        c.nav.limit = .None
+        if n == 0u64 {
+            .None
+        } else if delta == JET_MOVE_FIRST {
+            .Some(scan.entries[0u64].id)
+        } else {
+            .Some(scan.entries[n - 1u64].id)
+        }
+    } else {
+        let current: Option<u64> = if c.pos is .Some(pid) { find_entry_pos(scan.entries.view_of(), pid) } else { .None }
+        let start: i64 = if current is .Some(ci) {
+            ci.cast_signed()
+        } else if c.nav.anchor is .Some(anc) {
+            let p = lower_bound_anchor(scan.entries.view_of(), anc.key.view_of(), anc.bookmark.view_of()).cast_signed()
+            if delta > 0i32 { p - 1i64 } else { p }
+        } else if c.nav.after_last {
+            n.cast_signed()
+        } else {
+            -1i64
+        }
+        if delta == 0i32 && current.is_none() {
+            early_no_rec = true
+            .None
+        } else {
+            let idx = start
+            let n_i64 = n.cast_signed()
+            if flags == 0u32 {
+                idx += delta.to_i64()
+            } else {
+                let dir: i64 = if delta > 0i32 { 1i64 } else if delta < 0i32 { -1i64 } else { 0i64 }
+                let steps: u64 = if delta >= 0i32 { delta.to_i64().cast_unsigned() } else { (0i64 - delta.to_i64()).cast_unsigned() }
+                for _ in 0u64..steps {
+                    let prev_idx = idx
+                    idx += dir
+                    if prev_idx >= 0i64 && prev_idx < n_i64 {
+                        while idx >= 0i64 && idx < n_i64 {
+                            if !bytes_eq(
+                                scan.entries[prev_idx.cast_unsigned()].key.view_of(),
+                                scan.entries[idx.cast_unsigned()].key.view_of(),
+                            ) {
+                                break
+                            }
+                            idx += dir
+                        }
+                    }
+                    if idx < 0i64 || idx >= n_i64 { break }
+                }
+            }
+            if idx >= 0i64 && idx < n_i64 {
+                let ent = scan.entries[idx.cast_unsigned()]
+                if nav_contains(c.nav, ent) { .Some(ent.id) } else { .None }
+            } else {
+                .None
+            }
+        }
+    }
+    if early_no_rec {
+        st.cursors.insert(tid, move c)
+        release_ordered(mut st, tid, move scan)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    cursor_set_position(mut c, target)
+    let rc = if target.is_some() {
+        JET_ERR_SUCCESS
+    } else {
+        c.nav.after_last = delta >= 0i32
+        JET_ERR_NO_CURRENT_RECORD
+    }
+    st.cursors.insert(tid, move c)
+    release_ordered(mut st, tid, move scan)
+    rc
+}
+
+pub fn nav_count(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    max_n: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_array(out, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
+    let res: Result<u32, i32> = if scan.entries.len() == 0u64 {
+        .Ok(0u32)
+    } else if st.cursors.get_view(tid) is .Some(c) {
+        let start_opt: Option<u64> = if c.pos is .Some(pid) { find_entry_pos(scan.entries.view_of(), pid) } else { .None }
+        if start_opt is .Some(start) {
+            let cap = if max_n == 0u32 { std.u64.MAX } else { max_n.to_u64() }
+            let cnt = 0u64
+            let i = start
+            while i < scan.entries.len() && cnt < cap {
+                if !nav_contains(c.nav, scan.entries[i]) { break }
+                cnt += 1u64
+                i += 1u64
+            }
+            .Ok(cnt.to_u32())
+        } else {
+            .Err(JET_ERR_NO_CURRENT_RECORD)
+        }
+    } else {
+        .Err(JET_ERR_INVALID_TABLE_ID)
+    }
+    release_ordered(mut st, tid, move scan)
+    match res {
+        .Ok(n) => {
+            let _ = guest_wr_u32(out, n)
+            JET_ERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn nav_make_key(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    data: u64,
+    len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if len.to_u64() > (16u64 * 1024u64 * 1024u64) || !valid_bytes(data, len.to_u64(), false) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let (sec, prev_search) = if st.cursors.get_view(tid) is .Some(c) {
+        let ps: Option<SearchKey> = if c.nav.search is .Some(sk) {
+            .Some(SearchKey { bytes: clone_u8_vec(sk.bytes.view_of()), made: sk.made })
+        } else { .None }
+        (c.nav.secondary, ps)
+    } else {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    let idx_pos = table_index_pos(taken.table, sec)
+    let raw: Vec<u8> = if len == 0u32 {
+        []
+    } else {
+        let .Some(b) = guest_read_bytes(data, len.to_u64()) else {
+            put_table(mut st, move taken)
+            return JET_ERR_INVALID_PARAMETER
+        }
+        b
+    }
+    let search_res: Result<SearchKey, i32> = if (flags & 8u32) != 0u32 {
+        let max_k = table_index_max_key(taken.table, sec)
+        if len == 0u32 || len > max_k {
+            .Err(JET_ERR_INVALID_BUFFER_SIZE)
+        } else {
+            .Ok(SearchKey { bytes: move raw, made: std.u64.MAX })
+        }
+    } else {
+        if idx_pos is .Some(pos) {
+            let idx = taken.table.indexes[pos]
+            if (flags & bitnot_u32(1u32 | 16u32 | 0x100u32 | 0x200u32)) != 0u32 || (flags & 0x300u32) == 0x300u32 {
+                .Err(JET_ERR_INVALID_GRBIT)
+            } else {
+                let sk_opt: Option<SearchKey> = if (flags & 1u32) != 0u32 {
+                    .Some(SearchKey { bytes: [], made: 0u64 })
+                } else {
+                    prev_search
+                }
+                if sk_opt is .Some(sk) {
+                    let val_opt: Option<[u8]> = if len > 0u32 || (flags & 16u32) != 0u32 {
+                        .Some(raw.view_of())
+                    } else { .None }
+                    if index_encode_segment(idx, taken.table, sk.made, val_opt, mut sk.bytes) is .Err(e) {
+                        .Err(e)
+                    } else {
+                        sk.made += 1u64
+                        if (flags & 0x200u32) != 0u32 {
+                            sk.bytes.resize_u8(idx.max.to_u64(), 0xFFu8)
+                        }
+                        if (flags & 0x300u32) != 0u32 {
+                            sk.made = std.u64.MAX
+                        }
+                        .Ok(move sk)
+                    }
+                } else {
+                    .Err(JET_ERR_KEY_NOT_MADE)
+                }
+            }
+        } else {
+            .Err(JET_ERR_NO_INDEX)
+        }
+    }
+    put_table(mut st, move taken)
+    match search_res {
+        .Err(e) => e
+        .Ok(sk) => {
+            if st.cursors.remove(tid) is .Some(c) {
+                c.nav.search = .Some(move sk)
+                st.cursors.insert(tid, move c)
+            }
+            JET_ERR_SUCCESS
+        }
+    }
+}
+
+pub fn nav_seek(mut st: EsentExtState, sid: u64, tid: u64, flags: u32) -> i32 {
+    let pred = flags & 31u32
+    if std.u32.popcount(pred) != 1u32 || (flags & bitnot_u32(0x7Fu32)) != 0u32 {
+        return JET_ERR_INVALID_GRBIT
+    }
+    let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
+    let .Some(c) = st.cursors.remove(tid) else {
+        release_ordered(mut st, tid, move scan)
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    let search = c.nav.search
+    c.nav.search = .None
+    cursor_clear_navigation(mut c)
+    let .Some(sk) = search else {
+        st.cursors.insert(tid, move c)
+        release_ordered(mut st, tid, move scan)
+        return JET_ERR_KEY_NOT_MADE
+    }
+    let lo = lower_bound_key(scan.entries.view_of(), sk.bytes.view_of())
+    let hi = upper_bound_key(scan.entries.view_of(), sk.bytes.view_of())
+    let n = scan.entries.len()
+    let target_idx: Option<u64> = match pred {
+        1u32 => if hi > lo { .Some(lo) } else { .None }
+        2u32 => if lo > 0u64 { .Some(lo - 1u64) } else { .None }
+        4u32 => if hi > 0u64 { .Some(hi - 1u64) } else { .None }
+        8u32 => if lo < n { .Some(lo) } else { .None }
+        16u32 => if hi < n { .Some(hi) } else { .None }
+        _ => .None
+    }
+    let rc = if target_idx is .Some(ti) {
+        let ent = scan.entries[ti]
+        cursor_set_position(mut c, .Some(ent.id))
+        if pred == 1u32 && (flags & 32u32) != 0u32 {
+            c.nav.limit = .Some(RangeLimit {
+                key: clone_u8_vec(sk.bytes.view_of()),
+                upper: true,
+                inclusive: true,
+            })
+        }
+        if pred == 1u32 && (flags & 64u32) != 0u32 && (hi - lo) == 1u64 {
+            JET_WRN_UNIQUE_KEY
+        } else if !bytes_eq(ent.key.view_of(), sk.bytes.view_of()) {
+            JET_WRN_SEEK_NOT_EQUAL
+        } else {
+            JET_ERR_SUCCESS
+        }
+    } else {
+        cursor_set_position(mut c, .None)
+        c.nav.anchor = .Some(NavAnchor { key: move sk.bytes, bookmark: [] })
+        JET_ERR_RECORD_NOT_FOUND
+    }
+    st.cursors.insert(tid, move c)
+    release_ordered(mut st, tid, move scan)
+    rc
+}
+
+pub fn api_jet_set_index_range(mut st: EsentExtState, sid: u64, tid: u64, flags: u32) -> i32 {
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let (sec, pos_opt) = if st.cursors.get_view(tid) is .Some(c) {
+        (c.nav.secondary, c.pos)
+    } else {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    let has_idx = table_index_pos(taken.table, sec).is_some()
+    let entry_opt: Option<IndexEntry> = if pos_opt is .Some(pid) {
+        (table_entry(taken.table, pid, sec)).ok()
+    } else { .None }
+    put_table(mut st, move taken)
+    let .Some(c) = st.cursors.remove(tid) else { return JET_ERR_INVALID_TABLE_ID }
+    let had_prev = c.nav.limit.is_some()
+    c.nav.limit = .None
+    if (flags & 8u32) != 0u32 {
+        st.cursors.insert(tid, move c)
+        return if had_prev { JET_ERR_SUCCESS } else { JET_ERR_INVALID_OPERATION }
+    }
+    if (flags & bitnot_u32(7u32)) != 0u32 {
+        st.cursors.insert(tid, move c)
+        return JET_ERR_INVALID_GRBIT
+    }
+    if !has_idx {
+        st.cursors.insert(tid, move c)
+        return JET_ERR_NO_INDEX
+    }
+    let search = c.nav.search
+    c.nav.search = .None
+    let .Some(sk) = search else {
+        st.cursors.insert(tid, move c)
+        return JET_ERR_KEY_NOT_MADE
+    }
+    let lim = RangeLimit { key: move sk.bytes, upper: (flags & 2u32) != 0u32, inclusive: (flags & 1u32) != 0u32 }
+    let inside = if entry_opt is .Some(e) { limit_contains(lim, e) } else { false }
+    if (flags & 4u32) == 0u32 {
+        c.nav.limit = .Some(move lim)
+    }
+    st.cursors.insert(tid, move c)
+    if inside { JET_ERR_SUCCESS } else { JET_ERR_NO_CURRENT_RECORD }
+}
+
+pub fn api_jet_retrieve_key(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    cap: u32,
+    actual: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if !valid_out(out, cap, actual) { return JET_ERR_INVALID_PARAMETER }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let rc = if flags == 1u32 {
+        let sk_opt: Option<Vec<u8>> = if st.cursors.get_view(tid) is .Some(c) {
+            if c.nav.search is .Some(sk) { .Some(clone_u8_vec(sk.bytes.view_of())) } else { .None }
+        } else { .None }
+        if sk_opt is .Some(b) {
+            let _ = copy_key(b.view_of(), out, cap, actual)
+            JET_ERR_SUCCESS
+        } else {
+            JET_ERR_KEY_NOT_MADE
+        }
+    } else if st.cursors.get_view(tid) is .Some(c) {
+        if c.pos is .Some(pid) {
+            match table_entry(taken.table, pid, c.nav.secondary) {
+                .Ok(e) => if copy_key(e.key.view_of(), out, cap, actual) { JET_ERR_SUCCESS } else { JET_WRN_BUFFER_TRUNCATED }
+                .Err(e) => e
+            }
+        } else {
+            JET_ERR_NO_CURRENT_RECORD
+        }
+    } else {
+        JET_ERR_INVALID_TABLE_ID
+    }
+    put_table(mut st, move taken)
+    rc
+}
+
+pub fn api_jet_get_bookmark(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    cap: u32,
+    actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_out(out, cap, actual) { return JET_ERR_INVALID_PARAMETER }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let pos_opt: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.pos } else { .None }
+    let rc = if pos_opt is .Some(pid) {
+        match table_entry(taken.table, pid, .None) {
+            .Ok(e) => if copy_key(e.bookmark.view_of(), out, cap, actual) { JET_ERR_SUCCESS } else { JET_ERR_BUFFER_TOO_SMALL }
+            .Err(e) => e
+        }
+    } else {
+        JET_ERR_NO_CURRENT_RECORD
+    }
+    put_table(mut st, move taken)
+    rc
+}
+
+pub fn api_jet_get_secondary_index_bookmark(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    secondary: u64,
+    cap_secondary: u32,
+    cb_secondary: u64,
+    primary: u64,
+    cap_primary: u32,
+    cb_primary: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if !valid_out(secondary, cap_secondary, cb_secondary) || !valid_out(primary, cap_primary, cb_primary) {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let rc = if st.cursors.get_view(tid) is .Some(c) {
+        if c.nav.secondary.is_none() {
+            JET_ERR_NO_INDEX
+        } else if c.pos is .Some(pid) {
+            match table_entry(taken.table, pid, c.nav.secondary) {
+                .Ok(e) => {
+                    let kf = copy_key(e.key.view_of(), secondary, cap_secondary, cb_secondary)
+                    let bf = copy_key(e.bookmark.view_of(), primary, cap_primary, cb_primary)
+                    if kf && bf { JET_ERR_SUCCESS } else { JET_ERR_BUFFER_TOO_SMALL }
+                }
+                .Err(e) => e
+            }
+        } else {
+            JET_ERR_NO_CURRENT_RECORD
+        }
+    } else {
+        JET_ERR_INVALID_TABLE_ID
+    }
+    put_table(mut st, move taken)
+    rc
+}
+
+pub fn api_jet_goto_bookmark(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    data: u64,
+    len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let key = match read_key(data, len) { .Ok(k) => k, .Err(e) => return e }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let sec: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.nav.secondary } else { .None }
+    let found_id: Option<u32> = .None
+    let rks = taken.table.records.keys_view()
+    let rvs = taken.table.records.values_view()
+    for i in 0u64..rks.len() {
+        if table_bookmark(taken.table, rvs[i], rks[i]) is .Ok(bm) {
+            if bytes_eq(bm.view_of(), key.view_of()) {
+                found_id = .Some(rks[i])
+                break
+            }
+        }
+    }
+    let res: Result<u32, i32> = if found_id is .Some(fid) {
+        match table_entry(taken.table, fid, sec) {
+            .Ok(e) => .Ok(e.id)
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Err(JET_ERR_RECORD_DELETED)
+    }
+    put_table(mut st, move taken)
+    if st.cursors.remove(tid) is .Some(c) {
+        cursor_clear_navigation(mut c)
+        let rc = match res {
+            .Ok(eid) => {
+                cursor_set_position(mut c, .Some(eid))
+                JET_ERR_SUCCESS
+            }
+            .Err(e) => e
+        }
+        st.cursors.insert(tid, move c)
+        return rc
+    }
+    JET_ERR_INVALID_TABLE_ID
+}
+
+pub fn api_jet_goto_secondary_index_bookmark(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    secondary: u64,
+    cb_secondary: u32,
+    primary: u64,
+    cb_primary: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let key = match read_key(secondary, cb_secondary) { .Ok(k) => k, .Err(e) => return e }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let sec: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.nav.secondary } else { .None }
+    if sec.is_none() {
+        put_table(mut st, move taken)
+        return JET_ERR_NO_INDEX
+    }
+    let .Some(pos) = table_index_pos(taken.table, sec) else {
+        put_table(mut st, move taken)
+        return JET_ERR_NO_INDEX
+    }
+    let uniq = index_unique(taken.table.indexes[pos])
+    put_table(mut st, move taken)
+    let bookmark: Vec<u8> = if uniq && cb_primary == 0u32 {
+        []
+    } else {
+        match read_key(primary, cb_primary) { .Ok(b) => b, .Err(e) => return e }
+    }
+    let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
+    let found_id: Option<u32> = .None
+    for i in 0u64..scan.entries.len() {
+        let e = scan.entries[i]
+        if bytes_eq(e.key.view_of(), key.view_of())
+            && (bookmark.len() == 0u64 || bytes_eq(e.bookmark.view_of(), bookmark.view_of()))
+        {
+            found_id = .Some(e.id)
+            break
+        }
+    }
+    release_ordered(mut st, tid, move scan)
+    let .Some(c) = st.cursors.remove(tid) else { return JET_ERR_INVALID_TABLE_ID }
+    cursor_clear_navigation(mut c)
+    if found_id is .Some(fid) {
+        cursor_set_position(mut c, .Some(fid))
+        st.cursors.insert(tid, move c)
+        return JET_ERR_SUCCESS
+    }
+    if flags == 1u32 {
+        cursor_set_position(mut c, .None)
+        c.nav.anchor = .Some(NavAnchor { key: move key, bookmark: move bookmark })
+    }
+    st.cursors.insert(tid, move c)
+    JET_ERR_RECORD_DELETED
+}
+
+pub fn api_jet_get_record_position(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if cb < 16u32 || !valid_bytes(out, 16u64, true) { return JET_ERR_INVALID_PARAMETER }
+    let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
+    let pos_opt: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.pos } else { .None }
+    let rank_opt: Option<u64> = if pos_opt is .Some(pid) { find_entry_pos(scan.entries.view_of(), pid) } else { .None }
+    let total = scan.entries.len().to_u32()
+    release_ordered(mut st, tid, move scan)
+    let .Some(rank) = rank_opt else { return JET_ERR_NO_CURRENT_RECORD }
+    let _ = guest_wr_u32(out, 16u32)
+    let _ = guest_wr_u32(out + 4u64, rank.to_u32())
+    let _ = guest_wr_u32(out + 8u64, 1u32)
+    let _ = guest_wr_u32(out + 12u64, total)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_goto_position(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    recpos: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if !valid_bytes(recpos, 16u64, false) { return JET_ERR_INVALID_PARAMETER }
+    let cb = guest_rd_u32(recpos) ?? 0u32
+    let lt = guest_rd_u32(recpos + 4u64) ?? 0u32
+    let total = guest_rd_u32(recpos + 12u64) ?? 0u32
+    if cb != 16u32 || lt > total { return JET_ERR_INVALID_PARAMETER }
+    let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
+    let n = scan.entries.len()
+    let target_id: Option<u32> = if n == 0u64 {
+        .None
+    } else {
+        let rank = min_u64((lt.to_u64() * n) / max_u64(total.to_u64(), 1u64), n - 1u64)
+        .Some(scan.entries[rank].id)
+    }
+    release_ordered(mut st, tid, move scan)
+    let .Some(c) = st.cursors.remove(tid) else { return JET_ERR_INVALID_TABLE_ID }
+    cursor_clear_navigation(mut c)
+    let .Some(eid) = target_id else {
+        st.cursors.insert(tid, move c)
+        return JET_ERR_RECORD_NOT_FOUND
+    }
+    cursor_set_position(mut c, .Some(eid))
+    st.cursors.insert(tid, move c)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_set_table_sequential(mut st: EsentExtState, sid: u64, tid: u64, flags: u32) -> i32 {
+    if flags > 2u32 { return JET_ERR_INVALID_GRBIT }
+    let scan = match acquire_ordered(mut st, sid, tid, true) { .Ok(s) => s, .Err(e) => return e }
+    release_ordered(mut st, tid, move scan)
+    if st.cursors.remove(tid) is .Some(c) {
+        c.nav.sequential = true
+        st.cursors.insert(tid, move c)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_reset_table_sequential(mut st: EsentExtState, sid: u64, tid: u64, flags: u32) -> i32 {
+    if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if check_cursor_meta(st, sid, tid) is .Err(e) { return e }
+    if st.cursors.remove(tid) is .Some(c) {
+        c.nav.sequential = false
+        c.nav.invalidate()
+        st.cursors.insert(tid, move c)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_preread_keys(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    keys_va: u64,
+    sizes_va: u64,
+    count: i32,
+    actual: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if flags != 1u32 && flags != 2u32 { return JET_ERR_INVALID_GRBIT }
+    if count <= 0i32 { return JET_ERR_INVALID_PARAMETER }
+    let n = count.cast_unsigned().to_u64()
+    if !valid_array(keys_va, 8u64, n, false)
+        || !valid_array(sizes_va, 4u64, n, false)
+        || (actual != 0u64 && !valid_array(actual, 4u64, 1u64, true))
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
+    let sec: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.nav.secondary } else { .None }
+    let max_k = table_index_max_key(taken.table, sec)
+    put_table(mut st, move taken)
+    let prev: Option<Vec<u8>> = .None
+    for i in 0u64..n {
+        let len = guest_rd_u32(sizes_va + (i * 4u64)) ?? 0u32
+        if len == 0u32 || len > max_k { return JET_ERR_INVALID_BUFFER_SIZE }
+        let kptr = guest_rd_u64(keys_va + (i * 8u64)) ?? 0u64
+        let .Ok(key) = read_key(kptr, len) else { return JET_ERR_INVALID_PARAMETER }
+        if prev is .Some(p) {
+            let bad = if flags == 1u32 {
+                bytes_gt(p.view_of(), key.view_of())
+            } else {
+                bytes_lt(p.view_of(), key.view_of())
+            }
+            if bad { return JET_ERR_INVALID_PARAMETER }
+        }
+        prev = .Some(move key)
+    }
+    let scan = match acquire_ordered(mut st, sid, tid, true) { .Ok(s) => s, .Err(e) => return e }
+    release_ordered(mut st, tid, move scan)
+    if actual != 0u64 {
+        let _ = guest_wr_u32(actual, count.cast_unsigned())
+    }
+    JET_ERR_SUCCESS
+}

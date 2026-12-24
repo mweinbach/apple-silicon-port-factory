@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export inventory: Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// (Wine project authors, LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. The in-memory implementations below follow Microsoft's ESE API
+// reference and Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w (MIT).
+// Ported from crates/win32-rt/src/misc/esent.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned ESE engine state (`EsentExtState`), copy-on-write catalog pool,
+/// in-memory schema/row/index/cursor/transaction/snapshot/tracing/backup
+/// structs, explicit clone helpers, and uniform lifecycle entry points
+/// (`new()`, `EsentExtState.new()`, `EsentExtState.destroy()`,
+/// `EsentExtState.destroy_with_host()`).
+namespace win32_esent_ext
+
+// ---------------------------------------------------------------------------
+// Core in-memory ESE model structs
+// ---------------------------------------------------------------------------
+
+pub struct JetColumn {
+    pub name: str
+    pub def: JetColumnDef
+    pub default_val: Option<Vec<u8>>
+}
+
+pub struct ValueList {
+    pub items: Vec<Vec<u8>>
+}
+
+pub struct JetRow {
+    pub cols: Map<u32, ValueList>
+}
+
+pub fn JetRow.new() -> JetRow {
+    JetRow { cols: Map.new() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct IndexPart {
+    pub id: u32
+    pub descending: bool
+}
+
+pub struct JetIndex {
+    pub id: u32
+    pub name: str
+    pub parts: Vec<IndexPart>
+    pub flags: u32
+    pub density: u32
+    pub max: u16
+    pub max_segment: u16
+    pub locale: u32
+    pub stats_pages: u32
+}
+
+pub struct IndexEntry {
+    pub key: Vec<u8>
+    pub bookmark: Vec<u8>
+    pub id: u32
+}
+
+pub struct JetTable {
+    pub name: str
+    pub next_col_id: u32
+    pub columns: Vec<JetColumn>
+    pub identity: u64
+    pub records: Map<u32, JetRow>
+    pub next_row_id: u32
+    pub next_index: u32
+    pub indexes: Vec<JetIndex>
+    pub stats_pages: u32
+    pub revision: u64
+}
+
+pub fn JetTable.new(name: str, identity: u64) -> JetTable {
+    JetTable {
+        name: name.clone(),
+        next_col_id: 1u32,
+        columns: [],
+        identity,
+        records: Map.new(),
+        next_row_id: 1u32,
+        next_index: 1u32,
+        indexes: [],
+        stats_pages: 0u32,
+        revision: 0u64,
+    }
+}
+
+pub fn JetTable.changed(mut t: JetTable) {
+    t.revision = std.u64.wrapping_add(t.revision, 1u64)
+}
+
+pub fn JetTable.column_idx(t: JetTable, id: u32) -> Result<u64, i32> {
+    for i in 0u64..t.columns.len() {
+        if t.columns[i].def.columnid == id { return .Ok(i) }
+    }
+    .Err(JET_ERR_COLUMN_NOT_FOUND)
+}
+
+pub fn JetTable.column_by_name(t: JetTable, name: str) -> Result<u64, i32> {
+    for i in 0u64..t.columns.len() {
+        if ascii_eq_ignore_case(t.columns[i].name, name) { return .Ok(i) }
+    }
+    .Err(JET_ERR_COLUMN_NOT_FOUND)
+}
+
+pub fn JetTable.indexed(t: JetTable, col_id: u32) -> bool {
+    for i in 0u64..t.indexes.len() {
+        let idx_len = t.indexes[i].parts.len()
+        for j in 0u64..idx_len {
+            if t.indexes[i].parts[j].id == col_id { return true }
+        }
+    }
+    false
+}
+
+/// Logical page-count quota for a `JetDatabase` (O(1) equivalent to Rust's
+/// cumulative `ends: Arc<Vec<u64>>` where `ends[i] = (i + 1) * page_size`).
+@derive(Copy, Default, Eq, Show)
+pub struct Space {
+    pub page_size: u32 = 4096u32
+    pub max: u32 = 0u32
+    pub reserved_count: u32 = 0u32
+}
+
+pub struct JetDatabase {
+    pub path: str
+    pub attached: bool
+    pub read_only: bool
+    pub space: Space
+    pub tables: Map<str, JetTable>
+}
+
+pub struct CatalogSlot {
+    pub rc: u32
+    pub dbs: Map<str, JetDatabase>
+}
+
+// ---------------------------------------------------------------------------
+// Navigation, cursor, transaction, session, instance structs
+// ---------------------------------------------------------------------------
+
+pub struct SearchKey {
+    pub bytes: Vec<u8>
+    pub made: u64
+}
+
+pub struct RangeLimit {
+    pub key: Vec<u8>
+    pub upper: bool
+    pub inclusive: bool
+}
+
+pub struct NavCache {
+    pub rev: u64
+    pub entries: Vec<IndexEntry>
+}
+
+pub struct NavAnchor {
+    pub key: Vec<u8>
+    pub bookmark: Vec<u8>
+}
+
+pub struct Navigation {
+    pub secondary: Option<u32>
+    pub search: Option<SearchKey>
+    pub limit: Option<RangeLimit>
+    pub anchor: Option<NavAnchor>
+    pub after_last: bool
+    pub sequential: bool
+    pub cache: Option<NavCache>
+}
+
+pub fn Navigation.empty() -> Navigation {
+    Navigation {
+        secondary: .None,
+        search: .None,
+        limit: .None,
+        anchor: .None,
+        after_last: false,
+        sequential: false,
+        cache: .None,
+    }
+}
+
+pub fn Navigation.select(mut n: Navigation, secondary: Option<u32>) {
+    let seq = n.sequential
+    n.secondary = secondary
+    n.search = .None
+    n.limit = .None
+    n.anchor = .None
+    n.after_last = false
+    n.sequential = seq
+    n.cache = .None
+}
+
+pub fn Navigation.invalidate(mut n: Navigation) {
+    n.cache = .None
+}
+
+pub struct PendingUpdate {
+    pub prep: u32
+    pub row: JetRow
+}
+
+pub struct JetCursor {
+    pub sesid: u64
+    pub dbid: u32
+    pub read_only: bool
+    pub opened_at: u32
+    pub identity: u64
+    pub pos: Option<u32>
+    pub pending_update: Option<PendingUpdate>
+    pub nav: Navigation
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LockKey {
+    pub identity: u64
+    pub row_id: u32
+}
+
+pub struct Transaction {
+    pub cat_id: u64
+    pub base_revision: u64
+    pub id: u32
+    pub read_only: bool
+    pub dirty: bool
+    pub locks: Map<LockKey, u32>
+}
+
+pub struct JetSession {
+    pub instance_id: u64
+    pub transactions: Vec<Transaction>
+    pub temporary: Map<u64, JetTable>
+    pub db_options: Map<u32, u32>
+    pub open_dbs: Map<u32, str>
+    pub context: u64
+}
+
+pub fn JetSession.depth(s: JetSession) -> u32 {
+    s.transactions.len().to_u32()
+}
+
+pub fn JetSession.read_only(s: JetSession) -> bool {
+    if s.transactions.len() == 0u64 { return false }
+    s.transactions[0u64].read_only
+}
+
+// ---------------------------------------------------------------------------
+// Backup, reseed, callback, snapshot, tracing, stats, crash-dump structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct OpenBackupFile {
+    pub file_idx: u64
+    pub offset: u64
+}
+
+pub struct SnapshotFile {
+    pub path: str
+    pub page_size: u32
+    pub data: Vec<u8>
+}
+
+pub struct ExternalBackup {
+    pub base_name: [u8; 3]
+    pub db_files: Vec<SnapshotFile>
+    pub open_files: Map<u64, OpenBackupFile>
+    pub surrogate: bool
+    pub surrogate_gen_first: u32
+    pub surrogate_gen_last: u32
+}
+
+pub struct ReseedSession {
+    pub win_path: str
+    pub page_size: u64
+    pub data: Vec<u8>
+    pub gen_first_diverged: u32
+}
+
+pub struct JetInstance {
+    pub name: str
+    pub display_name: str
+    pub initialized: bool
+    pub params_num: Map<u32, u64>
+    pub params_str: Map<u32, str>
+    pub revision: u64
+    pub cat_id: u64
+    pub signature: [u8; 28]
+    pub log_gen_low: u32
+    pub log_gen_high: u32
+    pub backup_active: bool
+    pub backup_abort: bool
+    pub ext_backup: Option<ExternalBackup>
+    pub defrag_active: Set<str>
+    pub scan_active: Set<str>
+    pub reseed_sessions: Map<str, ReseedSession>
+    pub frozen_by_snapshot: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallbackReg {
+    pub table: u64
+    pub flags: u32
+    pub callback: u64
+    pub context: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalKey {
+    pub kind: u32
+    pub id: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalVal {
+    pub callback: u64
+    pub value: u64
+}
+
+pub struct CallbacksState {
+    pub next: u64
+    pub entries: Map<u64, CallbackReg>
+    pub active: Set<u64>
+    pub locals: Map<LocalKey, LocalVal>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotPhase {
+    Prepared
+    Frozen
+    Thawed
+}
+
+pub struct InstanceInfoItem {
+    pub id: u64
+    pub name: str
+    pub paths: Vec<str>
+}
+
+pub struct ActiveSnapshot {
+    pub id: u64
+    pub grbit: u32
+    pub phase: SnapshotPhase
+    pub selected: Vec<u64>
+    pub frozen_ids: Vec<u64>
+    pub frozen_info: Vec<InstanceInfoItem>
+}
+
+pub struct SnapshotState {
+    pub next_id: u64
+    pub active: Option<ActiveSnapshot>
+}
+
+pub struct TracingState {
+    pub global_enabled: bool
+    pub tag_enabled: [bool; 60]
+    pub tag_data: [u64; 60]
+    pub emit_callback: u64
+    pub threadid_filter: u32
+    pub dbid_filter: u32
+    pub prefix: Option<Vec<u8>>
+    pub in_emit: Set<u32>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ThreadCounters {
+    pub referenced: u32 = 0u32
+    pub read: u32 = 0u32
+    pub preread: u32 = 0u32
+    pub dirtied: u32 = 0u32
+    pub redirtied: u32 = 0u32
+    pub log_records: u32 = 0u32
+    pub log_bytes: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct CrashDumpState {
+    pub last_raw_grbit: u32 = 0u32
+    pub last_effective_grbit: u32 = 0u32
+    pub registered_va: u64 = 0u64
+    pub registered_len: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Top-level owned runtime state (`EsentExtState`)
+// ---------------------------------------------------------------------------
+
+/// Caller-owned, global-free runtime state for `win32_esent_ext`.
+pub struct EsentExtState {
+    /// Owned 16-byte-aligned guest heap used for `JetGetInstanceInfo*`,
+    /// `JetOSSnapshotFreeze*`, `JetFreeBuffer`, WER crash-dump blocks, and
+    /// transient callback parameter staging (`JET_SNPROG`, trace buffers, etc.).
+    pub heap: win32_rt_base.GuestHeap
+    priv owned_buffers: Set<u64>
+    priv catalog_pool: Map<u64, CatalogSlot>
+    priv next_cat_id: u64
+    priv table_autoinc: Map<u64, u64>
+    priv callbacks: CallbacksState
+    priv snapshots: SnapshotState
+    priv tracing: TracingState
+    priv thread_stats: Map<u32, ThreadCounters>
+    priv crash_dump: CrashDumpState
+    priv next_instance: u64
+    priv next_sesid: u64
+    priv next_dbid: u32
+    priv next_tx: u32
+    priv next_tableid: u64
+    priv next_file_handle: u64
+    priv next_sig_seed: u32
+    priv next_stage_seq: u64
+    priv default_instance: Option<u64>
+    priv global_params_num: Map<u32, u64>
+    priv global_params_str: Map<u32, str>
+    priv instances: Map<u64, JetInstance>
+    priv sessions: Map<u64, JetSession>
+    priv cursors: Map<u64, JetCursor>
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `EsentExtState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn EsentExtState.new() -> EsentExtState needs { port_guest_mem.GuestMemSys } fails { EsentExtError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    EsentExtState {
+        heap: move heap,
+        owned_buffers: Set.new(),
+        catalog_pool: Map.new(),
+        next_cat_id: 1u64,
+        table_autoinc: Map.new(),
+        callbacks: CallbacksState {
+            next: 0u64,
+            entries: Map.new(),
+            active: Set.new(),
+            locals: Map.new(),
+        },
+        snapshots: SnapshotState {
+            next_id: INIT_SNAPSHOT_ID,
+            active: .None,
+        },
+        tracing: TracingState {
+            global_enabled: false,
+            tag_enabled: [false; 60],
+            tag_data: [0u64; 60],
+            emit_callback: 0u64,
+            threadid_filter: 0u32,
+            dbid_filter: 0x7FFF_FFFFu32,
+            prefix: .None,
+            in_emit: Set.new(),
+        },
+        thread_stats: Map.new(),
+        crash_dump: CrashDumpState.default(),
+        next_instance: INIT_INSTANCE_ID,
+        next_sesid: INIT_SESID,
+        next_dbid: 1u32,
+        next_tx: 1u32,
+        next_tableid: INIT_TABLEID,
+        next_file_handle: INIT_FILE_HANDLE,
+        next_sig_seed: 1u32,
+        next_stage_seq: 1u64,
+        default_instance: .None,
+        global_params_num: Map.new(),
+        global_params_str: Map.new(),
+        instances: Map.new(),
+        sessions: Map.new(),
+        cursors: Map.new(),
+        destroyed: false,
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> EsentExtState needs { port_guest_mem.GuestMemSys } fails { EsentExtError } {
+    EsentExtState.new()?
+}
+
+/// Return `true` after `destroy()` / `destroy_with_host()` has run.
+pub fn EsentExtState.is_destroyed(st: EsentExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of live catalog-pool entries (useful for leak checks).
+pub fn EsentExtState.catalog_pool_len(st: EsentExtState) -> u64 {
+    st.catalog_pool.len()
+}
+
+/// Return the number of tracked unfreed `JetFreeBuffer` allocations.
+pub fn EsentExtState.owned_buffer_count(st: EsentExtState) -> u64 {
+    st.owned_buffers.len()
+}
+
+/// Clear all state and unmap the owned `GuestHeap` using `EsentExtHost.Unavailable`.
+/// Idempotent.
+pub fn EsentExtState.destroy(mut st: EsentExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { EsentExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Unregister any active WER crash-dump block through `EsentExtHost`, clear
+/// all engine tables, and unmap the owned `GuestHeap`. Idempotent.
+pub fn EsentExtState.destroy_with_host(
+    mut st: EsentExtState,
+) needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+    if st.crash_dump.registered_va != 0u64 {
+        let _ = EsentExtHost.wer_unregister_memory_block(st.crash_dump.registered_va)
+        st.crash_dump.registered_va = 0u64
+        st.crash_dump.registered_len = 0u32
+    }
+    st.owned_buffers.clear()
+    st.cursors.clear()
+    st.sessions.clear()
+    st.instances.clear()
+    st.catalog_pool.clear()
+    st.table_autoinc.clear()
+    st.callbacks.entries.clear()
+    st.callbacks.active.clear()
+    st.callbacks.locals.clear()
+    st.snapshots.active = .None
+    st.tracing.in_emit.clear()
+    st.tracing.prefix = .None
+    st.tracing.emit_callback = 0u64
+    st.thread_stats.clear()
+    st.global_params_num.clear()
+    st.global_params_str.clear()
+    st.default_instance = .None
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Explicit deep-clone helpers
+// ---------------------------------------------------------------------------
+
+pub fn clone_value_list(v: ValueList) -> ValueList {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(v.items.len())
+    for i in 0u64..v.items.len() {
+        out.push(clone_u8_vec(v.items[i].view_of()))
+    }
+    ValueList { items: move out }
+}
+
+pub fn clone_row(r: JetRow) -> JetRow {
+    let out: Map<u32, ValueList> = Map.new()
+    let ks = r.cols.keys_view()
+    let vs = r.cols.values_view()
+    for i in 0u64..ks.len() {
+        out.insert(ks[i], clone_value_list(vs[i]))
+    }
+    JetRow { cols: move out }
+}
+
+pub fn clone_index(idx: JetIndex) -> JetIndex {
+    let parts: Vec<IndexPart> = Vec.with_capacity(idx.parts.len())
+    for i in 0u64..idx.parts.len() {
+        parts.push(idx.parts[i])
+    }
+    JetIndex {
+        id: idx.id,
+        name: idx.name.clone(),
+        parts: move parts,
+        flags: idx.flags,
+        density: idx.density,
+        max: idx.max,
+        max_segment: idx.max_segment,
+        locale: idx.locale,
+        stats_pages: idx.stats_pages,
+    }
+}
+
+pub fn clone_index_entry(e: IndexEntry) -> IndexEntry {
+    IndexEntry {
+        key: clone_u8_vec(e.key.view_of()),
+        bookmark: clone_u8_vec(e.bookmark.view_of()),
+        id: e.id,
+    }
+}
+
+pub fn clone_column(c: JetColumn) -> JetColumn {
+    let dv: Option<Vec<u8>> = if c.default_val is .Some(b) { .Some(clone_u8_vec(b.view_of())) } else { .None }
+    JetColumn { name: c.name.clone(), def: c.def, default_val: move dv }
+}
+
+pub fn clone_table(t: JetTable) -> JetTable {
+    let cols: Vec<JetColumn> = Vec.with_capacity(t.columns.len())
+    for i in 0u64..t.columns.len() {
+        cols.push(clone_column(t.columns[i]))
+    }
+    let recs: Map<u32, JetRow> = Map.new()
+    let rks = t.records.keys_view()
+    let rvs = t.records.values_view()
+    for i in 0u64..rks.len() {
+        recs.insert(rks[i], clone_row(rvs[i]))
+    }
+    let idxs: Vec<JetIndex> = Vec.with_capacity(t.indexes.len())
+    for i in 0u64..t.indexes.len() {
+        idxs.push(clone_index(t.indexes[i]))
+    }
+    JetTable {
+        name: t.name.clone(),
+        next_col_id: t.next_col_id,
+        columns: move cols,
+        identity: t.identity,
+        records: move recs,
+        next_row_id: t.next_row_id,
+        next_index: t.next_index,
+        indexes: move idxs,
+        stats_pages: t.stats_pages,
+        revision: t.revision,
+    }
+}
+
+pub fn clone_database(db: JetDatabase) -> JetDatabase {
+    let tables: Map<str, JetTable> = Map.new()
+    let ks = db.tables.keys_view()
+    let vs = db.tables.values_view()
+    for i in 0u64..ks.len() {
+        tables.insert(ks[i].clone(), clone_table(vs[i]))
+    }
+    JetDatabase {
+        path: db.path.clone(),
+        attached: db.attached,
+        read_only: db.read_only,
+        space: db.space,
+        tables: move tables,
+    }
+}
+
+pub fn clone_catalog_map(m: Map<str, JetDatabase>) -> Map<str, JetDatabase> {
+    let out: Map<str, JetDatabase> = Map.new()
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    for i in 0u64..ks.len() {
+        out.insert(ks[i].clone(), clone_database(vs[i]))
+    }
+    move out
+}
+
+pub fn clone_instance_info_list(src: [InstanceInfoItem]) -> Vec<InstanceInfoItem> {
+    let out: Vec<InstanceInfoItem> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let ps: Vec<str> = Vec.with_capacity(src[i].paths.len())
+        for j in 0u64..src[i].paths.len() {
+            ps.push(src[i].paths[j].clone())
+        }
+        out.push(InstanceInfoItem { id: src[i].id, name: src[i].name.clone(), paths: move ps })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Copy-on-write catalog pool & transient guest-heap staging
+// ---------------------------------------------------------------------------
+
+pub fn cat_alloc_empty(mut st: EsentExtState) -> u64 {
+    let id = st.next_cat_id
+    st.next_cat_id = next_nonzero_u64(id)
+    st.catalog_pool.insert(id, CatalogSlot { rc: 1u32, dbs: Map.new() })
+    id
+}
+
+pub fn cat_retain(mut st: EsentExtState, cat_id: u64) {
+    let .Some(slot) = st.catalog_pool.remove(cat_id) else { return }
+    slot.rc = sat_add_u32(slot.rc, 1u32)
+    st.catalog_pool.insert(cat_id, move slot)
+}
+
+pub fn cat_release(mut st: EsentExtState, cat_id: u64) {
+    let .Some(slot) = st.catalog_pool.remove(cat_id) else { return }
+    if slot.rc > 1u32 {
+        slot.rc -= 1u32
+        st.catalog_pool.insert(cat_id, move slot)
+    }
+}
+
+pub fn cat_make_unique(mut st: EsentExtState, cat_id: u64) -> u64 {
+    let is_shared = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        slot.rc > 1u32
+    } else {
+        false
+    }
+    if !is_shared { return cat_id }
+    let cloned = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        clone_catalog_map(slot.dbs)
+    } else {
+        Map.new()
+    }
+    cat_release(mut st, cat_id)
+    let new_id = st.next_cat_id
+    st.next_cat_id = next_nonzero_u64(new_id)
+    st.catalog_pool.insert(new_id, CatalogSlot { rc: 1u32, dbs: move cloned })
+    new_id
+}
+
+pub fn ensure_inst_cat_unique(mut st: EsentExtState, inst_id: u64) -> Option<u64> {
+    let .Some(inst) = st.instances.remove(inst_id) else { return .None }
+    let old_id = inst.cat_id
+    let new_id = cat_make_unique(mut st, old_id)
+    inst.cat_id = new_id
+    st.instances.insert(inst_id, move inst)
+    .Some(new_id)
+}
+
+pub fn stage_temp_bytes(
+    mut st: EsentExtState,
+    data: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let len = if data.len() == 0u64 { 1u64 } else { data.len() }
+    let .Ok(va) = (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, len)) else {
+        return .None
+    }
+    if data.len() > 0u64 {
+        let _ = guest_write_bytes(va, data)
+    }
+    .Some(va)
+}
+
+pub fn free_temp_va(mut st: EsentExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try st.heap.free(va)).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instance allocation, lookup, parameter access, and handle take/put
+// ---------------------------------------------------------------------------
+
+pub fn alloc_instance(
+    mut st: EsentExtState,
+    name: str,
+    display_name: str,
+) -> u64 needs { EsentExtHost } {
+    let id = st.next_instance
+    st.next_instance = next_nonzero_u64(id)
+    let seed = st.next_sig_seed
+    st.next_sig_seed = next_nonzero_u32(seed)
+    let cat_id = cat_alloc_empty(mut st)
+    let sig = make_instance_signature(seed)
+    st.instances.insert(id, JetInstance {
+        name: name.clone(),
+        display_name: display_name.clone(),
+        initialized: false,
+        params_num: Map.new(),
+        params_str: Map.new(),
+        revision: 0u64,
+        cat_id,
+        signature: sig,
+        log_gen_low: 1u32,
+        log_gen_high: 1u32,
+        backup_active: false,
+        backup_abort: false,
+        ext_backup: .None,
+        defrag_active: Set.new(),
+        scan_active: Set.new(),
+        reseed_sessions: Map.new(),
+        frozen_by_snapshot: .None,
+    })
+    if st.default_instance.is_none() {
+        st.default_instance = .Some(id)
+    }
+    id
+}
+
+pub fn resolve_instance(st: EsentExtState, inst: u64) -> Option<u64> {
+    if inst == 0u64 || inst == JET_INSTANCE_NIL {
+        st.default_instance
+    } else if st.instances.contains(inst) {
+        .Some(inst)
+    } else {
+        .None
+    }
+}
+
+pub fn get_param_num(st: EsentExtState, inst_id: u64, param_id: u32) -> Option<u64> {
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.params_num.lookup(param_id) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    st.global_params_num.lookup(param_id)
+}
+
+pub fn get_param_str(st: EsentExtState, inst_id: u64, param_id: u32) -> Option<str> {
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.params_str.lookup(param_id) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    st.global_params_str.lookup(param_id)
+}
+
+pub fn check_cursor_meta(st: EsentExtState, sid: u64, tid: u64) -> Result<(u32, u64, bool), i32> {
+    if !st.sessions.contains(sid) { return .Err(JET_ERR_INVALID_SESID) }
+    let .Some(c) = st.cursors.get_view(tid) else { return .Err(JET_ERR_INVALID_TABLE_ID) }
+    if c.sesid != sid { return .Err(JET_ERR_SESID_TABLE_ID_MISMATCH) }
+    .Ok((c.dbid, c.identity, c.read_only))
+}
+
+pub fn session_db_key(st: EsentExtState, sid: u64, dbid: u32) -> Result<str, i32> {
+    let .Some(s) = st.sessions.get_view(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+    let .Some(k) = s.open_dbs.lookup(dbid) else { return .Err(JET_ERR_INVALID_DATABASE_ID) }
+    .Ok(k)
+}
+
+pub fn session_db_opt(st: EsentExtState, sid: u64, dbid: u32) -> u32 {
+    if st.sessions.get_view(sid) is .Some(s) {
+        s.db_options.lookup(dbid) ?? 0u32
+    } else {
+        0u32
+    }
+}
+
+pub enum TableLoc {
+    Temp { sid: u64, identity: u64 }
+    Db { cat_id: u64, db_key: str, table_key: str }
+}
+
+pub struct TakenTable {
+    pub table: JetTable
+    pub loc: TableLoc
+}
+
+pub fn take_db_from_cat(mut st: EsentExtState, cat_id: u64, db_key: str) -> Option<JetDatabase> {
+    let .Some(slot) = st.catalog_pool.remove(cat_id) else { return .None }
+    let res = slot.dbs.remove(db_key)
+    st.catalog_pool.insert(cat_id, move slot)
+    move res
+}
+
+pub fn put_db_into_cat(mut st: EsentExtState, cat_id: u64, db_key: str, move db: JetDatabase) {
+    let .Some(slot) = st.catalog_pool.remove(cat_id) else { return }
+    slot.dbs.insert(db_key.clone(), move db)
+    st.catalog_pool.insert(cat_id, move slot)
+}
+
+pub fn cat_contains_db(st: EsentExtState, cat_id: u64, db_key: str) -> bool {
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        slot.dbs.contains(db_key)
+    } else {
+        false
+    }
+}
+
+pub fn find_table_key_by_identity(db: JetDatabase, identity: u64) -> Option<str> {
+    let ks = db.tables.keys_view()
+    let vs = db.tables.values_view()
+    for i in 0u64..ks.len() {
+        if vs[i].identity == identity { return .Some(ks[i].clone()) }
+    }
+    .None
+}
+
+/// Remove the target `JetTable` from `st` for read-only inspection (leaving all
+/// parent maps intact). Caller MUST pass the returned `TakenTable` to `put_table`.
+pub fn take_table_ro(mut st: EsentExtState, sid: u64, tid: u64) -> Result<TakenTable, i32> {
+    let .Ok((dbid, identity, _ro)) = check_cursor_meta(st, sid, tid) else {
+        return .Err(check_cursor_meta(st, sid, tid).err() ?? JET_ERR_INVALID_TABLE_ID)
+    }
+    if dbid == 0u32 {
+        let .Some(s) = st.sessions.remove(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+        let tbl_opt = s.temporary.remove(identity)
+        st.sessions.insert(sid, move s)
+        let .Some(table) = tbl_opt else { return .Err(JET_ERR_INVALID_TABLE_ID) }
+        return .Ok(TakenTable { table: move table, loc: .Temp { sid, identity } })
+    }
+    let db_key = match session_db_key(st, sid, dbid) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let .Some(db) = take_db_from_cat(mut st, cat_id, db_key) else {
+        return .Err(JET_ERR_INVALID_DATABASE_ID)
+    }
+    let tk_opt = find_table_key_by_identity(db, identity)
+    let tbl_opt: Option<JetTable> = if tk_opt is .Some(tk) { db.tables.remove(tk) } else { .None }
+    put_db_into_cat(mut st, cat_id, db_key, move db)
+    if tk_opt is .Some(table_key) {
+        if tbl_opt is .Some(table) {
+            return .Ok(TakenTable { table: move table, loc: .Db { cat_id, db_key, table_key } })
+        }
+    }
+    .Err(JET_ERR_INVALID_TABLE_ID)
+}
+
+/// Remove the target `JetTable` from `st` after enforcing cursor/db/tx writability
+/// and CoW-detaching the catalog if shared. Caller MUST call `put_table`.
+pub fn take_table_mut(mut st: EsentExtState, sid: u64, tid: u64) -> Result<TakenTable, i32> {
+    let meta = check_cursor_meta(st, sid, tid)
+    let .Ok((dbid, identity, ro)) = meta else {
+        return .Err(meta.err() ?? JET_ERR_INVALID_TABLE_ID)
+    }
+    if ro { return .Err(JET_ERR_PERMISSION_DENIED) }
+    if dbid == 0u32 {
+        let .Some(s) = st.sessions.remove(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+        let tbl_opt = s.temporary.remove(identity)
+        st.sessions.insert(sid, move s)
+        let .Some(table) = tbl_opt else { return .Err(JET_ERR_INVALID_TABLE_ID) }
+        return .Ok(TakenTable { table: move table, loc: .Temp { sid, identity } })
+    }
+    let db_key = match session_db_key(st, sid, dbid) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    if (session_db_opt(st, sid, dbid) & 1u32) != 0u32 {
+        return .Err(JET_ERR_PERMISSION_DENIED)
+    }
+    let cat_id = match ensure_writable_cat(mut st, sid) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let .Some(db) = take_db_from_cat(mut st, cat_id, db_key) else {
+        return .Err(JET_ERR_INVALID_DATABASE_ID)
+    }
+    let tk_opt = find_table_key_by_identity(db, identity)
+    let tbl_opt: Option<JetTable> = if tk_opt is .Some(tk) { db.tables.remove(tk) } else { .None }
+    put_db_into_cat(mut st, cat_id, db_key, move db)
+    if tk_opt is .Some(table_key) {
+        if tbl_opt is .Some(table) {
+            return .Ok(TakenTable { table: move table, loc: .Db { cat_id, db_key, table_key } })
+        }
+    }
+    .Err(JET_ERR_INVALID_TABLE_ID)
+}
+
+/// Restore a `TakenTable` previously removed by `take_table_ro` / `take_table_mut`.
+pub fn put_table(mut st: EsentExtState, move taken: TakenTable) {
+    match taken.loc {
+        .Temp { sid, identity } => {
+            if st.sessions.remove(sid) is .Some(s) {
+                s.temporary.insert(identity, move taken.table)
+                st.sessions.insert(sid, move s)
+            }
+        }
+        .Db { cat_id, db_key, table_key } => {
+            if take_db_from_cat(mut st, cat_id, db_key) is .Some(db) {
+                db.tables.insert(table_key, move taken.table)
+                put_db_into_cat(mut st, cat_id, db_key, move db)
+            }
+        }
+    }
+}

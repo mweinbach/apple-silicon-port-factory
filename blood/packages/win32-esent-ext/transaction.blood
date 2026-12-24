@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/esent/transaction.rs (clean-room
+// implementation following Microsoft's ESE transaction contract, MIT).
+
+/// Private copy-on-write transaction views (backed by `EsentExtState.catalog_pool`),
+/// savepoints, conflict/lock checking, `JetGetSessionInfo`, `JetGetLock`,
+/// `JetPrepareUpdate`, and `JetEscrowUpdate`.
+namespace win32_esent_ext
+
+priv const TX_MAX_DEPTH: u32 = 7u32
+
+pub fn active_cat_id(st: EsentExtState, sid: u64) -> Result<u64, i32> {
+    let .Some(s) = st.sessions.get_view(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+    if s.transactions.len() > 0u64 {
+        return .Ok(s.transactions[s.transactions.len() - 1u64].cat_id)
+    }
+    let .Some(inst) = st.instances.get_view(s.instance_id) else {
+        return .Err(JET_ERR_INVALID_INSTANCE)
+    }
+    .Ok(inst.cat_id)
+}
+
+pub fn check_write_conflict(st: EsentExtState, sid: u64) -> Result<(), i32> {
+    let .Some(s) = st.sessions.get_view(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+    let inst_id = s.instance_id
+    let base_rev_opt: Option<u64> = if s.transactions.len() > 0u64 {
+        .Some(s.transactions[0u64].base_revision)
+    } else {
+        .None
+    }
+    let .Some(inst) = st.instances.get_view(inst_id) else { return .Err(JET_ERR_INVALID_INSTANCE) }
+    if base_rev_opt is .Some(br) {
+        if br != inst.revision { return .Err(JET_ERR_WRITE_CONFLICT) }
+    }
+    let sks = st.sessions.keys_view()
+    let svs = st.sessions.values_view()
+    for i in 0u64..sks.len() {
+        if sks[i] != sid && svs[i].instance_id == inst_id {
+            for ti in 0u64..svs[i].transactions.len() {
+                if svs[i].transactions[ti].dirty {
+                    return .Err(JET_ERR_WRITE_CONFLICT)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_writable(st: EsentExtState, sid: u64) -> Result<(), i32> {
+    let .Some(s) = st.sessions.get_view(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+    if s.read_only() { return .Err(JET_ERR_TRANS_READ_ONLY) }
+    let inst_id = s.instance_id
+    let .Some(inst) = st.instances.get_view(inst_id) else { return .Err(JET_ERR_INVALID_INSTANCE) }
+    if inst.frozen_by_snapshot.is_some() { return .Err(JET_ERR_OS_SNAPSHOT_NOT_ALLOWED) }
+    check_write_conflict(st, sid)
+}
+
+pub fn ensure_writable_cat(mut st: EsentExtState, sid: u64) -> Result<u64, i32> {
+    if check_writable(st, sid) is .Err(e) { return .Err(e) }
+    let .Some(s) = st.sessions.remove(sid) else { return .Err(JET_ERR_INVALID_SESID) }
+    if s.transactions.len() > 0u64 {
+        let top = s.transactions.len() - 1u64
+        s.transactions[top].dirty = true
+        let old_id = s.transactions[top].cat_id
+        st.sessions.insert(sid, move s)
+        let new_id = cat_make_unique(mut st, old_id)
+        if new_id != old_id {
+            if st.sessions.remove(sid) is .Some(s2) {
+                s2.transactions[top].cat_id = new_id
+                st.sessions.insert(sid, move s2)
+            }
+        }
+        return .Ok(new_id)
+    }
+    let inst_id = s.instance_id
+    st.sessions.insert(sid, move s)
+    let .Some(inst) = st.instances.remove(inst_id) else { return .Err(JET_ERR_INVALID_INSTANCE) }
+    inst.revision = std.u64.wrapping_add(inst.revision, 1u64)
+    let old_id = inst.cat_id
+    st.instances.insert(inst_id, move inst)
+    let new_id = cat_make_unique(mut st, old_id)
+    if new_id != old_id {
+        if st.instances.remove(inst_id) is .Some(inst2) {
+            inst2.cat_id = new_id
+            st.instances.insert(inst_id, move inst2)
+        }
+    }
+    .Ok(new_id)
+}
+
+pub fn same_view(st: EsentExtState, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let da = if st.sessions.get_view(a) is .Some(sa) { sa.depth() } else { 1u32 }
+    let db = if st.sessions.get_view(b) is .Some(sb) { sb.depth() } else { 1u32 }
+    da == 0u32 && db == 0u32
+}
+
+pub fn check_lock(st: EsentExtState, sid: u64, tid: u64, row_id: u32, lock: u32) -> Result<(), i32> {
+    let identity = match check_cursor_meta(st, sid, tid) {
+        .Ok((_, id, _)) => id
+        .Err(e) => return .Err(e)
+    }
+    let lk = LockKey { identity, row_id }
+    let sks = st.sessions.keys_view()
+    let svs = st.sessions.values_view()
+    for i in 0u64..sks.len() {
+        if sks[i] != sid {
+            for ti in 0u64..svs[i].transactions.len() {
+                if svs[i].transactions[ti].locks.lookup(lk) is .Some(l) {
+                    if lock == 2u32 || l == 2u32 {
+                        return .Err(JET_ERR_WRITE_CONFLICT)
+                    }
+                }
+            }
+        }
+    }
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if cks[i] != tid && cvs[i].identity == identity && cvs[i].pos == .Some(row_id) {
+            if cvs[i].pending_update is .Some(pu) {
+                if pu.prep == JET_PREP_REPLACE {
+                    if cvs[i].sesid == sid {
+                        return .Err(JET_ERR_SESSION_WRITE_CONFLICT)
+                    }
+                    return .Err(JET_ERR_WRITE_CONFLICT)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn reconcile_session(mut st: EsentExtState, sid: u64, rollback: bool) {
+    let depth = if st.sessions.get_view(sid) is .Some(s) { s.depth() } else { return }
+    let cat_id = match active_cat_id(st, sid) {
+        .Ok(c) => c
+        .Err(_) => return
+    }
+    let invalid_dbs: Vec<u32> = []
+    if st.sessions.get_view(sid) is .Some(s) {
+        let dks = s.open_dbs.keys_view()
+        let dvs = s.open_dbs.values_view()
+        for i in 0u64..dks.len() {
+            if !cat_contains_db(st, cat_id, dvs[i]) {
+                invalid_dbs.push(dks[i])
+            }
+        }
+    }
+    if invalid_dbs.len() > 0u64 {
+        if st.sessions.remove(sid) is .Some(s) {
+            for i in 0u64..invalid_dbs.len() {
+                let _ = s.open_dbs.remove(invalid_dbs[i])
+                let _ = s.db_options.remove(invalid_dbs[i])
+            }
+            st.sessions.insert(sid, move s)
+        }
+    }
+    let tids: Vec<u64> = []
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if cvs[i].sesid == sid { tids.push(cks[i]) }
+    }
+    for i in 0u64..tids.len() {
+        let tid = tids[i]
+        let (sec, pos) = if st.cursors.get_view(tid) is .Some(c) {
+            (c.nav.secondary, c.pos)
+        } else {
+            continue
+        }
+        let status: Option<(bool, bool)> = match take_table_ro(mut st, sid, tid) {
+            .Ok(taken) => {
+                let idx_ok = sec.is_none() || table_index_pos(taken.table, sec).is_some()
+                let row_ok = if pos is .Some(rid) { taken.table.records.contains(rid) } else { false }
+                put_table(mut st, move taken)
+                .Some((idx_ok, row_ok))
+            }
+            .Err(_) => .None
+        }
+        let .Some((idx_ok, row_ok)) = status else {
+            let _ = st.cursors.remove(tid)
+            continue
+        }
+        if st.cursors.remove(tid) is .Some(c) {
+            if !idx_ok { c.nav.select(.None) }
+            if !row_ok { c.pos = .None }
+            if rollback { c.pending_update = .None }
+            c.nav.invalidate()
+            c.opened_at = min_u32(c.opened_at, depth)
+            st.cursors.insert(tid, move c)
+        }
+    }
+}
+
+pub fn tx_begin(mut st: EsentExtState, sid: u64, flags: u32) -> i32 {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let .Some(s) = st.sessions.get_view(sid) else { return JET_ERR_INVALID_SESID }
+    if s.depth() >= TX_MAX_DEPTH { return JET_ERR_TRANS_TOO_DEEP }
+    let inst_id = s.instance_id
+    let (src_cat, base_rev, tx_id, ro, bump_tx) = if s.transactions.len() > 0u64 {
+        let top = s.transactions[s.transactions.len() - 1u64]
+        (top.cat_id, top.base_revision, top.id, top.read_only, false)
+    } else {
+        let .Some(inst) = st.instances.get_view(inst_id) else { return JET_ERR_INVALID_INSTANCE }
+        (inst.cat_id, inst.revision, st.next_tx, flags == 1u32, true)
+    }
+    if bump_tx {
+        st.next_tx = next_nonzero_u32(st.next_tx)
+    }
+    cat_retain(mut st, src_cat)
+    if st.sessions.remove(sid) is .Some(sess) {
+        sess.transactions.push(Transaction {
+            cat_id: src_cat,
+            base_revision: base_rev,
+            id: tx_id,
+            read_only: ro,
+            dirty: false,
+            locks: Map.new(),
+        })
+        st.sessions.insert(sid, move sess)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn tx_commit(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+    if !st.sessions.contains(sid) { return JET_ERR_INVALID_SESID }
+    if flags == 2u32 || flags == 8u32 { return JET_ERR_SUCCESS }
+    if flags != 0u32 && flags != 1u32 { return JET_ERR_INVALID_GRBIT }
+    let (inst_id, has_tx, is_dirty) = if st.sessions.get_view(sid) is .Some(s) {
+        if s.transactions.len() > 0u64 {
+            (s.instance_id, true, s.transactions[s.transactions.len() - 1u64].dirty)
+        } else {
+            (s.instance_id, false, false)
+        }
+    } else {
+        return JET_ERR_INVALID_SESID
+    }
+    if !has_tx { return JET_ERR_NOT_IN_TRANSACTION }
+    if is_dirty {
+        if check_writable(st, sid) is .Err(e) { return e }
+    }
+    let .Some(sess) = st.sessions.remove(sid) else { return JET_ERR_INVALID_SESID }
+    let .Ok(tx) = (try sess.transactions.pop()) else {
+        st.sessions.insert(sid, move sess)
+        return JET_ERR_NOT_IN_TRANSACTION
+    }
+    let published = false
+    let release_cat: Option<u64> = .None
+    if sess.transactions.len() > 0u64 {
+        let p = sess.transactions.len() - 1u64
+        if tx.dirty {
+            sess.transactions[p].dirty = true
+            release_cat = .Some(sess.transactions[p].cat_id)
+            sess.transactions[p].cat_id = tx.cat_id
+        } else {
+            release_cat = .Some(tx.cat_id)
+        }
+        let lks = tx.locks.keys_view()
+        let lvs = tx.locks.values_view()
+        for i in 0u64..lks.len() {
+            let k = lks[i]
+            let prev = sess.transactions[p].locks.lookup(k) ?? 0u32
+            sess.transactions[p].locks.insert(k, max_u32(prev, lvs[i]))
+        }
+        st.sessions.insert(sid, move sess)
+    } else {
+        st.sessions.insert(sid, move sess)
+        if tx.dirty {
+            if st.instances.remove(inst_id) is .Some(inst) {
+                release_cat = .Some(inst.cat_id)
+                inst.cat_id = tx.cat_id
+                inst.revision = std.u64.wrapping_add(inst.revision, 1u64)
+                inst.log_gen_high = sat_add_u32(inst.log_gen_high, 1u32)
+                st.instances.insert(inst_id, move inst)
+                published = true
+            } else {
+                release_cat = .Some(tx.cat_id)
+            }
+        } else {
+            release_cat = .Some(tx.cat_id)
+        }
+    }
+    if release_cat is .Some(cid) {
+        cat_release(mut st, cid)
+    }
+    if published {
+        stats_record_log(mut st, 1u32, 256u32)
+    }
+    reconcile_session(mut st, sid, false)
+    if published {
+        let others: Vec<u64> = []
+        let sks = st.sessions.keys_view()
+        let svs = st.sessions.values_view()
+        for i in 0u64..sks.len() {
+            if sks[i] != sid && svs[i].instance_id == inst_id && svs[i].depth() == 0u32 {
+                others.push(sks[i])
+            }
+        }
+        for i in 0u64..others.len() {
+            reconcile_session(mut st, others[i], false)
+        }
+    }
+    callbacks_flush(mut st)
+    JET_ERR_SUCCESS
+}
+
+pub fn tx_rollback(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    let .Some(sess) = st.sessions.remove(sid) else { return JET_ERR_INVALID_SESID }
+    if sess.depth() == 0u32 {
+        st.sessions.insert(sid, move sess)
+        return JET_ERR_NOT_IN_TRANSACTION
+    }
+    let to_release: Vec<u64> = []
+    if flags == 1u32 {
+        for i in 0u64..sess.transactions.len() {
+            to_release.push(sess.transactions[i].cat_id)
+        }
+        sess.transactions.clear()
+    } else if (try sess.transactions.pop()) is .Ok(tx) {
+        to_release.push(tx.cat_id)
+    }
+    let depth = sess.depth()
+    st.sessions.insert(sid, move sess)
+    for i in 0u64..to_release.len() {
+        cat_release(mut st, to_release[i])
+    }
+    let drop_c: Vec<u64> = []
+    let cks = st.cursors.keys_view()
+    let cvs = st.cursors.values_view()
+    for i in 0u64..cks.len() {
+        if cvs[i].sesid == sid && cvs[i].opened_at > depth {
+            drop_c.push(cks[i])
+        }
+    }
+    for i in 0u64..drop_c.len() {
+        let _ = st.cursors.remove(drop_c[i])
+    }
+    reconcile_session(mut st, sid, true)
+    release_temporary(mut st, sid)
+    callbacks_flush(mut st)
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_get_session_info(
+    st: EsentExtState,
+    sid: u64,
+    out: u64,
+    cb: u32,
+    level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if level != 0u32 { return JET_ERR_INVALID_PARAMETER }
+    if cb < 24u32 { return JET_ERR_BUFFER_TOO_SMALL }
+    let .Some(s) = st.sessions.get_view(sid) else { return JET_ERR_INVALID_SESID }
+    let begin_id = if s.transactions.len() > 0u64 { s.transactions[0u64].id } else { std.u32.MAX }
+    let buf: Vec<u8> = Vec.with_capacity(24u64)
+    buf.push_u32_le(begin_id)
+    buf.push_u32_le(s.depth())
+    buf.push_u32_le(low_u32(sid))
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(s.context)
+    jet_info_out_bytes(out, cb, buf.view_of())
+}
+
+pub fn api_jet_get_lock(mut st: EsentExtState, sid: u64, tid: u64, flags: u32) -> i32 {
+    if flags != 1u32 && flags != 2u32 { return JET_ERR_INVALID_GRBIT }
+    let (identity, ro) = match check_cursor_meta(st, sid, tid) {
+        .Ok((_, id, r)) => (id, r)
+        .Err(e) => return e
+    }
+    let depth = if st.sessions.get_view(sid) is .Some(s) { s.depth() } else { return JET_ERR_INVALID_SESID }
+    if depth == 0u32 { return JET_ERR_NOT_IN_TRANSACTION }
+    if flags == 2u32 {
+        if ro { return JET_ERR_PERMISSION_DENIED }
+        if check_writable(st, sid) is .Err(e) { return e }
+    }
+    let pos_opt: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.pos } else { .None }
+    let .Some(row_id) = pos_opt else { return JET_ERR_NO_CURRENT_RECORD }
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let has_row = taken.table.records.contains(row_id)
+    put_table(mut st, move taken)
+    if !has_row { return JET_ERR_NO_CURRENT_RECORD }
+    if check_lock(st, sid, tid, row_id, flags) is .Err(e) { return e }
+    let lk = LockKey { identity, row_id }
+    if st.sessions.remove(sid) is .Some(sess) {
+        let top = sess.transactions.len() - 1u64
+        let prev = sess.transactions[top].locks.lookup(lk) ?? 0u32
+        sess.transactions[top].locks.insert(lk, max_u32(prev, flags))
+        st.sessions.insert(sid, move sess)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn tx_prepare(mut st: EsentExtState, sid: u64, tid: u64, prep: u32) -> i32 {
+    let (_dbid, identity, ro) = match check_cursor_meta(st, sid, tid) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    let (has_pending, pos_opt) = if st.cursors.get_view(tid) is .Some(c) {
+        (c.pending_update.is_some(), c.pos)
+    } else {
+        return JET_ERR_INVALID_TABLE_ID
+    }
+    if prep == JET_PREP_CANCEL {
+        if !has_pending { return JET_ERR_UPDATE_NOT_PREPARED }
+        if st.cursors.remove(tid) is .Some(c) {
+            c.pending_update = .None
+            st.cursors.insert(tid, move c)
+        }
+        return JET_ERR_SUCCESS
+    }
+    if ro { return JET_ERR_PERMISSION_DENIED }
+    if has_pending { return JET_ERR_ALREADY_PREPARED }
+    if check_writable(st, sid) is .Err(e) { return e }
+    if prep != JET_PREP_INSERT
+        && prep != JET_PREP_REPLACE
+        && prep != JET_PREP_REPLACE_NO_LOCK
+        && prep != JET_PREP_INSERT_COPY
+    {
+        return JET_ERR_INVALID_PARAMETER
+    }
+    if prep == JET_PREP_REPLACE {
+        let .Some(pos) = pos_opt else { return JET_ERR_NO_CURRENT_RECORD }
+        if check_lock(st, sid, tid, pos, 2u32) is .Err(e) { return e }
+    }
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let row = JetRow.new()
+    if prep == JET_PREP_INSERT {
+        for i in 0u64..taken.table.columns.len() {
+            if taken.table.columns[i].default_val is .Some(dv) {
+                let items: Vec<Vec<u8>> = []
+                items.push(clone_u8_vec(dv.view_of()))
+                row.cols.insert(taken.table.columns[i].def.columnid, ValueList { items: move items })
+            }
+        }
+    } else {
+        let .Some(pos) = pos_opt else {
+            put_table(mut st, move taken)
+            return JET_ERR_NO_CURRENT_RECORD
+        }
+        let .Some(existing) = taken.table.records.get_view(pos) else {
+            put_table(mut st, move taken)
+            return JET_ERR_NO_CURRENT_RECORD
+        }
+        row = clone_row(existing)
+    }
+    let is_insert = prep == JET_PREP_INSERT || prep == JET_PREP_INSERT_COPY
+    let err_out: Option<i32> = .None
+    for i in 0u64..taken.table.columns.len() {
+        let def = taken.table.columns[i].def
+        let cid = def.columnid
+        if is_insert && (def.grbit & COLUMN_AUTOINCREMENT) != 0u32 {
+            let width = if def.coltyp == 4u32 { 4u64 } else { 8u64 }
+            let max_v = if width == 4u64 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+            let cur = st.table_autoinc.lookup(identity) ?? 1u64
+            if cur > max_v {
+                err_out = .Some(JET_ERR_OUT_OF_AUTOINC)
+                break
+            }
+            st.table_autoinc.insert(identity, cur + 1u64)
+            let b: Vec<u8> = []
+            b.push_u64_le(cur)
+            let trimmed = slice_u8(b.view_of(), 0u64, width)
+            let items: Vec<Vec<u8>> = []
+            items.push(move trimmed)
+            row.cols.insert(cid, ValueList { items: move items })
+        }
+        if (def.grbit & COLUMN_VERSION) != 0u32 {
+            let ver = if is_insert {
+                0u32
+            } else {
+                let prev = if row.cols.get_view(cid) is .Some(vl) {
+                    if vl.items.len() > 0u64 && vl.items[0u64].len() == 4u64 {
+                        std.bytes.load_u32_le(vl.items[0u64].view_of(), 0u64)
+                    } else { 0u32 }
+                } else { 0u32 }
+                std.u32.wrapping_add(prev, 1u32)
+            }
+            let b: Vec<u8> = []
+            b.push_u32_le(ver)
+            let items: Vec<Vec<u8>> = []
+            items.push(move b)
+            row.cols.insert(cid, ValueList { items: move items })
+        }
+    }
+    put_table(mut st, move taken)
+    if err_out is .Some(e) { return e }
+    let stored_prep = if is_insert { JET_PREP_INSERT } else { prep }
+    if st.cursors.remove(tid) is .Some(c) {
+        c.pending_update = .Some(PendingUpdate { prep: stored_prep, row: move row })
+        st.cursors.insert(tid, move c)
+    }
+    JET_ERR_SUCCESS
+}
+
+pub fn api_jet_escrow_update(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    column: u32,
+    delta: u64,
+    cb: u32,
+    old: u64,
+    cap: u32,
+    actual: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if flags != 0u32 { return JET_ERR_FEATURE_NOT_AVAILABLE }
+    let ro = match check_cursor_meta(st, sid, tid) {
+        .Ok((_, _, r)) => r
+        .Err(e) => return e
+    }
+    if ro { return JET_ERR_PERMISSION_DENIED }
+    let depth = if st.sessions.get_view(sid) is .Some(s) { s.depth() } else { return JET_ERR_INVALID_SESID }
+    if depth == 0u32 { return JET_ERR_NOT_IN_TRANSACTION }
+    let pos_opt: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.pos } else { .None }
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let ci = match taken.table.column_idx(column) {
+        .Ok(i) => i
+        .Err(e) => {
+            put_table(mut st, move taken)
+            return e
+        }
+    }
+    let def = taken.table.columns[ci].def
+    if (def.grbit & COLUMN_ESCROW) == 0u32 || (def.coltyp != 4u32 && def.coltyp != 15u32) {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_OPERATION
+    }
+    let width: u32 = if def.coltyp == 4u32 { 4u32 } else { 8u32 }
+    if cb != width || (old != 0u64 && cap < width) {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_BUFFER_SIZE
+    }
+    if !valid_bytes(delta, width.to_u64(), false)
+        || !valid_bytes(old, cap.to_u64(), true)
+        || (actual != 0u64 && !valid_array(actual, 4u64, 1u64, true))
+    {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let .Some(row_id) = pos_opt else {
+        put_table(mut st, move taken)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    if check_lock(st, sid, tid, row_id, 2u32) is .Err(e) {
+        put_table(mut st, move taken)
+        return e
+    }
+    let prior_opt: Option<Vec<u8>> = if taken.table.records.get_view(row_id) is .Some(row) {
+        if row.cols.get_view(column) is .Some(vl) {
+            if vl.items.len() > 0u64 && vl.items[0u64].len() == width.to_u64() {
+                .Some(clone_u8_vec(vl.items[0u64].view_of()))
+            } else { .None }
+        } else { .None }
+    } else {
+        put_table(mut st, move taken)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    let .Some(prior) = prior_opt else {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_OPERATION
+    }
+    let .Some(dbytes) = guest_read_bytes(delta, width.to_u64()) else {
+        put_table(mut st, move taken)
+        return JET_ERR_INVALID_PARAMETER
+    }
+    let saved_u64 = if width == 4u32 {
+        std.bytes.load_u32_le(prior.view_of(), 0u64).to_u64()
+    } else {
+        std.bytes.load_u64_le(prior.view_of(), 0u64)
+    }
+    let amt_u64 = if width == 4u32 {
+        std.bytes.load_u32_le(dbytes.view_of(), 0u64).to_u64()
+    } else {
+        std.bytes.load_u64_le(dbytes.view_of(), 0u64)
+    }
+    let sum_u64 = std.u64.wrapping_add(saved_u64, amt_u64)
+    let sum_buf: Vec<u8> = []
+    if width == 4u32 {
+        sum_buf.push_u32_le(low_u32(sum_u64))
+    } else {
+        sum_buf.push_u64_le(sum_u64)
+    }
+    let is_zero = true
+    for i in 0u64..sum_buf.len() {
+        if sum_buf[i] != 0u8 { is_zero = false }
+    }
+    let del_on_zero = (def.grbit & COLUMN_DELETE_ON_ZERO) != 0u32 && is_zero
+    if del_on_zero {
+        put_table(mut st, move taken)
+        if remove_row(mut st, sid, tid, row_id) is .Err(e) { return e }
+    } else {
+        let next_row = if taken.table.records.get_view(row_id) is .Some(r) { clone_row(r) } else { JetRow.new() }
+        let items: Vec<Vec<u8>> = []
+        items.push(move sum_buf)
+        next_row.cols.insert(column, ValueList { items: move items })
+        if table_check_row(taken.table, row_id, next_row) is .Err(e) {
+            put_table(mut st, move taken)
+            return e
+        }
+        put_table(mut st, move taken)
+        let wtaken = match take_table_mut(mut st, sid, tid) {
+            .Ok(t) => t
+            .Err(e) => return e
+        }
+        wtaken.table.records.insert(row_id, move next_row)
+        wtaken.table.changed()
+        put_table(mut st, move wtaken)
+    }
+    if old != 0u64 {
+        let _ = guest_write_bytes(old, prior.view_of())
+    }
+    if actual != 0u64 {
+        let _ = guest_wr_u32(actual, width)
+    }
+    JET_ERR_SUCCESS
+}
