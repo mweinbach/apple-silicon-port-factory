@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/advapi32.rs export table and re-exports.
+
+/// `DllRegistry` registration (203 `.FnPtr` exports + 46 pure `.Forward`
+/// exports = 249 total on `advapi32.dll`, zero overlap with `win32_registry`,
+/// `win32_user_gdi_advapi`, `win32_bcrypt`, `win32_crypt_extra`, or
+/// `win32_advapi32_b`) and two-band Win64 ABI dispatch (`<= 104` arms each).
+namespace win32_advapi32_a
+
+/// Sorted exact case-sensitive names of all 203 locally dispatched `.FnPtr` exports.
+pub const EXPORT_NAMES: [str; 203] = [
+    "AbortSystemShutdownA"
+    "AbortSystemShutdownW"
+    "BackupEventLogA"
+    "BackupEventLogW"
+    "BuildExplicitAccessWithNameW"
+    "BuildSecurityDescriptorW"
+    "ChangeServiceConfig2A"
+    "ChangeServiceConfigA"
+    "ChangeServiceConfigW"
+    "ClearEventLogA"
+    "ClearEventLogW"
+    "CloseEventLog"
+    "CloseServiceHandle"
+    "CloseThreadWaitChainSession"
+    "CloseTrace"
+    "CommandLineFromMsiDescriptor"
+    "ControlService"
+    "ControlTraceA"
+    "ControlTraceW"
+    "CreateServiceA"
+    "CreateServiceW"
+    "CreateTraceInstanceId"
+    "DeleteService"
+    "DuplicateTokenEx"
+    "ElfDeregisterEventSource"
+    "ElfRegisterEventSourceW"
+    "ElfReportEventW"
+    "EnableTrace"
+    "EnableTraceEx"
+    "EnableTraceEx2"
+    "EnumDependentServicesA"
+    "EnumDependentServicesW"
+    "EnumServiceGroupA"
+    "EnumServiceGroupW"
+    "EnumServicesStatusA"
+    "EnumServicesStatusExA"
+    "EnumServicesStatusExW"
+    "EnumServicesStatusW"
+    "EnumerateTraceGuids"
+    "EnumerateTraceGuidsEx"
+    "EventActivityIdControl"
+    "EventEnabled"
+    "EventProviderEnabled"
+    "EventWrite"
+    "EventWriteEx"
+    "EventWriteString"
+    "FlushTraceA"
+    "FlushTraceW"
+    "GetCurrentHwProfileA"
+    "GetCurrentHwProfileW"
+    "GetEventLogInformation"
+    "GetNumberOfEventLogRecords"
+    "GetOldestEventLogRecord"
+    "GetServiceDisplayNameA"
+    "GetServiceDisplayNameW"
+    "GetServiceKeyNameA"
+    "GetServiceKeyNameW"
+    "GetSiteSidFromToken"
+    "GetThreadWaitChain"
+    "GetTraceEnableFlags"
+    "GetTraceEnableLevel"
+    "GetTraceLoggerHandle"
+    "GetUserNameA"
+    "GetUserProfileDirectoryA"
+    "GetUserProfileDirectoryW"
+    "I_QueryTagInformation"
+    "I_ScSetServiceBitsA"
+    "I_ScSetServiceBitsW"
+    "ImpersonateLoggedOnUser"
+    "ImpersonateNamedPipeClient"
+    "IsTextUnicode"
+    "LockServiceDatabase"
+    "NotifyBootConfigStatus"
+    "NotifyChangeEventLog"
+    "NotifyServiceStatusChange"
+    "NotifyServiceStatusChangeW"
+    "OpenBackupEventLogA"
+    "OpenBackupEventLogW"
+    "OpenEventLogA"
+    "OpenEventLogW"
+    "OpenSCManagerA"
+    "OpenSCManagerW"
+    "OpenServiceA"
+    "OpenServiceW"
+    "OpenThreadToken"
+    "OpenThreadWaitChainSession"
+    "OpenTraceA"
+    "OpenTraceW"
+    "PerfAddCounters"
+    "PerfCloseQueryHandle"
+    "PerfCreateInstance"
+    "PerfDeleteInstance"
+    "PerfOpenQueryHandle"
+    "PerfQueryCounterData"
+    "PerfSetCounterRefValue"
+    "PerfSetCounterSetInfo"
+    "PerfSetULongCounterValue"
+    "PerfSetULongLongCounterValue"
+    "PerfStartProvider"
+    "PerfStartProviderEx"
+    "PerfStopProvider"
+    "ProcessTrace"
+    "QueryAllTracesA"
+    "QueryAllTracesW"
+    "QueryServiceConfig2A"
+    "QueryServiceConfigA"
+    "QueryServiceConfigW"
+    "QueryServiceLockStatusA"
+    "QueryServiceLockStatusW"
+    "QueryServiceStatus"
+    "QueryServiceStatusEx"
+    "QueryTraceA"
+    "QueryTraceW"
+    "ReadEventLogA"
+    "ReadEventLogW"
+    "RegConnectRegistryA"
+    "RegConnectRegistryW"
+    "RegCopyTreeA"
+    "RegCopyTreeW"
+    "RegCreateKeyA"
+    "RegCreateKeyW"
+    "RegDeleteKeyExA"
+    "RegDeleteKeyValueA"
+    "RegDeleteKeyValueW"
+    "RegDeleteTreeA"
+    "RegDisablePredefinedCache"
+    "RegDisableReflectionKey"
+    "RegEnumKeyA"
+    "RegEnumKeyW"
+    "RegLoadMUIStringW"
+    "RegOpenCurrentUser"
+    "RegOpenKeyA"
+    "RegOpenKeyW"
+    "RegOpenUserClassesRoot"
+    "RegOverridePredefKey"
+    "RegQueryInfoKeyA"
+    "RegQueryMultipleValuesA"
+    "RegQueryMultipleValuesW"
+    "RegQueryReflectionKey"
+    "RegQueryValueA"
+    "RegQueryValueW"
+    "RegRenameKey"
+    "RegSetKeyValueA"
+    "RegSetKeyValueW"
+    "RegSetValueA"
+    "RegSetValueW"
+    "RegisterEventSourceA"
+    "RegisterServiceCtrlHandlerA"
+    "RegisterServiceCtrlHandlerExA"
+    "RegisterServiceCtrlHandlerExW"
+    "RegisterServiceCtrlHandlerW"
+    "RegisterTraceGuidsA"
+    "RegisterTraceGuidsW"
+    "RegisterWaitChainCOMCallback"
+    "RemoveTraceCallback"
+    "ReportEventA"
+    "RevertToSelf"
+    "SetServiceBits"
+    "SetServiceStatus"
+    "SetTraceCallback"
+    "StartServiceA"
+    "StartServiceCtrlDispatcherA"
+    "StartServiceCtrlDispatcherW"
+    "StartServiceW"
+    "StartTraceA"
+    "StartTraceW"
+    "StopTraceA"
+    "StopTraceW"
+    "SystemFunction040"
+    "SystemFunction041"
+    "TraceEvent"
+    "TraceEventInstance"
+    "TraceMessage"
+    "TraceMessageVa"
+    "TraceSetInformation"
+    "UnlockServiceDatabase"
+    "UnregisterTraceGuids"
+    "UpdateTraceA"
+    "UpdateTraceW"
+    "WaitServiceState"
+    "WmiCloseBlock"
+    "WmiDevInstToInstanceNameA"
+    "WmiDevInstToInstanceNameW"
+    "WmiEnumerateGuids"
+    "WmiExecuteMethodA"
+    "WmiExecuteMethodW"
+    "WmiFileHandleToInstanceNameA"
+    "WmiFileHandleToInstanceNameW"
+    "WmiFreeBuffer"
+    "WmiMofEnumerateResourcesA"
+    "WmiMofEnumerateResourcesW"
+    "WmiNotificationRegistrationA"
+    "WmiNotificationRegistrationW"
+    "WmiOpenBlock"
+    "WmiQueryAllDataA"
+    "WmiQueryAllDataW"
+    "WmiQueryGuidInformation"
+    "WmiQuerySingleInstanceA"
+    "WmiQuerySingleInstanceW"
+    "WmiSetSingleInstanceA"
+    "WmiSetSingleInstanceW"
+    "WmiSetSingleItemA"
+    "WmiSetSingleItemW"
+]
+
+/// Exact 46 pure external re-exports matching `crates/win32-rt/src/advapi32.rs`.
+pub const FORWARD_SPECS: [(str, str, str); 46] = [
+    ("A_SHAFinal", "ntdll.dll", "A_SHAFinal")
+    ("A_SHAInit", "ntdll.dll", "A_SHAInit")
+    ("A_SHAUpdate", "ntdll.dll", "A_SHAUpdate")
+    ("CreateProcessAsUserA", "kernel32.dll", "CreateProcessAsUserA")
+    ("CreateProcessAsUserW", "kernel32.dll", "CreateProcessAsUserW")
+    ("EnumDynamicTimeZoneInformation", "kernelbase.dll", "EnumDynamicTimeZoneInformation")
+    ("GetDynamicTimeZoneInformationEffectiveYears", "kernel32.dll", "GetDynamicTimeZoneInformationEffectiveYears")
+    ("LsaICLookupNames", "sechost.dll", "LsaICLookupNames")
+    ("LsaICLookupSids", "sechost.dll", "LsaICLookupSids")
+    ("MD4Final", "ntdll.dll", "MD4Final")
+    ("MD4Init", "ntdll.dll", "MD4Init")
+    ("MD4Update", "ntdll.dll", "MD4Update")
+    ("MD5Final", "ntdll.dll", "MD5Final")
+    ("MD5Init", "ntdll.dll", "MD5Init")
+    ("MD5Update", "ntdll.dll", "MD5Update")
+    ("SystemFunction001", "cryptbase.dll", "SystemFunction001")
+    ("SystemFunction002", "cryptbase.dll", "SystemFunction002")
+    ("SystemFunction003", "cryptbase.dll", "SystemFunction003")
+    ("SystemFunction004", "cryptbase.dll", "SystemFunction004")
+    ("SystemFunction005", "cryptbase.dll", "SystemFunction005")
+    ("SystemFunction006", "cryptsp.dll", "SystemFunction006")
+    ("SystemFunction007", "cryptsp.dll", "SystemFunction007")
+    ("SystemFunction008", "cryptsp.dll", "SystemFunction008")
+    ("SystemFunction009", "cryptsp.dll", "SystemFunction009")
+    ("SystemFunction010", "cryptsp.dll", "SystemFunction010")
+    ("SystemFunction011", "cryptsp.dll", "SystemFunction011")
+    ("SystemFunction012", "cryptsp.dll", "SystemFunction012")
+    ("SystemFunction013", "cryptsp.dll", "SystemFunction013")
+    ("SystemFunction014", "cryptsp.dll", "SystemFunction014")
+    ("SystemFunction015", "cryptsp.dll", "SystemFunction015")
+    ("SystemFunction016", "cryptsp.dll", "SystemFunction016")
+    ("SystemFunction017", "cryptsp.dll", "SystemFunction013")
+    ("SystemFunction018", "cryptsp.dll", "SystemFunction018")
+    ("SystemFunction019", "cryptsp.dll", "SystemFunction013")
+    ("SystemFunction020", "cryptsp.dll", "SystemFunction020")
+    ("SystemFunction021", "cryptsp.dll", "SystemFunction021")
+    ("SystemFunction022", "cryptsp.dll", "SystemFunction022")
+    ("SystemFunction023", "cryptsp.dll", "SystemFunction023")
+    ("SystemFunction024", "cryptsp.dll", "SystemFunction024")
+    ("SystemFunction025", "cryptsp.dll", "SystemFunction025")
+    ("SystemFunction026", "cryptsp.dll", "SystemFunction026")
+    ("SystemFunction027", "cryptsp.dll", "SystemFunction027")
+    ("SystemFunction030", "cryptsp.dll", "SystemFunction030")
+    ("SystemFunction031", "cryptsp.dll", "SystemFunction031")
+    ("SystemFunction032", "cryptsp.dll", "SystemFunction032")
+    ("SystemFunction033", "cryptsp.dll", "SystemFunction033")
+]
+
+/// Return the exact symbol name for dense dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up dense dispatch slot `id` (`0..EXPORT_COUNT`) for exact symbol `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Map a synthetic VA rooted at `(base, stride)` back to its dense slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register the 46 pure external forwarders on `advapi32.dll`.
+pub fn register_forwards(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    for i in 0u64..FORWARD_COUNT {
+        let f = FORWARD_SPECS[i]
+        reg.register_forward(ADVAPI32_DLL, .Name(f.0.clone()), f.1, .Name(f.2.clone()))
+    }
+    FORWARD_COUNT
+}
+
+/// Register all 203 `.FnPtr` exports at `(base, stride)` plus the 46 `.Forward`s.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        reg.register_export(ADVAPI32_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+    let fwds = register_forwards(mut reg)
+    EXPORT_COUNT + fwds
+}
+
+/// Register all 203 `.FnPtr` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)` plus 46 `.Forward`s.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+priv fn dispatch_band_0(
+    mut st: Advapi32AState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match id {
+        0u32 => .Some(admin_abort_shutdown(a.rcx, false)) // AbortSystemShutdownA
+        1u32 => .Some(admin_abort_shutdown(a.rcx, true)) // AbortSystemShutdownW
+        2u32 => .Some(evt_backup_event_log(st, a.rcx, a.rdx, false)) // BackupEventLogA
+        3u32 => .Some(evt_backup_event_log(st, a.rcx, a.rdx, true)) // BackupEventLogW
+        4u32 => {
+            sd_build_explicit_access_w(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg_u32(4u64))
+            .Some(0u64)
+        } // BuildExplicitAccessWithNameW
+        5u32 => .Some(sd_build_security_descriptor_w(
+            a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+        ).to_u64()) // BuildSecurityDescriptorW
+        6u32 => .Some(svc_change_service_config2(mut st, a.rcx, low_u32(a.rdx), a.r8, false)) // ChangeServiceConfig2A
+        7u32 => .Some(svc_change_service_config(
+            mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), false,
+        )) // ChangeServiceConfigA
+        8u32 => .Some(svc_change_service_config(
+            mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), true,
+        )) // ChangeServiceConfigW
+        9u32 => .Some(evt_clear_event_log(mut st, a.rcx, a.rdx, false)) // ClearEventLogA
+        10u32 => .Some(evt_clear_event_log(mut st, a.rcx, a.rdx, true)) // ClearEventLogW
+        11u32 => .Some(evt_close_event_log(mut st, a.rcx)) // CloseEventLog
+        12u32 => .Some(svc_close_service_handle(mut st, a.rcx)) // CloseServiceHandle
+        13u32 => {
+            wct_close_session(mut st, a.rcx)
+            .Some(0u64)
+        } // CloseThreadWaitChainSession
+        14u32 => .Some(etw_close_trace(mut st, a.rcx).to_u64()) // CloseTrace
+        15u32 => .Some(misc_cmd_from_msi_descriptor(a.rcx, a.rdx, a.r8).to_u64()) // CommandLineFromMsiDescriptor
+        16u32 => .Some(svc_control_service(st, a.rcx, low_u32(a.rdx), a.r8)) // ControlService
+        17u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false).to_u64()) // ControlTraceA
+        18u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true).to_u64()) // ControlTraceW
+        19u32 => .Some(svc_create_service(
+            mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg_u32(4u64), a.arg_u32(5u64),
+            a.arg_u32(6u64), a.arg(7u64), a.arg(8u64), a.arg(10u64), false,
+        )) // CreateServiceA
+        20u32 => .Some(svc_create_service(
+            mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg_u32(4u64), a.arg_u32(5u64),
+            a.arg_u32(6u64), a.arg(7u64), a.arg(8u64), a.arg(10u64), true,
+        )) // CreateServiceW
+        21u32 => .Some(wmi_create_trace_instance_id(mut st, a.rcx, a.rdx).to_u64()) // CreateTraceInstanceId
+        22u32 => .Some(svc_delete_service(mut st, a.rcx)) // DeleteService
+        23u32 => .Some(tok_duplicate_token_ex(a.rcx, low_u32(a.rdx), low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64))) // DuplicateTokenEx
+        24u32 => .Some(evt_elf_deregister(mut st, a.rcx).to_u64()) // ElfDeregisterEventSource
+        25u32 => .Some(evt_elf_register_w(mut st, a.rcx, a.rdx, a.r8).to_u64()) // ElfRegisterEventSourceW
+        26u32 => .Some(evt_elf_report_w(
+            mut st, a.rcx, low_u16(a.rdx), low_u16(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg_u16(5u64), a.arg_u32(6u64), a.arg(7u64), a.arg(8u64),
+        ).to_u64()) // ElfReportEventW
+        27u32 => .Some(etw_enable_trace(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)).to_u64()) // EnableTrace
+        28u32 => .Some(etw_enable_trace_ex(
+            mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg_u8(4u64),
+            a.arg(5u64), a.arg(6u64), a.arg_u32(7u64), a.arg(8u64),
+        ).to_u64()) // EnableTraceEx
+        29u32 => .Some(etw_enable_trace_ex2(
+            mut st, a.rcx, a.rdx, low_u32(a.r8), low_u8(a.r9), a.arg(4u64), a.arg(5u64), a.arg(7u64),
+        ).to_u64()) // EnableTraceEx2
+        30u32 => .Some(svc_enum_dependents(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), false)) // EnumDependentServicesA
+        31u32 => .Some(svc_enum_dependents(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), true)) // EnumDependentServicesW
+        32u32 => .Some(svc_enumerate(
+            st, a.rcx, 0u32, low_u32(a.rdx), low_u32(a.r8), a.r9,
+            a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), 3u32, false,
+        )) // EnumServiceGroupA
+        33u32 => .Some(svc_enumerate(
+            st, a.rcx, 0u32, low_u32(a.rdx), low_u32(a.r8), a.r9,
+            a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), 3u32, true,
+        )) // EnumServiceGroupW
+        34u32 => .Some(svc_enumerate(
+            st, a.rcx, 0u32, low_u32(a.rdx), low_u32(a.r8), a.r9,
+            a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), 0u64, 0u32, false,
+        )) // EnumServicesStatusA
+        35u32 => .Some(svc_enumerate(
+            st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg_u32(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), 1u32, false,
+        )) // EnumServicesStatusExA
+        36u32 => .Some(svc_enumerate(
+            st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg_u32(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), 1u32, true,
+        )) // EnumServicesStatusExW
+        37u32 => .Some(svc_enumerate(
+            st, a.rcx, 0u32, low_u32(a.rdx), low_u32(a.r8), a.r9,
+            a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), 0u64, 0u32, true,
+        )) // EnumServicesStatusW
+        38u32 => .Some(etw_enumerate_trace_guids(st, a.rcx, low_u32(a.rdx), a.r8).to_u64()) // EnumerateTraceGuids
+        39u32 => .Some(etw_enumerate_trace_guids_ex(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg_u32(4u64), a.arg(5u64)).to_u64()) // EnumerateTraceGuidsEx
+        40u32 => .Some(etw_activity_id_control(mut st, low_u32(a.rcx), a.rdx).to_u64()) // EventActivityIdControl
+        41u32 => .Some(etw_event_enabled(st, a.rcx, a.rdx).to_u64()) // EventEnabled
+        42u32 => .Some(etw_provider_enabled(st, a.rcx, low_u8(a.rdx), a.r8).to_u64()) // EventProviderEnabled
+        43u32 => .Some(etw_event_write(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64()) // EventWrite
+        44u32 => .Some(etw_event_write_ex(
+            mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg_u32(6u64), a.arg(7u64),
+        ).to_u64()) // EventWriteEx
+        45u32 => .Some(etw_event_write_string(mut st, a.rcx, low_u8(a.rdx), a.r8, a.r9).to_u64()) // EventWriteString
+        46u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 3u32, false).to_u64()) // FlushTraceA
+        47u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 3u32, true).to_u64()) // FlushTraceW
+        48u32 => .Some(hw_get_current_profile(st, a.rcx, false)) // GetCurrentHwProfileA
+        49u32 => .Some(hw_get_current_profile(st, a.rcx, true)) // GetCurrentHwProfileW
+        50u32 => .Some(evt_get_information(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64))) // GetEventLogInformation
+        51u32 => .Some(evt_query_count(st, a.rcx, a.rdx, false)) // GetNumberOfEventLogRecords
+        52u32 => .Some(evt_query_count(st, a.rcx, a.rdx, true)) // GetOldestEventLogRecord
+        53u32 => .Some(svc_lookup_name(st, a.rcx, a.rdx, a.r8, a.r9, false, false)) // GetServiceDisplayNameA
+        54u32 => .Some(svc_lookup_name(st, a.rcx, a.rdx, a.r8, a.r9, true, false)) // GetServiceDisplayNameW
+        55u32 => .Some(svc_lookup_name(st, a.rcx, a.rdx, a.r8, a.r9, false, true)) // GetServiceKeyNameA
+        56u32 => .Some(svc_lookup_name(st, a.rcx, a.rdx, a.r8, a.r9, true, true)) // GetServiceKeyNameW
+        57u32 => .Some(misc_get_site_sid_from_token(a.rcx)) // GetSiteSidFromToken
+        58u32 => .Some(wct_get_thread_wait_chain(
+            st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )) // GetThreadWaitChain
+        59u32 => .Some(etw_get_trace_enable_flags(st, a.rcx).to_u64()) // GetTraceEnableFlags
+        60u32 => .Some(etw_get_trace_enable_level(st, a.rcx).to_u64()) // GetTraceEnableLevel
+        61u32 => .Some(etw_get_trace_logger_handle(st, a.rcx)) // GetTraceLoggerHandle
+        62u32 => .Some(misc_get_user_name_a(a.rcx, a.rdx)) // GetUserNameA
+        63u32 => .Some(misc_get_user_profile_dir(a.rcx, a.rdx, a.r8, false)) // GetUserProfileDirectoryA
+        64u32 => .Some(misc_get_user_profile_dir(a.rcx, a.rdx, a.r8, true)) // GetUserProfileDirectoryW
+        65u32 => .Some(svc_i_query_tag_information(st, a.rcx, low_u32(a.rdx), a.r8).to_u64()) // I_QueryTagInformation
+        66u32 => .Some(svc_i_set_service_bits(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(), a.arg(4u64))) // I_ScSetServiceBitsA
+        67u32 => .Some(svc_i_set_service_bits(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(), a.arg(4u64))) // I_ScSetServiceBitsW
+        68u32 => .Some(tok_impersonate_logged_on_user(a.rcx)) // ImpersonateLoggedOnUser
+        69u32 => .Some(tok_impersonate_named_pipe_client(a.rcx)) // ImpersonateNamedPipeClient
+        70u32 => .Some(misc_is_text_unicode(a.rcx, low_u32(a.rdx).cast_signed(), a.r8)) // IsTextUnicode
+        71u32 => .Some(svc_lock_database(mut st, a.rcx)) // LockServiceDatabase
+        72u32 => .Some(admin_notify_boot_config_status()) // NotifyBootConfigStatus
+        73u32 => .Some(evt_notify_change(mut st, a.rcx, a.rdx)) // NotifyChangeEventLog
+        74u32 => .Some(svc_notify_status_change_w(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64()) // NotifyServiceStatusChange
+        75u32 => .Some(svc_notify_status_change_w(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64()) // NotifyServiceStatusChangeW
+        76u32 => .Some(evt_open_backup_event_log(mut st, a.rcx, a.rdx, false)) // OpenBackupEventLogA
+        77u32 => .Some(evt_open_backup_event_log(mut st, a.rcx, a.rdx, true)) // OpenBackupEventLogW
+        78u32 => .Some(evt_open_event_log(mut st, a.rcx, a.rdx, false)) // OpenEventLogA
+        79u32 => .Some(evt_open_event_log(mut st, a.rcx, a.rdx, true)) // OpenEventLogW
+        80u32 => .Some(svc_open_sc_manager(mut st, a.rcx, low_u32(a.r8), false)) // OpenSCManagerA
+        81u32 => .Some(svc_open_sc_manager(mut st, a.rcx, low_u32(a.r8), true)) // OpenSCManagerW
+        82u32 => .Some(svc_open_service(mut st, a.rcx, a.rdx, low_u32(a.r8), false)) // OpenServiceA
+        83u32 => .Some(svc_open_service(mut st, a.rcx, a.rdx, low_u32(a.r8), true)) // OpenServiceW
+        84u32 => .Some(tok_open_thread_token(a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(), a.r9)) // OpenThreadToken
+        85u32 => .Some(wct_open_session(mut st, low_u32(a.rcx), a.rdx)) // OpenThreadWaitChainSession
+        86u32 => .Some(etw_open_trace(mut st, a.rcx, false)) // OpenTraceA
+        87u32 => .Some(etw_open_trace(mut st, a.rcx, true)) // OpenTraceW
+        88u32 => .Some(perf_add_counters(mut st, a.rcx, a.rdx, low_u32(a.r8)).to_u64()) // PerfAddCounters
+        89u32 => .Some(perf_close_query_handle(mut st, a.rcx).to_u64()) // PerfCloseQueryHandle
+        90u32 => .Some(perf_create_instance(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))) // PerfCreateInstance
+        91u32 => .Some(perf_delete_instance(mut st, a.rcx, a.rdx).to_u64()) // PerfDeleteInstance
+        92u32 => .Some(perf_open_query_handle(mut st, a.rcx, a.rdx).to_u64()) // PerfOpenQueryHandle
+        93u32 => .Some(perf_query_counter_data(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64()) // PerfQueryCounterData
+        94u32 => .Some(perf_set_counter_value(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, 2u8).to_u64()) // PerfSetCounterRefValue
+        95u32 => .Some(perf_set_counter_set_info(mut st, a.rcx, a.rdx, low_u32(a.r8)).to_u64()) // PerfSetCounterSetInfo
+        96u32 => .Some(perf_set_counter_value(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u8).to_u64()) // PerfSetULongCounterValue
+        97u32 => .Some(perf_set_counter_value(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, 1u8).to_u64()) // PerfSetULongLongCounterValue
+        98u32 => .Some(perf_start_provider(mut st, a.rcx, a.rdx, a.r8).to_u64()) // PerfStartProvider
+        99u32 => .Some(perf_start_provider_ex(mut st, a.rcx, a.rdx, a.r8).to_u64()) // PerfStartProviderEx
+        100u32 => .Some(perf_stop_provider(mut st, a.rcx).to_u64()) // PerfStopProvider
+        101u32 => .Some(etw_process_trace(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64()) // ProcessTrace
+        102u32 => .Some(etw_query_all_traces(st, a.rcx, low_u32(a.rdx), a.r8, false).to_u64()) // QueryAllTracesA
+        103u32 => .Some(etw_query_all_traces(st, a.rcx, low_u32(a.rdx), a.r8, true).to_u64()) // QueryAllTracesW
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: Advapi32AState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match id {
+        104u32 => .Some(svc_query_config(st, a.rcx, true, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), false)) // QueryServiceConfig2A
+        105u32 => .Some(svc_query_config(st, a.rcx, false, 0u32, a.rdx, low_u32(a.r8), a.r9, false)) // QueryServiceConfigA
+        106u32 => .Some(svc_query_config(st, a.rcx, false, 0u32, a.rdx, low_u32(a.r8), a.r9, true)) // QueryServiceConfigW
+        107u32 => .Some(svc_query_lock_status(st, a.rcx, a.rdx, low_u32(a.r8), a.r9)) // QueryServiceLockStatusA
+        108u32 => .Some(svc_query_lock_status(st, a.rcx, a.rdx, low_u32(a.r8), a.r9)) // QueryServiceLockStatusW
+        109u32 => .Some(svc_query_service_status(st, a.rcx, a.rdx)) // QueryServiceStatus
+        110u32 => .Some(svc_query_service_status_ex(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64))) // QueryServiceStatusEx
+        111u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 0u32, false).to_u64()) // QueryTraceA
+        112u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 0u32, true).to_u64()) // QueryTraceW
+        113u32 => .Some(evt_read_event_log(
+            mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), false,
+        )) // ReadEventLogA
+        114u32 => .Some(evt_read_event_log(
+            mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), true,
+        )) // ReadEventLogW
+        115u32 => .Some(reg_connect_registry(st, a.rcx, a.rdx, a.r8, false).to_u64()) // RegConnectRegistryA
+        116u32 => .Some(reg_connect_registry(st, a.rcx, a.rdx, a.r8, true).to_u64()) // RegConnectRegistryW
+        117u32 => .Some(reg_copy_tree(st, a.rcx, a.rdx, a.r8, false).to_u64()) // RegCopyTreeA
+        118u32 => .Some(reg_copy_tree(st, a.rcx, a.rdx, a.r8, true).to_u64()) // RegCopyTreeW
+        119u32 => .Some(reg_create_key(st, a.rcx, a.rdx, a.r8, false).to_u64()) // RegCreateKeyA
+        120u32 => .Some(reg_create_key(st, a.rcx, a.rdx, a.r8, true).to_u64()) // RegCreateKeyW
+        121u32 => .Some(reg_delete_key_ex_a(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)).to_u64()) // RegDeleteKeyExA
+        122u32 => .Some(reg_delete_key_value(st, a.rcx, a.rdx, a.r8, false).to_u64()) // RegDeleteKeyValueA
+        123u32 => .Some(reg_delete_key_value(st, a.rcx, a.rdx, a.r8, true).to_u64()) // RegDeleteKeyValueW
+        124u32 => .Some(reg_delete_tree_a(st, a.rcx, a.rdx).to_u64()) // RegDeleteTreeA
+        125u32 => .Some(reg_disable_predefined_cache(mut st).to_u64()) // RegDisablePredefinedCache
+        126u32 => .Some(reg_disable_reflection_key(st, a.rcx).to_u64()) // RegDisableReflectionKey
+        127u32 => .Some(reg_enum_key(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false).to_u64()) // RegEnumKeyA
+        128u32 => .Some(reg_enum_key(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true).to_u64()) // RegEnumKeyW
+        129u32 => .Some(reg_load_mui_string_w(
+            st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg_u32(5u64), a.arg(6u64),
+        ).to_u64()) // RegLoadMUIStringW
+        130u32 => .Some(reg_open_current_user(low_u32(a.rcx), a.rdx).to_u64()) // RegOpenCurrentUser
+        131u32 => .Some(reg_open_key(st, a.rcx, a.rdx, a.r8, false).to_u64()) // RegOpenKeyA
+        132u32 => .Some(reg_open_key(st, a.rcx, a.rdx, a.r8, true).to_u64()) // RegOpenKeyW
+        133u32 => .Some(reg_open_user_classes_root(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9).to_u64()) // RegOpenUserClassesRoot
+        134u32 => .Some(reg_override_predef_key(mut st, a.rcx, a.rdx).to_u64()) // RegOverridePredefKey
+        135u32 => .Some(reg_query_info_key_a(
+            st, a.rcx, a.rdx, a.r8, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+            a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64),
+        ).to_u64()) // RegQueryInfoKeyA
+        136u32 => .Some(reg_query_multiple_values(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false).to_u64()) // RegQueryMultipleValuesA
+        137u32 => .Some(reg_query_multiple_values(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true).to_u64()) // RegQueryMultipleValuesW
+        138u32 => .Some(reg_query_reflection_key(st, a.rcx, a.rdx).to_u64()) // RegQueryReflectionKey
+        139u32 => .Some(reg_query_value(st, a.rcx, a.rdx, a.r8, a.r9, false).to_u64()) // RegQueryValueA
+        140u32 => .Some(reg_query_value(st, a.rcx, a.rdx, a.r8, a.r9, true).to_u64()) // RegQueryValueW
+        141u32 => .Some(reg_rename_key(st, a.rcx, a.rdx, a.r8).to_u64()) // RegRenameKey
+        142u32 => .Some(reg_set_key_value(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg_u32(5u64), false).to_u64()) // RegSetKeyValueA
+        143u32 => .Some(reg_set_key_value(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg_u32(5u64), true).to_u64()) // RegSetKeyValueW
+        144u32 => .Some(reg_set_value(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false).to_u64()) // RegSetValueA
+        145u32 => .Some(reg_set_value(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true).to_u64()) // RegSetValueW
+        146u32 => .Some(evt_open_event_log(mut st, a.rcx, a.rdx, false)) // RegisterEventSourceA
+        147u32 => .Some(svc_register_ctrl_handler(mut st, a.rcx, a.rdx, 0u64, false, false)) // RegisterServiceCtrlHandlerA
+        148u32 => .Some(svc_register_ctrl_handler(mut st, a.rcx, a.rdx, a.r8, true, false)) // RegisterServiceCtrlHandlerExA
+        149u32 => .Some(svc_register_ctrl_handler(mut st, a.rcx, a.rdx, a.r8, true, true)) // RegisterServiceCtrlHandlerExW
+        150u32 => .Some(svc_register_ctrl_handler(mut st, a.rcx, a.rdx, 0u64, false, true)) // RegisterServiceCtrlHandlerW
+        151u32 => .Some(etw_register_trace_guids(
+            mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        ).to_u64()) // RegisterTraceGuidsA
+        152u32 => .Some(etw_register_trace_guids(
+            mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        ).to_u64()) // RegisterTraceGuidsW
+        153u32 => {
+            wct_register_com_callback(mut st, a.rcx, a.rdx)
+            .Some(0u64)
+        } // RegisterWaitChainCOMCallback
+        154u32 => .Some(wmi_remove_trace_callback(mut st, a.rcx).to_u64()) // RemoveTraceCallback
+        155u32 => .Some(evt_report_event(
+            mut st, a.rcx, low_u16(a.rdx), low_u16(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg_u16(5u64), a.arg_u32(6u64), a.arg(7u64), a.arg(8u64), false,
+        )) // ReportEventA
+        156u32 => .Some(tok_revert_to_self()) // RevertToSelf
+        157u32 => .Some(svc_set_service_bits(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed())) // SetServiceBits
+        158u32 => .Some(svc_set_service_status(mut st, a.rcx, a.rdx)) // SetServiceStatus
+        159u32 => .Some(wmi_set_trace_callback(mut st, a.rcx, a.rdx).to_u64()) // SetTraceCallback
+        160u32 => .Some(svc_start_service(st, a.rcx, low_u32(a.rdx), a.r8, false)) // StartServiceA
+        161u32 => .Some(svc_start_ctrl_dispatcher(mut st, a.rcx, false)) // StartServiceCtrlDispatcherA
+        162u32 => .Some(svc_start_ctrl_dispatcher(mut st, a.rcx, true)) // StartServiceCtrlDispatcherW
+        163u32 => .Some(svc_start_service(st, a.rcx, low_u32(a.rdx), a.r8, true)) // StartServiceW
+        164u32 => .Some(etw_start_trace(mut st, a.rcx, a.rdx, a.r8, false).to_u64()) // StartTraceA
+        165u32 => .Some(etw_start_trace(mut st, a.rcx, a.rdx, a.r8, true).to_u64()) // StartTraceW
+        166u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 1u32, false).to_u64()) // StopTraceA
+        167u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 1u32, true).to_u64()) // StopTraceW
+        168u32 => .Some(prov_system_function_040_041(true, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64()) // SystemFunction040
+        169u32 => .Some(prov_system_function_040_041(false, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64()) // SystemFunction041
+        170u32 => .Some(etw_trace_event(mut st, a.rcx, a.rdx).to_u64()) // TraceEvent
+        171u32 => .Some(etw_trace_event_instance(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64()) // TraceEventInstance
+        172u32 => {
+            let va_list = a.stack_va(0u64) ?? 0u64
+            .Some(etw_trace_message_va(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u16(a.r9), va_list, 4096u64).to_u64())
+        } // TraceMessage
+        173u32 => .Some(etw_trace_message_va(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u16(a.r9), a.arg(4u64), 65_535u64).to_u64()) // TraceMessageVa
+        174u32 => .Some(etw_trace_set_information(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64()) // TraceSetInformation
+        175u32 => .Some(svc_unlock_database(mut st, a.rcx)) // UnlockServiceDatabase
+        176u32 => .Some(etw_unregister_trace_guids(mut st, a.rcx).to_u64()) // UnregisterTraceGuids
+        177u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 2u32, false).to_u64()) // UpdateTraceA
+        178u32 => .Some(etw_control_trace(mut st, a.rcx, a.rdx, a.r8, 2u32, true).to_u64()) // UpdateTraceW
+        179u32 => .Some(svc_wait_service_state(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)) // WaitServiceState
+        180u32 => .Some(wmi_close_block(mut st, a.rcx).to_u64()) // WmiCloseBlock
+        181u32 => .Some(wmi_dev_inst_to_instance_name(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false).to_u64()) // WmiDevInstToInstanceNameA
+        182u32 => .Some(wmi_dev_inst_to_instance_name(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true).to_u64()) // WmiDevInstToInstanceNameW
+        183u32 => .Some(wmi_enumerate_guids(st, a.rcx, a.rdx).to_u64()) // WmiEnumerateGuids
+        184u32 => .Some(wmi_mutate_event_only(
+            st, a.rcx, a.rdx, false, 0u32, low_u32(a.r9), a.arg(4u64), true, a.arg(5u64), a.arg(6u64),
+        ).to_u64()) // WmiExecuteMethodA
+        185u32 => .Some(wmi_mutate_event_only(
+            st, a.rcx, a.rdx, true, 0u32, low_u32(a.r9), a.arg(4u64), true, a.arg(5u64), a.arg(6u64),
+        ).to_u64()) // WmiExecuteMethodW
+        186u32 => .Some(wmi_file_handle_to_instance_name(st, a.rcx, a.rdx, a.r8).to_u64()) // WmiFileHandleToInstanceNameA
+        187u32 => .Some(wmi_file_handle_to_instance_name(st, a.rcx, a.rdx, a.r8).to_u64()) // WmiFileHandleToInstanceNameW
+        188u32 => .Some(0u64) // WmiFreeBuffer (no MOF producer returns a buffer)
+        189u32 => .Some(wmi_mof_enumerate_resources(a.rcx, a.rdx, a.r8).to_u64()) // WmiMofEnumerateResourcesA
+        190u32 => .Some(wmi_mof_enumerate_resources(a.rcx, a.rdx, a.r8).to_u64()) // WmiMofEnumerateResourcesW
+        191u32 => .Some(wmi_notification_registration(mut st, a.rcx, low_u8(a.rdx), a.r8, a.r9, a.arg_u32(4u64)).to_u64()) // WmiNotificationRegistrationA
+        192u32 => .Some(wmi_notification_registration(mut st, a.rcx, low_u8(a.rdx), a.r8, a.r9, a.arg_u32(4u64)).to_u64()) // WmiNotificationRegistrationW
+        193u32 => .Some(wmi_open_block(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64()) // WmiOpenBlock
+        194u32 => .Some(wmi_query_event_only(st, a.rcx, false, 0u64, false, a.rdx, a.r8).to_u64()) // WmiQueryAllDataA
+        195u32 => .Some(wmi_query_event_only(st, a.rcx, false, 0u64, true, a.rdx, a.r8).to_u64()) // WmiQueryAllDataW
+        196u32 => .Some(wmi_query_guid_information(st, a.rcx, a.rdx).to_u64()) // WmiQueryGuidInformation
+        197u32 => .Some(wmi_query_event_only(st, a.rcx, true, a.rdx, false, a.r8, a.r9).to_u64()) // WmiQuerySingleInstanceA
+        198u32 => .Some(wmi_query_event_only(st, a.rcx, true, a.rdx, true, a.r8, a.r9).to_u64()) // WmiQuerySingleInstanceW
+        199u32 => .Some(wmi_mutate_event_only(st, a.rcx, a.rdx, false, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), false, 0u64, 0u64).to_u64()) // WmiSetSingleInstanceA
+        200u32 => .Some(wmi_mutate_event_only(st, a.rcx, a.rdx, true, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), false, 0u64, 0u64).to_u64()) // WmiSetSingleInstanceW
+        201u32 => .Some(wmi_mutate_event_only(st, a.rcx, a.rdx, false, low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64), false, 0u64, 0u64).to_u64()) // WmiSetSingleItemA
+        202u32 => .Some(wmi_mutate_event_only(st, a.rcx, a.rdx, true, low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64), false, 0u64, 0u64).to_u64()) // WmiSetSingleItemW
+        _ => .None
+    }
+}
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) using the active `Advapi32AHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Advapi32AState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return .None }
+    if id < 104u32 {
+        dispatch_band_0(mut state, id, args)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_band_1(mut state, id, args)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) with the default fail-closed host.
+pub fn dispatch_by_id(
+    mut state: Advapi32AState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Advapi32AHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, args)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with the active `Advapi32AHost`.
+pub fn dispatch_va_with_host(
+    mut state: Advapi32AState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, args)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with the default fail-closed host.
+pub fn dispatch_va(
+    mut state: Advapi32AState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Advapi32AHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a synthetic token at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token(
+    mut state: Advapi32AState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name with the default host.
+pub fn dispatch_by_name(
+    mut state: Advapi32AState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, args)
+}

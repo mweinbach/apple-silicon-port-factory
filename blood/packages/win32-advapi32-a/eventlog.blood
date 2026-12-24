@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/{eventlog,eventlog_backup}.rs.
+// Win32 contracts adapted from Wine 12.0-rc2, dlls/advapi32/advapi32.spec,
+// dlls/advapi32/eventlog.c, dlls/advapi32/tests/eventlog.c and
+// include/{winbase,winnt,winerror}.h. Copyright 1995 Sven Verdoolaege,
+// 1998 Juergen Schmied, 2003 Mike Hearn, 2009 Paul Vriens and Wine contributors.
+
+/// Process-local classic event logs, `EVENTLOGRECORD` A/W encoding, and
+/// immutable classic `.evt` backup codec (`ELF_LOGFILE_HEADER` / `ELF_EOF_RECORD`).
+/// Exposes 20 registered exports plus `pub fn` helpers for the 3 exports
+/// already registered by `win32_user_gdi_advapi` (`RegisterEventSourceW`,
+/// `DeregisterEventSource`, `ReportEventW`).
+namespace win32_advapi32_a
+
+priv const ELF_MAGIC: u32 = 0x654C_664Cu32
+priv const EVT_HEADER_SIZE: u64 = 56u64
+priv const EVT_FILE_HEADER: u64 = 48u64
+priv const EVT_FILE_FOOTER: u64 = 40u64
+priv const EVT_MAX_READ: u64 = 0x7_FFFFu64
+priv const EVT_MAX_RAW_DATA: u32 = 61_440u32
+priv const EVT_MAX_INSERT_UNITS: u64 = 31_839u64
+priv const EVT_LOG_CAPACITY: u64 = 16u64 * 1024u64 * 1024u64
+priv const SE_BACKUP_PRIVILEGE: u32 = 17u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct EvtRecordHeader {
+    pub length: u32 = 0u32
+    pub reserved: u32 = 0x654C_664Cu32
+    pub number: u32 = 0u32
+    pub generated: u32 = 0u32
+    pub written: u32 = 0u32
+    pub id: u32 = 0u32
+    pub ty: u16 = 0u16
+    pub count: u16 = 0u16
+    pub category: u16 = 0u16
+    pub flags: u16 = 0u16
+    pub closing: u32 = 0u32
+    pub strings_offset: u32 = 0u32
+    pub sid_len: u32 = 0u32
+    pub sid_offset: u32 = 0u32
+    pub data_len: u32 = 0u32
+    pub data_offset: u32 = 0u32
+}
+
+pub struct EvtRecord {
+    pub ansi: Vec<u8>
+    pub wide: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvtWatch {
+    pub reader: u64
+    pub target_event: u64
+}
+
+pub struct EvtChannel {
+    pub immutable: bool
+    pub first: u64
+    pub records: Vec<EvtRecord>
+    pub bytes: u64
+    pub full: bool
+    pub watchers: Vec<EvtWatch>
+}
+
+pub fn EvtChannel.empty(immutable: bool) -> EvtChannel {
+    EvtChannel {
+        immutable
+        first: 0u64
+        records: Vec.new()
+        bytes: 0u64
+        full: false
+        watchers: Vec.new()
+    }
+}
+
+pub struct EvtHandle {
+    pub source_units: Vec<u16>
+    pub channel_idx: u64
+    pub cursor_first: u64
+    pub has_boundary: bool
+    pub boundary: u64
+}
+
+pub struct EventLogState {
+    pub channels: Vec<EvtChannel>
+    pub named: Map<str, u64>
+    pub handles: Map<u64, EvtHandle>
+}
+
+pub fn EventLogState.new() -> EventLogState {
+    EventLogState {
+        channels: Vec.new()
+        named: Map.new()
+        handles: Map.new()
+    }
+}
+
+priv fn evt_number(first: u64, index: u64) -> u32 {
+    let modulus = 0xFFFF_FFFFu64
+    (((first + index) % modulus) + 1u64).to_u32()
+}
+
+priv fn evt_seek(ch: EvtChannel, number: u32) -> Option<u64> {
+    if number == 0u32 || ch.records.is_empty() { return .None }
+    let modulus = 0xFFFF_FFFFu64
+    let base = evt_number(ch.first, 0u64).to_u64()
+    let idx = (number.to_u64() + modulus - base) % modulus
+    if idx < ch.records.len() { .Some(idx) } else { .None }
+}
+
+priv fn append_encoded_units(mut out: Vec<u8>, units: [u16], wide: bool) {
+    if wide {
+        push_bytes(mut out, wunits_to_le_bytes(units).view_of())
+    } else {
+        let s = wunits_to_utf8_lossy(units)
+        push_bytes(mut out, std.bytes.of_str(s).view_of())
+    }
+}
+
+priv fn encode_evt_record(
+    hdr_in: EvtRecordHeader,
+    wide: bool,
+    names: [u16],
+    sid: [u8],
+    strings: [u16],
+    data: [u8],
+) -> Vec<u8> {
+    let hdr = hdr_in
+    let out: Vec<u8> = Vec.new()
+    push_zeros(mut out, EVT_HEADER_SIZE)
+    append_encoded_units(mut out, names, wide)
+    pad_zeros_to(mut out, 8u64)
+    hdr.sid_offset = out.len().to_u32()
+    hdr.sid_len = sid.len().to_u32()
+    push_bytes(mut out, sid)
+    hdr.strings_offset = out.len().to_u32()
+    append_encoded_units(mut out, strings, wide)
+    hdr.data_offset = out.len().to_u32()
+    hdr.data_len = data.len().to_u32()
+    push_bytes(mut out, data)
+    pad_zeros_to(mut out, 4u64)
+    hdr.length = (out.len() + 4u64).to_u32()
+    push_u32_le(mut out, hdr.length)
+    vec_set_u32_le(mut out, 0u64, hdr.length)
+    vec_set_u32_le(mut out, 4u64, hdr.reserved)
+    vec_set_u32_le(mut out, 8u64, hdr.number)
+    vec_set_u32_le(mut out, 12u64, hdr.generated)
+    vec_set_u32_le(mut out, 16u64, hdr.written)
+    vec_set_u32_le(mut out, 20u64, hdr.id)
+    vec_set_u16_le(mut out, 24u64, hdr.ty)
+    vec_set_u16_le(mut out, 26u64, hdr.count)
+    vec_set_u16_le(mut out, 28u64, hdr.category)
+    vec_set_u16_le(mut out, 30u64, hdr.flags)
+    vec_set_u32_le(mut out, 32u64, hdr.closing)
+    vec_set_u32_le(mut out, 36u64, hdr.strings_offset)
+    vec_set_u32_le(mut out, 40u64, hdr.sid_len)
+    vec_set_u32_le(mut out, 44u64, hdr.sid_offset)
+    vec_set_u32_le(mut out, 48u64, hdr.data_len)
+    vec_set_u32_le(mut out, 52u64, hdr.data_offset)
+    move out
+}
+
+priv fn read_evt_text_units(addr: u64, wide: bool, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    if wide {
+        let out: Vec<u16> = Vec.new()
+        for i in 0u64..=limit {
+            let .Some(cur) = checked_add64(addr, i * 2u64) else { return .Err(ERR_INVALID_PARAMETER) }
+            let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+            if u == 0u16 { return .Ok(move out) }
+            out.push(u)
+        }
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let max_b = limit * 3u64
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0u64..=max_b {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(ERR_INVALID_PARAMETER) }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == 0u8 {
+            let s = (try std.text.from_utf8(bytes)).ok() ?? ""
+            let units = win32_rt_base.utf8_to_utf16_units(s)
+            if units.len() <= limit { return .Ok(move units) }
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        bytes.push(b)
+    }
+    .Err(ERR_INVALID_PARAMETER)
+}
+
+priv fn resolve_channel_name(state: Advapi32AState, source_units: [u16]) -> str needs { Advapi32AHost } {
+    let low = ascii_lower(wunits_to_utf8_lossy(source_units))
+    if low == "eventlog" || low == "system" { return "system" }
+    if low == "security" || low == "application" { return move low }
+    if contains_ascii_byte(low, 92u8) { return "application" }
+    let root = effective_predef_key(state, HKEY_LOCAL_MACHINE)
+    let ev_root = match try Advapi32AHost.reg_open_key(
+        root,
+        "SYSTEM\\CurrentControlSet\\Services\\EventLog",
+        0u32,
+        KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+    ) {
+        .Ok(h) => h
+        .Err(_) => return "application"
+    }
+    let logs: Vec<str> = Vec.new()
+    let idx = 0u32
+    while true {
+        match try Advapi32AHost.reg_enum_key(ev_root, idx) {
+            .Ok(sk) => {
+                if eq_ascii_ci(sk.name, low) {
+                    let _ = reg_host_close(ev_root)
+                    return ascii_lower(sk.name)
+                }
+                logs.push(sk.name.clone())
+                idx += 1u32
+            }
+            .Err(_) => break
+        }
+    }
+    for i in 0u64..logs.len() {
+        let log_name = logs[i].clone()
+        if (try Advapi32AHost.reg_open_key(ev_root, "$log_name\\$low", 0u32, KEY_QUERY_VALUE)) is .Ok(sh) {
+            let _ = reg_host_close(sh)
+            let _ = reg_host_close(ev_root)
+            return ascii_lower(log_name)
+        }
+    }
+    let _ = reg_host_close(ev_root)
+    "application"
+}
+
+priv fn open_local_channel(
+    mut state: Advapi32AState,
+    server: [u16],
+    move source: Vec<u16>,
+) -> Result<u64, u32> needs { Advapi32AHost } {
+    if state.destroyed { return .Err(ERR_INVALID_HANDLE) }
+    if server.len() > 255u64 || source.len() > 255u64 { return .Err(ERR_INVALID_PARAMETER) }
+    for i in 0u64..server.len() { if server[i] == 0u16 { return .Err(ERR_INVALID_PARAMETER) } }
+    for i in 0u64..source.len() { if source[i] == 0u16 { return .Err(ERR_INVALID_PARAMETER) } }
+    if !server.is_empty() {
+        let s = wunits_to_utf8_lossy(server)
+        if !is_local_machine_name(s, true) { return .Err(ERR_RPC_S_SERVER_UNAVAILABLE) }
+    }
+    let cname = resolve_channel_name(state, source.view_of())
+    if cname == "security" { return .Err(ERR_ACCESS_DENIED) }
+    let ch_idx = match state.evt.named.lookup(cname.clone()) {
+        .Some(i) => i
+        .None => {
+            let i = state.evt.channels.len()
+            state.evt.channels.push(EvtChannel.empty(false))
+            state.evt.named.insert(move cname, i)
+            i
+        }
+    }
+    let h = alloc_tagged_handle(mut state, EVENTLOG_HANDLE_TAG)
+    state.evt.handles.insert(h, EvtHandle {
+        source_units: move source
+        channel_idx: ch_idx
+        cursor_first: 0u64
+        has_boundary: false
+        boundary: 0u64
+    })
+    .Ok(h)
+}
+
+/// `OpenEventLogA`, `OpenEventLogW`, `RegisterEventSourceA`, and helper `RegisterEventSourceW`.
+pub fn evt_open_event_log(
+    mut state: Advapi32AState,
+    server_va: u64,
+    source_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let source = match read_evt_text_units(source_va, wide, 255u64) {
+        .Ok(u) => move u
+        .Err(rc) => return fail_null(rc)
+    }
+    let server: Vec<u16> = if server_va == 0u64 {
+        Vec.new()
+    } else {
+        match read_evt_text_units(server_va, wide, 255u64) {
+            .Ok(u) => move u
+            .Err(rc) => return fail_null(rc)
+        }
+    }
+    match open_local_channel(mut state, server.view_of(), move source) {
+        .Ok(h) => h
+        .Err(rc) => fail_null(rc)
+    }
+}
+
+/// `CloseEventLog` (and helper `DeregisterEventSource`).
+pub fn evt_close_event_log(mut state: Advapi32AState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.evt.handles.remove(h).is_none() { return fail_bool(ERR_INVALID_HANDLE) }
+    1u64
+}
+
+/// `NotifyChangeEventLog`.
+pub fn evt_notify_change(
+    mut state: Advapi32AState,
+    h: u64,
+    event_h: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if !Advapi32AHost.is_event_handle(event_h) { return fail_bool(ERR_INVALID_HANDLE) }
+    if state.evt.channels[ch_idx].immutable { return fail_bool(ERR_ACCESS_DENIED) }
+    let w = EvtWatch { reader: h, target_event: event_h }
+    let kept: Vec<EvtWatch> = Vec.new()
+    let exists = false
+    for i in 0u64..state.evt.channels[ch_idx].watchers.len() {
+        let cur = state.evt.channels[ch_idx].watchers[i]
+        if state.evt.handles.contains(cur.reader) && Advapi32AHost.is_event_handle(cur.target_event) {
+            if cur == w { exists = true }
+            kept.push(cur)
+        }
+    }
+    if !exists { kept.push(w) }
+    state.evt.channels[ch_idx].watchers = move kept
+    1u64
+}
+
+priv fn signal_evt_watchers(mut state: Advapi32AState, ch_idx: u64) needs { Advapi32AHost } {
+    let kept: Vec<EvtWatch> = Vec.new()
+    let fire: Vec<u64> = Vec.new()
+    for i in 0u64..state.evt.channels[ch_idx].watchers.len() {
+        let w = state.evt.channels[ch_idx].watchers[i]
+        if state.evt.handles.contains(w.reader) && Advapi32AHost.is_event_handle(w.target_event) {
+            fire.push(w.target_event)
+            kept.push(w)
+        }
+    }
+    state.evt.channels[ch_idx].watchers = move kept
+    for i in 0u64..fire.len() {
+        let _ = Advapi32AHost.set_event(fire[i])
+    }
+}
+
+priv fn encode_evt_backup(ch: EvtChannel) -> Vec<u8> {
+    let end = (EVT_FILE_HEADER + ch.bytes).to_u32()
+    let first = if ch.records.is_empty() { 0u32 } else { evt_number(ch.first, 0u64) }
+    let next = evt_number(ch.first, ch.records.len())
+    let out: Vec<u8> = Vec.with_capacity(end.to_u64() + EVT_FILE_FOOTER)
+    push_u32_le(mut out, 48u32)
+    push_u32_le(mut out, ELF_MAGIC)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, 48u32)
+    push_u32_le(mut out, end)
+    push_u32_le(mut out, next)
+    push_u32_le(mut out, first)
+    push_u32_le(mut out, (EVT_LOG_CAPACITY + EVT_FILE_HEADER + EVT_FILE_FOOTER).to_u32())
+    push_u32_le(mut out, if ch.full { 4u32 } else { 0u32 })
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 48u32)
+    for i in 0u64..ch.records.len() {
+        push_bytes(mut out, ch.records[i].wide.view_of())
+    }
+    push_u32_le(mut out, 40u32)
+    push_u32_le(mut out, 0x1111_1111u32)
+    push_u32_le(mut out, 0x2222_2222u32)
+    push_u32_le(mut out, 0x3333_3333u32)
+    push_u32_le(mut out, 0x4444_4444u32)
+    push_u32_le(mut out, 48u32)
+    push_u32_le(mut out, end)
+    push_u32_le(mut out, next)
+    push_u32_le(mut out, first)
+    push_u32_le(mut out, 40u32)
+    move out
+}
+
+priv fn decode_evt_zstrings(raw: [u8], offset: u64, count: u64) -> Option<Vec<u16>> {
+    let out: Vec<u16> = Vec.new()
+    if count == 0u64 { return .Some(move out) }
+    if (offset & 1u64) != 0u64 || offset < EVT_HEADER_SIZE || offset >= raw.len() { return .None }
+    let rem = count
+    let pos = offset
+    while pos + 2u64 <= raw.len() {
+        let u = slice_u16_le(raw, pos) ?? 0u16
+        out.push(u)
+        pos += 2u64
+        if u == 0u16 {
+            rem -= 1u64
+            if rem == 0u64 { return .Some(move out) }
+        }
+    }
+    .None
+}
+
+priv fn decode_evt_record(raw_rec: [u8], expected_num: u32) -> Result<EvtRecord, u32> {
+    let rlen = raw_rec.len()
+    if rlen < EVT_HEADER_SIZE + 4u64 || rlen > EVT_MAX_READ || (rlen & 3u64) != 0u64 {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    let body_len = rlen - 4u64
+    let hdr = EvtRecordHeader {
+        length: slice_u32_le(raw_rec, 0u64) ?? 0u32
+        reserved: slice_u32_le(raw_rec, 4u64) ?? 0u32
+        number: slice_u32_le(raw_rec, 8u64) ?? 0u32
+        generated: slice_u32_le(raw_rec, 12u64) ?? 0u32
+        written: slice_u32_le(raw_rec, 16u64) ?? 0u32
+        id: slice_u32_le(raw_rec, 20u64) ?? 0u32
+        ty: slice_u16_le(raw_rec, 24u64) ?? 0u16
+        count: slice_u16_le(raw_rec, 26u64) ?? 0u16
+        category: slice_u16_le(raw_rec, 28u64) ?? 0u16
+        flags: slice_u16_le(raw_rec, 30u64) ?? 0u16
+        closing: slice_u32_le(raw_rec, 32u64) ?? 0u32
+        strings_offset: slice_u32_le(raw_rec, 36u64) ?? 0u32
+        sid_len: slice_u32_le(raw_rec, 40u64) ?? 0u32
+        sid_offset: slice_u32_le(raw_rec, 44u64) ?? 0u32
+        data_len: slice_u32_le(raw_rec, 48u64) ?? 0u32
+        data_offset: slice_u32_le(raw_rec, 52u64) ?? 0u32
+    }
+    let tail_len = slice_u32_le(raw_rec, body_len) ?? 0u32
+    if hdr.length.to_u64() != rlen || tail_len != hdr.length || hdr.reserved != ELF_MAGIC || hdr.number != expected_num {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    let body = raw_rec[0u64..body_len]
+    let .Some(names) = decode_evt_zstrings(body, EVT_HEADER_SIZE, 2u64) else {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    let after = EVT_HEADER_SIZE + names.len() * 2u64
+    let sid: Vec<u8> = Vec.new()
+    if hdr.sid_len != 0u32 {
+        let so = hdr.sid_offset.to_u64()
+        let sl = hdr.sid_len.to_u64()
+        if so < after || so + sl > body_len { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+        for i in 0u64..sl { sid.push(body[so + i]) }
+        if sid.len() < 8u64 || sid[0] != 1u8 || sid[1] > 15u8 || sid.len() != 8u64 + sid[1].to_u64() * 4u64 {
+            return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+        }
+        after = so + sl
+    }
+    let .Some(inserts) = decode_evt_zstrings(body, hdr.strings_offset.to_u64(), hdr.count.to_u64()) else {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    if !inserts.is_empty() {
+        if hdr.strings_offset.to_u64() < after { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+        after = hdr.strings_offset.to_u64() + inserts.len() * 2u64
+    }
+    let data: Vec<u8> = Vec.new()
+    if hdr.data_len != 0u32 {
+        let doff = hdr.data_offset.to_u64()
+        let dl = hdr.data_len.to_u64()
+        if doff < after || doff + dl > body_len { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+        for i in 0u64..dl { data.push(body[doff + i]) }
+    }
+    let ansi = encode_evt_record(hdr, false, names.view_of(), sid.view_of(), inserts.view_of(), data.view_of())
+    if ansi.len() > EVT_MAX_READ { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+    .Ok(EvtRecord { ansi: move ansi, wide: vec_clone_u8(raw_rec) })
+}
+
+priv fn decode_evt_backup(bytes: [u8]) -> Result<EvtChannel, u32> {
+    if bytes.len() >= 8u64 && bytes[0] == 0x45u8 && bytes[1] == 0x6Cu8 && bytes[2] == 0x66u8
+        && bytes[3] == 0x46u8 && bytes[4] == 0x69u8 && bytes[5] == 0x6Cu8
+        && bytes[6] == 0x65u8 && bytes[7] == 0u8
+    {
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    if bytes.len() < EVT_FILE_HEADER + EVT_FILE_FOOTER { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+    if (slice_u32_le(bytes, 0u64) ?? 0u32) != 48u32
+        || (slice_u32_le(bytes, 44u64) ?? 0u32) != 48u32
+        || (slice_u32_le(bytes, 4u64) ?? 0u32) != ELF_MAGIC
+        || (slice_u32_le(bytes, 8u64) ?? 0u32) != 1u32
+        || (slice_u32_le(bytes, 12u64) ?? 0u32) != 1u32
+    {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    let flags = slice_u32_le(bytes, 36u64) ?? 0u32
+    if (flags & 1u32) != 0u32 { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+    if (flags & 2u32) != 0u32 { return .Err(ERR_NOT_SUPPORTED) }
+    let begin = (slice_u32_le(bytes, 16u64) ?? 0u32).to_u64()
+    let end = (slice_u32_le(bytes, 20u64) ?? 0u32).to_u64()
+    let next = slice_u32_le(bytes, 24u64) ?? 0u32
+    let oldest = slice_u32_le(bytes, 28u64) ?? 0u32
+    if begin < 48u64 || begin > end || (begin & 3u64) != 0u64 || (end & 3u64) != 0u64
+        || end + EVT_FILE_FOOTER > bytes.len() || next == 0u32
+        || (oldest == 0u32) != (begin == end)
+        || end - begin > EVT_LOG_CAPACITY
+    {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    let eof: [u32; 10] = [
+        40u32, 0x1111_1111u32, 0x2222_2222u32, 0x3333_3333u32, 0x4444_4444u32,
+        begin.to_u32(), end.to_u32(), next, oldest, 40u32,
+    ]
+    for i in 0u64..10u64 {
+        if (slice_u32_le(bytes, end + i * 4u64) ?? 0u32) != eof[i] {
+            return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+        }
+    }
+    let ch = EvtChannel.empty(true)
+    ch.first = if oldest > 0u32 { (oldest - 1u32).to_u64() } else { 0u64 }
+    ch.full = (flags & 4u32) != 0u32
+    let at = begin
+    while at < end {
+        let sz = (slice_u32_le(bytes, at) ?? 0u32).to_u64()
+        if sz == 0u64 || at + sz > end { return .Err(ERR_EVENTLOG_FILE_CORRUPT) }
+        let exp_num = evt_number(ch.first, ch.records.len())
+        let rec = match decode_evt_record(bytes[at..(at + sz)], exp_num) {
+            .Ok(r) => move r
+            .Err(rc) => return .Err(rc)
+        }
+        ch.records.push(move rec)
+        ch.bytes += sz
+        at += sz
+    }
+    if !ch.records.is_empty() && next != evt_number(ch.first, ch.records.len()) {
+        return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+    }
+    .Ok(move ch)
+}
+
+priv fn save_evt_channel(ch: EvtChannel, name_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if ch.immutable { return ERR_ACCESS_DENIED }
+    let name = match io_read_name(name_va, wide, 32_768u64) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    if name.is_empty() { return ERR_INVALID_PARAMETER }
+    let has_priv = match try Advapi32AHost.has_privilege(SE_BACKUP_PRIVILEGE) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if !has_priv { return ERR_PRIVILEGE_NOT_HELD }
+    let data = encode_evt_backup(ch)
+    match try Advapi32AHost.vfs_write_file_create_new(name, data.view_of()) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+/// `BackupEventLogA` / `BackupEventLogW`.
+pub fn evt_backup_event_log(
+    state: Advapi32AState,
+    h: u64,
+    name_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let rc = save_evt_channel(state.evt.channels[ch_idx], name_va, wide)
+    if rc == ERR_SUCCESS { 1u64 } else { fail_bool(rc) }
+}
+
+/// `OpenBackupEventLogA` / `OpenBackupEventLogW`.
+pub fn evt_open_backup_event_log(
+    mut state: Advapi32AState,
+    server_va: u64,
+    name_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return fail_null(ERR_INVALID_HANDLE) }
+    if server_va != 0u64 {
+        let m = match io_read_name(server_va, wide, 256u64) {
+            .Ok(s) => move s
+            .Err(rc) => return fail_null(rc)
+        }
+        if !is_local_machine_name(m, true) { return fail_null(ERR_RPC_S_SERVER_UNAVAILABLE) }
+    }
+    let name = match io_read_name(name_va, wide, 32_768u64) {
+        .Ok(s) => move s
+        .Err(rc) => return fail_null(rc)
+    }
+    let raw_n: [u8] = name
+    if raw_n.len() < 3u64
+        || !((raw_n[0] >= 65u8 && raw_n[0] <= 90u8) || (raw_n[0] >= 97u8 && raw_n[0] <= 122u8))
+        || raw_n[1] != 58u8
+        || (raw_n[2] != 92u8 && raw_n[2] != 47u8)
+    {
+        return fail_null(ERR_INVALID_PARAMETER)
+    }
+    let bytes = match try Advapi32AHost.vfs_read_file_bounded(name, EVT_LOG_CAPACITY + 65_536u64) {
+        .Ok(b) => move b
+        .Err(e) => return fail_null(host_err_code(e, ERR_FILE_NOT_FOUND))
+    }
+    let ch = match decode_evt_backup(bytes.view_of()) {
+        .Ok(c) => move c
+        .Err(rc) => return fail_null(rc)
+    }
+    let ch_idx = state.evt.channels.len()
+    state.evt.channels.push(move ch)
+    let h = alloc_tagged_handle(mut state, EVENTLOG_HANDLE_TAG)
+    state.evt.handles.insert(h, EvtHandle {
+        source_units: Vec.new()
+        channel_idx: ch_idx
+        cursor_first: 0u64
+        has_boundary: false
+        boundary: 0u64
+    })
+    h
+}
+
+/// `ClearEventLogA` / `ClearEventLogW`.
+pub fn evt_clear_event_log(
+    mut state: Advapi32AState,
+    h: u64,
+    backup_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if state.evt.channels[ch_idx].immutable { return fail_bool(ERR_ACCESS_DENIED) }
+    if backup_va != 0u64 {
+        let rc = save_evt_channel(state.evt.channels[ch_idx], backup_va, wide)
+        if rc != ERR_SUCCESS { return fail_bool(rc) }
+    }
+    let cnt = state.evt.channels[ch_idx].records.len()
+    state.evt.channels[ch_idx].first += cnt
+    state.evt.channels[ch_idx].records = Vec.new()
+    state.evt.channels[ch_idx].full = false
+    state.evt.channels[ch_idx].bytes = 0u64
+    signal_evt_watchers(mut state, ch_idx)
+    1u64
+}
+
+/// `GetEventLogInformation`.
+pub fn evt_get_information(
+    state: Advapi32AState,
+    h: u64,
+    level: u32,
+    buf_va: u64,
+    size: u32,
+    needed_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if level != 0u32 { return fail_bool(ERR_INVALID_LEVEL) }
+    let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if buf_va == 0u64 || needed_va == 0u64 { return fail_bool(ERR_RPC_X_NULL_REF_POINTER) }
+    let _ = wr_u32(needed_va, 4u32)
+    if size < 4u32 { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    let _ = wr_u32(buf_va, if state.evt.channels[ch_idx].full { 1u32 } else { 0u32 })
+    1u64
+}
+
+/// `GetNumberOfEventLogRecords` (`oldest = false`) and `GetOldestEventLogRecord` (`true`).
+pub fn evt_query_count(
+    state: Advapi32AState,
+    h: u64,
+    out_va: u64,
+    oldest: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let val = if oldest {
+        if state.evt.channels[ch_idx].records.is_empty() {
+            0u32
+        } else {
+            evt_number(state.evt.channels[ch_idx].first, 0u64)
+        }
+    } else {
+        state.evt.channels[ch_idx].records.len().to_u32()
+    }
+    let _ = wr_u32(out_va, val)
+    1u64
+}
+
+priv fn evt_report_inner(
+    mut state: Advapi32AState,
+    h: u64,
+    ty: u16,
+    category: u16,
+    id: u32,
+    sid_va: u64,
+    count: u16,
+    data_len: u32,
+    strings_va: u64,
+    data_va: u64,
+    mode: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some((ch_idx, src_units)) = state.evt.handles.get_view(h).map { move v =>
+        (v.channel_idx, vec_clone_u16(v.source_units.view_of()))
+    } else {
+        return ERR_INVALID_HANDLE
+    }
+    if ty != 0u16 && ty != 1u16 && ty != 2u16 && ty != 4u16 && ty != 8u16 && ty != 16u16 {
+        return ERR_CRC
+    }
+    if data_len > EVT_MAX_RAW_DATA
+        || (count != 0u16 && !guest_accessible(strings_va, count.to_u64() * 8u64, false))
+        || (data_len != 0u32 && !guest_accessible(data_va, data_len.to_u64(), false))
+        || (mode == 2u8 && ((count == 0u16 && strings_va != 0u64) || (data_len == 0u32 && data_va != 0u64)))
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let sid: Vec<u8> = if sid_va == 0u64 {
+        Vec.new()
+    } else {
+        match read_sid_checked(sid_va) {
+            .Ok(s) => move s
+            .Err(rc) => return rc
+        }
+    }
+    let inserts: Vec<u16> = Vec.new()
+    for i in 0u64..count.to_u64() {
+        let sp = port_guest_mem.GuestMemSys.rd_u64(strings_va + i * 8u64)
+        let units = if mode == 2u8 {
+            let .Some(u) = read_unicode_string_units(sp) else { return ERR_INVALID_PARAMETER }
+            if u.len() > EVT_MAX_INSERT_UNITS { return ERR_INVALID_PARAMETER }
+            for k in 0u64..u.len() { if u[k] == 0u16 { return ERR_INVALID_PARAMETER } }
+            move u
+        } else {
+            match read_evt_text_units(sp, mode == 1u8, EVT_MAX_INSERT_UNITS) {
+                .Ok(u) => move u
+                .Err(rc) => return rc
+            }
+        }
+        for k in 0u64..units.len() { inserts.push(units[k]) }
+        inserts.push(0u16)
+        if inserts.len() > EVT_MAX_READ / 2u64 { return ERR_INVALID_PARAMETER }
+    }
+    let raw: Vec<u8> = if data_len == 0u32 {
+        Vec.new()
+    } else {
+        match rd_bytes(data_va, data_len.to_u64()) {
+            .Some(b) => move b
+            .None => return ERR_INVALID_PARAMETER
+        }
+    }
+    if state.evt.channels[ch_idx].immutable { return ERR_ACCESS_DENIED }
+    if state.evt.channels[ch_idx].full { return ERR_LOG_FILE_FULL }
+    let names = src_units
+    names.push(0u16)
+    let cn = Advapi32AHost.computer_name() ?? ""
+    let cn_units = win32_rt_base.utf8_to_utf16_units(cn)
+    for i in 0u64..cn_units.len() { names.push(cn_units[i]) }
+    names.push(0u16)
+    let now_s = host_unix_secs_now()
+    let hdr = EvtRecordHeader {
+        reserved: ELF_MAGIC
+        number: evt_number(state.evt.channels[ch_idx].first, state.evt.channels[ch_idx].records.len())
+        generated: now_s
+        written: now_s
+        id
+        ty
+        count
+        category
+    }
+    let ansi = encode_evt_record(hdr, false, names.view_of(), sid.view_of(), inserts.view_of(), raw.view_of())
+    let wide = encode_evt_record(hdr, true, names.view_of(), sid.view_of(), inserts.view_of(), raw.view_of())
+    let max_len = if ansi.len() > wide.len() { ansi.len() } else { wide.len() }
+    if max_len > EVT_MAX_READ { return ERR_INVALID_PARAMETER }
+    if wide.len() > EVT_LOG_CAPACITY - state.evt.channels[ch_idx].bytes {
+        state.evt.channels[ch_idx].full = true
+        return ERR_LOG_FILE_FULL
+    }
+    state.evt.channels[ch_idx].bytes += wide.len()
+    state.evt.channels[ch_idx].full = state.evt.channels[ch_idx].bytes == EVT_LOG_CAPACITY
+    state.evt.channels[ch_idx].records.push(EvtRecord { ansi: move ansi, wide: move wide })
+    signal_evt_watchers(mut state, ch_idx)
+    ERR_SUCCESS
+}
+
+/// `ReportEventA` (exported) and helper `ReportEventW`.
+pub fn evt_report_event(
+    mut state: Advapi32AState,
+    h: u64,
+    ty: u16,
+    category: u16,
+    id: u32,
+    sid_va: u64,
+    count: u16,
+    data_len: u32,
+    strings_va: u64,
+    data_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = evt_report_inner(mut state, h, ty, category, id, sid_va, count, data_len, strings_va, data_va, if wide { 1u8 } else { 0u8 })
+    if rc == ERR_SUCCESS { 1u64 } else { fail_bool(rc) }
+}
+
+/// `ElfRegisterEventSourceW`.
+pub fn evt_elf_register_w(
+    mut state: Advapi32AState,
+    server_va: u64,
+    source_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if !guest_accessible(out_va, 8u64, true) { return NT_STATUS_INVALID_PARAMETER }
+    let _ = wr_u64(out_va, 0u64)
+    let .Some(source) = read_unicode_string_units(source_va) else { return NT_STATUS_INVALID_PARAMETER }
+    let server: Vec<u16> = if server_va == 0u64 {
+        Vec.new()
+    } else {
+        let .Some(u) = read_unicode_string_units(server_va) else { return NT_STATUS_INVALID_PARAMETER }
+        move u
+    }
+    match open_local_channel(mut state, server.view_of(), move source) {
+        .Ok(h) => {
+            let _ = wr_u64(out_va, h)
+            NT_STATUS_SUCCESS
+        }
+        .Err(rc) => {
+            if rc == ERR_ACCESS_DENIED { NT_STATUS_ACCESS_DENIED }
+            else if rc == ERR_RPC_S_SERVER_UNAVAILABLE { NT_RPC_SERVER_UNAVAILABLE }
+            else { NT_STATUS_INVALID_PARAMETER }
+        }
+    }
+}
+
+/// `ElfDeregisterEventSource`.
+pub fn evt_elf_deregister(mut state: Advapi32AState, h: u64) -> u32 {
+    if state.evt.handles.remove(h).is_none() { NT_STATUS_INVALID_HANDLE } else { NT_STATUS_SUCCESS }
+}
+
+/// `ElfReportEventW`.
+pub fn evt_elf_report_w(
+    mut state: Advapi32AState,
+    h: u64,
+    ty: u16,
+    category: u16,
+    id: u32,
+    sid_va: u64,
+    count: u16,
+    data_len: u32,
+    strings_va: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = evt_report_inner(mut state, h, ty, category, id, sid_va, count, data_len, strings_va, data_va, 2u8)
+    if rc == ERR_SUCCESS { NT_STATUS_SUCCESS }
+    else if rc == ERR_INVALID_HANDLE { NT_STATUS_INVALID_HANDLE }
+    else if rc == ERR_CRC { NT_STATUS_CRC_ERROR }
+    else if rc == ERR_LOG_FILE_FULL { NT_STATUS_LOG_FILE_FULL }
+    else { NT_STATUS_INVALID_PARAMETER }
+}
+
+/// `ReadEventLogA` / `ReadEventLogW`.
+pub fn evt_read_event_log(
+    mut state: Advapi32AState,
+    h: u64,
+    flags: u32,
+    offset: u32,
+    buf_va: u64,
+    capacity: u32,
+    read_va: u64,
+    needed_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (flags != 5u32 && flags != 6u32 && flags != 9u32 && flags != 10u32)
+        || buf_va == 0u64 || read_va == 0u64 || needed_va == 0u64
+        || capacity.to_u64() > EVT_MAX_READ
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(handle_obj) = state.evt.handles.remove(h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let ch_idx = handle_obj.channel_idx
+    let seek = (flags & 2u32) != 0u32
+    let backwards = (flags & 8u32) != 0u32
+    let ch_first = state.evt.channels[ch_idx].first
+    let ch_len = state.evt.channels[ch_idx].records.len()
+    let initial = if backwards { ch_len } else { 0u64 }
+    let boundary = if seek {
+        match evt_seek(state.evt.channels[ch_idx], offset) {
+            .Some(pos) => pos + (if backwards { 1u64 } else { 0u64 })
+            .None => {
+                state.evt.handles.insert(h, move handle_obj)
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+        }
+    } else if handle_obj.cursor_first == ch_first && handle_obj.has_boundary {
+        handle_obj.boundary
+    } else {
+        initial
+    }
+    let cap = capacity.to_u64()
+    let out: Vec<u8> = Vec.new()
+    while true {
+        if backwards && boundary == 0u64 { break }
+        let idx = if backwards { boundary - 1u64 } else { boundary }
+        if idx >= ch_len { break }
+        let rbytes = if wide {
+            state.evt.channels[ch_idx].records[idx].wide.view_of()
+        } else {
+            state.evt.channels[ch_idx].records[idx].ansi.view_of()
+        }
+        if rbytes.len() > cap - out.len() {
+            if out.is_empty() {
+                let need = rbytes.len().to_u32()
+                state.evt.handles.insert(h, move handle_obj)
+                let _ = wr_u32(read_va, 0u32)
+                let _ = wr_u32(needed_va, need)
+                return fail_bool(ERR_INSUFFICIENT_BUFFER)
+            }
+            break
+        }
+        push_bytes(mut out, rbytes)
+        boundary = if backwards { idx } else { idx + 1u64 }
+    }
+    if out.is_empty() {
+        state.evt.handles.insert(h, move handle_obj)
+        return fail_bool(ERR_HANDLE_EOF)
+    }
+    handle_obj.cursor_first = ch_first
+    handle_obj.has_boundary = true
+    handle_obj.boundary = boundary
+    state.evt.handles.insert(h, move handle_obj)
+    let _ = wr_bytes(buf_va, out.view_of())
+    let _ = wr_u32(read_va, out.len().to_u32())
+    let _ = wr_u32(needed_va, 0u32)
+    1u64
+}
+
+/// Public helpers for the 3 exports registered by `win32_user_gdi_advapi`.
+pub fn evt_register_event_source_w(mut state: Advapi32AState, server_va: u64, source_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    evt_open_event_log(mut state, server_va, source_va, true)
+}
+
+pub fn evt_deregister_event_source(mut state: Advapi32AState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    evt_close_event_log(mut state, h)
+}
+
+pub fn evt_report_event_w(
+    mut state: Advapi32AState,
+    h: u64,
+    ty: u16,
+    category: u16,
+    id: u32,
+    sid_va: u64,
+    count: u16,
+    data_len: u32,
+    strings_va: u64,
+    data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    evt_report_event(mut state, h, ty, category, id, sid_va, count, data_len, strings_va, data_va, true)
+}

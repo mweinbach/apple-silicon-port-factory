@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/etw.rs.
+// ABI references: Wine 12.0-rc2 include/{evntprov,evntrace,wmistr,winternl}.h,
+// dlls/{advapi32/advapi32.spec,ntdll/misc.c}.
+// Copyright 2000 Juergen Schmied, 2010 Marcus Meissner, 2005 Mike McCormack,
+// 2010 Hans Leidekker for CodeWeavers.
+
+/// Real-time ETW session control, enablement, and consumer delivery APIs.
+namespace win32_advapi32_a
+
+priv fn read_etw_logger_name(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    if wide {
+        let units: Vec<u16> = Vec.new()
+        for i in 0u64..=1024u64 {
+            let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+            if u == 0u16 {
+                if units.is_empty() { return .Err(ERR_INVALID_PARAMETER) }
+                return match wunits_to_utf8_strict(units.view_of()) {
+                    .Some(s) => .Ok(move s)
+                    .None => .Err(ERR_INVALID_PARAMETER)
+                }
+            }
+            units.push(u)
+        }
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0u64..=1024u64 {
+        let b = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+        if b == 0u8 {
+            if bytes.is_empty() { return .Err(ERR_INVALID_PARAMETER) }
+            return match try std.text.from_utf8(bytes) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err(ERR_INVALID_PARAMETER)
+            }
+        }
+        bytes.push(b)
+    }
+    .Err(ERR_INVALID_PARAMETER)
+}
+
+@derive(Copy, Eq, Show)
+priv struct PropSlots {
+    pub size: u64
+    pub logger: u64
+    pub file: u64
+}
+
+priv fn read_prop_slots(data_va: u64) -> Result<PropSlots, u32> needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let size = port_guest_mem.GuestMemSys.rd_u32(data_va).to_u64()
+    if size < ETW_PROPERTY_SIZE { return .Err(ERR_BAD_LENGTH) }
+    let file = port_guest_mem.GuestMemSys.rd_u32(data_va + 112u64).to_u64()
+    let logger = port_guest_mem.GuestMemSys.rd_u32(data_va + 116u64).to_u64()
+    if (logger != 0u64 && (logger < ETW_PROPERTY_SIZE || logger >= size))
+        || (file != 0u64 && (file < ETW_PROPERTY_SIZE || file >= size))
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    .Ok(PropSlots { size, logger, file })
+}
+
+priv fn fill_prop_slots(slots: PropSlots, data_va: u64, s: EtwSession, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let text = encode_str_z(s.name, wide)
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    if (slots.logger != 0u64 && slots.logger + text.len() > slots.size)
+        || (slots.file != 0u64 && slots.file + unit > slots.size)
+    {
+        return ERR_MORE_DATA
+    }
+    if slots.logger != 0u64 && slots.file != 0u64
+        && slots.file < slots.logger + text.len()
+        && slots.logger < slots.file + unit
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let _ = zero_guest(data_va + 4u64, 108u64)
+    let _ = wr_u64(data_va + 8u64, s.handle)
+    let _ = wr_guid(data_va + 24u64, s.id)
+    let _ = wr_u32(data_va + 40u64, s.clock)
+    let _ = wr_u32(data_va + 44u64, WNODE_FLAG_TRACED_GUID)
+    let _ = wr_u32(data_va + 48u64, s.buffer_kb)
+    let _ = wr_u32(data_va + 52u64, s.minimum)
+    let _ = wr_u32(data_va + 56u64, s.maximum)
+    let _ = wr_u32(data_va + 64u64, TRACE_REALTIME)
+    let _ = wr_u32(data_va + 68u64, s.flush)
+    let bsz = s.buffer_kb.to_u64() * 1024u64
+    let buffered = ((s.backlog.bytes + bsz - 1u64) / bsz).to_u32()
+    let reserved = if s.minimum > buffered { s.minimum } else { buffered }
+    let _ = wr_u32(data_va + 80u64, reserved)
+    let _ = wr_u32(data_va + 84u64, reserved - buffered)
+    let _ = wr_u32(data_va + 88u64, s.lost)
+    let _ = wr_u32(data_va + 92u64, s.written)
+    let _ = wr_u32(data_va + 100u64, s.rt_buffers_lost)
+    if slots.logger != 0u64 { let _ = wr_bytes(data_va + slots.logger, text.view_of()) }
+    if slots.file != 0u64 { let _ = zero_guest(data_va + slots.file, unit) }
+    ERR_SUCCESS
+}
+
+/// `StartTraceA` / `StartTraceW`.
+pub fn etw_start_trace(
+    mut state: Advapi32AState,
+    handle_va: u64,
+    name_va: u64,
+    data_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return ERR_INVALID_HANDLE }
+    if handle_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let _ = wr_u64(handle_va, 0u64)
+    let name = match read_etw_logger_name(name_va, wide) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    let slots = match read_prop_slots(data_va) {
+        .Ok(s) => s
+        .Err(rc) => return rc
+    }
+    let wflags = port_guest_mem.GuestMemSys.rd_u32(data_va + 44u64)
+    if slots.logger == 0u64 || (wflags & WNODE_FLAG_TRACED_GUID) == 0u32 { return ERR_INVALID_PARAMETER }
+    if port_guest_mem.GuestMemSys.rd_u32(data_va + 64u64) != TRACE_REALTIME
+        || port_guest_mem.GuestMemSys.rd_u32(data_va + 72u64) != 0u32
+        || (wflags & (0xFFFF_FFFFu32 ^ WNODE_FLAG_TRACED_GUID)) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u32(data_va + 60u64) != 0u32
+    {
+        return ERR_NOT_SUPPORTED
+    }
+    if slots.file != 0u64 {
+        let unit: u64 = if wide { 2u64 } else { 1u64 }
+        if slots.file + unit > slots.size { return ERR_BAD_LENGTH }
+        let nonempty = if wide {
+            port_guest_mem.GuestMemSys.rd_u16(data_va + slots.file) != 0u16
+        } else {
+            port_guest_mem.GuestMemSys.rd_u8(data_va + slots.file) != 0u8
+        }
+        if nonempty { return ERR_NOT_SUPPORTED }
+    }
+    let raw_clk = port_guest_mem.GuestMemSys.rd_u32(data_va + 40u64)
+    let clock = if raw_clk == 0u32 { 1u32 } else { raw_clk }
+    if clock > 2u32 { return ERR_NOT_SUPPORTED }
+    let id_in = rd_guid(data_va + 24u64) ?? guid_zero()
+    let id = if guid_is_zero(id_in) { new_guid() } else { id_in }
+    let req_kb = port_guest_mem.GuestMemSys.rd_u32(data_va + 48u64)
+    let buffer_kb = if req_kb == 0u32 { 64u32 } else if req_kb < 4u32 { 4u32 } else { req_kb }
+    let raw_min = port_guest_mem.GuestMemSys.rd_u32(data_va + 52u64)
+    let minimum = if raw_min < 2u32 { 2u32 } else { raw_min }
+    let raw_max = port_guest_mem.GuestMemSys.rd_u32(data_va + 56u64)
+    let maximum = if raw_max == 0u32 {
+        if minimum > 8u32 { minimum } else { 8u32 }
+    } else if raw_max < minimum {
+        minimum
+    } else {
+        raw_max
+    }
+    if buffer_kb.to_u64() * maximum.to_u64() > 8192u64 { return ERR_NO_SYSTEM_RESOURCES }
+    let skeys = state.etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        if state.etw.sessions.get_view(skeys[i]) is .Some(s) {
+            if eq_ascii_ci(s.name, name) || s.id == id {
+                return ERR_ALREADY_EXISTS
+            }
+        }
+    }
+    let logger_id = 0u16
+    for cand in 1u16..=63u16 {
+        let used = false
+        for i in 0u64..skeys.len() {
+            if state.etw.sessions.get_view(skeys[i]) is .Some(s) && s.logger == cand { used = true }
+        }
+        if !used {
+            logger_id = cand
+            break
+        }
+    }
+    if logger_id == 0u16 { return ERR_NO_SYSTEM_RESOURCES }
+    let raw_flush = port_guest_mem.GuestMemSys.rd_u32(data_va + 68u64)
+    let h = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
+    let sess = EtwSession {
+        handle: h
+        id
+        logger: logger_id
+        name: move name
+        clock
+        start: host_filetime_now()
+        buffer_kb
+        minimum
+        maximum
+        flush: if raw_flush == 0u32 { 1u32 } else { raw_flush }
+        lost: 0u32
+        rt_buffers_lost: 0u32
+        written: 0u32
+        enabled: Map.new()
+        groups: Map.new()
+        disallowed: Set.new()
+        backlog: EtwQueue.new()
+    }
+    let frc = fill_prop_slots(slots, data_va, sess, wide)
+    if frc != ERR_SUCCESS {
+        return if frc == ERR_MORE_DATA { ERR_BAD_LENGTH } else { frc }
+    }
+    state.etw.sessions.insert(h, move sess)
+    let _ = wr_u64(handle_va, h)
+    ERR_SUCCESS
+}
+
+priv fn session_by_name(etw: EtwState, name: str) -> Result<u64, u32> {
+    let skeys = etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        if etw.sessions.get_view(skeys[i]) is .Some(s) && eq_ascii_ci(s.name, name) {
+            return .Ok(skeys[i])
+        }
+    }
+    .Err(ERR_WMI_INSTANCE_NOT_FOUND)
+}
+
+/// `ControlTrace{A,W}`, `QueryTrace{A,W}`, `UpdateTrace{A,W}`, `StopTrace{A,W}`, `FlushTrace{A,W}`.
+pub fn etw_control_trace(
+    mut state: Advapi32AState,
+    handle_in: u64,
+    name_va: u64,
+    data_va: u64,
+    code: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if code > 3u32 || (handle_in == 0u64 && name_va == 0u64) { return ERR_INVALID_PARAMETER }
+    let slots = match read_prop_slots(data_va) {
+        .Ok(s) => s
+        .Err(rc) => return rc
+    }
+    let h = if name_va != 0u64 {
+        let nm = match read_etw_logger_name(name_va, wide) {
+            .Ok(s) => move s
+            .Err(rc) => return rc
+        }
+        match session_by_name(state.etw, nm) {
+            .Ok(sh) => sh
+            .Err(rc) => return rc
+        }
+    } else {
+        handle_in
+    }
+    let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_WMI_INSTANCE_NOT_FOUND }
+    if code == 2u32 {
+        let max_v = port_guest_mem.GuestMemSys.rd_u32(data_va + 56u64)
+        let mode = port_guest_mem.GuestMemSys.rd_u32(data_va + 64u64)
+        let flush_v = port_guest_mem.GuestMemSys.rd_u32(data_va + 68u64)
+        let wflags = port_guest_mem.GuestMemSys.rd_u32(data_va + 44u64)
+        if (wflags & WNODE_FLAG_TRACED_GUID) == 0u32 {
+            state.etw.sessions.insert(h, move mut_s)
+            return ERR_INVALID_PARAMETER
+        }
+        if mode != TRACE_REALTIME || port_guest_mem.GuestMemSys.rd_u32(data_va + 72u64) != 0u32
+            || slots.file != 0u64 || (wflags & (0xFFFF_FFFFu32 ^ WNODE_FLAG_TRACED_GUID)) != 0u32
+        {
+            state.etw.sessions.insert(h, move mut_s)
+            return ERR_NOT_SUPPORTED
+        }
+        let old_max = mut_s.maximum
+        let old_flush = mut_s.flush
+        if max_v != 0u32 {
+            if max_v < mut_s.minimum || max_v.to_u64() * mut_s.buffer_kb.to_u64() > 8192u64 {
+                state.etw.sessions.insert(h, move mut_s)
+                return ERR_INVALID_PARAMETER
+            }
+            mut_s.maximum = max_v
+        }
+        if flush_v != 0u32 { mut_s.flush = flush_v }
+        let frc = fill_prop_slots(slots, data_va, mut_s, wide)
+        if frc != ERR_SUCCESS {
+            mut_s.maximum = old_max
+            mut_s.flush = old_flush
+            state.etw.sessions.insert(h, move mut_s)
+            return if frc == ERR_MORE_DATA { ERR_BAD_LENGTH } else { frc }
+        }
+        state.etw.sessions.insert(h, move mut_s)
+        return ERR_SUCCESS
+    }
+    let frc = fill_prop_slots(slots, data_va, mut_s, wide)
+    if code == 1u32 {
+        let notifs: Vec<EtwNotif> = Vec.new()
+        let pkeys = state.etw.providers.keys_view()
+        for i in 0u64..pkeys.len() {
+            let ph = pkeys[i]
+            if state.etw.providers.get_view(ph) is .Some(p) && p.callback != 0u64 {
+                if session_routes_merged(mut_s, p.id, p.group).is_some() {
+                    let merged = etw_merged_for_provider(state.etw, p.id, p.group)
+                    notifs.push(EtwNotif {
+                        is_modern: true
+                        is_classic_initial: false
+                        handle: ph
+                        source: guid_zero()
+                        control: if merged.is_some() { 1u32 } else { 0u32 }
+                        sub: merged ?? EtwSub {}
+                    })
+                }
+            }
+        }
+        let ekeys = mut_s.enabled.keys_view()
+        for i in 0u64..ekeys.len() {
+            let eg = ekeys[i]
+            if mut_s.enabled.lookup(eg) is .Some(sub) {
+                let cn = etw_collect_classic_notifs(state.etw, eg, sub, false)
+                etw_notif_append(mut notifs, cn.view_of())
+            }
+        }
+        let nrc = etw_dispatch_notifs(mut state, notifs.view_of())
+        if nrc != 0u32 { return nrc }
+        return frc
+    }
+    state.etw.sessions.insert(h, move mut_s)
+    frc
+}
+
+/// `QueryAllTracesA` / `QueryAllTracesW`.
+pub fn etw_query_all_traces(
+    state: Advapi32AState,
+    array_va: u64,
+    count: u32,
+    required_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if required_va == 0u64 || array_va == 0u64 || count == 0u32 { return ERR_INVALID_PARAMETER }
+    let skeys = state.etw.sessions.keys_view()
+    let _ = wr_u32(required_va, skeys.len().to_u32())
+    let take = if count.to_u64() < skeys.len() { count.to_u64() } else { skeys.len() }
+    for i in 0u64..take {
+        let data_va = rd_u64(array_va + i * 8u64) ?? 0u64
+        let slots = match read_prop_slots(data_va) {
+            .Ok(s) => s
+            .Err(rc) => return rc
+        }
+        if state.etw.sessions.get_view(skeys[i]) is .Some(s) {
+            let frc = fill_prop_slots(slots, data_va, s, wide)
+            if frc != ERR_SUCCESS { return frc }
+        }
+    }
+    if skeys.len() > count.to_u64() { ERR_MORE_DATA } else { ERR_SUCCESS }
+}
+
+/// `TraceSetInformation`.
+pub fn etw_trace_set_information(
+    mut state: Advapi32AState,
+    h: u64,
+    class_id: u32,
+    info_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if class_id != TRACE_SET_DISALLOW_LIST { return ERR_NOT_SUPPORTED }
+    if (len & 15u32) != 0u32 || h == 0u64 || (len != 0u32 && info_va == 0u64) { return ERR_INVALID_PARAMETER }
+    let n = len.to_u64() / 16u64
+    if n > ETW_MAX_PROVIDERS { return ERR_NO_SYSTEM_RESOURCES }
+    let raw = match etw_capture(info_va, len.to_u64()) {
+        .Ok(b) => move b
+        .Err(rc) => return rc
+    }
+    let excluded: Set<Guid> = Set.new()
+    for i in 0u64..n {
+        let lo = slice_u64_le(raw.view_of(), i * 16u64) ?? 0u64
+        let hi = slice_u64_le(raw.view_of(), i * 16u64 + 8u64) ?? 0u64
+        let _ = excluded.insert(Guid { lo, hi })
+    }
+    let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_INVALID_HANDLE }
+    mut_s.disallowed = move excluded
+    state.etw.sessions.insert(h, move mut_s)
+    ERR_SUCCESS
+}
+
+priv fn etw_configure(
+    mut state: Advapi32AState,
+    h: u64,
+    provider_va: u64,
+    control: u32,
+    sub_in: EtwSub,
+    source: Guid,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if provider_va == 0u64 || control > 2u32 || h == 0u64 { return ERR_INVALID_PARAMETER }
+    if (sub_in.properties & (0xFFFF_FFFFu32 ^ (0x10u32 | 0x200u32 | ETW_PROVIDER_GROUP))) != 0u32 {
+        return ERR_NOT_SUPPORTED
+    }
+    let id = rd_guid(provider_va) ?? guid_zero()
+    if !state.etw.sessions.contains(h) { return ERR_INVALID_HANDLE }
+    let sub = sub_in
+    if (sub.properties & ETW_PROVIDER_GROUP) != 0u32 {
+        let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_INVALID_HANDLE }
+        if control == 1u32 {
+            if sub.any == 0u64 { sub.any = 0xFFFF_FFFF_FFFF_FFFFu64 }
+            mut_s.groups.insert(id, sub)
+        } else if !mut_s.groups.contains(id) {
+            state.etw.sessions.insert(h, move mut_s)
+            return ERR_NOT_FOUND
+        } else if control == 0u32 {
+            let _ = mut_s.groups.remove(id)
+        }
+        state.etw.sessions.insert(h, move mut_s)
+        let notifs: Vec<EtwNotif> = Vec.new()
+        let pkeys = state.etw.providers.keys_view()
+        for i in 0u64..pkeys.len() {
+            let ph = pkeys[i]
+            if state.etw.providers.get_view(ph) is .Some(p) && p.group == .Some(id) && p.callback != 0u64 {
+                let merged = etw_merged_for_provider(state.etw, p.id, p.group)
+                notifs.push(EtwNotif {
+                    is_modern: true
+                    is_classic_initial: false
+                    handle: ph
+                    source
+                    control: if control == 2u32 { 2u32 } else if merged.is_some() { 1u32 } else { 0u32 }
+                    sub: merged ?? EtwSub {}
+                })
+            }
+        }
+        return etw_dispatch_notifs(mut state, notifs.view_of())
+    }
+    let sub_count = 0u64
+    let skeys = state.etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        if state.etw.sessions.get_view(skeys[i]) is .Some(s) && s.enabled.contains(id) {
+            sub_count += 1u64
+        }
+    }
+    let existing_classic_h = 0u64
+    if control == 1u32 {
+        if state.etw.sessions.get_view(h) is .Some(s) {
+            if s.enabled.lookup(id) is .Some(prev) { existing_classic_h = prev.classic_handle }
+        }
+        if existing_classic_h == 0u64 {
+            existing_classic_h = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
+        }
+        sub.classic_handle = existing_classic_h
+        sub.classic_flags = low_u32(sub.any)
+    }
+    let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_INVALID_HANDLE }
+    if control == 0u32 {
+        let .Some(prev) = mut_s.enabled.remove(id) else {
+            state.etw.sessions.insert(h, move mut_s)
+            return ERR_NOT_FOUND
+        }
+        sub = prev
+    } else if control == 1u32 {
+        if !mut_s.enabled.contains(id) && (sub_count >= 8u64 || mut_s.enabled.len() >= ETW_MAX_PROVIDERS) {
+            state.etw.sessions.insert(h, move mut_s)
+            return ERR_NO_SYSTEM_RESOURCES
+        }
+        if sub.any == 0u64 { sub.any = 0xFFFF_FFFF_FFFF_FFFFu64 }
+        mut_s.enabled.insert(id, sub)
+    } else {
+        if !mut_s.enabled.contains(id) {
+            state.etw.sessions.insert(h, move mut_s)
+            return ERR_NOT_FOUND
+        }
+    }
+    state.etw.sessions.insert(h, move mut_s)
+    let notifs = etw_collect_modern_notifs(state.etw, id, source, control == 2u32)
+    if control != 2u32 {
+        let cn = etw_collect_classic_notifs(state.etw, id, sub, control == 1u32)
+        etw_notif_append(mut notifs, cn.view_of())
+    }
+    etw_dispatch_notifs(mut state, notifs.view_of())
+}
+
+/// `EnableTraceEx2`.
+pub fn etw_enable_trace_ex2(
+    mut state: Advapi32AState,
+    h: u64,
+    provider_va: u64,
+    control: u32,
+    level: u8,
+    any: u64,
+    all: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let sub = EtwSub { level, any, all, properties: 0u32, classic_handle: 0u64, classic_flags: 0u32 }
+    let source = guid_zero()
+    if params_va != 0u64 {
+        let ver = port_guest_mem.GuestMemSys.rd_u32(params_va)
+        if ver != 1u32 && ver != 2u32 { return ERR_INVALID_PARAMETER }
+        if port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64) != 0u32
+            || port_guest_mem.GuestMemSys.rd_u64(params_va + 32u64) != 0u64
+            || (ver == 2u32 && port_guest_mem.GuestMemSys.rd_u32(params_va + 40u64) != 0u32)
+        {
+            return ERR_NOT_SUPPORTED
+        }
+        sub.properties = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
+        source = rd_guid(params_va + 12u64) ?? guid_zero()
+    }
+    etw_configure(mut state, h, provider_va, control, sub, source)
+}
+
+/// `EnableTraceEx`.
+pub fn etw_enable_trace_ex(
+    mut state: Advapi32AState,
+    provider_va: u64,
+    source_va: u64,
+    h: u64,
+    enable: u32,
+    level: u8,
+    any: u64,
+    all: u64,
+    properties: u32,
+    filter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if filter_va != 0u64 { return ERR_NOT_SUPPORTED }
+    if enable > 1u32 { return ERR_INVALID_PARAMETER }
+    let source = if source_va == 0u64 { guid_zero() } else { rd_guid(source_va) ?? guid_zero() }
+    let sub = EtwSub { level, any, all, properties, classic_handle: 0u64, classic_flags: 0u32 }
+    etw_configure(mut state, h, provider_va, enable, sub, source)
+}
+
+/// `EnableTrace`.
+pub fn etw_enable_trace(
+    mut state: Advapi32AState,
+    enable: u32,
+    flags: u32,
+    level: u32,
+    provider_va: u64,
+    h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if level > 255u32 { return ERR_INVALID_PARAMETER }
+    etw_enable_trace_ex(mut state, provider_va, 0u64, h, enable, low_u8(level.to_u64()), flags.to_u64(), 0u64, 0u32, 0u64)
+}
+
+/// `OpenTraceA` / `OpenTraceW`.
+pub fn etw_open_trace(
+    mut state: Advapi32AState,
+    data_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if !guest_accessible(data_va, 448u64, true) { return fail_u64(ERR_INVALID_PARAMETER, INVALID_HANDLE_U64) }
+    let log_file_ptr = port_guest_mem.GuestMemSys.rd_u64(data_va)
+    let logger_ptr = port_guest_mem.GuestMemSys.rd_u64(data_va + 8u64)
+    let mode = port_guest_mem.GuestMemSys.rd_u32(data_va + 28u64)
+    if log_file_ptr != 0u64 {
+        return fail_u64(if logger_ptr == 0u64 { ERR_NOT_SUPPORTED } else { ERR_INVALID_PARAMETER }, INVALID_HANDLE_U64)
+    }
+    let name = match read_etw_logger_name(logger_ptr, wide) {
+        .Ok(s) => move s
+        .Err(rc) => return fail_u64(rc, INVALID_HANDLE_U64)
+    }
+    let buffer_cb = port_guest_mem.GuestMemSys.rd_u64(data_va + 400u64)
+    let cb = port_guest_mem.GuestMemSys.rd_u64(data_va + 424u64)
+    let ctx = port_guest_mem.GuestMemSys.rd_u64(data_va + 440u64)
+    let allowed = TRACE_REALTIME | TRACE_RAW_TIMESTAMP | TRACE_EVENT_RECORD
+    if (mode & TRACE_REALTIME) == 0u32 || (mode & (0xFFFF_FFFFu32 ^ allowed)) != 0u32
+        || (cb == 0u64 && buffer_cb == 0u64)
+        || (cb != 0u64 && !Advapi32AHost.is_valid_callback(cb))
+        || (buffer_cb != 0u64 && !Advapi32AHost.is_valid_callback(buffer_cb))
+    {
+        return fail_u64(ERR_INVALID_PARAMETER, INVALID_HANDLE_U64)
+    }
+    if state.etw.consumers.len() >= 64u64 { return fail_u64(ERR_NO_SYSTEM_RESOURCES, INVALID_HANDLE_U64) }
+    let sh = match session_by_name(state.etw, name) {
+        .Ok(s) => s
+        .Err(rc) => return fail_u64(rc, INVALID_HANDLE_U64)
+    }
+    let .Some(mut_s) = state.etw.sessions.remove(sh) else {
+        return fail_u64(ERR_WMI_INSTANCE_NOT_FOUND, INVALID_HANDLE_U64)
+    }
+    if (mode & TRACE_EVENT_RECORD) == 0u32 && etw_queue_has_wpp(mut_s.backlog) {
+        state.etw.sessions.insert(sh, move mut_s)
+        return fail_u64(ERR_NOT_SUPPORTED, INVALID_HANDLE_U64)
+    }
+    let lf: Vec<u8> = Vec.with_capacity(448u64)
+    push_zeros(mut lf, 448u64)
+    vec_set_u32_le(mut lf, 28u64, mode)
+    vec_set_u64_le(mut lf, 400u64, buffer_cb)
+    vec_set_u64_le(mut lf, 424u64, cb)
+    vec_set_u64_le(mut lf, 440u64, ctx)
+    let ver = Advapi32AHost.os_version()
+    vec_set_u32_le(mut lf, 120u64, mut_s.buffer_kb * 1024u32)
+    vec_set_u32_le(mut lf, 124u64, ver & 0xFFFFu32)
+    vec_set_u32_le(mut lf, 128u64, ver >> 16u32)
+    vec_set_u32_le(mut lf, 132u64, Advapi32AHost.active_processor_count())
+    vec_set_u32_le(mut lf, 152u64, TRACE_REALTIME)
+    vec_set_u32_le(mut lf, 156u64, mut_s.written)
+    vec_set_u32_le(mut lf, 164u64, 8u32)
+    vec_set_u32_le(mut lf, 168u64, mut_s.lost)
+    if Advapi32AHost.tz_info_bytes() is .Some(tz) {
+        let copy_n = if tz.len() < 172u64 { tz.len() } else { 172u64 }
+        for i in 0u64..copy_n { lf[192u64 + i] = tz[i] }
+    }
+    let now_ft = host_filetime_now()
+    let up = Advapi32AHost.interrupt_time_100ns()
+    vec_set_u64_le(mut lf, 368u64, if now_ft > up { now_ft - up } else { 0u64 })
+    vec_set_u64_le(mut lf, 376u64, Advapi32AHost.qpc_frequency())
+    vec_set_u64_le(mut lf, 384u64, mut_s.start)
+    vec_set_u32_le(mut lf, 392u64, mut_s.clock)
+    vec_set_u32_le(mut lf, 396u64, mut_s.rt_buffers_lost)
+    vec_set_u32_le(mut lf, 408u64, mut_s.buffer_kb * 1024u32)
+    vec_set_u32_le(mut lf, 416u64, mut_s.lost)
+    let _ = wr_bytes(data_va + 16u64, lf.slice(16u64, 448u64).view_of())
+    let taken_q = std.mem.replace(mut mut_s.backlog, EtwQueue.new())
+    let cons = EtwConsumer {
+        session: sh
+        events_lost: mut_s.lost
+        buffers_lost: mut_s.rt_buffers_lost
+        id: mut_s.logger
+        mode
+        qpc: mut_s.clock == 1u32
+        callback: cb
+        buffer_callback: buffer_cb
+        context: ctx
+        logfile: move lf
+        logger_name: encode_str_z(mut_s.name, wide)
+        queue: move taken_q
+        busy: false
+        closing: false
+    }
+    state.etw.sessions.insert(sh, move mut_s)
+    let cid = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
+    state.etw.consumers.insert(cid, move cons)
+    cid
+}
+
+/// `CloseTrace`.
+pub fn etw_close_trace(mut state: Advapi32AState, h: u64) -> u32 {
+    let .Some(mut_c) = state.etw.consumers.remove(h) else { return ERR_INVALID_HANDLE }
+    if mut_c.closing {
+        state.etw.consumers.insert(h, move mut_c)
+        return ERR_INVALID_HANDLE
+    }
+    if mut_c.busy {
+        mut_c.closing = true
+        state.etw.consumers.insert(h, move mut_c)
+        return ERR_CTX_CLOSE_PENDING
+    }
+    if state.etw.consumers.is_empty() {
+        state.etw.wmi_class_cbs = Map.new()
+    }
+    ERR_SUCCESS
+}
+
+/// `ProcessTrace` (single real-time consumer).
+pub fn etw_process_trace(
+    mut state: Advapi32AState,
+    handles_va: u64,
+    count: u32,
+    start_va: u64,
+    end_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if handles_va == 0u64 || count != 1u32 { return ERR_INVALID_PARAMETER }
+    let h = rd_u64(handles_va) ?? 0u64
+    let first = if start_va == 0u64 { 0u64 } else { rd_u64(start_va) ?? 0u64 }
+    let last = if end_va == 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { rd_u64(end_va) ?? 0u64 }
+    if first > last { return ERR_INVALID_TIME }
+    let .Some(mut_c0) = state.etw.consumers.remove(h) else { return ERR_INVALID_HANDLE }
+    if mut_c0.busy {
+        state.etw.consumers.insert(h, move mut_c0)
+        return ERR_BUSY
+    }
+    mut_c0.busy = true
+    state.etw.consumers.insert(h, move mut_c0)
+    let result = 0u32
+    while true {
+        let .Some(mut_c) = state.etw.consumers.remove(h) else { break }
+        if etw_queue_pop(mut mut_c.queue) is .Some(rec) {
+            if rec.time < first || rec.time > last {
+                state.etw.consumers.insert(h, move mut_c)
+                continue
+            }
+            let rtime = if mut_c.qpc && (mut_c.mode & TRACE_RAW_TIMESTAMP) != 0u32 { rec.qpc } else { rec.time }
+            vec_set_u64_le(mut mut_c.logfile, 16u64, rtime)
+            let prev_n = slice_u32_le(mut_c.logfile.view_of(), 24u64) ?? 0u32
+            vec_set_u32_le(mut mut_c.logfile, 24u64, if prev_n < 0xFFFF_FFFFu32 { prev_n + 1u32 } else { prev_n })
+            vec_set_u32_le(mut mut_c.logfile, 412u64, (72u64 + etw_record_size(rec)).to_u32())
+            let logger_id = mut_c.id
+            let mode = mut_c.mode
+            let cb = mut_c.callback
+            let buf_cb = mut_c.buffer_callback
+            let ctx = mut_c.context
+            let lf_copy = vec_clone_u8(mut_c.logfile.view_of())
+            let nm_copy = vec_clone_u8(mut_c.logger_name.view_of())
+            state.etw.consumers.insert(h, move mut_c)
+            let proceed = deliver_etw_record(mut state, logger_id, mode, rtime, cb, buf_cb, ctx, lf_copy.view_of(), nm_copy.view_of(), rec)
+            if !proceed {
+                result = ERR_CANCELLED
+                break
+            }
+            continue
+        }
+        let sh = mut_c.session
+        let is_closing = mut_c.closing
+        state.etw.consumers.insert(h, move mut_c)
+        if is_closing || !state.etw.sessions.contains(sh) {
+            result = ERR_SUCCESS
+            break
+        }
+        match Advapi32AHost.wait_etw_event(h) {
+            .Ready => continue
+            .Stop => {
+                result = ERR_SUCCESS
+                break
+            }
+            .Unsupported => {
+                result = ERR_NOT_SUPPORTED
+                break
+            }
+        }
+    }
+    if state.etw.consumers.remove(h) is .Some(mut_cf) {
+        mut_cf.busy = false
+        if mut_cf.closing {
+            if state.etw.consumers.is_empty() { state.etw.wmi_class_cbs = Map.new() }
+        } else {
+            state.etw.consumers.insert(h, move mut_cf)
+        }
+    }
+    result
+}
+
+priv fn deliver_etw_record(
+    mut state: Advapi32AState,
+    logger: u16,
+    mode: u32,
+    rtime: u64,
+    cb: u64,
+    buf_cb: u64,
+    ctx: u64,
+    lf: [u8],
+    nm: [u8],
+    r: EtwRecord,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let ext_hdrs = r.extensions.len() * 16u64
+    let ext_payload = 0u64
+    for i in 0u64..r.extensions.len() { ext_payload += r.extensions[i].data.len() }
+    let need = 448u64 + 112u64 + nm.len() + r.data.len() + ext_hdrs + ext_payload + 64u64
+    let .Some(blk) = state.arena.alloc_block(need) else { return false }
+    let file_va = blk
+    let ev_va = blk + 448u64
+    let nm_va = ev_va + 112u64
+    let data_va = nm_va + nm.len()
+    let ext_va = data_va + r.data.len()
+    let ext_data_cur = ext_va + ext_hdrs
+    let _ = wr_bytes(file_va, lf)
+    let _ = wr_bytes(nm_va, nm)
+    if !r.data.is_empty() { let _ = wr_bytes(data_va, r.data.view_of()) }
+    let payload_ptr = if r.data.is_empty() { 0u64 } else { data_va }
+    let has_sys = match r.wpp_flags {
+        .Some(wf) => (wf & 32u32) != 0u32
+        .None => true
+    }
+    let has_ts = match r.wpp_flags {
+        .Some(wf) => (wf & 8u32) != 0u32
+        .None => true
+    }
+    let pid = if has_sys { Advapi32AHost.process_id() } else { 0u32 }
+    let ts = if has_ts { rtime } else { 0u64 }
+    let _ = wr_u64(file_va + 8u64, nm_va)
+    let legacy = file_va + 32u64
+    let _ = wr_u16(legacy, (48u64 + r.data.len()).to_u16())
+    let _ = wr_u8(legacy + 4u64, r.desc[5])
+    let _ = wr_u8(legacy + 5u64, r.desc[4])
+    let _ = wr_u16(legacy + 6u64, r.classic_version ?? r.desc[2].to_u16())
+    let _ = wr_u32(legacy + 8u64, r.tid)
+    let _ = wr_u32(legacy + 12u64, pid)
+    let _ = wr_u64(legacy + 16u64, ts)
+    let _ = wr_guid(legacy + 24u64, r.id)
+    for i in 0u64..r.extensions.len() {
+        if r.extensions[i].kind == 4u16 && r.extensions[i].data.len() >= 24u64 {
+            let _ = wr_bytes(legacy + 48u64, r.extensions[i].data.slice(0u64, 24u64).view_of())
+        }
+    }
+    let _ = wr_u64(legacy + 72u64, payload_ptr)
+    let _ = wr_u32(legacy + 80u64, r.data.len().to_u32())
+    let _ = wr_u8(legacy + 84u64, r.cpu)
+    let _ = wr_u16(legacy + 86u64, logger)
+    if cb != 0u64 && (mode & TRACE_EVENT_RECORD) != 0u32 {
+        for i in 0u64..r.extensions.len() {
+            let item = ext_va + i * 16u64
+            let elen = r.extensions[i].data.len()
+            if elen > 0u64 { let _ = wr_bytes(ext_data_cur, r.extensions[i].data.view_of()) }
+            let _ = wr_u16(item + 2u64, r.extensions[i].kind)
+            let _ = wr_u16(item + 6u64, elen.to_u16())
+            let _ = wr_u64(item + 8u64, if elen > 0u64 { ext_data_cur } else { 0u64 })
+            ext_data_cur += elen
+        }
+        let hflags: u16 = 0x50u16
+            | (if r.classic_version.is_some() || r.wpp_flags.is_some() { 0x100u16 } else { 0u16 })
+            | (if r.wpp_flags.is_some() { 8u16 } else { 0u16 })
+            | (if r.text { 4u16 } else { 0u16 })
+            | (if !r.extensions.is_empty() { 1u16 } else { 0u16 })
+        let _ = wr_u16(ev_va, etw_record_size(r).to_u16())
+        let _ = wr_u16(ev_va + 4u64, hflags)
+        let _ = wr_u32(ev_va + 8u64, r.tid)
+        let _ = wr_u32(ev_va + 12u64, pid)
+        let _ = wr_u64(ev_va + 16u64, ts)
+        let _ = wr_guid(ev_va + 24u64, r.id)
+        for i in 0u64..16u64 { let _ = wr_u8(ev_va + 40u64 + i, r.desc[i]) }
+        let _ = wr_guid(ev_va + 64u64, r.activity)
+        let _ = wr_u8(ev_va + 80u64, r.cpu)
+        let _ = wr_u16(ev_va + 82u64, logger)
+        let _ = wr_u16(ev_va + 84u64, r.extensions.len().to_u16())
+        let _ = wr_u16(ev_va + 86u64, r.data.len().to_u16())
+        if !r.extensions.is_empty() { let _ = wr_u64(ev_va + 88u64, ext_va) }
+        let _ = wr_u64(ev_va + 96u64, payload_ptr)
+        let _ = wr_u64(ev_va + 104u64, ctx)
+        let _ = Advapi32AHost.call_guest(cb, ev_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else if (mode & TRACE_EVENT_RECORD) == 0u32 {
+        let target_cb = state.etw.wmi_class_cbs.lookup(r.id) ?? cb
+        if Advapi32AHost.is_valid_callback(target_cb) {
+            let _ = Advapi32AHost.call_guest(target_cb, legacy, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    let proceed = buf_cb == 0u64
+        || low_u32(Advapi32AHost.call_guest(buf_cb, file_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u32
+    state.arena.free_block(blk)
+    proceed
+}

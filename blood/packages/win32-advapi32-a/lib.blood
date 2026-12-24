@@ -1,0 +1,1437 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/advapi32.rs and advapi32/guest_io.rs.
+
+/// Core state (`Advapi32AState`), synthetic dispatch band constants, decoupled
+/// `Advapi32AHost` service contract (honest fail-closed `.Unavailable` default),
+/// exclusive `0xA6` handle tags, Win64 argument reader, owned guest arena, and
+/// unaligned-safe guest memory / string / GUID / SID helpers for `win32_advapi32_a`.
+namespace win32_advapi32_a
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const ADVAPI32_DLL: str = "advapi32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`0xFFFF_4000_0600_0000`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0600_0000u64
+/// Byte stride between adjacent dispatch slots (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of locally dispatched `.FnPtr` exports (`0..EXPORT_COUNT`).
+pub const EXPORT_COUNT: u64 = 203u64
+/// Number of pure `.Forward` exports registered by `register_exports`.
+pub const FORWARD_COUNT: u64 = 46u64
+/// Number of global `.DataPtr` exports exposed by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Exclusive `0xA6` top-byte handle tags (subdivided by distinct 32-bit prefixes)
+// ---------------------------------------------------------------------------
+
+pub const HANDLE_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+pub const HANDLE_TOP_MASK: u64 = 0xFF00_0000_0000_0000u64
+pub const HANDLE_TOP_BYTE: u64 = 0xA600_0000_0000_0000u64
+
+pub const SCM_HANDLE_TAG: u64 = 0xA653_434D_0000_0000u64
+pub const SVC_HANDLE_TAG: u64 = 0xA653_5643_0000_0000u64
+pub const SVC_STATUS_HANDLE_TAG: u64 = 0xA653_5348_0000_0000u64
+pub const SVC_LOCK_HANDLE_TAG: u64 = 0xA653_4C4B_0000_0000u64
+pub const SVC_SUB_HANDLE_TAG: u64 = 0xA653_5342_0000_0000u64
+pub const EVENTLOG_HANDLE_TAG: u64 = 0xA645_4C47_0000_0000u64
+pub const ETW_HANDLE_TAG: u64 = 0xA645_5457_0000_0000u64
+pub const WCT_HANDLE_TAG: u64 = 0xA657_4354_0000_0000u64
+pub const PERF_HANDLE_TAG: u64 = 0xA650_4552_0000_0000u64
+
+// ---------------------------------------------------------------------------
+// Win32 / NTSTATUS / RPC constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_U64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_TIMEOUT: u32 = 258u32
+pub const INFINITE_MS: u32 = 0xFFFF_FFFFu32
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_INVALID_FUNCTION: u32 = 1u32
+pub const ERR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_OUTOFMEMORY: u32 = 14u32
+pub const ERR_CRC: u32 = 23u32
+pub const ERR_BAD_LENGTH: u32 = 24u32
+pub const ERR_GEN_FAILURE: u32 = 31u32
+pub const ERR_HANDLE_EOF: u32 = 38u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_BAD_NETPATH: u32 = 53u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_INVALID_NAME: u32 = 123u32
+pub const ERR_INVALID_LEVEL: u32 = 124u32
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_ALREADY_EXISTS: u32 = 183u32
+pub const ERR_INVALID_FLAG_NUMBER: u32 = 186u32
+pub const ERR_BAD_EXE_FORMAT: u32 = 193u32
+pub const ERR_FILE_TOO_LARGE_FOR_LOG: u32 = 223u32
+pub const ERR_NO_DATA: u32 = 232u32
+pub const ERR_MORE_DATA: u32 = 234u32
+pub const ERR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERR_INVALID_ADDRESS: u32 = 487u32
+pub const ERR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERR_IO_PENDING: u32 = 997u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_INVALID_FLAGS: u32 = 1004u32
+pub const ERR_NO_TOKEN: u32 = 1008u32
+pub const ERR_KEY_DELETED: u32 = 1018u32
+pub const ERR_INVALID_SERVICE_CONTROL: u32 = 1052u32
+pub const ERR_SERVICE_ALREADY_RUNNING: u32 = 1056u32
+pub const ERR_INVALID_SERVICE_ACCOUNT: u32 = 1057u32
+pub const ERR_SERVICE_DISABLED: u32 = 1058u32
+pub const ERR_CIRCULAR_DEPENDENCY: u32 = 1059u32
+pub const ERR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERR_SERVICE_NOT_ACTIVE: u32 = 1062u32
+pub const ERR_SERVICE_DEPENDENCY_FAIL: u32 = 1068u32
+pub const ERR_INVALID_SERVICE_LOCK: u32 = 1071u32
+pub const ERR_SERVICE_MARKED_FOR_DELETE: u32 = 1072u32
+pub const ERR_SERVICE_EXISTS: u32 = 1073u32
+pub const ERR_SERVICE_DEPENDENCY_DELETED: u32 = 1075u32
+pub const ERR_DUPLICATE_SERVICE_NAME: u32 = 1078u32
+pub const ERR_SERVICE_NOT_IN_EXE: u32 = 1083u32
+pub const ERR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERR_NO_SHUTDOWN_IN_PROGRESS: u32 = 1116u32
+pub const ERR_NOT_FOUND: u32 = 1168u32
+pub const ERR_CANCELLED: u32 = 1223u32
+pub const ERR_ALREADY_REGISTERED: u32 = 1242u32
+pub const ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERR_NONE_MAPPED: u32 = 1332u32
+pub const ERR_INVALID_SID: u32 = 1337u32
+pub const ERR_INVALID_SECURITY_DESCR: u32 = 1338u32
+pub const ERR_BAD_IMPERSONATION_LEVEL: u32 = 1346u32
+pub const ERR_CANT_OPEN_ANONYMOUS: u32 = 1347u32
+pub const ERR_CANNOT_IMPERSONATE: u32 = 1368u32
+pub const ERR_NO_SYSTEM_RESOURCES: u32 = 1450u32
+pub const ERR_TIMEOUT: u32 = 1460u32
+pub const ERR_EVENTLOG_FILE_CORRUPT: u32 = 1500u32
+pub const ERR_LOG_FILE_FULL: u32 = 1502u32
+pub const ERR_RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+pub const ERR_RPC_X_NULL_REF_POINTER: u32 = 1780u32
+pub const ERR_RESOURCE_DATA_NOT_FOUND: u32 = 1812u32
+pub const ERR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813u32
+pub const ERR_RESOURCE_NAME_NOT_FOUND: u32 = 1814u32
+pub const ERR_RESOURCE_LANG_NOT_FOUND: u32 = 1815u32
+pub const ERR_INVALID_TIME: u32 = 1901u32
+pub const ERR_WMI_GUID_NOT_FOUND: u32 = 4200u32
+pub const ERR_WMI_INSTANCE_NOT_FOUND: u32 = 4201u32
+pub const ERR_WMI_ITEMID_NOT_FOUND: u32 = 4202u32
+pub const ERR_WMI_ALREADY_ENABLED: u32 = 4206u32
+pub const ERR_WMI_GUID_DISCONNECTED: u32 = 4207u32
+pub const ERR_WMI_ALREADY_DISABLED: u32 = 4212u32
+pub const ERR_WMI_READ_ONLY: u32 = 4213u32
+pub const ERR_OBJECT_NOT_FOUND: u32 = 4312u32
+pub const ERR_CTX_CLOSE_PENDING: u32 = 7007u32
+
+pub const NT_STATUS_SUCCESS: u32 = 0u32
+pub const NT_STATUS_INVALID_HANDLE: u32 = 0xC000_0008u32
+pub const NT_STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32
+pub const NT_STATUS_ACCESS_DENIED: u32 = 0xC000_0022u32
+pub const NT_STATUS_CRC_ERROR: u32 = 0xC000_003Fu32
+pub const NT_STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32
+pub const NT_STATUS_LOG_FILE_FULL: u32 = 0xC000_0188u32
+pub const NT_RPC_SERVER_UNAVAILABLE: u32 = 0xC002_0017u32
+
+pub const REG_NONE: u32 = 0u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+pub const REG_QWORD: u32 = 11u32
+
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const HKEY_USERS: u64 = 0x8000_0003u64
+pub const HKEY_PERFORMANCE_DATA: u64 = 0x8000_0004u64
+pub const HKEY_CURRENT_CONFIG: u64 = 0x8000_0005u64
+pub const PREDEF_ROOT_COUNT: u64 = 6u64
+
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_SET_VALUE: u32 = 0x0002u32
+pub const KEY_CREATE_SUB_KEY: u32 = 0x0004u32
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+
+pub const TEB_ACTIVITY_ID_OFFSET: u64 = 0x1710u64
+pub const QPC_FREQUENCY_DEFAULT: u64 = 10_000_000u64
+priv const EPOCH_DIFF_SECS: u64 = 11_644_473_600u64
+priv const MIN_VALID_USER_VA: u64 = 0x1_0000u64
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 16u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public descriptor & error types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors returned by `Advapi32AHost` operations.
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    /// Host capability is intentionally unwired or absent (fail closed).
+    Unavailable
+    /// Documented Windows `GetLastError()` / `LSTATUS` code from the host.
+    Win32 { pub code: u32 }
+}
+
+/// Global data export descriptor (empty for `win32_advapi32_a`).
+@derive(Eq, Show)
+pub struct Advapi32ADataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Forwarder descriptor `(symbol_on_advapi32, target_dll, target_symbol)`.
+@derive(Eq, Show)
+pub struct ForwardSpec {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Registry key metadata returned by `Advapi32AHost.reg_query_info`.
+@derive(Eq, Show)
+pub struct HostRegKeyInfo {
+    pub class_name: str = ""
+    pub subkeys: u32 = 0u32
+    pub max_subkey_len: u32 = 0u32
+    pub max_class_len: u32 = 0u32
+    pub values: u32 = 0u32
+    pub max_value_name_len: u32 = 0u32
+    pub max_value_data_len: u32 = 0u32
+    pub last_write_filetime: u64 = 0u64
+}
+
+/// Single registry value returned by `Advapi32AHost.reg_query_value`.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub ty: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Single enumerated registry subkey returned by `Advapi32AHost.reg_enum_key`.
+@derive(Eq, Show)
+pub struct HostRegSubkey {
+    pub name: str = ""
+    pub class_name: str = ""
+    pub last_write_filetime: u64 = 0u64
+}
+
+/// Single enumerated registry value returned by `Advapi32AHost.reg_enum_value`.
+@derive(Eq, Show)
+pub struct HostRegNamedValue {
+    pub name: str = ""
+    pub ty: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Outcome of `Advapi32AHost.wait_etw_event` when a consumer queue is empty.
+@derive(Copy, Eq, Show)
+pub enum EtwWaitOutcome {
+    Ready
+    Stop
+    Unsupported
+}
+
+/// Thread suspension query result for `GetThreadWaitChain`.
+@derive(Copy, Eq, Show)
+pub enum ThreadLookup {
+    Missing
+    Running
+    Suspended
+    Waiting
+}
+
+/// 16-byte Windows `GUID` stored as two little-endian `u64` words.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled `Advapi32AHost` service (honest fail-closed `.Unavailable` default)
+// ---------------------------------------------------------------------------
+
+/// Decoupled host bridge for shared registry state, security/token operations,
+/// guest callbacks/threads/APCs/events, bounded VFS I/O, heap allocation,
+/// identity/clock, MSI descriptors, and DPAPI memory protection.
+///
+/// The default `.Unavailable` layer fails closed on every host-backed operation
+/// and never fabricates success, handles, files, or cryptographic results.
+pub service Advapi32AHost default Advapi32AHost.Unavailable {
+    // Shared registry hive bridge (backing `win32_registry.RegistryState`)
+    fn reg_open_key(hkey: u64, sub: str, opts: u32, sam: u32) -> u64 fails { HostError }
+    fn reg_create_key(hkey: u64, sub: str, class_name: str, opts: u32, sam: u32, inherit_volatile: bool) -> (u64, u32) fails { HostError }
+    fn reg_close_key(hkey: u64) -> u32 fails { HostError }
+    fn reg_duplicate_for_override(hkey: u64) -> u64 fails { HostError }
+    fn reg_validate_key(hkey: u64, required_access: u32) -> u32 fails { HostError }
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue fails { HostError }
+    fn reg_set_value(hkey: u64, name: str, ty: u32, data: [u8]) -> u32 fails { HostError }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 fails { HostError }
+    fn reg_delete_key(hkey: u64, sub: str, sam: u32) -> u32 fails { HostError }
+    fn reg_enum_key(hkey: u64, index: u32) -> HostRegSubkey fails { HostError }
+    fn reg_enum_value(hkey: u64, index: u32) -> HostRegNamedValue fails { HostError }
+    fn reg_query_info(hkey: u64) -> HostRegKeyInfo fails { HostError }
+    fn reg_rename_key(hkey: u64, sub: Option<str>, new_name: str) -> u32 fails { HostError }
+    fn reg_note_override(root: u64)
+
+    // Security / token / privilege / account bridge
+    fn has_privilege(luid: u32) -> bool fails { HostError }
+    fn token_check_query(token: u64) -> u32 fails { HostError }
+    fn token_open_thread(thread_handle: u64, access: u32, open_as_self: bool) -> u64 fails { HostError }
+    fn token_duplicate_ex(existing: u64, access: u32, imp_level: u32, token_type: u32) -> u64 fails { HostError }
+    fn token_impersonate_logged_on(token: u64) -> u32 fails { HostError }
+    fn token_impersonate_named_pipe(pipe_handle: u64) -> u32 fails { HostError }
+    fn token_revert_to_self() -> u32 fails { HostError }
+    fn token_restricted_sids(token: u64) -> Vec<Vec<u8>> fails { HostError }
+    fn lookup_account_sid(name: str) -> Option<Vec<u8>>
+    fn current_user_sid() -> Option<Vec<u8>>
+
+    // Guest memory, heap, callbacks, threads, APCs, kernel events
+    fn is_accessible(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_valid_callback(addr: u64) -> bool
+    fn call_guest(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Option<u64>
+    fn queue_apc(thread_id: u32, callback: u64, arg: u64) -> bool
+    fn spawn_guest_thread(entry: u64, args: [u64]) -> u64 fails { HostError }
+    fn join_guest_thread(handle: u64) -> bool
+    fn local_alloc(size: u64, zero: bool) -> u64 fails { HostError }
+    fn local_free(ptr: u64)
+    fn is_event_handle(handle: u64) -> bool
+    fn is_kernel_handle(handle: u64) -> bool
+    fn set_event(handle: u64) -> bool
+    fn wait_event(handle: u64, timeout_ms: u32) -> u32 fails { HostError }
+    fn sleep_ms(ms: u32)
+    fn wait_etw_event(consumer_handle: u64) -> EtwWaitOutcome
+
+    // Process / thread / system identity / clock
+    fn process_id() -> u32
+    fn current_thread_id() -> u32
+    fn lookup_thread(tid: u32) -> ThreadLookup
+    fn computer_name() -> Option<str>
+    fn user_name() -> Option<str>
+    fn user_profile_dir() -> Option<str>
+    fn expand_env(text: str) -> str
+    fn now_filetime() -> Option<u64>
+    fn interrupt_time_100ns() -> u64
+    fn qpc_frequency() -> u64
+    fn os_version() -> u32
+    fn active_processor_count() -> u32
+    fn current_processor_number() -> u32
+    fn tz_info_bytes() -> Option<Vec<u8>>
+    fn ui_languages() -> Vec<u16>
+    fn should_forward_low_resources(service_name: str) -> bool
+
+    // Bounded VFS & auxiliary DLL bridges
+    fn vfs_read_file_bounded(guest_path: str, max_bytes: u64) -> Vec<u8> fails { HostError }
+    fn vfs_write_file_create_new(guest_path: str, data: [u8]) -> u32 fails { HostError }
+    fn vfs_is_regular_file(guest_path: str) -> bool fails { HostError }
+    fn load_mui_builtin(guest_path: str, id: u16) -> Option<Result<Vec<u8>, u32>>
+    fn msi_provide_component_from_descriptor_w(desc_va: u64, out_va: u64, len_va: u64) -> u32 fails { HostError }
+    fn rtl_crypt_memory(encrypt: bool, ptr: u64, len: u32) -> u32 fails { HostError }
+}
+
+/// Honest fail-closed default `Advapi32AHost` when no host layer is wired.
+pub layer Advapi32AHost.Unavailable: Advapi32AHost {
+    fn reg_open_key(_h: u64, _s: str, _o: u32, _sam: u32) -> u64 fails { HostError } { fail .Unavailable }
+    fn reg_create_key(_h: u64, _s: str, _c: str, _o: u32, _sam: u32, _iv: bool) -> (u64, u32) fails { HostError } { fail .Unavailable }
+    fn reg_close_key(_h: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_duplicate_for_override(_h: u64) -> u64 fails { HostError } { fail .Unavailable }
+    fn reg_validate_key(_h: u64, _r: u32) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_query_value(_h: u64, _n: str) -> HostRegValue fails { HostError } { fail .Unavailable }
+    fn reg_set_value(_h: u64, _n: str, _t: u32, _d: [u8]) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_delete_value(_h: u64, _n: str) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_delete_key(_h: u64, _s: str, _sam: u32) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_enum_key(_h: u64, _i: u32) -> HostRegSubkey fails { HostError } { fail .Unavailable }
+    fn reg_enum_value(_h: u64, _i: u32) -> HostRegNamedValue fails { HostError } { fail .Unavailable }
+    fn reg_query_info(_h: u64) -> HostRegKeyInfo fails { HostError } { fail .Unavailable }
+    fn reg_rename_key(_h: u64, _s: Option<str>, _nn: str) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_note_override(_r: u64) {}
+
+    fn has_privilege(_luid: u32) -> bool fails { HostError } { fail .Unavailable }
+    fn token_check_query(_t: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn token_open_thread(_th: u64, _a: u32, _s: bool) -> u64 fails { HostError } { fail .Unavailable }
+    fn token_duplicate_ex(_e: u64, _a: u32, _il: u32, _tt: u32) -> u64 fails { HostError } { fail .Unavailable }
+    fn token_impersonate_logged_on(_t: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn token_impersonate_named_pipe(_p: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn token_revert_to_self() -> u32 fails { HostError } { fail .Unavailable }
+    fn token_restricted_sids(_t: u64) -> Vec<Vec<u8>> fails { HostError } { fail .Unavailable }
+    fn lookup_account_sid(_n: str) -> Option<Vec<u8>> { .None }
+    fn current_user_sid() -> Option<Vec<u8>> { .None }
+
+    fn is_accessible(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_valid_callback(_a: u64) -> bool { false }
+    fn call_guest(_a: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> { .None }
+    fn queue_apc(_tid: u32, _cb: u64, _arg: u64) -> bool { false }
+    fn spawn_guest_thread(_e: u64, _args: [u64]) -> u64 fails { HostError } { fail .Unavailable }
+    fn join_guest_thread(_h: u64) -> bool { false }
+    fn local_alloc(_sz: u64, _z: bool) -> u64 fails { HostError } { fail .Unavailable }
+    fn local_free(_p: u64) {}
+    fn is_event_handle(_h: u64) -> bool { false }
+    fn is_kernel_handle(_h: u64) -> bool { false }
+    fn set_event(_h: u64) -> bool { false }
+    fn wait_event(_h: u64, _ms: u32) -> u32 fails { HostError } { fail .Unavailable }
+    fn sleep_ms(_ms: u32) {}
+    fn wait_etw_event(_h: u64) -> EtwWaitOutcome { .Unsupported }
+
+    fn process_id() -> u32 { 1000u32 }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn lookup_thread(tid: u32) -> ThreadLookup {
+        if tid == 1u32 { .Running } else { .Missing }
+    }
+    fn computer_name() -> Option<str> { .None }
+    fn user_name() -> Option<str> { .None }
+    fn user_profile_dir() -> Option<str> { .None }
+    fn expand_env(text: str) -> str { text.clone() }
+    fn now_filetime() -> Option<u64> { .None }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn qpc_frequency() -> u64 { QPC_FREQUENCY_DEFAULT }
+    fn os_version() -> u32 { 0x4A61_000Au32 }
+    fn active_processor_count() -> u32 { 1u32 }
+    fn current_processor_number() -> u32 { 0u32 }
+    fn tz_info_bytes() -> Option<Vec<u8>> { .None }
+    fn ui_languages() -> Vec<u16> { Vec.new() }
+    fn should_forward_low_resources(_s: str) -> bool { false }
+
+    fn vfs_read_file_bounded(_p: str, _m: u64) -> Vec<u8> fails { HostError } { fail .Unavailable }
+    fn vfs_write_file_create_new(_p: str, _d: [u8]) -> u32 fails { HostError } { fail .Unavailable }
+    fn vfs_is_regular_file(_p: str) -> bool fails { HostError } { fail .Unavailable }
+    fn load_mui_builtin(_p: str, _id: u16) -> Option<Result<Vec<u8>, u32>> { .None }
+    fn msi_provide_component_from_descriptor_w(_d: u64, _o: u64, _l: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn rtl_crypt_memory(_enc: bool, _p: u64, _l: u32) -> u32 fails { HostError } { fail .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument snapshot (default `HostCall` `[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers and stack pointer.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub stack_offset: u64 = 0x20u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, stack_offset: WIN64_HOST_CALL_STACK_OFFSET }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, stack_offset: WIN64_CALLEE_ENTRY_STACK_OFFSET }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+pub fn Win64Args.stack_va(a: Win64Args, stack_index: u64) -> Option<u64> {
+    if a.rsp == 0u64 { return .None }
+    let .Some(slot) = checked_mul64(stack_index, 8u64) else { return .None }
+    let .Some(off) = checked_add64(a.stack_offset, slot) else { return .None }
+    let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+    if !span_ok(va, 8u64) { return .None }
+    .Some(va)
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            let .Some(va) = a.stack_va(index - 4u64) else { return .None }
+            rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.arg_i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.arg_u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.arg_u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Owned lazy guest-memory arena & `Advapi32AState`
+// ---------------------------------------------------------------------------
+
+pub struct GuestArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+    pub owned_blocks: Map<u64, u64>
+    pub scratch_va: u64
+    pub scratch_cap: u64
+}
+
+pub fn GuestArena.new() -> GuestArena {
+    GuestArena {
+        slabs: Vec.new()
+        cursor: 0u64
+        mapped_bytes: 0u64
+        owned_blocks: Map.new()
+        scratch_va: 0u64
+        scratch_cap: 0u64
+    }
+}
+
+priv fn round_page(len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let need = if len == 0u64 { eff } else { len }
+    align_up64(need, eff)
+}
+
+/// Allocate a zeroed, individually freeable guest block (tracked until `destroy`).
+pub fn GuestArena.alloc_block(mut a: GuestArena, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(len) = round_page(bytes) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.owned_blocks.insert(base, len)
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+/// Free a block previously returned by `alloc_block`.
+pub fn GuestArena.free_block(mut a: GuestArena, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(len) = a.owned_blocks.remove(va) else { return }
+    if va != 0u64 && len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+        if a.mapped_bytes >= len { a.mapped_bytes -= len } else { a.mapped_bytes = 0u64 }
+    }
+}
+
+/// Obtain a reusable zeroed scratch buffer of at least `bytes` bytes in guest VM.
+pub fn GuestArena.ensure_scratch(mut a: GuestArena, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let want = if bytes == 0u64 { 64u64 } else { bytes }
+    if a.scratch_va != 0u64 && a.scratch_cap >= want {
+        port_guest_mem.GuestMemSys.zero(a.scratch_va, want)
+        return .Some(a.scratch_va)
+    }
+    let .Some(new_len) = round_page(want) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, new_len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, new_len)
+    if a.scratch_va != 0u64 && a.scratch_cap != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(a.scratch_va, a.scratch_cap)
+        if a.mapped_bytes >= a.scratch_cap {
+            a.mapped_bytes -= a.scratch_cap
+        } else {
+            a.mapped_bytes = 0u64
+        }
+    }
+    a.scratch_va = base
+    a.scratch_cap = new_len
+    a.mapped_bytes += new_len
+    .Some(base)
+}
+
+/// Bump-allocate from the lifetime arena (released only on `destroy`).
+pub fn GuestArena.alloc(mut a: GuestArena, bytes: u64, align: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = if padded > ARENA_SLAB_BYTES { padded } else { ARENA_SLAB_BYTES }
+    let .Some(len) = round_page(want) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+/// Idempotently unmap every slab, scratch buffer, and owned block.
+pub fn GuestArena.destroy(mut a: GuestArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs = Vec.new()
+    let keys = a.owned_blocks.keys_view()
+    let key_copy: Vec<u64> = Vec.new()
+    for i in 0u64..keys.len() {
+        key_copy.push(keys[i])
+    }
+    for i in 0u64..key_copy.len() {
+        let va = key_copy[i]
+        if a.owned_blocks.lookup(va) is .Some(len) && va != 0u64 && len != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+        }
+    }
+    a.owned_blocks = Map.new()
+    if a.scratch_va != 0u64 && a.scratch_cap != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(a.scratch_va, a.scratch_cap)
+    }
+    a.scratch_va = 0u64
+    a.scratch_cap = 0u64
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Caller-owned runtime state for `win32_advapi32_a`. Zero TLS or global slots.
+/// Call `destroy()` to release all mapped guest blocks (idempotent).
+pub struct Advapi32AState {
+    pub destroyed: bool
+    pub next_id: u64
+    pub arena: GuestArena
+    pub reg_overrides: [u64; 6]
+    pub scm: ScmState
+    pub evt: EventLogState
+    pub etw: EtwState
+    pub perf: PerfState
+    pub wct: WctState
+    pub fallback_activity_id: Guid
+}
+
+/// Construct a fresh, empty `Advapi32AState`. Allocates guest VM lazily.
+pub fn Advapi32AState.new() -> Advapi32AState {
+    Advapi32AState {
+        destroyed: false
+        next_id: 0u64
+        arena: GuestArena.new()
+        reg_overrides: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        scm: ScmState.new()
+        evt: EventLogState.new()
+        etw: EtwState.new()
+        perf: PerfState.new()
+        wct: WctState.new()
+        fallback_activity_id: Guid { lo: 0u64, hi: 0u64 }
+    }
+}
+
+/// Convenience free constructor matching the uniform package contract.
+pub fn new() -> Advapi32AState {
+    Advapi32AState.new()
+}
+
+/// True iff `destroy()` has been called.
+pub fn Advapi32AState.is_destroyed(s: Advapi32AState) -> bool {
+    s.destroyed
+}
+
+/// Total guest VM bytes currently mapped by `s`.
+pub fn Advapi32AState.mapped_bytes(s: Advapi32AState) -> u64 {
+    s.arena.mapped_bytes
+}
+
+/// True iff `handle` carries `win32_advapi32_a`'s exclusive `0xA6` top byte.
+pub fn is_owned_handle(handle: u64) -> bool {
+    (handle & HANDLE_TOP_MASK) == HANDLE_TOP_BYTE
+}
+
+/// Release all mapped guest blocks and clear owned tables (idempotent).
+pub fn Advapi32AState.destroy(mut s: Advapi32AState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    s.arena.destroy()
+    s.reg_overrides = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    s.scm = ScmState.new()
+    s.evt = EventLogState.new()
+    s.etw = EtwState.new()
+    s.perf = PerfState.new()
+    s.wct = WctState.new()
+    s.fallback_activity_id = Guid { lo: 0u64, hi: 0u64 }
+}
+
+/// Allocate the next monotonic non-zero tagged handle under `tag` (`0xA6XX_XXXX_0000_0000`).
+pub fn alloc_tagged_handle(mut s: Advapi32AState, tag: u64) -> u64 {
+    s.next_id += 1u64
+    let low = s.next_id & 0x0000_0000_FFFF_FFFFu64
+    let safe_low = if low == 0u64 { 1u64 } else { low }
+    tag | safe_low
+}
+
+/// Return global data exports owned by `s` (always empty for `win32_advapi32_a`).
+pub fn data_exports(_s: Advapi32AState) -> Vec<Advapi32ADataExport> {
+    Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, bit truncation, and LastError helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+pub fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+pub fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return addr != 0u64 }
+    addr != 0u64 && checked_add64(addr, len).is_some()
+}
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn fail_bool(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u64
+}
+
+pub fn fail_null(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u64
+}
+
+pub fn fail_u64(code: u32, val: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    val
+}
+
+pub fn host_err_code(e: HostError, fallback: u32) -> u32 {
+    match e {
+        .Win32 { code } => code
+        .Unavailable => fallback
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory, accessibility probe, and buffer helpers
+// ---------------------------------------------------------------------------
+
+pub fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Advapi32AHost } {
+    if addr == 0u64 { return false }
+    if len > 0u64 && checked_add64(addr, len).is_none() { return false }
+    if Advapi32AHost.is_accessible(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    addr >= MIN_VALID_USER_VA
+}
+
+pub fn io_check(addr: u64, len: u64, write: bool) -> u32 needs { Advapi32AHost } {
+    if addr == 0u64 { return ERR_INVALID_PARAMETER }
+    if !guest_accessible(addr, len, write) { return ERR_NOACCESS }
+    ERR_SUCCESS
+}
+
+/// Check that non-zero `(addr, len)` spans are writable and pairwise non-overlapping.
+pub fn valid_outputs(spans: [(u64, u64)]) -> bool needs { Advapi32AHost } {
+    for i in 0u64..spans.len() {
+        let s = spans[i]
+        if s.0 == 0u64 { continue }
+        if s.1 == 0u64 {
+            if !guest_accessible(s.0, 1u64, true) { return false }
+            continue
+        }
+        let .Some(end_i) = checked_add64(s.0, s.1) else { return false }
+        if !guest_accessible(s.0, s.1, true) { return false }
+        for j in (i + 1u64)..spans.len() {
+            let t = spans[j]
+            if t.0 == 0u64 || t.1 == 0u64 { continue }
+            let .Some(end_j) = checked_add64(t.0, t.1) else { return false }
+            if s.0 < end_j && t.0 < end_i { return false }
+        }
+    }
+    true
+}
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn zero_guest(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !span_ok(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+pub fn wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !span_ok(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !span_ok(addr, len) { return .None }
+    let buf = std.bytes.Bytes.zeroed(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.slice_mut(0u64, len), len)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn io_rd_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, len, false)
+    if rc != ERR_SUCCESS { return .Err(rc) }
+    match rd_bytes(addr, len) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(ERR_NOACCESS)
+    }
+}
+
+pub fn io_wr_bytes(addr: u64, src: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, src.len(), true)
+    if rc != ERR_SUCCESS { return rc }
+    if !wr_bytes(addr, src) { return ERR_NOACCESS }
+    ERR_SUCCESS
+}
+
+pub fn io_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, 4u64, false)
+    if rc != ERR_SUCCESS { return .Err(rc) }
+    match rd_u32(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERR_NOACCESS)
+    }
+}
+
+pub fn io_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, 8u64, false)
+    if rc != ERR_SUCCESS { return .Err(rc) }
+    match rd_u64(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERR_NOACCESS)
+    }
+}
+
+pub fn io_wr_u32(addr: u64, v: u32) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, 4u64, true)
+    if rc != ERR_SUCCESS { return rc }
+    if !wr_u32(addr, v) { return ERR_NOACCESS }
+    ERR_SUCCESS
+}
+
+pub fn io_wr_u64(addr: u64, v: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, 8u64, true)
+    if rc != ERR_SUCCESS { return rc }
+    if !wr_u64(addr, v) { return ERR_NOACCESS }
+    ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian slice/Vec byte helpers & GUID helpers
+// ---------------------------------------------------------------------------
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, low_u32(v))
+    push_u32_le(mut out, low_u32(v >> 32u64))
+}
+
+pub fn push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+pub fn push_zeros(mut out: Vec<u8>, count: u64) {
+    for _ in 0u64..count {
+        out.push(0u8)
+    }
+}
+
+pub fn pad_zeros_to(mut out: Vec<u8>, align: u64) {
+    let rem = out.len() % align
+    if rem != 0u64 {
+        push_zeros(mut out, align - rem)
+    }
+}
+
+pub fn vec_set_u16_le(mut buf: Vec<u8>, at: u64, v: u16) {
+    if at + 2u64 > buf.len() { return }
+    buf[at] = (v & 0xFFu16).to_u8()
+    buf[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn vec_set_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    if at + 4u64 > buf.len() { return }
+    buf[at] = (v & 0xFFu32).to_u8()
+    buf[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn vec_set_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    vec_set_u32_le(mut buf, at, low_u32(v))
+    vec_set_u32_le(mut buf, at + 4u64, low_u32(v >> 32u64))
+}
+
+pub fn slice_u16_le(raw: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 > raw.len() { return .None }
+    .Some(raw[at].to_u16() | (raw[at + 1u64].to_u16() << 8u16))
+}
+
+pub fn slice_u32_le(raw: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > raw.len() { return .None }
+    .Some(
+        raw[at].to_u32()
+            | (raw[at + 1u64].to_u32() << 8u32)
+            | (raw[at + 2u64].to_u32() << 16u32)
+            | (raw[at + 3u64].to_u32() << 24u32),
+    )
+}
+
+pub fn slice_u64_le(raw: [u8], at: u64) -> Option<u64> {
+    let .Some(lo) = slice_u32_le(raw, at) else { return .None }
+    let .Some(hi) = slice_u32_le(raw, at + 4u64) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+pub fn guid_zero() -> Guid {
+    Guid { lo: 0u64, hi: 0u64 }
+}
+
+pub fn guid_is_zero(g: Guid) -> bool {
+    g.lo == 0u64 && g.hi == 0u64
+}
+
+pub fn guid_byte(g: Guid, idx: u64) -> u8 {
+    if idx < 8u64 {
+        low_u8(g.lo >> (idx * 8u64))
+    } else {
+        low_u8(g.hi >> ((idx - 8u64) * 8u64))
+    }
+}
+
+pub fn guid_less(a: Guid, b: Guid) -> bool {
+    for i in 0u64..16u64 {
+        let ba = guid_byte(a, i)
+        let bb = guid_byte(b, i)
+        if ba != bb { return ba < bb }
+    }
+    false
+}
+
+pub fn push_guid(mut out: Vec<u8>, g: Guid) {
+    push_u64_le(mut out, g.lo)
+    push_u64_le(mut out, g.hi)
+}
+
+pub fn rd_guid(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 16u64) { return .None }
+    .Some(Guid {
+        lo: port_guest_mem.GuestMemSys.rd_u64(addr)
+        hi: port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+    })
+}
+
+pub fn io_rd_guid(addr: u64) -> Result<Guid, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let rc = io_check(addr, 16u64, false)
+    if rc != ERR_SUCCESS { return .Err(rc) }
+    match rd_guid(addr) {
+        .Some(g) => .Ok(g)
+        .None => .Err(ERR_NOACCESS)
+    }
+}
+
+pub fn wr_guid(addr: u64, g: Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 16u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, g.lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, g.hi)
+    true
+}
+
+pub fn new_guid() -> Guid needs { port_guest_mem.GuestMemSys } {
+    let r0 = port_guest_mem.GuestMemSys.random_u64()
+    let r1 = port_guest_mem.GuestMemSys.random_u64()
+    // RFC 4122 version 4 (byte 7 high nibble = 4) and variant 1 (byte 8 = 10xxxxxx).
+    let lo = (r0 & 0x0FFF_FFFF_FFFF_FFFFu64) | 0x4000_0000_0000_0000u64
+    let hi = (r1 & 0xFFFF_FFFF_FFFF_FF3Fu64) | 0x0000_0000_0000_0080u64
+    Guid { lo, hi }
+}
+
+pub fn sort_unique_guids(mut list: Vec<Guid>) -> Vec<Guid> {
+    let n = list.len()
+    for i in 1u64..n {
+        let key = list[i]
+        let j = i
+        while j > 0u64 && guid_less(key, list[j - 1u64]) {
+            list[j] = list[j - 1u64]
+            j -= 1u64
+        }
+        list[j] = key
+    }
+    let out: Vec<Guid> = Vec.new()
+    for i in 0u64..n {
+        let g = list[i]
+        if i == 0u64 || g != list[i - 1u64] {
+            out.push(g)
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// String encoding, case folding, and checked guest string I/O helpers
+// ---------------------------------------------------------------------------
+
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    (try std.text.from_utf8(out)).ok() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 97u8 && b <= 122u8 { out.push(b - 32u8) } else { out.push(b) }
+    }
+    (try std.text.from_utf8(out)).ok() ?? s.clone()
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ra: [u8] = a
+    let rb: [u8] = b
+    if ra.len() != rb.len() { return false }
+    for i in 0u64..ra.len() {
+        let ca = ra[i]
+        let cb = rb[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn wupper_unit(c: u16) -> u16 {
+    if c >= 97u16 && c <= 122u16 { return c - 32u16 }
+    if c >= 0x00E0u16 && c <= 0x00FEu16 && c != 0x00F7u16 { return c - 32u16 }
+    c
+}
+
+pub fn eq_wunits_ci(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] && wupper_unit(a[i]) != wupper_unit(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn wunits_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        push_u16_le(mut out, units[i])
+    }
+    move out
+}
+
+pub fn wunits_to_utf8_lossy(units: [u16]) -> str {
+    let raw = wunits_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+pub fn wunits_to_utf8_strict(units: [u16]) -> Option<str> {
+    let raw = wunits_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+pub fn encode_str_z(text: str, wide: bool) -> Vec<u8> {
+    if wide {
+        win32_rt_base.utf8_to_utf16le_z(text)
+    } else {
+        let out = std.bytes.of_str(text)
+        out.push(0u8)
+        move out
+    }
+}
+
+pub fn io_read_name(addr: u64, wide: bool, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    if wide {
+        let units: Vec<u16> = Vec.new()
+        for i in 0u64..limit {
+            let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERR_NOACCESS) }
+            let .Some(cur) = checked_add64(addr, off) else { return .Err(ERR_NOACCESS) }
+            if !guest_accessible(cur, 2u64, false) { return .Err(ERR_NOACCESS) }
+            let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+            if u == 0u16 {
+                return match wunits_to_utf8_strict(units.view_of()) {
+                    .Some(s) => .Ok(move s)
+                    .None => .Err(ERR_NO_UNICODE_TRANSLATION)
+                }
+            }
+            units.push(u)
+        }
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        let bytes: Vec<u8> = Vec.new()
+        for i in 0u64..limit {
+            let .Some(cur) = checked_add64(addr, i) else { return .Err(ERR_NOACCESS) }
+            if !guest_accessible(cur, 1u64, false) { return .Err(ERR_NOACCESS) }
+            let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+            if b == 0u8 {
+                return match try std.text.from_utf8(bytes) {
+                    .Ok(s) => .Ok(move s)
+                    .Err(_) => .Err(ERR_NO_UNICODE_TRANSLATION)
+                }
+            }
+            bytes.push(b)
+        }
+        .Err(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn read_opt_str(addr: u64, wide: bool, max_len: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    if wide {
+        (try win32_rt_base.read_wstr_u16_lossy(addr, max_len)).ok()
+    } else {
+        (try win32_rt_base.read_cstr_u8_lossy(addr, max_len)).ok()
+    }
+}
+
+pub fn read_wunits_bounded(addr: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .None }
+        let .Some(cur) = checked_add64(addr, off) else { return .None }
+        if !guest_accessible(cur, 2u64, false) { return .None }
+        let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+    }
+    .None
+}
+
+pub fn read_unicode_string_units(us_va: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if !guest_accessible(us_va, 16u64, false) { return .None }
+    let byte_len = port_guest_mem.GuestMemSys.rd_u16(us_va).to_u64()
+    let max_len = port_guest_mem.GuestMemSys.rd_u16(us_va + 2u64).to_u64()
+    let buf_va = port_guest_mem.GuestMemSys.rd_u64(us_va + 8u64)
+    if (byte_len & 1u64) != 0u64 || (max_len & 1u64) != 0u64 || byte_len > max_len {
+        return .None
+    }
+    let out: Vec<u16> = Vec.new()
+    if byte_len == 0u64 { return .Some(move out) }
+    if buf_va == 0u64 || !guest_accessible(buf_va, byte_len, false) { return .None }
+    let count = byte_len / 2u64
+    for i in 0u64..count {
+        out.push(port_guest_mem.GuestMemSys.rd_u16(buf_va + i * 2u64))
+    }
+    .Some(move out)
+}
+
+pub fn read_sid_checked(sid_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if sid_va == 0u64 { return .Err(ERR_INVALID_SID) }
+    if !guest_accessible(sid_va, 8u64, false) { return .Err(ERR_INVALID_SID) }
+    let rev = port_guest_mem.GuestMemSys.rd_u8(sid_va)
+    let sub_cnt = port_guest_mem.GuestMemSys.rd_u8(sid_va + 1u64)
+    if rev != 1u8 || sub_cnt > 15u8 { return .Err(ERR_INVALID_SID) }
+    let total = 8u64 + sub_cnt.to_u64() * 4u64
+    if !guest_accessible(sid_va, total, false) { return .Err(ERR_INVALID_SID) }
+    match rd_bytes(sid_va, total) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(ERR_INVALID_SID)
+    }
+}
+
+pub fn strip_unc_prefix(s: str) -> str {
+    let raw: [u8] = s
+    if raw.len() >= 2u64 && raw[0] == 92u8 && raw[1] == 92u8 {
+        s[2u64..raw.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn is_local_machine_name(name: str, allow_dot_and_localhost: bool) -> bool needs { Advapi32AHost } {
+    let t = strip_unc_prefix(name.trim())
+    if t.is_empty() { return true }
+    if allow_dot_and_localhost && (t == "." || eq_ascii_ci(t, "localhost")) {
+        return true
+    }
+    if Advapi32AHost.computer_name() is .Some(cn) {
+        if !cn.is_empty() && eq_ascii_ci(t, cn) { return true }
+    }
+    false
+}
+
+pub fn host_filetime_now() -> u64 needs { Advapi32AHost } {
+    Advapi32AHost.now_filetime() ?? 0u64
+}
+
+pub fn host_unix_secs_now() -> u32 needs { Advapi32AHost } {
+    let ft = host_filetime_now()
+    let secs = ft / 10_000_000u64
+    if secs <= EPOCH_DIFF_SECS { return 0u32 }
+    low_u32(secs - EPOCH_DIFF_SECS)
+}
+
+/// Convert a Windows 100ns UTC FILETIME (since 1601-01-01) into 16-byte `SYSTEMTIME`.
+pub fn filetime_to_systemtime_bytes(ft: u64) -> Vec<u8> {
+    let total_ms = ft / 10_000u64
+    let ms = (total_ms % 1000u64).to_u16()
+    let total_secs = total_ms / 1000u64
+    let sec = (total_secs % 60u64).to_u16()
+    let total_mins = total_secs / 60u64
+    let min = (total_mins % 60u64).to_u16()
+    let total_hours = total_mins / 60u64
+    let hour = (total_hours % 24u64).to_u16()
+    let days = (total_hours / 24u64).cast_signed()
+    // 1601-01-01 was a Monday (wDayOfWeek = 1).
+    let dow = ((days + 1i64) % 7i64).to_u16()
+    // Civil date from days since 1601-01-01 (Howard Hinnant algorithm, shifted to 0000-03-01).
+    let z = days - 134_774i64 + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = (z - era * 146_097i64).cast_unsigned()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y0 = yoe.cast_signed() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = (doy - (153u64 * mp + 2u64) / 5u64 + 1u64).to_u16()
+    let month = (if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }).to_u16()
+    let year = (if month <= 2u16 { y0 + 1i64 } else { y0 }).to_u16()
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    push_u16_le(mut out, year)
+    push_u16_le(mut out, month)
+    push_u16_le(mut out, dow)
+    push_u16_le(mut out, day)
+    push_u16_le(mut out, hour)
+    push_u16_le(mut out, min)
+    push_u16_le(mut out, sec)
+    push_u16_le(mut out, ms)
+    move out
+}
+
+pub fn reg_wide_bytes_to_ansi(data: [u8]) -> Vec<u8> {
+    let even = data.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+    let units: Vec<u16> = Vec.with_capacity(even / 2u64)
+    let i = 0u64
+    while i < even {
+        let u = data[i].to_u16() | (data[i + 1u64].to_u16() << 8u16)
+        units.push(u)
+        i += 2u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    let start = 0u64
+    for j in 0u64..units.len() {
+        if units[j] == 0u16 {
+            let seg = wunits_to_utf8_lossy(units.slice(start, j).view_of())
+            push_bytes(mut out, std.bytes.of_str(seg).view_of())
+            out.push(0u8)
+            start = j + 1u64
+        }
+    }
+    if start < units.len() {
+        let seg = wunits_to_utf8_lossy(units.slice(start, units.len()).view_of())
+        push_bytes(mut out, std.bytes.of_str(seg).view_of())
+    }
+    move out
+}
+
+pub fn reg_ansi_bytes_to_wide(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2u64)
+    let start = 0u64
+    for i in 0u64..data.len() {
+        if data[i] == 0u8 {
+            let seg_bytes = Vec.new()
+            for k in start..i { seg_bytes.push(data[k]) }
+            let seg = (try std.text.from_utf8(seg_bytes)).ok() ?? ""
+            push_bytes(mut out, win32_rt_base.utf8_to_utf16le_z(seg).view_of())
+            start = i + 1u64
+        }
+    }
+    if start < data.len() {
+        let seg_bytes = Vec.new()
+        for k in start..data.len() { seg_bytes.push(data[k]) }
+        let seg = (try std.text.from_utf8(seg_bytes)).ok() ?? ""
+        push_bytes(mut out, win32_rt_base.utf8_to_utf16le(seg).view_of())
+    }
+    move out
+}
+
+pub fn decode_reg_sz_utf16(data: [u8], limit: u64) -> Result<str, u32> {
+    if (data.len() & 1u64) != 0u64 { return .Err(ERR_INVALID_DATA) }
+    let units: Vec<u16> = Vec.new()
+    let i = 0u64
+    while i + 2u64 <= data.len() {
+        let u = data[i].to_u16() | (data[i + 1u64].to_u16() << 8u16)
+        if u == 0u16 { break }
+        if units.len() >= limit { return .Err(ERR_INSUFFICIENT_BUFFER) }
+        units.push(u)
+        i += 2u64
+    }
+    match wunits_to_utf8_strict(units.view_of()) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERR_INVALID_DATA)
+    }
+}
+
+pub fn contains_ascii_byte(s: str, target: u8) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] == target { return true }
+    }
+    false
+}
+
+pub fn rfind_ascii_byte(s: str, target: u8) -> Option<u64> {
+    let raw: [u8] = s
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn vec_clone_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn vec_clone_u16(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}

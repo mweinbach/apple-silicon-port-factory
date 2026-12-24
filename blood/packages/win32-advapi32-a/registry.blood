@@ -1,0 +1,1072 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32.rs and
+// advapi32/{registry_helpers,registry_extra,registry_hives,registry_info}.rs.
+// Adapted from Wine 12.0-rc2 dlls/{advapi32,kernelbase}/{registry,string}.c,
+// server/registry.c, and dlls/ntdll/{resource,locale}.c.
+// Copyright 1993 Robert J. Amstadt, 1995 Thomas Sandford, 1996 Martin von Loewis,
+// 1996-1997 Marcus Meissner, 1998 Matthew Becker, 1999 Sylvain St-Germain,
+// 1995, 1999, 2003, 2004, 2019 Alexandre Julliard, 2017 Dmitry Timoshkov,
+// 2019 Nikolay Sivov for CodeWeavers, and Wine contributors.
+
+/// All 31 `Reg*` `advapi32.dll` exports not registered by `win32_registry` or
+/// `win32_user_gdi_advapi`, delegated through `Advapi32AHost` to the process's
+/// shared live `RegistryState`.
+namespace win32_advapi32_a
+
+priv const MAX_REG_PATH: u64 = 32_768u64
+priv const MAX_REG_COPY_DEPTH: u64 = 512u64
+priv const MAX_MUI_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const REG_MUI_STRING_TRUNCATE: u32 = 1u32
+priv const PE_RES_DIR_BIT: u32 = 0x8000_0000u32
+
+/// Map a predefined `HKEY` (`HKCR..HKCC`, including sign-extended Win64 form)
+/// to its `0..6` index in `Advapi32AState.reg_overrides`.
+pub fn predef_root_index(key: u64) -> Option<u64> {
+    if key >= HKEY_CLASSES_ROOT && key <= HKEY_CURRENT_CONFIG {
+        return .Some(key - HKEY_CLASSES_ROOT)
+    }
+    let se_lo = 0xFFFF_FFFF_8000_0000u64
+    let se_hi = 0xFFFF_FFFF_8000_0005u64
+    if key >= se_lo && key <= se_hi {
+        return .Some(key - se_lo)
+    }
+    .None
+}
+
+/// Resolve a predefined `HKEY` through `RegOverridePredefKey` if overridden.
+pub fn effective_predef_key(state: Advapi32AState, key: u64) -> u64 {
+    if predef_root_index(key) is .Some(idx) {
+        let ov = state.reg_overrides[idx]
+        if ov != 0u64 { return ov }
+    }
+    key
+}
+
+priv fn reg_host_open(hkey: u64, sub: str, opts: u32, sam: u32) -> Result<u64, u32> needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_open_key(hkey, sub, opts, sam) {
+        .Ok(h) => .Ok(h)
+        .Err(e) => .Err(host_err_code(e, ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_host_create(
+    hkey: u64,
+    sub: str,
+    class_name: str,
+    opts: u32,
+    sam: u32,
+    inherit_volatile: bool,
+) -> Result<(u64, u32), u32> needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_create_key(hkey, sub, class_name, opts, sam, inherit_volatile) {
+        .Ok(pair) => .Ok(pair)
+        .Err(e) => .Err(host_err_code(e, ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_host_close(hkey: u64) -> u32 needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_close_key(hkey) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn reg_host_query_value(hkey: u64, name: str) -> Result<HostRegValue, u32> needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_query_value(hkey, name) {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err(host_err_code(e, ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_host_set_value(hkey: u64, name: str, ty: u32, data: [u8]) -> u32 needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_set_value(hkey, name, ty, data) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn reg_host_delete_value(hkey: u64, name: str) -> u32 needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_delete_value(hkey, name) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn reg_host_delete_key(hkey: u64, sub: str, sam: u32) -> u32 needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_delete_key(hkey, sub, sam) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn reg_host_enum_key(hkey: u64, index: u32) -> Result<HostRegSubkey, u32> needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_enum_key(hkey, index) {
+        .Ok(sk) => .Ok(move sk)
+        .Err(e) => .Err(host_err_code(e, ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_host_enum_value(hkey: u64, index: u32) -> Result<HostRegNamedValue, u32> needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_enum_value(hkey, index) {
+        .Ok(nv) => .Ok(move nv)
+        .Err(e) => .Err(host_err_code(e, ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_host_query_info(hkey: u64) -> Result<HostRegKeyInfo, u32> needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_query_info(hkey) {
+        .Ok(info) => .Ok(move info)
+        .Err(e) => .Err(host_err_code(e, ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_host_validate(hkey: u64, required: u32) -> u32 needs { Advapi32AHost } {
+    match try Advapi32AHost.reg_validate_key(hkey, required) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn is_reg_string_type(ty: u32) -> bool {
+    ty == REG_SZ || ty == REG_EXPAND_SZ || ty == REG_MULTI_SZ
+}
+
+priv fn invalid_reg_data_ptr(data: u64, bytes: u32) -> bool {
+    (data == 0u64 && bytes != 0u32) || (data != 0u64 && data < 0x1_0000u64)
+}
+
+/// `RegOpenKeyA` / `RegOpenKeyW`.
+pub fn reg_open_key(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if out_va == 0u64 || !span_ok(out_va, 8u64) { return ERR_INVALID_PARAMETER }
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    if sub.is_empty() {
+        let _ = wr_u64(out_va, key)
+        return ERR_SUCCESS
+    }
+    match reg_host_open(eff, sub, 0u32, MAXIMUM_ALLOWED) {
+        .Ok(h) => {
+            let _ = wr_u64(out_va, h)
+            ERR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+/// `RegCreateKeyA` / `RegCreateKeyW`.
+pub fn reg_create_key(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if out_va == 0u64 || !span_ok(out_va, 8u64) { return ERR_INVALID_PARAMETER }
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    match reg_host_create(eff, sub, "", 0u32, MAXIMUM_ALLOWED, true) {
+        .Ok((h, _disp)) => {
+            let _ = wr_u64(out_va, h)
+            ERR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+/// `RegEnumKeyA` / `RegEnumKeyW`.
+pub fn reg_enum_key(
+    state: Advapi32AState,
+    key: u64,
+    index: u32,
+    name_va: u64,
+    chars: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if name_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let eff = effective_predef_key(state, key)
+    let sk = match reg_host_enum_key(eff, index) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    let encoded = encode_str_z(sk.name, wide)
+    let need_units = if wide { encoded.len() / 2u64 } else { encoded.len() }
+    if chars.to_u64() < need_units {
+        return ERR_MORE_DATA
+    }
+    if !wr_bytes(name_va, encoded.view_of()) {
+        return ERR_NOACCESS
+    }
+    ERR_SUCCESS
+}
+
+/// `RegOpenCurrentUser` (bypasses `RegOverridePredefKey`).
+pub fn reg_open_current_user(
+    access: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if out_va == 0u64 || !span_ok(out_va, 8u64) { return ERR_INVALID_PARAMETER }
+    match reg_host_open(HKEY_CURRENT_USER, "", 0u32, access) {
+        .Ok(h) => {
+            let _ = wr_u64(out_va, h)
+            ERR_SUCCESS
+        }
+        .Err(rc) => {
+            let _ = wr_u64(out_va, 0u64)
+            rc
+        }
+    }
+}
+
+/// `RegOpenUserClassesRoot` (validates token `TOKEN_QUERY`; bypasses override).
+pub fn reg_open_user_classes_root(
+    token: u64,
+    options: u32,
+    access: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if out_va == 0u64 || options != 0u32 || !span_ok(out_va, 8u64) {
+        return ERR_INVALID_PARAMETER
+    }
+    let tok_rc = match try Advapi32AHost.token_check_query(token) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_INVALID_HANDLE)
+    }
+    if tok_rc != ERR_SUCCESS { return tok_rc }
+    match reg_host_open(HKEY_CLASSES_ROOT, "", 0u32, access) {
+        .Ok(h) => {
+            let _ = wr_u64(out_va, h)
+            ERR_SUCCESS
+        }
+        .Err(rc) => {
+            let _ = wr_u64(out_va, 0u64)
+            rc
+        }
+    }
+}
+
+/// `RegConnectRegistryA` / `RegConnectRegistryW`.
+pub fn reg_connect_registry(
+    state: Advapi32AState,
+    machine_va: u64,
+    key: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if out_va == 0u64 || !span_ok(out_va, 8u64) { return ERR_INVALID_PARAMETER }
+    let machine = read_opt_str(machine_va, wide, MAX_REG_PATH) ?? ""
+    if !machine.is_empty() {
+        let stripped = strip_unc_prefix(machine)
+        let matches = match Advapi32AHost.computer_name() {
+            .Some(cn) => !cn.is_empty() && eq_ascii_ci(stripped, cn)
+            .None => false
+        }
+        if !matches { return ERR_BAD_NETPATH }
+    }
+    let eff = effective_predef_key(state, key)
+    match reg_host_open(eff, "", 0u32, MAXIMUM_ALLOWED) {
+        .Ok(h) => {
+            let _ = wr_u64(out_va, h)
+            ERR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+/// `RegSetKeyValueA` / `RegSetKeyValueW`.
+pub fn reg_set_key_value(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    name_va: u64,
+    ty: u32,
+    data_va: u64,
+    bytes: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    let target = eff
+    let opened = false
+    if !sub.is_empty() {
+        match reg_host_create(eff, sub, "", 0u32, KEY_SET_VALUE, true) {
+            .Ok((h, _)) => {
+                target = h
+                opened = true
+            }
+            .Err(rc) => return rc
+        }
+    }
+    let rc = if invalid_reg_data_ptr(data_va, bytes) {
+        ERR_NOACCESS
+    } else {
+        let name = read_opt_str(name_va, wide, MAX_REG_PATH) ?? ""
+        let raw = if bytes == 0u32 {
+            Vec.new()
+        } else {
+            match rd_bytes(data_va, bytes.to_u64()) {
+                .Some(v) => move v
+                .None => {
+                    if opened { let _ = reg_host_close(target) }
+                    return ERR_NOACCESS
+                }
+            }
+        }
+        if !wide && is_reg_string_type(ty) && !raw.is_empty() {
+            let wide_raw = reg_ansi_bytes_to_wide(raw.view_of())
+            reg_host_set_value(target, name, ty, wide_raw.view_of())
+        } else {
+            reg_host_set_value(target, name, ty, raw.view_of())
+        }
+    }
+    if opened { let _ = reg_host_close(target) }
+    rc
+}
+
+/// `RegDeleteKeyValueA` / `RegDeleteKeyValueW`.
+pub fn reg_delete_key_value(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    name_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    let target = eff
+    let opened = false
+    if !sub.is_empty() {
+        match reg_host_open(eff, sub, 0u32, KEY_SET_VALUE) {
+            .Ok(h) => {
+                target = h
+                opened = true
+            }
+            .Err(rc) => return rc
+        }
+    }
+    let name = read_opt_str(name_va, wide, MAX_REG_PATH) ?? ""
+    let rc = reg_host_delete_value(target, name)
+    if opened { let _ = reg_host_close(target) }
+    rc
+}
+
+/// `RegSetValueA` / `RegSetValueW` (always stores NUL-terminated default `REG_SZ`).
+pub fn reg_set_value(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    ty: u32,
+    data_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if ty != REG_SZ || data_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let text = match read_opt_str(data_va, wide, 1_048_576u64) {
+        .Some(s) => move s
+        .None => return ERR_INVALID_PARAMETER
+    }
+    let wide_z = win32_rt_base.utf8_to_utf16le_z(text)
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    let target = eff
+    let opened = false
+    if !sub.is_empty() {
+        match reg_host_create(eff, sub, "", 0u32, KEY_SET_VALUE, true) {
+            .Ok((h, _)) => {
+                target = h
+                opened = true
+            }
+            .Err(rc) => return rc
+        }
+    }
+    let rc = reg_host_set_value(target, "", REG_SZ, wide_z.view_of())
+    if opened { let _ = reg_host_close(target) }
+    rc
+}
+
+/// `RegQueryValueA` / `RegQueryValueW` (default value; missing value yields `""`).
+pub fn reg_query_value(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    data_va: u64,
+    bytes_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    let target = eff
+    let opened = false
+    if !sub.is_empty() {
+        match reg_host_open(eff, sub, 0u32, KEY_QUERY_VALUE) {
+            .Ok(h) => {
+                target = h
+                opened = true
+            }
+            .Err(rc) => return rc
+        }
+    }
+    let out_bytes: Vec<u8> = match reg_host_query_value(target, "") {
+        .Ok(val) => {
+            if !wide && is_reg_string_type(val.ty) {
+                reg_wide_bytes_to_ansi(val.data.view_of())
+            } else {
+                move val.data
+            }
+        }
+        .Err(rc) => {
+            if opened { let _ = reg_host_close(target) }
+            if rc != ERR_FILE_NOT_FOUND { return rc }
+            let req: i32 = if wide { 2i32 } else { 1i32 }
+            if bytes_va != 0u64 {
+                let .Some(cur_u) = rd_u32(bytes_va) else { return ERR_NOACCESS }
+                let short = data_va != 0u64 && cur_u.cast_signed() < req
+                let _ = wr_u32(bytes_va, req.cast_unsigned())
+                if short { return ERR_MORE_DATA }
+            }
+            if data_va != 0u64 {
+                let _ = zero_guest(data_va, req.to_u64())
+            }
+            return ERR_SUCCESS
+        }
+    }
+    if opened { let _ = reg_host_close(target) }
+    if data_va != 0u64 && bytes_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let need = out_bytes.len().to_u32()
+    if bytes_va != 0u64 {
+        let .Some(cap_u) = rd_u32(bytes_va) else { return ERR_NOACCESS }
+        let _ = wr_u32(bytes_va, need)
+        if data_va != 0u64 && cap_u < need {
+            return ERR_MORE_DATA
+        }
+    }
+    if data_va != 0u64 && !out_bytes.is_empty() {
+        if !wr_bytes(data_va, out_bytes.view_of()) { return ERR_NOACCESS }
+    }
+    ERR_SUCCESS
+}
+
+/// `RegDeleteKeyExA`.
+pub fn reg_delete_key_ex_a(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    sam: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if reserved != 0u32 { return ERR_INVALID_PARAMETER }
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, false, MAX_REG_PATH) ?? ""
+    reg_host_delete_key(eff, sub, sam)
+}
+
+priv fn delete_children_recursive(key: u64, depth: u64) -> u32 needs { Advapi32AHost } {
+    if depth >= MAX_REG_COPY_DEPTH { return ERR_INVALID_DATA }
+    let names: Vec<str> = Vec.new()
+    let idx = 0u32
+    while true {
+        match reg_host_enum_key(key, idx) {
+            .Ok(sk) => {
+                names.push(sk.name.clone())
+                idx += 1u32
+            }
+            .Err(rc) => {
+                if rc == ERR_NO_MORE_ITEMS { break }
+                return rc
+            }
+        }
+    }
+    for i in 0u64..names.len() {
+        let child_name = names[i].clone()
+        match reg_host_open(key, child_name, 0u32, KEY_ENUMERATE_SUB_KEYS | KEY_SET_VALUE | KEY_QUERY_VALUE) {
+            .Ok(ch) => {
+                let rc = delete_children_recursive(ch, depth + 1u64)
+                let _ = reg_host_close(ch)
+                if rc != ERR_SUCCESS { return rc }
+            }
+            .Err(rc) => return rc
+        }
+        let drc = reg_host_delete_key(key, child_name, 0u32)
+        if drc != ERR_SUCCESS { return drc }
+    }
+    // Delete all values when clearing the target root itself (caller deletes named subkey).
+    let val_names: Vec<str> = Vec.new()
+    let vidx = 0u32
+    while true {
+        match reg_host_enum_value(key, vidx) {
+            .Ok(nv) => {
+                val_names.push(nv.name.clone())
+                vidx += 1u32
+            }
+            .Err(rc) => {
+                if rc == ERR_NO_MORE_ITEMS { break }
+                return rc
+            }
+        }
+    }
+    for i in 0u64..val_names.len() {
+        let _ = reg_host_delete_value(key, val_names[i].clone())
+    }
+    ERR_SUCCESS
+}
+
+/// `RegDeleteTreeA`.
+pub fn reg_delete_tree_a(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    let sub = read_opt_str(sub_va, false, MAX_REG_PATH) ?? ""
+    if sub.is_empty() {
+        return delete_children_recursive(eff, 0u64)
+    }
+    let ch = match reg_host_open(eff, sub, 0u32, KEY_ENUMERATE_SUB_KEYS | KEY_SET_VALUE | KEY_QUERY_VALUE) {
+        .Ok(h) => h
+        .Err(rc) => return rc
+    }
+    let rc = delete_children_recursive(ch, 0u64)
+    let _ = reg_host_close(ch)
+    if rc != ERR_SUCCESS { return rc }
+    reg_host_delete_key(eff, sub, 0u32)
+}
+
+priv struct RegTreeNode {
+    pub rel_path: str
+    pub values: Vec<HostRegNamedValue>
+}
+
+priv fn snapshot_reg_tree(
+    key: u64,
+    rel_path: str,
+    depth: u64,
+    mut out: Vec<RegTreeNode>,
+) -> u32 needs { Advapi32AHost } {
+    if depth >= MAX_REG_COPY_DEPTH { return ERR_INVALID_DATA }
+    let vals: Vec<HostRegNamedValue> = Vec.new()
+    let vidx = 0u32
+    while true {
+        match reg_host_enum_value(key, vidx) {
+            .Ok(nv) => {
+                vals.push(move nv)
+                vidx += 1u32
+            }
+            .Err(rc) => {
+                if rc == ERR_NO_MORE_ITEMS { break }
+                return rc
+            }
+        }
+    }
+    out.push(RegTreeNode { rel_path: rel_path.clone(), values: move vals })
+    let idx = 0u32
+    while true {
+        match reg_host_enum_key(key, idx) {
+            .Ok(sk) => {
+                let child_rel = if rel_path.is_empty() {
+                    sk.name.clone()
+                } else {
+                    "$rel_path\\${sk.name}"
+                }
+                let ch = match reg_host_open(key, sk.name, 0u32, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS) {
+                    .Ok(h) => h
+                    .Err(rc) => return rc
+                }
+                let rc = snapshot_reg_tree(ch, child_rel, depth + 1u64, mut out)
+                let _ = reg_host_close(ch)
+                if rc != ERR_SUCCESS { return rc }
+                idx += 1u32
+            }
+            .Err(rc) => {
+                if rc == ERR_NO_MORE_ITEMS { break }
+                return rc
+            }
+        }
+    }
+    ERR_SUCCESS
+}
+
+/// `RegCopyTreeA` / `RegCopyTreeW` (snapshots before writing so descendant dst is safe).
+pub fn reg_copy_tree(
+    state: Advapi32AState,
+    src_key: u64,
+    sub_va: u64,
+    dst_key: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff_src = effective_predef_key(state, src_key)
+    let eff_dst = effective_predef_key(state, dst_key)
+    let src_ok = reg_host_validate(eff_src, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS)
+    if src_ok != ERR_SUCCESS { return src_ok }
+    let dst_ok = reg_host_validate(eff_dst, KEY_SET_VALUE | KEY_CREATE_SUB_KEY)
+    if dst_ok != ERR_SUCCESS { return dst_ok }
+    let sub = read_opt_str(sub_va, wide, MAX_REG_PATH) ?? ""
+    let root_src = eff_src
+    let opened_src = false
+    if !sub.is_empty() {
+        match reg_host_open(eff_src, sub, 0u32, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS) {
+            .Ok(h) => {
+                root_src = h
+                opened_src = true
+            }
+            .Err(rc) => return rc
+        }
+    }
+    let nodes: Vec<RegTreeNode> = Vec.new()
+    let snap_rc = snapshot_reg_tree(root_src, "", 0u64, mut nodes)
+    if opened_src { let _ = reg_host_close(root_src) }
+    if snap_rc != ERR_SUCCESS { return snap_rc }
+    for i in 0u64..nodes.len() {
+        let rel = nodes[i].rel_path.clone()
+        let target = eff_dst
+        let opened_t = false
+        if !rel.is_empty() {
+            match reg_host_create(eff_dst, rel, "", 0u32, KEY_SET_VALUE | KEY_CREATE_SUB_KEY, true) {
+                .Ok((h, _)) => {
+                    target = h
+                    opened_t = true
+                }
+                .Err(rc) => return rc
+            }
+        }
+        let vcount = nodes[i].values.len()
+        for j in 0u64..vcount {
+            let vname = nodes[i].values[j].name.clone()
+            let vty = nodes[i].values[j].ty
+            let vdata = vec_clone_u8(nodes[i].values[j].data.view_of())
+            let wrc = reg_host_set_value(target, vname, vty, vdata.view_of())
+            if wrc != ERR_SUCCESS {
+                if opened_t { let _ = reg_host_close(target) }
+                return wrc
+            }
+        }
+        if opened_t { let _ = reg_host_close(target) }
+    }
+    ERR_SUCCESS
+}
+
+/// `RegRenameKey`.
+pub fn reg_rename_key(
+    state: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    new_name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let sub_opt: Option<str> = if sub_va == 0u64 { .None } else { read_opt_str(sub_va, true, MAX_REG_PATH) }
+    let new_name = read_opt_str(new_name_va, true, 1024u64) ?? ""
+    if sub_opt.is_none() && new_name.is_empty() { return ERR_INVALID_PARAMETER }
+    let eff = effective_predef_key(state, key)
+    let vrc = reg_host_validate(eff, 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    if new_name.is_empty()
+        || contains_ascii_byte(new_name, 92u8)
+        || contains_ascii_byte(new_name, 47u8)
+        || win32_rt_base.utf16_code_unit_len(new_name) > 255u64
+        || eq_ascii_ci(new_name, "wow6432node")
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let targeting_self = match sub_opt {
+        .None => true
+        .Some(s) => s.is_empty()
+    }
+    if targeting_self {
+        if predef_root_index(eff).is_some() { return ERR_ACCESS_DENIED }
+        let wrc = reg_host_validate(eff, KEY_WRITE)
+        if wrc != ERR_SUCCESS { return wrc }
+    }
+    match try Advapi32AHost.reg_rename_key(eff, sub_opt, new_name) {
+        .Ok(rc) => rc
+        .Err(e) => host_err_code(e, ERR_NOT_SUPPORTED)
+    }
+}
+
+/// `RegQueryInfoKeyA`.
+pub fn reg_query_info_key_a(
+    state: Advapi32AState,
+    key: u64,
+    class_va: u64,
+    ccls_va: u64,
+    subkeys_va: u64,
+    max_subkey_va: u64,
+    max_class_va: u64,
+    values_va: u64,
+    max_val_name_va: u64,
+    max_val_len_va: u64,
+    sec_desc_va: u64,
+    ft_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if class_va != 0u64 && ccls_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let eff = effective_predef_key(state, key)
+    let info = match reg_host_query_info(eff) {
+        .Ok(i) => move i
+        .Err(rc) => return rc
+    }
+    let cls_z = encode_str_z(info.class_name, false)
+    let cls_len = (cls_z.len() - 1u64).to_u32()
+    let short = if class_va != 0u64 {
+        let .Some(cap) = rd_u32(ccls_va) else { return ERR_NOACCESS }
+        cap <= cls_len
+    } else {
+        false
+    }
+    if class_va != 0u64 && !short {
+        if !wr_bytes(class_va, cls_z.view_of()) { return ERR_NOACCESS }
+    }
+    if ccls_va != 0u64 { let _ = wr_u32(ccls_va, cls_len) }
+    if subkeys_va != 0u64 { let _ = wr_u32(subkeys_va, info.subkeys) }
+    if max_subkey_va != 0u64 { let _ = wr_u32(max_subkey_va, info.max_subkey_len) }
+    if max_class_va != 0u64 { let _ = wr_u32(max_class_va, info.max_class_len) }
+    if values_va != 0u64 { let _ = wr_u32(values_va, info.values) }
+    if max_val_name_va != 0u64 { let _ = wr_u32(max_val_name_va, info.max_value_name_len) }
+    if max_val_len_va != 0u64 { let _ = wr_u32(max_val_len_va, info.max_value_data_len) }
+    if sec_desc_va != 0u64 { let _ = wr_u32(sec_desc_va, 0u32) }
+    if ft_va != 0u64 { let _ = wr_u64(ft_va, info.last_write_filetime) }
+    if short { ERR_MORE_DATA } else { ERR_SUCCESS }
+}
+
+/// `RegQueryMultipleValuesA` / `RegQueryMultipleValuesW` (`sizeof(VALENT) = 32` on Win64).
+pub fn reg_query_multiple_values(
+    state: Advapi32AState,
+    key: u64,
+    val_list_va: u64,
+    num_vals: u32,
+    buf_va: u64,
+    totsize_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    let vrc = reg_host_validate(eff, KEY_QUERY_VALUE)
+    if vrc != ERR_SUCCESS { return vrc }
+    if val_list_va == 0u64 || totsize_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let .Some(cap_u) = rd_u32(totsize_va) else { return ERR_NOACCESS }
+    let cap = cap_u.to_u64()
+    let n = num_vals.to_u64()
+    let .Some(list_bytes) = checked_mul64(n, 32u64) else { return ERR_INVALID_PARAMETER }
+    if n > 0u64 && !span_ok(val_list_va, list_bytes) { return ERR_NOACCESS }
+    let items: Vec<HostRegValue> = Vec.with_capacity(n)
+    let need = 0u64
+    for i in 0u64..n {
+        let ent_va = val_list_va + i * 32u64
+        let .Some(name_ptr) = rd_u64(ent_va) else { return ERR_NOACCESS }
+        let name = read_opt_str(name_ptr, wide, MAX_REG_PATH) ?? ""
+        let val = match reg_host_query_value(eff, name) {
+            .Ok(v) => move v
+            .Err(rc) => return rc
+        }
+        let payload = if !wide && is_reg_string_type(val.ty) {
+            reg_wide_bytes_to_ansi(val.data.view_of())
+        } else {
+            move val.data
+        }
+        let .Some(next_need) = checked_add64(need, payload.len()) else { return ERR_OUTOFMEMORY }
+        need = next_need
+        items.push(HostRegValue { ty: val.ty, data: move payload })
+    }
+    if need > 0xFFFF_FFFFu64 { return ERR_OUTOFMEMORY }
+    let _ = wr_u32(totsize_va, need.to_u32())
+    if buf_va == 0u64 || cap < need { return ERR_MORE_DATA }
+    if need > 0u64 && !span_ok(buf_va, need) { return ERR_NOACCESS }
+    let off = 0u64
+    for i in 0u64..n {
+        let ent_va = val_list_va + i * 32u64
+        let dst = buf_va + off
+        let dlen = items[i].data.len()
+        if dlen > 0u64 && !wr_bytes(dst, items[i].data.view_of()) { return ERR_NOACCESS }
+        let _ = wr_u32(ent_va + 8u64, dlen.to_u32())
+        let _ = wr_u64(ent_va + 16u64, dst)
+        let _ = wr_u32(ent_va + 24u64, items[i].ty)
+        off += dlen
+    }
+    ERR_SUCCESS
+}
+
+/// `RegOverridePredefKey`.
+pub fn reg_override_predef_key(
+    mut state: Advapi32AState,
+    root: u64,
+    replacement: u64,
+) -> u32 needs { Advapi32AHost } {
+    if state.destroyed { return ERR_INVALID_HANDLE }
+    let .Some(idx) = predef_root_index(root) else { return ERR_INVALID_HANDLE }
+    let new_handle = if replacement == 0u64 {
+        0u64
+    } else {
+        if predef_root_index(replacement).is_some() { return ERR_INVALID_HANDLE }
+        match try Advapi32AHost.reg_duplicate_for_override(replacement) {
+            .Ok(h) => h
+            .Err(e) => return host_err_code(e, ERR_INVALID_HANDLE)
+        }
+    }
+    let old = state.reg_overrides[idx]
+    state.reg_overrides[idx] = new_handle
+    if old != 0u64 {
+        let _ = reg_host_close(old)
+    }
+    Advapi32AHost.reg_note_override(HKEY_CLASSES_ROOT + idx)
+    ERR_SUCCESS
+}
+
+/// `RegDisablePredefinedCache` (clears `HKCU` override, matching Wine/Windows).
+pub fn reg_disable_predefined_cache(mut state: Advapi32AState) -> u32 needs { Advapi32AHost } {
+    reg_override_predef_key(mut state, HKEY_CURRENT_USER, 0u64)
+}
+
+/// `RegDisableReflectionKey` (single-view registry: validates key, succeeds idempotently).
+pub fn reg_disable_reflection_key(state: Advapi32AState, key: u64) -> u32 needs { Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    reg_host_validate(eff, 0u32)
+}
+
+/// `RegQueryReflectionKey` (writes `TRUE` to `disabled`, returns `ERROR_CALL_NOT_IMPLEMENTED`).
+pub fn reg_query_reflection_key(
+    state: Advapi32AState,
+    key: u64,
+    disabled_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(state, key)
+    let vrc = reg_host_validate(eff, 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    let wrc = io_wr_u32(disabled_va, 1u32)
+    if wrc != ERR_SUCCESS { return wrc }
+    ERR_CALL_NOT_IMPLEMENTED
+}
+
+// ---------------------------------------------------------------------------
+// `RegLoadMUIStringW` — bounds-checked PE `RT_STRING` resource lookup
+// ---------------------------------------------------------------------------
+
+priv fn pe_find_res_entry(
+    img: [u8],
+    res_off: u64,
+    res_size: u64,
+    dir_off: u64,
+    wanted: [u16],
+    missing: u32,
+    want_child_dir: bool,
+) -> Result<u64, u32> {
+    if dir_off + 16u64 > res_size { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let hdr_base = res_off + dir_off
+    let .Some(named) = slice_u16_le(img, hdr_base + 12u64) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let .Some(ids) = slice_u16_le(img, hdr_base + 14u64) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let ent_off = dir_off + 16u64 + named.to_u64() * 8u64
+    let ent_bytes = ids.to_u64() * 8u64
+    if ent_off + ent_bytes > res_size { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let found_target: Option<u32> = .None
+    for wi in 0u64..wanted.len() {
+        let w = wanted[wi].to_u32()
+        for ei in 0u64..ids.to_u64() {
+            let p = res_off + ent_off + ei * 8u64
+            let .Some(name) = slice_u32_le(img, p) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+            if name == w {
+                let .Some(t) = slice_u32_le(img, p + 4u64) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+                found_target = .Some(t)
+                break
+            }
+        }
+        if found_target.is_some() { break }
+    }
+    if found_target.is_none() && !want_child_dir && ids > 0u16 {
+        found_target = slice_u32_le(img, res_off + ent_off + 4u64)
+    }
+    let .Some(target) = found_target else { return .Err(missing) }
+    let is_dir = (target & PE_RES_DIR_BIT) != 0u32
+    if is_dir != want_child_dir { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    .Ok((target & (0xFFFF_FFFFu32 ^ PE_RES_DIR_BIT)).to_u64())
+}
+
+priv fn pe_rva_to_off(
+    img: [u8],
+    sec_table: u64,
+    sec_count: u64,
+    size_of_image: u32,
+    rva: u32,
+    size: u32,
+) -> Option<u64> {
+    let end = rva.to_u64() + size.to_u64()
+    if end > size_of_image.to_u64() { return .None }
+    for i in 0u64..sec_count {
+        let sh = sec_table + i * 40u64
+        if sh + 40u64 > img.len() { return .None }
+        let .Some(vsize) = slice_u32_le(img, sh + 8u64) else { return .None }
+        let .Some(vrva) = slice_u32_le(img, sh + 12u64) else { return .None }
+        let .Some(raw_size) = slice_u32_le(img, sh + 16u64) else { return .None }
+        let .Some(raw_ptr) = slice_u32_le(img, sh + 20u64) else { return .None }
+        let span = if vsize > raw_size { vsize } else { raw_size }
+        if rva >= vrva && rva.to_u64() < vrva.to_u64() + span.to_u64() {
+            if end - vrva.to_u64() > raw_size.to_u64() { return .None }
+            let off = raw_ptr.to_u64() + (rva - vrva).to_u64()
+            if off + size.to_u64() > img.len() { return .None }
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+priv fn read_mui_from_pe(img: [u8], id: u16, locales: [u16]) -> Result<Vec<u8>, u32> {
+    if img.len() < 64u64 || img[0] != 0x4Du8 || img[1] != 0x5Au8 {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    let .Some(nt_u) = slice_u32_le(img, 60u64) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let nt = nt_u.to_u64()
+    if nt < 64u64 || nt > 16u64 * 1024u64 * 1024u64 || nt + 24u64 > img.len() {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    if img[nt] != 0x50u8 || img[nt + 1u64] != 0x45u8 || img[nt + 2u64] != 0u8 || img[nt + 3u64] != 0u8 {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    let .Some(sec_cnt) = slice_u16_le(img, nt + 6u64) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let .Some(opt_sz) = slice_u16_le(img, nt + 20u64) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let opt = nt + 24u64
+    let sec_table = opt + opt_sz.to_u64()
+    if opt_sz < 96u16 || sec_table + sec_cnt.to_u64() * 40u64 > img.len() {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    let .Some(magic) = slice_u16_le(img, opt) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let dd_off = if magic == 0x20Bu16 {
+        112u64
+    } else if magic == 0x10Bu16 {
+        96u64
+    } else {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    if dd_off + 24u64 > opt_sz.to_u64() { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let .Some(size_of_image) = slice_u32_le(img, opt + 56u64) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let .Some(res_rva) = slice_u32_le(img, opt + dd_off + 16u64) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let .Some(res_size) = slice_u32_le(img, opt + dd_off + 20u64) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    if res_rva == 0u32 || res_size == 0u32 { return .Err(ERR_RESOURCE_TYPE_NOT_FOUND) }
+    let .Some(res_off) = pe_rva_to_off(img, sec_table, sec_cnt.to_u64(), size_of_image, res_rva, res_size) else {
+        return .Err(ERR_RESOURCE_DATA_NOT_FOUND)
+    }
+    let rt_string: [u16; 1] = [6u16]
+    let names_off = match pe_find_res_entry(img, res_off, res_size.to_u64(), 0u64, rt_string, ERR_RESOURCE_TYPE_NOT_FOUND, true) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let block_id: [u16; 1] = [(id >> 4u16) + 1u16]
+    let langs_off = match pe_find_res_entry(img, res_off, res_size.to_u64(), names_off, block_id, ERR_RESOURCE_NAME_NOT_FOUND, true) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let data_ent_off = match pe_find_res_entry(img, res_off, res_size.to_u64(), langs_off, locales, ERR_RESOURCE_LANG_NOT_FOUND, false) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if data_ent_off + 16u64 > res_size.to_u64() { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let .Some(d_rva) = slice_u32_le(img, res_off + data_ent_off) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let .Some(d_sz) = slice_u32_le(img, res_off + data_ent_off + 4u64) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+    let .Some(pos0) = pe_rva_to_off(img, sec_table, sec_cnt.to_u64(), size_of_image, d_rva, d_sz) else {
+        return .Err(ERR_RESOURCE_DATA_NOT_FOUND)
+    }
+    let pos = pos0
+    let end = pos0 + d_sz.to_u64()
+    let slot = (id & 15u16).to_u64()
+    for idx in 0u64..=slot {
+        if pos + 2u64 > end { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+        let .Some(cnt) = slice_u16_le(img, pos) else { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+        let byte_len = cnt.to_u64() * 2u64
+        pos += 2u64
+        if pos + byte_len > end { return .Err(ERR_RESOURCE_DATA_NOT_FOUND) }
+        if idx == slot {
+            if byte_len == 0u64 { return .Err(ERR_NOT_FOUND) }
+            let out: Vec<u8> = Vec.with_capacity(byte_len)
+            for k in 0u64..byte_len { out.push(img[pos + k]) }
+            return .Ok(move out)
+        }
+        pos += byte_len
+    }
+    .Err(ERR_RESOURCE_DATA_NOT_FOUND)
+}
+
+/// `RegLoadMUIStringW`.
+pub fn reg_load_mui_string_w(
+    state: Advapi32AState,
+    key: u64,
+    value_va: u64,
+    output_va: u64,
+    bytes: u32,
+    required_va: u64,
+    flags: u32,
+    base_dir_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if key == 0u64
+        || (output_va == 0u64 && bytes != 0u32)
+        || (bytes & 1u32) != 0u32
+        || ((flags & REG_MUI_STRING_TRUNCATE) != 0u32 && required_va != 0u64)
+        || (flags & (0xFFFF_FFFFu32 ^ REG_MUI_STRING_TRUNCATE)) != 0u32
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let eff = effective_predef_key(state, key)
+    let name = read_opt_str(value_va, true, MAX_REG_PATH) ?? ""
+    let base_dir = read_opt_str(base_dir_va, true, MAX_REG_PATH) ?? ""
+    let val = match reg_host_query_value(eff, name) {
+        .Ok(v) => move v
+        .Err(rc) => return rc
+    }
+    if (val.ty != REG_SZ && val.ty != REG_EXPAND_SZ) || val.data.is_empty() {
+        return ERR_FILE_NOT_FOUND
+    }
+    let text_ref = match decode_reg_sz_utf16(val.data.view_of(), 65_536u64) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    if !text_ref.starts_with("@") { return ERR_INVALID_DATA }
+    let after_at = text_ref[1u64..text_ref.len()].clone()
+    let expanded = Advapi32AHost.expand_env(after_at)
+    let .Some(comma) = rfind_ascii_byte(expanded, 44u8) else { return ERR_INVALID_DATA }
+    let file_part = expanded[0u64..comma].clone()
+    let suffix = expanded[(comma + 1u64)..expanded.len()].clone()
+    if file_part.is_empty() || !suffix.starts_with("-") { return ERR_INVALID_DATA }
+    let digits = suffix[1u64..suffix.len()].clone()
+    let parsed_opt: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(parsed_id) = parsed_opt else { return ERR_INVALID_DATA }
+    if parsed_id > 0xFFFF_FFFFu64 { return ERR_INVALID_DATA }
+    let res_id = (parsed_id & 0xFFFFu64).to_u16()
+    let full_path = if base_dir.is_empty() {
+        file_part
+    } else if base_dir.ends_with("\\") {
+        "$base_dir$file_part"
+    } else {
+        "$base_dir\\$file_part"
+    }
+    let text_bytes: Vec<u8> = match Advapi32AHost.load_mui_builtin(full_path, res_id) {
+        .Some(.Ok(b)) => move b
+        .Some(.Err(rc)) => return rc
+        .None => {
+            let img = match try Advapi32AHost.vfs_read_file_bounded(full_path, MAX_MUI_IMAGE_BYTES) {
+                .Ok(b) => move b
+                .Err(e) => return host_err_code(e, ERR_FILE_NOT_FOUND)
+            }
+            let locales: Vec<u16> = Vec.new()
+            locales.push(0u16)
+            let extra = Advapi32AHost.ui_languages()
+            for i in 0u64..extra.len() { locales.push(extra[i]) }
+            locales.push(0x0409u16)
+            match read_mui_from_pe(img.view_of(), res_id, locales.view_of()) {
+                .Ok(b) => move b
+                .Err(rc) => return rc
+            }
+        }
+    }
+    let needed = (text_bytes.len() + 2u64).to_u32()
+    if required_va != 0u64 {
+        let _ = wr_u32(required_va, needed)
+    }
+    if output_va == 0u64 || (bytes < needed && (flags & REG_MUI_STRING_TRUNCATE) == 0u32) {
+        return ERR_MORE_DATA
+    }
+    if bytes >= 2u32 {
+        let max_copy = bytes.to_u64() - 2u64
+        let copy_len = if text_bytes.len() < max_copy { text_bytes.len() } else { max_copy }
+        if copy_len > 0u64 {
+            let chunk = Vec.with_capacity(copy_len)
+            for i in 0u64..copy_len { chunk.push(text_bytes[i]) }
+            if !wr_bytes(output_va, chunk.view_of()) { return ERR_NOACCESS }
+        }
+        let _ = wr_u16(output_va + copy_len, 0u16)
+    }
+    ERR_SUCCESS
+}

@@ -1,0 +1,1070 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/etw.rs.
+// ABI references: Wine 12.0-rc2 include/{evntprov,evntrace,wmistr,winternl}.h,
+// dlls/{advapi32/advapi32.spec,ntdll/misc.c}.
+// Copyright 2000 Juergen Schmied, 2010 Marcus Meissner, 2005 Mike McCormack,
+// 2010 Hans Leidekker for CodeWeavers.
+
+/// Process-local, real-time modern ETW providers, sessions, consumers, and
+/// query/control APIs. Also exposes `pub fn` helpers for the 4 exports already
+/// registered by `win32_user_gdi_advapi` (`EventRegister`, `EventUnregister`,
+/// `EventSetInformation`, `EventWriteTransfer`).
+namespace win32_advapi32_a
+
+pub const TRACE_REALTIME: u32 = 0x100u32
+pub const ETW_PROVIDER_GROUP: u32 = 0x20u32
+pub const TRACE_SET_DISALLOW_LIST: u32 = 10u32
+pub const TRACE_RAW_TIMESTAMP: u32 = 0x1000u32
+pub const TRACE_EVENT_RECORD: u32 = 0x1000_0000u32
+pub const ETW_PROPERTY_SIZE: u64 = 120u64
+pub const ETW_EVENT_HEADER_SIZE: u64 = 80u64
+pub const ETW_MAX_PROVIDERS: u64 = 1024u64
+pub const ETW_MAX_PAYLOAD: u64 = 65_535u64 - ETW_EVENT_HEADER_SIZE
+pub const WNODE_FLAG_TRACED_GUID: u32 = 0x2_0000u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct EtwSub {
+    pub level: u8 = 0u8
+    pub any: u64 = 0u64
+    pub all: u64 = 0u64
+    pub properties: u32 = 0u32
+    pub classic_handle: u64 = 0u64
+    pub classic_flags: u32 = 0u32
+}
+
+pub fn etw_sub_accepts(s: EtwSub, level: u8, keyword: u64) -> bool {
+    let lv_ok = s.level == 0u8 || level <= s.level
+    if !lv_ok { return false }
+    if keyword == 0u64 {
+        (s.properties & 0x10u32) == 0u32
+    } else {
+        (s.any == 0u64 || (s.any & keyword) != 0u64) && (s.all & keyword) == s.all
+    }
+}
+
+pub fn etw_sub_merged(a: EtwSub, b: EtwSub) -> EtwSub {
+    EtwSub {
+        level: if a.level == 0u8 || b.level == 0u8 {
+            0u8
+        } else if a.level > b.level {
+            a.level
+        } else {
+            b.level
+        }
+        any: a.any | b.any
+        all: a.all & b.all
+        properties: a.properties & b.properties
+        classic_handle: 0u64
+        classic_flags: 0u32
+    }
+}
+
+pub struct EtwProvider {
+    pub id: Guid
+    pub group: Option<Guid>
+    pub callback: u64
+    pub context: u64
+    pub traits: Vec<u8>
+    pub use_types: bool
+}
+
+pub struct EtwExtItem {
+    pub kind: u16
+    pub data: Vec<u8>
+}
+
+pub struct EtwRecord {
+    pub id: Guid
+    pub desc: [u8; 16]
+    pub tid: u32
+    pub cpu: u8
+    pub time: u64
+    pub qpc: u64
+    pub activity: Guid
+    pub text: bool
+    pub classic_version: Option<u16>
+    pub wpp_flags: Option<u32>
+    pub data: Vec<u8>
+    pub extensions: Vec<EtwExtItem>
+}
+
+pub fn etw_record_clone(r: EtwRecord) -> EtwRecord {
+    let exts: Vec<EtwExtItem> = Vec.with_capacity(r.extensions.len())
+    for i in 0u64..r.extensions.len() {
+        exts.push(EtwExtItem {
+            kind: r.extensions[i].kind
+            data: vec_clone_u8(r.extensions[i].data.view_of())
+        })
+    }
+    EtwRecord {
+        id: r.id
+        desc: r.desc
+        tid: r.tid
+        cpu: r.cpu
+        time: r.time
+        qpc: r.qpc
+        activity: r.activity
+        text: r.text
+        classic_version: r.classic_version
+        wpp_flags: r.wpp_flags
+        data: vec_clone_u8(r.data.view_of())
+        extensions: move exts
+    }
+}
+
+pub fn etw_record_size(r: EtwRecord) -> u64 {
+    let total = ETW_EVENT_HEADER_SIZE + r.data.len()
+    for i in 0u64..r.extensions.len() {
+        total += 16u64 + r.extensions[i].data.len()
+    }
+    total
+}
+
+pub struct EtwQueue {
+    pub bytes: u64
+    pub records: Vec<EtwRecord>
+    pub head: u64
+}
+
+pub fn EtwQueue.new() -> EtwQueue {
+    EtwQueue { bytes: 0u64, records: Vec.new(), head: 0u64 }
+}
+
+pub fn etw_queue_push(mut q: EtwQueue, r: EtwRecord, capacity: u64) -> bool {
+    let sz = etw_record_size(r)
+    if sz + q.bytes > capacity { return false }
+    q.bytes += sz
+    q.records.push(etw_record_clone(r))
+    true
+}
+
+pub fn etw_queue_has_wpp(q: EtwQueue) -> bool {
+    for i in q.head..q.records.len() {
+        if q.records[i].wpp_flags.is_some() { return true }
+    }
+    false
+}
+
+pub fn etw_queue_pop(mut q: EtwQueue) -> Option<EtwRecord> {
+    if q.head >= q.records.len() {
+        q.records = Vec.new()
+        q.head = 0u64
+        q.bytes = 0u64
+        return .None
+    }
+    let rec = etw_record_clone(q.records[q.head])
+    let sz = etw_record_size(rec)
+    if q.bytes >= sz { q.bytes -= sz } else { q.bytes = 0u64 }
+    q.head += 1u64
+    if q.head >= q.records.len() {
+        q.records = Vec.new()
+        q.head = 0u64
+        q.bytes = 0u64
+    }
+    .Some(move rec)
+}
+
+pub struct EtwSession {
+    pub handle: u64
+    pub id: Guid
+    pub logger: u16
+    pub name: str
+    pub clock: u32
+    pub start: u64
+    pub buffer_kb: u32
+    pub minimum: u32
+    pub maximum: u32
+    pub flush: u32
+    pub lost: u32
+    pub rt_buffers_lost: u32
+    pub written: u32
+    pub enabled: Map<Guid, EtwSub>
+    pub groups: Map<Guid, EtwSub>
+    pub disallowed: Set<Guid>
+    pub backlog: EtwQueue
+}
+
+pub struct EtwConsumer {
+    pub session: u64
+    pub events_lost: u32
+    pub buffers_lost: u32
+    pub id: u16
+    pub mode: u32
+    pub qpc: bool
+    pub callback: u64
+    pub buffer_callback: u64
+    pub context: u64
+    pub logfile: Vec<u8>
+    pub logger_name: Vec<u8>
+    pub queue: EtwQueue
+    pub busy: bool
+    pub closing: bool
+}
+
+pub struct EtwClassicReg {
+    pub id: Guid
+    pub callback: u64
+    pub context: u64
+    pub classes: Map<u64, Guid>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WmiBlock {
+    pub id: Guid
+    pub access: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WmiDirectSub {
+    pub id: Guid
+    pub callback: u64
+    pub context: u64
+    pub generation: u64
+}
+
+pub struct EtwState {
+    pub providers: Map<u64, EtwProvider>
+    pub classic: Map<u64, EtwClassicReg>
+    pub sessions: Map<u64, EtwSession>
+    pub consumers: Map<u64, EtwConsumer>
+    pub wmi_seq: u32
+    pub wmi_class_cbs: Map<Guid, u64>
+    pub wmi_blocks: Map<u64, WmiBlock>
+    pub wmi_direct: Vec<WmiDirectSub>
+    pub active_classic_sub: Option<EtwSub>
+}
+
+pub fn EtwState.new() -> EtwState {
+    EtwState {
+        providers: Map.new()
+        classic: Map.new()
+        sessions: Map.new()
+        consumers: Map.new()
+        wmi_seq: 0u32
+        wmi_class_cbs: Map.new()
+        wmi_blocks: Map.new()
+        wmi_direct: Vec.new()
+        active_classic_sub: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct EtwNotif {
+    pub is_modern: bool
+    pub is_classic_initial: bool
+    pub handle: u64
+    pub source: Guid
+    pub control: u32
+    pub sub: EtwSub
+}
+
+pub fn etw_notif_append(mut dst: Vec<EtwNotif>, src: [EtwNotif]) {
+    for i in 0u64..src.len() {
+        dst.push(EtwNotif {
+            is_modern: src[i].is_modern
+            is_classic_initial: src[i].is_classic_initial
+            handle: src[i].handle
+            source: src[i].source
+            control: src[i].control
+            sub: src[i].sub
+        })
+    }
+}
+
+pub fn etw_capture(src: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if len == 0u64 { return .Ok(Vec.new()) }
+    if !guest_accessible(src, len, false) { return .Err(ERR_INVALID_PARAMETER) }
+    match rd_bytes(src, len) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(ERR_INVALID_PARAMETER)
+    }
+}
+
+priv fn session_routes_merged(s: EtwSession, id: Guid, group: Option<Guid>) -> Option<EtwSub> {
+    let direct = s.enabled.lookup(id)
+    let collective: Option<EtwSub> = match group {
+        .Some(g) => if !s.disallowed.contains(id) { s.groups.lookup(g) } else { .None }
+        .None => .None
+    }
+    match (direct, collective) {
+        (.Some(a), .Some(b)) => .Some(etw_sub_merged(a, b))
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+priv fn session_route_accepts(s: EtwSession, id: Guid, group: Option<Guid>, level: u8, keyword: u64, flags: u32) -> bool {
+    let reject_in_private = (flags & 2u32) != 0u32
+    if s.enabled.lookup(id) is .Some(sub) {
+        if etw_sub_accepts(sub, level, keyword) && !(reject_in_private && (sub.properties & 0x200u32) != 0u32) {
+            return true
+        }
+    }
+    if group is .Some(g) && !s.disallowed.contains(id) {
+        if s.groups.lookup(g) is .Some(sub) {
+            if etw_sub_accepts(sub, level, keyword) && !(reject_in_private && (sub.properties & 0x200u32) != 0u32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn etw_has_room(etw: EtwState, id: Guid, group: Option<Guid>, enabling: Option<u64>) -> bool {
+    let skeys = etw.sessions.keys_view()
+    let count = 0u64
+    for i in 0u64..skeys.len() {
+        let sh = skeys[i]
+        let is_en = match enabling {
+            .Some(eh) => eh == sh
+            .None => false
+        }
+        if is_en {
+            count += 1u64
+        } else if etw.sessions.get_view(sh) is .Some(s) {
+            if session_routes_merged(s, id, group).is_some() { count += 1u64 }
+        }
+        if count > 8u64 { return false }
+    }
+    true
+}
+
+pub fn etw_registered_guids(etw: EtwState, include_pending: bool) -> Vec<Guid> {
+    let raw: Vec<Guid> = Vec.new()
+    let pkeys = etw.providers.keys_view()
+    for i in 0u64..pkeys.len() {
+        if etw.providers.get_view(pkeys[i]) is .Some(p) { raw.push(p.id) }
+    }
+    let ckeys = etw.classic.keys_view()
+    for i in 0u64..ckeys.len() {
+        if etw.classic.get_view(ckeys[i]) is .Some(c) { raw.push(c.id) }
+    }
+    if include_pending {
+        let skeys = etw.sessions.keys_view()
+        for i in 0u64..skeys.len() {
+            if etw.sessions.get_view(skeys[i]) is .Some(s) {
+                let ekeys = s.enabled.keys_view()
+                for j in 0u64..ekeys.len() { raw.push(ekeys[j]) }
+            }
+        }
+    }
+    sort_unique_guids(mut raw)
+}
+
+pub fn etw_event_class_registered(etw: EtwState, id: Guid) -> bool {
+    let pkeys = etw.providers.keys_view()
+    for i in 0u64..pkeys.len() {
+        if etw.providers.get_view(pkeys[i]) is .Some(p) && p.id == id { return true }
+    }
+    let ckeys = etw.classic.keys_view()
+    for i in 0u64..ckeys.len() {
+        if etw.classic.get_view(ckeys[i]) is .Some(c) {
+            if c.id == id { return true }
+            let cl_keys = c.classes.keys_view()
+            for j in 0u64..cl_keys.len() {
+                if c.classes.lookup(cl_keys[j]) is .Some(cg) && cg == id { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn etw_merged_for_provider(etw: EtwState, id: Guid, group: Option<Guid>) -> Option<EtwSub> {
+    let merged: Option<EtwSub> = .None
+    let skeys = etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        if etw.sessions.get_view(skeys[i]) is .Some(s) {
+            if session_routes_merged(s, id, group) is .Some(sub) {
+                merged = match merged {
+                    .Some(m) => .Some(etw_sub_merged(m, sub))
+                    .None => .Some(sub)
+                }
+            }
+        }
+    }
+    merged
+}
+
+priv fn etw_collect_modern_notifs(etw: EtwState, id: Guid, source: Guid, capture: bool) -> Vec<EtwNotif> {
+    let out: Vec<EtwNotif> = Vec.new()
+    let pkeys = etw.providers.keys_view()
+    for i in 0u64..pkeys.len() {
+        let ph = pkeys[i]
+        if etw.providers.get_view(ph) is .Some(p) && p.id == id && p.callback != 0u64 {
+            let merged = etw_merged_for_provider(etw, p.id, p.group)
+            let ctrl: u32 = if capture { 2u32 } else if merged.is_some() { 1u32 } else { 0u32 }
+            out.push(EtwNotif {
+                is_modern: true
+                is_classic_initial: false
+                handle: ph
+                source
+                control: ctrl
+                sub: merged ?? EtwSub {}
+            })
+        }
+    }
+    move out
+}
+
+pub fn etw_collect_classic_notifs(etw: EtwState, id: Guid, sub: EtwSub, enabled: bool) -> Vec<EtwNotif> {
+    let out: Vec<EtwNotif> = Vec.new()
+    let ckeys = etw.classic.keys_view()
+    for i in 0u64..ckeys.len() {
+        let ch = ckeys[i]
+        if etw.classic.get_view(ch) is .Some(c) && c.id == id {
+            out.push(EtwNotif {
+                is_modern: false
+                is_classic_initial: false
+                handle: ch
+                source: id
+                control: if enabled { 4u32 } else { 5u32 }
+                sub
+            })
+        }
+    }
+    move out
+}
+
+pub fn etw_dispatch_notifs(
+    mut state: Advapi32AState,
+    notifs: [EtwNotif],
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if notifs.is_empty() { return 0u32 }
+    let result = 0u32
+    for i in 0u64..notifs.len() {
+        let is_modern = notifs[i].is_modern
+        let handle = notifs[i].handle
+        let source = notifs[i].source
+        let control = notifs[i].control
+        let sub = notifs[i].sub
+        let is_classic_initial = notifs[i].is_classic_initial
+        if is_modern {
+            let cb_opt = state.etw.providers.get_view(handle).map { move p => (p.callback, p.context) }
+            if cb_opt is .Some((cb, ctx)) && Advapi32AHost.is_valid_callback(cb) {
+                if state.arena.alloc_block(16u64) is .Some(src_va) {
+                    let _ = wr_guid(src_va, source)
+                    let _ = Advapi32AHost.call_guest(
+                        cb,
+                        src_va,
+                        control.to_u64(),
+                        sub.level.to_u64(),
+                        sub.any,
+                        sub.all,
+                        0u64,
+                        ctx,
+                    )
+                    state.arena.free_block(src_va)
+                }
+            }
+        } else {
+            let cb_opt = state.etw.classic.get_view(handle).map { move c => (c.callback, c.context) }
+            if cb_opt is .Some((cb, ctx)) && Advapi32AHost.is_valid_callback(cb) {
+                if state.arena.alloc_block(64u64) is .Some(blk) {
+                    let node_va = blk
+                    let sz_va = blk + 56u64
+                    let _ = wr_u32(node_va, 48u32)
+                    let _ = wr_u64(node_va + 8u64, sub.classic_handle)
+                    let _ = wr_u64(node_va + 16u64, host_filetime_now())
+                    let _ = wr_guid(node_va + 24u64, source)
+                    let _ = wr_u32(node_va + 44u64, WNODE_FLAG_TRACED_GUID)
+                    let _ = wr_u32(sz_va, 48u32)
+                    let prev = state.etw.active_classic_sub
+                    state.etw.active_classic_sub = .Some(sub)
+                    let rc = low_u32(Advapi32AHost.call_guest(cb, control.to_u64(), ctx, sz_va, node_va, 0u64, 0u64, 0u64) ?? 0u64)
+                    state.etw.active_classic_sub = prev
+                    state.arena.free_block(blk)
+                    if is_classic_initial { result = rc }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Read or write `TEB64.ActivityId` (falling back to `state.fallback_activity_id` when no TEB is active).
+pub fn etw_read_activity_id(state: Advapi32AState) -> Guid needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        rd_guid(teb + TEB_ACTIVITY_ID_OFFSET) ?? state.fallback_activity_id
+    } else {
+        state.fallback_activity_id
+    }
+}
+
+priv fn etw_write_activity_id(mut state: Advapi32AState, id: Guid) needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let _ = wr_guid(teb + TEB_ACTIVITY_ID_OFFSET, id)
+    } else {
+        state.fallback_activity_id = id
+    }
+}
+
+/// `EventActivityIdControl`.
+pub fn etw_activity_id_control(
+    mut state: Advapi32AState,
+    code: u32,
+    id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if id_va == 0u64 || code < 1u32 || code > 5u32 { return ERR_INVALID_PARAMETER }
+    let prev = etw_read_activity_id(state)
+    match code {
+        1u32 => { let _ = wr_guid(id_va, prev) }
+        2u32 => {
+            if rd_guid(id_va) is .Some(g) { etw_write_activity_id(mut state, g) }
+        }
+        3u32 => { let _ = wr_guid(id_va, new_guid()) }
+        4u32 | 5u32 => {
+            let next = if code == 4u32 { rd_guid(id_va) ?? guid_zero() } else { new_guid() }
+            etw_write_activity_id(mut state, next)
+            let _ = wr_guid(id_va, prev)
+        }
+        _ => return ERR_INVALID_PARAMETER
+    }
+    ERR_SUCCESS
+}
+
+/// `EventRegister` helper (registered by `win32_user_gdi_advapi`; exposed for wiring/tests).
+pub fn etw_event_register(
+    mut state: Advapi32AState,
+    guid_va: u64,
+    callback: u64,
+    ctx: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return ERR_INVALID_HANDLE }
+    if !guest_accessible(out_va, 8u64, true) { return ERR_INVALID_PARAMETER }
+    let _ = wr_u64(out_va, 0u64)
+    if !guest_accessible(guid_va, 16u64, false) || (callback != 0u64 && !Advapi32AHost.is_valid_callback(callback)) {
+        return ERR_INVALID_PARAMETER
+    }
+    let id = rd_guid(guid_va) ?? guid_zero()
+    if state.etw.providers.len() + state.etw.classic.len() >= ETW_MAX_PROVIDERS {
+        return ERR_NO_SYSTEM_RESOURCES
+    }
+    let h = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
+    state.etw.providers.insert(h, EtwProvider {
+        id
+        group: .None
+        callback
+        context: ctx
+        traits: Vec.new()
+        use_types: false
+    })
+    let _ = wr_u64(out_va, h)
+    if callback != 0u64 {
+        if etw_merged_for_provider(state.etw, id, .None) is .Some(sub) {
+            let arr: [EtwNotif; 1] = [EtwNotif {
+                is_modern: true
+                is_classic_initial: false
+                handle: h
+                source: guid_zero()
+                control: 1u32
+                sub
+            }]
+            return etw_dispatch_notifs(mut state, arr)
+        }
+    }
+    ERR_SUCCESS
+}
+
+/// `EventUnregister` helper (registered by `win32_user_gdi_advapi`).
+pub fn etw_event_unregister(mut state: Advapi32AState, h: u64) -> u32 {
+    if h == 0u64 { return ERR_SUCCESS }
+    if state.etw.providers.remove(h).is_none() { return ERR_INVALID_HANDLE }
+    ERR_SUCCESS
+}
+
+priv fn parse_provider_group(traits: [u8]) -> Result<Option<Guid>, u32> {
+    if traits.len() < 3u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let tot = (slice_u16_le(traits, 0u64) ?? 0u16).to_u64()
+    if tot != traits.len() { return .Err(ERR_INVALID_PARAMETER) }
+    let pos = 2u64
+    let found_nul = false
+    while pos < traits.len() {
+        if traits[pos] == 0u8 {
+            found_nul = true
+            pos += 1u64
+            break
+        }
+        pos += 1u64
+    }
+    if !found_nul { return .Err(ERR_INVALID_PARAMETER) }
+    let group: Option<Guid> = .None
+    while pos < traits.len() {
+        if traits.len() - pos < 3u64 { return .Err(ERR_INVALID_PARAMETER) }
+        let n = (slice_u16_le(traits, pos) ?? 0u16).to_u64()
+        if n < 3u64 || n > traits.len() - pos { return .Err(ERR_INVALID_PARAMETER) }
+        if traits[pos + 2u64] == 1u8 {
+            if n != 19u64 || group.is_some() { return .Err(ERR_INVALID_PARAMETER) }
+            let lo = slice_u64_le(traits, pos + 3u64) ?? 0u64
+            let hi = slice_u64_le(traits, pos + 11u64) ?? 0u64
+            group = .Some(Guid { lo, hi })
+        }
+        pos += n
+    }
+    .Ok(group)
+}
+
+/// `EventSetInformation` helper (registered by `win32_user_gdi_advapi`).
+pub fn etw_event_set_information(
+    mut state: Advapi32AState,
+    h: u64,
+    class_id: u32,
+    info_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(mut_p) = state.etw.providers.remove(h) else { return ERR_INVALID_HANDLE }
+    if class_id == 3u32 && len == 0u32 {
+        mut_p.use_types = true
+        state.etw.providers.insert(h, move mut_p)
+        return ERR_SUCCESS
+    }
+    if class_id == 2u32 || class_id == 3u32 {
+        if class_id != 2u32 || len < 3u32 || len > 65_535u32 {
+            state.etw.providers.insert(h, move mut_p)
+            return ERR_INVALID_PARAMETER
+        }
+    } else {
+        state.etw.providers.insert(h, move mut_p)
+        return ERR_NOT_SUPPORTED
+    }
+    let traits = match etw_capture(info_va, len.to_u64()) {
+        .Ok(b) => move b
+        .Err(rc) => {
+            state.etw.providers.insert(h, move mut_p)
+            return rc
+        }
+    }
+    let group = match parse_provider_group(traits.view_of()) {
+        .Ok(g) => g
+        .Err(rc) => {
+            state.etw.providers.insert(h, move mut_p)
+            return rc
+        }
+    }
+    let old = mut_p.group
+    let id = mut_p.id
+    let notify_group = old != group && group_watched(state.etw, id, old, group)
+    if notify_group && !etw_has_room(state.etw, id, group, .None) {
+        state.etw.providers.insert(h, move mut_p)
+        return ERR_NO_SYSTEM_RESOURCES
+    }
+    let cb = mut_p.callback
+    mut_p.traits = move traits
+    mut_p.group = group
+    mut_p.use_types = true
+    state.etw.providers.insert(h, move mut_p)
+    if notify_group && cb != 0u64 {
+        let merged = etw_merged_for_provider(state.etw, id, group)
+        let arr: [EtwNotif; 1] = [EtwNotif {
+            is_modern: true
+            is_classic_initial: false
+            handle: h
+            source: guid_zero()
+            control: if merged.is_some() { 1u32 } else { 0u32 }
+            sub: merged ?? EtwSub {}
+        }]
+        return etw_dispatch_notifs(mut state, arr)
+    }
+    ERR_SUCCESS
+}
+
+priv fn group_watched(etw: EtwState, id: Guid, old: Option<Guid>, next: Option<Guid>) -> bool {
+    let skeys = etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        if etw.sessions.get_view(skeys[i]) is .Some(s) && !s.disallowed.contains(id) {
+            if old is .Some(og) && s.groups.contains(og) { return true }
+            if next is .Some(ng) && s.groups.contains(ng) { return true }
+        }
+    }
+    false
+}
+
+/// `EventProviderEnabled`.
+pub fn etw_provider_enabled(state: Advapi32AState, h: u64, level: u8, keyword: u64) -> u8 {
+    let .Some((id, grp)) = state.etw.providers.get_view(h).map { move p => (p.id, p.group) } else {
+        return 0u8
+    }
+    let skeys = state.etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        if state.etw.sessions.get_view(skeys[i]) is .Some(s) {
+            if session_route_accepts(s, id, grp, level, keyword, 0u32) { return 1u8 }
+        }
+    }
+    0u8
+}
+
+/// `EventEnabled`.
+pub fn etw_event_enabled(state: Advapi32AState, h: u64, desc_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if desc_va == 0u64 || !span_ok(desc_va, 16u64) { return 0u8 }
+    let lv = port_guest_mem.GuestMemSys.rd_u8(desc_va + 4u64)
+    let kw = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8u64)
+    etw_provider_enabled(state, h, lv, kw)
+}
+
+pub fn etw_publish(
+    mut state: Advapi32AState,
+    selected: [u64],
+    record: EtwRecord,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let result = 0u32
+    let rec_sz = etw_record_size(record)
+    let msg_bytes = if record.wpp_flags.is_some() { record.data.len() } else { rec_sz }
+    for si in 0u64..selected.len() {
+        let sh = selected[si]
+        let .Some(mut_s) = state.etw.sessions.remove(sh) else { continue }
+        let limit = mut_s.buffer_kb.to_u64() * 1024u64
+        if msg_bytes + 72u64 > limit {
+            if mut_s.lost < 0xFFFF_FFFFu32 { mut_s.lost += 1u32 }
+            let lost_val = mut_s.lost
+            state.etw.sessions.insert(sh, move mut_s)
+            sync_consumer_loss(mut state.etw, sh, lost_val, .None)
+            result = ERR_MORE_DATA
+            continue
+        }
+        let cap = limit * mut_s.maximum.to_u64()
+        let receiving = false
+        let full = false
+        let ckeys_raw = state.etw.consumers.keys_view()
+        let ckeys: Vec<u64> = Vec.with_capacity(ckeys_raw.len())
+        for k in 0u64..ckeys_raw.len() { ckeys.push(ckeys_raw[k]) }
+        for k in 0u64..ckeys.len() {
+            let ch = ckeys[k]
+            if state.etw.consumers.remove(ch) is .Some(mut_c) {
+                if mut_c.session == sh && !mut_c.closing {
+                    receiving = true
+                    if !etw_queue_push(mut mut_c.queue, record, cap) { full = true }
+                }
+                state.etw.consumers.insert(ch, move mut_c)
+            }
+        }
+        if !receiving {
+            if !etw_queue_push(mut mut_s.backlog, record, cap) { full = true }
+        }
+        if full {
+            if mut_s.lost < 0xFFFF_FFFFu32 { mut_s.lost += 1u32 }
+            if mut_s.rt_buffers_lost < 0xFFFF_FFFFu32 { mut_s.rt_buffers_lost += 1u32 }
+            let lv = mut_s.lost
+            let bv = mut_s.rt_buffers_lost
+            state.etw.sessions.insert(sh, move mut_s)
+            sync_consumer_loss(mut state.etw, sh, lv, .Some(bv))
+            result = ERR_NOT_ENOUGH_MEMORY
+        } else {
+            if mut_s.written < 0xFFFF_FFFFu32 { mut_s.written += 1u32 }
+            state.etw.sessions.insert(sh, move mut_s)
+        }
+    }
+    if result == 0u32 && !selected.is_empty() {
+        wmi_notify_direct(mut state, record)
+    }
+    result
+}
+
+priv fn sync_consumer_loss(mut etw: EtwState, sh: u64, lost: u32, buf_lost: Option<u32>) {
+    let raw = etw.consumers.keys_view()
+    let ckeys: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() { ckeys.push(raw[i]) }
+    for i in 0u64..ckeys.len() {
+        let ch = ckeys[i]
+        if etw.consumers.remove(ch) is .Some(mut_c) {
+            if mut_c.session == sh && !mut_c.closing {
+                mut_c.events_lost = lost
+                if buf_lost is .Some(bl) { mut_c.buffers_lost = bl }
+            }
+            etw.consumers.insert(ch, move mut_c)
+        }
+    }
+}
+
+priv fn etw_submit(
+    mut state: Advapi32AState,
+    h: u64,
+    desc: [u8; 16],
+    exclude: u64,
+    flags: u32,
+    activity_va: u64,
+    related_va: u64,
+    is_string: bool,
+    str_va: u64,
+    desc_count: u32,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some((pid_guid, pgroup, ptrait, puse_types)) = state.etw.providers.get_view(h).map { move p =>
+        (p.id, p.group, vec_clone_u8(p.traits.view_of()), p.use_types)
+    } else {
+        return ERR_INVALID_HANDLE
+    }
+    let keyword = (slice_u64_le(desc, 8u64) ?? 0u64)
+    let level = desc[4]
+    let selected: Vec<u64> = Vec.new()
+    let skeys = state.etw.sessions.keys_view()
+    for i in 0u64..skeys.len() {
+        let sh = skeys[i]
+        if state.etw.sessions.get_view(sh) is .Some(s) {
+            let lbit = 1u64 << (s.logger.to_u64() & 63u64)
+            if (exclude & lbit) == 0u64 && session_route_accepts(s, pid_guid, pgroup, level, keyword, flags) {
+                selected.push(sh)
+            }
+        }
+    }
+    if selected.is_empty() { return ERR_SUCCESS }
+    let act = if activity_va == 0u64 { etw_read_activity_id(state) } else { rd_guid(activity_va) ?? guid_zero() }
+    let rec = EtwRecord {
+        id: pid_guid
+        desc
+        tid: Advapi32AHost.current_thread_id()
+        cpu: low_u8(Advapi32AHost.current_processor_number().to_u64())
+        time: host_filetime_now()
+        qpc: Advapi32AHost.interrupt_time_100ns()
+        activity: act
+        text: is_string
+        classic_version: .None
+        wpp_flags: .None
+        data: Vec.new()
+        extensions: Vec.new()
+    }
+    if related_va != 0u64 {
+        let rg = rd_guid(related_va) ?? guid_zero()
+        let rb: Vec<u8> = Vec.with_capacity(16u64)
+        push_guid(mut rb, rg)
+        rec.extensions.push(EtwExtItem { kind: 1u16, data: move rb })
+    }
+    if is_string {
+        let max_u = ETW_MAX_PAYLOAD / 2u64
+        for n in 0u64..=max_u {
+            if n == max_u { return ERR_ARITHMETIC_OVERFLOW }
+            let u = port_guest_mem.GuestMemSys.rd_u16(str_va + n * 2u64)
+            push_u16_le(mut rec.data, u)
+            if u == 0u16 { break }
+        }
+    } else {
+        for i in 0u64..desc_count.to_u64() {
+            let d = data_va + i * 16u64
+            let ptr = port_guest_mem.GuestMemSys.rd_u64(d)
+            let len = port_guest_mem.GuestMemSys.rd_u32(d + 8u64).to_u64()
+            let kind: u8 = if puse_types { port_guest_mem.GuestMemSys.rd_u8(d + 12u64) } else { 0u8 }
+            if len == 0u64 { continue }
+            if len + etw_record_size(rec) > 65_535u64 { return ERR_ARITHMETIC_OVERFLOW }
+            if ptr == 0u64 { return ERR_INVALID_PARAMETER }
+            let .Some(bytes) = rd_bytes(ptr, len) else { return ERR_INVALID_PARAMETER }
+            if kind == 0u8 {
+                push_bytes(mut rec.data, bytes.view_of())
+            } else if kind == 1u8 || kind == 2u8 {
+                let sz = (slice_u16_le(bytes.view_of(), 0u64) ?? 0u16).to_u64()
+                if len < 2u64 || sz > len { return ERR_INVALID_PARAMETER }
+                rec.extensions.push(EtwExtItem { kind: if kind == 1u8 { 11u16 } else { 12u16 }, data: move bytes })
+            } else if kind == 3u8 {
+                return ERR_NOT_SUPPORTED
+            } else {
+                return ERR_INVALID_PARAMETER
+            }
+        }
+    }
+    if !ptrait.is_empty() {
+        let has12 = false
+        for i in 0u64..rec.extensions.len() { if rec.extensions[i].kind == 12u16 { has12 = true } }
+        if !has12 { rec.extensions.push(EtwExtItem { kind: 12u16, data: move ptrait }) }
+    }
+    if etw_record_size(rec) > 65_535u64 { return ERR_ARITHMETIC_OVERFLOW }
+    etw_publish(mut state, selected.view_of(), rec)
+}
+
+/// `EventWriteEx`.
+pub fn etw_event_write_ex(
+    mut state: Advapi32AState,
+    h: u64,
+    desc_va: u64,
+    filter: u64,
+    flags: u32,
+    activity_va: u64,
+    related_va: u64,
+    count: u32,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if h == 0u64 { return ERR_INVALID_HANDLE }
+    if desc_va == 0u64 || count > 128u32 || (count != 0u32 && data_va == 0u64) || (flags & (0xFFFF_FFFFu32 ^ 2u32)) != 0u32 {
+        return ERR_INVALID_PARAMETER
+    }
+    let desc: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { desc[i] = port_guest_mem.GuestMemSys.rd_u8(desc_va + i) }
+    etw_submit(mut state, h, desc, filter, flags, activity_va, related_va, false, 0u64, count, data_va)
+}
+
+/// `EventWriteTransfer` helper (registered by `win32_user_gdi_advapi`).
+pub fn etw_event_write_transfer(
+    mut state: Advapi32AState,
+    h: u64,
+    desc_va: u64,
+    activity_va: u64,
+    related_va: u64,
+    count: u32,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    etw_event_write_ex(mut state, h, desc_va, 0u64, 0u32, activity_va, related_va, count, data_va)
+}
+
+/// `EventWrite`.
+pub fn etw_event_write(
+    mut state: Advapi32AState,
+    h: u64,
+    desc_va: u64,
+    count: u32,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    etw_event_write_ex(mut state, h, desc_va, 0u64, 0u32, 0u64, 0u64, count, data_va)
+}
+
+/// `EventWriteString`.
+pub fn etw_event_write_string(
+    mut state: Advapi32AState,
+    h: u64,
+    level: u8,
+    keyword: u64,
+    text_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if text_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let desc: [u8; 16] = [0u8; 16]
+    desc[4] = level
+    for i in 0u64..8u64 { desc[8u64 + i] = low_u8(keyword >> (i * 8u64)) }
+    etw_submit(mut state, h, desc, 0u64, 0u32, 0u64, 0u64, true, text_va, 0u32, 0u64)
+}
+
+priv fn build_guid_info(etw: EtwState, id: Guid, pid: u32) -> Result<Vec<u8>, u32> {
+    let regs: Vec<(u32, Option<Guid>)> = Vec.new()
+    let pkeys = etw.providers.keys_view()
+    for i in 0u64..pkeys.len() {
+        if etw.providers.get_view(pkeys[i]) is .Some(p) && p.id == id {
+            regs.push((0u32, p.group))
+        }
+    }
+    let ckeys = etw.classic.keys_view()
+    for i in 0u64..ckeys.len() {
+        if etw.classic.get_view(ckeys[i]) is .Some(c) && c.id == id {
+            regs.push((1u32, .None))
+        }
+    }
+    if regs.is_empty() {
+        let has_pre = false
+        let skeys = etw.sessions.keys_view()
+        for i in 0u64..skeys.len() {
+            if etw.sessions.get_view(skeys[i]) is .Some(s) && s.enabled.contains(id) { has_pre = true }
+        }
+        if !has_pre { return .Err(ERR_WMI_GUID_NOT_FOUND) }
+        regs.push((2u32, .None))
+    }
+    let out: Vec<u8> = Vec.new()
+    push_u32_le(mut out, regs.len().to_u32())
+    push_u32_le(mut out, 0u32)
+    let skeys = etw.sessions.keys_view()
+    for i in 0u64..regs.len() {
+        let (rflags, rgrp) = regs[i]
+        let subs: Vec<(u16, EtwSub)> = Vec.new()
+        for j in 0u64..skeys.len() {
+            if etw.sessions.get_view(skeys[j]) is .Some(s) {
+                if session_routes_merged(s, id, rgrp) is .Some(sub_in) {
+                    let sub = sub_in
+                    if rflags == 1u32 {
+                        sub.any = sub.classic_flags.to_u64()
+                        sub.all = 0u64
+                    }
+                    subs.push((s.logger, sub))
+                }
+            }
+        }
+        let stride = (16u64 + subs.len() * 32u64).to_u32()
+        push_u32_le(mut out, if i + 1u64 != regs.len() { stride } else { 0u32 })
+        push_u32_le(mut out, subs.len().to_u32())
+        push_u32_le(mut out, if rflags != 2u32 { pid } else { 0u32 })
+        push_u32_le(mut out, rflags)
+        for j in 0u64..subs.len() {
+            let (logger, sub) = subs[j]
+            push_u32_le(mut out, 1u32)
+            out.push(sub.level)
+            out.push(0u8)
+            push_u16_le(mut out, logger)
+            push_u32_le(mut out, sub.properties)
+            push_u32_le(mut out, 0u32)
+            push_u64_le(mut out, sub.any)
+            push_u64_le(mut out, sub.all)
+        }
+    }
+    .Ok(move out)
+}
+
+/// `EnumerateTraceGuidsEx`.
+pub fn etw_enumerate_trace_guids_ex(
+    state: Advapi32AState,
+    class_id: u32,
+    input_va: u64,
+    input_len: u32,
+    output_va: u64,
+    len: u32,
+    required_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if required_va == 0u64 || (len != 0u32 && output_va == 0u64) { return ERR_INVALID_PARAMETER }
+    let bytes: Vec<u8> = Vec.new()
+    if (class_id == 0u32 || class_id == 2u32) && input_va == 0u64 && input_len == 0u32 {
+        let ids = etw_registered_guids(state.etw, class_id == 0u32)
+        for i in 0u64..ids.len() { push_guid(mut bytes, ids[i]) }
+    } else if class_id == 1u32 && input_va != 0u64 && input_len == 16u32 {
+        let g = rd_guid(input_va) ?? guid_zero()
+        match build_guid_info(state.etw, g, Advapi32AHost.process_id()) {
+            .Ok(b) => bytes = move b
+            .Err(rc) => return rc
+        }
+    } else if class_id == 12u32 && input_va == 0u64 && input_len == 0u32 {
+        let grps: Vec<Guid> = Vec.new()
+        let pkeys = state.etw.providers.keys_view()
+        for i in 0u64..pkeys.len() {
+            if state.etw.providers.get_view(pkeys[i]) is .Some(p) {
+                if p.group is .Some(g) { grps.push(g) }
+            }
+        }
+        let sorted = sort_unique_guids(mut grps)
+        for i in 0u64..sorted.len() { push_guid(mut bytes, sorted[i]) }
+    } else if class_id <= 2u32 || class_id == 12u32 {
+        return ERR_INVALID_PARAMETER
+    } else {
+        return ERR_NOT_SUPPORTED
+    }
+    let _ = wr_u32(required_va, bytes.len().to_u32())
+    if len.to_u64() < bytes.len() { return ERR_INSUFFICIENT_BUFFER }
+    if !bytes.is_empty() { let _ = wr_bytes(output_va, bytes.view_of()) }
+    ERR_SUCCESS
+}
+
+/// `EnumerateTraceGuids`.
+pub fn etw_enumerate_trace_guids(
+    state: Advapi32AState,
+    array_va: u64,
+    count: u32,
+    required_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if required_va == 0u64 || (count != 0u32 && array_va == 0u64) { return ERR_INVALID_PARAMETER }
+    let ids = etw_registered_guids(state.etw, true)
+    let _ = wr_u32(required_va, ids.len().to_u32())
+    let short = ids.len() > count.to_u64()
+    let take = if short { count.to_u64() } else { ids.len() }
+    let skeys = state.etw.sessions.keys_view()
+    for i in 0u64..take {
+        let p = rd_u64(array_va + i * 8u64) ?? 0u64
+        if p == 0u64 { return ERR_INVALID_PARAMETER }
+        let _ = zero_guest(p, 36u64)
+        let _ = wr_guid(p, ids[i])
+        for j in 0u64..skeys.len() {
+            if state.etw.sessions.get_view(skeys[j]) is .Some(s) {
+                if s.enabled.lookup(ids[i]) is .Some(sub) {
+                    let _ = wr_u32(p + 20u64, s.logger.to_u32())
+                    let _ = wr_u32(p + 24u64, sub.level.to_u32())
+                    let _ = wr_u32(p + 28u64, low_u32(sub.any))
+                    let _ = wr_u8(p + 32u64, 1u8)
+                    break
+                }
+            }
+        }
+    }
+    if short { ERR_MORE_DATA } else { ERR_SUCCESS }
+}
+

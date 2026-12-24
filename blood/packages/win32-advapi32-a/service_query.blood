@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/{service_query,service_notify,service_more}.rs.
+// ABI and error contracts adapted from Wine 12.0-rc2 dlls/{advapi32,sechost}/service.c,
+// programs/services/rpc.c and include/winsvc.h.
+// Copyright 1995 Sven Verdoolaege, 2005 Mike McCormack,
+// 2007 Rolf Kalbermatter and Wine contributors.
+
+/// Read-only SCM views, database lock compatibility handles, enumeration,
+/// topological dependent ordering, `NotifyServiceStatusChange{,W}`,
+/// `WaitServiceState`, and `I_QueryTagInformation`.
+namespace win32_advapi32_a
+
+priv const SERVICE_TYPE_ALL: u32 = 0x13Fu32
+priv const TAG_TYPE_SERVICE: u32 = 1u32
+priv const ENUM_STATUS: u32 = 0u32
+priv const ENUM_PROCESS: u32 = 1u32
+priv const ENUM_DEPENDENTS: u32 = 2u32
+priv const ENUM_GROUP: u32 = 3u32
+
+priv fn svc_sorted_live_indices(scm: ScmState) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..scm.entries.len() {
+        if is_service_live(scm, i) { out.push(i) }
+    }
+    let n = out.len()
+    for i in 1u64..n {
+        let key = out[i]
+        let kseq = scm.entries[key].sequence
+        let j = i
+        while j > 0u64 && kseq < scm.entries[out[j - 1u64]].sequence {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    move out
+}
+
+/// `LockServiceDatabase`.
+pub fn svc_lock_database(mut state: Advapi32AState, manager_h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(access) = state.scm.managers.lookup(manager_h) else {
+        return fail_null(ERR_INVALID_HANDLE)
+    }
+    if (access & (SC_MANAGER_LOCK | 0x2000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
+        return fail_null(ERR_ACCESS_DENIED)
+    }
+    let h = alloc_tagged_handle(mut state, SVC_LOCK_HANDLE_TAG)
+    state.scm.locks.insert(h, manager_h)
+    h
+}
+
+/// `UnlockServiceDatabase`.
+pub fn svc_unlock_database(mut state: Advapi32AState, lock_h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.scm.locks.remove(lock_h).is_none() {
+        return fail_bool(ERR_INVALID_SERVICE_LOCK)
+    }
+    1u64
+}
+
+/// `QueryServiceLockStatusA` / `QueryServiceLockStatusW`.
+pub fn svc_query_lock_status(
+    state: Advapi32AState,
+    manager_h: u64,
+    out_va: u64,
+    capacity: u32,
+    needed_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(access) = state.scm.managers.lookup(manager_h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if !svc_may_read(access, SC_MANAGER_QUERY_LOCK_STATUS) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let short = capacity < 24u32
+    let spans: [(u64, u64); 2] = [
+        (needed_va, 4u64)
+        (if short { 0u64 } else { out_va }, 24u64)
+    ]
+    if needed_va == 0u64 || (!short && out_va == 0u64) || !valid_outputs(spans) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    let _ = wr_u32(needed_va, 24u32)
+    if short { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    let _ = zero_guest(out_va, 24u64)
+    1u64
+}
+
+/// `GetServiceDisplayName{A,W}` (`by_display = false`) and `GetServiceKeyName{A,W}` (`true`).
+priv fn svc_lookup_name(
+    state: Advapi32AState,
+    manager_h: u64,
+    input_va: u64,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+    by_display: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if !state.scm.managers.contains(manager_h) { return fail_bool(ERR_INVALID_HANDLE) }
+    if len_va == 0u64 || input_va == 0u64 || !guest_accessible(len_va, 4u64, true) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    let needle = match io_read_name(input_va, wide, 512u64) {
+        .Ok(s) => move s
+        .Err(_) => return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    let indices = svc_sorted_live_indices(state.scm)
+    let found: Option<str> = .None
+    for i in 0u64..indices.len() {
+        let idx = indices[i]
+        let sname = state.scm.entries[idx].name.clone()
+        let dname = state.scm.entries[idx].config.display_name.clone()
+        if by_display {
+            if eq_ascii_ci(dname, needle) {
+                found = .Some(move sname)
+                break
+            }
+        } else {
+            if eq_ascii_ci(sname, needle) {
+                found = .Some(move dname)
+                break
+            }
+        }
+    }
+    let cap = (rd_u32(len_va) ?? 0u32).to_u64()
+    let .Some(value) = found else {
+        if out_va != 0u64 && cap > 0u64 {
+            if wide { let _ = wr_u16(out_va, 0u16) } else { let _ = wr_u8(out_va, 0u8) }
+        }
+        return fail_bool(ERR_SERVICE_DOES_NOT_EXIST)
+    }
+    let data = encode_str_z(value, wide)
+    let units = win32_rt_base.utf16_code_unit_len(value)
+    let req_cap = if wide { units + 1u64 } else { data.len() }
+    if out_va == 0u64 || cap < req_cap {
+        if out_va != 0u64 && cap > 0u64 {
+            if wide { let _ = wr_u16(out_va, 0u16) } else { let _ = wr_u8(out_va, 0u8) }
+        }
+        let needed = if wide {
+            units
+        } else {
+            let est = units * 2u64
+            if est > data.len() { est } else { data.len() }
+        }
+        let _ = wr_u32(len_va, needed.to_u32())
+        return fail_bool(ERR_INSUFFICIENT_BUFFER)
+    }
+    if !wr_bytes(out_va, data.view_of()) { return fail_bool(ERR_INVALID_ADDRESS) }
+    if wide { let _ = wr_u32(len_va, units.to_u32()) }
+    1u64
+}
+
+/// Shared implementation for `QueryServiceConfig{A,W}` and `QueryServiceConfig2{A,W}`.
+priv fn svc_query_config(
+    state: Advapi32AState,
+    h: u64,
+    has_level: bool,
+    level: u32,
+    out_va: u64,
+    capacity: u32,
+    needed_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if needed_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if !svc_may_read(obj.access, SERVICE_QUERY_CONFIG) { return fail_bool(ERR_ACCESS_DENIED) }
+    if !guest_accessible(needed_va, 4u64, true) { return fail_bool(ERR_INVALID_ADDRESS) }
+    let cfg = ServiceConfig.clone_cfg(state.scm.entries[obj.entry_idx].config)
+    let hdr_size = 0u64
+    let strs: Vec<(u64, Vec<u8>)> = Vec.new()
+    if has_level {
+        if level == SERVICE_CONFIG_DESCRIPTION {
+            hdr_size = 8u64
+            strs.push((0u64, encode_str_z(cfg.description, wide)))
+        } else if level == SERVICE_CONFIG_DELAYED_AUTO_START {
+            hdr_size = 4u64
+        } else {
+            return fail_bool(ERR_INVALID_LEVEL)
+        }
+    } else {
+        hdr_size = 64u64
+        strs.push((16u64, encode_str_z(cfg.binary_path, wide)))
+        if !cfg.load_group.is_empty() {
+            strs.push((24u64, encode_str_z(cfg.load_group, wide)))
+        }
+        if !cfg.dependencies.is_empty() {
+            let multi: Vec<u8> = Vec.new()
+            for i in 0u64..cfg.dependencies.len() {
+                push_bytes(mut multi, encode_str_z(cfg.dependencies[i].clone(), wide).view_of())
+            }
+            push_bytes(mut multi, encode_str_z("", wide).view_of())
+            strs.push((40u64, move multi))
+        }
+        strs.push((56u64, encode_str_z(cfg.display_name, wide)))
+    }
+    let total = hdr_size
+    for i in 0u64..strs.len() { total += strs[i].1.len() }
+    let _ = wr_u32(needed_va, total.to_u32())
+    if out_va == 0u64 || capacity.to_u64() < total || total > MAX_SERVICE_CONFIG_BYTES {
+        return fail_bool(ERR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_accessible(out_va, total, true) { return fail_bool(ERR_INVALID_ADDRESS) }
+    let _ = zero_guest(out_va, hdr_size)
+    if has_level {
+        if level == SERVICE_CONFIG_DELAYED_AUTO_START {
+            let _ = wr_u32(out_va, if cfg.delayed { 1u32 } else { 0u32 })
+        }
+    } else {
+        let _ = wr_u32(out_va, cfg.service_type)
+        let _ = wr_u32(out_va + 4u64, cfg.start_type)
+        let _ = wr_u32(out_va + 8u64, cfg.error_control)
+        let _ = wr_u32(out_va + 32u64, cfg.tag)
+    }
+    let off = hdr_size
+    for i in 0u64..strs.len() {
+        let ptr_off = strs[i].0
+        let _ = wr_u64(out_va + ptr_off, out_va + off)
+        let _ = wr_bytes(out_va + off, strs[i].1.view_of())
+        off += strs[i].1.len()
+    }
+    1u64
+}
+
+/// `QueryServiceConfig2W` helper for `port_runner` wiring (not registered twice).
+pub fn svc_query_service_config2_w(
+    state: Advapi32AState,
+    h: u64,
+    level: u32,
+    out_va: u64,
+    capacity: u32,
+    needed_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    svc_query_config(state, h, true, level, out_va, capacity, needed_va, true)
+}
+
+priv struct EnumRow {
+    pub sequence: u32
+    pub key: Vec<u8>
+    pub display: Vec<u8>
+    pub status: ServiceStatus
+}
+
+priv fn write_enum_page(
+    rows: [EnumRow],
+    buf_va: u64,
+    capacity: u32,
+    needed_va: u64,
+    returned_va: u64,
+    resume_va: u64,
+    kind: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let dependents = kind == ENUM_DEPENDENTS
+    let stride: u64 = if kind == ENUM_PROCESS { 56u64 } else { 48u64 }
+    let limit: u64 = if dependents { 64_000u64 } else { 256u64 * 1024u64 }
+    let cap = if capacity.to_u64() < limit { capacity.to_u64() } else { limit }
+    let total = 0u64
+    let fitted = 0u64
+    let available = 0u64
+    for i in 0u64..rows.len() {
+        total += stride + rows[i].key.len() + rows[i].display.len()
+        if total <= cap {
+            fitted += 1u64
+            available = total
+        }
+    }
+    if dependents && fitted < rows.len() {
+        fitted = 0u64
+        available = 0u64
+    }
+    let remaining = total - available
+    let required = if kind == ENUM_GROUP && remaining == 0u64 { total } else { remaining }
+    if available != 0u64 {
+        let spans: [(u64, u64); 4] = [
+            (needed_va, 4u64)
+            (returned_va, 4u64)
+            (resume_va, 4u64)
+            (buf_va, available)
+        ]
+        if !valid_outputs(spans) { return fail_bool(ERR_INVALID_ADDRESS) }
+    }
+    let pid = Advapi32AHost.process_id()
+    let tail = stride * fitted
+    for i in 0u64..fitted {
+        let rec = buf_va + i * stride
+        let _ = zero_guest(rec, stride)
+        let _ = wr_u64(rec, buf_va + tail)
+        let _ = wr_bytes(buf_va + tail, rows[i].key.view_of())
+        tail += rows[i].key.len()
+        let _ = wr_u64(rec + 8u64, buf_va + tail)
+        let _ = wr_bytes(buf_va + tail, rows[i].display.view_of())
+        tail += rows[i].display.len()
+        let _ = wr_service_status(rec + 16u64, rows[i].status)
+        if kind == ENUM_PROCESS && rows[i].status.current_state != SERVICE_STOPPED {
+            let _ = wr_u32(rec + 44u64, pid)
+        }
+    }
+    let _ = wr_u32(needed_va, required.to_u32())
+    let _ = wr_u32(returned_va, fitted.to_u32())
+    if resume_va != 0u64 {
+        let next_seq = if fitted < rows.len() { rows[fitted].sequence } else { 0u32 }
+        let _ = wr_u32(resume_va, next_seq)
+    }
+    if remaining == 0u64 { 1u64 } else { fail_bool(ERR_MORE_DATA) }
+}
+
+priv fn begin_enum_page(
+    buf_va: u64,
+    capacity: u32,
+    needed_va: u64,
+    returned_va: u64,
+    resume_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let spans: [(u64, u64); 3] = [(needed_va, 4u64), (returned_va, 4u64), (resume_va, 4u64)]
+    if needed_va == 0u64 || returned_va == 0u64 || !valid_outputs(spans) { return false }
+    let _ = wr_u32(needed_va, 0u32)
+    let _ = wr_u32(returned_va, 0u32)
+    if capacity != 0u32 && buf_va == 0u64 { return false }
+    true
+}
+
+/// `EnumServicesStatus{A,W}`, `EnumServicesStatusEx{A,W}`, `EnumServiceGroup{A,W}`.
+pub fn svc_enumerate(
+    state: Advapi32AState,
+    manager_h: u64,
+    level: u32,
+    types: u32,
+    states: u32,
+    buf_va: u64,
+    capacity: u32,
+    needed_va: u64,
+    returned_va: u64,
+    resume_va: u64,
+    group_va: u64,
+    kind: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if level != 0u32 { return fail_bool(ERR_INVALID_LEVEL) }
+    let .Some(access) = state.scm.managers.lookup(manager_h) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if !begin_enum_page(buf_va, capacity, needed_va, returned_va, resume_va) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    if types == 0u32 || (types & (0xFFFF_FFFFu32 ^ SERVICE_TYPE_ALL)) != 0u32 || states < 1u32 || states > 3u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !svc_may_read(access, SC_MANAGER_ENUMERATE_SERVICE) { return fail_bool(ERR_ACCESS_DENIED) }
+    let has_group = group_va != 0u64
+    let group_str = if has_group {
+        match io_read_name(group_va, wide, 512u64) {
+            .Ok(s) => move s
+            .Err(_) => return fail_bool(ERR_INVALID_ADDRESS)
+        }
+    } else {
+        ""
+    }
+    let indices = svc_sorted_live_indices(state.scm)
+    if has_group && !group_str.is_empty() {
+        let found_grp = for i in 0u64..indices.len() {
+            if eq_ascii_ci(state.scm.entries[indices[i]].config.load_group, group_str) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_grp { return fail_bool(ERR_SERVICE_DOES_NOT_EXIST) }
+    }
+    let cursor = if resume_va == 0u64 { 0u32 } else { rd_u32(resume_va) ?? 0u32 }
+    let rows: Vec<EnumRow> = Vec.new()
+    for i in 0u64..indices.len() {
+        let idx = indices[i]
+        if state.scm.entries[idx].sequence < cursor { continue }
+        if has_group && !eq_ascii_ci(state.scm.entries[idx].config.load_group, group_str) {
+            continue
+        }
+        let st = state.scm.entries[idx].status
+        let bit: u32 = if st.current_state == SERVICE_STOPPED { 2u32 } else { 1u32 }
+        if (st.service_type & types) == 0u32 || (states & bit) == 0u32 { continue }
+        rows.push(EnumRow {
+            sequence: state.scm.entries[idx].sequence
+            key: encode_str_z(state.scm.entries[idx].name.clone(), wide)
+            display: encode_str_z(state.scm.entries[idx].config.display_name.clone(), wide)
+            status: st
+        })
+    }
+    write_enum_page(rows.view_of(), buf_va, capacity, needed_va, returned_va, resume_va, kind)
+}
+
+/// `EnumDependentServices{A,W}` (reverse topological order).
+pub fn svc_enum_dependents(
+    state: Advapi32AState,
+    h: u64,
+    states: u32,
+    buf_va: u64,
+    capacity: u32,
+    needed_va: u64,
+    returned_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if !svc_may_read(obj.access, SERVICE_ENUMERATE_DEPENDENTS) { return fail_bool(ERR_ACCESS_DENIED) }
+    if !begin_enum_page(buf_va, capacity, needed_va, returned_va, 0u64) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    if states < 1u32 || states > 3u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let indices = svc_sorted_live_indices(state.scm)
+    let n = indices.len()
+    let start_opt: Option<u64> = .None
+    let by_name: Map<str, u64> = Map.new()
+    let grp_sole: Map<str, Option<u64>> = Map.new()
+    for i in 0u64..n {
+        let idx = indices[i]
+        if idx == obj.entry_idx { start_opt = .Some(i) }
+        by_name.insert(ascii_lower(state.scm.entries[idx].name.clone()), i)
+        let lg = ascii_lower(state.scm.entries[idx].config.load_group.clone())
+        if !lg.is_empty() {
+            if grp_sole.contains(lg.clone()) {
+                grp_sole.insert(move lg, .None)
+            } else {
+                grp_sole.insert(move lg, .Some(i))
+            }
+        }
+    }
+    let .Some(start) = start_opt else {
+        let empty: Vec<EnumRow> = Vec.new()
+        return write_enum_page(empty.view_of(), buf_va, capacity, needed_va, returned_va, 0u64, ENUM_DEPENDENTS)
+    }
+    let edges: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let inbound: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        edges.push(Vec.new())
+        seen.push(false)
+        inbound.push(0u64)
+    }
+    for child in 0u64..n {
+        let idx = indices[child]
+        for j in 0u64..state.scm.entries[idx].config.dependencies.len() {
+            let dep = state.scm.entries[idx].config.dependencies[j].clone()
+            let parent_opt: Option<u64> = if dep.starts_with("+") {
+                let grp = ascii_lower(dep[1u64..dep.len()].clone())
+                grp_sole.lookup(grp) ?? .None
+            } else {
+                by_name.lookup(ascii_lower(dep))
+            }
+            if parent_opt is .Some(p) {
+                let elen = edges[p].len()
+                if elen == 0u64 || edges[p][elen - 1u64] != child {
+                    edges[p].push(child)
+                }
+            }
+        }
+    }
+    let q: Vec<u64> = Vec.new()
+    q.push(start)
+    let head = 0u64
+    let reachable = 0u64
+    while head < q.len() {
+        let cur = q[head]
+        head += 1u64
+        if seen[cur] { continue }
+        seen[cur] = true
+        reachable += 1u64
+        for k in 0u64..edges[cur].len() {
+            let ch = edges[cur][k]
+            inbound[ch] += 1u64
+            q.push(ch)
+        }
+    }
+    if inbound[start] != 0u64 { return fail_bool(ERR_CIRCULAR_DEPENDENCY) }
+    let tq: Vec<u64> = Vec.new()
+    tq.push(start)
+    let thead = 0u64
+    let order: Vec<u64> = Vec.new()
+    while thead < tq.len() {
+        let cur = tq[thead]
+        thead += 1u64
+        if cur != start { order.push(cur) }
+        for k in 0u64..edges[cur].len() {
+            let ch = edges[cur][k]
+            inbound[ch] -= 1u64
+            if inbound[ch] == 0u64 { tq.push(ch) }
+        }
+    }
+    if order.len() + 1u64 != reachable { return fail_bool(ERR_CIRCULAR_DEPENDENCY) }
+    let rows: Vec<EnumRow> = Vec.new()
+    let oi = order.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let idx = indices[order[oi]]
+        let st = state.scm.entries[idx].status
+        let bit: u32 = if st.current_state == SERVICE_STOPPED { 2u32 } else { 1u32 }
+        if (states & bit) == 0u32 { continue }
+        rows.push(EnumRow {
+            sequence: state.scm.entries[idx].sequence
+            key: encode_str_z(state.scm.entries[idx].name.clone(), wide)
+            display: encode_str_z(state.scm.entries[idx].config.display_name.clone(), wide)
+            status: st
+        })
+    }
+    write_enum_page(rows.view_of(), buf_va, capacity, needed_va, returned_va, 0u64, ENUM_DEPENDENTS)
+}
+
+/// `NotifyServiceStatusChange` and `NotifyServiceStatusChangeW`.
+pub fn svc_notify_status_change_w(
+    mut state: Advapi32AState,
+    h: u64,
+    mask: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.scm.managers.lookup(h) is .Some(access) {
+        if !svc_may_read(access, SC_MANAGER_ENUMERATE_SERVICE) { return ERR_ACCESS_DENIED }
+        if mask == 0u32 || (mask & (0xFFFF_FFFFu32 ^ 0x180u32)) != 0u32 {
+            return ERR_INVALID_PARAMETER
+        }
+        return ERR_NOT_SUPPORTED
+    }
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return ERR_INVALID_HANDLE }
+    if !svc_may_read(obj.access, SERVICE_QUERY_STATUS) { return ERR_ACCESS_DENIED }
+    let allowed = SERVICE_NOTIFY_STATE_MASK | SERVICE_NOTIFY_DELETE_PENDING
+    if mask == 0u32 || (mask & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 || !guest_accessible(buf_va, 4u64, false) {
+        return ERR_INVALID_PARAMETER
+    }
+    let version = port_guest_mem.GuestMemSys.rd_u32(buf_va)
+    if version != 1u32 && version != 2u32 { return ERR_INVALID_PARAMETER }
+    let sz: u64 = if version == 1u32 { 64u64 } else { 80u64 }
+    if !guest_accessible(buf_va, sz, true) { return ERR_INVALID_PARAMETER }
+    let callback = port_guest_mem.GuestMemSys.rd_u64(buf_va + 8u64)
+    if !Advapi32AHost.is_valid_callback(callback) { return ERR_INVALID_PARAMETER }
+    let idx = obj.entry_idx
+    if !is_service_live(state.scm, idx) { return ERR_SERVICE_MARKED_FOR_DELETE }
+    let st = state.scm.entries[idx].status
+    if (st.service_type & 0x30u32) == 0u32 { return ERR_NOT_SUPPORTED }
+    let tid = Advapi32AHost.current_thread_id()
+    let gen = state.scm.entries[idx].notify_gen
+    let found_slot: Option<u64> = .None
+    for i in 0u64..state.scm.entries[idx].notify_subs.len() {
+        if state.scm.entries[idx].notify_subs[i].handle == h {
+            if state.scm.entries[idx].notify_subs[i].has_pending {
+                return ERR_ALREADY_REGISTERED
+            }
+            found_slot = .Some(i)
+            break
+        }
+    }
+    let should_fire = true
+    match found_slot {
+        .Some(si) => {
+            let prev = state.scm.entries[idx].notify_subs[si]
+            if prev.has_last_gen && prev.last_gen == gen { should_fire = false }
+            state.scm.entries[idx].notify_subs[si] = ServiceNotifySub {
+                handle: h
+                owner_tid: tid
+                callback
+                buffer_va: buf_va
+                version
+                mask
+                has_pending: true
+                has_last_gen: prev.has_last_gen
+                last_gen: prev.last_gen
+            }
+        }
+        .None => {
+            state.scm.entries[idx].notify_subs.push(ServiceNotifySub {
+                handle: h
+                owner_tid: tid
+                callback
+                buffer_va: buf_va
+                version
+                mask
+                has_pending: true
+                has_last_gen: false
+                last_gen: 0u64
+            })
+        }
+    }
+    if should_fire {
+        scm_deliver_pending_notifies(mut state, idx, st, svc_state_bit(st.current_state))
+    }
+    ERR_SUCCESS
+}
+
+/// `WaitServiceState`.
+pub fn svc_wait_service_state(
+    state: Advapi32AState,
+    h: u64,
+    dw_notify: u32,
+    dw_timeout: u32,
+    cancel_h: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_u64(ERR_INVALID_HANDLE, 0u64) }
+    if !svc_may_read(obj.access, SERVICE_QUERY_STATUS) { return fail_u64(ERR_ACCESS_DENIED, 0u64) }
+    if dw_notify == 0u32 || (dw_notify & (0xFFFF_FFFFu32 ^ SERVICE_NOTIFY_STATE_MASK)) != 0u32 {
+        return fail_u64(ERR_INVALID_PARAMETER, 0u64)
+    }
+    if cancel_h != 0u64 && !Advapi32AHost.is_event_handle(cancel_h) {
+        return fail_u64(ERR_INVALID_HANDLE, 0u64)
+    }
+    if !is_service_live(state.scm, obj.entry_idx) {
+        return fail_u64(ERR_SERVICE_MARKED_FOR_DELETE, 0u64)
+    }
+    let cur = state.scm.entries[obj.entry_idx].status.current_state
+    let bit = svc_state_bit(cur)
+    if bit != 0u32 && (dw_notify & bit) != 0u32 { return cur.to_u64() }
+    if cancel_h != 0u64 {
+        if (try Advapi32AHost.wait_event(cancel_h, 0u32)) is .Ok(w) && w == WAIT_OBJECT_0 {
+            return fail_u64(ERR_CANCELLED, 0u64)
+        }
+    }
+    if dw_timeout == 0u32 { return fail_u64(ERR_TIMEOUT, 0u64) }
+    if cancel_h != 0u64 {
+        match try Advapi32AHost.wait_event(cancel_h, dw_timeout) {
+            .Ok(w) => {
+                if w == WAIT_OBJECT_0 { return fail_u64(ERR_CANCELLED, 0u64) }
+                if dw_timeout != INFINITE_MS { return fail_u64(ERR_TIMEOUT, 0u64) }
+                return fail_u64(ERR_NOT_SUPPORTED, 0u64)
+            }
+            .Err(e) => return fail_u64(host_err_code(e, ERR_NOT_SUPPORTED), 0u64)
+        }
+    }
+    if dw_timeout == INFINITE_MS {
+        // Avoid an unbreakable deadlock when no external waiter/updater is wired.
+        return fail_u64(ERR_NOT_SUPPORTED, 0u64)
+    }
+    Advapi32AHost.sleep_ms(dw_timeout)
+    fail_u64(ERR_TIMEOUT, 0u64)
+}
+
+priv fn alloc_host_wide_z(text: str) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(text)
+    let va = match try Advapi32AHost.local_alloc(bytes.len(), false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(host_err_code(e, ERR_NOT_ENOUGH_MEMORY))
+    }
+    if va == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    if !wr_bytes(va, bytes.view_of()) {
+        Advapi32AHost.local_free(va)
+        return .Err(ERR_NOACCESS)
+    }
+    .Ok(va)
+}
+
+priv fn module_matches_binary(binary_path: str, query: str) -> bool {
+    let trimmed = binary_path.trim()
+    let img = if trimmed.starts_with("\"") {
+        let rest = trimmed[1u64..trimmed.len()].clone()
+        match try rest.find("\"") {
+            .Ok(pos) => rest[0u64..pos].clone()
+            .Err(_) => move rest
+        }
+    } else {
+        match try trimmed.find(" ") {
+            .Ok(pos) => trimmed[0u64..pos].clone()
+            .Err(_) => move trimmed
+        }
+    }
+    let norm_img = img.trim().replace("/", "\\")
+    let q = query.trim().replace("\"", "").replace("/", "\\")
+    if norm_img.is_empty() || q.is_empty() { return false }
+    if eq_ascii_ci(norm_img, q) { return true }
+    if !contains_ascii_byte(q, 92u8) {
+        let base = match rfind_ascii_byte(norm_img, 92u8) {
+            .Some(pos) => norm_img[(pos + 1u64)..norm_img.len()].clone()
+            .None => move norm_img
+        }
+        return eq_ascii_ci(base, q)
+    }
+    false
+}
+
+/// `I_QueryTagInformation`.
+pub fn svc_i_query_tag_information(
+    state: Advapi32AState,
+    machine_va: u64,
+    info_level: u32,
+    tag_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if machine_va != 0u64 {
+        let name = match io_read_name(machine_va, true, 257u64) {
+            .Ok(s) => move s
+            .Err(rc) => return rc
+        }
+        if !is_local_machine_name(name, true) { return ERR_RPC_S_SERVER_UNAVAILABLE }
+    }
+    if tag_info_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let my_pid = Advapi32AHost.process_id()
+    let indices = svc_sorted_live_indices(state.scm)
+    if info_level == 1u32 {
+        let rc = io_check(tag_info_va, 24u64, true)
+        if rc != ERR_SUCCESS { return rc }
+        let pid = port_guest_mem.GuestMemSys.rd_u32(tag_info_va)
+        let tag = port_guest_mem.GuestMemSys.rd_u32(tag_info_va + 4u64)
+        if pid == 0u32 || tag == 0u32 { return ERR_INVALID_PARAMETER }
+        let _ = zero_guest(tag_info_va + 8u64, 16u64)
+        if pid != my_pid { return ERR_NOT_FOUND }
+        for i in 0u64..indices.len() {
+            let idx = indices[i]
+            if state.scm.entries[idx].status.current_state != SERVICE_STOPPED
+                && state.scm.entries[idx].sequence == tag
+            {
+                let np = match alloc_host_wide_z(state.scm.entries[idx].name.clone()) {
+                    .Ok(p) => p
+                    .Err(e) => return e
+                }
+                let _ = wr_u32(tag_info_va + 8u64, TAG_TYPE_SERVICE)
+                let _ = wr_u64(tag_info_va + 16u64, np)
+                return ERR_SUCCESS
+            }
+        }
+        return ERR_NOT_FOUND
+    }
+    if info_level == 2u32 {
+        let rc = io_check(tag_info_va, 32u64, true)
+        if rc != ERR_SUCCESS { return rc }
+        let pid = port_guest_mem.GuestMemSys.rd_u32(tag_info_va)
+        let mod_ptr = port_guest_mem.GuestMemSys.rd_u64(tag_info_va + 8u64)
+        if pid == 0u32 || mod_ptr == 0u64 { return ERR_INVALID_PARAMETER }
+        let mod_name = match io_read_name(mod_ptr, true, 1024u64) {
+            .Ok(s) => move s
+            .Err(e) => return e
+        }
+        if mod_name.trim().is_empty() { return ERR_INVALID_PARAMETER }
+        let _ = zero_guest(tag_info_va + 16u64, 16u64)
+        if pid != my_pid { return ERR_NOT_FOUND }
+        let multi: Vec<u8> = Vec.new()
+        let hits = 0u64
+        for i in 0u64..indices.len() {
+            let idx = indices[i]
+            if state.scm.entries[idx].status.current_state != SERVICE_STOPPED
+                && module_matches_binary(state.scm.entries[idx].config.binary_path, mod_name)
+            {
+                push_bytes(mut multi, win32_rt_base.utf8_to_utf16le_z(state.scm.entries[idx].name.clone()).view_of())
+                hits += 1u64
+            }
+        }
+        if hits == 0u64 { return ERR_NOT_FOUND }
+        push_u16_le(mut multi, 0u16)
+        let va = match try Advapi32AHost.local_alloc(multi.len(), false) {
+            .Ok(p) => p
+            .Err(e) => return host_err_code(e, ERR_NOT_ENOUGH_MEMORY)
+        }
+        if va == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+        if !wr_bytes(va, multi.view_of()) {
+            Advapi32AHost.local_free(va)
+            return ERR_NOACCESS
+        }
+        let _ = wr_u32(tag_info_va + 16u64, TAG_TYPE_SERVICE)
+        let _ = wr_u64(tag_info_va + 24u64, va)
+        return ERR_SUCCESS
+    }
+    if info_level == 3u32 {
+        let rc = io_check(tag_info_va, 16u64, true)
+        if rc != ERR_SUCCESS { return rc }
+        let pid = port_guest_mem.GuestMemSys.rd_u32(tag_info_va)
+        if pid == 0u32 { return ERR_INVALID_PARAMETER }
+        let _ = zero_guest(tag_info_va + 8u64, 8u64)
+        if pid != my_pid { return ERR_NOT_FOUND }
+        let active: Vec<u64> = Vec.new()
+        for i in 0u64..indices.len() {
+            if state.scm.entries[indices[i]].status.current_state != SERVICE_STOPPED {
+                active.push(indices[i])
+            }
+        }
+        if active.is_empty() { return ERR_NOT_FOUND }
+        let count = active.len()
+        let str_off = 16u64 + count * 24u64
+        let blob: Vec<u8> = Vec.new()
+        push_zeros(mut blob, str_off)
+        for i in 0u64..count {
+            let idx = active[i]
+            let nb = win32_rt_base.utf8_to_utf16le_z(state.scm.entries[idx].name.clone())
+            let n_off = blob.len()
+            push_bytes(mut blob, nb.view_of())
+            let g_off = 0u64
+            let lg = state.scm.entries[idx].config.load_group.clone()
+            if !lg.is_empty() {
+                g_off = blob.len()
+                push_bytes(mut blob, win32_rt_base.utf8_to_utf16le_z(lg).view_of())
+            }
+            let e_off = 16u64 + i * 24u64
+            vec_set_u32_le(mut blob, e_off, TAG_TYPE_SERVICE)
+            vec_set_u32_le(mut blob, e_off + 4u64, state.scm.entries[idx].sequence)
+            vec_set_u64_le(mut blob, e_off + 8u64, n_off)
+            vec_set_u64_le(mut blob, e_off + 16u64, g_off)
+        }
+        let base = match try Advapi32AHost.local_alloc(blob.len(), false) {
+            .Ok(p) => p
+            .Err(e) => return host_err_code(e, ERR_NOT_ENOUGH_MEMORY)
+        }
+        if base == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+        vec_set_u32_le(mut blob, 0u64, count.to_u32())
+        vec_set_u64_le(mut blob, 8u64, base + 16u64)
+        for i in 0u64..count {
+            let e_off = 16u64 + i * 24u64
+            let n_off = slice_u64_le(blob.view_of(), e_off + 8u64) ?? 0u64
+            let g_off = slice_u64_le(blob.view_of(), e_off + 16u64) ?? 0u64
+            vec_set_u64_le(mut blob, e_off + 8u64, base + n_off)
+            if g_off != 0u64 { vec_set_u64_le(mut blob, e_off + 16u64, base + g_off) }
+        }
+        if !wr_bytes(base, blob.view_of()) {
+            Advapi32AHost.local_free(base)
+            return ERR_NOACCESS
+        }
+        let _ = wr_u64(tag_info_va + 8u64, base)
+        return ERR_SUCCESS
+    }
+    ERR_INVALID_PARAMETER
+}
+
+/// Internal `SubscribeServiceChangeNotifications` helper for cross-package wiring.
+pub fn svc_subscribe_change(
+    mut state: Advapi32AState,
+    h: u64,
+    event_type: u32,
+    callback: u64,
+    context: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if !guest_accessible(out_va, 8u64, true) || !Advapi32AHost.is_valid_callback(callback) {
+        return ERR_INVALID_PARAMETER
+    }
+    let has_target = false
+    let target_seq = 0u32
+    if event_type == SC_EVENT_DATABASE_CHANGE {
+        let .Some(access) = state.scm.managers.lookup(h) else { return ERR_INVALID_HANDLE }
+        if !svc_may_read(access, SC_MANAGER_ENUMERATE_SERVICE) { return ERR_ACCESS_DENIED }
+    } else if event_type == SC_EVENT_PROPERTY_CHANGE || event_type == SC_EVENT_STATUS_CHANGE {
+        let .Some(obj) = state.scm.svc_handles.lookup(h) else { return ERR_INVALID_HANDLE }
+        let req = if event_type == SC_EVENT_PROPERTY_CHANGE { SERVICE_QUERY_CONFIG } else { SERVICE_QUERY_STATUS }
+        if !svc_may_read(obj.access, req) { return ERR_ACCESS_DENIED }
+        has_target = true
+        target_seq = state.scm.entries[obj.entry_idx].sequence
+    } else {
+        return ERR_INVALID_PARAMETER
+    }
+    if state.scm.change_subs.len() >= 4096u64 { return ERR_NOT_ENOUGH_MEMORY }
+    let sh = alloc_tagged_handle(mut state, SVC_SUB_HANDLE_TAG)
+    state.scm.change_subs.insert(sh, SvcChangeSub { event_type, has_target, target_seq, callback, context })
+    let _ = wr_u64(out_va, sh)
+    ERR_SUCCESS
+}
+
+/// Internal `UnsubscribeServiceChangeNotifications` helper.
+pub fn svc_unsubscribe_change(mut state: Advapi32AState, sub_h: u64) {
+    if sub_h != 0u64 {
+        let _ = state.scm.change_subs.remove(sub_h)
+    }
+}

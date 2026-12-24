@@ -1,0 +1,1089 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32.rs and advapi32/service_config.rs.
+// Adapted validation and ABI from Wine 12.0-rc2 programs/services/{rpc,services}.c,
+// dlls/sechost/service.c and include/winsvc.h.
+// Copyright 2007 Google (Mikolaj Zalewski), 1995 Sven Verdoolaege,
+// 2005 Mike McCormack, 2007 Rolf Kalbermatter.
+
+/// Guest-local Service Control Manager (SCM) state, handle lifecycle, control
+/// handler registration, status updates, `ControlService`, `StartService{A,W}`,
+/// `StartServiceCtrlDispatcher{A,W}`, `ChangeServiceConfig*`, `SetServiceBits`,
+/// and `I_ScSetServiceBits{A,W}`.
+namespace win32_advapi32_a
+
+pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10u32
+pub const SERVICE_WIN32_SHARE_PROCESS: u32 = 0x20u32
+pub const SERVICE_STOPPED: u32 = 1u32
+pub const SERVICE_START_PENDING: u32 = 2u32
+pub const SERVICE_RUNNING: u32 = 4u32
+pub const SERVICE_PAUSED: u32 = 7u32
+pub const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFFu32
+
+pub const SERVICE_CONTROL_STOP: u32 = 1u32
+pub const SERVICE_CONTROL_PAUSE: u32 = 2u32
+pub const SERVICE_CONTROL_CONTINUE: u32 = 3u32
+pub const SERVICE_CONTROL_INTERROGATE: u32 = 4u32
+pub const SERVICE_CONTROL_SHUTDOWN: u32 = 5u32
+
+pub const SERVICE_ACCEPT_STOP: u32 = 0x1u32
+pub const SERVICE_ACCEPT_PAUSE_CONTINUE: u32 = 0x2u32
+pub const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x4u32
+pub const SERVICE_CONFIG_DESCRIPTION: u32 = 1u32
+pub const SERVICE_CONFIG_DELAYED_AUTO_START: u32 = 3u32
+
+pub const SERVICE_QUERY_CONFIG: u32 = 0x0001u32
+pub const SERVICE_CHANGE_CONFIG: u32 = 0x0002u32
+pub const SERVICE_QUERY_STATUS: u32 = 0x0004u32
+pub const SERVICE_ENUMERATE_DEPENDENTS: u32 = 0x0008u32
+pub const SERVICE_START: u32 = 0x0010u32
+pub const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004u32
+pub const SC_MANAGER_LOCK: u32 = 0x0008u32
+pub const SC_MANAGER_QUERY_LOCK_STATUS: u32 = 0x0010u32
+
+pub const SERVICE_NOTIFY_STATE_MASK: u32 = 0x007Fu32
+pub const SERVICE_NOTIFY_CREATED: u32 = 0x0080u32
+pub const SERVICE_NOTIFY_DELETED: u32 = 0x0100u32
+pub const SERVICE_NOTIFY_DELETE_PENDING: u32 = 0x0200u32
+pub const SC_EVENT_DATABASE_CHANGE: u32 = 0u32
+pub const SC_EVENT_PROPERTY_CHANGE: u32 = 1u32
+pub const SC_EVENT_STATUS_CHANGE: u32 = 2u32
+pub const MAX_SERVICE_CONFIG_BYTES: u64 = 8192u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct ServiceStatus {
+    pub service_type: u32 = 0x10u32
+    pub current_state: u32 = 1u32
+    pub controls_accepted: u32 = 0u32
+    pub win32_exit_code: u32 = 0u32
+    pub service_specific_exit_code: u32 = 0u32
+    pub check_point: u32 = 0u32
+    pub wait_hint: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServiceHandler {
+    None
+    Legacy { pub proc_va: u64 }
+    Ex { pub proc_va: u64, pub context: u64 }
+}
+
+pub struct ServiceConfig {
+    pub service_type: u32
+    pub start_type: u32
+    pub error_control: u32
+    pub display_name: str
+    pub binary_path: str
+    pub load_group: str
+    pub tag: u32
+    pub dependencies: Vec<str>
+    pub description: str
+    pub delayed: bool
+}
+
+pub fn ServiceConfig.clone_cfg(c: ServiceConfig) -> ServiceConfig {
+    let deps: Vec<str> = Vec.with_capacity(c.dependencies.len())
+    for i in 0u64..c.dependencies.len() {
+        deps.push(c.dependencies[i].clone())
+    }
+    ServiceConfig {
+        service_type: c.service_type
+        start_type: c.start_type
+        error_control: c.error_control
+        display_name: c.display_name.clone()
+        binary_path: c.binary_path.clone()
+        load_group: c.load_group.clone()
+        tag: c.tag
+        dependencies: move deps
+        description: c.description.clone()
+        delayed: c.delayed
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServiceNotifySub {
+    pub handle: u64
+    pub owner_tid: u32
+    pub callback: u64
+    pub buffer_va: u64
+    pub version: u32
+    pub mask: u32
+    pub has_pending: bool
+    pub has_last_gen: bool
+    pub last_gen: u64
+}
+
+pub struct ServiceEntry {
+    pub sequence: u32
+    pub name: str
+    pub deleted: bool
+    pub service_bits: u32
+    pub config: ServiceConfig
+    pub status: ServiceStatus
+    pub handler: ServiceHandler
+    pub notify_gen: u64
+    pub notify_subs: Vec<ServiceNotifySub>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SvcHandleObj {
+    pub access: u32
+    pub entry_idx: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SvcChangeSub {
+    pub event_type: u32
+    pub has_target: bool
+    pub target_seq: u32
+    pub callback: u64
+    pub context: u64
+}
+
+pub struct ScmState {
+    pub next_seq: u32
+    pub entries: Vec<ServiceEntry>
+    pub by_name: Map<str, u64>
+    pub managers: Map<u64, u32>
+    pub svc_handles: Map<u64, SvcHandleObj>
+    pub status_handles: Map<u64, u64>
+    pub locks: Map<u64, u64>
+    pub change_subs: Map<u64, SvcChangeSub>
+    pub dispatcher_running: bool
+}
+
+pub fn ScmState.new() -> ScmState {
+    ScmState {
+        next_seq: 0u32
+        entries: Vec.new()
+        by_name: Map.new()
+        managers: Map.new()
+        svc_handles: Map.new()
+        status_handles: Map.new()
+        locks: Map.new()
+        change_subs: Map.new()
+        dispatcher_running: false
+    }
+}
+
+pub fn svc_may_read(access: u32, required: u32) -> bool {
+    (access & (required | 0x8000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) != 0u32
+}
+
+pub fn svc_state_bit(st: u32) -> u32 {
+    if st >= 1u32 && st <= 7u32 {
+        1u32 << (st - 1u32)
+    } else {
+        0u32
+    }
+}
+
+pub fn is_service_live(scm: ScmState, idx: u64) -> bool {
+    if idx >= scm.entries.len() || scm.entries[idx].deleted { return false }
+    let key = ascii_lower(scm.entries[idx].name.clone())
+    match scm.by_name.lookup(key) {
+        .Some(cur) => cur == idx
+        .None => false
+    }
+}
+
+pub fn wr_service_status(addr: u64, st: ServiceStatus) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 28u64) { return false }
+    let _ = wr_u32(addr, st.service_type)
+    let _ = wr_u32(addr + 4u64, st.current_state)
+    let _ = wr_u32(addr + 8u64, st.controls_accepted)
+    let _ = wr_u32(addr + 12u64, st.win32_exit_code)
+    let _ = wr_u32(addr + 16u64, st.service_specific_exit_code)
+    let _ = wr_u32(addr + 20u64, st.check_point)
+    let _ = wr_u32(addr + 24u64, st.wait_hint)
+    true
+}
+
+pub fn wr_service_status_process(addr: u64, st: ServiceStatus, pid: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 36u64) { return false }
+    let _ = wr_service_status(addr, st)
+    let _ = wr_u32(addr + 28u64, if st.current_state == SERVICE_STOPPED { 0u32 } else { pid })
+    let _ = wr_u32(addr + 32u64, 0u32)
+    true
+}
+
+pub fn rd_service_status(addr: u64) -> Option<ServiceStatus> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 28u64) { return .None }
+    .Some(ServiceStatus {
+        service_type: port_guest_mem.GuestMemSys.rd_u32(addr)
+        current_state: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        controls_accepted: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        win32_exit_code: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        service_specific_exit_code: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        check_point: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        wait_hint: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+    })
+}
+
+pub fn read_svc_dependencies(addr: u64, wide: bool) -> Result<Vec<str>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let list: Vec<str> = Vec.new()
+    if addr == 0u64 { return .Ok(move list) }
+    let stride: u64 = if wide { 2u64 } else { 1u64 }
+    let raw_units: Vec<u16> = Vec.new()
+    let raw_bytes: Vec<u8> = Vec.new()
+    let off = 0u64
+    while off < MAX_SERVICE_CONFIG_BYTES {
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(ERR_INVALID_ADDRESS) }
+        if !guest_accessible(cur, stride, false) { return .Err(ERR_INVALID_ADDRESS) }
+        let v: u16 = if wide {
+            port_guest_mem.GuestMemSys.rd_u16(cur)
+        } else {
+            port_guest_mem.GuestMemSys.rd_u8(cur).to_u16()
+        }
+        if v != 0u16 {
+            if wide { raw_units.push(v) } else { raw_bytes.push(v.to_u8()) }
+        } else {
+            let empty = if wide { raw_units.is_empty() } else { raw_bytes.is_empty() }
+            if empty { return .Ok(move list) }
+            let item = if wide {
+                match wunits_to_utf8_strict(raw_units.view_of()) {
+                    .Some(s) => move s
+                    .None => return .Err(ERR_INVALID_DATA)
+                }
+            } else {
+                match try std.text.from_utf8(vec_clone_u8(raw_bytes.view_of())) {
+                    .Ok(s) => move s
+                    .Err(_) => return .Err(ERR_INVALID_DATA)
+                }
+            }
+            list.push(move item)
+            raw_units.clear()
+            raw_bytes.clear()
+        }
+        off += stride
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+priv struct NewServiceSpec {
+    pub name: str
+    pub display_name: str
+    pub binary_path: str
+    pub load_group: str
+}
+
+priv fn insert_service_entry(
+    mut scm: ScmState,
+    spec: NewServiceSpec,
+    move deps: Vec<str>,
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+) -> u64 {
+    scm.next_seq = wrap_add_u32(scm.next_seq, 1u32)
+    let seq = if scm.next_seq == 0u32 { 1u32 } else { scm.next_seq }
+    let eff_type = if service_type == 0u32 { SERVICE_WIN32_OWN_PROCESS } else { service_type }
+    let key = ascii_lower(spec.name)
+    let idx = scm.entries.len()
+    scm.entries.push(ServiceEntry {
+        sequence: seq
+        name: spec.name.clone()
+        deleted: false
+        service_bits: 0u32
+        config: ServiceConfig {
+            service_type: eff_type
+            start_type
+            error_control
+            display_name: spec.display_name.clone()
+            binary_path: spec.binary_path.clone()
+            load_group: spec.load_group.clone()
+            tag: 0u32
+            dependencies: move deps
+            description: ""
+            delayed: false
+        }
+        status: ServiceStatus {
+            service_type: eff_type
+            current_state: SERVICE_STOPPED
+            controls_accepted: 0u32
+            win32_exit_code: 0u32
+            service_specific_exit_code: 0u32
+            check_point: 0u32
+            wait_hint: 0u32
+        }
+        handler: .None
+        notify_gen: 0u64
+        notify_subs: Vec.new()
+    })
+    scm.by_name.insert(move key, idx)
+    idx
+}
+
+priv fn get_or_create_service(mut scm: ScmState, name: str) -> u64 {
+    let key = ascii_lower(name)
+    if scm.by_name.lookup(key) is .Some(idx) { return idx }
+    insert_service_entry(
+        mut scm,
+        NewServiceSpec {
+            name: name.clone()
+            display_name: name.clone()
+            binary_path: ""
+            load_group: ""
+        },
+        Vec.new(),
+        SERVICE_WIN32_OWN_PROCESS,
+        3u32,
+        1u32,
+    )
+}
+
+pub fn scm_notify_change_subs(
+    state: Advapi32AState,
+    event_type: u32,
+    has_target: bool,
+    target_seq: u32,
+    dw_notify: u32,
+) needs { Advapi32AHost } {
+    let keys = state.scm.change_subs.keys_view()
+    for i in 0u64..keys.len() {
+        if state.scm.change_subs.lookup(keys[i]) is .Some(sub) {
+            if sub.event_type == event_type && sub.has_target == has_target
+                && (!has_target || sub.target_seq == target_seq)
+            {
+                if Advapi32AHost.is_valid_callback(sub.callback) {
+                    let _ = Advapi32AHost.call_guest(
+                        sub.callback,
+                        dw_notify.to_u64(),
+                        sub.context,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn scm_deliver_pending_notifies(
+    mut state: Advapi32AState,
+    idx: u64,
+    status: ServiceStatus,
+    trigger: u32,
+) needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let pid = Advapi32AHost.process_id()
+    let n = state.scm.entries[idx].notify_subs.len()
+    let gen = state.scm.entries[idx].notify_gen
+    for i in 0u64..n {
+        let sub = state.scm.entries[idx].notify_subs[i]
+        if !sub.has_pending { continue }
+        if !state.scm.svc_handles.contains(sub.handle) {
+            state.scm.entries[idx].notify_subs[i].has_pending = false
+            continue
+        }
+        if (trigger & sub.mask) == 0u32 && trigger != SERVICE_NOTIFY_DELETE_PENDING {
+            continue
+        }
+        let sz: u64 = if sub.version == 1u32 { 64u64 } else { 80u64 }
+        if guest_accessible(sub.buffer_va, sz, true) && Advapi32AHost.is_valid_callback(sub.callback) {
+            if trigger == SERVICE_NOTIFY_DELETE_PENDING && (trigger & sub.mask) == 0u32 {
+                let _ = wr_u32(sub.buffer_va + 24u64, ERR_SERVICE_MARKED_FOR_DELETE)
+            } else {
+                let _ = wr_u32(sub.buffer_va + 24u64, ERR_SUCCESS)
+                let _ = wr_service_status_process(sub.buffer_va + 28u64, status, pid)
+                if sub.version == 2u32 {
+                    let _ = wr_u32(sub.buffer_va + 64u64, trigger)
+                    let _ = wr_u64(sub.buffer_va + 72u64, 0u64)
+                }
+            }
+            state.scm.entries[idx].notify_subs[i].has_pending = false
+            state.scm.entries[idx].notify_subs[i].has_last_gen = true
+            state.scm.entries[idx].notify_subs[i].last_gen = gen
+            if !Advapi32AHost.queue_apc(sub.owner_tid, sub.callback, sub.buffer_va) {
+                let _ = Advapi32AHost.call_guest(
+                    sub.callback,
+                    sub.buffer_va,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                )
+            }
+        }
+    }
+}
+
+pub fn scm_update_status(
+    mut state: Advapi32AState,
+    idx: u64,
+    status: ServiceStatus,
+) needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let old_state = state.scm.entries[idx].status.current_state
+    state.scm.entries[idx].status = status
+    if status.current_state == SERVICE_STOPPED {
+        state.scm.entries[idx].service_bits = 0u32
+    }
+    if !state.scm.entries[idx].deleted && status.current_state != old_state {
+        state.scm.entries[idx].notify_gen = wrap_add_u64(state.scm.entries[idx].notify_gen, 1u64)
+        let bit = svc_state_bit(status.current_state)
+        let seq = state.scm.entries[idx].sequence
+        scm_deliver_pending_notifies(mut state, idx, status, bit)
+        if bit != 0u32 {
+            scm_notify_change_subs(state, SC_EVENT_STATUS_CHANGE, true, seq, bit)
+        }
+    }
+}
+
+/// `OpenSCManagerA` / `OpenSCManagerW`.
+pub fn svc_open_sc_manager(
+    mut state: Advapi32AState,
+    machine_va: u64,
+    desired_access: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return fail_null(ERR_INVALID_HANDLE) }
+    if machine_va != 0u64 {
+        let m = read_opt_str(machine_va, wide, 512u64) ?? ""
+        if !is_local_machine_name(m, true) {
+            return fail_null(ERR_ACCESS_DENIED)
+        }
+    }
+    let h = alloc_tagged_handle(mut state, SCM_HANDLE_TAG)
+    state.scm.managers.insert(h, desired_access)
+    h
+}
+
+/// `CreateServiceA` / `CreateServiceW`.
+pub fn svc_create_service(
+    mut state: Advapi32AState,
+    scm_h: u64,
+    name_va: u64,
+    disp_va: u64,
+    desired_access: u32,
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    binary_va: u64,
+    group_va: u64,
+    deps_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed || !state.scm.managers.contains(scm_h) {
+        return fail_null(ERR_INVALID_HANDLE)
+    }
+    let .Some(name) = read_opt_str(name_va, wide, 512u64) else {
+        return fail_null(ERR_INVALID_PARAMETER)
+    }
+    if name.is_empty() { return fail_null(ERR_INVALID_PARAMETER) }
+    let disp = match read_opt_str(disp_va, wide, 512u64) {
+        .Some(d) => if d.is_empty() { name.clone() } else { move d }
+        .None => name.clone()
+    }
+    let bin = read_opt_str(binary_va, wide, 8192u64) ?? ""
+    let group = read_opt_str(group_va, wide, 512u64) ?? ""
+    let deps = match read_svc_dependencies(deps_va, wide) {
+        .Ok(d) => move d
+        .Err(rc) => return fail_null(rc)
+    }
+    let key = ascii_lower(name)
+    if state.scm.by_name.contains(key) {
+        return fail_null(ERR_SERVICE_EXISTS)
+    }
+    let idx = insert_service_entry(
+        mut state.scm,
+        NewServiceSpec {
+            name: move name
+            display_name: move disp
+            binary_path: move bin
+            load_group: move group
+        },
+        move deps,
+        service_type,
+        start_type,
+        error_control,
+    )
+    let h = alloc_tagged_handle(mut state, SVC_HANDLE_TAG)
+    state.scm.svc_handles.insert(h, SvcHandleObj { access: desired_access, entry_idx: idx })
+    scm_notify_change_subs(state, SC_EVENT_DATABASE_CHANGE, false, 0u32, SERVICE_NOTIFY_CREATED)
+    h
+}
+
+/// `OpenServiceA` / `OpenServiceW`.
+pub fn svc_open_service(
+    mut state: Advapi32AState,
+    scm_h: u64,
+    name_va: u64,
+    desired_access: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !state.scm.managers.contains(scm_h) {
+        return fail_null(ERR_INVALID_HANDLE)
+    }
+    let .Some(name) = read_opt_str(name_va, wide, 512u64) else {
+        return fail_null(ERR_INVALID_PARAMETER)
+    }
+    if name.is_empty() { return fail_null(ERR_INVALID_PARAMETER) }
+    let key = ascii_lower(name)
+    let .Some(idx) = state.scm.by_name.lookup(key) else {
+        return fail_null(ERR_SERVICE_DOES_NOT_EXIST)
+    }
+    let h = alloc_tagged_handle(mut state, SVC_HANDLE_TAG)
+    state.scm.svc_handles.insert(h, SvcHandleObj { access: desired_access, entry_idx: idx })
+    h
+}
+
+/// `CloseServiceHandle`.
+pub fn svc_close_service_handle(mut state: Advapi32AState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return fail_bool(ERR_INVALID_HANDLE) }
+    if state.scm.svc_handles.remove(h) is .Some(obj) {
+        let idx = obj.entry_idx
+        if idx < state.scm.entries.len() {
+            let kept: Vec<ServiceNotifySub> = Vec.new()
+            for i in 0u64..state.scm.entries[idx].notify_subs.len() {
+                let s = state.scm.entries[idx].notify_subs[i]
+                if s.handle != h { kept.push(s) }
+            }
+            state.scm.entries[idx].notify_subs = move kept
+        }
+        return 1u64
+    }
+    if state.scm.managers.remove(h).is_some() {
+        return 1u64
+    }
+    fail_bool(ERR_INVALID_HANDLE)
+}
+
+/// `DeleteService`.
+pub fn svc_delete_service(mut state: Advapi32AState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return fail_bool(ERR_INVALID_HANDLE) }
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let idx = obj.entry_idx
+    if !is_service_live(state.scm, idx) {
+        return fail_bool(ERR_SERVICE_MARKED_FOR_DELETE)
+    }
+    let key = ascii_lower(state.scm.entries[idx].name.clone())
+    let _ = state.scm.by_name.remove(key)
+    state.scm.entries[idx].deleted = true
+    state.scm.entries[idx].notify_gen = wrap_add_u64(state.scm.entries[idx].notify_gen, 1u64)
+    let st = state.scm.entries[idx].status
+    let seq = state.scm.entries[idx].sequence
+    scm_deliver_pending_notifies(mut state, idx, st, SERVICE_NOTIFY_DELETE_PENDING)
+    scm_notify_change_subs(state, SC_EVENT_STATUS_CHANGE, true, seq, SERVICE_NOTIFY_DELETE_PENDING)
+    scm_notify_change_subs(state, SC_EVENT_DATABASE_CHANGE, false, 0u32, SERVICE_NOTIFY_DELETED)
+    1u64
+}
+
+/// `RegisterServiceCtrlHandler{,Ex}{A,W}`.
+priv fn svc_register_ctrl_handler(
+    mut state: Advapi32AState,
+    name_va: u64,
+    proc_va: u64,
+    context: u64,
+    is_ex: bool,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || proc_va == 0u64 { return fail_null(ERR_INVALID_PARAMETER) }
+    let .Some(name) = read_opt_str(name_va, wide, 512u64) else {
+        return fail_null(ERR_INVALID_PARAMETER)
+    }
+    if name.is_empty() { return fail_null(ERR_INVALID_PARAMETER) }
+    let idx = get_or_create_service(mut state.scm, name)
+    state.scm.entries[idx].handler = if is_ex {
+        .Ex { proc_va, context }
+    } else {
+        .Legacy { proc_va }
+    }
+    let h = alloc_tagged_handle(mut state, SVC_STATUS_HANDLE_TAG)
+    state.scm.status_handles.insert(h, idx)
+    h
+}
+
+/// `SetServiceStatus`.
+pub fn svc_set_service_status(
+    mut state: Advapi32AState,
+    status_h: u64,
+    status_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return fail_bool(ERR_INVALID_HANDLE) }
+    let .Some(st) = rd_service_status(status_va) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(idx) = state.scm.status_handles.lookup(status_h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if idx >= state.scm.entries.len() { return fail_bool(ERR_INVALID_HANDLE) }
+    scm_update_status(mut state, idx, st)
+    1u64
+}
+
+/// `QueryServiceStatus`.
+pub fn svc_query_service_status(
+    state: Advapi32AState,
+    h: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || !span_ok(out_va, 28u64) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let _ = wr_service_status(out_va, state.scm.entries[obj.entry_idx].status)
+    1u64
+}
+
+/// `QueryServiceStatusEx`.
+pub fn svc_query_service_status_ex(
+    state: Advapi32AState,
+    h: u64,
+    info_level: u32,
+    buf_va: u64,
+    buf_size: u32,
+    needed_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if needed_va == 0u64 || info_level != 0u32 || !span_ok(needed_va, 4u64) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let _ = wr_u32(needed_va, 36u32)
+    if buf_va == 0u64 || buf_size < 36u32 {
+        return fail_bool(ERR_INSUFFICIENT_BUFFER)
+    }
+    let _ = wr_service_status_process(buf_va, state.scm.entries[obj.entry_idx].status, Advapi32AHost.process_id())
+    1u64
+}
+
+/// `SetServiceBits`.
+pub fn svc_set_service_bits(
+    mut state: Advapi32AState,
+    status_h: u64,
+    bits: u32,
+    set_flag: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (bits & 0xC00F_3F7Bu32) != 0u32 { return fail_bool(ERR_INVALID_DATA) }
+    let .Some(idx) = state.scm.status_handles.lookup(status_h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if !is_service_live(state.scm, idx) {
+        return fail_bool(ERR_SERVICE_MARKED_FOR_DELETE)
+    }
+    if state.scm.entries[idx].status.current_state == SERVICE_STOPPED {
+        return fail_bool(ERR_SERVICE_NOT_ACTIVE)
+    }
+    if set_flag != 0i32 {
+        state.scm.entries[idx].service_bits = state.scm.entries[idx].service_bits | bits
+    } else {
+        state.scm.entries[idx].service_bits = state.scm.entries[idx].service_bits & (0xFFFF_FFFFu32 ^ bits)
+    }
+    1u64
+}
+
+/// `I_ScSetServiceBitsA` / `I_ScSetServiceBitsW`.
+pub fn svc_i_set_service_bits(
+    mut state: Advapi32AState,
+    status_h: u64,
+    bits: u32,
+    set_flag: i32,
+    reserved_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if reserved_va != 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    svc_set_service_bits(mut state, status_h, bits, set_flag)
+}
+
+/// `ControlService`.
+pub fn svc_control_service(
+    state: Advapi32AState,
+    h: u64,
+    control: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if !guest_accessible(out_va, 28u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let idx = obj.entry_idx
+    if state.scm.entries[idx].handler is .None {
+        return fail_bool(ERR_SERVICE_NOT_ACTIVE)
+    }
+    let cur = state.scm.entries[idx].status
+    let accepted = match control {
+        SERVICE_CONTROL_STOP => (cur.controls_accepted & SERVICE_ACCEPT_STOP) != 0u32
+        SERVICE_CONTROL_PAUSE | SERVICE_CONTROL_CONTINUE => (cur.controls_accepted & SERVICE_ACCEPT_PAUSE_CONTINUE) != 0u32
+        SERVICE_CONTROL_SHUTDOWN => (cur.controls_accepted & SERVICE_ACCEPT_SHUTDOWN) != 0u32
+        _ => true
+    }
+    if !accepted { return fail_bool(ERR_INVALID_SERVICE_CONTROL) }
+    if control == 0x60u32 && !Advapi32AHost.should_forward_low_resources(state.scm.entries[idx].name.clone()) {
+        let _ = wr_service_status(out_va, cur)
+        return 1u64
+    }
+    match state.scm.entries[idx].handler {
+        .None => return fail_bool(ERR_SERVICE_NOT_ACTIVE)
+        .Legacy { proc_va } => {
+            if Advapi32AHost.call_guest(proc_va, control.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+                return fail_bool(ERR_NOT_SUPPORTED)
+            }
+        }
+        .Ex { proc_va, context } => {
+            let .Some(raw_rc) = Advapi32AHost.call_guest(proc_va, control.to_u64(), 0u64, 0u64, context, 0u64, 0u64, 0u64) else {
+                return fail_bool(ERR_NOT_SUPPORTED)
+            }
+            let rc = low_u32(raw_rc)
+            if rc != ERR_SUCCESS {
+                let _ = wr_service_status(out_va, cur)
+                return fail_bool(rc)
+            }
+        }
+    }
+    let _ = wr_service_status(out_va, cur)
+    1u64
+}
+
+priv fn svc_check_dep_graph(scm: ScmState, self_idx: u64, cfg: ServiceConfig) -> u32 {
+    let self_lower = ascii_lower(scm.entries[self_idx].name.clone())
+    let self_seq = scm.entries[self_idx].sequence
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = Vec.new()
+    for i in 0u64..cfg.dependencies.len() {
+        pending.push(cfg.dependencies[i].clone())
+    }
+    while true {
+        let .Ok(dep) = try pending.pop() else { break }
+        let low = ascii_lower(dep)
+        if !seen.insert(low.clone()) { continue }
+        if low == self_lower { return ERR_CIRCULAR_DEPENDENCY }
+        if low.starts_with("+") {
+            let grp = low[1u64..low.len()].clone()
+            if grp.is_empty() { return ERR_INVALID_PARAMETER }
+            if eq_ascii_ci(grp, cfg.load_group) {
+                let has_other = for i in 0u64..scm.entries.len() {
+                    if is_service_live(scm, i) && scm.entries[i].sequence != self_seq
+                        && eq_ascii_ci(scm.entries[i].config.load_group, grp)
+                    {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_other { return ERR_CIRCULAR_DEPENDENCY }
+            }
+        } else if scm.by_name.lookup(low) is .Some(di) {
+            for j in 0u64..scm.entries[di].config.dependencies.len() {
+                pending.push(scm.entries[di].config.dependencies[j].clone())
+            }
+        }
+    }
+    ERR_SUCCESS
+}
+
+/// `ChangeServiceConfigA` / `ChangeServiceConfigW`.
+pub fn svc_change_service_config(
+    mut state: Advapi32AState,
+    h: u64,
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    path_va: u64,
+    group_va: u64,
+    tag_va: u64,
+    deps_va: u64,
+    account_va: u64,
+    password_va: u64,
+    display_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if (obj.access & (SERVICE_CHANGE_CONFIG | 0x4000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if password_va != 0u64 { return fail_bool(ERR_INVALID_SERVICE_ACCOUNT) }
+    if account_va != 0u64 {
+        let acc = match io_read_name(account_va, wide, 257u64) {
+            .Ok(s) => move s
+            .Err(rc) => return fail_bool(rc)
+        }
+        if !eq_ascii_ci(acc, "LocalSystem") && !eq_ascii_ci(acc, ".\\LocalSystem") {
+            return fail_bool(ERR_INVALID_SERVICE_ACCOUNT)
+        }
+    }
+    if tag_va != 0u64 {
+        let trc = io_check(tag_va, 4u64, true)
+        if trc != ERR_SUCCESS { return fail_bool(trc) }
+        if group_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    }
+    let idx = obj.entry_idx
+    if !is_service_live(state.scm, idx) { return fail_bool(ERR_SERVICE_MARKED_FOR_DELETE) }
+    let cfg = ServiceConfig.clone_cfg(state.scm.entries[idx].config)
+    if service_type != SERVICE_NO_CHANGE { cfg.service_type = service_type }
+    if start_type != SERVICE_NO_CHANGE { cfg.start_type = start_type }
+    if error_control != SERVICE_NO_CHANGE { cfg.error_control = error_control }
+    if path_va != 0u64 {
+        match io_read_name(path_va, wide, 4096u64) {
+            .Ok(s) => cfg.binary_path = move s
+            .Err(rc) => return fail_bool(rc)
+        }
+    }
+    if group_va != 0u64 {
+        let grp = match io_read_name(group_va, wide, 257u64) {
+            .Ok(s) => move s
+            .Err(rc) => return fail_bool(rc)
+        }
+        if grp.is_empty() || !eq_ascii_ci(grp, cfg.load_group) { cfg.tag = 0u32 }
+        cfg.load_group = move grp
+    }
+    if tag_va != 0u64 {
+        if cfg.load_group.is_empty() { return fail_bool(ERR_INVALID_PARAMETER) }
+        cfg.tag = state.scm.entries[idx].sequence
+    }
+    if deps_va != 0u64 {
+        match read_svc_dependencies(deps_va, wide) {
+            .Ok(d) => cfg.dependencies = move d
+            .Err(rc) => return fail_bool(rc)
+        }
+    }
+    if display_va != 0u64 {
+        let disp = match io_read_name(display_va, wide, 257u64) {
+            .Ok(s) => move s
+            .Err(rc) => return fail_bool(rc)
+        }
+        if disp.is_empty() { return fail_bool(ERR_INVALID_PARAMETER) }
+        let seq = state.scm.entries[idx].sequence
+        for i in 0u64..state.scm.entries.len() {
+            if is_service_live(state.scm, i) && state.scm.entries[i].sequence != seq {
+                if eq_ascii_ci(state.scm.entries[i].name, disp)
+                    || eq_ascii_ci(state.scm.entries[i].config.display_name, disp)
+                {
+                    return fail_bool(ERR_DUPLICATE_SERVICE_NAME)
+                }
+            }
+        }
+        cfg.display_name = move disp
+    }
+    let valid_type = cfg.service_type == 1u32 || cfg.service_type == 2u32
+        || cfg.service_type == 0x10u32 || cfg.service_type == 0x20u32
+        || cfg.service_type == 0x110u32 || cfg.service_type == 0x120u32
+    if !valid_type || cfg.start_type > 4u32 || cfg.error_control > 3u32
+        || ((cfg.service_type & 0x30u32) != 0u32 && (cfg.start_type < 2u32 || cfg.binary_path.is_empty()))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if cfg.start_type != 2u32 { cfg.delayed = false }
+    let units = win32_rt_base.utf16_code_unit_len(cfg.binary_path.clone()) + 1u64
+        + win32_rt_base.utf16_code_unit_len(cfg.load_group.clone()) + 1u64
+        + win32_rt_base.utf16_code_unit_len(cfg.display_name.clone()) + 1u64
+        + 1u64
+    for i in 0u64..cfg.dependencies.len() {
+        units += win32_rt_base.utf16_code_unit_len(cfg.dependencies[i].clone()) + 1u64
+    }
+    if units > (MAX_SERVICE_CONFIG_BYTES - 64u64) / 2u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let grc = svc_check_dep_graph(state.scm, idx, cfg)
+    if grc != ERR_SUCCESS { return fail_bool(grc) }
+    if tag_va != 0u64 {
+        let wrc = io_wr_u32(tag_va, cfg.tag)
+        if wrc != ERR_SUCCESS { return fail_bool(wrc) }
+    }
+    if state.scm.entries[idx].status.current_state == SERVICE_STOPPED {
+        state.scm.entries[idx].status.service_type = cfg.service_type
+    }
+    let seq = state.scm.entries[idx].sequence
+    state.scm.entries[idx].config = move cfg
+    scm_notify_change_subs(state, SC_EVENT_PROPERTY_CHANGE, true, seq, 0u32)
+    1u64
+}
+
+/// Shared implementation for `ChangeServiceConfig2A` (exported) and
+/// `ChangeServiceConfig2W` (exposed as `pub fn`; registered by `win32_user_gdi_advapi`).
+pub fn svc_change_service_config2(
+    mut state: Advapi32AState,
+    h: u64,
+    level: u32,
+    info_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if (obj.access & (SERVICE_CHANGE_CONFIG | 0x4000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let idx = obj.entry_idx
+    if !is_service_live(state.scm, idx) { return fail_bool(ERR_SERVICE_MARKED_FOR_DELETE) }
+    match level {
+        SERVICE_CONFIG_DESCRIPTION => {
+            let ptr = match io_rd_u64(info_va) {
+                .Ok(p) => p
+                .Err(rc) => return fail_bool(rc)
+            }
+            if ptr != 0u64 {
+                match io_read_name(ptr, wide, 4092u64) {
+                    .Ok(s) => state.scm.entries[idx].config.description = move s
+                    .Err(rc) => return fail_bool(rc)
+                }
+            }
+        }
+        SERVICE_CONFIG_DELAYED_AUTO_START => {
+            let raw = match io_rd_u32(info_va) {
+                .Ok(v) => v
+                .Err(rc) => return fail_bool(rc)
+            }
+            let delayed = raw != 0u32
+            if delayed && (state.scm.entries[idx].config.start_type != 2u32
+                || !state.scm.entries[idx].config.load_group.is_empty())
+            {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            state.scm.entries[idx].config.delayed = delayed
+        }
+        _ => return fail_bool(ERR_INVALID_LEVEL)
+    }
+    let seq = state.scm.entries[idx].sequence
+    scm_notify_change_subs(state, SC_EVENT_PROPERTY_CHANGE, true, seq, 0u32)
+    1u64
+}
+
+/// `ChangeServiceConfig2W` helper for `port_runner` wiring (not registered twice).
+pub fn svc_change_service_config2_w(
+    mut state: Advapi32AState,
+    h: u64,
+    level: u32,
+    info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    svc_change_service_config2(mut state, h, level, info_va, true)
+}
+
+/// `StartServiceA` / `StartServiceW`.
+pub fn svc_start_service(
+    state: Advapi32AState,
+    h: u64,
+    argc: u32,
+    argv_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if (obj.access & (SERVICE_START | 0x2000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if argc > 4096u32 || (argc != 0u32 && argv_va == 0u64) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let remaining = 32_768u64
+    for i in 0u64..argc.to_u64() {
+        let .Some(slot) = checked_add64(argv_va, i * 8u64) else { return fail_bool(ERR_NOACCESS) }
+        let p = match io_rd_u64(slot) {
+            .Ok(v) => v
+            .Err(rc) => return fail_bool(rc)
+        }
+        let s = match io_read_name(p, wide, remaining) {
+            .Ok(v) => move v
+            .Err(rc) => return fail_bool(rc)
+        }
+        let need = win32_rt_base.utf16_code_unit_len(s) + 1u64
+        if need > remaining { return fail_bool(ERR_INVALID_PARAMETER) }
+        remaining -= need
+    }
+    let idx = obj.entry_idx
+    if !is_service_live(state.scm, idx) { return fail_bool(ERR_SERVICE_MARKED_FOR_DELETE) }
+    if state.scm.entries[idx].config.start_type == 4u32 { return fail_bool(ERR_SERVICE_DISABLED) }
+    if state.scm.entries[idx].status.current_state != SERVICE_STOPPED {
+        return fail_bool(ERR_SERVICE_ALREADY_RUNNING)
+    }
+    let grc = svc_check_dep_graph(state.scm, idx, state.scm.entries[idx].config)
+    if grc != ERR_SUCCESS { return fail_bool(grc) }
+    for i in 0u64..state.scm.entries[idx].config.dependencies.len() {
+        let dep = state.scm.entries[idx].config.dependencies[i].clone()
+        let running = if dep.starts_with("+") {
+            let grp = dep[1u64..dep.len()].clone()
+            let ok = false
+            for j in 0u64..state.scm.entries.len() {
+                if is_service_live(state.scm, j)
+                    && eq_ascii_ci(state.scm.entries[j].config.load_group, grp)
+                {
+                    let cs = state.scm.entries[j].status.current_state
+                    if cs == SERVICE_RUNNING || cs == SERVICE_PAUSED { ok = true }
+                }
+            }
+            ok
+        } else {
+            let .Some(di) = state.scm.by_name.lookup(ascii_lower(dep)) else {
+                return fail_bool(ERR_SERVICE_DEPENDENCY_DELETED)
+            }
+            let cs = state.scm.entries[di].status.current_state
+            cs == SERVICE_RUNNING || cs == SERVICE_PAUSED
+        }
+        if !running { return fail_bool(ERR_SERVICE_DEPENDENCY_FAIL) }
+    }
+    // Single-owner `Advapi32AState` cannot host an active remote dispatcher; distinguish missing image vs absent ServiceMain.
+    let bin = state.scm.entries[idx].config.binary_path.clone()
+    match try Advapi32AHost.vfs_is_regular_file(bin) {
+        .Ok(true) => fail_bool(ERR_SERVICE_NOT_IN_EXE)
+        _ => fail_bool(ERR_FILE_NOT_FOUND)
+    }
+}
+
+/// `StartServiceCtrlDispatcherA` / `StartServiceCtrlDispatcherW`.
+pub fn svc_start_ctrl_dispatcher(
+    mut state: Advapi32AState,
+    table_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if table_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let names: Vec<str> = Vec.new()
+    let procs: Vec<u64> = Vec.new()
+    for i in 0u64..256u64 {
+        let .Some(ent) = checked_add64(table_va, i * 16u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(np) = rd_u64(ent) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(pp) = rd_u64(ent + 8u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        if np == 0u64 && pp == 0u64 { break }
+        if pp == 0u64 { return fail_bool(ERR_INVALID_DATA) }
+        names.push(read_opt_str(np, wide, 512u64) ?? "")
+        procs.push(pp)
+    }
+    if names.is_empty() { return fail_bool(ERR_INVALID_DATA) }
+    if state.scm.dispatcher_running { return fail_bool(ERR_SERVICE_ALREADY_RUNNING) }
+    state.scm.dispatcher_running = true
+    let threads: Vec<u64> = Vec.new()
+    let thread_vas: Vec<u64> = Vec.new()
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        let proc_va = procs[i]
+        let _ = get_or_create_service(mut state.scm, name)
+        let enc = encode_str_z(name, wide)
+        let .Some(str_va) = state.arena.alloc_block(enc.len() + 16u64) else {
+            for j in 0u64..threads.len() {
+                let _ = Advapi32AHost.join_guest_thread(threads[j])
+                state.arena.free_block(thread_vas[j])
+            }
+            state.scm.dispatcher_running = false
+            return fail_bool(ERR_OUTOFMEMORY)
+        }
+        let argv_va = str_va
+        let text_va = str_va + 16u64
+        let _ = wr_bytes(text_va, enc.view_of())
+        let _ = wr_u64(argv_va, text_va)
+        let _ = wr_u64(argv_va + 8u64, 0u64)
+        let args: [u64; 2] = [1u64, argv_va]
+        match try Advapi32AHost.spawn_guest_thread(proc_va, args) {
+            .Ok(th) => {
+                threads.push(th)
+                thread_vas.push(str_va)
+            }
+            .Err(e) => {
+                // Fall back to synchronous `call_guest` when host only exposes inline callbacks; otherwise fail honestly.
+                if Advapi32AHost.call_guest(proc_va, 1u64, argv_va, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+                    state.arena.free_block(str_va)
+                    for j in 0u64..threads.len() {
+                        let _ = Advapi32AHost.join_guest_thread(threads[j])
+                        state.arena.free_block(thread_vas[j])
+                    }
+                    state.scm.dispatcher_running = false
+                    return fail_bool(host_err_code(e, ERR_NOT_SUPPORTED))
+                }
+                state.arena.free_block(str_va)
+            }
+        }
+    }
+    for i in 0u64..threads.len() {
+        let _ = Advapi32AHost.join_guest_thread(threads[i])
+        state.arena.free_block(thread_vas[i])
+    }
+    state.scm.dispatcher_running = false
+    1u64
+}

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_advapi32_a`: Event Log & `.evt` backup codec,
+// modern & classic ETW, WMI event classes, and Perflib V2.
+namespace win32_advapi32_a
+
+// ---------------------------------------------------------------------------
+// 1. Event Log & `.evt` backup round-trip + ELF exports
+// ---------------------------------------------------------------------------
+
+test "advapi32_a eventlog report read backup and elf" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = mem + 24_576u64
+
+            t_put_a(mem, "MySource")
+            let src = t_call(mut st, "RegisterEventSourceA", 0u64, mem, 0u64, 0u64)
+            assert src != 0u64 && is_owned_handle(src)
+            let log_h = t_call(mut st, "OpenEventLogA", 0u64, mem, 0u64, 0u64)
+            assert log_h != 0u64
+
+            assert t_call(mut st, "NotifyChangeEventLog", log_h, MOCK_EVENT_1, 0u64, 0u64) == 1u64
+            t_put_a(mem + 64u64, "HelloEvt")
+            assert wr_u64(mem + 128u64, mem + 64u64)
+            assert wr_u32(mem + 160u64, 0xCAFE_BABEu32)
+            assert t_call_stk(mut st, "ReportEventA", [src, 4u64, 1u64, 1001u64], stk, [
+                0u64, 1u64, 4u64, mem + 128u64, mem + 160u64,
+            ]) == 1u64
+            let ev_n = std.sync.Shared.with_mutex(mh.inner) { mut d => d.events_set.len() }
+            assert ev_n >= 1u64
+
+            // Report via `pub fn` overlap helper `evt_report_event_w`.
+            t_put_w(mem + 200u64, "WideSrc")
+            let wsrc = evt_register_event_source_w(mut st, 0u64, mem + 200u64)
+            assert wsrc != 0u64
+            assert evt_report_event_w(mut st, wsrc, 2u16, 0u16, 1002u32, 0u64, 0u16, 0u32, 0u64, 0u64) == 1u64
+            assert evt_deregister_event_source(mut st, wsrc) == 1u64
+
+            assert t_call(mut st, "GetNumberOfEventLogRecords", log_h, mem + 300u64, 0u64, 0u64) == 1u64
+            assert rd_u32(mem + 300u64) == .Some(2u32)
+            assert t_call(mut st, "GetOldestEventLogRecord", log_h, mem + 304u64, 0u64, 0u64) == 1u64
+            assert rd_u32(mem + 304u64) == .Some(1u32)
+            assert t_call_stk(mut st, "GetEventLogInformation", [log_h, 0u64, mem + 320u64, 4u64], stk, [mem + 324u64]) == 1u64
+            assert rd_u32(mem + 320u64) == .Some(0u32)
+
+            // ReadEventLogA sequential forward + insufficient buffer probe.
+            assert t_call_stk(mut st, "ReadEventLogA", [log_h, 0x05u64, 0u64, mem + 512u64], stk, [16u64, mem + 340u64, mem + 344u64]) == 0u64
+            assert get_last_error() == ERR_INSUFFICIENT_BUFFER
+            assert (rd_u32(mem + 344u64) ?? 0u32) >= 56u32
+            assert t_call_stk(mut st, "ReadEventLogA", [log_h, 0x05u64, 0u64, mem + 512u64], stk, [2048u64, mem + 340u64, mem + 344u64]) == 1u64
+            assert rd_u32(mem + 516u64) == .Some(0x654C_664Cu32) // ELF_MAGIC
+            assert rd_u32(mem + 520u64) == .Some(1u32)
+            assert rd_u32(mem + 532u64) == .Some(1001u32)
+
+            // ReadEventLogW seek backward from record 2.
+            assert t_call_stk(mut st, "ReadEventLogW", [log_h, 0x0Au64, 2u64, mem + 3000u64], stk, [2048u64, mem + 340u64, mem + 344u64]) == 1u64
+            assert rd_u32(mem + 3020u64) == .Some(1002u32)
+
+            // BackupEventLogA + OpenBackupEventLogA round-trip & corrupt/EVTX rejection.
+            t_put_a(mem + 6000u64, "C:\\logs\\app.evt")
+            assert t_call(mut st, "BackupEventLogA", log_h, mem + 6000u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "ClearEventLogA", log_h, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "GetNumberOfEventLogRecords", log_h, mem + 300u64, 0u64, 0u64) == 1u64
+            assert rd_u32(mem + 300u64) == .Some(0u32)
+            let bh = t_call(mut st, "OpenBackupEventLogA", 0u64, mem + 6000u64, 0u64, 0u64)
+            assert bh != 0u64
+            assert t_call(mut st, "GetNumberOfEventLogRecords", bh, mem + 300u64, 0u64, 0u64) == 1u64
+            assert rd_u32(mem + 300u64) == .Some(2u32)
+            assert t_call(mut st, "CloseEventLog", bh, 0u64, 0u64, 0u64) == 1u64
+
+            mock_vfs_put(mh, "C:\\logs\\bad.evtx", [0x45u8, 0x6Cu8, 0x66u8, 0x46u8, 0x69u8, 0x6Cu8, 0x65u8, 0u8])
+            t_put_a(mem + 6040u64, "C:\\logs\\bad.evtx")
+            assert t_call(mut st, "OpenBackupEventLogA", 0u64, mem + 6040u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_NOT_SUPPORTED
+            mock_vfs_put(mh, "C:\\logs\\corrupt.evt", [1u8, 2u8, 3u8, 4u8])
+            t_put_a(mem + 6080u64, "C:\\logs\\corrupt.evt")
+            assert t_call(mut st, "OpenBackupEventLogA", 0u64, mem + 6080u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_EVENTLOG_FILE_CORRUPT
+
+            // ElfRegisterEventSourceW / ElfReportEventW / ElfDeregisterEventSource
+            t_put_w(mem + 6200u64, "ElfSrc")
+            assert wr_u16(mem + 6240u64, 12u16)
+            assert wr_u16(mem + 6242u64, 14u16)
+            assert wr_u64(mem + 6248u64, mem + 6200u64)
+            assert t_call(mut st, "ElfRegisterEventSourceW", 0u64, mem + 6240u64, mem + 6264u64, 0u64) == 0u64
+            let eh = rd_u64(mem + 6264u64) ?? 0u64
+            assert eh != 0u64
+            assert t_call_stk(mut st, "ElfReportEventW", [eh, 4u64, 0u64, 2001u64], stk, [0u64, 0u64, 0u64, 0u64, 0u64]) == 0u64
+            assert t_call(mut st, "ElfDeregisterEventSource", eh, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "CloseEventLog", log_h, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "CloseEventLog", src, 0u64, 0u64, 0u64) == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Modern ETW: activity ID, providers, sessions, enable, write, consume
+// ---------------------------------------------------------------------------
+
+priv fn init_etw_props(va: u64, total_sz: u32, sess_guid: Guid) needs { port_guest_mem.GuestMemSys } {
+    assert zero_guest(va, total_sz.to_u64())
+    assert wr_u32(va, total_sz)
+    assert wr_guid(va + 24u64, sess_guid)
+    assert wr_u32(va + 44u64, WNODE_FLAG_TRACED_GUID)
+    assert wr_u32(va + 64u64, TRACE_REALTIME)
+    assert wr_u32(va + 116u64, ETW_PROPERTY_SIZE.to_u32())
+}
+
+test "advapi32_a modern etw session write and process" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = mem + 24_576u64
+
+            // EventActivityIdControl (CREATE=3, SET=2, GET=1, GET_SET=4, CREATE_SET=5)
+            let act_va = mem
+            assert t_call(mut st, "EventActivityIdControl", 3u64, act_va, 0u64, 0u64) == 0u64
+            let g1 = rd_guid(act_va) ?? guid_zero()
+            assert !guid_is_zero(g1)
+            assert t_call(mut st, "EventActivityIdControl", 2u64, act_va, 0u64, 0u64) == 0u64
+            assert zero_guest(act_va, 16u64)
+            assert t_call(mut st, "EventActivityIdControl", 1u64, act_va, 0u64, 0u64) == 0u64
+            assert (rd_guid(act_va) ?? guid_zero()) == g1
+
+            // Register modern provider via `pub fn etw_event_register`.
+            let prov_g = Guid { lo: 0x1122_3344_5566_7788u64, hi: 0x99AA_BBCC_DDEE_FF01u64 }
+            let sess_g = Guid { lo: 0xAAAA_BBBB_CCCC_DDDDu64, hi: 0x0102_0304_0506_0708u64 }
+            assert wr_guid(mem + 32u64, prov_g)
+            assert etw_event_register(mut st, mem + 32u64, MOCK_CB_ETW_PROV, 0x12u64, mem + 64u64) == 0u32
+            let ph = rd_u64(mem + 64u64) ?? 0u64
+            assert ph != 0u64 && is_owned_handle(ph)
+            assert t_call(mut st, "EventProviderEnabled", ph, 4u64, 1u64, 0u64) == 0u64
+
+            // StartTraceW + QueryTraceW + UpdateTraceW + FlushTraceW + QueryAllTracesW
+            let props = mem + 256u64
+            init_etw_props(props, 512u32, sess_g)
+            t_put_w(mem + 128u64, "TestSession")
+            assert t_call(mut st, "StartTraceW", mem + 72u64, mem + 128u64, props, 0u64) == 0u64
+            let sh = rd_u64(mem + 72u64) ?? 0u64
+            assert sh != 0u64
+            assert t_call(mut st, "QueryTraceW", sh, 0u64, props, 0u64) == 0u64
+            assert t_call(mut st, "UpdateTraceW", sh, 0u64, props, 0u64) == 0u64
+            assert t_call(mut st, "FlushTraceW", sh, 0u64, props, 0u64) == 0u64
+
+            let qprops = mem + 1024u64
+            init_etw_props(qprops, 512u32, guid_zero())
+            assert wr_u64(mem + 80u64, qprops)
+            assert t_call(mut st, "QueryAllTracesW", mem + 80u64, 1u64, mem + 88u64, 0u64) == 0u64
+            assert rd_u32(mem + 88u64) == .Some(1u32)
+
+            // EnableTraceEx2 -> invokes provider callback & enables provider.
+            assert t_call_stk(mut st, "EnableTraceEx2", [sh, mem + 32u64, 1u64, 4u64], stk, [0x0Fu64, 0u64, 0u64, 0u64]) == 0u64
+            assert mock_call_count(mh, MOCK_CB_ETW_PROV) == 1u64
+            assert t_call(mut st, "EventProviderEnabled", ph, 4u64, 0x01u64, 0u64) == 1u64
+
+            // EnumerateTraceGuids & EnumerateTraceGuidsEx (TraceGuidQueryList = 0)
+            assert wr_u32(mem + 96u64, 0u32)
+            assert t_call_stk(mut st, "EnumerateTraceGuidsEx", [0u64, 0u64, 0u64, mem + 1600u64], stk, [64u64, mem + 96u64]) == 0u64
+            assert (rd_u32(mem + 96u64) ?? 0u32) >= 16u32
+            assert wr_u64(mem + 1700u64, mem + 1800u64)
+            assert t_call(mut st, "EnumerateTraceGuids", mem + 1700u64, 4u64, mem + 100u64, 0u64) == 0u64
+
+            // EventWrite + EventWriteEx + EventWriteString + OpenTraceW + ProcessTrace + CloseTrace
+            let desc = mem + 2000u64
+            assert wr_u16(desc, 7u16) // Id
+            assert wr_u8(desc + 4u64, 4u8) // Level
+            assert wr_u64(desc + 8u64, 0x01u64) // Keyword
+            assert t_call(mut st, "EventEnabled", ph, desc, 0u64, 0u64) == 1u64
+            t_put_a(mem + 2048u64, "payload")
+            assert wr_u64(mem + 2080u64, mem + 2048u64)
+            assert wr_u32(mem + 2088u64, 7u32)
+            assert t_call(mut st, "EventWrite", ph, desc, 1u64, mem + 2080u64) == 0u64
+            assert t_call_stk(mut st, "EventWriteEx", [ph, desc, 0u64, 0u64], stk, [0u64, 0u64, 0u64, 0u64]) == 0u64
+            t_put_w(mem + 2100u64, "hello etw")
+            assert t_call(mut st, "EventWriteString", ph, 4u64, 0x01u64, mem + 2100u64) == 0u64
+            assert etw_event_write_transfer(mut st, ph, desc, 0u64, 0u64, 0u32, 0u64) == 0u32
+
+            let lf = mem + 4096u64
+            assert zero_guest(lf, 448u64)
+            assert wr_u64(lf + 8u64, mem + 128u64)
+            assert wr_u32(lf + 28u64, TRACE_REALTIME | TRACE_EVENT_RECORD)
+            assert wr_u64(lf + 424u64, MOCK_CB_ETW)
+            let ch = t_call(mut st, "OpenTraceW", lf, 0u64, 0u64, 0u64)
+            assert ch != INVALID_HANDLE_U64 && is_owned_handle(ch)
+            assert wr_u64(mem + 5000u64, ch)
+            assert t_call(mut st, "ProcessTrace", mem + 5000u64, 1u64, 0u64, 0u64) == 0u64
+            assert mock_call_count(mh, MOCK_CB_ETW) >= 4u64
+            assert t_call(mut st, "CloseTrace", ch, 0u64, 0u64, 0u64) == 0u64
+
+            // TraceSetInformation (disallow list = 10) + StopTraceW + unregister
+            assert t_call(mut st, "TraceSetInformation", sh, TRACE_SET_DISALLOW_LIST.to_u64(), mem + 32u64, 16u64) == 0u64
+            assert t_call(mut st, "StopTraceW", sh, 0u64, props, 0u64) == 0u64
+            assert etw_event_unregister(mut st, ph) == 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Classic ETW & WMI
+// ---------------------------------------------------------------------------
+
+test "advapi32_a classic etw and wmi" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = mem + 24_576u64
+
+            let ctrl_g = Guid { lo: 0x1010_2020_3030_4040u64, hi: 0x5050_6060_7070_8080u64 }
+            let cls_g = Guid { lo: 0xDEAD_BEEF_CAFE_0001u64, hi: 0x0002_0003_0004_0005u64 }
+            let sess_g = Guid { lo: 0xFEED_FACE_1234_5678u64, hi: 0x8765_4321_0000_0001u64 }
+            assert wr_guid(mem, ctrl_g)
+            // TRACE_GUID_REGISTRATION (16B guid ptr + reg handle out)
+            assert wr_guid(mem + 32u64, cls_g)
+            assert wr_u64(mem + 64u64, mem + 32u64)
+            assert t_call_stk(mut st, "RegisterTraceGuidsW", [MOCK_CB_ETW_CLASSIC, 0u64, mem, 1u64], stk, [
+                mem + 64u64, 0u64, 0u64, mem + 96u64,
+            ]) == 0u64
+            let reg_h = rd_u64(mem + 96u64) ?? 0u64
+            let cls_h = rd_u64(mem + 72u64) ?? 0u64
+            assert reg_h != 0u64 && cls_h != 0u64
+
+            // Start session & enable classic provider via EnableTrace.
+            let props = mem + 256u64
+            init_etw_props(props, 512u32, sess_g)
+            t_put_a(mem + 128u64, "ClassicSess")
+            assert t_call(mut st, "StartTraceA", mem + 104u64, mem + 128u64, props, 0u64) == 0u64
+            let sh = rd_u64(mem + 104u64) ?? 0u64
+            assert t_call_stk(mut st, "EnableTrace", [1u64, 0xFFu64, 5u64, mem], stk, [sh]) == 0u64
+            assert mock_call_count(mh, MOCK_CB_ETW_CLASSIC) == 1u64
+            let lh = std.sync.Shared.with_mutex(mh.inner) { mut d => d.classic_logger_h }
+            assert lh != 0u64
+
+            // TraceEvent + CreateTraceInstanceId + TraceEventInstance + TraceMessageVa
+            let hdr = mem + 1024u64
+            assert wr_u16(hdr, 48u16)
+            assert wr_guid(hdr + 24u64, cls_g)
+            assert wr_u32(hdr + 44u64, WNODE_FLAG_TRACED_GUID)
+            assert t_call(mut st, "TraceEvent", lh, hdr, 0u64, 0u64) == 0u64
+            let inst = mem + 1100u64
+            assert t_call(mut st, "CreateTraceInstanceId", cls_h, inst, 0u64, 0u64) == 0u64
+            let ihdr = mem + 1136u64
+            assert wr_u16(ihdr, 56u16)
+            assert wr_u64(ihdr + 24u64, cls_h)
+            assert wr_u32(ihdr + 44u64, WNODE_FLAG_TRACED_GUID)
+            assert t_call(mut st, "TraceEventInstance", lh, ihdr, inst, 0u64) == 0u64
+            t_put_a(mem + 1200u64, "hi")
+            assert wr_u64(mem + 1232u64, mem + 1200u64)
+            assert wr_u64(mem + 1240u64, 2u64)
+            assert wr_u64(mem + 1248u64, 0u64)
+            assert wr_u64(mem + 1256u64, 0u64)
+            assert t_call_stk(mut st, "TraceMessageVa", [lh, 0x02u64, mem + 32u64, 3u64], stk, [mem + 1232u64]) == 0u64
+
+            // Outside control callback, GetTraceLoggerHandle / Flags / Level return sentinel/0.
+            assert t_call(mut st, "GetTraceLoggerHandle", 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_U64
+            assert t_call(mut st, "GetTraceEnableFlags", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "GetTraceEnableLevel", 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            // WMI APIs
+            assert t_call(mut st, "SetTraceCallback", mem + 32u64, MOCK_CB_WMI, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "RemoveTraceCallback", mem + 32u64, 0u64, 0u64, 0u64) == 0u64
+            assert wr_u32(mem + 1400u64, 16u32)
+            assert t_call(mut st, "WmiEnumerateGuids", mem + 1440u64, mem + 1400u64, 0u64, 0u64) == 0u64
+            assert (rd_u32(mem + 1400u64) ?? 0u32) >= 1u32
+
+            assert t_call(mut st, "WmiOpenBlock", mem + 32u64, 0x1Fu64, mem + 1416u64, 0u64) == 0u64
+            let wb = rd_u64(mem + 1416u64) ?? 0u64
+            assert wb != 0u64
+            assert wr_guid(mem + 2000u64, cls_g)
+            assert t_call(mut st, "WmiQueryGuidInformation", wb, mem + 2000u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "WmiMofEnumerateResourcesA", 0u64, mem + 2048u64, mem + 2056u64, 0u64) == 0u64
+            assert rd_u32(mem + 2048u64) == .Some(0u32)
+            assert t_call(mut st, "WmiFreeBuffer", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_stk(mut st, "WmiNotificationRegistrationW", [mem + 32u64, 1u64, MOCK_CB_WMI, 0u64], stk, [0x02u64]) == ERR_INVALID_FLAGS.to_u64()
+            assert t_call_stk(mut st, "WmiNotificationRegistrationW", [mem + 32u64, 1u64, MOCK_CB_WMI, 0u64], stk, [4u64]) == 0u64
+            assert t_call_stk(mut st, "WmiNotificationRegistrationW", [mem + 32u64, 0u64, MOCK_CB_WMI, 0u64], stk, [4u64]) == 0u64
+
+            t_put_a(mem + 2100u64, "PCI\\VEN_1234")
+            assert t_call(mut st, "WmiDevInstToInstanceNameA", mem + 2140u64, 64u64, mem + 2100u64, 2u64) == 15u64
+            assert t_get_a(mem + 2140u64) == "PCI\\VEN_1234_2"
+            assert t_call(mut st, "WmiFileHandleToInstanceNameA", wb, MOCK_KERNEL_FILE, mem + 2200u64, mem + 2208u64) == ERR_WMI_INSTANCE_NOT_FOUND.to_u64()
+            assert wr_u32(mem + 2220u64, 64u32)
+            assert t_call(mut st, "WmiQueryAllDataA", wb, mem + 2220u64, mem + 2240u64, 0u64) == ERR_WMI_INSTANCE_NOT_FOUND.to_u64()
+            assert t_call(mut st, "WmiCloseBlock", wb, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "StopTraceA", sh, 0u64, props, 0u64) == 0u64
+            assert t_call(mut st, "UnregisterTraceGuids", reg_h, 0u64, 0u64, 0u64) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Perflib V2 (all 13 Perf* exports)
+// ---------------------------------------------------------------------------
+
+test "advapi32_a perflib v2 provider and query" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+
+            let prov_g = Guid { lo: 0x1111_2222_3333_4444u64, hi: 0x5555_6666_7777_8888u64 }
+            let set_g = Guid { lo: 0x9999_AAAA_BBBB_CCCCu64, hi: 0xDDDD_EEEE_FFFF_0001u64 }
+            assert wr_guid(mem, prov_g)
+            assert wr_guid(mem + 16u64, set_g)
+
+            // PerfStartProviderEx
+            let ctx = mem + 64u64
+            assert wr_u32(ctx, 40u32)
+            assert wr_u64(ctx + 8u64, MOCK_CB_PERF)
+            assert t_call(mut st, "PerfStartProviderEx", mem, ctx, mem + 128u64, 0u64) == 0u64
+            let ph = rd_u64(mem + 128u64) ?? 0u64
+            assert ph != 0u64 && (rd_guid(ph) ?? guid_zero()) == prov_g
+
+            // PerfSetCounterSetInfo: 3 counters (u32=1, u64=2, ref u32=3, plus nodata=4) -> 40 + 4*32 = 168B
+            let tmpl = mem + 256u64
+            assert wr_guid(tmpl, set_g)
+            assert wr_guid(tmpl + 16u64, prov_g)
+            assert wr_u32(tmpl + 32u64, 4u32)
+            assert wr_u32(tmpl + 36u64, PERF_COUNTERSET_MULTI_INSTANCES)
+            // id 1: 32-bit raw (size mask 0)
+            assert wr_u32(tmpl + 40u64, 1u32)
+            assert wr_u32(tmpl + 44u64, 0x0001_0000u32)
+            // id 2: 64-bit raw (PERF_SIZE_LARGE)
+            assert wr_u32(tmpl + 72u64, 2u32)
+            assert wr_u32(tmpl + 76u64, PERF_SIZE_LARGE)
+            // id 3: 32-bit by-reference
+            assert wr_u32(tmpl + 104u64, 3u32)
+            assert wr_u32(tmpl + 108u64, 0x0001_0000u32)
+            assert wr_u64(tmpl + 112u64, PERF_ATTRIB_BY_REFERENCE)
+            // id 4: NODATA
+            assert wr_u32(tmpl + 136u64, 4u32)
+            assert wr_u32(tmpl + 140u64, PERF_COUNTER_NODATA)
+            assert t_call(mut st, "PerfSetCounterSetInfo", ph, tmpl, 168u64, 0u64) == 0u64
+
+            // PerfCreateInstance + set ULong, ULongLong, CounterRef
+            t_put_w(mem + 512u64, "inst0")
+            let inst = t_call(mut st, "PerfCreateInstance", ph, mem + 16u64, mem + 512u64, 10u64)
+            assert inst != 0u64
+            assert t_call(mut st, "PerfSetULongCounterValue", ph, inst, 1u64, 123u64) == 0u64
+            assert t_call(mut st, "PerfSetULongLongCounterValue", ph, inst, 2u64, 0x0000_0001_0000_0002u64) == 0u64
+            let ref_cell = mem + 560u64
+            assert wr_u32(ref_cell, 777u32)
+            assert t_call(mut st, "PerfSetCounterRefValue", ph, inst, 3u64, ref_cell) == 0u64
+
+            // PerfOpenQueryHandle + PerfAddCounters + PerfQueryCounterData (probe + read)
+            assert t_call(mut st, "PerfOpenQueryHandle", 0u64, mem + 600u64, 0u64, 0u64) == 0u64
+            let qh = rd_u64(mem + 600u64) ?? 0u64
+            assert qh != 0u64
+            // PERF_COUNTER_IDENTIFIER (Status@16, Size@20, CounterId@24, InstanceId@28, Index@32, Reserved@36, name@40)
+            let cid = mem + 700u64
+            assert wr_guid(cid, set_g)
+            assert wr_u32(cid + 20u64, 56u32)
+            assert wr_u32(cid + 24u64, 1u32)
+            assert wr_u32(cid + 28u64, 10u32)
+            t_put_w(cid + 40u64, "inst0")
+            assert t_call(mut st, "PerfAddCounters", qh, cid, 56u64, 0u64) == 0u64
+            assert rd_u32(cid + 16u64) == .Some(0u32) // Status = ERROR_SUCCESS
+
+            // Size probe -> ERR_NOT_ENOUGH_MEMORY with required size in `mem + 800`.
+            assert t_call(mut st, "PerfQueryCounterData", qh, mem + 1024u64, 16u64, mem + 800u64) == ERR_NOT_ENOUGH_MEMORY.to_u64()
+            let need = rd_u32(mem + 800u64) ?? 0u32
+            assert need >= 48u32
+            assert t_call(mut st, "PerfQueryCounterData", qh, mem + 1024u64, need.to_u64(), mem + 800u64) == 0u64
+            assert rd_u32(mem + 1024u64 + 4u64) == .Some(1u32) // dwNumCounters
+            assert mock_call_count(mh, MOCK_CB_PERF) >= 3u64 // ADD + COLLECT_START + COLLECT_END
+
+            // Delete instance, close query, stop provider, plus PerfStartProvider sanity.
+            assert t_call(mut st, "PerfDeleteInstance", ph, inst, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "PerfCloseQueryHandle", qh, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "PerfStopProvider", ph, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "PerfStartProvider", mem, 0u64, mem + 128u64, 0u64) == 0u64
+            let ph2 = rd_u64(mem + 128u64) ?? 0u64
+            assert ph2 != 0u64
+            assert t_call(mut st, "PerfStopProvider", ph2, 0u64, 0u64, 0u64) == 0u64
+        }
+    }
+}

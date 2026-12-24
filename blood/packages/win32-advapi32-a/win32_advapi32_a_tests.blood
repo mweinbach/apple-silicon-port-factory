@@ -1,0 +1,1303 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_advapi32_a`: contract, fail-closed host, registry,
+// hardware profile, SCM/services, and misc/token/security descriptor APIs.
+namespace win32_advapi32_a
+
+// ---------------------------------------------------------------------------
+// Shared test helpers & deterministic in-memory `MockHost`
+// ---------------------------------------------------------------------------
+
+priv const MOCK_CB_SVC: u64 = 0x2000_1000u64
+priv const MOCK_CB_APC: u64 = 0x2000_2000u64
+priv const MOCK_CB_ETW: u64 = 0x2000_3000u64
+priv const MOCK_CB_ETW_PROV: u64 = 0x2000_4000u64
+priv const MOCK_CB_ETW_CLASSIC: u64 = 0x2000_5000u64
+priv const MOCK_CB_WCT: u64 = 0x2000_6000u64
+priv const MOCK_CB_WMI: u64 = 0x2000_7000u64
+priv const MOCK_CB_PERF: u64 = 0x2000_8000u64
+priv const MOCK_EVENT_1: u64 = 0x3000_0001u64
+priv const MOCK_EVENT_CANCEL: u64 = 0x3000_0002u64
+priv const MOCK_KERNEL_FILE: u64 = 0x3000_0010u64
+
+priv fn t_page_align(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let need = if len == 0u64 { eff } else { len }
+    align_up64(need, eff) ?? eff
+}
+
+priv fn t_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = t_page_align(len)
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, sz)
+    base
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, t_page_align(len))
+}
+
+priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = encode_str_z(s, false)
+    assert wr_bytes(va, enc.view_of())
+}
+
+priv fn t_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = encode_str_z(s, true)
+    assert wr_bytes(va, enc.view_of())
+}
+
+priv fn t_put_multi_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..items.len() {
+        let enc = encode_str_z(items[i], true)
+        push_bytes(mut out, enc.view_of())
+    }
+    push_u16_le(mut out, 0u16)
+    assert wr_bytes(va, out.view_of())
+}
+
+priv fn t_get_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_opt_str(va, false, 4096u64) ?? ""
+}
+
+priv fn t_get_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_opt_str(va, true, 4096u64) ?? ""
+}
+
+priv fn t_call(
+    mut st: Advapi32AState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    let a = Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    let .Some(res) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a) else {
+        assert false
+        return 0u64
+    }
+    res
+}
+
+priv fn t_call_stk(
+    mut st: Advapi32AState,
+    name: str,
+    regs: [u64; 4],
+    rsp: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    for i in 0u64..extra.len() {
+        assert wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
+    }
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    let a = Win64Args.from_host_call(regs[0], regs[1], regs[2], regs[3], rsp)
+    let .Some(res) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a) else {
+        assert false
+        return 0u64
+    }
+    res
+}
+
+priv struct MockRegKey {
+    pub orig_name: str
+    pub class_name: str
+    pub values: Map<str, HostRegNamedValue>
+}
+
+priv struct MockRegOpen {
+    pub path_key: str
+    pub sam: u32
+}
+
+priv struct MockHostData {
+    pub reg_keys: Map<str, MockRegKey>
+    pub reg_handles: Map<u64, MockRegOpen>
+    pub next_reg_h: u64
+    pub overrides_noted: Vec<u64>
+    pub vfs: Map<str, Vec<u8>>
+    pub heap_base: u64
+    pub heap_cursor: u64
+    pub heap_end: u64
+    pub local_allocs: u64
+    pub local_frees: u64
+    pub calls: Vec<(u64, u64, u64)>
+    pub apcs: Vec<(u32, u64, u64)>
+    pub threads_spawned: Vec<u64>
+    pub threads_joined: Vec<u64>
+    pub events_set: Vec<u64>
+    pub signaled_events: Set<u64>
+    pub allow_call: bool
+    pub allow_spawn: bool
+    pub has_priv: bool
+    pub crypt_xor: u8
+    pub computer: str
+    pub user: str
+    pub profile: str
+    pub msi_path: str
+    pub mui_text: Option<str>
+    pub restricted_sids: Vec<Vec<u8>>
+    pub reverted: u64
+    pub now_ft: u64
+    pub classic_logger_h: u64
+}
+
+priv fn mock_root_path(h: u64) -> Option<str> {
+    let lo = h & 0xFFFF_FFFFu64
+    if h != lo && h != (0xFFFF_FFFF_0000_0000u64 | lo) { return .None }
+    match lo {
+        0x8000_0000u64 => .Some("hkcr")
+        0x8000_0001u64 => .Some("hkcu")
+        0x8000_0002u64 => .Some("hklm")
+        0x8000_0003u64 => .Some("hku")
+        0x8000_0004u64 => .Some("hkpd")
+        0x8000_0005u64 => .Some("hkcc")
+        _ => .None
+    }
+}
+
+priv fn mock_trim_slashes(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && b[lo] == 92u8 { lo += 1u64 }
+    while hi > lo && b[hi - 1u64] == 92u8 { hi -= 1u64 }
+    if lo == hi { return "" }
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(b[i]) }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn mock_join_path(base: str, sub: str) -> str {
+    let cleaned = mock_trim_slashes(sub)
+    if cleaned.is_empty() { return base.clone() }
+    let low = ascii_lower(cleaned)
+    "$base\\$low"
+}
+
+priv fn mock_resolve_hkey(d: MockHostData, h: u64) -> Option<(str, u32)> {
+    if mock_root_path(h) is .Some(rp) { return .Some((move rp, 0x000F_003Fu32)) }
+    match d.reg_handles.get_view(h) {
+        .Some(o) => .Some((o.path_key.clone(), o.sam))
+        .None => .None
+    }
+}
+
+priv fn mock_ensure_key(mut d: MockHostData, full_orig: str, class_name: str) -> bool {
+    let parts = full_orig.split("\\")
+    let cur = ""
+    let created = false
+    for i in 0u64..parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() { continue }
+        let low = ascii_lower(seg)
+        cur = if cur.is_empty() { move low } else { "$cur\\$low" }
+        if !d.reg_keys.contains(cur) {
+            let cls = if i + 1u64 == parts.len() { class_name.clone() } else { "" }
+            d.reg_keys.insert(cur.clone(), MockRegKey {
+                orig_name: move seg
+                class_name: move cls
+                values: Map.new()
+            })
+            created = true
+        }
+    }
+    created
+}
+
+priv fn mock_data_new(heap_base: u64, heap_len: u64) -> MockHostData {
+    let keys: Map<str, MockRegKey> = Map.new()
+    let roots: [str; 6] = ["hkcr", "hkcu", "hklm", "hku", "hkpd", "hkcc"]
+    for i in 0u64..6u64 {
+        let r = roots[i]
+        keys.insert(r.clone(), MockRegKey { orig_name: r.clone(), class_name: "", values: Map.new() })
+    }
+    MockHostData {
+        reg_keys: move keys
+        reg_handles: Map.new()
+        next_reg_h: 0x5200_0001u64
+        overrides_noted: Vec.new()
+        vfs: Map.new()
+        heap_base
+        heap_cursor: heap_base
+        heap_end: heap_base + heap_len
+        local_allocs: 0u64
+        local_frees: 0u64
+        calls: Vec.new()
+        apcs: Vec.new()
+        threads_spawned: Vec.new()
+        threads_joined: Vec.new()
+        events_set: Vec.new()
+        signaled_events: Set.new()
+        allow_call: true
+        allow_spawn: false
+        has_priv: true
+        crypt_xor: 0x5Au8
+        computer: "TESTBOX"
+        user: "Alice"
+        profile: "C:\\Users\\Alice"
+        msi_path: "C:\\App\\tool.exe"
+        mui_text: .None
+        restricted_sids: Vec.new()
+        reverted: 0u64
+        now_ft: 133_000_000_000_000_000u64
+        classic_logger_h: 0u64
+    }
+}
+
+priv linear struct MockHostHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<MockHostData>>
+}
+
+priv fn mock_host_new(heap_base: u64, heap_len: u64) -> MockHostHandle {
+    MockHostHandle { inner: std.sync.Shared.new_mutex(mock_data_new(heap_base, heap_len)) }
+}
+
+priv fn mock_host_share(h: MockHostHandle) -> MockHostHandle {
+    MockHostHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn mock_host_destroy(move h: MockHostHandle) {
+    let MockHostHandle { inner } = h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn drop_mock_host(move h: MockHostHandle) {
+    mock_host_destroy(move h)
+}
+
+priv fn mock_is_valid_cb(addr: u64) -> bool {
+    addr == MOCK_CB_SVC || addr == MOCK_CB_APC || addr == MOCK_CB_ETW
+        || addr == MOCK_CB_ETW_PROV || addr == MOCK_CB_ETW_CLASSIC
+        || addr == MOCK_CB_WCT || addr == MOCK_CB_WMI || addr == MOCK_CB_PERF
+}
+
+priv fn mock_clone_value(v: HostRegNamedValue) -> HostRegNamedValue {
+    HostRegNamedValue { name: v.name.clone(), ty: v.ty, data: vec_clone_u8(v.data.view_of()) }
+}
+
+priv fn mock_child_keys(d: MockHostData, parent: str) -> Vec<(str, str)> {
+    let prefix = "$parent\\"
+    let plen = prefix.len()
+    let out: Vec<(str, str)> = Vec.new()
+    let ks = d.reg_keys.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if k.starts_with(prefix) && k.len() > plen {
+            let tail = k[plen..k.len()].clone()
+            if !contains_ascii_byte(tail, 92u8) {
+                if d.reg_keys.get_view(k) is .Some(rec) {
+                    out.push((rec.orig_name.clone(), rec.class_name.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mock_seed_reg_sz(h: MockHostHandle, path: str, name: str, val: str) {
+    let bytes = encode_str_z(val, true)
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        let _ = mock_ensure_key(mut d, path, "")
+        let pkey = ascii_lower(path)
+        if d.reg_keys.remove(pkey) is .Some(rec) {
+            rec.values.insert(ascii_lower(name), HostRegNamedValue {
+                name: name.clone()
+                ty: REG_SZ
+                data: vec_clone_u8(bytes.view_of())
+            })
+            d.reg_keys.insert(move pkey, move rec)
+        }
+    }
+}
+
+priv fn mock_seed_reg_dword(h: MockHostHandle, path: str, name: str, val: u32) {
+    let bytes: Vec<u8> = Vec.new()
+    push_u32_le(mut bytes, val)
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        let _ = mock_ensure_key(mut d, path, "")
+        let pkey = ascii_lower(path)
+        if d.reg_keys.remove(pkey) is .Some(rec) {
+            rec.values.insert(ascii_lower(name), HostRegNamedValue {
+                name: name.clone()
+                ty: REG_DWORD
+                data: vec_clone_u8(bytes.view_of())
+            })
+            d.reg_keys.insert(move pkey, move rec)
+        }
+    }
+}
+
+priv fn mock_vfs_put(h: MockHostHandle, path: str, data: [u8]) {
+    let key = ascii_lower(path)
+    let copy = vec_clone_u8(data)
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        d.vfs.insert(key.clone(), vec_clone_u8(copy.view_of()))
+    }
+}
+
+priv fn mock_call_count(h: MockHostHandle, target: u64) -> u64 {
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        let n = 0u64
+        for i in 0u64..d.calls.len() {
+            if d.calls[i].0 == target { n += 1u64 }
+        }
+        n
+    }
+}
+
+priv layer MockHost(move h: MockHostHandle): Advapi32AHost needs { port_guest_mem.GuestMemSys } {
+    defer drop_mock_host(move h)
+
+    fn reg_open_key(hkey: u64, sub: str, _opts: u32, sam: u32) -> u64 fails { HostError } {
+        let res: Result<u64, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let target = mock_join_path(base, sub)
+            if !d.reg_keys.contains(target) { return Result.Err(HostError.Win32 { code: ERR_FILE_NOT_FOUND }) }
+            let nh = d.next_reg_h
+            d.next_reg_h += 1u64
+            d.reg_handles.insert(nh, MockRegOpen { path_key: move target, sam })
+            Result.Ok(nh)
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_create_key(hkey: u64, sub: str, class_name: str, _opts: u32, sam: u32, _iv: bool) -> (u64, u32) fails { HostError } {
+        let res: Result<(u64, u32), HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let cleaned = mock_trim_slashes(sub)
+            let orig = if cleaned.is_empty() { base.clone() } else { "$base\\$cleaned" }
+            let created = mock_ensure_key(mut d, orig, class_name)
+            let target = mock_join_path(base, sub)
+            let nh = d.next_reg_h
+            d.next_reg_h += 1u64
+            d.reg_handles.insert(nh, MockRegOpen { path_key: move target, sam })
+            Result.Ok((nh, if created { 1u32 } else { 2u32 }))
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_close_key(hkey: u64) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if mock_root_path(hkey).is_some() { return ERR_SUCCESS }
+            if d.reg_handles.remove(hkey).is_some() { ERR_SUCCESS } else { ERR_INVALID_HANDLE }
+        }
+    }
+
+    fn reg_duplicate_for_override(hkey: u64) -> u64 fails { HostError } {
+        let res: Result<u64, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, sam)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let nh = d.next_reg_h
+            d.next_reg_h += 1u64
+            d.reg_handles.insert(nh, MockRegOpen { path_key: move base, sam })
+            Result.Ok(nh)
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_validate_key(hkey: u64, _req: u32) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if mock_resolve_hkey(d, hkey).is_some() { ERR_SUCCESS } else { ERR_INVALID_HANDLE }
+        }
+    }
+
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue fails { HostError } {
+        let res: Result<HostRegValue, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let .Some(rec) = d.reg_keys.get_view(base) else { return Result.Err(HostError.Win32 { code: ERR_KEY_DELETED }) }
+            match rec.values.get_view(ascii_lower(name)) {
+                .Some(v) => Result.Ok(HostRegValue { ty: v.ty, data: vec_clone_u8(v.data.view_of()) })
+                .None => Result.Err(HostError.Win32 { code: ERR_FILE_NOT_FOUND })
+            }
+        }
+        match res {
+            .Ok(v) => move v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_set_value(hkey: u64, name: str, ty: u32, data: [u8]) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return ERR_INVALID_HANDLE }
+            let .Some(rec) = d.reg_keys.remove(base) else { return ERR_KEY_DELETED }
+            rec.values.insert(ascii_lower(name), HostRegNamedValue {
+                name: name.clone()
+                ty
+                data: vec_clone_u8(data)
+            })
+            d.reg_keys.insert(move base, move rec)
+            ERR_SUCCESS
+        }
+    }
+
+    fn reg_delete_value(hkey: u64, name: str) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return ERR_INVALID_HANDLE }
+            let .Some(rec) = d.reg_keys.remove(base) else { return ERR_KEY_DELETED }
+            let rc = if rec.values.remove(ascii_lower(name)).is_some() { ERR_SUCCESS } else { ERR_FILE_NOT_FOUND }
+            d.reg_keys.insert(move base, move rec)
+            rc
+        }
+    }
+
+    fn reg_delete_key(hkey: u64, sub: str, _sam: u32) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return ERR_INVALID_HANDLE }
+            let target = mock_join_path(base, sub)
+            if !d.reg_keys.contains(target) { return ERR_FILE_NOT_FOUND }
+            if !mock_child_keys(d, target).is_empty() { return ERR_ACCESS_DENIED }
+            let _ = d.reg_keys.remove(target)
+            ERR_SUCCESS
+        }
+    }
+
+    fn reg_enum_key(hkey: u64, index: u32) -> HostRegSubkey fails { HostError } {
+        let res: Result<HostRegSubkey, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let children = mock_child_keys(d, base)
+            let idx = index.to_u64()
+            if idx >= children.len() { return Result.Err(HostError.Win32 { code: ERR_NO_MORE_ITEMS }) }
+            Result.Ok(HostRegSubkey {
+                name: children[idx].0.clone()
+                class_name: children[idx].1.clone()
+                last_write_filetime: d.now_ft
+            })
+        }
+        match res {
+            .Ok(v) => move v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_enum_value(hkey: u64, index: u32) -> HostRegNamedValue fails { HostError } {
+        let res: Result<HostRegNamedValue, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let .Some(rec) = d.reg_keys.get_view(base) else { return Result.Err(HostError.Win32 { code: ERR_KEY_DELETED }) }
+            let ks = rec.values.keys_view()
+            let idx = index.to_u64()
+            if idx >= ks.len() { return Result.Err(HostError.Win32 { code: ERR_NO_MORE_ITEMS }) }
+            match rec.values.get_view(ks[idx]) {
+                .Some(v) => Result.Ok(mock_clone_value(v))
+                .None => Result.Err(HostError.Win32 { code: ERR_NO_MORE_ITEMS })
+            }
+        }
+        match res {
+            .Ok(v) => move v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_query_info(hkey: u64) -> HostRegKeyInfo fails { HostError } {
+        let res: Result<HostRegKeyInfo, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return Result.Err(HostError.Win32 { code: ERR_INVALID_HANDLE }) }
+            let .Some(rec) = d.reg_keys.get_view(base) else { return Result.Err(HostError.Win32 { code: ERR_KEY_DELETED }) }
+            let children = mock_child_keys(d, base)
+            let max_sk = 0u32
+            let max_cls = 0u32
+            for i in 0u64..children.len() {
+                let nl = children[i].0.len().to_u32()
+                let cl = children[i].1.len().to_u32()
+                if nl > max_sk { max_sk = nl }
+                if cl > max_cls { max_cls = cl }
+            }
+            let vks = rec.values.keys_view()
+            let max_vn = 0u32
+            let max_vd = 0u32
+            for i in 0u64..vks.len() {
+                if rec.values.get_view(vks[i]) is .Some(v) {
+                    let nl = v.name.len().to_u32()
+                    let dl = v.data.len().to_u32()
+                    if nl > max_vn { max_vn = nl }
+                    if dl > max_vd { max_vd = dl }
+                }
+            }
+            Result.Ok(HostRegKeyInfo {
+                class_name: rec.class_name.clone()
+                subkeys: children.len().to_u32()
+                max_subkey_len: max_sk
+                max_class_len: max_cls
+                values: vks.len().to_u32()
+                max_value_name_len: max_vn
+                max_value_data_len: max_vd
+                last_write_filetime: d.now_ft
+            })
+        }
+        match res {
+            .Ok(v) => move v
+            .Err(e) => fail e
+        }
+    }
+
+    fn reg_rename_key(hkey: u64, sub: Option<str>, new_name: str) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let .Some((base, _)) = mock_resolve_hkey(d, hkey) else { return ERR_INVALID_HANDLE }
+            let old_path = match sub {
+                .Some(s) => mock_join_path(base, s)
+                .None => base
+            }
+            let .Some(slash) = rfind_ascii_byte(old_path, 92u8) else { return ERR_INVALID_PARAMETER }
+            let parent = old_path[0u64..slash].clone()
+            let new_low = ascii_lower(new_name)
+            let new_path = "$parent\\$new_low"
+            if !d.reg_keys.contains(old_path) { return ERR_FILE_NOT_FOUND }
+            if d.reg_keys.contains(new_path) { return ERR_ALREADY_EXISTS }
+            let .Some(rec) = d.reg_keys.remove(old_path) else { return ERR_FILE_NOT_FOUND }
+            rec.orig_name = new_name.clone()
+            d.reg_keys.insert(move new_path, move rec)
+            ERR_SUCCESS
+        }
+    }
+
+    fn reg_note_override(root: u64) {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.overrides_noted.push(root) }
+    }
+
+    fn has_privilege(_luid: u32) -> bool fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.has_priv }
+    }
+    fn token_check_query(token: u64) -> u32 fails { HostError } {
+        if token != 0u64 { ERR_SUCCESS } else { ERR_INVALID_HANDLE }
+    }
+    fn token_open_thread(th: u64, _a: u32, _s: bool) -> u64 fails { HostError } {
+        if th == 0u64 { fail .Win32 { code: ERR_INVALID_HANDLE } }
+        0x7000_0001u64
+    }
+    fn token_duplicate_ex(ex: u64, _a: u32, _il: u32, _tt: u32) -> u64 fails { HostError } {
+        if ex == 0u64 { fail .Win32 { code: ERR_INVALID_HANDLE } }
+        0x7000_0002u64
+    }
+    fn token_impersonate_logged_on(t: u64) -> u32 fails { HostError } {
+        if t == 0u64 { ERR_INVALID_HANDLE } else { ERR_SUCCESS }
+    }
+    fn token_impersonate_named_pipe(p: u64) -> u32 fails { HostError } {
+        if p == 0u64 { ERR_INVALID_HANDLE } else { ERR_SUCCESS }
+    }
+    fn token_revert_to_self() -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.reverted += 1u64 }
+        ERR_SUCCESS
+    }
+    fn token_restricted_sids(token: u64) -> Vec<Vec<u8>> fails { HostError } {
+        if token == 0u64 { fail .Win32 { code: ERR_INVALID_HANDLE } }
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let out: Vec<Vec<u8>> = Vec.new()
+            for i in 0u64..d.restricted_sids.len() {
+                out.push(vec_clone_u8(d.restricted_sids[i].view_of()))
+            }
+            move out
+        }
+    }
+    fn lookup_account_sid(_n: str) -> Option<Vec<u8>> { .None }
+    fn current_user_sid() -> Option<Vec<u8>> { .Some([1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 21u8, 0u8, 0u8, 0u8]) }
+
+    fn is_accessible(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_valid_callback(addr: u64) -> bool { mock_is_valid_cb(addr) }
+    fn call_guest(addr: u64, a0: u64, a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> {
+        let classic_h = if addr == MOCK_CB_ETW_CLASSIC && a3 != 0u64 { rd_u64(a3 + 8u64) ?? 0u64 } else { 0u64 }
+        let allow = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if !d.allow_call { return false }
+            d.calls.push((addr, a0, a1))
+            if classic_h != 0u64 { d.classic_logger_h = classic_h }
+            true
+        }
+        if allow { .Some(0u64) } else { .None }
+    }
+    fn queue_apc(tid: u32, cb: u64, arg: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.apcs.push((tid, cb, arg)) }
+        true
+    }
+    fn spawn_guest_thread(entry: u64, _args: [u64]) -> u64 fails { HostError } {
+        let ok = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if !d.allow_spawn { return false }
+            d.threads_spawned.push(entry)
+            true
+        }
+        if !ok { fail .Unavailable }
+        entry ^ 0x1111u64
+    }
+    fn join_guest_thread(th: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.threads_joined.push(th) }
+        true
+    }
+    fn local_alloc(size: u64, zero: bool) -> u64 fails { HostError } {
+        let need = if size == 0u64 { 16u64 } else { align_up64(size, 16u64) ?? size }
+        let ptr = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.heap_cursor + need > d.heap_end { return 0u64 }
+            let p = d.heap_cursor
+            d.heap_cursor += need
+            d.local_allocs += 1u64
+            p
+        }
+        if ptr == 0u64 { fail .Win32 { code: ERR_OUTOFMEMORY } }
+        if zero { let _ = zero_guest(ptr, need) }
+        ptr
+    }
+    fn local_free(_p: u64) {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.local_frees += 1u64 }
+    }
+    fn is_event_handle(eh: u64) -> bool { eh == MOCK_EVENT_1 || eh == MOCK_EVENT_CANCEL }
+    fn is_kernel_handle(kh: u64) -> bool { kh == MOCK_KERNEL_FILE }
+    fn set_event(eh: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.events_set.push(eh)
+            let _ = d.signaled_events.insert(eh)
+        }
+        true
+    }
+    fn wait_event(eh: u64, _ms: u32) -> u32 fails { HostError } {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.signaled_events.contains(eh) { WAIT_OBJECT_0 } else { WAIT_TIMEOUT }
+        }
+    }
+    fn sleep_ms(_ms: u32) {}
+    fn wait_etw_event(_ch: u64) -> EtwWaitOutcome { .Stop }
+
+    fn process_id() -> u32 { 4242u32 }
+    fn current_thread_id() -> u32 { 77u32 }
+    fn lookup_thread(tid: u32) -> ThreadLookup {
+        match tid {
+            77u32 => .Running
+            78u32 => .Suspended
+            _ => .Missing
+        }
+    }
+    fn computer_name() -> Option<str> { std.sync.Shared.with_mutex(h.inner) { mut d => Option.Some(d.computer.clone()) } }
+    fn user_name() -> Option<str> { std.sync.Shared.with_mutex(h.inner) { mut d => Option.Some(d.user.clone()) } }
+    fn user_profile_dir() -> Option<str> { std.sync.Shared.with_mutex(h.inner) { mut d => Option.Some(d.profile.clone()) } }
+    fn expand_env(text: str) -> str { text.replace("%SYS%", "C:\\Win") }
+    fn now_filetime() -> Option<u64> { std.sync.Shared.with_mutex(h.inner) { mut d => Option.Some(d.now_ft) } }
+    fn interrupt_time_100ns() -> u64 { 5_000_000u64 }
+    fn qpc_frequency() -> u64 { QPC_FREQUENCY_DEFAULT }
+    fn os_version() -> u32 { 0x4A61_000Au32 }
+    fn active_processor_count() -> u32 { 4u32 }
+    fn current_processor_number() -> u32 { 1u32 }
+    fn tz_info_bytes() -> Option<Vec<u8>> { .None }
+    fn ui_languages() -> Vec<u16> { [0x0409u16] }
+    fn should_forward_low_resources(_s: str) -> bool { false }
+
+    fn vfs_read_file_bounded(guest_path: str, max_bytes: u64) -> Vec<u8> fails { HostError } {
+        let key = ascii_lower(guest_path)
+        let res: Result<Vec<u8>, HostError> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            match d.vfs.get_view(key) {
+                .Some(b) => {
+                    if b.len() > max_bytes { Result.Err(HostError.Win32 { code: ERR_FILE_TOO_LARGE_FOR_LOG }) }
+                    else { Result.Ok(vec_clone_u8(b.view_of())) }
+                }
+                .None => Result.Err(HostError.Win32 { code: ERR_FILE_NOT_FOUND })
+            }
+        }
+        match res {
+            .Ok(v) => move v
+            .Err(e) => fail e
+        }
+    }
+    fn vfs_write_file_create_new(guest_path: str, data: [u8]) -> u32 fails { HostError } {
+        let key = ascii_lower(guest_path)
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.vfs.contains(key) { return ERR_ALREADY_EXISTS }
+            d.vfs.insert(key.clone(), vec_clone_u8(data))
+            ERR_SUCCESS
+        }
+    }
+    fn vfs_is_regular_file(guest_path: str) -> bool fails { HostError } {
+        let key = ascii_lower(guest_path)
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.vfs.contains(key) }
+    }
+    fn load_mui_builtin(_p: str, _id: u16) -> Option<Result<Vec<u8>, u32>> {
+        let out: Option<Result<Vec<u8>, u32>> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            match d.mui_text {
+                .Some(s) => Option.Some(Result.Ok(encode_str_z(s, true)))
+                .None => Option.None
+            }
+        }
+        move out
+    }
+    fn msi_provide_component_from_descriptor_w(_d: u64, out_va: u64, len_va: u64) -> u32 fails { HostError } {
+        let txt = std.sync.Shared.with_mutex(h.inner) { mut d => d.msi_path.clone() }
+        let enc = encode_str_z(txt, true)
+        let cap = rd_u32(len_va) ?? 0u32
+        let need_chars = txt.len().to_u32() + 1u32
+        let _ = wr_u32(len_va, need_chars)
+        if cap < need_chars { return ERR_MORE_DATA }
+        let _ = wr_bytes(out_va, enc.view_of())
+        ERR_SUCCESS
+    }
+    fn rtl_crypt_memory(_enc: bool, ptr: u64, len: u32) -> u32 fails { HostError } {
+        let mask = std.sync.Shared.with_mutex(h.inner) { mut d => d.crypt_xor }
+        for i in 0u64..len.to_u64() {
+            let b = rd_u8(ptr + i) ?? 0u8
+            let _ = wr_u8(ptr + i, b ^ mask)
+        }
+        NT_STATUS_SUCCESS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, dispatch table, forwarders, tags, and idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "advapi32_a contract dispatch table and forwards" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_0600_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 203u64
+    assert FORWARD_COUNT == 46u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (203u64 * 16u64)
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else { assert false; return }
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id((i - 1u64).to_u32()) else { assert false; return }
+            assert prev < nm
+        }
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        let tok = DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_token(i.to_u32()) == .Some(tok)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 4u64)
+    }
+    assert export_name_by_id(203u32).is_none()
+    assert export_id_by_name("NonExistentExport").is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 249u64
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("RegOverridePredefKey"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("StartTraceA"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("OpenEventLogA"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("SystemFunction017"))
+    assert !reg.contains_direct(ADVAPI32_DLL, .Name("RegOpenKeyExW"))
+    assert !reg.contains_direct(ADVAPI32_DLL, .Name("SystemFunction036"))
+    assert !reg.contains_direct(ADVAPI32_DLL, .Name("EventRegister"))
+
+    // Register synthetic target functions and verify key forwards resolve.
+    reg.register_export("cryptsp.dll", .Name("SystemFunction013"), .FnPtr(0xBEEF_0013u64))
+    reg.register_export("sechost.dll", .Name("LsaICLookupNames"), .FnPtr(0xBEEF_00A1u64))
+    reg.register_export("ntdll.dll", .Name("MD5Init"), .FnPtr(0xBEEF_00D5u64))
+    reg.register_export("cryptbase.dll", .Name("SystemFunction001"), .FnPtr(0xBEEF_0001u64))
+    let r17 = try reg.resolve_name(ADVAPI32_DLL, "SystemFunction017")
+    assert r17 == .Ok(.FnPtr(0xBEEF_0013u64))
+    let r19 = try reg.resolve_name(ADVAPI32_DLL, "SystemFunction019")
+    assert r19 == .Ok(.FnPtr(0xBEEF_0013u64))
+    let rlsa = try reg.resolve_name(ADVAPI32_DLL, "LsaICLookupNames")
+    assert rlsa == .Ok(.FnPtr(0xBEEF_00A1u64))
+    let rmd5 = try reg.resolve_name(ADVAPI32_DLL, "MD5Init")
+    assert rmd5 == .Ok(.FnPtr(0xBEEF_00D5u64))
+    let r01 = try reg.resolve_name(ADVAPI32_DLL, "SystemFunction001")
+    assert r01 == .Ok(.FnPtr(0xBEEF_0001u64))
+
+    // Error paths on `register_exports_at`.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Exclusive 0xA6 handle tag check & empty data_exports.
+    let st = new()
+    assert data_exports(st).is_empty()
+    assert is_owned_handle(SCM_HANDLE_TAG | 1u64)
+    assert is_owned_handle(PERF_HANDLE_TAG | 9u64)
+    assert !is_owned_handle(0xA700_0000_0000_0001u64)
+    assert !is_owned_handle(HKEY_LOCAL_MACHINE)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed `.Unavailable` host + idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "advapi32_a fail closed default host and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let st = Advapi32AState.new()
+        assert st.mapped_bytes() == 0u64
+
+        t_put_a(mem, "Software\\Test")
+        t_put_w(mem + 128u64, "C:\\backup.evt")
+        assert wr_u32(mem + 512u64, 64u32)
+        // Registry, token, MSI, crypt, identity all fail closed under Unavailable.
+        assert dispatch_by_name(mut st, "RegOpenKeyA", Win64Args.from_host_call(HKEY_CURRENT_USER, mem, mem + 256u64, 0u64, 0u64)) != .Some(0u64)
+        assert dispatch_by_name(mut st, "OpenThreadToken", Win64Args.from_host_call(1u64, 8u64, 0u64, mem + 256u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "CommandLineFromMsiDescriptor", Win64Args.from_host_call(mem + 128u64, mem + 600u64, mem + 512u64, 0u64, 0u64)) != .Some(0u64)
+        assert dispatch_by_name(mut st, "SystemFunction040", Win64Args.from_host_call(mem + 1024u64, 16u64, 0u64, 0u64, 0u64)) != .Some(0u64)
+        assert dispatch_by_name(mut st, "GetUserNameA", Win64Args.from_host_call(mem + 600u64, mem + 512u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "GetUserProfileDirectoryW", Win64Args.from_host_call(1u64, mem + 600u64, mem + 512u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "GetSiteSidFromToken", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "OpenThreadWaitChainSession", Win64Args.from_host_call(1u64, MOCK_CB_WCT, 0u64, 0u64, 0u64)) == .Some(0u64)
+        // StartServiceCtrlDispatcherW with unavailable host returns FALSE.
+        assert wr_u64(mem + 2048u64, mem + 128u64)
+        assert wr_u64(mem + 2056u64, MOCK_CB_SVC)
+        assert wr_u64(mem + 2064u64, 0u64)
+        assert wr_u64(mem + 2072u64, 0u64)
+        assert dispatch_by_name(mut st, "StartServiceCtrlDispatcherW", Win64Args.from_host_call(mem + 2048u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "OpenBackupEventLogA", Win64Args.from_host_call(0u64, mem, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // WaitServiceState(..., INFINITE_MS, 0) never hangs; returns ERR_NOT_SUPPORTED.
+        let .Some(scm) = dispatch_by_name(mut st, "OpenSCManagerA", Win64Args.from_host_call(0u64, 0u64, 0x000F_003Fu64, 0u64, 0u64)) else { assert false; return }
+        assert scm != 0u64
+        let stk = mem + 4096u64
+        t_put_w(mem + 2500u64, "WaitSvc")
+        let _ = wr_u64(stk + 0x20u64, 0x10u64)
+        let _ = wr_u64(stk + 0x28u64, 3u64)
+        let _ = wr_u64(stk + 0x30u64, 1u64)
+        let _ = wr_u64(stk + 0x38u64, 0u64)
+        let _ = wr_u64(stk + 0x40u64, 0u64)
+        let _ = wr_u64(stk + 0x48u64, 0u64)
+        let _ = wr_u64(stk + 0x50u64, 0u64)
+        let .Some(svc) = dispatch_by_name(mut st, "CreateServiceW", Win64Args.from_host_call(scm, mem + 2500u64, 0u64, 0x000F_01FFu64, stk)) else { assert false; return }
+        assert svc != 0u64
+        let .Some(wrc) = dispatch_by_name(mut st, "WaitServiceState", Win64Args.from_host_call(svc, 4u64, INFINITE_MS.to_u64(), 0u64, 0u64)) else { assert false; return }
+        assert wrc == 0u64
+        assert get_last_error() == ERR_NOT_SUPPORTED
+
+        // Trigger arena allocation, then verify idempotent destroy.
+        let _ = st.arena.alloc_block(128u64)
+        assert st.mapped_bytes() > 0u64
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.mapped_bytes() == 0u64
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Registry APIs (incl. unaligned multi-value, override, rename, MUI PE32+)
+// ---------------------------------------------------------------------------
+
+priv fn build_min_pe32plus_string_res(str_id: u16, text: str) -> Vec<u8> {
+    // Minimal PE32+ with a single `.rsrc` section at RVA 0x1000, file offset 0x200.
+    let bundle: Vec<u8> = Vec.new()
+    let slot = (str_id & 15u16).to_u64()
+    let units = win32_rt_base.utf8_to_utf16le_z(text)
+    let char_cnt = if units.len() >= 2u64 { (units.len() - 2u64) / 2u64 } else { 0u64 }
+    for i in 0u64..16u64 {
+        if i == slot {
+            push_u16_le(mut bundle, char_cnt.to_u16())
+            if char_cnt > 0u64 { push_bytes(mut bundle, units[0u64..(char_cnt * 2u64)]) }
+        } else {
+            push_u16_le(mut bundle, 0u16)
+        }
+    }
+    let block_id = ((str_id.to_u32() >> 4u32) + 1u32)
+    // Resource dir layout: 3 dirs (each 16+8=24B) + 1 data entry (16B) = 88B, then bundle.
+    let rsrc: Vec<u8> = Vec.new()
+    push_zeros(mut rsrc, 88u64)
+    // Type dir (RT_STRING = 6) -> offset 24 | HIGH_BIT
+    vec_set_u16_le(mut rsrc, 14u64, 1u16)
+    vec_set_u32_le(mut rsrc, 16u64, 6u32)
+    vec_set_u32_le(mut rsrc, 20u64, 0x8000_0018u32)
+    // Name dir (block_id) -> offset 48 | HIGH_BIT
+    vec_set_u16_le(mut rsrc, 38u64, 1u16)
+    vec_set_u32_le(mut rsrc, 40u64, block_id)
+    vec_set_u32_le(mut rsrc, 44u64, 0x8000_0030u32)
+    // Lang dir (0x0409) -> offset 72 (data entry)
+    vec_set_u16_le(mut rsrc, 62u64, 1u16)
+    vec_set_u32_le(mut rsrc, 64u64, 0x0409u32)
+    vec_set_u32_le(mut rsrc, 68u64, 72u32)
+    // Data entry: RVA = 0x1000 + 88, Size = bundle.len()
+    vec_set_u32_le(mut rsrc, 72u64, 0x1058u32)
+    vec_set_u32_le(mut rsrc, 76u64, bundle.len().to_u32())
+    push_bytes(mut rsrc, bundle.view_of())
+
+    let pe: Vec<u8> = Vec.new()
+    push_zeros(mut pe, 0x200u64)
+    pe[0] = 0x4Du8
+    pe[1] = 0x5Au8
+    vec_set_u32_le(mut pe, 0x3Cu64, 0x80u32)
+    // PE\0\0 at 0x80
+    pe[0x80] = 0x50u8
+    pe[0x81] = 0x45u8
+    vec_set_u16_le(mut pe, 0x86u64, 1u16) // NumberOfSections
+    vec_set_u16_le(mut pe, 0x94u64, 0xF0u16) // SizeOfOptionalHeader
+    // Optional header at 0x98 (PE32+ magic 0x20B)
+    vec_set_u16_le(mut pe, 0x98u64, 0x020Bu16)
+    vec_set_u32_le(mut pe, 0x98u64 + 56u64, 0x2000u32) // SizeOfImage
+    vec_set_u32_le(mut pe, 0x98u64 + 108u64, 16u32) // NumberOfRvaAndSizes
+    vec_set_u32_le(mut pe, 0x98u64 + 128u64, 0x1000u32) // Resource RVA
+    vec_set_u32_le(mut pe, 0x98u64 + 132u64, rsrc.len().to_u32()) // Resource Size
+    // Section header at 0x98 + 0xF0 = 0x188
+    vec_set_u32_le(mut pe, 0x188u64 + 8u64, rsrc.len().to_u32()) // VirtualSize
+    vec_set_u32_le(mut pe, 0x188u64 + 12u64, 0x1000u32) // VirtualAddress
+    vec_set_u32_le(mut pe, 0x188u64 + 16u64, rsrc.len().to_u32()) // SizeOfRawData
+    vec_set_u32_le(mut pe, 0x188u64 + 20u64, 0x200u32) // PointerToRawData
+    push_bytes(mut pe, rsrc.view_of())
+    move pe
+}
+
+test "advapi32_a registry operations and mui" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = mem + 24_576u64
+
+            // RegCreateKeyA + RegOpenKeyA + RegSetKeyValueA + RegQueryValueA
+            t_put_a(mem, "Software\\Demo")
+            assert t_call(mut st, "RegCreateKeyA", HKEY_CURRENT_USER, mem, mem + 128u64, 0u64) == 0u64
+            let hk = rd_u64(mem + 128u64) ?? 0u64
+            assert hk != 0u64
+            t_put_a(mem + 256u64, "Hello")
+            assert t_call(mut st, "RegSetValueA", hk, 0u64, REG_SZ.to_u64(), mem + 256u64) == 0u64
+            assert wr_u32(mem + 300u64, 64u32)
+            assert t_call(mut st, "RegQueryValueA", hk, 0u64, mem + 320u64, mem + 300u64) == 0u64
+            assert t_get_a(mem + 320u64) == "Hello"
+
+            // Missing default value returns empty string, not error.
+            t_put_a(mem + 400u64, "SubEmpty")
+            assert t_call(mut st, "RegCreateKeyA", hk, mem + 400u64, mem + 420u64, 0u64) == 0u64
+            let sub_h = rd_u64(mem + 420u64) ?? 0u64
+            assert wr_u32(mem + 300u64, 64u32)
+            assert t_call(mut st, "RegQueryValueA", sub_h, 0u64, mem + 320u64, mem + 300u64) == 0u64
+            assert t_get_a(mem + 320u64) == ""
+
+            // RegSetKeyValueA + RegQueryMultipleValuesA at unaligned +1 VA + RegDeleteKeyValueA.
+            t_put_a(mem + 500u64, "Num")
+            assert wr_u32(mem + 520u64, 0x1234_5678u32)
+            assert t_call_stk(mut st, "RegSetKeyValueA", [hk, 0u64, mem + 500u64, REG_DWORD.to_u64()], stk, [mem + 520u64, 4u64]) == 0u64
+            let valent = mem + 601u64
+            assert wr_u64(valent, mem + 500u64)
+            let vbuf = mem + 701u64
+            let vlen = mem + 651u64
+            assert wr_u32(vlen, 64u32)
+            assert t_call_stk(mut st, "RegQueryMultipleValuesA", [hk, valent, 1u64, vbuf], stk, [vlen]) == 0u64
+            assert rd_u32(valent + 24u64) == .Some(REG_DWORD)
+            let dptr = rd_u64(valent + 16u64) ?? 0u64
+            assert rd_u32(dptr) == .Some(0x1234_5678u32)
+            assert t_call(mut st, "RegDeleteKeyValueA", hk, 0u64, mem + 500u64, 0u64) == 0u64
+
+            // RegEnumKeyA + RegQueryInfoKeyA
+            assert t_call(mut st, "RegEnumKeyA", hk, 0u64, mem + 800u64, 64u64) == 0u64
+            assert t_get_a(mem + 800u64) == "SubEmpty"
+            assert t_call(mut st, "RegEnumKeyA", hk, 1u64, mem + 800u64, 64u64) == ERR_NO_MORE_ITEMS.to_u64()
+            let sk_cnt = mem + 900u64
+            let v_cnt = mem + 904u64
+            assert t_call_stk(mut st, "RegQueryInfoKeyA", [hk, 0u64, 0u64, 0u64], stk, [sk_cnt, 0u64, 0u64, v_cnt, 0u64, 0u64, 0u64, 0u64]) == 0u64
+            assert rd_u32(sk_cnt) == .Some(1u32)
+            assert rd_u32(v_cnt) == .Some(1u32)
+
+            // RegCopyTreeA + RegRenameKey + RegDeleteTreeA + RegDeleteKeyExA
+            t_put_a(mem + 1000u64, "Software\\CopyDst")
+            assert t_call(mut st, "RegCreateKeyA", HKEY_CURRENT_USER, mem + 1000u64, mem + 1032u64, 0u64) == 0u64
+            let dst_h = rd_u64(mem + 1032u64) ?? 0u64
+            assert t_call(mut st, "RegCopyTreeA", hk, 0u64, dst_h, 0u64) == 0u64
+            t_put_w(mem + 1100u64, "Bad\\Name")
+            assert t_call(mut st, "RegRenameKey", dst_h, 0u64, mem + 1100u64, 0u64) == ERR_INVALID_PARAMETER.to_u64()
+            t_put_w(mem + 1100u64, "Wow6432Node")
+            assert t_call(mut st, "RegRenameKey", dst_h, 0u64, mem + 1100u64, 0u64) == ERR_INVALID_PARAMETER.to_u64()
+            t_put_w(mem + 1100u64, "Renamed")
+            t_put_w(mem + 1140u64, "SubEmpty")
+            assert t_call(mut st, "RegRenameKey", dst_h, mem + 1140u64, mem + 1100u64, 0u64) == 0u64
+            assert t_call(mut st, "RegDeleteTreeA", dst_h, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "RegDeleteKeyExA", HKEY_CURRENT_USER, mem + 1000u64, 0u64, 0u64) == 0u64
+
+            // RegOverridePredefKey + RegOpenCurrentUser / RegOpenUserClassesRoot bypass + RegDisablePredefinedCache
+            t_put_a(mem + 1200u64, "Software\\OverrideRoot")
+            assert t_call(mut st, "RegCreateKeyA", HKEY_CURRENT_USER, mem + 1200u64, mem + 1240u64, 0u64) == 0u64
+            let ov_h = rd_u64(mem + 1240u64) ?? 0u64
+            assert t_call(mut st, "RegOverridePredefKey", HKEY_CLASSES_ROOT, ov_h, 0u64, 0u64) == 0u64
+            assert effective_predef_key(st, HKEY_CLASSES_ROOT) != HKEY_CLASSES_ROOT
+            assert t_call(mut st, "RegOpenCurrentUser", KEY_READ.to_u64(), mem + 1260u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "RegOpenUserClassesRoot", 1u64, 0u64, KEY_READ.to_u64(), mem + 1268u64) == 0u64
+            assert t_call(mut st, "RegOverridePredefKey", HKEY_CLASSES_ROOT, 0u64, 0u64, 0u64) == 0u64
+            assert effective_predef_key(st, HKEY_CLASSES_ROOT) == HKEY_CLASSES_ROOT
+            assert t_call(mut st, "RegDisablePredefinedCache", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "RegConnectRegistryA", 0u64, HKEY_LOCAL_MACHINE, mem + 1280u64, 0u64) == 0u64
+
+            // RegDisableReflectionKey + RegQueryReflectionKey
+            assert t_call(mut st, "RegDisableReflectionKey", hk, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "RegQueryReflectionKey", hk, mem + 1300u64, 0u64, 0u64) == ERR_CALL_NOT_IMPLEMENTED.to_u64()
+            assert rd_u32(mem + 1300u64) == .Some(1u32)
+
+            // RegLoadMUIStringW with synthetic PE32+ RT_STRING resource + truncate flag.
+            let pe = build_min_pe32plus_string_res(42u16, "GreetingFromPE")
+            mock_vfs_put(mh, "C:\\Win\\res.dll", pe.view_of())
+            mock_seed_reg_sz(mh, "hklm\\Software\\Mui", "Label", "@%SYS%\\res.dll,-42")
+            t_put_w(mem + 1400u64, "Label")
+            t_put_a(mem + 1432u64, "Software\\Mui")
+            assert t_call(mut st, "RegOpenKeyA", HKEY_LOCAL_MACHINE, mem + 1432u64, mem + 1464u64, 0u64) == 0u64
+            let mui_h = rd_u64(mem + 1464u64) ?? 0u64
+            assert t_call_stk(mut st, "RegLoadMUIStringW", [mui_h, mem + 1400u64, mem + 1500u64, 128u64], stk, [mem + 1480u64, 0u64, 0u64]) == 0u64
+            assert t_get_w(mem + 1500u64) == "GreetingFromPE"
+            // Truncate to 6 UTF-16 code units (12 bytes -> 5 chars + NUL).
+            assert t_call_stk(mut st, "RegLoadMUIStringW", [mui_h, mem + 1400u64, mem + 1700u64, 12u64], stk, [0u64, 1u64, 0u64]) == 0u64
+            assert t_get_w(mem + 1700u64) == "Greet"
+
+            // Hardware profile A (124B) & W (244B)
+            mock_seed_reg_dword(mh, "hklm\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB", "CurrentConfig", 1u32)
+            mock_seed_reg_sz(mh, "hklm\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001", "HwProfileGuid", "{12345678-1234-1234-1234-1234567890AB}")
+            mock_seed_reg_sz(mh, "hklm\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001", "FriendlyName", "Docked")
+            mock_seed_reg_dword(mh, "hklm\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001", "DockState", 2u32)
+            assert t_call(mut st, "GetCurrentHwProfileA", mem + 2000u64, 0u64, 0u64, 0u64) == 1u64
+            assert rd_u32(mem + 2000u64) == .Some(2u32)
+            assert t_get_a(mem + 2004u64) == "{12345678-1234-1234-1234-1234567890AB}"
+            assert t_get_a(mem + 2043u64) == "Docked"
+            assert t_call(mut st, "GetCurrentHwProfileW", mem + 2200u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_get_w(mem + 2204u64) == "{12345678-1234-1234-1234-1234567890AB}"
+            assert t_get_w(mem + 2282u64) == "Docked"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SCM / Services lifecycle, queries, dependencies, notify, dispatcher
+// ---------------------------------------------------------------------------
+
+test "advapi32_a scm services lifecycle and queries" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = mem + 24_576u64
+
+            let scm = t_call(mut st, "OpenSCManagerW", 0u64, 0u64, 0x000F_003Fu64, 0u64)
+            assert scm != 0u64 && is_owned_handle(scm)
+            // Create BaseSvc (in group Core) and DepSvc (depends on BaseSvc).
+            t_put_w(mem, "BaseSvc")
+            t_put_w(mem + 64u64, "Base Display")
+            t_put_w(mem + 128u64, "C:\\svc\\base.exe")
+            t_put_w(mem + 200u64, "Core")
+            let base_h = t_call_stk(mut st, "CreateServiceW", [scm, mem, mem + 64u64, 0x000F_01FFu64], stk, [
+                0x10u64, 3u64, 1u64, mem + 128u64, mem + 200u64, 0u64, 0u64,
+            ])
+            assert base_h != 0u64
+            t_put_w(mem + 300u64, "DepSvc")
+            t_put_w(mem + 364u64, "Dep Display")
+            t_put_w(mem + 428u64, "C:\\svc\\dep.exe")
+            t_put_multi_w(mem + 500u64, ["BaseSvc"])
+            let dep_h = t_call_stk(mut st, "CreateServiceW", [scm, mem + 300u64, mem + 364u64, 0x000F_01FFu64], stk, [
+                0x10u64, 3u64, 1u64, mem + 428u64, 0u64, 0u64, mem + 500u64,
+            ])
+            assert dep_h != 0u64
+
+            // Register handler + SetServiceStatus + SetServiceBits + I_ScSetServiceBits + ControlService
+            let sh = t_call(mut st, "RegisterServiceCtrlHandlerExW", mem, MOCK_CB_SVC, 0x77u64, 0u64)
+            assert sh != 0u64
+            assert wr_u32(mem + 600u64, 0x10u32)
+            assert wr_u32(mem + 604u64, 4u32) // RUNNING
+            assert wr_u32(mem + 608u64, 1u32) // ACCEPT_STOP
+            assert t_call(mut st, "SetServiceStatus", sh, mem + 600u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "SetServiceBits", sh, 0x04u64, 1u64, 0u64) == 1u64
+            assert t_call(mut st, "SetServiceBits", sh, 0x08u64, 1u64, 0u64) == 0u64
+            assert get_last_error() == ERR_INVALID_DATA
+            assert t_call_stk(mut st, "I_ScSetServiceBitsW", [sh, 0x80u64, 1u64, 0u64], stk, [0u64]) == 1u64
+            assert t_call_stk(mut st, "I_ScSetServiceBitsA", [sh, 0x80u64, 1u64, 0u64], stk, [mem]) == 0u64
+            assert t_call(mut st, "QueryServiceStatusEx", base_h, 0u64, mem + 640u64, 36u64) == 0u64 // null needed
+            assert t_call_stk(mut st, "QueryServiceStatusEx", [base_h, 0u64, mem + 640u64, 36u64], stk, [mem + 680u64]) == 1u64
+            assert rd_u32(mem + 644u64) == .Some(4u32)
+            assert rd_u32(mem + 668u64) == .Some(4242u32)
+            assert t_call(mut st, "ControlService", base_h, 1u64, mem + 700u64, 0u64) == 1u64
+            assert mock_call_count(mh, MOCK_CB_SVC) == 1u64
+
+            // Config & Config2 (incl. pub fn `svc_change_service_config2_w` / `svc_query_service_config2_w`)
+            t_put_w(mem + 800u64, "Core service description")
+            assert wr_u64(mem + 864u64, mem + 800u64)
+            assert svc_change_service_config2_w(mut st, base_h, 1u32, mem + 864u64) == 1u64
+            assert svc_query_service_config2_w(st, base_h, 1u32, mem + 900u64, 256u32, mem + 1200u64) == 1u64
+            let dptr = rd_u64(mem + 900u64) ?? 0u64
+            assert t_get_w(dptr) == "Core service description"
+            assert t_call(mut st, "QueryServiceConfigA", base_h, mem + 1300u64, 512u64, mem + 1200u64) == 1u64
+            assert t_get_a(rd_u64(mem + 1316u64) ?? 0u64) == "C:\\svc\\base.exe"
+
+            // Lock / QueryLockStatus / Unlock
+            let lck = t_call(mut st, "LockServiceDatabase", scm, 0u64, 0u64, 0u64)
+            assert lck != 0u64
+            assert t_call(mut st, "QueryServiceLockStatusW", scm, mem + 1900u64, 128u64, mem + 1200u64) == 1u64
+            assert rd_u32(mem + 1900u64) == .Some(0u32)
+            assert rd_u32(mem + 1200u64) == .Some(24u32)
+            assert t_call(mut st, "UnlockServiceDatabase", lck, 0u64, 0u64, 0u64) == 1u64
+
+            // Display/Key name lookup + EnumServicesStatus + EnumDependentServices + WaitServiceState
+            assert wr_u32(mem + 1200u64, 64u32)
+            assert t_call(mut st, "GetServiceDisplayNameW", scm, mem, mem + 2048u64, mem + 1200u64) == 1u64
+            assert t_get_w(mem + 2048u64) == "Base Display"
+            assert wr_u32(mem + 1200u64, 64u32)
+            assert t_call(mut st, "GetServiceKeyNameW", scm, mem + 64u64, mem + 2048u64, mem + 1200u64) == 1u64
+            assert t_get_w(mem + 2048u64) == "BaseSvc"
+            assert t_call_stk(mut st, "EnumServiceGroupW", [scm, 0x30u64, 3u64, mem + 2200u64], stk, [1024u64, mem + 1200u64, mem + 1204u64, 0u64, mem + 200u64]) == 1u64
+            assert rd_u32(mem + 1204u64) == .Some(1u32)
+            assert t_call_stk(mut st, "EnumDependentServicesW", [base_h, 3u64, mem + 3400u64, 1024u64], stk, [mem + 1200u64, mem + 1204u64]) == 1u64
+            assert rd_u32(mem + 1204u64) == .Some(1u32)
+            assert t_get_w(rd_u64(mem + 3400u64) ?? 0u64) == "DepSvc"
+            assert t_call(mut st, "WaitServiceState", base_h, 0x08u64, 0u64, 0u64) == 4u64
+
+            // ChangeServiceConfigW rejects circular dependency BaseSvc -> DepSvc.
+            t_put_multi_w(mem + 4600u64, ["DepSvc"])
+            assert t_call_stk(mut st, "ChangeServiceConfigW", [base_h, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64], stk, [
+                0u64, 0u64, 0u64, mem + 4600u64, 0u64, 0u64, 0u64,
+            ]) == 0u64
+            assert get_last_error() == ERR_CIRCULAR_DEPENDENCY
+
+            // NotifyServiceStatusChangeW queues APC immediately when mask matches state.
+            let nbuf = mem + 5000u64
+            assert wr_u32(nbuf, 2u32) // SERVICE_NOTIFY_STATUS_CHANGE
+            assert wr_u64(nbuf + 8u64, MOCK_CB_APC)
+            assert wr_u64(nbuf + 16u64, 0x99u64)
+            assert t_call(mut st, "NotifyServiceStatusChangeW", base_h, 0x08u64, nbuf, 0u64) == 0u64
+            let apc_n = std.sync.Shared.with_mutex(mh.inner) { mut d => d.apcs.len() }
+            assert apc_n >= 1u64
+
+            // I_QueryTagInformation (level 1: name lookup)
+            let qtag = mem + 5200u64
+            assert wr_u32(qtag, 4242u32)
+            assert wr_u32(qtag + 4u64, 1u32)
+            assert t_call(mut st, "I_QueryTagInformation", 0u64, 1u64, qtag, 0u64) == 0u64
+            assert rd_u32(qtag + 8u64) == .Some(1u32)
+            let nout = rd_u64(qtag + 16u64) ?? 0u64
+            assert nout != 0u64 && t_get_w(nout) == "BaseSvc"
+
+            // StartServiceCtrlDispatcherW (sync fallback, then spawn+join).
+            assert wr_u64(mem + 5400u64, mem)
+            assert wr_u64(mem + 5408u64, MOCK_CB_SVC)
+            assert wr_u64(mem + 5416u64, 0u64)
+            assert wr_u64(mem + 5424u64, 0u64)
+            assert t_call(mut st, "StartServiceCtrlDispatcherW", mem + 5400u64, 0u64, 0u64, 0u64) == 1u64
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.allow_spawn = true }
+            assert t_call(mut st, "StartServiceCtrlDispatcherW", mem + 5400u64, 0u64, 0u64, 0u64) == 1u64
+            assert st.mapped_bytes() == 0u64
+
+            // StartService fails honestly when binary absent, DeleteService + CloseServiceHandle.
+            assert t_call(mut st, "StartServiceW", dep_h, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_FILE_NOT_FOUND
+            assert t_call(mut st, "DeleteService", dep_h, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "CloseServiceHandle", dep_h, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "CloseServiceHandle", base_h, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "CloseServiceHandle", scm, 0u64, 0u64, 0u64) == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Misc: shutdown/boot, WCT, SystemFunction040/041, IsTextUnicode, MSI,
+//    user/profile/site SID, token helpers, BuildSecurityDescriptorW
+// ---------------------------------------------------------------------------
+
+test "advapi32_a misc wct crypt unicode tokens and sd" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(16_384u64)
+        defer t_free(heap, 16_384u64)
+        let mh = mock_host_new(heap, 16_384u64)
+        let mref = mock_host_share(mh)
+        defer mock_host_destroy(move mh)
+        provide { MockHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = mem + 24_576u64
+
+            assert t_call(mut st, "AbortSystemShutdownA", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_NO_SHUTDOWN_IN_PROGRESS
+            t_put_w(mem, "\\\\REMOTE")
+            assert t_call(mut st, "AbortSystemShutdownW", mem, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_NOT_SUPPORTED
+            assert t_call(mut st, "NotifyBootConfigStatus", 1u64, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_ACCESS_DENIED
+
+            // WCT sync + async + RegisterWaitChainCOMCallback
+            let _ = t_call(mut st, "RegisterWaitChainCOMCallback", 0x10u64, 0x20u64, 0u64, 0u64)
+            let wct = t_call(mut st, "OpenThreadWaitChainSession", 0u64, 0u64, 0u64, 0u64)
+            assert wct != 0u64
+            assert wr_u32(mem + 128u64, 16u32)
+            assert t_call_stk(mut st, "GetThreadWaitChain", [wct, 0u64, 0u64, 77u64], stk, [mem + 128u64, mem + 256u64, mem + 132u64]) == 1u64
+            assert rd_u32(mem + 128u64) == .Some(1u32)
+            assert rd_u32(mem + 132u64) == .Some(0u32)
+            let _ = t_call(mut st, "CloseThreadWaitChainSession", wct, 0u64, 0u64, 0u64)
+
+            // SystemFunction040 / 041 round-trip + flag validation
+            for i in 0u64..16u64 { assert wr_u8(mem + 1024u64 + i, i.to_u8()) }
+            assert t_call(mut st, "SystemFunction040", mem + 1024u64, 16u64, 3u64, 0u64) == NT_STATUS_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "SystemFunction040", mem + 1024u64, 16u64, 1u64, 0u64) == NT_STATUS_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "SystemFunction040", mem + 1024u64, 16u64, 0u64, 0u64) == 0u64
+            assert rd_u8(mem + 1024u64) == .Some(0x5Au8)
+            assert t_call(mut st, "SystemFunction041", mem + 1024u64, 16u64, 0u64, 0u64) == 0u64
+            assert rd_u8(mem + 1024u64) == .Some(0u8)
+
+            // IsTextUnicode (BOM & ASCII)
+            assert wr_u16(mem + 1100u64, 0xFEFFu16)
+            assert wr_u16(mem + 1102u64, 0x0041u16)
+            assert wr_u32(mem + 1120u64, 0x0008u32)
+            assert t_call(mut st, "IsTextUnicode", mem + 1100u64, 4u64, mem + 1120u64, 0u64) == 1u64
+            assert t_call(mut st, "IsTextUnicode", 0u64, 4u64, 0u64, 0u64) == 0u64
+
+            // MSI, GetUserNameA, GetUserProfileDirectory{A,W}, tokens, GetSiteSidFromToken
+            assert wr_u32(mem + 1200u64, 64u32)
+            assert t_call(mut st, "CommandLineFromMsiDescriptor", mem, mem + 1264u64, mem + 1200u64, 0u64) == 0u64
+            assert t_get_w(mem + 1264u64) == "C:\\App\\tool.exe"
+            assert wr_u32(mem + 1200u64, 64u32)
+            assert t_call(mut st, "GetUserNameA", mem + 1400u64, mem + 1200u64, 0u64, 0u64) == 1u64
+            assert t_get_a(mem + 1400u64) == "Alice"
+            assert wr_u32(mem + 1200u64, 64u32)
+            assert t_call(mut st, "GetUserProfileDirectoryA", 1u64, mem + 1500u64, mem + 1200u64, 0u64) == 1u64
+            assert t_get_a(mem + 1500u64) == "C:\\Users\\Alice"
+            assert wr_u32(mem + 1200u64, 64u32)
+            assert t_call(mut st, "GetUserProfileDirectoryW", 1u64, mem + 1600u64, mem + 1200u64, 0u64) == 1u64
+            assert t_get_w(mem + 1600u64) == "C:\\Users\\Alice"
+
+            assert t_call(mut st, "OpenThreadToken", 1u64, 8u64, 0u64, mem + 1800u64) == 1u64
+            let tok = rd_u64(mem + 1800u64) ?? 0u64
+            assert tok == 0x7000_0001u64
+            assert t_call_stk(mut st, "DuplicateTokenEx", [tok, 8u64, 0u64, 2u64], stk, [1u64, mem + 1808u64]) == 1u64
+            assert t_call(mut st, "ImpersonateLoggedOnUser", tok, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "ImpersonateNamedPipeClient", 1u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "RevertToSelf", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.reverted } == 1u64
+
+            // GetSiteSidFromToken with a matching S-1-7-33 SID (authority 7, sub 33).
+            std.sync.Shared.with_mutex(mh.inner) { mut d =>
+                d.restricted_sids.push([1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8, 33u8, 0u8, 0u8, 0u8])
+            }
+            let ssid = t_call(mut st, "GetSiteSidFromToken", tok, 0u64, 0u64, 0u64)
+            assert ssid != 0u64 && rd_u8(ssid) == .Some(1u8)
+
+            // BuildExplicitAccessWithNameW + BuildSecurityDescriptorW
+            t_put_w(mem + 2000u64, "EVERYONE")
+            let ea = mem + 2100u64
+            let _ = t_call_stk(mut st, "BuildExplicitAccessWithNameW", [ea, mem + 2000u64, 0x1000_0000u64, 1u64], stk, [0u64])
+            assert rd_u32(ea) == .Some(0x1000_0000u32)
+            assert rd_u32(ea + 4u64) == .Some(1u32)
+            assert rd_u32(ea + 28u64) == .Some(1u32) // TRUSTEE_IS_NAME
+            assert t_call_stk(mut st, "BuildSecurityDescriptorW", [0u64, 0u64, 1u64, ea], stk, [0u64, 0u64, 0u64, mem + 2200u64, mem + 2208u64]) == 0u64
+            let sd_sz = rd_u32(mem + 2200u64) ?? 0u32
+            let sd_ptr = rd_u64(mem + 2208u64) ?? 0u64
+            assert sd_ptr != 0u64 && sd_sz >= 20u32
+            assert rd_u8(sd_ptr) == .Some(1u8)
+        }
+    }
+}
