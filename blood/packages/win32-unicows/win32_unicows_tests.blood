@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/unicows.rs:
+// Ported from Wine 11.23 dlls/unicows/ (LGPL-2.1-or-later)
+
+/// Unit tests covering `win32_unicows`: 392 direct forwards + 115 local
+/// compatibility wrappers = 507 unique exports, canonical DLL forwarding,
+/// unaligned guest-memory wrappers, `UnicowsHostHook` delegation, and
+/// idempotent `UnicowsState.destroy()`.
+namespace win32_unicows
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn write_wstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+}
+
+priv fn read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wide_z_opt(va, 512u64) ?? ""
+}
+
+priv layer StubHostHook: UnicowsHostHook {
+    fn message_box_w(_hwnd: u64, _text: u64, _caption: u64, u_type: u32) -> Option<i32> {
+        .Some(100i32 + u_type.cast_signed())
+    }
+    fn def_window_proc_w(_hwnd: u64, msg: u32, w_param: u64, _l_param: u64) -> Option<u64> {
+        .Some((msg.to_u64() << 16) ^ w_param)
+    }
+    fn set_windows_hook_ex_w(id_hook: i32, _lpfn: u64, _hmod: u64, thread_id: u32) -> Option<u64> {
+        .Some(0x7000u64 + id_hook.cast_unsigned().to_u64() + thread_id.to_u64())
+    }
+    fn get_current_thread_id() -> Option<u32> {
+        .Some(42u32)
+    }
+    fn send_message_w(_hwnd: u64, _msg: u32, _w_param: u64, _l_param: u64) -> Option<u64> {
+        .Some(1u64)
+    }
+    fn create_window_ex_w(
+        _ex_style: u32, _class_name: u64, _window_name: u64, style: u32,
+        x: i32, _y: i32, _width: i32, _height: i32,
+        _parent: u64, _menu: u64, _instance: u64, param: u64,
+    ) -> Option<u64> {
+        .Some(0x8000u64 + style.to_u64() + x.cast_unsigned().to_u64() + param)
+    }
+    fn load_cursor_from_file_w(file_name: u64) -> Option<u64> {
+        .Some(file_name + 1u64)
+    }
+    fn ext_text_out_w(
+        _hdc: u64, x: i32, y: i32, options: u32,
+        _lprect: u64, _lp_string: u64, count: u32, _lp_dx: u64,
+    ) -> Option<i32> {
+        .Some(if x == 10i32 && y == 20i32 && options == 2u32 && count == 5u32 { TRUE } else { FALSE })
+    }
+    fn get_text_face_w(hdc: u64, count: i32, _lp_name: u64) -> Option<i32> {
+        if hdc == 0x55u64 && count == 0i32 { .Some(9i32) } else { .Some(0i32) }
+    }
+    fn start_doc_w(hdc: u64, _lpdi: u64) -> Option<i32> {
+        .Some(if hdc == 0x99u64 { 7i32 } else { -1i32 })
+    }
+    fn create_meta_file_w(_psz_file: u64) -> Option<u64> {
+        .Some(0x4001u64)
+    }
+    fn create_enh_meta_file_w(_hdc: u64, _filename: u64, _lprc: u64, _desc: u64) -> Option<u64> {
+        .Some(0x4002u64)
+    }
+    fn joy_get_dev_caps_w(_joy_id: u64, _caps: u64, _size: u32) -> Option<u32> {
+        .Some(MMSYSERR_NOERROR)
+    }
+}
+
+test "win32_unicows registers 392 forwards and 115 wrappers totaling 507 unique exports" {
+    assert FORWARD_COUNT == 392u64
+    assert EXPORT_COUNT == 115u64
+    assert TOTAL_REGISTRY_ENTRIES == 507u64
+    assert DISPATCH_BASE == 0xFFFF_554E_4900_0000u64
+    assert DISPATCH_END == DISPATCH_BASE + 115u64 * 16u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 507u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 4u64)
+        assert reg.resolve_name(UNICOWS_DLL, name)? == .FnPtr(tok)
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let .Some(spec) = forward_entry(i) else {
+            assert false
+            return
+        }
+        assert seen.insert(spec.name.clone())
+        assert reg.contains_direct(UNICOWS_DLL, .Name(spec.name))
+    }
+    assert seen.len() == 507u64
+
+    // Spot-check forwarding across canonical target DLLs (including winspool.drv, secur32, advapi32).
+    let probes: [(str, str, u64); 10] = [
+        ("CreateFileW", "kernel32.dll", 0x1100u64)
+        ("CreateWindowExW", "user32.dll", 0x1200u64)
+        ("RegOpenKeyExW", "advapi32.dll", 0x1300u64)
+        ("CryptEnumProviderTypesW", "advapi32.dll", 0x1310u64)
+        ("TextOutW", "gdi32.dll", 0x1400u64)
+        ("ShellExecuteW", "shell32.dll", 0x1500u64)
+        ("OpenPrinterW", "winspool.drv", 0x1600u64)
+        ("EnumerateSecurityPackagesW", "secur32.dll", 0x1700u64)
+        ("PlaySoundW", "winmm.dll", 0x1800u64)
+        ("GetFileVersionInfoW", "version.dll", 0x1900u64)
+    ]
+    for p in probes {
+        reg.register_export(p.1, .Name(p.0.clone()), .FnPtr(p.2))
+        assert reg.resolve_name(UNICOWS_DLL, p.0)? == .FnPtr(p.2)
+    }
+
+    // Invalid (base, stride) rejected atomically.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+}
+
+test "win32_unicows wrapper behavior, unaligned memory, and host hook delegation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let st = UnicowsState.new()
+        defer st.destroy()
+
+        // IsBadStringPtrW
+        assert is_bad_string_ptr_w(0u64, 0u64) == FALSE
+        assert is_bad_string_ptr_w(0u64, 4u64) == TRUE
+        assert is_bad_string_ptr_w(page + 1u64, 4u64) == FALSE
+
+        // GetConsoleTitleW & SetComputerNameW
+        let out = page + 3u64
+        let n_title = get_console_title_w(st, out, 32u32)
+        assert n_title == 15u32
+        assert read_wstr(out) == "Windows Console"
+
+        let name_va = page + 0x81u64
+        write_wstr(name_va, "NEWHOST")
+        assert set_computer_name_w(mut st, name_va) == TRUE
+        assert st.computer_name() == "NEWHOST"
+        write_wstr(name_va, "")
+        win32_rt_base.tls_set_last_error(0u32)
+        assert set_computer_name_w(mut st, name_va) == FALSE
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+
+        // GetCurrencyFormatW (positive, negative, sizing, insufficient buffer)
+        let val_va = page + 0x101u64
+        let cur_va = page + 0x141u64
+        write_wstr(val_va, "12.346")
+        assert get_currency_format_w(val_va, 0u64, 0i32) == 7i32
+        assert get_currency_format_w(val_va, cur_va, 16i32) == 7i32
+        assert read_wstr(cur_va) == "$$12.35"
+        write_wstr(val_va, " -5.1 ")
+        assert get_currency_format_w(val_va, cur_va, 16i32) == 8i32
+        assert read_wstr(cur_va) == "($$5.10)"
+        win32_rt_base.tls_set_last_error(0u32)
+        assert get_currency_format_w(val_va, cur_va, 4i32) == 0i32
+        assert win32_rt_base.tls_get_last_error() == ERROR_INSUFFICIENT_BUFFER
+
+        // GetCurrentHwProfileW at unaligned address
+        let hw_va = page + 0x201u64
+        assert get_current_hw_profile_w(hw_va) == TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(hw_va) == DOCKINFO_DEFAULT
+        assert read_wstr(hw_va + 4u64) == "{846EE340-7039-11DE-9D20-806E6F6E6963}"
+        assert read_wstr(hw_va + 82u64) == "Default Profile"
+
+        // Font resource refcounting (case-insensitive ASCII)
+        let f1 = page + 0x320u64
+        let f2 = page + 0x360u64
+        write_wstr(f1, "C:\\Fonts\\Test.ttf")
+        write_wstr(f2, "c:\\fonts\\test.ttf")
+        assert add_font_resource_w(mut st, f1) == 1i32
+        assert add_font_resource_w(mut st, f2) == 1i32
+        assert st.font_resource_count() == 1u64
+        assert remove_font_resource_w(mut st, f1) == TRUE
+        assert st.font_resource_count() == 1u64
+        assert remove_font_resource_w(mut st, f2) == TRUE
+        assert st.font_resource_count() == 0u64
+        assert remove_font_resource_w(mut st, f1) == FALSE
+
+        // DDE initialize + string handle + query
+        let pid_va = page + 0x401u64
+        port_guest_mem.GuestMemSys.wr_u32(pid_va, 0u32)
+        assert dde_initialize_w(mut st, pid_va) == DMLERR_NO_ERROR
+        let inst = port_guest_mem.GuestMemSys.rd_u32(pid_va)
+        assert inst != 0u32
+        let hsz_in = page + 0x420u64
+        write_wstr(hsz_in, "AppTopic")
+        let hsz = dde_create_string_handle_w(mut st, hsz_in)
+        assert hsz != 0u64
+        assert dde_query_string_w(st, hsz, 0u64, 0u32) == 8u32
+        let hsz_out = page + 0x461u64
+        assert dde_query_string_w(st, hsz, hsz_out, 16u32) == 8u32
+        assert read_wstr(hsz_out) == "AppTopic"
+
+        // GetCharABCWidthsW & GetCharABCWidthsFloatW
+        let abc = page + 0x501u64
+        assert get_char_abc_widths_w(65u32, 66u32, abc) == TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(abc + 4u64) == 8u32
+        assert port_guest_mem.GuestMemSys.rd_u32(abc + 16u64) == 8u32
+        assert get_char_abc_widths_w(66u32, 65u32, abc) == FALSE
+        assert get_char_abc_widths_float_w(65u32, 65u32, abc) == TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(abc + 4u64) == F32_BITS_EIGHT
+
+        // GetTextFaceW rejects negative length
+        win32_rt_base.tls_set_last_error(0u32)
+        let tf_r = dispatch_by_name(mut st, "GetTextFaceW", Win64Args.from_host_call(0u64, 0xFFFF_FFFFu64, 0u64, 0u64, 0u64))
+        assert tf_r == .Some(0u64)
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Delegating wrappers default to fail-closed and succeed with StubHostHook
+        assert dispatch_by_name(mut st, "MessageBoxExW", Win64Args.from_host_call(0, 0, 0, 3, 0)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "CreateMailslotW", Win64Args.default()) == .Some(INVALID_HANDLE_VALUE)
+        assert win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED
+        assert dispatch_by_name(mut st, "SendMessageCallbackW", Win64Args.default()) == .Some(0u64)
+
+        provide { StubHostHook } {
+            let .Some(mb_id) = export_id_by_name("MessageBoxExW") else { assert false; return }
+            assert dispatch_by_id_with_hook(mut st, mb_id, Win64Args.from_host_call(0, 0, 0, 3, 0)) == .Some(103u64)
+
+            let .Some(swh_id) = export_id_by_name("SetWindowsHookW") else { assert false; return }
+            assert dispatch_by_id_with_hook(mut st, swh_id, Win64Args.from_host_call(5, 0x1234, 0, 0, 0)) == .Some(0x7000u64 + 47u64)
+
+            let .Some(smc_id) = export_id_by_name("SendMessageCallbackW") else { assert false; return }
+            assert dispatch_by_id_with_hook(mut st, smc_id, Win64Args.default()) == .Some(1u64)
+
+            let .Some(gtf_id) = export_id_by_name("GetTextFaceW") else { assert false; return }
+            assert dispatch_by_id_with_hook(mut st, gtf_id, Win64Args.from_host_call(0x55, 0, 0, 0, 0)) == .Some(9u64)
+
+            let .Some(joy_id) = export_id_by_name("joyGetDevCapsW") else { assert false; return }
+            assert dispatch_by_id_with_hook(mut st, joy_id, Win64Args.from_host_call(0, page, 64, 0, 0)) == .Some(0u64)
+
+            // PolyTextOutW reads 56-byte Win64 POLYTEXTW struct
+            let pt = page + 0x600u64
+            port_guest_mem.GuestMemSys.wr_u32(pt, 10u32)
+            port_guest_mem.GuestMemSys.wr_u32(pt + 4u64, 20u32)
+            port_guest_mem.GuestMemSys.wr_u32(pt + 8u64, 5u32)
+            port_guest_mem.GuestMemSys.wr_u32(pt + 24u64, 2u32)
+            assert poly_text_out_w(1u64, pt, 1i32) == TRUE
+            assert poly_text_out_w(1u64, pt, -1i32) == FALSE
+        }
+
+        // ReadConsoleOutputCharacterW fills UTF-16 spaces
+        let con_buf = page + 0x701u64
+        let con_cnt = page + 0x741u64
+        assert read_console_output_character_w(con_buf, 3u32, con_cnt) == TRUE
+        assert port_guest_mem.GuestMemSys.rd_u16(con_buf) == 0x0020u16
+        assert port_guest_mem.GuestMemSys.rd_u16(con_buf + 4u64) == 0x0020u16
+        assert port_guest_mem.GuestMemSys.rd_u32(con_cnt) == 3u32
+
+        // Idempotent destroy
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.dde_string_count() == 0u64
+        assert st.font_resource_count() == 0u64
+    }
+}

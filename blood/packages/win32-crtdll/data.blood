@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crtdll.rs (Wine 11.23 dlls/crtdll/),
+// crates/win32-rt/src/msvcrt/startup.rs, crates/win32-rt/src/ucrt/string.rs,
+// crates/win32-rt/src/ucrt/locale.rs, and crates/win32-rt/src/ucrt/errno.rs
+// (Wine 12.0-rc2 dlls/msvcrt/).
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 1999 Alexandre Julliard, 2000 Jon Griffiths,
+// 2004 Mike Hearn, 2005 Juan Lang, 2006 Andrew Ziem and the Wine project authors.
+
+/// Owned guest-arena `DataPtr` storage for all 31 legacy `crtdll.dll` data
+/// globals (`*_dll`, `_ctype`, `_iob`, `_mbctype`, `_sys_errlist`, `_tzname`),
+/// plus `CrtdllState` lifecycle management and per-thread `_ecvt`/`_fcvt` +
+/// `_getw`/`_putw` scratch buffers (zero new TLS or process-global slots).
+namespace win32_crtdll
+
+/// Exact number of `DataPtr` globals exported by `crtdll.dll`.
+pub const DATA_EXPORT_COUNT: u64 = 31
+
+/// Number of legacy `_iobuf` entries allocated when `_iob` is arena-owned.
+pub const IOB_ENTRY_COUNT: u64 = 20
+/// Byte stride of one Win64 `_iobuf` entry.
+pub const IOB_ENTRY_SIZE: u64 = 48
+/// Number of `u16` entries in `_ctype` (index 0 = EOF, indices `1..=256` = bytes `0..=255`).
+pub const CTYPE_TABLE_LEN: u64 = 257
+/// Number of `u8` entries in `_mbctype` (index 0 = EOF, indices `1..=256` = bytes `0..=255`).
+pub const MBCTYPE_TABLE_LEN: u64 = 257
+/// Number of error message strings in `_sys_errlist` (`_sys_nerr_dll = 43`).
+pub const SYS_ERRLIST_LEN: u64 = 44
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000
+priv const ARENA_SLAB_BYTES: u64 = 16 * 1024
+/// Per-thread scratch block: `349` bytes `_ecvt`/`_fcvt` buffer + 3 pad + 8-byte `_getw`/`_putw` slot.
+priv const THREAD_SCRATCH_BYTES: u64 = 360
+pub const THREAD_SCRATCH_IO_OFFSET: u64 = 352
+
+// MSVC `<ctype.h>` classification flags (`crates/win32-rt/src/ucrt/string.rs`).
+priv const CTYPE_UPPER: u16 = 0x0001
+priv const CTYPE_LOWER: u16 = 0x0002
+priv const CTYPE_DIGIT: u16 = 0x0004
+priv const CTYPE_SPACE: u16 = 0x0008
+priv const CTYPE_PUNCT: u16 = 0x0010
+priv const CTYPE_CONTROL: u16 = 0x0020
+priv const CTYPE_BLANK: u16 = 0x0040
+priv const CTYPE_HEX: u16 = 0x0080
+priv const CTYPE_ALPHA: u16 = 0x0100
+
+// MSVC `<mbctype.h>` initial ASCII flags (`crates/win32-rt/src/ucrt/locale.rs`).
+priv const MB_UPPER: u8 = 0x10
+priv const MB_LOWER: u8 = 0x20
+
+/// Exact 44 MSVC/UCRT `_sys_errlist` messages (`_sys_nerr_dll = 43`).
+priv const ERRNO_MESSAGES: [str; 44] = [
+    "No error"
+    "Operation not permitted"
+    "No such file or directory"
+    "No such process"
+    "Interrupted function call"
+    "Input/output error"
+    "No such device or address"
+    "Arg list too long"
+    "Exec format error"
+    "Bad file descriptor"
+    "No child processes"
+    "Resource temporarily unavailable"
+    "Not enough space"
+    "Permission denied"
+    "Bad address"
+    "Unknown error"
+    "Device or resource busy"
+    "File exists"
+    "Improper link"
+    "No such device"
+    "Not a directory"
+    "Is a directory"
+    "Invalid argument"
+    "Too many open files in system"
+    "Too many open files"
+    "Inappropriate I/O control operation"
+    "Unknown error"
+    "File too large"
+    "No space left on device"
+    "Invalid seek"
+    "Read-only file system"
+    "Too many links"
+    "Broken pipe"
+    "Domain error"
+    "Result too large"
+    "Unknown error"
+    "Resource deadlock avoided"
+    "Unknown error"
+    "Filename too long"
+    "No locks available"
+    "Function not implemented"
+    "Directory not empty"
+    "Illegal byte sequence"
+    "Unknown error"
+]
+
+priv fn ctype_of_byte(c: u8) -> u16 {
+    let t: u16 = 0u16
+    if c >= 'A' && c <= 'Z' { t |= CTYPE_UPPER | CTYPE_ALPHA }
+    if c >= 'a' && c <= 'z' { t |= CTYPE_LOWER | CTYPE_ALPHA }
+    if c >= '0' && c <= '9' { t |= CTYPE_DIGIT }
+    if c == ' ' || (c >= 0x09u8 && c <= 0x0Du8) { t |= CTYPE_SPACE }
+    if c == ' ' { t |= CTYPE_BLANK }
+    if c < 0x20u8 || c == 0x7Fu8 { t |= CTYPE_CONTROL }
+    if (c >= 0x21u8 && c <= 0x2Fu8)
+        || (c >= 0x3Au8 && c <= 0x40u8)
+        || (c >= 0x5Bu8 && c <= 0x60u8)
+        || (c >= 0x7Bu8 && c <= 0x7Eu8)
+    {
+        t |= CTYPE_PUNCT
+    }
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+        t |= CTYPE_HEX
+    }
+    t
+}
+
+/// Optional pre-existing `win32_crt` guest VAs so `port-runner` can alias the
+/// shared CRT data cells (leaving any field `0` allocates and initializes that
+/// cell inside `CrtdllState`'s own guest arena).
+@derive(Default, Eq, Show)
+pub struct CrtdllDataLinks {
+    pub huge_va: u64 = 0
+    pub argc_va: u64 = 0
+    pub argv_va: u64 = 0
+    pub mb_cur_max_va: u64 = 0
+    pub acmdln_va: u64 = 0
+    pub aexit_rtn_va: u64 = 0
+    pub exit_fn_va: u64 = 0
+    pub commode_va: u64 = 0
+    pub ctype_va: u64 = 0
+    pub daylight_va: u64 = 0
+    pub environ_va: u64 = 0
+    pub fmode_va: u64 = 0
+    pub iob_va: u64 = 0
+    pub mbctype_va: u64 = 0
+    pub osver_va: u64 = 0
+    pub pctype_va: u64 = 0
+    pub pgmptr_va: u64 = 0
+    pub sys_errlist_va: u64 = 0
+    pub sys_nerr_va: u64 = 0
+    pub timezone_va: u64 = 0
+    pub tzname_va: u64 = 0
+    pub winmajor_va: u64 = 0
+    pub winminor_va: u64 = 0
+    pub winver_va: u64 = 0
+}
+
+/// Descriptor for one exported `crtdll.dll` `DataPtr` global (matching `win32_crt.CrtDataExport`).
+@derive(Eq, Show)
+pub struct CrtdllDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Owned bump allocator backed by `port_guest_mem` `PROT_RW` slabs.
+priv struct GuestArena {
+    slabs: Vec<(u64, u64)>
+    cursor: u64
+    mapped_bytes: u64
+}
+
+priv fn GuestArena.new() -> GuestArena {
+    GuestArena {
+        slabs: Vec.new()
+        cursor: 0u64
+        mapped_bytes: 0u64
+    }
+}
+
+priv fn GuestArena.alloc(
+    mut a: GuestArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if (try port_bytes.align_up_u64(a.cursor, eff_align)).ok() is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let eff_ps = if raw_ps == 0u64 { GUEST_PAGE_SIZE } else { raw_ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = (try port_bytes.align_up_u64(want, eff_ps)).ok() else { return .None }
+    let base = match (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => va
+        .Err(_) => return .None
+    }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+priv fn GuestArena.alloc_cstr(
+    mut a: GuestArena,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let .Some(need) = checked_add64(raw.len(), 1u64) else { return .None }
+    let .Some(va) = a.alloc(need, 1u64) else { return .None }
+    if raw.len() > 0u64 && !guest_write_bytes(va, raw.view_of()) {
+        return .None
+    }
+    guest_wr_u8(va + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn GuestArena.destroy(mut a: GuestArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(slab.0, slab.1)).is_ok()
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Owned, global-free `crtdll.dll` state for one guest process instance.
+///
+/// Always dispose with `CrtdllState.destroy()` (idempotent) to release the
+/// underlying `port_guest_mem` arena slabs.
+pub struct CrtdllState {
+    priv arena: GuestArena
+    priv thread_scratch: Map<u64, u64>
+    priv new_handler: u64
+    // Guest VAs for the 31 exported `DataPtr` symbols (with exact `crtdll.rs` aliasing).
+    priv huge_va: u64
+    priv argc_va: u64
+    priv argv_va: u64
+    priv mb_cur_max_va: u64
+    priv acmdln_va: u64
+    priv aexit_rtn_va: u64
+    priv basemajor_va: u64
+    priv baseminor_va: u64
+    priv commode_va: u64
+    priv cpumode_va: u64
+    priv ctype_va: u64
+    priv daylight_va: u64
+    priv environ_va: u64
+    priv fmode_va: u64
+    priv iob_va: u64
+    priv mbctype_va: u64
+    priv osmode_va: u64
+    priv osver_va: u64
+    priv pctype_va: u64
+    priv pgmptr_va: u64
+    priv sys_errlist_va: u64
+    priv sys_nerr_va: u64
+    priv timezone_va: u64
+    priv tzname_va: u64
+    priv winmajor_va: u64
+    priv winminor_va: u64
+    priv winver_va: u64
+    priv destroyed: bool
+}
+
+priv fn alloc_or_link_u32(
+    mut arena: GuestArena,
+    linked: u64,
+    init: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if linked != 0u64 {
+        return .Some(linked)
+    }
+    let .Some(va) = arena.alloc(4u64, 4u64) else { return .None }
+    guest_wr_u32(va, init)
+    .Some(va)
+}
+
+priv fn alloc_or_link_u64(
+    mut arena: GuestArena,
+    linked: u64,
+    init: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if linked != 0u64 {
+        return .Some(linked)
+    }
+    let .Some(va) = arena.alloc(8u64, 8u64) else { return .None }
+    guest_wr_u64(va, init)
+    .Some(va)
+}
+
+/// Construct a standalone `CrtdllState` allocating all 31 data globals in its own arena.
+pub fn CrtdllState.new() -> CrtdllState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    CrtdllState.with_links(CrtdllDataLinks.default())?
+}
+
+/// Construct a `CrtdllState` optionally aliasing shared CRT globals from `links`.
+pub fn CrtdllState.with_links(
+    links: CrtdllDataLinks,
+) -> CrtdllState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let arena = GuestArena.new()
+    errdefer arena.destroy()
+
+    let os_major = win32_abi_core.OS_MAJOR
+    let os_minor = win32_abi_core.OS_MINOR
+    let os_build = win32_abi_core.OS_BUILD
+    let win_ver = (os_major << 8) | os_minor
+    let base_major = (os_build >> 8) & 0xFFu32
+    let base_minor = os_build & 0xFFu32
+
+    let .Some(huge_va) = alloc_or_link_u64(mut arena, links.huge_va, std.f64.INFINITY.to_bits()) else { fail .OutOfMemory }
+    let .Some(argc_va) = alloc_or_link_u32(mut arena, links.argc_va, 0u32) else { fail .OutOfMemory }
+    let argv_va = if links.argv_va != 0u64 {
+        links.argv_va
+    } else {
+        let .Some(vec_va) = arena.alloc(8u64, 8u64) else { fail .OutOfMemory }
+        guest_wr_u64(vec_va, 0u64)
+        let .Some(slot) = alloc_or_link_u64(mut arena, 0u64, vec_va) else { fail .OutOfMemory }
+        slot
+    }
+    let .Some(mb_cur_max_va) = alloc_or_link_u32(mut arena, links.mb_cur_max_va, 1u32) else { fail .OutOfMemory }
+    let acmdln_va = if links.acmdln_va != 0u64 {
+        links.acmdln_va
+    } else {
+        let .Some(s_va) = arena.alloc_cstr("") else { fail .OutOfMemory }
+        let .Some(slot) = alloc_or_link_u64(mut arena, 0u64, s_va) else { fail .OutOfMemory }
+        slot
+    }
+    let .Some(aexit_rtn_va) = alloc_or_link_u64(mut arena, links.aexit_rtn_va, links.exit_fn_va) else { fail .OutOfMemory }
+    let .Some(basemajor_va) = alloc_or_link_u32(mut arena, 0u64, base_major) else { fail .OutOfMemory }
+    let .Some(baseminor_va) = alloc_or_link_u32(mut arena, 0u64, base_minor) else { fail .OutOfMemory }
+    let .Some(commode_va) = alloc_or_link_u32(mut arena, links.commode_va, 0u32) else { fail .OutOfMemory }
+    let .Some(cpumode_va) = alloc_or_link_u32(mut arena, 0u64, 1u32) else { fail .OutOfMemory }
+
+    let ctype_va = if links.ctype_va != 0u64 {
+        links.ctype_va
+    } else {
+        let .Some(tbl) = arena.alloc(CTYPE_TABLE_LEN * 2u64, 8u64) else { fail .OutOfMemory }
+        for b in 0u64..256u64 {
+            port_guest_mem.GuestMemSys.wr_u16(tbl + (b + 1u64) * 2u64, ctype_of_byte(b.to_u8()))
+        }
+        tbl
+    }
+    let .Some(daylight_va) = alloc_or_link_u32(mut arena, links.daylight_va, 0u32) else { fail .OutOfMemory }
+    let environ_va = if links.environ_va != 0u64 {
+        links.environ_va
+    } else {
+        let .Some(vec_va) = arena.alloc(8u64, 8u64) else { fail .OutOfMemory }
+        guest_wr_u64(vec_va, 0u64)
+        let .Some(slot) = alloc_or_link_u64(mut arena, 0u64, vec_va) else { fail .OutOfMemory }
+        slot
+    }
+    let .Some(fmode_va) = alloc_or_link_u32(mut arena, links.fmode_va, O_TEXT.cast_unsigned()) else { fail .OutOfMemory }
+    let iob_va = if links.iob_va != 0u64 {
+        links.iob_va
+    } else {
+        let .Some(tbl) = arena.alloc(IOB_ENTRY_COUNT * IOB_ENTRY_SIZE, 16u64) else { fail .OutOfMemory }
+        tbl
+    }
+    let mbctype_va = if links.mbctype_va != 0u64 {
+        links.mbctype_va
+    } else {
+        let .Some(tbl) = arena.alloc(MBCTYPE_TABLE_LEN, 8u64) else { fail .OutOfMemory }
+        for i in 0u64..26u64 {
+            guest_wr_u8(tbl + 65u64 + 1u64 + i, MB_UPPER)
+            guest_wr_u8(tbl + 97u64 + 1u64 + i, MB_LOWER)
+        }
+        tbl
+    }
+    let .Some(osmode_va) = alloc_or_link_u32(mut arena, 0u64, 1u32) else { fail .OutOfMemory }
+    let .Some(osver_va) = alloc_or_link_u32(mut arena, links.osver_va, os_build) else { fail .OutOfMemory }
+    let .Some(pctype_va) = alloc_or_link_u64(mut arena, links.pctype_va, ctype_va + 2u64) else { fail .OutOfMemory }
+    let pgmptr_va = if links.pgmptr_va != 0u64 {
+        links.pgmptr_va
+    } else {
+        let .Some(s_va) = arena.alloc_cstr("program.exe") else { fail .OutOfMemory }
+        let .Some(slot) = alloc_or_link_u64(mut arena, 0u64, s_va) else { fail .OutOfMemory }
+        slot
+    }
+    let sys_errlist_va = if links.sys_errlist_va != 0u64 {
+        links.sys_errlist_va
+    } else {
+        let .Some(ptrs) = arena.alloc(SYS_ERRLIST_LEN * 8u64, 8u64) else { fail .OutOfMemory }
+        for i in 0u64..SYS_ERRLIST_LEN {
+            let .Some(msg_va) = arena.alloc_cstr(ERRNO_MESSAGES[i]) else { fail .OutOfMemory }
+            guest_wr_u64(ptrs + i * 8u64, msg_va)
+        }
+        ptrs
+    }
+    let .Some(sys_nerr_va) = alloc_or_link_u32(mut arena, links.sys_nerr_va, (SYS_ERRLIST_LEN - 1u64).to_u32()) else { fail .OutOfMemory }
+    let .Some(timezone_va) = alloc_or_link_u32(mut arena, links.timezone_va, 0u32) else { fail .OutOfMemory }
+    let tzname_va = if links.tzname_va != 0u64 {
+        links.tzname_va
+    } else {
+        let .Some(ptrs) = arena.alloc(16u64, 8u64) else { fail .OutOfMemory }
+        let .Some(std_s) = arena.alloc_cstr("UTC") else { fail .OutOfMemory }
+        let .Some(dst_s) = arena.alloc_cstr("") else { fail .OutOfMemory }
+        guest_wr_u64(ptrs, std_s)
+        guest_wr_u64(ptrs + 8u64, dst_s)
+        ptrs
+    }
+    let .Some(winmajor_va) = alloc_or_link_u32(mut arena, links.winmajor_va, os_major) else { fail .OutOfMemory }
+    let .Some(winminor_va) = alloc_or_link_u32(mut arena, links.winminor_va, os_minor) else { fail .OutOfMemory }
+    let .Some(winver_va) = alloc_or_link_u32(mut arena, links.winver_va, win_ver) else { fail .OutOfMemory }
+
+    CrtdllState {
+        arena: move arena
+        thread_scratch: Map.new()
+        new_handler: 0u64
+        huge_va
+        argc_va
+        argv_va
+        mb_cur_max_va
+        acmdln_va
+        aexit_rtn_va
+        basemajor_va
+        baseminor_va
+        commode_va
+        cpumode_va
+        ctype_va
+        daylight_va
+        environ_va
+        fmode_va
+        iob_va
+        mbctype_va
+        osmode_va
+        osver_va
+        pctype_va
+        pgmptr_va
+        sys_errlist_va
+        sys_nerr_va
+        timezone_va
+        tzname_va
+        winmajor_va
+        winminor_va
+        winver_va
+        destroyed: false
+    }
+}
+
+/// Return `true` after `CrtdllState.destroy()` has run.
+pub fn CrtdllState.is_destroyed(state: CrtdllState) -> bool {
+    state.destroyed
+}
+
+/// Return total bytes currently mapped by `state`'s owned guest arena.
+pub fn CrtdllState.mapped_bytes(state: CrtdllState) -> u64 {
+    state.arena.mapped_bytes
+}
+
+/// Unmap all arena slabs owned by `state` and clear pointers. Idempotent.
+pub fn CrtdllState.destroy(mut state: CrtdllState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.thread_scratch.clear()
+    state.arena.destroy()
+    state.huge_va = 0u64
+    state.argc_va = 0u64
+    state.argv_va = 0u64
+    state.mb_cur_max_va = 0u64
+    state.acmdln_va = 0u64
+    state.aexit_rtn_va = 0u64
+    state.basemajor_va = 0u64
+    state.baseminor_va = 0u64
+    state.commode_va = 0u64
+    state.cpumode_va = 0u64
+    state.ctype_va = 0u64
+    state.daylight_va = 0u64
+    state.environ_va = 0u64
+    state.fmode_va = 0u64
+    state.iob_va = 0u64
+    state.mbctype_va = 0u64
+    state.osmode_va = 0u64
+    state.osver_va = 0u64
+    state.pctype_va = 0u64
+    state.pgmptr_va = 0u64
+    state.sys_errlist_va = 0u64
+    state.sys_nerr_va = 0u64
+    state.timezone_va = 0u64
+    state.tzname_va = 0u64
+    state.winmajor_va = 0u64
+    state.winminor_va = 0u64
+    state.winver_va = 0u64
+}
+
+/// Allocate or fetch the calling thread's 360-byte scratch block inside `state.arena`.
+priv fn get_thread_scratch_va(mut state: CrtdllState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u64
+    }
+    let tid = current_tid_u64()
+    if state.thread_scratch.lookup(tid) is .Some(va) {
+        return va
+    }
+    let .Some(va) = state.arena.alloc(THREAD_SCRATCH_BYTES, 8u64) else {
+        return 0u64
+    }
+    state.thread_scratch.insert(tid, va)
+    va
+}
+
+/// Return all 31 `crtdll.dll` `DataPtr` export descriptors (empty if destroyed).
+/// Preserves `crtdll.rs`'s exact cell aliasing (`_baseversion_dll` == `_osver_dll`,
+/// `_osmajor_dll` == `_winmajor_dll`, `_osminor_dll` == `_winminor_dll`,
+/// `_osversion_dll` == `_winver_dll`).
+pub fn crtdll_data_exports(s: CrtdllState) -> Vec<CrtdllDataExport> {
+    if s.destroyed || s.huge_va == 0u64 {
+        return Vec.new()
+    }
+    let out: Vec<CrtdllDataExport> = Vec.with_capacity(DATA_EXPORT_COUNT)
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_HUGE_dll", va: s.huge_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "__argc_dll", va: s.argc_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "__argv_dll", va: s.argv_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "__mb_cur_max_dll", va: s.mb_cur_max_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_acmdln_dll", va: s.acmdln_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_aexit_rtn_dll", va: s.aexit_rtn_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_basemajor_dll", va: s.basemajor_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_baseminor_dll", va: s.baseminor_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_baseversion_dll", va: s.osver_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_commode_dll", va: s.commode_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_cpumode_dll", va: s.cpumode_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_ctype", va: s.ctype_va, size: CTYPE_TABLE_LEN * 2u64 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_daylight_dll", va: s.daylight_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_environ_dll", va: s.environ_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_fmode_dll", va: s.fmode_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_iob", va: s.iob_va, size: IOB_ENTRY_COUNT * IOB_ENTRY_SIZE })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_mbctype", va: s.mbctype_va, size: MBCTYPE_TABLE_LEN })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_osmajor_dll", va: s.winmajor_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_osminor_dll", va: s.winminor_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_osmode_dll", va: s.osmode_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_osver_dll", va: s.osver_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_osversion_dll", va: s.winver_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_pctype_dll", va: s.pctype_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_pgmptr_dll", va: s.pgmptr_va, size: 8 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_sys_errlist", va: s.sys_errlist_va, size: SYS_ERRLIST_LEN * 8u64 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_sys_nerr_dll", va: s.sys_nerr_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_timezone_dll", va: s.timezone_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_tzname", va: s.tzname_va, size: 16 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_winmajor_dll", va: s.winmajor_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_winminor_dll", va: s.winminor_va, size: 4 })
+    out.push(CrtdllDataExport { dll: CRTDLL_DLL, name: "_winver_dll", va: s.winver_va, size: 4 })
+    out
+}
+
+/// Register all 31 `DataPtr` entries on `crtdll.dll` into `reg`. Returns count registered.
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: CrtdllState,
+) -> u64 {
+    let items = crtdll_data_exports(state)
+    for i in 0u64..items.len() {
+        let e = items[i]
+        reg.register_export(CRTDLL_DLL, .Name(e.name.clone()), .DataPtr(e.va))
+    }
+    items.len()
+}

@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/unicows.rs:
+// Ported from Wine 11.23 dlls/unicows/ (LGPL-2.1-or-later)
+
+/// `unicows.dll` constants, `UnicowsHostHook` service, owned `UnicowsState`,
+/// Win64 argument reader, and unaligned-safe guest-memory/UTF-16 helpers.
+namespace win32_unicows
+
+/// Package ABI contract version for `win32_unicows`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const UNICOWS_DLL: str = "unicows.dll"
+
+/// Default synthetic dispatch base (`"UNI"` in bits `47..24`, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_554E_4900_0000
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+// Win32 / multimedia / DDE constants matching `crates/win32-rt/src/misc/unicows.rs`.
+pub const FALSE: i32 = win32_abi_core.FALSE
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+
+pub const MMSYSERR_NOERROR: u32 = 0
+pub const MMSYSERR_BADDEVICEID: u32 = 2
+pub const MMSYSERR_INVALHANDLE: u32 = 5
+pub const MMSYSERR_NODRIVER: u32 = 6
+
+pub const DMLERR_NO_ERROR: u32 = 0
+pub const DMLERR_INVALIDPARAMETER: u32 = 0x4006
+pub const DMLERR_NOTPROCESSED: u32 = 0x4009
+
+/// `SE_ERR_FNF` (`2`) returned by `FindExecutableW`.
+pub const SE_ERR_FNF: u64 = 2
+/// `VIF_CANNOTREADSRC` (`0x0400`) returned by `VerInstallFileW`.
+pub const VIF_CANNOTREADSRC: u32 = 0x0000_0400
+/// `GDI_ERROR` (`0xFFFF_FFFF`) returned by `GetGlyphOutlineW`.
+pub const GDI_ERROR: u32 = std.u32.MAX
+/// `DOCKINFO_DOCKED | DOCKINFO_UNDOCKED | DOCKINFO_USER_SUPPLIED`.
+pub const DOCKINFO_DEFAULT: u32 = 0x0000_0007
+/// Byte size of Win64 `HW_PROFILE_INFOW` (`4 + 39*2 + 80*2 + 2 = 244`).
+pub const HW_PROFILE_INFO_W_SIZE: u64 = 244
+/// Byte size of Win64 `POLYTEXTW`.
+pub const POLYTEXT_W_SIZE: u64 = 56
+/// Initial local 32-bit handle value (matching `unicows.rs` `NEXT_LOCAL_HANDLE`).
+priv const INITIAL_LOCAL_HANDLE: u32 = 0x554E_0001u32
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the 64-bit Win64 argument at 0-based `index` (`0` if stack pointer is null/overflows).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 {
+                return 0u64
+            }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Optional host hook decoupling `win32_unicows` from `win32-user-gdi-advapi`,
+/// `win32-kernel32`, and `win32-winmm` for the 14 delegating wrappers.
+///
+/// Defaults to `UnicowsHostHook.Unsupported`, returning `.None` so callers
+/// never receive fabricated results when `port-runner` has not wired the peer
+/// Win32 packages.
+pub service UnicowsHostHook default UnicowsHostHook.Unsupported {
+    fn message_box_w(hwnd: u64, text: u64, caption: u64, u_type: u32) -> Option<i32>
+    fn def_window_proc_w(hwnd: u64, msg: u32, w_param: u64, l_param: u64) -> Option<u64>
+    fn set_windows_hook_ex_w(id_hook: i32, lpfn: u64, hmod: u64, thread_id: u32) -> Option<u64>
+    fn get_current_thread_id() -> Option<u32>
+    fn send_message_w(hwnd: u64, msg: u32, w_param: u64, l_param: u64) -> Option<u64>
+    fn create_window_ex_w(
+        ex_style: u32,
+        class_name: u64,
+        window_name: u64,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64,
+    ) -> Option<u64>
+    fn load_cursor_from_file_w(file_name: u64) -> Option<u64>
+    fn ext_text_out_w(
+        hdc: u64,
+        x: i32,
+        y: i32,
+        options: u32,
+        lprect: u64,
+        lp_string: u64,
+        count: u32,
+        lp_dx: u64,
+    ) -> Option<i32>
+    fn get_text_face_w(hdc: u64, count: i32, lp_name: u64) -> Option<i32>
+    fn start_doc_w(hdc: u64, lpdi: u64) -> Option<i32>
+    fn create_meta_file_w(psz_file: u64) -> Option<u64>
+    fn create_enh_meta_file_w(hdc: u64, filename: u64, lprc: u64, desc: u64) -> Option<u64>
+    fn joy_get_dev_caps_w(joy_id: u64, caps: u64, size: u32) -> Option<u32>
+}
+
+/// Fail-closed default `UnicowsHostHook` returning `.None` for every target.
+pub layer UnicowsHostHook.Unsupported: UnicowsHostHook {
+    fn message_box_w(_hwnd: u64, _text: u64, _caption: u64, _u_type: u32) -> Option<i32> { .None }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _w_param: u64, _l_param: u64) -> Option<u64> { .None }
+    fn set_windows_hook_ex_w(_id_hook: i32, _lpfn: u64, _hmod: u64, _thread_id: u32) -> Option<u64> { .None }
+    fn get_current_thread_id() -> Option<u32> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _w_param: u64, _l_param: u64) -> Option<u64> { .None }
+    fn create_window_ex_w(
+        _ex_style: u32, _class_name: u64, _window_name: u64, _style: u32,
+        _x: i32, _y: i32, _width: i32, _height: i32,
+        _parent: u64, _menu: u64, _instance: u64, _param: u64,
+    ) -> Option<u64> { .None }
+    fn load_cursor_from_file_w(_file_name: u64) -> Option<u64> { .None }
+    fn ext_text_out_w(
+        _hdc: u64, _x: i32, _y: i32, _options: u32,
+        _lprect: u64, _lp_string: u64, _count: u32, _lp_dx: u64,
+    ) -> Option<i32> { .None }
+    fn get_text_face_w(_hdc: u64, _count: i32, _lp_name: u64) -> Option<i32> { .None }
+    fn start_doc_w(_hdc: u64, _lpdi: u64) -> Option<i32> { .None }
+    fn create_meta_file_w(_psz_file: u64) -> Option<u64> { .None }
+    fn create_enh_meta_file_w(_hdc: u64, _filename: u64, _lprc: u64, _desc: u64) -> Option<u64> { .None }
+    fn joy_get_dev_caps_w(_joy_id: u64, _caps: u64, _size: u32) -> Option<u32> { .None }
+}
+
+/// Owned, global-free `unicows.dll` state for one guest process instance.
+pub struct UnicowsState {
+    priv next_handle: u32
+    priv console_title: str
+    priv computer_name: str
+    priv dde_strings: Map<u64, str>
+    priv font_resources: Map<str, u32>
+    priv destroyed: bool
+}
+
+/// Construct a new `UnicowsState` initialized to the `unicows.rs` defaults.
+pub fn UnicowsState.new() -> UnicowsState {
+    UnicowsState {
+        next_handle: INITIAL_LOCAL_HANDLE
+        console_title: "Windows Console"
+        computer_name: "WORKSTATION"
+        dde_strings: Map.new()
+        font_resources: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return the currently stored computer name.
+pub fn UnicowsState.computer_name(state: UnicowsState) -> str {
+    state.computer_name.clone()
+}
+
+/// Return the number of stored DDE string handles.
+pub fn UnicowsState.dde_string_count(state: UnicowsState) -> u64 {
+    state.dde_strings.len()
+}
+
+/// Return the number of distinct registered font resource paths.
+pub fn UnicowsState.font_resource_count(state: UnicowsState) -> u64 {
+    state.font_resources.len()
+}
+
+/// Return `true` after `UnicowsState.destroy()` has run.
+pub fn UnicowsState.is_destroyed(state: UnicowsState) -> bool {
+    state.destroyed
+}
+
+/// Release all tables held by `state`. Idempotent.
+pub fn UnicowsState.destroy(mut state: UnicowsState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.dde_strings.clear()
+    state.font_resources.clear()
+    state.console_title = ""
+    state.computer_name = ""
+}
+
+@overflow(wrap)
+priv fn alloc_handle(mut state: UnicowsState) -> u32 {
+    if state.next_handle == 0u32 {
+        state.next_handle = INITIAL_LOCAL_HANDLE
+    }
+    let h = state.next_handle
+    state.next_handle = h + 1u32
+    if state.next_handle == 0u32 {
+        state.next_handle = INITIAL_LOCAL_HANDLE
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u16(addr: u64, val: u16) needs { port_guest_mem.GuestMemSys } {
+    if is_valid_guest_span(addr, 2u64) {
+        port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    }
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if is_valid_guest_span(addr, 4u64) {
+        port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    }
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n > 0u64 && is_valid_guest_span(addr, n) {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+}
+
+/// Match `crates/win32-rt/src/strings.rs::read_wide_z_opt`: return `.None` on
+/// null, otherwise read up to `max_units` UTF-16LE code units until NUL and
+/// decode lossily.
+priv fn read_wide_z_opt(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { break }
+        let .Some(cur) = checked_add64(addr, off) else { break }
+        let unit = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if unit == 0u16 {
+            break
+        }
+        out.push_u16_le(unit)
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+}
+
+/// Match `unicows.rs::write_wide_trunc`: write up to `cap - 1` UTF-16 code units
+/// plus NUL, returning units written excluding NUL.
+priv fn write_wide_trunc(dst: u64, cap: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 {
+        return 0u64
+    }
+    match (try win32_rt_base.write_wstr_u16_trunc(dst, cap, text)) {
+        .Ok(outcome) => outcome.written
+        .Err(_) => 0u64
+    }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(vec.view_of())
+}
+
+/// Format `val` using the exact `unicows.rs` `GetCurrencyFormatW` rule:
+/// `"(${abs:.2})"` when `val < 0.0`, else `"${val:.2}"`.
+priv fn format_currency_usd(val: f64) -> str {
+    if std.f64.is_nan(val) {
+        return "$$NaN"
+    }
+    let neg = val < 0.0
+    let mag = std.f64.abs(val)
+    if std.f64.is_infinite(mag) {
+        return if neg { "($$inf)" } else { "$$inf" }
+    }
+    let out: str = if neg { "($$" } else { "$$" }
+    if mag >= 1.0e15 {
+        // Guard against `u64` cast overflow on extreme finite inputs.
+        let s = std.text.show(mag)
+        out.push(s)
+        if neg { out.push(")") }
+        return out
+    }
+    let cents = std.f64.round_ties_even(mag * 100.0).to_u64()
+    let whole = cents / 100u64
+    let frac = cents % 100u64
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac)
+    if neg {
+        out.push(")")
+    }
+    out
+}

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crtdll.rs:
+// Ported from Wine 11.23 dlls/crtdll/ (LGPL-2.1-or-later)
+
+/// Unit tests covering `win32_crtdll`: 439 forwards + 31 `DataPtr` globals +
+/// 32 local `FnPtr` exports = 502 unique exports, `DataPtr` initialization &
+/// aliasing, pure-Blood Bessel accuracy (`_j0`/`_j1`/`_jn`/`_y0`/`_y1`/`_yn`),
+/// `_cabs`, `_nextafter`, `_ecvt`/`_fcvt`/`_gcvt`, legacy string/swab/stdio/
+/// heapset wrappers, `CrtdllHostHook`, and idempotent `CrtdllState.destroy()`.
+namespace win32_crtdll
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn write_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(va, 1024u64)?
+}
+
+priv fn assert_close(got: f64, want: f64, tol: f64) {
+    let diff = std.f64.abs(got - want)
+    let scale = std.f64.max(1.0, std.f64.abs(want))
+    assert diff <= tol * scale
+}
+
+@derive(Copy)
+priv struct HookLog {
+    last_errno: i32
+    last_alloc: u64
+    last_free: u64
+    heap_status: i32
+    io_word: u32
+}
+
+priv fn release_hook_log(move log: std.sync.Shared<std.sync.Mutex<HookLog>>) {
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv layer MockCrtHook(move log: std.sync.Shared<std.sync.Mutex<HookLog>>): CrtdllHostHook needs { port_guest_mem.GuestMemSys } {
+    defer release_hook_log(move log)
+    fn malloc(size: u64) -> u64 {
+        std.sync.Shared.with_mutex(log) { mut l => l.last_alloc = size }
+        0xCAFE_0000u64 + size
+    }
+    fn free(ptr: u64) {
+        std.sync.Shared.with_mutex(log) { mut l => l.last_free = ptr }
+    }
+    fn set_errno(code: i32) {
+        std.sync.Shared.with_mutex(log) { mut l => l.last_errno = code }
+    }
+    fn heapchk() -> Option<i32> {
+        .Some(std.sync.Shared.with_mutex(log) { mut l => l.heap_status })
+    }
+    fn fread(buf_va: u64, size: u64, count: u64, _stream_va: u64) -> Option<u64> {
+        if size == 4u64 && count == 1u64 {
+            let w = std.sync.Shared.with_mutex(log) { mut l => l.io_word }
+            port_guest_mem.GuestMemSys.wr_u32(buf_va, w)
+            return .Some(1u64)
+        }
+        .Some(0u64)
+    }
+    fn fwrite(buf_va: u64, size: u64, count: u64, _stream_va: u64) -> Option<u64> {
+        if size == 4u64 && count == 1u64 {
+            let w = port_guest_mem.GuestMemSys.rd_u32(buf_va)
+            std.sync.Shared.with_mutex(log) { mut l => l.io_word = w }
+            return .Some(1u64)
+        }
+        .Some(0u64)
+    }
+    fn getchar() -> Option<i32> { .Some(65i32) }
+    fn putchar(ch: i32) -> Option<i32> { .Some(ch & 0xFFi32) }
+    fn iob_func(index: u32) -> Option<u64> { .Some(0xB000u64 + index.to_u64() * 48u64) }
+    fn fgetwc(_stream_va: u64) -> Option<u32> { .Some(0x03A9u32) }
+    fn fputwc(ch: u16, _stream_va: u64) -> Option<u32> { .Some(ch.to_u32()) }
+    fn filbuf(_stream_va: u64) -> Option<i32> { .Some(90i32) }
+    fn flsbuf(ch: i32, _stream_va: u64) -> Option<i32> { .Some(ch) }
+    fn get_main_args(_argc_out: u64, _argv_out: u64, _envp_out: u64, _expand: i32) -> Option<()> { .None }
+}
+
+test "win32_crtdll registers 32 FnPtr + 439 Forward + 31 DataPtr = 502 unique exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert EXPORT_COUNT == 32u64
+        assert FORWARD_COUNT == 439u64
+        assert DATA_EXPORT_COUNT == 31u64
+        assert CODE_REGISTRY_ENTRIES == 471u64
+        assert TOTAL_REGISTRY_ENTRIES == 502u64
+        assert DISPATCH_BASE == 0xFFFF_4352_4400_0000u64
+        assert DISPATCH_END == DISPATCH_BASE + 32u64 * 16u64
+
+        let st = CrtdllState.new()?
+        defer st.destroy()
+        assert st.mapped_bytes() > 0u64
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let total = register_all(mut reg, st)
+        assert total == 502u64
+        assert reg.builtin_count() == 502u64
+        // `msvcrt20.dll` canonicalizes to `crtdll.dll`.
+        assert reg.canonical_dll("msvcrt20.dll") == CRTDLL_DLL
+
+        let seen: Set<str> = Set.new()
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(name) = export_name_by_id(i.to_u32()) else { assert false; return }
+            assert seen.insert(name.clone())
+            let .Some(tok) = export_token(i.to_u32()) else { assert false; return }
+            assert is_dispatch_va(tok)
+            assert reg.resolve_name(CRTDLL_DLL, name)? == .FnPtr(tok)
+        }
+        let ucrt_n: u64 = 0u64
+        let msvcrt_n: u64 = 0u64
+        let vcrt_n: u64 = 0u64
+        for i in 0u64..FORWARD_COUNT {
+            let .Some(spec) = forward_entry(i) else { assert false; return }
+            assert seen.insert(spec.name.clone())
+            if spec.target_dll == "ucrtbase.dll" { ucrt_n += 1u64 }
+            else if spec.target_dll == "msvcrt.dll" { msvcrt_n += 1u64 }
+            else if spec.target_dll == "vcruntime140.dll" { vcrt_n += 1u64 }
+        }
+        assert ucrt_n == 297u64
+        assert msvcrt_n == 140u64
+        assert vcrt_n == 2u64
+
+        let data = crtdll_data_exports(st)
+        assert data.len() == 31u64
+        let by_name: Map<str, u64> = Map.new()
+        for d in data {
+            assert d.va != 0u64
+            assert seen.insert(d.name.clone())
+            assert reg.resolve_name(CRTDLL_DLL, d.name)? == .DataPtr(d.va)
+            by_name.insert(d.name.clone(), d.va)
+        }
+        assert seen.len() == 502u64
+
+        // Check DataPtr initial values and exact `crtdll.rs` aliasing.
+        assert by_name.get_cloned_str("_baseversion_dll") == by_name.get_cloned_str("_osver_dll")
+        assert by_name.get_cloned_str("_osmajor_dll") == by_name.get_cloned_str("_winmajor_dll")
+        assert by_name.get_cloned_str("_osminor_dll") == by_name.get_cloned_str("_winminor_dll")
+        assert by_name.get_cloned_str("_osversion_dll") == by_name.get_cloned_str("_winver_dll")
+        let huge_va = by_name.get_cloned_str("_HUGE_dll") ?? 0u64
+        assert std.f64.is_infinite(port_guest_mem.GuestMemSys.rd_f64(huge_va))
+        assert port_guest_mem.GuestMemSys.rd_u32(by_name.get_cloned_str("_basemajor_dll") ?? 0u64) == ((win32_abi_core.OS_BUILD >> 8) & 0xFFu32)
+        assert port_guest_mem.GuestMemSys.rd_u32(by_name.get_cloned_str("_baseminor_dll") ?? 0u64) == (win32_abi_core.OS_BUILD & 0xFFu32)
+        assert port_guest_mem.GuestMemSys.rd_u32(by_name.get_cloned_str("_cpumode_dll") ?? 0u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(by_name.get_cloned_str("_osmode_dll") ?? 0u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(by_name.get_cloned_str("_fmode_dll") ?? 0u64) == 0x4000u32
+        assert port_guest_mem.GuestMemSys.rd_u32(by_name.get_cloned_str("_sys_nerr_dll") ?? 0u64) == 43u32
+        let ctype_va = by_name.get_cloned_str("_ctype") ?? 0u64
+        let pctype_va = by_name.get_cloned_str("_pctype_dll") ?? 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(pctype_va) == ctype_va + 2u64
+        // 'A' (65) -> _UPPER | _ALPHA | _HEX = 0x0181
+        assert port_guest_mem.GuestMemSys.rd_u16(ctype_va + 66u64 * 2u64) == 0x0181u16
+        let mb_va = by_name.get_cloned_str("_mbctype") ?? 0u64
+        assert port_guest_mem.GuestMemSys.rd_u8(mb_va + 66u64) == 0x10u8
+        assert port_guest_mem.GuestMemSys.rd_u8(mb_va + 98u64) == 0x20u8
+        let errlist_va = by_name.get_cloned_str("_sys_errlist") ?? 0u64
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(errlist_va))? == "No error"
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(errlist_va + 22u64 * 8u64))? == "Invalid argument"
+
+        // Spot-check renamed forwards (`_setjmp`, `time`, `_stat`, `_mbscat`, `wcstok`).
+        reg.register_export("vcruntime140.dll", .Name("__intrinsic_setjmp"), .FnPtr(0xA001u64))
+        reg.register_export("ucrtbase.dll", .Name("_time64"), .FnPtr(0xA002u64))
+        reg.register_export("ucrtbase.dll", .Name("_stat64i32"), .FnPtr(0xA003u64))
+        reg.register_export("ucrtbase.dll", .Name("strcat"), .FnPtr(0xA004u64))
+        reg.register_export("ucrtbase.dll", .Name("_wcstok"), .FnPtr(0xA005u64))
+        assert reg.resolve_name(CRTDLL_DLL, "_setjmp")? == .FnPtr(0xA001u64)
+        assert reg.resolve_name(CRTDLL_DLL, "time")? == .FnPtr(0xA002u64)
+        assert reg.resolve_name(CRTDLL_DLL, "_stat")? == .FnPtr(0xA003u64)
+        assert reg.resolve_name(CRTDLL_DLL, "_mbscat")? == .FnPtr(0xA004u64)
+        assert reg.resolve_name(CRTDLL_DLL, "wcstok")? == .FnPtr(0xA005u64)
+
+        // All 21 distinct crtdll target symbols referenced by `msvcr120.dll` in `versioned_forwards.tsv` resolve.
+        let msvcr120_targets: [str; 21] = [
+            "_fgetchar", "_fgetwchar", "_filbuf", "_flsbuf", "_fputchar", "_fputwchar",
+            "_getw", "_heapset", "_iob", "_matherr", "_mbctype", "_putw",
+            "_strdec", "_strinc", "_strncnt", "_strnextc", "_strninc", "_strspnp",
+            "_swab", "_sys_errlist", "_sys_nerr_dll",
+        ]
+        for sym in msvcr120_targets {
+            assert (try reg.resolve_name(CRTDLL_DLL, sym)).is_ok()
+        }
+
+        // Invalid ranges rejected atomically.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+        assert reg2.builtin_count() == 0u64
+
+        // Idempotent destroy releases mapped arena slabs.
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.mapped_bytes() == 0u64
+        assert crtdll_data_exports(st).is_empty()
+    }
+}
+
+test "win32_crtdll pure-Blood Bessel functions match libm references and edge cases" {
+    let tol = 1.0e-13
+    assert bessel_j0(0.0) == 1.0
+    assert bessel_j0(-0.0) == 1.0
+    assert bessel_j1(0.0) == 0.0
+    assert bessel_j1(-0.0).to_bits() == 0x8000_0000_0000_0000u64
+    assert bessel_j0(std.f64.INFINITY) == 0.0
+    assert bessel_j1(std.f64.NEG_INFINITY) == 0.0
+    assert std.f64.is_nan(bessel_j0(std.f64.NAN))
+
+    assert_close(bessel_j0(0.5), 0.9384698072408129, tol)
+    assert_close(bessel_j0(1.0), 0.7651976865579666, tol)
+    assert_close(bessel_j0(2.404825557695773), -5.748038176714058e-17, tol)
+    assert_close(bessel_j0(5.0), -0.1775967713143383, tol)
+    assert_close(bessel_j0(10.0), -0.2459357644513483, tol)
+    assert_close(bessel_j0(20.0), 0.16702466434058313, tol)
+    assert_close(bessel_j0(24.0), -0.05623027416685927, tol)
+    assert_close(bessel_j0(28.0), -0.0731570105489996, tol)
+    assert_close(bessel_j0(35.0), -0.12684568275631258, tol)
+    assert_close(bessel_j0(100.0), 0.019985850304223122, tol)
+    assert_close(bessel_j0(1000.0), 0.024786686152420176, 1.0e-12)
+    assert_close(bessel_j0(-3.5), -0.3801277399872634, tol)
+
+    assert_close(bessel_j1(0.5), 0.2422684576748739, tol)
+    assert_close(bessel_j1(1.0), 0.4400505857449335, tol)
+    assert_close(bessel_j1(5.0), -0.32757913759146523, tol)
+    assert_close(bessel_j1(20.0), 0.06683312417585002, tol)
+    assert_close(bessel_j1(28.0), 0.1305514883350938, tol)
+    assert_close(bessel_j1(100.0), -0.07714535201411217, tol)
+    assert_close(bessel_j1(-3.5), -0.1373775273623272, tol)
+
+    let (y0_neg, e0_neg) = bessel_y0(-1.0)
+    assert std.f64.is_nan(y0_neg) && e0_neg == EDOM
+    let (y0_z, e0_z) = bessel_y0(0.0)
+    assert y0_z == std.f64.NEG_INFINITY && e0_z == ERANGE
+    assert bessel_y0(std.f64.INFINITY).0 == 0.0
+    assert_close(bessel_y0(0.5).0, -0.44451873350670656, tol)
+    assert_close(bessel_y0(1.0).0, 0.08825696421567697, tol)
+    assert_close(bessel_y0(5.0).0, -0.30851762524903376, tol)
+    assert_close(bessel_y0(15.0).0, 0.20546429603891825, tol)
+    assert_close(bessel_y0(28.0).0, 0.13183647042353233, tol)
+    assert_close(bessel_y0(100.0).0, -0.07724431336508317, tol)
+
+    assert_close(bessel_y1(0.5).0, -1.4714723926702433, tol)
+    assert_close(bessel_y1(1.0).0, -0.7812128213002887, tol)
+    assert_close(bessel_y1(5.0).0, 0.14786314339122683, tol)
+    assert_close(bessel_y1(28.0).0, 0.07552212658226459, tol)
+    assert_close(bessel_y1(100.0).0, -0.020372312002759792, tol)
+
+    assert_close(bessel_jn(-3i32, 2.5), -0.2166003910391135, tol)
+    assert_close(bessel_jn(-2i32, 2.5), 0.4460590584396172, tol)
+    assert_close(bessel_jn(-1i32, 2.5), -0.49709410246427393, tol)
+    assert_close(bessel_jn(0i32, 2.5), -0.048383776468198, tol)
+    assert_close(bessel_jn(5i32, 2.5), 0.01950162513450321, tol)
+    assert_close(bessel_jn(10i32, 2.5), 2.224728417398383e-6, tol)
+    assert_close(bessel_jn(10i32, 15.0), -0.09007181104765907, tol)
+    assert_close(bessel_jn(20i32, 5.0), 2.770330052128942e-11, tol)
+    assert_close(bessel_jn(50i32, 10.0), 1.784513607871594e-30, tol)
+    assert_close(bessel_jn(3i32, -2.5), -0.2166003910391135, tol)
+    assert bessel_jn(std.i32.MIN, 1.0) == 0.0
+
+    assert_close(bessel_yn(-3i32, 2.5).0, 0.7560554967536709, tol)
+    assert_close(bessel_yn(-2i32, 2.5).0, -0.3813358492418032, tol)
+    assert_close(bessel_yn(5i32, 2.5).0, -3.8301760007407513, tol)
+    assert_close(bessel_yn(10i32, 2.5).0, -14782.847716021066, tol)
+    assert_close(bessel_yn(10i32, 15.0).0, 0.21997141360195588, tol)
+    assert_close(bessel_yn(50i32, 10.0).0, -3.6410665018007377e27, tol)
+    assert bessel_yn(-1i32, 0.0).0 == std.f64.NEG_INFINITY
+    assert bessel_yn(std.i32.MIN, 1.0).0 == std.f64.NEG_INFINITY
+}
+
+test "win32_crtdll float formatting, _cabs, _nextafter, and legacy wrappers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let st = CrtdllState.new()?
+        defer st.destroy()
+
+        let log = std.sync.Shared.new_mutex(HookLog {
+            last_errno: 0i32
+            last_alloc: 0u64
+            last_free: 0u64
+            heap_status: HEAP_OK
+            io_word: 0u32
+        })
+        defer std.sync.Shared.release_mutex(move log)
+
+        // _cabs (unaligned { 3.0, 4.0 })
+        let z_va = page + 1u64
+        port_guest_mem.GuestMemSys.wr_f64(z_va, 3.0)
+        port_guest_mem.GuestMemSys.wr_f64(z_va + 8u64, 4.0)
+        let .Some(cabs_tok) = export_token(4u32) else { assert false; return }
+        let .Some(cabs_r) = dispatch_token_xmm(mut st, cabs_tok, Win64Args.from_host_call(z_va, 0, 0, 0, 0), Win64XmmArgs.default()) else {
+            assert false
+            return
+        }
+        assert cabs_r.returns_xmm0
+        assert std.f64.from_bits(cabs_r.xmm0) == 5.0
+
+        // _jn via Win64 XMM1 dispatch (`n` in RCX, `x` in XMM1)
+        let .Some(jn_tok) = export_token(7u32) else { assert false; return }
+        let .Some(jn_r) = dispatch_token_xmm(
+            mut st,
+            jn_tok,
+            Win64Args.from_host_call(2u64, 0, 0, 0, 0),
+            Win64XmmArgs.new(0u64, 2.5f64.to_bits(), 0u64, 0u64),
+        ) else { assert false; return }
+        assert jn_r.returns_xmm0
+        assert_close(std.f64.from_bits(jn_r.xmm0), 0.4460590584396172, 1.0e-13)
+
+        // _nextafter
+        let (na1, ne1) = crt_nextafter(1.0, 2.0)
+        assert ne1 == 0i32 && na1 == 1.0 + std.f64.EPSILON
+        let (na0, ne0) = crt_nextafter(0.0, -1.0)
+        assert ne0 == ERANGE && na0.to_bits() == 0x8000_0000_0000_0001u64
+
+        // _ecvt, _fcvt, _gcvt
+        let dec_va = page + 0x41u64
+        let sign_va = page + 0x49u64
+        let gbuf = page + 0x81u64
+        let log_ref = std.sync.Shared.share(log)
+        provide { MockCrtHook(move log_ref) } {
+            let p1 = crt_ecvt(mut st, -12.345, 4i32, dec_va, sign_va)
+            assert read_cstr(p1)? == "1235"
+            assert port_guest_mem.GuestMemSys.rd_u32(dec_va).cast_signed() == 2i32
+            assert port_guest_mem.GuestMemSys.rd_u32(sign_va) == 1u32
+
+            let p2 = crt_fcvt(mut st, 99.99, 1i32, dec_va, sign_va)
+            assert read_cstr(p2)? == "1000"
+            assert port_guest_mem.GuestMemSys.rd_u32(dec_va).cast_signed() == 3i32
+            assert port_guest_mem.GuestMemSys.rd_u32(sign_va) == 0u32
+
+            let pinf = crt_ecvt(mut st, std.f64.INFINITY, 5i32, dec_va, sign_va)
+            assert read_cstr(pinf)? == "1#INF"
+
+            // Legacy _gcvt matches `numeric.rs` (`123456.0`, 1 -> `"1e+005"`).
+            assert crt_gcvt(123456.0, 1i32, gbuf) == gbuf
+            assert read_cstr(gbuf)? == "1e+005"
+            assert crt_gcvt(0.00001, 4i32, gbuf) == gbuf
+            assert read_cstr(gbuf)? == "1e-005"
+            assert crt_gcvt(12.34, 6i32, gbuf) == gbuf
+            assert read_cstr(gbuf)? == "12.34"
+            assert crt_gcvt(0.0, 6i32, gbuf) == gbuf
+            assert read_cstr(gbuf)? == "0"
+
+            // _heapset preserves `_heapchk` status and sets `ENOSYS`.
+            assert crt_heapset() == HEAP_OK
+            assert std.sync.Shared.with_mutex(log) { mut l => l.last_errno } == ENOSYS
+
+            // operator new / delete / _set_new_handler
+            assert crt_op_new(0u64) == 0xCAFE_0001u64
+            crt_op_delete(0xCAFE_0001u64)
+            assert std.sync.Shared.with_mutex(log) { mut l => l.last_free } == 0xCAFE_0001u64
+            assert crt_set_new_handler(mut st, 0x1234u64) == 0u64
+            assert crt_set_new_handler(mut st, 0x5678u64) == 0x1234u64
+
+            // _putw / _getw & stdio wrappers
+            assert crt_putw(mut st, 0x1234_5678i32, 0x1u64) == 0x1234_5678i32
+            assert crt_getw(mut st, 0x1u64) == 0x1234_5678i32
+            assert crt_fgetchar() == 65i32
+            assert crt_fputchar(66i32) == 66i32
+            assert crt_fgetwchar() == 0x03A9u16
+            assert crt_fputwchar(0x0041u16) == 0x0041u16
+            assert crt_filbuf(0x1u64) == 90i32
+            assert crt_flsbuf(88i32, 0x1u64) == 88i32
+            assert crt_matherr() == 0i32
+
+            // __GetMainArgs falls back to CrtdllState slots when hook returns .None
+            let ao = page + 0x101u64
+            let avo = page + 0x109u64
+            let evo = page + 0x111u64
+            port_guest_mem.GuestMemSys.wr_u32(ao, 99u32)
+            crt_get_main_args(st, ao, avo, evo, 0i32)
+            assert port_guest_mem.GuestMemSys.rd_u32(ao) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u64(avo) != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(evo) != 0u64
+        }
+
+        // _swab & _str* stepping helpers
+        let s_va = page + 0x201u64
+        let d_va = page + 0x221u64
+        write_cstr(s_va, "abcd!")
+        crt_swab(s_va, d_va, 5i32)
+        port_guest_mem.GuestMemSys.wr_u8(d_va + 4u64, 0u8)
+        assert read_cstr(d_va)? == "badc"
+        assert crt_strdec(s_va, s_va) == 0u64
+        assert crt_strdec(s_va, s_va + 2u64) == s_va + 1u64
+        assert crt_strinc(s_va) == s_va + 1u64
+        assert crt_strninc(s_va, 2u64) == s_va + 2u64
+        assert crt_strninc(s_va, 99u64) == s_va + 5u64
+        assert crt_strncnt(s_va, 3u64) == 3u64
+        assert crt_strncnt(s_va, 99u64) == 5u64
+        assert crt_strnextc(s_va) == 97u32
+        let cs_va = page + 0x241u64
+        write_cstr(cs_va, "abc")
+        assert crt_strspnp(s_va, cs_va) == s_va + 3u64
+        write_cstr(cs_va, "abcd!")
+        assert crt_strspnp(s_va, cs_va) == 0u64
+    }
+}

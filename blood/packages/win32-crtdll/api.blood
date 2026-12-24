@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crtdll.rs:
+// Ported from Wine 11.23 dlls/crtdll/ (LGPL-2.1-or-later)
+
+/// Legacy `crtdll.dll` wrappers ported faithfully from `crates/win32-rt/src/misc/crtdll.rs`:
+/// C++ `operator new`/`delete`/`_set_new_handler`, `__GetMainArgs`, `_swab`,
+/// single-byte string stepping helpers (`_strdec`, `_strinc`, `_strninc`,
+/// `_strncnt`, `_strnextc`, `_strspnp`), legacy stdio wrappers (`_getw`,
+/// `_putw`, `_fgetchar`, `_fputchar`, `_fgetwchar`, `_fputwchar`, `_filbuf`,
+/// `_flsbuf`), `_matherr`, and `_heapset`.
+namespace win32_crtdll
+
+// ---------------------------------------------------------------------------
+// Legacy C++ operator new/delete & new handler
+// ---------------------------------------------------------------------------
+
+pub fn crt_op_new(size: u64) -> u64 needs { CrtdllHostHook } {
+    CrtdllHostHook.malloc(if size == 0u64 { 1u64 } else { size })
+}
+
+pub fn crt_op_delete(ptr: u64) needs { CrtdllHostHook } {
+    CrtdllHostHook.free(ptr)
+}
+
+pub fn crt_set_new_handler(mut state: CrtdllState, handler: u64) -> u64 {
+    let prev = state.new_handler
+    state.new_handler = handler
+    prev
+}
+
+/// `void __GetMainArgs(int *argc, char ***argv, char ***envp, int expand)`.
+pub fn crt_get_main_args(
+    state: CrtdllState,
+    argc_out: u64,
+    argv_out: u64,
+    envp_out: u64,
+    expand: i32,
+) needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    if CrtdllHostHook.get_main_args(argc_out, argv_out, envp_out, expand).is_some() {
+        return
+    }
+    if state.destroyed {
+        return
+    }
+    if argc_out != 0u64 && state.argc_va != 0u64 {
+        let argc = guest_rd_u32(state.argc_va) ?? 0u32
+        guest_wr_u32(argc_out, argc)
+    }
+    if argv_out != 0u64 && state.argv_va != 0u64 {
+        let argv = guest_rd_u64(state.argv_va) ?? 0u64
+        guest_wr_u64(argv_out, argv)
+    }
+    if envp_out != 0u64 && state.environ_va != 0u64 {
+        let envp = guest_rd_u64(state.environ_va) ?? 0u64
+        guest_wr_u64(envp_out, envp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-pair swap & legacy string stepping helpers
+// ---------------------------------------------------------------------------
+
+pub fn crt_swab(src: u64, dst: u64, n: i32) needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 || n <= 1i32 {
+        return
+    }
+    let pairs = n.cast_unsigned().to_u64() >> 1u64
+    let bytes = pairs * 2u64
+    if !is_valid_guest_span(src, bytes) || !is_valid_guest_span(dst, bytes) {
+        return
+    }
+    for i in 0u64..pairs {
+        let off = i * 2u64
+        let a = port_guest_mem.GuestMemSys.rd_u8(src + off)
+        let b = port_guest_mem.GuestMemSys.rd_u8(src + off + 1u64)
+        port_guest_mem.GuestMemSys.wr_u8(dst + off, b)
+        port_guest_mem.GuestMemSys.wr_u8(dst + off + 1u64, a)
+    }
+}
+
+pub fn crt_strdec(start: u64, current: u64) -> u64 {
+    if start == 0u64 || current == 0u64 || current <= start {
+        0u64
+    } else {
+        current - 1u64
+    }
+}
+
+pub fn crt_strinc(current: u64) -> u64 {
+    if current == 0u64 {
+        0u64
+    } else {
+        checked_add64(current, 1u64) ?? 0u64
+    }
+}
+
+pub fn crt_strninc(current: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if current == 0u64 {
+        return 0u64
+    }
+    let p = current
+    for _ in 0u64..count {
+        if port_guest_mem.GuestMemSys.rd_u8(p) == 0u8 {
+            break
+        }
+        let .Some(next) = checked_add64(p, 1u64) else { break }
+        p = next
+    }
+    p
+}
+
+pub fn crt_strncnt(s: u64, max_n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < max_n {
+        let .Some(cur) = checked_add64(s, i) else { break }
+        if port_guest_mem.GuestMemSys.rd_u8(cur) == 0u8 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+pub fn crt_strnextc(s: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u8(s).to_u32() }
+}
+
+pub fn crt_strspnp(s: u64, charset: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || charset == 0u64 {
+        return 0u64
+    }
+    let table: [u8; 256] = [0u8; 256]
+    for i in 0u64..MAX_STR_SCAN {
+        let .Some(cp) = checked_add64(charset, i) else { break }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cp)
+        if b == 0u8 {
+            break
+        }
+        table[b.to_u64()] = 1u8
+    }
+    for i in 0u64..MAX_STR_SCAN {
+        let .Some(p) = checked_add64(s, i) else { return 0u64 }
+        let b = port_guest_mem.GuestMemSys.rd_u8(p)
+        if b == 0u8 {
+            return 0u64
+        }
+        if table[b.to_u64()] == 0u8 {
+            return p
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Legacy stdio, `_matherr`, and `_heapset`
+// ---------------------------------------------------------------------------
+
+pub fn crt_getw(
+    mut state: CrtdllState,
+    stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    let base = get_thread_scratch_va(mut state)
+    if base == 0u64 {
+        return EOF
+    }
+    let slot = base + THREAD_SCRATCH_IO_OFFSET
+    guest_wr_u32(slot, 0u32)
+    let read_n = CrtdllHostHook.fread(slot, 4u64, 1u64, stream) ?? 0u64
+    if read_n == 1u64 {
+        (guest_rd_u32(slot) ?? 0u32).cast_signed()
+    } else {
+        EOF
+    }
+}
+
+pub fn crt_putw(
+    mut state: CrtdllState,
+    val: i32,
+    stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    let base = get_thread_scratch_va(mut state)
+    if base == 0u64 {
+        return EOF
+    }
+    let slot = base + THREAD_SCRATCH_IO_OFFSET
+    guest_wr_u32(slot, val.cast_unsigned())
+    let written = CrtdllHostHook.fwrite(slot, 4u64, 1u64, stream) ?? 0u64
+    if written == 1u64 { val } else { EOF }
+}
+
+pub fn crt_fgetchar() -> i32 needs { CrtdllHostHook } {
+    CrtdllHostHook.getchar() ?? EOF
+}
+
+pub fn crt_fputchar(c: i32) -> i32 needs { CrtdllHostHook } {
+    CrtdllHostHook.putchar(c) ?? EOF
+}
+
+pub fn crt_fgetwchar() -> u16 needs { CrtdllHostHook } {
+    let .Some(stdin) = CrtdllHostHook.iob_func(0u32) else { return WEOF_U16 }
+    let .Some(ch) = CrtdllHostHook.fgetwc(stdin) else { return WEOF_U16 }
+    (ch & 0xFFFFu32).to_u16()
+}
+
+pub fn crt_fputwchar(c: u16) -> u16 needs { CrtdllHostHook } {
+    let .Some(stdout) = CrtdllHostHook.iob_func(1u32) else { return WEOF_U16 }
+    let .Some(ch) = CrtdllHostHook.fputwc(c, stdout) else { return WEOF_U16 }
+    (ch & 0xFFFFu32).to_u16()
+}
+
+pub fn crt_filbuf(stream: u64) -> i32 needs { CrtdllHostHook } {
+    CrtdllHostHook.filbuf(stream) ?? EOF
+}
+
+pub fn crt_flsbuf(ch: i32, stream: u64) -> i32 needs { CrtdllHostHook } {
+    CrtdllHostHook.flsbuf(ch, stream) ?? EOF
+}
+
+pub fn crt_matherr() -> i32 {
+    0i32
+}
+
+/// Preserve any consistency error reported by `_heapchk` and set `errno = ENOSYS`
+/// (matching `crates/win32-rt/src/misc/crtdll.rs::crt_heapset`).
+pub fn crt_heapset() -> i32 needs { CrtdllHostHook } {
+    let status = CrtdllHostHook.heapchk() ?? HEAP_OK
+    CrtdllHostHook.set_errno(ENOSYS)
+    status
+}

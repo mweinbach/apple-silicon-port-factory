@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/winevulkan.rs.
+// Command declarations checked against Wine 12 include/wine/vulkan.h and
+// dlls/{winevulkan/winevulkan,vulkan-1/vulkan-1}.spec, generated from the Khronos
+// Vulkan registry (Copyright 2015-2026 The Khronos Group Inc., Apache-2.0 OR MIT).
+
+/// `winevulkan.dll` package constants, owned `WinevulkanState`, and minimal
+/// Win64 dispatch types.
+///
+/// Only the 262 public `winevulkan.spec` names belong here; loader-specific
+/// NvLL functions, promotion aliases, and private ICD/COM entry points are
+/// intentionally excluded. Every registered export forwards directly to
+/// `vulkan-1.dll` via `win32_abi_core.DllRegistry.register_forward`.
+namespace win32_winevulkan
+
+/// Package ABI contract version for `win32_winevulkan`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const WINEVULKAN_DLL: str = "winevulkan.dll"
+/// Canonical forward target DLL (canonicalized to `vulkan_1.dll` by `DllRegistry`).
+pub const VULKAN_DLL: str = "vulkan-1.dll"
+
+/// Reserved synthetic dispatch base (`"VKW"` in bits `47..24`, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_564B_5700_0000
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments matching the `win32_d3d10` convention.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Owned, global-free `winevulkan.dll` state handle for uniform lifecycle wiring.
+///
+/// All mutable state lives inside this struct (currently only the lifecycle
+/// flag because every export forwards directly to `vulkan-1.dll`).
+@derive(Copy, Eq, Show)
+pub struct WinevulkanState {
+    priv destroyed: bool
+}
+
+/// Construct a new `WinevulkanState`.
+pub fn WinevulkanState.new() -> WinevulkanState {
+    WinevulkanState { destroyed: false }
+}
+
+/// Return `true` after `WinevulkanState.destroy()` has run.
+pub fn WinevulkanState.is_destroyed(state: WinevulkanState) -> bool {
+    state.destroyed
+}
+
+/// Dispose of `state`. Idempotent.
+pub fn WinevulkanState.destroy(mut state: WinevulkanState) {
+    state.destroyed = true
+}
+
+priv fn cmp_ascii(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+}

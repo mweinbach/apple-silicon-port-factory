@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/unicows.rs:
+// Ported from Wine 11.23 dlls/unicows/ (LGPL-2.1-or-later)
+
+/// `DllRegistry` registration and Win64 ABI dispatch for `unicows.dll`:
+/// 115 local wrapper slots (`0..EXPORT_COUNT`, `.FnPtr`) plus 392 direct
+/// `.Forward` entries (`forwards.blood`) = 507 total `unicows.dll` exports.
+namespace win32_unicows
+
+/// Number of locally dispatched compatibility wrapper exports (`0..115`).
+pub const EXPORT_COUNT: u64 = 115
+/// Total `DllRegistry` entries registered on `unicows.dll` (`115 + 392 = 507`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact names of the 115 locally dispatched `unicows.dll` wrappers (`0..115`).
+pub const WRAPPER_EXPORT_NAMES: [str; 115] = [
+    "__FreeAllLibrariesInMsluDll"
+    "IsBadStringPtrW"
+    "RegLoadKeyW"
+    "RegReplaceKeyW"
+    "RegSaveKeyW"
+    "RegUnLoadKeyW"
+    "MessageBoxExW"
+    "MessageBoxIndirectW"
+    "DefFrameProcW"
+    "DefMDIChildProcW"
+    "SetWindowsHookW"
+    "BroadcastSystemMessageW"
+    "SendMessageCallbackW"
+    "CallMsgFilterW"
+    "CreateMDIWindowW"
+    "DlgDirListW"
+    "DlgDirSelectExW"
+    "DlgDirListComboBoxW"
+    "DlgDirSelectComboBoxExW"
+    "DrawStateW"
+    "GetAltTabInfoW"
+    "GrayStringW"
+    "LoadCursorFromFileW"
+    "WinHelpW"
+    "VerInstallFileW"
+    "GetConsoleTitleW"
+    "SetComputerNameW"
+    "SetVolumeLabelW"
+    "GetCurrencyFormatW"
+    "GetCurrentHwProfileW"
+    "SetLocaleInfoW"
+    "SetCalendarInfoW"
+    "EnumCalendarInfoW"
+    "EnumCalendarInfoExW"
+    "EnumDateFormatsW"
+    "EnumDateFormatsExW"
+    "EnumTimeFormatsW"
+    "EnumSystemCodePagesW"
+    "IsDestinationReachableW"
+    "SHBrowseForFolderW"
+    "SHGetNewLinkInfoW"
+    "ShellAboutW"
+    "FindExecutableW"
+    "PolyTextOutW"
+    "GetTextFaceW"
+    "GetCharABCWidthsW"
+    "GetCharABCWidthsFloatW"
+    "GetOutlineTextMetricsW"
+    "GetGlyphOutlineW"
+    "GetKerningPairsW"
+    "GetCharacterPlacementW"
+    "EnumFontsW"
+    "EnumFontFamiliesW"
+    "EnumFontFamiliesExW"
+    "AddFontResourceW"
+    "RemoveFontResourceW"
+    "CreateScalableFontResourceW"
+    "StartDocW"
+    "ResetDCW"
+    "CreateMetaFileW"
+    "CopyMetaFileW"
+    "GetMetaFileW"
+    "CreateEnhMetaFileW"
+    "CopyEnhMetaFileW"
+    "GetEnhMetaFileW"
+    "GetEnhMetaFileDescriptionW"
+    "CreateColorSpaceW"
+    "GetLogColorSpaceW"
+    "EnumICMProfilesW"
+    "GetICMProfileW"
+    "SetICMProfileW"
+    "UpdateICMRegKeyW"
+    "waveInGetDevCapsW"
+    "midiInGetDevCapsW"
+    "midiOutGetDevCapsW"
+    "joyGetDevCapsW"
+    "auxGetDevCapsW"
+    "mixerGetDevCapsW"
+    "mixerGetLineInfoW"
+    "mixerGetLineControlsW"
+    "mixerGetControlDetailsW"
+    "mciGetDeviceIDW"
+    "mciSendCommandW"
+    "mciSendStringW"
+    "FindTextW"
+    "ReplaceTextW"
+    "PrintDlgW"
+    "PageSetupDlgW"
+    "DdeInitializeW"
+    "DdeCreateStringHandleW"
+    "DdeQueryStringW"
+    "DdeConnect"
+    "DdeConnectList"
+    "DdeQueryConvInfo"
+    "CommConfigDialogW"
+    "GetDefaultCommConfigW"
+    "SetDefaultCommConfigW"
+    "CreateMailslotW"
+    "CallNamedPipeW"
+    "GetNamedPipeHandleStateW"
+    "BeginUpdateResourceA"
+    "BeginUpdateResourceW"
+    "UpdateResourceA"
+    "UpdateResourceW"
+    "EndUpdateResourceA"
+    "EndUpdateResourceW"
+    "FillConsoleOutputCharacterW"
+    "PeekConsoleInputW"
+    "ReadConsoleInputW"
+    "ReadConsoleOutputCharacterW"
+    "ReadConsoleOutputW"
+    "ScrollConsoleScreenBufferW"
+    "WriteConsoleInputW"
+    "WriteConsoleOutputCharacterW"
+    "WriteConsoleOutputW"
+]
+
+/// Return the exact symbol name for local dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(WRAPPER_EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the local dispatch slot `id` (`0..EXPORT_COUNT`) for a wrapper name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if WRAPPER_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid default local dispatch token in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register all 507 `unicows.dll` entries (115 local `.FnPtr` + 392 `.Forward`)
+/// at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Validate `(base, stride)` and register all 507 `unicows.dll` entries atomically.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    register_forwards(mut reg)
+    for i in 0u64..EXPORT_COUNT {
+        let name = WRAPPER_EXPORT_NAMES[i]
+        reg.register_export(UNICOWS_DLL, .Name(name), .FnPtr(base + i * stride))
+    }
+}
+
+/// Dispatch local slots `0..64` (kept `<= 128` arms).
+priv fn dispatch_low(
+    mut state: UnicowsState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    match id {
+        0u32 => .Some(free_all_libraries_in_mslu_dll())
+        1u32 => .Some(i32_to_rax(is_bad_string_ptr_w(a.rcx, a.rdx)))
+        2u32 | 3u32 | 4u32 | 5u32 => .Some(reg_unsupported().to_u64())
+        6u32 => .Some(i32_to_rax(message_box_ex_w(a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        7u32 => .Some(i32_to_rax(message_box_indirect_w(a.rcx)))
+        8u32 => .Some(def_frame_proc_w(a.rcx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        9u32 => .Some(def_mdi_child_proc_w(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        10u32 => .Some(set_windows_hook_w(low_i32(a.rcx), a.rdx))
+        11u32 => .Some(1u64)
+        12u32 => .Some(i32_to_rax(send_message_callback_w(a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        13u32 => .Some(i32_to_rax(FALSE))
+        14u32 => .Some(create_mdi_window_w(
+            a.rcx, a.rdx, low_u32(a.r8), low_i32(a.r9),
+            low_i32(a.arg(4u64)), low_i32(a.arg(5u64)), low_i32(a.arg(6u64)),
+            a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        ))
+        15u32 | 16u32 | 17u32 | 18u32 => .Some(0u64)
+        19u32 => .Some(i32_to_rax(TRUE))
+        20u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        21u32 => .Some(i32_to_rax(TRUE))
+        22u32 => .Some(load_cursor_from_file_w(a.rcx))
+        23u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        24u32 => .Some(VIF_CANNOTREADSRC.to_u64())
+        25u32 => .Some(get_console_title_w(state, a.rcx, low_u32(a.rdx)).to_u64())
+        26u32 => .Some(i32_to_rax(set_computer_name_w(mut state, a.rcx)))
+        27u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        28u32 => .Some(i32_to_rax(get_currency_format_w(a.r8, a.arg(4u64), low_i32(a.arg(5u64)))))
+        29u32 => .Some(i32_to_rax(get_current_hw_profile_w(a.rcx)))
+        30u32 | 31u32 => .Some(fail_bool(ERROR_ACCESS_DENIED))
+        32u32 | 33u32 | 34u32 | 35u32 | 36u32 | 37u32 => .Some(i32_to_rax(TRUE))
+        38u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        39u32 => .Some(0u64)
+        40u32 => .Some(i32_to_rax(sh_get_new_link_info_w(a.r9)))
+        41u32 => .Some(i32_to_rax(TRUE))
+        42u32 => .Some(find_executable_w(a.r8))
+        43u32 => .Some(i32_to_rax(poly_text_out_w(a.rcx, a.rdx, low_i32(a.r8))))
+        44u32 => .Some(i32_to_rax(get_text_face_w(a.rcx, low_i32(a.rdx), a.r8)))
+        45u32 => .Some(i32_to_rax(get_char_abc_widths_w(low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        46u32 => .Some(i32_to_rax(get_char_abc_widths_float_w(low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        47u32 => .Some(0u64)
+        48u32 => .Some(GDI_ERROR.to_u64())
+        49u32 | 50u32 => .Some(0u64)
+        51u32 | 52u32 | 53u32 => .Some(1u64)
+        54u32 => .Some(i32_to_rax(add_font_resource_w(mut state, a.rcx)))
+        55u32 => .Some(i32_to_rax(remove_font_resource_w(mut state, a.rcx)))
+        56u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        57u32 => .Some(i32_to_rax(UnicowsHostHook.start_doc_w(a.rcx, a.rdx) ?? -1i32))
+        58u32 => .Some(a.rcx)
+        59u32 => .Some(UnicowsHostHook.create_meta_file_w(a.rcx) ?? 0u64)
+        60u32 | 61u32 => .Some(fail_null(ERROR_NOT_SUPPORTED))
+        62u32 => .Some(UnicowsHostHook.create_enh_meta_file_w(a.rcx, a.rdx, a.r8, a.r9) ?? 0u64)
+        63u32 => .Some(fail_null(ERROR_NOT_SUPPORTED))
+        _ => .None
+    }
+}
+
+/// Dispatch local slots `64..115` (kept `<= 128` arms).
+priv fn dispatch_high(
+    mut state: UnicowsState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    match id {
+        64u32 => .Some(fail_null(ERROR_NOT_SUPPORTED))
+        65u32 => .Some(0u64)
+        66u32 => .Some(create_color_space_w(mut state))
+        67u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        68u32 => .Some(i32_to_rax(-1i32))
+        69u32 | 70u32 | 71u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        72u32 => .Some(MMSYSERR_NODRIVER.to_u64())
+        73u32 | 74u32 | 76u32 | 77u32 => .Some(MMSYSERR_BADDEVICEID.to_u64())
+        75u32 => .Some((UnicowsHostHook.joy_get_dev_caps_w(a.rcx, a.rdx, low_u32(a.r8)) ?? MMSYSERR_NODRIVER).to_u64())
+        78u32 | 79u32 | 80u32 => .Some(MMSYSERR_INVALHANDLE.to_u64())
+        81u32 => .Some(0u64)
+        82u32 => .Some(MMSYSERR_NODRIVER.to_u64())
+        83u32 => .Some(mci_send_string_w(a.rdx, low_u32(a.r8)).to_u64())
+        84u32 | 85u32 | 86u32 | 87u32 => .Some(0u64)
+        88u32 => .Some(dde_initialize_w(mut state, a.rcx).to_u64())
+        89u32 => .Some(dde_create_string_handle_w(mut state, a.rdx))
+        90u32 => .Some(dde_query_string_w(state, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        91u32 | 92u32 | 93u32 => .Some(0u64)
+        94u32 | 95u32 | 96u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        97u32 => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            .Some(INVALID_HANDLE_VALUE)
+        }
+        98u32 => .Some(fail_bool(ERROR_FILE_NOT_FOUND))
+        99u32 => .Some(fail_bool(ERROR_INVALID_HANDLE))
+        100u32 | 101u32 => .Some(fail_null(ERROR_NOT_SUPPORTED))
+        102u32 | 103u32 | 104u32 | 105u32 => .Some(fail_bool(ERROR_NOT_SUPPORTED))
+        106u32 => .Some(i32_to_rax(console_write_count_ok(low_u32(a.r8), a.arg(4u64))))
+        107u32 | 108u32 => .Some(i32_to_rax(console_write_count_ok(0u32, a.r9)))
+        109u32 => .Some(i32_to_rax(read_console_output_character_w(a.rdx, low_u32(a.r8), a.arg(4u64))))
+        110u32 | 111u32 | 114u32 => .Some(i32_to_rax(TRUE))
+        112u32 => .Some(i32_to_rax(console_write_count_ok(low_u32(a.r8), a.r9)))
+        113u32 => .Some(i32_to_rax(console_write_count_ok(low_u32(a.r8), a.arg(4u64))))
+        _ => .None
+    }
+}
+
+/// Dispatch a local export by dense slot `id` (`0..EXPORT_COUNT`) with active `UnicowsHostHook`.
+pub fn dispatch_by_id_with_hook(
+    mut state: UnicowsState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    if id < 64u32 {
+        dispatch_low(mut state, id, a)
+    } else {
+        dispatch_high(mut state, id, a)
+    }
+}
+
+/// Dispatch a local export by dense slot `id` with the default fail-closed hook.
+pub fn dispatch_by_id(
+    mut state: UnicowsState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UnicowsHostHook.Unsupported } {
+        dispatch_by_id_with_hook(mut state, id, a)
+    }
+}
+
+/// Dispatch a local export VA relative to `(base, stride)` with active `UnicowsHostHook`.
+pub fn dispatch_va_with_hook(
+    mut state: UnicowsState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_hook(mut state, id, a)
+}
+
+/// Dispatch a local export VA relative to `(base, stride)` with the default hook.
+pub fn dispatch_va(
+    mut state: UnicowsState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UnicowsHostHook.Unsupported } {
+        dispatch_va_with_hook(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a local export token at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token(
+    mut state: UnicowsState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a local export by exact case-sensitive name with the default hook.
+pub fn dispatch_by_name(
+    mut state: UnicowsState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}

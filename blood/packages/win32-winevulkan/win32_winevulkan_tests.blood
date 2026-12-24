@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/winevulkan.rs.
+// Command declarations checked against Wine 12 include/wine/vulkan.h and
+// dlls/{winevulkan/winevulkan,vulkan-1/vulkan-1}.spec, generated from the Khronos
+// Vulkan registry (Copyright 2015-2026 The Khronos Group Inc., Apache-2.0 OR MIT).
+
+/// Unit tests covering `win32_winevulkan`: 262 sorted unique exports,
+/// `DllRegistry` forwarding to `vulkan-1.dll` (canonical `vulkan_1.dll`),
+/// exclusion of private/promotion-alias names, atomic range validation,
+/// empty local dispatch band, and idempotent `WinevulkanState.destroy()`.
+namespace win32_winevulkan
+
+test "win32_winevulkan registers 262 sorted unique forwards to vulkan-1" {
+    assert EXPORT_COUNT == 262u64
+    assert FORWARD_COUNT == 262u64
+    assert LOCAL_EXPORT_COUNT == 0u64
+    assert TOTAL_REGISTRY_ENTRIES == 262u64
+    assert DISPATCH_BASE == 0xFFFF_564B_5700_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END == DISPATCH_BASE
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 262u64
+
+    let vk_base: u64 = 0xFFFF_564B_3100_0000u64
+    let seen: Set<str> = Set.new()
+    let prev: str = ""
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        if i > 0u64 {
+            assert cmp_ascii(prev, name) < 0i32
+        }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i.to_u32())
+        assert forward_target_dll(i.to_u32()) == .Some(VULKAN_DLL)
+        assert reg.contains_direct(WINEVULKAN_DLL, .Name(name.clone()))
+        // Without vulkan-1.dll populated, forwarding fails honestly with NotFound.
+        assert (try reg.resolve_name(WINEVULKAN_DLL, name)) == .Err(.NotFound)
+        prev = name
+    }
+    assert seen.len() == 262u64
+    assert export_name_by_id(262u32).is_none()
+    assert forward_target_dll(262u32).is_none()
+    assert export_id_by_name("vkDoesNotExist").is_none()
+
+    // Once vulkan-1.dll exports are registered, every forward resolves to the exact FnPtr.
+    for i in 0u64..EXPORT_COUNT {
+        let name = WINEVULKAN_EXPORT_NAMES[i]
+        reg.register_export(VULKAN_DLL, .Name(name), .FnPtr(vk_base + i * 16u64))
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let name = WINEVULKAN_EXPORT_NAMES[i]
+        let resolved = reg.resolve_detailed(WINEVULKAN_DLL, .Name(name.clone()))?
+        assert resolved.dll == "vulkan_1.dll"
+        assert resolved.key == .Name(name)
+        assert resolved.target == .FnPtr(vk_base + i * 16u64)
+        assert resolved.hops == 1u64
+    }
+
+    // Loader-specific, promoted alias, and private ICD/COM symbols are excluded.
+    let excluded: [str; 4] = [
+        "NvLL_VK_Initialize"
+        "vkCmdBeginRenderingKHR"
+        "vk_icdGetInstanceProcAddr"
+        "DllRegisterServer"
+    ]
+    for name in excluded {
+        assert !reg.contains_direct(WINEVULKAN_DLL, .Name(name.clone()))
+        assert export_id_by_name(name).is_none()
+    }
+}
+
+test "win32_winevulkan rejects invalid ranges atomically and destroys state idempotently" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg.builtin_count() == 0u64
+
+    register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+    assert reg.builtin_count() == 262u64
+
+    let st = WinevulkanState.new()
+    assert !st.is_destroyed()
+    assert !is_dispatch_va(DISPATCH_BASE)
+    assert dispatch_va(st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE, Win64Args.default()).is_none()
+    assert dispatch_token(st, DISPATCH_BASE, Win64Args.from_host_call(1, 2, 3, 4, 5)).is_none()
+    st.destroy()
+    st.destroy()
+    assert st.is_destroyed()
+}

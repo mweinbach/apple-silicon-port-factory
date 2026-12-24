@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crtdll.rs:
+// Ported from Wine 11.23 dlls/crtdll/ (LGPL-2.1-or-later)
+
+/// `DllRegistry` registration and Win64 GPR/XMM ABI dispatch for `crtdll.dll`:
+/// - 32 local `FnPtr` exports (`0..EXPORT_COUNT`),
+/// - 439 direct `.Forward` exports (`forwards.blood`), and
+/// - 31 `DataPtr` guest globals (`data.blood`, via `register_data_exports`)
+/// totaling all 502 `crtdll.dll` exports matching `db/win32_apis.tsv`.
+namespace win32_crtdll
+
+/// Number of locally dispatched `FnPtr` exports (`0..32`).
+pub const EXPORT_COUNT: u64 = 32
+/// Total `DllRegistry` entries registered by `register_exports` (`32 + 439 = 471`).
+pub const CODE_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Total `DllRegistry` entries including the 31 `DataPtr` globals (`471 + 31 = 502`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = CODE_REGISTRY_ENTRIES + DATA_EXPORT_COUNT
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact names of the 32 locally dispatched `crtdll.dll` exports (`0..32`).
+pub const LOCAL_EXPORT_NAMES: [str; 32] = [
+    "??2@YAPAXI@Z"
+    "??3@YAXPAX@Z"
+    "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z"
+    "__GetMainArgs"
+    "_cabs"
+    "_j0"
+    "_j1"
+    "_jn"
+    "_y0"
+    "_y1"
+    "_yn"
+    "_nextafter"
+    "_ecvt"
+    "_fcvt"
+    "_gcvt"
+    "_strdec"
+    "_strinc"
+    "_strninc"
+    "_strncnt"
+    "_strnextc"
+    "_strspnp"
+    "_swab"
+    "_getw"
+    "_putw"
+    "_fgetchar"
+    "_fputchar"
+    "_fgetwchar"
+    "_fputwchar"
+    "_filbuf"
+    "_flsbuf"
+    "_matherr"
+    "_heapset"
+]
+
+/// Return `true` iff local slot `id` returns its `double` result in `XMM0`.
+pub fn export_returns_xmm0(id: u32) -> bool {
+    id >= 4u32 && id <= 11u32
+}
+
+/// Return `true` iff local slot `id` reads or returns Win64 `XMM0`/`XMM1`.
+pub fn export_uses_xmm(id: u32) -> bool {
+    id >= 4u32 && id <= 14u32
+}
+
+/// Return the exact symbol name for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(LOCAL_EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the local slot `id` (`0..EXPORT_COUNT`) for a symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if LOCAL_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its local slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid default local dispatch token in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register the 32 local `FnPtr` exports and 439 `.Forward` entries (`471` total)
+/// at default `(DISPATCH_BASE, DISPATCH_STRIDE)`. Call `register_data_exports`
+/// with an initialized `CrtdllState` (or use `register_all`) to add the 31
+/// `DataPtr` globals (`502` total).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Validate `(base, stride)` and register the 32 local `FnPtr` + 439 `.Forward` entries atomically.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    register_forwards(mut reg)
+    for i in 0u64..EXPORT_COUNT {
+        let name = LOCAL_EXPORT_NAMES[i]
+        reg.register_export(CRTDLL_DLL, .Name(name), .FnPtr(base + i * stride))
+    }
+}
+
+/// Register all 502 `crtdll.dll` entries (32 `FnPtr` + 439 `Forward` + 31 `DataPtr`).
+pub fn register_all(mut reg: win32_abi_core.DllRegistry, state: CrtdllState) -> u64 {
+    register_exports(mut reg)
+    CODE_REGISTRY_ENTRIES + register_data_exports(mut reg, state)
+}
+
+priv fn rax_res(rax: u64) -> DispatchResult {
+    DispatchResult { rax, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn xmm_res(val: f64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: val.to_bits(), returns_xmm0: true }
+}
+
+priv fn xmm_err_res(pair: (f64, i32)) -> DispatchResult needs { CrtdllHostHook } {
+    if pair.1 != 0i32 {
+        CrtdllHostHook.set_errno(pair.1)
+    }
+    xmm_res(pair.0)
+}
+
+/// Dispatch local slot `id` (`0..32`) with Win64 GPR + XMM registers and `CrtdllHostHook`.
+pub fn dispatch_by_id_xmm_with_hook(
+    mut state: CrtdllState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    match id {
+        0u32 => .Some(rax_res(crt_op_new(a.rcx)))
+        1u32 => {
+            crt_op_delete(a.rcx)
+            .Some(rax_res(0u64))
+        }
+        2u32 => .Some(rax_res(crt_set_new_handler(mut state, a.rcx)))
+        3u32 => {
+            crt_get_main_args(state, a.rcx, a.rdx, a.r8, low_i32(a.r9))
+            .Some(rax_res(0u64))
+        }
+        4u32 => .Some(xmm_res(crt_cabs(a.rcx)))
+        5u32 => .Some(xmm_res(bessel_j0(xmm.f64(0u64))))
+        6u32 => .Some(xmm_res(bessel_j1(xmm.f64(0u64))))
+        // Win64 ABI: `int n` is in `RCX` (slot 0), `double x` is in `XMM1` (slot 1).
+        7u32 => .Some(xmm_res(bessel_jn(low_i32(a.rcx), xmm.f64(1u64))))
+        8u32 => .Some(xmm_err_res(bessel_y0(xmm.f64(0u64))))
+        9u32 => .Some(xmm_err_res(bessel_y1(xmm.f64(0u64))))
+        10u32 => .Some(xmm_err_res(bessel_yn(low_i32(a.rcx), xmm.f64(1u64))))
+        11u32 => .Some(xmm_err_res(crt_nextafter(xmm.f64(0u64), xmm.f64(1u64))))
+        12u32 => .Some(rax_res(crt_ecvt(mut state, xmm.f64(0u64), low_i32(a.rdx), a.r8, a.r9)))
+        13u32 => .Some(rax_res(crt_fcvt(mut state, xmm.f64(0u64), low_i32(a.rdx), a.r8, a.r9)))
+        14u32 => .Some(rax_res(crt_gcvt(xmm.f64(0u64), low_i32(a.rdx), a.r8)))
+        15u32 => .Some(rax_res(crt_strdec(a.rcx, a.rdx)))
+        16u32 => .Some(rax_res(crt_strinc(a.rcx)))
+        17u32 => .Some(rax_res(crt_strninc(a.rcx, a.rdx)))
+        18u32 => .Some(rax_res(crt_strncnt(a.rcx, a.rdx)))
+        19u32 => .Some(rax_res(crt_strnextc(a.rcx).to_u64()))
+        20u32 => .Some(rax_res(crt_strspnp(a.rcx, a.rdx)))
+        21u32 => {
+            crt_swab(a.rcx, a.rdx, low_i32(a.r8))
+            .Some(rax_res(0u64))
+        }
+        22u32 => .Some(rax_res(i32_to_rax(crt_getw(mut state, a.rcx))))
+        23u32 => .Some(rax_res(i32_to_rax(crt_putw(mut state, low_i32(a.rcx), a.rdx))))
+        24u32 => .Some(rax_res(i32_to_rax(crt_fgetchar())))
+        25u32 => .Some(rax_res(i32_to_rax(crt_fputchar(low_i32(a.rcx)))))
+        26u32 => .Some(rax_res(crt_fgetwchar().to_u64()))
+        27u32 => .Some(rax_res(crt_fputwchar(low_u16(a.rcx)).to_u64()))
+        28u32 => .Some(rax_res(i32_to_rax(crt_filbuf(a.rcx))))
+        29u32 => .Some(rax_res(i32_to_rax(crt_flsbuf(low_i32(a.rcx), a.rdx))))
+        30u32 => .Some(rax_res(i32_to_rax(crt_matherr())))
+        31u32 => .Some(rax_res(i32_to_rax(crt_heapset())))
+        _ => .None
+    }
+}
+
+/// Dispatch a local export VA with Win64 GPR + XMM registers and `CrtdllHostHook`.
+pub fn dispatch_va_xmm_with_hook(
+    mut state: CrtdllState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_xmm_with_hook(mut state, id, a, xmm)
+}
+
+/// Dispatch a local export VA with Win64 GPR + XMM registers and the default hook.
+pub fn dispatch_va_xmm(
+    mut state: CrtdllState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { CrtdllHostHook.Unavailable } {
+        dispatch_va_xmm_with_hook(mut state, base, stride, va, a, xmm)
+    }
+}
+
+/// Dispatch a default-band token with Win64 GPR + XMM registers.
+pub fn dispatch_token_xmm(
+    mut state: CrtdllState,
+    token: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_xmm(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a, xmm)
+}
+
+/// Dispatch a local export VA relative to `(base, stride)` (integer-only convenience).
+pub fn dispatch_va(
+    mut state: CrtdllState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(res) = dispatch_va_xmm(mut state, base, stride, va, a, Win64XmmArgs.default()) else {
+        return .None
+    }
+    .Some(if res.returns_xmm0 { res.xmm0 } else { res.rax })
+}
+
+/// Dispatch a default-band token (integer-only convenience).
+pub fn dispatch_token(
+    mut state: CrtdllState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}

@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/cvt.rs and crates/win32-rt/src/msvcrt/numeric.rs.
+// Calling conventions, conversion behavior and test cases adapted from Wine
+// 12.0-rc2, dlls/ucrtbase/ucrtbase.spec, dlls/msvcrt/{math,string}.c,
+// dlls/msvcrt/tests/{printf,string}.c and include/msvcrt/stdlib.h.
+// Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000,2002,2004
+// Uwe Bonnes, 2000 Jon Griffiths, 2004 Aneurin Price, 2005 Mike McCormack.
+
+/// Pure-Blood exact binary64-to-decimal formatting for `crtdll.dll`:
+/// `_ecvt`, `_fcvt` (per-thread arena buffer, half-away-from-zero rounding),
+/// and legacy `_gcvt` (`%.*g` format with 3-digit exponents, ties-to-even).
+namespace win32_crtdll
+
+priv const DEC_BASE: u64 = 1_000_000_000u64
+priv const POW5_12: u64 = 244_140_625u64
+priv const POW2_29: u64 = 536_870_912u64
+priv const MAX_ECVT_DIGITS: i32 = 347 // CVTBUFSIZE (349) - 2
+priv const MAX_GCVT_DIGITS: i32 = 1024
+
+/// Unsigned base-10^9 big integer (least-significant limb first).
+priv struct BigDec {
+    limbs: Vec<u32>
+}
+
+priv fn BigDec.from_u64(v: u64) -> BigDec {
+    let limbs: Vec<u32> = Vec.with_capacity(4u64)
+    let lo = (v % DEC_BASE).to_u32()
+    let hi = (v / DEC_BASE).to_u32()
+    limbs.push(lo)
+    if hi > 0u32 {
+        limbs.push(hi)
+    }
+    BigDec { limbs: move limbs }
+}
+
+priv fn BigDec.mul_small(mut b: BigDec, factor: u64) {
+    let carry: u64 = 0u64
+    let n = b.limbs.len()
+    for i in 0u64..n {
+        let prod = b.limbs[i].to_u64() * factor + carry
+        b.limbs[i] = (prod % DEC_BASE).to_u32()
+        carry = prod / DEC_BASE
+    }
+    while carry > 0u64 {
+        b.limbs.push((carry % DEC_BASE).to_u32())
+        carry = carry / DEC_BASE
+    }
+}
+
+priv fn push_u32_decimal(mut out: Vec<u8>, val: u32, pad9: bool) {
+    let tmp: [u8; 9] = [0u8; 9]
+    let len: u64 = 0u64
+    let cur = val
+    if cur == 0u32 {
+        tmp[0] = '0'
+        len = 1u64
+    } else {
+        while cur > 0u32 {
+            tmp[len] = ((cur % 10u32).to_u8()) + '0'
+            cur = cur / 10u32
+            len += 1u64
+        }
+    }
+    if pad9 {
+        let z = 9u64 - len
+        for _ in 0u64..z {
+            out.push('0')
+        }
+    }
+    let idx = len
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push(tmp[idx])
+    }
+}
+
+priv fn BigDec.to_ascii_digits(b: BigDec) -> Vec<u8> {
+    let n = b.limbs.len()
+    let out: Vec<u8> = Vec.with_capacity(n * 9u64)
+    if n == 0u64 {
+        out.push('0')
+        return out
+    }
+    let top = n - 1u64
+    push_u32_decimal(mut out, b.limbs[top], false)
+    let idx = top
+    while idx > 0u64 {
+        idx -= 1u64
+        push_u32_decimal(mut out, b.limbs[idx], true)
+    }
+    out
+}
+
+priv struct Decimal {
+    digits: Vec<u8>
+    point: i32
+}
+
+priv fn str_to_ascii_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn exceptional_ecvt_digits(value: f64) -> Vec<u8> {
+    let bits = value.to_bits()
+    if std.f64.is_infinite(value) {
+        str_to_ascii_vec("1#INF")
+    } else if bits == 0xFFF8_0000_0000_0000u64 {
+        str_to_ascii_vec("1#IND")
+    } else if (bits & (1u64 << 51u64)) == 0u64 {
+        str_to_ascii_vec("1#SNAN")
+    } else {
+        str_to_ascii_vec("1#QNAN")
+    }
+}
+
+/// Convert `|value|` into its exact ASCII decimal digits and decimal-point index.
+priv fn exact_decimal_abs(value: f64) -> Decimal {
+    let bits = value.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    if bits == 0u64 {
+        let d: Vec<u8> = Vec.with_capacity(1u64)
+        d.push('0')
+        return Decimal { digits: move d, point: 0i32 }
+    }
+    let raw_exp = (bits >> 52u64).to_i32()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let sig = if raw_exp == 0i32 { frac } else { frac | 0x0010_0000_0000_0000u64 }
+    let exp2 = if raw_exp == 0i32 { -1074i32 } else { raw_exp - 1075i32 }
+    let big = BigDec.from_u64(sig)
+    if exp2 >= 0i32 {
+        let rem = exp2.cast_unsigned().to_u64()
+        while rem >= 29u64 {
+            big.mul_small(POW2_29)
+            rem -= 29u64
+        }
+        if rem > 0u64 {
+            big.mul_small(1u64 << rem)
+        }
+        let digits = big.to_ascii_digits()
+        let pt = digits.len().to_i32()
+        return Decimal { digits: move digits, point: pt }
+    }
+    let k = (-exp2).cast_unsigned().to_u64()
+    let rem = k
+    while rem >= 12u64 {
+        big.mul_small(POW5_12)
+        rem -= 12u64
+    }
+    let p5: u64 = 1u64
+    for _ in 0u64..rem {
+        p5 *= 5u64
+    }
+    if p5 > 1u64 {
+        big.mul_small(p5)
+    }
+    let digits = big.to_ascii_digits()
+    let pt = digits.len().to_i32() - k.to_i32()
+    Decimal { digits: move digits, point: pt }
+}
+
+priv fn truncate_vec(move v: Vec<u8>, max_len: u64) -> Vec<u8> {
+    if v.len() <= max_len {
+        return v
+    }
+    v.slice(0u64, max_len)
+}
+
+/// Round `dec` to `requested` digits (half away from zero). Returns the final
+/// digit count (matching `crates/win32-rt/src/ucrt/cvt.rs::Decimal::round`).
+priv fn round_decimal(mut dec: Decimal, requested: i32, fixed: bool, ties_even: bool) -> u64 {
+    let count = if requested <= 0i32 { 0u64 } else { requested.cast_unsigned().to_u64() }
+    let up = false
+    if requested >= 0i32 && count < dec.digits.len() {
+        let next = dec.digits[count]
+        if next > '5' {
+            up = true
+        } else if next == '5' {
+            if !ties_even {
+                up = true
+            } else {
+                let has_tail = for i in (count + 1u64)..dec.digits.len() {
+                    if dec.digits[i] != '0' {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if has_tail {
+                    up = true
+                } else if count > 0u64 {
+                    let prev_d = dec.digits[count - 1u64] - '0'
+                    up = (prev_d & 1u8) != 0u8
+                }
+            }
+        }
+    }
+    let old = std.mem.replace(mut dec.digits, Vec.new())
+    let kept = truncate_vec(move old, count)
+    if up {
+        let carry = true
+        let idx = kept.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if kept[idx] != '9' {
+                kept[idx] = kept[idx] + 1u8
+                carry = false
+                break
+            }
+            kept[idx] = '0'
+        }
+        if carry {
+            dec.point += 1i32
+            let shifted: Vec<u8> = Vec.with_capacity(kept.len() + 1u64)
+            if fixed {
+                shifted.push('1')
+                for i in 0u64..kept.len() {
+                    shifted.push(kept[i])
+                }
+                dec.digits = move shifted
+                return count + 1u64
+            }
+            if count > 0u64 {
+                shifted.push('1')
+                for i in 0u64..(count - 1u64) {
+                    shifted.push(kept[i])
+                }
+            }
+            dec.digits = move shifted
+            return count
+        }
+    }
+    dec.digits = move kept
+    count
+}
+
+priv fn write_ecvt_or_fcvt(
+    mut state: CrtdllState,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+    fixed: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    let buf = get_thread_scratch_va(mut state)
+    if buf == 0u64 {
+        return 0u64
+    }
+    guest_wr_u8(buf, 0u8)
+    if point_va == 0u64 || sign_va == 0u64
+        || !is_valid_guest_span(point_va, 4u64)
+        || !is_valid_guest_span(sign_va, 4u64)
+    {
+        CrtdllHostHook.set_errno(EINVAL)
+        return 0u64
+    }
+    let dec = if std.f64.is_finite(value) {
+        let full = exact_decimal_abs(value)
+        Decimal { digits: truncate_vec(move full.digits, CVTBUFSIZE), point: full.point }
+    } else {
+        Decimal { digits: exceptional_ecvt_digits(value), point: 1i32 }
+    }
+    let req = if fixed { std.i32.saturating_add(count, dec.point) } else { count }
+    if req > MAX_ECVT_DIGITS {
+        req = MAX_ECVT_DIGITS
+    }
+    let n = round_decimal(mut dec, req, fixed, false)
+    let used = dec.digits.len()
+    if used > 0u64 {
+        let _ = guest_write_bytes(buf, dec.digits.view_of())
+    }
+    if n > used {
+        port_guest_mem.GuestMemSys.fill(buf + used, '0', n - used)
+    }
+    guest_wr_u8(buf + n, 0u8)
+    let neg = if (value.to_bits() & 0x8000_0000_0000_0000u64) != 0u64 { 1u32 } else { 0u32 }
+    guest_wr_u32(sign_va, neg)
+    guest_wr_u32(point_va, dec.point.cast_unsigned())
+    buf
+}
+
+/// `char *_ecvt(double value, int count, int *dec, int *sign)`.
+pub fn crt_ecvt(
+    mut state: CrtdllState,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    write_ecvt_or_fcvt(mut state, value, count, point_va, sign_va, false)
+}
+
+/// `char *_fcvt(double value, int count, int *dec, int *sign)`.
+pub fn crt_fcvt(
+    mut state: CrtdllState,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    write_ecvt_or_fcvt(mut state, value, count, point_va, sign_va, true)
+}
+
+priv fn push_exp3(mut out: std.bytes.Bytes, exp: i32) {
+    out.push_byte('e')
+    let mag = if exp < 0i32 {
+        out.push_byte('-')
+        (-exp).cast_unsigned().to_u64()
+    } else {
+        out.push_byte('+')
+        exp.cast_unsigned().to_u64()
+    }
+    if mag < 100u64 { out.push_byte('0') }
+    if mag < 10u64 { out.push_byte('0') }
+    out.push_u64(mag)
+}
+
+/// Legacy `msvcrt` / `crtdll` `char *_gcvt(double value, int digits, char *buffer)`
+/// (`%.*g` format with 3-digit exponents and stripped trailing fractional zeros).
+pub fn crt_gcvt(
+    value: f64,
+    digits: i32,
+    dst_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    if dst_va == 0u64 {
+        CrtdllHostHook.set_errno(EINVAL)
+        return 0u64
+    }
+    if digits < 0i32 || digits > MAX_GCVT_DIGITS {
+        CrtdllHostHook.set_errno(ERANGE)
+        return 0u64
+    }
+    let out = std.bytes.Bytes.new()
+    let bits = value.to_bits()
+    let neg = (bits & 0x8000_0000_0000_0000u64) != 0u64
+    if neg {
+        out.push_byte('-')
+    }
+    if !std.f64.is_finite(value) {
+        if std.f64.is_infinite(value) {
+            out.push_str("1.#INF")
+        } else if bits == 0xFFF8_0000_0000_0000u64 {
+            out.push_str("1.#IND")
+        } else {
+            out.push_str("1.#QNAN")
+        }
+        out.push_byte(0u8)
+        let raw = std.bytes.Bytes.into_vec(move out)
+        return if guest_write_bytes(dst_va, raw.view_of()) { dst_va } else { 0u64 }
+    }
+    if (bits & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 {
+        out.push_byte('0')
+        out.push_byte(0u8)
+        let raw = std.bytes.Bytes.into_vec(move out)
+        return if guest_write_bytes(dst_va, raw.view_of()) { dst_va } else { 0u64 }
+    }
+    let prec = if digits == 0i32 { 1i32 } else { digits }
+    let dec = exact_decimal_abs(value)
+    let _ = round_decimal(mut dec, prec, false, true)
+    let end = dec.digits.len()
+    while end > 1u64 && dec.digits[end - 1u64] == '0' {
+        end -= 1u64
+    }
+    let exp10 = dec.point - 1i32
+    if exp10 < -4i32 || exp10 >= prec {
+        out.push_byte(dec.digits[0])
+        if end > 1u64 {
+            out.push_byte('.')
+            for i in 1u64..end {
+                out.push_byte(dec.digits[i])
+            }
+        }
+        push_exp3(mut out, exp10)
+    } else if dec.point <= 0i32 {
+        out.push_str("0.")
+        let zeros = (-dec.point).cast_unsigned().to_u64()
+        for _ in 0u64..zeros {
+            out.push_byte('0')
+        }
+        for i in 0u64..end {
+            out.push_byte(dec.digits[i])
+        }
+    } else {
+        let pt = dec.point.cast_unsigned().to_u64()
+        if end <= pt {
+            for i in 0u64..end {
+                out.push_byte(dec.digits[i])
+            }
+            for _ in 0u64..(pt - end) {
+                out.push_byte('0')
+            }
+        } else {
+            for i in 0u64..pt {
+                out.push_byte(dec.digits[i])
+            }
+            out.push_byte('.')
+            for i in pt..end {
+                out.push_byte(dec.digits[i])
+            }
+        }
+    }
+    out.push_byte(0u8)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    if guest_write_bytes(dst_va, raw.view_of()) { dst_va } else { 0u64 }
+}

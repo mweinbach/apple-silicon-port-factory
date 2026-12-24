@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crtdll.rs:
+// Ported from Wine 11.23 dlls/crtdll/ (LGPL-2.1-or-later)
+
+/// Pure-Blood legacy math routines for `crtdll.dll` (zero C/libm FFI):
+/// - Bessel functions `_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn` using
+///   double-double (Knuth/FMA) power series for `|x| <= 24.0`, Hankel
+///   asymptotic expansions for `|x| > 24.0`, Miller backward recurrence (and
+///   Stirling underflow short-circuit) for `J_n` when `|n| > |x|`, and stable
+///   forward recurrence for `J_n` (`|n| <= |x|`) and `Y_n`.
+/// - `_cabs` (`hypot(x, y)` on unaligned guest `{ f64, f64 }`).
+/// - `_nextafter` (IEEE-754 binary64 next representable neighbor).
+namespace win32_crtdll
+
+priv const EULER_GAMMA: f64 = 0.5772156649015329
+priv const TWO_OVER_PI: f64 = 0.6366197723675814
+priv const INV_SQRT2: f64 = 0.7071067811865476
+priv const SERIES_CUTOFF: f64 = 24.0
+priv const F64_SIGN_BIT: u64 = 0x8000_0000_0000_0000
+priv const F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000
+priv const F64_MAG_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Double-double (106-bit) arithmetic using Knuth `two_sum` and `std.f64.fma`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Dd {
+    hi: f64
+    lo: f64
+}
+
+priv fn two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b
+    let v = s - a
+    let e = (a - (s - v)) + (b - v)
+    Dd { hi: s, lo: e }
+}
+
+priv fn two_prod(a: f64, b: f64) -> Dd {
+    let p = a * b
+    let e = std.f64.fma(a, b, -p)
+    Dd { hi: p, lo: e }
+}
+
+priv fn dd_add(a: Dd, b: Dd) -> Dd {
+    let s = two_sum(a.hi, b.hi)
+    let t = two_sum(a.lo, b.lo)
+    let c = two_sum(s.hi, s.lo + t.hi)
+    two_sum(c.hi, c.lo + t.lo)
+}
+
+priv fn dd_sub(a: Dd, b: Dd) -> Dd {
+    dd_add(a, Dd { hi: -b.hi, lo: -b.lo })
+}
+
+priv fn dd_mul(a: Dd, b: Dd) -> Dd {
+    let p = two_prod(a.hi, b.hi)
+    let err = p.lo + a.hi * b.lo + a.lo * b.hi
+    two_sum(p.hi, err)
+}
+
+priv fn dd_div_f(a: Dd, b: f64) -> Dd {
+    let q1 = a.hi / b
+    let r = dd_sub(a, two_prod(q1, b))
+    let q2 = (r.hi + r.lo) / b
+    two_sum(q1, q2)
+}
+
+// ---------------------------------------------------------------------------
+// Series (0 < x <= 24) and Hankel asymptotic (x > 24) for order 0 and 1
+// ---------------------------------------------------------------------------
+
+priv fn jy0_series(x: f64) -> (f64, f64) {
+    if x < 1.0e-160 {
+        let y0 = TWO_OVER_PI * (std.f64.ln(x) - std.f64.ln(2.0) + EULER_GAMMA)
+        return (1.0, y0)
+    }
+    let h = 0.5 * x
+    let h2 = two_prod(h, h)
+    let neg_h2 = Dd { hi: -h2.hi, lo: -h2.lo }
+    let term = Dd { hi: 1.0, lo: 0.0 }
+    let j = Dd { hi: 1.0, lo: 0.0 }
+    let harm = Dd { hi: 0.0, lo: 0.0 }
+    let ys = Dd { hi: 0.0, lo: 0.0 }
+    let one = Dd { hi: 1.0, lo: 0.0 }
+    for k in 1u64..160u64 {
+        let kf = k.to_f64()
+        term = dd_div_f(dd_div_f(dd_mul(term, neg_h2), kf), kf)
+        j = dd_add(j, term)
+        harm = dd_add(harm, dd_div_f(one, kf))
+        ys = dd_add(ys, dd_mul(term, harm))
+        let scale = std.f64.max(1.0, std.f64.abs(j.hi))
+        if std.f64.abs(term.hi) <= 1.0e-32 * scale {
+            break
+        }
+    }
+    let j_val = j.hi + j.lo
+    let y_val = TWO_OVER_PI * ((std.f64.ln(h) + EULER_GAMMA) * j_val - (ys.hi + ys.lo))
+    (j_val, y_val)
+}
+
+priv fn jy1_series(x: f64) -> (f64, f64) {
+    if x < 1.0e-160 {
+        let j1 = 0.5 * x
+        let y1 = -TWO_OVER_PI / x
+        return (j1, y1)
+    }
+    let h = 0.5 * x
+    let h2 = two_prod(h, h)
+    let neg_h2 = Dd { hi: -h2.hi, lo: -h2.lo }
+    let term = Dd { hi: h, lo: 0.0 }
+    let j = Dd { hi: h, lo: 0.0 }
+    let hk = Dd { hi: 0.0, lo: 0.0 }
+    let hk1 = Dd { hi: 1.0, lo: 0.0 }
+    let ys = Dd { hi: h, lo: 0.0 }
+    let one = Dd { hi: 1.0, lo: 0.0 }
+    for k in 1u64..160u64 {
+        let kf = k.to_f64()
+        let k1f = (k + 1u64).to_f64()
+        term = dd_div_f(dd_div_f(dd_mul(term, neg_h2), kf), k1f)
+        j = dd_add(j, term)
+        hk = hk1
+        hk1 = dd_add(hk1, dd_div_f(one, k1f))
+        ys = dd_add(ys, dd_mul(term, dd_add(hk, hk1)))
+        let scale = std.f64.max(1.0, std.f64.abs(j.hi))
+        if std.f64.abs(term.hi) <= 1.0e-32 * scale {
+            break
+        }
+    }
+    let j_val = j.hi + j.lo
+    let y_val = TWO_OVER_PI * ((std.f64.ln(h) + EULER_GAMMA) * j_val - 1.0 / x - 0.5 * (ys.hi + ys.lo))
+    (j_val, y_val)
+}
+
+priv fn jy_hankel(order1: bool, x: f64) -> (f64, f64) {
+    let mu = if order1 { 4.0 } else { 0.0 }
+    let p = 1.0
+    let q = 0.0
+    let t = 1.0
+    let inv8x = 0.125 / x
+    let prev = std.f64.INFINITY
+    for k in 1u64..32u64 {
+        let odd = (2u64 * k - 1u64).to_f64()
+        t = t * ((mu - odd * odd) * inv8x / k.to_f64())
+        let at = std.f64.abs(t)
+        if at > prev {
+            break
+        }
+        prev = at
+        let pair = k >> 1u64
+        let sign = if (pair & 1u64) == 0u64 { 1.0 } else { -1.0 }
+        if (k & 1u64) == 0u64 {
+            p += sign * t
+        } else {
+            q += sign * t
+        }
+        if at < 1.0e-17 {
+            break
+        }
+    }
+    let amp = std.f64.sqrt(TWO_OVER_PI / x)
+    let (sx, cx) = std.f64.sin_cos(x)
+    // Avoid catastrophic subtraction `x - pi/4` on huge `x`.
+    let cc = if order1 { (-cx + sx) * INV_SQRT2 } else { (cx + sx) * INV_SQRT2 }
+    let sc = if order1 { (-sx - cx) * INV_SQRT2 } else { (sx - cx) * INV_SQRT2 }
+    (amp * (p * cc - q * sc), amp * (p * sc + q * cc))
+}
+
+priv fn jy0_pos(x: f64) -> (f64, f64) {
+    if x <= SERIES_CUTOFF { jy0_series(x) } else { jy_hankel(false, x) }
+}
+
+priv fn jy1_pos(x: f64) -> (f64, f64) {
+    if x <= SERIES_CUTOFF { jy1_series(x) } else { jy_hankel(true, x) }
+}
+
+// ---------------------------------------------------------------------------
+// Public Bessel APIs (`_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn`)
+// ---------------------------------------------------------------------------
+
+/// Bessel function of the first kind, order 0 (`_j0`).
+pub fn bessel_j0(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    let ax = std.f64.abs(x)
+    if ax == 0.0 { return 1.0 }
+    if std.f64.is_infinite(ax) { return 0.0 }
+    jy0_pos(ax).0
+}
+
+/// Bessel function of the first kind, order 1 (`_j1`).
+pub fn bessel_j1(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x == 0.0 { return x }
+    let ax = std.f64.abs(x)
+    if std.f64.is_infinite(ax) { return 0.0 }
+    let v = jy1_pos(ax).0
+    if x < 0.0 { -v } else { v }
+}
+
+/// Bessel function of the second kind, order 0 (`_y0`).
+pub fn bessel_y0(x: f64) -> (f64, i32) {
+    if std.f64.is_nan(x) { return (x, 0i32) }
+    if x < 0.0 { return (std.f64.NAN, EDOM) }
+    if x == 0.0 { return (std.f64.NEG_INFINITY, ERANGE) }
+    if std.f64.is_infinite(x) { return (0.0, 0i32) }
+    let v = jy0_pos(x).1
+    (v, if std.f64.is_infinite(v) { ERANGE } else { 0i32 })
+}
+
+/// Bessel function of the second kind, order 1 (`_y1`).
+pub fn bessel_y1(x: f64) -> (f64, i32) {
+    if std.f64.is_nan(x) { return (x, 0i32) }
+    if x < 0.0 { return (std.f64.NAN, EDOM) }
+    if x == 0.0 { return (std.f64.NEG_INFINITY, ERANGE) }
+    if std.f64.is_infinite(x) { return (0.0, 0i32) }
+    let v = jy1_pos(x).1
+    (v, if std.f64.is_infinite(v) { ERANGE } else { 0i32 })
+}
+
+priv fn abs_i32_u64(n: i32) -> u64 {
+    if n >= 0i32 {
+        n.cast_unsigned().to_u64()
+    } else {
+        // Handles `i32::MIN` without overflow.
+        let mag_minus_1 = (-(n + 1i32)).cast_unsigned().to_u64()
+        mag_minus_1 + 1u64
+    }
+}
+
+priv fn is_sign_neg_f64(x: f64) -> bool {
+    (x.to_bits() & F64_SIGN_BIT) != 0u64
+}
+
+priv fn jn_pos_miller(m: u64, x: f64) -> f64 {
+    let mf = m.to_f64()
+    // Stirling estimate: `ln(J_m(x)) <= m * (1 + ln(x / (2m)))` for `m > x`.
+    let est = mf * (1.0 + std.f64.ln(x / (2.0 * mf)))
+    if est < -760.0 {
+        return 0.0
+    }
+    let extra = (2.0 * std.f64.sqrt(40.0 * mf)).to_u64() + 44u64
+    let start = m + extra
+    if (start & 1u64) != 0u64 {
+        start += 1u64
+    }
+    let bjp = 0.0
+    let bj = 1.0e-100
+    let sum = 0.0
+    let ans = 0.0
+    let inv_x = 1.0 / x
+    let j = start
+    while j > 0u64 {
+        let bjm = (2u64 * j).to_f64() * inv_x * bj - bjp
+        bjp = bj
+        bj = bjm
+        let abs_bj = std.f64.abs(bj)
+        if abs_bj > 1.0e100 {
+            let scale = 1.0e-100
+            bj *= scale
+            bjp *= scale
+            ans *= scale
+            sum *= scale
+        }
+        let k = j - 1u64
+        if k == m {
+            ans = bj
+        }
+        if k > 0u64 && (k & 1u64) == 0u64 {
+            sum += bj
+        }
+        j -= 1u64
+    }
+    let norm = 2.0 * sum + bj
+    if norm == 0.0 || std.f64.is_nan(norm) {
+        return 0.0
+    }
+    ans / norm
+}
+
+/// Bessel function of the first kind, integer order `n` (`_jn`).
+pub fn bessel_jn(n: i32, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    let m = abs_i32_u64(n)
+    let odd = (m & 1u64) != 0u64
+    let flip = (n < 0i32 && odd) != (is_sign_neg_f64(x) && odd)
+    if m == 0u64 {
+        return bessel_j0(x)
+    }
+    if m == 1u64 {
+        let v = bessel_j1(std.f64.abs(x))
+        return if flip { -v } else { v }
+    }
+    let ax = std.f64.abs(x)
+    if ax == 0.0 || std.f64.is_infinite(ax) {
+        return if flip { -0.0 } else { 0.0 }
+    }
+    let mf = m.to_f64()
+    let val = if ax >= mf {
+        let b0 = jy0_pos(ax).0
+        let b1 = jy1_pos(ax).0
+        let inv_x = 1.0 / ax
+        for k in 1u64..m {
+            let b2 = (2u64 * k).to_f64() * inv_x * b1 - b0
+            b0 = b1
+            b1 = b2
+        }
+        b1
+    } else {
+        jn_pos_miller(m, ax)
+    }
+    if flip { -val } else { val }
+}
+
+/// Bessel function of the second kind, integer order `n` (`_yn`).
+pub fn bessel_yn(n: i32, x: f64) -> (f64, i32) {
+    if std.f64.is_nan(x) { return (x, 0i32) }
+    if x < 0.0 { return (std.f64.NAN, EDOM) }
+    if x == 0.0 { return (std.f64.NEG_INFINITY, ERANGE) }
+    if std.f64.is_infinite(x) { return (0.0, 0i32) }
+    let m = abs_i32_u64(n)
+    let flip = n < 0i32 && (m & 1u64) != 0u64
+    if m == 0u64 {
+        return bessel_y0(x)
+    }
+    if m == 1u64 {
+        let (v, err) = bessel_y1(x)
+        return (if flip { -v } else { v }, err)
+    }
+    let mf = m.to_f64()
+    if mf > x {
+        let est = mf * (1.0 + std.f64.ln(x / (2.0 * mf)))
+        if est < -740.0 {
+            return (if flip { std.f64.INFINITY } else { std.f64.NEG_INFINITY }, ERANGE)
+        }
+    }
+    let y0 = jy0_pos(x).1
+    let y1 = jy1_pos(x).1
+    if std.f64.is_infinite(y1) {
+        return (if flip { std.f64.INFINITY } else { std.f64.NEG_INFINITY }, ERANGE)
+    }
+    let inv_x = 1.0 / x
+    for k in 1u64..m {
+        let y2 = (2u64 * k).to_f64() * inv_x * y1 - y0
+        if std.f64.is_infinite(y2) {
+            let signed = if y2 < 0.0 {
+                if flip { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+            } else {
+                if flip { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+            }
+            return (signed, ERANGE)
+        }
+        y0 = y1
+        y1 = y2
+    }
+    (if flip { -y1 } else { y1 }, 0i32)
+}
+
+// ---------------------------------------------------------------------------
+// `_cabs` and `_nextafter`
+// ---------------------------------------------------------------------------
+
+/// `double _cabs(struct _complex *z)` (unaligned `{ f64 x, f64 y }`).
+pub fn crt_cabs(z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if z_va == 0u64 || !is_valid_guest_span(z_va, 16u64) {
+        return 0.0
+    }
+    let x = port_guest_mem.GuestMemSys.rd_f64(z_va)
+    let y = port_guest_mem.GuestMemSys.rd_f64(z_va + 8u64)
+    std.f64.hypot(x, y)
+}
+
+/// IEEE-754 `double _nextafter(double x, double y)`.
+pub fn crt_nextafter(x: f64, y: f64) -> (f64, i32) {
+    if std.f64.is_nan(x) { return (x, 0i32) }
+    if std.f64.is_nan(y) { return (y, 0i32) }
+    if x == y { return (y, 0i32) }
+    let xb = x.to_bits()
+    let yb = y.to_bits()
+    if (xb & F64_MAG_MASK) == 0u64 {
+        let tiny = (yb & F64_SIGN_BIT) | 1u64
+        return (std.f64.from_bits(tiny), ERANGE)
+    }
+    let next_bits = if (x < y) == (x > 0.0) {
+        xb + 1u64
+    } else {
+        xb - 1u64
+    }
+    let res = std.f64.from_bits(next_bits)
+    let exp = next_bits & F64_EXP_MASK
+    let err = if exp == F64_EXP_MASK || exp == 0u64 { ERANGE } else { 0i32 }
+    (res, err)
+}

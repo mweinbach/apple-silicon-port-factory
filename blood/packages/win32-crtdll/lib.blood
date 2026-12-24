@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crtdll.rs:
+// Ported from Wine 11.23 dlls/crtdll/ (LGPL-2.1-or-later)
+
+/// `crtdll.dll` constants, `CrtdllHostHook` service, Win64 GPR/XMM argument
+/// types, dispatch result record, and unaligned-safe guest-memory helpers.
+namespace win32_crtdll
+
+/// Package ABI contract version for `win32_crtdll`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const CRTDLL_DLL: str = "crtdll.dll"
+
+/// Default synthetic dispatch base (`"CRD"` in bits `47..24`, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4352_4400_0000
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+// MSVC/UCRT `<errno.h>`, `<malloc.h>`, and `<stdio.h>` constants.
+pub const EINVAL: i32 = 22
+pub const EDOM: i32 = 33
+pub const ERANGE: i32 = 34
+pub const ENOSYS: i32 = 40
+pub const EOF: i32 = -1
+pub const WEOF_U16: u16 = 0xFFFFu16
+/// `_HEAPOK` returned by `_heapchk` / `_heapset` when the heap is consistent.
+pub const HEAP_OK: i32 = -2
+/// Default `_fmode` (`_O_TEXT`).
+pub const O_TEXT: i32 = 0x4000
+/// Per-thread `_ecvt` / `_fcvt` output buffer size (`309 + 40 = 349` bytes).
+pub const CVTBUFSIZE: u64 = 349
+/// Safety cap for unbounded C-string scans (`_strspnp`, 64 MiB).
+pub const MAX_STR_SCAN: u64 = 64 * 1024 * 1024
+
+/// Errors returned when constructing `CrtdllState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    OutOfMemory
+}
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Low 64 bits of Win64 volatile floating-point argument registers `XMM0..XMM3`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+/// Construct `Win64XmmArgs` from the low 64 bits of `XMM0..XMM3`.
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Read a Win64 `double` register argument from `XMM[index]` (`0..4`).
+pub fn Win64XmmArgs.f64(x: Win64XmmArgs, index: u64) -> f64 {
+    let bits = match index {
+        0u64 => x.xmm0
+        1u64 => x.xmm1
+        2u64 => x.xmm2
+        3u64 => x.xmm3
+        _ => 0u64
+    }
+    std.f64.from_bits(bits)
+}
+
+/// Dispatch result carrying both `RAX` and optional Win64 `XMM0` return bits.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+}
+
+/// Optional host hook decoupling `win32_crtdll` from `win32-crt` / `port-runner`
+/// for heap allocation, stdio streams, `errno`, `_heapchk`, and `__GetMainArgs`.
+///
+/// Defaults to `CrtdllHostHook.Unavailable`, failing honestly when unwired.
+pub service CrtdllHostHook default CrtdllHostHook.Unavailable {
+    fn malloc(size: u64) -> u64
+    fn free(ptr: u64)
+    fn set_errno(code: i32)
+    fn heapchk() -> Option<i32>
+    fn fread(buf_va: u64, size: u64, count: u64, stream_va: u64) -> Option<u64>
+    fn fwrite(buf_va: u64, size: u64, count: u64, stream_va: u64) -> Option<u64>
+    fn getchar() -> Option<i32>
+    fn putchar(ch: i32) -> Option<i32>
+    fn iob_func(index: u32) -> Option<u64>
+    fn fgetwc(stream_va: u64) -> Option<u32>
+    fn fputwc(ch: u16, stream_va: u64) -> Option<u32>
+    fn filbuf(stream_va: u64) -> Option<i32>
+    fn flsbuf(ch: i32, stream_va: u64) -> Option<i32>
+    fn get_main_args(argc_out: u64, argv_out: u64, envp_out: u64, expand: i32) -> Option<()>
+}
+
+/// Fail-closed default `CrtdllHostHook`.
+pub layer CrtdllHostHook.Unavailable: CrtdllHostHook {
+    fn malloc(_size: u64) -> u64 { 0u64 }
+    fn free(_ptr: u64) {}
+    fn set_errno(_code: i32) {}
+    fn heapchk() -> Option<i32> { .None }
+    fn fread(_buf_va: u64, _size: u64, _count: u64, _stream_va: u64) -> Option<u64> { .None }
+    fn fwrite(_buf_va: u64, _size: u64, _count: u64, _stream_va: u64) -> Option<u64> { .None }
+    fn getchar() -> Option<i32> { .None }
+    fn putchar(_ch: i32) -> Option<i32> { .None }
+    fn iob_func(_index: u32) -> Option<u64> { .None }
+    fn fgetwc(_stream_va: u64) -> Option<u32> { .None }
+    fn fputwc(_ch: u16, _stream_va: u64) -> Option<u32> { .None }
+    fn filbuf(_stream_va: u64) -> Option<i32> { .None }
+    fn flsbuf(_ch: i32, _stream_va: u64) -> Option<i32> { .None }
+    fn get_main_args(_argc_out: u64, _argv_out: u64, _envp_out: u64, _expand: i32) -> Option<()> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+priv fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, val: u8) needs { port_guest_mem.GuestMemSys } {
+    if is_valid_guest_span(addr, 1u64) {
+        port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    }
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if is_valid_guest_span(addr, 4u64) {
+        port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    }
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    if is_valid_guest_span(addr, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    }
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 { 1u64 } else { tid }
+}

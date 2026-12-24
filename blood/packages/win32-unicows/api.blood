@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/unicows.rs:
+// Ported from Wine 11.23 dlls/unicows/ (LGPL-2.1-or-later)
+
+/// Compatibility wrapper implementations for the 115 non-forwarded `unicows.dll`
+/// exports ported faithfully from `crates/win32-rt/src/misc/unicows.rs`.
+///
+/// The 14 wrappers that delegate to `user32.dll`, `gdi32.dll`, `kernel32.dll`,
+/// or `winmm.dll` call `UnicowsHostHook` (defaulting to fail-closed
+/// `UnicowsHostHook.Unsupported`).
+namespace win32_unicows
+
+priv const MAX_ABC_GLYPHS: u64 = 65_536
+priv const F32_BITS_EIGHT: u32 = 0x4100_0000u32
+
+// ---------------------------------------------------------------------------
+// MSLU cleanup & string probing
+// ---------------------------------------------------------------------------
+
+pub fn free_all_libraries_in_mslu_dll() -> u64 {
+    0u64
+}
+
+pub fn is_bad_string_ptr_w(lpsz: u64, ucch_max: u64) -> i32 {
+    if ucch_max == 0u64 {
+        return FALSE
+    }
+    if lpsz == 0u64 { TRUE } else { FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy registry helpers
+// ---------------------------------------------------------------------------
+
+pub fn reg_unsupported() -> u32 {
+    ERROR_NOT_SUPPORTED
+}
+
+// ---------------------------------------------------------------------------
+// Window, dialog, menu, message & hook helpers (delegating via UnicowsHostHook)
+// ---------------------------------------------------------------------------
+
+pub fn message_box_ex_w(
+    hwnd: u64,
+    lp_text: u64,
+    lp_caption: u64,
+    u_type: u32,
+) -> i32 needs { UnicowsHostHook } {
+    UnicowsHostHook.message_box_w(hwnd, lp_text, lp_caption, u_type) ?? 0i32
+}
+
+pub fn message_box_indirect_w(
+    lpmbp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    // Win64 MSGBOXPARAMSW: cbSize(+0:u32), pad(+4), hwndOwner(+8:u64),
+    // hInstance(+16:u64), lpszText(+24:u64), lpszCaption(+32:u64), dwStyle(+40:u32).
+    if lpmbp == 0u64 || !is_valid_guest_span(lpmbp, 48u64) {
+        return 0i32
+    }
+    let hwnd = guest_rd_u64(lpmbp + 8u64) ?? 0u64
+    let text = guest_rd_u64(lpmbp + 24u64) ?? 0u64
+    let caption = guest_rd_u64(lpmbp + 32u64) ?? 0u64
+    let style = guest_rd_u32(lpmbp + 40u64) ?? 0u32
+    UnicowsHostHook.message_box_w(hwnd, text, caption, style) ?? 0i32
+}
+
+pub fn def_frame_proc_w(
+    hwnd: u64,
+    u_msg: u32,
+    w_param: u64,
+    l_param: u64,
+) -> u64 needs { UnicowsHostHook } {
+    UnicowsHostHook.def_window_proc_w(hwnd, u_msg, w_param, l_param) ?? 0u64
+}
+
+pub fn def_mdi_child_proc_w(
+    hwnd: u64,
+    u_msg: u32,
+    w_param: u64,
+    l_param: u64,
+) -> u64 needs { UnicowsHostHook } {
+    UnicowsHostHook.def_window_proc_w(hwnd, u_msg, w_param, l_param) ?? 0u64
+}
+
+pub fn set_windows_hook_w(
+    n_filter_type: i32,
+    pfn_filter_proc: u64,
+) -> u64 needs { UnicowsHostHook } {
+    let tid = UnicowsHostHook.get_current_thread_id() ?? 0u32
+    UnicowsHostHook.set_windows_hook_ex_w(n_filter_type, pfn_filter_proc, 0u64, tid) ?? 0u64
+}
+
+pub fn send_message_callback_w(
+    hwnd: u64,
+    msg: u32,
+    w_param: u64,
+    l_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    if UnicowsHostHook.send_message_w(hwnd, msg, w_param, l_param).is_some() {
+        return TRUE
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    FALSE
+}
+
+pub fn create_mdi_window_w(
+    lp_class_name: u64,
+    lp_window_name: u64,
+    dw_style: u32,
+    x: i32,
+    y: i32,
+    n_width: i32,
+    n_height: i32,
+    hwnd_parent: u64,
+    h_instance: u64,
+    l_param: u64,
+) -> u64 needs { UnicowsHostHook } {
+    UnicowsHostHook.create_window_ex_w(
+        0u32, lp_class_name, lp_window_name, dw_style,
+        x, y, n_width, n_height, hwnd_parent, 0u64, h_instance, l_param,
+    ) ?? 0u64
+}
+
+pub fn load_cursor_from_file_w(name: u64) -> u64 needs { UnicowsHostHook } {
+    UnicowsHostHook.load_cursor_from_file_w(name) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Path, version, console, system, locale & shell helpers
+// ---------------------------------------------------------------------------
+
+pub fn get_console_title_w(
+    state: UnicowsState,
+    lp_console_title: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || lp_console_title == 0u64 || n_size == 0u32 {
+        return 0u32
+    }
+    write_wide_trunc(lp_console_title, n_size.to_u64(), state.console_title).to_u32()
+}
+
+pub fn set_computer_name_w(
+    mut state: UnicowsState,
+    lp_computer_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_wide_z_opt(lp_computer_name, 64u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE
+    }
+    if name.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE
+    }
+    if !state.destroyed {
+        state.computer_name = move name
+    }
+    TRUE
+}
+
+pub fn get_currency_format_w(
+    lp_value: u64,
+    lp_currency_str: u64,
+    cch_currency: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = read_wide_z_opt(lp_value, 128u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let val = (try std.num.parse_f64(raw.trim())).unwrap_or(0.0)
+    let formatted = format_currency_usd(val)
+    let req = (win32_rt_base.utf16_code_unit_len(formatted) + 1u64).to_i32()
+    if cch_currency == 0i32 {
+        return req
+    }
+    if lp_currency_str == 0u64 || cch_currency < req {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    let _ = write_wide_trunc(lp_currency_str, cch_currency.cast_unsigned().to_u64(), formatted)
+    req
+}
+
+pub fn get_current_hw_profile_w(
+    lp_hw_profile_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_hw_profile_info == 0u64 || !is_valid_guest_span(lp_hw_profile_info, HW_PROFILE_INFO_W_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE
+    }
+    let buf: [u8; 244] = [0u8; 244]
+    let _ = (try port_bytes.write_u32_le(mut buf, 0u64, DOCKINFO_DEFAULT)).is_ok()
+    let guid_bytes = win32_rt_base.utf8_to_utf16le_z("{846EE340-7039-11DE-9D20-806E6F6E6963}")
+    let g_len = std.num.min(guid_bytes.len(), 78u64)
+    for i in 0u64..g_len {
+        buf[4u64 + i] = guid_bytes[i]
+    }
+    let name_bytes = win32_rt_base.utf8_to_utf16le_z("Default Profile")
+    let n_len = std.num.min(name_bytes.len(), 160u64)
+    for i in 0u64..n_len {
+        buf[82u64 + i] = name_bytes[i]
+    }
+    guest_write_bytes(lp_hw_profile_info, buf)
+    TRUE
+}
+
+pub fn sh_get_new_link_info_w(pf_must_copy: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pf_must_copy != 0u64 {
+        guest_wr_u32(pf_must_copy, FALSE.cast_unsigned())
+    }
+    FALSE
+}
+
+pub fn find_executable_w(lp_result: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_result != 0u64 {
+        guest_wr_u16(lp_result, 0u16)
+    }
+    SE_ERR_FNF
+}
+
+// ---------------------------------------------------------------------------
+// GDI text, font, metafile & ICM helpers
+// ---------------------------------------------------------------------------
+
+pub fn poly_text_out_w(
+    hdc: u64,
+    entries: u64,
+    count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    if count < 0i32 || (count > 0i32 && entries == 0u64) {
+        return FALSE
+    }
+    let n = count.cast_unsigned().to_u64()
+    for i in 0u64..n {
+        let .Some(off) = checked_mul64(i, POLYTEXT_W_SIZE) else { return FALSE }
+        let .Some(p) = checked_add64(entries, off) else { return FALSE }
+        if !is_valid_guest_span(p, POLYTEXT_W_SIZE) {
+            return FALSE
+        }
+        let x = (guest_rd_u32(p) ?? 0u32).cast_signed()
+        let y = (guest_rd_u32(p + 4u64) ?? 0u32).cast_signed()
+        let chars = guest_rd_u32(p + 8u64) ?? 0u32
+        let text = guest_rd_u64(p + 16u64) ?? 0u64
+        let flags = guest_rd_u32(p + 24u64) ?? 0u32
+        let rect = p + 28u64
+        let dx = guest_rd_u64(p + 48u64) ?? 0u64
+        let ok = UnicowsHostHook.ext_text_out_w(hdc, x, y, flags, rect, text, chars, dx) ?? FALSE
+        if ok == FALSE {
+            return FALSE
+        }
+    }
+    TRUE
+}
+
+pub fn get_text_face_w(
+    hdc: u64,
+    c: i32,
+    lp_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UnicowsHostHook } {
+    if c < 0i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    UnicowsHostHook.get_text_face_w(hdc, c, lp_name) ?? 0i32
+}
+
+pub fn get_char_abc_widths_w(
+    w_first: u32,
+    w_last: u32,
+    lp_abc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_abc == 0u64 || w_last < w_first {
+        return FALSE
+    }
+    let span = (w_last - w_first).to_u64() + 1u64
+    let count = std.num.min(span, MAX_ABC_GLYPHS)
+    if !is_valid_guest_span(lp_abc, count * 12u64) {
+        return FALSE
+    }
+    for i in 0u64..count {
+        let base = lp_abc + i * 12u64
+        guest_wr_u32(base, 0u32)
+        guest_wr_u32(base + 4u64, 8u32)
+        guest_wr_u32(base + 8u64, 0u32)
+    }
+    TRUE
+}
+
+pub fn get_char_abc_widths_float_w(
+    i_first: u32,
+    i_last: u32,
+    lp_abc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_abc == 0u64 || i_last < i_first {
+        return FALSE
+    }
+    let span = (i_last - i_first).to_u64() + 1u64
+    let count = std.num.min(span, MAX_ABC_GLYPHS)
+    if !is_valid_guest_span(lp_abc, count * 12u64) {
+        return FALSE
+    }
+    for i in 0u64..count {
+        let base = lp_abc + i * 12u64
+        guest_wr_u32(base, 0u32)
+        guest_wr_u32(base + 4u64, F32_BITS_EIGHT)
+        guest_wr_u32(base + 8u64, 0u32)
+    }
+    TRUE
+}
+
+pub fn add_font_resource_w(
+    mut state: UnicowsState,
+    lp_file_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(file_path) = read_wide_z_opt(lp_file_name, 1024u64) else {
+        return 0i32
+    }
+    if state.destroyed {
+        return 0i32
+    }
+    let key = ascii_lower(file_path)
+    let cur = state.font_resources.get_cloned_str(key) ?? 0u32
+    state.font_resources.insert(move key, std.u32.saturating_add(cur, 1u32))
+    1i32
+}
+
+pub fn remove_font_resource_w(
+    mut state: UnicowsState,
+    lp_file_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(file_path) = read_wide_z_opt(lp_file_name, 1024u64) else {
+        return FALSE
+    }
+    if state.destroyed {
+        return FALSE
+    }
+    let key = ascii_lower(file_path)
+    let .Some(cnt) = state.font_resources.get_cloned_str(key) else {
+        return FALSE
+    }
+    if cnt > 1u32 {
+        state.font_resources.insert(move key, cnt - 1u32)
+    } else {
+        let _ = state.font_resources.remove(key)
+    }
+    TRUE
+}
+
+pub fn create_color_space_w(mut state: UnicowsState) -> u64 {
+    if state.destroyed {
+        return 0u64
+    }
+    alloc_handle(mut state).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Multimedia (WinMM) & DDE helpers
+// ---------------------------------------------------------------------------
+
+pub fn mci_send_string_w(
+    lpstr_return_string: u64,
+    u_return_length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpstr_return_string != 0u64 && u_return_length > 0u32 {
+        guest_wr_u16(lpstr_return_string, 0u16)
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn dde_initialize_w(
+    mut state: UnicowsState,
+    pid_inst: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pid_inst == 0u64 || !is_valid_guest_span(pid_inst, 4u64) {
+        return DMLERR_INVALIDPARAMETER
+    }
+    let cur = guest_rd_u32(pid_inst) ?? 0u32
+    if cur == 0u32 && !state.destroyed {
+        let h = alloc_handle(mut state)
+        guest_wr_u32(pid_inst, h)
+    }
+    DMLERR_NO_ERROR
+}
+
+pub fn dde_create_string_handle_w(
+    mut state: UnicowsState,
+    psz: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u64
+    }
+    let .Some(text) = read_wide_z_opt(psz, 4096u64) else {
+        return 0u64
+    }
+    let h = alloc_handle(mut state).to_u64()
+    state.dde_strings.insert(h, move text)
+    h
+}
+
+pub fn dde_query_string_w(
+    state: UnicowsState,
+    hsz: u64,
+    psz: u64,
+    cch_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u32
+    }
+    let .Some(text) = state.dde_strings.get_view(hsz) else {
+        return 0u32
+    }
+    if psz == 0u64 || cch_max == 0u32 {
+        return win32_rt_base.utf16_code_unit_len(text).to_u32()
+    }
+    write_wide_trunc(psz, cch_max.to_u64(), text).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Console output/input compatibility helpers
+// ---------------------------------------------------------------------------
+
+pub fn console_write_count_ok(
+    count: u32,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_ptr != 0u64 {
+        guest_wr_u32(out_ptr, count)
+    }
+    TRUE
+}
+
+pub fn read_console_output_character_w(
+    lp_character: u64,
+    n_length: u32,
+    lp_chars_read: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = n_length.to_u64()
+    if lp_character != 0u64 && n > 0u64 {
+        if !is_valid_guest_span(lp_character, n * 2u64) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return FALSE
+        }
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u16(lp_character + i * 2u64, 0x0020u16)
+        }
+    }
+    if lp_chars_read != 0u64 {
+        guest_wr_u32(lp_chars_read, n_length)
+    }
+    TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Shared fail-with-last-error helpers
+// ---------------------------------------------------------------------------
+
+priv fn fail_bool(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    i32_to_rax(FALSE)
+}
+
+priv fn fail_null(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u64
+}
