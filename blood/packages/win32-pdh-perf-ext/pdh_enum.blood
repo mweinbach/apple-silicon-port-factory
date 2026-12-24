@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pdh/paths/enumeration.rs:
+// The ABI and delegation follow Wine 12.0-rc2 dlls/pdh/pdh_main.c and pdh.spec
+// (Copyright 2007 Andrey Turkin and Hans Leidekker).
+
+/// PDH machine/object/item enumeration, wildcard path expansion, and default
+/// performance object/counter queries across live and log sources.
+namespace win32_pdh_perf_ext
+
+priv const LIVE_OBJECTS: [str; 5] = [
+    "Memory"
+    "Process"
+    "Processor"
+    "Processor Information"
+    "System"
+]
+
+priv struct LiveObject {
+    name: str
+    counters: Vec<str>
+    instances: Option<Vec<str>>
+}
+
+priv fn lookup_live_object(name: str) -> LiveObject needs { PdhPerfExtHost } fails { PdhError } {
+    let found: str = ""
+    for i in 0u64..5u64 {
+        if eq_ascii_ci(LIVE_OBJECTS[i], name) {
+            found = LIVE_OBJECTS[i].clone()
+            break
+        }
+    }
+    if found.is_empty() { fail .Code(PDH_CSTATUS_NO_OBJECT) }
+    if found == "Memory" {
+        return LiveObject {
+            name: move found
+            counters: ["Available Bytes", "Available KBytes", "Available MBytes"]
+            instances: .None
+        }
+    }
+    if found == "System" {
+        return LiveObject {
+            name: move found
+            counters: ["System Up Time"]
+            instances: .None
+        }
+    }
+    if found == "Process" {
+        let insts: Vec<str> = []
+        if PdhPerfExtHost.current_process_stem() is .Some(stem) && !stem.is_empty() {
+            insts.push(move stem)
+        }
+        return LiveObject {
+            name: move found
+            counters: [
+                "Working Set"
+                "Working Set - Private"
+                "Private Bytes"
+                "Virtual Bytes"
+                "% Processor Time"
+            ]
+            instances: .Some(move insts)
+        }
+    }
+    let groups = found == "Processor Information"
+    let ncpus = pdh_num_cpus()
+    let vals: Vec<str> = []
+    for i in 0u32..ncpus {
+        if groups { vals.push("0,$i") } else { vals.push("$i") }
+    }
+    if groups { vals.push("0,_Total") }
+    vals.push("_Total")
+    LiveObject {
+        name: move found
+        counters: [
+            "% Processor Time"
+            "% User Time"
+            "% Privileged Time"
+            "% Idle Time"
+        ]
+        instances: .Some(move vals)
+    }
+}
+
+priv fn check_capacity(out: u64, len_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { PdhError } {
+    if len_ptr == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let n = rd_u32(len_ptr).to_u64()
+    if n > 0u64 && out == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    n
+}
+
+priv fn deliver_multisz(
+    out: u64,
+    len_ptr: u64,
+    items: [str],
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let avail = try { check_capacity(out, len_ptr)? } catch { PdhError.Code(e) => return e }
+    if wide {
+        let u = encode_multisz_wide(items)
+        wr_u32(len_ptr, low_u32(u.len()))
+        if avail < u.len() { return PDH_MORE_DATA }
+        write_wunits(out, u.view_of())
+    } else {
+        let b = encode_multisz_ansi(items)
+        wr_u32(len_ptr, low_u32(b.len()))
+        if avail < b.len() { return PDH_MORE_DATA }
+        wr_bytes(out, b.view_of())
+    }
+    ERROR_SUCCESS_I32
+}
+
+priv fn machine_matches(col_machine: Option<str>, filter: str) -> bool needs { PdhPerfExtHost } {
+    match col_machine {
+        .Some(m) => eq_ascii_ci(m, filter)
+        .None => pdh_is_local_machine(filter)
+    }
+}
+
+pub fn pdh_machines_for_source(
+    st: PdhPerfExtState,
+    src: PdhSource,
+) -> Vec<str> needs { PdhPerfExtHost } fails { PdhError } {
+    match src {
+        .Live => {
+            let cn = PdhPerfExtHost.computer_name()
+            ["\\\\$cn"]
+        }
+        .Text(id) => {
+            let .Some(log) = st.text_logs.get_view(id) else { fail .Code(PDH_INVALID_HANDLE) }
+            let list: Vec<str> = []
+            let fallback = PdhPerfExtHost.computer_name()
+            for i in 0u64..log.names.len() {
+                if pdh_path_parse(log.names[i]) is .Some(p) {
+                    if p.machine is .Some(m) {
+                        push_unique_str_ci(mut list, "\\\\$m")
+                    } else {
+                        push_unique_str_ci(mut list, "\\\\$fallback")
+                    }
+                }
+            }
+            move list
+        }
+        .Write(_) | .SqlWrite(_) => fail .Code(PDH_INVALID_DATASOURCE)
+    }
+}
+
+priv fn resolve_enum_source(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    by_handle: bool,
+    wide: bool,
+) -> (PdhSource, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if by_handle {
+        (pdh_source_lookup(st, source_arg)?, false)
+    } else {
+        let s = pdh_source_from_named_ptr(mut st, source_arg, wide)?
+        (s, true)
+    }
+}
+
+priv fn pdh_enum_machines(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    out: u64,
+    len_ptr: u64,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    let res = try pdh_machines_for_source(st, src)
+    if owned { release_source(mut st, src) }
+    match res {
+        .Ok(list) => deliver_multisz(out, len_ptr, list.view_of(), wide)
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+priv fn check_detail_level(detail: u32) -> bool {
+    detail == 100u32 || detail == 200u32 || detail == 300u32 || detail == 400u32
+}
+
+pub fn pdh_objects_for_source(
+    st: PdhPerfExtState,
+    src: PdhSource,
+    machine: Option<str>,
+) -> Vec<str> needs { PdhPerfExtHost } fails { PdhError } {
+    match src {
+        .Live => {
+            if machine is .Some(m) {
+                if !pdh_is_local_machine(trim_start_byte(m, 92u8)) {
+                    fail .Code(PDH_CSTATUS_NO_MACHINE)
+                }
+            }
+            let out: Vec<str> = []
+            for i in 0u64..5u64 { out.push(LIVE_OBJECTS[i].clone()) }
+            move out
+        }
+        .Text(id) => {
+            let .Some(log) = st.text_logs.get_view(id) else { fail .Code(PDH_INVALID_HANDLE) }
+            let filter: Option<str> = match machine {
+                .Some(m) => {
+                    let tr = trim_start_byte(m, 92u8)
+                    if tr.is_empty() { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+                    .Some(tr.clone())
+                }
+                .None => .None
+            }
+            let matched = false
+            let list: Vec<str> = []
+            for i in 0u64..log.names.len() {
+                if pdh_path_parse(log.names[i]) is .Some(p) {
+                    if filter is .Some(mf) {
+                        if !machine_matches(p.machine, mf) { continue }
+                    }
+                    matched = true
+                    push_unique_str_ci(mut list, p.object.clone())
+                }
+            }
+            if filter.is_some() && !matched { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+            move list
+        }
+        .Write(_) | .SqlWrite(_) => fail .Code(PDH_INVALID_DATASOURCE)
+    }
+}
+
+priv fn pdh_enum_objects(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    machine_ptr: u64,
+    out: u64,
+    len_ptr: u64,
+    detail: u32,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    let m = pdh_read_unit_opt(machine_ptr, wide)
+    let res = try pdh_objects_for_source(st, src, m)
+    if owned { release_source(mut st, src) }
+    match res {
+        .Ok(list) => {
+            if !check_detail_level(detail) { return PDH_INVALID_ARGUMENT }
+            deliver_multisz(out, len_ptr, list.view_of(), wide)
+        }
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+@derive(Eq)
+priv struct SeenInstKey {
+    has_parent: bool
+    parent: str
+    name: str
+    index: u32
+}
+
+pub fn pdh_items_for_source(
+    st: PdhPerfExtState,
+    src: PdhSource,
+    machine: Option<str>,
+    obj_name: str,
+) -> (Vec<str>, Option<Vec<str>>) needs { PdhPerfExtHost } fails { PdhError } {
+    match src {
+        .Live => {
+            if machine is .Some(m) {
+                if !pdh_is_local_machine(trim_start_byte(m, 92u8)) {
+                    fail .Code(PDH_CSTATUS_NO_MACHINE)
+                }
+            }
+            let obj = lookup_live_object(obj_name)?
+            (move obj.counters, move obj.instances)
+        }
+        .Text(id) => {
+            let .Some(log) = st.text_logs.get_view(id) else { fail .Code(PDH_INVALID_HANDLE) }
+            let filter: Option<str> = match machine {
+                .Some(m) => {
+                    let tr = trim_start_byte(m, 92u8)
+                    if tr.is_empty() { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+                    .Some(tr.clone())
+                }
+                .None => .None
+            }
+            let matched = false
+            let counters: Vec<str> = []
+            let instances: Vec<str> = []
+            let seen: Vec<SeenInstKey> = []
+            let has_inst = false
+            for i in 0u64..log.names.len() {
+                if pdh_path_parse(log.names[i]) is .Some(p) {
+                    if filter is .Some(mf) {
+                        if !machine_matches(p.machine, mf) { continue }
+                    }
+                    matched = true
+                    if !eq_ascii_ci(p.object, obj_name) { continue }
+                    push_unique_str_ci(mut counters, p.counter.clone())
+                    if p.instance_name is .Some(inst) {
+                        has_inst = true
+                        let key = match p.parent.clone() {
+                            .Some(par) => SeenInstKey {
+                                has_parent: true
+                                parent: to_ascii_lower(par)
+                                name: to_ascii_lower(inst)
+                                index: p.instance_index
+                            }
+                            .None => SeenInstKey {
+                                has_parent: false
+                                parent: ""
+                                name: to_ascii_lower(inst)
+                                index: p.instance_index
+                            }
+                        }
+                        if !seen.contains(key) {
+                            seen.push(move key)
+                            match p.parent.clone() {
+                                .Some(par) => instances.push("$par/$inst")
+                                .None => instances.push(inst.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            if filter.is_some() && !matched { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+            if counters.is_empty() { fail .Code(PDH_CSTATUS_NO_OBJECT) }
+            (move counters, if has_inst { .Some(move instances) } else { .None })
+        }
+        .Write(_) | .SqlWrite(_) => fail .Code(PDH_INVALID_DATASOURCE)
+    }
+}
+
+priv fn pdh_enum_object_items(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    machine_ptr: u64,
+    name_ptr: u64,
+    counters_out: u64,
+    counter_len: u64,
+    instances_out: u64,
+    instance_len: u64,
+    detail: u32,
+    flags: u32,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    let rc = pdh_enum_object_items_inner(
+        st, src, machine_ptr, name_ptr, counters_out, counter_len,
+        instances_out, instance_len, detail, flags, wide,
+    )
+    if owned { release_source(mut st, src) }
+    rc
+}
+
+priv fn pdh_enum_object_items_inner(
+    st: PdhPerfExtState,
+    src: PdhSource,
+    machine_ptr: u64,
+    name_ptr: u64,
+    counters_out: u64,
+    counter_len: u64,
+    instances_out: u64,
+    instance_len: u64,
+    detail: u32,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if src.is_live() {
+        if pdh_read_unit_opt(machine_ptr, wide) is .Some(m) {
+            if !pdh_is_local_machine(trim_start_byte(m, 92u8)) { return PDH_CSTATUS_NO_MACHINE }
+        }
+    }
+    if !check_detail_level(detail) || flags != 0u32 { return PDH_INVALID_ARGUMENT }
+    let c_cap = try { check_capacity(counters_out, counter_len)? } catch { PdhError.Code(e) => return e }
+    let i_cap = try { check_capacity(instances_out, instance_len)? } catch { PdhError.Code(e) => return e }
+    let m = pdh_read_unit_opt(machine_ptr, wide)
+    let .Some(obj_name) = pdh_read_unit_opt(name_ptr, wide) else { return PDH_INVALID_ARGUMENT }
+    let (ctr_list, inst_opt) = try { pdh_items_for_source(st, src, m, obj_name)? } catch {
+        PdhError.Code(e) => return e
+    }
+    if wide {
+        let cu = encode_multisz_wide(ctr_list.view_of())
+        let iu: Vec<u16> = match inst_opt {
+            .Some(il) => encode_multisz_wide(il.view_of())
+            .None => []
+        }
+        wr_u32(counter_len, low_u32(cu.len()))
+        wr_u32(instance_len, low_u32(iu.len()))
+        if c_cap < cu.len() || i_cap < iu.len() { return PDH_MORE_DATA }
+        write_wunits(counters_out, cu.view_of())
+        if !iu.is_empty() { write_wunits(instances_out, iu.view_of()) }
+    } else {
+        let cb = encode_multisz_ansi(ctr_list.view_of())
+        let ib: Vec<u8> = match inst_opt {
+            .Some(il) => encode_multisz_ansi(il.view_of())
+            .None => []
+        }
+        wr_u32(counter_len, low_u32(cb.len()))
+        wr_u32(instance_len, low_u32(ib.len()))
+        if c_cap < cb.len() || i_cap < ib.len() { return PDH_MORE_DATA }
+        wr_bytes(counters_out, cb.view_of())
+        if !ib.is_empty() { wr_bytes(instances_out, ib.view_of()) }
+    }
+    ERROR_SUCCESS_I32
+}
+
+priv fn wildcard_matches(pattern: str, text: str) -> bool {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let has_rep = false
+    let rep_after: u64 = 0u64
+    let rep_start: u64 = 0u64
+    while j < text.len() {
+        if i < pattern.len() && pattern.byte(i) == 42u8 {
+            i += 1u64
+            has_rep = true
+            rep_after = i
+            rep_start = j
+        } else if i < pattern.len() && ascii_lower_byte(pattern.byte(i)) == ascii_lower_byte(text.byte(j)) {
+            i += 1u64
+            j += 1u64
+        } else if has_rep {
+            i = rep_after
+            j = rep_start + 1u64
+            rep_start = j
+        } else {
+            return false
+        }
+    }
+    while i < pattern.len() {
+        if pattern.byte(i) != 42u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn raw_instance_clause(text: str) -> Option<str> {
+    let .Some((head, _)) = rsplit_once_byte(text, 92u8) else { return .None }
+    let .Some((_, tail)) = split_once_byte(head, 40u8) else { return .None }
+    .Some("($tail")
+}
+
+priv fn expand_live_paths(text: str, flags: u32) -> Vec<str> needs { PdhPerfExtHost } fails { PdhError } {
+    if (flags & (7u32 ^ std.u32.MAX)) != 0u32 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let clean = text.replace("#*)", ")")
+    let .Some(path) = pdh_path_parse(clean) else { fail .Code(PDH_INVALID_PATH) }
+    if path.machine is .Some(m) {
+        if !pdh_is_local_machine(m) { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+    }
+    let obj = lookup_live_object(path.object)?
+    let prefix = match path.machine {
+        .Some(m) => "\\\\$m\\"
+        .None => "\\"
+    }
+    let targets: Vec<str> = []
+    match (obj.instances, path.instance_name) {
+        (.None, .None) => targets.push("")
+        (.None, .Some(_)) => fail .Code(PDH_INVALID_PATH)
+        (.Some(_), .None) => fail .Code(PDH_CSTATUS_NO_INSTANCE)
+        (.Some(instances), .Some(pattern)) => {
+            let bad_parent = match path.parent { .Some(p) => p != "*", .None => false }
+            if path.instance_index != 0u32 || bad_parent { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+            let keep = (flags & 2u32) != 0u32
+                && (contains_byte(pattern, 42u8) || path.parent.is_some() || text.contains("#*)"))
+            if keep {
+                let .Some(rc) = raw_instance_clause(text) else { fail .Code(PDH_INVALID_PATH) }
+                targets.push(move rc)
+            } else {
+                for i in 0u64..instances.len() {
+                    let inst = instances[i]
+                    if wildcard_matches(pattern, inst) { targets.push("($inst)") }
+                }
+            }
+            if targets.is_empty() { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+        }
+    }
+    let counters: Vec<str> = []
+    for i in 0u64..obj.counters.len() {
+        if wildcard_matches(path.counter, obj.counters[i]) {
+            counters.push(obj.counters[i].clone())
+        }
+    }
+    if counters.is_empty() {
+        if eq_ascii_ci(path.counter, "% Processor Utility") && obj.name.starts_with("Processor") {
+            counters.push("% Processor Utility")
+        } else {
+            fail .Code(PDH_CSTATUS_NO_COUNTER)
+        }
+    }
+    if (flags & 1u32) != 0u32 && contains_byte(path.counter, 42u8) {
+        counters = [path.counter.clone()]
+    }
+    let data: Vec<str> = []
+    for i in 0u64..targets.len() {
+        let tgt = targets[i]
+        for j in 0u64..counters.len() {
+            let ctr = counters[j]
+            data.push("$prefix${obj.name}$tgt\\$ctr")
+        }
+    }
+    move data
+}
+
+priv fn expand_log_paths(
+    names: [str],
+    text: str,
+    flags: u32,
+) -> Vec<str> fails { PdhError } {
+    if (flags & (7u32 ^ std.u32.MAX)) != 0u32 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let clean = text.replace("#*)", ")")
+    let .Some(pat) = pdh_path_parse(clean) else { fail .Code(PDH_INVALID_PATH) }
+    let pat_has_star_idx = text.contains("#*)")
+    let keep_inst = (flags & 2u32) != 0u32
+        && ((match pat.instance_name { .Some(s) => contains_byte(s, 42u8), .None => false })
+            || pat.parent.is_some()
+            || pat_has_star_idx)
+    let raw_inst: Option<str> = if keep_inst { raw_instance_clause(text) } else { .None }
+    let keep_counter = (flags & 1u32) != 0u32 && contains_byte(pat.counter, 42u8)
+    let any_machine = false
+    let any_object = false
+    let any_instance = false
+    let data: Vec<str> = []
+    for i in 0u64..names.len() {
+        let .Some(col) = pdh_path_parse(names[i]) else { continue }
+        if pat.machine is .Some(pm) {
+            let ok = match col.machine { .Some(cm) => wildcard_matches(pm, cm), .None => false }
+            if !ok { continue }
+        }
+        any_machine = true
+        if !wildcard_matches(pat.object, col.object) { continue }
+        any_object = true
+        let inst_match = match col.instance_name {
+            .None => pat.instance_name.is_none()
+            .Some(ci) => match pat.instance_name {
+                .None => false
+                .Some(pi) => {
+                    let par_ok = match pat.parent {
+                        .None => true
+                        .Some(pp) => pp == "*" || match col.parent {
+                            .Some(cp) => wildcard_matches(pp, cp)
+                            .None => false
+                        }
+                    }
+                    wildcard_matches(pi, ci) && par_ok && (pat_has_star_idx || pat.instance_index == col.instance_index)
+                }
+            }
+        }
+        if !inst_match { continue }
+        any_instance = true
+        if !wildcard_matches(pat.counter, col.counter) { continue }
+        let prefix = match col.machine { .Some(m) => "\\\\$m\\", .None => "\\" }
+        let inst_part = if raw_inst is .Some(kept) {
+            kept.clone()
+        } else if col.instance_name is .Some(ci) {
+            let b = std.bytes.Bytes.new()
+            b.push_str("(")
+            if col.parent is .Some(par) {
+                b.push_str(par)
+                b.push_str("/")
+            }
+            b.push_str(ci)
+            if col.instance_index != 0u32 {
+                b.push_str("#")
+                b.push_u64(col.instance_index.to_u64())
+            }
+            b.push_str(")")
+            (try b.to_str()).ok() ?? ""
+        } else {
+            ""
+        }
+        if keep_counter {
+            push_unique_str_ci(mut data, "$prefix${col.object}$inst_part\\${pat.counter}")
+        } else {
+            push_unique_str_ci(mut data, "$prefix${col.object}$inst_part\\${col.counter}")
+        }
+    }
+    if data.is_empty() {
+        if !any_machine { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+        if !any_object { fail .Code(PDH_CSTATUS_NO_OBJECT) }
+        if !any_instance { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+        fail .Code(PDH_CSTATUS_NO_COUNTER)
+    }
+    move data
+}
+
+priv fn pdh_expand_wildcard_path(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    wildcard_ptr: u64,
+    out: u64,
+    len_ptr: u64,
+    flags: u32,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    let text_opt = pdh_read_unit_opt(wildcard_ptr, wide)
+    let res: Result<Vec<str>, PdhError> = match text_opt {
+        .None => .Err(.Code(PDH_INVALID_ARGUMENT))
+        .Some(text) => match src {
+            .Live => try expand_live_paths(text, flags)
+            .Text(id) => match st.text_logs.get_view(id) {
+                .Some(log) => try expand_log_paths(log.names.view_of(), text, flags)
+                .None => .Err(.Code(PDH_INVALID_HANDLE))
+            }
+            .Write(_) | .SqlWrite(_) => .Err(.Code(PDH_INVALID_DATASOURCE))
+        }
+    }
+    if owned { release_source(mut st, src) }
+    match res {
+        .Ok(expanded) => deliver_multisz(out, len_ptr, expanded.view_of(), wide)
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+priv fn pdh_get_default_perf_object(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    machine_ptr: u64,
+    out: u64,
+    len_ptr: u64,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    if !writable(len_ptr, 4u64) {
+        if owned { release_source(mut st, src) }
+        return PDH_INVALID_ARGUMENT
+    }
+    let m = pdh_read_unit_opt(machine_ptr, wide)
+    let res = try pdh_objects_for_source(st, src, m)
+    if owned { release_source(mut st, src) }
+    match res {
+        .Err(PdhError.Code(e)) => e
+        .Ok(objs) => {
+            if objs.is_empty() { return PDH_CSTATUS_NO_OBJECT }
+            let chosen = objs[0u64].clone()
+            for i in 0u64..objs.len() {
+                if eq_ascii_ci(objs[i], "Processor") {
+                    chosen = objs[i].clone()
+                    break
+                }
+            }
+            pdh_write_string_out(chosen, out, len_ptr, wide)
+        }
+    }
+}
+
+priv fn pdh_get_default_perf_counter(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    machine_ptr: u64,
+    object_ptr: u64,
+    out: u64,
+    len_ptr: u64,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    if !writable(len_ptr, 4u64) {
+        if owned { release_source(mut st, src) }
+        return PDH_INVALID_ARGUMENT
+    }
+    let .Some(obj_name) = pdh_read_unit_opt(object_ptr, wide) else {
+        if owned { release_source(mut st, src) }
+        return PDH_INVALID_ARGUMENT
+    }
+    if obj_name.is_empty() {
+        if owned { release_source(mut st, src) }
+        return PDH_INVALID_ARGUMENT
+    }
+    let m = pdh_read_unit_opt(machine_ptr, wide)
+    let res = try pdh_items_for_source(st, src, m, obj_name)
+    if owned { release_source(mut st, src) }
+    match res {
+        .Err(PdhError.Code(e)) => e
+        .Ok((counters, _)) => {
+            if counters.is_empty() { return PDH_CSTATUS_NO_COUNTER }
+            let chosen = counters[0u64].clone()
+            if eq_ascii_ci(obj_name, "Processor")
+                || eq_ascii_ci(obj_name, "Processor Information")
+                || eq_ascii_ci(obj_name, "Process")
+            {
+                for i in 0u64..counters.len() {
+                    if eq_ascii_ci(counters[i], "% Processor Time") {
+                        chosen = counters[i].clone()
+                        break
+                    }
+                }
+            }
+            pdh_write_string_out(chosen, out, len_ptr, wide)
+        }
+    }
+}

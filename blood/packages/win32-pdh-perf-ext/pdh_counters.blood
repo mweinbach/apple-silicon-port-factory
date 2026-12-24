@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pdh/counters.rs:
+// Adapted from Wine 12.0-rc2 dlls/pdh/pdh_main.c and
+// include/{pdh.h,pdhmsg.h,winperf.h}. Copyright 2007 Andrey Turkin and
+// Hans Leidekker.
+
+/// PDH counter sample formatting, raw-counter calculations, statistics,
+/// counter arrays, and Visual Basic convenience wrappers.
+namespace win32_pdh_perf_ext
+
+pub fn counter_kind_perf_type(k: CounterKind) -> u32 {
+    match k {
+        .ProcessorTotalPct(_) => 0x2151_0500u32
+        .SystemUptimeSec => 0x3024_0500u32
+        .MemoryAvailMBytes | .MemoryAvailKBytes => 0x0001_0000u32
+        .ProcessorUserPct(_) | .ProcessorKernelPct(_) | .ProcessorIdlePct(_) | .ProcessProcessorPct => 0x2051_0500u32
+        _ => 0x0001_0100u32
+    }
+}
+
+pub fn counter_kind_time_base(k: CounterKind) -> i64 {
+    if k is .SystemUptimeSec { 1000i64 } else { QPC_FREQUENCY }
+}
+
+pub fn counter_kind_explanation(k: CounterKind) -> str {
+    match k {
+        .ProcessorTotalPct(_) => "Percentage of processor time spent outside the idle state."
+        .ProcessorUserPct(_) => "Percentage of processor time spent in user mode."
+        .ProcessorKernelPct(_) => "Percentage of processor time spent in kernel mode."
+        .ProcessorIdlePct(_) => "Percentage of processor time spent in the idle state."
+        .ProcessProcessorPct => "Percentage of elapsed time used by this process across processors."
+        .ProcessWorkingSet => "Resident memory in bytes for this process."
+        .ProcessWorkingSetPrivate => "Internal resident memory in bytes for this process."
+        .ProcessPrivateBytes => "Physical footprint in bytes for this process."
+        .ProcessVirtualBytes => "Virtual address space in bytes for this process."
+        .MemoryAvailBytes => "Available physical memory in bytes."
+        .MemoryAvailKBytes => "Available physical memory in kilobytes."
+        .MemoryAvailMBytes => "Available physical memory in megabytes."
+        .SystemUptimeSec => "Seconds elapsed since system startup."
+    }
+}
+
+pub fn raw_sample_write(s: RawSample, output: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(output, 40u64)
+    wr_u64(output + 4u64, s.stamp)
+    wr_i64(output + 16u64, s.first)
+    wr_i64(output + 24u64, s.second)
+    wr_u32(output + 32u64, 1u32)
+}
+
+priv fn raw_sample_read(input: u64) -> RawSample needs { port_guest_mem.GuestMemSys } fails { PdhError } {
+    if input == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let st = rd_u32(input)
+    if st != 0u32 && st != 1u32 { fail .Code(PDH_INVALID_DATA) }
+    RawSample {
+        stamp: rd_u64(input + 4u64)
+        first: rd_i64(input + 16u64)
+        second: rd_i64(input + 24u64)
+    }
+}
+
+pub fn raw_sample_processor(
+    kind: CounterKind,
+    stamp: u64,
+    ticks: [u64; 4],
+    previous: Option<RawSample>,
+) -> Option<RawSample> needs { PdhPerfExtHost } {
+    let user = ticks[0u64]
+    let system = ticks[1u64]
+    let idle = ticks[2u64]
+    let nice = ticks[3u64]
+    let numerator: u64 = match kind {
+        .ProcessorTotalPct(_) | .ProcessorIdlePct(_) => idle
+        .ProcessorUserPct(_) => {
+            let .Some(s) = checked_add64(user, nice) else { return .None }
+            s
+        }
+        .ProcessorKernelPct(_) => system
+        _ => return .None
+    }
+    let .Some(s01) = checked_add64(user, system) else { return .None }
+    let .Some(s012) = checked_add64(s01, idle) else { return .None }
+    let .Some(denom) = checked_add64(s012, nice) else { return .None }
+    let hz = PdhPerfExtHost.clk_tck_hz()
+    if hz <= 0i64 { return .None }
+    let hzu = hz.cast_unsigned()
+    let .Some(conv_n) = mul_div_u64_to_i64(numerator, QPC_FREQUENCY.cast_unsigned(), hzu) else { return .None }
+    let .Some(conv_d) = mul_div_u64_to_i64(denom, QPC_FREQUENCY.cast_unsigned(), hzu) else { return .None }
+    let prev_f = match previous { .Some(p) => p.first, .None => 0i64 }
+    let prev_s = match previous { .Some(p) => p.second, .None => 0i64 }
+    let .Some(first) = checked_add_i64(prev_f, conv_n) else { return .None }
+    let .Some(second) = checked_add_i64(prev_s, conv_d) else { return .None }
+    .Some(RawSample { stamp, first, second })
+}
+
+pub fn pdh_get_dll_version(output: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if output == 0u64 { return PDH_INVALID_ARGUMENT }
+    wr_u32(output, 0x0503u32)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_open_query_a(
+    mut st: PdhPerfExtState,
+    source_ptr: u64,
+    user: u64,
+    ph_query: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(ph_query, 8u64) { return PDH_INVALID_ARGUMENT }
+    let src = if source_ptr == 0u64 {
+        PdhSource.Live
+    } else {
+        let name = read_ansi_z_lossy_opt(source_ptr, 32768u64) ?? ""
+        try {
+            pdh_source_from_name_str(mut st, name)?
+        } catch {
+            PdhError.Code(code) => {
+                wr_u64(ph_query, 0u64)
+                return code
+            }
+        }
+    }
+    let res = try {
+        pdh_open_query_internal(mut st, src, user)?
+    } catch {
+        PdhError.Code(code) => {
+            release_source(mut st, src)
+            wr_u64(ph_query, 0u64)
+            return code
+        }
+    }
+    release_source(mut st, src)
+    wr_u64(ph_query, res)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_add_counter_a(
+    mut st: PdhPerfExtState,
+    query: u64,
+    path_ptr: u64,
+    user: u64,
+    ph_counter: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if path_ptr == 0u64 || ph_counter == 0u64 || !writable(ph_counter, 8u64) {
+        return PDH_INVALID_ARGUMENT
+    }
+    let path = read_ansi_z_lossy_opt(path_ptr, 32768u64) ?? ""
+    let ch = try {
+        pdh_add_counter_str(mut st, query, path, user)?
+    } catch {
+        PdhError.Code(code) => {
+            wr_u64(ph_counter, 0u64)
+            return code
+        }
+    }
+    wr_u64(ph_counter, ch)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_vb_is_good_status(status_value: i32) -> u32 {
+    if (status_value.cast_unsigned() & 0xC000_0000u32) == 0u32 { 1u32 } else { 0u32 }
+}
+
+pub fn pdh_remove_counter(mut st: PdhPerfExtState, id: u64) -> i32 {
+    let .Some(counter) = st.counters.remove(id) else { return PDH_INVALID_HANDLE }
+    if st.queries.index_of_opt(counter.query) is .Some(idx) {
+        st.queries.with_value_mut(idx, { q =>
+            let kept: Vec<u64> = []
+            for i in 0u64..q.counters.len() {
+                if q.counters[i] != id { kept.push(q.counters[i]) }
+            }
+            q.counters = move kept
+        })
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_set_counter_scale_factor(mut st: PdhPerfExtState, id: u64, scale: i32) -> i32 {
+    let .Some(idx) = st.counters.index_of_opt(id) else { return PDH_INVALID_HANDLE }
+    if scale < -7i32 || scale > 7i32 { return PDH_INVALID_ARGUMENT }
+    st.counters.with_value_mut(idx, { c => c.scale = scale })
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_get_counter_time_base(
+    st: PdhPerfExtState,
+    id: u64,
+    value_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if value_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
+    wr_i64(value_ptr, counter_kind_time_base(c.kind))
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_collect_query_data_with_time(
+    mut st: PdhPerfExtState,
+    id: u64,
+    stamp_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if stamp_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    match (try pdh_collect_query_internal(mut st, id)) {
+        .Ok(ts) => {
+            wr_i64(stamp_ptr, ts.cast_signed())
+            ERROR_SUCCESS_I32
+        }
+        .Err(PdhError.Code(c)) => c
+    }
+}
+
+pub fn pdh_get_raw_counter_value(
+    st: PdhPerfExtState,
+    id: u64,
+    typ_ptr: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if output == 0u64 { return PDH_INVALID_ARGUMENT }
+    let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
+    let .Some(raw) = c.raw else {
+        wr_i32(output, PDH_NO_DATA)
+        return PDH_NO_DATA
+    }
+    raw_sample_write(raw, output)
+    if typ_ptr != 0u64 { wr_u32(typ_ptr, counter_kind_perf_type(c.kind)) }
+    ERROR_SUCCESS_I32
+}
+
+priv fn checked_delta_i64(newer: i64, older: i64, neg_err: i32) -> i64 fails { PdhError } {
+    let .Some(d) = checked_sub_i64(newer, older) else { fail .Code(neg_err) }
+    if d < 0i64 { fail .Code(neg_err) }
+    d
+}
+
+priv fn eval_raw_value(
+    kind: CounterKind,
+    current: RawSample,
+    prior: Option<RawSample>,
+) -> f64 fails { PdhError } {
+    if kind is .SystemUptimeSec {
+        let elapsed = checked_delta_i64(current.second, current.first, PDH_CALC_NEGATIVE_VALUE)?
+        return elapsed.to_f64() / counter_kind_time_base(kind).to_f64()
+    }
+    if !kind.is_percentage() {
+        return current.first.to_f64()
+    }
+    let .Some(p) = prior else { fail .Code(PDH_INVALID_ARGUMENT) }
+    let first = checked_delta_i64(current.first, p.first, PDH_CALC_NEGATIVE_VALUE)?
+    let second = checked_delta_i64(current.second, p.second, PDH_CALC_NEGATIVE_DENOMINATOR)?
+    if second == 0i64 { fail .Code(PDH_INVALID_DATA) }
+    let ratio = first.to_f64() / second.to_f64()
+    if kind is .ProcessorTotalPct(_) {
+        if ratio > 1.0f64 { fail .Code(PDH_CALC_NEGATIVE_VALUE) }
+        return 100.0f64 * (1.0f64 - ratio)
+    }
+    100.0f64 * ratio
+}
+
+priv fn write_fmt_f64(format_type: u32, value: f64, output: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wr_zero(output, 16u64)
+    if format_type == PDH_FMT_LONG {
+        wr_i32(output + 8u64, f64_to_i32_sat(value))
+    } else if format_type == PDH_FMT_DOUBLE {
+        wr_f64(output + 8u64, value)
+    } else if format_type == PDH_FMT_LARGE {
+        wr_i64(output + 8u64, f64_to_i64_sat(value))
+    } else {
+        return PDH_INVALID_ARGUMENT
+    }
+    ERROR_SUCCESS_I32
+}
+
+priv fn write_fmt_i64(format_type: u32, value: i64, output: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wr_zero(output, 16u64)
+    if format_type == PDH_FMT_LONG {
+        wr_i32(output + 8u64, low_i32(value.cast_unsigned()))
+    } else if format_type == PDH_FMT_DOUBLE {
+        wr_f64(output + 8u64, value.to_f64())
+    } else if format_type == PDH_FMT_LARGE {
+        wr_i64(output + 8u64, value)
+    } else {
+        return PDH_INVALID_ARGUMENT
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_write_formatted_counter(
+    kind: CounterKind,
+    scale: i32,
+    value: f64,
+    format: u32,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let (fmt_type, scaled) = try {
+        pdh_apply_format(kind, value, format)?
+    } catch {
+        PdhError.Code(c) => return c
+    }
+    if (format & PDH_FMT_NOSCALE) == 0u32 && scale != 0i32 {
+        scaled = scaled * pow10_scale(scale)
+    }
+    write_fmt_f64(fmt_type, scaled, output)
+}
+
+pub fn pdh_calculate_counter_from_raw_value(
+    st: PdhPerfExtState,
+    id: u64,
+    format: u32,
+    recent: u64,
+    older: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if recent == 0u64 || output == 0u64 { return PDH_INVALID_ARGUMENT }
+    let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
+    let current = try { raw_sample_read(recent)? } catch { PdhError.Code(e) => return e }
+    let prior: Option<RawSample> = if c.kind.is_percentage() {
+        let p = try { raw_sample_read(older)? } catch { PdhError.Code(e) => return e }
+        .Some(p)
+    } else {
+        .None
+    }
+    if !c.kind.is_percentage() && !(c.kind is .SystemUptimeSec) {
+        let fmt_type = format & PDH_FMT_TYPE_MASK
+        let mods = format & (PDH_FMT_TYPE_MASK ^ std.u32.MAX)
+        if fmt_type == PDH_FMT_LARGE
+            && (mods & (PDH_FMT_SUPPORTED_MODS ^ std.u32.MAX)) == 0u32
+            && (mods & PDH_FMT_1000) == 0u32
+            && ((mods & PDH_FMT_NOSCALE) != 0u32 || c.scale == 0i32)
+        {
+            wr_zero(output, 16u64)
+            wr_i64(output + 8u64, current.first)
+            return ERROR_SUCCESS_I32
+        }
+    }
+    let val = try { eval_raw_value(c.kind, current, prior)? } catch { PdhError.Code(e) => return e }
+    pdh_write_formatted_counter(c.kind, c.scale, val, format, output)
+}
+
+@derive(Copy)
+priv struct RawCounterInput {
+    stamp: u64
+    first: i64
+    second: i64
+    multi_count: u32
+}
+
+priv fn read_raw_input(input: u64) -> RawCounterInput needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if !readable(input, 40u64) { fail .Code(PDH_INVALID_ARGUMENT) }
+    let st = rd_u32(input)
+    if st != 0u32 && st != 1u32 { fail .Code(PDH_INVALID_DATA) }
+    RawCounterInput {
+        stamp: rd_u64(input + 4u64)
+        first: rd_i64(input + 16u64)
+        second: rd_i64(input + 24u64)
+        multi_count: rd_u32(input + 32u64)
+    }
+}
+
+priv fn read_time_base(tb_ptr: u64) -> f64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if !readable(tb_ptr, 8u64) { fail .Code(PDH_INVALID_ARGUMENT) }
+    let tb = rd_i64(tb_ptr)
+    if tb <= 0i64 { fail .Code(PDH_CALC_NEGATIVE_TIMEBASE) }
+    tb.to_f64()
+}
+
+priv fn delta_time_and_base(
+    cur: RawCounterInput,
+    prev: RawCounterInput,
+    tb_opt: Option<f64>,
+) -> (f64, f64) fails { PdhError } {
+    if cur.second != 0i64 || prev.second != 0i64 {
+        let dt = checked_delta_i64(cur.second, prev.second, PDH_CALC_NEGATIVE_DENOMINATOR)?
+        if dt == 0i64 { fail .Code(PDH_INVALID_DATA) }
+        (dt.to_f64(), tb_opt ?? 10_000_000.0f64)
+    } else {
+        if cur.stamp < prev.stamp { fail .Code(PDH_CALC_NEGATIVE_DENOMINATOR) }
+        let dt = cur.stamp - prev.stamp
+        if dt == 0u64 { fail .Code(PDH_INVALID_DATA) }
+        (dt.to_f64(), 10_000_000.0f64)
+    }
+}
+
+@derive(Copy)
+priv enum ComputedValue {
+    ExactInt(i64)
+    Float(f64)
+}
+
+priv fn compute_raw_format(
+    counter_type: u32,
+    tb_ptr: u64,
+    current: RawCounterInput,
+    raw2: u64,
+) -> ComputedValue needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    match counter_type {
+        0x4003_0401u32 | 0x4003_0402u32 | 0x4003_0403u32 | 0x4003_0500u32 | 0x4203_0500u32 | 0x0000_0B00u32 => {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        0x0000_0000u32 | 0x0000_0100u32 | 0x0001_0000u32 | 0x0001_0100u32 => {
+            .ExactInt(current.first)
+        }
+        0x4000_0200u32 => .ExactInt(0i64)
+        0x2002_0400u32 | 0x2002_0500u32 => {
+            if current.first < 0i64 { fail .Code(PDH_CALC_NEGATIVE_VALUE) }
+            if current.second < 0i64 { fail .Code(PDH_CALC_NEGATIVE_DENOMINATOR) }
+            if current.second == 0i64 { .Float(0.0f64) }
+            else { .Float(100.0f64 * current.first.to_f64() / current.second.to_f64()) }
+        }
+        0x3024_0500u32 => {
+            let tb = read_time_base(tb_ptr)?
+            let elapsed = checked_delta_i64(current.second, current.first, PDH_CALC_NEGATIVE_VALUE)?
+            .Float(elapsed.to_f64() / tb)
+        }
+        0x0040_0400u32 | 0x0040_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            let d = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            .ExactInt(d)
+        }
+        0x1041_0400u32 | 0x1041_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            let tb: Option<f64> = if current.second != 0i64 || prev.second != 0i64 {
+                .Some(read_time_base(tb_ptr)?)
+            } else {
+                .None
+            }
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let (dt, freq) = delta_time_and_base(current, prev, tb)?
+            .Float(dn.to_f64() * freq / dt)
+        }
+        0x0041_0400u32 | 0x0045_0400u32 | 0x0045_0500u32 | 0x0055_0500u32 | 0x0065_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let (dt, _) = delta_time_and_base(current, prev, .None)?
+            .Float(dn.to_f64() / dt)
+        }
+        0x2041_0500u32 | 0x2051_0500u32 | 0x2061_0500u32
+        | 0x2047_0500u32 | 0x2057_0500u32 | 0x2067_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let (dt, _) = delta_time_and_base(current, prev, .None)?
+            .Float(100.0f64 * dn.to_f64() / dt)
+        }
+        0x2141_0500u32 | 0x2151_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let (dt, _) = delta_time_and_base(current, prev, .None)?
+            let ratio = dn.to_f64() / dt
+            if ratio > 1.0f64 { fail .Code(PDH_CALC_NEGATIVE_VALUE) }
+            .Float(100.0f64 * (1.0f64 - ratio))
+        }
+        0x2241_0500u32 | 0x2251_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            if current.multi_count == 0u32 { fail .Code(PDH_CALC_NEGATIVE_DENOMINATOR) }
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let (dt, _) = delta_time_and_base(current, prev, .None)?
+            .Float(100.0f64 * dn.to_f64() / dt / current.multi_count.to_f64())
+        }
+        0x2341_0500u32 | 0x2351_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            if current.multi_count == 0u32 { fail .Code(PDH_CALC_NEGATIVE_DENOMINATOR) }
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let (dt, _) = delta_time_and_base(current, prev, .None)?
+            let v = 100.0f64 * (current.multi_count.to_f64() - dn.to_f64() / dt)
+            if v < 0.0f64 { fail .Code(PDH_CALC_NEGATIVE_VALUE) }
+            .Float(v)
+        }
+        0x20C2_0400u32 => {
+            let prev = read_raw_input(raw2)?
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let db = checked_delta_i64(current.second, prev.second, PDH_CALC_NEGATIVE_DENOMINATOR)?
+            if db == 0i64 { fail .Code(PDH_INVALID_DATA) }
+            .Float(100.0f64 * dn.to_f64() / db.to_f64())
+        }
+        0x3002_0400u32 => {
+            let prev = read_raw_input(raw2)?
+            let tb = read_time_base(tb_ptr)?
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let db = checked_delta_i64(current.second, prev.second, PDH_CALC_NEGATIVE_DENOMINATOR)?
+            if db == 0i64 { .Float(0.0f64) } else { .Float((dn.to_f64() / tb) / db.to_f64()) }
+        }
+        0x4002_0500u32 => {
+            let prev = read_raw_input(raw2)?
+            let dn = checked_delta_i64(current.first, prev.first, PDH_CALC_NEGATIVE_VALUE)?
+            let db = checked_delta_i64(current.second, prev.second, PDH_CALC_NEGATIVE_DENOMINATOR)?
+            if db == 0i64 { .Float(0.0f64) } else { .Float(dn.to_f64() / db.to_f64()) }
+        }
+        _ => fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+}
+
+pub fn pdh_format_from_raw_value(
+    counter_type: u32,
+    format: u32,
+    time_base: u64,
+    raw1: u64,
+    raw2: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(output, 16u64) { return PDH_INVALID_ARGUMENT }
+    let fmt_type = format & PDH_FMT_TYPE_MASK
+    let mods = format & (PDH_FMT_TYPE_MASK ^ std.u32.MAX)
+    if (fmt_type != PDH_FMT_LONG && fmt_type != PDH_FMT_DOUBLE && fmt_type != PDH_FMT_LARGE)
+        || (mods & (PDH_FMT_SUPPORTED_MODS ^ std.u32.MAX)) != 0u32
+    {
+        return PDH_INVALID_ARGUMENT
+    }
+    let current = try {
+        read_raw_input(raw1)?
+    } catch {
+        PdhError.Code(code) => {
+            if code == PDH_INVALID_DATA { wr_u32(output, code.cast_unsigned()) }
+            return code
+        }
+    }
+    let computed = try {
+        compute_raw_format(counter_type, time_base, current, raw2)?
+    } catch {
+        PdhError.Code(code) => {
+            if code == PDH_INVALID_DATA
+                || code == PDH_CALC_NEGATIVE_VALUE
+                || code == PDH_CALC_NEGATIVE_DENOMINATOR
+                || code == PDH_CALC_NEGATIVE_TIMEBASE
+            {
+                wr_u32(output, code.cast_unsigned())
+            }
+            return code
+        }
+    }
+    match computed {
+        .ExactInt(n) => {
+            if (mods & PDH_FMT_1000) != 0u32 {
+                if checked_mul_i64(n, 1000i64) is .Some(sc) {
+                    write_fmt_i64(fmt_type, sc, output)
+                } else {
+                    write_fmt_f64(fmt_type, n.to_f64() * 1000.0f64, output)
+                }
+            } else {
+                write_fmt_i64(fmt_type, n, output)
+            }
+        }
+        .Float(v_in) => {
+            let v = v_in
+            let is_pct = (counter_type & 0xF000_0000u32) == 0x2000_0000u32
+            let is_multi = (counter_type & 0x0200_0000u32) != 0u32
+            if is_pct && !is_multi && (mods & PDH_FMT_NOCAP100) == 0u32 {
+                v = std.f64.clamp(v, 0.0f64, 100.0f64)
+            }
+            if (mods & PDH_FMT_1000) != 0u32 { v = v * 1000.0f64 }
+            write_fmt_f64(fmt_type, v, output)
+        }
+    }
+}
+
+priv fn scale_stat_sample(kind: CounterKind, scale: i32, raw_val: f64, format: u32) -> Option<f64> {
+    let .Ok((_, s_in)) = (try pdh_apply_format(kind, raw_val, format)) else { return .None }
+    let s = if (format & PDH_FMT_NOSCALE) == 0u32 && scale != 0i32 {
+        s_in * pow10_scale(scale)
+    } else {
+        s_in
+    }
+    if std.f64.is_finite(s) { .Some(s) } else { .None }
+}
+
+pub fn pdh_compute_counter_statistics(
+    st: PdhPerfExtState,
+    id: u64,
+    format: u32,
+    first_entry: u32,
+    num_entries: u32,
+    raw_array: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if raw_array == 0u64 || !writable(output, 56u64) || num_entries == 0u32 || first_entry >= num_entries {
+        return PDH_INVALID_ARGUMENT
+    }
+    let .Some(array_bytes) = checked_mul64(num_entries.to_u64(), 40u64) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if !readable(raw_array, array_bytes) { return PDH_INVALID_ARGUMENT }
+    let fmt_type = format & PDH_FMT_TYPE_MASK
+    let mods = format & (PDH_FMT_TYPE_MASK ^ std.u32.MAX)
+    if (fmt_type != PDH_FMT_LONG && fmt_type != PDH_FMT_DOUBLE && fmt_type != PDH_FMT_LARGE)
+        || (mods & (PDH_FMT_SUPPORTED_MODS ^ std.u32.MAX)) != 0u32
+    {
+        return PDH_INVALID_ARGUMENT
+    }
+    let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
+    let kind = c.kind
+    let scale = c.scale
+    let n = num_entries.to_u64()
+    let start = first_entry.to_u64()
+    let values: Vec<f64> = []
+    let saw_invalid = false
+    if kind.is_percentage() {
+        let pairs = saturating_sub64(n, 1u64)
+        for k in 0u64..pairs {
+            let older_ptr = raw_array + ((start + k) % n) * 40u64
+            let newer_ptr = raw_array + ((start + k + 1u64) % n) * 40u64
+            let ro = try raw_sample_read(older_ptr)
+            let rn = try raw_sample_read(newer_ptr)
+            match (ro, rn) {
+                (.Ok(older), .Ok(newer)) => {
+                    if (try eval_raw_value(kind, newer, .Some(older))) is .Ok(v) {
+                        if scale_stat_sample(kind, scale, v, format) is .Some(sv) { values.push(sv) }
+                    } else {
+                        saw_invalid = true
+                    }
+                }
+                _ => saw_invalid = true
+            }
+        }
+    } else {
+        for k in 0u64..n {
+            let cur_ptr = raw_array + ((start + k) % n) * 40u64
+            if (try raw_sample_read(cur_ptr)) is .Ok(cur) {
+                if (try eval_raw_value(kind, cur, .None)) is .Ok(v) {
+                    if scale_stat_sample(kind, scale, v, format) is .Some(sv) { values.push(sv) }
+                } else {
+                    saw_invalid = true
+                }
+            } else {
+                saw_invalid = true
+            }
+        }
+    }
+    wr_zero(output, 56u64)
+    wr_u32(output, format)
+    if values.is_empty() {
+        let code = if saw_invalid { PDH_INVALID_DATA } else { PDH_NO_DATA }
+        wr_u32(output + 8u64, code.cast_unsigned())
+        wr_u32(output + 24u64, code.cast_unsigned())
+        wr_u32(output + 40u64, code.cast_unsigned())
+        return code
+    }
+    let min_v = std.f64.INFINITY
+    let max_v = std.f64.NEG_INFINITY
+    let sum: f64 = 0.0f64
+    for i in 0u64..values.len() {
+        let v = values[i]
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+        sum = sum + v
+    }
+    let mean_v = sum / values.len().to_f64()
+    wr_u32(output + 4u64, low_u32(values.len()))
+    let _ = write_fmt_f64(fmt_type, min_v, output + 8u64)
+    let _ = write_fmt_f64(fmt_type, max_v, output + 24u64)
+    let _ = write_fmt_f64(fmt_type, mean_v, output + 40u64)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_counter_array(
+    st: PdhPerfExtState,
+    id: u64,
+    format_opt: Option<u32>,
+    bytes_ptr: u64,
+    count_ptr: u64,
+    buffer: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if id == 0u64 || bytes_ptr == 0u64 || count_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
+    let .Some(path) = pdh_path_parse(c.path) else { return PDH_INVALID_ARGUMENT }
+    let inst = path.instance_name ?? ""
+    let name_bytes = if wide { encode_wide_z_bytes(inst) } else { encode_ansi_z(inst) }
+    let prefix: u64 = if format_opt.is_some() { 24u64 } else { 48u64 }
+    let needed = prefix + name_bytes.len()
+    let cap = rd_u32(bytes_ptr).to_u64()
+    wr_u32(bytes_ptr, low_u32(needed))
+    wr_u32(count_ptr, 1u32)
+    if buffer == 0u64 || cap < needed { return PDH_MORE_DATA }
+    match format_opt {
+        .Some(fmt) => {
+            let .Some(val) = c.last_value else { return PDH_NO_DATA }
+            let rc = pdh_write_formatted_counter(c.kind, c.scale, val, fmt, buffer + 8u64)
+            if rc != ERROR_SUCCESS_I32 { return rc }
+        }
+        .None => {
+            let .Some(sample) = c.raw else { return PDH_NO_DATA }
+            raw_sample_write(sample, buffer + 8u64)
+        }
+    }
+    let ptr = buffer + prefix
+    wr_u64(buffer, ptr)
+    wr_bytes(ptr, name_bytes.view_of())
+    ERROR_SUCCESS_I32
+}

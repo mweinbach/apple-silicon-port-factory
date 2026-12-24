@@ -1,0 +1,1056 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/tdh/find574/query.rs.
+
+/// WBEM COM traversal for `tdh!TdhpFindMatchClassFromWBEM`.
+///
+/// Traverses a non-NULL caller-supplied `IWbemServices` without `AddRef`/
+/// `Release` on `svc`, invoking guest COM methods through
+/// `PdhPerfExtHost.call_guest` after validating vtable slots via
+/// `PdhPerfExtHost.is_valid_guest_code`. Staging buffers live in
+/// `PdhPerfExtState.heap` (isolated from the guest process heap so reentrant
+/// `SysFreeString` cannot retire them).
+namespace win32_pdh_perf_ext
+
+priv const SLOT_RELEASE: u64 = 2u64
+priv const SLOT_SVC_CREATE_CLASS_ENUM: u64 = 12u64
+priv const SLOT_ENUM_NEXT: u64 = 4u64
+priv const SLOT_CLASS_GET_QUALIFIER_SET: u64 = 3u64
+priv const SLOT_CLASS_GET: u64 = 4u64
+priv const SLOT_CLASS_GET_NAMES: u64 = 7u64
+priv const SLOT_CLASS_CLONE: u64 = 12u64
+priv const SLOT_QUALIFIER_GET: u64 = 3u64
+
+priv const WBEM_ENUM_FLAGS: u64 = 0x20001u64
+priv const WBEM_INFINITE: u64 = 0xFFFF_FFFFu64
+priv const WBEM_FLAG_ONLY_IF_IDENTICAL: u64 = 3u64
+
+priv const ERROR_TDH_NO_MATCH_GUID: u32 = 0xC007_FF00u32
+priv const ERROR_TDH_NO_MATCH_VERSION: u32 = 0xC007_FF01u32
+
+priv const MAX_GUID_CHARS: u64 = 0x7Fu64
+priv const MAX_UNBRACED_GUID_CHARS: u64 = 0x7Du64
+priv const MAX_NAME_CHARS: u64 = 0x3FFu64
+priv const MAX_ENUM_ITEMS: u64 = 4096u64
+
+priv const VARIANT_SIZE: u64 = 24u64
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_NULL: u16 = 1u16
+priv const VT_I2: u16 = 2u16
+priv const VT_I4: u16 = 3u16
+priv const VT_BSTR: u16 = 8u16
+priv const VT_DISPATCH: u16 = 9u16
+priv const VT_VARIANT: u16 = 12u16
+priv const VT_UNKNOWN: u16 = 13u16
+priv const VT_I1: u16 = 16u16
+priv const VT_UI1: u16 = 17u16
+priv const VT_UI2: u16 = 18u16
+priv const VT_UI4: u16 = 19u16
+priv const VT_I8: u16 = 20u16
+priv const VT_UI8: u16 = 21u16
+priv const VT_INT: u16 = 22u16
+priv const VT_UINT: u16 = 23u16
+priv const VT_SAFEARRAY: u16 = 27u16
+priv const VT_RECORD: u16 = 36u16
+priv const VT_TYPEMASK: u16 = 0x0FFFu16
+priv const VT_ARRAY: u16 = 0x2000u16
+priv const VT_BYREF: u16 = 0x4000u16
+
+priv const SAFEARRAY_HIDDEN_SIZE: u64 = 16u64
+priv const SAFEARRAY_DESC_SIZE: u64 = 32u64
+priv const FADF_AUTO: u16 = 0x0001u16
+priv const FADF_STATIC: u16 = 0x0002u16
+priv const FADF_EMBEDDED: u16 = 0x0004u16
+priv const FADF_FIXEDSIZE: u16 = 0x0010u16
+priv const FADF_HAVEVARTYPE: u16 = 0x0080u16
+priv const FADF_BSTR: u16 = 0x0100u16
+priv const FADF_DATADELETED: u16 = 0x1000u16
+priv const FADF_CREATEVECTOR: u16 = 0x2000u16
+priv const FADF_UNOWNED_STORAGE: u16 = FADF_AUTO | FADF_STATIC | FADF_EMBEDDED
+priv const ALLOWED_SAFEARRAY_FEATURES: u16 =
+    FADF_CREATEVECTOR | FADF_HAVEVARTYPE | FADF_FIXEDSIZE | FADF_BSTR | FADF_DATADELETED
+
+// ---------------------------------------------------------------------------
+// Checked COM vtable watch & invocation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WatchedSlot {
+    slot: u64
+    addr: u64
+    span: CheckedSpan
+    target: u64
+}
+
+priv struct ComWatch {
+    ptr: u64
+    obj_span: CheckedSpan
+    vtbl: u64
+    slots: Vec<WatchedSlot>
+}
+
+priv fn com_capture(ptr: u64, slot_ids: [u64]) -> Option<ComWatch> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ptr == 0u64 { return .None }
+    let .Some(obj_span) = capture_span(ptr, 8u64, false) else { return .None }
+    let vtbl = rd_u64(ptr)
+    if vtbl == 0u64 || !span_valid(obj_span) { return .None }
+    let slots: Vec<WatchedSlot> = Vec.with_capacity(slot_ids.len())
+    for i in 0u64..slot_ids.len() {
+        let s = slot_ids[i]
+        let .Some(addr) = checked_add64(vtbl, s * 8u64) else { return .None }
+        let .Some(sp) = capture_span(addr, 8u64, false) else { return .None }
+        let target = rd_u64(addr)
+        if !span_valid(sp) || target == 0u64 || !PdhPerfExtHost.is_valid_guest_code(target) {
+            return .None
+        }
+        slots.push(WatchedSlot { slot: s, addr, span: sp, target })
+    }
+    .Some(ComWatch { ptr, obj_span, vtbl, slots: move slots })
+}
+
+priv fn com_target(w: ComWatch, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !span_valid(w.obj_span) || !readable(w.ptr, 8u64) { return .None }
+    if rd_u64(w.ptr) != w.vtbl { return .None }
+    for i in 0u64..w.slots.len() {
+        let ws = w.slots[i]
+        if ws.slot == slot {
+            if !span_valid(ws.span) || !readable(ws.addr, 8u64) { return .None }
+            let cur = rd_u64(ws.addr)
+            if cur != ws.target || !PdhPerfExtHost.is_valid_guest_code(cur) { return .None }
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn com_call(
+    w: ComWatch,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let .Some(target) = com_target(w, slot) else { fail .Code(ERROR_NOT_FOUND) }
+    let args: [u64; 8] = [w.ptr, a0, a1, a2, a3, a4, a5, a6]
+    let .Some(raw) = PdhPerfExtHost.call_guest(target, args) else { fail .Code(ERROR_NOT_FOUND) }
+    low_i32(raw)
+}
+
+priv fn release_checked_com(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ptr == 0u64 { return }
+    let ids: [u64; 1] = [SLOT_RELEASE]
+    if com_capture(ptr, ids) is .Some(w) {
+        if com_target(w, SLOT_RELEASE) is .Some(rel) {
+            let args: [u64; 8] = [ptr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+            let _ = PdhPerfExtHost.call_guest(rel, args)
+        }
+    }
+}
+
+priv fn com_release_watch(w: ComWatch) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if com_target(w, SLOT_RELEASE) is .Some(rel) {
+        let args: [u64; 8] = [w.ptr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let _ = PdhPerfExtHost.call_guest(rel, args)
+    }
+}
+
+priv fn com_adopt(ptr: u64, ids: [u64]) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    if ptr == 0u64 { fail .Code(ERROR_NOT_FOUND) }
+    let .Some(w) = com_capture(ptr, ids) else {
+        release_checked_com(ptr)
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    move w
+}
+
+// ---------------------------------------------------------------------------
+// Checked process-heap BSTR / SAFEARRAY / VARIANT handling
+// ---------------------------------------------------------------------------
+
+priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    let a_end = saturating_add64(a_start, a_len)
+    let b_end = saturating_add64(b_start, b_len)
+    a_start < b_end && b_start < a_end
+}
+
+priv fn process_block_size(base: u64) -> Option<u64> needs { PdhPerfExtHost } {
+    if base == 0u64 || !PdhPerfExtHost.process_heap_is_plain_unborrowed(base) {
+        return .None
+    }
+    PdhPerfExtHost.process_heap_size(base)
+}
+
+@derive(Copy, Eq, Show)
+priv struct CheckedBstr {
+    base: u64
+    alloc_size: u64
+    byte_len: u64
+    span: CheckedSpan
+}
+
+priv fn check_bstr(ptr: u64) -> Option<CheckedBstr> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ptr < 4u64 { return .None }
+    let base = ptr - 4u64
+    let .Some(alloc_size) = process_block_size(base) else { return .None }
+    if alloc_size < 6u64 { return .None }
+    let .Some(sp) = capture_span(base, alloc_size, false) else { return .None }
+    let byte_len = rd_u32(base).to_u64()
+    let padding = 2u64 + (byte_len & 1u64)
+    let .Some(s1) = checked_add64(byte_len, 4u64) else { return .None }
+    let .Some(expected) = checked_add64(s1, padding) else { return .None }
+    if alloc_size != expected { return .None }
+    for i in 0u64..padding {
+        if rd_u8(base + 4u64 + byte_len + i) != 0u8 { return .None }
+    }
+    if !span_valid(sp) { return .None }
+    .Some(CheckedBstr { base, alloc_size, byte_len, span: sp })
+}
+
+priv fn free_checked_bstr(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if check_bstr(ptr) is .Some(cb) {
+        let _ = PdhPerfExtHost.process_heap_free(cb.base)
+    }
+}
+
+priv struct CheckedSafeArrayDesc {
+    alloc_base: u64
+    alloc_size: u64
+    hidden_vt: u32
+    raw_block: Vec<u8>
+    dims: u64
+    features: u16
+    elem_sz: u64
+    locks: u32
+    data: u64
+    count: u64
+    lbound: i32
+    span: CheckedSpan
+}
+
+priv fn read_safearray_desc(psa: u64) -> Option<CheckedSafeArrayDesc> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if psa < SAFEARRAY_HIDDEN_SIZE { return .None }
+    let alloc_base = psa - SAFEARRAY_HIDDEN_SIZE
+    let .Some(alloc_size) = process_block_size(alloc_base) else { return .None }
+    let total_hdr = SAFEARRAY_HIDDEN_SIZE + SAFEARRAY_DESC_SIZE
+    if alloc_size < total_hdr { return .None }
+    let .Some(sp) = capture_span(alloc_base, alloc_size, false) else { return .None }
+    let raw = rd_bytes(alloc_base, total_hdr)
+    if !span_valid(sp) { return .None }
+    let hidden_vt = le_u32(raw.view_of(), 12u64)
+    let dims = le_u16(raw.view_of(), 16u64).to_u64()
+    let features = le_u16(raw.view_of(), 18u64)
+    let elem_sz = le_u32(raw.view_of(), 20u64).to_u64()
+    let locks = le_u32(raw.view_of(), 24u64)
+    let data = le_u64(raw.view_of(), 32u64)
+    let count = le_u32(raw.view_of(), 40u64).to_u64()
+    let lbound = le_i32(raw.view_of(), 44u64)
+    .Some(CheckedSafeArrayDesc {
+        alloc_base, alloc_size, hidden_vt, raw_block: move raw,
+        dims, features, elem_sz, locks, data, count, lbound, span: sp
+    })
+}
+
+priv fn validate_safearray_desc(desc: CheckedSafeArrayDesc) -> bool {
+    if desc.locks > 0u32
+        || desc.dims != 1u64
+        || desc.alloc_size != SAFEARRAY_HIDDEN_SIZE + SAFEARRAY_DESC_SIZE
+        || (desc.features & FADF_UNOWNED_STORAGE) != 0u16
+        || (desc.features & (ALLOWED_SAFEARRAY_FEATURES ^ std.u16.MAX)) != 0u16
+    {
+        return false
+    }
+    if desc.elem_sz != 1u64 && desc.elem_sz != 2u64 && desc.elem_sz != 4u64 && desc.elem_sz != 8u64 {
+        return false
+    }
+    if (desc.features & FADF_BSTR) != 0u16 && desc.elem_sz != 8u64 {
+        return false
+    }
+    if (desc.features & FADF_HAVEVARTYPE) != 0u16 {
+        if (desc.features & FADF_BSTR) != 0u16 {
+            if desc.hidden_vt != VT_BSTR.to_u32() { return false }
+        } else {
+            if desc.hidden_vt > std.u16.MAX.to_u32() { return false }
+            let vt = (desc.hidden_vt & 0xFFFFu32).to_u16()
+            if vt == VT_BSTR || vt == VT_DISPATCH || vt == VT_UNKNOWN || vt == VT_RECORD || vt == VT_VARIANT {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if psa == 0u64 { return }
+    let .Some(desc) = read_safearray_desc(psa) else { return }
+    if !validate_safearray_desc(desc) { return }
+    let data_deleted = (desc.features & FADF_DATADELETED) != 0u16
+    let bstr_bases: Vec<u64> = []
+    let raw_ptrs: Vec<u8> = []
+    let data_sp_opt: Option<(CheckedSpan, u64)> = .None
+
+    if !data_deleted && desc.data != 0u64 {
+        let .Some(data_bytes) = checked_mul64(desc.count, desc.elem_sz) else { return }
+        if desc.count == 0u64 || desc.count > MAX_ENUM_ITEMS || desc.data == desc.alloc_base {
+            return
+        }
+        if ranges_overlap(desc.data, data_bytes, desc.alloc_base, desc.alloc_size) { return }
+        let .Some(dsz) = process_block_size(desc.data) else { return }
+        if dsz != data_bytes { return }
+        let .Some(dsp) = capture_span(desc.data, data_bytes, false) else { return }
+        if (desc.features & FADF_BSTR) != 0u16 {
+            raw_ptrs = rd_bytes(desc.data, data_bytes)
+            if !span_valid(dsp) { return }
+            let seen: Set<u64> = Set.new()
+            let _ = seen.insert(desc.alloc_base)
+            let _ = seen.insert(desc.data)
+            for i in 0u64..desc.count {
+                let ptr = le_u64(raw_ptrs.view_of(), i * 8u64)
+                if ptr == 0u64 { continue }
+                let .Some(cb) = check_bstr(ptr) else { return }
+                if !seen.insert(cb.base)
+                    || ranges_overlap(cb.base, cb.alloc_size, desc.alloc_base, desc.alloc_size)
+                    || ranges_overlap(cb.base, cb.alloc_size, desc.data, data_bytes)
+                {
+                    return
+                }
+                bstr_bases.push(cb.base)
+            }
+        }
+        data_sp_opt = .Some((dsp, data_bytes))
+    }
+
+    if !span_valid(desc.span) { return }
+    let check_blk = rd_bytes(desc.alloc_base, SAFEARRAY_HIDDEN_SIZE + SAFEARRAY_DESC_SIZE)
+    if !bytes_equal(check_blk.view_of(), desc.raw_block.view_of()) { return }
+    if data_sp_opt is .Some((dsp, data_bytes)) {
+        if !span_valid(dsp) { return }
+        if (desc.features & FADF_BSTR) != 0u16 {
+            let check_data = rd_bytes(desc.data, data_bytes)
+            if !bytes_equal(check_data.view_of(), raw_ptrs.view_of()) { return }
+        }
+    }
+
+    for i in 0u64..bstr_bases.len() {
+        if !PdhPerfExtHost.process_heap_free(bstr_bases[i]) { return }
+    }
+    if !data_deleted && desc.data != 0u64 {
+        if !PdhPerfExtHost.process_heap_free(desc.data) { return }
+    }
+    let _ = PdhPerfExtHost.process_heap_free(desc.alloc_base)
+}
+
+priv fn clear_variant_at(base: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if base == 0u64 { return }
+    let vt = rd_u16(base)
+    let payload = rd_u64(base + 8u64)
+    let extra = rd_u64(base + 16u64)
+    wr_zero(base, VARIANT_SIZE)
+
+    if (vt & VT_BYREF) != 0u16 || (vt & ((VT_TYPEMASK | VT_ARRAY) ^ std.u16.MAX)) != 0u16 {
+        return
+    }
+    if (vt & VT_ARRAY) != 0u16 || vt == VT_SAFEARRAY {
+        destroy_checked_safearray(payload)
+        return
+    }
+    if vt == VT_BSTR {
+        free_checked_bstr(payload)
+    } else if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        release_checked_com(payload)
+    } else if vt == VT_RECORD {
+        release_checked_com(extra)
+    }
+}
+
+priv fn variant_read_bstr(
+    base: u64,
+    max_units: u64,
+) -> Option<(Vec<u16>, str)> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    if rd_u16(base) != VT_BSTR { fail .Code(ERROR_NOT_FOUND) }
+    let bstr = rd_u64(base + 8u64)
+    if bstr == 0u64 { return .None }
+    let .Some(cb) = check_bstr(bstr) else { fail .Code(ERROR_NOT_FOUND) }
+    if (cb.byte_len & 1u64) != 0u64 { fail .Code(ERROR_NOT_FOUND) }
+    let unit_len = cb.byte_len / 2u64
+    if unit_len > max_units { fail .Code(ERROR_NOT_FOUND) }
+    let raw = rd_bytes(bstr, cb.byte_len)
+    if !span_valid(cb.span) { fail .Code(ERROR_NOT_FOUND) }
+    let units: Vec<u16> = Vec.with_capacity(unit_len)
+    for i in 0u64..unit_len {
+        let u = le_u16(raw.view_of(), i * 2u64)
+        if u == 0u16 { fail .Code(ERROR_NOT_FOUND) }
+        units.push(u)
+    }
+    let .Some(text) = wunits_to_str_strict(units.view_of()) else { fail .Code(ERROR_NOT_FOUND) }
+    .Some((move units, move text))
+}
+
+priv fn variant_read_scalar_i16(
+    base: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let vt = rd_u16(base)
+    if (vt & (VT_ARRAY | VT_BYREF)) != 0u16 { fail .Code(ERROR_NOT_FOUND) }
+    let d = base + 8u64
+    match vt {
+        VT_EMPTY => 0i16
+        VT_BSTR => {
+            let .Some((units, _)) = variant_read_bstr(base, MAX_NAME_CHARS)? else {
+                fail .Code(ERROR_NOT_FOUND)
+            }
+            units.push(0u16)
+            let .Some(val) = PdhPerfExtHost.var_i2_from_str(units.view_of()) else {
+                fail .Code(ERROR_NOT_FOUND)
+            }
+            val
+        }
+        VT_I1 => u8_to_i16_sext(rd_u8(d))
+        VT_UI1 => rd_u8(d).to_i16()
+        VT_I2 => u16_to_i16_bits(rd_u16(d))
+        VT_UI2 => {
+            let v = rd_u16(d)
+            if v > 32767u16 { fail .Code(ERROR_NOT_FOUND) }
+            u16_to_i16_bits(v)
+        }
+        VT_I4 | VT_INT => {
+            let v = rd_i32(d)
+            if v < -32768i32 || v > 32767i32 { fail .Code(ERROR_NOT_FOUND) }
+            u16_to_i16_bits((v.cast_unsigned() & 0xFFFFu32).to_u16())
+        }
+        VT_UI4 | VT_UINT => {
+            let v = rd_u32(d)
+            if v > 32767u32 { fail .Code(ERROR_NOT_FOUND) }
+            u16_to_i16_bits((v & 0xFFFFu32).to_u16())
+        }
+        VT_I8 => {
+            let v = rd_i64(d)
+            if v < -32768i64 || v > 32767i64 { fail .Code(ERROR_NOT_FOUND) }
+            u16_to_i16_bits(low_u16(v.cast_unsigned()))
+        }
+        VT_UI8 => {
+            let v = rd_u64(d)
+            if v > 32767u64 { fail .Code(ERROR_NOT_FOUND) }
+            u16_to_i16_bits(low_u16(v))
+        }
+        _ => fail .Code(ERROR_NOT_FOUND)
+    }
+}
+
+priv fn variant_read_event_type(
+    base: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let vt = rd_u16(base)
+    if (vt & VT_ARRAY) != 0u16 { fail .Code(ERROR_NOT_SUPPORTED) }
+    if (vt & VT_BYREF) != 0u16 { fail .Code(ERROR_NOT_FOUND) }
+    let v = variant_read_scalar_i16(base)?
+    u16_low_u8(i16_to_u16_bits(v))
+}
+
+// ---------------------------------------------------------------------------
+// Staging helpers & GUID matching
+// ---------------------------------------------------------------------------
+
+priv fn stage_alloc(mut st: PdhPerfExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { Win32Error } {
+    let p = state_heap_alloc(mut st, bytes, true)
+    if p == 0u64 { fail .Code(ERROR_NOT_ENOUGH_MEMORY) }
+    p
+}
+
+priv fn stage_wide(mut st: PdhPerfExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } fails { Win32Error } {
+    let w = str_to_wunits_z(text)
+    let p = stage_alloc(mut st, w.len() * 2u64)?
+    write_wunits(p, w.view_of())
+    p
+}
+
+priv fn stage_bstr_units(mut st: PdhPerfExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } fails { Win32Error } {
+    if units.len() > MAX_NAME_CHARS { fail .Code(ERROR_NOT_FOUND) }
+    let bytes = units.len() * 2u64
+    let base = stage_alloc(mut st, bytes + 6u64)?
+    wr_u32(base, low_u32(bytes))
+    write_wunits_z(base + 4u64, units)
+    base
+}
+
+priv fn wbem_parse_guid(text: str) -> Option<Guid> {
+    if !is_all_ascii(text) || text.len() < 32u64 { return .None }
+    let closing: u8 = 0u8
+    let start: u64 = 0u64
+    if text.len() > 32u64 && text.byte(0u64) == 123u8 {
+        closing = 125u8
+        start = 1u64
+    } else if text.len() > 32u64 && text.byte(0u64) == 40u8 {
+        closing = 41u8
+        start = 1u64
+    }
+    let rest_len = text.len() - start
+    let hyphenated = rest_len >= 24u64 && text.byte(start + 8u64) == 45u8
+    if hyphenated {
+        if text.byte(start + 13u64) != 45u8
+            || text.byte(start + 18u64) != 45u8
+            || text.byte(start + 23u64) != 45u8
+        {
+            return .None
+        }
+    }
+    let body_len: u64 = if hyphenated { 36u64 } else { 32u64 }
+    let extra: u64 = if closing != 0u8 { 1u64 } else { 0u64 }
+    if rest_len != body_len + extra { return .None }
+    if closing != 0u8 && text.byte(start + body_len) != closing { return .None }
+    let step: u64 = if hyphenated { 1u64 } else { 0u64 }
+    let p0 = start
+    let p1 = p0 + 8u64 + step
+    let p2 = p1 + 4u64 + step
+    let p3 = p2 + 4u64 + step
+    let p4 = p3 + 4u64 + step
+    let .Some(b3) = hex_byte_at(text, p0) else { return .None }
+    let .Some(b2) = hex_byte_at(text, p0 + 2u64) else { return .None }
+    let .Some(b1) = hex_byte_at(text, p0 + 4u64) else { return .None }
+    let .Some(b0) = hex_byte_at(text, p0 + 6u64) else { return .None }
+    let .Some(b5) = hex_byte_at(text, p1) else { return .None }
+    let .Some(b4) = hex_byte_at(text, p1 + 2u64) else { return .None }
+    let .Some(b7) = hex_byte_at(text, p2) else { return .None }
+    let .Some(b6) = hex_byte_at(text, p2 + 2u64) else { return .None }
+    let .Some(b8) = hex_byte_at(text, p3) else { return .None }
+    let .Some(b9) = hex_byte_at(text, p3 + 2u64) else { return .None }
+    let .Some(b10) = hex_byte_at(text, p4) else { return .None }
+    let .Some(b11) = hex_byte_at(text, p4 + 2u64) else { return .None }
+    let .Some(b12) = hex_byte_at(text, p4 + 4u64) else { return .None }
+    let .Some(b13) = hex_byte_at(text, p4 + 6u64) else { return .None }
+    let .Some(b14) = hex_byte_at(text, p4 + 8u64) else { return .None }
+    let .Some(b15) = hex_byte_at(text, p4 + 10u64) else { return .None }
+    let lo = b0.to_u64() | (b1.to_u64() << 8u64) | (b2.to_u64() << 16u64) | (b3.to_u64() << 24u64)
+        | (b4.to_u64() << 32u64) | (b5.to_u64() << 40u64) | (b6.to_u64() << 48u64) | (b7.to_u64() << 56u64)
+    let hi = b8.to_u64() | (b9.to_u64() << 8u64) | (b10.to_u64() << 16u64) | (b11.to_u64() << 24u64)
+        | (b12.to_u64() << 32u64) | (b13.to_u64() << 40u64) | (b14.to_u64() << 48u64) | (b15.to_u64() << 56u64)
+    .Some(Guid { lo, hi })
+}
+
+priv fn category_guid_matches(raw: str, target_braced: str) -> bool fails { Win32Error } {
+    if raw.starts_with("{") {
+        eq_ascii_ci(raw, target_braced)
+    } else {
+        if win32_rt_base.utf8_to_utf16_units(raw).len() > MAX_UNBRACED_GUID_CHARS {
+            fail .Code(ERROR_NOT_FOUND)
+        }
+        eq_ascii_ci("{${raw}}", target_braced)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WBEM COM method wrappers
+// ---------------------------------------------------------------------------
+
+priv fn wbem_create_class_enum(
+    mut st: PdhPerfExtState,
+    svc_watch: ComWatch,
+    superclass_bstr_arg: u64,
+) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let out_enum = stage_alloc(mut st, 8u64)?
+    let hr_res = try com_call(svc_watch, SLOT_SVC_CREATE_CLASS_ENUM, superclass_bstr_arg, WBEM_ENUM_FLAGS, 0u64, out_enum, 0u64, 0u64, 0u64)
+    let raw = rd_u64(out_enum)
+    state_heap_free(mut st, out_enum)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+    if hr < 0i32 {
+        release_checked_com(raw)
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    let ids: [u64; 2] = [SLOT_RELEASE, SLOT_ENUM_NEXT]
+    com_adopt(raw, ids)?
+}
+
+priv fn wbem_enum_next(
+    mut st: PdhPerfExtState,
+    enum_w: ComWatch,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let out_obj = stage_alloc(mut st, 8u64)?
+    let out_ret = try stage_alloc(mut st, 4u64)
+    if out_ret is .Err(Win32Error.Code(e)) {
+        state_heap_free(mut st, out_obj)
+        fail .Code(e)
+    }
+    let .Ok(out_ret_va) = out_ret else { fail .Code(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_u32(out_ret_va, 1u32)
+    let hr_res = try com_call(enum_w, SLOT_ENUM_NEXT, WBEM_INFINITE, 1u64, out_obj, out_ret_va, 0u64, 0u64, 0u64)
+    let obj = rd_u64(out_obj)
+    let returned = rd_u32(out_ret_va)
+    state_heap_free(mut st, out_ret_va)
+    state_heap_free(mut st, out_obj)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+    if hr < 0i32 {
+        release_checked_com(obj)
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    if returned == 0u32 {
+        release_checked_com(obj)
+        return .None
+    }
+    if returned != 1u32 || obj == 0u64 {
+        release_checked_com(obj)
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    .Some(obj)
+}
+
+priv fn wbem_get_qualifier_set(
+    mut st: PdhPerfExtState,
+    cls_w: ComWatch,
+) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let out_qs = stage_alloc(mut st, 8u64)?
+    let hr_res = try com_call(cls_w, SLOT_CLASS_GET_QUALIFIER_SET, out_qs, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let raw = rd_u64(out_qs)
+    state_heap_free(mut st, out_qs)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+    if hr < 0i32 {
+        release_checked_com(raw)
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    let ids: [u64; 2] = [SLOT_RELEASE, SLOT_QUALIFIER_GET]
+    com_adopt(raw, ids)?
+}
+
+priv fn wbem_call_get_var(
+    mut st: PdhPerfExtState,
+    obj_w: ComWatch,
+    slot: u64,
+    name: str,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let wname = stage_wide(mut st, name)?
+    let hr_res = try com_call(obj_w, slot, wname, 0u64, var_va, 0u64, 0u64, 0u64, 0u64)
+    state_heap_free(mut st, wname)
+    match hr_res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+}
+
+priv fn wbem_qual_bstr_req(
+    mut st: PdhPerfExtState,
+    qs_w: ComWatch,
+    name: str,
+    max_units: u64,
+) -> str needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let var_va = stage_alloc(mut st, VARIANT_SIZE)?
+    let res = try {
+        let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, name, var_va)?
+        if hr < 0i32 { fail .Code(ERROR_NOT_FOUND) }
+        let .Some((_, text)) = variant_read_bstr(var_va, max_units)? else { fail .Code(ERROR_NOT_FOUND) }
+        move text
+    }
+    clear_variant_at(var_va)
+    state_heap_free(mut st, var_va)
+    match res {
+        .Ok(v) => v.clone()
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+}
+
+priv fn wbem_qual_bstr_opt(
+    mut st: PdhPerfExtState,
+    qs_w: ComWatch,
+    name: str,
+    require_s_ok: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let var_va = stage_alloc(mut st, VARIANT_SIZE)?
+    let res: Result<Option<str>, Win32Error> = try {
+        let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, name, var_va)?
+        let skip = if require_s_ok { hr != 0i32 } else { hr < 0i32 }
+        let vt = rd_u16(var_va)
+        if skip || vt == VT_EMPTY || vt == VT_NULL {
+            .None
+        } else {
+            match variant_read_bstr(var_va, MAX_NAME_CHARS)? {
+                .Some((_, s)) => if s.is_empty() { .None } else { .Some(move s) }
+                .None => .None
+            }
+        }
+    }
+    clear_variant_at(var_va)
+    state_heap_free(mut st, var_va)
+    match res {
+        .Ok(v) => v.clone()
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+}
+
+priv fn wbem_qual_version_matches(
+    mut st: PdhPerfExtState,
+    qs_w: ComWatch,
+    version: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let var_va = stage_alloc(mut st, VARIANT_SIZE)?
+    let res = try {
+        let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, "EventVersion", var_va)?
+        if hr < 0i32 {
+            true
+        } else {
+            match (try variant_read_scalar_i16(var_va)) {
+                .Ok(qv) => i16_to_u16_bits(qv) == version.to_u16()
+                .Err(_) => false
+            }
+        }
+    }
+    clear_variant_at(var_va)
+    state_heap_free(mut st, var_va)
+    match res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+}
+
+priv fn wbem_qual_event_type(
+    mut st: PdhPerfExtState,
+    qs_w: ComWatch,
+) -> u8 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let var_va = stage_alloc(mut st, VARIANT_SIZE)?
+    let res = try {
+        let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, "EventType", var_va)?
+        if hr < 0i32 { fail .Code(ERROR_NOT_FOUND) }
+        variant_read_event_type(var_va)?
+    }
+    clear_variant_at(var_va)
+    state_heap_free(mut st, var_va)
+    match res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+}
+
+priv fn wbem_get_class_name(
+    mut st: PdhPerfExtState,
+    cls_w: ComWatch,
+) -> Option<(Vec<u16>, str)> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let var_va = stage_alloc(mut st, VARIANT_SIZE)?
+    let res = try {
+        let hr = wbem_call_get_var(mut st, cls_w, SLOT_CLASS_GET, "__CLASS", var_va)?
+        if hr < 0i32 { fail .Code(ERROR_NOT_FOUND) }
+        variant_read_bstr(var_va, MAX_NAME_CHARS)?
+    }
+    clear_variant_at(var_va)
+    state_heap_free(mut st, var_va)
+    match res {
+        .Ok(v) => v.clone()
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+}
+
+priv fn wbem_class_clone(
+    mut st: PdhPerfExtState,
+    evt_w: ComWatch,
+) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let out_copy = stage_alloc(mut st, 8u64)?
+    let hr_res = try com_call(evt_w, SLOT_CLASS_CLONE, out_copy, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let raw = rd_u64(out_copy)
+    state_heap_free(mut st, out_copy)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+    if hr < 0i32 {
+        release_checked_com(raw)
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    let ids: [u64; 2] = [SLOT_RELEASE, SLOT_CLASS_GET_NAMES]
+    com_adopt(raw, ids)?
+}
+
+priv fn wbem_verify_no_properties(
+    mut st: PdhPerfExtState,
+    cloned_w: ComWatch,
+) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let wname = stage_wide(mut st, "WmiDataId")?
+    let qv = state_heap_alloc(mut st, VARIANT_SIZE, true)
+    if qv == 0u64 {
+        state_heap_free(mut st, wname)
+        fail .Code(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    wr_u16(qv, VT_I4)
+    wr_i32(qv + 8u64, 1i32)
+    let out_psa = state_heap_alloc(mut st, 8u64, true)
+    if out_psa == 0u64 {
+        state_heap_free(mut st, qv)
+        state_heap_free(mut st, wname)
+        fail .Code(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let hr_res = try com_call(cloned_w, SLOT_CLASS_GET_NAMES, wname, WBEM_FLAG_ONLY_IF_IDENTICAL, qv, out_psa, 0u64, 0u64, 0u64)
+    let psa = rd_u64(out_psa)
+    state_heap_free(mut st, out_psa)
+    state_heap_free(mut st, qv)
+    state_heap_free(mut st, wname)
+    defer { destroy_checked_safearray(psa) }
+
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+    if hr != 0i32 { return }
+    if psa == 0u64 { fail .Code(ERROR_WMI_DP_FAILED) }
+    let .Some(desc) = read_safearray_desc(psa) else { fail .Code(ERROR_WMI_DP_FAILED) }
+    if !validate_safearray_desc(desc) || (desc.features & FADF_BSTR) == 0u16 {
+        fail .Code(ERROR_WMI_DP_FAILED)
+    }
+    let data_deleted = (desc.features & FADF_DATADELETED) != 0u16
+    let count = low_u32(desc.count)
+    let ubound = wrapping_sub_i32(wrapping_add_i32(desc.lbound, count.cast_signed()), 1i32)
+    if count == 0u32 && ubound < 0i32 {
+        if !data_deleted && desc.data != 0u64 { fail .Code(ERROR_WMI_DP_FAILED) }
+        return
+    }
+    if count == 1u32 && !data_deleted && desc.data != 0u64 {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fail .Code(ERROR_WMI_DP_FAILED)
+}
+
+priv fn wbem_query_matched_category(
+    mut st: PdhPerfExtState,
+    svc_w: ComWatch,
+    provider_guid_str: str,
+    provider_name: str,
+    cat_w: ComWatch,
+    move cat_qs: ComWatch,
+) -> WbemEvent needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let task_res = try wbem_qual_bstr_opt(mut st, cat_qs, "DisplayName", true)
+    com_release_watch(cat_qs)
+    let task = match task_res {
+        .Ok(v) => v.clone()
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+
+    let bstr_base: u64 = 0u64
+    let bstr_arg: u64 = 0u64
+    if wbem_get_class_name(mut st, cat_w)? is .Some((units, _)) {
+        bstr_base = stage_bstr_units(mut st, units.view_of())?
+        bstr_arg = bstr_base + 4u64
+    }
+    let evt_enum_res = try wbem_create_class_enum(mut st, svc_w, bstr_arg)
+    if bstr_base != 0u64 { state_heap_free(mut st, bstr_base) }
+    let evt_enum = match evt_enum_res {
+        .Ok(v) => v.clone()
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+
+    let has_match = false
+    let matched_w_opt: Option<ComWatch> = .None
+    let matched_op: u8 = 0u8
+    let matched_op_name: Option<str> = .None
+    let loop_res = try {
+        loop {
+            let .Some(raw_evt) = wbem_enum_next(mut st, evt_enum)? else { break }
+            if has_match {
+                release_checked_com(raw_evt)
+                fail .Code(ERROR_NOT_SUPPORTED)
+            }
+            let evt_ids: [u64; 3] = [SLOT_RELEASE, SLOT_CLASS_GET_QUALIFIER_SET, SLOT_CLASS_CLONE]
+            let evt_w = com_adopt(raw_evt, evt_ids)?
+            let one_res = try {
+                let evt_qs = wbem_get_qualifier_set(mut st, evt_w)?
+                let q_res = try {
+                    let op = wbem_qual_event_type(mut st, evt_qs)?
+                    let opn = wbem_qual_bstr_opt(mut st, evt_qs, "EventTypeName", false)?
+                    (op, move opn)
+                }
+                com_release_watch(evt_qs)
+                let (op, opn) = match q_res {
+                    .Ok(v) => v.clone()
+                    .Err(Win32Error.Code(e)) => fail .Code(e)
+                }
+                let cloned = wbem_class_clone(mut st, evt_w)?
+                (move cloned, op, move opn)
+            }
+            com_release_watch(evt_w)
+            let (cloned, op, opn) = match one_res {
+                .Ok(v) => v.clone()
+                .Err(Win32Error.Code(e)) => fail .Code(e)
+            }
+            matched_w_opt = .Some(move cloned)
+            matched_op = op
+            matched_op_name = opn.clone()
+            has_match = true
+        }
+    }
+    com_release_watch(evt_enum)
+    if loop_res is .Err(Win32Error.Code(e)) {
+        if matched_w_opt is .Some(mw) { com_release_watch(mw) }
+        fail .Code(e)
+    }
+
+    let .Some(cloned_w) = matched_w_opt else { fail .Code(ERROR_NOT_FOUND) }
+    let ver_res = try wbem_verify_no_properties(mut st, cloned_w)
+    com_release_watch(cloned_w)
+    if ver_res is .Err(Win32Error.Code(e)) { fail .Code(e) }
+
+    let provider = wbem_parse_guid(provider_guid_str) ?? GUID_ZERO
+    WbemEvent {
+        provider
+        provider_name: provider_name.clone()
+        task: move task
+        opcode: matched_op
+        opcode_name: matched_op_name.clone()
+    }
+}
+
+pub fn tdh_wbem_query(
+    mut st: PdhPerfExtState,
+    svc: u64,
+    event_guid: Guid,
+    version: u8,
+) -> WbemEvent needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    if svc == 0u64 { fail .Code(ERROR_NOT_FOUND) }
+    let svc_ids: [u64; 1] = [SLOT_SVC_CREATE_CLASS_ENUM]
+    let .Some(svc_w) = com_capture(svc, svc_ids) else { fail .Code(ERROR_NOT_FOUND) }
+    let target_braced = format_guid_lower(event_guid)
+
+    let et_units = win32_rt_base.utf8_to_utf16_units("EventTrace")
+    let et_base = stage_bstr_units(mut st, et_units.view_of())?
+    let pe_res = try wbem_create_class_enum(mut st, svc_w, et_base + 4u64)
+    state_heap_free(mut st, et_base)
+    let prov_enum = match pe_res {
+        .Ok(v) => v.clone()
+        .Err(Win32Error.Code(e)) => fail .Code(e)
+    }
+    defer { com_release_watch(prov_enum) }
+
+    let found_guid = false
+    let remaining: u64 = MAX_ENUM_ITEMS
+    let cls_ids: [u64; 3] = [SLOT_RELEASE, SLOT_CLASS_GET_QUALIFIER_SET, SLOT_CLASS_GET]
+
+    while remaining > 0u64 {
+        remaining -= 1u64
+        let .Some(raw_prov) = wbem_enum_next(mut st, prov_enum)? else {
+            fail .Code(if found_guid { ERROR_TDH_NO_MATCH_VERSION } else { ERROR_TDH_NO_MATCH_GUID })
+        }
+        let prov_w = com_adopt(raw_prov, cls_ids)?
+        let p_meta_res = try {
+            let p_qs = wbem_get_qualifier_set(mut st, prov_w)?
+            let g_res = try wbem_qual_bstr_req(mut st, p_qs, "Guid", MAX_GUID_CHARS)
+            com_release_watch(p_qs)
+            let p_guid_str = match g_res {
+                .Ok(v) => v.clone()
+                .Err(Win32Error.Code(e)) => fail .Code(e)
+            }
+            let p_name_opt = wbem_get_class_name(mut st, prov_w)?
+            (move p_guid_str, move p_name_opt)
+        }
+        com_release_watch(prov_w)
+        let (provider_guid_str, p_name_opt) = match p_meta_res {
+            .Ok(v) => v.clone()
+            .Err(Win32Error.Code(e)) => fail .Code(e)
+        }
+
+        let provider_name: str = ""
+        let pb_base: u64 = 0u64
+        let pb_arg: u64 = 0u64
+        if p_name_opt is .Some((units, nm)) {
+            provider_name = move nm
+            pb_base = stage_bstr_units(mut st, units.view_of())?
+            pb_arg = pb_base + 4u64
+        }
+        let ce_res = try wbem_create_class_enum(mut st, svc_w, pb_arg)
+        if pb_base != 0u64 { state_heap_free(mut st, pb_base) }
+        let cat_enum = match ce_res {
+            .Ok(v) => v.clone()
+            .Err(Win32Error.Code(e)) => fail .Code(e)
+        }
+
+        let cat_done = false
+        let found_ev: Option<WbemEvent> = .None
+        let cat_loop_res = try {
+            while remaining > 0u64 {
+                remaining -= 1u64
+                let .Some(raw_cat) = wbem_enum_next(mut st, cat_enum)? else {
+                    cat_done = true
+                    break
+                }
+                let cat_w = com_adopt(raw_cat, cls_ids)?
+                let cat_qs_res = try wbem_get_qualifier_set(mut st, cat_w)
+                if cat_qs_res is .Err(Win32Error.Code(e)) {
+                    com_release_watch(cat_w)
+                    fail .Code(e)
+                }
+                let .Ok(cat_qs) = cat_qs_res else {
+                    com_release_watch(cat_w)
+                    fail .Code(ERROR_NOT_FOUND)
+                }
+
+                let cg_res = try wbem_qual_bstr_req(mut st, cat_qs, "Guid", MAX_GUID_CHARS)
+                if cg_res is .Err(Win32Error.Code(e)) {
+                    com_release_watch(cat_qs)
+                    com_release_watch(cat_w)
+                    fail .Code(e)
+                }
+                let .Ok(cat_guid_str) = cg_res else {
+                    com_release_watch(cat_qs)
+                    com_release_watch(cat_w)
+                    fail .Code(ERROR_NOT_FOUND)
+                }
+                let gm_res = try category_guid_matches(cat_guid_str, target_braced)
+                let g_match = match gm_res {
+                    .Ok(b) => b
+                    .Err(Win32Error.Code(e)) => {
+                        com_release_watch(cat_qs)
+                        com_release_watch(cat_w)
+                        fail .Code(e)
+                    }
+                }
+                if !g_match {
+                    com_release_watch(cat_qs)
+                    com_release_watch(cat_w)
+                    continue
+                }
+                found_guid = true
+
+                let vm_res = try wbem_qual_version_matches(mut st, cat_qs, version)
+                let v_match = match vm_res {
+                    .Ok(b) => b
+                    .Err(Win32Error.Code(e)) => {
+                        com_release_watch(cat_qs)
+                        com_release_watch(cat_w)
+                        fail .Code(e)
+                    }
+                }
+                if !v_match {
+                    com_release_watch(cat_qs)
+                    com_release_watch(cat_w)
+                    continue
+                }
+
+                // `wbem_query_matched_category` takes ownership of releasing `cat_qs`.
+                let ev_res = try wbem_query_matched_category(mut st, svc_w, provider_guid_str, provider_name, cat_w, move cat_qs)
+                com_release_watch(cat_w)
+                match ev_res {
+                    .Ok(ev) => {
+                        found_ev = .Some(ev.clone())
+                        break
+                    }
+                    .Err(Win32Error.Code(e)) => fail .Code(e)
+                }
+            }
+        }
+        com_release_watch(cat_enum)
+        if cat_loop_res is .Err(Win32Error.Code(e)) { fail .Code(e) }
+        if found_ev is .Some(ev) { return move ev }
+        if !cat_done { fail .Code(ERROR_NOT_FOUND) }
+    }
+    fail .Code(ERROR_NOT_FOUND)
+}

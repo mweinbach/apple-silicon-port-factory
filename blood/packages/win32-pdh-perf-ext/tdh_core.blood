@@ -1,0 +1,1269 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/tdh.rs:
+// Adapted from Wine 11.23 dlls/tdh/ (Copyright the Wine project authors).
+
+/// `tdh.dll`: Trace Data Helper (ETW manifest loading, provider/field
+/// enumeration, event schema decoding, property extraction, decoding handles,
+/// and `TdhFormatProperty`).
+namespace win32_pdh_perf_ext
+
+pub const DECODING_SOURCE_XMLFILE: u32 = 0u32
+pub const DECODING_SOURCE_WBEM: u32 = 1u32
+pub const DECODING_SOURCE_WPP: u32 = 2u32
+
+pub const EVENT_FIELD_TYPE_KEYWORD_INFORMATION: u32 = 0u32
+pub const EVENT_FIELD_TYPE_LEVEL_INFORMATION: u32 = 1u32
+pub const EVENT_FIELD_TYPE_CHANNEL_INFORMATION: u32 = 2u32
+pub const EVENT_FIELD_TYPE_PROVIDER_INFORMATION: u32 = 3u32
+pub const EVENT_FIELD_TYPE_TASK_INFORMATION: u32 = 4u32
+pub const EVENT_FIELD_TYPE_OPCODE_INFORMATION: u32 = 5u32
+
+pub const TDH_INTYPE_NULL: u16 = 0u16
+pub const TDH_INTYPE_UNICODESTRING: u16 = 1u16
+pub const TDH_INTYPE_ANSISTRING: u16 = 2u16
+pub const TDH_INTYPE_INT8: u16 = 3u16
+pub const TDH_INTYPE_UINT8: u16 = 4u16
+pub const TDH_INTYPE_INT16: u16 = 5u16
+pub const TDH_INTYPE_UINT16: u16 = 6u16
+pub const TDH_INTYPE_INT32: u16 = 7u16
+pub const TDH_INTYPE_UINT32: u16 = 8u16
+pub const TDH_INTYPE_INT64: u16 = 9u16
+pub const TDH_INTYPE_UINT64: u16 = 10u16
+pub const TDH_INTYPE_FLOAT: u16 = 11u16
+pub const TDH_INTYPE_DOUBLE: u16 = 12u16
+pub const TDH_INTYPE_BOOLEAN: u16 = 13u16
+pub const TDH_INTYPE_BINARY: u16 = 14u16
+pub const TDH_INTYPE_GUID: u16 = 15u16
+pub const TDH_INTYPE_POINTER: u16 = 16u16
+pub const TDH_INTYPE_FILETIME: u16 = 17u16
+pub const TDH_INTYPE_SYSTEMTIME: u16 = 18u16
+pub const TDH_INTYPE_HEXINT32: u16 = 20u16
+pub const TDH_INTYPE_HEXINT64: u16 = 21u16
+pub const TDH_INTYPE_MANIFEST_COUNTEDSTRING: u16 = 22u16
+pub const TDH_INTYPE_MANIFEST_COUNTEDANSISTRING: u16 = 23u16
+pub const TDH_INTYPE_UNICODECHAR: u16 = 300u16
+pub const TDH_INTYPE_ANSICHAR: u16 = 301u16
+pub const TDH_INTYPE_SIZET: u16 = 302u16
+pub const TDH_INTYPE_HEXDUMP: u16 = 303u16
+
+pub const TDH_OUTTYPE_NULL: u16 = 0u16
+pub const TDH_OUTTYPE_HEXINT8: u16 = 14u16
+pub const TDH_OUTTYPE_HEXINT16: u16 = 15u16
+pub const TDH_OUTTYPE_HEXINT32: u16 = 16u16
+pub const TDH_OUTTYPE_HEXINT64: u16 = 17u16
+
+priv const TRACE_EVENT_INFO_HDR_SIZE: u64 = 112u64
+priv const EVENT_PROPERTY_INFO_SIZE: u64 = 24u64
+priv const TRACE_EVENT_INFO_DECODING_SOURCE_OFF: u64 = 0x30u64
+priv const TDH_MAX_MANIFEST_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Manifest XML parser & helpers
+// ---------------------------------------------------------------------------
+
+priv fn tdh_parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let .Some(d) = hex_nibble(s.byte(i)) else { return .None }
+        if acc > (std.u64.MAX >> 4u64) { return .None }
+        acc = (acc << 4u64) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn tdh_parse_u64_auto(s: str) -> Option<u64> {
+    let t = trim_ascii(s)
+    if t.starts_with("0x") || t.starts_with("0X") {
+        return tdh_parse_hex_u64(t[2u64..t.len()])
+    }
+    parse_u64_opt(t)
+}
+
+priv fn tdh_parse_guid_str(s: str) -> Option<Guid> {
+    let trimmed = trim_ascii(s)
+    let lo: u64 = 0u64
+    let hi = trimmed.len()
+    while lo < hi && trimmed.byte(lo) == 123u8 { lo += 1u64 }
+    while hi > lo && trimmed.byte(hi - 1u64) == 125u8 { hi -= 1u64 }
+    let parts = trimmed[lo..hi].clone().split("-")
+    if parts.len() != 5u64 { return .None }
+    if parts[3].len() != 4u64 || parts[4].len() != 12u64 { return .None }
+    let .Some(v1) = tdh_parse_hex_u64(parts[0]) else { return .None }
+    let .Some(v2) = tdh_parse_hex_u64(parts[1]) else { return .None }
+    let .Some(v3) = tdh_parse_hex_u64(parts[2]) else { return .None }
+    let .Some(p3) = tdh_parse_hex_u64(parts[3]) else { return .None }
+    let .Some(p4) = tdh_parse_hex_u64(parts[4]) else { return .None }
+    if v1 > std.u32.MAX.to_u64() || v2 > std.u16.MAX.to_u64() || v3 > std.u16.MAX.to_u64() {
+        return .None
+    }
+    let d4: [u8; 8] = [
+        low_u8(p3 >> 8u64)
+        low_u8(p3)
+        low_u8(p4 >> 40u64)
+        low_u8(p4 >> 32u64)
+        low_u8(p4 >> 24u64)
+        low_u8(p4 >> 16u64)
+        low_u8(p4 >> 8u64)
+        low_u8(p4)
+    ]
+    .Some(Guid.from_parts(low_u32(v1), low_u16(v2), low_u16(v3), d4))
+}
+
+priv fn tdh_extract_xml_attr(tag: str, attr: str) -> Option<str> {
+    let ab_len = attr.len()
+    let i: u64 = 0u64
+    while i + ab_len + 2u64 < tag.len() {
+        let prev_ok = i == 0u64 || is_ascii_ws(tag.byte(i - 1u64))
+        if prev_ok && tag[i..i + ab_len] == attr && tag.byte(i + ab_len) == 61u8 {
+            let qpos = i + ab_len + 1u64
+            let quote = tag.byte(qpos)
+            if quote != 34u8 && quote != 39u8 {
+                i += 1u64
+                continue
+            }
+            let start = qpos + 1u64
+            let j = start
+            while j < tag.len() {
+                if tag.byte(j) == quote {
+                    return .Some(tag[start..j].clone())
+                }
+                j += 1u64
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tdh_win_intype_from_name(name: str) -> (u16, u16) {
+    let short = match rsplit_once_byte(name, 58u8) {
+        .Some((_, r)) => r.clone()
+        .None => name.clone()
+    }
+    if short == "UnicodeString" { return (TDH_INTYPE_UNICODESTRING, 0u16) }
+    if short == "AnsiString" { return (TDH_INTYPE_ANSISTRING, 0u16) }
+    if short == "Int8" { return (TDH_INTYPE_INT8, 1u16) }
+    if short == "UInt8" { return (TDH_INTYPE_UINT8, 1u16) }
+    if short == "Int16" { return (TDH_INTYPE_INT16, 2u16) }
+    if short == "UInt16" { return (TDH_INTYPE_UINT16, 2u16) }
+    if short == "Int32" { return (TDH_INTYPE_INT32, 4u16) }
+    if short == "UInt32" { return (TDH_INTYPE_UINT32, 4u16) }
+    if short == "Int64" { return (TDH_INTYPE_INT64, 8u16) }
+    if short == "UInt64" { return (TDH_INTYPE_UINT64, 8u16) }
+    if short == "Float" { return (TDH_INTYPE_FLOAT, 4u16) }
+    if short == "Double" { return (TDH_INTYPE_DOUBLE, 8u16) }
+    if short == "Boolean" { return (TDH_INTYPE_BOOLEAN, 4u16) }
+    if short == "Binary" { return (TDH_INTYPE_BINARY, 0u16) }
+    if short == "GUID" { return (TDH_INTYPE_GUID, 16u16) }
+    if short == "Pointer" { return (TDH_INTYPE_POINTER, 8u16) }
+    if short == "FILETIME" { return (TDH_INTYPE_FILETIME, 8u16) }
+    if short == "SYSTEMTIME" { return (TDH_INTYPE_SYSTEMTIME, 16u16) }
+    if short == "HexInt32" { return (TDH_INTYPE_HEXINT32, 4u16) }
+    if short == "HexInt64" { return (TDH_INTYPE_HEXINT64, 8u16) }
+    (TDH_INTYPE_UINT32, 4u16)
+}
+
+priv fn tdh_resolve_str(strings: Map<str, str>, s: str) -> str {
+    let pfx = r"$(string."
+    if s.starts_with(pfx) && s.ends_with(")") && s.len() > pfx.len() {
+        let inner = s[pfx.len()..s.len() - 1u64]
+        if strings.get_view_str(inner) is .Some(v) {
+            return v.to_owned()
+        }
+    }
+    s.clone()
+}
+
+priv fn tdh_find_field_value(list: [ManifestFieldEntry], name: str) -> Option<u64> {
+    for i in 0u64..list.len() {
+        if list[i].name == name { return .Some(list[i].value) }
+    }
+    .None
+}
+
+priv fn tdh_parse_manifest_xml(xml: str, source_path: str) -> Vec<ManifestProvider> {
+    let providers: Vec<ManifestProvider> = []
+    let strings: Map<str, str> = Map.new()
+    let templates: Map<str, Vec<ManifestProperty>> = Map.new()
+    let cur_tmpl: Option<str> = .None
+
+    let pos: u64 = 0u64
+    while pos < xml.len() {
+        let .Ok(start) = (try xml.find_from("<", pos)) else { break }
+        let .Ok(close) = (try xml.find_from(">", start)) else { break }
+        let end = close + 1u64
+        let tag = xml[start..end]
+        pos = end
+
+        if tag.starts_with("<string ") {
+            if tdh_extract_xml_attr(tag, "id") is .Some(id) {
+                if tdh_extract_xml_attr(tag, "value") is .Some(val) {
+                    strings.insert(move id, move val)
+                }
+            }
+        } else if tag.starts_with("<template ") {
+            if tdh_extract_xml_attr(tag, "tid") is .Some(tid) {
+                if !templates.contains(tid) {
+                    templates.insert(tid.clone(), [])
+                }
+                if !tag.ends_with("/>") {
+                    cur_tmpl = .Some(move tid)
+                }
+            }
+        } else if tag.starts_with("</template>") {
+            cur_tmpl = .None
+        } else if tag.starts_with("<data ") {
+            let tid_opt: Option<str> = match cur_tmpl {
+                .Some(t) => .Some(t.clone())
+                .None => .None
+            }
+            if tid_opt is .Some(tid) {
+                if tdh_extract_xml_attr(tag, "name") is .Some(name) {
+                    let in_attr = tdh_extract_xml_attr(tag, "inType") ?? "win:UInt32"
+                    let (in_type, default_len) = tdh_win_intype_from_name(in_attr)
+                    let length = match tdh_extract_xml_attr(tag, "length") {
+                        .Some(l) => match parse_u64_opt(l) {
+                            .Some(n) => if n <= std.u16.MAX.to_u64() { low_u16(n) } else { default_len }
+                            .None => default_len
+                        }
+                        .None => default_len
+                    }
+                    let prop = ManifestProperty { name: move name, in_type, out_type: TDH_OUTTYPE_NULL, length }
+                    if templates.remove(tid) is .Some(list) {
+                        list.push(move prop)
+                        templates.insert(move tid, move list)
+                    } else {
+                        let list: Vec<ManifestProperty> = []
+                        list.push(move prop)
+                        templates.insert(move tid, move list)
+                    }
+                }
+            }
+        }
+    }
+
+    let has_prov = false
+    let cur_prov = ManifestProvider {
+        source_path: ""
+        guid: GUID_ZERO
+        name: ""
+        events: []
+        levels: []
+        tasks: []
+        opcodes: []
+        keywords: []
+        channels: []
+    }
+    pos = 0u64
+    while pos < xml.len() {
+        let .Ok(start) = (try xml.find_from("<", pos)) else { break }
+        let .Ok(close) = (try xml.find_from(">", start)) else { break }
+        let end = close + 1u64
+        let tag = xml[start..end]
+        pos = end
+
+        if tag.starts_with("<provider ") {
+            let name = tdh_extract_xml_attr(tag, "name") ?? ""
+            let guid = match tdh_extract_xml_attr(tag, "guid") {
+                .Some(gs) => tdh_parse_guid_str(gs) ?? GUID_ZERO
+                .None => GUID_ZERO
+            }
+            cur_prov = ManifestProvider {
+                source_path: source_path.clone()
+                guid
+                name: move name
+                events: []
+                levels: []
+                tasks: []
+                opcodes: []
+                keywords: []
+                channels: []
+            }
+            if tag.ends_with("/>") {
+                providers.push(cur_prov.clone())
+                has_prov = false
+            } else {
+                has_prov = true
+            }
+        } else if tag.starts_with("</provider>") {
+            if has_prov {
+                providers.push(cur_prov.clone())
+                has_prov = false
+            }
+        } else if has_prov {
+            if tag.starts_with("<level ") {
+                if tdh_extract_xml_attr(tag, "name") is .Some(nm) {
+                    if tdh_extract_xml_attr(tag, "value") is .Some(vs) {
+                        if tdh_parse_u64_auto(vs) is .Some(val) {
+                            let desc = match tdh_extract_xml_attr(tag, "message") {
+                                .Some(m) => tdh_resolve_str(strings, m)
+                                .None => ""
+                            }
+                            cur_prov.levels.push(ManifestFieldEntry { name: move nm, description: move desc, value: val })
+                        }
+                    }
+                }
+            } else if tag.starts_with("<task ") {
+                if tdh_extract_xml_attr(tag, "name") is .Some(nm) {
+                    if tdh_extract_xml_attr(tag, "value") is .Some(vs) {
+                        if tdh_parse_u64_auto(vs) is .Some(val) {
+                            let desc = match tdh_extract_xml_attr(tag, "message") {
+                                .Some(m) => tdh_resolve_str(strings, m)
+                                .None => ""
+                            }
+                            cur_prov.tasks.push(ManifestFieldEntry { name: move nm, description: move desc, value: val })
+                        }
+                    }
+                }
+            } else if tag.starts_with("<opcode ") {
+                if tdh_extract_xml_attr(tag, "name") is .Some(nm) {
+                    if tdh_extract_xml_attr(tag, "value") is .Some(vs) {
+                        if tdh_parse_u64_auto(vs) is .Some(val) {
+                            let desc = match tdh_extract_xml_attr(tag, "message") {
+                                .Some(m) => tdh_resolve_str(strings, m)
+                                .None => ""
+                            }
+                            cur_prov.opcodes.push(ManifestFieldEntry { name: move nm, description: move desc, value: val })
+                        }
+                    }
+                }
+            } else if tag.starts_with("<keyword ") {
+                if tdh_extract_xml_attr(tag, "name") is .Some(nm) {
+                    if tdh_extract_xml_attr(tag, "mask") is .Some(vs) {
+                        if tdh_parse_u64_auto(vs) is .Some(val) {
+                            let desc = match tdh_extract_xml_attr(tag, "message") {
+                                .Some(m) => tdh_resolve_str(strings, m)
+                                .None => ""
+                            }
+                            cur_prov.keywords.push(ManifestFieldEntry { name: move nm, description: move desc, value: val })
+                        }
+                    }
+                }
+            } else if tag.starts_with("<channel ") {
+                if tdh_extract_xml_attr(tag, "name") is .Some(nm) {
+                    let val = match tdh_extract_xml_attr(tag, "value") {
+                        .Some(vs) => tdh_parse_u64_auto(vs) ?? 0u64
+                        .None => 0u64
+                    }
+                    let desc = match tdh_extract_xml_attr(tag, "message") {
+                        .Some(m) => tdh_resolve_str(strings, m)
+                        .None => ""
+                    }
+                    cur_prov.channels.push(ManifestFieldEntry { name: move nm, description: move desc, value: val })
+                }
+            } else if tag.starts_with("<event ") {
+                let id = match tdh_extract_xml_attr(tag, "value") {
+                    .Some(vs) => low_u16(tdh_parse_u64_auto(vs) ?? 0u64)
+                    .None => 0u16
+                }
+                let version = match tdh_extract_xml_attr(tag, "version") {
+                    .Some(vs) => low_u8(tdh_parse_u64_auto(vs) ?? 0u64)
+                    .None => 0u8
+                }
+                let level_name = tdh_extract_xml_attr(tag, "level") ?? ""
+                let level = match tdh_find_field_value(cur_prov.levels.view_of(), level_name) {
+                    .Some(v) => low_u8(v)
+                    .None => if level_name == "win:Critical" { 1u8 }
+                        else if level_name == "win:Error" { 2u8 }
+                        else if level_name == "win:Warning" { 3u8 }
+                        else if level_name == "win:Informational" { 4u8 }
+                        else if level_name == "win:Verbose" { 5u8 }
+                        else { 0u8 }
+                }
+                let opcode_name = tdh_extract_xml_attr(tag, "opcode") ?? ""
+                let opcode = low_u8(tdh_find_field_value(cur_prov.opcodes.view_of(), opcode_name) ?? 0u64)
+                let task_name = tdh_extract_xml_attr(tag, "task") ?? ""
+                let task = low_u16(tdh_find_field_value(cur_prov.tasks.view_of(), task_name) ?? 0u64)
+                let channel_name = tdh_extract_xml_attr(tag, "channel") ?? ""
+                let channel = low_u8(tdh_find_field_value(cur_prov.channels.view_of(), channel_name) ?? 0u64)
+                let keywords_name = tdh_extract_xml_attr(tag, "keywords") ?? ""
+                let kw_mask: u64 = 0u64
+                let ki: u64 = 0u64
+                while ki < keywords_name.len() {
+                    while ki < keywords_name.len() && is_ascii_ws(keywords_name.byte(ki)) { ki += 1u64 }
+                    let ks = ki
+                    while ki < keywords_name.len() && !is_ascii_ws(keywords_name.byte(ki)) { ki += 1u64 }
+                    if ki > ks {
+                        let tok = keywords_name[ks..ki]
+                        if tdh_find_field_value(cur_prov.keywords.view_of(), tok) is .Some(v) {
+                            kw_mask |= v
+                        }
+                    }
+                }
+                let symbol = tdh_extract_xml_attr(tag, "symbol") ?? ""
+                let message = match tdh_extract_xml_attr(tag, "message") {
+                    .Some(m) => tdh_resolve_str(strings, m)
+                    .None => ""
+                }
+                let props: Vec<ManifestProperty> = match tdh_extract_xml_attr(tag, "template") {
+                    .Some(tid) => match templates.get_view_str(tid) {
+                        .Some(list) => list.to_owned()
+                        .None => []
+                    }
+                    .None => []
+                }
+                cur_prov.events.push(ManifestEvent {
+                    descriptor: EventDescriptor { id, version, channel, level, opcode, task, keyword: kw_mask }
+                    symbol: move symbol
+                    message: move message
+                    level_name: move level_name
+                    opcode_name: move opcode_name
+                    task_name: move task_name
+                    channel_name: move channel_name
+                    keywords_name: move keywords_name
+                    properties: move props
+                })
+            }
+        }
+    }
+    move providers
+}
+
+priv fn tdh_rd_event_desc(addr: u64) -> EventDescriptor needs { port_guest_mem.GuestMemSys } {
+    EventDescriptor {
+        id: rd_u16(addr)
+        version: rd_u8(addr + 2u64)
+        channel: rd_u8(addr + 3u64)
+        level: rd_u8(addr + 4u64)
+        opcode: rd_u8(addr + 5u64)
+        task: rd_u16(addr + 6u64)
+        keyword: rd_u64(addr + 8u64)
+    }
+}
+
+priv fn tdh_wr_event_desc_blob(mut blob: Vec<u8>, off: u64, d: EventDescriptor) {
+    set_le_u16(mut blob, off, d.id)
+    blob[off + 2u64] = d.version
+    blob[off + 3u64] = d.channel
+    blob[off + 4u64] = d.level
+    blob[off + 5u64] = d.opcode
+    set_le_u16(mut blob, off + 6u64, d.task)
+    set_le_u64(mut blob, off + 8u64, d.keyword)
+}
+
+priv fn tdh_wr_guid_blob(mut blob: Vec<u8>, off: u64, g: Guid) {
+    set_le_u64(mut blob, off, g.lo)
+    set_le_u64(mut blob, off + 8u64, g.hi)
+}
+
+priv fn tdh_serialize_event_info(prov: ManifestProvider, ev: ManifestEvent) -> Vec<u8> {
+    let fixed = TRACE_EVENT_INFO_HDR_SIZE + ev.properties.len() * EVENT_PROPERTY_INFO_SIZE
+    let blob = Vec.zeroed_u8(fixed)
+
+    let prov_off = push_str_as_wide_z_blob(mut blob, prov.name)
+    let level_off = push_str_as_wide_z_blob(mut blob, ev.level_name)
+    let chan_off = push_str_as_wide_z_blob(mut blob, ev.channel_name)
+    let kw_off = push_str_as_wide_z_blob(mut blob, ev.keywords_name)
+    let task_off = push_str_as_wide_z_blob(mut blob, ev.task_name)
+    let op_off = push_str_as_wide_z_blob(mut blob, ev.opcode_name)
+    let msg_off = push_str_as_wide_z_blob(mut blob, ev.message)
+    let name_off = push_str_as_wide_z_blob(mut blob, ev.symbol)
+
+    for i in 0u64..ev.properties.len() {
+        let p = ev.properties[i]
+        let p_off = push_str_as_wide_z_blob(mut blob, p.name)
+        let base = TRACE_EVENT_INFO_HDR_SIZE + i * EVENT_PROPERTY_INFO_SIZE
+        set_le_u32(mut blob, base, 0u32)
+        set_le_u32(mut blob, base + 4u64, p_off)
+        set_le_u16(mut blob, base + 8u64, p.in_type)
+        set_le_u16(mut blob, base + 10u64, p.out_type)
+        set_le_u32(mut blob, base + 12u64, 0u32)
+        set_le_u16(mut blob, base + 16u64, 1u16)
+        set_le_u16(mut blob, base + 18u64, p.length)
+        set_le_u32(mut blob, base + 20u64, 0u32)
+    }
+
+    tdh_wr_guid_blob(mut blob, 0u64, prov.guid)
+    tdh_wr_guid_blob(mut blob, 16u64, GUID_ZERO)
+    tdh_wr_event_desc_blob(mut blob, 32u64, ev.descriptor)
+    set_le_u32(mut blob, 48u64, DECODING_SOURCE_XMLFILE)
+    set_le_u32(mut blob, 52u64, prov_off)
+    set_le_u32(mut blob, 56u64, level_off)
+    set_le_u32(mut blob, 60u64, chan_off)
+    set_le_u32(mut blob, 64u64, kw_off)
+    set_le_u32(mut blob, 68u64, task_off)
+    set_le_u32(mut blob, 72u64, op_off)
+    set_le_u32(mut blob, 76u64, msg_off)
+    set_le_u32(mut blob, 92u64, name_off)
+    let pcnt = low_u32(ev.properties.len())
+    set_le_u32(mut blob, 100u64, pcnt)
+    set_le_u32(mut blob, 104u64, pcnt)
+    move blob
+}
+
+priv fn tdh_find_provider_idx(st: PdhPerfExtState, guid: Guid) -> Option<u64> {
+    for i in 0u64..st.tdh_providers.len() {
+        if st.tdh_providers[i].guid == guid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tdh_find_event_idx(prov: ManifestProvider, desc: EventDescriptor) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0u64..prov.events.len() {
+        let ed = prov.events[i].descriptor
+        if ed.id == desc.id {
+            if ed.version == desc.version { return .Some(i) }
+            if fallback.is_none() { fallback = .Some(i) }
+        }
+    }
+    fallback
+}
+
+priv fn tdh_measure_property_len(prop: ManifestProperty, data: [u8], off: u64, ptr_size: u64) -> Option<u64> {
+    if off > data.len() { return .None }
+    let rem = data.len() - off
+    match prop.in_type {
+        TDH_INTYPE_UNICODESTRING => {
+            let i: u64 = 0u64
+            while i + 1u64 < rem {
+                if data[off + i] == 0u8 && data[off + i + 1u64] == 0u8 {
+                    return .Some(i + 2u64)
+                }
+                i += 2u64
+            }
+            .Some(rem)
+        }
+        TDH_INTYPE_ANSISTRING => {
+            for i in 0u64..rem {
+                if data[off + i] == 0u8 { return .Some(i + 1u64) }
+            }
+            .Some(rem)
+        }
+        TDH_INTYPE_MANIFEST_COUNTEDSTRING | TDH_INTYPE_MANIFEST_COUNTEDANSISTRING => {
+            if rem < 2u64 { return .None }
+            let n = le_u16(data, off).to_u64()
+            let .Some(total) = checked_add64(2u64, n) else { return .None }
+            if total <= rem { .Some(total) } else { .None }
+        }
+        TDH_INTYPE_INT8 | TDH_INTYPE_UINT8 | TDH_INTYPE_ANSICHAR => if rem >= 1u64 { .Some(1u64) } else { .None }
+        TDH_INTYPE_INT16 | TDH_INTYPE_UINT16 | TDH_INTYPE_UNICODECHAR => if rem >= 2u64 { .Some(2u64) } else { .None }
+        TDH_INTYPE_INT32 | TDH_INTYPE_UINT32 | TDH_INTYPE_FLOAT | TDH_INTYPE_BOOLEAN | TDH_INTYPE_HEXINT32 => {
+            if rem >= 4u64 { .Some(4u64) } else { .None }
+        }
+        TDH_INTYPE_INT64 | TDH_INTYPE_UINT64 | TDH_INTYPE_DOUBLE | TDH_INTYPE_FILETIME | TDH_INTYPE_HEXINT64 => {
+            if rem >= 8u64 { .Some(8u64) } else { .None }
+        }
+        TDH_INTYPE_GUID | TDH_INTYPE_SYSTEMTIME => if rem >= 16u64 { .Some(16u64) } else { .None }
+        TDH_INTYPE_POINTER | TDH_INTYPE_SIZET => if rem >= ptr_size { .Some(ptr_size) } else { .None }
+        _ => {
+            let sz = prop.length.to_u64()
+            if sz <= rem { .Some(sz) } else { .None }
+        }
+    }
+}
+
+priv fn tdh_find_property_span(
+    st: PdhPerfExtState,
+    prov_id: Guid,
+    desc: EventDescriptor,
+    user_data: [u8],
+    prop_name: str,
+    ptr_size: u64,
+) -> (u64, u64) fails { Win32Error } {
+    let .Some(pi) = tdh_find_provider_idx(st, prov_id) else { fail .Code(ERROR_NOT_FOUND) }
+    let prov = st.tdh_providers[pi]
+    let .Some(ei) = tdh_find_event_idx(prov, desc) else { fail .Code(ERROR_NOT_FOUND) }
+    let ev = prov.events[ei]
+    let off: u64 = 0u64
+    for i in 0u64..ev.properties.len() {
+        let prop = ev.properties[i]
+        let .Some(len) = tdh_measure_property_len(prop, user_data, off, ptr_size) else {
+            fail .Code(ERROR_EVT_INVALID_EVENT_DATA)
+        }
+        if eq_ascii_ci(prop.name, prop_name) {
+            return (off, len)
+        }
+        off += len
+    }
+    fail .Code(ERROR_NOT_FOUND)
+}
+
+priv fn tdh_hex_prefixed(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(18u64)
+    out.push_str("0x")
+    push_hex_u64_unpadded(mut out, v, true)
+    (try out.to_str()).ok() ?? "0x0"
+}
+
+priv fn tdh_format_value(
+    pointer_size: u32,
+    in_type: u16,
+    out_type: u16,
+    prop_len: u16,
+    data: [u8],
+) -> (str, u16) fails { Win32Error } {
+    let ptr_sz: u64 = if pointer_size == 4u32 { 4u64 } else { 8u64 }
+    match in_type {
+        TDH_INTYPE_NULL => ("", 0u16)
+        TDH_INTYPE_UNICODESTRING => {
+            let max_bytes = if prop_len > 0u16 { min_u64(prop_len.to_u64(), data.len()) } else { data.len() }
+            let units: Vec<u16> = []
+            let i: u64 = 0u64
+            while i + 1u64 < max_bytes {
+                let u = le_u16(data, i)
+                i += 2u64
+                if u == 0u16 { break }
+                units.push(u)
+            }
+            let consumed = if prop_len > 0u16 { max_bytes } else { i }
+            (wunits_to_str_lossy(units.view_of()), low_u16(consumed))
+        }
+        TDH_INTYPE_ANSISTRING => {
+            let max_bytes = if prop_len > 0u16 { min_u64(prop_len.to_u64(), data.len()) } else { data.len() }
+            let end = max_bytes
+            for i in 0u64..max_bytes {
+                if data[i] == 0u8 {
+                    end = i
+                    break
+                }
+            }
+            let consumed = if prop_len > 0u16 { max_bytes } else { min_u64(end + 1u64, max_bytes) }
+            let sub: Vec<u8> = Vec.with_capacity(end)
+            for i in 0u64..end { sub.push(data[i]) }
+            (utf8_bytes_to_str_lossy(sub.view_of()), low_u16(consumed))
+        }
+        TDH_INTYPE_MANIFEST_COUNTEDSTRING => {
+            if data.len() < 2u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let n = le_u16(data, 0u64).to_u64()
+            let .Some(total) = checked_add64(2u64, n) else { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            if total > data.len() { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let units: Vec<u16> = Vec.with_capacity(n / 2u64)
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                units.push(le_u16(data, 2u64 + i))
+                i += 2u64
+            }
+            (wunits_to_str_lossy(units.view_of()), low_u16(total))
+        }
+        TDH_INTYPE_MANIFEST_COUNTEDANSISTRING => {
+            if data.len() < 2u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let n = le_u16(data, 0u64).to_u64()
+            let .Some(total) = checked_add64(2u64, n) else { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            if total > data.len() { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let sub: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n { sub.push(data[2u64 + i]) }
+            (utf8_bytes_to_str_lossy(sub.view_of()), low_u16(total))
+        }
+        TDH_INTYPE_INT8 => {
+            if data.is_empty() { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            ("${u8_to_i16_sext(data[0])}", 1u16)
+        }
+        TDH_INTYPE_UINT8 => {
+            if data.is_empty() { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let v = data[0]
+            let s = if out_type == TDH_OUTTYPE_HEXINT8 { tdh_hex_prefixed(v.to_u64()) } else { "${v}" }
+            (move s, 1u16)
+        }
+        TDH_INTYPE_INT16 => {
+            if data.len() < 2u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            ("${u16_to_i16_bits(le_u16(data, 0u64))}", 2u16)
+        }
+        TDH_INTYPE_UINT16 => {
+            if data.len() < 2u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let v = le_u16(data, 0u64)
+            let s = if out_type == TDH_OUTTYPE_HEXINT16 { tdh_hex_prefixed(v.to_u64()) } else { "${v}" }
+            (move s, 2u16)
+        }
+        TDH_INTYPE_INT32 => {
+            if data.len() < 4u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            ("${le_i32(data, 0u64)}", 4u16)
+        }
+        TDH_INTYPE_UINT32 => {
+            if data.len() < 4u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let v = le_u32(data, 0u64)
+            let s = if out_type == TDH_OUTTYPE_HEXINT32 { tdh_hex_prefixed(v.to_u64()) } else { "${v}" }
+            (move s, 4u16)
+        }
+        TDH_INTYPE_HEXINT32 => {
+            if data.len() < 4u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            (tdh_hex_prefixed(le_u32(data, 0u64).to_u64()), 4u16)
+        }
+        TDH_INTYPE_INT64 => {
+            if data.len() < 8u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            ("${le_i64(data, 0u64)}", 8u16)
+        }
+        TDH_INTYPE_UINT64 => {
+            if data.len() < 8u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let v = le_u64(data, 0u64)
+            let s = if out_type == TDH_OUTTYPE_HEXINT64 { tdh_hex_prefixed(v) } else { "${v}" }
+            (move s, 8u16)
+        }
+        TDH_INTYPE_HEXINT64 => {
+            if data.len() < 8u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            (tdh_hex_prefixed(le_u64(data, 0u64)), 8u16)
+        }
+        TDH_INTYPE_FLOAT => {
+            if data.len() < 4u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let v = std.f32.from_bits(le_u32(data, 0u64))
+            ("${v}", 4u16)
+        }
+        TDH_INTYPE_DOUBLE => {
+            if data.len() < 8u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let v = std.f64.from_bits(le_u64(data, 0u64))
+            ("${v}", 8u16)
+        }
+        TDH_INTYPE_BOOLEAN => {
+            let sz: u64 = if prop_len == 1u16 { 1u64 } else { 4u64 }
+            if data.len() < sz { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let b = if sz == 1u64 { data[0] != 0u8 } else { le_u32(data, 0u64) != 0u32 }
+            (if b { "true" } else { "false" }, low_u16(sz))
+        }
+        TDH_INTYPE_GUID => {
+            if data.len() < 16u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            (format_guid_upper(Guid.from_bytes_slice(data, 0u64)), 16u16)
+        }
+        TDH_INTYPE_POINTER | TDH_INTYPE_SIZET => {
+            if ptr_sz == 4u64 {
+                if data.len() < 4u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+                (tdh_hex_prefixed(le_u32(data, 0u64).to_u64()), 4u16)
+            } else {
+                if data.len() < 8u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+                (tdh_hex_prefixed(le_u64(data, 0u64)), 8u16)
+            }
+        }
+        TDH_INTYPE_FILETIME => {
+            if data.len() < 8u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let hex = format_hex_u64_padded(le_u64(data, 0u64), 16u64, true)
+            ("0x${hex}", 8u16)
+        }
+        TDH_INTYPE_SYSTEMTIME => {
+            if data.len() < 16u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let out = std.bytes.Bytes.with_capacity(24u64)
+            push_dec_padded(mut out, le_u16(data, 0u64).to_u64(), 4u64)
+            out.push_byte(45u8)
+            push_dec_padded(mut out, le_u16(data, 2u64).to_u64(), 2u64)
+            out.push_byte(45u8)
+            push_dec_padded(mut out, le_u16(data, 6u64).to_u64(), 2u64)
+            out.push_byte(84u8)
+            push_dec_padded(mut out, le_u16(data, 8u64).to_u64(), 2u64)
+            out.push_byte(58u8)
+            push_dec_padded(mut out, le_u16(data, 10u64).to_u64(), 2u64)
+            out.push_byte(58u8)
+            push_dec_padded(mut out, le_u16(data, 12u64).to_u64(), 2u64)
+            out.push_byte(46u8)
+            push_dec_padded(mut out, le_u16(data, 14u64).to_u64(), 3u64)
+            out.push_byte(90u8)
+            ((try out.to_str()).ok() ?? "", 16u16)
+        }
+        TDH_INTYPE_UNICODECHAR => {
+            if data.len() < 2u64 { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let u: [u16; 1] = [le_u16(data, 0u64)]
+            (wunits_to_str_lossy(u), 2u16)
+        }
+        TDH_INTYPE_ANSICHAR => {
+            if data.is_empty() { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+            let u: [u16; 1] = [data[0].to_u16()]
+            (wunits_to_str_lossy(u), 1u16)
+        }
+        TDH_INTYPE_BINARY | TDH_INTYPE_HEXDUMP => {
+            let n = if prop_len > 0u16 { min_u64(prop_len.to_u64(), data.len()) } else { data.len() }
+            let out = std.bytes.Bytes.with_capacity(2u64 + n * 2u64)
+            out.push_str("0x")
+            for i in 0u64..n { push_hex_u8(mut out, data[i], true) }
+            ((try out.to_str()).ok() ?? "0x", low_u16(n))
+        }
+        _ => fail .Code(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn tdh_read_event_user_data(event: u64) -> (Guid, EventDescriptor, u64, Vec<u8>) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    if !readable(event, 112u64) { fail .Code(ERROR_NOACCESS) }
+    let flags = rd_u16(event + 4u64)
+    let prov_id = rd_guid(event + 24u64)
+    let desc = tdh_rd_event_desc(event + 40u64)
+    let ud_len = rd_u16(event + 86u64).to_u64()
+    let ud_ptr = rd_u64(event + 96u64)
+    let ptr_sz: u64 = if (flags & 0x0020u16) != 0u16 { 4u64 } else { 8u64 }
+    let ud: Vec<u8> = if ud_ptr == 0u64 || ud_len == 0u64 {
+        []
+    } else {
+        if !readable(ud_ptr, ud_len) { fail .Code(ERROR_NOACCESS) }
+        rd_bytes(ud_ptr, ud_len)
+    }
+    (prov_id, desc, ptr_sz, move ud)
+}
+
+priv fn tdh_copy_blob_out(blob: [u8], buffer: u64, buffer_size: u64) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let cap = rd_u32(buffer_size).to_u64()
+    let needed = blob.len()
+    wr_u32(buffer_size, low_u32(needed))
+    if cap < needed || (needed > 0u64 && buffer == 0u64) {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if needed > 0u64 {
+        if !writable(buffer, needed) { return ERROR_NOACCESS }
+        wr_bytes(buffer, blob)
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Exported TDH implementations
+// ---------------------------------------------------------------------------
+
+pub fn tdh_load_manifest(
+    mut st: PdhPerfExtState,
+    manifest: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(win_path) = read_wide_z_lossy_opt(manifest, 4096u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if win_path.is_empty() { return ERROR_INVALID_PARAMETER }
+    if (try PdhPerfExtHost.vfs_read_file(win_path, TDH_MAX_MANIFEST_BYTES)) is .Ok(bytes) {
+        if (try std.text.from_utf8(bytes)) is .Ok(xml) {
+            let parsed = tdh_parse_manifest_xml(xml, win_path)
+            for i in 0u64..parsed.len() {
+                let p = parsed[i].clone()
+                let kept: Vec<ManifestProvider> = []
+                for j in 0u64..st.tdh_providers.len() {
+                    if st.tdh_providers[j].guid != p.guid {
+                        kept.push(st.tdh_providers[j].clone())
+                    }
+                }
+                kept.push(move p)
+                st.tdh_providers = move kept
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn tdh_load_manifest_from_binary(
+    binary: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(win_path) = read_wide_z_lossy_opt(binary, 4096u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if win_path.is_empty() { return ERROR_INVALID_PARAMETER }
+    ERROR_SUCCESS
+}
+
+pub fn tdh_unload_manifest(
+    mut st: PdhPerfExtState,
+    manifest: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(win_path) = read_wide_z_lossy_opt(manifest, 4096u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let kept: Vec<ManifestProvider> = []
+    for i in 0u64..st.tdh_providers.len() {
+        if !eq_ascii_ci(st.tdh_providers[i].source_path, win_path) {
+            kept.push(st.tdh_providers[i].clone())
+        }
+    }
+    st.tdh_providers = move kept
+    ERROR_SUCCESS
+}
+
+pub fn tdh_enumerate_providers(
+    st: PdhPerfExtState,
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !writable(buffer_size, 4u64) { return ERROR_NOACCESS }
+    let cap = rd_u32(buffer_size).to_u64()
+    if cap > 0u64 && buffer == 0u64 { return ERROR_INVALID_PARAMETER }
+
+    let n = st.tdh_providers.len()
+    let fixed = 8u64 + n * 24u64
+    let blob = Vec.zeroed_u8(fixed)
+    set_le_u32(mut blob, 0u64, low_u32(n))
+    for i in 0u64..n {
+        let p = st.tdh_providers[i]
+        let off = push_str_as_wide_z_blob(mut blob, p.name)
+        let base = 8u64 + i * 24u64
+        tdh_wr_guid_blob(mut blob, base, p.guid)
+        set_le_u32(mut blob, base + 16u64, DECODING_SOURCE_XMLFILE)
+        set_le_u32(mut blob, base + 20u64, off)
+    }
+    tdh_copy_blob_out(blob.view_of(), buffer, buffer_size)
+}
+
+pub fn tdh_get_event_information(
+    st: PdhPerfExtState,
+    event: u64,
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if event == 0u64 || buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !writable(buffer_size, 4u64) || !readable(event, 112u64) { return ERROR_NOACCESS }
+    let cap = rd_u32(buffer_size).to_u64()
+    if cap > 0u64 && buffer == 0u64 { return ERROR_INVALID_PARAMETER }
+    let prov_id = rd_guid(event + 24u64)
+    let desc = tdh_rd_event_desc(event + 40u64)
+    let .Some(pi) = tdh_find_provider_idx(st, prov_id) else { return ERROR_NOT_FOUND }
+    let prov = st.tdh_providers[pi]
+    let .Some(ei) = tdh_find_event_idx(prov, desc) else { return ERROR_NOT_FOUND }
+    let blob = tdh_serialize_event_info(prov, prov.events[ei])
+    tdh_copy_blob_out(blob.view_of(), buffer, buffer_size)
+}
+
+pub fn tdh_get_manifest_event_information(
+    st: PdhPerfExtState,
+    provider_guid: u64,
+    event_descriptor: u64,
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if provider_guid == 0u64 || event_descriptor == 0u64 || buffer_size == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !writable(buffer_size, 4u64) || !readable(provider_guid, 16u64) || !readable(event_descriptor, 16u64) {
+        return ERROR_NOACCESS
+    }
+    let cap = rd_u32(buffer_size).to_u64()
+    if cap > 0u64 && buffer == 0u64 { return ERROR_INVALID_PARAMETER }
+    let prov_id = rd_guid(provider_guid)
+    let desc = tdh_rd_event_desc(event_descriptor)
+    let .Some(pi) = tdh_find_provider_idx(st, prov_id) else { return ERROR_NOT_FOUND }
+    let prov = st.tdh_providers[pi]
+    let .Some(ei) = tdh_find_event_idx(prov, desc) else { return ERROR_NOT_FOUND }
+    let blob = tdh_serialize_event_info(prov, prov.events[ei])
+    tdh_copy_blob_out(blob.view_of(), buffer, buffer_size)
+}
+
+pub fn tdh_get_property_size(
+    st: PdhPerfExtState,
+    event: u64,
+    prop_count: u32,
+    prop_data: u64,
+    prop_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if event == 0u64 || prop_data == 0u64 || prop_count == 0u32 || prop_size == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !readable(prop_data, 16u64) || !writable(prop_size, 4u64) { return ERROR_NOACCESS }
+    let (prov_id, desc, ptr_sz, ud) = try {
+        tdh_read_event_user_data(event)?
+    } catch { Win32Error.Code(e) => return e }
+    let name_ptr = rd_u64(prop_data)
+    let .Some(prop_name) = read_wide_z_lossy_opt(name_ptr, 1024u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let (_, len) = try {
+        tdh_find_property_span(st, prov_id, desc, ud.view_of(), prop_name, ptr_sz)?
+    } catch { Win32Error.Code(e) => return e }
+    wr_u32(prop_size, low_u32(len))
+    ERROR_SUCCESS
+}
+
+pub fn tdh_get_property(
+    st: PdhPerfExtState,
+    event: u64,
+    prop_count: u32,
+    prop_data: u64,
+    buf_size: u32,
+    buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if event == 0u64 || prop_data == 0u64 || prop_count == 0u32 || buffer == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !readable(prop_data, 16u64) { return ERROR_NOACCESS }
+    let (prov_id, desc, ptr_sz, ud) = try {
+        tdh_read_event_user_data(event)?
+    } catch { Win32Error.Code(e) => return e }
+    let name_ptr = rd_u64(prop_data)
+    let .Some(prop_name) = read_wide_z_lossy_opt(name_ptr, 1024u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let (off, len) = try {
+        tdh_find_property_span(st, prov_id, desc, ud.view_of(), prop_name, ptr_sz)?
+    } catch { Win32Error.Code(e) => return e }
+    if buf_size.to_u64() < len { return ERROR_INSUFFICIENT_BUFFER }
+    if len > 0u64 {
+        if !writable(buffer, len) { return ERROR_NOACCESS }
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len { out.push(ud[off + i]) }
+        wr_bytes(buffer, out.view_of())
+    }
+    ERROR_SUCCESS
+}
+
+pub fn tdh_get_property_offset_and_size(
+    st: PdhPerfExtState,
+    event: u64,
+    prop_count: u32,
+    prop_data: u64,
+    prop_offset: u64,
+    prop_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if event == 0u64 || prop_data == 0u64 || prop_count == 0u32 || prop_offset == 0u64 || prop_size == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !readable(prop_data, 16u64) || !writable(prop_offset, 4u64) || !writable(prop_size, 4u64) {
+        return ERROR_NOACCESS
+    }
+    let (prov_id, desc, ptr_sz, ud) = try {
+        tdh_read_event_user_data(event)?
+    } catch { Win32Error.Code(e) => return e }
+    let name_ptr = rd_u64(prop_data)
+    let .Some(prop_name) = read_wide_z_lossy_opt(name_ptr, 1024u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let (off, len) = try {
+        tdh_find_property_span(st, prov_id, desc, ud.view_of(), prop_name, ptr_sz)?
+    } catch { Win32Error.Code(e) => return e }
+    wr_u32(prop_offset, low_u32(off))
+    wr_u32(prop_size, low_u32(len))
+    ERROR_SUCCESS
+}
+
+pub fn tdh_format_property(
+    event_info: u64,
+    map_info: u64,
+    pointer_size: u32,
+    in_type: u16,
+    out_type: u16,
+    prop_len: u16,
+    ud_len: u16,
+    user_data: u64,
+    buffer_size: u64,
+    buffer: u64,
+    ud_consumed: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if event_info == 0u64
+        || (pointer_size != 4u32 && pointer_size != 8u32)
+        || ud_len == 0u16
+        || user_data == 0u64
+        || buffer_size == 0u64
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(len_span) = capture_span(buffer_size, 4u64, true) else { return ERROR_NOACCESS }
+    if !readable(buffer_size, 4u64) { return ERROR_NOACCESS }
+    let cap = rd_u32(buffer_size).to_u64()
+    if (cap == 0u64) != (buffer == 0u64) || ud_consumed == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !readable(event_info, TRACE_EVENT_INFO_DECODING_SOURCE_OFF + 4u64) {
+        return ERROR_NOACCESS
+    }
+    if rd_u32(event_info + TRACE_EVENT_INFO_DECODING_SOURCE_OFF) == DECODING_SOURCE_WPP {
+        return ERROR_NOT_SUPPORTED
+    }
+
+    let (bytes, consumed) = if map_info == 0u64 {
+        let .Some(ud_span) = capture_span(user_data, ud_len.to_u64(), false) else { return ERROR_NOACCESS }
+        let data = rd_bytes(user_data, ud_len.to_u64())
+        if !span_valid(ud_span) { return ERROR_NOACCESS }
+        let (text, c) = try {
+            tdh_format_value(pointer_size, in_type, out_type, prop_len, data.view_of())?
+        } catch { Win32Error.Code(e) => return e }
+        (win32_rt_base.utf8_to_utf16le_z(text), c)
+    } else {
+        try {
+            tdh_format_mapped(map_info, in_type, ud_len, user_data)?
+        } catch { Win32Error.Code(e) => return e }
+    }
+
+    let needed = bytes.len()
+    if cap < needed {
+        if !span_valid(len_span) { return ERROR_NOACCESS }
+        wr_u32(buffer_size, low_u32(needed))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let .Some(buf_span) = capture_span(buffer, needed, true) else { return ERROR_NOACCESS }
+    let .Some(cons_span) = capture_span(ud_consumed, 2u64, true) else { return ERROR_NOACCESS }
+    if !span_valid(len_span) || !span_valid(buf_span) || !span_valid(cons_span) {
+        return ERROR_NOACCESS
+    }
+    wr_u32(buffer_size, low_u32(needed))
+    wr_bytes(buffer, bytes.view_of())
+    wr_u16(ud_consumed, consumed)
+    ERROR_SUCCESS
+}
+
+priv fn tdh_collect_provider_fields(
+    prov: ManifestProvider,
+    field_type: u32,
+    filter_value: Option<u64>,
+) -> Vec<ManifestFieldEntry> {
+    let src: [ManifestFieldEntry] = match field_type {
+        EVENT_FIELD_TYPE_KEYWORD_INFORMATION => prov.keywords.view_of()
+        EVENT_FIELD_TYPE_LEVEL_INFORMATION => prov.levels.view_of()
+        EVENT_FIELD_TYPE_CHANNEL_INFORMATION => prov.channels.view_of()
+        EVENT_FIELD_TYPE_TASK_INFORMATION => prov.tasks.view_of()
+        EVENT_FIELD_TYPE_OPCODE_INFORMATION => prov.opcodes.view_of()
+        _ => return []
+    }
+    let out: Vec<ManifestFieldEntry> = []
+    for i in 0u64..src.len() {
+        let e = src[i]
+        let keep = match filter_value {
+            .None => true
+            .Some(val) => if field_type == EVENT_FIELD_TYPE_KEYWORD_INFORMATION {
+                (e.value & val) != 0u64
+            } else {
+                e.value == val
+            }
+        }
+        if keep { out.push(e.clone()) }
+    }
+    move out
+}
+
+priv fn tdh_write_provider_field_array(
+    field_type: u32,
+    entries: [ManifestFieldEntry],
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if entries.is_empty() { return ERROR_NOT_FOUND }
+    let n = entries.len()
+    let blob = Vec.zeroed_u8(8u64 + n * 16u64)
+    set_le_u32(mut blob, 0u64, low_u32(n))
+    set_le_u32(mut blob, 4u64, field_type)
+    for i in 0u64..n {
+        let e = entries[i]
+        let name_off = push_str_as_wide_z_blob(mut blob, e.name)
+        let desc_off = push_str_as_wide_z_blob(mut blob, e.description)
+        let base = 8u64 + i * 16u64
+        set_le_u32(mut blob, base, name_off)
+        set_le_u32(mut blob, base + 4u64, desc_off)
+        set_le_u64(mut blob, base + 8u64, e.value)
+    }
+    tdh_copy_blob_out(blob.view_of(), buffer, buffer_size)
+}
+
+pub fn tdh_provider_field_info(
+    st: PdhPerfExtState,
+    pguid: u64,
+    field_value: Option<u64>,
+    field_type: u32,
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if pguid == 0u64 || buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable(pguid, 16u64) || !writable(buffer_size, 4u64) { return ERROR_NOACCESS }
+    let cap = rd_u32(buffer_size).to_u64()
+    if cap > 0u64 && buffer == 0u64 { return ERROR_INVALID_PARAMETER }
+    let g = rd_guid(pguid)
+    let .Some(pi) = tdh_find_provider_idx(st, g) else { return ERROR_NOT_FOUND }
+    let entries = tdh_collect_provider_fields(st.tdh_providers[pi], field_type, field_value)
+    tdh_write_provider_field_array(field_type, entries.view_of(), buffer, buffer_size)
+}
+
+pub fn tdh_enumerate_manifest_provider_events(
+    st: PdhPerfExtState,
+    pguid: u64,
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if pguid == 0u64 || buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable(pguid, 16u64) || !writable(buffer_size, 4u64) { return ERROR_NOACCESS }
+    let cap = rd_u32(buffer_size).to_u64()
+    if cap > 0u64 && buffer == 0u64 { return ERROR_INVALID_PARAMETER }
+    let g = rd_guid(pguid)
+    let .Some(pi) = tdh_find_provider_idx(st, g) else { return ERROR_NOT_FOUND }
+    let prov = st.tdh_providers[pi]
+    let n = prov.events.len()
+    let blob = Vec.zeroed_u8(8u64 + n * 16u64)
+    set_le_u32(mut blob, 0u64, low_u32(n))
+    for i in 0u64..n {
+        tdh_wr_event_desc_blob(mut blob, 8u64 + i * 16u64, prov.events[i].descriptor)
+    }
+    tdh_copy_blob_out(blob.view_of(), buffer, buffer_size)
+}
+
+pub fn tdh_open_decoding_handle(
+    mut st: PdhPerfExtState,
+    out_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if out_handle == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !writable(out_handle, 8u64) { return ERROR_NOACCESS }
+    let h = alloc_tdh_handle(mut st)
+    st.tdh_decoding_handles.insert(h, [])
+    wr_u64(out_handle, h)
+    ERROR_SUCCESS
+}
+
+pub fn tdh_close_decoding_handle(mut st: PdhPerfExtState, handle: u64) -> u32 {
+    if handle == 0u64 { return ERROR_INVALID_HANDLE }
+    if st.tdh_decoding_handles.remove(handle).is_some() {
+        ERROR_SUCCESS
+    } else {
+        ERROR_INVALID_HANDLE
+    }
+}
+
+pub fn tdh_set_decoding_parameter(
+    mut st: PdhPerfExtState,
+    handle: u64,
+    param: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if handle == 0u64 || param == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable(param, 16u64) { return ERROR_NOACCESS }
+    let ctx = TdhContext {
+        parameter_value: rd_u64(param)
+        parameter_type: rd_u32(param + 8u64)
+        parameter_size: rd_u32(param + 12u64)
+    }
+    let .Some(list) = st.tdh_decoding_handles.remove(handle) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let kept: Vec<TdhContext> = []
+    for i in 0u64..list.len() {
+        if list[i].parameter_type != ctx.parameter_type {
+            kept.push(list[i])
+        }
+    }
+    kept.push(ctx)
+    st.tdh_decoding_handles.insert(handle, move kept)
+    ERROR_SUCCESS
+}
+
+pub fn tdh_get_decoding_parameter(
+    st: PdhPerfExtState,
+    handle: u64,
+    param: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if handle == 0u64 || param == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable(param, 16u64) || !writable(param, 16u64) { return ERROR_NOACCESS }
+    let wanted = rd_u32(param + 8u64)
+    let .Some(list) = st.tdh_decoding_handles.get_view(handle) else {
+        return ERROR_INVALID_HANDLE
+    }
+    for i in 0u64..list.len() {
+        if list[i].parameter_type == wanted {
+            wr_u64(param, list[i].parameter_value)
+            wr_u32(param + 8u64, list[i].parameter_type)
+            wr_u32(param + 12u64, list[i].parameter_size)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_NOT_FOUND
+}
+
+pub fn tdh_get_event_map_information(
+    event: u64,
+    map_name: u64,
+    buffer: u64,
+    buffer_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if event == 0u64 || map_name == 0u64 || buffer_size == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    tdh_copy_map(event, map_name, buffer, buffer_size)
+}
+
+pub fn tdh_create_payload_filter(
+    payload_filter: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if payload_filter == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !writable(payload_filter, 8u64) { return ERROR_NOACCESS }
+    wr_u64(payload_filter, 0u64)
+    ERROR_NOT_SUPPORTED
+}
+
+pub fn tdh_delete_payload_filter(
+    payload_filter: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if payload_filter == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !writable(payload_filter, 8u64) { return ERROR_NOACCESS }
+    wr_u64(payload_filter, 0u64)
+    ERROR_SUCCESS
+}

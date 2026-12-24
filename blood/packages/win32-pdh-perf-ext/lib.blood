@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{loadperf.rs,pdh.rs,pdh/*.rs,tdh.rs}:
+// Adapted from Wine 11.23 dlls/loadperf/ and dlls/tdh/, and Wine 12.0-rc2
+// dlls/pdh/pdh_main.c (Copyright 2007 Andrey Turkin and Hans Leidekker, and
+// the Wine project authors).
+
+/// Core slot `0x89` dispatch band constants, `Win64Args`, `DispatchResult`,
+/// uniform export descriptor structs, and caller-owned `PdhPerfExtState`
+/// (zero globals, zero new TLS slots, idempotent `.destroy()` /
+/// `.destroy_with_host()`).
+namespace win32_pdh_perf_ext
+
+/// Package ABI contract version for `win32_pdh_perf_ext`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module names registered in `DllRegistry`.
+pub const LOADPERF_DLL: str = "loadperf.dll"
+pub const PDH_DLL: str = "pdh.dll"
+pub const TDH_DLL: str = "tdh.dll"
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0x89`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8900_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x89` band.
+pub const BAND_END: u64 = 0xFFFF_4000_8A00_0000u64
+
+/// Starting token index for internal callback thunks (`pdh_dialog_proc`).
+pub const INTERNAL_CB_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal callback thunk tokens.
+pub const INTERNAL_CB_BASE: u64 = DISPATCH_BASE + (INTERNAL_CB_BASE_INDEX * DISPATCH_STRIDE)
+/// Internal callback slot for `pdh_dialog_proc`.
+pub const INTERNAL_CB_DIALOG_PROC: u32 = 0u32
+/// Total internal callback thunk slots.
+pub const INTERNAL_CB_COUNT: u64 = 1u64
+/// Exclusive upper bound of default-band internal callback tokens.
+pub const INTERNAL_CB_END: u64 = INTERNAL_CB_BASE + (INTERNAL_CB_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `x86_interp.HostCall` `rsp` to the 5th Win64 argument (`0x20`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+// Dense `u32` handle bases (`0x00` top byte when zero-extended to `u64`).
+priv const INITIAL_PDH_HANDLE: u32 = 0x5A00_0001u32
+priv const INITIAL_TDH_HANDLE: u32 = 0x5444_4800u32
+
+// ---------------------------------------------------------------------------
+// Public errors, descriptors, and Win64 ABI containers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+    pub index: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    /// `true` strictly for `pdh.dll!PdhVbGetDoubleCounterValue` (returns `f64` in `XMM0`).
+    pub returns_xmm0: bool = false
+}
+
+pub fn res_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_f64(v: f64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: std.f64.to_bits(v), returns_xmm0: true }
+}
+
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` at `x86_interp.HostCall` (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+priv fn read_flt_save_u64(flt: [u8; 512], off: u64) -> u64 {
+    flt[off].to_u64()
+        | (flt[off + 1u64].to_u64() << 8u64)
+        | (flt[off + 2u64].to_u64() << 16u64)
+        | (flt[off + 3u64].to_u64() << 24u64)
+        | (flt[off + 4u64].to_u64() << 32u64)
+        | (flt[off + 5u64].to_u64() << 40u64)
+        | (flt[off + 6u64].to_u64() << 48u64)
+        | (flt[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+        xmm0: read_flt_save_u64(ctx.flt_save, 0xA0u64)
+        xmm1: read_flt_save_u64(ctx.flt_save, 0xB0u64)
+        xmm2: read_flt_save_u64(ctx.flt_save, 0xC0u64)
+        xmm3: read_flt_save_u64(ctx.flt_save, 0xD0u64)
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !is_valid_guest_span(va, 8u64) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// LoadPerf owned state
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PerfServiceCounters {
+    pub driver_name: str
+    pub first_counter: u32
+    pub last_counter: u32
+    pub counter_indices: Vec<u32>
+}
+
+pub struct LoadPerfState {
+    pub next_index: u32
+    pub counter_text: Map<u32, str>
+    pub help_text: Map<u32, str>
+    pub services: Map<str, PerfServiceCounters>
+    pub trusted_services: Set<str>
+}
+
+priv fn LoadPerfState.new() -> LoadPerfState {
+    let ct: Map<u32, str> = Map.new()
+    let ht: Map<u32, str> = Map.new()
+    ct.insert(2u32, "System")
+    ht.insert(3u32, "The System performance object consists of counters that apply to more than one instance of a component processor on the computer.")
+    ct.insert(4u32, "Memory")
+    ht.insert(5u32, "The Memory performance object consists of counters that describe the behavior of physical and virtual memory on the computer.")
+    ct.insert(230u32, "Process")
+    ht.insert(231u32, "The Process performance object consists of counters that monitor running application program and system processes.")
+    ct.insert(238u32, "Processor")
+    ht.insert(239u32, "The Processor performance object consists of counters that measure aspects of processor activity.")
+    LoadPerfState {
+        next_index: 1848u32
+        counter_text: move ct
+        help_text: move ht
+        services: Map.new()
+        trusted_services: Set.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDH owned state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ProcessorTarget {
+    Total
+    Core(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CounterKind {
+    ProcessorTotalPct(ProcessorTarget)
+    ProcessorUserPct(ProcessorTarget)
+    ProcessorKernelPct(ProcessorTarget)
+    ProcessorIdlePct(ProcessorTarget)
+    MemoryAvailBytes
+    MemoryAvailKBytes
+    MemoryAvailMBytes
+    ProcessWorkingSet
+    ProcessWorkingSetPrivate
+    ProcessPrivateBytes
+    ProcessVirtualBytes
+    ProcessProcessorPct
+    SystemUptimeSec
+}
+
+pub fn CounterKind.is_percentage(k: CounterKind) -> bool {
+    match k {
+        .ProcessorTotalPct(_) => true
+        .ProcessorUserPct(_) => true
+        .ProcessorKernelPct(_) => true
+        .ProcessorIdlePct(_) => true
+        .ProcessProcessorPct => true
+        _ => false
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RawSample {
+    pub stamp: u64 = 0u64
+    pub first: i64 = 0i64
+    pub second: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub enum PrevCpuTicks {
+    Total(Vec<CpuCoreTicks>)
+    Core(CpuCoreTicks)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PdhSource {
+    Live
+    Text(u64)
+    Write(u64)
+    SqlWrite(u64)
+}
+
+pub fn PdhSource.is_live(s: PdhSource) -> bool {
+    s is .Live
+}
+
+pub struct CounterState {
+    pub column: Option<u64>
+    pub query: u64
+    pub kind: CounterKind
+    pub path: str
+    pub user_data: u64
+    pub scale: i32
+    pub raw: Option<RawSample>
+    pub last_value: Option<f64>
+    pub prev_sample_ns: Option<u64>
+    pub prev_cpu_sec: f64
+    pub prev_host_ticks: Option<PrevCpuTicks>
+}
+
+pub struct QueryState {
+    pub source: PdhSource
+    pub relogging: bool
+    pub timer_id: u64
+    pub event_handle: u64
+    pub cursor: u64
+    pub until: u64
+    pub user_data: u64
+    pub counters: Vec<u64>
+}
+
+pub struct LogRow {
+    pub stamp: u64
+    pub values: Vec<Option<f64>>
+    pub raw_line: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct SqlLogMeta {
+    pub guid: Guid
+    pub run_id: i32
+}
+
+pub struct TextLog {
+    pub refs: u32
+    pub size: u64
+    pub kind: u32
+    pub has_user_string: bool
+    pub names: Vec<str>
+    pub rows: Vec<LogRow>
+    pub sql_meta: Option<SqlLogMeta>
+}
+
+pub struct WriteLog {
+    pub refs: u32
+    pub host_handle: u64
+    pub kind: u32
+    pub user_string_enabled: bool
+    pub query: u64
+    pub size: u64
+    pub max_bytes: u64
+    pub header_written: bool
+    pub columns: Vec<str>
+}
+
+pub struct SqlWriteLog {
+    pub refs: u32
+    pub dsn: str
+    pub guid: Guid
+    pub guid_str: str
+    pub run_id: i32
+    pub query: u64
+    pub record_count: u64
+    pub max_records: u64
+    pub columns: Vec<str>
+    pub counter_ids: Vec<i32>
+    pub header_written: bool
+    pub start_time: str
+}
+
+@derive(Eq, Show)
+pub struct ActivePlaCollector {
+    pub subkey: str
+    pub host_collector_id: u64
+    pub h_log: u64
+    pub running: bool
+}
+
+pub struct BrowseDialogData {
+    pub cfg_va: u64
+    pub wide: bool
+    pub flags: u32
+    pub source: PdhSource
+    pub callback: u64
+    pub callback_arg: u64
+    pub init_path: Option<str>
+    pub selected: Vec<str>
+    pub delivered_via_cb: bool
+}
+
+pub struct SelectSourceDialogData {
+    pub file_only: bool
+    pub initial: Option<str>
+    pub chosen: Option<str>
+}
+
+pub enum DialogSessionKind {
+    Browse(BrowseDialogData)
+    SelectSource(SelectSourceDialogData)
+}
+
+pub struct DialogSession {
+    pub token: i64
+    pub hwnd: u64
+    pub ended: bool
+    pub status: i32
+    pub kind: DialogSessionKind
+}
+
+// ---------------------------------------------------------------------------
+// TDH owned state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct EventDescriptor {
+    pub id: u16 = 0u16
+    pub version: u8 = 0u8
+    pub channel: u8 = 0u8
+    pub level: u8 = 0u8
+    pub opcode: u8 = 0u8
+    pub task: u16 = 0u16
+    pub keyword: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TdhContext {
+    pub parameter_value: u64 = 0u64
+    pub parameter_type: u32 = 0u32
+    pub parameter_size: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct ManifestProperty {
+    pub name: str
+    pub in_type: u16
+    pub out_type: u16
+    pub length: u16
+}
+
+@derive(Eq, Show)
+pub struct ManifestEvent {
+    pub descriptor: EventDescriptor
+    pub symbol: str
+    pub message: str
+    pub level_name: str
+    pub opcode_name: str
+    pub task_name: str
+    pub channel_name: str
+    pub keywords_name: str
+    pub properties: Vec<ManifestProperty>
+}
+
+@derive(Eq, Show)
+pub struct ManifestFieldEntry {
+    pub name: str
+    pub description: str
+    pub value: u64
+}
+
+pub struct ManifestProvider {
+    pub source_path: str
+    pub guid: Guid
+    pub name: str
+    pub events: Vec<ManifestEvent>
+    pub levels: Vec<ManifestFieldEntry>
+    pub tasks: Vec<ManifestFieldEntry>
+    pub opcodes: Vec<ManifestFieldEntry>
+    pub keywords: Vec<ManifestFieldEntry>
+    pub channels: Vec<ManifestFieldEntry>
+}
+
+// ---------------------------------------------------------------------------
+// Root owned state struct
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free runtime state for `loadperf.dll`, `pdh.dll`, and `tdh.dll`.
+/// Call `.destroy()` or `.destroy_with_host()` (both idempotent) on teardown.
+pub struct PdhPerfExtState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    pub next_pdh_handle: u32
+    pub next_tdh_handle: u32
+    pub next_log_id: u64
+    pub next_dialog_token: i64
+
+    // `loadperf.dll`
+    pub loadperf: LoadPerfState
+
+    // `pdh.dll`
+    pub text_logs: Map<u64, TextLog>
+    pub write_logs: Map<u64, WriteLog>
+    pub sql_write_logs: Map<u64, SqlWriteLog>
+    pub sources: Map<u64, PdhSource>
+    pub queries: Map<u64, QueryState>
+    pub counters: Map<u64, CounterState>
+    pub vb_path_list: Vec<str>
+    pub dialog_sessions: Vec<DialogSession>
+    pub pla_collectors: Map<str, ActivePlaCollector>
+
+    // `tdh.dll`
+    pub tdh_providers: Vec<ManifestProvider>
+    pub tdh_decoding_handles: Map<u64, Vec<TdhContext>>
+}
+
+pub fn PdhPerfExtState.new() -> PdhPerfExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    PdhPerfExtState.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn PdhPerfExtState.with_band(
+    base: u64,
+    stride: u64,
+) -> PdhPerfExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    PdhPerfExtState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        next_pdh_handle: INITIAL_PDH_HANDLE
+        next_tdh_handle: INITIAL_TDH_HANDLE
+        next_log_id: 1u64
+        next_dialog_token: 1i64
+        loadperf: LoadPerfState.new()
+        text_logs: Map.new()
+        write_logs: Map.new()
+        sql_write_logs: Map.new()
+        sources: Map.new()
+        queries: Map.new()
+        counters: Map.new()
+        vb_path_list: []
+        dialog_sessions: []
+        pla_collectors: Map.new()
+        tdh_providers: []
+        tdh_decoding_handles: Map.new()
+    }
+}
+
+pub fn PdhPerfExtState.is_destroyed(st: PdhPerfExtState) -> bool {
+    st.destroyed
+}
+
+pub fn alloc_pdh_handle(mut st: PdhPerfExtState) -> u64 {
+    let h = st.next_pdh_handle
+    st.next_pdh_handle = wrapping_add_u32(st.next_pdh_handle, 1u32)
+    if st.next_pdh_handle == 0u32 { st.next_pdh_handle = 1u32 }
+    h.to_u64()
+}
+
+pub fn alloc_tdh_handle(mut st: PdhPerfExtState) -> u64 {
+    let h = st.next_tdh_handle
+    st.next_tdh_handle = wrapping_add_u32(st.next_tdh_handle, 4u32)
+    if st.next_tdh_handle == 0u32 { st.next_tdh_handle = 4u32 }
+    h.to_u64()
+}
+
+pub fn alloc_log_id(mut st: PdhPerfExtState) -> u64 {
+    let id = st.next_log_id
+    st.next_log_id = wrapping_add_u64(st.next_log_id, 1u64)
+    if st.next_log_id == 0u64 { st.next_log_id = 1u64 }
+    id
+}
+
+pub fn internal_cb_token(st: PdhPerfExtState, slot: u32) -> u64 {
+    st.dispatch_base + (INTERNAL_CB_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
+}
+
+pub fn retain_source(mut st: PdhPerfExtState, src: PdhSource) {
+    match src {
+        .Live => {}
+        .Text(id) => {
+            if st.text_logs.index_of_opt(id) is .Some(idx) {
+                st.text_logs.with_value_mut(idx, { l => l.refs = saturating_add_u32(l.refs, 1u32) })
+            }
+        }
+        .Write(id) => {
+            if st.write_logs.index_of_opt(id) is .Some(idx) {
+                st.write_logs.with_value_mut(idx, { l => l.refs = saturating_add_u32(l.refs, 1u32) })
+            }
+        }
+        .SqlWrite(id) => {
+            if st.sql_write_logs.index_of_opt(id) is .Some(idx) {
+                st.sql_write_logs.with_value_mut(idx, { l => l.refs = saturating_add_u32(l.refs, 1u32) })
+            }
+        }
+    }
+}
+
+pub fn release_source(mut st: PdhPerfExtState, src: PdhSource) needs { PdhPerfExtHost } {
+    match src {
+        .Live => {}
+        .Text(id) => {
+            let drop_it = false
+            if st.text_logs.index_of_opt(id) is .Some(idx) {
+                st.text_logs.with_value_mut(idx, { l =>
+                    if l.refs <= 1u32 { l.refs = 0u32; drop_it = true } else { l.refs -= 1u32 }
+                })
+            }
+            if drop_it { let _ = st.text_logs.remove(id) }
+        }
+        .Write(id) => {
+            let drop_it = false
+            if st.write_logs.index_of_opt(id) is .Some(idx) {
+                st.write_logs.with_value_mut(idx, { l =>
+                    if l.refs <= 1u32 { l.refs = 0u32; drop_it = true } else { l.refs -= 1u32 }
+                })
+            }
+            if drop_it {
+                if st.write_logs.remove(id) is .Some(wl) {
+                    if wl.host_handle != 0u64 {
+                        let _ = PdhPerfExtHost.vfs_close_write_log(wl.host_handle)
+                    }
+                }
+            }
+        }
+        .SqlWrite(id) => {
+            let drop_it = false
+            if st.sql_write_logs.index_of_opt(id) is .Some(idx) {
+                st.sql_write_logs.with_value_mut(idx, { l =>
+                    if l.refs <= 1u32 { l.refs = 0u32; drop_it = true } else { l.refs -= 1u32 }
+                })
+            }
+            if drop_it { let _ = st.sql_write_logs.remove(id) }
+        }
+    }
+}
+
+pub fn state_heap_alloc(mut st: PdhPerfExtState, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(mut st: PdhPerfExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_process_or_local(
+    mut st: PdhPerfExtState,
+    bytes: u64,
+    zero: bool,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let p = PdhPerfExtHost.process_heap_alloc(bytes, zero)
+    if p != 0u64 { return (p, true) }
+    (state_heap_alloc(mut st, bytes, zero), false)
+}
+
+pub fn free_process_or_local(
+    mut st: PdhPerfExtState,
+    ptr: u64,
+    from_host: bool,
+) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ptr == 0u64 { return }
+    if from_host {
+        let _ = PdhPerfExtHost.process_heap_free(ptr)
+    } else {
+        state_heap_free(mut st, ptr)
+    }
+}
+
+/// Idempotently destroy `st`, stopping host timers/collectors, closing open
+/// write-log handles, clearing all maps, and destroying the owned `GuestHeap`.
+pub fn PdhPerfExtState.destroy_with_host(
+    mut st: PdhPerfExtState,
+) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if st.destroyed { return }
+    // Stop active PLA collectors first.
+    let col_ids: Vec<u64> = []
+    for k in st.pla_collectors.keys_view() {
+        if st.pla_collectors.get_view_str(k) is .Some(c) && c.host_collector_id != 0u64 {
+            col_ids.push(c.host_collector_id)
+        }
+    }
+    for cid in col_ids.view_of() { PdhPerfExtHost.stop_pla_collector(cid) }
+    st.pla_collectors.clear()
+
+    // Stop active periodic query timers.
+    let timer_ids: Vec<u64> = []
+    for k in st.queries.keys_view() {
+        if st.queries.get_view(k) is .Some(q) && q.timer_id != 0u64 {
+            timer_ids.push(q.timer_id)
+        }
+    }
+    for tid in timer_ids.view_of() { PdhPerfExtHost.stop_query_timer(tid) }
+
+    // Close all open host write-log handles.
+    let wl_handles: Vec<u64> = []
+    for k in st.write_logs.keys_view() {
+        if st.write_logs.get_view(k) is .Some(wl) && wl.host_handle != 0u64 {
+            wl_handles.push(wl.host_handle)
+        }
+    }
+    for wh in wl_handles.view_of() {
+        let _ = PdhPerfExtHost.vfs_close_write_log(wh)
+    }
+
+    st.sources.clear()
+    st.queries.clear()
+    st.counters.clear()
+    st.text_logs.clear()
+    st.write_logs.clear()
+    st.sql_write_logs.clear()
+    st.vb_path_list.clear()
+    st.dialog_sessions.clear()
+    st.loadperf.counter_text.clear()
+    st.loadperf.help_text.clear()
+    st.loadperf.services.clear()
+    st.loadperf.trusted_services.clear()
+    st.tdh_providers.clear()
+    st.tdh_decoding_handles.clear()
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `PdhPerfExtHost.Unavailable`.
+pub fn PdhPerfExtState.destroy(mut st: PdhPerfExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { PdhPerfExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}

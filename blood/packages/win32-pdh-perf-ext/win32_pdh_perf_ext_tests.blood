@@ -1,0 +1,908 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Original unit and integration tests for `win32_pdh_perf_ext` (Wave W5 slot 0x89).
+
+namespace win32_pdh_perf_ext
+
+// Mock host config flags stored inside a guest-allocated page `cfg`.
+priv const MCFG_VFS_MODE: u64 = 0x00u64       // 0=none, 1=csv+manifest, 2=backup_buf
+priv const MCFG_BUF_VA: u64 = 0x08u64         // backing scratch buffer for VFS write/read
+priv const MCFG_BUF_LEN: u64 = 0x10u64        // current byte length in MCFG_BUF_VA
+priv const MCFG_TELEMETRY: u64 = 0x18u64      // 0=unavail, 1=fixed live telemetry
+priv const MCFG_WBEM_MAP: u64 = 0x20u64       // 0=none, 1=RegisteredGuids.GuidType
+priv const MCFG_SQL_OK: u64 = 0x28u64         // 0=fail, 1=succeed
+priv const MCFG_PLA_REG: u64 = 0x30u64        // 0=none, 1=single counter log "MyLog"
+priv const MCFG_REMOVED: u64 = 0x38u64        // count of vfs_remove_file calls
+priv const MCFG_TIMER_STOPPED: u64 = 0x40u64  // count of stop_query_timer calls
+priv const MCFG_PLA_STOPPED: u64 = 0x48u64    // count of stop_pla_collector calls
+priv const MCFG_WRITE_LOG_OPEN: u64 = 0x50u64 // 0=fail, 1=ok
+priv const MCFG_PLA_START_OK: u64 = 0x58u64   // 0=fail, 1=ok
+priv const MCFG_REG_FAIL_STATE: u64 = 0x60u64 // 1=fail Current State=1 write
+priv const MCFG_CUR_STATE: u64 = 0x68u64      // stored Current State dword
+priv const MCFG_TICK_COUNT: u64 = 0x70u64     // append write count
+
+priv const MOCK_MANIFEST_XML: str = """
+<instrumentationManifest>
+  <instrumentation>
+    <events>
+      <provider name="Test-Prov" guid="{11223344-5566-7788-99AA-BBCCDDEEFF00}">
+        <levels>
+          <level name="LvlInfo" value="4" message="$(string.lvl)"/>
+        </levels>
+        <opcodes>
+          <opcode name="OpRun" value="12"/>
+        </opcodes>
+        <keywords>
+          <keyword name="KwNet" mask="0x10"/>
+        </keywords>
+        <templates>
+          <template tid="T1">
+            <data name="Code" inType="win:UInt32"/>
+            <data name="Label" inType="win:UnicodeString"/>
+          </template>
+        </templates>
+        <events>
+          <event value="7" version="1" level="LvlInfo" opcode="OpRun" keywords="KwNet" symbol="EvtRun" template="T1" message="$(string.msg)"/>
+        </events>
+      </provider>
+    </events>
+  </instrumentation>
+  <localization>
+    <resources culture="en-US">
+      <stringTable>
+        <string id="lvl" value="Informational"/>
+        <string id="msg" value="Event ran"/>
+      </stringTable>
+    </resources>
+  </localization>
+</instrumentationManifest>
+"""
+
+priv const MOCK_CSV_LOG: str = "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\WIN64PORT\\Memory\\Available Bytes\"\r\n\"01/02/2025 03:04:05.000\",\"1048576\"\r\n\"01/02/2025 03:04:06.000\",\"2097152\"\r\n"
+
+priv layer MockPdhPerfHost(cfg: u64): PdhPerfExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn output_span_token(_addr: u64, _len: u64) -> u64 { 1u64 }
+    fn output_span_still_valid(addr: u64, len: u64, token: u64) -> bool {
+        token == 1u64 && is_valid_guest_span(addr, len)
+    }
+    fn process_heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn process_heap_is_plain_unborrowed(_ptr: u64) -> bool { false }
+    fn is_valid_guest_code(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm(_fn_va: u64, _args: [u64], _x0: u64, _x1: u64, _x2: u64, _x3: u64) -> Option<u64> { .None }
+    fn co_create_guid() -> Option<(u64, u64)> { .Some((0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00u64)) }
+    fn var_i2_from_str(_units: [u16]) -> Option<i16> { .None }
+
+    fn now_filetime_utc() -> u64 { 133802606450000000u64 }
+    fn now_filetime_local() -> u64 { 133802606450000000u64 }
+    fn monotonic_ns() -> Option<u64> { .Some(1_000_000_000u64) }
+    fn get_tick_count64() -> u64 { 42_000u64 }
+    fn interrupt_time_100ns() -> u64 { 10_000_000u64 }
+    fn num_cpus() -> u32 { 2u32 }
+    fn computer_name() -> str { "WIN64PORT" }
+    fn host_name() -> Option<str> { .Some("WIN64PORT") }
+    fn current_process_stem() -> Option<str> { .Some("game") }
+    fn sample_host_cpu_ticks() -> Option<Vec<CpuCoreTicks>> {
+        if rd_u64(cfg + MCFG_TELEMETRY) == 0u64 { return .None }
+        let v: Vec<CpuCoreTicks> = [
+            CpuCoreTicks { user: 10u32, system: 5u32, idle: 85u32, nice: 0u32 }
+            CpuCoreTicks { user: 20u32, system: 10u32, idle: 70u32, nice: 0u32 }
+        ]
+        .Some(move v)
+    }
+    fn clk_tck_hz() -> i64 { 100i64 }
+    fn sample_process_cpu_ns() -> Option<u64> {
+        if rd_u64(cfg + MCFG_TELEMETRY) == 0u64 { return .None }
+        .Some(500_000_000u64)
+    }
+    fn sample_process_vm() -> Option<ProcessVmMetrics> {
+        if rd_u64(cfg + MCFG_TELEMETRY) == 0u64 { return .None }
+        .Some(ProcessVmMetrics {
+            virtual_size: 16_777_216u64
+            resident_size: 4_194_304u64
+            internal: 2_097_152u64
+            phys_footprint: 3_145_728u64
+        })
+    }
+    fn sample_avail_phys_bytes() -> Option<u64> {
+        if rd_u64(cfg + MCFG_TELEMETRY) == 0u64 { return .None }
+        .Some(8_388_608u64)
+    }
+    fn get_system_default_ui_language() -> u16 { 0x0409u16 }
+    fn expand_env_strings_w(_input: str) -> Option<str> { .None }
+    fn mb_to_wide(cp: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>> {
+        provide { PdhPerfExtHost.Unavailable } {
+            PdhPerfExtHost.mb_to_wide(cp, flags, bytes)
+        }
+    }
+    fn wide_to_mb(cp: u32, flags: u32, units: [u16]) -> Option<Vec<u8>> {
+        provide { PdhPerfExtHost.Unavailable } {
+            PdhPerfExtHost.wide_to_mb(cp, flags, units)
+        }
+    }
+
+    fn vfs_read_file(guest_path: str, _max_bytes: u64) -> Vec<u8> fails { Win32Error } {
+        let mode = rd_u64(cfg + MCFG_VFS_MODE)
+        if mode == 1u64 {
+            if ends_with_ascii_ci(guest_path, ".man") {
+                return std.bytes.of_str(MOCK_MANIFEST_XML)
+            }
+            if ends_with_ascii_ci(guest_path, ".csv") {
+                return std.bytes.of_str(MOCK_CSV_LOG)
+            }
+        } else if mode == 2u64 {
+            let bva = rd_u64(cfg + MCFG_BUF_VA)
+            let blen = rd_u64(cfg + MCFG_BUF_LEN)
+            if bva != 0u64 && blen > 0u64 {
+                return rd_bytes(bva, blen)
+            }
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn vfs_write_file(_guest_path: str, data: [u8], _create_parents: bool) -> u32 {
+        let bva = rd_u64(cfg + MCFG_BUF_VA)
+        if bva == 0u64 || data.len() > 8192u64 { return ERROR_NOT_SUPPORTED }
+        wr_bytes(bva, data)
+        wr_u64(cfg + MCFG_BUF_LEN, data.len())
+        ERROR_SUCCESS
+    }
+    fn vfs_remove_file(_guest_path: str) -> u32 {
+        wr_u64(cfg + MCFG_REMOVED, rd_u64(cfg + MCFG_REMOVED) + 1u64)
+        ERROR_SUCCESS
+    }
+    fn vfs_validate_log_write_path(_guest_path: str, _req: bool) -> i32 {
+        if rd_u64(cfg + MCFG_WRITE_LOG_OPEN) == 0u64 { PDH_ACCESS_DENIED } else { ERROR_SUCCESS_I32 }
+    }
+    fn vfs_open_write_log(_p: str, _disp: u32, _app: bool, _max: u64) -> OpenedWriteLog fails { PdhError } {
+        if rd_u64(cfg + MCFG_WRITE_LOG_OPEN) == 0u64 { fail .Code(PDH_NOT_IMPLEMENTED) }
+        OpenedWriteLog { handle: 77u64, existing_len: 0u64, existing_bytes: [] }
+    }
+    fn vfs_append_write_log(_h: u64, _data: [u8]) -> i32 {
+        wr_u64(cfg + MCFG_TICK_COUNT, rd_u64(cfg + MCFG_TICK_COUNT) + 1u64)
+        ERROR_SUCCESS_I32
+    }
+    fn vfs_sync_write_log(_h: u64) -> i32 { ERROR_SUCCESS_I32 }
+    fn vfs_close_write_log(_h: u64) -> i32 { ERROR_SUCCESS_I32 }
+
+    fn reg_open_hklm(subkey: str, _sam: u32) -> u64 fails { Win32Error } {
+        if rd_u64(cfg + MCFG_PLA_REG) == 0u64 { fail .Code(ERROR_FILE_NOT_FOUND) }
+        if eq_ascii_ci(subkey, SYSMONLOG_QUERIES) { return 10u64 }
+        if eq_ascii_ci(subkey, "${SYSMONLOG_QUERIES}\\MyLog") { return 11u64 }
+        if eq_ascii_ci(subkey, "Software\\Microsoft\\Windows NT\\CurrentVersion") { return 12u64 }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_hklm(_subkey: str, _sam: u32) -> (u64, u32) fails { Win32Error } {
+        fail .Code(ERROR_ACCESS_DENIED)
+    }
+    fn reg_close(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_query_value(hkey: u64, name: str) -> RegValue fails { Win32Error } {
+        if hkey == 10u64 && name == "Configuration" {
+            return RegValue { ty: REG_DWORD, data: [1u8, 0u8, 0u8, 0u8] }
+        }
+        if hkey == 12u64 {
+            if name == "CurrentVersion" { return RegValue { ty: REG_SZ, data: encode_wide_z_bytes("5.2") } }
+            if name == "CurrentBuildNumber" { return RegValue { ty: REG_SZ, data: encode_wide_z_bytes("3790") } }
+        }
+        if hkey == 11u64 {
+            if name == "Log Type" { return RegValue { ty: REG_DWORD, data: [0u8, 0u8, 0u8, 0u8] } }
+            if name == "Log File Type" { return RegValue { ty: REG_DWORD, data: [0u8, 0u8, 0u8, 0u8] } }
+            if name == "Current State" {
+                let b = Vec.zeroed_u8(4u64)
+                set_le_u32(mut b, 0u64, low_u32(rd_u64(cfg + MCFG_CUR_STATE)))
+                return RegValue { ty: REG_DWORD, data: move b }
+            }
+            if name == "Log File Folder" {
+                return RegValue { ty: REG_SZ, data: encode_wide_z_bytes("C:\\Logs") }
+            }
+            if name == "Log File Base Name" {
+                return RegValue { ty: REG_SZ, data: encode_wide_z_bytes("out") }
+            }
+            if name == "Counter List" {
+                let items: [str; 1] = ["\\Memory\\Available Bytes"]
+                return RegValue { ty: REG_MULTI_SZ, data: wunits_to_le_bytes(encode_multisz_wide(items).view_of()) }
+            }
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value(hkey: u64, name: str, _ty: u32, data: [u8]) -> u32 {
+        if hkey == 11u64 && name == "Current State" && data.len() >= 4u64 {
+            let v = le_u32(data, 0u64)
+            if v == 1u32 && rd_u64(cfg + MCFG_REG_FAIL_STATE) != 0u64 {
+                return ERROR_ACCESS_DENIED
+            }
+            wr_u64(cfg + MCFG_CUR_STATE, v.to_u64())
+        }
+        if hkey == 11u64 { ERROR_SUCCESS } else { ERROR_ACCESS_DENIED }
+    }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_SUCCESS }
+    fn reg_delete_key(_hkey: u64, _subkey: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_subkey(hkey: u64, index: u32) -> str fails { Win32Error } {
+        if hkey == 10u64 && index == 0u32 { return "MyLog" }
+        fail .Code(ERROR_NO_MORE_ITEMS)
+    }
+
+    fn scm_open(_m: Option<str>, _a: u32) -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn scm_open_service(_s: u64, _n: str, _a: u32) -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn scm_close(_h: u64) -> bool { true }
+    fn scm_start_service(_h: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn scm_control_service(_h: u64, _c: u32) -> u32 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn scm_query_status(_h: u64) -> u32 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+
+    fn sql_connect(_dsn: str) -> u64 fails { PdhError } {
+        if rd_u64(cfg + MCFG_SQL_OK) == 0u64 { fail .Code(PDH_SQL_CONNECT_FAILED) }
+        55u64
+    }
+    fn sql_disconnect(_conn: u64) {}
+    fn sql_exec(_conn: u64, _sql: str) -> i32 {
+        if rd_u64(cfg + MCFG_SQL_OK) == 0u64 { PDH_SQL_EXEC_DIRECT_FAILED } else { ERROR_SUCCESS_I32 }
+    }
+    fn sql_query(_conn: u64, _sql: str, _col_types: [u8]) -> Vec<Vec<SqlCell>> fails { PdhError } {
+        if rd_u64(cfg + MCFG_SQL_OK) == 0u64 { fail .Code(PDH_SQL_FETCH_FAILED) }
+        let row: Vec<SqlCell> = [.Text("SetAlpha")]
+        let rows: Vec<Vec<SqlCell>> = [move row]
+        move rows
+    }
+
+    fn is_window(_h: u64) -> bool { false }
+    fn is_interactive_ui() -> bool { false }
+    fn window_exists(_h: u64) -> bool { false }
+    fn get_focus() -> u64 { 0u64 }
+    fn set_focus(_h: u64) {}
+    fn destroy_window(_h: u64) {}
+    fn enable_window(_h: u64, _e: bool) {}
+    fn get_dlg_item(_h: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text(_h: u64, _id: i32, _t: str) {}
+    fn get_dlg_item_text(_h: u64, _id: i32, _l: u64) -> Option<str> { .None }
+    fn send_message_w(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn send_message_str_w(_h: u64, _m: u32, _w: u64, _t: str) -> i64 { 0i64 }
+    fn lb_get_text(_h: u64, _i: u64, _m: u64) -> Option<str> { .None }
+    fn end_dialog(_h: u64, _r: i64) {}
+    fn dialog_box_indirect(_t: [u8], _o: u64, _p: u64, _i: i64) -> Option<i64> { .None }
+    fn create_dialog_indirect(_t: [u8], _o: u64, _p: u64, _i: i64) -> u64 { 0u64 }
+    fn peek_message(_h: u64) -> Option<WinMsg> { .None }
+    fn is_dialog_message(_h: u64, _m: WinMsg) -> bool { false }
+    fn dispatch_message(_m: WinMsg) {}
+    fn post_quit_message(_c: i32) {}
+
+    fn is_event_handle(_h: u64) -> bool { false }
+    fn set_event(_h: u64) -> bool { false }
+    fn start_query_timer(_q: u64, _s: u32, _e: u64) -> u64 fails { PdhError } { fail .Code(PDH_NOT_IMPLEMENTED) }
+    fn stop_query_timer(_tid: u64) {
+        wr_u64(cfg + MCFG_TIMER_STOPPED, rd_u64(cfg + MCFG_TIMER_STOPPED) + 1u64)
+    }
+    fn start_pla_collector(_sub: str, _ms: u64, _hl: u64) -> u64 fails { PdhError } {
+        if rd_u64(cfg + MCFG_PLA_START_OK) == 0u64 { fail .Code(PDH_NOT_IMPLEMENTED) }
+        99u64
+    }
+    fn stop_pla_collector(_cid: u64) {
+        wr_u64(cfg + MCFG_PLA_STOPPED, rd_u64(cfg + MCFG_PLA_STOPPED) + 1u64)
+    }
+
+    fn wbem_numeric_map(class_name: str, property_name: str) -> Option<Vec<WbemMapEntry>> {
+        if rd_u64(cfg + MCFG_WBEM_MAP) == 0u64 { return .None }
+        if class_name == "RegisteredGuids" && property_name == "GuidType" {
+            let v: Vec<WbemMapEntry> = [
+                WbemMapEntry { value: 2u32, label: "Data Guid" }
+            ]
+            return .Some(move v)
+        }
+        .None
+    }
+}
+
+priv fn t_wr_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let w = win32_rt_base.utf8_to_utf16le_z(s)
+    wr_bytes(addr, w.view_of())
+}
+
+priv fn t_call(
+    mut st: PdhPerfExtState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(id) = export_id_by_name(dll, name) else {
+        assert false
+        return DispatchResult.default()
+    }
+    let .Some(va) = export_va(id) else {
+        assert false
+        return DispatchResult.default()
+    }
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_call0(
+    mut st: PdhPerfExtState,
+    dll: str,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    t_call(mut st, dll, name, Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64))
+}
+
+priv fn t_stack_write(rsp: u64, slot: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(rsp + WIN64_STACK_ARG_OFFSET + slot * 8u64, val)
+}
+
+test "export table layout band decode and registry preservation" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_8900_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert BAND_END == 0xFFFF_4000_8A00_0000u64
+    assert EXPORT_COUNT == 199u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert DISPATCH_END <= BAND_END
+    assert data_exports().is_empty()
+    assert NEW_BUILTIN_DLL_NAMES.len() == 3u64
+    assert SLICE_DLL_NAMES.len() == 3u64
+
+    let c_lp: u64 = 0u64
+    let c_pdh: u64 = 0u64
+    let c_tdh: u64 = 0u64
+    let xmm_count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        let .Some(sym) = export_name_by_id(id) else { assert false; return }
+        assert ordinal_for_id(id).is_none()
+        assert export_id_by_name(dll, sym) == .Some(id)
+        let .Some(va) = export_va(id) else { assert false; return }
+        assert export_id_from_va(va) == .Some(id)
+        assert is_dispatch_va(va)
+        if dll == "loadperf.dll" { c_lp += 1u64 }
+        else if dll == "pdh.dll" { c_pdh += 1u64 }
+        else if dll == "tdh.dll" { c_tdh += 1u64 }
+        else { assert false }
+        if export_returns_xmm0(id) {
+            xmm_count += 1u64
+            assert id == ID_PDH_VB_GET_DOUBLE_COUNTER_VALUE
+            assert sym == "PdhVbGetDoubleCounterValue"
+        }
+    }
+    assert c_lp == 14u64
+    assert c_pdh == 151u64
+    assert c_tdh == 34u64
+    assert xmm_count == 1u64
+    assert export_name_by_id(199u32).is_none()
+    assert export_id_from_va(DISPATCH_BASE + 1u64).is_none()
+    assert export_id_from_va(EXPORT_DISPATCH_END).is_none()
+    assert is_dispatch_va(INTERNAL_CB_BASE)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    // Atomic RegisterError validation.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+    assert bad_reg.builtin_count() == 0u64
+
+    // Preservation of concrete FnPtr/DataPtr and upgrade of WineStub/Forward.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("pdh.dll", .Name("PdhCloseQuery"), .FnPtr(0x1111_0000u64))
+    reg.register_export("tdh.dll", .Name("TdhLoadManifest"), .DataPtr(0x2222_0000u64))
+    reg.register_export("pdh.dll", .Name("PdhOpenQueryW"), .WineStub { module: "pdh.dll", key: .Name("PdhOpenQueryW"), syscall: false })
+    reg.register_forward("pdh.dll", .Name("PdhGetDllVersion"), "other.dll", .Name("Missing"))
+    reg.register_forward("loadperf.dll", .Name("InstallPerfDllA"), "loadperf.dll", .Name("InstallPerfDllW"))
+    reg.register_forward("loadperf.dll", .Name("InstallPerfDllW"), "loadperf.dll", .Name("InstallPerfDllA"))
+    reg.register_export("pdh.dll", .Ordinal(1u16), .WineStub { module: "pdh.dll", key: .Ordinal(1u16), syscall: false })
+
+    let wrote = register_exports(mut reg)
+    assert wrote == 197u64
+    let .Ok(r_fn) = (try reg.resolve_detailed("pdh.dll", .Name("PdhCloseQuery"))) else { assert false; return }
+    assert r_fn.target is .FnPtr(0x1111_0000u64)
+    let .Ok(r_dp) = (try reg.resolve_detailed("tdh.dll", .Name("TdhLoadManifest"))) else { assert false; return }
+    assert r_dp.target is .DataPtr(0x2222_0000u64)
+    let .Ok(r_up1) = (try reg.resolve_detailed("pdh.dll", .Name("PdhOpenQueryW"))) else { assert false; return }
+    assert r_up1.target is .FnPtr(_)
+    let .Ok(r_up2) = (try reg.resolve_detailed("pdh.dll", .Name("PdhGetDllVersion"))) else { assert false; return }
+    assert r_up2.target is .FnPtr(_)
+    let .Ok(r_up3) = (try reg.resolve_detailed("loadperf.dll", .Name("InstallPerfDllA"))) else { assert false; return }
+    assert r_up3.target is .FnPtr(_)
+    let .Ok(r_ord) = (try reg.resolve_detailed("pdh.dll", .Ordinal(1u16))) else { assert false; return }
+    assert r_ord.target is .WineStub { .. }
+}
+
+test "loadperf lifecycle and backup restore roundtrip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 16384u64, true)
+        assert mem != 0u64
+        let cfg = mem
+        let vfs_buf = mem + 0x100u64
+        wr_u64(cfg + MCFG_BUF_VA, vfs_buf)
+        let s_svc = mem + 0x2200u64
+        let s_remote = mem + 0x2300u64
+        let s_ini = mem + 0x2400u64
+        let s_bak = mem + 0x2500u64
+        t_wr_wstr(s_svc, "MySvc")
+        t_wr_wstr(s_remote, "\\\\REMOTESRV")
+        t_wr_wstr(s_ini, "C:\\app\\mysvc.ini")
+        t_wr_wstr(s_bak, "C:\\app\\perf.bak")
+
+        // Fail-closed restore under Unavailable.
+        let r_unavail = dispatch_va(mut st, export_va(7u32) ?? 0u64, Win64Args.from_host_call(s_bak, 0u64, 0u64, 0u64, 0u64))
+        assert r_unavail is .Some(res) && res.rax == ERROR_FILE_NOT_FOUND.to_u64()
+
+        provide { MockPdhPerfHost(cfg) } {
+            assert t_call0(mut st, "loadperf.dll", "InstallPerfDllW", s_remote, s_ini, 0u64, 0u64).rax == RPC_S_SERVER_UNAVAILABLE.to_u64()
+            assert t_call0(mut st, "loadperf.dll", "InstallPerfDllW", 0u64, s_ini, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "loadperf.dll", "SetServiceAsTrustedW", 0u64, s_svc, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "loadperf.dll", "SetServiceAsTrustedW", s_svc, 0u64, 0u64, 0u64).rax == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call0(mut st, "loadperf.dll", "BackupPerfRegistryToFileW", s_bak, 0u64, 0u64, 0u64).rax == 0u64
+            assert rd_u64(cfg + MCFG_BUF_LEN) > 0u64
+            wr_u64(cfg + MCFG_VFS_MODE, 2u64)
+            assert t_call0(mut st, "loadperf.dll", "RestorePerfRegistryFromFileW", s_bak, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "loadperf.dll", "UnloadPerfCounterTextStringsW", s_svc, 1u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "loadperf.dll", "UpdatePerfNameFilesW", s_ini, s_bak, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "loadperf.dll", "LoadMofFromInstalledServiceW", s_svc, 0u64, 0u64, 0u64).rax == 0u64
+        }
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
+
+test "pdh query telemetry unaligned outputs and xmm0 vb double" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 8192u64, true)
+        let cfg = mem
+        wr_u64(cfg + MCFG_TELEMETRY, 1u64)
+        // Use odd +1 offsets to verify unaligned guest access.
+        let p_q = mem + 0x101u64
+        let p_c = mem + 0x111u64
+        let p_path = mem + 0x121u64
+        let p_val = mem + 0x201u64
+        let p_type = mem + 0x241u64
+        let p_res = mem + 0x251u64
+        let p_ver = mem + 0x261u64
+        t_wr_wstr(p_path, "\\Memory\\Available MBytes")
+
+        provide { MockPdhPerfHost(cfg) } {
+            assert t_call0(mut st, "pdh.dll", "PdhGetDllVersion", p_ver, 0u64, 0u64, 0u64).rax == 0u64
+            assert rd_u32(p_ver) != 0u32
+            assert t_call0(mut st, "pdh.dll", "PdhVbIsGoodStatus", 0u64, 0u64, 0u64, 0u64).rax == 1u64
+            assert t_call0(mut st, "pdh.dll", "PdhVbIsGoodStatus", PDH_INVALID_HANDLE.cast_unsigned().to_u64(), 0u64, 0u64, 0u64).rax == 0u64
+
+            assert t_call0(mut st, "pdh.dll", "PdhOpenQueryW", 0u64, 0u64, p_q, 0u64).rax == 0u64
+            let hq = rd_u64(p_q)
+            assert hq != 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhIsRealTimeQuery", hq, 0u64, 0u64, 0u64).rax == 1u64
+            assert t_call0(mut st, "pdh.dll", "PdhAddCounterW", hq, p_path, 0u64, p_c).rax == 0u64
+            let hc = rd_u64(p_c)
+            assert t_call0(mut st, "pdh.dll", "PdhCollectQueryData", hq, 0u64, 0u64, 0u64).rax == 0u64
+
+            assert t_call0(mut st, "pdh.dll", "PdhGetFormattedCounterValue", hc, PDH_FMT_DOUBLE.to_u64(), p_type, p_val).rax == 0u64
+            let dv = std.f64.from_bits(rd_u64(p_val + 8u64))
+            assert dv == 8.0f64
+
+            // XMM0 return via PdhVbGetDoubleCounterValue + dispatch_context_with_host.
+            let r_vb = t_call0(mut st, "pdh.dll", "PdhVbGetDoubleCounterValue", hc, p_res, 0u64, 0u64)
+            assert r_vb.returns_xmm0
+            assert r_vb.rax == 0u64
+            assert std.f64.from_bits(r_vb.xmm0) == 8.0f64
+            assert rd_i32(p_res) == 0i32
+
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RCX] = hc
+            ctx.gpr[win32_abi_core.RDX] = p_res
+            let .Some(vb_va) = export_va(ID_PDH_VB_GET_DOUBLE_COUNTER_VALUE) else { assert false; return }
+            assert dispatch_context_with_host(mut st, vb_va, mut ctx)
+            assert std.f64.from_bits(ctx.xmm(0u64).low) == 8.0f64
+
+            // Scale factor x10.
+            assert t_call0(mut st, "pdh.dll", "PdhSetCounterScaleFactor", hc, 1u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhGetFormattedCounterValue", hc, PDH_FMT_DOUBLE.to_u64(), 0u64, p_val).rax == 0u64
+            assert std.f64.from_bits(rd_u64(p_val + 8u64)) == 80.0f64
+
+            assert t_call0(mut st, "pdh.dll", "PdhRemoveCounter", hc, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhCloseQuery", hq, 0u64, 0u64, 0u64).rax == 0u64
+        }
+        st.destroy()
+    }
+}
+
+test "pdh csv log paths retail sql dialogs and pla rollback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 16384u64, true)
+        let cfg = mem
+        wr_u64(cfg + MCFG_VFS_MODE, 1u64)
+        wr_u64(cfg + MCFG_TELEMETRY, 1u64)
+        let p_csv = mem + 0x100u64
+        let p_src = mem + 0x180u64
+        let p_q = mem + 0x190u64
+        let p_c = mem + 0x1A0u64
+        let p_ctr = mem + 0x1B0u64
+        let p_val = mem + 0x280u64
+        let p_cnt = mem + 0x2A0u64
+        let p_sz = mem + 0x2B0u64
+        let p_ti = mem + 0x2C0u64
+        let p_ms = mem + 0x2F0u64
+        let p_out = mem + 0x400u64
+        let p_name = mem + 0x800u64
+        t_wr_wstr(p_csv, "C:\\Logs\\sample.csv")
+        t_wr_wstr(p_ctr, "\\\\WIN64PORT\\Memory\\Available Bytes")
+        t_wr_wstr(p_name, "MyLog")
+
+        // Fail-closed paths under Unavailable.
+        let r_dlg = dispatch_va(mut st, export_va(131u32) ?? 0u64, Win64Args.from_host_call(0u64, 0u64, p_out, p_sz, 0u64))
+        assert r_dlg is .Some(d) && d.rax == PDH_DIALOG_CANCELLED.cast_unsigned().to_u64()
+        let p_dsn = mem + 0x840u64
+        t_wr_wstr(p_dsn, "SQL:MyDsn!SetA")
+        let r_sql = dispatch_va(mut st, export_va(159u32) ?? 0u64, Win64Args.from_host_call(p_dsn, 0u64, 0u64, 0u64, 0u64))
+        assert r_sql is .Some(s) && s.rax == PDH_SQL_CONNECT_FAILED.cast_unsigned().to_u64()
+
+        // PlaTimeInfoToMilliSeconds: 5 seconds = 5000 ms.
+        wr_u16(p_ti, PLA_TT_DTYPE_UNITS)
+        wr_u16(p_ti + 2u64, PLA_TT_TTYPE_START)
+        wr_u32(p_ti + 8u64, 5u32)
+        wr_u32(p_ti + 12u64, 1u32)
+        let r_ms = dispatch_va(mut st, export_va(164u32) ?? 0u64, Win64Args.from_host_call(p_ti, p_ms, 0u64, 0u64, 0u64))
+        assert r_ms is .Some(m) && m.rax == 0u64
+        assert rd_u64(p_ms) == 5000u64
+
+        provide { MockPdhPerfHost(cfg) } {
+            // Bind CSV source (double-NUL multi-sz).
+            assert t_call0(mut st, "pdh.dll", "PdhBindInputDataSourceW", p_src, p_csv, 0u64, 0u64).rax == 0u64
+            let hs = rd_u64(p_src)
+            assert t_call0(mut st, "pdh.dll", "PdhOpenQueryH", hs, 0u64, p_q, 0u64).rax == 0u64
+            let hq = rd_u64(p_q)
+            assert t_call0(mut st, "pdh.dll", "PdhIsRealTimeQuery", hq, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhAddCounterW", hq, p_ctr, 0u64, p_c).rax == 0u64
+            let hc = rd_u64(p_c)
+            assert t_call0(mut st, "pdh.dll", "PdhCollectQueryData", hq, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhGetFormattedCounterValue", hc, PDH_FMT_DOUBLE.to_u64(), 0u64, p_val).rax == 0u64
+            assert std.f64.from_bits(rd_u64(p_val + 8u64)) == 1048576.0f64
+            assert t_call0(mut st, "pdh.dll", "PdhCollectQueryData", hq, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhGetFormattedCounterValue", hc, PDH_FMT_DOUBLE.to_u64(), 0u64, p_val).rax == 0u64
+            assert std.f64.from_bits(rd_u64(p_val + 8u64)) == 2097152.0f64
+            wr_u32(p_sz, 24u32)
+            assert t_call0(mut st, "pdh.dll", "PdhGetDataSourceTimeRangeH", hs, p_cnt, p_out, p_sz).rax == 0u64
+            assert rd_u32(p_cnt) == 1u32
+            assert rd_u32(p_out + 16u64) == 2u32
+            let p_ltype = mem + 0x2E0u64
+            assert t_call0(mut st, "pdh.dll", "PdhGetLogFileTypeW", p_csv, p_ltype, 0u64, 0u64).rax == 0u64
+            assert rd_u32(p_ltype) == PDH_LOG_TYPE_CSV
+            let p_lsz = mem + 0x2E8u64
+            assert t_call0(mut st, "pdh.dll", "PdhGetLogFileSize", hs, p_lsz, 0u64, 0u64).rax == 0u64
+            assert rd_i64(p_lsz) > 0i64
+            let p_vsz = mem + 0x2F8u64
+            assert t_call0(mut st, "pdh.dll", "PdhVbGetLogFileSize", hs, p_vsz, 0u64, 0u64).rax == 0u64
+            assert rd_i32(p_vsz).to_i64() == rd_i64(p_lsz)
+            wr_u32(p_sz, 0u32)
+            assert t_call0(mut st, "pdh.dll", "PdhListLogFileHeaderW", p_csv, 0u64, p_sz, 0u64).rax == PDH_MORE_DATA.cast_unsigned().to_u64()
+            assert t_call0(mut st, "pdh.dll", "PdhListLogFileHeaderW", p_csv, p_out, p_sz, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhCloseQuery", hq, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhCloseLog", hs, 0u64, 0u64, 0u64).rax == 0u64
+
+            // Translate + Validate + Enum.
+            let p_raw = mem + 0x900u64
+            t_wr_wstr(p_raw, "\\processor(_Total#0)\\% processor time")
+            wr_u32(p_sz, 0u32)
+            assert t_call0(mut st, "pdh.dll", "PdhTranslate009CounterW", p_raw, 0u64, p_sz, 0u64).rax == PDH_MORE_DATA.cast_unsigned().to_u64()
+            assert t_call0(mut st, "pdh.dll", "PdhTranslate009CounterW", p_raw, p_out, p_sz, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhValidatePathW", p_out, 0u64, 0u64, 0u64).rax == 0u64
+
+            // Mock SQL enum.
+            wr_u64(cfg + MCFG_SQL_OK, 1u64)
+            wr_u32(p_sz, 64u32)
+            assert t_call0(mut st, "pdh.dll", "PdhEnumLogSetNamesW", p_dsn, p_out, p_sz, 0u64).rax == 0u64
+
+            // PLA start rollback when Current State write fails, then start+tick+stop.
+            wr_u64(cfg + MCFG_PLA_REG, 1u64)
+            wr_u64(cfg + MCFG_WRITE_LOG_OPEN, 1u64)
+            wr_u64(cfg + MCFG_PLA_START_OK, 1u64)
+            wr_u64(cfg + MCFG_REG_FAIL_STATE, 1u64)
+            let r_fail = t_call0(mut st, "pdh.dll", "PdhPlaStartW", p_name, 0u64, 0u64, 0u64)
+            assert r_fail.rax == PDH_ACCESS_DENIED.cast_unsigned().to_u64()
+            assert rd_u64(cfg + MCFG_REMOVED) == 1u64
+            assert rd_u64(cfg + MCFG_PLA_STOPPED) == 1u64
+            assert !pla_is_running(st, "MyLog")
+
+            wr_u64(cfg + MCFG_REG_FAIL_STATE, 0u64)
+            assert t_call0(mut st, "pdh.dll", "PdhPlaStartW", p_name, 0u64, 0u64, 0u64).rax == 0u64
+            assert pla_is_running(st, "MyLog")
+            assert rd_u64(cfg + MCFG_CUR_STATE) == 1u64
+            assert t_call0(mut st, "pdh.dll", "PdhPlaStartW", p_name, 0u64, 0u64, 0u64).rax == PDH_PLA_ERROR_SCHEDULE_OVERLAP.cast_unsigned().to_u64()
+            assert tick_pla_collector_with_host(mut st, "MyLog", 99u64)
+            assert t_call0(mut st, "pdh.dll", "PdhPlaStopW", p_name, 0u64, 0u64, 0u64).rax == 0u64
+            assert !pla_is_running(st, "MyLog")
+            assert rd_u64(cfg + MCFG_CUR_STATE) == 0u64
+            st.destroy_with_host()
+            assert st.is_destroyed()
+            st.destroy_with_host()
+        }
+    }
+}
+
+test "tdh manifest decoding handles format property and wbem helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 16384u64, true)
+        let cfg = mem
+        wr_u64(cfg + MCFG_VFS_MODE, 1u64)
+        wr_u64(cfg + MCFG_WBEM_MAP, 1u64)
+        let p_h = mem + 0x100u64
+        let p_ctx = mem + 0x110u64
+        let p_man = mem + 0x140u64
+        let p_sz = mem + 0x1C0u64
+        let p_buf = mem + 0x200u64
+        let p_ev = mem + 0xA00u64
+        let p_ud = mem + 0xB00u64
+        let p_pd = mem + 0xB40u64
+        let p_pn = mem + 0xB60u64
+        let p_cons = mem + 0xB80u64
+        let rsp = mem + 0xC00u64
+        t_wr_wstr(p_man, "C:\\test.man")
+        t_wr_wstr(p_pn, "Code")
+
+        provide { MockPdhPerfHost(cfg) } {
+            // Decoding handle lifecycle.
+            assert t_call0(mut st, "tdh.dll", "TdhOpenDecodingHandle", p_h, 0u64, 0u64, 0u64).rax == 0u64
+            let dh = rd_u64(p_h)
+            wr_u64(p_ctx, 0xCAFEu64)
+            wr_u32(p_ctx + 8u64, 2u32)
+            wr_u32(p_ctx + 12u64, 8u32)
+            assert t_call0(mut st, "tdh.dll", "TdhSetDecodingParameter", dh, p_ctx, 0u64, 0u64).rax == 0u64
+            wr_u64(p_ctx, 0u64)
+            assert t_call0(mut st, "tdh.dll", "TdhGetDecodingParameter", dh, p_ctx, 0u64, 0u64).rax == 0u64
+            assert rd_u64(p_ctx) == 0xCAFEu64
+            assert t_call0(mut st, "tdh.dll", "TdhCloseDecodingHandle", dh, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "tdh.dll", "TdhCloseDecodingHandle", dh, 0u64, 0u64, 0u64).rax == ERROR_INVALID_HANDLE.to_u64()
+
+            // Load manifest and query schema + property.
+            assert t_call0(mut st, "tdh.dll", "TdhLoadManifest", p_man, 0u64, 0u64, 0u64).rax == 0u64
+            wr_u32(p_sz, 0u32)
+            assert t_call0(mut st, "tdh.dll", "TdhEnumerateProviders", 0u64, p_sz, 0u64, 0u64).rax == ERROR_INSUFFICIENT_BUFFER.to_u64()
+            assert t_call0(mut st, "tdh.dll", "TdhEnumerateProviders", p_buf, p_sz, 0u64, 0u64).rax == 0u64
+            assert rd_u32(p_buf) == 1u32
+
+            let .Some(pguid) = parse_guid_hyphenated("{11223344-5566-7788-99AA-BBCCDDEEFF00}") else { assert false; return }
+            wr_guid(p_ev + 24u64, pguid)
+            wr_u16(p_ev + 40u64, 7u16)
+            wr_u8(p_ev + 42u64, 1u8)
+            wr_u32(p_ud, 0x1234u32)
+            wr_u16(p_ev + 86u64, 4u16)
+            wr_u64(p_ev + 96u64, p_ud)
+            wr_u64(p_pd, p_pn)
+
+            wr_u32(p_sz, 1024u32)
+            t_stack_write(rsp, 0u64, p_sz)
+            assert t_call(mut st, "tdh.dll", "TdhGetEventInformation", Win64Args.from_host_call(p_ev, 0u64, 0u64, p_buf, rsp)).rax == 0u64
+            assert rd_u32(p_buf + 100u64) == 2u32
+
+            let p_ps = mem + 0xB90u64
+            t_stack_write(rsp, 0u64, p_pd)
+            t_stack_write(rsp, 1u64, p_ps)
+            assert t_call(mut st, "tdh.dll", "TdhGetPropertySize", Win64Args.from_host_call(p_ev, 0u64, 0u64, 1u64, rsp)).rax == 0u64
+            assert rd_u32(p_ps) == 4u32
+
+            // TdhFormatProperty (HEXINT32) + WPP rejection.
+            let p_fmt = mem + 0xD00u64
+            wr_u32(p_sz, 128u32)
+            t_stack_write(rsp, 0u64, TDH_OUTTYPE_NULL.to_u64())
+            t_stack_write(rsp, 1u64, 4u64)
+            t_stack_write(rsp, 2u64, 4u64)
+            t_stack_write(rsp, 3u64, p_ud)
+            t_stack_write(rsp, 4u64, p_sz)
+            t_stack_write(rsp, 5u64, p_fmt)
+            t_stack_write(rsp, 6u64, p_cons)
+            assert t_call(mut st, "tdh.dll", "TdhFormatProperty", Win64Args.from_host_call(p_buf, 0u64, 8u64, TDH_INTYPE_HEXINT32.to_u64(), rsp)).rax == 0u64
+            assert rd_u16(p_cons) == 4u16
+            let w_out = read_checked_wide_z(p_fmt, 64u64) ?? []
+            assert wunits_to_str_lossy(w_out.view_of()) == "0x1234"
+
+            wr_u32(p_buf + 0x30u64, DECODING_SOURCE_WPP)
+            assert t_call(mut st, "tdh.dll", "TdhFormatProperty", Win64Args.from_host_call(p_buf, 0u64, 8u64, TDH_INTYPE_HEXINT32.to_u64(), rsp)).rax == ERROR_NOT_SUPPORTED.to_u64()
+            wr_u32(p_buf + 0x30u64, DECODING_SOURCE_XMLFILE)
+
+            // TdhpGetBestTraceEventInfoWBEM (unaligned).
+            let p_mof = mem + 0xE01u64
+            let p_tbl = mem + 0xE83u64
+            let p_ei = mem + 0xEC5u64
+            wr_u8(p_ei + 0x25u64, 12u8)
+            wr_u64(p_tbl, p_ei)
+            wr_u64(p_mof + 0x18u64 + 24u64, p_tbl)
+            wr_u32(p_mof + 0x18u64 + 24u64 + 8u64, 1u32)
+            assert t_call0(mut st, "tdh.dll", "TdhpGetBestTraceEventInfoWBEM", p_mof, 12u64, 1u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "tdh.dll", "TdhpGetBestTraceEventInfoWBEM", p_mof, 99u64, 1u64, 0u64).rax == (-1i32).cast_unsigned().to_u64()
+
+            // TdhpGetEventMapInfoWBEM + mapped TdhFormatProperty.
+            let p_mn = mem + 0x1000u64
+            let p_map_out = mem + 0x1080u64
+            let mname = "RegisteredGuids.GuidType"
+            t_wr_wstr(p_mn, mname)
+            assert t_call0(mut st, "tdh.dll", "TdhpGetEventMapInfoWBEM", p_mn, mname.len(), p_map_out, p_sz).rax == 0u64
+            let map_va = rd_u64(p_map_out)
+            assert map_va != 0u64
+            wr_u8(p_ud, 2u8)
+            wr_u32(p_sz, 128u32)
+            t_stack_write(rsp, 1u64, 1u64)
+            t_stack_write(rsp, 2u64, 1u64)
+            assert t_call(mut st, "tdh.dll", "TdhFormatProperty", Win64Args.from_host_call(p_buf, map_va, 8u64, TDH_INTYPE_UINT8.to_u64(), rsp)).rax == 0u64
+            let w_lbl = read_checked_wide_z(p_fmt, 64u64) ?? []
+            assert wunits_to_str_lossy(w_lbl.view_of()) == "Data Guid"
+
+            // TdhpFindMatchClassFromWBEM clears count & returns ERROR_NOACCESS on null event, 0x1070 on null service.
+            let p_fc = mem + 0x1100u64
+            let p_fl = mem + 0x1108u64
+            let p_fs = mem + 0x1110u64
+            wr_u32(p_fc, 9u32)
+            t_stack_write(rsp, 0u64, p_fc)
+            t_stack_write(rsp, 1u64, p_fl)
+            t_stack_write(rsp, 2u64, p_fs)
+            assert t_call(mut st, "tdh.dll", "TdhpFindMatchClassFromWBEM", Win64Args.from_host_call(0u64, 8u64, 0u64, 0u64, rsp)).rax == ERROR_NOACCESS.to_u64()
+            assert rd_u32(p_fc) == 0u32
+            assert t_call(mut st, "tdh.dll", "TdhpFindMatchClassFromWBEM", Win64Args.from_host_call(0u64, 8u64, p_ev + 24u64, 0u64, rsp)).rax == ERROR_WMI_DP_NOT_FOUND.to_u64()
+
+            // Payload filter & unsupported WPP/remote-WBEM exports.
+            wr_u64(p_fl, 0xDEADu64)
+            t_stack_write(rsp, 1u64, p_fl)
+            assert t_call(mut st, "tdh.dll", "TdhCreatePayloadFilter", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)).rax == ERROR_NOT_SUPPORTED.to_u64()
+            assert rd_u64(p_fl) == 0u64
+            wr_u64(p_fl, 0xBEEFu64)
+            assert t_call0(mut st, "tdh.dll", "TdhDeletePayloadFilter", p_fl, 0u64, 0u64, 0u64).rax == 0u64
+            assert rd_u64(p_fl) == 0u64
+            assert t_call0(mut st, "tdh.dll", "TdhCleanupPayloadEventFilterDescriptor", 0u64, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "tdh.dll", "TdhGetWppMessage", 0u64, 0u64, 0u64, 0u64).rax == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call0(mut st, "tdh.dll", "TdhEnumerateRemoteWBEMProviders", 0u64, 0u64, 0u64, 0u64).rax == ERROR_NOT_SUPPORTED.to_u64()
+
+            assert t_call0(mut st, "tdh.dll", "TdhUnloadManifest", p_man, 0u64, 0u64, 0u64).rax == 0u64
+            wr_u32(p_sz, 128u32)
+            assert t_call0(mut st, "tdh.dll", "TdhEnumerateProviders", p_buf, p_sz, 0u64, 0u64).rax == 0u64
+            assert rd_u32(p_buf) == 0u32
+            st.destroy_with_host()
+        }
+    }
+}
+
+test "pdh paths enumeration raw math and fail closed timers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 16384u64, true)
+        let cfg = mem
+        wr_u64(cfg + MCFG_TELEMETRY, 1u64)
+        let rsp = mem + 0x2000u64
+        let p_q = mem + 0x100u64
+        let p_c = mem + 0x110u64
+        let p_path = mem + 0x120u64
+        let p_ap = mem + 0x200u64
+        let p_elems = mem + 0x300u64
+        let p_sz = mem + 0x500u64
+        let p_out = mem + 0x601u64
+        let p_idx = mem + 0x900u64
+        let p_raw = mem + 0xA00u64
+        let p_val = mem + 0xA40u64
+        let p_stat = mem + 0xA80u64
+        let p_cnt = mem + 0xB00u64
+        let p_ver = mem + 0xB20u64
+        let p_sp1 = mem + 0xB40u64
+        let p_inst = mem + 0xB60u64
+        let p_par = mem + 0xBA0u64
+        let p_icch = mem + 0xBE0u64
+        let p_pcch = mem + 0xBE8u64
+        let p_iidx = mem + 0xBF0u64
+        let p_in = mem + 0xC00u64
+
+        t_wr_wstr(p_path, "\\\\WIN64PORT\\Processor(_Total#0)\\% Processor Time")
+        let ab = encode_ansi_z("\\Memory\\Available Bytes")
+        wr_bytes(p_ap, ab.view_of())
+        t_wr_wstr(p_in, "parent/child#2")
+
+        // Fail-closed PdhCollectQueryDataEx under Unavailable (after opening a live query).
+        assert dispatch_va(mut st, export_va(156u32) ?? 0u64, Win64Args.from_host_call(p_q, 0u64, 0u64, 0u64, 0u64)) is .Some(rq) && rq.rax == 0u64
+        let hq_u = rd_u64(p_q)
+        let r_ex0 = dispatch_va(mut st, export_va(30u32) ?? 0u64, Win64Args.from_host_call(hq_u, 1u64, 0x1234u64, 0u64, 0u64))
+        assert r_ex0 is .Some(re0) && re0.rax == PDH_NO_DATA.cast_unsigned().to_u64()
+        assert dispatch_va(mut st, export_va(147u32) ?? 0u64, Win64Args.from_host_call(hq_u, p_ap, p_c, 0u64, 0u64)) is .Some(ra) && ra.rax == 0u64
+        let r_ex = dispatch_va(mut st, export_va(30u32) ?? 0u64, Win64Args.from_host_call(hq_u, 1u64, 0x1234u64, 0u64, 0u64))
+        assert r_ex is .Some(re) && re.rax == PDH_INVALID_HANDLE.cast_unsigned().to_u64()
+        assert dispatch_va(mut st, export_va(28u32) ?? 0u64, Win64Args.from_host_call(hq_u, 0u64, 0u64, 0u64, 0u64)) is .Some(rc) && rc.rax == 0u64
+
+        provide { MockPdhPerfHost(cfg) } {
+            // Parse & round-trip MakeCounterPathW (into unaligned +1 buffer).
+            wr_u32(p_sz, 0u32)
+            assert t_call0(mut st, "pdh.dll", "PdhParseCounterPathW", p_path, 0u64, p_sz, 0u64).rax == PDH_MORE_DATA.cast_unsigned().to_u64()
+            assert t_call0(mut st, "pdh.dll", "PdhParseCounterPathW", p_path, p_elems, p_sz, 0u64).rax == 0u64
+            wr_u32(p_sz, 0u32)
+            assert t_call0(mut st, "pdh.dll", "PdhMakeCounterPathW", p_elems, 0u64, p_sz, 0u64).rax == PDH_MORE_DATA.cast_unsigned().to_u64()
+            assert t_call0(mut st, "pdh.dll", "PdhMakeCounterPathW", p_elems, p_out, p_sz, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhValidatePathW", p_out, 0u64, 0u64, 0u64).rax == 0u64
+
+            // ParseInstanceNameW: parent/child#2.
+            wr_u32(p_icch, 32u32)
+            wr_u32(p_pcch, 32u32)
+            t_stack_write(rsp, 0u64, p_pcch)
+            t_stack_write(rsp, 1u64, p_iidx)
+            assert t_call(mut st, "pdh.dll", "PdhParseInstanceNameW", Win64Args.from_host_call(p_in, p_inst, p_icch, p_par, rsp)).rax == 0u64
+            assert rd_u32(p_iidx) == 2u32
+
+            // Lookup index <-> name for "System Up Time" (674) and "% Processor Time" (6).
+            let p_memw = mem + 0xC40u64
+            t_wr_wstr(p_memw, "System Up Time")
+            assert t_call0(mut st, "pdh.dll", "PdhLookupPerfIndexByNameW", 0u64, p_memw, p_idx, 0u64).rax == 0u64
+            assert rd_u32(p_idx) == 674u32
+            wr_u32(p_sz, 64u32)
+            assert t_call0(mut st, "pdh.dll", "PdhLookupPerfNameByIndexW", 0u64, 674u64, p_out, p_sz).rax == 0u64
+            let nm_w = read_checked_wide_z(p_out, 64u64) ?? []
+            assert wunits_to_str_lossy(nm_w.view_of()) == "System Up Time"
+
+            // Enum machines, objects, default object, expand counter path.
+            wr_u32(p_sz, 128u32)
+            assert t_call0(mut st, "pdh.dll", "PdhEnumMachinesW", 0u64, p_out, p_sz, 0u64).rax == 0u64
+            wr_u32(p_sz, 256u32)
+            t_stack_write(rsp, 0u64, 400u64)
+            t_stack_write(rsp, 1u64, 0u64)
+            assert t_call(mut st, "pdh.dll", "PdhEnumObjectsW", Win64Args.from_host_call(0u64, 0u64, p_out, p_sz, rsp)).rax == 0u64
+            wr_u32(p_sz, 64u32)
+            assert t_call0(mut st, "pdh.dll", "PdhGetDefaultPerfObjectW", 0u64, 0u64, p_out, p_sz).rax == 0u64
+            let p_wild = mem + 0xC80u64
+            t_wr_wstr(p_wild, "\\Processor(*)\\% Processor Time")
+            wr_u32(p_sz, 256u32)
+            assert t_call0(mut st, "pdh.dll", "PdhExpandCounterPathW", p_wild, p_out, p_sz, 0u64).rax == 0u64
+
+            // VB open/add + raw counter + calculate + stats + counter info + counter array.
+            assert t_call0(mut st, "pdh.dll", "PdhVbOpenQuery", p_q, 0u64, 0u64, 0u64).rax == 0u64
+            let hq = rd_u64(p_q)
+            assert t_call0(mut st, "pdh.dll", "PdhVbAddCounter", hq, p_ap, p_c, 0u64).rax == 0u64
+            let hc = rd_u64(p_c)
+            let p_stamp = mem + 0xD00u64
+            assert t_call0(mut st, "pdh.dll", "PdhCollectQueryDataWithTime", hq, p_stamp, 0u64, 0u64).rax == 0u64
+            assert rd_i64(p_stamp) != 0i64
+            assert t_call0(mut st, "pdh.dll", "PdhGetRawCounterValue", hc, 0u64, p_raw, 0u64).rax == 0u64
+            t_stack_write(rsp, 0u64, p_val)
+            assert t_call(mut st, "pdh.dll", "PdhCalculateCounterFromRawValue", Win64Args.from_host_call(hc, PDH_FMT_LARGE.to_u64(), p_raw, 0u64, rsp)).rax == 0u64
+            assert rd_i64(p_val + 8u64) == 8_388_608i64
+            // PdhFormatFromRawValue with PERF_COUNTER_RAWCOUNT (0x00010000).
+            t_stack_write(rsp, 0u64, 0u64)
+            t_stack_write(rsp, 1u64, p_val)
+            assert t_call(mut st, "pdh.dll", "PdhFormatFromRawValue", Win64Args.from_host_call(0x0001_0000u64, PDH_FMT_LONG.to_u64(), 0u64, p_raw, rsp)).rax == 0u64
+            assert rd_i32(p_val + 8u64) == 8_388_608i32
+            // PdhComputeCounterStatistics (1 sample).
+            t_stack_write(rsp, 0u64, p_raw)
+            t_stack_write(rsp, 1u64, p_stat)
+            assert t_call(mut st, "pdh.dll", "PdhComputeCounterStatistics", Win64Args.from_host_call(hc, PDH_FMT_DOUBLE.to_u64(), 0u64, 1u64, rsp)).rax == 0u64
+            assert rd_u32(p_stat + 4u64) == 1u32
+            // PdhGetCounterInfoW + PdhGetFormattedCounterArrayW + PdhGetRawCounterArrayA.
+            wr_u32(p_sz, 512u32)
+            assert t_call0(mut st, "pdh.dll", "PdhGetCounterInfoW", hc, 1u64, p_sz, p_out).rax == 0u64
+            wr_u32(p_sz, 512u32)
+            t_stack_write(rsp, 0u64, p_out)
+            assert t_call(mut st, "pdh.dll", "PdhGetFormattedCounterArrayW", Win64Args.from_host_call(hc, PDH_FMT_DOUBLE.to_u64(), p_sz, p_cnt, rsp)).rax == 0u64
+            assert rd_u32(p_cnt) == 1u32
+            wr_u32(p_sz, 512u32)
+            assert t_call0(mut st, "pdh.dll", "PdhGetRawCounterArrayA", hc, p_sz, p_cnt, p_out).rax == 0u64
+            assert rd_u32(p_cnt) == 1u32
+            assert t_call0(mut st, "pdh.dll", "PdhCloseQuery", hq, 0u64, 0u64, 0u64).rax == 0u64
+
+            // ConnectMachine / SetDefaultRealTimeDataSource / PdhiPlaGetVersion / SP1.
+            assert t_call0(mut st, "pdh.dll", "PdhConnectMachineW", 0u64, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhSetDefaultRealTimeDataSource", 1u64, 0u64, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhSetDefaultRealTimeDataSource", 4u64, 0u64, 0u64, 0u64).rax == PDH_UNABLE_CONNECT_MACHINE.cast_unsigned().to_u64()
+            assert t_call0(mut st, "pdh.dll", "PdhSetDefaultRealTimeDataSource", 2u64, 0u64, 0u64, 0u64).rax == PDH_INVALID_ARGUMENT.cast_unsigned().to_u64()
+            assert t_call0(mut st, "pdh.dll", "PdhiPlaGetVersion", 0u64, p_ver, 0u64, 0u64).rax != 0u64
+            wr_u64(cfg + MCFG_PLA_REG, 1u64)
+            assert t_call0(mut st, "pdh.dll", "PdhiPlaGetVersion", 0u64, p_ver, 0u64, 0u64).rax == 0u64
+            assert t_call0(mut st, "pdh.dll", "PdhiPla2003SP1Installed", 0u64, p_sp1, 0u64, 0u64).rax == 0u64
+            assert rd_u32(p_sp1) == 1u32
+
+            st.destroy_with_host()
+        }
+    }
+}

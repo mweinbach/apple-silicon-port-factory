@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pdh.rs:
+// Query collection and ownership adapted from Wine 12.0-rc2
+// dlls/pdh/pdh_main.c. Copyright 2007 Andrey Turkin and Hans Leidekker.
+
+/// Core `pdh.dll` query ownership, counter path classification, live host
+/// telemetry sampling, and formatted counter retrieval.
+namespace win32_pdh_perf_ext
+
+pub fn pdh_num_cpus() -> u32 needs { PdhPerfExtHost } {
+    let n = PdhPerfExtHost.num_cpus()
+    if n == 0u32 { 1u32 } else { n }
+}
+
+pub fn pdh_is_local_machine(machine: str) -> bool needs { PdhPerfExtHost } {
+    let m = trim_ascii(machine)
+    if m.is_empty() { return false }
+    if m == "." || eq_ascii_ci(m, "localhost") || m == "127.0.0.1" || m == "::1" {
+        return true
+    }
+    if eq_ascii_ci(m, PdhPerfExtHost.computer_name()) {
+        return true
+    }
+    if PdhPerfExtHost.host_name() is .Some(host_raw) {
+        let host = trim_ascii(host_raw)
+        if !host.is_empty() {
+            if eq_ascii_ci(m, host) { return true }
+            if split_once_byte(host, 46u8) is .Some((short, _)) {
+                if !short.is_empty() && eq_ascii_ci(m, short) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn pdh_parse_processor_instance(
+    instance: Option<str>,
+) -> ProcessorTarget needs { PdhPerfExtHost } fails { PdhError } {
+    let raw_in = instance ?? ""
+    let raw = trim_ascii(raw_in)
+    if raw.is_empty() { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+    let no_zero = strip_suffix_str(raw, "#0") ?? raw
+    let lower = to_ascii_lower(no_zero)
+    if lower == "_total" || lower == "0,_total" {
+        return .Total
+    }
+    let idx_part = match split_once_byte(lower, 44u8) {
+        .Some((grp, core_str)) => {
+            if grp != "0" { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+            trim_ascii(core_str).clone()
+        }
+        .None => lower.clone()
+    }
+    let .Some(core) = parse_u64_opt(idx_part) else { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+    let ncpus = pdh_num_cpus().to_u64()
+    if core >= ncpus { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+    .Core(core)
+}
+
+priv fn pdh_validate_process_instance(
+    instance: Option<str>,
+) needs { PdhPerfExtHost } fails { PdhError } {
+    let raw = trim_ascii(instance ?? "")
+    if raw.is_empty() { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+    let base = match split_once_byte(raw, 35u8) {
+        .Some((stem, idx)) => {
+            if trim_ascii(idx) != "0" { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+            trim_ascii(stem).clone()
+        }
+        .None => raw.clone()
+    }
+    let .Some(cur) = PdhPerfExtHost.current_process_stem() else { fail .Code(PDH_CSTATUS_NO_INSTANCE) }
+    if cur.is_empty() || !eq_ascii_ci(base, cur) {
+        fail .Code(PDH_CSTATUS_NO_INSTANCE)
+    }
+}
+
+pub fn pdh_parse_counter_kind(
+    path: str,
+) -> CounterKind needs { PdhPerfExtHost } fails { PdhError } {
+    let trimmed = trim_ascii(path)
+    let rest = if strip_prefix_str(trimmed, "\\\\") is .Some(after_unc) {
+        let .Some((machine, tail)) = split_once_byte(after_unc, 92u8) else {
+            fail .Code(PDH_CSTATUS_NO_OBJECT)
+        }
+        if !pdh_is_local_machine(machine) { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+        tail
+    } else if strip_prefix_str(trimmed, "\\") is .Some(after_slash) {
+        after_slash
+    } else {
+        fail .Code(PDH_CSTATUS_NO_OBJECT)
+    }
+    let .Some((obj_raw_all, ctr_raw)) = split_once_byte(rest, 92u8) else {
+        fail .Code(PDH_CSTATUS_NO_COUNTER)
+    }
+    let obj_part = trim_ascii(obj_raw_all)
+    let counter_part = trim_ascii(ctr_raw)
+    let (obj_raw, instance): (str, Option<str>) = match split_once_byte(obj_part, 40u8) {
+        .Some((name, tail)) => {
+            let .Some(inst) = strip_suffix_str(tail, ")") else {
+                fail .Code(PDH_CSTATUS_NO_OBJECT)
+            }
+            (name.clone(), .Some(inst.clone()))
+        }
+        .None => (obj_part.clone(), .None)
+    }
+    let obj_name = to_ascii_lower(trim_ascii(obj_raw))
+    let ctr_name = to_ascii_lower(counter_part)
+    if instance.is_some() && (obj_name == "system" || obj_name == "memory") {
+        fail .Code(PDH_CSTATUS_NO_INSTANCE)
+    }
+    if obj_name == "processor" || obj_name == "processor information" {
+        let target = pdh_parse_processor_instance(instance)?
+        if ctr_name == "% processor time" || ctr_name == "% processor utility" {
+            return .ProcessorTotalPct(target)
+        }
+        if ctr_name == "% user time" { return .ProcessorUserPct(target) }
+        if ctr_name == "% privileged time" { return .ProcessorKernelPct(target) }
+        if ctr_name == "% idle time" { return .ProcessorIdlePct(target) }
+        fail .Code(PDH_CSTATUS_NO_COUNTER)
+    }
+    if obj_name == "memory" {
+        if ctr_name == "available bytes" { return .MemoryAvailBytes }
+        if ctr_name == "available kbytes" { return .MemoryAvailKBytes }
+        if ctr_name == "available mbytes" { return .MemoryAvailMBytes }
+        fail .Code(PDH_CSTATUS_NO_COUNTER)
+    }
+    if obj_name == "process" {
+        pdh_validate_process_instance(instance)?
+        if ctr_name == "working set" { return .ProcessWorkingSet }
+        if ctr_name == "working set - private" { return .ProcessWorkingSetPrivate }
+        if ctr_name == "private bytes" { return .ProcessPrivateBytes }
+        if ctr_name == "virtual bytes" { return .ProcessVirtualBytes }
+        if ctr_name == "% processor time" { return .ProcessProcessorPct }
+        fail .Code(PDH_CSTATUS_NO_COUNTER)
+    }
+    if obj_name == "system" {
+        if ctr_name == "system up time" { return .SystemUptimeSec }
+        fail .Code(PDH_CSTATUS_NO_COUNTER)
+    }
+    fail .Code(PDH_CSTATUS_NO_OBJECT)
+}
+
+priv fn delta_total_ticks(cur: [CpuCoreTicks], prev: [CpuCoreTicks]) -> Option<[u64; 4]> {
+    if cur.is_empty() || cur.len() != prev.len() { return .None }
+    let d0: u64 = 0u64
+    let d1: u64 = 0u64
+    let d2: u64 = 0u64
+    let d3: u64 = 0u64
+    for i in 0u64..cur.len() {
+        d0 += wrapping_sub_u32(cur[i].user, prev[i].user).to_u64()
+        d1 += wrapping_sub_u32(cur[i].system, prev[i].system).to_u64()
+        d2 += wrapping_sub_u32(cur[i].idle, prev[i].idle).to_u64()
+        d3 += wrapping_sub_u32(cur[i].nice, prev[i].nice).to_u64()
+    }
+    .Some([d0, d1, d2, d3])
+}
+
+priv fn clone_cores(src: [CpuCoreTicks]) -> Vec<CpuCoreTicks> {
+    let out: Vec<CpuCoreTicks> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv struct SampleCache {
+    cpu_loaded: bool
+    cpu: Option<Vec<CpuCoreTicks>>
+    vm_loaded: bool
+    vm: Option<ProcessVmMetrics>
+}
+
+priv fn sample_one_counter(
+    mut c: CounterState,
+    now_ns: u64,
+    stamp: u64,
+    mut cache: SampleCache,
+) needs { PdhPerfExtHost } {
+    let target_opt: Option<ProcessorTarget> = match c.kind {
+        .ProcessorTotalPct(t) => .Some(t)
+        .ProcessorUserPct(t) => .Some(t)
+        .ProcessorKernelPct(t) => .Some(t)
+        .ProcessorIdlePct(t) => .Some(t)
+        _ => .None
+    }
+    if target_opt is .Some(target) {
+        if !cache.cpu_loaded {
+            cache.cpu_loaded = true
+            cache.cpu = PdhPerfExtHost.sample_host_cpu_ticks()
+        }
+        let .Some(cores) = cache.cpu else {
+            c.last_value = .None
+            c.raw = .None
+            c.prev_host_ticks = .None
+            return
+        }
+        let delta: [u64; 4] = match target {
+            .Total => {
+                let d_opt: Option<[u64; 4]> = match c.prev_host_ticks {
+                    .Some(.Total(prev)) => delta_total_ticks(cores.view_of(), prev.view_of())
+                    _ => .None
+                }
+                let .Some(d) = d_opt else {
+                    let t0: u64 = 0u64
+                    let t1: u64 = 0u64
+                    let t2: u64 = 0u64
+                    let t3: u64 = 0u64
+                    for i in 0u64..cores.len() {
+                        t0 += cores[i].user.to_u64()
+                        t1 += cores[i].system.to_u64()
+                        t2 += cores[i].idle.to_u64()
+                        t3 += cores[i].nice.to_u64()
+                    }
+                    c.raw = raw_sample_processor(c.kind, stamp, [t0, t1, t2, t3], .None)
+                    c.last_value = .None
+                    c.prev_host_ticks = .Some(.Total(clone_cores(cores.view_of())))
+                    c.prev_sample_ns = .Some(now_ns)
+                    return
+                }
+                d
+            }
+            .Core(idx) => {
+                if idx >= cores.len() {
+                    c.last_value = .None
+                    c.raw = .None
+                    c.prev_host_ticks = .None
+                    return
+                }
+                let cur = cores[idx]
+                let .Some(.Core(prev)) = c.prev_host_ticks else {
+                    let init_t: [u64; 4] = [cur.user.to_u64(), cur.system.to_u64(), cur.idle.to_u64(), cur.nice.to_u64()]
+                    c.raw = raw_sample_processor(c.kind, stamp, init_t, .None)
+                    c.prev_host_ticks = .Some(.Core(cur))
+                    c.prev_sample_ns = .Some(now_ns)
+                    return
+                }
+                [
+                    wrapping_sub_u32(cur.user, prev.user).to_u64()
+                    wrapping_sub_u32(cur.system, prev.system).to_u64()
+                    wrapping_sub_u32(cur.idle, prev.idle).to_u64()
+                    wrapping_sub_u32(cur.nice, prev.nice).to_u64()
+                ]
+            }
+        }
+        c.raw = raw_sample_processor(c.kind, stamp, delta, c.raw)
+        let du = delta[0u64].to_f64()
+        let ds = delta[1u64].to_f64()
+        let di = delta[2u64].to_f64()
+        let dn = delta[3u64].to_f64()
+        let total = du + ds + di + dn
+        if total <= 0.0f64 { return }
+        let raw_pct = match c.kind {
+            .ProcessorTotalPct(_) => ((du + ds + dn) / total) * 100.0f64
+            .ProcessorUserPct(_) => ((du + dn) / total) * 100.0f64
+            .ProcessorKernelPct(_) => (ds / total) * 100.0f64
+            .ProcessorIdlePct(_) => (di / total) * 100.0f64
+            _ => 0.0f64
+        }
+        c.prev_host_ticks = .Some(match target {
+            .Total => .Total(clone_cores(cores.view_of()))
+            .Core(idx) => .Core(cores[idx])
+        })
+        c.prev_sample_ns = .Some(now_ns)
+        c.last_value = .Some(std.f64.clamp(raw_pct, 0.0f64, 100.0f64))
+        return
+    }
+    if c.kind is .ProcessProcessorPct {
+        let .Some(cpu_ns) = PdhPerfExtHost.sample_process_cpu_ns() else {
+            c.raw = .None
+            c.last_value = .None
+            return
+        }
+        let cur_cpu = cpu_ns.to_f64() * 1.0e-9f64
+        let intr = PdhPerfExtHost.interrupt_time_100ns().cast_signed()
+        c.raw = .Some(RawSample {
+            stamp
+            first: f64_to_i64_sat(cur_cpu * QPC_FREQUENCY.to_f64())
+            second: intr
+        })
+        let .Some(prev_ns) = c.prev_sample_ns else {
+            c.prev_sample_ns = .Some(now_ns)
+            c.prev_cpu_sec = cur_cpu
+            return
+        }
+        let dt = saturating_sub64(now_ns, prev_ns).to_f64() * 1.0e-9f64
+        if dt <= 1.0e-6f64 { return }
+        let cpus = pdh_num_cpus().to_f64()
+        let delta = std.f64.max(cur_cpu - c.prev_cpu_sec, 0.0f64)
+        c.prev_sample_ns = .Some(now_ns)
+        c.prev_cpu_sec = cur_cpu
+        c.last_value = .Some(std.f64.clamp((delta / dt) * 100.0f64, 0.0f64, 100.0f64 * cpus))
+        return
+    }
+    if c.kind is .SystemUptimeSec {
+        let ticks = PdhPerfExtHost.get_tick_count64()
+        c.raw = .Some(RawSample { stamp, first: 0i64, second: ticks.cast_signed() })
+        c.last_value = .Some(ticks.to_f64() / 1000.0f64)
+        return
+    }
+    let val_opt: Option<f64> = match c.kind {
+        .MemoryAvailBytes => match PdhPerfExtHost.sample_avail_phys_bytes() {
+            .Some(b) => .Some(b.to_f64())
+            .None => .None
+        }
+        .MemoryAvailKBytes => match PdhPerfExtHost.sample_avail_phys_bytes() {
+            .Some(b) => .Some((b / 1024u64).to_f64())
+            .None => .None
+        }
+        .MemoryAvailMBytes => match PdhPerfExtHost.sample_avail_phys_bytes() {
+            .Some(b) => .Some((b / (1024u64 * 1024u64)).to_f64())
+            .None => .None
+        }
+        .ProcessWorkingSet | .ProcessWorkingSetPrivate | .ProcessPrivateBytes | .ProcessVirtualBytes => {
+            if !cache.vm_loaded {
+                cache.vm_loaded = true
+                cache.vm = PdhPerfExtHost.sample_process_vm()
+            }
+            match cache.vm {
+                .None => .None
+                .Some(vm) => match c.kind {
+                    .ProcessWorkingSet => .Some(vm.resident_size.to_f64())
+                    .ProcessWorkingSetPrivate => .Some(vm.internal.to_f64())
+                    .ProcessPrivateBytes => .Some(vm.phys_footprint.to_f64())
+                    .ProcessVirtualBytes => .Some(vm.virtual_size.to_f64())
+                    _ => .None
+                }
+            }
+        }
+        _ => .None
+    }
+    let .Some(val) = val_opt else {
+        c.raw = .None
+        c.last_value = .None
+        return
+    }
+    c.raw = .Some(RawSample { stamp, first: f64_to_i64_sat(val), second: 0i64 })
+    c.last_value = .Some(val)
+}
+
+pub fn pdh_collect_query_internal(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    let (is_live, counter_ids) = match st.queries.get_view(h_query) {
+        .None => fail .Code(PDH_INVALID_HANDLE)
+        .Some(q) => (q.source.is_live(), q.counters.clone())
+    }
+    if !is_live && !counter_ids.is_empty() {
+        return pdh_collect_log_query(mut st, h_query)?
+    }
+    if counter_ids.is_empty() {
+        fail .Code(PDH_NO_DATA)
+    }
+    let now_ns = current_monotonic_ns()
+    let stamp = PdhPerfExtHost.now_filetime_utc()
+    let cache = SampleCache { cpu_loaded: false, cpu: .None, vm_loaded: false, vm: .None }
+    for i in 0u64..counter_ids.len() {
+        let cid = counter_ids[i]
+        if st.counters.remove(cid) is .Some(c) {
+            sample_one_counter(mut c, now_ns, stamp, mut cache)
+            st.counters.insert(cid, move c)
+        }
+    }
+    stamp
+}
+
+pub fn pdh_apply_format(kind: CounterKind, raw_val: f64, dw_format: u32) -> (u32, f64) fails { PdhError } {
+    let fmt_type = dw_format & PDH_FMT_TYPE_MASK
+    if fmt_type != PDH_FMT_LONG && fmt_type != PDH_FMT_DOUBLE && fmt_type != PDH_FMT_LARGE {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let mods = dw_format & (PDH_FMT_TYPE_MASK ^ std.u32.MAX)
+    if (mods & (PDH_FMT_SUPPORTED_MODS ^ std.u32.MAX)) != 0u32 {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let out = raw_val
+    if kind.is_percentage() && (mods & PDH_FMT_NOCAP100) == 0u32 {
+        out = std.f64.clamp(out, 0.0f64, 100.0f64)
+    }
+    if (mods & PDH_FMT_1000) != 0u32 {
+        out = out * 1000.0f64
+    }
+    (fmt_type, out)
+}
+
+pub fn pdh_add_counter_str(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+    raw_path: str,
+    user_data: u64,
+) -> u64 needs { PdhPerfExtHost } fails { PdhError } {
+    let path = trim_ascii(raw_path).clone()
+    let src = match st.queries.get_view(h_query) {
+        .None => fail .Code(PDH_INVALID_HANDLE)
+        .Some(q) => q.source
+    }
+    let column = pdh_source_column(st, src, path)?
+    let kind_input = if column.is_some() {
+        if strip_prefix_str(path, "\\\\") is .Some(after) {
+            match split_once_byte(after, 92u8) {
+                .Some((_, name)) => "\\$name"
+                .None => path.clone()
+            }
+        } else {
+            path.clone()
+        }
+    } else {
+        path.clone()
+    }
+    let kind = pdh_parse_counter_kind(kind_input)?
+    if pdh_path_parse(path).is_none() {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let ch = alloc_pdh_handle(mut st)
+    if st.queries.index_of_opt(h_query) is .Some(idx) {
+        st.queries.with_value_mut(idx, { q => q.counters.push(ch) })
+    }
+    st.counters.insert(
+        ch,
+        CounterState {
+            column
+            query: h_query
+            kind
+            path: move path
+            user_data
+            scale: 0i32
+            raw: .None
+            last_value: .None
+            prev_sample_ns: .None
+            prev_cpu_sec: 0.0f64
+            prev_host_ticks: .None
+        },
+    )
+    ch
+}
+
+pub fn pdh_open_query_internal(
+    mut st: PdhPerfExtState,
+    src: PdhSource,
+    user_data: u64,
+) -> u64 fails { PdhError } {
+    let until: u64 = match src {
+        .Live => 0u64
+        .Text(id) => match st.text_logs.get_view(id) {
+            .Some(l) => l.rows.len()
+            .None => fail .Code(PDH_INVALID_HANDLE)
+        }
+        .Write(_) | .SqlWrite(_) => fail .Code(PDH_INVALID_DATASOURCE)
+    }
+    retain_source(mut st, src)
+    let q = alloc_pdh_handle(mut st)
+    st.queries.insert(
+        q,
+        QueryState {
+            source: src
+            relogging: false
+            timer_id: 0u64
+            event_handle: 0u64
+            cursor: 0u64
+            until
+            user_data
+            counters: []
+        },
+    )
+    q
+}
+
+pub fn pdh_close_query_internal(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+) -> i32 needs { PdhPerfExtHost } {
+    let .Some(q) = st.queries.remove(h_query) else { return PDH_INVALID_HANDLE }
+    if q.timer_id != 0u64 {
+        PdhPerfExtHost.stop_query_timer(q.timer_id)
+    }
+    for i in 0u64..q.counters.len() {
+        let _ = st.counters.remove(q.counters[i])
+    }
+    release_source(mut st, q.source)
+    ERROR_SUCCESS_I32
+}
+
+// ---------------------------------------------------------------------------
+// Core Win64 exports
+// ---------------------------------------------------------------------------
+
+pub fn pdh_open_query_w(
+    mut st: PdhPerfExtState,
+    data_source: u64,
+    user_data: u64,
+    ph_query: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(ph_query, 8u64) { return PDH_INVALID_ARGUMENT }
+    let src = try {
+        pdh_source_from_named_ptr(mut st, data_source, true)?
+    } catch {
+        PdhError.Code(code) => {
+            wr_u64(ph_query, 0u64)
+            return code
+        }
+    }
+    let res = try {
+        pdh_open_query_internal(mut st, src, user_data)?
+    } catch {
+        PdhError.Code(code) => {
+            release_source(mut st, src)
+            wr_u64(ph_query, 0u64)
+            return code
+        }
+    }
+    release_source(mut st, src)
+    wr_u64(ph_query, res)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_add_counter_w(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+    path_ptr: u64,
+    user_data: u64,
+    ph_counter: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ph_counter == 0u64 || path_ptr == 0u64 || !writable(ph_counter, 8u64) {
+        return PDH_INVALID_ARGUMENT
+    }
+    let path = try {
+        pdh_read_text_required(path_ptr, true)?
+    } catch {
+        PdhError.Code(_) => return PDH_INVALID_ARGUMENT
+    }
+    let ch = try {
+        pdh_add_counter_str(mut st, h_query, path, user_data)?
+    } catch {
+        PdhError.Code(code) => {
+            wr_u64(ph_counter, 0u64)
+            return code
+        }
+    }
+    wr_u64(ph_counter, ch)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_collect_query_data(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    match (try pdh_collect_query_internal(mut st, h_query)) {
+        .Ok(_) => ERROR_SUCCESS_I32
+        .Err(PdhError.Code(c)) => c
+    }
+}
+
+pub fn pdh_get_formatted_counter_value(
+    st: PdhPerfExtState,
+    h_counter: u64,
+    dw_format: u32,
+    lpdw_type: u64,
+    p_value: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_value == 0u64 { return PDH_INVALID_ARGUMENT }
+    let fmt_type = dw_format & PDH_FMT_TYPE_MASK
+    let mods = dw_format & (PDH_FMT_TYPE_MASK ^ std.u32.MAX)
+    if (fmt_type != PDH_FMT_LONG && fmt_type != PDH_FMT_DOUBLE && fmt_type != PDH_FMT_LARGE)
+        || (mods & (PDH_FMT_SUPPORTED_MODS ^ std.u32.MAX)) != 0u32
+    {
+        return PDH_INVALID_ARGUMENT
+    }
+    let .Some(c) = st.counters.get_view(h_counter) else { return PDH_INVALID_HANDLE }
+    let .Some(val) = c.last_value else {
+        wr_u32(p_value, PDH_NO_DATA.cast_unsigned())
+        return PDH_NO_DATA
+    }
+    let status = pdh_write_formatted_counter(c.kind, c.scale, val, dw_format, p_value)
+    if status == ERROR_SUCCESS_I32 && lpdw_type != 0u64 {
+        wr_u32(lpdw_type, counter_kind_perf_type(c.kind))
+    }
+    status
+}
+
+pub fn pdh_close_query(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+) -> i32 needs { PdhPerfExtHost } {
+    pdh_close_query_internal(mut st, h_query)
+}

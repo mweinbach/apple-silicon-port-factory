@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{loadperf.rs,pdh.rs,pdh/*.rs,tdh.rs}
+// and db/win32_apis.tsv (Wine 11.23/12.0-rc2 dlls/{loadperf,pdh,tdh}/).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Uniform Win64 ABI dispatch entry points for all `199` concrete `FnPtr`
+/// exports plus internal callback slot `0` (`pdh_dialog_proc`) of
+/// `win32_pdh_perf_ext` (slot `0x89`, `0xFFFF_4000_8900_0000`).
+///
+/// XMM ABI note:
+/// - `pdh.dll!PdhVbGetDoubleCounterValue` (slot `151`) is the sole export
+///   returning a floating-point value (`f64` in `XMM0` low 64 bits, flagged by
+///   `DispatchResult.returns_xmm0 == true`). All other `198` exports use GPR
+///   and stack slots only.
+/// - `pdh.dll!PdhRelog{A,W}` (slots `127..128`) invoke the optional guest
+///   status callback via `PdhPerfExtHost.call_guest_xmm`, passing `progress: f64`
+///   in `XMM1`.
+namespace win32_pdh_perf_ext
+
+priv fn dispatch_band_0(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let r: DispatchResult = match id {
+        // 0..14: loadperf.dll (14)
+        0u32 => res_u32(backup_perf_registry_to_file_w(st, a.rcx, a.rdx))
+        1u32 => res_u32(install_perf_dll(mut st, a.rcx, a.rdx, false))
+        2u32 => res_u32(install_perf_dll(mut st, a.rcx, a.rdx, true))
+        3u32 => res_u32(load_mof_from_installed_service(a.rcx, false))
+        4u32 => res_u32(load_mof_from_installed_service(a.rcx, true))
+        5u32 => res_u32(load_perf_counter_text_strings(mut st, a.rcx, false))
+        6u32 => res_u32(load_perf_counter_text_strings(mut st, a.rcx, true))
+        7u32 => res_u32(restore_perf_registry_from_file_w(mut st, a.rcx))
+        8u32 => res_u32(set_service_as_trusted(mut st, a.rdx, false))
+        9u32 => res_u32(set_service_as_trusted(mut st, a.rdx, true))
+        10u32 => res_u32(unload_perf_counter_text_strings(mut st, a.rcx, false))
+        11u32 => res_u32(unload_perf_counter_text_strings(mut st, a.rcx, true))
+        12u32 => res_u32(update_perf_name_files(a.rcx, a.rdx))
+        13u32 => res_u32(update_perf_name_files(a.rcx, a.rdx))
+        // 14..50: pdh.dll part 1
+        14u32 => res_i32(pdh_add_009_counter(mut st, a.rcx, a.rdx, a.r8, a.r9, false))
+        15u32 => res_i32(pdh_add_009_counter(mut st, a.rcx, a.rdx, a.r8, a.r9, true))
+        16u32 => res_i32(pdh_add_counter_a(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        17u32 => res_i32(pdh_add_counter_w(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        18u32 => res_i32(pdh_add_counter_a(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        19u32 => res_i32(pdh_add_counter_w(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        20u32 => res_i32(pdh_bind_input_data_source(mut st, a.rcx, a.rdx, false))
+        21u32 => res_i32(pdh_bind_input_data_source(mut st, a.rcx, a.rdx, true))
+        22u32 => res_i32(pdh_browse_counters(mut st, a.rcx, false, false))
+        23u32 => res_i32(pdh_browse_counters(mut st, a.rcx, false, true))
+        24u32 => res_i32(pdh_browse_counters(mut st, a.rcx, true, true))
+        25u32 => res_i32(pdh_browse_counters(mut st, a.rcx, true, false))
+        26u32 => res_i32(pdh_calculate_counter_from_raw_value(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)))
+        27u32 => res_i32(pdh_close_log_internal(mut st, a.rcx, low_u32(a.rdx)))
+        28u32 => res_i32(pdh_close_query(mut st, a.rcx))
+        29u32 => res_i32(pdh_collect_query_data(mut st, a.rcx))
+        30u32 => res_i32(pdh_collect_query_data_ex(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        31u32 => res_i32(pdh_collect_query_data_with_time(mut st, a.rcx, a.rdx))
+        32u32 => res_i32(pdh_compute_counter_statistics(
+            st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64),
+        ))
+        33u32 => res_i32(pdh_connect_machine(a.rcx, false))
+        34u32 => res_i32(pdh_connect_machine(a.rcx, true))
+        35u32 => res_i32(pdh_create_or_verify_sql(a.rcx, false, false))
+        36u32 => res_i32(pdh_create_or_verify_sql(a.rcx, true, false))
+        37u32 => res_i32(pdh_enum_log_set_names(a.rcx, a.rdx, a.r8, false))
+        38u32 => res_i32(pdh_enum_log_set_names(a.rcx, a.rdx, a.r8, true))
+        39u32 => res_i32(pdh_enum_machines(mut st, a.rcx, a.rdx, a.r8, false, false))
+        40u32 => res_i32(pdh_enum_machines(mut st, a.rcx, a.rdx, a.r8, true, false))
+        41u32 => res_i32(pdh_enum_machines(mut st, a.rcx, a.rdx, a.r8, true, true))
+        42u32 => res_i32(pdh_enum_machines(mut st, a.rcx, a.rdx, a.r8, false, true))
+        43u32 => res_i32(pdh_enum_object_items(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+            a.u32(7u64), a.u32(8u64), false, false,
+        ))
+        44u32 => res_i32(pdh_enum_object_items(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+            a.u32(7u64), a.u32(8u64), true, false,
+        ))
+        45u32 => res_i32(pdh_enum_object_items(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+            a.u32(7u64), a.u32(8u64), true, true,
+        ))
+        46u32 => res_i32(pdh_enum_object_items(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+            a.u32(7u64), a.u32(8u64), false, true,
+        ))
+        47u32 => res_i32(pdh_enum_objects(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false, false))
+        48u32 => res_i32(pdh_enum_objects(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), true, false))
+        49u32 => res_i32(pdh_enum_objects(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), true, true))
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn dispatch_band_1(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let r: DispatchResult = match id {
+        50u32 => res_i32(pdh_enum_objects(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false, true))
+        51u32 => res_i32(pdh_expand_wildcard_path(mut st, 0u64, a.rcx, a.rdx, a.r8, 0u32, false, false))
+        52u32 => res_i32(pdh_expand_wildcard_path(mut st, 0u64, a.rcx, a.rdx, a.r8, 0u32, false, true))
+        53u32 => res_i32(pdh_expand_wildcard_path(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false, false))
+        54u32 => res_i32(pdh_expand_wildcard_path(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), true, false))
+        55u32 => res_i32(pdh_expand_wildcard_path(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), true, true))
+        56u32 => res_i32(pdh_expand_wildcard_path(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false, true))
+        57u32 => res_i32(pdh_format_from_raw_value(
+            low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        ))
+        58u32 => res_i32(pdh_get_counter_info(st, a.rcx, low_u8(a.rdx), a.r8, a.r9, false))
+        59u32 => res_i32(pdh_get_counter_info(st, a.rcx, low_u8(a.rdx), a.r8, a.r9, true))
+        60u32 => res_i32(pdh_get_counter_time_base(st, a.rcx, a.rdx))
+        61u32 => res_i32(pdh_get_data_source_time_range(mut st, a.rcx, a.rdx, a.r8, a.r9, false, false))
+        62u32 => res_i32(pdh_get_data_source_time_range(mut st, a.rcx, a.rdx, a.r8, a.r9, true, true))
+        63u32 => res_i32(pdh_get_data_source_time_range(mut st, a.rcx, a.rdx, a.r8, a.r9, false, true))
+        64u32 => res_i32(pdh_get_default_perf_counter(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, false))
+        65u32 => res_i32(pdh_get_default_perf_counter(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true, false))
+        66u32 => res_i32(pdh_get_default_perf_counter(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true, true))
+        67u32 => res_i32(pdh_get_default_perf_counter(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, true))
+        68u32 => res_i32(pdh_get_default_perf_object(mut st, a.rcx, a.rdx, a.r8, a.r9, false, false))
+        69u32 => res_i32(pdh_get_default_perf_object(mut st, a.rcx, a.rdx, a.r8, a.r9, true, false))
+        70u32 => res_i32(pdh_get_default_perf_object(mut st, a.rcx, a.rdx, a.r8, a.r9, true, true))
+        71u32 => res_i32(pdh_get_default_perf_object(mut st, a.rcx, a.rdx, a.r8, a.r9, false, true))
+        72u32 => res_i32(pdh_get_dll_version(a.rcx))
+        73u32 => res_i32(pdh_counter_array(st, a.rcx, .Some(low_u32(a.rdx)), a.r8, a.r9, a.arg(4u64), false))
+        74u32 => res_i32(pdh_counter_array(st, a.rcx, .Some(low_u32(a.rdx)), a.r8, a.r9, a.arg(4u64), true))
+        75u32 => res_i32(pdh_get_formatted_counter_value(st, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        76u32 => res_i32(pdh_get_log_file_size(st, a.rcx, a.rdx))
+        77u32 => res_i32(pdh_get_log_file_type(mut st, a.rcx, a.rdx, false))
+        78u32 => res_i32(pdh_get_log_file_type(mut st, a.rcx, a.rdx, true))
+        79u32 => res_i32(pdh_get_log_set_guid(st, a.rcx, a.rdx, a.r8))
+        80u32 => res_i32(pdh_counter_array(st, a.rcx, .None, a.rdx, a.r8, a.r9, false))
+        81u32 => res_i32(pdh_counter_array(st, a.rcx, .None, a.rdx, a.r8, a.r9, true))
+        82u32 => res_i32(pdh_get_raw_counter_value(st, a.rcx, a.rdx, a.r8))
+        83u32 => res_u32(pdh_is_real_time_query(st, a.rcx))
+        84u32 => res_i32(pdh_list_log_file_header(mut st, a.rcx, a.rdx, a.r8, false))
+        85u32 => res_i32(pdh_list_log_file_header(mut st, a.rcx, a.rdx, a.r8, true))
+        86u32 => res_i32(pdh_log_service_command(a.rcx, a.rdx, low_u32(a.r8), a.r9, false))
+        87u32 => res_i32(pdh_log_service_command(a.rcx, a.rdx, low_u32(a.r8), a.r9, true))
+        88u32 => res_i32(pdh_log_service_control(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false))
+        89u32 => res_i32(pdh_log_service_control(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true))
+        90u32 => res_i32(pdh_lookup_perf_index_by_name(a.rcx, a.rdx, a.r8, false))
+        91u32 => res_i32(pdh_lookup_perf_index_by_name(a.rcx, a.rdx, a.r8, true))
+        92u32 => res_i32(pdh_lookup_perf_name_by_index(a.rcx, low_u32(a.rdx), a.r8, a.r9, false))
+        93u32 => res_i32(pdh_lookup_perf_name_by_index(a.rcx, low_u32(a.rdx), a.r8, a.r9, true))
+        94u32 => res_i32(pdh_make_counter_path(a.rcx, a.rdx, a.r8, low_u32(a.r9), false))
+        95u32 => res_i32(pdh_make_counter_path(a.rcx, a.rdx, a.r8, low_u32(a.r9), true))
+        96u32 => res_i32(pdh_open_log(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), false))
+        97u32 => res_i32(pdh_open_log(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), true))
+        98u32 => res_i32(pdh_open_query_w(mut st, a.rcx, a.rdx, a.r8))
+        99u32 => res_i32(pdh_open_query_a(mut st, a.rcx, a.rdx, a.r8))
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn dispatch_band_2(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let r: DispatchResult = match id {
+        100u32 => res_i32(pdh_open_query_h(mut st, a.rcx, a.rdx, a.r8))
+        101u32 => res_i32(pdh_open_query_w(mut st, a.rcx, a.rdx, a.r8))
+        102u32 => res_i32(pdh_parse_counter_path(a.rcx, a.rdx, a.r8, low_u32(a.r9), false))
+        103u32 => res_i32(pdh_parse_counter_path(a.rcx, a.rdx, a.r8, low_u32(a.r9), true))
+        104u32 => res_i32(pdh_parse_instance_name(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), false))
+        105u32 => res_i32(pdh_parse_instance_name(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), true))
+        106u32 => res_i32(pdh_pla_add_item_w(st, a.rcx, a.rdx, a.r8))
+        107u32 => res_i32(pdh_pla_create_w(st, a.rcx, a.rdx, a.r8))
+        108u32 => res_i32(pdh_pla_delete(st, a.rcx, a.rdx, false))
+        109u32 => res_i32(pdh_pla_delete(st, a.rcx, a.rdx, true))
+        110u32 => res_i32(pdh_pla_enum_collections_w(a.rcx, a.rdx, a.r8))
+        111u32 => res_i32(pdh_pla_get_info_w(a.rcx, a.rdx, a.r8, a.r9))
+        112u32 => res_i32(pdh_pla_get_log_file_name_w(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64)))
+        113u32 => res_i32(pdh_pla_get_schedule_w(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        114u32 => res_i32(pdh_pla_remove_all_items(a.rcx, a.rdx, false))
+        115u32 => res_i32(pdh_pla_remove_all_items(a.rcx, a.rdx, true))
+        116u32 => res_i32(pdh_pla_schedule(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false))
+        117u32 => res_i32(pdh_pla_schedule(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true))
+        118u32 => res_i32(pdh_pla_set_info_w(a.rcx, a.rdx, a.r8))
+        119u32 => res_i32(pdh_pla_set_item_list_w(a.rcx, a.rdx, a.r8))
+        120u32 => res_i32(if a.rcx == 0u64 { PDH_INVALID_ARGUMENT } else { pdhi_pla_set_run_as(a.rcx, a.rdx, a.r8, a.r9) })
+        121u32 => res_i32(pdh_pla_start(mut st, a.rcx, a.rdx, false))
+        122u32 => res_i32(pdh_pla_start(mut st, a.rcx, a.rdx, true))
+        123u32 => res_i32(pdh_pla_stop(mut st, a.rcx, a.rdx, false))
+        124u32 => res_i32(pdh_pla_stop(mut st, a.rcx, a.rdx, true))
+        125u32 => res_i32(pdh_pla_validate_info_w(a.rcx, a.rdx, a.r8))
+        126u32 => res_i32(pdh_read_raw_log_record(st, a.rcx, a.rdx, a.r8, a.r9))
+        127u32 => res_i32(pdh_relog_impl(mut st, a.rcx, a.rdx, false))
+        128u32 => res_i32(pdh_relog_impl(mut st, a.rcx, a.rdx, true))
+        129u32 => res_i32(pdh_remove_counter(mut st, a.rcx))
+        130u32 => res_i32(pdh_select_data_source(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, false))
+        131u32 => res_i32(pdh_select_data_source(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, true))
+        132u32 => res_i32(pdh_set_counter_scale_factor(mut st, a.rcx, low_i32(a.rdx)))
+        133u32 => res_i32(pdh_set_default_real_time_data_source(low_u32(a.rcx)))
+        134u32 => res_i32(pdh_set_log_set_run_id(mut st, a.rcx, low_i32(a.rdx)))
+        135u32 => res_i32(pdh_set_query_time_range(mut st, a.rcx, a.rdx))
+        136u32 => res_i32(pdh_translate_counter(st, a.rcx, a.rdx, a.r8, false, false))
+        137u32 => res_i32(pdh_translate_counter(st, a.rcx, a.rdx, a.r8, true, false))
+        138u32 => res_i32(pdh_translate_counter(st, a.rcx, a.rdx, a.r8, false, true))
+        139u32 => res_i32(pdh_translate_counter(st, a.rcx, a.rdx, a.r8, true, true))
+        140u32 => res_i32(pdh_update_log(mut st, a.rcx, a.rdx, false))
+        141u32 => res_i32(pdh_update_log_file_catalog_internal(st, a.rcx))
+        142u32 => res_i32(pdh_update_log(mut st, a.rcx, a.rdx, true))
+        143u32 => res_i32(pdh_validate_path(st, 0u64, a.rcx, false))
+        144u32 => res_i32(pdh_validate_path(st, a.rcx, a.rdx, false))
+        145u32 => res_i32(pdh_validate_path(st, a.rcx, a.rdx, true))
+        146u32 => res_i32(pdh_validate_path(st, 0u64, a.rcx, true))
+        147u32 => res_i32(pdh_add_counter_a(mut st, a.rcx, a.rdx, 0u64, a.r8))
+        148u32 => res_u32(pdh_vb_create_counter_path_list(mut st, low_u32(a.rcx), a.rdx))
+        149u32 => res_i32(pdh_vb_get_counter_path_elements(
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64),
+        ))
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn dispatch_band_3(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let r: DispatchResult = match id {
+        150u32 => res_u32(pdh_vb_get_counter_path_from_list(st, low_u32(a.rcx), a.rdx, low_u32(a.r8)))
+        151u32 => res_f64(pdh_vb_get_double_counter_value(st, a.rcx, a.rdx))
+        152u32 => res_i32(pdh_vb_get_log_file_size(st, a.rcx, a.rdx))
+        153u32 => res_u32(pdh_vb_get_one_counter_path(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9))
+        154u32 => res_u32(pdh_vb_is_good_status(low_i32(a.rcx)))
+        155u32 => res_i32(pdh_open_log(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), false))
+        156u32 => res_i32(pdh_open_query_w(mut st, 0u64, 0u64, a.rcx))
+        157u32 => res_i32(pdh_update_log(mut st, a.rcx, a.rdx, false))
+        158u32 => res_i32(pdh_create_or_verify_sql(a.rcx, false, true))
+        159u32 => res_i32(pdh_create_or_verify_sql(a.rcx, true, true))
+        160u32 => res_i32(pdhi_pla_2003_sp1_installed(a.rcx, a.rdx))
+        161u32 => res_i32(pdhi_pla_format_blanks_w(a.rcx, a.rdx))
+        162u32 => res_i32(pdhi_pla_get_version(a.rcx, a.rdx))
+        163u32 => res_i32(pdhi_pla_set_run_as(a.rcx, a.rdx, a.r8, a.r9))
+        164u32 => res_i32(pla_time_info_to_milliseconds(a.rcx, a.rdx))
+        // 165..199: tdh.dll (34)
+        165u32 => res_u32(ERROR_NOT_SUPPORTED)
+        166u32 => res_u32(ERROR_NOT_SUPPORTED)
+        167u32 => res_u32(ERROR_SUCCESS)
+        168u32 => res_u32(tdh_close_decoding_handle(mut st, a.rcx))
+        169u32 => res_u32(tdh_create_payload_filter(a.arg(5u64)))
+        170u32 => res_u32(tdh_delete_payload_filter(a.rcx))
+        171u32 => res_u32(tdh_enumerate_manifest_provider_events(st, a.rcx, a.rdx, a.r8))
+        172u32 => res_u32(tdh_provider_field_info(st, a.rcx, .None, low_u32(a.rdx), a.r8, a.r9))
+        173u32 => res_u32(ERROR_NOT_SUPPORTED)
+        174u32 => res_u32(tdh_enumerate_providers(st, a.rcx, a.rdx))
+        175u32 => res_u32(ERROR_NOT_SUPPORTED)
+        176u32 => res_u32(ERROR_NOT_SUPPORTED)
+        177u32 => res_u32(tdh_format_property(
+            a.rcx, a.rdx, low_u32(a.r8), low_u16(a.r9),
+            low_u16(a.arg(4u64)), low_u16(a.arg(5u64)), low_u16(a.arg(6u64)),
+            a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
+        ))
+        178u32 => res_u32(ERROR_NOT_SUPPORTED)
+        179u32 => res_u32(tdh_get_decoding_parameter(st, a.rcx, a.rdx))
+        180u32 => res_u32(tdh_get_event_information(st, a.rcx, a.r9, a.arg(4u64)))
+        181u32 => res_u32(tdh_get_event_map_information(a.rcx, a.rdx, a.r8, a.r9))
+        182u32 => res_u32(tdh_get_manifest_event_information(st, a.rcx, a.rdx, a.r8, a.r9))
+        183u32 => res_u32(tdh_get_property(st, a.rcx, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.arg(6u64)))
+        184u32 => res_u32(tdh_get_property_offset_and_size(st, a.rcx, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        185u32 => res_u32(tdh_get_property_size(st, a.rcx, low_u32(a.r9), a.arg(4u64), a.arg(5u64)))
+        186u32 => res_u32(ERROR_NOT_SUPPORTED)
+        187u32 => res_u32(ERROR_NOT_SUPPORTED)
+        188u32 => res_u32(tdh_load_manifest(mut st, a.rcx))
+        189u32 => res_u32(tdh_load_manifest_from_binary(a.rcx))
+        190u32 => res_u32(tdh_open_decoding_handle(mut st, a.rcx))
+        191u32 => res_u32(tdh_provider_field_info(st, a.rcx, .Some(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)))
+        192u32 => res_u32(ERROR_NOT_SUPPORTED)
+        193u32 => res_u32(tdh_set_decoding_parameter(mut st, a.rcx, a.rdx))
+        194u32 => res_u32(tdh_unload_manifest(mut st, a.rcx))
+        195u32 => res_u32(ERROR_NOT_SUPPORTED)
+        196u32 => res_u32(tdhp_find_match_class_from_wbem(
+            mut st, a.rcx, a.r8, low_u8(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))
+        197u32 => res_i32(tdhp_get_best_trace_event_info_wbem(a.rcx, low_u8(a.rdx), low_u8(a.r8)))
+        198u32 => res_u32(tdhp_get_event_map_info_wbem(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn dispatch_internal_cb(
+    mut st: PdhPerfExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if slot == INTERNAL_CB_DIALOG_PROC {
+        return .Some(res_u64(pdh_dialog_proc_dispatch(
+            mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed(),
+        )))
+    }
+    .None
+}
+
+/// Dispatch dense slot `id` (`0..199`) with active `PdhPerfExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 50u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 100u32 { return dispatch_band_1(mut st, id, a) }
+    if id < 150u32 { return dispatch_band_2(mut st, id, a) }
+    dispatch_band_3(mut st, id, a)
+}
+
+/// Dispatch dense slot `id` (`0..199`) under fail-closed `PdhPerfExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { PdhPerfExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic export or internal callback VA relative to `(base, stride)`
+/// with active `PdhPerfExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: PdhPerfExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if internal_cb_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_internal_cb(mut st, slot, a)
+    }
+    if st.dispatch_base != base || st.dispatch_stride != stride {
+        if internal_cb_slot_from_va_at(st.dispatch_base, st.dispatch_stride, va) is .Some(slot) {
+            return dispatch_internal_cb(mut st, slot, a)
+        }
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `PdhPerfExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: PdhPerfExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { PdhPerfExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `PdhPerfExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: PdhPerfExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `PdhPerfExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: PdhPerfExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { PdhPerfExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Convenience alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: PdhPerfExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    dispatch_va_with_host(mut st, va, a)
+}
+
+/// Convenience alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: PdhPerfExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, a)
+}
+
+/// Dispatch a default-band VA directly from `win32_abi_core.Context` with active
+/// `PdhPerfExtHost`, writing `XMM0` (low 64 bits) when `returns_xmm0 == true`
+/// or `RAX` otherwise.
+pub fn dispatch_context_with_host(
+    mut st: PdhPerfExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+/// Dispatch a default-band VA directly from `win32_abi_core.Context` under
+/// fail-closed `PdhPerfExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: PdhPerfExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { PdhPerfExtHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

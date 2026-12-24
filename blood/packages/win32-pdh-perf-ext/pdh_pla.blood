@@ -1,0 +1,955 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/perf75.rs.
+
+/// PLA (Performance Logs and Alerts) collection lifecycle, info/validation,
+/// item management, scheduling, log filename formatting, and RunAs exports.
+namespace win32_pdh_perf_ext
+
+priv const PLA_F_USER: u32 = 0x0000_0001u32
+priv const PLA_F_FORMAT: u32 = 0x0000_0002u32
+priv const PLA_F_MAXSIZE: u32 = 0x0000_0004u32
+priv const PLA_F_EOFCMD: u32 = 0x0000_0008u32
+priv const PLA_F_FILENAME: u32 = 0x0000_0010u32
+priv const PLA_F_AUTOFORMAT: u32 = 0x0000_0020u32
+priv const PLA_F_DATASTORE: u32 = 0x0000_0040u32
+priv const PLA_F_REPEAT: u32 = 0x0000_0080u32
+priv const PLA_F_STATUS: u32 = 0x0000_0100u32
+priv const PLA_F_TYPE: u32 = 0x0000_0200u32
+priv const PLA_F_START: u32 = 0x0000_0400u32
+priv const PLA_F_STOP: u32 = 0x0000_0800u32
+priv const PLA_F_CREATENEWFILE: u32 = 0x0000_1000u32
+priv const PLA_F_DEFAULTDIR: u32 = 0x0000_2000u32
+priv const PLA_F_SERIAL: u32 = 0x0000_4000u32
+priv const PLA_F_SQLNAME: u32 = 0x0000_8000u32
+priv const PLA_F_BUFFERSIZE: u32 = 0x0001_0000u32
+priv const PLA_F_LOGGERNAME: u32 = 0x0002_0000u32
+priv const PLA_F_MODE: u32 = 0x0004_0000u32
+priv const PLA_F_MINBUFFERS: u32 = 0x0008_0000u32
+priv const PLA_F_MAXBUFFERS: u32 = 0x0010_0000u32
+priv const PLA_F_FLUSHTIMER: u32 = 0x0020_0000u32
+priv const PLA_F_PROVIDERS: u32 = 0x0040_0000u32
+priv const PLA_F_INTERVAL: u32 = 0x0100_0000u32
+priv const PLA_F_COUNTERS: u32 = 0x0200_0000u32
+
+priv fn check_reg_ok(rc: u32) fails { PdhError } {
+    if rc != 0u32 { fail .Code(pla_map_win32(rc)) }
+}
+
+priv fn write_pla_info_fields(hkey: u64, p_info: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    let mask = rd_u32(p_info)
+    let log_type = if (mask & PLA_F_TYPE) != 0u32 {
+        rd_u32(p_info + 0x18u64)
+    } else {
+        pla_reg_query_dword(hkey, "Log Type") ?? PLA_COUNTER_LOG
+    }
+    if (mask & PLA_F_AUTOFORMAT) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Log File Auto Format", rd_u32(p_info + 0x4Cu64)))? }
+    if (mask & PLA_F_SERIAL) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Log File Serial Number", rd_u32(p_info + 0x50u64)))? }
+    if (mask & PLA_F_REPEAT) != 0u32 { check_reg_ok(pla_reg_set_time(hkey, "Repeat Schedule", pla_rd_time(p_info + 0x98u64)))? }
+    if (mask & PLA_F_EOFCMD) != 0u32 {
+        let s = read_wide_z_strict_opt(rd_u64(p_info + 0x58u64), 32768u64)? ?? ""
+        check_reg_ok(pla_reg_set_string(hkey, "EOF Command File", s, REG_SZ))?
+    }
+    if (mask & PLA_F_CREATENEWFILE) != 0u32 { check_reg_ok(pla_reg_set_time(hkey, "Create New File", pla_rd_time(p_info + 0x88u64)))? }
+    if (mask & PLA_F_MAXSIZE) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Log File Max Size", rd_u32(p_info + 0x1Cu64)))? }
+    if (mask & PLA_F_FORMAT) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Log File Type", rd_u32(p_info + 0x48u64)))? }
+    if (mask & PLA_F_SQLNAME) != 0u32 {
+        let s = read_wide_z_strict_opt(rd_u64(p_info + 0x40u64), 32768u64)? ?? ""
+        check_reg_ok(pla_reg_set_string(hkey, "Sql Log Base Name", s, REG_SZ))?
+    }
+    if (mask & PLA_F_FILENAME) != 0u32 {
+        let s = read_wide_z_strict_opt(rd_u64(p_info + 0x38u64), 32768u64)? ?? ""
+        check_reg_ok(pla_reg_set_string(hkey, "Log File Base Name", s, REG_SZ))?
+    }
+    if (mask & PLA_F_DEFAULTDIR) != 0u32 {
+        let s = read_wide_z_strict_opt(rd_u64(p_info + 0x30u64), 32768u64)? ?? ""
+        check_reg_ok(pla_reg_set_string(hkey, "Log File Folder", s, REG_SZ))?
+    }
+    if (mask & PLA_F_DATASTORE) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Data Store Attributes", rd_u32(p_info + 0x60u64)))? }
+    if (mask & PLA_F_START) != 0u32 { check_reg_ok(pla_reg_set_time(hkey, "Start", pla_rd_time(p_info + 0x68u64)))? }
+    if (mask & PLA_F_STOP) != 0u32 { check_reg_ok(pla_reg_set_time(hkey, "Stop", pla_rd_time(p_info + 0x78u64)))? }
+
+    if log_type == PLA_COUNTER_LOG {
+        if (mask & PLA_F_INTERVAL) != 0u32 { check_reg_ok(pla_reg_set_time(hkey, "Sample Interval", pla_rd_time(p_info + 0xE0u64)))? }
+        if (mask & PLA_F_COUNTERS) != 0u32 {
+            let items = pla_read_multisz_wide(rd_u64(p_info + 0xC0u64))?
+            check_reg_ok(pla_reg_set_multisz(hkey, "Counter List", items.view_of()))?
+        }
+    } else if log_type == PLA_TRACE_LOG {
+        if (mask & PLA_F_BUFFERSIZE) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Trace Buffer Size", rd_u32(p_info + 0xF0u64)))? }
+        if (mask & PLA_F_MINBUFFERS) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Trace Buffer Min Count", rd_u32(p_info + 0xECu64)))? }
+        if (mask & PLA_F_MAXBUFFERS) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Trace Buffer Max Count", rd_u32(p_info + 0xE8u64)))? }
+        if (mask & PLA_F_FLUSHTIMER) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Trace Buffer Flush Interval", rd_u32(p_info + 0xF4u64)))? }
+        if (mask & PLA_F_MODE) != 0u32 { check_reg_ok(pla_reg_set_dword(hkey, "Trace Mode", rd_u32(p_info + 0xE0u64)))? }
+        if (mask & PLA_F_LOGGERNAME) != 0u32 {
+            let s = read_wide_z_strict_opt(rd_u64(p_info + 0xD8u64), 32768u64)? ?? ""
+            check_reg_ok(pla_reg_set_string(hkey, "Trace Logger Name", s, REG_SZ))?
+        }
+        if (mask & PLA_F_PROVIDERS) != 0u32 {
+            let items = pla_read_multisz_wide(rd_u64(p_info + 0xC0u64))?
+            check_reg_ok(pla_reg_set_multisz(hkey, "Trace Provider List", items.view_of()))?
+            check_reg_ok(pla_reg_set_dword(hkey, "Trace Provider Count", low_u32(items.len())))?
+        }
+    } else if log_type == PLA_ALERT {
+        let af = rd_u32(p_info + 0xB8u64)
+        if (af & PLA_F_PROVIDERS) != 0u32 {
+            let s = read_wide_z_strict_opt(rd_u64(p_info + 0xF8u64), 32768u64)? ?? ""
+            check_reg_ok(pla_reg_set_string(hkey, "Command File", s, REG_SZ))?
+        }
+    }
+    check_reg_ok(pla_touch_last_modified(hkey))?
+}
+
+pub fn pdh_pla_validate_info_w(
+    name_ptr: u64,
+    server_ptr: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_info, PDH_PLA_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+
+    let mask = rd_u32(p_info)
+    let ex_type: Option<u32> = match (try pla_find_collection_key(name, KEY_READ)) {
+        .Ok((_, k)) => {
+            let t = pla_reg_query_dword(k, "Log Type")
+            let _ = PdhPerfExtHost.reg_close(k)
+            t
+        }
+        .Err(_) => .None
+    }
+    let eff_type = if (mask & PLA_F_TYPE) != 0u32 {
+        let t = rd_u32(p_info + 0x18u64)
+        if t > PLA_ALERT { return PDH_PLA_VALIDATION_ERROR }
+        if ex_type is .Some(et) && et != t { return PDH_PLA_VALIDATION_ERROR }
+        t
+    } else {
+        ex_type ?? PLA_COUNTER_LOG
+    }
+    if (mask & PLA_F_FORMAT) != 0u32 && eff_type != PLA_ALERT {
+        let fmt = rd_u32(p_info + 0x48u64)
+        let valid = if eff_type == PLA_COUNTER_LOG {
+            fmt <= 3u32 || fmt == 6u32
+        } else if eff_type == PLA_TRACE_LOG {
+            fmt == 4u32 || fmt == 5u32
+        } else {
+            true
+        }
+        if !valid { return PDH_PLA_VALIDATION_ERROR }
+    }
+    if (mask & PLA_F_AUTOFORMAT) != 0u32 {
+        let af = rd_u32(p_info + 0x4Cu64)
+        if af != std.u32.MAX && af > 6u32 { return PDH_PLA_VALIDATION_ERROR }
+    }
+    if (mask & (PLA_F_START | PLA_F_STOP)) == (PLA_F_START | PLA_F_STOP) {
+        let st_t = pla_rd_time(p_info + 0x68u64)
+        let et_t = pla_rd_time(p_info + 0x78u64)
+        if st_t.w_data_type == PLA_TT_DTYPE_DATETIME
+            && et_t.w_data_type == PLA_TT_DTYPE_DATETIME
+            && st_t.datetime() > 0i64
+            && et_t.datetime() > 0i64
+            && et_t.datetime() != std.i64.MAX
+            && st_t.datetime() > et_t.datetime()
+        {
+            return PDH_PLA_ERROR_SCHEDULE_ELAPSED
+        }
+    }
+    let had_warn = false
+    if eff_type == PLA_COUNTER_LOG && (mask & PLA_F_COUNTERS) != 0u32 {
+        let items = try { pla_read_multisz_wide(rd_u64(p_info + 0xC0u64))? } catch {
+            PdhError.Code(e) => return e
+        }
+        for i in 0u64..items.len() {
+            if !items[i].starts_with("\\") { had_warn = true }
+        }
+    }
+    if had_warn { PDH_PLA_VALIDATION_WARNING } else { ERROR_SUCCESS_I32 }
+}
+
+priv fn ensure_sysmonlog_queries_root() needs { PdhPerfExtHost } fails { PdhError } {
+    if (try PdhPerfExtHost.reg_open_hklm(SYSMONLOG_QUERIES, KEY_ALL_ACCESS)) is .Ok(k) {
+        let _ = PdhPerfExtHost.reg_close(k)
+        return
+    }
+    let (rk, _) = try { PdhPerfExtHost.reg_create_hklm(SYSMONLOG_ROOT, KEY_ALL_ACCESS)? } catch {
+        Win32Error.Code(e) => fail .Code(pla_map_win32(e))
+    }
+    let _ = PdhPerfExtHost.reg_close(rk)
+    let (qk, _) = try { PdhPerfExtHost.reg_create_hklm(SYSMONLOG_QUERIES, KEY_ALL_ACCESS)? } catch {
+        Win32Error.Code(e) => fail .Code(pla_map_win32(e))
+    }
+    let _ = PdhPerfExtHost.reg_close(qk)
+}
+
+priv fn pla_write_defaults(hkey: u64, name: str, log_type: u32) -> u32 needs { PdhPerfExtHost } {
+    let r = pla_reg_set_string(hkey, "Collection Name", name, REG_SZ)
+    if r != 0u32 { return r }
+    r = pla_reg_set_dword(hkey, "Current State", 0u32)
+    if r != 0u32 { return r }
+    r = pla_reg_set_dword(hkey, "Log Type", log_type)
+    if r != 0u32 { return r }
+    r = pla_reg_set_dword(hkey, "Log File Type", if log_type == PLA_TRACE_LOG { 4u32 } else { 2u32 })
+    if r != 0u32 { return r }
+    r = pla_reg_set_dword(hkey, "Log File Auto Format", 1u32)
+    if r != 0u32 { return r }
+    r = pla_reg_set_dword(hkey, "Log File Serial Number", 1u32)
+    if r != 0u32 { return r }
+    r = pla_reg_set_dword(hkey, "Data Store Attributes", 0u32)
+    if r != 0u32 { return r }
+    r = pla_reg_set_time(hkey, "Start", pla_time_datetime(PLA_TT_TTYPE_START, PLA_AUTO_MODE_NONE, std.i64.MAX))
+    if r != 0u32 { return r }
+    r = pla_reg_set_time(hkey, "Stop", pla_time_datetime(PLA_TT_TTYPE_STOP, PLA_AUTO_MODE_NONE, std.i64.MAX))
+    if r != 0u32 { return r }
+    if log_type == PLA_TRACE_LOG {
+        let fields: [(str, u32); 7] = [
+            ("Trace Provider Count", 0u32)
+            ("Trace Buffer Size", 8u32)
+            ("Trace Buffer Min Count", 2u32)
+            ("Trace Buffer Max Count", 25u32)
+            ("Trace Buffer Flush Interval", 0u32)
+            ("Trace Mode", 0u32)
+            ("Trace Flags", 0u32)
+        ]
+        for i in 0u64..7u64 {
+            r = pla_reg_set_dword(hkey, fields[i].0, fields[i].1)
+            if r != 0u32 { return r }
+        }
+    }
+    0u32
+}
+
+pub fn pdh_pla_create_w(
+    st: PdhPerfExtState,
+    name_ptr: u64,
+    server_ptr: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_info, PDH_PLA_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if name.is_empty() || contains_byte(name, 92u8) || contains_byte(name, 47u8) {
+        return PDH_INVALID_ARGUMENT
+    }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    if (try pla_find_collection_key(name, KEY_READ)) is .Ok((_, ek)) {
+        let _ = PdhPerfExtHost.reg_close(ek)
+        return PDH_PLA_COLLECTION_ALREADY_EXISTS
+    }
+    let val_rc = pdh_pla_validate_info_w(name_ptr, server_ptr, p_info)
+    if val_rc != ERROR_SUCCESS_I32 && val_rc != PDH_PLA_VALIDATION_WARNING { return val_rc }
+    if (try ensure_sysmonlog_queries_root()) is .Err(PdhError.Code(e)) { return e }
+    let (hkey, disp) = try { PdhPerfExtHost.reg_create_hklm("$SYSMONLOG_QUERIES\\$name", KEY_ALL_ACCESS)? } catch {
+        Win32Error.Code(e) => return pla_map_win32(e)
+    }
+    if disp == 2u32 {
+        let _ = PdhPerfExtHost.reg_close(hkey)
+        return PDH_PLA_COLLECTION_ALREADY_EXISTS
+    }
+    let mask = rd_u32(p_info)
+    let log_type = if (mask & PLA_F_TYPE) != 0u32 { rd_u32(p_info + 0x18u64) } else { PLA_COUNTER_LOG }
+    let def_rc = pla_write_defaults(hkey, name, log_type)
+    if def_rc != 0u32 {
+        let _ = PdhPerfExtHost.reg_close(hkey)
+        let _ = pdh_pla_delete_str(st, name, server)
+        return pla_map_win32(def_rc)
+    }
+    if (try write_pla_info_fields(hkey, p_info)) is .Err(PdhError.Code(e)) {
+        let _ = PdhPerfExtHost.reg_close(hkey)
+        let _ = pdh_pla_delete_str(st, name, server)
+        return e
+    }
+    let _ = PdhPerfExtHost.reg_close(hkey)
+    if (mask & PLA_F_USER) != 0u32 {
+        let u_ptr = rd_u64(p_info + 0x08u64)
+        let p_ptr = rd_u64(p_info + 0x10u64)
+        let runas_rc = pdhi_pla_set_run_as(name_ptr, server_ptr, u_ptr, p_ptr)
+        if runas_rc != ERROR_SUCCESS_I32 {
+            let _ = pdh_pla_delete_str(st, name, server)
+            return runas_rc
+        }
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_pla_delete_str(
+    st: PdhPerfExtState,
+    name: str,
+    server: Option<str>,
+) -> i32 needs { PdhPerfExtHost } {
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (sub, key) = try { pla_find_collection_key(name, KEY_READ)? } catch { PdhError.Code(e) => return e }
+    let cur_state = pla_reg_query_dword(key, "Current State") ?? 0u32
+    let _ = PdhPerfExtHost.reg_close(key)
+    if pla_is_running(st, sub) || cur_state == 1u32 { return PDH_PLA_ERROR_SCHEDULE_OVERLAP }
+    let root = try { PdhPerfExtHost.reg_open_hklm(SYSMONLOG_QUERIES, KEY_ALL_ACCESS)? } catch {
+        Win32Error.Code(e) => return pla_map_win32(e)
+    }
+    let rc = PdhPerfExtHost.reg_delete_key(root, sub)
+    let _ = PdhPerfExtHost.reg_close(root)
+    pla_map_win32(rc)
+}
+
+pub fn pdh_pla_delete(
+    st: PdhPerfExtState,
+    name_ptr: u64,
+    server_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(name) = (try {
+        if wide { read_wide_z_strict_opt(name_ptr, 32768u64)? } else { read_ansi_z_strict_opt(name_ptr, 32768u64)? }
+    } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else { return PDH_INVALID_ARGUMENT }
+    let server = try {
+        if wide { read_wide_z_strict_opt(server_ptr, 32768u64)? } else { read_ansi_z_strict_opt(server_ptr, 32768u64)? }
+    } catch { PdhError.Code(e) => return e }
+    pdh_pla_delete_str(st, name, server)
+}
+
+pub fn pdh_pla_enum_collections_w(
+    server_ptr: u64,
+    pcch: u64,
+    out_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pcch, 4u64) { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let names: Vec<str> = []
+    if (try PdhPerfExtHost.reg_open_hklm(SYSMONLOG_QUERIES, KEY_READ)) is .Ok(root) {
+        let subs = pla_reg_enum_subkeys(root)
+        let _ = PdhPerfExtHost.reg_close(root)
+        for i in 0u64..subs.len() {
+            let sub = subs[i]
+            let display = sub.clone()
+            if (try PdhPerfExtHost.reg_open_hklm("$SYSMONLOG_QUERIES\\$sub", KEY_READ)) is .Ok(k) {
+                if pla_reg_query_string(k, "Collection Name") is .Some(cn) && !cn.is_empty() {
+                    display = move cn
+                }
+                let _ = PdhPerfExtHost.reg_close(k)
+            }
+            names.push(move display)
+        }
+    }
+    pla_write_multisz_out(names.view_of(), out_buf, pcch, PDH_INSUFFICIENT_BUFFER, true)
+}
+
+priv fn push_pool_wz(mut pool: Vec<u16>, s: str) -> u64 {
+    let off = pool.len()
+    let u = str_to_wunits_z(s)
+    for i in 0u64..u.len() { pool.push(u[i]) }
+    off
+}
+
+priv fn push_pool_msz(mut pool: Vec<u16>, items: [str]) -> u64 {
+    let off = pool.len()
+    let u = encode_multisz_wide(items)
+    for i in 0u64..u.len() { pool.push(u[i]) }
+    off
+}
+
+pub fn pdh_pla_get_info_w(
+    name_ptr: u64,
+    server_ptr: u64,
+    pcb_size: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pcb_size, 4u64) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let supplied = rd_u32(pcb_size)
+    let (_, key) = try { pla_find_collection_key(name, KEY_READ)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    let req_mask: u32 = if p_info != 0u64 && supplied >= 4u32 {
+        if !readable(p_info, 4u64) { return PDH_INVALID_ARGUMENT }
+        let m = rd_u32(p_info)
+        if m == 0u32 { std.u32.MAX } else { m }
+    } else {
+        std.u32.MAX
+    }
+    let log_type = pla_reg_query_dword(key, "Log Type") ?? PLA_COUNTER_LOG
+    let pool: Vec<u16> = []
+    let base_off: Option<u64> = if (req_mask & PLA_F_FILENAME) != 0u32 {
+        match pla_reg_query_string(key, "Log File Base Name") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+    let user_off: Option<u64> = if (req_mask & PLA_F_USER) != 0u32 {
+        match pla_reg_query_string(key, "Run As") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+    let folder_off: Option<u64> = if (req_mask & PLA_F_DEFAULTDIR) != 0u32 {
+        match pla_reg_query_string(key, "Log File Folder") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+    let eof_off: Option<u64> = if (req_mask & PLA_F_EOFCMD) != 0u32 {
+        match pla_reg_query_string(key, "EOF Command File") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+    let sql_off: Option<u64> = if (req_mask & PLA_F_SQLNAME) != 0u32 {
+        match pla_reg_query_string(key, "Sql Log Base Name") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+    let ctrs_off: Option<u64> = if log_type == PLA_COUNTER_LOG && (req_mask & PLA_F_COUNTERS) != 0u32 {
+        match pla_reg_query_multisz(key, "Counter List") { .Some(v) => .Some(push_pool_msz(mut pool, v.view_of())), .None => .None }
+    } else { .None }
+    let prov_off: Option<u64> = if log_type == PLA_TRACE_LOG && (req_mask & PLA_F_PROVIDERS) != 0u32 {
+        match pla_reg_query_multisz(key, "Trace Provider List") { .Some(v) => .Some(push_pool_msz(mut pool, v.view_of())), .None => .None }
+    } else { .None }
+    let logg_off: Option<u64> = if log_type == PLA_TRACE_LOG && (req_mask & PLA_F_LOGGERNAME) != 0u32 {
+        match pla_reg_query_string(key, "Trace Logger Name") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+    let alert_off: Option<u64> = if log_type == PLA_ALERT && (req_mask & PLA_F_PROVIDERS) != 0u32 {
+        match pla_reg_query_string(key, "Command File") { .Some(s) => .Some(push_pool_wz(mut pool, s)), .None => .None }
+    } else { .None }
+
+    let needed64 = PDH_PLA_INFO_SIZE_X64 + pool.len() * 2u64
+    let needed = low_u32(needed64)
+    wr_u32(pcb_size, needed)
+    if p_info == 0u64 { return ERROR_SUCCESS_I32 }
+    if supplied < needed { return PDH_INSUFFICIENT_BUFFER }
+    if !writable(p_info, needed64) { return PDH_INVALID_ARGUMENT }
+    wr_zero(p_info, PDH_PLA_INFO_SIZE_X64)
+    let pb = p_info + PDH_PLA_INFO_SIZE_X64
+    write_wunits(pb, pool.view_of())
+
+    let out_mask = PLA_F_TYPE
+    wr_u32(p_info + 0x18u64, log_type)
+    if (req_mask & PLA_F_AUTOFORMAT) != 0u32 { if pla_reg_query_dword(key, "Log File Auto Format") is .Some(v) { wr_u32(p_info + 0x4Cu64, v); out_mask |= PLA_F_AUTOFORMAT } }
+    if (req_mask & PLA_F_SERIAL) != 0u32 { if pla_reg_query_dword(key, "Log File Serial Number") is .Some(v) { wr_u32(p_info + 0x50u64, v); out_mask |= PLA_F_SERIAL } }
+    if (req_mask & PLA_F_REPEAT) != 0u32 { if pla_reg_query_time(key, "Repeat Schedule") is .Some(t) { pla_wr_time(p_info + 0x98u64, t); out_mask |= PLA_F_REPEAT } }
+    if (req_mask & PLA_F_STATUS) != 0u32 { if pla_reg_query_dword(key, "Current State") is .Some(v) { wr_u32(p_info + 0xA8u64, v); out_mask |= PLA_F_STATUS } }
+    if (req_mask & PLA_F_FORMAT) != 0u32 { if pla_reg_query_dword(key, "Log File Type") is .Some(v) { wr_u32(p_info + 0x48u64, v); out_mask |= PLA_F_FORMAT } }
+    if (req_mask & PLA_F_MAXSIZE) != 0u32 { if pla_reg_query_dword(key, "Log File Max Size") is .Some(v) { wr_u32(p_info + 0x1Cu64, v); out_mask |= PLA_F_MAXSIZE } }
+    if (req_mask & PLA_F_DATASTORE) != 0u32 { if pla_reg_query_dword(key, "Data Store Attributes") is .Some(v) { wr_u32(p_info + 0x60u64, v); out_mask |= PLA_F_DATASTORE } }
+    if (req_mask & PLA_F_CREATENEWFILE) != 0u32 { if pla_reg_query_time(key, "Create New File") is .Some(t) { pla_wr_time(p_info + 0x88u64, t); out_mask |= PLA_F_CREATENEWFILE } }
+    if (req_mask & PLA_F_STOP) != 0u32 { if pla_reg_query_time(key, "Stop") is .Some(t) { pla_wr_time(p_info + 0x78u64, t); out_mask |= PLA_F_STOP } }
+    if (req_mask & PLA_F_START) != 0u32 { if pla_reg_query_time(key, "Start") is .Some(t) { pla_wr_time(p_info + 0x68u64, t); out_mask |= PLA_F_START } }
+    if user_off is .Some(o) { wr_u64(p_info + 0x08u64, pb + o * 2u64); out_mask |= PLA_F_USER }
+    if folder_off is .Some(o) { wr_u64(p_info + 0x30u64, pb + o * 2u64); out_mask |= PLA_F_DEFAULTDIR }
+    if base_off is .Some(o) { wr_u64(p_info + 0x38u64, pb + o * 2u64); out_mask |= PLA_F_FILENAME }
+    if sql_off is .Some(o) { wr_u64(p_info + 0x40u64, pb + o * 2u64); out_mask |= PLA_F_SQLNAME }
+    if eof_off is .Some(o) { wr_u64(p_info + 0x58u64, pb + o * 2u64); out_mask |= PLA_F_EOFCMD }
+    if log_type == PLA_COUNTER_LOG {
+        wr_u32(p_info + 0xB8u64, PLA_COUNTER_LOG)
+        if ctrs_off is .Some(o) { wr_u64(p_info + 0xC0u64, pb + o * 2u64); out_mask |= PLA_F_COUNTERS }
+        if (req_mask & PLA_F_INTERVAL) != 0u32 { if pla_reg_query_time(key, "Sample Interval") is .Some(t) { pla_wr_time(p_info + 0xE0u64, t); out_mask |= PLA_F_INTERVAL } }
+    } else if log_type == PLA_TRACE_LOG {
+        wr_u32(p_info + 0xB8u64, PLA_TRACE_LOG)
+        if prov_off is .Some(o) { wr_u64(p_info + 0xC0u64, pb + o * 2u64); out_mask |= PLA_F_PROVIDERS }
+        if logg_off is .Some(o) { wr_u64(p_info + 0xD8u64, pb + o * 2u64); out_mask |= PLA_F_LOGGERNAME }
+        if (req_mask & PLA_F_MODE) != 0u32 { if pla_reg_query_dword(key, "Trace Mode") is .Some(v) { wr_u32(p_info + 0xE0u64, v); out_mask |= PLA_F_MODE } }
+        if (req_mask & PLA_F_MAXBUFFERS) != 0u32 { if pla_reg_query_dword(key, "Trace Buffer Max Count") is .Some(v) { wr_u32(p_info + 0xE8u64, v); out_mask |= PLA_F_MAXBUFFERS } }
+        if (req_mask & PLA_F_MINBUFFERS) != 0u32 { if pla_reg_query_dword(key, "Trace Buffer Min Count") is .Some(v) { wr_u32(p_info + 0xECu64, v); out_mask |= PLA_F_MINBUFFERS } }
+        if (req_mask & PLA_F_BUFFERSIZE) != 0u32 { if pla_reg_query_dword(key, "Trace Buffer Size") is .Some(v) { wr_u32(p_info + 0xF0u64, v); out_mask |= PLA_F_BUFFERSIZE } }
+        if (req_mask & PLA_F_FLUSHTIMER) != 0u32 { if pla_reg_query_dword(key, "Trace Buffer Flush Interval") is .Some(v) { wr_u32(p_info + 0xF4u64, v); out_mask |= PLA_F_FLUSHTIMER } }
+    } else if log_type == PLA_ALERT {
+        if alert_off is .Some(o) {
+            wr_u32(p_info + 0xB8u64, PLA_F_PROVIDERS)
+            wr_u64(p_info + 0xF8u64, pb + o * 2u64)
+        }
+    }
+    wr_u32(p_info, out_mask)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_pla_set_info_w(
+    name_ptr: u64,
+    server_ptr: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_info, PDH_PLA_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (_, key) = try { pla_find_collection_key(name, KEY_ALL_ACCESS)? } catch { PdhError.Code(e) => return e }
+    let val_rc = pdh_pla_validate_info_w(name_ptr, server_ptr, p_info)
+    if val_rc != ERROR_SUCCESS_I32 && val_rc != PDH_PLA_VALIDATION_WARNING {
+        let _ = PdhPerfExtHost.reg_close(key)
+        return val_rc
+    }
+    if (try write_pla_info_fields(key, p_info)) is .Err(PdhError.Code(e)) {
+        let _ = PdhPerfExtHost.reg_close(key)
+        return e
+    }
+    let _ = PdhPerfExtHost.reg_close(key)
+    let mask = rd_u32(p_info)
+    if (mask & PLA_F_USER) != 0u32 {
+        return pdhi_pla_set_run_as(name_ptr, server_ptr, rd_u64(p_info + 0x08u64), rd_u64(p_info + 0x10u64))
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_pla_add_item_w(
+    st: PdhPerfExtState,
+    name_ptr: u64,
+    server_ptr: u64,
+    p_item: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_item, PDH_PLA_ITEM_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (_, key) = try { pla_find_collection_key(name, KEY_ALL_ACCESS)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    let item_type = rd_u32(p_item)
+    let log_type = pla_reg_query_dword(key, "Log Type") ?? PLA_COUNTER_LOG
+    if item_type != log_type { return PDH_PLA_ERROR_TYPE_MISMATCH }
+    let .Some(primary) = (try { read_wide_z_strict_opt(rd_u64(p_item + 0x08u64), 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if primary.is_empty() { return PDH_INVALID_ARGUMENT }
+    if item_type == PLA_COUNTER_LOG {
+        let stored = pdh_translate_009_str(st, primary) ?? primary.clone()
+        let list = pla_reg_query_multisz(key, "Counter List") ?? []
+        if !vec_contains_str_ci(list.view_of(), stored) { list.push(move stored) }
+        let rc = pla_reg_set_multisz(key, "Counter List", list.view_of())
+        if rc != 0u32 { return pla_map_win32(rc) }
+    } else if item_type == PLA_TRACE_LOG {
+        let f_opt = try { read_wide_z_strict_opt(rd_u64(p_item + 0x10u64), 32768u64)? } catch { PdhError.Code(e) => return e }
+        let l_opt = try { read_wide_z_strict_opt(rd_u64(p_item + 0x18u64), 32768u64)? } catch { PdhError.Code(e) => return e }
+        let list = pla_reg_query_multisz(key, "Trace Provider List") ?? []
+        list.push(move primary)
+        let r1 = pla_reg_set_multisz(key, "Trace Provider List", list.view_of())
+        if r1 != 0u32 { return pla_map_win32(r1) }
+        let r2 = pla_reg_set_dword(key, "Trace Provider Count", low_u32(list.len()))
+        if r2 != 0u32 { return pla_map_win32(r2) }
+        if f_opt is .Some(v) && !v.is_empty() {
+            let fl = pla_reg_query_multisz(key, "Trace Provider Flags") ?? []
+            fl.push(move v)
+            let rf = pla_reg_set_multisz(key, "Trace Provider Flags", fl.view_of())
+            if rf != 0u32 { return pla_map_win32(rf) }
+        }
+        if l_opt is .Some(v) && !v.is_empty() {
+            let ll = pla_reg_query_multisz(key, "Trace Provider Levels") ?? []
+            ll.push(move v)
+            let rl = pla_reg_set_multisz(key, "Trace Provider Levels", ll.view_of())
+            if rl != 0u32 { return pla_map_win32(rl) }
+        }
+    } else {
+        return PDH_INVALID_ARGUMENT
+    }
+    pla_map_win32(pla_touch_last_modified(key))
+}
+
+pub fn pdh_pla_set_item_list_w(
+    name_ptr: u64,
+    server_ptr: u64,
+    p_item: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_item, PDH_PLA_ITEM_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (_, key) = try { pla_find_collection_key(name, KEY_ALL_ACCESS)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    let item_type = rd_u32(p_item)
+    let log_type = pla_reg_query_dword(key, "Log Type") ?? PLA_COUNTER_LOG
+    if item_type != log_type { return PDH_PLA_ERROR_TYPE_MISMATCH }
+    let items = try { pla_read_multisz_wide(rd_u64(p_item + 0x08u64))? } catch { PdhError.Code(e) => return e }
+    if item_type == PLA_COUNTER_LOG {
+        let rc = pla_reg_set_multisz(key, "Counter List", items.view_of())
+        if rc != 0u32 { return pla_map_win32(rc) }
+    } else if item_type == PLA_TRACE_LOG {
+        let flags = try { pla_read_multisz_wide(rd_u64(p_item + 0x10u64))? } catch { PdhError.Code(e) => return e }
+        let levels = try { pla_read_multisz_wide(rd_u64(p_item + 0x18u64))? } catch { PdhError.Code(e) => return e }
+        let r = pla_reg_set_dword(key, "Trace Flags", 0u32)
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_multisz(key, "Trace Provider List", items.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_dword(key, "Trace Provider Count", low_u32(items.len()))
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_multisz(key, "Trace Provider Flags", flags.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_multisz(key, "Trace Provider Levels", levels.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+    } else {
+        return PDH_INVALID_ARGUMENT
+    }
+    pla_map_win32(pla_touch_last_modified(key))
+}
+
+pub fn pdh_pla_remove_all_items(
+    name_ptr: u64,
+    server_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(name) = (try {
+        if wide { read_wide_z_strict_opt(name_ptr, 32768u64)? } else { read_ansi_z_strict_opt(name_ptr, 32768u64)? }
+    } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else { return PDH_INVALID_ARGUMENT }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try {
+        if wide { read_wide_z_strict_opt(server_ptr, 32768u64)? } else { read_ansi_z_strict_opt(server_ptr, 32768u64)? }
+    } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (_, key) = try { pla_find_collection_key(name, KEY_ALL_ACCESS)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    let log_type = pla_reg_query_dword(key, "Log Type") ?? PLA_COUNTER_LOG
+    let empty: Vec<str> = []
+    if log_type == PLA_TRACE_LOG {
+        let r = pla_reg_set_multisz(key, "Trace Provider List", empty.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_multisz(key, "Trace Provider Flags", empty.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_multisz(key, "Trace Provider Levels", empty.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_dword(key, "Trace Provider Count", 0u32)
+        if r != 0u32 { return pla_map_win32(r) }
+    } else {
+        let r = pla_reg_set_multisz(key, "Counter List", empty.view_of())
+        if r != 0u32 { return pla_map_win32(r) }
+    }
+    pla_map_win32(pla_touch_last_modified(key))
+}
+
+pub fn pdh_pla_schedule(
+    st: PdhPerfExtState,
+    name_ptr: u64,
+    server_ptr: u64,
+    dw_flags: u32,
+    p_ti: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !wide {
+        let .Some(name) = (try { read_ansi_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else { return PDH_INVALID_ARGUMENT }
+        if name.is_empty() { return PDH_INVALID_ARGUMENT }
+        let server = try { read_ansi_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+        return pdh_pla_schedule_str(st, name, server, dw_flags, p_ti)
+    }
+    if !readable(p_ti, PDH_TIME_INFO_SIZE) { return PDH_INVALID_ARGUMENT }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else { return PDH_INVALID_ARGUMENT }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    pdh_pla_schedule_str(st, name, server, dw_flags, p_ti)
+}
+
+priv fn pdh_pla_schedule_str(
+    st: PdhPerfExtState,
+    name: str,
+    server: Option<str>,
+    dw_flags: u32,
+    p_ti: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_ti, PDH_TIME_INFO_SIZE) { return PDH_INVALID_ARGUMENT }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (sub, key) = try { pla_find_collection_key(name, KEY_ALL_ACCESS)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    if pla_is_running(st, sub) || (pla_reg_query_dword(key, "Current State") ?? 0u32) == 1u32 {
+        return PDH_PLA_ERROR_SCHEDULE_OVERLAP
+    }
+    let start_val = rd_i64(p_ti)
+    let end_val = rd_i64(p_ti + 8u64)
+    let unit = rd_u32(p_ti + 16u64)
+    if dw_flags == PLA_AUTO_MODE_NONE {
+        let r = pla_reg_set_time(key, "Start", pla_time_datetime(PLA_TT_TTYPE_START, PLA_AUTO_MODE_NONE, std.i64.MAX))
+        if r != 0u32 { return pla_map_win32(r) }
+        r = pla_reg_set_time(key, "Stop", pla_time_datetime(PLA_TT_TTYPE_STOP, PLA_AUTO_MODE_NONE, std.i64.MAX))
+        if r != 0u32 { return pla_map_win32(r) }
+    } else if dw_flags == PLA_AUTO_MODE_AT {
+        if start_val != 0i64 && end_val != 0i64 && start_val > end_val {
+            return PDH_PLA_ERROR_SCHEDULE_ELAPSED
+        }
+        if start_val != 0i64 {
+            let r = pla_reg_set_time(key, "Start", pla_time_datetime(PLA_TT_TTYPE_START, PLA_AUTO_MODE_AT, start_val))
+            if r != 0u32 { return pla_map_win32(r) }
+        }
+        if end_val != 0i64 {
+            let r = pla_reg_set_time(key, "Stop", pla_time_datetime(PLA_TT_TTYPE_STOP, PLA_AUTO_MODE_AT, end_val))
+            if r != 0u32 { return pla_map_win32(r) }
+        }
+    } else if dw_flags == PLA_AUTO_MODE_AFTER {
+        let dur = low_u32(end_val.cast_unsigned())
+        let r = pla_reg_set_time(key, "Stop", pla_time_units(PLA_TT_TTYPE_STOP, PLA_AUTO_MODE_AFTER, dur, unit))
+        if r != 0u32 { return pla_map_win32(r) }
+    } else {
+        return PDH_INVALID_ARGUMENT
+    }
+    pla_map_win32(pla_touch_last_modified(key))
+}
+
+pub fn pdh_pla_get_schedule_w(
+    name_ptr: u64,
+    server_ptr: u64,
+    pdw_start: u64,
+    pdw_stop: u64,
+    p_ti: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pdw_start, 4u64) || !writable(pdw_stop, 4u64) || !writable(p_ti, PDH_TIME_INFO_SIZE) {
+        return PDH_INVALID_ARGUMENT
+    }
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else { return PDH_INVALID_ARGUMENT }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let (_, key) = try { pla_find_collection_key(name, KEY_READ)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    let is_cal = match pla_reg_query_time(key, "Repeat Schedule") {
+        .Some(r) => r.dw_auto_mode == PLA_AUTO_MODE_CALENDAR
+        .None => false
+    }
+    let st_opt: Option<PlaTimeInfo> = if is_cal {
+        match pla_reg_query_time(key, "Repeat Schedule Start") {
+            .Some(v) => .Some(v)
+            .None => pla_reg_query_time(key, "Start")
+        }
+    } else {
+        pla_reg_query_time(key, "Start")
+    }
+    let et_opt: Option<PlaTimeInfo> = if is_cal {
+        match pla_reg_query_time(key, "Repeat Schedule Stop") {
+            .Some(v) => .Some(v)
+            .None => pla_reg_query_time(key, "Stop")
+        }
+    } else {
+        pla_reg_query_time(key, "Stop")
+    }
+    let .Some(st_t) = st_opt else { return PDH_PLA_ERROR_NOSTART }
+    let .Some(et_t) = et_opt else { return PDH_PLA_ERROR_NOSTART }
+    let start_mode = if is_cal { PLA_AUTO_MODE_CALENDAR } else { st_t.dw_auto_mode }
+    wr_u32(pdw_start, start_mode)
+    wr_u32(pdw_stop, et_t.dw_auto_mode)
+    wr_i64(p_ti, st_t.datetime())
+    wr_i64(p_ti + 8u64, et_t.datetime())
+    ERROR_SUCCESS_I32
+}
+
+priv fn day_of_year(year: u16, month: u16, day: u16) -> u64 {
+    let leap = (year % 4u16 == 0u16 && year % 100u16 != 0u16) || (year % 400u16 == 0u16)
+    let mdays: [u64; 12] = [31u64, if leap { 29u64 } else { 28u64 }, 31u64, 30u64, 31u64, 30u64, 31u64, 31u64, 30u64, 31u64, 30u64, 31u64]
+    let m = if month < 1u16 { 1u16 } else if month > 12u16 { 12u16 } else { month }
+    let sum: u64 = 0u64
+    for i in 1u16..m { sum += mdays[(i - 1u16).to_u64()] }
+    sum + day.to_u64()
+}
+
+pub fn pla_format_log_file_name_from_key(
+    name: str,
+    server: Option<str>,
+    key: u64,
+    dw_flags: u32,
+) -> Option<str> needs { PdhPerfExtHost } fails { PdhError } {
+    let mask = PLA_F_TYPE | PLA_F_FORMAT | PLA_F_FILENAME | PLA_F_AUTOFORMAT | PLA_F_STATUS | PLA_F_DEFAULTDIR | PLA_F_SERIAL | PLA_F_SQLNAME
+    let log_type = pla_reg_query_dword(key, "Log Type") ?? PLA_COUNTER_LOG
+    let status = pla_reg_query_dword(key, "Current State") ?? 0u32
+    let has_status = pla_reg_query_dword(key, "Current State").is_some()
+    let file_format = pla_reg_query_dword(key, "Log File Type") ?? 2u32
+    let auto_format = pla_reg_query_dword(key, "Log File Auto Format") ?? std.u32.MAX
+    let serial = pla_reg_query_dword(key, "Log File Serial Number") ?? 1u32
+    let base_raw = pla_reg_query_string(key, "Log File Base Name")
+    let folder_raw = pla_reg_query_string(key, "Log File Folder")
+    let sql_raw = pla_reg_query_string(key, "Sql Log Base Name")
+    pla_build_log_file_name(.Some(name.clone()), server, mask, log_type, has_status, status, file_format, auto_format, serial, base_raw, folder_raw, sql_raw, dw_flags)?
+}
+
+priv fn pla_build_log_file_name(
+    name_opt: Option<str>,
+    server: Option<str>,
+    mask: u32,
+    log_type: u32,
+    has_status: bool,
+    status: u32,
+    file_format: u32,
+    auto_format: u32,
+    serial: u32,
+    base_raw: Option<str>,
+    folder_raw: Option<str>,
+    sql_raw: Option<str>,
+    dw_flags: u32,
+) -> Option<str> needs { PdhPerfExtHost } fails { PdhError } {
+    if (mask & PLA_F_TYPE) == 0u32 || log_type == PLA_ALERT { return .None }
+    if ((dw_flags & PLA_FILENAME_CURRENTLOG) != 0u32 || (has_status && status == 1u32))
+        && (dw_flags & PLA_FILENAME_CREATEONLY) == 0u32
+    {
+        if name_opt.clone() is .Some(cname) {
+            if (try pla_find_collection_key(cname, KEY_READ)) is .Ok((_, k)) {
+                let cur = pla_reg_query_string(k, "Current Log File Name")
+                let _ = PdhPerfExtHost.reg_close(k)
+                if cur is .Some(cn) && !cn.is_empty() { return .Some(move cn) }
+            }
+        }
+    }
+    let base_name = match base_raw {
+        .Some(s) => if !s.is_empty() { s.clone() } else { match name_opt { .Some(n) => n.clone(), .None => "PerfLog" } }
+        .None => match name_opt { .Some(n) => n.clone(), .None => "PerfLog" }
+    }
+    let formatted = if file_format == 6u32 {
+        let sr = sql_raw ?? ""
+        if starts_with_ascii_ci(sr, "SQL:") { "$sr!$base_name" } else { "SQL:$sr!$base_name" }
+    } else {
+        let folder = match folder_raw {
+            .Some(s) => if !s.is_empty() { s.clone() } else { pla_default_folder() }
+            .None => pla_default_folder()
+        }
+        let sep = if folder.ends_with("\\") || folder.ends_with("/") { "" } else { "\\" }
+        let stem = match rfind_byte(base_name, 46u8) {
+            .Some(dot) => {
+                let ext_l = to_ascii_lower(base_name[dot..base_name.len()].clone())
+                if ext_l == ".etl" || ext_l == ".blg" || ext_l == ".csv" || ext_l == ".tsv" {
+                    base_name[0u64..dot].clone()
+                } else {
+                    base_name.clone()
+                }
+            }
+            .None => base_name.clone()
+        }
+        let lt = filetime_to_systemtime(PdhPerfExtHost.now_filetime_local())
+        let sfx = std.bytes.Bytes.new()
+        if auto_format <= 6u32 { sfx.push_byte(95u8) }
+        match auto_format {
+            0u32 => {
+                push_dec_padded(mut sfx, lt.month.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.day.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.hour.to_u64(), 2u64)
+            }
+            1u32 => push_dec_padded(mut sfx, serial.to_u64(), 6u64)
+            2u32 => {
+                push_dec_padded(mut sfx, lt.year.to_u64(), 4u64)
+                push_dec_padded(mut sfx, day_of_year(lt.year, lt.month, lt.day), 3u64)
+            }
+            3u32 => {
+                push_dec_padded(mut sfx, lt.year.to_u64(), 4u64)
+                push_dec_padded(mut sfx, lt.month.to_u64(), 2u64)
+            }
+            4u32 => {
+                push_dec_padded(mut sfx, lt.year.to_u64(), 4u64)
+                push_dec_padded(mut sfx, lt.month.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.day.to_u64(), 2u64)
+            }
+            5u32 => {
+                push_dec_padded(mut sfx, lt.year.to_u64(), 4u64)
+                push_dec_padded(mut sfx, lt.month.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.day.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.hour.to_u64(), 2u64)
+            }
+            6u32 => {
+                push_dec_padded(mut sfx, lt.month.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.day.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.hour.to_u64(), 2u64)
+                push_dec_padded(mut sfx, lt.minute.to_u64(), 2u64)
+            }
+            _ => {}
+        }
+        let ext = match file_format & 0xFFFFu32 {
+            0u32 => ".csv"
+            1u32 => ".tsv"
+            2u32 | 3u32 => ".blg"
+            4u32 | 5u32 => ".etl"
+            _ => ""
+        }
+        let sfx_s = (try sfx.to_str()).ok() ?? ""
+        "$folder$sep$stem$sfx_s$ext"
+    }
+    let final_s = if pdhi_pla_replace_blanks_unit(server)? is .Some(ru) {
+        let units = win32_rt_base.utf8_to_utf16_units(formatted)
+        for i in 0u64..units.len() {
+            if units[i] == 32u16 { units[i] = ru }
+        }
+        wunits_to_str_lossy(units.view_of())
+    } else {
+        move formatted
+    }
+    .Some(move final_s)
+}
+
+priv fn pla_default_folder() -> str needs { PdhPerfExtHost } {
+    if (try PdhPerfExtHost.reg_open_hklm(SYSMONLOG_ROOT, KEY_READ)) is .Ok(k) {
+        let f = pla_reg_query_string(k, "DefaultLogFileFolder")
+        let _ = PdhPerfExtHost.reg_close(k)
+        if f is .Some(s) && !s.is_empty() { return move s }
+    }
+    PdhPerfExtHost.expand_env_strings_w("%SystemDrive%\\PerfLogs") ?? "%SystemDrive%\\PerfLogs"
+}
+
+pub fn pdh_pla_get_log_file_name_w(
+    name_ptr: u64,
+    server_ptr: u64,
+    p_info: u64,
+    dw_flags: u32,
+    pcch: u64,
+    out_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pcch, 4u64) { return PDH_INVALID_ARGUMENT }
+    let cap = rd_u32(pcch)
+    if out_buf == 0u64 && cap != 0u32 { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let name_opt = try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    let res_opt: Option<str> = if p_info != 0u64 {
+        if !readable(p_info, PDH_PLA_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+        let mask = rd_u32(p_info)
+        let log_type = rd_u32(p_info + 0x18u64)
+        let has_status = (mask & PLA_F_STATUS) != 0u32
+        let status = rd_u32(p_info + 0xA8u64)
+        let ff = if (mask & PLA_F_FORMAT) != 0u32 { rd_u32(p_info + 0x48u64) } else { 2u32 }
+        let af = if (mask & PLA_F_AUTOFORMAT) != 0u32 { rd_u32(p_info + 0x4Cu64) } else { std.u32.MAX }
+        let ser = if (mask & PLA_F_SERIAL) != 0u32 { rd_u32(p_info + 0x50u64) } else { 1u32 }
+        let base_raw: Option<str> = if (mask & PLA_F_FILENAME) != 0u32 {
+            (try read_wide_z_strict_opt(rd_u64(p_info + 0x38u64), 32768u64)).ok() ?? .None
+        } else { .None }
+        let folder_raw: Option<str> = if (mask & PLA_F_DEFAULTDIR) != 0u32 {
+            (try read_wide_z_strict_opt(rd_u64(p_info + 0x30u64), 32768u64)).ok() ?? .None
+        } else { .None }
+        let sql_raw: Option<str> = if (mask & PLA_F_SQLNAME) != 0u32 {
+            (try read_wide_z_strict_opt(rd_u64(p_info + 0x40u64), 32768u64)).ok() ?? .None
+        } else { .None }
+        try {
+            pla_build_log_file_name(name_opt, server, mask, log_type, has_status, status, ff, af, ser, base_raw, folder_raw, sql_raw, dw_flags)?
+        } catch { PdhError.Code(e) => return e }
+    } else {
+        let .Some(cname) = name_opt else { return PDH_INVALID_ARGUMENT }
+        if cname.is_empty() { return PDH_INVALID_ARGUMENT }
+        let (_, key) = try { pla_find_collection_key(cname, KEY_READ)? } catch { PdhError.Code(e) => return e }
+        let r = try pla_format_log_file_name_from_key(cname, server, key, dw_flags)
+        let _ = PdhPerfExtHost.reg_close(key)
+        match r {
+            .Ok(v) => v.clone()
+            .Err(PdhError.Code(e)) => return e
+        }
+    }
+    let .Some(formatted) = res_opt else {
+        wr_u32(pcch, 1u32)
+        if out_buf != 0u64 && cap >= 1u32 {
+            if !writable(out_buf, 2u64) { return PDH_INVALID_ARGUMENT }
+            wr_u16(out_buf, 0u16)
+        }
+        return ERROR_SUCCESS_I32
+    }
+    let w = str_to_wunits_z(formatted)
+    let needed = low_u32(w.len())
+    wr_u32(pcch, needed)
+    if out_buf == 0u64 || cap < needed { return PDH_INSUFFICIENT_BUFFER }
+    if !writable(out_buf, w.len() * 2u64) { return PDH_INVALID_ARGUMENT }
+    write_wunits(out_buf, w.view_of())
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdhi_pla_set_run_as(
+    name_ptr: u64,
+    server_ptr: u64,
+    user_ptr: u64,
+    pass_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(name) = (try { read_wide_z_strict_opt(name_ptr, 32768u64)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }) else { return PDH_INVALID_ARGUMENT }
+    if name.is_empty() { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let user = try { read_wide_z_strict_opt(user_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if pass_ptr != 0u64 || !pla_is_default_runas_user(user) { return PDH_ACCESS_DENIED }
+    let (_, key) = try { pla_find_collection_key(name, KEY_ALL_ACCESS)? } catch { PdhError.Code(e) => return e }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+    let dr = PdhPerfExtHost.reg_delete_value(key, "Key")
+    if dr != 0u32 && dr != 2u32 { return pla_map_win32(dr) }
+    let sr = pla_reg_set_string(key, "Run As", "", REG_SZ)
+    if sr != 0u32 { return pla_map_win32(sr) }
+    pla_map_win32(pla_touch_last_modified(key))
+}

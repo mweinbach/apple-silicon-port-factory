@@ -1,0 +1,1186 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{loadperf.rs,pdh.rs,pdh/*.rs,tdh.rs}:
+// Adapted from Wine 11.23 dlls/loadperf/ and dlls/tdh/, and Wine 12.0-rc2
+// include/{pdh.h,pdhmsg.h,winperf.h} (Copyright 2007 Andrey Turkin and Hans
+// Leidekker, and the Wine project authors).
+
+/// Win32 / PDH / TDH status constants, GUID & `SYSTEMTIME`/`FILETIME`
+/// conversions, checked and wrapping arithmetic, unaligned-safe
+/// `port_guest_mem` (`align 1`) memory accessors, UTF-8/UTF-16 codecs, and
+/// ASCII string helpers for `win32_pdh_perf_ext`.
+namespace win32_pdh_perf_ext
+
+// ---------------------------------------------------------------------------
+// Win32 / PDH / TDH constants
+// ---------------------------------------------------------------------------
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_SUCCESS_I32: i32 = 0i32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+pub const ERROR_WMI_DP_NOT_FOUND: u32 = 0x1070u32
+pub const ERROR_WMI_DP_FAILED: u32 = 0x1072u32
+pub const ERROR_EVT_INVALID_EVENT_DATA: u32 = 15005u32
+
+pub const PDH_CSTATUS_VALID_DATA: u32 = 0u32
+pub const PDH_CSTATUS_NO_MACHINE: i32 = -2147481648i32 // 0x800007D0
+pub const PDH_CSTATUS_NO_INSTANCE: i32 = -2147481647i32 // 0x800007D1
+pub const PDH_MORE_DATA: i32 = -2147481646i32 // 0x800007D2
+pub const PDH_RETRY: i32 = -2147481644i32 // 0x800007D4
+pub const PDH_NO_DATA: i32 = -2147481643i32 // 0x800007D5
+pub const PDH_CALC_NEGATIVE_DENOMINATOR: i32 = -2147481642i32 // 0x800007D6
+pub const PDH_CALC_NEGATIVE_TIMEBASE: i32 = -2147481641i32 // 0x800007D7
+pub const PDH_CALC_NEGATIVE_VALUE: i32 = -2147481640i32 // 0x800007D8
+pub const PDH_DIALOG_CANCELLED: i32 = -2147481639i32 // 0x800007D9
+pub const PDH_UNABLE_CONNECT_MACHINE: i32 = -2147481636i32 // 0x800007DC
+pub const PDH_PLA_VALIDATION_WARNING: i32 = -2147480589i32 // 0x80000BF3
+pub const PDH_CSTATUS_NO_OBJECT: i32 = -1073738824i32 // 0xC0000BB8
+pub const PDH_CSTATUS_NO_COUNTER: i32 = -1073738823i32 // 0xC0000BB9
+pub const PDH_MEMORY_ALLOCATION_FAILURE: i32 = -1073738821i32 // 0xC0000BBB
+pub const PDH_INVALID_HANDLE: i32 = -1073738820i32 // 0xC0000BBC
+pub const PDH_INVALID_ARGUMENT: i32 = -1073738819i32 // 0xC0000BBD
+pub const PDH_CSTATUS_BAD_COUNTERNAME: i32 = -1073738816i32 // 0xC0000BC0
+pub const PDH_INSUFFICIENT_BUFFER: i32 = -1073738814i32 // 0xC0000BC2
+pub const PDH_UNABLE_READ_NAME_STRINGS: i32 = -1073738813i32 // 0xC0000BC3
+pub const PDH_INVALID_PATH: i32 = -1073738812i32 // 0xC0000BC4
+pub const PDH_INVALID_INSTANCE: i32 = -1073738811i32 // 0xC0000BC5
+pub const PDH_INVALID_DATA: i32 = -1073738810i32 // 0xC0000BC6
+pub const PDH_NO_DIALOG_DATA: i32 = -1073738809i32 // 0xC0000BC7
+pub const PDH_LOG_FILE_CREATE_ERROR: i32 = -1073738807i32 // 0xC0000BC9
+pub const PDH_LOG_FILE_OPEN_ERROR: i32 = -1073738806i32 // 0xC0000BCA
+pub const PDH_NO_MORE_DATA: i32 = -1073738804i32 // 0xC0000BCC
+pub const PDH_ENTRY_NOT_IN_LOG_FILE: i32 = -1073738803i32 // 0xC0000BCD
+pub const PDH_DATA_SOURCE_IS_REAL_TIME: i32 = -1073738801i32 // 0xC0000BCF
+pub const PDH_UNABLE_READ_LOG_HEADER: i32 = -1073738800i32 // 0xC0000BD0
+pub const PDH_FILE_NOT_FOUND: i32 = -1073738799i32 // 0xC0000BD1
+pub const PDH_FILE_ALREADY_EXISTS: i32 = -1073738798i32 // 0xC0000BD2
+pub const PDH_NOT_IMPLEMENTED: i32 = -1073738797i32 // 0xC0000BD3
+pub const PDH_STRING_NOT_FOUND: i32 = -1073738796i32 // 0xC0000BD4
+pub const PDH_UNKNOWN_LOG_FORMAT: i32 = -1073738794i32 // 0xC0000BD6
+pub const PDH_UNKNOWN_LOGSVC_COMMAND: i32 = -1073738793i32 // 0xC0000BD7
+pub const PDH_LOGSVC_QUERY_NOT_FOUND: i32 = -1073738792i32 // 0xC0000BD8
+pub const PDH_LOGSVC_NOT_OPENED: i32 = -1073738791i32 // 0xC0000BD9
+pub const PDH_ACCESS_DENIED: i32 = -1073738789i32 // 0xC0000BDB
+pub const PDH_LOG_FILE_TOO_SMALL: i32 = -1073738788i32 // 0xC0000BDC
+pub const PDH_INVALID_DATASOURCE: i32 = -1073738787i32 // 0xC0000BDD
+pub const PDH_INVALID_SQLDB: i32 = -1073738786i32 // 0xC0000BDE
+pub const PDH_SQL_ALLOC_FAILED: i32 = -1073738784i32 // 0xC0000BE0
+pub const PDH_SQL_ALLOCCON_FAILED: i32 = -1073738783i32 // 0xC0000BE1
+pub const PDH_SQL_EXEC_DIRECT_FAILED: i32 = -1073738782i32 // 0xC0000BE2
+pub const PDH_SQL_FETCH_FAILED: i32 = -1073738781i32 // 0xC0000BE3
+pub const PDH_SQL_CONNECT_FAILED: i32 = -1073738778i32 // 0xC0000BE6
+pub const PDH_PLA_ERROR_SCHEDULE_OVERLAP: i32 = -1073738775i32 // 0xC0000BE9
+pub const PDH_PLA_ERROR_SCHEDULE_ELAPSED: i32 = -1073738774i32 // 0xC0000BEA
+pub const PDH_PLA_ERROR_NOSTART: i32 = -1073738773i32 // 0xC0000BEB
+pub const PDH_PLA_COLLECT_SCHEDULE_ELAPSED: i32 = -1073738772i32 // 0xC0000BEC
+pub const PDH_PLA_COLLECT_NOSTART: i32 = -1073738771i32 // 0xC0000BED
+pub const PDH_PLA_COLLECTION_ALREADY_EXISTS: i32 = -1073738770i32 // 0xC0000BEE
+pub const PDH_PLA_ERROR_TYPE_MISMATCH: i32 = -1073738769i32 // 0xC0000BEF
+pub const PDH_PLA_FILEPATH: i32 = -1073738768i32 // 0xC0000BF0
+pub const PDH_PLA_VALIDATION_ERROR: i32 = -1073738764i32 // 0xC0000BF4
+pub const PDH_INVALID_SQL_LOG_FORMAT: i32 = -1073738763i32 // 0xC0000BF5
+pub const PDH_UNMATCHED_APPEND_COUNTER: i32 = -1073738756i32 // 0xC0000BFC
+
+pub const PDH_FMT_LONG: u32 = 0x0000_0100u32
+pub const PDH_FMT_DOUBLE: u32 = 0x0000_0200u32
+pub const PDH_FMT_LARGE: u32 = 0x0000_0400u32
+pub const PDH_FMT_NOSCALE: u32 = 0x0000_1000u32
+pub const PDH_FMT_1000: u32 = 0x0000_2000u32
+pub const PDH_FMT_NOCAP100: u32 = 0x0000_8000u32
+pub const PDH_FMT_TYPE_MASK: u32 = 0x0000_0F00u32
+pub const PDH_FMT_SUPPORTED_MODS: u32 = PDH_FMT_NOSCALE | PDH_FMT_1000 | PDH_FMT_NOCAP100
+
+pub const PDH_LOG_READ_ACCESS: u32 = 0x0001_0000u32
+pub const PDH_LOG_WRITE_ACCESS: u32 = 0x0002_0000u32
+pub const PDH_LOG_UPDATE_ACCESS: u32 = 0x0004_0000u32
+pub const PDH_LOG_ACCESS_MASK: u32 = 0x000F_0000u32
+pub const PDH_LOG_CREATE_NEW: u32 = 0x0000_0001u32
+pub const PDH_LOG_CREATE_ALWAYS: u32 = 0x0000_0002u32
+pub const PDH_LOG_OPEN_ALWAYS: u32 = 0x0000_0003u32
+pub const PDH_LOG_OPEN_EXISTING: u32 = 0x0000_0004u32
+pub const PDH_LOG_CREATE_MASK: u32 = 0x0000_000Fu32
+pub const PDH_LOG_OPT_USER_STRING: u32 = 0x0100_0000u32
+pub const PDH_LOG_OPT_CIRCULAR: u32 = 0x0200_0000u32
+pub const PDH_LOG_OPT_MAX_IS_BYTES: u32 = 0x0400_0000u32
+pub const PDH_LOG_OPT_APPEND: u32 = 0x0800_0000u32
+pub const PDH_LOG_OPT_MASK: u32 = 0x0F00_0000u32
+
+pub const PDH_LOG_TYPE_CSV: u32 = 1u32
+pub const PDH_LOG_TYPE_TSV: u32 = 2u32
+pub const PDH_LOG_TYPE_SQL: u32 = 7u32
+pub const PDH_MAX_COUNTER_PATH: u64 = 2048u64
+pub const PDH_MAX_TEXT_LOG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub const QPC_FREQUENCY: i64 = 10_000_000i64
+
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// Narrowing, checked & wrapping arithmetic, float helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn u32_low_u8(v: u32) -> u8 { (v & 0xFFu32).to_u8() }
+pub fn u16_low_u8(v: u16) -> u8 { (v & 0xFFu16).to_u8() }
+
+pub fn ret_i32(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn ret_u32(v: u32) -> u64 { v.to_u64() }
+pub fn bool_u64(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    if a > std.u32.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn saturating_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b >= 0i64 {
+        if a > std.i64.MAX - b { .None } else { .Some(a + b) }
+    } else {
+        if a < std.i64.MIN - b { .None } else { .Some(a + b) }
+    }
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b >= 0i64 {
+        if a < std.i64.MIN + b { .None } else { .Some(a - b) }
+    } else {
+        if a > std.i64.MAX + b { .None } else { .Some(a - b) }
+    }
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 { return .Some(0i64) }
+    let neg = (a < 0i64) != (b < 0i64)
+    let ua = if a < 0i64 { wrapping_sub_u64(0u64, a.cast_unsigned()) } else { a.cast_unsigned() }
+    let ub = if b < 0i64 { wrapping_sub_u64(0u64, b.cast_unsigned()) } else { b.cast_unsigned() }
+    let .Some(p) = checked_mul64(ua, ub) else { return .None }
+    if neg {
+        if p > 0x8000_0000_0000_0000u64 { return .None }
+        if p == 0x8000_0000_0000_0000u64 { return .Some(std.i64.MIN) }
+        .Some(-(p.cast_signed()))
+    } else {
+        if p > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+        .Some(p.cast_signed())
+    }
+}
+
+pub fn checked_add_signed64(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0i64 {
+        checked_add64(base, delta.cast_unsigned())
+    } else {
+        let mag = wrapping_sub_u64(0u64, delta.cast_unsigned())
+        if base < mag { .None } else { .Some(base - mag) }
+    }
+}
+
+pub fn saturating_add64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn saturating_sub64(a: u64, b: u64) -> u64 {
+    if a <= b { 0u64 } else { a - b }
+}
+
+pub fn saturating_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+pub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+pub fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@overflow(wrap)
+pub fn wrapping_add_u32(a: u32, b: u32) -> u32 { a + b }
+@overflow(wrap)
+pub fn wrapping_sub_u32(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap)
+pub fn wrapping_mul_u32(a: u32, b: u32) -> u32 { a * b }
+@overflow(wrap)
+pub fn wrapping_add_u64(a: u64, b: u64) -> u64 { a + b }
+@overflow(wrap)
+pub fn wrapping_sub_u64(a: u64, b: u64) -> u64 { a - b }
+@overflow(wrap)
+pub fn wrapping_mul_u64(a: u64, b: u64) -> u64 { a * b }
+@overflow(wrap)
+pub fn wrapping_add_i32(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+pub fn wrapping_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+pub fn mul_div_u64_to_i64(a: u64, b: u64, d: u64) -> Option<i64> {
+    if d == 0u64 { return .None }
+    let w = std.u64.mul_wide(a, b)
+    let res: Option<(u64, u64)> = try std.u64.div_rem_wide(w, d)
+    let .Some((q, _)) = res else { return .None }
+    if q > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+    .Some(q.cast_signed())
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let r: Option<u64> = try std.num.parse_u64(s)
+    r
+}
+
+pub fn parse_u32_opt(s: str) -> Option<u32> {
+    let r: Option<u32> = try std.num.parse_u32(s)
+    r
+}
+
+pub fn parse_u16_opt(s: str) -> Option<u16> {
+    let r: Option<u16> = try std.num.parse_u16(s)
+    r
+}
+
+pub fn parse_i32_opt(s: str) -> Option<i32> {
+    let r: Option<i32> = try std.num.parse_i32(s)
+    r
+}
+
+pub fn u8_to_i16_sext(b: u8) -> i16 {
+    if b >= 128u8 { b.to_i16() - 256i16 } else { b.to_i16() }
+}
+
+pub fn i16_to_u16_bits(v: i16) -> u16 {
+    if v < 0i16 {
+        low_u16((v.to_i64() + 65536i64).cast_unsigned())
+    } else {
+        low_u16(v.to_i64().cast_unsigned())
+    }
+}
+
+pub fn u16_to_i16_bits(v: u16) -> i16 {
+    if v >= 32768u16 {
+        (v - 32768u16).to_i16() - 32767i16 - 1i16
+    } else {
+        v.to_i16()
+    }
+}
+
+pub fn f64_to_i32_sat(x: f64) -> i32 {
+    if std.f64.is_nan(x) { return 0i32 }
+    std.f64.to_i32_sat(x)
+}
+
+pub fn f64_to_i64_sat(x: f64) -> i64 {
+    if std.f64.is_nan(x) { return 0i64 }
+    if x >= 9223372036854775808.0f64 { return std.i64.MAX }
+    if x <= -9223372036854775808.0f64 { return std.i64.MIN }
+    std.f64.to_i64(x)
+}
+
+pub fn pow10_scale(exp: i32) -> f64 {
+    match exp {
+        -7i32 => 1.0e-7f64
+        -6i32 => 1.0e-6f64
+        -5i32 => 1.0e-5f64
+        -4i32 => 1.0e-4f64
+        -3i32 => 1.0e-3f64
+        -2i32 => 1.0e-2f64
+        -1i32 => 1.0e-1f64
+        0i32 => 1.0f64
+        1i32 => 10.0f64
+        2i32 => 100.0f64
+        3i32 => 1000.0f64
+        4i32 => 10000.0f64
+        5i32 => 100000.0f64
+        6i32 => 1000000.0f64
+        7i32 => 10000000.0f64
+        _ => std.f64.pow(10.0f64, exp.to_f64())
+    }
+}
+
+pub fn current_monotonic_ns() -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if PdhPerfExtHost.monotonic_ns() is .Some(ns) { return ns }
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 { return 0u64 }
+    let ticks = port_guest_mem.cntvct()
+    let secs = ticks / freq
+    let rem = ticks % freq
+    let w = std.u64.mul_wide(rem, 1_000_000_000u64)
+    let qr: Option<(u64, u64)> = try std.u64.div_rem_wide(w, freq)
+    let sub = match qr {
+        .Some((q, _)) => q
+        .None => 0u64
+    }
+    saturating_add64(saturating_mul64(secs, 1_000_000_000u64), sub)
+}
+
+// ---------------------------------------------------------------------------
+// GUID & SYSTEMTIME / FILETIME helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub const GUID_ZERO: Guid = Guid { lo: 0u64, hi: 0u64 }
+
+pub fn Guid.from_bytes_slice(b: [u8], off: u64) -> Guid {
+    Guid { lo: le_u64(b, off), hi: le_u64(b, off + 8u64) }
+}
+
+pub fn Guid.from_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
+    let lo = d1.to_u64() | (d2.to_u64() << 32u64) | (d3.to_u64() << 48u64)
+    let hi = d4[0].to_u64()
+        | (d4[1].to_u64() << 8u64)
+        | (d4[2].to_u64() << 16u64)
+        | (d4[3].to_u64() << 24u64)
+        | (d4[4].to_u64() << 32u64)
+        | (d4[5].to_u64() << 40u64)
+        | (d4[6].to_u64() << 48u64)
+        | (d4[7].to_u64() << 56u64)
+    Guid { lo, hi }
+}
+
+pub fn Guid.byte(g: Guid, idx: u64) -> u8 {
+    if idx < 8u64 {
+        low_u8(g.lo >> (idx * 8u64))
+    } else {
+        low_u8(g.hi >> ((idx - 8u64) * 8u64))
+    }
+}
+
+pub fn format_guid_upper(g: Guid) -> str {
+    format_guid_cased(g, true)
+}
+
+pub fn format_guid_lower(g: Guid) -> str {
+    format_guid_cased(g, false)
+}
+
+priv fn hex_digit(n: u8, upper: bool) -> u8 {
+    if n < 10u8 { 48u8 + n } else if upper { 55u8 + n } else { 87u8 + n }
+}
+
+pub fn push_hex_u8(mut out: std.bytes.Bytes, v: u8, upper: bool) {
+    out.push_byte(hex_digit((v >> 4u8) & 0xFu8, upper))
+    out.push_byte(hex_digit(v & 0xFu8, upper))
+}
+
+pub fn push_hex_u64_unpadded(mut out: std.bytes.Bytes, v: u64, upper: bool) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let started = false
+    let sh: u64 = 60u64
+    loop {
+        let nib = ((v >> sh) & 0xFu64).to_u8()
+        if nib != 0u8 || started {
+            started = true
+            out.push_byte(hex_digit(nib, upper))
+        }
+        if sh == 0u64 { break }
+        sh -= 4u64
+    }
+}
+
+pub fn format_hex_u64_padded(v: u64, digits: u64, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(digits)
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        let nib = if i * 4u64 < 64u64 { ((v >> (i * 4u64)) & 0xFu64).to_u8() } else { 0u8 }
+        out.push_byte(hex_digit(nib, upper))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn push_dec_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp: Vec<u8> = []
+    let n = v
+    if n == 0u64 {
+        tmp.push(48u8)
+    } else {
+        while n > 0u64 {
+            tmp.push(48u8 + (n % 10u64).to_u8())
+            n /= 10u64
+        }
+    }
+    let pad = if width > tmp.len() { width - tmp.len() } else { 0u64 }
+    for _ in 0u64..pad { out.push_byte(48u8) }
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+priv fn format_guid_cased(g: Guid, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(38u64)
+    out.push_byte(123u8) // '{'
+    push_hex_u8(mut out, g.byte(3u64), upper)
+    push_hex_u8(mut out, g.byte(2u64), upper)
+    push_hex_u8(mut out, g.byte(1u64), upper)
+    push_hex_u8(mut out, g.byte(0u64), upper)
+    out.push_byte(45u8)
+    push_hex_u8(mut out, g.byte(5u64), upper)
+    push_hex_u8(mut out, g.byte(4u64), upper)
+    out.push_byte(45u8)
+    push_hex_u8(mut out, g.byte(7u64), upper)
+    push_hex_u8(mut out, g.byte(6u64), upper)
+    out.push_byte(45u8)
+    push_hex_u8(mut out, g.byte(8u64), upper)
+    push_hex_u8(mut out, g.byte(9u64), upper)
+    out.push_byte(45u8)
+    for i in 10u64..16u64 { push_hex_u8(mut out, g.byte(i), upper) }
+    out.push_byte(125u8) // '}'
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+pub fn hex_byte_at(s: str, off: u64) -> Option<u8> {
+    if off + 1u64 >= s.len() { return .None }
+    let .Some(hi) = hex_nibble(s.byte(off)) else { return .None }
+    let .Some(lo) = hex_nibble(s.byte(off + 1u64)) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+/// Parse standard braced/unbraced `8-4-4-4-12` GUID (optional `{...}`), trimming ASCII whitespace.
+pub fn parse_guid_hyphenated(text: str) -> Option<Guid> {
+    let s = trim_ascii(text)
+    if s.len() >= 1u64 && s.byte(0u64) == 123u8 { s = s[1u64..s.len()].clone() }
+    if s.len() >= 1u64 && s.byte(s.len() - 1u64) == 125u8 { s = s[0u64..s.len() - 1u64].clone() }
+    if s.len() != 36u64 { return .None }
+    if s.byte(8u64) != 45u8 || s.byte(13u64) != 45u8 || s.byte(18u64) != 45u8 || s.byte(23u64) != 45u8 {
+        return .None
+    }
+    let .Some(b3) = hex_byte_at(s, 0u64) else { return .None }
+    let .Some(b2) = hex_byte_at(s, 2u64) else { return .None }
+    let .Some(b1) = hex_byte_at(s, 4u64) else { return .None }
+    let .Some(b0) = hex_byte_at(s, 6u64) else { return .None }
+    let .Some(b5) = hex_byte_at(s, 9u64) else { return .None }
+    let .Some(b4) = hex_byte_at(s, 11u64) else { return .None }
+    let .Some(b7) = hex_byte_at(s, 14u64) else { return .None }
+    let .Some(b6) = hex_byte_at(s, 16u64) else { return .None }
+    let .Some(b8) = hex_byte_at(s, 19u64) else { return .None }
+    let .Some(b9) = hex_byte_at(s, 21u64) else { return .None }
+    let .Some(b10) = hex_byte_at(s, 24u64) else { return .None }
+    let .Some(b11) = hex_byte_at(s, 26u64) else { return .None }
+    let .Some(b12) = hex_byte_at(s, 28u64) else { return .None }
+    let .Some(b13) = hex_byte_at(s, 30u64) else { return .None }
+    let .Some(b14) = hex_byte_at(s, 32u64) else { return .None }
+    let .Some(b15) = hex_byte_at(s, 34u64) else { return .None }
+    let lo = b0.to_u64() | (b1.to_u64() << 8u64) | (b2.to_u64() << 16u64) | (b3.to_u64() << 24u64)
+        | (b4.to_u64() << 32u64) | (b5.to_u64() << 40u64) | (b6.to_u64() << 48u64) | (b7.to_u64() << 56u64)
+    let hi = b8.to_u64() | (b9.to_u64() << 8u64) | (b10.to_u64() << 16u64) | (b11.to_u64() << 24u64)
+        | (b12.to_u64() << 32u64) | (b13.to_u64() << 40u64) | (b14.to_u64() << 48u64) | (b15.to_u64() << 56u64)
+    .Some(Guid { lo, hi })
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 1601u16
+    pub month: u16 = 1u16
+    pub day_of_week: u16 = 1u16
+    pub day: u16 = 1u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub millisecond: u16 = 0u16
+}
+
+priv fn is_leap_year(y: u16) -> bool {
+    (y % 4u16 == 0u16 && y % 100u16 != 0u16) || (y % 400u16 == 0u16)
+}
+
+priv fn days_in_month(y: u16, m: u16) -> u16 {
+    match m {
+        1u16 | 3u16 | 5u16 | 7u16 | 8u16 | 10u16 | 12u16 => 31u16
+        4u16 | 6u16 | 9u16 | 11u16 => 30u16
+        2u16 => if is_leap_year(y) { 29u16 } else { 28u16 }
+        _ => 0u16
+    }
+}
+
+/// Convert civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv const DAYS_1601_TO_1970: i64 = 134774i64
+priv const TICKS_PER_MS: u64 = 10_000u64
+priv const TICKS_PER_SEC: u64 = 10_000_000u64
+priv const TICKS_PER_DAY: u64 = 864_000_000_000u64
+
+pub fn systemtime_to_filetime(st: SystemTime) -> Option<u64> {
+    if st.year < 1601u16 || st.year > 30827u16 { return .None }
+    if st.month < 1u16 || st.month > 12u16 { return .None }
+    let dim = days_in_month(st.year, st.month)
+    if st.day < 1u16 || st.day > dim { return .None }
+    if st.hour > 23u16 || st.minute > 59u16 || st.second > 59u16 || st.millisecond > 999u16 {
+        return .None
+    }
+    let days = days_from_civil(st.year.to_i64(), st.month.to_i64(), st.day.to_i64()) + DAYS_1601_TO_1970
+    if days < 0i64 { return .None }
+    let secs = st.hour.to_u64() * 3600u64 + st.minute.to_u64() * 60u64 + st.second.to_u64()
+    let .Some(d_ticks) = checked_mul64(days.cast_unsigned(), TICKS_PER_DAY) else { return .None }
+    let .Some(s_ticks) = checked_add64(d_ticks, secs * TICKS_PER_SEC) else { return .None }
+    checked_add64(s_ticks, st.millisecond.to_u64() * TICKS_PER_MS)
+}
+
+pub fn filetime_to_systemtime(ft: u64) -> SystemTime {
+    let total_days = (ft / TICKS_PER_DAY).cast_signed()
+    let rem = ft % TICKS_PER_DAY
+    let hour = (rem / (3600u64 * TICKS_PER_SEC)).to_u16()
+    let r2 = rem % (3600u64 * TICKS_PER_SEC)
+    let minute = (r2 / (60u64 * TICKS_PER_SEC)).to_u16()
+    let r3 = r2 % (60u64 * TICKS_PER_SEC)
+    let second = (r3 / TICKS_PER_SEC).to_u16()
+    let millisecond = ((r3 % TICKS_PER_SEC) / TICKS_PER_MS).to_u16()
+    let z = total_days - DAYS_1601_TO_1970 + 719468i64
+    let era = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    let dow = ((total_days + 1i64) % 7i64)
+    SystemTime {
+        year: if y < 0i64 { 0u16 } else { (y.cast_unsigned() & 0xFFFFu64).to_u16() }
+        month: (m.cast_unsigned() & 0xFFFFu64).to_u16()
+        day_of_week: (dow.cast_unsigned() & 0xFFFFu64).to_u16()
+        day: (d.cast_unsigned() & 0xFFFFu64).to_u16()
+        hour
+        minute
+        second
+        millisecond
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` (`align 1`) accessors & byte helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if addr <= 0xFFFFu64 { return false }
+    if len == 0u64 { return true }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn accessible_bytes(addr: u64, len: u64, write: bool) -> bool needs { PdhPerfExtHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    PdhPerfExtHost.is_accessible(addr, len, write)
+}
+
+pub fn readable(addr: u64, len: u64) -> bool needs { PdhPerfExtHost } {
+    addr != 0u64 && accessible_bytes(addr, len, false)
+}
+
+pub fn writable(addr: u64, len: u64) -> bool needs { PdhPerfExtHost } {
+    addr != 0u64 && accessible_bytes(addr, len, true)
+}
+
+pub fn rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+pub fn rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+pub fn rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+pub fn rd_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+}
+pub fn rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+pub fn rd_i64(addr: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr).cast_signed()
+}
+pub fn wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+pub fn wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+pub fn wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+pub fn wr_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v.cast_unsigned())
+}
+pub fn wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+pub fn wr_i64(addr: u64, v: i64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v.cast_unsigned())
+}
+pub fn wr_f64(addr: u64, v: f64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, std.f64.to_bits(v))
+}
+pub fn wr_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len != 0u64 && addr != 0u64 && checked_add64(addr, len).is_some() {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || addr == 0u64 { return [] }
+    let buf = Vec.zeroed_u8(len)
+    let _ = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_ok()
+    move buf
+}
+
+pub fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if src.len() != 0u64 && addr != 0u64 && checked_add64(addr, src.len()).is_some() {
+        let _ = (try port_guest_mem.write_from(addr, src)).is_ok()
+    }
+}
+
+pub fn rd_guid(addr: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
+    Guid { lo: rd_u64(addr), hi: rd_u64(addr + 8u64) }
+}
+
+pub fn wr_guid(addr: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(addr, g.lo)
+    wr_u64(addr + 8u64, g.hi)
+}
+
+pub fn le_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+pub fn le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+pub fn le_u64(b: [u8], off: u64) -> u64 {
+    le_u32(b, off).to_u64() | (le_u32(b, off + 4u64).to_u64() << 32u64)
+}
+pub fn le_i32(b: [u8], off: u64) -> i32 { le_u32(b, off).cast_signed() }
+pub fn le_i64(b: [u8], off: u64) -> i64 { le_u64(b, off).cast_signed() }
+
+pub fn set_le_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = u16_low_u8(v)
+    b[off + 1u64] = u16_low_u8(v >> 8u16)
+}
+pub fn set_le_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = u32_low_u8(v)
+    b[off + 1u64] = u32_low_u8(v >> 8u32)
+    b[off + 2u64] = u32_low_u8(v >> 16u32)
+    b[off + 3u64] = u32_low_u8(v >> 24u32)
+}
+pub fn set_le_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    set_le_u32(mut b, off, low_u32(v))
+    set_le_u32(mut b, off + 4u64, low_u32(v >> 32u64))
+}
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push(u16_low_u8(v))
+    out.push(u16_low_u8(v >> 8u16))
+}
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push(u32_low_u8(v))
+    out.push(u32_low_u8(v >> 8u32))
+    out.push(u32_low_u8(v >> 16u32))
+    out.push(u32_low_u8(v >> 24u32))
+}
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, low_u32(v))
+    push_u32_le(mut out, low_u32(v >> 32u64))
+}
+pub fn append_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { out.push(src[i]) }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded guest string reads/writes & UTF-8 / UTF-16 codecs
+// ---------------------------------------------------------------------------
+
+/// Read NUL-terminated bytes, requiring NUL strictly before `limit` units.
+pub fn read_checked_ansi_z(addr: u64, limit: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if addr == 0u64 || limit == 0u64 { return .None }
+    let out: Vec<u8> = []
+    let last_page = std.u64.MAX
+    let i: u64 = 0u64
+    while i < limit {
+        let .Some(at) = checked_add64(addr, i) else { return .None }
+        let page = at >> 12u64
+        if page != last_page {
+            if !PdhPerfExtHost.is_accessible(at, 1u64, false) { return .None }
+            last_page = page
+        }
+        let b = rd_u8(at)
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+        i += 1u64
+    }
+    .None
+}
+
+/// Read NUL-terminated UTF-16 code units, requiring NUL strictly before `limit` units.
+pub fn read_checked_wide_z(addr: u64, limit: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if addr == 0u64 || limit == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let last_page = std.u64.MAX
+    let i: u64 = 0u64
+    while i < limit {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .None }
+        let .Some(at) = checked_add64(addr, off) else { return .None }
+        let .Some(end_b) = checked_add64(at, 1u64) else { return .None }
+        let p0 = at >> 12u64
+        let p1 = end_b >> 12u64
+        if p0 != last_page || p1 != last_page {
+            if !PdhPerfExtHost.is_accessible(at, 2u64, false) { return .None }
+            last_page = p1
+        }
+        let u = rd_u16(at)
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+        i += 1u64
+    }
+    .None
+}
+
+/// Read up to `limit` UTF-16 code units, stopping at NUL if encountered.
+pub fn read_bounded_wide(addr: u64, limit: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if addr == 0u64 || limit == 0u64 { return .None }
+    let out: Vec<u16> = []
+    for i in 0u64..limit {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .None }
+        let .Some(at) = checked_add64(addr, off) else { return .None }
+        if !PdhPerfExtHost.is_accessible(at, 2u64, false) { return .None }
+        let u = rd_u16(at)
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Some(move out)
+}
+
+/// Read up to `limit` ANSI bytes, stopping at NUL if encountered.
+pub fn read_bounded_ansi(addr: u64, limit: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if addr == 0u64 || limit == 0u64 { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..limit {
+        let .Some(at) = checked_add64(addr, i) else { return .None }
+        if !PdhPerfExtHost.is_accessible(at, 1u64, false) { return .None }
+        let b = rd_u8(at)
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    .Some(move out)
+}
+
+pub fn write_wunits(addr: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..units.len() {
+        wr_u16(addr + i * 2u64, units[i])
+    }
+}
+
+pub fn write_wunits_z(addr: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+    write_wunits(addr, units)
+    wr_u16(addr + units.len() * 2u64, 0u16)
+}
+
+pub fn le_bytes_to_wunits(bytes: [u8]) -> Vec<u16> {
+    let n = bytes.len() / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(le_u16(bytes, i * 2u64)) }
+    move out
+}
+
+pub fn wunits_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() { push_u16_le(mut out, units[i]) }
+    move out
+}
+
+pub fn str_to_wunits_z(s: str) -> Vec<u16> {
+    let out = win32_rt_base.utf8_to_utf16_units(s)
+    out.push(0u16)
+    move out
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        b.push_byte(u32_low_u8(cp))
+    } else if cp <= 0x7FFu32 {
+        b.push_byte(u32_low_u8(0xC0u32 | (cp >> 6u32)))
+        b.push_byte(u32_low_u8(0x80u32 | (cp & 0x3Fu32)))
+    } else if cp <= 0xFFFFu32 {
+        b.push_byte(u32_low_u8(0xE0u32 | (cp >> 12u32)))
+        b.push_byte(u32_low_u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32)))
+        b.push_byte(u32_low_u8(0x80u32 | (cp & 0x3Fu32)))
+    } else {
+        b.push_byte(u32_low_u8(0xF0u32 | (cp >> 18u32)))
+        b.push_byte(u32_low_u8(0x80u32 | ((cp >> 12u32) & 0x3Fu32)))
+        b.push_byte(u32_low_u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32)))
+        b.push_byte(u32_low_u8(0x80u32 | (cp & 0x3Fu32)))
+    }
+}
+
+pub fn wunits_to_str_lossy(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+                push_utf8_cp(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+        }
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn wunits_to_str_strict(units: [u16]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= units.len() { return .None }
+            let lo = units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return .None }
+            let cp = 0x10000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+            push_utf8_cp(mut out, cp)
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return .None
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+pub fn utf8_bytes_to_str_lossy(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) { return s }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 { out.push_byte(b) } else { push_utf8_cp(mut out, 0xFFFDu32) }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn read_wide_z_lossy_opt(addr: u64, limit: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if addr == 0u64 { return .None }
+    let .Some(units) = read_checked_wide_z(addr, limit) else { return .None }
+    .Some(wunits_to_str_lossy(units.view_of()))
+}
+
+pub fn read_ansi_z_lossy_opt(addr: u64, limit: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if addr == 0u64 { return .None }
+    let .Some(bytes) = read_checked_ansi_z(addr, limit) else { return .None }
+    .Some(utf8_bytes_to_str_lossy(bytes.view_of()))
+}
+
+pub fn read_wide_z_strict_opt(addr: u64, limit: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if addr == 0u64 { return .None }
+    let .Some(units) = read_checked_wide_z(addr, limit) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    let .Some(s) = wunits_to_str_strict(units.view_of()) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    .Some(move s)
+}
+
+pub fn read_ansi_z_strict_opt(addr: u64, limit: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if addr == 0u64 { return .None }
+    let .Some(bytes) = read_checked_ansi_z(addr, limit) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    let .Some(units) = PdhPerfExtHost.mb_to_wide(0u32, 8u32, bytes.view_of()) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    let .Some(s) = wunits_to_str_strict(units.view_of()) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    .Some(move s)
+}
+
+pub fn encode_ansi_z(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0u8)
+    move out
+}
+
+pub fn encode_wide_z_bytes(s: str) -> Vec<u8> {
+    win32_rt_base.utf8_to_utf16le_z(s)
+}
+
+// ---------------------------------------------------------------------------
+// ASCII case-folding & string slicing helpers
+// ---------------------------------------------------------------------------
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push_byte(ascii_lower_byte(s.byte(i))) }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push_byte(ascii_upper_byte(s.byte(i))) }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+pub fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_all_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+pub fn trim_ascii(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && is_ascii_ws(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn trim_start_ascii(s: str) -> str {
+    let lo: u64 = 0u64
+    while lo < s.len() && is_ascii_ws(s.byte(lo)) { lo += 1u64 }
+    s[lo..s.len()].clone()
+}
+
+pub fn trim_start_byte(s: str, ch: u8) -> str {
+    let lo: u64 = 0u64
+    while lo < s.len() && s.byte(lo) == ch { lo += 1u64 }
+    s[lo..s.len()].clone()
+}
+
+pub fn trim_byte(s: str, ch: u8) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && s.byte(lo) == ch { lo += 1u64 }
+    while hi > lo && s.byte(hi - 1u64) == ch { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn strip_prefix_str(s: str, pfx: str) -> Option<str> {
+    if s.starts_with(pfx) { .Some(s[pfx.len()..s.len()].clone()) } else { .None }
+}
+
+pub fn strip_suffix_str(s: str, sfx: str) -> Option<str> {
+    if s.ends_with(sfx) { .Some(s[0u64..s.len() - sfx.len()].clone()) } else { .None }
+}
+
+pub fn find_byte(s: str, ch: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+pub fn rfind_byte(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+pub fn contains_byte(s: str, ch: u8) -> bool { find_byte(s, ch).is_some() }
+
+pub fn split_once_byte(s: str, ch: u8) -> Option<(str, str)> {
+    let .Some(idx) = find_byte(s, ch) else { return .None }
+    .Some((s[0u64..idx].clone(), s[idx + 1u64..s.len()].clone()))
+}
+
+pub fn rsplit_once_byte(s: str, ch: u8) -> Option<(str, str)> {
+    let .Some(idx) = rfind_byte(s, ch) else { return .None }
+    .Some((s[0u64..idx].clone(), s[idx + 1u64..s.len()].clone()))
+}
+
+pub fn starts_with_ascii_ci(s: str, pfx: str) -> bool {
+    if s.len() < pfx.len() { return false }
+    eq_ascii_ci(s[0u64..pfx.len()], pfx)
+}
+
+pub fn ends_with_ascii_ci(s: str, sfx: str) -> bool {
+    if s.len() < sfx.len() { return false }
+    eq_ascii_ci(s[s.len() - sfx.len()..s.len()], sfx)
+}
+
+pub fn vec_contains_str_ci(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if eq_ascii_ci(xs[i], target) { return true }
+    }
+    false
+}
+
+pub fn push_unique_str_ci(mut xs: Vec<str>, move val: str) {
+    if !vec_contains_str_ci(xs.view_of(), val) {
+        xs.push(move val)
+    }
+}
+
+pub fn encode_multisz_wide(items: [str]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0u64..items.len() {
+        let u = win32_rt_base.utf8_to_utf16_units(items[i])
+        for j in 0u64..u.len() { out.push(u[j]) }
+        out.push(0u16)
+    }
+    if out.is_empty() { out.push(0u16) }
+    out.push(0u16)
+    move out
+}
+
+pub fn encode_multisz_ansi(items: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..items.len() {
+        let b = std.bytes.of_str(items[i])
+        for j in 0u64..b.len() { out.push(b[j]) }
+        out.push(0u8)
+    }
+    if out.is_empty() { out.push(0u8) }
+    out.push(0u8)
+    move out
+}
+
+pub fn encode_multisz_ansi_cp(items: [str]) -> Vec<u8> needs { PdhPerfExtHost } fails { PdhError } {
+    let out: Vec<u8> = []
+    for i in 0u64..items.len() {
+        let w = win32_rt_base.utf8_to_utf16_units(items[i])
+        let .Some(mb) = PdhPerfExtHost.wide_to_mb(0u32, 0u32, w.view_of()) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        append_bytes(mut out, mb.view_of())
+        out.push(0u8)
+    }
+    if out.is_empty() { out.push(0u8) }
+    out.push(0u8)
+    move out
+}
+
+pub fn split_lines_crlf(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            let end = if i > start && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        let end = if s.byte(s.len() - 1u64) == 13u8 { s.len() - 1u64 } else { s.len() }
+        out.push(s[start..end].clone())
+    }
+    move out
+}
+
+pub fn push_str_as_wide_z_blob(mut blob: Vec<u8>, s: str) -> u32 {
+    if s.is_empty() { return 0u32 }
+    let off = low_u32(blob.len())
+    let w = win32_rt_base.utf8_to_utf16le_z(s)
+    append_bytes(mut blob, w.view_of())
+    off
+}
+
+/// Output span token pair mirroring `OutputBatch` / `WatchedDword` checks.
+@derive(Copy, Eq, Show)
+pub struct CheckedSpan {
+    pub addr: u64
+    pub len: u64
+    pub token: u64
+}
+
+pub fn capture_span(addr: u64, len: u64, write: bool) -> Option<CheckedSpan> needs { PdhPerfExtHost } {
+    if !accessible_bytes(addr, len, write) { return .None }
+    let tok = PdhPerfExtHost.output_span_token(addr, len)
+    .Some(CheckedSpan { addr, len, token: tok })
+}
+
+pub fn span_valid(sp: CheckedSpan) -> bool needs { PdhPerfExtHost } {
+    PdhPerfExtHost.output_span_still_valid(sp.addr, sp.len, sp.token)
+}

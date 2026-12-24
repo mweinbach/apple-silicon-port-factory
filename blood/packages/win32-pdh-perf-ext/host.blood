@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Original host service contract decoupling `win32_pdh_perf_ext` from host
+// telemetry, VFS, registry, SCM, ODBC/SQL, USER32 dialog, timer, and WBEM layers.
+
+/// Fail-closed host hook service `PdhPerfExtHost` and supporting DTO types.
+///
+/// The default `PdhPerfExtHost.Unavailable` layer fails closed on every
+/// cross-package or host-OS operation without fabricating telemetry or
+/// pretending that disk/registry/SQL/UI/timer operations succeeded.
+namespace win32_pdh_perf_ext
+
+/// Error carrying a raw Win32 `ERROR_*` status code.
+@derive(Copy, Eq, Show)
+pub enum Win32Error {
+    Code(u32)
+}
+
+/// Error carrying a raw signed PDH/Win32 `PDH_STATUS` (`i32`) code.
+@derive(Copy, Eq, Show)
+pub enum PdhError {
+    Code(i32)
+}
+
+/// Registry value returned by `PdhPerfExtHost.reg_query_value`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Per-core CPU tick counters `[user, system, idle, nice]` (raw `u32` Darwin ticks).
+@derive(Copy, Default, Eq, Show)
+pub struct CpuCoreTicks {
+    pub user: u32 = 0u32
+    pub system: u32 = 0u32
+    pub idle: u32 = 0u32
+    pub nice: u32 = 0u32
+}
+
+/// Live current-process VM metrics (matching Mach `TASK_VM_INFO`).
+@derive(Copy, Default, Eq, Show)
+pub struct ProcessVmMetrics {
+    pub virtual_size: u64 = 0u64
+    pub resident_size: u64 = 0u64
+    pub internal: u64 = 0u64
+    pub phys_footprint: u64 = 0u64
+}
+
+/// Result of opening a writable PDH CSV/TSV log file via `vfs_open_write_log`.
+@derive(Eq, Show)
+pub struct OpenedWriteLog {
+    pub handle: u64
+    pub existing_len: u64
+    pub existing_bytes: Vec<u8>
+}
+
+/// Column type hint tags passed to `PdhPerfExtHost.sql_query`.
+pub const SQL_COL_STR: u8 = 1u8
+pub const SQL_COL_I32: u8 = 2u8
+pub const SQL_COL_F64: u8 = 3u8
+
+/// Typed cell returned by `PdhPerfExtHost.sql_query`.
+@derive(Show)
+pub enum SqlCell {
+    Null
+    Text(str)
+    I32(i32)
+    F64(f64)
+}
+
+/// Win32 `MSG` snapshot returned by `PdhPerfExtHost.peek_message`.
+@derive(Copy, Default, Eq, Show)
+pub struct WinMsg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt_x: i32 = 0i32
+    pub pt_y: i32 = 0i32
+}
+
+/// Numeric `ValueMap` / `Values` entry returned by `wbem_numeric_map`.
+@derive(Eq, Show)
+pub struct WbemMapEntry {
+    pub value: u32
+    pub label: str
+}
+
+/// Host hook service for `win32_pdh_perf_ext`.
+pub service PdhPerfExtHost default PdhPerfExtHost.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory validation, process heap, COM/guest invocation, OLE helpers
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn output_span_token(addr: u64, len: u64) -> u64
+    fn output_span_still_valid(addr: u64, len: u64, token: u64) -> bool
+    /// Allocate on the guest process heap (`0` = unavailable/failed).
+    fn process_heap_alloc(bytes: u64, zero: bool) -> u64
+    /// Free a block on the guest process heap (`true` = freed by host).
+    fn process_heap_free(ptr: u64) -> bool
+    /// Size of a live block on the guest process heap (`.None` if unknown/not owned).
+    fn process_heap_size(ptr: u64) -> Option<u64>
+    /// True iff `ptr` is a plain unborrowed process-heap block with no shadow heap or user info.
+    fn process_heap_is_plain_unborrowed(ptr: u64) -> bool
+    /// True iff `addr` is a validated executable guest code target.
+    fn is_valid_guest_code(addr: u64) -> bool
+    /// Invoke a Win64 guest function with up to 8 GPR arguments.
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Invoke a Win64 guest function with up to 8 GPR args plus `XMM0..XMM3` low 64 bits.
+    fn call_guest_xmm(
+        fn_va: u64,
+        args: [u64],
+        xmm0: u64,
+        xmm1: u64,
+        xmm2: u64,
+        xmm3: u64,
+    ) -> Option<u64>
+    /// Generate a fresh GUID as `(lo, hi)` little-endian `u64` words.
+    fn co_create_guid() -> Option<(u64, u64)>
+    /// Convert a NUL-terminated UTF-16 string via `oleaut32!VarI2FromStr`.
+    fn var_i2_from_str(units: [u16]) -> Option<i16>
+
+    // -----------------------------------------------------------------------
+    // Clocks, system identity, NLS, and live telemetry
+    // -----------------------------------------------------------------------
+    /// Current UTC `FILETIME` (`100ns` ticks since 1601-01-01).
+    fn now_filetime_utc() -> u64
+    /// Current local `FILETIME` (`100ns` ticks since 1601-01-01).
+    fn now_filetime_local() -> u64
+    /// Optional monotonic nanoseconds override (`.None` falls back to `cntvct`/`cntfrq`).
+    fn monotonic_ns() -> Option<u64>
+    /// `GetTickCount64()` milliseconds since system boot.
+    fn get_tick_count64() -> u64
+    /// Interrupt time in `100ns` units.
+    fn interrupt_time_100ns() -> u64
+    /// Number of logical CPUs (`>= 1`).
+    fn num_cpus() -> u32
+    /// Configured Windows `COMPUTERNAME`.
+    fn computer_name() -> str
+    /// Optional host `gethostname()`.
+    fn host_name() -> Option<str>
+    /// Current guest `.exe` file stem (without `.exe`), if known.
+    fn current_process_stem() -> Option<str>
+    /// Per-core host CPU load ticks (`.None` when telemetry unavailable).
+    fn sample_host_cpu_ticks() -> Option<Vec<CpuCoreTicks>>
+    /// Host `sysconf(_SC_CLK_TCK)` scheduler ticks per second.
+    fn clk_tck_hz() -> i64
+    /// Current process total CPU time (`user + sys`) in nanoseconds (`.None` if unavailable).
+    fn sample_process_cpu_ns() -> Option<u64>
+    /// Current process VM memory metrics (`.None` if unavailable).
+    fn sample_process_vm() -> Option<ProcessVmMetrics>
+    /// Available physical RAM in bytes (`GlobalMemoryStatusEx.ullAvailPhys`).
+    fn sample_avail_phys_bytes() -> Option<u64>
+    /// `GetSystemDefaultUILanguage()` LANGID.
+    fn get_system_default_ui_language() -> u16
+    /// `ExpandEnvironmentStringsW` (`.None` leaves input unchanged).
+    fn expand_env_strings_w(input: str) -> Option<str>
+    /// `MultiByteToWideChar` (`flags & 8 != 0` corresponds to `MB_ERR_INVALID_CHARS`).
+    fn mb_to_wide(cp: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>>
+    /// `WideCharToMultiByte`.
+    fn wide_to_mb(cp: u32, flags: u32, units: [u16]) -> Option<Vec<u8>>
+
+    // -----------------------------------------------------------------------
+    // Virtual filesystem & bounded log I/O
+    // -----------------------------------------------------------------------
+    /// Read up to `max_bytes` from a guest path (returns Win32 error code on failure).
+    fn vfs_read_file(guest_path: str, max_bytes: u64) -> Vec<u8> fails { Win32Error }
+    /// Write `data` to a guest path, optionally creating parent directories (Win32 error code).
+    fn vfs_write_file(guest_path: str, data: [u8], create_parents: bool) -> u32
+    /// Remove a previously created guest file (Win32 error code).
+    fn vfs_remove_file(guest_path: str) -> u32
+    /// Validate that `guest_path` resolves inside a safe non-root guest mount without
+    /// symlinks or protected paths. Returns `0` on success or a `PDH_*` status code.
+    fn vfs_validate_log_write_path(guest_path: str, require_existing_parent_dir: bool) -> i32
+    /// Open a local regular file (`O_NOFOLLOW_ANY`, `nlink == 1`) for PDH log writes.
+    /// `disposition`: `1=CREATE_NEW`, `2=CREATE_ALWAYS`, `3=OPEN_ALWAYS`, `4=OPEN_EXISTING`.
+    fn vfs_open_write_log(
+        guest_path: str,
+        disposition: u32,
+        append_mode: bool,
+        max_read_bytes: u64,
+    ) -> OpenedWriteLog fails { PdhError }
+    /// Append and flush `data` to an open write-log host handle (`0` or `PDH_*` error).
+    fn vfs_append_write_log(handle: u64, data: [u8]) -> i32
+    /// Flush and `sync_data` an open write-log host handle (`0` or `PDH_*` error).
+    fn vfs_sync_write_log(handle: u64) -> i32
+    /// Flush and close an open write-log host handle (`0` or `PDH_*` error).
+    fn vfs_close_write_log(handle: u64) -> i32
+
+    // -----------------------------------------------------------------------
+    // Registry (`HKLM`) & Service Control Manager (`advapi32`)
+    // -----------------------------------------------------------------------
+    fn reg_open_hklm(subkey: str, sam: u32) -> u64 fails { Win32Error }
+    /// Returns `(hkey, disposition)` where `1 = REG_CREATED_NEW_KEY`, `2 = REG_OPENED_EXISTING_KEY`.
+    fn reg_create_hklm(subkey: str, sam: u32) -> (u64, u32) fails { Win32Error }
+    fn reg_close(hkey: u64) -> u32
+    fn reg_query_value(hkey: u64, name: str) -> RegValue fails { Win32Error }
+    fn reg_set_value(hkey: u64, name: str, ty: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_delete_key(hkey: u64, subkey: str) -> u32
+    fn reg_enum_subkey(hkey: u64, index: u32) -> str fails { Win32Error }
+
+    fn scm_open(machine: Option<str>, access: u32) -> u64 fails { Win32Error }
+    fn scm_open_service(h_scm: u64, name: str, access: u32) -> u64 fails { Win32Error }
+    fn scm_close(handle: u64) -> bool
+    fn scm_start_service(h_svc: u64) -> u32
+    fn scm_control_service(h_svc: u64, control: u32) -> u32 fails { Win32Error }
+    fn scm_query_status(h_svc: u64) -> u32 fails { Win32Error }
+
+    // -----------------------------------------------------------------------
+    // SQL / ODBC provider bridge (`odbc32`)
+    // -----------------------------------------------------------------------
+    fn sql_connect(dsn: str) -> u64 fails { PdhError }
+    fn sql_disconnect(conn: u64)
+    fn sql_exec(conn: u64, sql: str) -> i32
+    fn sql_query(conn: u64, sql: str, col_types: [u8]) -> Vec<Vec<SqlCell>> fails { PdhError }
+
+    // -----------------------------------------------------------------------
+    // USER32 dialog path (`PdhBrowseCounters*`, `PdhSelectDataSource*`)
+    // -----------------------------------------------------------------------
+    fn is_window(hwnd: u64) -> bool
+    fn is_interactive_ui() -> bool
+    fn window_exists(hwnd: u64) -> bool
+    fn get_focus() -> u64
+    fn set_focus(hwnd: u64)
+    fn destroy_window(hwnd: u64)
+    fn enable_window(hwnd: u64, enable: bool)
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn set_dlg_item_text(hwnd: u64, id: i32, text: str)
+    fn get_dlg_item_text(hwnd: u64, id: i32, limit: u64) -> Option<str>
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_message_str_w(hwnd: u64, msg: u32, wp: u64, text: str) -> i64
+    fn lb_get_text(hwnd: u64, index: u64, max_chars: u64) -> Option<str>
+    fn end_dialog(hwnd: u64, result: i64)
+    fn dialog_box_indirect(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> Option<i64>
+    fn create_dialog_indirect(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> u64
+    fn peek_message(hwnd: u64) -> Option<WinMsg>
+    fn is_dialog_message(hwnd: u64, msg: WinMsg) -> bool
+    fn dispatch_message(msg: WinMsg)
+    fn post_quit_message(code: i32)
+
+    // -----------------------------------------------------------------------
+    // Events & periodic collector timers (host-owned detached scheduling)
+    // -----------------------------------------------------------------------
+    fn is_event_handle(handle: u64) -> bool
+    fn set_event(handle: u64) -> bool
+    /// Start periodic sampling for `query_id`; host calls `tick_query_timer_with_host`.
+    fn start_query_timer(query_id: u64, interval_secs: u32, event_handle: u64) -> u64 fails { PdhError }
+    fn stop_query_timer(timer_id: u64)
+    /// Start periodic PLA collection for `subkey`; host calls `tick_pla_collector_with_host`.
+    fn start_pla_collector(subkey: str, interval_ms: u64, h_log: u64) -> u64 fails { PdhError }
+    fn stop_pla_collector(collector_id: u64)
+
+    // -----------------------------------------------------------------------
+    // WBEM `ROOT\WMI` numeric ValueMap lookup (`tdh!TdhpGetEventMapInfoWBEM`)
+    // -----------------------------------------------------------------------
+    fn wbem_numeric_map(class_name: str, property_name: str) -> Option<Vec<WbemMapEntry>>
+}
+
+/// Fail-closed default `PdhPerfExtHost` layer when no host runtime is wired.
+pub layer PdhPerfExtHost.Unavailable: PdhPerfExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn process_heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn process_heap_is_plain_unborrowed(_ptr: u64) -> bool { false }
+    fn is_valid_guest_code(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm(
+        _fn_va: u64,
+        _args: [u64],
+        _xmm0: u64,
+        _xmm1: u64,
+        _xmm2: u64,
+        _xmm3: u64,
+    ) -> Option<u64> { .None }
+    fn co_create_guid() -> Option<(u64, u64)> { .None }
+    fn var_i2_from_str(_units: [u16]) -> Option<i16> { .None }
+
+    fn now_filetime_utc() -> u64 { 0u64 }
+    fn now_filetime_local() -> u64 { 0u64 }
+    fn monotonic_ns() -> Option<u64> { .None }
+    fn get_tick_count64() -> u64 { 0u64 }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn num_cpus() -> u32 { 1u32 }
+    fn computer_name() -> str { "WIN64PORT" }
+    fn host_name() -> Option<str> { .None }
+    fn current_process_stem() -> Option<str> { .None }
+    fn sample_host_cpu_ticks() -> Option<Vec<CpuCoreTicks>> { .None }
+    fn clk_tck_hz() -> i64 { 100i64 }
+    fn sample_process_cpu_ns() -> Option<u64> { .None }
+    fn sample_process_vm() -> Option<ProcessVmMetrics> { .None }
+    fn sample_avail_phys_bytes() -> Option<u64> { .None }
+    fn get_system_default_ui_language() -> u16 { 0x0409u16 }
+    fn expand_env_strings_w(_input: str) -> Option<str> { .None }
+    fn mb_to_wide(cp: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>> {
+        let eff = if cp == 0u32 || cp == 3u32 { 65001u32 } else { cp }
+        if eff == 65001u32 {
+            if (flags & 8u32) != 0u32 {
+                let .Ok(s) = (try std.text.from_utf8_slice(bytes)) else { return .None }
+                return .Some(win32_rt_base.utf8_to_utf16_units(s))
+            }
+            return .Some(win32_rt_base.utf8_to_utf16_units(utf8_bytes_to_str_lossy(bytes)))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u16> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+            return .Some(move out)
+        }
+        .None
+    }
+    fn wide_to_mb(cp: u32, _flags: u32, units: [u16]) -> Option<Vec<u8>> {
+        let eff = if cp == 0u32 || cp == 3u32 { 65001u32 } else { cp }
+        if eff == 65001u32 {
+            let s = wunits_to_str_lossy(units)
+            return .Some(std.bytes.of_str(s))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u8> = Vec.with_capacity(units.len())
+            for i in 0u64..units.len() {
+                let u = units[i]
+                out.push(if u <= 0xFFu16 { (u & 0xFFu16).to_u8() } else { 63u8 })
+            }
+            return .Some(move out)
+        }
+        .None
+    }
+
+    fn vfs_read_file(_guest_path: str, _max_bytes: u64) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn vfs_write_file(_guest_path: str, _data: [u8], _create_parents: bool) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn vfs_remove_file(_guest_path: str) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn vfs_validate_log_write_path(_guest_path: str, _require_existing_parent_dir: bool) -> i32 {
+        PDH_ACCESS_DENIED
+    }
+    fn vfs_open_write_log(
+        _guest_path: str,
+        _disposition: u32,
+        _append_mode: bool,
+        _max_read_bytes: u64,
+    ) -> OpenedWriteLog fails { PdhError } {
+        fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+    fn vfs_append_write_log(_handle: u64, _data: [u8]) -> i32 { PDH_NOT_IMPLEMENTED }
+    fn vfs_sync_write_log(_handle: u64) -> i32 { PDH_NOT_IMPLEMENTED }
+    fn vfs_close_write_log(_handle: u64) -> i32 { ERROR_SUCCESS_I32 }
+
+    fn reg_open_hklm(_subkey: str, _sam: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_hklm(_subkey: str, _sam: u32) -> (u64, u32) fails { Win32Error } {
+        fail .Code(ERROR_ACCESS_DENIED)
+    }
+    fn reg_close(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_query_value(_hkey: u64, _name: str) -> RegValue fails { Win32Error } {
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value(_hkey: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_key(_hkey: u64, _subkey: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_subkey(_hkey: u64, _index: u32) -> str fails { Win32Error } {
+        fail .Code(ERROR_NO_MORE_ITEMS)
+    }
+
+    fn scm_open(_machine: Option<str>, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_open_service(_h_scm: u64, _name: str, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_close(_handle: u64) -> bool { true }
+    fn scm_start_service(_h_svc: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn scm_control_service(_h_svc: u64, _control: u32) -> u32 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_query_status(_h_svc: u64) -> u32 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+
+    fn sql_connect(_dsn: str) -> u64 fails { PdhError } {
+        fail .Code(PDH_SQL_CONNECT_FAILED)
+    }
+    fn sql_disconnect(_conn: u64) {}
+    fn sql_exec(_conn: u64, _sql: str) -> i32 { PDH_SQL_EXEC_DIRECT_FAILED }
+    fn sql_query(_conn: u64, _sql: str, _col_types: [u8]) -> Vec<Vec<SqlCell>> fails { PdhError } {
+        fail .Code(PDH_SQL_FETCH_FAILED)
+    }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_interactive_ui() -> bool { false }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn get_focus() -> u64 { 0u64 }
+    fn set_focus(_hwnd: u64) {}
+    fn destroy_window(_hwnd: u64) {}
+    fn enable_window(_hwnd: u64, _enable: bool) {}
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text(_hwnd: u64, _id: i32, _text: str) {}
+    fn get_dlg_item_text(_hwnd: u64, _id: i32, _limit: u64) -> Option<str> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_str_w(_hwnd: u64, _msg: u32, _wp: u64, _text: str) -> i64 { 0i64 }
+    fn lb_get_text(_hwnd: u64, _index: u64, _max_chars: u64) -> Option<str> { .None }
+    fn end_dialog(_hwnd: u64, _result: i64) {}
+    fn dialog_box_indirect(_template: [u8], _owner: u64, _proc_va: u64, _init_param: i64) -> Option<i64> { .None }
+    fn create_dialog_indirect(_template: [u8], _owner: u64, _proc_va: u64, _init_param: i64) -> u64 { 0u64 }
+    fn peek_message(_hwnd: u64) -> Option<WinMsg> { .None }
+    fn is_dialog_message(_hwnd: u64, _msg: WinMsg) -> bool { false }
+    fn dispatch_message(_msg: WinMsg) {}
+    fn post_quit_message(_code: i32) {}
+
+    fn is_event_handle(_handle: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn start_query_timer(_query_id: u64, _interval_secs: u32, _event_handle: u64) -> u64 fails { PdhError } {
+        fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+    fn stop_query_timer(_timer_id: u64) {}
+    fn start_pla_collector(_subkey: str, _interval_ms: u64, _h_log: u64) -> u64 fails { PdhError } {
+        fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+    fn stop_pla_collector(_collector_id: u64) {}
+
+    fn wbem_numeric_map(_class_name: str, _property_name: str) -> Option<Vec<WbemMapEntry>> { .None }
+}

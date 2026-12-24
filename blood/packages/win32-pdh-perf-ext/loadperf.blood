@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/loadperf.rs:
+// Ported from Wine 11.23 dlls/loadperf/ (Copyright the Wine project authors).
+
+/// `loadperf.dll`: Windows Performance Counter Text Strings & Registry
+/// Management APIs (`14` exports), storing all mutable state inside
+/// `PdhPerfExtState.loadperf` and delegating VFS file I/O to `PdhPerfExtHost`.
+namespace win32_pdh_perf_ext
+
+priv const LOADPERF_MAX_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const LOADPERF_MAX_STR_LEN: u64 = 32768u64
+
+priv fn loadperf_service_stem(s: str) -> str {
+    let t = trim_byte(trim_ascii(s), 34u8)
+    let start: u64 = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == 92u8 || b == 47u8 {
+            start = i + 1u64
+        }
+    }
+    let base = t[start..t.len()]
+    if strip_suffix_str(base, ".ini") is .Some(st) { return st.clone() }
+    if strip_suffix_str(base, ".INI") is .Some(st) { return st.clone() }
+    base.clone()
+}
+
+priv fn loadperf_last_cmdline_token(cmdline: str) -> str {
+    let last: str = ""
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    for i in 0u64..cmdline.len() {
+        let b = cmdline.byte(i)
+        if b == 34u8 {
+            in_quotes = !in_quotes
+        } else if is_ascii_ws(b) && !in_quotes {
+            if !cur.is_empty() {
+                last = (try cur.to_str()).ok() ?? ""
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        last = (try cur.to_str()).ok() ?? ""
+    }
+    move last
+}
+
+priv fn loadperf_is_local_computer(name: str) -> bool needs { PdhPerfExtHost } {
+    let t = trim_start_byte(trim_ascii(name), 92u8)
+    if t.is_empty() || t == "." || eq_ascii_ci(t, "localhost") {
+        return true
+    }
+    let local = PdhPerfExtHost.computer_name()
+    eq_ascii_ci(t, local)
+}
+
+priv fn loadperf_alloc_pair(mut lp: LoadPerfState) -> Option<(u32, u32)> {
+    let idx = lp.next_index
+    let .Some(help_idx) = checked_add_u32(idx, 1u32) else { return .None }
+    lp.next_index = checked_add_u32(idx, 2u32) ?? std.u32.MAX
+    .Some((idx, help_idx))
+}
+
+priv fn loadperf_unload_service(mut lp: LoadPerfState, name_or_path: str) {
+    let key = to_ascii_lower(loadperf_service_stem(name_or_path))
+    if lp.services.remove(key) is .Some(svc) {
+        for i in 0u64..svc.counter_indices.len() {
+            let idx = svc.counter_indices[i]
+            let _ = lp.counter_text.remove(idx)
+            if checked_add_u32(idx, 1u32) is .Some(hi) {
+                let _ = lp.help_text.remove(hi)
+            }
+        }
+    }
+}
+
+priv fn sort_str_vec(mut xs: Vec<str>) {
+    xs.sort()
+}
+
+priv fn sort_u32_vec(mut xs: Vec<u32>) {
+    xs.sort()
+}
+
+priv fn loadperf_parse_and_register_ini(
+    mut lp: LoadPerfState,
+    fallback_name: str,
+    content: str,
+) -> u32 {
+    let section: str = ""
+    let driver_name: str = ""
+    let names: Map<str, str> = Map.new()
+    let helps: Map<str, str> = Map.new()
+    let lines = split_lines_crlf(content)
+    for i in 0u64..lines.len() {
+        let line = trim_ascii(lines[i])
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            let inner = trim_ascii(line[1u64..line.len() - 1u64])
+            section = to_ascii_lower(inner)
+            continue
+        }
+        let .Some((rk, rv)) = split_once_byte(line, 61u8) else { continue }
+        let k = trim_ascii(rk)
+        let v = trim_ascii(rv)
+        if section == "info" && eq_ascii_ci(k, "drivername") {
+            driver_name = v.clone()
+        } else if section == "text" {
+            let ku = to_ascii_upper(k)
+            if strip_suffix_str(ku, "_NAME") is .Some(sym) {
+                names.insert(sym.clone(), v.clone())
+            } else if strip_suffix_str(ku, "_HELP") is .Some(sym) {
+                helps.insert(sym.clone(), v.clone())
+            }
+        }
+    }
+
+    let drv = if driver_name.is_empty() { loadperf_service_stem(fallback_name) } else { driver_name.clone() }
+    let key = to_ascii_lower(drv)
+    loadperf_unload_service(mut lp, key)
+
+    let indices: Vec<u32> = []
+    if names.is_empty() {
+        let .Some((idx, help_idx)) = loadperf_alloc_pair(mut lp) else { return ERROR_OUTOFMEMORY }
+        lp.counter_text.insert(idx, drv.clone())
+        lp.help_text.insert(help_idx, "$drv performance counters")
+        indices.push(idx)
+    } else {
+        let name_keys = names.keys()
+        sort_str_vec(mut name_keys)
+        for i in 0u64..name_keys.len() {
+            let sym = name_keys[i]
+            let .Some(display) = names.get_cloned_str(sym) else { continue }
+            let .Some((idx, help_idx)) = loadperf_alloc_pair(mut lp) else {
+                for j in 0u64..indices.len() {
+                    let prev = indices[j]
+                    let _ = lp.counter_text.remove(prev)
+                    if checked_add_u32(prev, 1u32) is .Some(h) {
+                        let _ = lp.help_text.remove(h)
+                    }
+                }
+                return ERROR_OUTOFMEMORY
+            }
+            lp.counter_text.insert(idx, move display)
+            if helps.get_cloned_str(sym) is .Some(help) {
+                lp.help_text.insert(help_idx, move help)
+            }
+            indices.push(idx)
+        }
+    }
+    let first = indices[0u64]
+    let last = indices[indices.len() - 1u64]
+    lp.services.insert(
+        move key,
+        PerfServiceCounters {
+            driver_name: move drv
+            first_counter: first
+            last_counter: last
+            counter_indices: move indices
+        },
+    )
+    ERROR_SUCCESS
+}
+
+priv fn loadperf_install_from_ini_or_name(
+    mut lp: LoadPerfState,
+    ini_or_name: str,
+) -> u32 needs { PdhPerfExtHost } {
+    let trimmed = trim_byte(trim_ascii(ini_or_name), 34u8)
+    if trimmed.is_empty() { return ERROR_SUCCESS }
+    if (try PdhPerfExtHost.vfs_read_file(trimmed, LOADPERF_MAX_FILE_BYTES)) is .Ok(raw) {
+        if (try std.text.from_utf8_slice(raw.view_of())) is .Ok(content) {
+            return loadperf_parse_and_register_ini(mut lp, trimmed, content)
+        }
+    }
+    let key = loadperf_service_stem(trimmed)
+    let lower = to_ascii_lower(key)
+    loadperf_unload_service(mut lp, lower)
+    let .Some((first, help_idx)) = loadperf_alloc_pair(mut lp) else { return ERROR_OUTOFMEMORY }
+    lp.counter_text.insert(first, key.clone())
+    lp.help_text.insert(help_idx, "$key performance counters")
+    let idxs: Vec<u32> = [first]
+    lp.services.insert(
+        move lower,
+        PerfServiceCounters {
+            driver_name: move key
+            first_counter: first
+            last_counter: first
+            counter_indices: move idxs
+        },
+    )
+    ERROR_SUCCESS
+}
+
+priv fn loadperf_serialize_backup(lp: LoadPerfState, comment: Option<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Win32 Performance Counter Registry Backup\n")
+    if comment is .Some(c) && !c.is_empty() {
+        out.push_str("# Comment: ")
+        out.push_str(c.replace("\n", " "))
+        out.push_str("\n")
+    }
+    out.push_str("[Counters]\n")
+    let ckeys = lp.counter_text.keys()
+    sort_u32_vec(mut ckeys)
+    for i in 0u64..ckeys.len() {
+        let idx = ckeys[i]
+        if lp.counter_text.get_view(idx) is .Some(text) {
+            out.push_u64(idx.to_u64())
+            out.push_str("=")
+            out.push_str(text.to_owned().replace("\n", " "))
+            out.push_str("\n")
+        }
+    }
+    out.push_str("[Help]\n")
+    let hkeys = lp.help_text.keys()
+    sort_u32_vec(mut hkeys)
+    for i in 0u64..hkeys.len() {
+        let idx = hkeys[i]
+        if lp.help_text.get_view(idx) is .Some(text) {
+            out.push_u64(idx.to_u64())
+            out.push_str("=")
+            out.push_str(text.to_owned().replace("\n", " "))
+            out.push_str("\n")
+        }
+    }
+    out.push_str("[Trusted]\n")
+    let titems = lp.trusted_services.items_view()
+    for i in 0u64..titems.len() {
+        out.push_str(titems[i])
+        out.push_str("\n")
+    }
+    out.push_str("[Services]\n")
+    let skeys = lp.services.keys_view()
+    for i in 0u64..skeys.len() {
+        if lp.services.get_view_str(skeys[i]) is .Some(svc) {
+            out.push_str(svc.driver_name)
+            out.push_str("=")
+            out.push_u64(svc.first_counter.to_u64())
+            out.push_str("..")
+            out.push_u64(svc.last_counter.to_u64())
+            out.push_str("\n")
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn loadperf_restore_backup(mut lp: LoadPerfState, data: str) {
+    let section: u8 = 0u8 // 1=counters, 2=help, 3=trusted
+    let new_counters: Map<u32, str> = Map.new()
+    let new_help: Map<u32, str> = Map.new()
+    let new_trusted: Vec<str> = []
+    let max_idx: u32 = 1848u32
+    let lines = split_lines_crlf(data)
+    for i in 0u64..lines.len() {
+        let line = trim_ascii(lines[i])
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            let hdr = trim_ascii(line[1u64..line.len() - 1u64])
+            if hdr == "Counters" {
+                section = 1u8
+            } else if hdr == "Help" {
+                section = 2u8
+            } else if hdr == "Trusted" {
+                section = 3u8
+            } else {
+                section = 0u8
+            }
+            continue
+        }
+        if section == 1u8 {
+            if split_once_byte(line, 61u8) is .Some((rk, rv)) {
+                if parse_u32_opt(trim_ascii(rk)) is .Some(idx) {
+                    new_counters.insert(idx, rv.clone())
+                    max_idx = max_u32(max_idx, saturating_add_u32(idx, 2u32))
+                }
+            }
+        } else if section == 2u8 {
+            if split_once_byte(line, 61u8) is .Some((rk, rv)) {
+                if parse_u32_opt(trim_ascii(rk)) is .Some(idx) {
+                    new_help.insert(idx, rv.clone())
+                    max_idx = max_u32(max_idx, saturating_add_u32(idx, 1u32))
+                }
+            }
+        } else if section == 3u8 {
+            new_trusted.push(to_ascii_lower(line))
+        }
+    }
+    if !new_counters.is_empty() {
+        lp.counter_text = move new_counters
+        lp.help_text = move new_help
+        lp.next_index = saturating_add_u32(max_idx, max_idx % 2u32)
+    }
+    for i in 0u64..new_trusted.len() {
+        let _ = lp.trusted_services.insert(new_trusted[i].clone())
+    }
+}
+
+priv fn loadperf_read_opt(ptr: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if wide {
+        read_wide_z_lossy_opt(ptr, LOADPERF_MAX_STR_LEN)
+    } else {
+        read_ansi_z_lossy_opt(ptr, LOADPERF_MAX_STR_LEN)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 APIs (14)
+// ---------------------------------------------------------------------------
+
+pub fn install_perf_dll(
+    mut st: PdhPerfExtState,
+    comp_ptr: u64,
+    ini_ptr: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if comp_ptr != 0u64 {
+        let comp = loadperf_read_opt(comp_ptr, wide) ?? ""
+        if !loadperf_is_local_computer(comp) {
+            return RPC_S_SERVER_UNAVAILABLE
+        }
+    }
+    let ini = if ini_ptr == 0u64 { "" } else { loadperf_read_opt(ini_ptr, wide) ?? "" }
+    if !ini.is_empty() {
+        return loadperf_install_from_ini_or_name(mut st.loadperf, ini)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn load_perf_counter_text_strings(
+    mut st: PdhPerfExtState,
+    cmd_ptr: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if cmd_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cmd = loadperf_read_opt(cmd_ptr, wide) ?? ""
+    let target = loadperf_last_cmdline_token(cmd)
+    if !target.is_empty() {
+        return loadperf_install_from_ini_or_name(mut st.loadperf, target)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn unload_perf_counter_text_strings(
+    mut st: PdhPerfExtState,
+    cmd_ptr: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if cmd_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cmd = loadperf_read_opt(cmd_ptr, wide) ?? ""
+    let target = loadperf_last_cmdline_token(cmd)
+    if !target.is_empty() {
+        loadperf_unload_service(mut st.loadperf, target)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn backup_perf_registry_to_file_w(
+    st: PdhPerfExtState,
+    file_ptr: u64,
+    comment_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if file_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let file_name = read_wide_z_lossy_opt(file_ptr, LOADPERF_MAX_STR_LEN) ?? ""
+    if trim_ascii(file_name).is_empty() { return ERROR_INVALID_PARAMETER }
+    let comment: Option<str> = if comment_ptr != 0u64 {
+        read_wide_z_lossy_opt(comment_ptr, LOADPERF_MAX_STR_LEN)
+    } else {
+        .None
+    }
+    let snapshot = loadperf_serialize_backup(st.loadperf, comment)
+    PdhPerfExtHost.vfs_write_file(file_name, snapshot.view_of(), true)
+}
+
+pub fn restore_perf_registry_from_file_w(
+    mut st: PdhPerfExtState,
+    file_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if file_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let file_name = read_wide_z_lossy_opt(file_ptr, LOADPERF_MAX_STR_LEN) ?? ""
+    if trim_ascii(file_name).is_empty() { return ERROR_INVALID_PARAMETER }
+    let raw = try {
+        PdhPerfExtHost.vfs_read_file(file_name, LOADPERF_MAX_FILE_BYTES)?
+    } catch {
+        Win32Error.Code(e) => return e
+    }
+    let .Ok(data) = (try std.text.from_utf8_slice(raw.view_of())) else { return ERROR_GEN_FAILURE }
+    loadperf_restore_backup(mut st.loadperf, data)
+    ERROR_SUCCESS
+}
+
+pub fn set_service_as_trusted(
+    mut st: PdhPerfExtState,
+    svc_ptr: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if svc_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = loadperf_read_opt(svc_ptr, wide) ?? ""
+    let trimmed = trim_ascii(name)
+    if trimmed.is_empty() { return ERROR_INVALID_PARAMETER }
+    let _ = st.loadperf.trusted_services.insert(to_ascii_lower(trimmed))
+    ERROR_SUCCESS
+}
+
+pub fn update_perf_name_files(ctr_ptr: u64, hlp_ptr: u64) -> u32 {
+    if ctr_ptr == 0u64 && hlp_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    ERROR_SUCCESS
+}
+
+pub fn load_mof_from_installed_service(
+    svc_ptr: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if svc_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = loadperf_read_opt(svc_ptr, wide) ?? ""
+    if trim_ascii(name).is_empty() { return ERROR_INVALID_PARAMETER }
+    ERROR_SUCCESS
+}

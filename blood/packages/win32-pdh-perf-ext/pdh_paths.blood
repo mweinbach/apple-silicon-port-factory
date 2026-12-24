@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pdh/paths.rs:
+// Adapted from Wine 12.0-rc2 dlls/pdh/pdh_main.c and
+// include/{pdh.h,pdhmsg.h}. Copyright 2007 Andrey Turkin and Hans Leidekker.
+
+/// PDH counter path & instance parsing, Win64 packed struct serialization,
+/// validation, index/name lookups, and `PdhGetCounterInfo{A,W}`.
+namespace win32_pdh_perf_ext
+
+@derive(Default, Eq, Show)
+pub struct ParsedInstance {
+    pub parent: Option<str> = .None
+    pub name: Option<str> = .None
+    pub index: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct ParsedPdhPath {
+    pub machine: Option<str>
+    pub object: str
+    pub parent: Option<str>
+    pub instance_name: Option<str>
+    pub instance_index: u32
+    pub counter: str
+}
+
+pub fn pdh_parse_instance(s: str) -> Option<ParsedInstance> {
+    let (parent, rest): (Option<str>, str) = match split_once_byte(s, 47u8) {
+        .Some((p, r)) => {
+            if p.is_empty() || contains_byte(p, 35u8) || contains_byte(p, 92u8) { return .None }
+            (.Some(p.clone()), r.clone())
+        }
+        .None => (.None, s.clone())
+    }
+    let (name, index): (str, u32) = match split_once_byte(rest, 35u8) {
+        .Some((n, idx_s)) => {
+            if !is_all_ascii_digits(idx_s) { return .None }
+            let .Some(idx) = parse_u32_opt(idx_s) else { return .None }
+            (n.clone(), idx)
+        }
+        .None => (rest.clone(), 0u32)
+    }
+    if name.is_empty() || contains_byte(name, 47u8) || contains_byte(name, 92u8) { return .None }
+    .Some(ParsedInstance { parent, name: .Some(move name), index })
+}
+
+pub fn pdh_path_parse_limit(path: str, max_utf16: u64, inclusive: bool) -> Option<ParsedPdhPath> {
+    let ulen = win32_rt_base.utf16_code_unit_len(path)
+    if inclusive {
+        if ulen > max_utf16 { return .None }
+    } else {
+        if ulen >= max_utf16 { return .None }
+    }
+    let (machine, rest): (Option<str>, str) = if strip_prefix_str(path, "\\\\") is .Some(unc) {
+        let .Some((m, r)) = split_once_byte(unc, 92u8) else { return .None }
+        if m.is_empty() { return .None }
+        (.Some(m.clone()), r.clone())
+    } else if strip_prefix_str(path, "\\") is .Some(r) {
+        (.None, r.clone())
+    } else {
+        return .None
+    }
+    let .Some((obj_part, counter)) = split_once_byte(rest, 92u8) else { return .None }
+    if counter.is_empty() || contains_byte(counter, 92u8) { return .None }
+    let (object, inst): (str, ParsedInstance) = match split_once_byte(obj_part, 40u8) {
+        .Some((obj, tail)) => {
+            let .Some(inner) = strip_suffix_str(tail, ")") else { return .None }
+            let .Some(parsed) = pdh_parse_instance(inner) else { return .None }
+            (obj.clone(), move parsed)
+        }
+        .None => (obj_part.clone(), ParsedInstance {})
+    }
+    if object.is_empty() || contains_byte(object, 41u8) { return .None }
+    .Some(ParsedPdhPath {
+        machine
+        object: move object
+        parent: move inst.parent
+        instance_name: move inst.name
+        instance_index: inst.index
+        counter: counter.clone()
+    })
+}
+
+pub fn pdh_path_parse(path: str) -> Option<ParsedPdhPath> {
+    pdh_path_parse_limit(path, PDH_MAX_COUNTER_PATH, false)
+}
+
+priv fn opt_str_ci(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => eq_ascii_ci(x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn pdh_same_counter_path(existing: str, incoming: str) -> bool needs { PdhPerfExtHost } {
+    let .Some(a) = pdh_path_parse(existing) else { return eq_ascii_ci(existing, incoming) }
+    let .Some(b) = pdh_path_parse(incoming) else { return eq_ascii_ci(existing, incoming) }
+    let machine_ok = match (a.machine, b.machine) {
+        (.Some(am), .Some(bm)) => eq_ascii_ci(am, bm) || (pdh_is_local_machine(am) && pdh_is_local_machine(bm))
+        (.Some(m), .None) => pdh_is_local_machine(m)
+        (.None, .Some(m)) => pdh_is_local_machine(m)
+        (.None, .None) => true
+    }
+    machine_ok
+        && eq_ascii_ci(a.object, b.object)
+        && eq_ascii_ci(a.counter, b.counter)
+        && opt_str_ci(a.instance_name, b.instance_name)
+        && opt_str_ci(a.parent, b.parent)
+        && a.instance_index == b.instance_index
+}
+
+pub fn pdh_read_unit_opt(ptr: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if wide { read_wide_z_lossy_opt(ptr, 32768u64) } else { read_ansi_z_lossy_opt(ptr, 32768u64) }
+}
+
+priv fn encode_unit_z(text: str, wide: bool) -> (Vec<u8>, u64) {
+    if wide {
+        let u = str_to_wunits_z(text)
+        let n = u.len()
+        (wunits_to_le_bytes(u.view_of()), n)
+    } else {
+        let b = encode_ansi_z(text)
+        let n = b.len()
+        (move b, n)
+    }
+}
+
+pub fn pdh_write_string_out(
+    text: str,
+    output: u64,
+    size_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if size_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    let (data, unit_len) = encode_unit_z(text, wide)
+    let cap = rd_u32(size_ptr).to_u64()
+    if output != 0u64 && cap >= unit_len {
+        if !writable(output, data.len()) { return PDH_INVALID_ARGUMENT }
+        wr_bytes(output, data.view_of())
+        wr_u32(size_ptr, low_u32(unit_len))
+        ERROR_SUCCESS_I32
+    } else if output == 0u64 && cap != 0u64 {
+        PDH_INVALID_ARGUMENT
+    } else {
+        wr_u32(size_ptr, low_u32(unit_len))
+        PDH_MORE_DATA
+    }
+}
+
+priv struct PackedField {
+    slot: u64
+    bytes: Vec<u8>
+}
+
+priv fn push_path_fields(mut out: Vec<PackedField>, p: ParsedPdhPath, base: u64, wide: bool) {
+    if p.machine is .Some(m) {
+        let (b, _) = encode_unit_z(m, wide)
+        out.push(PackedField { slot: base, bytes: move b })
+    }
+    let (bo, _) = encode_unit_z(p.object, wide)
+    out.push(PackedField { slot: base + 8u64, bytes: move bo })
+    if p.instance_name is .Some(inst) {
+        let (bi, _) = encode_unit_z(inst, wide)
+        out.push(PackedField { slot: base + 16u64, bytes: move bi })
+    }
+    if p.parent is .Some(par) {
+        let (bp, _) = encode_unit_z(par, wide)
+        out.push(PackedField { slot: base + 24u64, bytes: move bp })
+    }
+    let (bc, _) = encode_unit_z(p.counter, wide)
+    out.push(PackedField { slot: base + 40u64, bytes: move bc })
+}
+
+priv fn write_packed(
+    output: u64,
+    size_ptr: u64,
+    prefix: u64,
+    fields: [PackedField],
+) -> u32 needs { port_guest_mem.GuestMemSys } fails { PdhError } {
+    if size_ptr == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let total = prefix
+    for i in 0u64..fields.len() {
+        let .Some(next) = checked_add64(total, fields[i].bytes.len()) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        total = next
+    }
+    if total > std.u32.MAX.to_u64() { fail .Code(PDH_INVALID_ARGUMENT) }
+    let bytes = total.to_u32()
+    let cap = rd_u32(size_ptr)
+    if cap < bytes {
+        wr_u32(size_ptr, bytes)
+        fail .Code(PDH_MORE_DATA)
+    }
+    if output == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    wr_u32(size_ptr, bytes)
+    wr_zero(output, prefix)
+    let cursor = output + prefix
+    for i in 0u64..fields.len() {
+        wr_u64(output + fields[i].slot, cursor)
+        wr_bytes(cursor, fields[i].bytes.view_of())
+        cursor += fields[i].bytes.len()
+    }
+    bytes
+}
+
+pub fn pdh_parse_counter_path(
+    input: u64,
+    output: u64,
+    bytes_ptr: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if input == 0u64 || bytes_ptr == 0u64 || flags != 0u32 { return PDH_INVALID_ARGUMENT }
+    let text = pdh_read_unit_opt(input, wide) ?? ""
+    let .Some(path) = pdh_path_parse(text) else { return PDH_INVALID_PATH }
+    let fields: Vec<PackedField> = []
+    push_path_fields(mut fields, path, 0u64, wide)
+    match (try write_packed(output, bytes_ptr, 48u64, fields.view_of())) {
+        .Ok(_) => {
+            wr_u32(output + 32u64, path.instance_index)
+            ERROR_SUCCESS_I32
+        }
+        .Err(PdhError.Code(c)) => c
+    }
+}
+
+pub fn pdh_vb_get_counter_path_elements(
+    path_ptr: u64,
+    machine_buf: u64,
+    object_buf: u64,
+    instance_buf: u64,
+    parent_buf: u64,
+    counter_buf: u64,
+    buffer_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if path_ptr == 0u64 || buffer_size == 0u32 { return PDH_INVALID_ARGUMENT }
+    let text = try { pdh_read_text_required(path_ptr, false)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }
+    let .Some(path) = pdh_path_parse(text) else { return PDH_INVALID_PATH }
+    let cap = buffer_size.to_u64()
+    let bufs: [u64; 5] = [machine_buf, object_buf, instance_buf, parent_buf, counter_buf]
+    let vals: [str; 5] = [
+        path.machine ?? ""
+        path.object
+        path.instance_name ?? ""
+        path.parent ?? ""
+        path.counter
+    ]
+    for i in 0u64..5u64 {
+        let b = bufs[i]
+        if b != 0u64 {
+            if !writable(b, cap) { return PDH_INVALID_ARGUMENT }
+            if vals[i].len() + 1u64 > cap { return PDH_MORE_DATA }
+        }
+    }
+    for i in 0u64..5u64 {
+        let b = bufs[i]
+        if b != 0u64 {
+            let z = encode_ansi_z(vals[i])
+            wr_bytes(b, z.view_of())
+        }
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_parse_instance_name(
+    input: u64,
+    instance_ptr: u64,
+    icch: u64,
+    parent_ptr: u64,
+    pcch: u64,
+    index_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if input == 0u64 || icch == 0u64 || pcch == 0u64 { return PDH_INVALID_ARGUMENT }
+    let text = pdh_read_unit_opt(input, wide) ?? ""
+    if win32_rt_base.utf16_code_unit_len(text) >= 260u64 { return PDH_INVALID_INSTANCE }
+    let .Some(parts) = pdh_parse_instance(text) else { return PDH_INVALID_INSTANCE }
+    let (child_b, child_n) = encode_unit_z(parts.name ?? "", wide)
+    let (owner_b, owner_n) = encode_unit_z(parts.parent ?? "", wide)
+    let child_cap = rd_u32(icch).to_u64()
+    let owner_cap = rd_u32(pcch).to_u64()
+    if (instance_ptr == 0u64 && child_cap != 0u64) || (parent_ptr == 0u64 && owner_cap != 0u64) {
+        return PDH_INVALID_ARGUMENT
+    }
+    wr_u32(icch, low_u32(child_n))
+    wr_u32(pcch, low_u32(owner_n))
+    if child_cap < child_n || owner_cap < owner_n { return PDH_MORE_DATA }
+    wr_bytes(instance_ptr, child_b.view_of())
+    wr_bytes(parent_ptr, owner_b.view_of())
+    if index_ptr != 0u64 { wr_u32(index_ptr, parts.index) }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_make_counter_path(
+    elements: u64,
+    output: u64,
+    size_ptr: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if elements == 0u64 || size_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    if flags != 0u32 { return PDH_NOT_IMPLEMENTED }
+    let .Some(object) = pdh_read_unit_opt(rd_u64(elements + 8u64), wide) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    let .Some(counter) = pdh_read_unit_opt(rd_u64(elements + 40u64), wide) else {
+        return PDH_INVALID_ARGUMENT
+    }
+    if object.is_empty() || counter.is_empty() { return PDH_INVALID_ARGUMENT }
+    let out = std.bytes.Bytes.new()
+    if pdh_read_unit_opt(rd_u64(elements), wide) is .Some(host) {
+        out.push_str("\\\\")
+        out.push_str(trim_start_byte(host, 92u8))
+    }
+    out.push_str("\\")
+    out.push_str(object)
+    if pdh_read_unit_opt(rd_u64(elements + 16u64), wide) is .Some(inst) {
+        out.push_str("(")
+        if pdh_read_unit_opt(rd_u64(elements + 24u64), wide) is .Some(parent) {
+            out.push_str(parent)
+            out.push_str("/")
+        }
+        out.push_str(inst)
+        let idx = rd_u32(elements + 32u64)
+        if idx != std.u32.MAX {
+            out.push_str("#")
+            out.push_u64(idx.to_u64())
+        }
+        out.push_str(")")
+    }
+    out.push_str("\\")
+    out.push_str(counter)
+    let path = (try out.to_str()).ok() ?? ""
+    if win32_rt_base.utf16_code_unit_len(path) >= PDH_MAX_COUNTER_PATH {
+        return PDH_INVALID_ARGUMENT
+    }
+    pdh_write_string_out(path, output, size_ptr, wide)
+}
+
+pub fn pdh_validate_path(
+    st: PdhPerfExtState,
+    source_h: u64,
+    path_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let src = try { pdh_source_lookup(st, source_h)? } catch { PdhError.Code(e) => return e }
+    let .Some(path) = pdh_read_unit_opt(path_ptr, wide) else { return PDH_INVALID_ARGUMENT }
+    if path.is_empty() { return PDH_INVALID_ARGUMENT }
+    if pdh_path_parse(path).is_none() { return PDH_CSTATUS_BAD_COUNTERNAME }
+    if !src.is_live() {
+        return match (try pdh_source_column(st, src, path)) {
+            .Ok(_) => ERROR_SUCCESS_I32
+            .Err(PdhError.Code(e)) => e
+        }
+    }
+    match (try pdh_parse_counter_kind(path)) {
+        .Ok(_) => ERROR_SUCCESS_I32
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+priv const PERF_NAMES: [(u32, str); 2] = [
+    (6u32, "% Processor Time")
+    (674u32, "System Up Time")
+]
+
+pub fn pdh_lookup_perf_index_by_name(
+    machine_ptr: u64,
+    name_ptr: u64,
+    result_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if name_ptr == 0u64 || result_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    if pdh_read_unit_opt(machine_ptr, wide) is .Some(m) {
+        if !pdh_is_local_machine(trim_start_byte(m, 92u8)) { return PDH_CSTATUS_NO_MACHINE }
+    }
+    let name = pdh_read_unit_opt(name_ptr, wide) ?? ""
+    let found: Option<u32> = if contains_byte(name, 92u8) {
+        match (try pdh_parse_counter_kind(name)) {
+            .Ok(.ProcessorTotalPct(_)) | .Ok(.ProcessProcessorPct) => .Some(6u32)
+            .Ok(.SystemUptimeSec) => .Some(674u32)
+            _ => .None
+        }
+    } else {
+        let out: Option<u32> = .None
+        for i in 0u64..2u64 {
+            if eq_ascii_ci(PERF_NAMES[i].1, name) { out = .Some(PERF_NAMES[i].0) }
+        }
+        out
+    }
+    let .Some(val) = found else { return PDH_STRING_NOT_FOUND }
+    wr_u32(result_ptr, val)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_lookup_perf_name_by_index(
+    machine_ptr: u64,
+    index: u32,
+    output: u64,
+    size_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if output == 0u64 || size_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    if pdh_read_unit_opt(machine_ptr, wide) is .Some(m) {
+        if !pdh_is_local_machine(trim_start_byte(m, 92u8)) { return PDH_CSTATUS_NO_MACHINE }
+    }
+    let found: Option<str> = .None
+    for i in 0u64..2u64 {
+        if PERF_NAMES[i].0 == index { found = .Some(PERF_NAMES[i].1.clone()) }
+    }
+    let .Some(name) = found else { return PDH_INVALID_ARGUMENT }
+    pdh_write_string_out(name, output, size_ptr, wide)
+}
+
+pub fn pdh_get_counter_info(
+    st: PdhPerfExtState,
+    id: u64,
+    explain: u8,
+    size_ptr: u64,
+    output: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
+    let .Some(q) = st.queries.get_view(c.query) else { return PDH_INVALID_HANDLE }
+    let .Some(path) = pdh_path_parse(c.path) else { return PDH_INVALID_PATH }
+    let fields: Vec<PackedField> = []
+    let (fp_b, _) = encode_unit_z(c.path, wide)
+    fields.push(PackedField { slot: 40u64, bytes: move fp_b })
+    push_path_fields(mut fields, path, 48u64, wide)
+    if explain != 0u8 {
+        let (ex_b, _) = encode_unit_z(counter_kind_explanation(c.kind), wide)
+        fields.push(PackedField { slot: 96u64, bytes: move ex_b })
+    }
+    let bytes = try { write_packed(output, size_ptr, 104u64, fields.view_of())? } catch {
+        PdhError.Code(e) => return e
+    }
+    wr_u32(output, bytes)
+    wr_u32(output + 4u64, counter_kind_perf_type(c.kind))
+    wr_i32(output + 12u64, if c.last_value.is_some() { ERROR_SUCCESS_I32 } else { PDH_NO_DATA })
+    wr_i32(output + 16u64, c.scale)
+    wr_u64(output + 24u64, c.user_data)
+    wr_u64(output + 32u64, q.user_data)
+    wr_u32(output + 80u64, path.instance_index)
+    ERROR_SUCCESS_I32
+}

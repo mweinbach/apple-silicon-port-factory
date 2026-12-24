@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/collect102.rs.
+
+/// Local PLA counter-log collection engine for `PdhPlaStart{A,W}` and
+/// `PdhPlaStop{A,W}`, plus host-driven periodic tick helper
+/// `tick_pla_collector_with_host`.
+namespace win32_pdh_perf_ext
+
+priv const SLF_DATA_STORE_SIZE_ONE_K: u32 = 0x0004u32
+priv const SLF_DATA_STORE_SIZE_ONE_M: u32 = 0x0008u32
+priv const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 15_000u64
+priv const MAX_SAMPLE_INTERVAL_MS: u64 = 365u64 * 86_400u64 * 1_000u64
+
+priv fn pla_canonical_key(sub: str) -> str {
+    to_ascii_lower(sub)
+}
+
+/// Returns `true` when `sub` (resolved `SysmonLog\Log Queries` subkey name)
+/// has a live collection engine running in `st`.
+pub fn pla_is_running(st: PdhPerfExtState, sub: str) -> bool {
+    let key = pla_canonical_key(sub)
+    if st.pla_collectors.get_view_str(key) is .Some(c) {
+        return c.running
+    }
+    false
+}
+
+priv fn pla_next_serial(cur: u32) -> u32 {
+    if cur == 0u32 || cur >= 999_999u32 { 1u32 } else { cur + 1u32 }
+}
+
+priv fn pla_is_reserved_device_name(seg: str) -> bool {
+    let stem = match split_once_byte(seg, 46u8) {
+        .Some((left, _)) => left.clone()
+        .None => seg.clone()
+    }
+    let up = to_ascii_upper(stem)
+    if up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" || up == "CLOCK$" {
+        return true
+    }
+    if up.len() == 4u64 {
+        let d = up.byte(3u64)
+        if d >= 49u8 && d <= 57u8 {
+            if up.starts_with("COM") || up.starts_with("LPT") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pla_is_unc_or_guid_path(p: str) -> bool {
+    if p.starts_with("\\\\") || p.starts_with("//") { return true }
+    if p.starts_with("\\??\\") { return true }
+    false
+}
+
+priv fn pla_parse_file_format(hkey: u64) -> (u32, str) needs { PdhPerfExtHost } fails { PdhError } {
+    let fmt = pla_reg_query_dword(hkey, "Log File Type") ?? 2u32
+    match fmt {
+        0u32 => (PDH_LOG_TYPE_CSV, ".csv")
+        1u32 => (PDH_LOG_TYPE_TSV, ".tsv")
+        2u32 | 3u32 | 6u32 => fail .Code(PDH_NOT_IMPLEMENTED)
+        _ => fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+    }
+}
+
+priv fn pla_parse_max_size(hkey: u64) -> (u32, u32) needs { PdhPerfExtHost } fails { PdhError } {
+    let attrs = pla_reg_query_dword(hkey, "Data Store Attributes") ?? 0u32
+    let supported = SLF_DATA_STORE_SIZE_ONE_K | SLF_DATA_STORE_SIZE_ONE_M
+    if (attrs & (supported ^ std.u32.MAX)) != 0u32 {
+        fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+    if (attrs & SLF_DATA_STORE_SIZE_ONE_K) != 0u32 && (attrs & SLF_DATA_STORE_SIZE_ONE_M) != 0u32 {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let raw = pla_reg_query_dword(hkey, "Log File Max Size") ?? 0u32
+    if raw == 0u32 || raw == std.u32.MAX {
+        return (0u32, 0u32)
+    }
+    if (attrs & SLF_DATA_STORE_SIZE_ONE_K) != 0u32 {
+        let bytes = saturating_mul64(raw.to_u64(), 1024u64)
+        let clamped = if bytes > std.u32.MAX.to_u64() { std.u32.MAX } else { low_u32(bytes) }
+        (clamped, PDH_LOG_OPT_MAX_IS_BYTES)
+    } else {
+        (raw, 0u32)
+    }
+}
+
+priv fn pla_parse_sample_interval_ms(hkey: u64) -> u64 needs { PdhPerfExtHost } fails { PdhError } {
+    let .Some(ti) = pla_reg_query_time(hkey, "Sample Interval") else {
+        return DEFAULT_SAMPLE_INTERVAL_MS
+    }
+    if ti.w_data_type != PLA_TT_DTYPE_UNITS || ti.raw_lo == 0u32 {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let unit_secs: u64 = match ti.raw_hi {
+        1u32 => 1u64
+        2u32 => 60u64
+        3u32 => 3_600u64
+        4u32 => 86_400u64
+        _ => fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let .Some(secs) = checked_mul64(ti.raw_lo.to_u64(), unit_secs) else {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let .Some(ms) = checked_mul64(secs, 1_000u64) else {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    if ms == 0u64 || ms > MAX_SAMPLE_INTERVAL_MS {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    ms
+}
+
+priv fn pla_validate_schedules(hkey: u64) needs { PdhPerfExtHost } fails { PdhError } {
+    if pla_reg_query_time(hkey, "Stop") is .Some(stop_ti) {
+        if stop_ti.dw_auto_mode == PLA_AUTO_MODE_AT {
+            if stop_ti.w_data_type != PLA_TT_DTYPE_DATETIME || stop_ti.datetime() <= 0i64 {
+                fail .Code(PDH_INVALID_ARGUMENT)
+            }
+            let now = pla_local_now_filetime()
+            if now > stop_ti.datetime() {
+                fail .Code(PDH_PLA_COLLECT_SCHEDULE_ELAPSED)
+            }
+            fail .Code(PDH_NOT_IMPLEMENTED)
+        } else if stop_ti.dw_auto_mode != PLA_AUTO_MODE_NONE {
+            fail .Code(PDH_NOT_IMPLEMENTED)
+        }
+    }
+    if pla_reg_query_time(hkey, "Repeat Schedule") is .Some(rep) {
+        if rep.dw_auto_mode != PLA_AUTO_MODE_NONE { fail .Code(PDH_NOT_IMPLEMENTED) }
+    }
+    if pla_reg_query_time(hkey, "Create New File") is .Some(cn) {
+        if cn.dw_auto_mode != PLA_AUTO_MODE_NONE { fail .Code(PDH_NOT_IMPLEMENTED) }
+    }
+    if pla_reg_query_string(hkey, "EOF Command File") is .Some(eof) {
+        if !trim_ascii(eof).is_empty() { fail .Code(PDH_NOT_IMPLEMENTED) }
+    }
+    if (pla_reg_query_dword(hkey, "Restart") ?? 0u32) != 0u32 {
+        fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn pla_validate_raw_path_fields(hkey: u64) needs { PdhPerfExtHost } fails { PdhError } {
+    if pla_reg_query_string(hkey, "Log File Folder") is .Some(folder) {
+        if !folder.is_empty() {
+            if pla_is_unc_or_guid_path(folder) || folder.len() < 3u64 {
+                fail .Code(PDH_PLA_FILEPATH)
+            }
+            let b0 = folder.byte(0u64)
+            let b1 = folder.byte(1u64)
+            let b2 = folder.byte(2u64)
+            if !is_ascii_alpha(b0) || b1 != 58u8 || (b2 != 92u8 && b2 != 47u8) {
+                fail .Code(PDH_PLA_FILEPATH)
+            }
+            let end = folder.len()
+            while end > 3u64 && (folder.byte(end - 1u64) == 92u8 || folder.byte(end - 1u64) == 47u8) {
+                end -= 1u64
+            }
+            if end > 3u64 {
+                let start: u64 = 3u64
+                let i: u64 = 3u64
+                while i <= end {
+                    let at_sep = i == end || folder.byte(i) == 92u8 || folder.byte(i) == 47u8
+                    if at_sep {
+                        let seg = folder[start..i]
+                        if seg.is_empty() || seg == "." || seg == ".." {
+                            fail .Code(PDH_PLA_FILEPATH)
+                        }
+                        start = i + 1u64
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    if pla_reg_query_string(hkey, "Log File Base Name") is .Some(base) {
+        if !base.is_empty() {
+            if contains_byte(base, 92u8)
+                || contains_byte(base, 47u8)
+                || contains_byte(base, 58u8)
+                || base == "."
+                || base == ".."
+                || base.contains("..")
+            {
+                fail .Code(PDH_PLA_FILEPATH)
+            }
+        }
+    }
+}
+
+priv fn pla_validate_local_log_path(
+    guest_path: str,
+    expected_ext: str,
+) needs { PdhPerfExtHost } fails { PdhError } {
+    if guest_path.is_empty() || pla_is_unc_or_guid_path(guest_path) {
+        fail .Code(PDH_PLA_FILEPATH)
+    }
+    if starts_with_ascii_ci(guest_path, "SQL:") {
+        fail .Code(PDH_PLA_FILEPATH)
+    }
+    if guest_path.len() < 4u64
+        || !is_ascii_alpha(guest_path.byte(0u64))
+        || guest_path.byte(1u64) != 58u8
+        || guest_path.byte(2u64) != 92u8
+    {
+        fail .Code(PDH_PLA_FILEPATH)
+    }
+    if !ends_with_ascii_ci(guest_path, expected_ext) {
+        fail .Code(PDH_PLA_FILEPATH)
+    }
+    let seg_count: u64 = 0u64
+    let start: u64 = 3u64
+    let i: u64 = 3u64
+    while i <= guest_path.len() {
+        let at_sep = i == guest_path.len()
+            || guest_path.byte(i) == 92u8
+            || guest_path.byte(i) == 47u8
+        if at_sep {
+            seg_count += 1u64
+            let seg = guest_path[start..i]
+            if seg.is_empty() || seg == "." || seg == ".." {
+                fail .Code(PDH_PLA_FILEPATH)
+            }
+            for j in 0u64..seg.len() {
+                let b = seg.byte(j)
+                if b < 32u8
+                    || b == 127u8
+                    || b == 58u8
+                    || b == 42u8
+                    || b == 63u8
+                    || b == 34u8
+                    || b == 60u8
+                    || b == 62u8
+                    || b == 124u8
+                {
+                    fail .Code(PDH_PLA_FILEPATH)
+                }
+            }
+            let last = seg.byte(seg.len() - 1u64)
+            if last == 46u8 || last == 32u8 {
+                fail .Code(PDH_PLA_FILEPATH)
+            }
+            if pla_is_reserved_device_name(seg) {
+                fail .Code(PDH_PLA_FILEPATH)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_count == 0u64 {
+        fail .Code(PDH_PLA_FILEPATH)
+    }
+    let vrc = PdhPerfExtHost.vfs_validate_log_write_path(guest_path, true)
+    if vrc != ERROR_SUCCESS_I32 {
+        fail .Code(PDH_PLA_FILEPATH)
+    }
+}
+
+priv fn pla_restore_opt_time(hkey: u64, name: str, prev: Option<PlaTimeInfo>) needs { PdhPerfExtHost } {
+    match prev {
+        .Some(t) => { let _ = pla_reg_set_time(hkey, name, t) }
+        .None => { let _ = PdhPerfExtHost.reg_delete_value(hkey, name) }
+    }
+}
+
+priv fn pla_restore_opt_string(hkey: u64, name: str, prev: Option<str>) needs { PdhPerfExtHost } {
+    match prev {
+        .Some(s) => { let _ = pla_reg_set_string(hkey, name, s, REG_SZ) }
+        .None => { let _ = PdhPerfExtHost.reg_delete_value(hkey, name) }
+    }
+}
+
+priv fn pla_restore_opt_dword(hkey: u64, name: str, prev: Option<u32>) needs { PdhPerfExtHost } {
+    match prev {
+        .Some(v) => { let _ = pla_reg_set_dword(hkey, name, v) }
+        .None => { let _ = PdhPerfExtHost.reg_delete_value(hkey, name) }
+    }
+}
+
+priv fn pla_apply_start_reg(
+    hkey: u64,
+    guest_path: str,
+    auto_format: u32,
+    prev_serial: Option<u32>,
+) -> u32 needs { PdhPerfExtHost } {
+    let r = pla_reg_set_time(hkey, "Repeat Schedule", PlaTimeInfo.default())
+    if r != 0u32 { return r }
+    let r2 = pla_reg_set_time(hkey, "Start", pla_time_datetime(PLA_TT_TTYPE_START, PLA_AUTO_MODE_NONE, 0i64))
+    if r2 != 0u32 { return r2 }
+    let r3 = pla_reg_set_time(hkey, "Stop", pla_time_datetime(PLA_TT_TTYPE_STOP, PLA_AUTO_MODE_NONE, std.i64.MAX))
+    if r3 != 0u32 { return r3 }
+    let r4 = pla_reg_set_string(hkey, "Current Log File Name", guest_path, REG_SZ)
+    if r4 != 0u32 { return r4 }
+    if auto_format == 1u32 {
+        let next = pla_next_serial(prev_serial ?? 1u32)
+        let r5 = pla_reg_set_dword(hkey, "Log File Serial Number", next)
+        if r5 != 0u32 { return r5 }
+    }
+    pla_reg_set_dword(hkey, "Current State", 1u32)
+}
+
+priv fn pla_start_collection(
+    mut st: PdhPerfExtState,
+    name: str,
+    server: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (sub, key) = try {
+        pla_find_collection_key(name, KEY_ALL_ACCESS)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+
+    let canon = pla_canonical_key(sub)
+    if st.pla_collectors.get_view_str(canon) is .Some(existing) {
+        if existing.running {
+            return PDH_PLA_ERROR_SCHEDULE_OVERLAP
+        }
+        let _ = st.pla_collectors.remove(canon)
+    }
+
+    let log_type = pla_reg_query_dword(key, "Log Type") ?? PLA_COUNTER_LOG
+    if log_type == PLA_TRACE_LOG || log_type == PLA_ALERT {
+        return PDH_NOT_IMPLEMENTED
+    }
+    if log_type != PLA_COUNTER_LOG {
+        return PDH_INVALID_ARGUMENT
+    }
+
+    let (pdh_log_type, expected_ext) = try {
+        pla_parse_file_format(key)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+
+    let run_as = pla_reg_query_string(key, "Run As") ?? ""
+    if !pla_is_default_runas_user(.Some(move run_as)) {
+        return PDH_ACCESS_DENIED
+    }
+    if (try pla_validate_schedules(key)) is .Err(PdhError.Code(e)) { return e }
+
+    let (pdh_max_size, pdh_opts) = try {
+        pla_parse_max_size(key)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+
+    let interval_ms = try {
+        pla_parse_sample_interval_ms(key)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+
+    let counters = pla_reg_query_multisz(key, "Counter List") ?? []
+    if counters.is_empty() {
+        return PDH_PLA_COLLECT_NOSTART
+    }
+
+    if (try pla_validate_raw_path_fields(key)) is .Err(PdhError.Code(e)) { return e }
+
+    let guest_path_opt = try {
+        pla_format_log_file_name_from_key(name, server, key, PLA_FILENAME_CREATEONLY)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    let .Some(guest_path) = guest_path_opt else { return PDH_PLA_FILEPATH }
+    if guest_path.is_empty() || win32_rt_base.utf8_to_utf16_units(guest_path).len() >= 32_768u64 {
+        return PDH_PLA_FILEPATH
+    }
+    if (try pla_validate_local_log_path(guest_path, expected_ext)) is .Err(PdhError.Code(e)) {
+        return e
+    }
+
+    let h_query = try {
+        pdh_open_query_internal(mut st, .Live, 0u64)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    for i in 0u64..counters.len() {
+        if (try pdh_add_counter_str(mut st, h_query, counters[i], 0u64)) is .Err(PdhError.Code(e)) {
+            let _ = pdh_close_query_internal(mut st, h_query)
+            return e
+        }
+    }
+
+    let open_flags = PDH_LOG_WRITE_ACCESS | PDH_LOG_CREATE_NEW | pdh_opts
+    let (h_log, _) = try {
+        pdh_open_log_internal(mut st, guest_path, open_flags, pdh_log_type, h_query, pdh_max_size, false)?
+    } catch {
+        PdhError.Code(e) => {
+            let _ = pdh_close_query_internal(mut st, h_query)
+            return e
+        }
+    }
+
+    let sample_rc = pdh_update_log_internal(mut st, h_log, .None)
+    if sample_rc != ERROR_SUCCESS_I32 {
+        let _ = pdh_close_log_internal(mut st, h_log, 1u32)
+        let _ = PdhPerfExtHost.vfs_remove_file(guest_path)
+        return sample_rc
+    }
+
+    let collector_id = try {
+        PdhPerfExtHost.start_pla_collector(sub, interval_ms, h_log)?
+    } catch {
+        PdhError.Code(e) => {
+            let _ = pdh_close_log_internal(mut st, h_log, 1u32)
+            let _ = PdhPerfExtHost.vfs_remove_file(guest_path)
+            return e
+        }
+    }
+
+    let prev_repeat = pla_reg_query_time(key, "Repeat Schedule")
+    let prev_start = pla_reg_query_time(key, "Start")
+    let prev_stop = pla_reg_query_time(key, "Stop")
+    let prev_cur_file = pla_reg_query_string(key, "Current Log File Name")
+    let prev_serial = pla_reg_query_dword(key, "Log File Serial Number")
+    let prev_state = pla_reg_query_dword(key, "Current State")
+    let auto_format = pla_reg_query_dword(key, "Log File Auto Format") ?? std.u32.MAX
+
+    let reg_err = pla_apply_start_reg(key, guest_path, auto_format, prev_serial)
+    if reg_err != 0u32 {
+        pla_restore_opt_time(key, "Repeat Schedule", prev_repeat)
+        pla_restore_opt_time(key, "Start", prev_start)
+        pla_restore_opt_time(key, "Stop", prev_stop)
+        pla_restore_opt_string(key, "Current Log File Name", prev_cur_file)
+        pla_restore_opt_dword(key, "Log File Serial Number", prev_serial)
+        pla_restore_opt_dword(key, "Current State", prev_state)
+        PdhPerfExtHost.stop_pla_collector(collector_id)
+        let _ = pdh_close_log_internal(mut st, h_log, 1u32)
+        let _ = PdhPerfExtHost.vfs_remove_file(guest_path)
+        return pla_map_win32(reg_err)
+    }
+
+    let _ = pla_touch_last_modified(key)
+    st.pla_collectors.insert(move canon, ActivePlaCollector {
+        subkey: move sub
+        host_collector_id: collector_id
+        h_log
+        running: true
+    })
+    ERROR_SUCCESS_I32
+}
+
+priv fn pla_stop_collection(
+    mut st: PdhPerfExtState,
+    name: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (sub, key) = try {
+        pla_find_collection_key(name, KEY_ALL_ACCESS)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    defer { let _ = PdhPerfExtHost.reg_close(key) }
+
+    let canon = pla_canonical_key(sub)
+    if st.pla_collectors.remove(canon) is .Some(col) {
+        if col.host_collector_id != 0u64 {
+            PdhPerfExtHost.stop_pla_collector(col.host_collector_id)
+        }
+        if col.running {
+            let _ = pdh_update_log_file_catalog_internal(st, col.h_log)
+            let _ = pdh_close_log_internal(mut st, col.h_log, 1u32)
+        }
+    }
+
+    let sr = pla_reg_set_dword(key, "Current State", 0u32)
+    if sr != 0u32 { return pla_map_win32(sr) }
+    if (pla_reg_query_dword(key, "Restart") ?? 0u32) != 0u32 {
+        let _ = pla_reg_set_dword(key, "Restart", 0u32)
+    }
+    let _ = pla_reg_set_time(key, "Repeat Schedule", PlaTimeInfo.default())
+    let _ = pla_reg_set_time(key, "Stop", pla_time_datetime(PLA_TT_TTYPE_STOP, PLA_AUTO_MODE_NONE, 0i64))
+    if pla_reg_query_time(key, "Start") is .Some(t) {
+        if t.dw_auto_mode == PLA_AUTO_MODE_NONE {
+            let _ = pla_reg_set_time(key, "Start", pla_time_datetime(PLA_TT_TTYPE_START, PLA_AUTO_MODE_NONE, std.i64.MAX))
+        }
+    }
+    let _ = pla_touch_last_modified(key)
+    ERROR_SUCCESS_I32
+}
+
+/// Host-driven periodic tick for an active PLA collector started via
+/// `PdhPerfExtHost.start_pla_collector`. Returns `true` to keep ticking or
+/// `false` if the collector was stopped/replaced or self-stopped on write error.
+pub fn tick_pla_collector_with_host(
+    mut st: PdhPerfExtState,
+    subkey: str,
+    collector_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if st.destroyed { return false }
+    let canon = pla_canonical_key(subkey)
+    let h_log: u64 = 0u64
+    let sub_owned: str = ""
+    let active = false
+    if st.pla_collectors.get_view_str(canon) is .Some(c) {
+        if c.running && c.host_collector_id == collector_id {
+            h_log = c.h_log
+            sub_owned = c.subkey.clone()
+            active = true
+        }
+    }
+    if !active { return false }
+    let rc = pdh_update_log_internal(mut st, h_log, .None)
+    if rc == ERROR_SUCCESS_I32 {
+        return true
+    }
+    let _ = st.pla_collectors.remove(canon)
+    let _ = pdh_update_log_file_catalog_internal(st, h_log)
+    let _ = pdh_close_log_internal(mut st, h_log, 1u32)
+    let full = "${SYSMONLOG_QUERIES}\\${sub_owned}"
+    if (try PdhPerfExtHost.reg_open_hklm(full, KEY_ALL_ACCESS)) is .Ok(k) {
+        let _ = pla_reg_set_dword(k, "Current State", 0u32)
+        let _ = pla_touch_last_modified(k)
+        let _ = PdhPerfExtHost.reg_close(k)
+    }
+    false
+}
+
+priv fn pla_read_name_server(
+    name_ptr: u64,
+    server_ptr: u64,
+    wide: bool,
+) -> (str, Option<str>) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    let name_opt = if wide {
+        read_wide_z_strict_opt(name_ptr, 32_768u64)?
+    } else {
+        read_ansi_z_strict_opt(name_ptr, 32_768u64)?
+    }
+    let .Some(name) = name_opt else { fail .Code(PDH_INVALID_ARGUMENT) }
+    if name.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    let server = if wide {
+        read_wide_z_strict_opt(server_ptr, 32_768u64)?
+    } else {
+        read_ansi_z_strict_opt(server_ptr, 32_768u64)?
+    }
+    (move name, move server)
+}
+
+pub fn pdh_pla_start(
+    mut st: PdhPerfExtState,
+    name_ptr: u64,
+    server_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (name, server) = try {
+        pla_read_name_server(name_ptr, server_ptr, wide)?
+    } catch {
+        PdhError.Code(_) => return PDH_INVALID_ARGUMENT
+    }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    pla_start_collection(mut st, name, server)
+}
+
+pub fn pdh_pla_stop(
+    mut st: PdhPerfExtState,
+    name_ptr: u64,
+    server_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (name, server) = try {
+        pla_read_name_server(name_ptr, server_ptr, wide)?
+    } catch {
+        PdhError.Code(_) => return PDH_INVALID_ARGUMENT
+    }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    pla_stop_collection(mut st, name)
+}

@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/retail.rs.
+
+/// PDH retail counter path translation (`PdhTranslate009Counter{A,W}`,
+/// `PdhTranslateLocaleCounter{A,W}`), legacy 009 add (`PdhAdd009Counter{A,W}`),
+/// and Visual Basic log file size (`PdhVbGetLogFileSize`).
+namespace win32_pdh_perf_ext
+
+priv const MAX_PERFLIB_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const PERFLIB_ROOT: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib"
+
+priv fn read_perflib_counter_table(subkey: str) -> Map<u32, str> needs { PdhPerfExtHost } {
+    let out: Map<u32, str> = Map.new()
+    let .Ok(hkey) = (try PdhPerfExtHost.reg_open_hklm("$PERFLIB_ROOT\\$subkey", KEY_READ)) else {
+        return move out
+    }
+    if hkey == 0u64 { return move out }
+    let val_res = try PdhPerfExtHost.reg_query_value(hkey, "Counter")
+    let _ = PdhPerfExtHost.reg_close(hkey)
+    let .Ok(rv) = val_res else { return move out }
+    if rv.ty != REG_MULTI_SZ || rv.data.len() < 4u64 || (rv.data.len() % 2u64) != 0u64 || rv.data.len() > MAX_PERFLIB_BYTES {
+        return move out
+    }
+    let words = le_bytes_to_wunits(rv.data.view_of())
+    let entries: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..words.len() {
+        if words[i] == 0u16 {
+            if i == start { break }
+            entries.push(wunits_to_str_lossy(words.view_of()[start..i]))
+            start = i + 1u64
+        }
+    }
+    let idx: u64 = 0u64
+    while idx + 1u64 < entries.len() {
+        if parse_u32_opt(trim_ascii(entries[idx])) is .Some(id) {
+            let name = entries[idx + 1u64]
+            if id != 0u32 && !name.is_empty() && !out.contains(id) {
+                out.insert(id, name.clone())
+            }
+        }
+        idx += 2u64
+    }
+    move out
+}
+
+priv fn load_perflib_locale_maps() -> (Map<u32, str>, Map<u32, str>) needs { PdhPerfExtHost } {
+    let en = read_perflib_counter_table("009")
+    if en.is_empty() { return (move en, Map.new()) }
+    let loc = read_perflib_counter_table("CurrentLanguage")
+    if !loc.is_empty() { return (move en, move loc) }
+    let primary = PdhPerfExtHost.get_system_default_ui_language() & 0x03FFu16
+    if primary != 0u16 && primary != 0x0009u16 {
+        let sub = format_hex_u64_padded(primary.to_u64(), 3u64, true)
+        let by_lang = read_perflib_counter_table(sub)
+        if !by_lang.is_empty() { return (move en, move by_lang) }
+    }
+    (move en, Map.new())
+}
+
+priv fn localized_for_english(eng: str, en_by_id: Map<u32, str>, loc_by_id: Map<u32, str>) -> str {
+    if en_by_id.is_empty() || loc_by_id.is_empty() { return eng.clone() }
+    let has_best = false
+    let best_id: u32 = 0u32
+    let best_name: str = ""
+    let keys = en_by_id.keys_view()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        if en_by_id.get_view(id) is .Some(en_name) && eq_ascii_ci(en_name, eng) {
+            if loc_by_id.get_view(id) is .Some(loc_name) && !loc_name.is_empty() {
+                if !has_best || id < best_id {
+                    has_best = true
+                    best_id = id
+                    best_name = loc_name.to_owned()
+                }
+            }
+        }
+    }
+    if has_best { move best_name } else { eng.clone() }
+}
+
+priv struct NamePair {
+    eng: str
+    loc: str
+}
+
+priv struct ObjectCatalog {
+    object: NamePair
+    counters: Vec<NamePair>
+}
+
+priv fn build_guest_catalog(st: PdhPerfExtState) -> Vec<ObjectCatalog> needs { PdhPerfExtHost } {
+    let .Ok(objects) = (try pdh_objects_for_source(st, .Live, .None)) else { return [] }
+    let (en_by_id, loc_by_id) = load_perflib_locale_maps()
+    let catalog: Vec<ObjectCatalog> = Vec.with_capacity(objects.len())
+    for i in 0u64..objects.len() {
+        let obj = objects[i]
+        let raw_counters: Vec<str> = match (try pdh_items_for_source(st, .Live, .None, obj)) {
+            .Ok((c, _)) => move c
+            .Err(_) => []
+        }
+        if (eq_ascii_ci(obj, "Processor") || eq_ascii_ci(obj, "Processor Information"))
+            && !vec_contains_str_ci(raw_counters.view_of(), "% Processor Utility")
+        {
+            raw_counters.push("% Processor Utility")
+        }
+        let counters: Vec<NamePair> = Vec.with_capacity(raw_counters.len())
+        for j in 0u64..raw_counters.len() {
+            let c = raw_counters[j]
+            counters.push(NamePair {
+                eng: c.clone()
+                loc: localized_for_english(c, en_by_id, loc_by_id)
+            })
+        }
+        let loc_obj = localized_for_english(obj, en_by_id, loc_by_id)
+        catalog.push(ObjectCatalog {
+            object: NamePair { eng: obj.clone(), loc: move loc_obj }
+            counters: move counters
+        })
+    }
+    move catalog
+}
+
+priv fn is_nonzero_wcstol(s: str) -> bool {
+    let trimmed = trim_start_ascii(s)
+    let neg = false
+    let digits = trimmed.clone()
+    if strip_prefix_str(trimmed, "-") is .Some(r) {
+        neg = true
+        digits = r.clone()
+    } else if strip_prefix_str(trimmed, "+") is .Some(r) {
+        digits = r.clone()
+    }
+    let seen = false
+    let acc: u64 = 0u64
+    let limit = std.i32.MAX.to_u64() + 1u64
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        if !is_ascii_digit(b) { break }
+        seen = true
+        acc = saturating_add64(saturating_mul64(acc, 10u64), (b - 48u8).to_u64())
+        if acc > limit { acc = limit }
+    }
+    if !seen { return false }
+    let val: i32 = if neg {
+        if acc >= limit { std.i32.MIN } else { -(low_u32(acc).cast_signed()) }
+    } else if acc >= std.i32.MAX.to_u64() {
+        std.i32.MAX
+    } else {
+        low_u32(acc).cast_signed()
+    }
+    val != 0i32
+}
+
+@derive(Copy, Eq)
+priv enum TranslateMode {
+    To009
+    ToLocale
+    Canonical009
+}
+
+priv fn pair_src(pair: NamePair, mode: TranslateMode) -> str {
+    match mode {
+        .To009 => pair.loc.clone()
+        .ToLocale | .Canonical009 => pair.eng.clone()
+    }
+}
+
+priv fn pair_dst(pair: NamePair, mode: TranslateMode) -> str {
+    match mode {
+        .To009 | .Canonical009 => pair.eng.clone()
+        .ToLocale => pair.loc.clone()
+    }
+}
+
+priv fn resolve_translate_path(
+    st: PdhPerfExtState,
+    input: str,
+    mode: TranslateMode,
+) -> str needs { PdhPerfExtHost } fails { PdhError } {
+    let .Some(parsed) = pdh_path_parse_limit(input, PDH_MAX_COUNTER_PATH, true) else {
+        fail .Code(PDH_CSTATUS_BAD_COUNTERNAME)
+    }
+    if parsed.machine is .Some(m) {
+        if !pdh_is_local_machine(m) { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+    }
+    let catalog = build_guest_catalog(st)
+    let matched_obj_idx: Option<u64> = .None
+    for i in 0u64..catalog.len() {
+        if eq_ascii_ci(pair_src(catalog[i].object, mode), parsed.object) {
+            matched_obj_idx = .Some(i)
+            break
+        }
+    }
+    let out_object = match matched_obj_idx {
+        .Some(oi) => pair_dst(catalog[oi].object, mode)
+        .None => {
+            if is_nonzero_wcstol(parsed.object) || parsed.object.starts_with("*") {
+                parsed.object.clone()
+            } else {
+                fail .Code(PDH_CSTATUS_NO_OBJECT)
+            }
+        }
+    }
+    let out_counter_opt: Option<str> = match matched_obj_idx {
+        .Some(oi) => {
+            let cs = catalog[oi].counters.view_of()
+            let f: Option<str> = .None
+            for j in 0u64..cs.len() {
+                if eq_ascii_ci(pair_src(cs[j], mode), parsed.counter) {
+                    f = .Some(pair_dst(cs[j], mode))
+                    break
+                }
+            }
+            move f
+        }
+        .None => {
+            let f: Option<str> = .None
+            for i in 0u64..catalog.len() {
+                let cs = catalog[i].counters.view_of()
+                for j in 0u64..cs.len() {
+                    if eq_ascii_ci(pair_src(cs[j], mode), parsed.counter) {
+                        f = .Some(pair_dst(cs[j], mode))
+                        break
+                    }
+                }
+                if f.is_some() { break }
+            }
+            move f
+        }
+    }
+    let out_counter = match out_counter_opt {
+        .Some(c) => move c
+        .None => {
+            if is_nonzero_wcstol(parsed.counter) || parsed.counter.starts_with("*") {
+                parsed.counter.clone()
+            } else {
+                fail .Code(PDH_CSTATUS_NO_COUNTER)
+            }
+        }
+    }
+    let rebuilt = std.bytes.Bytes.new()
+    if parsed.machine is .Some(m) {
+        rebuilt.push_str("\\\\")
+        rebuilt.push_str(m)
+    }
+    rebuilt.push_str("\\")
+    rebuilt.push_str(out_object)
+    if parsed.instance_name is .Some(inst) {
+        rebuilt.push_str("(")
+        if parsed.parent is .Some(par) {
+            rebuilt.push_str(par)
+            rebuilt.push_str("/")
+        }
+        rebuilt.push_str(inst)
+        if parsed.instance_index != 0u32 && parsed.instance_index != std.u32.MAX {
+            rebuilt.push_str("#")
+            rebuilt.push_u64(parsed.instance_index.to_u64())
+        }
+        rebuilt.push_str(")")
+    }
+    rebuilt.push_str("\\")
+    rebuilt.push_str(out_counter)
+    (try rebuilt.to_str()).ok() ?? ""
+}
+
+priv fn read_retail_input_path(
+    ptr: u64,
+    wide: bool,
+    max_units_with_nul: u64,
+) -> str needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if ptr == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let units = if wide {
+        let .Some(u) = read_checked_wide_z(ptr, max_units_with_nul) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        move u
+    } else {
+        let .Some(b) = read_checked_ansi_z(ptr, max_units_with_nul) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        if b.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+        let .Some(u) = PdhPerfExtHost.mb_to_wide(0u32, 0u32, b.view_of()) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        move u
+    }
+    if units.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    let .Some(s) = wunits_to_str_strict(units.view_of()) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    move s
+}
+
+pub fn pdh_translate_009_str(st: PdhPerfExtState, input: str) -> Option<str> needs { PdhPerfExtHost } {
+    (try resolve_translate_path(st, input, .To009)).ok()
+}
+
+priv fn pdh_translate_counter(
+    st: PdhPerfExtState,
+    path_ptr: u64,
+    buf_ptr: u64,
+    pcch_ptr: u64,
+    wide: bool,
+    to_locale: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pcch_ptr, 4u64) { return PDH_INVALID_ARGUMENT }
+    let cap = rd_u32(pcch_ptr).to_u64()
+    if cap != 0u64 {
+        let unit_sz: u64 = if wide { 2u64 } else { 1u64 }
+        let .Some(byte_cap) = checked_mul64(cap, unit_sz) else { return PDH_INVALID_ARGUMENT }
+        if !writable(buf_ptr, byte_cap) { return PDH_INVALID_ARGUMENT }
+        if wide {
+            wr_u16(buf_ptr, 0u16)
+            wr_u16(buf_ptr + (cap - 1u64) * 2u64, 0u16)
+        } else {
+            wr_u8(buf_ptr, 0u8)
+            wr_u8(buf_ptr + (cap - 1u64), 0u8)
+        }
+    }
+    let input = try {
+        read_retail_input_path(path_ptr, wide, PDH_MAX_COUNTER_PATH + 1u64)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    let mode = if to_locale { TranslateMode.ToLocale } else { TranslateMode.To009 }
+    let rebuilt = try { resolve_translate_path(st, input, mode)? } catch {
+        PdhError.Code(e) => return e
+    }
+    if wide {
+        let w = str_to_wunits_z(rebuilt)
+        if w.len() > std.u32.MAX.to_u64() { return PDH_INVALID_ARGUMENT }
+        wr_u32(pcch_ptr, w.len().to_u32())
+        if buf_ptr == 0u64 || cap < w.len() { return PDH_MORE_DATA }
+        write_wunits(buf_ptr, w.view_of())
+    } else {
+        let w = win32_rt_base.utf8_to_utf16_units(rebuilt)
+        let .Some(ansi) = PdhPerfExtHost.wide_to_mb(0u32, 0u32, w.view_of()) else {
+            return PDH_INVALID_ARGUMENT
+        }
+        ansi.push(0u8)
+        if ansi.len() > std.u32.MAX.to_u64() { return PDH_INVALID_ARGUMENT }
+        wr_u32(pcch_ptr, ansi.len().to_u32())
+        if buf_ptr == 0u64 || cap < ansi.len() { return PDH_MORE_DATA }
+        wr_bytes(buf_ptr, ansi.view_of())
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_add_009_counter(
+    mut st: PdhPerfExtState,
+    h_query: u64,
+    path_ptr: u64,
+    user_data: u64,
+    ph_counter: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(ph_counter, 8u64) { return PDH_INVALID_ARGUMENT }
+    wr_u64(ph_counter, 0u64)
+    let input = try {
+        read_retail_input_path(path_ptr, wide, PDH_MAX_COUNTER_PATH)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    let canonical = try {
+        resolve_translate_path(st, input, .Canonical009)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    match (try pdh_add_counter_str(mut st, h_query, canonical, user_data)) {
+        .Ok(ch) => {
+            wr_u64(ph_counter, ch)
+            ERROR_SUCCESS_I32
+        }
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+pub fn pdh_vb_get_log_file_size(
+    st: PdhPerfExtState,
+    h_log: u64,
+    l_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(l_size, 4u64) { return PDH_INVALID_ARGUMENT }
+    wr_i32(l_size, 0i32)
+    let ll_size = try { pdh_get_log_file_size_internal(st, h_log)? } catch {
+        PdhError.Code(e) => return e
+    }
+    if ll_size > 0x8000_0000i64 { return PDH_INSUFFICIENT_BUFFER }
+    let narrowed = (low_u32(ll_size.cast_unsigned()) & 0x7FFF_FFFFu32).cast_signed()
+    wr_i32(l_size, narrowed)
+    ERROR_SUCCESS_I32
+}

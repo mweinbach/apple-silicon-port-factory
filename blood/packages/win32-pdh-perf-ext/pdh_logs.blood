@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pdh/sources.rs:
+// Adapted from Wine 12.0-rc2 dlls/pdh/pdh_main.c, include/pdh.h and pdhmsg.h,
+// Copyright 2007 Andrey Turkin and Hans Leidekker.
+
+/// PDH writable CSV/TSV log creation & updates, catalog sync, raw log record
+/// reading, and data source / query time-range APIs.
+namespace win32_pdh_perf_ext
+
+priv fn quote_text_field(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 34u8 { out.push_byte(34u8) }
+        out.push_byte(b)
+    }
+    out.push_byte(34u8)
+    (try out.to_str()).ok() ?? "\"\""
+}
+
+priv fn format_log_timestamp(stamp: u64) -> str {
+    let st = filetime_to_systemtime(stamp)
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    push_dec_padded(mut out, st.month.to_u64(), 2u64)
+    out.push_byte(47u8)
+    push_dec_padded(mut out, st.day.to_u64(), 2u64)
+    out.push_byte(47u8)
+    push_dec_padded(mut out, st.year.to_u64(), 4u64)
+    out.push_byte(32u8)
+    push_dec_padded(mut out, st.hour.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_dec_padded(mut out, st.minute.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_dec_padded(mut out, st.second.to_u64(), 2u64)
+    out.push_byte(46u8)
+    push_dec_padded(mut out, st.millisecond.to_u64(), 3u64)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn open_write_log_internal(
+    st: PdhPerfExtState,
+    name: str,
+    access: u32,
+    create: u32,
+    opts: u32,
+    declared: u32,
+    query: u64,
+    max_size: u32,
+    has_caption: bool,
+) -> (WriteLog, u32) needs { PdhPerfExtHost } fails { PdhError } {
+    if query == 0u64 || !st.queries.contains(query) { fail .Code(PDH_INVALID_HANDLE) }
+    let kind: u32 = if declared == PDH_LOG_TYPE_CSV || declared == PDH_LOG_TYPE_TSV {
+        declared
+    } else if declared == 0u32 {
+        if ends_with_ascii_ci(name, ".csv") {
+            PDH_LOG_TYPE_CSV
+        } else if ends_with_ascii_ci(name, ".tsv") {
+            PDH_LOG_TYPE_TSV
+        } else {
+            fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+        }
+    } else {
+        fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+    }
+    if (opts & PDH_LOG_OPT_CIRCULAR) != 0u32 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let user_string_enabled = (opts & PDH_LOG_OPT_USER_STRING) != 0u32
+    if user_string_enabled && kind != PDH_LOG_TYPE_TSV { fail .Code(PDH_INVALID_ARGUMENT) }
+    let disposition: u32 = if create == 0u32 && access == PDH_LOG_WRITE_ACCESS {
+        PDH_LOG_CREATE_ALWAYS
+    } else if create == 0u32 && access == PDH_LOG_UPDATE_ACCESS {
+        PDH_LOG_OPEN_ALWAYS
+    } else if create >= PDH_LOG_CREATE_NEW && create <= PDH_LOG_OPEN_EXISTING {
+        create
+    } else {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    if name.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    let vrc = PdhPerfExtHost.vfs_validate_log_write_path(name, false)
+    if vrc != ERROR_SUCCESS_I32 { fail .Code(vrc) }
+    let append_mode = access == PDH_LOG_UPDATE_ACCESS || (opts & PDH_LOG_OPT_APPEND) != 0u32
+    let opened = PdhPerfExtHost.vfs_open_write_log(name, disposition, append_mode, PDH_MAX_TEXT_LOG_BYTES)?
+    if has_caption && (!append_mode || opened.existing_len == 0u64) {
+        let _ = PdhPerfExtHost.vfs_close_write_log(opened.handle)
+        fail .Code(PDH_NOT_IMPLEMENTED)
+    }
+    let max_bytes: u64 = if max_size == 0u32 {
+        PDH_MAX_TEXT_LOG_BYTES
+    } else if (opts & PDH_LOG_OPT_MAX_IS_BYTES) != 0u32 {
+        min_u64(max_size.to_u64(), PDH_MAX_TEXT_LOG_BYTES)
+    } else {
+        min_u64(saturating_mul64(max_size.to_u64(), 1024u64 * 1024u64), PDH_MAX_TEXT_LOG_BYTES)
+    }
+    let header_written = false
+    let columns: Vec<str> = []
+    if opened.existing_len > 0u64 {
+        if opened.existing_len > PDH_MAX_TEXT_LOG_BYTES {
+            let _ = PdhPerfExtHost.vfs_close_write_log(opened.handle)
+            fail .Code(PDH_LOG_FILE_TOO_SMALL)
+        }
+        let parsed = try {
+            pdh_parse_text_log(opened.existing_bytes.view_of())?
+        } catch {
+            PdhError.Code(e) => {
+                let _ = PdhPerfExtHost.vfs_close_write_log(opened.handle)
+                fail .Code(e)
+            }
+        }
+        if parsed.kind != kind {
+            let _ = PdhPerfExtHost.vfs_close_write_log(opened.handle)
+            fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+        }
+        if parsed.has_user_string != user_string_enabled {
+            let _ = PdhPerfExtHost.vfs_close_write_log(opened.handle)
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        header_written = true
+        columns = move parsed.names
+    }
+    (
+        WriteLog {
+            refs: 1u32
+            host_handle: opened.handle
+            kind
+            user_string_enabled
+            query
+            size: opened.existing_len
+            max_bytes
+            header_written
+            columns: move columns
+        },
+        kind
+    )
+}
+
+pub fn pdh_open_log_internal(
+    mut st: PdhPerfExtState,
+    path_str: str,
+    flags: u32,
+    declared: u32,
+    query: u64,
+    max_size: u32,
+    has_caption: bool,
+) -> (u64, u32) needs { PdhPerfExtHost } fails { PdhError } {
+    if (flags & ((PDH_LOG_ACCESS_MASK | PDH_LOG_CREATE_MASK | PDH_LOG_OPT_MASK) ^ std.u32.MAX)) != 0u32 {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let access = flags & PDH_LOG_ACCESS_MASK
+    let create = flags & PDH_LOG_CREATE_MASK
+    let opts = flags & PDH_LOG_OPT_MASK
+    if access == PDH_LOG_READ_ACCESS {
+        if opts != 0u32 || (create != 0u32 && create != PDH_LOG_OPEN_EXISTING) {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        let log = pdh_read_log_str(path_str)?
+        if declared != 0u32 && log.kind != declared { fail .Code(PDH_UNKNOWN_LOG_FORMAT) }
+        let ty = log.kind
+        let src = pdh_insert_text_log(mut st, move log)
+        let h = pdh_source_publish(mut st, src)
+        return (h, ty)
+    }
+    if access == PDH_LOG_WRITE_ACCESS || access == PDH_LOG_UPDATE_ACCESS {
+        if declared == PDH_LOG_TYPE_SQL || (declared == 0u32 && pdh_is_sql_spec(path_str)) {
+            let sw = pdh_sql_open_write_log(mut st, path_str, access, create, opts, query, max_size)?
+            let lid = alloc_log_id(mut st)
+            st.sql_write_logs.insert(lid, move sw)
+            let h = pdh_source_publish(mut st, .SqlWrite(lid))
+            return (h, PDH_LOG_TYPE_SQL)
+        }
+        let (wl, ty) = open_write_log_internal(st, path_str, access, create, opts, declared, query, max_size, has_caption)?
+        let lid = alloc_log_id(mut st)
+        st.write_logs.insert(lid, move wl)
+        let h = pdh_source_publish(mut st, .Write(lid))
+        return (h, ty)
+    }
+    fail .Code(PDH_ACCESS_DENIED)
+}
+
+pub fn pdh_open_log(
+    mut st: PdhPerfExtState,
+    name_ptr: u64,
+    flags: u32,
+    kind_ptr: u64,
+    query: u64,
+    max_size: u32,
+    caption_ptr: u64,
+    output: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(output, 8u64) || !writable(kind_ptr, 4u64) { return PDH_INVALID_ARGUMENT }
+    if (flags & ((PDH_LOG_ACCESS_MASK | PDH_LOG_CREATE_MASK | PDH_LOG_OPT_MASK) ^ std.u32.MAX)) != 0u32 {
+        return PDH_INVALID_ARGUMENT
+    }
+    let has_caption = if caption_ptr != 0u64 {
+        let _ = try { pdh_read_text_required(caption_ptr, wide)? } catch { PdhError.Code(e) => return e }
+        true
+    } else {
+        false
+    }
+    let path_str = try { pdh_read_text_required(name_ptr, wide)? } catch { PdhError.Code(e) => return e }
+    let declared = rd_u32(kind_ptr)
+    match (try pdh_open_log_internal(mut st, path_str, flags, declared, query, max_size, has_caption)) {
+        .Ok((h, ty)) => {
+            wr_u64(output, h)
+            wr_u32(kind_ptr, ty)
+            ERROR_SUCCESS_I32
+        }
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+pub struct SampleSnapshot {
+    pub path: str
+    pub perf_type: u32
+    pub value: Option<f64>
+}
+
+priv fn collect_query_snapshots(
+    mut st: PdhPerfExtState,
+    query_id: u64,
+) -> (u64, Vec<SampleSnapshot>) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    let stamp = pdh_collect_query_internal(mut st, query_id)?
+    let computer = PdhPerfExtHost.computer_name()
+    let cids = match st.queries.get_view(query_id) {
+        .Some(q) => q.counters.clone()
+        .None => fail .Code(PDH_INVALID_HANDLE)
+    }
+    let cols: Vec<SampleSnapshot> = Vec.with_capacity(cids.len())
+    for i in 0u64..cids.len() {
+        if st.counters.get_view(cids[i]) is .Some(c) {
+            let full = if c.path.starts_with("\\\\") { c.path.clone() } else { "\\\\$computer${c.path}" }
+            cols.push(SampleSnapshot {
+                path: move full
+                perf_type: counter_kind_perf_type(c.kind)
+                value: c.last_value
+            })
+        }
+    }
+    (stamp, move cols)
+}
+
+pub fn pdh_update_log_internal(
+    mut st: PdhPerfExtState,
+    handle: u64,
+    user_text: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if handle == 0u64 { return PDH_INVALID_HANDLE }
+    let src = try { pdh_source_lookup(st, handle)? } catch { PdhError.Code(e) => return e }
+    match src {
+        .SqlWrite(lid) => {
+            if user_text.is_some() { return PDH_INVALID_ARGUMENT }
+            let .Some(sw) = st.sql_write_logs.get_view(lid) else { return PDH_INVALID_HANDLE }
+            let qid = sw.query
+            let (stamp, samples) = try { collect_query_snapshots(mut st, qid)? } catch {
+                PdhError.Code(e) => return e
+            }
+            let .Some(mut_sw) = st.sql_write_logs.remove(lid) else { return PDH_INVALID_HANDLE }
+            let rc = pdh_sql_write_sample(mut mut_sw, stamp, samples.view_of())
+            st.sql_write_logs.insert(lid, move mut_sw)
+            rc
+        }
+        .Write(lid) => {
+            let .Some(wl) = st.write_logs.get_view(lid) else { return PDH_INVALID_HANDLE }
+            let qid = wl.query
+            let us_en = wl.user_string_enabled
+            if user_text.is_some() && !us_en { return PDH_INVALID_ARGUMENT }
+            let (stamp, samples) = try { collect_query_snapshots(mut st, qid)? } catch {
+                PdhError.Code(e) => return e
+            }
+            if samples.is_empty() { return PDH_NO_DATA }
+            let .Some(w) = st.write_logs.remove(lid) else { return PDH_INVALID_HANDLE }
+            let rc = write_log_append_row(mut w, stamp, samples.view_of(), user_text)
+            st.write_logs.insert(lid, move w)
+            rc
+        }
+        .Live => PDH_DATA_SOURCE_IS_REAL_TIME
+        .Text(_) => PDH_ACCESS_DENIED
+    }
+}
+
+priv fn write_log_append_row(
+    mut w: WriteLog,
+    stamp: u64,
+    samples: [SampleSnapshot],
+    user_text: Option<str>,
+) -> i32 needs { PdhPerfExtHost } {
+    let sep: str = if w.kind == PDH_LOG_TYPE_TSV { "\t" } else { "," }
+    let chunk = std.bytes.Bytes.new()
+    if !w.header_written {
+        let hdr = if w.kind == PDH_LOG_TYPE_TSV { "(PDH-TSV 4.0) (UTC)(0)" } else { "(PDH-CSV 4.0) (UTC)(0)" }
+        chunk.push_str(quote_text_field(hdr))
+        for i in 0u64..samples.len() {
+            chunk.push_str(sep)
+            chunk.push_str(quote_text_field(samples[i].path))
+        }
+        if w.user_string_enabled {
+            chunk.push_str(sep)
+            chunk.push_str(quote_text_field("User String"))
+        }
+        chunk.push_str("\r\n")
+    } else {
+        if w.columns.len() != samples.len() { return PDH_UNMATCHED_APPEND_COUNTER }
+        for i in 0u64..samples.len() {
+            if !pdh_same_counter_path(w.columns[i], samples[i].path) {
+                return PDH_UNMATCHED_APPEND_COUNTER
+            }
+        }
+    }
+    chunk.push_str(quote_text_field(format_log_timestamp(stamp)))
+    for i in 0u64..samples.len() {
+        chunk.push_str(sep)
+        match samples[i].value {
+            .Some(v) => {
+                if std.f64.is_finite(v) {
+                    chunk.push_str(quote_text_field(std.text.show(v)))
+                } else {
+                    chunk.push_str("\" \"")
+                }
+            }
+            .None => chunk.push_str("\" \"")
+        }
+    }
+    if w.user_string_enabled {
+        chunk.push_str(sep)
+        chunk.push_str(quote_text_field(user_text ?? ""))
+    }
+    chunk.push_str("\r\n")
+    let raw = std.bytes.Bytes.into_vec(move chunk)
+    if saturating_add64(w.size, raw.len()) > w.max_bytes { return PDH_LOG_FILE_TOO_SMALL }
+    let rc = PdhPerfExtHost.vfs_append_write_log(w.host_handle, raw.view_of())
+    if rc != ERROR_SUCCESS_I32 { return rc }
+    w.size += raw.len()
+    if !w.header_written {
+        w.header_written = true
+        let cols: Vec<str> = Vec.with_capacity(samples.len())
+        for i in 0u64..samples.len() { cols.push(samples[i].path.clone()) }
+        w.columns = move cols
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_update_log(
+    mut st: PdhPerfExtState,
+    handle: u64,
+    user_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if handle == 0u64 { return PDH_INVALID_HANDLE }
+    let user_text: Option<str> = if user_ptr != 0u64 {
+        let s = try { pdh_read_text_required(user_ptr, wide)? } catch { PdhError.Code(e) => return e }
+        if s.is_empty() || contains_byte(s, 13u8) || contains_byte(s, 10u8) {
+            return PDH_INVALID_ARGUMENT
+        }
+        .Some(move s)
+    } else {
+        .None
+    }
+    pdh_update_log_internal(mut st, handle, user_text)
+}
+
+pub fn pdh_update_log_file_catalog_internal(
+    st: PdhPerfExtState,
+    handle: u64,
+) -> i32 needs { PdhPerfExtHost } {
+    if handle == 0u64 { return PDH_INVALID_HANDLE }
+    let src = try { pdh_source_lookup(st, handle)? } catch { PdhError.Code(e) => return e }
+    match src {
+        .Write(lid) => match st.write_logs.get_view(lid) {
+            .Some(w) => PdhPerfExtHost.vfs_sync_write_log(w.host_handle)
+            .None => PDH_INVALID_HANDLE
+        }
+        .SqlWrite(_) => ERROR_SUCCESS_I32
+        .Text(_) => PDH_ACCESS_DENIED
+        .Live => PDH_DATA_SOURCE_IS_REAL_TIME
+    }
+}
+
+pub fn pdh_read_raw_log_record(
+    st: PdhPerfExtState,
+    handle: u64,
+    ft_record: u64,
+    record: u64,
+    buf_len_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if handle == 0u64 { return PDH_INVALID_HANDLE }
+    if !writable(buf_len_ptr, 4u64) { return PDH_INVALID_ARGUMENT }
+    let src = try { pdh_source_lookup(st, handle)? } catch { PdhError.Code(e) => return e }
+    let lid = match src {
+        .Text(id) => id
+        .Live => return PDH_DATA_SOURCE_IS_REAL_TIME
+        .Write(_) | .SqlWrite(_) => return PDH_ACCESS_DENIED
+    }
+    let .Some(log) = st.text_logs.get_view(lid) else { return PDH_INVALID_HANDLE }
+    if log.rows.is_empty() { return PDH_NO_DATA }
+    let max_stamp: u64 = 0u64
+    let best_idx: u64 = 0u64
+    let has_best = false
+    let best_stamp: u64 = 0u64
+    for i in 0u64..log.rows.len() {
+        let s = log.rows[i].stamp
+        if s > max_stamp { max_stamp = s }
+        if s <= ft_record && (!has_best || s >= best_stamp) {
+            has_best = true
+            best_stamp = s
+            best_idx = i
+        }
+    }
+    if ft_record > max_stamp || !has_best { return PDH_ENTRY_NOT_IN_LOG_FILE }
+    let payload = std.bytes.of_str(log.rows[best_idx].raw_line)
+    let .Some(p1) = checked_add64(12u64, payload.len()) else { return PDH_INVALID_ARGUMENT }
+    let .Some(needed64) = checked_add64(p1, 1u64) else { return PDH_INVALID_ARGUMENT }
+    if needed64 > std.u32.MAX.to_u64() { return PDH_INVALID_ARGUMENT }
+    let needed = needed64.to_u32()
+    let cap = rd_u32(buf_len_ptr)
+    if record == 0u64 && cap != 0u32 { return PDH_INVALID_ARGUMENT }
+    wr_u32(buf_len_ptr, needed)
+    if record == 0u64 || cap < needed { return PDH_MORE_DATA }
+    if !writable(record, needed64) { return PDH_INVALID_ARGUMENT }
+    wr_u32(record, needed)
+    wr_u32(record + 4u64, log.kind)
+    wr_u32(record + 8u64, low_u32(log.names.len()))
+    wr_bytes(record + 12u64, payload.view_of())
+    wr_u8(record + 12u64 + payload.len(), 0u8)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_log_sample_range(rows: [LogRow], start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].stamp < start { lo = mid + 1u64 } else { hi = mid }
+    }
+    let first = lo
+    let lo2: u64 = 0u64
+    let hi2 = rows.len()
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2u64
+        if rows[mid].stamp <= end { lo2 = mid + 1u64 } else { hi2 = mid }
+    }
+    (first, lo2)
+}
+
+priv fn pdh_get_data_source_time_range(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    count_ptr: u64,
+    info_ptr: u64,
+    size_ptr: u64,
+    by_handle: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (src, owned) = try { resolve_time_range_source(mut st, source_arg, by_handle, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    let rc = match src {
+        .Text(lid) => {
+            if !writable(count_ptr, 4u64) || !writable(size_ptr, 4u64) {
+                PDH_INVALID_ARGUMENT
+            } else {
+                match st.text_logs.get_view(lid) {
+                    .None => PDH_INVALID_HANDLE
+                    .Some(log) => {
+                        if log.rows.is_empty() {
+                            PDH_NO_DATA
+                        } else {
+                            let first = log.rows[0u64].stamp
+                            let last = log.rows[log.rows.len() - 1u64].stamp
+                            let cap = rd_u32(size_ptr)
+                            wr_u32(count_ptr, 1u32)
+                            wr_u32(size_ptr, 24u32)
+                            if cap < 24u32 || info_ptr == 0u64 {
+                                PDH_MORE_DATA
+                            } else if !writable(info_ptr, 24u64) {
+                                PDH_INVALID_ARGUMENT
+                            } else {
+                                wr_u64(info_ptr, first)
+                                wr_u64(info_ptr + 8u64, last)
+                                wr_u32(info_ptr + 16u64, low_u32(log.rows.len()))
+                                ERROR_SUCCESS_I32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Live => PDH_DATA_SOURCE_IS_REAL_TIME
+        .Write(_) | .SqlWrite(_) => PDH_INVALID_DATASOURCE
+    }
+    if owned { release_source(mut st, src) }
+    rc
+}
+
+priv fn resolve_time_range_source(
+    mut st: PdhPerfExtState,
+    source_arg: u64,
+    by_handle: bool,
+    wide: bool,
+) -> (PdhSource, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if by_handle {
+        (pdh_source_lookup(st, source_arg)?, false)
+    } else {
+        (pdh_source_from_named_ptr(mut st, source_arg, wide)?, true)
+    }
+}
+
+pub fn pdh_set_query_time_range(
+    mut st: PdhPerfExtState,
+    query: u64,
+    info_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(idx) = st.queries.index_of_opt(query) else { return PDH_INVALID_HANDLE }
+    let src = st.queries.values_view()[idx].source
+    let lid = match src {
+        .Text(id) => id
+        .Live => return PDH_DATA_SOURCE_IS_REAL_TIME
+        .Write(_) | .SqlWrite(_) => return PDH_INVALID_DATASOURCE
+    }
+    if !readable(info_ptr, 24u64) { return PDH_INVALID_ARGUMENT }
+    let start = rd_u64(info_ptr)
+    let end = rd_u64(info_ptr + 8u64)
+    if start >= end { return PDH_INVALID_ARGUMENT }
+    let .Some(log) = st.text_logs.get_view(lid) else { return PDH_INVALID_HANDLE }
+    let (cur, unt) = pdh_log_sample_range(log.rows.view_of(), start, end)
+    st.queries.with_value_mut(idx, { q =>
+        q.cursor = cur
+        q.until = unt
+    })
+    ERROR_SUCCESS_I32
+}

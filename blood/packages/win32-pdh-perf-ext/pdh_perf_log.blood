@@ -1,0 +1,836 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/perf75.rs.
+
+/// Shared PLA registry/time helpers plus `PdhListLogFileHeader{A,W}`,
+/// `PdhRelog{A,W}`, `PdhLogServiceControl{A,W}`, `PdhLogServiceCommand{A,W}`,
+/// `PlaTimeInfoToMilliSeconds`, `PdhiPlaFormatBlanksW`, `PdhiPlaGetVersion`,
+/// and `PdhiPla2003SP1Installed`.
+namespace win32_pdh_perf_ext
+
+pub const SYSMONLOG_ROOT: str = "System\\CurrentControlSet\\Services\\SysmonLog"
+pub const SYSMONLOG_QUERIES: str = "System\\CurrentControlSet\\Services\\SysmonLog\\Log Queries"
+priv const PERFDATALOG_QUERIES: str = "SYSTEM\\CurrentControlSet\\Services\\PerfDataLog\\Log Queries"
+priv const CURRENT_VERSION_KEY: str = "Software\\Microsoft\\Windows NT\\CurrentVersion"
+
+pub const PDH_LOGSVC_QUERY_INFO_SIZE_X64: u64 = 0x60u64
+pub const PDH_RELOG_INFO_SIZE_X64: u64 = 0x40u64
+pub const PDH_PLA_INFO_SIZE_X64: u64 = 0x118u64
+pub const PLA_TIME_INFO_SIZE: u64 = 0x10u64
+pub const PDH_TIME_INFO_SIZE: u64 = 0x18u64
+pub const PDH_PLA_VERSION_SIZE: u64 = 0x10u64
+pub const PDH_PLA_ITEM_SIZE_X64: u64 = 0x20u64
+
+pub const PLA_COUNTER_LOG: u32 = 0u32
+pub const PLA_TRACE_LOG: u32 = 1u32
+pub const PLA_ALERT: u32 = 2u32
+
+pub const PLA_TT_DTYPE_DATETIME: u16 = 1u16
+pub const PLA_TT_DTYPE_UNITS: u16 = 2u16
+pub const PLA_TT_TTYPE_START: u16 = 1u16
+pub const PLA_TT_TTYPE_STOP: u16 = 2u16
+pub const PLA_TT_TTYPE_LAST_MODIFIED: u16 = 5u16
+
+pub const PLA_AUTO_MODE_NONE: u32 = 0u32
+pub const PLA_AUTO_MODE_AT: u32 = 2u32
+pub const PLA_AUTO_MODE_AFTER: u32 = 3u32
+pub const PLA_AUTO_MODE_CALENDAR: u32 = 4u32
+
+pub const PLA_FILENAME_CREATEONLY: u32 = 0x0008u32
+pub const PLA_FILENAME_CURRENTLOG: u32 = 0x0010u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct PlaTimeInfo {
+    pub w_data_type: u16 = 0u16
+    pub w_time_type: u16 = 0u16
+    pub dw_auto_mode: u32 = 0u32
+    pub raw_lo: u32 = 0u32
+    pub raw_hi: u32 = 0u32
+}
+
+pub fn PlaTimeInfo.from_bytes(b: [u8]) -> PlaTimeInfo {
+    PlaTimeInfo {
+        w_data_type: le_u16(b, 0u64)
+        w_time_type: le_u16(b, 2u64)
+        dw_auto_mode: le_u32(b, 4u64)
+        raw_lo: le_u32(b, 8u64)
+        raw_hi: le_u32(b, 12u64)
+    }
+}
+
+pub fn PlaTimeInfo.to_vec(t: PlaTimeInfo) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    push_u16_le(mut out, t.w_data_type)
+    push_u16_le(mut out, t.w_time_type)
+    push_u32_le(mut out, t.dw_auto_mode)
+    push_u32_le(mut out, t.raw_lo)
+    push_u32_le(mut out, t.raw_hi)
+    move out
+}
+
+pub fn PlaTimeInfo.datetime(t: PlaTimeInfo) -> i64 {
+    ((t.raw_hi.to_u64() << 32u64) | t.raw_lo.to_u64()).cast_signed()
+}
+
+pub fn pla_time_datetime(time_type: u16, auto_mode: u32, dt: i64) -> PlaTimeInfo {
+    let u = dt.cast_unsigned()
+    PlaTimeInfo {
+        w_data_type: PLA_TT_DTYPE_DATETIME
+        w_time_type: time_type
+        dw_auto_mode: auto_mode
+        raw_lo: low_u32(u)
+        raw_hi: low_u32(u >> 32u64)
+    }
+}
+
+pub fn pla_time_units(time_type: u16, auto_mode: u32, value: u32, unit: u32) -> PlaTimeInfo {
+    PlaTimeInfo {
+        w_data_type: PLA_TT_DTYPE_UNITS
+        w_time_type: time_type
+        dw_auto_mode: auto_mode
+        raw_lo: value
+        raw_hi: unit
+    }
+}
+
+pub fn pla_rd_time(addr: u64) -> PlaTimeInfo needs { port_guest_mem.GuestMemSys } {
+    PlaTimeInfo {
+        w_data_type: rd_u16(addr)
+        w_time_type: rd_u16(addr + 2u64)
+        dw_auto_mode: rd_u32(addr + 4u64)
+        raw_lo: rd_u32(addr + 8u64)
+        raw_hi: rd_u32(addr + 12u64)
+    }
+}
+
+pub fn pla_wr_time(addr: u64, t: PlaTimeInfo) needs { port_guest_mem.GuestMemSys } {
+    wr_u16(addr, t.w_data_type)
+    wr_u16(addr + 2u64, t.w_time_type)
+    wr_u32(addr + 4u64, t.dw_auto_mode)
+    wr_u32(addr + 8u64, t.raw_lo)
+    wr_u32(addr + 12u64, t.raw_hi)
+}
+
+pub fn pla_is_default_runas_user(user: Option<str>) -> bool {
+    match user {
+        .None => true
+        .Some(s) => s.is_empty() || eq_ascii_ci(s, "<Default>")
+    }
+}
+
+pub fn pla_check_local_server(server: Option<str>) needs { PdhPerfExtHost } fails { PdhError } {
+    let .Some(raw) = server else { return }
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() { return }
+    let stripped = strip_prefix_str(trimmed, "\\\\") ?? trimmed
+    if stripped.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    if !pdh_is_local_machine(stripped) { fail .Code(PDH_CSTATUS_NO_MACHINE) }
+}
+
+pub fn pla_map_win32(err: u32) -> i32 {
+    match err {
+        0u32 => ERROR_SUCCESS_I32
+        2u32 | 3u32 => PDH_PLA_ERROR_NOSTART
+        5u32 => PDH_ACCESS_DENIED
+        8u32 | 14u32 => PDH_MEMORY_ALLOCATION_FAILURE
+        87u32 => PDH_INVALID_ARGUMENT
+        122u32 => PDH_INSUFFICIENT_BUFFER
+        183u32 => PDH_PLA_COLLECTION_ALREADY_EXISTS
+        1056u32 => PDH_PLA_ERROR_SCHEDULE_OVERLAP
+        _ => PDH_ACCESS_DENIED
+    }
+}
+
+pub fn pla_local_now_filetime() -> i64 needs { PdhPerfExtHost } {
+    PdhPerfExtHost.now_filetime_local().cast_signed()
+}
+
+pub fn pla_read_multisz_wide(ptr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if ptr == 0u64 { return [] }
+    let items: Vec<str> = []
+    let addr = ptr
+    let total_units: u64 = 0u64
+    loop {
+        if total_units >= 65536u64 || !readable(addr, 2u64) { fail .Code(PDH_INVALID_ARGUMENT) }
+        if rd_u16(addr) == 0u16 { break }
+        let .Some(u) = read_checked_wide_z(addr, 32768u64) else { fail .Code(PDH_INVALID_ARGUMENT) }
+        let .Some(s) = wunits_to_str_strict(u.view_of()) else { fail .Code(PDH_INVALID_ARGUMENT) }
+        let step = u.len() + 1u64
+        total_units += step
+        let .Some(next) = checked_add64(addr, step * 2u64) else { fail .Code(PDH_INVALID_ARGUMENT) }
+        addr = next
+        items.push(move s)
+    }
+    move items
+}
+
+pub fn pla_reg_query_dword(hkey: u64, name: str) -> Option<u32> needs { PdhPerfExtHost } {
+    let .Ok(rv) = (try PdhPerfExtHost.reg_query_value(hkey, name)) else { return .None }
+    if (rv.ty == REG_DWORD || rv.ty == REG_BINARY) && rv.data.len() == 4u64 {
+        .Some(le_u32(rv.data.view_of(), 0u64))
+    } else {
+        .None
+    }
+}
+
+pub fn pla_reg_set_dword(hkey: u64, name: str, val: u32) -> u32 needs { PdhPerfExtHost } {
+    let b: Vec<u8> = []
+    push_u32_le(mut b, val)
+    PdhPerfExtHost.reg_set_value(hkey, name, REG_DWORD, b.view_of())
+}
+
+pub fn pla_reg_query_time(hkey: u64, name: str) -> Option<PlaTimeInfo> needs { PdhPerfExtHost } {
+    let .Ok(rv) = (try PdhPerfExtHost.reg_query_value(hkey, name)) else { return .None }
+    if rv.ty == REG_BINARY && rv.data.len() == PLA_TIME_INFO_SIZE {
+        .Some(PlaTimeInfo.from_bytes(rv.data.view_of()))
+    } else {
+        .None
+    }
+}
+
+pub fn pla_reg_set_time(hkey: u64, name: str, info: PlaTimeInfo) -> u32 needs { PdhPerfExtHost } {
+    let b = info.to_vec()
+    PdhPerfExtHost.reg_set_value(hkey, name, REG_BINARY, b.view_of())
+}
+
+pub fn pla_reg_query_string(hkey: u64, name: str) -> Option<str> needs { PdhPerfExtHost } {
+    let .Ok(rv) = (try PdhPerfExtHost.reg_query_value(hkey, name)) else { return .None }
+    if (rv.ty != REG_SZ && rv.ty != REG_EXPAND_SZ) || rv.data.len() > 1024u64 * 1024u64 {
+        return .None
+    }
+    if rv.data.is_empty() { return .Some("") }
+    let units = le_bytes_to_wunits(rv.data.view_of())
+    let end = units.len()
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            end = i
+            break
+        }
+    }
+    .Some(wunits_to_str_lossy(units.view_of()[0u64..end]))
+}
+
+pub fn pla_reg_set_string(hkey: u64, name: str, value: str, ty: u32) -> u32 needs { PdhPerfExtHost } {
+    let b = win32_rt_base.utf8_to_utf16le_z(value)
+    PdhPerfExtHost.reg_set_value(hkey, name, ty, b.view_of())
+}
+
+pub fn pla_reg_query_multisz(hkey: u64, name: str) -> Option<Vec<str>> needs { PdhPerfExtHost } {
+    let .Ok(rv) = (try PdhPerfExtHost.reg_query_value(hkey, name)) else { return .None }
+    if (rv.ty != REG_MULTI_SZ && rv.ty != REG_SZ) || rv.data.len() > 4u64 * 1024u64 * 1024u64 {
+        return .None
+    }
+    if rv.data.len() < 2u64 { return .Some([]) }
+    let units = le_bytes_to_wunits(rv.data.view_of())
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            if i == start { break }
+            out.push(wunits_to_str_lossy(units.view_of()[start..i]))
+            start = i + 1u64
+        }
+    }
+    .Some(move out)
+}
+
+pub fn pla_reg_set_multisz(hkey: u64, name: str, items: [str]) -> u32 needs { PdhPerfExtHost } {
+    let non_empty: Vec<str> = []
+    for i in 0u64..items.len() {
+        if !items[i].is_empty() { non_empty.push(items[i].clone()) }
+    }
+    let u = encode_multisz_wide(non_empty.view_of())
+    let b = wunits_to_le_bytes(u.view_of())
+    PdhPerfExtHost.reg_set_value(hkey, name, REG_MULTI_SZ, b.view_of())
+}
+
+pub fn pla_reg_enum_subkeys(hkey: u64) -> Vec<str> needs { PdhPerfExtHost } {
+    let out: Vec<str> = []
+    let idx: u32 = 0u32
+    while idx <= 16384u32 {
+        let .Ok(name) = (try PdhPerfExtHost.reg_enum_subkey(hkey, idx)) else { break }
+        out.push(move name)
+        idx += 1u32
+    }
+    move out
+}
+
+pub fn pla_touch_last_modified(hkey: u64) -> u32 needs { PdhPerfExtHost } {
+    pla_reg_set_time(hkey, "Last Modified", pla_time_datetime(PLA_TT_TTYPE_LAST_MODIFIED, 0u32, pla_local_now_filetime()))
+}
+
+pub fn pla_find_collection_key(name: str, sam: u32) -> (str, u64) needs { PdhPerfExtHost } fails { PdhError } {
+    if name.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    let root = try { PdhPerfExtHost.reg_open_hklm(SYSMONLOG_QUERIES, KEY_READ)? } catch {
+        Win32Error.Code(e) => fail .Code(pla_map_win32(e))
+    }
+    let subs = pla_reg_enum_subkeys(root)
+    let _ = PdhPerfExtHost.reg_close(root)
+    for i in 0u64..subs.len() {
+        let sub = subs[i]
+        let full = "$SYSMONLOG_QUERIES\\$sub"
+        let .Ok(probe) = (try PdhPerfExtHost.reg_open_hklm(full, KEY_READ)) else { continue }
+        let cname = pla_reg_query_string(probe, "Collection Name")
+        let _ = PdhPerfExtHost.reg_close(probe)
+        let matched = eq_ascii_ci(sub, name)
+            || match cname { .Some(c) => eq_ascii_ci(c, name), .None => false }
+        if matched {
+            let key = try { PdhPerfExtHost.reg_open_hklm(full, sam)? } catch {
+                Win32Error.Code(e) => fail .Code(pla_map_win32(e))
+            }
+            return (sub.clone(), key)
+        }
+    }
+    fail .Code(PDH_PLA_ERROR_NOSTART)
+}
+
+pub fn pla_write_multisz_out(
+    items: [str],
+    buf: u64,
+    pcch: u64,
+    short_code: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pcch, 4u64) { return PDH_INVALID_ARGUMENT }
+    let cap = rd_u32(pcch)
+    if buf == 0u64 && cap != 0u32 { return PDH_INVALID_ARGUMENT }
+    if wide {
+        let u = encode_multisz_wide(items)
+        let needed = low_u32(u.len())
+        wr_u32(pcch, needed)
+        if buf == 0u64 || cap < needed { return short_code }
+        if !writable(buf, u.len() * 2u64) { return PDH_INVALID_ARGUMENT }
+        write_wunits(buf, u.view_of())
+    } else {
+        let b = try { encode_multisz_ansi_cp(items)? } catch { PdhError.Code(e) => return e }
+        let needed = low_u32(b.len())
+        wr_u32(pcch, needed)
+        if buf == 0u64 || cap < needed { return short_code }
+        if !writable(buf, b.len()) { return PDH_INVALID_ARGUMENT }
+        wr_bytes(buf, b.view_of())
+    }
+    ERROR_SUCCESS_I32
+}
+
+// ---------------------------------------------------------------------------
+// PdhListLogFileHeader{A,W}
+// ---------------------------------------------------------------------------
+
+pub fn pdh_list_log_file_header(
+    mut st: PdhPerfExtState,
+    file_ptr: u64,
+    header_buf: u64,
+    pcch_size: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if file_ptr == 0u64 || !writable(pcch_size, 4u64) { return PDH_INVALID_ARGUMENT }
+    let path_str = try { pdh_read_text_required(file_ptr, wide)? } catch {
+        PdhError.Code(_) => return PDH_INVALID_ARGUMENT
+    }
+    if path_str.is_empty() { return PDH_INVALID_ARGUMENT }
+    let (h_log, _) = try {
+        pdh_open_log_internal(mut st, path_str, PDH_LOG_READ_ACCESS | PDH_LOG_OPEN_EXISTING, 0u32, 0u64, 0u32, false)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    let names_res: Result<Vec<str>, i32> = match (try pdh_source_lookup(st, h_log)) {
+        .Ok(.Text(lid)) => match st.text_logs.get_view(lid) {
+            .Some(l) => .Ok(l.names.clone())
+            .None => .Err(PDH_INVALID_HANDLE)
+        }
+        .Ok(_) => .Err(PDH_UNKNOWN_LOG_FORMAT)
+        .Err(PdhError.Code(e)) => .Err(e)
+    }
+    let _ = pdh_close_log_internal(mut st, h_log, 0u32)
+    match names_res {
+        .Ok(names) => pla_write_multisz_out(names.view_of(), header_buf, pcch_size, PDH_MORE_DATA, wide)
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PdhRelog{A,W}
+// ---------------------------------------------------------------------------
+
+pub fn pdh_relog_impl(
+    mut st: PdhPerfExtState,
+    h_log_input: u64,
+    p_info: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if h_log_input == 0u64 { return PDH_INVALID_HANDLE }
+    if !writable(p_info, PDH_RELOG_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+    let str_ptr = rd_u64(p_info)
+    let out_opt = try {
+        if wide { read_wide_z_strict_opt(str_ptr, 32768u64)? } else { read_ansi_z_strict_opt(str_ptr, 32768u64)? }
+    } catch {
+        PdhError.Code(_) => return PDH_INVALID_ARGUMENT
+    }
+    let .Some(out_path) = out_opt else { return PDH_INVALID_ARGUMENT }
+    if out_path.is_empty() { return PDH_INVALID_ARGUMENT }
+    let ft_log_type = rd_u32(p_info + 0x08u64)
+    let dw_flags = rd_u32(p_info + 0x0Cu64)
+    let req_start = rd_i64(p_info + 0x10u64)
+    let req_end = rd_i64(p_info + 0x18u64)
+    let req_stride = rd_u32(p_info + 0x20u64)
+    let status_fn = rd_u64(p_info + 0x30u64)
+    if status_fn != 0u64 && !PdhPerfExtHost.is_valid_guest_code(status_fn) {
+        return PDH_INVALID_ARGUMENT
+    }
+    let input_src = try { pdh_source_lookup(st, h_log_input)? } catch { PdhError.Code(e) => return e }
+    let input_lid = match input_src {
+        .Text(lid) => lid
+        .Live => return PDH_DATA_SOURCE_IS_REAL_TIME
+        .Write(_) | .SqlWrite(_) => return PDH_INVALID_DATASOURCE
+    }
+    let (src_start, src_end) = match st.text_logs.get_view(input_lid) {
+        .None => return PDH_INVALID_HANDLE
+        .Some(l) => {
+            if l.rows.is_empty() { return PDH_NO_DATA }
+            (l.rows[0u64].stamp.cast_signed(), l.rows[l.rows.len() - 1u64].stamp.cast_signed())
+        }
+    }
+    let bound_query: u64 = 0u64
+    let match_count: u64 = 0u64
+    let qkeys = st.queries.keys_view()
+    for i in 0u64..qkeys.len() {
+        let qid = qkeys[i]
+        if st.queries.get_view(qid) is .Some(q) {
+            if q.source is .Text(qlid) && qlid == input_lid && !q.counters.is_empty() {
+                bound_query = qid
+                match_count += 1u64
+            }
+        }
+    }
+    if match_count > 1u64 { return PDH_INVALID_ARGUMENT }
+    if match_count == 0u64 { return PDH_NO_DATA }
+    let .Some(q_idx) = st.queries.index_of_opt(bound_query) else { return PDH_INVALID_HANDLE }
+    let busy = {
+        let qv = st.queries.values_view()[q_idx]
+        qv.relogging || qv.timer_id != 0u64
+    }
+    if busy { return PDH_INVALID_ARGUMENT }
+    let start = max_i64(req_start, src_start)
+    let end = if req_end == 0i64 { src_end } else { min_i64(req_end, src_end) }
+    if start > end { return PDH_INVALID_ARGUMENT }
+    let (first, until) = match st.text_logs.get_view(input_lid) {
+        .Some(l) => pdh_log_sample_range(l.rows.view_of(), start.cast_unsigned(), end.cast_unsigned())
+        .None => return PDH_INVALID_HANDLE
+    }
+    if first >= until { return PDH_NO_DATA }
+
+    st.queries.with_value_mut(q_idx, { q => q.relogging = true })
+    let rc = pdh_relog_run(mut st, bound_query, out_path, dw_flags, ft_log_type, start, end, first, until, req_stride, status_fn, p_info)
+    if st.queries.index_of_opt(bound_query) is .Some(qi2) {
+        st.queries.with_value_mut(qi2, { q => q.relogging = false })
+    }
+    rc
+}
+
+priv fn pdh_relog_run(
+    mut st: PdhPerfExtState,
+    bound_query: u64,
+    out_path: str,
+    dw_flags: u32,
+    ft_log_type: u32,
+    start: i64,
+    end: i64,
+    first: u64,
+    until: u64,
+    req_stride: u32,
+    status_fn: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let (h_log_out, _) = try {
+        pdh_open_log_internal(mut st, out_path, dw_flags, ft_log_type, bound_query, 0u32, false)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    wr_i64(p_info + 0x10u64, start)
+    wr_i64(p_info + 0x18u64, end)
+    if st.queries.index_of_opt(bound_query) is .Some(qi) {
+        st.queries.with_value_mut(qi, { q =>
+            q.cursor = first
+            q.until = until
+        })
+    }
+    let stride = if req_stride == 0u32 { 1u32 } else { req_stride }
+    let total = low_u32(until - first)
+    let seen: u32 = 0u32
+    let written: u32 = 0u32
+    let loop_status = ERROR_SUCCESS_I32
+    while seen < total {
+        if status_fn != 0u64 && (seen % 10u32) == 0u32 {
+            if !PdhPerfExtHost.is_valid_guest_code(status_fn) {
+                loop_status = PDH_INVALID_ARGUMENT
+                break
+            }
+            let progress = seen.to_f64() / (until - first).to_f64()
+            let cb_args: [u64; 1] = [1u64]
+            let _ = PdhPerfExtHost.call_guest_xmm(status_fn, cb_args, 0u64, std.f64.to_bits(progress), 0u64, 0u64)
+            match st.queries.get_view(bound_query) {
+                .None => {
+                    loop_status = PDH_INVALID_HANDLE
+                    break
+                }
+                .Some(q) => {
+                    if q.cursor != first + seen.to_u64() || q.until != until {
+                        loop_status = PDH_INVALID_ARGUMENT
+                        break
+                    }
+                }
+            }
+        }
+        let step_rc = if (seen % stride) == 0u32 {
+            let rc = pdh_update_log_internal(mut st, h_log_out, .None)
+            if rc == ERROR_SUCCESS_I32 { written = saturating_add_u32(written, 1u32) }
+            rc
+        } else {
+            pdh_collect_query_data(mut st, bound_query)
+        }
+        seen = saturating_add_u32(seen, 1u32)
+        if step_rc == ERROR_SUCCESS_I32 || step_rc == PDH_NO_DATA { continue }
+        if step_rc == PDH_NO_MORE_DATA {
+            loop_status = ERROR_SUCCESS_I32
+            break
+        }
+        loop_status = step_rc
+        break
+    }
+    let close_rc = pdh_close_log_internal(mut st, h_log_out, 0u32)
+    let final_rc = if loop_status == ERROR_SUCCESS_I32 { close_rc } else { loop_status }
+    if final_rc == ERROR_SUCCESS_I32 {
+        if !writable(p_info, PDH_RELOG_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
+        wr_u32(p_info + 0x20u64, written)
+    }
+    final_rc
+}
+
+// ---------------------------------------------------------------------------
+// PdhLogServiceControl{A,W} & PdhLogServiceCommand{A,W}
+// ---------------------------------------------------------------------------
+
+priv fn append_pool_str(mut pool: Vec<u8>, s: str, wide: bool) -> u64 needs { PdhPerfExtHost } fails { PdhError } {
+    let off = pool.len()
+    if wide {
+        append_bytes(mut pool, win32_rt_base.utf8_to_utf16le_z(s).view_of())
+    } else {
+        let w = win32_rt_base.utf8_to_utf16_units(s)
+        let .Some(mb) = PdhPerfExtHost.wide_to_mb(0u32, 0u32, w.view_of()) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        append_bytes(mut pool, mb.view_of())
+        pool.push(0u8)
+    }
+    off
+}
+
+pub fn pdh_log_service_control(
+    machine_ptr: u64,
+    query_ptr: u64,
+    dw_flags: u32,
+    info_buf: u64,
+    pcb_size: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pcb_size, 4u64) { return PDH_INVALID_ARGUMENT }
+    let machine = try {
+        if wide { read_wide_z_strict_opt(machine_ptr, 32768u64)? } else { read_ansi_z_strict_opt(machine_ptr, 32768u64)? }
+    } catch { PdhError.Code(e) => return e }
+    if machine is .Some(m) && m.is_empty() { return PDH_INVALID_ARGUMENT }
+    let query_name = try {
+        if wide { read_wide_z_strict_opt(query_ptr, 32768u64)? } else { read_ansi_z_strict_opt(query_ptr, 32768u64)? }
+    } catch { PdhError.Code(e) => return e }
+    if query_name is .Some(q) {
+        if q.is_empty() || contains_byte(q, 92u8) || contains_byte(q, 47u8) || win32_rt_base.utf16_code_unit_len(q) > 255u64 {
+            return PDH_INVALID_ARGUMENT
+        }
+    }
+    let op = dw_flags & 0x700u32
+    if op == 0x100u32 || op == 0x200u32 { return PDH_NOT_IMPLEMENTED }
+    if op != 0x400u32 { return PDH_INVALID_ARGUMENT }
+    if (try pla_check_local_server(machine)).is_err() { return PDH_UNABLE_READ_NAME_STRINGS }
+    let .Ok(root) = (try PdhPerfExtHost.reg_open_hklm(PERFDATALOG_QUERIES, KEY_READ)) else {
+        return PDH_LOGSVC_NOT_OPENED
+    }
+    let _ = PdhPerfExtHost.reg_close(root)
+    let qname = query_name ?? "Default"
+    let .Ok(qkey) = (try PdhPerfExtHost.reg_open_hklm("$PERFDATALOG_QUERIES\\$qname", KEY_READ)) else {
+        return PDH_LOGSVC_QUERY_NOT_FOUND
+    }
+    let file_type = pla_reg_query_dword(qkey, "Log File Type") ?? 0u32
+    let auto_interval = pla_reg_query_dword(qkey, "Auto Name Interval") ?? 0u32
+    let auto_format = pla_reg_query_dword(qkey, "Log File Auto Format") ?? std.u32.MAX
+    let auto_units = pla_reg_query_dword(qkey, "Auto Rename Units") ?? std.u32.MAX
+    let default_dir = pla_reg_query_string(qkey, "Log Default Directory")
+    let base_name: Option<str> = match pla_reg_query_string(qkey, "Base Filename") {
+        .Some(v) => .Some(move v)
+        .None => pla_reg_query_string(qkey, "Log Filename")
+    }
+    let cmd_file = pla_reg_query_string(qkey, "Command File")
+    let counters = pla_reg_query_multisz(qkey, "Counter List") ?? []
+    let _ = PdhPerfExtHost.reg_close(qkey)
+
+    let pool: Vec<u8> = []
+    let dir_off: Option<u64> = match default_dir {
+        .Some(s) => if s.is_empty() { .None } else {
+            let o = try { append_pool_str(mut pool, s, wide)? } catch { PdhError.Code(e) => return e }
+            .Some(o)
+        }
+        .None => .None
+    }
+    let base_off: Option<u64> = match base_name {
+        .Some(s) => if s.is_empty() { .None } else {
+            let o = try { append_pool_str(mut pool, s, wide)? } catch { PdhError.Code(e) => return e }
+            .Some(o)
+        }
+        .None => .None
+    }
+    let cmd_off: Option<u64> = match cmd_file {
+        .Some(s) => if s.is_empty() { .None } else {
+            let o = try { append_pool_str(mut pool, s, wide)? } catch { PdhError.Code(e) => return e }
+            .Some(o)
+        }
+        .None => .None
+    }
+    let ctrs_off: Option<u64> = if counters.is_empty() {
+        .None
+    } else {
+        let o = pool.len()
+        if wide {
+            append_bytes(mut pool, wunits_to_le_bytes(encode_multisz_wide(counters.view_of()).view_of()).view_of())
+        } else {
+            let mb = try { encode_multisz_ansi_cp(counters.view_of())? } catch { PdhError.Code(e) => return e }
+            append_bytes(mut pool, mb.view_of())
+        }
+        .Some(o)
+    }
+    let needed64 = PDH_LOGSVC_QUERY_INFO_SIZE_X64 + pool.len()
+    let needed = low_u32(needed64)
+    let cap = rd_u32(pcb_size)
+    if info_buf == 0u64 && cap != 0u32 { return PDH_INVALID_ARGUMENT }
+    wr_u32(pcb_size, needed)
+    if info_buf == 0u64 || cap < needed { return PDH_MORE_DATA }
+    if !writable(info_buf, needed64) { return PDH_INVALID_ARGUMENT }
+    wr_zero(info_buf, PDH_LOGSVC_QUERY_INFO_SIZE_X64)
+    let pool_base = info_buf + PDH_LOGSVC_QUERY_INFO_SIZE_X64
+    if !pool.is_empty() { wr_bytes(pool_base, pool.view_of()) }
+    wr_u32(info_buf, needed)
+    wr_u32(info_buf + 0x04u64, dw_flags)
+    if dir_off is .Some(o) { wr_u64(info_buf + 0x18u64, pool_base + o) }
+    if base_off is .Some(o) { wr_u64(info_buf + 0x20u64, pool_base + o) }
+    wr_u32(info_buf + 0x28u64, file_type)
+    wr_u32(info_buf + 0x30u64, auto_interval)
+    wr_u32(info_buf + 0x34u64, auto_units)
+    if cmd_off is .Some(o) { wr_u64(info_buf + 0x38u64, pool_base + o) }
+    if ctrs_off is .Some(o) { wr_u64(info_buf + 0x40u64, pool_base + o) }
+    wr_u32(info_buf + 0x48u64, auto_format)
+    ERROR_SUCCESS_I32
+}
+
+priv fn scm_state_to_pdh_status(cur: u32) -> u32 {
+    match cur {
+        1u32 | 2u32 => 0x2000u32
+        3u32 | 4u32 | 5u32 | 6u32 => 0x1000u32
+        7u32 => 0x4000u32
+        _ => 0x2000u32
+    }
+}
+
+pub fn pdh_log_service_command(
+    machine_ptr: u64,
+    query_ptr: u64,
+    dw_flags: u32,
+    lpdw_status: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let machine = try {
+        if wide { read_wide_z_strict_opt(machine_ptr, 32768u64)? } else { read_ansi_z_strict_opt(machine_ptr, 32768u64)? }
+    } catch { PdhError.Code(e) => return e }
+    let query_name = try {
+        if wide { read_wide_z_strict_opt(query_ptr, 32768u64)? } else { read_ansi_z_strict_opt(query_ptr, 32768u64)? }
+    } catch { PdhError.Code(e) => return e }
+    if lpdw_status != 0u64 && !writable(lpdw_status, 4u64) { return PDH_INVALID_ARGUMENT }
+    if (dw_flags & 0x02u32) != 0u32 { return PDH_NOT_IMPLEMENTED }
+    if (try pla_check_local_server(machine)) is .Err(PdhError.Code(e)) { return e }
+    let h_scm = try { PdhPerfExtHost.scm_open(machine, 1u32)? } catch {
+        Win32Error.Code(e) => return e.cast_signed()
+    }
+    let command = query_name.is_none() && (dw_flags & 1u32) != 0u32
+    let access: u32 = if command && (dw_flags & 0x10u32) != 0u32 {
+        0x10u32
+    } else if command && (dw_flags & 0x20u32) != 0u32 {
+        0x20u32
+    } else if !command && (query_name.is_some() || dw_flags != 0u32) {
+        0x100u32
+    } else {
+        0u32
+    }
+    let h_svc = try { PdhPerfExtHost.scm_open_service(h_scm, "PerfDataLog", access | 4u32)? } catch {
+        Win32Error.Code(e) => {
+            let _ = PdhPerfExtHost.scm_close(h_scm)
+            return e.cast_signed()
+        }
+    }
+    let status_code = ERROR_SUCCESS_I32
+    if query_name.is_none() {
+        if (dw_flags & 0x01u32) != 0u32 {
+            if (dw_flags & 0x10u32) != 0u32 {
+                let rc = PdhPerfExtHost.scm_start_service(h_svc)
+                if rc != 0u32 && rc != 1056u32 { status_code = rc.cast_signed() }
+            } else if (dw_flags & 0x20u32) != 0u32 {
+                if (try PdhPerfExtHost.scm_control_service(h_svc, 1u32)) is .Err(Win32Error.Code(e)) {
+                    status_code = e.cast_signed()
+                }
+            } else {
+                status_code = PDH_UNKNOWN_LOGSVC_COMMAND
+            }
+        } else if dw_flags != 0u32 {
+            if (try PdhPerfExtHost.scm_control_service(h_svc, 6u32)) is .Err(Win32Error.Code(e)) {
+                status_code = e.cast_signed()
+            }
+        }
+    } else if (try PdhPerfExtHost.scm_control_service(h_svc, 6u32)) is .Err(Win32Error.Code(e)) {
+        status_code = e.cast_signed()
+    }
+    if lpdw_status != 0u64 {
+        let cur = try { PdhPerfExtHost.scm_query_status(h_svc)? } catch {
+            Win32Error.Code(e) => {
+                let _ = PdhPerfExtHost.scm_close(h_svc)
+                let _ = PdhPerfExtHost.scm_close(h_scm)
+                return e.cast_signed()
+            }
+        }
+        if !writable(lpdw_status, 4u64) {
+            let _ = PdhPerfExtHost.scm_close(h_svc)
+            let _ = PdhPerfExtHost.scm_close(h_scm)
+            return PDH_INVALID_ARGUMENT
+        }
+        wr_u32(lpdw_status, scm_state_to_pdh_status(cur))
+    }
+    let _ = PdhPerfExtHost.scm_close(h_svc)
+    let _ = PdhPerfExtHost.scm_close(h_scm)
+    status_code
+}
+
+// ---------------------------------------------------------------------------
+// PLA time/blanks/version helpers
+// ---------------------------------------------------------------------------
+
+pub fn pla_time_info_to_milliseconds(
+    p_time_info: u64,
+    p_ms: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !readable(p_time_info, PLA_TIME_INFO_SIZE) || !writable(p_ms, 8u64) {
+        return PDH_INVALID_ARGUMENT
+    }
+    let info = pla_rd_time(p_time_info)
+    if info.w_data_type != PLA_TT_DTYPE_UNITS { return PDH_INVALID_ARGUMENT }
+    let seconds: u64 = match info.raw_hi {
+        1u32 => info.raw_lo.to_u64()
+        2u32 => wrapping_mul_u32(info.raw_lo, 60u32).to_u64()
+        3u32 => wrapping_mul_u32(info.raw_lo, 3600u32).to_u64()
+        4u32 => wrapping_mul_u32(info.raw_lo, 86400u32).to_u64()
+        _ => 0u64
+    }
+    wr_u64(p_ms, wrapping_mul_u64(seconds, 1000u64))
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdhi_pla_replace_blanks_unit(server: Option<str>) -> Option<u16> needs { PdhPerfExtHost } fails { PdhError } {
+    pla_check_local_server(server)?
+    let .Ok(key) = (try PdhPerfExtHost.reg_open_hklm(SYSMONLOG_ROOT, KEY_READ)) else { return .None }
+    let repl = pla_reg_query_string(key, "Replace Blanks")
+    let _ = PdhPerfExtHost.reg_close(key)
+    let .Some(rs) = repl else { return .None }
+    let units = win32_rt_base.utf8_to_utf16_units(rs)
+    if units.is_empty() || units[0u64] == 0u16 { return .None }
+    .Some(units[0u64])
+}
+
+pub fn pdhi_pla_format_blanks_w(
+    server_ptr: u64,
+    buf_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if buf_ptr == 0u64 { return ERROR_SUCCESS_I32 }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
+    let .Some(text) = (try { read_wide_z_strict_opt(buf_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }) else {
+        return ERROR_SUCCESS_I32
+    }
+    if text.is_empty() { return ERROR_SUCCESS_I32 }
+    let .Some(repl_unit) = (try { pdhi_pla_replace_blanks_unit(server)? } catch { PdhError.Code(e) => return e }) else {
+        return ERROR_SUCCESS_I32
+    }
+    let wlen = win32_rt_base.utf16_code_unit_len(text)
+    if !writable(buf_ptr, (wlen + 1u64) * 2u64) { return PDH_INVALID_ARGUMENT }
+    for i in 0u64..wlen {
+        let p = buf_ptr + i * 2u64
+        if rd_u16(p) == 32u16 { wr_u16(p, repl_unit) }
+    }
+    ERROR_SUCCESS_I32
+}
+
+priv fn parse_leading_u32(s: str) -> u32 {
+    let t = trim_start_ascii(s)
+    let end: u64 = 0u64
+    while end < t.len() && is_ascii_digit(t.byte(end)) { end += 1u64 }
+    if end == 0u64 { return 0u32 }
+    parse_u32_opt(t[0u64..end]) ?? 0u32
+}
+
+pub fn pdhi_pla_get_version_internal(server: Option<str>) -> (u32, u32) needs { PdhPerfExtHost } fails { PdhError } {
+    pla_check_local_server(server)?
+    let key = try { PdhPerfExtHost.reg_open_hklm(CURRENT_VERSION_KEY, KEY_READ)? } catch {
+        Win32Error.Code(e) => fail .Code(pla_map_win32(e))
+    }
+    let major = match pla_reg_query_string(key, "CurrentVersion") {
+        .Some(s) => parse_leading_u32(s)
+        .None => 0u32
+    }
+    let build = match pla_reg_query_string(key, "CurrentBuildNumber") {
+        .Some(s) => parse_leading_u32(s)
+        .None => 0u32
+    }
+    let _ = PdhPerfExtHost.reg_close(key)
+    (major, build)
+}
+
+pub fn pdhi_pla_get_version(
+    server_ptr: u64,
+    p_ver: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(p_ver, PDH_PLA_VERSION_SIZE) { return PDH_INVALID_ARGUMENT }
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    let (major, build) = try { pdhi_pla_get_version_internal(server)? } catch {
+        PdhError.Code(e) => {
+            wr_zero(p_ver, PDH_PLA_VERSION_SIZE)
+            return e
+        }
+    }
+    wr_u32(p_ver, major)
+    wr_u32(p_ver + 4u64, 0u32)
+    wr_u32(p_ver + 8u64, build)
+    wr_u32(p_ver + 12u64, 0u32)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdhi_pla_2003_sp1_installed(
+    server_ptr: u64,
+    pb_inst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(pb_inst, 4u64) { return PDH_INVALID_ARGUMENT }
+    wr_i32(pb_inst, 0i32)
+    let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
+    let (_, build) = try { pdhi_pla_get_version_internal(server)? } catch {
+        PdhError.Code(e) => return e
+    }
+    if build >= 0x0ECEu32 {
+        if (try PdhPerfExtHost.reg_open_hklm(SYSMONLOG_QUERIES, KEY_READ)) is .Ok(key) {
+            if pla_reg_query_dword(key, "Configuration") is .Some(cfg) && (cfg & 1u32) != 0u32 {
+                wr_i32(pb_inst, 1i32)
+            }
+            let _ = PdhPerfExtHost.reg_close(key)
+        }
+    }
+    ERROR_SUCCESS_I32
+}

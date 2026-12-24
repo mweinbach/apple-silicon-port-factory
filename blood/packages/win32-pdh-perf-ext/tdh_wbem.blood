@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/tdh/{best573.rs,map575.rs,find574.rs}.
+
+/// WBEM helpers and exports for `tdh.dll`:
+/// - `TdhpGetBestTraceEventInfoWBEM`
+/// - `TdhpGetEventMapInfoWBEM` (plus `tdh_copy_map` / `tdh_format_mapped`)
+/// - `TdhpFindMatchClassFromWBEM` (delegating COM traversal to `tdh_wbem_query`)
+namespace win32_pdh_perf_ext
+
+priv const BEST_NOT_FOUND: i32 = -1i32
+priv const BEST_SLOT_BASE: u64 = 0x18u64
+priv const BEST_SLOT_STRIDE: u64 = 24u64
+priv const BEST_SLOT_BYTES: u64 = 12u64
+priv const BEST_OPCODE_OFFSET: u64 = 0x25u64
+priv const BEST_MAX_EVENTS: u64 = 4096u64
+
+priv const WBEM_VALUEMAP: u32 = 8u32
+
+// ---------------------------------------------------------------------------
+// `TdhpGetBestTraceEventInfoWBEM` (`best573.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn tdhp_get_best_trace_event_info_wbem(
+    mof: u64,
+    opcode: u8,
+    version: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if mof == 0u64 { return BEST_NOT_FOUND }
+    let slot_offset = BEST_SLOT_BASE + version.to_u64() * BEST_SLOT_STRIDE
+    let .Some(slot_addr) = checked_add64(mof, slot_offset) else { return BEST_NOT_FOUND }
+    let .Some(mof_base_sp) = capture_span(mof, 1u64, false) else { return BEST_NOT_FOUND }
+    let .Some(slot_sp) = capture_span(slot_addr, BEST_SLOT_BYTES, false) else { return BEST_NOT_FOUND }
+    let events_addr = rd_u64(slot_addr)
+    let count = rd_u32(slot_addr + 8u64).to_u64()
+    if !span_valid(mof_base_sp) || !span_valid(slot_sp) { return BEST_NOT_FOUND }
+    if count == 0u64 || count > BEST_MAX_EVENTS || events_addr == 0u64 {
+        return BEST_NOT_FOUND
+    }
+    let table_len = count * 8u64
+    let .Some(tbl_sp) = capture_span(events_addr, table_len, false) else { return BEST_NOT_FOUND }
+    let table = rd_bytes(events_addr, table_len)
+    if !span_valid(tbl_sp) { return BEST_NOT_FOUND }
+
+    for i in 0u64..count {
+        let info_addr = le_u64(table.view_of(), i * 8u64)
+        if info_addr == 0u64 { return BEST_NOT_FOUND }
+        let .Some(op_addr) = checked_add64(info_addr, BEST_OPCODE_OFFSET) else { return BEST_NOT_FOUND }
+        let .Some(info_base_sp) = capture_span(info_addr, 1u64, false) else { return BEST_NOT_FOUND }
+        let .Some(op_sp) = capture_span(op_addr, 1u64, false) else { return BEST_NOT_FOUND }
+        let cand = rd_u8(op_addr)
+        if !span_valid(info_base_sp) || !span_valid(op_sp) { return BEST_NOT_FOUND }
+        if cand == opcode {
+            return low_i32(i)
+        }
+    }
+    BEST_NOT_FOUND
+}
+
+// ---------------------------------------------------------------------------
+// `TdhpGetEventMapInfoWBEM` / `tdh_copy_map` / `tdh_format_mapped` (`map575.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn tdh_read_wide_record(name: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    if name == 0u64 { fail .Code(ERROR_NOACCESS) }
+    let .Some(base_sp) = capture_span(name, 2u64, false) else { fail .Code(ERROR_NOACCESS) }
+    let out: Vec<u16> = []
+    for i in 0u64..max_units {
+        let .Some(at) = checked_add64(name, i * 2u64) else { fail .Code(ERROR_NOACCESS) }
+        if !readable(at, 2u64) || !span_valid(base_sp) { fail .Code(ERROR_NOACCESS) }
+        let u = rd_u16(at)
+        if u == 0u16 { return move out }
+        out.push(u)
+    }
+    fail .Code(ERROR_INVALID_PARAMETER)
+}
+
+priv fn tdh_map_lookup(
+    name: u64,
+    length: Option<u64>,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    if length is .Some(n) {
+        if n < 3u64 { fail .Code(ERROR_NOT_FOUND) }
+    }
+    let units = tdh_read_wide_record(name, 1024u64)?
+    let .Some(full) = wunits_to_str_strict(units.view_of()) else {
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    let .Some((class_name, prop_name)) = split_once_byte(full, 46u8) else {
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    if length.is_some() {
+        let cls_u16 = win32_rt_base.utf8_to_utf16_units(class_name).len()
+        let .Some(dot) = checked_add64(name, cls_u16 * 2u64) else { fail .Code(ERROR_NOACCESS) }
+        if !writable(dot, 2u64) { fail .Code(ERROR_NOACCESS) }
+    }
+    let .Some(entries) = PdhPerfExtHost.wbem_numeric_map(class_name, prop_name) else {
+        fail .Code(ERROR_NOT_FOUND)
+    }
+    if length is .Some(n) {
+        if n != units.len() { fail .Code(ERROR_INVALID_PARAMETER) }
+    }
+    let bytes = Vec.zeroed_u8(16u64 + 8u64 * entries.len())
+    let name_off = push_str_as_wide_z_blob(mut bytes, full)
+    set_le_u32(mut bytes, 0u64, name_off)
+    set_le_u32(mut bytes, 4u64, WBEM_VALUEMAP)
+    set_le_u32(mut bytes, 8u64, low_u32(entries.len()))
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let off = push_str_as_wide_z_blob(mut bytes, e.label)
+        let start = 16u64 + 8u64 * i
+        set_le_u32(mut bytes, start, off)
+        set_le_u32(mut bytes, start + 4u64, e.value)
+    }
+    move bytes
+}
+
+pub fn tdhp_get_event_map_info_wbem(
+    mut st: PdhPerfExtState,
+    name: u64,
+    length: u64,
+    out_ptr: u64,
+    size_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let bytes = try {
+        tdh_map_lookup(name, .Some(length))?
+    } catch { Win32Error.Code(e) => return e }
+    let .Some(sz_sp) = capture_span(size_ptr, 4u64, true) else { return ERROR_NOACCESS }
+    let .Some(out_sp) = capture_span(out_ptr, 8u64, true) else { return ERROR_NOACCESS }
+    let (p, from_host) = alloc_process_or_local(mut st, bytes.len(), true)
+    if p == 0u64 {
+        if span_valid(out_sp) {
+            wr_u64(out_ptr, 0u64)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        return ERROR_NOACCESS
+    }
+    wr_bytes(p, bytes.view_of())
+    if !span_valid(sz_sp) || !span_valid(out_sp) {
+        free_process_or_local(mut st, p, from_host)
+        return ERROR_NOACCESS
+    }
+    wr_u32(size_ptr, low_u32(bytes.len()))
+    wr_u64(out_ptr, p)
+    ERROR_SUCCESS
+}
+
+pub fn tdh_copy_map(
+    event: u64,
+    name: u64,
+    buffer: u64,
+    size_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let .Some(len_sp) = capture_span(size_ptr, 4u64, true) else { return ERROR_NOACCESS }
+    if !readable(size_ptr, 4u64) { return ERROR_NOACCESS }
+    let cap = rd_u32(size_ptr).to_u64()
+    if (cap == 0u64) != (buffer == 0u64) { return ERROR_INVALID_PARAMETER }
+    if !readable(event, 6u64) { return ERROR_NOACCESS }
+    if (rd_u8(event + 5u64) & 1u8) == 0u8 { return ERROR_NOT_FOUND }
+    let bytes = try {
+        tdh_map_lookup(name, .None)?
+    } catch { Win32Error.Code(e) => return e }
+    let needed = bytes.len()
+    if cap < needed {
+        if !span_valid(len_sp) { return ERROR_NOACCESS }
+        wr_u32(size_ptr, low_u32(needed))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let .Some(buf_sp) = capture_span(buffer, needed, true) else { return ERROR_NOACCESS }
+    if !span_valid(len_sp) || !span_valid(buf_sp) { return ERROR_NOACCESS }
+    wr_u32(size_ptr, low_u32(needed))
+    wr_bytes(buffer, bytes.view_of())
+    ERROR_SUCCESS
+}
+
+priv fn tdh_copy_map_slice(
+    map: u64,
+    base_sp: CheckedSpan,
+    extent: u64,
+    off: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let .Some(end) = checked_add64(off, len) else { fail .Code(ERROR_NOACCESS) }
+    if end > extent || checked_add64(map, end).is_none() { fail .Code(ERROR_NOACCESS) }
+    let addr = map + off
+    let .Some(sp) = capture_span(addr, len, false) else { fail .Code(ERROR_NOACCESS) }
+    let data = rd_bytes(addr, len)
+    if !span_valid(base_sp) || !span_valid(sp) { fail .Code(ERROR_NOACCESS) }
+    move data
+}
+
+priv fn tdh_numeric_label(
+    map: u64,
+    value: u32,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let .Some(base_sp) = capture_span(map, 16u64, false) else { fail .Code(ERROR_NOACCESS) }
+    let extent = PdhPerfExtHost.process_heap_size(map) ?? std.u64.MAX
+    let hdr = tdh_copy_map_slice(map, base_sp, extent, 0u64, 16u64)?
+    if le_u32(hdr.view_of(), 4u64) != WBEM_VALUEMAP || le_u32(hdr.view_of(), 12u64) != 0u32 {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    let count = le_u32(hdr.view_of(), 8u64).to_u64()
+    if count > 4096u64 { fail .Code(ERROR_INVALID_PARAMETER) }
+    let arr_len = count * 8u64
+    let array = tdh_copy_map_slice(map, base_sp, extent, 16u64, arr_len)?
+    let found_off: Option<u64> = .None
+    for i in 0u64..count {
+        if le_u32(array.view_of(), i * 8u64 + 4u64) == value {
+            found_off = .Some(le_u32(array.view_of(), i * 8u64).to_u64())
+            break
+        }
+    }
+    let .Some(offset) = found_off else { fail .Code(ERROR_EVT_INVALID_EVENT_DATA) }
+    if offset < 16u64 + arr_len || offset > 1024u64 * 1024u64 || (offset & 1u64) != 0u64 {
+        fail .Code(ERROR_EVT_INVALID_EVENT_DATA)
+    }
+    let label: Vec<u8> = []
+    for i in 0u64..1024u64 {
+        let unit = tdh_copy_map_slice(map, base_sp, extent, offset + 2u64 * i, 2u64)?
+        label.push(unit[0])
+        label.push(unit[1])
+        if unit[0] == 0u8 && unit[1] == 0u8 {
+            return move label
+        }
+    }
+    fail .Code(ERROR_EVT_INVALID_EVENT_DATA)
+}
+
+pub fn tdh_format_mapped(
+    map: u64,
+    ty: u16,
+    len: u16,
+    data: u64,
+) -> (Vec<u8>, u16) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+    let width: u16 = match ty {
+        TDH_INTYPE_UINT8 => 1u16
+        TDH_INTYPE_UINT16 => 2u16
+        TDH_INTYPE_UINT32 | TDH_INTYPE_HEXINT32 => 4u16
+        _ => fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    if len < width { fail .Code(ERROR_BUFFER_OVERFLOW) }
+    let w64 = width.to_u64()
+    let .Some(sp) = capture_span(data, w64, false) else { fail .Code(ERROR_NOACCESS) }
+    let raw = rd_bytes(data, w64)
+    if !span_valid(sp) { fail .Code(ERROR_NOACCESS) }
+    let val: u32 = 0u32
+    for i in 0u64..w64 {
+        val |= raw[i].to_u32() << low_u32(i * 8u64)
+    }
+    let label = tdh_numeric_label(map, val)?
+    (move label, width)
+}
+
+// ---------------------------------------------------------------------------
+// `TdhpFindMatchClassFromWBEM` (`find574.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct WbemEvent {
+    pub provider: Guid
+    pub provider_name: str
+    pub task: Option<str>
+    pub opcode: u8
+    pub opcode_name: Option<str>
+}
+
+priv fn wbem_event_encode_field(
+    mut bytes: Vec<u8>,
+    at: u64,
+    text_opt: Option<str>,
+) fails { Win32Error } {
+    let .Some(text) = text_opt else { return }
+    if contains_byte(text, 0u8) || win32_rt_base.utf8_to_utf16_units(text).len() >= 1024u64 {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    let off = push_str_as_wide_z_blob(mut bytes, text)
+    set_le_u32(mut bytes, at, off)
+}
+
+priv fn wbem_event_encode(ev: WbemEvent, guid: Guid, version: u8) -> Vec<u8> fails { Win32Error } {
+    let bytes = Vec.zeroed_u8(0x88u64)
+    if ev.provider == GUID_ZERO {
+        set_le_u64(mut bytes, 0u64, guid.lo)
+        set_le_u64(mut bytes, 8u64, guid.hi)
+    } else {
+        set_le_u64(mut bytes, 0u64, ev.provider.lo)
+        set_le_u64(mut bytes, 8u64, ev.provider.hi)
+        set_le_u64(mut bytes, 16u64, guid.lo)
+        set_le_u64(mut bytes, 24u64, guid.hi)
+    }
+    bytes[0x22u64] = version
+    bytes[0x25u64] = ev.opcode
+    bytes[0x30u64] = 1u8 // DecodingSourceWbem
+    wbem_event_encode_field(mut bytes, 0x34u64, .Some(ev.provider_name.clone()))?
+    let task_c: Option<str> = match ev.task {
+        .Some(t) => .Some(t.clone())
+        .None => .None
+    }
+    let op_c: Option<str> = match ev.opcode_name {
+        .Some(o) => .Some(o.clone())
+        .None => .None
+    }
+    wbem_event_encode_field(mut bytes, 0x44u64, task_c)?
+    wbem_event_encode_field(mut bytes, 0x48u64, op_c)?
+    while (bytes.len() % 8u64) != 0u64 {
+        bytes.push(0u8)
+    }
+    move bytes
+}
+
+pub fn tdhp_find_match_class_from_wbem(
+    mut st: PdhPerfExtState,
+    service: u64,
+    event: u64,
+    version: u8,
+    count_ptr: u64,
+    list_ptr: u64,
+    size_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if count_ptr == 0u64 || size_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(cnt_sp) = capture_span(count_ptr, 4u64, true) else { return ERROR_NOACCESS }
+    let sz_sp_opt = capture_span(size_ptr, 4u64, true)
+    let list_sp_opt = capture_span(list_ptr, 8u64, true)
+    if !span_valid(cnt_sp) { return ERROR_NOACCESS }
+    wr_u32(count_ptr, 0u32)
+
+    if !readable(event, 16u64) { return ERROR_NOACCESS }
+    let guid = rd_guid(event)
+    if service == 0u64 { return ERROR_WMI_DP_NOT_FOUND }
+
+    let ev = try {
+        tdh_wbem_query(mut st, service, guid, version)?
+    } catch { Win32Error.Code(e) => return e }
+    let data = try {
+        wbem_event_encode(ev, guid, version)?
+    } catch { Win32Error.Code(e) => return e }
+
+    let .Some(sz_sp) = sz_sp_opt else { return ERROR_NOACCESS }
+    let .Some(list_sp) = list_sp_opt else { return ERROR_NOACCESS }
+    let total = data.len() + 8u64
+    let (block, from_host) = alloc_process_or_local(mut st, total, true)
+    if block == 0u64 {
+        if span_valid(sz_sp) && span_valid(list_sp) && span_valid(cnt_sp) {
+            wr_u32(size_ptr, low_u32(total))
+            wr_u64(list_ptr, 0u64)
+            wr_u32(count_ptr, 1u32)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        return ERROR_NOACCESS
+    }
+    wr_u64(block, block + 8u64)
+    wr_bytes(block + 8u64, data.view_of())
+    if !span_valid(sz_sp) || !span_valid(list_sp) || !span_valid(cnt_sp) {
+        free_process_or_local(mut st, block, from_host)
+        return ERROR_NOACCESS
+    }
+    wr_u32(size_ptr, low_u32(total))
+    wr_u64(list_ptr, block)
+    wr_u32(count_ptr, 1u32)
+    ERROR_SUCCESS
+}

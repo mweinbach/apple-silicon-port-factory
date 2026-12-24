@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/sql.rs.
+
+/// PDH SQL / ODBC performance log database provider (`CounterDetails`,
+/// `CounterData`, `DisplayToID`) delegating SQL connections/queries to
+/// `PdhPerfExtHost` (fail-closed `PDH_SQL_CONNECT_FAILED` when unavailable).
+namespace win32_pdh_perf_ext
+
+priv const MAX_SQL_RECORDS: u64 = 250_000u64
+priv const MAX_SQL_CELLS: u64 = 2_000_000u64
+
+priv fn quote_sql(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(39u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 { out.push_byte(39u8) }
+        out.push_byte(b)
+    }
+    out.push_byte(39u8)
+    (try out.to_str()).ok() ?? "''"
+}
+
+priv fn new_sql_guid(mut st: PdhPerfExtState) -> Guid needs { PdhPerfExtHost } {
+    if PdhPerfExtHost.co_create_guid() is .Some((lo, hi)) {
+        return Guid { lo, hi }
+    }
+    let t = PdhPerfExtHost.now_filetime_utc()
+    let n = alloc_pdh_handle(mut st)
+    // Set UUIDv4 version nibble (byte 6) and variant bits (byte 8).
+    let lo = (t & 0xFF0F_FFFF_FFFF_FFFFu64) | 0x0040_0000_0000_0000u64
+    let hi = (n & 0xFFFF_FFFF_FFFF_FF3Fu64) | 0x0000_0000_0000_0080u64
+    Guid { lo, hi }
+}
+
+priv fn format_sql_timestamp(stamp: u64) -> str {
+    let st = filetime_to_systemtime(stamp)
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    push_dec_padded(mut out, st.year.to_u64(), 4u64)
+    out.push_byte(45u8)
+    push_dec_padded(mut out, st.month.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_dec_padded(mut out, st.day.to_u64(), 2u64)
+    out.push_byte(32u8)
+    push_dec_padded(mut out, st.hour.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_dec_padded(mut out, st.minute.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_dec_padded(mut out, st.second.to_u64(), 2u64)
+    out.push_byte(46u8)
+    push_dec_padded(mut out, st.millisecond.to_u64(), 3u64)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn parse_sql_timestamp(text: str) -> Option<u64> {
+    let t = trim_ascii(text)
+    let nums: Vec<u16> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= t.len() {
+        let is_sep = if i == t.len() {
+            true
+        } else {
+            let b = t.byte(i)
+            b == 45u8 || b == 58u8 || b == 32u8 || b == 46u8 || b == 47u8
+        }
+        if is_sep {
+            if i > start {
+                let .Some(v) = parse_u16_opt(t[start..i]) else { return .None }
+                nums.push(v)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if nums.len() != 6u64 && nums.len() != 7u64 { return .None }
+    let (year, month, day) = if nums[0u64] >= 1601u16 {
+        (nums[0u64], nums[1u64], nums[2u64])
+    } else {
+        (nums[2u64], nums[0u64], nums[1u64])
+    }
+    let ms = if nums.len() == 7u64 { nums[6u64] } else { 0u16 }
+    systemtime_to_filetime(SystemTime {
+        year
+        month
+        day
+        day_of_week: 0u16
+        hour: nums[3u64]
+        minute: nums[4u64]
+        second: nums[5u64]
+        millisecond: ms
+    })
+}
+
+pub fn pdh_is_sql_spec(name: str) -> bool {
+    starts_with_ascii_ci(name, "SQL:")
+}
+
+priv fn parse_sql_spec(name: str) -> (str, str) fails { PdhError } {
+    if !pdh_is_sql_spec(name) { fail .Code(PDH_INVALID_SQL_LOG_FORMAT) }
+    let body = name[4u64..name.len()]
+    let .Some((rd, rl)) = split_once_byte(body, 33u8) else { fail .Code(PDH_INVALID_SQL_LOG_FORMAT) }
+    let dsn = trim_ascii(rd)
+    let log_set = trim_ascii(rl)
+    if dsn.is_empty() || log_set.is_empty() || contains_byte(dsn, 0u8) || contains_byte(log_set, 0u8) {
+        fail .Code(PDH_INVALID_SQL_LOG_FORMAT)
+    }
+    (dsn.clone(), log_set.clone())
+}
+
+priv fn parse_sql_dsn(name: str) -> str fails { PdhError } {
+    let trimmed = trim_ascii(name)
+    if trimmed.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    let body = if pdh_is_sql_spec(trimmed) { trimmed[4u64..trimmed.len()].clone() } else { trimmed.clone() }
+    let dsn = match split_once_byte(body, 33u8) {
+        .Some((d, _)) => trim_ascii(d)
+        .None => trim_ascii(body)
+    }
+    if dsn.is_empty() || contains_byte(dsn, 0u8) { fail .Code(PDH_INVALID_SQL_LOG_FORMAT) }
+    dsn.clone()
+}
+
+priv fn sql_exec_ok(conn: u64, sql: str) needs { PdhPerfExtHost } fails { PdhError } {
+    let rc = PdhPerfExtHost.sql_exec(conn, sql)
+    if rc != ERROR_SUCCESS_I32 { fail .Code(rc) }
+}
+
+priv fn cell_str(row: [SqlCell], idx: u64) -> Option<str> {
+    if idx >= row.len() { return .None }
+    match row[idx] {
+        .Text(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn cell_i32(row: [SqlCell], idx: u64) -> Option<i32> {
+    if idx >= row.len() { return .None }
+    match row[idx] {
+        .I32(v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn cell_f64(row: [SqlCell], idx: u64) -> Option<f64> {
+    if idx >= row.len() { return .None }
+    match row[idx] {
+        .F64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn create_tables_on(conn: u64) needs { PdhPerfExtHost } fails { PdhError } {
+    sql_exec_ok(
+        conn,
+        "CREATE TABLE IF NOT EXISTS CounterDetails (CounterID INTEGER PRIMARY KEY AUTOINCREMENT, MachineName TEXT NOT NULL, ObjectName TEXT NOT NULL, CounterName TEXT NOT NULL, CounterType INTEGER NOT NULL, DefaultScale INTEGER NOT NULL, InstanceName TEXT, InstanceIndex INTEGER, ParentName TEXT, ParentObjectID INTEGER, TimeBaseA INTEGER, TimeBaseB INTEGER)",
+    )?
+    sql_exec_ok(
+        conn,
+        "CREATE TABLE IF NOT EXISTS CounterData (GUID TEXT NOT NULL, CounterID INTEGER NOT NULL, RecordIndex INTEGER NOT NULL, CounterDateTime TEXT NOT NULL, CounterValue REAL NOT NULL, FirstValueA INTEGER, FirstValueB INTEGER, SecondValueA INTEGER, SecondValueB INTEGER, MultiCount INTEGER)",
+    )?
+    sql_exec_ok(
+        conn,
+        "CREATE TABLE IF NOT EXISTS DisplayToID (GUID TEXT PRIMARY KEY, RunID INTEGER NOT NULL, DisplayString TEXT NOT NULL, LogStartTime TEXT, LogStopTime TEXT, NumberOfRecords INTEGER NOT NULL, MinutesToUTC INTEGER NOT NULL, TimeZoneName TEXT)",
+    )?
+}
+
+priv fn verify_tables_on(conn: u64) needs { PdhPerfExtHost } fails { PdhError } {
+    if PdhPerfExtHost.sql_exec(conn, "SELECT CounterID, MachineName, ObjectName, CounterName, CounterType, DefaultScale, InstanceName, InstanceIndex, ParentName FROM CounterDetails LIMIT 0") != ERROR_SUCCESS_I32 {
+        fail .Code(PDH_INVALID_SQLDB)
+    }
+    if PdhPerfExtHost.sql_exec(conn, "SELECT GUID, CounterID, RecordIndex, CounterDateTime, CounterValue FROM CounterData LIMIT 0") != ERROR_SUCCESS_I32 {
+        fail .Code(PDH_INVALID_SQLDB)
+    }
+    if PdhPerfExtHost.sql_exec(conn, "SELECT GUID, RunID, DisplayString, LogStartTime, LogStopTime, NumberOfRecords FROM DisplayToID LIMIT 0") != ERROR_SUCCESS_I32 {
+        fail .Code(PDH_INVALID_SQLDB)
+    }
+}
+
+priv fn reconstruct_counter_path(
+    machine: str,
+    object: str,
+    instance: Option<str>,
+    inst_idx: Option<i32>,
+    parent: Option<str>,
+    counter: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let m = trim_start_byte(trim_ascii(machine), 92u8)
+    if !m.is_empty() {
+        out.push_str("\\\\")
+        out.push_str(m)
+    }
+    out.push_str("\\")
+    out.push_str(object)
+    if instance is .Some(inst) && !inst.is_empty() {
+        out.push_str("(")
+        if parent is .Some(p) && !p.is_empty() {
+            out.push_str(p)
+            out.push_str("/")
+        }
+        out.push_str(inst)
+        if inst_idx is .Some(i) && i > 0i32 {
+            out.push_str("#")
+            out.push_i64(i.to_i64())
+        }
+        out.push_str(")")
+    }
+    out.push_str("\\")
+    out.push_str(counter)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn lookup_or_insert_counter_id(
+    conn: u64,
+    full_path: str,
+    counter_type: u32,
+) -> i32 needs { PdhPerfExtHost } fails { PdhError } {
+    let .Some(parsed) = pdh_path_parse(full_path) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    let computer = PdhPerfExtHost.computer_name()
+    let m_base = parsed.machine ?? computer
+    let machine = "\\\\$m_base"
+    let inst_idx = parsed.instance_index.cast_signed()
+    let where_inst = match parsed.instance_name.clone() {
+        .Some(s) => "InstanceName = ${quote_sql(s)}"
+        .None => "InstanceName IS NULL"
+    }
+    let where_parent = match parsed.parent.clone() {
+        .Some(s) => "ParentName = ${quote_sql(s)}"
+        .None => "ParentName IS NULL"
+    }
+    let sel = "SELECT CounterID FROM CounterDetails WHERE MachineName = ${quote_sql(machine)} AND ObjectName = ${quote_sql(parsed.object)} AND CounterName = ${quote_sql(parsed.counter)} AND $where_inst AND $where_parent AND InstanceIndex = $inst_idx LIMIT 1"
+    let cols1: [u8; 1] = [SQL_COL_I32]
+    let rows = PdhPerfExtHost.sql_query(conn, sel, cols1)?
+    if !rows.is_empty() {
+        if cell_i32(rows[0u64].view_of(), 0u64) is .Some(id) { return id }
+    }
+    let inst_sql = match parsed.instance_name { .Some(s) => quote_sql(s), .None => "NULL" }
+    let parent_sql = match parsed.parent { .Some(s) => quote_sql(s), .None => "NULL" }
+    let ins = "INSERT INTO CounterDetails (MachineName, ObjectName, CounterName, CounterType, DefaultScale, InstanceName, InstanceIndex, ParentName, ParentObjectID, TimeBaseA, TimeBaseB) VALUES (${quote_sql(machine)}, ${quote_sql(parsed.object)}, ${quote_sql(parsed.counter)}, $counter_type, 0, $inst_sql, $inst_idx, $parent_sql, 0, 10000000, 0)"
+    sql_exec_ok(conn, ins)?
+    let rows2 = PdhPerfExtHost.sql_query(conn, sel, cols1)?
+    if !rows2.is_empty() {
+        if cell_i32(rows2[0u64].view_of(), 0u64) is .Some(id) { return id }
+    }
+    fail .Code(PDH_SQL_FETCH_FAILED)
+}
+
+pub fn pdh_sql_open_write_log(
+    mut st: PdhPerfExtState,
+    spec: str,
+    access: u32,
+    create: u32,
+    opts: u32,
+    query: u64,
+    max_size: u32,
+) -> SqlWriteLog needs { PdhPerfExtHost } fails { PdhError } {
+    let (dsn, log_set) = parse_sql_spec(spec)?
+    if query == 0u64 || !st.queries.contains(query) { fail .Code(PDH_INVALID_HANDLE) }
+    if (opts & (PDH_LOG_OPT_USER_STRING | PDH_LOG_OPT_CIRCULAR)) != 0u32 {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let disp: u32 = if create == 0u32 && access == PDH_LOG_WRITE_ACCESS {
+        PDH_LOG_CREATE_ALWAYS
+    } else if create == 0u32 && access == PDH_LOG_UPDATE_ACCESS {
+        PDH_LOG_OPEN_ALWAYS
+    } else if create >= 1u32 && create <= 4u32 {
+        create
+    } else {
+        fail .Code(PDH_INVALID_ARGUMENT)
+    }
+    let append_mode = access == PDH_LOG_UPDATE_ACCESS || (opts & PDH_LOG_OPT_APPEND) != 0u32
+    let conn = PdhPerfExtHost.sql_connect(dsn)?
+    defer { PdhPerfExtHost.sql_disconnect(conn) }
+    if disp == 4u32 { verify_tables_on(conn)? } else { create_tables_on(conn)? }
+    let cols4: [u8; 4] = [SQL_COL_STR, SQL_COL_I32, SQL_COL_I32, SQL_COL_STR]
+    let ex_rows = PdhPerfExtHost.sql_query(
+        conn,
+        "SELECT GUID, RunID, NumberOfRecords, LogStartTime FROM DisplayToID WHERE DisplayString = ${quote_sql(log_set)} ORDER BY rowid DESC LIMIT 1",
+        cols4,
+    )?
+    let has_ex = !ex_rows.is_empty()
+    let max_records = if max_size == 0u32 { MAX_SQL_RECORDS } else { min_u64(max_size.to_u64(), MAX_SQL_RECORDS) }
+    let guid = GUID_ZERO
+    let guid_str: str = ""
+    let run_id: i32 = 0i32
+    let record_count: u64 = 0u64
+    let start_time: str = ""
+    if has_ex {
+        let er = ex_rows[0u64].view_of()
+        let old_g = cell_str(er, 0u64) ?? ""
+        if disp == 1u32 { fail .Code(PDH_FILE_ALREADY_EXISTS) }
+        if (disp == 3u32 || disp == 4u32) && append_mode {
+            let .Some(g) = parse_guid_hyphenated(old_g) else { fail .Code(PDH_INVALID_SQLDB) }
+            guid = g
+            guid_str = move old_g
+            run_id = cell_i32(er, 1u64) ?? 0i32
+            let rc_raw = cell_i32(er, 2u64) ?? 0i32
+            record_count = if rc_raw > 0i32 { rc_raw.cast_unsigned().to_u64() } else { 0u64 }
+            start_time = cell_str(er, 3u64) ?? ""
+        } else {
+            sql_exec_ok(conn, "DELETE FROM CounterData WHERE GUID = ${quote_sql(old_g)}")?
+            sql_exec_ok(conn, "DELETE FROM DisplayToID WHERE GUID = ${quote_sql(old_g)}")?
+            guid = new_sql_guid(mut st)
+            guid_str = format_guid_upper(guid)
+            start_time = format_sql_timestamp(PdhPerfExtHost.now_filetime_utc())
+            sql_exec_ok(
+                conn,
+                "INSERT INTO DisplayToID (GUID, RunID, DisplayString, LogStartTime, LogStopTime, NumberOfRecords, MinutesToUTC, TimeZoneName) VALUES (${quote_sql(guid_str)}, 0, ${quote_sql(log_set)}, ${quote_sql(start_time)}, ${quote_sql(start_time)}, 0, 0, 'UTC')",
+            )?
+        }
+    } else {
+        if disp == 4u32 { fail .Code(PDH_FILE_NOT_FOUND) }
+        guid = new_sql_guid(mut st)
+        guid_str = format_guid_upper(guid)
+        start_time = format_sql_timestamp(PdhPerfExtHost.now_filetime_utc())
+        sql_exec_ok(
+            conn,
+            "INSERT INTO DisplayToID (GUID, RunID, DisplayString, LogStartTime, LogStopTime, NumberOfRecords, MinutesToUTC, TimeZoneName) VALUES (${quote_sql(guid_str)}, 0, ${quote_sql(log_set)}, ${quote_sql(start_time)}, ${quote_sql(start_time)}, 0, 0, 'UTC')",
+        )?
+    }
+    SqlWriteLog {
+        refs: 1u32
+        dsn: move dsn
+        guid
+        guid_str: move guid_str
+        run_id
+        query
+        record_count
+        max_records
+        columns: []
+        counter_ids: []
+        header_written: false
+        start_time: move start_time
+    }
+}
+
+pub fn pdh_sql_write_sample(
+    mut sw: SqlWriteLog,
+    stamp: u64,
+    samples: [SampleSnapshot],
+) -> i32 needs { PdhPerfExtHost } {
+    if samples.is_empty() { return PDH_NO_DATA }
+    if sw.record_count >= sw.max_records { return PDH_LOG_FILE_TOO_SMALL }
+    let conn = try { PdhPerfExtHost.sql_connect(sw.dsn)? } catch { PdhError.Code(e) => return e }
+    defer { PdhPerfExtHost.sql_disconnect(conn) }
+    if !sw.header_written {
+        let ids: Vec<i32> = Vec.with_capacity(samples.len())
+        let cols: Vec<str> = Vec.with_capacity(samples.len())
+        for i in 0u64..samples.len() {
+            let cid = try {
+                lookup_or_insert_counter_id(conn, samples[i].path, samples[i].perf_type)?
+            } catch {
+                PdhError.Code(e) => return e
+            }
+            ids.push(cid)
+            cols.push(samples[i].path.clone())
+        }
+        sw.counter_ids = move ids
+        sw.columns = move cols
+        sw.header_written = true
+    } else {
+        if sw.columns.len() != samples.len() { return PDH_UNMATCHED_APPEND_COUNTER }
+        for i in 0u64..samples.len() {
+            if !pdh_same_counter_path(sw.columns[i], samples[i].path) {
+                return PDH_UNMATCHED_APPEND_COUNTER
+            }
+        }
+    }
+    let next_index = sw.record_count + 1u64
+    let ts = format_sql_timestamp(stamp)
+    if sw.record_count == 0u64 { sw.start_time = ts.clone() }
+    for i in 0u64..sw.counter_ids.len() {
+        let cid = sw.counter_ids[i]
+        let v: f64 = match samples[i].value {
+            .Some(n) => if std.f64.is_finite(n) { n } else { 0.0f64 }
+            .None => 0.0f64
+        }
+        let rc = PdhPerfExtHost.sql_exec(
+            conn,
+            "INSERT INTO CounterData (GUID, CounterID, RecordIndex, CounterDateTime, CounterValue, FirstValueA, FirstValueB, SecondValueA, SecondValueB, MultiCount) VALUES (${quote_sql(sw.guid_str)}, $cid, $next_index, ${quote_sql(ts)}, ${std.text.show(v)}, 0, 0, 0, 0, 1)",
+        )
+        if rc != ERROR_SUCCESS_I32 { return rc }
+    }
+    sw.record_count += 1u64
+    let rc2 = PdhPerfExtHost.sql_exec(
+        conn,
+        "UPDATE DisplayToID SET LogStartTime = ${quote_sql(sw.start_time)}, LogStopTime = ${quote_sql(ts)}, NumberOfRecords = ${sw.record_count} WHERE GUID = ${quote_sql(sw.guid_str)}",
+    )
+    rc2
+}
+
+priv fn make_sql_row(stamp: u64, ts: str, move vals: Vec<Option<f64>>) -> LogRow {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("\"$ts\"")
+    for i in 0u64..vals.len() {
+        raw.push_str(",")
+        match vals[i] {
+            .Some(n) => raw.push_str("\"${std.text.show(n)}\"")
+            .None => raw.push_str("\" \"")
+        }
+    }
+    LogRow { stamp, values: move vals, raw_line: (try raw.to_str()).ok() ?? "" }
+}
+
+priv fn empty_opt_f64_vec(n: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(.None) }
+    move out
+}
+
+pub fn pdh_read_sql_log(spec: str) -> TextLog needs { PdhPerfExtHost } fails { PdhError } {
+    let (dsn, log_set) = parse_sql_spec(spec)?
+    let conn = PdhPerfExtHost.sql_connect(dsn)?
+    defer { PdhPerfExtHost.sql_disconnect(conn) }
+    verify_tables_on(conn)?
+    let cols3: [u8; 3] = [SQL_COL_STR, SQL_COL_I32, SQL_COL_I32]
+    let meta_rows = PdhPerfExtHost.sql_query(
+        conn,
+        "SELECT GUID, RunID, NumberOfRecords FROM DisplayToID WHERE DisplayString = ${quote_sql(log_set)} ORDER BY rowid DESC LIMIT 1",
+        cols3,
+    )?
+    if meta_rows.is_empty() { fail .Code(PDH_FILE_NOT_FOUND) }
+    let mr = meta_rows[0u64].view_of()
+    let guid_str = cell_str(mr, 0u64) ?? ""
+    let .Some(guid) = parse_guid_hyphenated(guid_str) else { fail .Code(PDH_INVALID_SQLDB) }
+    let run_id = cell_i32(mr, 1u64) ?? 0i32
+    let rc_raw = cell_i32(mr, 2u64) ?? 0i32
+    let num_records = if rc_raw > 0i32 { rc_raw.cast_unsigned().to_u64() } else { 0u64 }
+
+    let cols7: [u8; 7] = [SQL_COL_I32, SQL_COL_STR, SQL_COL_STR, SQL_COL_STR, SQL_COL_STR, SQL_COL_I32, SQL_COL_STR]
+    let det_rows = PdhPerfExtHost.sql_query(
+        conn,
+        "SELECT DISTINCT cd.CounterID, cd.MachineName, cd.ObjectName, cd.CounterName, cd.InstanceName, cd.InstanceIndex, cd.ParentName FROM CounterDetails cd INNER JOIN CounterData d ON d.CounterID = cd.CounterID WHERE d.GUID = ${quote_sql(guid_str)} ORDER BY cd.CounterID",
+        cols7,
+    )?
+    let id_to_col: Map<i32, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0u64..det_rows.len() {
+        let dr = det_rows[i].view_of()
+        let .Some(cid) = cell_i32(dr, 0u64) else { fail .Code(PDH_INVALID_SQLDB) }
+        let path = reconstruct_counter_path(
+            cell_str(dr, 1u64) ?? "",
+            cell_str(dr, 2u64) ?? "",
+            cell_str(dr, 4u64),
+            cell_i32(dr, 5u64),
+            cell_str(dr, 6u64),
+            cell_str(dr, 3u64) ?? "",
+        )
+        id_to_col.insert(cid, names.len())
+        names.push(move path)
+    }
+
+    let rows: Vec<LogRow> = []
+    if !names.is_empty() {
+        let cols4: [u8; 4] = [SQL_COL_I32, SQL_COL_STR, SQL_COL_I32, SQL_COL_F64]
+        let data_rows = PdhPerfExtHost.sql_query(
+            conn,
+            "SELECT RecordIndex, CounterDateTime, CounterID, CounterValue FROM CounterData WHERE GUID = ${quote_sql(guid_str)} ORDER BY RecordIndex, CounterID",
+            cols4,
+        )?
+        let has_cur = false
+        let cur_rec: i32 = 0i32
+        let cur_stamp: u64 = 0u64
+        let cur_ts: str = ""
+        let cur_vals: Vec<Option<f64>> = []
+        for i in 0u64..data_rows.len() {
+            let dr = data_rows[i].view_of()
+            let .Some(rec) = cell_i32(dr, 0u64) else { fail .Code(PDH_INVALID_SQLDB) }
+            let ts = cell_str(dr, 1u64) ?? ""
+            let .Some(cid) = cell_i32(dr, 2u64) else { fail .Code(PDH_INVALID_SQLDB) }
+            let val = cell_f64(dr, 3u64)
+            let .Some(stamp) = parse_sql_timestamp(ts) else { fail .Code(PDH_INVALID_DATA) }
+            if !has_cur || cur_rec != rec {
+                if has_cur {
+                    if rows.len() >= MAX_SQL_RECORDS || saturating_mul64(rows.len(), names.len()) >= MAX_SQL_CELLS {
+                        fail .Code(PDH_INVALID_DATA)
+                    }
+                    rows.push(make_sql_row(cur_stamp, cur_ts, move cur_vals))
+                }
+                has_cur = true
+                cur_rec = rec
+                cur_stamp = stamp
+                cur_ts = move ts
+                cur_vals = empty_opt_f64_vec(names.len())
+            }
+            if id_to_col.get_cloned(cid) is .Some(col) {
+                cur_vals[col] = match val {
+                    .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+                    .None => .None
+                }
+            }
+        }
+        if has_cur {
+            rows.push(make_sql_row(cur_stamp, cur_ts, move cur_vals))
+        }
+    }
+    TextLog {
+        refs: 1u32
+        size: max_u64(num_records, rows.len())
+        kind: PDH_LOG_TYPE_SQL
+        has_user_string: false
+        names: move names
+        rows: move rows
+        sql_meta: .Some(SqlLogMeta { guid, run_id })
+    }
+}
+
+priv fn pdh_create_or_verify_sql(
+    ds_ptr: u64,
+    wide: bool,
+    verify_only: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let raw = try { pdh_read_text_required(ds_ptr, wide)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }
+    let dsn = try { parse_sql_dsn(raw)? } catch { PdhError.Code(e) => return e }
+    let conn = try { PdhPerfExtHost.sql_connect(dsn)? } catch { PdhError.Code(e) => return e }
+    defer { PdhPerfExtHost.sql_disconnect(conn) }
+    let res = if verify_only { try verify_tables_on(conn) } else { try create_tables_on(conn) }
+    match res {
+        .Ok(_) => ERROR_SUCCESS_I32
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+pub fn pdh_enum_log_set_names(
+    ds_ptr: u64,
+    out_buf: u64,
+    buf_len: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ds_ptr == 0u64 || !writable(buf_len, 4u64) { return PDH_INVALID_ARGUMENT }
+    let cap = rd_u32(buf_len).to_u64()
+    if out_buf == 0u64 && cap != 0u64 { return PDH_INVALID_ARGUMENT }
+    let raw = try { pdh_read_text_required(ds_ptr, wide)? } catch { PdhError.Code(_) => return PDH_INVALID_ARGUMENT }
+    let dsn = try { parse_sql_dsn(raw)? } catch { PdhError.Code(e) => return e }
+    let conn = try { PdhPerfExtHost.sql_connect(dsn)? } catch { PdhError.Code(e) => return e }
+    defer { PdhPerfExtHost.sql_disconnect(conn) }
+    if (try verify_tables_on(conn)) is .Err(PdhError.Code(e)) { return e }
+    let cols1: [u8; 1] = [SQL_COL_STR]
+    let rows = try {
+        PdhPerfExtHost.sql_query(conn, "SELECT DISTINCT DisplayString FROM DisplayToID ORDER BY DisplayString", cols1)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    let names: Vec<str> = []
+    for i in 0u64..rows.len() {
+        if cell_str(rows[i].view_of(), 0u64) is .Some(s) && !s.is_empty() {
+            names.push(move s)
+        }
+    }
+    if wide {
+        let u = encode_multisz_wide(names.view_of())
+        if u.len() > std.u32.MAX.to_u64() { return PDH_INVALID_ARGUMENT }
+        wr_u32(buf_len, u.len().to_u32())
+        if out_buf == 0u64 || cap < u.len() { return PDH_MORE_DATA }
+        if !writable(out_buf, u.len() * 2u64) { return PDH_INVALID_ARGUMENT }
+        write_wunits(out_buf, u.view_of())
+    } else {
+        let b = encode_multisz_ansi(names.view_of())
+        if b.len() > std.u32.MAX.to_u64() { return PDH_INVALID_ARGUMENT }
+        wr_u32(buf_len, b.len().to_u32())
+        if out_buf == 0u64 || cap < b.len() { return PDH_MORE_DATA }
+        if !writable(out_buf, b.len()) { return PDH_INVALID_ARGUMENT }
+        wr_bytes(out_buf, b.view_of())
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_get_log_set_guid(
+    st: PdhPerfExtState,
+    h_log: u64,
+    p_guid: u64,
+    p_run_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if h_log == 0u64 { return PDH_INVALID_HANDLE }
+    if p_guid == 0u64 && p_run_id == 0u64 { return PDH_INVALID_ARGUMENT }
+    if p_guid != 0u64 && !writable(p_guid, 16u64) { return PDH_INVALID_ARGUMENT }
+    if p_run_id != 0u64 && !writable(p_run_id, 4u64) { return PDH_INVALID_ARGUMENT }
+    let src = try { pdh_source_lookup(st, h_log)? } catch { PdhError.Code(e) => return e }
+    let (guid, run_id) = match src {
+        .SqlWrite(lid) => match st.sql_write_logs.get_view(lid) {
+            .Some(sw) => (sw.guid, sw.run_id)
+            .None => return PDH_INVALID_HANDLE
+        }
+        .Text(lid) => match st.text_logs.get_view(lid) {
+            .Some(l) => match l.sql_meta {
+                .Some(m) => (m.guid, m.run_id)
+                .None => return PDH_INVALID_ARGUMENT
+            }
+            .None => return PDH_INVALID_HANDLE
+        }
+        .Live | .Write(_) => return PDH_INVALID_ARGUMENT
+    }
+    if p_guid != 0u64 { wr_guid(p_guid, guid) }
+    if p_run_id != 0u64 { wr_i32(p_run_id, run_id) }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_set_log_set_run_id(
+    mut st: PdhPerfExtState,
+    h_log: u64,
+    run_id: i32,
+) -> i32 needs { PdhPerfExtHost } {
+    if h_log == 0u64 { return PDH_INVALID_HANDLE }
+    let src = try { pdh_source_lookup(st, h_log)? } catch { PdhError.Code(e) => return e }
+    match src {
+        .SqlWrite(lid) => {
+            let .Some(idx) = st.sql_write_logs.index_of_opt(lid) else { return PDH_INVALID_HANDLE }
+            let (dsn, guid_str) = {
+                let sw = st.sql_write_logs.values_view()[idx]
+                (sw.dsn.clone(), sw.guid_str.clone())
+            }
+            let conn = try { PdhPerfExtHost.sql_connect(dsn)? } catch { PdhError.Code(e) => return e }
+            let rc = PdhPerfExtHost.sql_exec(
+                conn,
+                "UPDATE DisplayToID SET RunID = $run_id WHERE GUID = ${quote_sql(guid_str)}",
+            )
+            PdhPerfExtHost.sql_disconnect(conn)
+            if rc != ERROR_SUCCESS_I32 { return rc }
+            st.sql_write_logs.with_value_mut(idx, { sw => sw.run_id = run_id })
+            ERROR_SUCCESS_I32
+        }
+        .Text(lid) => match st.text_logs.get_view(lid) {
+            .Some(l) => if l.sql_meta.is_some() { PDH_ACCESS_DENIED } else { PDH_INVALID_ARGUMENT }
+            .None => PDH_INVALID_HANDLE
+        }
+        .Live | .Write(_) => PDH_INVALID_ARGUMENT
+    }
+}

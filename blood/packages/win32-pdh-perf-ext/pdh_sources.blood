@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pdh/sources.rs:
+// Adapted from Wine 12.0-rc2 dlls/pdh/pdh_main.c, include/pdh.h and pdhmsg.h,
+// Copyright 2007 Andrey Turkin and Hans Leidekker.
+
+/// PDH real-time sources, read-only CSV/TSV log parsing, machine connection,
+/// `PdhVbGetDoubleCounterValue`, periodic query timer hook, and log-query
+/// cursor collection.
+namespace win32_pdh_perf_ext
+
+pub fn pdh_decode_bytes(data: [u8], wide: bool) -> str needs { PdhPerfExtHost } fails { PdhError } {
+    if wide && (data.len() % 2u64) != 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let units = if wide {
+        le_bytes_to_wunits(data)
+    } else {
+        let .Some(u) = PdhPerfExtHost.mb_to_wide(0u32, 8u32, data) else {
+            fail .Code(PDH_INVALID_ARGUMENT)
+        }
+        move u
+    }
+    let .Some(s) = wunits_to_str_strict(units.view_of()) else { fail .Code(PDH_INVALID_ARGUMENT) }
+    move s
+}
+
+pub fn pdh_read_text_required(ptr: u64, wide: bool) -> str needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if ptr == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
+    let opt = if wide { read_wide_z_strict_opt(ptr, 32768u64)? } else { read_ansi_z_strict_opt(ptr, 32768u64)? }
+    let .Some(s) = opt else { fail .Code(PDH_INVALID_ARGUMENT) }
+    move s
+}
+
+pub fn pdh_connect_machine(ptr: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if ptr == 0u64 { return ERROR_SUCCESS_I32 }
+    let name = try { pdh_read_text_required(ptr, wide)? } catch { PdhError.Code(e) => return e }
+    let machine = strip_prefix_str(name, "\\\\") ?? name
+    if machine.is_empty() { return PDH_INVALID_ARGUMENT }
+    if pdh_is_local_machine(machine) { ERROR_SUCCESS_I32 } else { PDH_CSTATUS_NO_MACHINE }
+}
+
+pub fn pdh_set_default_real_time_data_source(source: u32) -> i32 {
+    if source == 1u32 { return ERROR_SUCCESS_I32 }
+    if source == 4u32 { return PDH_UNABLE_CONNECT_MACHINE }
+    PDH_INVALID_ARGUMENT
+}
+
+/// Win64 ABI returns `f64` in `XMM0` (low 64 bits).
+pub fn pdh_vb_get_double_counter_value(
+    st: PdhPerfExtState,
+    counter: u64,
+    result_ptr: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if result_ptr != 0u64 && !writable(result_ptr, 4u64) { return 0.0f64 }
+    let code = ERROR_SUCCESS_I32
+    let out_val: f64 = 0.0f64
+    match st.counters.get_view(counter) {
+        .None => { code = PDH_INVALID_HANDLE }
+        .Some(c) => match c.last_value {
+            .None => { code = PDH_NO_DATA }
+            .Some(v) => match (try pdh_apply_format(c.kind, v, PDH_FMT_DOUBLE)) {
+                .Err(PdhError.Code(e)) => { code = e }
+                .Ok((_, scaled_in)) => {
+                    let scaled = if c.scale != 0i32 { scaled_in * pow10_scale(c.scale) } else { scaled_in }
+                    out_val = scaled
+                }
+            }
+        }
+    }
+    if result_ptr != 0u64 { wr_i32(result_ptr, code) }
+    out_val
+}
+
+pub fn pdh_collect_query_data_ex(
+    mut st: PdhPerfExtState,
+    query: u64,
+    seconds: u32,
+    event: u64,
+) -> i32 needs { PdhPerfExtHost } {
+    let .Some(idx) = st.queries.index_of_opt(query) else { return PDH_INVALID_HANDLE }
+    let empty = st.queries.values_view()[idx].counters.is_empty()
+    if empty { return PDH_NO_DATA }
+    if seconds == 0u32 || seconds > std.u32.MAX / 1000u32 { return PDH_INVALID_ARGUMENT }
+    if !PdhPerfExtHost.is_event_handle(event) { return PDH_INVALID_HANDLE }
+    let new_tid = try {
+        PdhPerfExtHost.start_query_timer(query, seconds, event)?
+    } catch {
+        PdhError.Code(e) => return e
+    }
+    let old_tid: u64 = 0u64
+    st.queries.with_value_mut(idx, { q =>
+        old_tid = q.timer_id
+        q.timer_id = new_tid
+        q.event_handle = event
+    })
+    if old_tid != 0u64 { PdhPerfExtHost.stop_query_timer(old_tid) }
+    ERROR_SUCCESS_I32
+}
+
+/// Host-invoked periodic tick for a query scheduled by `PdhCollectQueryDataEx`.
+/// Returns `true` to keep sampling, `false` to stop the host timer.
+pub fn tick_query_timer_with_host(
+    mut st: PdhPerfExtState,
+    query: u64,
+    timer_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if st.destroyed { return false }
+    let .Some(q) = st.queries.get_view(query) else { return false }
+    if q.timer_id != timer_id || timer_id == 0u64 { return false }
+    let ev = q.event_handle
+    if !PdhPerfExtHost.is_event_handle(ev) { return false }
+    match (try pdh_collect_query_internal(mut st, query)) {
+        .Ok(_) => {
+            let _ = PdhPerfExtHost.set_event(ev)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn parse_delim_fields(line: str, sep: u8) -> Vec<str> fails { PdhError } {
+    let result: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        if result.len() > 4096u64 { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+        let val = std.bytes.Bytes.new()
+        if i < line.len() && line.byte(i) == 34u8 {
+            i += 1u64
+            loop {
+                if i >= line.len() { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+                let b = line.byte(i)
+                i += 1u64
+                if b == 34u8 {
+                    if i < line.len() && line.byte(i) == 34u8 {
+                        i += 1u64
+                        val.push_byte(34u8)
+                    } else {
+                        break
+                    }
+                } else {
+                    val.push_byte(b)
+                }
+            }
+        } else {
+            while i < line.len() && line.byte(i) != sep {
+                let b = line.byte(i)
+                if b == 34u8 { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+                val.push_byte(b)
+                i += 1u64
+            }
+        }
+        result.push((try val.to_str()).ok() ?? "")
+        if i >= line.len() { return move result }
+        if line.byte(i) != sep { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+        i += 1u64
+    }
+}
+
+priv fn parse_log_timestamp(text: str, minutes: i32) -> Option<u64> {
+    let t = trim_ascii(text)
+    let nums: Vec<u16> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= t.len() {
+        let is_sep = if i == t.len() {
+            true
+        } else {
+            let b = t.byte(i)
+            b == 47u8 || b == 58u8 || b == 32u8 || b == 46u8
+        }
+        if is_sep {
+            let seg = t[start..i]
+            let .Some(v) = parse_u16_opt(seg) else { return .None }
+            nums.push(v)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if nums.len() != 6u64 && nums.len() != 7u64 { return .None }
+    let ms = if nums.len() == 7u64 { nums[6u64] } else { 0u16 }
+    let .Some(stamp) = systemtime_to_filetime(SystemTime {
+        year: nums[2u64]
+        month: nums[0u64]
+        day: nums[1u64]
+        day_of_week: 0u16
+        hour: nums[3u64]
+        minute: nums[4u64]
+        second: nums[5u64]
+        millisecond: ms
+    }) else { return .None }
+    checked_add_signed64(stamp, minutes.to_i64() * 600_000_000i64)
+}
+
+pub fn pdh_parse_text_log(data: [u8]) -> TextLog needs { PdhPerfExtHost } fails { PdhError } {
+    let text = if data.len() >= 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+        try { pdh_decode_bytes(data[2u64..data.len()], true)? } catch {
+            PdhError.Code(_) => fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+        }
+    } else if data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        let .Ok(s) = (try std.text.from_utf8_slice(data[3u64..data.len()])) else {
+            fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+        }
+        move s
+    } else {
+        try { pdh_decode_bytes(data, false)? } catch {
+            PdhError.Code(_) => fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+        }
+    }
+    if contains_byte(text, 0u8) { fail .Code(PDH_UNKNOWN_LOG_FORMAT) }
+    let lines = split_lines_crlf(text)
+    if lines.is_empty() { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+    let header = lines[0u64]
+    let first = trim_start_byte(header, 34u8)
+    let (kind, delim): (u32, u8) = if first.starts_with("(PDH-CSV 4.0)") {
+        (PDH_LOG_TYPE_CSV, 44u8)
+    } else if first.starts_with("(PDH-TSV 4.0)") {
+        (PDH_LOG_TYPE_TSV, 9u8)
+    } else {
+        fail .Code(PDH_UNKNOWN_LOG_FORMAT)
+    }
+    let all_fields = parse_delim_fields(header, delim)?
+    if all_fields.len() < 2u64 { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+    let time_hdr = all_fields[0u64]
+    let bias: i32 = if time_hdr.len() == 13u64 {
+        0i32
+    } else {
+        let .Some(no_close) = strip_suffix_str(time_hdr, ")") else {
+            fail .Code(PDH_UNABLE_READ_LOG_HEADER)
+        }
+        let .Some((_, n_str)) = rsplit_once_byte(no_close, 40u8) else {
+            fail .Code(PDH_UNABLE_READ_LOG_HEADER)
+        }
+        let .Some(bv) = parse_i32_opt(n_str) else {
+            fail .Code(PDH_UNABLE_READ_LOG_HEADER)
+        }
+        if bv < -1440i32 || bv > 1440i32 { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+        bv
+    }
+    let names: Vec<str> = []
+    for i in 1u64..all_fields.len() { names.push(all_fields[i].clone()) }
+    let has_user_string = kind == PDH_LOG_TYPE_TSV
+        && names.len() >= 2u64
+        && eq_ascii_ci(names[names.len() - 1u64], "User String")
+    if has_user_string {
+        let _ = (try names.pop()).is_ok()
+    }
+    for i in 0u64..names.len() {
+        if pdh_path_parse(names[i]).is_none() { fail .Code(PDH_UNABLE_READ_LOG_HEADER) }
+    }
+    let expected = names.len() + 1u64 + if has_user_string { 1u64 } else { 0u64 }
+    let rows: Vec<LogRow> = []
+    let prev_stamp: u64 = 0u64
+    for li in 1u64..lines.len() {
+        let line = lines[li]
+        if line.is_empty() { continue }
+        if rows.len() >= 250_000u64 || saturating_mul64(rows.len(), names.len()) >= 2_000_000u64 {
+            fail .Code(PDH_INVALID_DATA)
+        }
+        let row = parse_delim_fields(line, delim)?
+        if row.len() != expected { fail .Code(PDH_INVALID_DATA) }
+        let .Some(stamp) = parse_log_timestamp(row[0u64], bias) else {
+            fail .Code(PDH_INVALID_DATA)
+        }
+        if !rows.is_empty() && prev_stamp > stamp { fail .Code(PDH_INVALID_DATA) }
+        prev_stamp = stamp
+        let vals: Vec<Option<f64>> = Vec.with_capacity(names.len())
+        for ci in 0u64..names.len() {
+            let cell = trim_ascii(row[1u64 + ci])
+            if cell.is_empty() {
+                vals.push(.None)
+            } else {
+                let .Ok(fv) = (try std.num.parse_f64(cell)) else { fail .Code(PDH_INVALID_DATA) }
+                if !std.f64.is_finite(fv) { fail .Code(PDH_INVALID_DATA) }
+                vals.push(.Some(fv))
+            }
+        }
+        rows.push(LogRow { stamp, values: move vals, raw_line: line.clone() })
+    }
+    TextLog {
+        refs: 1u32
+        size: data.len()
+        kind
+        has_user_string
+        names: move names
+        rows: move rows
+        sql_meta: .None
+    }
+}
+
+pub fn pdh_read_log_str(name: str) -> TextLog needs { PdhPerfExtHost } fails { PdhError } {
+    if name.is_empty() { fail .Code(PDH_INVALID_ARGUMENT) }
+    if pdh_is_sql_spec(name) {
+        return pdh_read_sql_log(name)?
+    }
+    let data = try {
+        PdhPerfExtHost.vfs_read_file(name, PDH_MAX_TEXT_LOG_BYTES)?
+    } catch {
+        Win32Error.Code(c) => {
+            if c == 2u32 || c == 3u32 { fail .Code(PDH_FILE_NOT_FOUND) }
+            if c == 5u32 { fail .Code(PDH_ACCESS_DENIED) }
+            fail .Code(PDH_LOG_FILE_OPEN_ERROR)
+        }
+    }
+    pdh_parse_text_log(data.view_of())?
+}
+
+pub fn pdh_insert_text_log(mut st: PdhPerfExtState, move log: TextLog) -> PdhSource {
+    let id = alloc_log_id(mut st)
+    st.text_logs.insert(id, move log)
+    .Text(id)
+}
+
+pub fn pdh_source_from_name_str(
+    mut st: PdhPerfExtState,
+    name: str,
+) -> PdhSource needs { PdhPerfExtHost } fails { PdhError } {
+    let log = pdh_read_log_str(name)?
+    pdh_insert_text_log(mut st, move log)
+}
+
+pub fn pdh_source_from_named_ptr(
+    mut st: PdhPerfExtState,
+    ptr: u64,
+    wide: bool,
+) -> PdhSource needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+    if ptr == 0u64 { return .Live }
+    let name = pdh_read_text_required(ptr, wide)?
+    pdh_source_from_name_str(mut st, name)?
+}
+
+pub fn pdh_source_lookup(st: PdhPerfExtState, handle: u64) -> PdhSource fails { PdhError } {
+    if handle == 0u64 { return .Live }
+    let .Some(s) = st.sources.get_cloned(handle) else { fail .Code(PDH_INVALID_HANDLE) }
+    s
+}
+
+pub fn pdh_source_publish(mut st: PdhPerfExtState, src: PdhSource) -> u64 {
+    let id = alloc_pdh_handle(mut st)
+    st.sources.insert(id, src)
+    id
+}
+
+pub fn pdh_text_log_find_column(names: [str], path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let tail_opt = strip_prefix_str(path, "\\")
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let exact = eq_ascii_ci(name, path)
+        let rel = match tail_opt {
+            .Some(tail) => if strip_prefix_str(name, "\\\\") is .Some(after) {
+                match split_once_byte(after, 92u8) {
+                    .Some((_, p)) => eq_ascii_ci(p, tail)
+                    .None => false
+                }
+            } else {
+                false
+            }
+            .None => false
+        }
+        if exact || rel {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub fn pdh_source_column(
+    st: PdhPerfExtState,
+    src: PdhSource,
+    path: str,
+) -> Option<u64> fails { PdhError } {
+    match src {
+        .Live => .None
+        .Text(id) => {
+            let .Some(log) = st.text_logs.get_view(id) else { fail .Code(PDH_INVALID_HANDLE) }
+            let .Some(col) = pdh_text_log_find_column(log.names.view_of(), path) else {
+                fail .Code(PDH_CSTATUS_NO_COUNTER)
+            }
+            .Some(col)
+        }
+        .Write(_) | .SqlWrite(_) => fail .Code(PDH_INVALID_DATASOURCE)
+    }
+}
+
+pub fn pdh_bind_input_data_source(
+    mut st: PdhPerfExtState,
+    output: u64,
+    list_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(output, 8u64) { return PDH_INVALID_ARGUMENT }
+    if list_ptr == 0u64 {
+        let id = pdh_source_publish(mut st, .Live)
+        wr_u64(output, id)
+        return ERROR_SUCCESS_I32
+    }
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let (name, raw_bytes_len) = if wide {
+        let .Some(units) = read_checked_wide_z(list_ptr, 32768u64) else {
+            return PDH_INVALID_ARGUMENT
+        }
+        if units.is_empty() { return PDH_INVALID_ARGUMENT }
+        let .Some(s) = wunits_to_str_strict(units.view_of()) else { return PDH_INVALID_ARGUMENT }
+        (move s, units.len() * 2u64)
+    } else {
+        let .Some(bytes) = read_checked_ansi_z(list_ptr, 32768u64) else {
+            return PDH_INVALID_ARGUMENT
+        }
+        if bytes.is_empty() { return PDH_INVALID_ARGUMENT }
+        let s = try { pdh_decode_bytes(bytes.view_of(), false)? } catch {
+            PdhError.Code(e) => return e
+        }
+        (move s, bytes.len())
+    }
+    let second = wrapping_add_u64(list_ptr, raw_bytes_len + width)
+    if !readable(second, width) { return PDH_INVALID_ARGUMENT }
+    if rd_u8(second) != 0u8 || (wide && rd_u8(second + 1u64) != 0u8) {
+        return PDH_INVALID_DATASOURCE
+    }
+    let src = try { pdh_source_from_name_str(mut st, name)? } catch { PdhError.Code(e) => return e }
+    let id = pdh_source_publish(mut st, src)
+    wr_u64(output, id)
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_close_log_internal(
+    mut st: PdhPerfExtState,
+    handle: u64,
+    flags: u32,
+) -> i32 needs { PdhPerfExtHost } {
+    if (flags & (1u32 ^ std.u32.MAX)) != 0u32 { return PDH_INVALID_ARGUMENT }
+    let .Some(src) = st.sources.remove(handle) else { return PDH_INVALID_HANDLE }
+    let close_qid: u64 = 0u64
+    if (flags & 1u32) != 0u32 {
+        match src {
+            .Write(id) => {
+                if st.write_logs.get_view(id) is .Some(wl) { close_qid = wl.query }
+            }
+            .SqlWrite(id) => {
+                if st.sql_write_logs.get_view(id) is .Some(sl) { close_qid = sl.query }
+            }
+            _ => {}
+        }
+    }
+    release_source(mut st, src)
+    if close_qid != 0u64 {
+        let _ = pdh_close_query_internal(mut st, close_qid)
+    }
+    ERROR_SUCCESS_I32
+}
+
+pub fn pdh_get_log_file_size_internal(st: PdhPerfExtState, handle: u64) -> i64 fails { PdhError } {
+    let src = pdh_source_lookup(st, handle)?
+    match src {
+        .Text(id) => match st.text_logs.get_view(id) {
+            .Some(l) => l.size.cast_signed()
+            .None => fail .Code(PDH_INVALID_HANDLE)
+        }
+        .Write(id) => match st.write_logs.get_view(id) {
+            .Some(w) => w.size.cast_signed()
+            .None => fail .Code(PDH_INVALID_HANDLE)
+        }
+        .SqlWrite(id) => match st.sql_write_logs.get_view(id) {
+            .Some(s) => s.record_count.cast_signed()
+            .None => fail .Code(PDH_INVALID_HANDLE)
+        }
+        .Live => fail .Code(PDH_INVALID_DATASOURCE)
+    }
+}
+
+pub fn pdh_get_log_file_size(
+    st: PdhPerfExtState,
+    handle: u64,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(size_ptr, 8u64) { return PDH_INVALID_ARGUMENT }
+    match (try pdh_get_log_file_size_internal(st, handle)) {
+        .Ok(sz) => {
+            wr_i64(size_ptr, sz)
+            ERROR_SUCCESS_I32
+        }
+        .Err(PdhError.Code(e)) => e
+    }
+}
+
+pub fn pdh_get_log_file_type(
+    mut st: PdhPerfExtState,
+    name_ptr: u64,
+    kind_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    if !writable(kind_ptr, 4u64) || name_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
+    let src = try { pdh_source_from_named_ptr(mut st, name_ptr, wide)? } catch {
+        PdhError.Code(e) => return e
+    }
+    let rc = match src {
+        .Text(id) => match st.text_logs.get_view(id) {
+            .Some(l) => {
+                wr_u32(kind_ptr, l.kind)
+                ERROR_SUCCESS_I32
+            }
+            .None => PDH_INVALID_HANDLE
+        }
+        _ => PDH_INVALID_DATASOURCE
+    }
+    release_source(mut st, src)
+    rc
+}
+
+pub fn pdh_open_query_h(
+    mut st: PdhPerfExtState,
+    source_h: u64,
+    user: u64,
+    ph_query: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    let src = try { pdh_source_lookup(st, source_h)? } catch { PdhError.Code(e) => return e }
+    if !writable(ph_query, 8u64) { return PDH_INVALID_ARGUMENT }
+    match (try pdh_open_query_internal(mut st, src, user)) {
+        .Ok(q) => {
+            wr_u64(ph_query, q)
+            ERROR_SUCCESS_I32
+        }
+        .Err(PdhError.Code(e)) => {
+            wr_u64(ph_query, 0u64)
+            e
+        }
+    }
+}
+
+pub fn pdh_is_real_time_query(st: PdhPerfExtState, query: u64) -> u32 {
+    match st.queries.get_view(query) {
+        .Some(q) => if q.source.is_live() { 1u32 } else { 0u32 }
+        .None => 0u32
+    }
+}
+
+pub fn pdh_collect_log_query(mut st: PdhPerfExtState, id: u64) -> u64 fails { PdhError } {
+    let .Some(q_idx) = st.queries.index_of_opt(id) else { fail .Code(PDH_INVALID_HANDLE) }
+    let (log_id, cursor, until, cids) = {
+        let qv = st.queries.values_view()[q_idx]
+        let .Text(lid) = qv.source else { fail .Code(PDH_INVALID_DATASOURCE) }
+        (lid, qv.cursor, qv.until, qv.counters.clone())
+    }
+    if cursor >= until { fail .Code(PDH_NO_MORE_DATA) }
+    let .Some(log) = st.text_logs.get_view(log_id) else { fail .Code(PDH_INVALID_HANDLE) }
+    if cursor >= log.rows.len() { fail .Code(PDH_NO_MORE_DATA) }
+    let row = log.rows[cursor].clone()
+    st.queries.with_value_mut(q_idx, { q => q.cursor += 1u64 })
+    for i in 0u64..cids.len() {
+        let cid = cids[i]
+        if st.counters.index_of_opt(cid) is .Some(ci) {
+            st.counters.with_value_mut(ci, { c =>
+                let val: Option<f64> = match c.column {
+                    .Some(col) => if col < row.values.len() { row.values[col] } else { .None }
+                    .None => .None
+                }
+                c.last_value = val
+                c.raw = match val {
+                    .Some(v) => {
+                        if !c.kind.is_percentage()
+                            && !(c.kind is .SystemUptimeSec)
+                            && std.f64.is_finite(v)
+                            && std.f64.trunc(v) == v
+                            && v >= -9223372036854775808.0f64
+                            && v < 9223372036854775808.0f64
+                        {
+                            .Some(RawSample { stamp: row.stamp, first: std.f64.to_i64(v), second: 0i64 })
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            })
+        }
+    }
+    row.stamp
+}
