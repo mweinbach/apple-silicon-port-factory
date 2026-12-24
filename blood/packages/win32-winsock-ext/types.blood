@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mswsock,ws2_32,wsock32}.rs and
+// Wine 11.23/12.0-rc2 include/{mswsock,nspapi,winsock2,ws2def,ws2spi}.h,
+// dlls/ws2_32/socket.c, and dlls/wsock32/wscontrol.h.
+// Copyright (C) 1993-1997 John Brezak, Erik Bos, Alex Korobka,
+// 2000 James Hatheway, 2001 Stefan Leichter, 2003 Juan Lang,
+// 2004, 2008 Hans Leidekker, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared dispatch-band constants, Win64 ABI argument envelope, Winsock/NSP/
+/// WSC/NLA/TDI constants, well-known provider GUIDs, and public descriptor
+/// structs for `win32_winsock_ext` (Wave W4 slot `0x5F`).
+namespace win32_winsock_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names covered by slice `0x5F`.
+pub const MSWSOCK_DLL: str = "mswsock.dll"
+pub const WS2_32_DLL: str = "ws2_32.dll"
+pub const WSOCK32_DLL: str = "wsock32.dll"
+
+/// Reserved Wave W4 slot `0x5F` synthetic dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5F00_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x5F` dispatch band.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_6000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Concrete `FnPtr` slot counts by DLL (`32 + 33 + 4 = 69`).
+pub const MSWSOCK_EXPORT_COUNT: u64 = 32u64
+pub const WS2_32_EXPORT_COUNT: u64 = 33u64
+pub const WSOCK32_CONCRETE_COUNT: u64 = 4u64
+pub const EXPORT_COUNT: u64 = MSWSOCK_EXPORT_COUNT + WS2_32_EXPORT_COUNT + WSOCK32_CONCRETE_COUNT
+/// Direct `wsock32.dll -> mswsock.dll` dual-key `.Forward` entries (`16`).
+pub const FORWARD_COUNT: u64 = 16u64
+/// Total fixed-ordinal `wsock32.dll` bindings (`4` concrete + `16` forwarded).
+pub const ORDINAL_EXPORT_COUNT: u64 = 20u64
+/// Total distinct `db/win32_apis.tsv` symbols covered (`69 + 16 = 85`).
+pub const TOTAL_TSV_EXPORTS: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the populated default dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+/// Bounded string scan limit matching `crates/win32-rt/src/strings.rs`.
+pub const DEFAULT_MAX_STR_LEN: u64 = 1048576u64
+/// Windows system directory path used by built-in `WSCGetProviderPath`.
+pub const DEFAULT_MSWSOCK_PATH: str = "C:\\Windows\\system32\\mswsock.dll"
+
+/// Initial non-zero cursor ID (top byte `0x00`, stepped by `4`).
+priv const FIRST_CURSOR_ID: u32 = 0x4E53_0001u32
+/// Cursor ID increment keeping handles dense and non-overlapping.
+priv const CURSOR_ID_STEP: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Socket, Winsock, Win32, and NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const SOCKET_ERROR: i32 = -1i32
+pub const INVALID_SOCKET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const TRUE_BOOL: i32 = 1i32
+pub const FALSE_BOOL: i32 = 0i32
+
+pub const AF_UNSPEC: u16 = 0u16
+pub const AF_INET: u16 = 2u16
+pub const AF_INET6: u16 = 23u16
+pub const SOCK_STREAM: i32 = 1i32
+pub const SOCK_DGRAM: i32 = 2i32
+pub const IPPROTO_IP: i32 = 0i32
+pub const IPPROTO_TCP: i32 = 6i32
+pub const IPPROTO_UDP: i32 = 17i32
+pub const MSG_PARTIAL: i32 = 0x8000i32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_BAD_ENVIRONMENT: u32 = 10u32
+pub const ERROR_INVALID_ACCESS: u32 = 12u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_LOCK_VIOLATION: u32 = 33u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_ALREADY_REGISTERED: u32 = 1242u32
+pub const ERROR_SERVICE_NOT_FOUND: u32 = 1243u32
+
+pub const WSA_INVALID_HANDLE: u32 = 6u32
+pub const WSA_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const WSA_OPERATION_ABORTED: u32 = 995u32
+pub const WSA_IO_PENDING: u32 = 997u32
+pub const WSAEACCES: u32 = 10013u32
+pub const WSAEFAULT: u32 = 10014u32
+pub const WSAEINVAL: u32 = 10022u32
+pub const WSAEWOULDBLOCK: u32 = 10035u32
+pub const WSAEALREADY: u32 = 10037u32
+pub const WSAENOTSOCK: u32 = 10038u32
+pub const WSAEMSGSIZE: u32 = 10040u32
+pub const WSAEOPNOTSUPP: u32 = 10045u32
+pub const WSAEAFNOSUPPORT: u32 = 10047u32
+pub const WSAENOBUFS: u32 = 10055u32
+pub const WSAETOOMANYREFS: u32 = 10059u32
+pub const WSAECONNREFUSED: u32 = 10061u32
+pub const WSASYSNOTREADY: u32 = 10091u32
+pub const WSANOTINITIALISED: u32 = 10093u32
+pub const WSAEINVALIDPROVIDER: u32 = 10105u32
+pub const WSAEPROVIDERFAILEDINIT: u32 = 10106u32
+pub const WSASERVICE_NOT_FOUND: u32 = 10108u32
+pub const WSATYPE_NOT_FOUND: u32 = 10109u32
+pub const WSA_E_NO_MORE: u32 = 10110u32
+pub const WSAHOST_NOT_FOUND: u32 = 11001u32
+pub const WSATRY_AGAIN: u32 = 11002u32
+pub const WSANO_RECOVERY: u32 = 11003u32
+pub const WSANO_DATA: u32 = 11004u32
+
+pub const STATUS_SUCCESS_U64: u64 = 0u64
+pub const STATUS_PENDING_U64: u64 = 0x0000_0103u64
+pub const STATUS_CANCELLED_U64: u64 = 0xC000_0120u64
+
+// Namespace IDs (`winsock2.h`).
+pub const NS_ALL: u32 = 0u32
+pub const NS_TCPIP_LOCAL: u32 = 10u32
+pub const NS_TCPIP_HOSTS: u32 = 11u32
+pub const NS_DNS: u32 = 12u32
+pub const NS_NLA: u32 = 15u32
+
+// Winsock 1.1 `PROTOCOL_INFO` service flags (`nspapi.h`).
+pub const XP_CONNECTIONLESS: u32 = 0x0000_0001u32
+pub const XP_GUARANTEED_DELIVERY: u32 = 0x0000_0002u32
+pub const XP_GUARANTEED_ORDER: u32 = 0x0000_0004u32
+pub const XP_MESSAGE_ORIENTED: u32 = 0x0000_0008u32
+pub const XP_GRACEFUL_CLOSE: u32 = 0x0000_0020u32
+pub const XP_EXPEDITED_DATA: u32 = 0x0000_0040u32
+pub const XP_SUPPORTS_BROADCAST: u32 = 0x0000_0200u32
+pub const XP_SUPPORTS_MULTICAST: u32 = 0x0000_0400u32
+
+// Winsock 1.1 `SetService` / `GetService` / `GetAddressByName` constants.
+pub const SERVICE_REGISTER: u32 = 1u32
+pub const SERVICE_DEREGISTER: u32 = 2u32
+pub const SERVICE_FLUSH: u32 = 3u32
+pub const SERVICE_ADD_TYPE: u32 = 4u32
+pub const SERVICE_DELETE_TYPE: u32 = 5u32
+pub const SERVICE_FLAG_DEFER: u32 = 1u32
+pub const SERVICE_FLAG_HARD: u32 = 2u32
+pub const PROP_COMMENT: u32 = 0x0001u32
+pub const PROP_LOCALE: u32 = 0x0002u32
+pub const PROP_DISPLAY_HINT: u32 = 0x0004u32
+pub const PROP_VERSION: u32 = 0x0008u32
+pub const PROP_START_TIME: u32 = 0x0010u32
+pub const PROP_MACHINE: u32 = 0x0020u32
+pub const PROP_ADDRESSES: u32 = 0x0100u32
+pub const PROP_SD: u32 = 0x0200u32
+pub const PROP_ALL: u32 = 0x8000_0000u32
+pub const RES_SOFT_SEARCH: u32 = 1u32
+pub const RES_FIND_MULTIPLE: u32 = 2u32
+pub const RES_SERVICE: u32 = 4u32
+
+// Winsock 2 lookup & notification constants.
+pub const SERVICE_MULTIPLE: u32 = 1u32
+pub const LUP_CONTAINERS: u32 = 0x0002u32
+pub const LUP_NOCONTAINERS: u32 = 0x0004u32
+pub const LUP_RETURN_NAME: u32 = 0x0010u32
+pub const LUP_RETURN_TYPE: u32 = 0x0020u32
+pub const LUP_RETURN_VERSION: u32 = 0x0040u32
+pub const LUP_RETURN_COMMENT: u32 = 0x0080u32
+pub const LUP_RETURN_ADDR: u32 = 0x0100u32
+pub const LUP_RETURN_BLOB: u32 = 0x0200u32
+pub const LUP_RETURN_ALL: u32 = 0x0FF0u32
+pub const LUP_FLUSHPREVIOUS: u32 = 0x2000u32
+pub const RESULT_IS_ADDED: u32 = 0x0010u32
+pub const RESULT_IS_CHANGED: u32 = 0x0020u32
+pub const RESULT_IS_DELETED: u32 = 0x0040u32
+
+pub const SIO_NSP_NOTIFY_CHANGE: u32 = 0x8800_0019u32
+pub const NSP_NOTIFY_IMMEDIATELY: u32 = 0u32
+pub const NSP_NOTIFY_HWND: u32 = 1u32
+pub const NSP_NOTIFY_EVENT: u32 = 2u32
+pub const NSP_NOTIFY_PORT: u32 = 3u32
+pub const NSP_NOTIFY_APC: u32 = 4u32
+
+// Win64 ABI structure sizes.
+pub const OVERLAPPED_SIZE: u64 = 32u64
+pub const OVERLAPPED_OFF_INTERNAL: u64 = 0u64
+pub const OVERLAPPED_OFF_INTERNAL_HIGH: u64 = 8u64
+pub const OVERLAPPED_OFF_EVENT: u64 = 24u64
+pub const GUID_SIZE: u64 = 16u64
+pub const BLOB_SIZE: u64 = 16u64
+pub const SOCKET_ADDRESS_SIZE: u64 = 16u64
+pub const CSADDR_INFO_SIZE: u64 = 40u64
+pub const PROTOCOL_INFO_SIZE: u64 = 40u64
+pub const WSA_PROTOCOL_INFOW_SIZE: u64 = 628u64
+pub const SERVICE_INFO_SIZE: u64 = 80u64
+pub const NS_SERVICE_INFO_SIZE: u64 = 88u64
+pub const SERVICE_ADDRESS_SIZE: u64 = 32u64
+pub const TYPE_INFO_HEADER_SIZE: u64 = 16u64
+pub const TYPE_VALUE_SIZE: u64 = 32u64
+pub const CLASS_INFO_SIZE: u64 = 32u64
+pub const NS_CLASS_VALUE_SIZE: u64 = 32u64
+pub const WSAQUERYSET_SIZE: u64 = 120u64
+pub const WSACOMPLETION_SIZE: u64 = 32u64
+pub const WIN_NETENT_SIZE: u64 = 24u64
+pub const TDI_OBJECT_ID_SIZE: u64 = 20u64
+
+// IP Helper MIB structure sizes (matching `crates/win32-rt/src/misc/iphlpapi.rs`).
+pub const MIB_IFROW_SIZE: u64 = 860u64
+pub const MIB_IPADDRROW_SIZE: u64 = 24u64
+pub const MIB_IPFORWARDROW_SIZE: u64 = 56u64
+pub const MIB_IPNETROW_SIZE: u64 = 24u64
+pub const MIB_TCPROW_SIZE: u64 = 20u64
+pub const MIB_IPSTATS_SIZE: u64 = 92u64
+pub const MIB_TCPSTATS_SIZE: u64 = 60u64
+pub const MIB_UDPSTATS_SIZE: u64 = 20u64
+
+// Well-known Winsock provider and service class GUIDs.
+pub fn guid_svcid_hostaddrbyname() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0002_A803u32
+        data2: 0x0000u16
+        data3: 0x0000u16
+        data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+    }
+}
+
+pub fn guid_tcpip_provider() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x2205_9D40u32
+        data2: 0x7E9Eu16
+        data3: 0x11CFu16
+        data4: [0xAEu8, 0x5Au8, 0x00u8, 0xAAu8, 0x00u8, 0xA7u8, 0x11u8, 0x2Bu8]
+    }
+}
+
+pub fn guid_nla_provider() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x6642_243Au32
+        data2: 0x3BA8u16
+        data3: 0x4AA6u16
+        data4: [0xBAu8, 0xA5u8, 0x2Eu8, 0x0Bu8, 0xD7u8, 0x1Fu8, 0xDDu8, 0x83u8]
+    }
+}
+
+pub fn guid_nla_class() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0037_E515u32
+        data2: 0xB5C9u16
+        data3: 0x4A43u16
+        data4: [0xBAu8, 0xDAu8, 0x8Bu8, 0x48u8, 0xA8u8, 0x7Au8, 0xD2u8, 0x39u8]
+    }
+}
+
+pub fn guid_tcp_v4_provider() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xE70F_1AA0u32
+        data2: 0xAB8Bu16
+        data3: 0x11CFu16
+        data4: [0x8Cu8, 0xA3u8, 0x00u8, 0x80u8, 0x5Fu8, 0x48u8, 0xA1u8, 0x92u8]
+    }
+}
+
+pub fn guid_tcp_v6_provider() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xF9EA_B0C0u32
+        data2: 0x26D4u16
+        data3: 0x11D0u16
+        data4: [0xBBu8, 0xBFu8, 0x00u8, 0xAAu8, 0x00u8, 0x6Cu8, 0x34u8, 0xE4u8]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in ordered transport protocols (catalog ID 1003 reserved for RAW/IP)
+// ---------------------------------------------------------------------------
+
+/// Metadata for one built-in TCP/UDP transport provider.
+@derive(Copy, Eq, Show)
+pub struct SocketProtocol {
+    pub family: i32
+    pub sock_type: i32
+    pub protocol: i32
+    pub catalog: u32
+}
+
+/// Number of built-in TCP/UDP transport providers.
+pub const SOCKET_PROTOCOL_COUNT: u64 = 4u64
+
+pub fn builtin_protocol(index: u64) -> SocketProtocol {
+    match index {
+        0u64 => SocketProtocol { family: 2i32, sock_type: SOCK_STREAM, protocol: IPPROTO_TCP, catalog: 1001u32 }
+        1u64 => SocketProtocol { family: 2i32, sock_type: SOCK_DGRAM, protocol: IPPROTO_UDP, catalog: 1002u32 }
+        2u64 => SocketProtocol { family: 23i32, sock_type: SOCK_STREAM, protocol: IPPROTO_TCP, catalog: 1004u32 }
+        _ => SocketProtocol { family: 23i32, sock_type: SOCK_DGRAM, protocol: IPPROTO_UDP, catalog: 1005u32 }
+    }
+}
+
+pub fn builtin_protocol_name(index: u64) -> str {
+    match index {
+        0u64 => "TCP/IP"
+        1u64 => "UDP/IP"
+        2u64 => "TCP/IPv6"
+        _ => "UDP/IPv6"
+    }
+}
+
+pub fn builtin_protocol_provider_guid(family: i32) -> port_bytes.Guid {
+    if family == 2i32 { guid_tcp_v4_provider() } else { guid_tcp_v6_provider() }
+}
+
+// ---------------------------------------------------------------------------
+// ABI frames, registration descriptors, and errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for a registered `.Forward` export (registered under both name and ordinal).
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: u16
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Descriptor for one fixed-ordinal `wsock32.dll` export (concrete or forwarded).
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    pub name: str
+    pub is_forward: bool
+    pub slot_id: Option<u32>
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Descriptor for an exported global variable (`data_exports` returns empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`40` bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state (`[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from raw callee entry where `[rsp]` is the return address.
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read the 0-based Win64 argument, returning `.None` if `index >= 4` is unreadable.
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, disp) else { return .None }
+            guest_rd_u64(va)
+        }
+    }
+}
+
+/// Read the 0-based Win64 argument (`0` if unreadable).
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    a.try_arg(index) ?? 0u64
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as `u32`.
+pub fn Win64Args.arg_u32(
+    a: Win64Args,
+    index: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as `i32`.
+pub fn Win64Args.arg_i32(
+    a: Win64Args,
+    index: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Host bridge data types (IPv4/IPv6, NLA, TDI/MIB)
+// ---------------------------------------------------------------------------
+
+/// IPv4 or IPv6 address in network byte order.
+@derive(Copy, Eq, Hash, Show)
+pub enum IpAddress {
+    V4 { pub octets: [u8; 4] }
+    V6 { pub octets: [u8; 16] }
+}
+
+/// Outcome of querying `SO_TYPE` on a socket handle via `WinsockExtHost`.
+@derive(Copy, Eq, Show)
+pub enum SocketTypeResult {
+    Ok { pub kind: i32 }
+    Err { pub code: u32 }
+}
+
+/// Outcome of a synchronous single-buffer `WSARecv` for `WSARecvEx`.
+@derive(Copy, Eq, Show)
+pub enum WsaRecvOutcome {
+    Ok { pub bytes: u32 }
+    Truncated { pub bytes: u32 }
+    Err { pub code: u32 }
+}
+
+/// One CIDR prefix attached to a `NetworkLocationAdapter`.
+@derive(Copy, Eq, Hash, Show)
+pub struct IpNetwork {
+    pub address: IpAddress
+    pub prefix: u8
+}
+
+/// Read-only adapter summary supplied to NLA `WSALookupService` queries.
+@derive(Eq, Show)
+pub struct NetworkLocationAdapter {
+    pub name: str
+    pub if_type: u32
+    pub speed: u32
+    pub networks: Vec<IpNetwork>
+}
+
+/// Minimal host interface summary used by `wsock32!WsControl` TDI queries.
+@derive(Copy, Eq, Show)
+pub struct HostInterfaceInfo {
+    pub index: u32
+    pub luid: u64
+    pub is_at_eligible: bool
+}
+
+/// One proxy-ARP `(network_addr_be, mask_be)` row (host-endian `u32` bytes).
+@derive(Copy, Eq, Show)
+pub struct ProxyArpEntry {
+    pub address: [u8; 4]
+    pub mask: [u8; 4]
+}
+
+/// One decoded `MIB_IPNET_ROW2` entry for IPv4 ARP table queries.
+@derive(Copy, Eq, Show)
+pub struct IpNetRow2 {
+    pub luid: u64
+    pub addr: [u8; 4]
+    pub physical: [u8; 8]
+    pub physical_len: u32
+    pub kind: u32
+}
+
+/// Selector for raw MIB tables consumed by `wsock32!WsControl`.
+/// Returned payloads begin with the 4-byte LE `dwNumEntries` header.
+@derive(Copy, Eq, Show)
+pub enum MibTableKind {
+    IpAddr
+    Tcp
+    IpForward
+}
+
+/// Selector for fixed-size MIB statistics consumed by `wsock32!WsControl`.
+@derive(Copy, Eq, Show)
+pub enum MibStatsKind {
+    Ip
+    Tcp
+    Udp
+}
+
+/// Result of a raw MIB table/entry/statistics query.
+@derive(Eq, Show)
+pub enum MibBytesResult {
+    Ok { pub data: Vec<u8> }
+    Err { pub code: u32 }
+}
+
+/// Result of querying IPv4 `MIB_IPNET_ROW2` entries.
+@derive(Eq, Show)
+pub enum MibNetRowsResult {
+    Ok { pub rows: Vec<IpNetRow2> }
+    Err { pub code: u32 }
+}

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mswsock,ws2_32,wsock32}.rs and
+// db/win32_apis.tsv (Wine 12.0-rc2 dlls/{mswsock,ws2_32,wsock32}/).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Uniform Win64 ABI dispatch entry points for all `69` concrete `FnPtr`
+/// exports of `win32_winsock_ext` (slot `0x5F`, `0xFFFF_4000_5F00_0000`).
+/// Zero exports consume or return XMM registers.
+namespace win32_winsock_ext
+
+/// Dispatch dense slot `id` (`0..69`) with active `WinsockExtHost`.
+/// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: WinsockExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    let rax: u64 = match id {
+        // 0..32: mswsock.dll
+        0u32 => bool_to_rax(mswsock_accept_ex(
+            a.rcx, a.rdx, a.r8, low_u32(a.r9),
+            a.arg_u32(4u64), a.arg_u32(5u64), a.arg(6u64), a.arg(7u64),
+        ))
+        1u32 => i32_to_rax(mswsock_enum_protocols_a(state, a.rcx, a.rdx, a.r8))
+        2u32 => i32_to_rax(mswsock_enum_protocols_w(state, a.rcx, a.rdx, a.r8))
+        3u32 => {
+            mswsock_get_accept_ex_sockaddrs(
+                a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9),
+                a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            )
+            0u64
+        }
+        4u32 => i32_to_rax(mswsock_get_address_by_name_a(state, a))
+        5u32 => i32_to_rax(mswsock_get_address_by_name_w(state, a))
+        6u32 => i32_to_rax(finish_i32(get_name_impl(state, a.rcx, a.rdx, low_u32(a.r8), false)))
+        7u32 => i32_to_rax(finish_i32(get_name_impl(state, a.rcx, a.rdx, low_u32(a.r8), true)))
+        8u32 => i32_to_rax(finish_i32(get_service_impl(
+            state, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), false,
+        )))
+        9u32 => i32_to_rax(finish_i32(get_service_impl(
+            state, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), true,
+        )))
+        10u32 => i32_to_rax(finish_i32(get_type_impl(state, a.rcx, a.rdx, false)))
+        11u32 => i32_to_rax(finish_i32(get_type_impl(state, a.rcx, a.rdx, true)))
+        12u32 => mswsock_migrate_winsock_configuration().to_u64()
+        13u32 => i32_to_rax(mswsock_np_load_namespaces())
+        14u32 => i32_to_rax(mswsock_nsp_startup())
+        15u32 => 0u64 // ServiceMain
+        16u32 => i32_to_rax(finish_i32(set_service_impl(
+            mut state, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8),
+            a.r9, a.arg(4u64), a.arg(5u64), false,
+        )))
+        17u32 => i32_to_rax(finish_i32(set_service_impl(
+            mut state, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8),
+            a.r9, a.arg(4u64), a.arg(5u64), true,
+        )))
+        18u32 => mswsock_start_wsdp_service().to_u64()
+        19u32 => mswsock_stop_wsdp_service().to_u64()
+        20u32 => 0u64 // SvchostPushServiceGlobals
+        21u32 => bool_to_rax(mswsock_transmit_file(
+            a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg(5u64), a.arg_u32(6u64),
+        ))
+        22u32 => i32_to_rax(mswsock_wsa_recv_ex(a.rcx, a.rdx, low_u32(a.r8).cast_signed(), a.r9))
+        23u32 => i32_to_rax(mswsock_wsp_startup())
+        24u32 => i32_to_rax(mswsock_dn_expand(a.rcx, a.rdx, a.r8, a.r9, a.arg_i32(4u64)))
+        25u32 => mswsock_getnetbyname(mut state, a.rcx)
+        26u32 => mswsock_inet_network(a.rcx).to_u64()
+        27u32 => mswsock_rcmd(a.rcx, a.r8, a.r9, a.arg(4u64))
+        28u32 => mswsock_rexec(a.rcx, a.r8, a.r9, a.arg(4u64))
+        29u32 => mswsock_rresvport(a.rcx)
+        30u32 => {
+            mswsock_s_perror(a.rcx)
+            0u64
+        }
+        31u32 => i32_to_rax(mswsock_sethostname(a.rcx, low_u32(a.rdx).cast_signed()))
+        // 32..65: ws2_32.dll
+        32u32 => i32_to_rax(wpu_complete_overlapped_request(a.arg(4u64)))
+        33u32 => i32_to_rax(finish_ns_unit(wsa_get_service_class_info_impl(state, a.rcx, a.rdx, a.r8, a.r9, false)))
+        34u32 => i32_to_rax(finish_ns_unit(wsa_get_service_class_info_impl(state, a.rcx, a.rdx, a.r8, a.r9, true)))
+        35u32 => i32_to_rax(finish_ns_unit(wsa_get_service_class_name_impl(state, a.rcx, a.rdx, a.r8, false)))
+        36u32 => i32_to_rax(finish_ns_unit(wsa_get_service_class_name_impl(state, a.rcx, a.rdx, a.r8, true)))
+        37u32 => i32_to_rax(finish_ns_unit(wsa_install_service_class_impl(mut state, a.rcx, false)))
+        38u32 => i32_to_rax(finish_ns_unit(wsa_install_service_class_impl(mut state, a.rcx, true)))
+        39u32 => i32_to_rax(finish_ns_unit(wsa_lookup_begin_impl(mut state, a.rcx, low_u32(a.rdx), a.r8, false)))
+        40u32 => i32_to_rax(finish_ns_unit(wsa_lookup_begin_impl(mut state, a.rcx, low_u32(a.rdx), a.r8, true)))
+        41u32 => i32_to_rax(finish_ns_unit(wsa_lookup_end_impl(mut state, a.rcx)))
+        42u32 => i32_to_rax(finish_ns_unit(wsa_lookup_next_impl(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, false)))
+        43u32 => i32_to_rax(finish_ns_unit(wsa_lookup_next_impl(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, true)))
+        44u32 => i32_to_rax(finish_ns_unit(wsa_nsp_ioctl_impl(mut state, a.rcx, low_u32(a.rdx), a.arg(6u64), a.arg(7u64))))
+        45u32 => i32_to_rax(ws2_wsa_recv_msg(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        46u32 => i32_to_rax(finish_ns_unit(wsa_remove_service_class_impl(mut state, a.rcx)))
+        47u32 => i32_to_rax(finish_ns_unit(wsa_set_service_impl(mut state, a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), false)))
+        48u32 => i32_to_rax(finish_ns_unit(wsa_set_service_impl(mut state, a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), true)))
+        49u32 => i32_to_rax(wsap_set_post_routine(mut state, a.rcx))
+        50u32 => i32_to_rax(wsc_deinstall_provider(mut state, a.rcx, a.rdx))
+        51u32 => i32_to_rax(wsc_enable_ns_provider(mut state, a.rcx, low_u32(a.rdx).cast_signed()))
+        52u32 => i32_to_rax(wsc_enum_protocols(state, a.rcx, a.rdx, a.r8, a.r9))
+        53u32 => i32_to_rax(wsc_enum_protocols(state, a.rcx, a.rdx, a.r8, a.r9))
+        54u32 => i32_to_rax(wsc_get_application_category(
+            state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64),
+        ))
+        55u32 => i32_to_rax(wsc_get_provider_info(
+            state, a.rcx, low_u32(a.rdx).cast_signed(), a.r8, a.r9, a.arg_u32(4u64), a.arg(5u64),
+        ))
+        56u32 => i32_to_rax(wsc_get_provider_path(state, a.rcx, a.rdx, a.r8, a.r9))
+        57u32 => i32_to_rax(wsc_install_namespace(
+            mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64),
+        ))
+        58u32 => i32_to_rax(wsc_configure_provider(
+            mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), .Install,
+        ))
+        59u32 => i32_to_rax(wsc_configure_provider(
+            mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), .InstallBoth,
+        ))
+        60u32 => i32_to_rax(wsc_set_application_category(
+            mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9),
+            a.arg_u32(4u64), a.arg(5u64), a.arg(6u64),
+        ))
+        61u32 => i32_to_rax(wsc_uninstall_namespace(mut state, a.rcx))
+        62u32 => i32_to_rax(wsc_configure_provider(
+            mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), .Update,
+        ))
+        63u32 => i32_to_rax(wsc_write_namespace_order(mut state, a.rcx, low_u32(a.rdx)))
+        64u32 => i32_to_rax(wsc_write_provider_order(mut state, a.rcx, low_u32(a.rdx)))
+        // 65..69: wsock32.dll
+        65u32 => wsock32_ws_control(
+            low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        ).to_u64()
+        66u32 => i32_to_rax(wsock32_getsockopt(
+            a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8).cast_signed(), a.r9, a.arg(4u64),
+        ))
+        67u32 => wsock32_inet_network(a.rcx).to_u64()
+        68u32 => i32_to_rax(wsock32_setsockopt(
+            a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8).cast_signed(), a.r9, a.arg_i32(4u64),
+        ))
+        _ => return .None
+    }
+    .Some(rax)
+}
+
+/// Dispatch dense slot `id` (`0..69`) under fail-closed `WinsockExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: WinsockExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinsockExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `WinsockExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: WinsockExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `WinsockExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: WinsockExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinsockExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `WinsockExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: WinsockExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `WinsockExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: WinsockExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinsockExtHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Convenience alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: WinsockExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+/// Convenience alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: WinsockExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+/// Dispatch a default-band VA directly from `win32_abi_core.Context` with active
+/// `WinsockExtHost`, writing the return value into `ctx.gpr[RAX]`.
+pub fn dispatch_context_with_host(
+    mut state: WinsockExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let .Some(rax) = dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch a default-band VA directly from `win32_abi_core.Context` under
+/// fail-closed `WinsockExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut state: WinsockExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { WinsockExtHost.Unavailable } {
+        dispatch_context_with_host(mut state, va, mut ctx)
+    }
+}

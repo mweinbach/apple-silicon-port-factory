@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ws2_32/{namespace,spi,catalog,post}.rs
+// and crates/win32-rt/src/misc/ws2_32.rs (Wine 12.0-rc2 dlls/ws2_32/).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for the `33` `ws2_32.dll` exports in `win32_winsock_ext`:
+/// service classes, `WSASetService`, `WSALookupService` (including NLA),
+/// `WSANSPIoctl`, `WSC*` catalog/SPI/namespace/category APIs,
+/// `WPUCompleteOverlappedRequest`, `WSApSetPostRoutine`, and `WSARecvMsg`.
+namespace win32_winsock_ext
+
+test "ws2 service class install query name info and remove" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            t_wr64(cfg + CFG_WSA_INIT, 1u64)
+            let cls_id = port_bytes.Guid { data1: 0xAABB_CCDDu32, data2: 9u16, data3: 8u16, data4: [7u8; 8] }
+            let id_va = arena + 0x1000u64; t_wr_guid(id_va, cls_id)
+            let prov_va = arena + 0x1020u64; t_wr_guid(prov_va, guid_tcpip_provider())
+            let cname_va = arena + 0x1040u64; t_wr_cstr(cname_va, "Matchmaker")
+            let vname_va = arena + 0x1080u64; t_wr_cstr(vname_va, "TcpPort")
+            let vdata_va = arena + 0x10C0u64; t_wr32(vdata_va, 7777u32)
+            let val_va = arena + 0x1100u64
+            t_zero(val_va, 32u64)
+            t_wr64(val_va, vname_va); t_wr32(val_va + 8u64, NS_DNS)
+            t_wr32(val_va + 12u64, 4u32); t_wr32(val_va + 16u64, 4u32); t_wr64(val_va + 24u64, vdata_va)
+            let ci_va = arena + 0x1140u64
+            t_wr64(ci_va, id_va); t_wr64(ci_va + 8u64, cname_va); t_wr32(ci_va + 16u64, 1u32); t_wr64(ci_va + 24u64, val_va)
+            assert t_call(mut st, WS2_32_DLL, "WSAInstallServiceClassA", Win64Args { rcx: ci_va }) == 0u64
+            // Duplicate rejected with WSAEALREADY.
+            assert t_call(mut st, WS2_32_DLL, "WSAInstallServiceClassA", Win64Args { rcx: ci_va }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEALREADY
+
+            // WSAGetServiceClassNameByClassIdW short buffer then exact fit.
+            let out_va = arena + 0x2000u64
+            let len_va = arena + 0x2400u64
+            t_wr32(len_va, 4u32)
+            assert t_call(mut st, WS2_32_DLL, "WSAGetServiceClassNameByClassIdW", Win64Args { rcx: id_va, rdx: out_va, r8: len_va }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEFAULT
+            assert t_rd32(len_va) == 11u32
+            assert t_call(mut st, WS2_32_DLL, "WSAGetServiceClassNameByClassIdW", Win64Args { rcx: id_va, rdx: out_va, r8: len_va }) == 0u64
+            assert t_rd32(len_va) == 10u32
+            assert t_rd_wstr(out_va) == "Matchmaker"
+
+            // WSAGetServiceClassInfoW round-trip.
+            t_wr32(len_va, 1024u32)
+            assert t_call(mut st, WS2_32_DLL, "WSAGetServiceClassInfoW",
+                Win64Args { rcx: prov_va, rdx: id_va, r8: len_va, r9: out_va }) == 0u64
+            assert t_rd_wstr(t_rd64(out_va + 8u64)) == "Matchmaker"
+            assert t_rd32(out_va + 16u64) == 1u32
+
+            assert t_call(mut st, WS2_32_DLL, "WSARemoveServiceClass", Win64Args { rcx: id_va }) == 0u64
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "ws2 WSASetService WSALookupService NLA and WSANSPIoctl notifications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            t_wr64(cfg + CFG_WSA_INIT, 1u64)
+            t_wr64(cfg + CFG_NLA_MODE, 2u64)
+            t_wr64(cfg + CFG_NLA_WATCH_OK, 1u64)
+            t_wr64(cfg + CFG_EVENT_VALID, 1u64)
+            t_wr64(cfg + CFG_IOCP_VALID, 1u64)
+            t_wr64(cfg + CFG_APC_VALID, 1u64)
+
+            // Register a local service with one IPv4 address.
+            let id_va = arena + 0x1400u64
+            t_wr_guid(id_va, svcid_tcp(8080u16))
+            let name_va = arena + 0x1420u64; t_wr_cstr(name_va, "arena-host")
+            let sa_va = arena + 0x1440u64
+            t_zero(sa_va, 16u64)
+            t_wr16(sa_va, AF_INET); t_wr16(sa_va + 2u64, 0x901Fu16)
+            t_wr32(sa_va + 4u64, 0x0100_007Fu32)
+            let csa_va = arena + 0x1460u64
+            t_zero(csa_va, 40u64)
+            t_wr64(csa_va + 16u64, sa_va); t_wr32(csa_va + 24u64, 16u32)
+            t_wr32(csa_va + 32u64, 1u32); t_wr32(csa_va + 36u64, 6u32)
+            let q_va = arena + 0x1500u64
+            t_zero(q_va, 120u64)
+            t_wr32(q_va, 120u32)
+            t_wr64(q_va + 8u64, name_va)
+            t_wr64(q_va + 16u64, id_va)
+            t_wr32(q_va + 40u64, NS_TCPIP_LOCAL)
+            t_wr32(q_va + 88u64, 1u32)
+            t_wr64(q_va + 96u64, csa_va)
+            assert t_call(mut st, WS2_32_DLL, "WSASetServiceA",
+                Win64Args { rcx: q_va, rdx: 0u64, r8: 0u64 }) == 0u64
+
+            // Begin local lookup, read 1 item, then WSA_E_NO_MORE.
+            let h_va = arena + 0x1600u64
+            let q_find = arena + 0x1620u64
+            t_zero(q_find, 120u64); t_wr32(q_find, 120u32); t_wr32(q_find + 40u64, NS_TCPIP_LOCAL)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceBeginA",
+                Win64Args { rcx: q_find, rdx: (LUP_RETURN_NAME | LUP_RETURN_ADDR).to_u64(), r8: h_va }) == 0u64
+            let handle = t_rd64(h_va)
+            assert handle != 0u64
+            let out_va = arena + 0x2000u64
+            let len_va = arena + 0x2800u64
+            t_wr32(len_va, 1024u32)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceNextA",
+                Win64Args { rcx: handle, rdx: 0u64, r8: len_va, r9: out_va }) == 0u64
+            assert t_rd_cstr(t_rd64(out_va + 8u64)) == "arena-host"
+            assert t_rd32(out_va + 88u64) == 1u32
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceNextA",
+                Win64Args { rcx: handle, rdx: 0u64, r8: len_va, r9: out_va }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSA_E_NO_MORE
+
+            // Arm EVENT + IOCP notifications on local cursor, then mutate catalog.
+            let ov1 = arena + 0x2900u64; t_zero(ov1, 32u64); t_wr64(ov1 + 24u64, 0x200u64)
+            let comp1 = arena + 0x2940u64; t_zero(comp1, 32u64)
+            t_wr32(comp1, NSP_NOTIFY_EVENT); t_wr64(comp1 + 8u64, ov1)
+            let ret_va = arena + 0x2980u64
+            assert t_call(mut st, WS2_32_DLL, "WSANSPIoctl",
+                t_stack_args(rsp, handle, SIO_NSP_NOTIFY_CHANGE.to_u64(), 0u64, 0u64, [0u64, 0u64, ret_va, comp1])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSA_IO_PENDING
+            assert t_rd64(cfg + CFG_EVENT_RESETS) == 1u64
+            assert t_rd64(ov1) == STATUS_PENDING_U64
+
+            let ov2 = arena + 0x2A00u64; t_zero(ov2, 32u64)
+            let comp2 = arena + 0x2A40u64; t_zero(comp2, 32u64)
+            t_wr32(comp2, NSP_NOTIFY_PORT); t_wr64(comp2 + 8u64, ov2)
+            t_wr64(comp2 + 16u64, 0x300u64); t_wr64(comp2 + 24u64, 0x5555u64)
+            assert t_call(mut st, WS2_32_DLL, "WSANSPIoctl",
+                t_stack_args(rsp, handle, SIO_NSP_NOTIFY_CHANGE.to_u64(), 0u64, 0u64, [0u64, 0u64, ret_va, comp2])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSA_IO_PENDING
+
+            // Deregister triggers both completions with STATUS_SUCCESS.
+            assert t_call(mut st, WS2_32_DLL, "WSASetServiceA",
+                Win64Args { rcx: q_va, rdx: 2u64, r8: 0u64 }) == 0u64
+            assert t_rd64(cfg + CFG_EVENT_SETS) == 1u64
+            assert t_rd64(cfg + CFG_IOCP_POSTS) == 1u64
+            assert t_rd64(cfg + CFG_IOCP_LAST_KEY) == 0x5555u64
+            assert t_rd64(cfg + CFG_IOCP_LAST_ST) == STATUS_SUCCESS_U64
+            assert t_rd64(ov1) == STATUS_SUCCESS_U64
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceEnd", Win64Args { rcx: handle }) == 0u64
+
+            // NLA exclusive lookup + reusable delta cursor + APC abort on End.
+            let q_nla = arena + 0x2B00u64
+            t_zero(q_nla, 120u64); t_wr32(q_nla, 120u32); t_wr32(q_nla + 40u64, NS_NLA)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceBeginA",
+                Win64Args { rcx: q_nla, rdx: (LUP_RETURN_NAME | LUP_RETURN_BLOB).to_u64(), r8: h_va }) == 0u64
+            let nh = t_rd64(h_va)
+            t_wr32(len_va, 1024u32)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceNextA",
+                Win64Args { rcx: nh, rdx: 0u64, r8: len_va, r9: out_va }) == 0u64
+            assert t_rd_cstr(t_rd64(out_va + 8u64)) == "192.168.1.0/24"
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceNextA",
+                Win64Args { rcx: nh, rdx: 0u64, r8: len_va, r9: out_va }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            // Immediate poll subscribes (returns WSAEWOULDBLOCK while unchanged).
+            assert t_call(mut st, WS2_32_DLL, "WSANSPIoctl",
+                t_stack_args(rsp, nh, SIO_NSP_NOTIFY_CHANGE.to_u64(), 0u64, 0u64, [0u64, 0u64, 0u64, 0u64])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEWOULDBLOCK
+            // Switch to net1+net2 -> delta returns 10.0.0.0/16 with RESULT_IS_ADDED.
+            t_wr64(cfg + CFG_NLA_MODE, 3u64)
+            t_wr32(len_va, 1024u32)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceNextA",
+                Win64Args { rcx: nh, rdx: 0u64, r8: len_va, r9: out_va }) == 0u64
+            assert t_rd_cstr(t_rd64(out_va + 8u64)) == "10.0.0.0/16"
+            assert t_rd32(out_va + 104u64) == RESULT_IS_ADDED
+            // Arm APC then call End -> aborted with WSA_OPERATION_ABORTED.
+            let ov3 = arena + 0x2C00u64; t_zero(ov3, 32u64)
+            let comp3 = arena + 0x2C40u64; t_zero(comp3, 32u64)
+            t_wr32(comp3, NSP_NOTIFY_APC); t_wr64(comp3 + 8u64, ov3); t_wr64(comp3 + 16u64, 0x9000u64)
+            assert t_call(mut st, WS2_32_DLL, "WSANSPIoctl",
+                t_stack_args(rsp, nh, SIO_NSP_NOTIFY_CHANGE.to_u64(), 0u64, 0u64, [0u64, 0u64, 0u64, comp3])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_rd64(cfg + CFG_NLA_WATCH) == 1u64
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceEnd", Win64Args { rcx: nh }) == 0u64
+            assert t_rd64(cfg + CFG_APC_COUNT) == 1u64
+            assert t_rd64(cfg + CFG_APC_LAST_ERR) == WSA_OPERATION_ABORTED.to_u64()
+            assert t_rd64(ov3) == STATUS_CANCELLED_U64
+            assert t_rd64(cfg + CFG_NLA_WATCH) == 0u64
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "ws2 WSC SPI catalog order provider info path categories post and WSARecvMsg" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            t_wr64(cfg + CFG_WSA_INIT, 1u64)
+            let err_va = arena + 0x1200u64
+            // WPUCompleteOverlappedRequest -> WSAEINVAL via lpErrno.
+            assert t_call(mut st, WS2_32_DLL, "WPUCompleteOverlappedRequest",
+                t_stack_args(rsp, 1u64, 0u64, 0u64, 0u64, [err_va])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_rd32(err_va) == WSAEINVAL
+
+            // WSCGetProviderPath built-in IPv4 provider.
+            let g_va = arena + 0x1220u64; t_wr_guid(g_va, guid_tcp_v4_provider())
+            let path_out = arena + 0x1300u64
+            let plen = arena + 0x1240u64; t_wr32(plen, 260u32)
+            assert t_call(mut st, WS2_32_DLL, "WSCGetProviderPath",
+                Win64Args { rcx: g_va, rdx: path_out, r8: plen, r9: err_va }) == 0u64
+            assert t_rd_wstr(path_out) == DEFAULT_MSWSOCK_PATH
+
+            // WSCGetProviderInfo: GUID_NULL -> WSANO_RECOVERY, kind=1 -> ERROR_CALL_NOT_IMPLEMENTED, kind=0 -> 0.
+            let nil_va = arena + 0x1260u64; t_wr_guid(nil_va, port_bytes.Guid.nil())
+            let info_out = arena + 0x1280u64
+            let sz_va = arena + 0x1288u64; t_wr64(sz_va, 4u64)
+            assert t_call(mut st, WS2_32_DLL, "WSCGetProviderInfo",
+                t_stack_args(rsp, nil_va, 0u64, info_out, sz_va, [0u64, err_va])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_rd32(err_va) == WSANO_RECOVERY
+            assert t_call(mut st, WS2_32_DLL, "WSCGetProviderInfo",
+                t_stack_args(rsp, g_va, 1u64, info_out, sz_va, [0u64, err_va])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_rd32(err_va) == ERROR_CALL_NOT_IMPLEMENTED
+            t_wr32(info_out, 0x99u32)
+            assert t_call(mut st, WS2_32_DLL, "WSCGetProviderInfo",
+                t_stack_args(rsp, g_va, 0u64, info_out, sz_va, [0u64, err_va])) == 0u64
+            assert t_rd32(info_out) == 0u32 && t_rd64(sz_va) == 4u64
+
+            // WSCWriteProviderOrder requires admin (can_write_catalog).
+            let ord_va = arena + 0x1500u64
+            t_wr32(ord_va, 1005u32); t_wr32(ord_va + 4u64, 1004u32)
+            t_wr32(ord_va + 8u64, 1002u32); t_wr32(ord_va + 12u64, 1001u32)
+            assert t_call(mut st, WS2_32_DLL, "WSCWriteProviderOrder", Win64Args { rcx: ord_va, rdx: 4u64 }) == WSANO_RECOVERY.to_u64()
+            t_wr64(cfg + CFG_CAN_WRITE, 1u64)
+            assert t_call(mut st, WS2_32_DLL, "WSCWriteProviderOrder", Win64Args { rcx: ord_va, rdx: 4u64 }) == 0u64
+            let ids = ordered_protocol_ids(st)
+            assert ids[0] == 1005u32 && ids[3] == 1001u32
+
+            // WSCEnumProtocols / WSCEnumProtocols32 reflect new order (628 bytes each).
+            let pbuf = arena + 0x2000u64
+            let blen = arena + 0x1520u64; t_wr32(blen, 4096u32)
+            assert t_call(mut st, WS2_32_DLL, "WSCEnumProtocols",
+                Win64Args { rcx: 0u64, rdx: pbuf, r8: blen, r9: err_va }) == 4u64
+            assert t_rd32(pbuf + 36u64) == 1005u32
+            assert t_call(mut st, WS2_32_DLL, "WSCEnumProtocols32",
+                Win64Args { rcx: 0u64, rdx: pbuf, r8: blen, r9: err_va }) == 4u64
+
+            // WSCInstallProvider64_32, WSCUpdateProvider, WSCDeinstallProvider.
+            let new_g = port_bytes.Guid { data1: 0x5566_7788u32, data2: 1u16, data3: 1u16, data4: [2u8; 8] }
+            let ng_va = arena + 0x1600u64; t_wr_guid(ng_va, new_g)
+            let np_va = arena + 0x1620u64; t_wr_wstr(np_va, "C:\\custom\\lsp.dll")
+            let rec_va = arena + 0x3000u64; t_zero(rec_va, WSA_PROTOCOL_INFOW_SIZE)
+            t_wr32(rec_va + 40u64, 1u32) // ChainLen = 1, szProtocol already NUL
+            assert t_call(mut st, WS2_32_DLL, "WSCInstallProvider64_32",
+                t_stack_args(rsp, ng_va, np_va, rec_va, 1u64, [err_va])) == 0u64
+            assert st.native_providers.contains(new_g) && st.wow_providers.contains(new_g)
+            t_wr_wstr(np_va, "C:\\custom\\lsp2.dll")
+            assert t_call(mut st, WS2_32_DLL, "WSCUpdateProvider",
+                t_stack_args(rsp, ng_va, np_va, rec_va, 1u64, [err_va])) == 0u64
+            assert configured_provider_path(st, new_g) == .Some("C:\\custom\\lsp2.dll")
+            assert t_call(mut st, WS2_32_DLL, "WSCDeinstallProvider", Win64Args { rcx: ng_va, rdx: err_va }) == 0u64
+            assert !st.native_providers.contains(new_g) && st.wow_providers.contains(new_g)
+            // Re-installing 64_32 fails because WOW entry still exists (atomic).
+            assert t_call(mut st, WS2_32_DLL, "WSCInstallProvider64_32",
+                t_stack_args(rsp, ng_va, np_va, rec_va, 1u64, [err_va])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_rd32(err_va) == WSANO_RECOVERY && !st.native_providers.contains(new_g)
+            // Single-catalog WSCInstallProvider succeeds.
+            assert t_call(mut st, WS2_32_DLL, "WSCInstallProvider",
+                t_stack_args(rsp, ng_va, np_va, rec_va, 1u64, [err_va])) == 0u64
+
+            // WSCInstallNameSpace / WSCEnableNSProvider / WSCUnInstallNameSpace / WSCWriteNameSpaceOrder.
+            let ns_name = arena + 0x1700u64; t_wr_wstr(ns_name, "CustomNS")
+            assert t_call(mut st, WS2_32_DLL, "WSCInstallNameSpace",
+                t_stack_args(rsp, ns_name, np_va, 42u64, 1u64, [ng_va])) == 0u64
+            assert t_call(mut st, WS2_32_DLL, "WSCEnableNSProvider", Win64Args { rcx: ng_va, rdx: 0u64 }) == 0u64
+            assert t_call(mut st, WS2_32_DLL, "WSCUnInstallNameSpace", Win64Args { rcx: ng_va }) == 0u64
+            let nspair = arena + 0x1740u64
+            t_wr_guid(nspair, guid_nla_provider()); t_wr_guid(nspair + 16u64, guid_tcpip_provider())
+            assert t_call(mut st, WS2_32_DLL, "WSCWriteNameSpaceOrder", Win64Args { rcx: nspair, rdx: 2u64 }) == 0u64
+            assert is_nla_first(st)
+
+            // WSCSetApplicationCategory / WSCGetApplicationCategory (OR merge + path norm + case).
+            let img1 = arena + 0x1800u64; t_wr_wstr(img1, "c:/dir/../App.exe")
+            let img2 = arena + 0x1840u64; t_wr_wstr(img2, "C:\\APP.EXE")
+            let prev = arena + 0x1880u64
+            let res = arena + 0x1884u64
+            assert t_call(mut st, WS2_32_DLL, "WSCSetApplicationCategory",
+                t_stack_args(rsp, img1, 17u64, 0u64, 0u64, [0x01u64, prev, err_va])) == 0u64
+            assert t_rd32(prev) == 0u32
+            assert t_call(mut st, WS2_32_DLL, "WSCSetApplicationCategory",
+                t_stack_args(rsp, img2, 10u64, 0u64, 0u64, [0x04u64, prev, err_va])) == 0u64
+            assert t_rd32(prev) == 0x01u32
+            assert t_call(mut st, WS2_32_DLL, "WSCGetApplicationCategory",
+                t_stack_args(rsp, img2, 10u64, 0u64, 0u64, [res, err_va])) == 0u64
+            assert t_rd32(res) == 0x05u32
+
+            // WSApSetPostRoutine + on_wsa_cleanup + WSARecvMsg.
+            assert t_call(mut st, WS2_32_DLL, "WSApSetPostRoutine", Win64Args { rcx: 0xDEAD_0000u64 }) == 0u64
+            assert post_routine(st) == 0xDEAD_0000u64 && t_rd64(cfg + CFG_POST_ROUTINE) == 0xDEAD_0000u64
+            on_wsa_cleanup(mut st)
+            assert post_routine(st) == 0u64
+            t_wr64(cfg + CFG_EXT_ENABLE, 1u64)
+            assert t_call(mut st, WS2_32_DLL, "WSARecvMsg", Win64Args { rcx: 1u64, rdx: 0u64 }) == 0u64
+            assert t_rd64(cfg + CFG_EXT_CALLS) == 1u64
+            assert t_rd64(cfg + CFG_CFG_CHANGED) >= 6u64
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "ws2 edge cases wide variants SERVICE_MULTIPLE IPv6 NLA push and probe_memory" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            t_wr64(cfg + CFG_WSA_INIT, 1u64)
+            t_wr64(cfg + CFG_NLA_MODE, 2u64)
+            t_wr64(cfg + CFG_NLA_WATCH_OK, 1u64)
+            t_wr64(cfg + CFG_EVENT_VALID, 1u64)
+            t_wr64(cfg + CFG_MIB_ENABLE, 1u64)
+
+            // IPv6 subnet formatting (RFC 5952) and numeric lookup (localhost + ::1).
+            let v6_lo: [u8; 16] = [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x05u8]
+            assert format_subnet(.V6 { octets: v6_lo }, 32u8) == .Some("2001:db8::/32")
+            assert parse_ip_addr("::1") is .Some(.V6 { .. })
+            assert parse_ip_addr("2001:db8::1") is .Some(.V6 { .. })
+            assert parse_ip_addr("01.02.03.04").is_none()
+
+            // Wide GetAddressByNameW for "localhost" + protocol filter TCP -> 2 addresses (v4+v6).
+            let wname = arena + 0x1200u64; t_wr_wstr(wname, "localhost")
+            let filt = arena + 0x1240u64; t_wr32(filt, 6u32); t_wr32(filt + 4u64, 0u32)
+            let out = arena + 0x2000u64
+            let olen = arena + 0x1260u64; t_wr32(olen, 2048u32)
+            let alen = arena + 0x1264u64; t_wr32(alen, 64u32)
+            let abuf = arena + 0x1280u64
+            assert t_call(mut st, MSWSOCK_DLL, "GetAddressByNameW",
+                t_stack_args(rsp, NS_DNS.to_u64(), 0u64, wname, filt, [0u64, 0u64, out, olen, abuf, alen])) == 2u64
+            assert t_rd_wstr(abuf) == "localhost" && t_rd32(alen) == 11u32
+
+            // Probe-memory rejection on bad/read-only addresses.
+            assert t_call(mut st, WSOCK32_DLL, "inet_network", Win64Args { rcx: BAD_PROBE_VA }) == 0xFFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEFAULT
+            let fl = arena + 0x1300u64
+            assert t_call(mut st, MSWSOCK_DLL, "WSARecvEx", Win64Args { rcx: 1u64, rdx: RO_PROBE_VA, r8: 4u64, r9: fl }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEFAULT
+
+            // Unpaired UTF-16 surrogate in WSCGetApplicationCategory image -> WSAEINVAL.
+            let bad_w = arena + 0x1310u64; t_wr16(bad_w, 0xD800u16); t_wr16(bad_w + 2u64, 0u16)
+            let res_va = arena + 0x1320u64
+            let err_va = arena + 0x1324u64
+            assert t_call(mut st, WS2_32_DLL, "WSCGetApplicationCategory",
+                t_stack_args(rsp, bad_w, 1u64, 0u64, 0u64, [res_va, err_va])) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_rd32(err_va) == WSAEINVAL
+
+            // SERVICE_MULTIPLE merge and partial remove + wide WSALookupServiceBeginW/NextW.
+            let id_va = arena + 0x1340u64; t_wr_guid(id_va, svcid_udp(5000u16))
+            let sname = arena + 0x1360u64; t_wr_wstr(sname, "multi")
+            let sa1 = arena + 0x1380u64; t_zero(sa1, 16u64); t_wr16(sa1, AF_INET); t_wr32(sa1 + 4u64, 0x0100_007Fu32)
+            let sa2 = arena + 0x1390u64; t_zero(sa2, 16u64); t_wr16(sa2, AF_INET); t_wr32(sa2 + 4u64, 0x0200_007Fu32)
+            let csa = arena + 0x13A0u64; t_zero(csa, 40u64); t_wr64(csa + 16u64, sa1); t_wr32(csa + 24u64, 16u32)
+            let q = arena + 0x1400u64; t_zero(q, 120u64); t_wr32(q, 120u32)
+            t_wr64(q + 8u64, sname); t_wr64(q + 16u64, id_va); t_wr32(q + 40u64, NS_TCPIP_LOCAL)
+            t_wr32(q + 88u64, 1u32); t_wr64(q + 96u64, csa)
+            assert t_call(mut st, WS2_32_DLL, "WSASetServiceW", Win64Args { rcx: q, rdx: 0u64, r8: 0u64 }) == 0u64
+            t_wr64(csa + 16u64, sa2)
+            assert t_call(mut st, WS2_32_DLL, "WSASetServiceW", Win64Args { rcx: q, rdx: 0u64, r8: SERVICE_MULTIPLE.to_u64() }) == 0u64
+            t_wr64(csa + 16u64, sa1)
+            assert t_call(mut st, WS2_32_DLL, "WSASetServiceW", Win64Args { rcx: q, rdx: 2u64, r8: SERVICE_MULTIPLE.to_u64() }) == 0u64
+            let h_va = arena + 0x1500u64
+            let qf = arena + 0x1520u64; t_zero(qf, 120u64); t_wr32(qf, 120u32); t_wr32(qf + 40u64, NS_TCPIP_LOCAL)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceBeginW",
+                Win64Args { rcx: qf, rdx: (LUP_RETURN_NAME | LUP_RETURN_ADDR).to_u64(), r8: h_va }) == 0u64
+            let h = t_rd64(h_va)
+            t_wr32(olen, 1024u32)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceNextW",
+                Win64Args { rcx: h, rdx: 0u64, r8: olen, r9: out }) == 0u64
+            assert t_rd_wstr(t_rd64(out + 8u64)) == "multi" && t_rd32(out + 88u64) == 1u32
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceEnd", Win64Args { rcx: h }) == 0u64
+
+            // notify_network_locations_changed wakes armed NLA event waiter.
+            let qn = arena + 0x1600u64; t_zero(qn, 120u64); t_wr32(qn, 120u32); t_wr32(qn + 40u64, NS_NLA)
+            assert t_call(mut st, WS2_32_DLL, "WSALookupServiceBeginA", Win64Args { rcx: qn, rdx: LUP_RETURN_NAME.to_u64(), r8: h_va }) == 0u64
+            let nh = t_rd64(h_va)
+            let ov = arena + 0x1700u64; t_zero(ov, 32u64); t_wr64(ov + 24u64, 0x200u64)
+            let comp = arena + 0x1740u64; t_zero(comp, 32u64); t_wr32(comp, NSP_NOTIFY_EVENT); t_wr64(comp + 8u64, ov)
+            let _ = t_call(mut st, WS2_32_DLL, "WSANSPIoctl",
+                t_stack_args(rsp, nh, SIO_NSP_NOTIFY_CHANGE.to_u64(), 0u64, 0u64, [0u64, 0u64, 0u64, comp]))
+            assert t_rd64(cfg + CFG_EVENT_SETS) == 0u64
+            notify_network_locations_changed(mut st, [t_nla_adapter("{BBB}", [10u8, 0u8, 0u8, 1u8], 8u8)])
+            assert t_rd64(cfg + CFG_EVENT_SETS) == 1u64
+            assert t_rd64(ov) == STATUS_SUCCESS_U64
+
+            // WsControl IF_GENERIC, ARP summary/entries, IpAddr row, and IP stats.
+            let req = arena + 0x1800u64; let rlen = arena + 0x1840u64; t_wr32(rlen, 20u32)
+            t_wr32(req + 0u64, 0x200u32); t_wr32(req + 4u64, 4u32); t_wr32(req + 8u64, 0x200u32)
+            t_wr32(req + 12u64, 0x100u32); t_wr32(req + 16u64, 1u32)
+            t_wr32(olen, 256u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl", t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 0x5Fu32 // 0x5c + "en0"
+            t_wr32(req + 0u64, 0x280u32); t_wr32(req + 4u64, 4u32); t_wr32(req + 8u64, 0x200u32); t_wr32(req + 16u64, 1u32)
+            t_wr32(olen, 16u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl", t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 8u32 && t_rd32(out) == 1u32 && t_rd32(out + 4u64) == 4u32
+            t_wr32(req + 16u64, 0x101u32); t_wr32(olen, 64u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl", t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 24u32 && t_rd32(out + 4u64) == 6u32
+            t_wr32(req + 0u64, 0x301u32); t_wr32(req + 4u64, 4u32); t_wr32(req + 8u64, 0x200u32); t_wr32(req + 16u64, 0x102u32)
+            t_wr32(olen, 64u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl", t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 24u32
+            t_wr32(req + 16u64, 1u32); t_wr32(olen, 128u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl", t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 92u32 && t_rd32(out) == 42u32
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}

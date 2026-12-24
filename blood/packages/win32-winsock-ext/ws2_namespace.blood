@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ws2_32/namespace.rs
+// (Wine 12.0-rc2 include/winsock2.h, dlls/ws2_32/{protocol.c,tests/protocol.c}).
+// Copyright (C) 1993-1997 John Brezak, Erik Bos, Alex Korobka, 1999 Ove Kaaven,
+// 2001 Francois Gouget, Stefan Leichter, 2004 Hans Leidekker,
+// 2005 Marcus Meissner, 2006-2008 Kai Blin, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Winsock 2 service-class registration/query exports and namespace ordering:
+/// `WSAInstallServiceClassA/W`, `WSARemoveServiceClass`,
+/// `WSAGetServiceClassNameByClassIdA/W`, `WSAGetServiceClassInfoA/W`, and
+/// `WSCWriteNameSpaceOrder`.
+namespace win32_winsock_ext
+
+priv fn finish_ns_unit(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(()) => 0i32
+        .Err(code) => fail_wsa(code)
+    }
+}
+
+priv fn wsa_install_service_class_impl(
+    mut state: WinsockExtState,
+    info_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if info_va == 0u64 { return .Err(WSAEINVAL) }
+    if check_readable(info_va, CLASS_INFO_SIZE, 1u32) is .Err(e) { return .Err(e) }
+    let .Some(id_ptr) = guest_rd_u64(info_va + 0u64) else { return .Err(WSAEFAULT) }
+    let .Some(name_ptr) = guest_rd_u64(info_va + 8u64) else { return .Err(WSAEFAULT) }
+    let .Some(count) = guest_rd_u32(info_va + 16u64) else { return .Err(WSAEFAULT) }
+    let .Some(values_ptr) = guest_rd_u64(info_va + 24u64) else { return .Err(WSAEFAULT) }
+    if id_ptr == 0u64 || name_ptr == 0u64 || (count > 0u32 && values_ptr == 0u64) {
+        return .Err(WSAEINVAL)
+    }
+    let id = match guest_rd_guid(id_ptr) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let name = match guest_read_string(name_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if id == port_bytes.Guid.nil() || name.is_empty() { return .Err(WSAEINVAL) }
+    if lookup_service_name(state, id).is_some() || lookup_service_type(state, name).is_some() {
+        return .Err(WSAEALREADY)
+    }
+    if check_readable(values_ptr, NS_CLASS_VALUE_SIZE, count) is .Err(e) { return .Err(e) }
+    let values: Vec<ClassValue> = []
+    for i in 0u64..count.to_u64() {
+        let at = values_ptr + i * NS_CLASS_VALUE_SIZE
+        let .Some(v_name_ptr) = guest_rd_u64(at + 0u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_ns) = guest_rd_u32(at + 8u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_kind) = guest_rd_u32(at + 12u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_size) = guest_rd_u32(at + 16u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_data_ptr) = guest_rd_u64(at + 24u64) else { return .Err(WSAEFAULT) }
+        if v_ns != 0u32 && v_ns != NS_TCPIP_LOCAL && v_ns != NS_DNS { continue }
+        let key = match guest_read_string(v_name_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if key.is_empty() { return .Err(WSAEINVAL) }
+        let data = match guest_rd_bytes(v_data_ptr, v_size) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+        values.push(ClassValue { name: move key, ns_id: v_ns, kind: v_kind, data: move data })
+    }
+    if count != 0u32 && values.is_empty() { return .Err(WSAEOPNOTSUPP) }
+    catalog_install(mut state, ServiceClass { id, name: move name, values: move values })
+}
+
+priv fn wsa_remove_service_class_impl(
+    mut state: WinsockExtState,
+    id_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if id_va == 0u64 { return .Err(WSAEINVAL) }
+    let id = match guest_rd_guid(id_va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    if id == port_bytes.Guid.nil() { return .Err(WSAEINVAL) }
+    catalog_remove(mut state, id)
+}
+
+priv fn wsa_get_service_class_name_impl(
+    state: WinsockExtState,
+    id_va: u64,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if id_va == 0u64 || len_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let id = match guest_rd_guid(id_va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let .Some(name) = lookup_service_name(state, id) else { return .Err(WSANO_DATA) }
+    let .Some(cap_u32) = guest_rd_u32(len_va) else { return .Err(WSAEFAULT) }
+    if check_writable(len_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+    let len: u64 = if wide { win32_rt_base.utf16_code_unit_len(name) } else { name.len() }
+    if out_va == 0u64 || cap_u32.to_u64() <= len {
+        let _ = guest_wr_u32(len_va, low_u32(len + 1u64))
+        return .Err(WSAEFAULT)
+    }
+    let elem_sz: u64 = if wide { 2u64 } else { 1u64 }
+    if check_writable(out_va, elem_sz, len + 1u64) is .Err(e) { return .Err(e) }
+    if wide {
+        let _ = guest_write_wide_z(out_va, name)
+    } else {
+        let _ = guest_write_ansi_z(out_va, name)
+    }
+    let _ = guest_wr_u32(len_va, low_u32(len))
+    .Ok(())
+}
+
+priv fn wsa_get_service_class_info_impl(
+    state: WinsockExtState,
+    provider_va: u64,
+    id_va: u64,
+    len_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if provider_va == 0u64 || id_va == 0u64 || len_va == 0u64 || out_va == 0u64 {
+        return .Err(WSAEINVAL)
+    }
+    let provider = match guest_rd_guid(provider_va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    if provider != guid_tcpip_provider() { return .Err(WSAEINVAL) }
+    let id = match guest_rd_guid(id_va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let .Some(class) = catalog_class(state, id) else { return .Err(WSATYPE_NOT_FOUND) }
+    let packed = packed_new()
+    if packed_reserve(mut packed, CLASS_INFO_SIZE, 8u64) is .Err(e) { return .Err(e) }
+    let id_bytes = id.to_le_bytes()
+    if packed_payload(mut packed, 0u64, id_bytes, 4u64) is .Err(e) { return .Err(e) }
+    if packed_text(mut packed, 8u64, class.name, wide) is .Err(e) { return .Err(e) }
+    packed_dword(mut packed, 16u64, low_u32(class.values.len()))
+    if !class.values.is_empty() {
+        let start = match packed_reserve(mut packed, class.values.len() * NS_CLASS_VALUE_SIZE, 8u64) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        packed_point(mut packed, 24u64, start)
+        for i in 0u64..class.values.len() {
+            let v = class.values[i]
+            let at = start + i * NS_CLASS_VALUE_SIZE
+            if packed_text(mut packed, at + 0u64, v.name, wide) is .Err(e) { return .Err(e) }
+            packed_dword(mut packed, at + 8u64, v.ns_id)
+            packed_dword(mut packed, at + 12u64, v.kind)
+            packed_dword(mut packed, at + 16u64, low_u32(v.data.len()))
+            if packed_payload(mut packed, at + 24u64, v.data.view_of(), 8u64) is .Err(e) { return .Err(e) }
+        }
+    }
+    packed_publish(packed, out_va, len_va, WSAEFAULT)
+}
+
+/// `ws2_32.dll!WSCWriteNameSpaceOrder` — returns a Winsock error code directly.
+priv fn wsc_write_namespace_order(
+    mut state: WinsockExtState,
+    ids_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if count != 2u32 { return WSAEINVAL.cast_signed() }
+    if check_readable(ids_va, GUID_SIZE, 2u32).is_err() { return WSAEFAULT.cast_signed() }
+    let g0 = match guest_rd_guid(ids_va) {
+        .Ok(g) => g
+        .Err(_) => return WSAEFAULT.cast_signed()
+    }
+    let g1 = match guest_rd_guid(ids_va + GUID_SIZE) {
+        .Ok(g) => g
+        .Err(_) => return WSAEFAULT.cast_signed()
+    }
+    let tcpip = guid_tcpip_provider()
+    let nla = guid_nla_provider()
+    let first: bool = if g0 == tcpip && g1 == nla {
+        false
+    } else if g0 == nla && g1 == tcpip {
+        true
+    } else {
+        return WSAEINVAL.cast_signed()
+    }
+    if !WinsockExtHost.can_write_catalog() { return WSANO_RECOVERY.cast_signed() }
+    let changed = state.nla_first != first
+    state.nla_first = first
+    if changed {
+        WinsockExtHost.on_provider_config_changed()
+    }
+    0i32
+}

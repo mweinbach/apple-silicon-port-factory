@@ -1,0 +1,897 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mswsock,wsock32}.rs and db/win32_apis.tsv
+// (Wine 12.0-rc2 dlls/{mswsock,ws2_32,wsock32}/).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_winsock_ext` (tables, registration, lifecycle,
+/// `mswsock.dll`, and `wsock32.dll`, plus shared `MockWinsockHost` harness).
+namespace win32_winsock_ext
+
+priv const TEST_ARENA_BYTES: u64 = 65536u64
+priv const BAD_PROBE_VA: u64 = 0x0000_0000_BAD0_0001u64
+priv const RO_PROBE_VA: u64 = 0x0000_0000_BAD0_0002u64
+
+// Offsets inside the `cfg: u64` guest page passed to `MockWinsockHost`.
+priv const CFG_WSA_INIT: u64 = 0x00u64
+priv const CFG_CAN_WRITE: u64 = 0x08u64
+priv const CFG_RECV_MODE: u64 = 0x10u64   // 0=unavail, 1=ok, 2=trunc, 3=err
+priv const CFG_RECV_VAL: u64 = 0x18u64    // bytes or err code
+priv const CFG_SOCK_TYPE: u64 = 0x20u64   // 0=unavail, 1=stream, 2=dgram, 3=err
+priv const CFG_LAST_OPT_LVL: u64 = 0x28u64
+priv const CFG_LAST_OPT_NAME: u64 = 0x30u64
+priv const CFG_LAST_OPT_SET: u64 = 0x38u64
+priv const CFG_OPT_ENABLE: u64 = 0x40u64
+priv const CFG_PERROR_COUNT: u64 = 0x48u64
+priv const CFG_PERROR_ERR: u64 = 0x50u64
+priv const CFG_CFG_CHANGED: u64 = 0x58u64
+priv const CFG_POST_ROUTINE: u64 = 0x60u64
+priv const CFG_EVENT_VALID: u64 = 0x68u64
+priv const CFG_EVENT_RESETS: u64 = 0x70u64
+priv const CFG_EVENT_SETS: u64 = 0x78u64
+priv const CFG_IOCP_VALID: u64 = 0x80u64
+priv const CFG_IOCP_POSTS: u64 = 0x88u64
+priv const CFG_IOCP_LAST_KEY: u64 = 0x90u64
+priv const CFG_IOCP_LAST_ST: u64 = 0x98u64
+priv const CFG_APC_VALID: u64 = 0xA0u64
+priv const CFG_APC_COUNT: u64 = 0xA8u64
+priv const CFG_APC_LAST_ERR: u64 = 0xB0u64
+priv const CFG_NLA_MODE: u64 = 0xB8u64    // 0=unavail, 1=empty, 2=net1, 3=net1+net2, 4=net2_only
+priv const CFG_NLA_WATCH: u64 = 0xC0u64
+priv const CFG_NLA_WATCH_OK: u64 = 0xC8u64
+priv const CFG_NETDB_ENABLE: u64 = 0xD0u64
+priv const CFG_DNS_ENABLE: u64 = 0xD8u64
+priv const CFG_BIND_OK_PORT: u64 = 0xE0u64 // 0=unavail, 1=EACCES immediately, else port that succeeds
+priv const CFG_BIND_TRIES: u64 = 0xE8u64
+priv const CFG_SOCK_CLOSED: u64 = 0xF0u64
+priv const CFG_MIB_ENABLE: u64 = 0xF8u64
+priv const CFG_EXT_ENABLE: u64 = 0x100u64
+priv const CFG_EXT_CALLS: u64 = 0x108u64
+
+priv fn t_rd64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
+}
+
+priv fn t_rd32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok() ?? 0u32
+}
+
+priv fn t_rd16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(addr)).ok() ?? 0u16
+}
+
+priv fn t_wr64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.wr_u64(addr, v)
+}
+
+priv fn t_wr32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.wr_u32(addr, v)
+}
+
+priv fn t_wr16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.wr_u16(addr, v)
+}
+
+priv fn t_wr_bytes(addr: u64, b: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.write_from(addr, b)
+}
+
+priv fn t_wr_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    t_wr_bytes(addr, raw)
+}
+
+priv fn t_wr_cstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.write_from(addr, s)
+    let _ = try port_guest_mem.wr_u8(addr + s.len(), 0u8)
+}
+
+priv fn t_wr_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    t_wr_bytes(addr, raw.view_of())
+}
+
+priv fn t_rd_cstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8(addr, 512u64)).ok() ?? ""
+}
+
+priv fn t_rd_wstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16(addr, 512u64)).ok() ?? ""
+}
+
+priv fn t_rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 16] = [0u8; 16]
+    let _ = try port_guest_mem.read_into(addr, mut b)
+    port_bytes.Guid.from_le_bytes(b)
+}
+
+priv fn t_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.zero(addr, len)
+}
+
+priv fn t_inc(cfg: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    t_wr64(cfg + off, t_rd64(cfg + off) + 1u64)
+}
+
+priv fn t_alloc_arena() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, TEST_ARENA_BYTES, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return 0u64
+    }
+    t_zero(va, TEST_ARENA_BYTES)
+    va
+}
+
+priv fn t_free_arena(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = try port_guest_mem.vm_free(va, TEST_ARENA_BYTES)
+    }
+}
+
+priv fn t_stack_args(
+    rsp: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    extra: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        t_wr64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(a0, a1, a2, a3, rsp)
+}
+
+priv fn t_call(
+    mut state: WinsockExtState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let .Some(id) = export_id_by_name(dll, name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rax) = dispatch_va_with_host(mut state, va, args) else {
+        assert false
+        return 0u64
+    }
+    rax
+}
+
+priv fn t_nla_adapter(name: str, ip: [u8; 4], prefix: u8) -> NetworkLocationAdapter {
+    NetworkLocationAdapter {
+        name: name.clone()
+        if_type: 6u32
+        speed: 1000u32
+        networks: [IpNetwork { address: .V4 { octets: ip }, prefix }]
+    }
+}
+
+priv layer MockWinsockHost(cfg: u64): WinsockExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, _len: u64, write: bool) -> Option<bool> {
+        if addr == BAD_PROBE_VA { return .Some(false) }
+        if write && addr == RO_PROBE_VA { return .Some(false) }
+        .None
+    }
+
+    fn is_wsa_initialized() -> bool { t_rd64(cfg + CFG_WSA_INIT) != 0u64 }
+    fn can_write_catalog() -> bool { t_rd64(cfg + CFG_CAN_WRITE) != 0u64 }
+    fn canonicalize_path(_path: str) -> Option<str> { .None }
+
+    fn read_etc_networks() -> Option<str> {
+        if t_rd64(cfg + CFG_NETDB_ENABLE) == 0u64 { return .None }
+        .Some("# comment\nloopback 127 lo-net\ncorpnet 10.20 corp alias2\n")
+    }
+
+    fn log_perror(_prefix: str, wsa_err: u32) {
+        t_inc(cfg, CFG_PERROR_COUNT)
+        t_wr64(cfg + CFG_PERROR_ERR, wsa_err.to_u64())
+    }
+
+    fn getsockopt(_s: u64, level: i32, optname: i32, val_va: u64, len_va: u64) -> Option<i32> {
+        if t_rd64(cfg + CFG_OPT_ENABLE) == 0u64 { return .None }
+        t_wr64(cfg + CFG_LAST_OPT_LVL, level.cast_unsigned().to_u64())
+        t_wr64(cfg + CFG_LAST_OPT_NAME, optname.cast_unsigned().to_u64())
+        t_wr64(cfg + CFG_LAST_OPT_SET, 0u64)
+        if val_va != 0u64 { t_wr32(val_va, optname.cast_unsigned()) }
+        if len_va != 0u64 { t_wr32(len_va, 4u32) }
+        .Some(0i32)
+    }
+
+    fn setsockopt(_s: u64, level: i32, optname: i32, _val_va: u64, _len: i32) -> Option<i32> {
+        if t_rd64(cfg + CFG_OPT_ENABLE) == 0u64 { return .None }
+        t_wr64(cfg + CFG_LAST_OPT_LVL, level.cast_unsigned().to_u64())
+        t_wr64(cfg + CFG_LAST_OPT_NAME, optname.cast_unsigned().to_u64())
+        t_wr64(cfg + CFG_LAST_OPT_SET, 1u64)
+        .Some(0i32)
+    }
+
+    fn socket_type(_s: u64) -> Option<SocketTypeResult> {
+        match t_rd64(cfg + CFG_SOCK_TYPE) {
+            1u64 => .Some(.Ok { kind: SOCK_STREAM })
+            2u64 => .Some(.Ok { kind: SOCK_DGRAM })
+            3u64 => .Some(.Err { code: WSAENOTSOCK })
+            _ => .None
+        }
+    }
+
+    fn wsa_recv_sync(_s: u64, _b: u64, _ln: u32) -> Option<WsaRecvOutcome> {
+        let val = low_u32(t_rd64(cfg + CFG_RECV_VAL))
+        match t_rd64(cfg + CFG_RECV_MODE) {
+            1u64 => .Some(.Ok { bytes: val })
+            2u64 => .Some(.Truncated { bytes: val })
+            3u64 => .Some(.Err { code: val })
+            _ => .None
+        }
+    }
+
+    fn wsa_recv_msg(_s: u64, _m: u64, _br: u64, _ov: u64, _cr: u64) -> Option<i32> {
+        if t_rd64(cfg + CFG_EXT_ENABLE) == 0u64 { return .None }
+        t_inc(cfg, CFG_EXT_CALLS)
+        .Some(0i32)
+    }
+
+    fn accept_ex(
+        _sl: u64, _sa: u64, _ob: u64, _rd: u32, _la: u32, _ra: u32, _br: u64, _ov: u64,
+    ) -> Option<i32> {
+        if t_rd64(cfg + CFG_EXT_ENABLE) == 0u64 { return .None }
+        t_inc(cfg, CFG_EXT_CALLS)
+        .Some(1i32)
+    }
+
+    fn transmit_file(
+        _s: u64, _hf: u64, _bw: u32, _bs: u32, _ov: u64, _bf: u64, _fl: u32,
+    ) -> Option<i32> {
+        if t_rd64(cfg + CFG_EXT_ENABLE) == 0u64 { return .None }
+        t_inc(cfg, CFG_EXT_CALLS)
+        .Some(1i32)
+    }
+
+    fn socket_open_tcp_v4() -> Option<u64> {
+        if t_rd64(cfg + CFG_BIND_OK_PORT) == 0u64 { return .None }
+        .Some(0x1234u64)
+    }
+
+    fn socket_bind_ipv4_any(_s: u64, port: u16) -> Option<i32> {
+        let mode = t_rd64(cfg + CFG_BIND_OK_PORT)
+        if mode == 0u64 { return .None }
+        t_inc(cfg, CFG_BIND_TRIES)
+        if mode == 1u64 {
+            win32_rt_base.tls_set_last_error(WSAEACCES)
+            return .Some(SOCKET_ERROR)
+        }
+        if port.to_u64() == mode { return .Some(0i32) }
+        win32_rt_base.tls_set_last_error(10048u32) // WSAEADDRINUSE
+        .Some(SOCKET_ERROR)
+    }
+
+    fn socket_close(_s: u64) { t_inc(cfg, CFG_SOCK_CLOSED) }
+
+    fn resolve_host_ips(name: str, _port: u16) -> Option<Vec<IpAddress>> {
+        if t_rd64(cfg + CFG_DNS_ENABLE) == 0u64 { return .None }
+        if name == "example.test" {
+            return .Some([
+                IpAddress.V4 { octets: [93u8, 184u8, 216u8, 34u8] }
+                IpAddress.V4 { octets: [93u8, 184u8, 216u8, 34u8] }
+            ])
+        }
+        .None
+    }
+
+    fn on_provider_config_changed() { t_inc(cfg, CFG_CFG_CHANGED) }
+    fn on_post_routine_set(routine: u64) { t_wr64(cfg + CFG_POST_ROUTINE, routine) }
+    fn validate_event(h: u64) -> bool { t_rd64(cfg + CFG_EVENT_VALID) != 0u64 && h == 0x200u64 }
+    fn reset_event(_h: u64) { t_inc(cfg, CFG_EVENT_RESETS) }
+    fn set_event(_h: u64) { t_inc(cfg, CFG_EVENT_SETS) }
+    fn validate_iocp(h: u64) -> bool { t_rd64(cfg + CFG_IOCP_VALID) != 0u64 && h == 0x300u64 }
+    fn post_iocp(_h: u64, _b: u32, key: u64, _ov: u64, st: u64) {
+        t_inc(cfg, CFG_IOCP_POSTS)
+        t_wr64(cfg + CFG_IOCP_LAST_KEY, key)
+        t_wr64(cfg + CFG_IOCP_LAST_ST, st)
+    }
+    fn validate_apc_thread() -> Option<u64> {
+        if t_rd64(cfg + CFG_APC_VALID) != 0u64 { .Some(77u64) } else { .None }
+    }
+    fn queue_io_apc(_tt: u64, _r: u64, e: u32, _b: u32, _ov: u64, _res: u32) {
+        t_inc(cfg, CFG_APC_COUNT)
+        t_wr64(cfg + CFG_APC_LAST_ERR, e.to_u64())
+    }
+
+    fn network_location_adapters() -> Option<Vec<NetworkLocationAdapter>> {
+        match t_rd64(cfg + CFG_NLA_MODE) {
+            1u64 => .Some([])
+            2u64 => .Some([t_nla_adapter("{AAA}", [192u8, 168u8, 1u8, 5u8], 24u8)])
+            3u64 => .Some([
+                t_nla_adapter("{AAA}", [192u8, 168u8, 1u8, 5u8], 24u8)
+                t_nla_adapter("{BBB}", [10u8, 0u8, 2u8, 9u8], 16u8)
+            ])
+            4u64 => .Some([t_nla_adapter("{BBB}", [10u8, 0u8, 2u8, 9u8], 16u8)])
+            _ => .None
+        }
+    }
+
+    fn set_network_location_watch(active: bool) -> bool {
+        if t_rd64(cfg + CFG_NLA_WATCH_OK) == 0u64 && active { return false }
+        t_wr64(cfg + CFG_NLA_WATCH, if active { 1u64 } else { 0u64 })
+        true
+    }
+
+    fn enumerate_host_interfaces() -> Option<Vec<HostInterfaceInfo>> {
+        if t_rd64(cfg + CFG_MIB_ENABLE) == 0u64 { return .None }
+        .Some([
+            HostInterfaceInfo { index: 1u32, luid: 100u64, is_at_eligible: false }
+            HostInterfaceInfo { index: 4u32, luid: 400u64, is_at_eligible: true }
+        ])
+    }
+
+    fn proxy_arp_snapshot(idx: u32) -> Option<Vec<ProxyArpEntry>> {
+        if t_rd64(cfg + CFG_MIB_ENABLE) == 0u64 { return .None }
+        if idx == 4u32 {
+            return .Some([ProxyArpEntry { address: [10u8, 0u8, 0u8, 1u8], mask: [255u8, 255u8, 255u8, 0u8] }])
+        }
+        .Some([])
+    }
+
+    fn get_if_entry(_idx: u32) -> Option<MibBytesResult> {
+        if t_rd64(cfg + CFG_MIB_ENABLE) == 0u64 { return .None }
+        let row = make_zero_vec(MIB_IFROW_SIZE)
+        set_u32_le_vec(mut row, 0x200u64, 4u32)
+        set_u32_le_vec(mut row, 0x258u64, 3u32)
+        row[0x25Cu64] = 'e'
+        row[0x25Du64] = 'n'
+        row[0x25Eu64] = '0'
+        .Some(.Ok { data: move row })
+    }
+
+    fn get_mib_table(kind: MibTableKind) -> Option<MibBytesResult> {
+        if t_rd64(cfg + CFG_MIB_ENABLE) == 0u64 { return .None }
+        match kind {
+            .IpAddr => {
+                let d = make_zero_vec(4u64 + MIB_IPADDRROW_SIZE)
+                set_u32_le_vec(mut d, 0u64, 1u32)
+                d[4] = 10u8; d[5] = 0u8; d[6] = 0u8; d[7] = 5u8
+                set_u32_le_vec(mut d, 8u64, 4u32)
+                .Some(.Ok { data: move d })
+            }
+            .Tcp => {
+                let d = make_zero_vec(4u64 + MIB_TCPROW_SIZE)
+                set_u32_le_vec(mut d, 0u64, 1u32)
+                d[12] = 0x00u8; d[13] = 0x50u8 // local port 80 BE
+                d[20] = 0x01u8; d[21] = 0xBBu8 // remote port 443 BE
+                .Some(.Ok { data: move d })
+            }
+            .IpForward => {
+                let d = make_zero_vec(4u64 + MIB_IPFORWARDROW_SIZE)
+                set_u32_le_vec(mut d, 0u64, 1u32)
+                d[4] = 10u8; d[8] = 255u8; d[16] = 1u8 // dest, mask, gw
+                set_u32_le_vec(mut d, 20u64, 4u32)     // iface index
+                set_u32_le_vec(mut d, 40u64, 25u32)    // metric
+                .Some(.Ok { data: move d })
+            }
+        }
+    }
+
+    fn get_mib_stats(kind: MibStatsKind) -> Option<MibBytesResult> {
+        if t_rd64(cfg + CFG_MIB_ENABLE) == 0u64 { return .None }
+        let sz = match kind {
+            .Ip => MIB_IPSTATS_SIZE
+            .Tcp => MIB_TCPSTATS_SIZE
+            .Udp => MIB_UDPSTATS_SIZE
+        }
+        let d = make_zero_vec(sz)
+        set_u32_le_vec(mut d, 0u64, 42u32)
+        .Some(.Ok { data: move d })
+    }
+
+    fn get_ip_net_rows() -> Option<MibNetRowsResult> {
+        if t_rd64(cfg + CFG_MIB_ENABLE) == 0u64 { return .None }
+        .Some(.Ok {
+            rows: [
+                IpNetRow2 {
+                    luid: 400u64
+                    addr: [10u8, 0u8, 0u8, 9u8]
+                    physical: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8]
+                    physical_len: 6u32
+                    kind: 3u32
+                }
+            ]
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table integrity, registration, ordinals, and lifecycle
+// ---------------------------------------------------------------------------
+
+test "tables match exact counts sorting and dispatch band bounds" {
+    assert DISPATCH_BASE == 0xFFFF_4000_5F00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 69u64
+    assert FORWARD_COUNT == 16u64
+    assert ORDINAL_EXPORT_COUNT == 20u64
+    assert TOTAL_TSV_EXPORTS == 85u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 69u64 * 16u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(va) = export_va(id) else { assert false; return }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(va) == .Some(id)
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert export_id_by_name(dll, name) == .Some(id)
+        if i + 1u64 < EXPORT_COUNT {
+            let next = EXPORT_ENTRIES[i + 1u64]
+            if next.0 == dll {
+                assert cmp_ascii(name, next.1) < 0i32
+            }
+        }
+    }
+    assert export_name_by_id(69u32).is_none()
+    assert export_va(69u32).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    let fwds = forward_exports()
+    assert fwds.len() == 16u64
+    let ords = wsock32_ordinal_exports()
+    assert ords.len() == 20u64
+    let seen_ords: Set<u16> = Set.new()
+    for o in ords {
+        assert seen_ords.insert(o.ordinal)
+    }
+    assert seen_ords.contains(7u16)
+    assert seen_ords.contains(21u16)
+    assert seen_ords.contains(1001u16)
+    assert seen_ords.contains(1100u16)
+    assert seen_ords.contains(1101u16)
+    assert seen_ords.contains(1140u16)
+    assert seen_ords.contains(1141u16)
+    assert seen_ords.contains(1142u16)
+}
+
+test "register_exports validates bounds preserves existing and resolves forwards" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FFF0u64, 16u64)) is .Err(.AddressOverflow)
+
+    // Pre-populate a sentinel ws2_32 direct export and a W1 wsock32 forward.
+    reg.register_export("ws2_32.dll", .Name("WSARecvMsg"), .FnPtr(0x1111_0000u64))
+    reg.register_forward("wsock32.dll", .Name("accept"), "ws2_32.dll", .Name("accept"))
+    reg.register_forward("wsock32.dll", .Ordinal(1u16), "ws2_32.dll", .Name("accept"))
+
+    let wrote = register_exports(mut reg)
+    assert wrote == 84u64
+    assert (try reg.resolve_name("ws2_32.dll", "WSARecvMsg")) == .Ok(.FnPtr(0x1111_0000u64))
+    assert (try reg.resolve_name("wsock32.dll", "getsockopt")) == .Ok(.FnPtr(DISPATCH_BASE + 66u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 7u16)) == .Ok(.FnPtr(DISPATCH_BASE + 66u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 21u16)) == .Ok(.FnPtr(DISPATCH_BASE + 68u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 1001u16)) == .Ok(.FnPtr(DISPATCH_BASE + 65u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 1100u16)) == .Ok(.FnPtr(DISPATCH_BASE + 67u64 * 16u64))
+    // Forwarded wsock32 symbols resolve to mswsock.dll concrete VAs.
+    assert (try reg.resolve_ordinal("wsock32.dll", 1140u16)) == .Ok(.FnPtr(DISPATCH_BASE + 21u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 1141u16)) == .Ok(.FnPtr(DISPATCH_BASE + 0u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 1142u16)) == .Ok(.FnPtr(DISPATCH_BASE + 3u64 * 16u64))
+    assert (try reg.resolve_name("wsock32.dll", "EnumProtocolsA")) == .Ok(.FnPtr(DISPATCH_BASE + 1u64 * 16u64))
+    assert (try reg.resolve_ordinal("wsock32.dll", 1111u16)) == .Ok(.FnPtr(DISPATCH_BASE + 1u64 * 16u64))
+    // Fresh empty registry receives all 85.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg2) == 85u64
+}
+
+test "default host fails closed and destroy is idempotent" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let st = new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        // AcceptEx fails closed with WSAEOPNOTSUPP.
+        let r_acc = dispatch_va(mut st, DISPATCH_BASE, Win64Args {})
+        assert r_acc == .Some(0u64)
+        assert win32_rt_base.tls_get_last_error() == WSAEOPNOTSUPP
+        // WSApSetPostRoutine fails closed with WSANOTINITIALISED.
+        let r_post = dispatch_va(mut st, DISPATCH_BASE + 49u64 * 16u64, Win64Args { rcx: 0x4000u64 })
+        assert r_post == .Some(0xFFFF_FFFF_FFFF_FFFFu64)
+        assert win32_rt_base.tls_get_last_error() == WSANOTINITIALISED
+        // Allocate a netent slot via getnetbyname("loopback") and verify destroy cleans it.
+        t_wr_cstr(arena, "loopback")
+        let net_ptr = dispatch_va(mut st, DISPATCH_BASE + 25u64 * 16u64, Win64Args { rcx: arena })
+        assert (net_ptr ?? 0u64) != 0u64
+        assert !st.netent_by_thread.is_empty()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.netent_by_thread.is_empty()
+        st.destroy() // idempotent
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        t_free_arena(arena)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mswsock.dll tests
+// ---------------------------------------------------------------------------
+
+test "mswsock GetAcceptExSockaddrs EnumProtocols WSARecvEx and service entry points" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let buf = arena + 0x2000u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            // GetAcceptExSockaddrs: null buffer clears outputs.
+            let lsa = arena + 0x3000u64
+            let llen = arena + 0x3008u64
+            let rsa = arena + 0x3010u64
+            let rlen = arena + 0x3018u64
+            t_wr64(lsa, 0x99u64); t_wr32(llen, 99u32)
+            let _ = t_call(mut st, MSWSOCK_DLL, "GetAcceptExSockaddrs",
+                t_stack_args(rsp, 0u64, 16u64, 32u64, 32u64, [lsa, llen, rsa, rlen]))
+            assert t_rd64(lsa) == 0u64 && t_rd32(llen) == 0u32
+            // IPv4 local at +16, IPv6 remote at +48.
+            t_wr16(buf + 16u64, AF_INET)
+            t_wr16(buf + 48u64, AF_INET6)
+            let _ = t_call(mut st, MSWSOCK_DLL, "GetAcceptExSockaddrs",
+                t_stack_args(rsp, buf, 16u64, 32u64, 44u64, [lsa, llen, rsa, rlen]))
+            assert t_rd64(lsa) == buf + 16u64 && t_rd32(llen) == 16u32
+            assert t_rd64(rsa) == buf + 48u64 && t_rd32(rlen) == 28u32
+
+            // EnumProtocolsA: probe size then read 4 40-byte records.
+            let plen_va = arena + 0x3100u64
+            t_wr32(plen_va, 0u32)
+            let rc0 = t_call(mut st, MSWSOCK_DLL, "EnumProtocolsA", Win64Args { rcx: 0u64, rdx: 0u64, r8: plen_va })
+            assert rc0 == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAENOBUFS
+            assert t_rd32(plen_va) >= 160u32
+            let rc1 = t_call(mut st, MSWSOCK_DLL, "EnumProtocolsA", Win64Args { rcx: 0u64, rdx: buf + 1u64, r8: plen_va })
+            assert rc1 == 4u64
+            assert t_rd32(buf + 1u64 + 4u64) == 2u32 // AF_INET
+            assert t_rd32(buf + 1u64 + 20u64) == 6u32 // TCP
+            assert t_rd_cstr(t_rd64(buf + 1u64 + 32u64)) == "TCP/IP"
+
+            // EnumProtocolsW filtered to UDP only.
+            let filt = arena + 0x3110u64
+            t_wr32(filt, 17u32); t_wr32(filt + 4u64, 0u32)
+            t_wr32(plen_va, 2048u32)
+            let rc_u = t_call(mut st, MSWSOCK_DLL, "EnumProtocolsW", Win64Args { rcx: filt, rdx: buf, r8: plen_va })
+            assert rc_u == 2u64
+            assert t_rd_wstr(t_rd64(buf + 32u64)) == "UDP/IP"
+
+            // WSARecvEx: negative len, zero-len stream rejected, dgram allowed, partial sets MSG_PARTIAL.
+            let fl = arena + 0x3200u64
+            t_wr32(fl, 0x1234u32)
+            assert t_call(mut st, MSWSOCK_DLL, "WSARecvEx", Win64Args { rcx: 1u64, rdx: buf, r8: 0xFFFF_FFFFu64, r9: fl }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEINVAL
+            t_wr64(cfg + CFG_SOCK_TYPE, 1u64)
+            assert t_call(mut st, MSWSOCK_DLL, "WSARecvEx", Win64Args { rcx: 1u64, rdx: buf, r8: 0u64, r9: fl }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEINVAL
+            t_wr64(cfg + CFG_SOCK_TYPE, 2u64)
+            t_wr64(cfg + CFG_RECV_MODE, 1u64); t_wr64(cfg + CFG_RECV_VAL, 0u64)
+            assert t_call(mut st, MSWSOCK_DLL, "WSARecvEx", Win64Args { rcx: 1u64, rdx: buf, r8: 0u64, r9: fl }) == 0u64
+            assert t_rd32(fl) == 0u32
+            t_wr64(cfg + CFG_RECV_MODE, 2u64); t_wr64(cfg + CFG_RECV_VAL, 12u64)
+            assert t_call(mut st, MSWSOCK_DLL, "WSARecvEx", Win64Args { rcx: 1u64, rdx: buf, r8: 12u64, r9: fl }) == 12u64
+            assert t_rd32(fl) == 0x8000u32
+
+            // Service/provider entry points.
+            assert t_call(mut st, MSWSOCK_DLL, "MigrateWinsockConfiguration", Win64Args {}) == 0u64
+            assert t_call(mut st, MSWSOCK_DLL, "NPLoadNameSpaces", Win64Args {}) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEPROVIDERFAILEDINIT
+            assert t_call(mut st, MSWSOCK_DLL, "NSPStartup", Win64Args {}) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_call(mut st, MSWSOCK_DLL, "WSPStartup", Win64Args {}) == WSAEPROVIDERFAILEDINIT.to_u64()
+            assert t_call(mut st, MSWSOCK_DLL, "StartWsdpService", Win64Args {}) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, MSWSOCK_DLL, "StopWsdpService", Win64Args {}) == 0u64
+            assert t_call(mut st, MSWSOCK_DLL, "ServiceMain", Win64Args {}) == 0u64
+            assert t_call(mut st, MSWSOCK_DLL, "SvchostPushServiceGlobals", Win64Args {}) == 0u64
+
+            // AcceptEx and TransmitFile forward to host when enabled.
+            t_wr64(cfg + CFG_EXT_ENABLE, 1u64)
+            assert t_call(mut st, MSWSOCK_DLL, "AcceptEx", Win64Args { rcx: 1u64, rdx: 2u64 }) == 1u64
+            assert t_call(mut st, MSWSOCK_DLL, "TransmitFile", Win64Args { rcx: 1u64, rdx: 0u64 }) == 1u64
+            assert t_rd64(cfg + CFG_EXT_CALLS) == 2u64
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "mswsock dn_expand inet_network getnetbyname rresvport and BSD stubs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let pkt = arena + 0x2000u64
+        let out = arena + 0x2400u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            // "\x03net\0\x03one\xc0\0\x03two\xc0\x05\xaa"
+            t_wr_bytes(pkt, [
+                3u8, 'n', 'e', 't', 0u8,
+                3u8, 'o', 'n', 'e', 0xC0u8, 0u8,
+                3u8, 't', 'w', 'o', 0xC0u8, 5u8, 0xAAu8,
+            ])
+            let used = t_call(mut st, MSWSOCK_DLL, "dn_expand",
+                t_stack_args(rsp, pkt, pkt + 18u64, pkt + 11u64, out, [64u64]))
+            assert used == 6u64
+            assert t_rd_cstr(out) == "two.one.net"
+            // Escaped dot and NUL/control byte.
+            t_wr_bytes(pkt + 64u64, [3u8, 'a', '.', ' ', 0u8])
+            let u2 = t_call(mut st, MSWSOCK_DLL, "dn_expand",
+                t_stack_args(rsp, pkt + 64u64, pkt + 69u64, pkt + 64u64, out, [64u64]))
+            assert u2 == 5u64
+            assert t_rd_cstr(out) == "a\\.\\032"
+            // Self-pointer rejected.
+            t_wr_bytes(pkt + 128u64, [0xC0u8, 0u8])
+            assert t_call(mut st, MSWSOCK_DLL, "dn_expand",
+                t_stack_args(rsp, pkt + 128u64, pkt + 130u64, pkt + 128u64, out, [64u64])) == 0xFFFF_FFFF_FFFF_FFFFu64
+
+            // BSD inet_network (8-bit packing per component).
+            t_wr_cstr(out, "127.1 trailing")
+            assert t_call(mut st, MSWSOCK_DLL, "inet_network", Win64Args { rcx: out }) == 0x0000_7F01u64
+            t_wr_cstr(out, "0x0a.010.255")
+            assert t_call(mut st, MSWSOCK_DLL, "inet_network", Win64Args { rcx: out }) == 0x000A_08FFu64
+            t_wr_cstr(out, "+1.2")
+            assert t_call(mut st, MSWSOCK_DLL, "inet_network", Win64Args { rcx: out }) == 0xFFFF_FFFFu64
+            assert t_call(mut st, MSWSOCK_DLL, "inet_network", Win64Args { rcx: 0u64 }) == 0xFFFF_FFFFu64
+
+            // getnetbyname with /etc/networks hook and alias lookup.
+            t_wr64(cfg + CFG_NETDB_ENABLE, 1u64)
+            t_wr_cstr(out, "CORP")
+            let p1 = t_call(mut st, MSWSOCK_DLL, "getnetbyname", Win64Args { rcx: out })
+            assert p1 != 0u64
+            assert t_rd_cstr(t_rd64(p1)) == "corpnet"
+            assert t_rd16(p1 + 16u64) == AF_INET
+            assert t_rd32(p1 + 20u64) == 0x0000_0A14u32
+            let alias0 = t_rd64(t_rd64(p1 + 8u64))
+            assert t_rd_cstr(alias0) == "corp"
+            // Passing alias pointer back into getnetbyname succeeds.
+            let p2 = t_call(mut st, MSWSOCK_DLL, "getnetbyname", Win64Args { rcx: alias0 })
+            assert p2 != 0u64 && t_rd32(p2 + 20u64) == 0x0000_0A14u32
+            // Loopback "127" expands to 0x7F00_0000.
+            t_wr_cstr(out, "lo-net")
+            let p3 = t_call(mut st, MSWSOCK_DLL, "getnetbyname", Win64Args { rcx: out })
+            assert p3 != 0u64 && t_rd32(p3 + 20u64) == 0x7F00_0000u32
+            // Missing network.
+            t_wr_cstr(out, "nope")
+            assert t_call(mut st, MSWSOCK_DLL, "getnetbyname", Win64Args { rcx: out }) == 0u64
+            assert win32_rt_base.tls_get_last_error() == WSAHOST_NOT_FOUND
+
+            // rresvport retry loop + WSAEACCES early exit.
+            let port_va = arena + 0x2600u64
+            t_wr32(port_va, 600u32)
+            t_wr64(cfg + CFG_BIND_OK_PORT, 598u64)
+            assert t_call(mut st, MSWSOCK_DLL, "rresvport", Win64Args { rcx: port_va }) == 0x1234u64
+            assert t_rd32(port_va) == 598u32
+            assert t_rd64(cfg + CFG_BIND_TRIES) == 3u64
+            t_wr64(cfg + CFG_BIND_TRIES, 0u64)
+            t_wr64(cfg + CFG_BIND_OK_PORT, 1u64)
+            assert t_call(mut st, MSWSOCK_DLL, "rresvport", Win64Args { rcx: port_va }) == INVALID_SOCKET
+            assert t_rd64(cfg + CFG_BIND_TRIES) == 1u64
+            assert t_rd64(cfg + CFG_SOCK_CLOSED) == 1u64
+            assert win32_rt_base.tls_get_last_error() == WSAEACCES
+
+            // s_perror, sethostname, rcmd, rexec.
+            win32_rt_base.tls_set_last_error(10061u32)
+            let _ = t_call(mut st, MSWSOCK_DLL, "s_perror", Win64Args { rcx: out })
+            assert t_rd64(cfg + CFG_PERROR_COUNT) == 1u64 && t_rd64(cfg + CFG_PERROR_ERR) == 10061u64
+            assert t_call(mut st, MSWSOCK_DLL, "sethostname", Win64Args { rcx: out, rdx: 4u64 }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEACCES
+            assert t_call(mut st, MSWSOCK_DLL, "rcmd", t_stack_args(rsp, out, 514u64, out, out, [out])) == INVALID_SOCKET
+            assert win32_rt_base.tls_get_last_error() == WSAECONNREFUSED
+            assert t_call(mut st, MSWSOCK_DLL, "rexec", t_stack_args(rsp, 0u64, 512u64, out, out, [out])) == INVALID_SOCKET
+            assert win32_rt_base.tls_get_last_error() == WSAEFAULT
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "mswsock legacy NSP services and GetAddressByName" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            // GetTypeByNameA / GetNameByTypeA well-known & tcp/port.
+            let name_va = arena + 0x2000u64
+            let guid_va = arena + 0x2100u64
+            let out_va = arena + 0x2200u64
+            t_wr_cstr(name_va, "HTTP")
+            assert t_call(mut st, MSWSOCK_DLL, "GetTypeByNameA", Win64Args { rcx: name_va, rdx: guid_va }) == 0u64
+            assert t_rd_guid(guid_va) == svcid_tcp(80u16)
+            assert t_call(mut st, MSWSOCK_DLL, "GetNameByTypeA", Win64Args { rcx: guid_va, rdx: out_va, r8: 32u64 }) == 0u64
+            assert t_rd_cstr(out_va) == "http"
+            t_wr_wstr(name_va, "udp/9999")
+            assert t_call(mut st, MSWSOCK_DLL, "GetTypeByNameW", Win64Args { rcx: name_va, rdx: guid_va }) == 0u64
+            assert t_call(mut st, MSWSOCK_DLL, "GetNameByTypeW", Win64Args { rcx: guid_va, rdx: out_va, r8: 4u64 }) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert t_call(mut st, MSWSOCK_DLL, "GetNameByTypeW", Win64Args { rcx: guid_va, rdx: out_va, r8: 64u64 }) == 0u64
+            assert t_rd_wstr(out_va) == "udp/9999"
+
+            // SetServiceA: ADD_TYPE with TcpPort=4242, REGISTER deferred, FLUSH, GetServiceA.
+            let custom_id = port_bytes.Guid { data1: 0x1122_3344u32, data2: 1u16, data3: 2u16, data4: [3u8; 8] }
+            t_wr_guid(guid_va, custom_id)
+            let tname_va = arena + 0x2300u64; t_wr_cstr(tname_va, "MyGameSvc")
+            let kname_va = arena + 0x2340u64; t_wr_cstr(kname_va, "TcpPort")
+            let pval_va = arena + 0x2380u64; t_wr32(pval_va, 4242u32)
+            let blob_va = arena + 0x2400u64 // 16 + 32 = 48
+            t_wr64(blob_va, tname_va); t_wr32(blob_va + 8u64, 1u32)
+            t_wr32(blob_va + 16u64, NS_TCPIP_LOCAL)
+            t_wr32(blob_va + 20u64, 4u32)
+            t_wr32(blob_va + 24u64, 4u32)
+            t_wr64(blob_va + 32u64, kname_va)
+            t_wr64(blob_va + 40u64, pval_va)
+            let si_va = arena + 0x2500u64 // 80 bytes
+            t_zero(si_va, 80u64)
+            t_wr64(si_va, guid_va)
+            t_wr32(si_va + 64u64, 48u32)
+            t_wr64(si_va + 72u64, blob_va)
+            let status_va = arena + 0x2580u64
+            assert t_call(mut st, MSWSOCK_DLL, "SetServiceA",
+                t_stack_args(rsp, NS_TCPIP_LOCAL.to_u64(), SERVICE_ADD_TYPE.to_u64(), 0u64, si_va, [0u64, status_va])) == 0u64
+            assert t_rd32(status_va) == 0u32
+            // Register instance deferred, verify invisible before flush, visible after.
+            let iname_va = arena + 0x2600u64; t_wr_cstr(iname_va, "lobby-1")
+            let cmt_va = arena + 0x2640u64; t_wr_cstr(cmt_va, "hello")
+            t_zero(si_va, 80u64)
+            t_wr64(si_va, guid_va); t_wr64(si_va + 8u64, iname_va); t_wr64(si_va + 16u64, cmt_va)
+            assert t_call(mut st, MSWSOCK_DLL, "SetServiceA",
+                t_stack_args(rsp, NS_TCPIP_LOCAL.to_u64(), SERVICE_REGISTER.to_u64(), SERVICE_FLAG_DEFER.to_u64(), si_va, [0u64, 0u64])) == 0u64
+            let glen_va = arena + 0x2700u64; t_wr32(glen_va, 2048u32)
+            assert t_call(mut st, MSWSOCK_DLL, "GetServiceA",
+                t_stack_args(rsp, NS_TCPIP_LOCAL.to_u64(), guid_va, iname_va, PROP_ALL.to_u64(), [out_va, glen_va, 0u64])) == 0u64
+            assert t_call(mut st, MSWSOCK_DLL, "SetServiceA",
+                t_stack_args(rsp, NS_TCPIP_LOCAL.to_u64(), SERVICE_FLUSH.to_u64(), 0u64, 0u64, [0u64, 0u64])) == 0u64
+            t_wr32(glen_va, 2048u32)
+            let cnt = t_call(mut st, MSWSOCK_DLL, "GetServiceA",
+                t_stack_args(rsp, NS_TCPIP_LOCAL.to_u64(), guid_va, iname_va, 0u64, [out_va + 1u64, glen_va, 0u64]))
+            assert cnt == 1u64
+            assert t_rd_cstr(t_rd64(out_va + 1u64 + 16u64)) == "lobby-1"
+            assert t_rd_cstr(t_rd64(out_va + 1u64 + 24u64)) == "hello"
+
+            // GetAddressByNameA: RES_SERVICE uses TcpPort=4242, DNS fallback dedups.
+            t_wr32(glen_va, 2048u32)
+            let alias_va = arena + 0x3000u64
+            let alen_va = arena + 0x3100u64; t_wr32(alen_va, 64u32)
+            let n_bind = t_call(mut st, MSWSOCK_DLL, "GetAddressByNameA",
+                t_stack_args(rsp, 0u64, guid_va, 0u64, 0u64, [RES_SERVICE.to_u64(), 0u64, out_va, glen_va, alias_va, alen_va]))
+            assert n_bind == 2u64
+            assert t_rd32(alen_va) == 2u32
+            t_wr64(cfg + CFG_DNS_ENABLE, 1u64)
+            t_wr_guid(guid_va, svcid_tcp(443u16))
+            t_wr_cstr(name_va, "example.test")
+            t_wr32(glen_va, 2048u32); t_wr32(alen_va, 64u32)
+            let n_dns = t_call(mut st, MSWSOCK_DLL, "GetAddressByNameA",
+                t_stack_args(rsp, NS_DNS.to_u64(), guid_va, name_va, 0u64, [0u64, 0u64, out_va, glen_va, alias_va, alen_va]))
+            assert n_dns == 1u64
+            assert t_rd_cstr(alias_va) == "example.test"
+            assert t_rd32(alen_va) == 14u32
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wsock32.dll tests
+// ---------------------------------------------------------------------------
+
+test "wsock32 getsockopt setsockopt and inet_network semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let buf = arena + 0x2000u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            t_wr64(cfg + CFG_OPT_ENABLE, 1u64)
+            // IPPROTO_IP (0) option 7 (WS1 IP_TTL) -> 4 (WS2 IP_TTL).
+            assert t_call(mut st, WSOCK32_DLL, "getsockopt",
+                t_stack_args(rsp, 5u64, 0u64, 7u64, buf, [buf + 8u64])) == 0u64
+            assert t_rd64(cfg + CFG_LAST_OPT_NAME) == 4u64 && t_rd64(cfg + CFG_LAST_OPT_SET) == 0u64
+            // IPPROTO_IP option 5 (WS1 IP_ADD_MEMBERSHIP) -> 12.
+            assert t_call(mut st, WSOCK32_DLL, "setsockopt",
+                t_stack_args(rsp, 5u64, 0u64, 5u64, buf, [8u64])) == 0u64
+            assert t_rd64(cfg + CFG_LAST_OPT_NAME) == 12u64 && t_rd64(cfg + CFG_LAST_OPT_SET) == 1u64
+            // Non-zero level passes through unchanged.
+            assert t_call(mut st, WSOCK32_DLL, "setsockopt",
+                t_stack_args(rsp, 5u64, 0xFFFFu64, 7u64, buf, [4u64])) == 0u64
+            assert t_rd64(cfg + CFG_LAST_OPT_NAME) == 7u64
+
+            // wsock32!inet_network == ntohl(inet_addr(s)).
+            t_wr_cstr(buf, "127.1")
+            assert t_call(mut st, WSOCK32_DLL, "inet_network", Win64Args { rcx: buf }) == 0x7F00_0001u64
+            t_wr_cstr(buf, " ")
+            assert t_call(mut st, WSOCK32_DLL, "inet_network", Win64Args { rcx: buf }) == 0u64
+            win32_rt_base.tls_set_last_error(777u32)
+            t_wr_cstr(buf, "bad")
+            assert t_call(mut st, WSOCK32_DLL, "inet_network", Win64Args { rcx: buf }) == 0xFFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == 777u32
+            assert t_call(mut st, WSOCK32_DLL, "inet_network", Win64Args { rcx: 0u64 }) == 0xFFFF_FFFFu64
+            assert win32_rt_base.tls_get_last_error() == WSAEFAULT
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "wsock32 WsControl TDI queries and validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let cfg = arena
+        let rsp = arena + 0x1000u64
+        let req = arena + 0x2000u64
+        let rlen = arena + 0x2100u64
+        let out = arena + 0x2200u64
+        let olen = arena + 0x2600u64
+        let st = new()
+        provide { MockWinsockHost(cfg) } {
+            t_wr32(rlen, 20u32)
+            t_wr32(req + 0u64, 0x400u32) // CO_TL_ENTITY
+            t_wr32(req + 4u64, 0u32)
+            t_wr32(req + 8u64, 0x100u32) // INFO_CLASS_GENERIC
+            t_wr32(req + 12u64, 0x100u32) // INFO_TYPE_PROVIDER
+            t_wr32(req + 16u64, 1u32)    // ENTITY_TYPE_ID
+            t_wr32(olen, 4u32)
+            // Standalone entity type lookup succeeds without MIB host.
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(out) == 0x404u32
+            // Short buffer leaves both out and olen intact.
+            t_wr32(out, 0xCAFEu32); t_wr32(olen, 2u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == ERROR_LOCK_VIOLATION.to_u64()
+            assert t_rd32(out) == 0xCAFEu32 && t_rd32(olen) == 2u32
+            // Unsupported action returns WSAEOPNOTSUPP.
+            t_wr32(olen, 4u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 1u64, req, rlen, [out, olen])) == WSAEOPNOTSUPP.to_u64()
+            // Missing MIB host fails closed with ERROR_NOT_SUPPORTED.
+            t_wr32(req + 16u64, 0u32) // ENTITY_LIST_ID
+            t_wr32(olen, 128u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == ERROR_NOT_SUPPORTED.to_u64()
+
+            // Enable MIB host.
+            t_wr64(cfg + CFG_MIB_ENABLE, 1u64)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            // 2 transport + 1 AT (idx 4) + 2*2 (CL_NL, IF) = 7 entities * 8 = 56 bytes.
+            assert t_rd32(olen) == 56u32
+            // TCP table swaps BE ports to LE DWORDs.
+            t_wr32(req + 0u64, 0x400u32); t_wr32(req + 8u64, 0x200u32); t_wr32(req + 16u64, 0x101u32)
+            t_wr32(olen, 128u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 20u32
+            assert t_rd32(out + 8u64) == 80u32 && t_rd32(out + 16u64) == 443u32
+            // Route table produces 48-byte IPRouteEntry.
+            t_wr32(req + 0u64, 0x301u32); t_wr32(req + 8u64, 0x200u32); t_wr32(req + 16u64, 0x101u32)
+            t_wr32(olen, 128u32)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 48u32 && t_rd32(out + 4u64) == 4u32 && t_rd32(out + 8u64) == 25u32
+            // Proxy ARP rejects non-zero context at +24 when request_bytes == 40.
+            t_wr32(req + 0u64, 0x280u32); t_wr32(req + 4u64, 4u32); t_wr32(req + 8u64, 0x300u32)
+            t_wr32(req + 16u64, 0x101u32); t_wr32(rlen, 40u32); t_wr64(req + 24u64, 1u64)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == ERROR_INVALID_PARAMETER.to_u64()
+            t_wr64(req + 24u64, 0u64); t_wr64(req + 32u64, 0u64)
+            assert t_call(mut st, WSOCK32_DLL, "WsControl",
+                t_stack_args(rsp, 6u64, 0u64, req, rlen, [out, olen])) == 0u64
+            assert t_rd32(olen) == 12u32
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}

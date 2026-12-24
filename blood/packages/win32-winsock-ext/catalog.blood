@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mswsock/catalog.rs and
+// crates/win32-rt/src/misc/mswsock.rs (Wine 11.23/12.0-rc2 include/{nspapi,svcguid}.h).
+// Copyright (C) 2001 Stefan Leichter, 2003 André Johansen, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local service class and instance namespace catalog shared by
+/// Winsock 1.1 (`mswsock`/`wsock32`) and Winsock 2 (`ws2_32`).
+namespace win32_winsock_ext
+
+/// One named attribute stored on a `ServiceClass`.
+@derive(Eq)
+pub struct ClassValue {
+    pub name: str
+    pub ns_id: u32
+    pub kind: u32
+    pub data: Vec<u8>
+}
+
+/// Registered service class (`WSAInstallServiceClass` / `SERVICE_ADD_TYPE`).
+@derive(Eq)
+pub struct ServiceClass {
+    pub id: port_bytes.Guid
+    pub name: str
+    pub values: Vec<ClassValue>
+}
+
+/// One local/remote address pair belonging to a `ServiceInstance`.
+@derive(Eq)
+pub struct ServiceAddr {
+    pub local: Vec<u8>
+    pub remote: Vec<u8>
+    pub socket_type: i32
+    pub protocol: i32
+    pub kind: u32
+    pub flags: u32
+}
+
+/// Registered or synthesized service instance record.
+@derive(Eq)
+pub struct ServiceInstance {
+    pub ns_id: u32
+    pub id: port_bytes.Guid
+    pub name: str
+    pub context: str
+    pub version: Option<u32>
+    pub comment: str
+    pub locale: str
+    pub machine: str
+    pub display: u32
+    pub time: u32
+    pub addresses: Vec<ServiceAddr>
+    pub blob: Option<Vec<u8>>
+}
+
+/// Action applied to a service instance.
+@derive(Copy, Eq, Show)
+pub enum ServiceAction {
+    Register
+    Deregister
+    Delete
+}
+
+/// Catalog slot retaining deregistered instances (so class removal sees refs).
+@derive(Eq)
+pub struct CatalogEntry {
+    pub instance: ServiceInstance
+    pub active: bool
+}
+
+/// Deferred Winsock 1.1 `SetService` update queued via `SERVICE_FLAG_DEFER`.
+@derive(Eq)
+pub struct PendingLegacyOp {
+    pub instance: ServiceInstance
+    pub action: ServiceAction
+}
+
+/// Transport triple `(port, socket_type, protocol)`.
+@derive(Copy, Eq, Show)
+priv struct TransportSpec {
+    port: u16
+    socket_type: i32
+    protocol: i32
+}
+
+priv fn svcid_tcp(port: u16) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0009_0000u32 | port.to_u32()
+        data2: 0u16
+        data3: 0u16
+        data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+    }
+}
+
+priv fn svcid_udp(port: u16) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x000A_0000u32 | port.to_u32()
+        data2: 0u16
+        data3: 0u16
+        data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+    }
+}
+
+priv fn is_svcid_tail(g: port_bytes.Guid) -> bool {
+    g.data2 == 0u16
+        && g.data3 == 0u16
+        && g.data4[0] == 0xC0u8
+        && g.data4[1] == 0u8
+        && g.data4[2] == 0u8
+        && g.data4[3] == 0u8
+        && g.data4[4] == 0u8
+        && g.data4[5] == 0u8
+        && g.data4[6] == 0u8
+        && g.data4[7] == 0x46u8
+}
+
+priv fn is_internet_id(id: port_bytes.Guid) -> bool {
+    if id == guid_svcid_hostaddrbyname() { return true }
+    let hi = id.data1 >> 16
+    is_svcid_tail(id) && (hi == 9u32 || hi == 10u32)
+}
+
+priv fn port_and_proto_from_svcid(id: Option<port_bytes.Guid>) -> TransportSpec {
+    let .Some(g) = id else {
+        return TransportSpec { port: 0u16, socket_type: SOCK_STREAM, protocol: IPPROTO_TCP }
+    }
+    if is_svcid_tail(g) {
+        let hi = g.data1 >> 16
+        let port = (g.data1 & 0xFFFFu32).to_u16()
+        if hi == 9u32 {
+            return TransportSpec { port, socket_type: SOCK_STREAM, protocol: IPPROTO_TCP }
+        }
+        if hi == 10u32 {
+            return TransportSpec { port, socket_type: SOCK_DGRAM, protocol: IPPROTO_UDP }
+        }
+    }
+    TransportSpec { port: 0u16, socket_type: SOCK_STREAM, protocol: IPPROTO_TCP }
+}
+
+priv fn parse_u16_decimal(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        v = v * 10u32 + (b - '0').to_u32()
+    }
+    if v > 65535u32 { return .None }
+    .Some(v.to_u16())
+}
+
+priv const WELL_KNOWN_SERVICES: [(str, u16, bool); 21] = [
+    ("echo", 7u16, true)
+    ("ftp", 21u16, true)
+    ("ssh", 22u16, true)
+    ("telnet", 23u16, true)
+    ("smtp", 25u16, true)
+    ("domain", 53u16, false)
+    ("dns", 53u16, false)
+    ("http", 80u16, true)
+    ("www", 80u16, true)
+    ("pop3", 110u16, true)
+    ("ntp", 123u16, false)
+    ("imap", 143u16, true)
+    ("snmp", 161u16, false)
+    ("ldap", 389u16, true)
+    ("https", 443u16, true)
+    ("smb", 445u16, true)
+    ("smtps", 465u16, true)
+    ("ldaps", 636u16, true)
+    ("imaps", 993u16, true)
+    ("pop3s", 995u16, true)
+    ("rdp", 3389u16, true)
+]
+
+priv fn catalog_class_id(state: WinsockExtState, name: str) -> Option<port_bytes.Guid> {
+    for c in state.classes {
+        if eq_ci(c.name, name) { return .Some(c.id) }
+    }
+    .None
+}
+
+priv fn catalog_class(state: WinsockExtState, id: port_bytes.Guid) -> Option<ServiceClass> {
+    for c in state.classes {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn lookup_service_type(state: WinsockExtState, name: str) -> Option<port_bytes.Guid> {
+    let lower = ascii_lower(ascii_trim(name))
+    if lower.is_empty() { return .None }
+    if lower.starts_with("tcp/") {
+        if parse_u16_decimal(slice_str_bytes(lower, 4u64, lower.len())) is .Some(port) {
+            return .Some(svcid_tcp(port))
+        }
+    }
+    if lower.starts_with("udp/") {
+        if parse_u16_decimal(slice_str_bytes(lower, 4u64, lower.len())) is .Some(port) {
+            return .Some(svcid_udp(port))
+        }
+    }
+    if catalog_class_id(state, lower) is .Some(g) {
+        return .Some(g)
+    }
+    for entry in WELL_KNOWN_SERVICES {
+        if lower == entry.0 {
+            return .Some(if entry.2 { svcid_tcp(entry.1) } else { svcid_udp(entry.1) })
+        }
+    }
+    .None
+}
+
+priv fn lookup_service_name(state: WinsockExtState, g: port_bytes.Guid) -> Option<str> {
+    if catalog_class(state, g) is .Some(c) {
+        return .Some(c.name.clone())
+    }
+    if is_svcid_tail(g) {
+        let hi = g.data1 >> 16
+        let port = (g.data1 & 0xFFFFu32).to_u16()
+        if hi == 9u32 || hi == 10u32 {
+            let want_tcp = hi == 9u32
+            for entry in WELL_KNOWN_SERVICES {
+                if entry.1 == port && entry.2 == want_tcp {
+                    return .Some(entry.0.clone())
+                }
+            }
+            return .Some(if want_tcp { "tcp/$port" } else { "udp/$port" })
+        }
+    }
+    .None
+}
+
+priv fn resolve_transports(state: WinsockExtState, id: port_bytes.Guid) -> Vec<TransportSpec> {
+    if id == guid_svcid_hostaddrbyname() {
+        return [
+            TransportSpec { port: 0u16, socket_type: SOCK_STREAM, protocol: IPPROTO_TCP }
+            TransportSpec { port: 0u16, socket_type: SOCK_DGRAM, protocol: IPPROTO_UDP }
+        ]
+    }
+    if is_internet_id(id) {
+        return [port_and_proto_from_svcid(.Some(id))]
+    }
+    let out: Vec<TransportSpec> = []
+    if catalog_class(state, id) is .Some(c) {
+        for v in c.values {
+            // REG_DWORD = 4, host byte order (LE on x64).
+            if v.kind != 4u32 || v.data.len() != 4u64 { continue }
+            let port_u32 = read_u32_le_slice(v.data.view_of(), 0u64)
+            if port_u32 > 65535u32 { continue }
+            let port = port_u32.to_u16()
+            if eq_ci(v.name, "TcpPort") {
+                out.push(TransportSpec { port, socket_type: SOCK_STREAM, protocol: IPPROTO_TCP })
+            } else if eq_ci(v.name, "UdpPort") {
+                out.push(TransportSpec { port, socket_type: SOCK_DGRAM, protocol: IPPROTO_UDP })
+            }
+        }
+    }
+    move out
+}
+
+priv fn catalog_install(
+    mut state: WinsockExtState,
+    move class: ServiceClass,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    for c in state.classes {
+        if c.id == class.id || eq_ci(c.name, class.name) {
+            return .Err(WSAEALREADY)
+        }
+    }
+    state.classes.push(move class)
+    catalog_changed(mut state)
+    .Ok(())
+}
+
+priv fn catalog_remove(
+    mut state: WinsockExtState,
+    id: port_bytes.Guid,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let found: Option<u64> = .None
+    for i in 0u64..state.classes.len() {
+        if state.classes[i].id == id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .Err(WSATYPE_NOT_FOUND) }
+    for e in state.instances {
+        if e.instance.id == id { return .Err(WSAETOOMANYREFS) }
+    }
+    for p in state.pending_legacy {
+        if p.instance.id == id { return .Err(WSAETOOMANYREFS) }
+    }
+    let kept: Vec<ServiceClass> = Vec.with_capacity(state.classes.len() - 1u64)
+    for i in 0u64..state.classes.len() {
+        if i != idx {
+            kept.push(state.classes[i].clone())
+        }
+    }
+    state.classes = move kept
+    catalog_changed(mut state)
+    .Ok(())
+}
+
+priv fn catalog_snapshot(
+    state: WinsockExtState,
+    ns_id: u32,
+    id: Option<port_bytes.Guid>,
+    name: str,
+    context: str,
+) -> Vec<ServiceInstance> {
+    let out: Vec<ServiceInstance> = []
+    for e in state.instances {
+        if !e.active { continue }
+        let s = e.instance
+        if ns_id != 0u32 && s.ns_id != ns_id { continue }
+        if id is .Some(want) && s.id != want { continue }
+        if !name.is_empty() && !eq_ci(s.name, name) { continue }
+        if !context.is_empty() && !eq_ci(s.context, context) { continue }
+        out.push(s.clone())
+    }
+    move out
+}
+
+priv fn addr_list_contains(list: [ServiceAddr], needle: ServiceAddr) -> bool {
+    for a in list {
+        if a == needle { return true }
+    }
+    false
+}
+
+priv fn catalog_apply(
+    mut state: WinsockExtState,
+    move data: ServiceInstance,
+    action: ServiceAction,
+    multiple: bool,
+    legacy: bool,
+) -> Result<(), u32> {
+    let found: Option<u64> = .None
+    for i in 0u64..state.instances.len() {
+        let old = state.instances[i].instance
+        if old.ns_id == data.ns_id
+            && old.id == data.id
+            && eq_ci(old.name, data.name)
+            && eq_ci(old.context, data.context) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        if !(action is .Register) {
+            return .Err(if legacy { ERROR_SERVICE_NOT_FOUND } else { WSASERVICE_NOT_FOUND })
+        }
+        state.instances.push(CatalogEntry { instance: move data, active: true })
+        return .Ok(())
+    }
+    if action is .Register {
+        if legacy && state.instances[idx].active {
+            return .Err(ERROR_ALREADY_REGISTERED)
+        }
+        let next_data = data
+        if multiple {
+            let merged = state.instances[idx].instance.addresses.clone()
+            for a in next_data.addresses {
+                if !addr_list_contains(merged.view_of(), a) {
+                    merged.push(a.clone())
+                }
+            }
+            next_data.addresses = move merged
+        }
+        state.instances[idx] = CatalogEntry { instance: move next_data, active: true }
+        return .Ok(())
+    }
+    if multiple {
+        let cur_addrs = state.instances[idx].instance.addresses.clone()
+        for wanted in data.addresses {
+            if !addr_list_contains(cur_addrs.view_of(), wanted) {
+                return .Err(WSASERVICE_NOT_FOUND)
+            }
+        }
+        let kept: Vec<ServiceAddr> = []
+        for a in cur_addrs {
+            if !addr_list_contains(data.addresses.view_of(), a) {
+                kept.push(a.clone())
+            }
+        }
+        let still_nonempty = !kept.is_empty()
+        let updated = state.instances[idx].instance.clone()
+        updated.addresses = move kept
+        state.instances[idx].instance = move updated
+        if still_nonempty {
+            return .Ok(())
+        }
+    }
+    if action is .Delete {
+        let kept: Vec<CatalogEntry> = Vec.with_capacity(state.instances.len() - 1u64)
+        for i in 0u64..state.instances.len() {
+            if i != idx { kept.push(state.instances[i].clone()) }
+        }
+        state.instances = move kept
+    } else {
+        let updated = state.instances[idx].instance.clone()
+        updated.addresses.clear()
+        state.instances[idx] = CatalogEntry { instance: move updated, active: false }
+    }
+    .Ok(())
+}
+
+priv fn catalog_update(
+    mut state: WinsockExtState,
+    move data: ServiceInstance,
+    action: ServiceAction,
+    multiple: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if catalog_apply(mut state, move data, action, multiple, false) is .Err(e) {
+        return .Err(e)
+    }
+    catalog_changed(mut state)
+    .Ok(())
+}
+
+priv fn catalog_legacy_update(
+    mut state: WinsockExtState,
+    move data: ServiceInstance,
+    action: ServiceAction,
+    defer_op: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if defer_op {
+        state.pending_legacy.push(PendingLegacyOp { instance: move data, action })
+        return .Ok(())
+    }
+    if catalog_apply(mut state, move data, action, false, true) is .Err(e) {
+        return .Err(e)
+    }
+    catalog_changed(mut state)
+    .Ok(())
+}
+
+priv fn catalog_flush(
+    mut state: WinsockExtState,
+    ns_id: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let queued = std.mem.take(mut state.pending_legacy)
+    let first_err: Option<u32> = .None
+    let committed = false
+    for op in queued {
+        if ns_id == 0u32 || op.instance.ns_id == ns_id {
+            match catalog_apply(mut state, op.instance.clone(), op.action, false, true) {
+                .Ok(()) => { committed = true }
+                .Err(e) => {
+                    if first_err.is_none() { first_err = .Some(e) }
+                }
+            }
+        } else {
+            state.pending_legacy.push(op.clone())
+        }
+    }
+    if committed {
+        catalog_changed(mut state)
+    }
+    if first_err is .Some(e) { return .Err(e) }
+    .Ok(())
+}
+
+priv fn make_empty_instance(ns_id: u32, id: port_bytes.Guid, name: str) -> ServiceInstance {
+    ServiceInstance {
+        ns_id
+        id
+        name: name.clone()
+        context: ""
+        version: .None
+        comment: ""
+        locale: ""
+        machine: ""
+        display: 0u32
+        time: 0u32
+        addresses: []
+        blob: .None
+    }
+}

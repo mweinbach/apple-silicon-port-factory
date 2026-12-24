@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Owned instance state and lifecycle for `win32_winsock_ext` (slot 0x5F).
+
+/// Caller-owned runtime state (`WinsockExtState`), idempotent `.destroy()`,
+/// and host integration entry points (`on_wsa_cleanup`,
+/// `notify_network_locations_changed`, `post_routine`, `is_nla_first`,
+/// `ordered_protocol_ids`, `configured_provider_path`).
+///
+/// Zero new TLS or process-global slots are claimed. Per-thread `getnetbyname`
+/// buffers are stored in `netent_by_thread` keyed by `port_guest_mem.thr_self_id()`
+/// and released via `port_guest_mem.vm_free` inside `.destroy()`.
+namespace win32_winsock_ext
+
+/// Per-thread guest-visible RW mapping storing the most recent `WinNetent`.
+@derive(Copy, Default, Eq, Show)
+pub struct NetentSlot {
+    pub va: u64 = 0u64
+    pub cap: u64 = 0u64
+}
+
+/// Configured Winsock 2 transport provider entry (`WSCInstallProvider*` / `WSCUpdateProvider`).
+@derive(Eq)
+pub struct ConfiguredProvider {
+    pub path: str
+    /// Each entry is a `628`-byte `WSAPROTOCOL_INFOW` record.
+    pub entries: Vec<Vec<u8>>
+}
+
+/// Configured Winsock 2 namespace provider entry (`WSCInstallNameSpace` / `WSCEnableNSProvider`).
+@derive(Eq, Show)
+pub struct ConfiguredNamespace {
+    pub name: str
+    pub path: str
+    pub ns_id: u32
+    pub version: u32
+    pub enabled: bool
+}
+
+/// Normalized `(image_path, extra_cmd)` key for `WSC{Get,Set}ApplicationCategory`.
+@derive(Eq, Hash, Show)
+pub struct AppCategoryKey {
+    pub image: str
+    pub extra: str
+}
+
+/// All mutable state owned by `win32_winsock_ext`.
+pub struct WinsockExtState {
+    pub destroyed: bool
+    // Shared Winsock 1.1 / 2 process-local namespace catalog.
+    pub classes: Vec<ServiceClass>
+    pub instances: Vec<CatalogEntry>
+    pub pending_legacy: Vec<PendingLegacyOp>
+    pub catalog_revision: u64
+    // Active `WSALookupServiceBegin` cursors keyed by dense `u32` handle.
+    pub cursors: Map<u32, LookupCursor>
+    pub next_cursor_id: u32
+    pub nla_watch_active: bool
+    // Namespace provider priority (`false` = Tcpip then NLA, `true` = NLA then Tcpip).
+    pub nla_first: bool
+    // Ordered indices into `builtin_protocol(0..4)`.
+    pub protocol_order: [u64; 4]
+    // Configured native (64-bit) and WOW64 (32-bit) transport providers.
+    pub native_providers: Map<port_bytes.Guid, ConfiguredProvider>
+    pub wow_providers: Map<port_bytes.Guid, ConfiguredProvider>
+    // Configured namespace providers.
+    pub namespaces: Map<port_bytes.Guid, ConfiguredNamespace>
+    // Per-application LSP category masks.
+    pub app_categories: Map<AppCategoryKey, u32>
+    // Installed `WSApSetPostRoutine` callback VA (`0` = none).
+    pub post_routine: u64
+    // Per-thread `getnetbyname` guest RW buffers (freed by `.destroy()`).
+    pub netent_by_thread: Map<u64, NetentSlot>
+}
+
+priv fn default_providers() -> Map<port_bytes.Guid, ConfiguredProvider> {
+    let out: Map<port_bytes.Guid, ConfiguredProvider> = Map.new()
+    for i in 0u64..SOCKET_PROTOCOL_COUNT {
+        let p = builtin_protocol(i)
+        let gid = builtin_protocol_provider_guid(p.family)
+        let rec = encode_wsa_protocol_info_w(i)
+        if out.remove(gid) is .Some(existing) {
+            existing.entries.push(move rec)
+            out.insert(gid, move existing)
+        } else {
+            let entries: Vec<Vec<u8>> = []
+            entries.push(move rec)
+            out.insert(gid, ConfiguredProvider {
+                path: DEFAULT_MSWSOCK_PATH.clone()
+                entries: move entries
+            })
+        }
+    }
+    move out
+}
+
+priv fn default_namespaces() -> Map<port_bytes.Guid, ConfiguredNamespace> {
+    let out: Map<port_bytes.Guid, ConfiguredNamespace> = Map.new()
+    out.insert(guid_tcpip_provider(), ConfiguredNamespace {
+        name: "Tcpip"
+        path: ""
+        ns_id: NS_DNS
+        version: 0u32
+        enabled: true
+    })
+    out.insert(guid_nla_provider(), ConfiguredNamespace {
+        name: "Network Location Awareness"
+        path: ""
+        ns_id: NS_NLA
+        version: 0u32
+        enabled: true
+    })
+    move out
+}
+
+/// Construct a fresh, live `WinsockExtState` seeded with the default TCP/UDP
+/// transport providers and Tcpip/NLA namespace providers.
+pub fn WinsockExtState.new() -> WinsockExtState {
+    let native = default_providers()
+    let wow = default_providers()
+    WinsockExtState {
+        destroyed: false
+        classes: []
+        instances: []
+        pending_legacy: []
+        catalog_revision: 0u64
+        cursors: Map.new()
+        next_cursor_id: FIRST_CURSOR_ID
+        nla_watch_active: false
+        nla_first: false
+        protocol_order: [0u64, 1u64, 2u64, 3u64]
+        native_providers: move native
+        wow_providers: move wow
+        namespaces: default_namespaces()
+        app_categories: Map.new()
+        post_routine: 0u64
+        netent_by_thread: Map.new()
+    }
+}
+
+/// Convenience constructor matching the uniform `new()` package contract.
+pub fn new() -> WinsockExtState {
+    WinsockExtState.new()
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn WinsockExtState.is_destroyed(state: WinsockExtState) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state`, releasing all `getnetbyname` VM mappings.
+/// Subsequent dispatch calls return `.None`.
+pub fn WinsockExtState.destroy(
+    mut state: WinsockExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    let tids: Vec<u64> = Vec.with_capacity(state.netent_by_thread.len())
+    for tid in state.netent_by_thread.keys_view() {
+        tids.push(tid)
+    }
+    for tid in tids {
+        if state.netent_by_thread.remove(tid) is .Some(slot) {
+            if slot.va != 0u64 && slot.cap != 0u64 {
+                vm_free_best_effort(slot.va, slot.cap)
+            }
+        }
+    }
+    state.classes.clear()
+    state.instances.clear()
+    state.pending_legacy.clear()
+    state.cursors = Map.new()
+    state.nla_watch_active = false
+    state.native_providers = Map.new()
+    state.wow_providers = Map.new()
+    state.namespaces = Map.new()
+    state.app_categories = Map.new()
+    state.post_routine = 0u64
+}
+
+/// Return all exported global `DataPtr` descriptors (empty for this package).
+pub fn data_exports(_state: WinsockExtState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the currently installed `WSApSetPostRoutine` callback VA (`0` = none).
+pub fn post_routine(state: WinsockExtState) -> u64 {
+    state.post_routine
+}
+
+/// Return `true` iff NLA is ordered ahead of Tcpip (`WSCWriteNameSpaceOrder`).
+pub fn is_nla_first(state: WinsockExtState) -> bool {
+    state.nla_first
+}
+
+/// Return the 4 built-in catalog entry IDs in their current `WSCWriteProviderOrder`.
+pub fn ordered_protocol_ids(state: WinsockExtState) -> [u32; 4] {
+    [
+        builtin_protocol(state.protocol_order[0]).catalog
+        builtin_protocol(state.protocol_order[1]).catalog
+        builtin_protocol(state.protocol_order[2]).catalog
+        builtin_protocol(state.protocol_order[3]).catalog
+    ]
+}
+
+/// Return the configured native provider library path for `provider_id`, if present.
+pub fn configured_provider_path(
+    state: WinsockExtState,
+    provider_id: port_bytes.Guid,
+) -> Option<str> {
+    if state.native_providers.get_view(provider_id) is .Some(p) {
+        return .Some(p.path.clone())
+    }
+    .None
+}
+
+/// Called by the host on final `WSACleanup`: clears the post routine and cancels
+/// outstanding `WSALookupService` cursors without posting completion callbacks
+/// (writing `STATUS_CANCELLED` to pending `OVERLAPPED` blocks, matching Rust).
+pub fn on_wsa_cleanup(
+    mut state: WinsockExtState,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if state.destroyed {
+        return
+    }
+    state.post_routine = 0u64
+    cleanup_all_cursors(mut state)
+}
+
+/// Called by the host NSI observer when active network locations change.
+pub fn notify_network_locations_changed(
+    mut state: WinsockExtState,
+    adapters: [NetworkLocationAdapter],
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if state.destroyed {
+        return
+    }
+    deliver_lookup_changes(mut state, .Some(adapters))
+}

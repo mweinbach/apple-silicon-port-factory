@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wsock32.rs,
+// crates/win32-rt/src/misc/wsock32/control.rs, and
+// crates/win32-rt/src/misc/ws2_32.rs (Wine 12.0-rc2 dlls/wsock32/{socket.c,
+// protocol.c,wscontrol.h,wsock32.spec}).
+// Copyright (C) 1993, 1994, 1996, 1997 John Brezak, Erik Bos, Alex Korobka,
+// 2000 James Hatheway, 2001 Stefan Leichter, 2003 Juan Lang,
+// 2008 Hans Leidekker, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Distinct `wsock32.dll` concrete exports (`getsockopt` `#7`, `setsockopt` `#21`,
+/// `WsControl` `#1001`, and `inet_network` `#1100`).
+namespace win32_winsock_ext
+
+priv const INFO_TYPE_PROVIDER: u32 = 0x100u32
+priv const QUERY_INFO: u32 = 0u32
+priv const INFO_CLASS_GENERIC: u32 = 0x100u32
+priv const INFO_CLASS_PROTOCOL: u32 = 0x200u32
+priv const INFO_CLASS_IMPLEMENTATION: u32 = 0x300u32
+priv const ENTITY_LIST_ID: u32 = 0u32
+priv const ENTITY_TYPE_ID: u32 = 1u32
+priv const IP_MIB_TABLE_ENTRY_ID: u32 = 0x101u32
+priv const IP_MIB_ADDRTABLE_ENTRY_ID: u32 = 0x102u32
+
+priv const IF_GENERIC: u32 = 0x200u32
+priv const AT_ENTITY: u32 = 0x280u32
+priv const AT_ARP: u32 = 0x280u32
+priv const CL_NL_ENTITY: u32 = 0x301u32
+priv const CO_TL_ENTITY: u32 = 0x400u32
+priv const CL_TL_ENTITY: u32 = 0x401u32
+
+priv const IF_INDEX_OFFSET: u64 = 0x200u64
+priv const IF_DESCR_OFFSET: u64 = 0x25Cu64
+
+/// Map Winsock 1.1 `IPPROTO_IP` (level 0) option IDs `2..=9` to Winsock 2 IDs.
+priv fn ws1_to_ws2_option(level: i32, name: i32) -> i32 {
+    if level != 0i32 { return name }
+    match name {
+        2i32 => 9i32  // IP_MULTICAST_IF
+        3i32 => 10i32 // IP_MULTICAST_TTL
+        4i32 => 11i32 // IP_MULTICAST_LOOP
+        5i32 => 12i32 // IP_ADD_MEMBERSHIP
+        6i32 => 13i32 // IP_DROP_MEMBERSHIP
+        7i32 => 4i32  // IP_TTL
+        8i32 => 3i32  // IP_TOS
+        9i32 => 14i32 // IP_DONTFRAGMENT
+        _ => name
+    }
+}
+
+/// `wsock32.dll!getsockopt` (`#7`).
+priv fn wsock32_getsockopt(
+    sock: u64,
+    level: i32,
+    name: i32,
+    value_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if WinsockExtHost.getsockopt(sock, level, ws1_to_ws2_option(level, name), value_va, len_va) is .Some(rc) {
+        return rc
+    }
+    fail_wsa(WSAEOPNOTSUPP)
+}
+
+/// `wsock32.dll!setsockopt` (`#21`).
+priv fn wsock32_setsockopt(
+    sock: u64,
+    level: i32,
+    name: i32,
+    value_va: u64,
+    len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if WinsockExtHost.setsockopt(sock, level, ws1_to_ws2_option(level, name), value_va, len) is .Some(rc) {
+        return rc
+    }
+    fail_wsa(WSAEOPNOTSUPP)
+}
+
+/// Parse classic Winsock `inet_addr` string into host-byte-order `u32`.
+priv fn parse_inet_addr_host(s: str) -> Option<u32> {
+    if s == " " { return .Some(0u32) }
+    let n = s.len()
+    let end: u64 = 0u64
+    while end < n && !is_ascii_ws_or_vtab(s.byte(end)) {
+        end += 1u64
+    }
+    let addr: u32 = 0u32
+    let shift: u32 = 24u32
+    let i: u64 = 0u64
+    loop {
+        let start = i
+        while i < end && s.byte(i) != '.' {
+            i += 1u64
+        }
+        let is_last = i == end
+        if i == start || !is_ascii_digit(s.byte(start)) { return .None }
+        let part = slice_str_bytes(s, start, i)
+        let val_opt: Option<u32> = if part.starts_with("0x") || part.starts_with("0X") {
+            let hex = slice_str_bytes(part, 2u64, part.len())
+            if hex.is_empty() || hex_val(hex.byte(0u64)).is_none() { return .None }
+            parse_radix_u32(hex, 16u32)
+        } else if part.starts_with("0") {
+            parse_radix_u32(part, 8u32)
+        } else {
+            parse_radix_u32(part, 10u32)
+        }
+        let .Some(value) = val_opt else { return .None }
+        if is_last {
+            let max_last = 0xFFFF_FFFFu32 >> (24u32 - shift)
+            if value <= max_last { return .Some(addr | value) }
+            return .None
+        }
+        if shift == 0u32 || value > 255u32 { return .None }
+        addr = addr | (value << shift)
+        shift -= 8u32
+        i += 1u64
+    }
+}
+
+/// `wsock32.dll!inet_network` (`#1100`) — `ntohl(inet_addr(address))`.
+/// Sets `WSAEFAULT` only on null/invalid memory; preserves `LastError` on bad text.
+priv fn wsock32_inet_network(
+    addr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if addr_va == 0u64 {
+        wsa_set_last_error(WSAEFAULT)
+        return 0xFFFF_FFFFu32
+    }
+    let saved = wsa_get_last_error()
+    let text = match guest_read_string(addr_va, false) {
+        .Ok(s) => s
+        .Err(code) => {
+            wsa_set_last_error(code)
+            return 0xFFFF_FFFFu32
+        }
+    }
+    let res = parse_inet_addr_host(text) ?? 0xFFFF_FFFFu32
+    wsa_set_last_error(saved)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// `wsock32.dll!WsControl` (`#1001`) — read-only TDI TCP/IP queries
+// ---------------------------------------------------------------------------
+
+priv fn u32_le_vec(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    push_u32_le_vec(mut out, v)
+    move out
+}
+
+priv fn validate_mib_table(raw: Vec<u8>, stride: u64) -> Result<Vec<u8>, u32> {
+    if raw.len() < 4u64 { return .Err(ERROR_INVALID_DATA) }
+    let rows = read_u32_le_slice(raw.view_of(), 0u64).to_u64()
+    let .Some(bytes) = checked_mul64(rows, stride) else { return .Err(ERROR_INVALID_DATA) }
+    if bytes > raw.len() - 4u64 { return .Err(ERROR_INVALID_DATA) }
+    let out: Vec<u8> = Vec.with_capacity(4u64 + bytes)
+    for i in 0u64..(4u64 + bytes) {
+        out.push(raw[i])
+    }
+    .Ok(move out)
+}
+
+priv fn fetch_mib_table(kind: MibTableKind, stride: u64) -> Result<Vec<u8>, u32> needs { WinsockExtHost } {
+    match WinsockExtHost.get_mib_table(kind) {
+        .None => .Err(ERROR_NOT_SUPPORTED)
+        .Some(.Err { code }) => .Err(code)
+        .Some(.Ok { data }) => validate_mib_table(data, stride)
+    }
+}
+
+priv fn fetch_mib_stats(capacity: u64, size: u64, kind: MibStatsKind) -> Result<Vec<u8>, u32> needs { WinsockExtHost } {
+    if capacity < size { return .Err(ERROR_LOCK_VIOLATION) }
+    match WinsockExtHost.get_mib_stats(kind) {
+        .None => .Err(ERROR_NOT_SUPPORTED)
+        .Some(.Err { code }) => .Err(code)
+        .Some(.Ok { data }) => {
+            if data.len() != size { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move data)
+        }
+    }
+}
+
+priv fn find_at_interface(instance: u32) -> Result<HostInterfaceInfo, u32> needs { WinsockExtHost } {
+    if instance == 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(ifaces) = WinsockExtHost.enumerate_host_interfaces() else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    for iface in ifaces {
+        if iface.index == instance && iface.is_at_eligible {
+            return .Ok(iface)
+        }
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn fetch_ip_net_rows() -> Result<Vec<IpNetRow2>, u32> needs { WinsockExtHost } {
+    match WinsockExtHost.get_ip_net_rows() {
+        .None => .Err(ERROR_NOT_SUPPORTED)
+        .Some(.Err { code }) => .Err(code)
+        .Some(.Ok { rows }) => .Ok(move rows)
+    }
+}
+
+priv fn encode_entity_list(ifaces: [HostInterfaceInfo]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seen_at: Set<u32> = Set.new()
+    for i in 0u64..ifaces.len() {
+        let idx = ifaces[i].index
+        if i == 0u64 {
+            push_u32_le_vec(mut out, CO_TL_ENTITY)
+            push_u32_le_vec(mut out, idx)
+            push_u32_le_vec(mut out, CL_TL_ENTITY)
+            push_u32_le_vec(mut out, idx)
+        }
+        if ifaces[i].is_at_eligible && seen_at.insert(idx) {
+            push_u32_le_vec(mut out, AT_ENTITY)
+            push_u32_le_vec(mut out, idx)
+        }
+        push_u32_le_vec(mut out, CL_NL_ENTITY)
+        push_u32_le_vec(mut out, idx)
+        push_u32_le_vec(mut out, IF_GENERIC)
+        push_u32_le_vec(mut out, idx)
+    }
+    move out
+}
+
+priv fn encode_routes(rows: [u8]) -> Vec<u8> {
+    let count = rows.len() / MIB_IPFORWARDROW_SIZE
+    let out: Vec<u8> = Vec.with_capacity(count * 48u64)
+    for i in 0u64..count {
+        let base = i * MIB_IPFORWARDROW_SIZE
+        let entry = make_zero_vec(48u64)
+        for k in 0u64..4u64 {
+            entry[0u64 + k] = rows[base + 0u64 + k]   // dest
+            entry[4u64 + k] = rows[base + 16u64 + k]  // interface
+            entry[8u64 + k] = rows[base + 36u64 + k]  // metric
+            entry[24u64 + k] = rows[base + 12u64 + k] // gateway
+            entry[40u64 + k] = rows[base + 4u64 + k]  // mask
+        }
+        push_slice_vec(mut out, entry.view_of())
+    }
+    move out
+}
+
+priv fn encode_tcp_rows(rows: [u8]) -> Vec<u8> {
+    let count = rows.len() / MIB_TCPROW_SIZE
+    let out: Vec<u8> = Vec.with_capacity(count * MIB_TCPROW_SIZE)
+    for i in 0u64..count {
+        let base = i * MIB_TCPROW_SIZE
+        for k in 0u64..MIB_TCPROW_SIZE {
+            out.push(rows[base + k])
+        }
+        let dst = i * MIB_TCPROW_SIZE
+        let lp = read_u16_be_slice(out.view_of(), dst + 8u64).to_u32()
+        let rp = read_u16_be_slice(out.view_of(), dst + 16u64).to_u32()
+        set_u32_le_vec(mut out, dst + 8u64, lp)
+        set_u32_le_vec(mut out, dst + 16u64, rp)
+    }
+    move out
+}
+
+priv fn tdi_query(
+    class_id: u32,
+    entity: u32,
+    instance: u32,
+    id: u32,
+    capacity: u64,
+) -> Result<Vec<u8>, u32> needs { WinsockExtHost } {
+    if class_id == INFO_CLASS_IMPLEMENTATION && entity == AT_ENTITY
+        && (id == ENTITY_TYPE_ID || id == IP_MIB_TABLE_ENTRY_ID) {
+        let iface = match find_at_interface(instance) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let .Some(rows) = WinsockExtHost.proxy_arp_snapshot(iface.index) else {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        if id == ENTITY_TYPE_ID {
+            if capacity < 4u64 { return .Err(ERROR_LOCK_VIOLATION) }
+            return .Ok(u32_le_vec(low_u32(rows.len())))
+        }
+        let out: Vec<u8> = Vec.with_capacity(rows.len() * 12u64)
+        for r in rows {
+            push_u32_le_vec(mut out, 1u32)
+            for k in 0u64..4u64 { out.push(r.address[k]) }
+            for k in 0u64..4u64 { out.push(r.mask[k]) }
+        }
+        return .Ok(move out)
+    }
+    if class_id == INFO_CLASS_GENERIC && id == ENTITY_LIST_ID {
+        let .Some(ifaces) = WinsockExtHost.enumerate_host_interfaces() else {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        return .Ok(encode_entity_list(ifaces.view_of()))
+    }
+    if class_id == INFO_CLASS_GENERIC && id == ENTITY_TYPE_ID {
+        if entity == AT_ENTITY {
+            if find_at_interface(instance) is .Err(e) { return .Err(e) }
+            if capacity < 4u64 { return .Err(ERROR_LOCK_VIOLATION) }
+            return .Ok(u32_le_vec(AT_ARP))
+        }
+        let kind: u32 = match entity {
+            0x200u32 => 0x202u32 // IF_MIB
+            0x301u32 => 0x303u32 // CL_NL_IP
+            0x400u32 => 0x404u32 // CO_TL_TCP
+            0x401u32 => 0x403u32 // CL_TL_UDP
+            _ => return .Err(ERROR_BAD_ENVIRONMENT)
+        }
+        return .Ok(u32_le_vec(kind))
+    }
+    if class_id == INFO_CLASS_PROTOCOL && id == ENTITY_TYPE_ID {
+        if entity == IF_GENERIC {
+            if capacity < IF_DESCR_OFFSET - IF_INDEX_OFFSET { return .Err(ERROR_LOCK_VIOLATION) }
+            let row = match WinsockExtHost.get_if_entry(instance) {
+                .None => return .Err(ERROR_NOT_SUPPORTED)
+                .Some(.Err { code }) => return .Err(code)
+                .Some(.Ok { data }) => data
+            }
+            if row.len() != MIB_IFROW_SIZE { return .Err(ERROR_INVALID_DATA) }
+            let descr_len = read_u32_le_slice(row.view_of(), IF_DESCR_OFFSET - 4u64).to_u64()
+            if descr_len > MIB_IFROW_SIZE - IF_DESCR_OFFSET { return .Err(ERROR_INVALID_DATA) }
+            let out: Vec<u8> = Vec.with_capacity((IF_DESCR_OFFSET - IF_INDEX_OFFSET) + descr_len)
+            for i in IF_INDEX_OFFSET..(IF_DESCR_OFFSET + descr_len) {
+                out.push(row[i])
+            }
+            return .Ok(move out)
+        }
+        if entity == CL_NL_ENTITY { return fetch_mib_stats(capacity, MIB_IPSTATS_SIZE, .Ip) }
+        if entity == CO_TL_ENTITY { return fetch_mib_stats(capacity, MIB_TCPSTATS_SIZE, .Tcp) }
+        if entity == CL_TL_ENTITY { return fetch_mib_stats(capacity, MIB_UDPSTATS_SIZE, .Udp) }
+        if entity == AT_ENTITY {
+            if capacity < 8u64 { return .Err(ERROR_LOCK_VIOLATION) }
+            let iface = match find_at_interface(instance) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let rows = match fetch_ip_net_rows() {
+                .Ok(r) => r
+                .Err(e) => return .Err(e)
+            }
+            let count: u32 = 0u32
+            for r in rows {
+                if r.luid == iface.luid { count += 1u32 }
+            }
+            let out: Vec<u8> = Vec.with_capacity(8u64)
+            push_u32_le_vec(mut out, count)
+            push_u32_le_vec(mut out, iface.index)
+            return .Ok(move out)
+        }
+    }
+    if class_id == INFO_CLASS_GENERIC || class_id == INFO_CLASS_PROTOCOL {
+        if id == IP_MIB_ADDRTABLE_ENTRY_ID && entity == CL_NL_ENTITY {
+            if capacity < MIB_IPADDRROW_SIZE { return .Err(ERROR_LOCK_VIOLATION) }
+            let data = match fetch_mib_table(.IpAddr, MIB_IPADDRROW_SIZE) {
+                .Ok(d) => d
+                .Err(e) => return .Err(e)
+            }
+            let body = data.view_of()[4u64..data.len()]
+            let count = body.len() / MIB_IPADDRROW_SIZE
+            for i in 0u64..count {
+                let off = i * MIB_IPADDRROW_SIZE
+                if read_u32_le_slice(body, off + 4u64) == instance {
+                    let out: Vec<u8> = Vec.with_capacity(MIB_IPADDRROW_SIZE)
+                    for k in 0u64..MIB_IPADDRROW_SIZE { out.push(body[off + k]) }
+                    return .Ok(move out)
+                }
+            }
+            return .Err(ERROR_NOT_FOUND)
+        }
+        if id == IP_MIB_TABLE_ENTRY_ID {
+            if entity == CO_TL_ENTITY {
+                let data = match fetch_mib_table(.Tcp, MIB_TCPROW_SIZE) {
+                    .Ok(d) => d
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(encode_tcp_rows(data.view_of()[4u64..data.len()]))
+            }
+            if entity == AT_ENTITY {
+                let iface = match find_at_interface(instance) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let rows = match fetch_ip_net_rows() {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                let out: Vec<u8> = []
+                for r in rows {
+                    if r.luid != iface.luid { continue }
+                    push_u32_le_vec(mut out, iface.index)
+                    push_u32_le_vec(mut out, r.physical_len)
+                    for k in 0u64..8u64 { out.push(r.physical[k]) }
+                    for k in 0u64..4u64 { out.push(r.addr[k]) }
+                    push_u32_le_vec(mut out, r.kind)
+                }
+                return .Ok(move out)
+            }
+            if entity == CL_NL_ENTITY {
+                let data = match fetch_mib_table(.IpForward, MIB_IPFORWARDROW_SIZE) {
+                    .Ok(d) => d
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(encode_routes(data.view_of()[4u64..data.len()]))
+            }
+        }
+    }
+    .Err(ERROR_BAD_ENVIRONMENT)
+}
+
+/// `wsock32.dll!WsControl` (`#1001`) — returns Win32/WSA error code directly.
+priv fn wsock32_ws_control(
+    protocol: u32,
+    action: u32,
+    request_va: u64,
+    request_len_va: u64,
+    response_va: u64,
+    response_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if protocol != 6u32 || request_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let req_bytes = guest_rd_u32(request_len_va) ?? 0u32
+    if req_bytes.to_u64() < TDI_OBJECT_ID_SIZE { return ERROR_INVALID_ACCESS }
+    if check_readable(request_va, TDI_OBJECT_ID_SIZE, 1u32).is_err() { return ERROR_INVALID_ACCESS }
+    let .Some(entity) = guest_rd_u32(request_va + 0u64) else { return ERROR_INVALID_ACCESS }
+    let .Some(instance) = guest_rd_u32(request_va + 4u64) else { return ERROR_INVALID_ACCESS }
+    let .Some(class_id) = guest_rd_u32(request_va + 8u64) else { return ERROR_INVALID_ACCESS }
+    let .Some(kind) = guest_rd_u32(request_va + 12u64) else { return ERROR_INVALID_ACCESS }
+    let .Some(id) = guest_rd_u32(request_va + 16u64) else { return ERROR_INVALID_ACCESS }
+    if response_va == 0u64 || kind != INFO_TYPE_PROVIDER { return ERROR_INVALID_PARAMETER }
+    if action != QUERY_INFO { return WSAEOPNOTSUPP }
+    if response_len_va == 0u64 { return ERROR_BAD_ENVIRONMENT }
+    let is_proxy = class_id == INFO_CLASS_IMPLEMENTATION && entity == AT_ENTITY
+        && id == IP_MIB_TABLE_ENTRY_ID
+    if is_proxy && req_bytes > 20u32 {
+        if req_bytes < 40u32 { return ERROR_INVALID_PARAMETER }
+        let .Some(c0) = guest_rd_u64(request_va + 24u64) else { return ERROR_INVALID_ACCESS }
+        let .Some(c1) = guest_rd_u64(request_va + 32u64) else { return ERROR_INVALID_ACCESS }
+        if c0 != 0u64 || c1 != 0u64 { return ERROR_INVALID_PARAMETER }
+    }
+    if check_writable(response_len_va, 4u64, 1u64).is_err() { return ERROR_INVALID_ACCESS }
+    let .Some(cap_u32) = guest_rd_u32(response_len_va) else { return ERROR_INVALID_ACCESS }
+    let cap = cap_u32.to_u64()
+    if cap > 0u64 && check_writable(response_va, 1u64, cap).is_err() {
+        return ERROR_INVALID_ACCESS
+    }
+    let bytes = match tdi_query(class_id, entity, instance, id, cap) {
+        .Ok(b) => b
+        .Err(code) => return code
+    }
+    if bytes.len() > cap { return ERROR_LOCK_VIOLATION }
+    if !bytes.is_empty() && !guest_wr_bytes(response_va, bytes.view_of()) {
+        return ERROR_INVALID_ACCESS
+    }
+    if !guest_wr_u32(response_len_va, low_u32(bytes.len())) {
+        return ERROR_INVALID_ACCESS
+    }
+    ERROR_SUCCESS
+}

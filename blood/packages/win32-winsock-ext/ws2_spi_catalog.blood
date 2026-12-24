@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ws2_32/{spi,catalog,post}.rs and
+// crates/win32-rt/src/misc/ws2_32.rs (Wine 12.0-rc2 include/ws2spi.h,
+// dlls/ws2_32/{async,protocol,tests/protocol}.c).
+// Copyright (C) 1993-1997 John Brezak, Erik Bos, Alex Korobka,
+// 1999, 2005 Marcus Meissner, 2001 Patrik Stridvall, Stefan Leichter,
+// 2004 Hans Leidekker, 2006-2008 Kai Blin, 2009 Alexandre Julliard,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Winsock 2 SPI/catalog configuration exports (`WSCInstallProvider`,
+/// `WSCInstallProvider64_32`, `WSCUpdateProvider`, `WSCDeinstallProvider`,
+/// `WSCInstallNameSpace`, `WSCUnInstallNameSpace`, `WSCEnableNSProvider`,
+/// `WPUCompleteOverlappedRequest`, `WSCEnumProtocols`, `WSCEnumProtocols32`,
+/// `WSCWriteProviderOrder`, `WSCGetProviderPath`, `WSCGetProviderInfo`,
+/// `WSCGetApplicationCategory`, `WSCSetApplicationCategory`),
+/// `WSApSetPostRoutine`, and direct `WSARecvMsg`.
+namespace win32_winsock_ext
+
+priv fn spi_failure(
+    error_va: u64,
+    code: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(error_va, 4u64, 1u64).is_ok() {
+        let _ = guest_wr_u32(error_va, code)
+    }
+    SOCKET_ERROR
+}
+
+priv fn read_nonzero_provider_id(
+    va: u64,
+) -> Result<port_bytes.Guid, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let id = match guest_rd_guid(va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    if id == port_bytes.Guid.nil() { return .Err(WSAEINVAL) }
+    .Ok(id)
+}
+
+priv fn read_nonempty_wide(
+    va: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if va == 0u64 { return .Err(WSAEFAULT) }
+    let s = match guest_read_string(va, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let units = win32_rt_base.utf16_code_unit_len(s)
+    if s.is_empty() || units > 32767u64 { return .Err(WSAEINVAL) }
+    .Ok(move s)
+}
+
+@derive(Copy, Eq)
+priv enum ProviderAction {
+    Install
+    InstallBoth
+    Update
+}
+
+priv fn wsc_configure_provider(
+    mut state: WinsockExtState,
+    id_va: u64,
+    path_va: u64,
+    info_va: u64,
+    count: u32,
+    error_va: u64,
+    action: ProviderAction,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(error_va, 4u64, 1u64).is_err() { return SOCKET_ERROR }
+    let id = match read_nonzero_provider_id(id_va) {
+        .Ok(g) => g
+        .Err(code) => return spi_failure(error_va, code)
+    }
+    let path = match read_nonempty_wide(path_va) {
+        .Ok(p) => p
+        .Err(code) => return spi_failure(error_va, code)
+    }
+    if count == 0u32 { return spi_failure(error_va, WSAEINVAL) }
+    if check_readable(info_va, WSA_PROTOCOL_INFOW_SIZE, count) is .Err(code) {
+        return spi_failure(error_va, code)
+    }
+    let id_bytes = id.to_le_bytes()
+    let entries: Vec<Vec<u8>> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let rec = match guest_rd_bytes(info_va + i * WSA_PROTOCOL_INFOW_SIZE, low_u32(WSA_PROTOCOL_INFOW_SIZE)) {
+            .Ok(b) => b
+            .Err(code) => return spi_failure(error_va, code)
+        }
+        let chain = read_u32_le_slice(rec.view_of(), 40u64).cast_signed()
+        if chain < 0i32 || chain > 7i32 { return spi_failure(error_va, WSAEINVAL) }
+        let has_nul = false
+        let off: u64 = 116u64
+        while off + 1u64 < WSA_PROTOCOL_INFOW_SIZE {
+            if rec[off] == 0u8 && rec[off + 1u64] == 0u8 {
+                has_nul = true
+                break
+            }
+            off += 2u64
+        }
+        if !has_nul { return spi_failure(error_va, WSAEINVAL) }
+        for k in 0u64..16u64 {
+            rec[20u64 + k] = id_bytes[k]
+        }
+        entries.push(move rec)
+    }
+    if !WinsockExtHost.can_write_catalog() {
+        return spi_failure(error_va, WSANO_RECOVERY)
+    }
+    let prov = ConfiguredProvider { path: move path, entries: move entries }
+    let changed = true
+    match action {
+        .Update => {
+            let .Some(cur) = state.native_providers.get_view(id) else {
+                return spi_failure(error_va, WSAEINVAL)
+            }
+            if cur == prov {
+                changed = false
+            } else {
+                state.native_providers.insert(id, move prov)
+            }
+        }
+        .Install => {
+            if state.native_providers.contains(id) {
+                return spi_failure(error_va, WSANO_RECOVERY)
+            }
+            state.native_providers.insert(id, move prov)
+        }
+        .InstallBoth => {
+            if state.native_providers.contains(id) || state.wow_providers.contains(id) {
+                return spi_failure(error_va, WSANO_RECOVERY)
+            }
+            state.wow_providers.insert(id, prov.clone())
+            state.native_providers.insert(id, move prov)
+        }
+    }
+    if changed {
+        WinsockExtHost.on_provider_config_changed()
+    }
+    0i32
+}
+
+priv fn wsc_deinstall_provider(
+    mut state: WinsockExtState,
+    id_va: u64,
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(error_va, 4u64, 1u64).is_err() { return SOCKET_ERROR }
+    let id = match read_nonzero_provider_id(id_va) {
+        .Ok(g) => g
+        .Err(code) => return spi_failure(error_va, code)
+    }
+    if !WinsockExtHost.can_write_catalog() {
+        return spi_failure(error_va, WSANO_RECOVERY)
+    }
+    if state.native_providers.remove(id).is_none() {
+        return spi_failure(error_va, WSAEINVAL)
+    }
+    WinsockExtHost.on_provider_config_changed()
+    0i32
+}
+
+priv fn wsc_install_namespace(
+    mut state: WinsockExtState,
+    name_va: u64,
+    path_va: u64,
+    ns_id: u32,
+    version: u32,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let id = match read_nonzero_provider_id(id_va) {
+        .Ok(g) => g
+        .Err(code) => return fail_wsa(code)
+    }
+    let name = match read_nonempty_wide(name_va) {
+        .Ok(s) => s
+        .Err(code) => return fail_wsa(code)
+    }
+    let path = match read_nonempty_wide(path_va) {
+        .Ok(s) => s
+        .Err(code) => return fail_wsa(code)
+    }
+    if ns_id == 0u32 { return fail_wsa(WSAEINVAL) }
+    if !WinsockExtHost.can_write_catalog() { return fail_wsa(WSANO_RECOVERY) }
+    if state.namespaces.contains(id) { return fail_wsa(WSANO_RECOVERY) }
+    state.namespaces.insert(id, ConfiguredNamespace {
+        name: move name
+        path: move path
+        ns_id
+        version
+        enabled: true
+    })
+    WinsockExtHost.on_provider_config_changed()
+    0i32
+}
+
+priv fn wsc_uninstall_namespace(
+    mut state: WinsockExtState,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let id = match read_nonzero_provider_id(id_va) {
+        .Ok(g) => g
+        .Err(code) => return fail_wsa(code)
+    }
+    if !WinsockExtHost.can_write_catalog() { return fail_wsa(WSANO_RECOVERY) }
+    if state.namespaces.remove(id).is_none() { return fail_wsa(WSAEINVAL) }
+    WinsockExtHost.on_provider_config_changed()
+    0i32
+}
+
+priv fn wsc_enable_ns_provider(
+    mut state: WinsockExtState,
+    id_va: u64,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let id = match read_nonzero_provider_id(id_va) {
+        .Ok(g) => g
+        .Err(code) => return fail_wsa(code)
+    }
+    if !WinsockExtHost.can_write_catalog() { return fail_wsa(WSANO_RECOVERY) }
+    let .Some(entry) = state.namespaces.remove(id) else { return fail_wsa(WSAEINVAL) }
+    let enabled = enable != 0i32
+    let changed = entry.enabled != enabled
+    entry.enabled = enabled
+    state.namespaces.insert(id, move entry)
+    if changed {
+        WinsockExtHost.on_provider_config_changed()
+    }
+    0i32
+}
+
+/// All runtime sockets are IFS base sockets; completing an arbitrary overlapped
+/// request is invalid (`WSAEINVAL` via `lpErrno`).
+priv fn wpu_complete_overlapped_request(
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    spi_failure(error_va, WSAEINVAL)
+}
+
+priv fn wsc_enum_protocols(
+    state: WinsockExtState,
+    protocols_va: u64,
+    buf_va: u64,
+    length_va: u64,
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(error_va, 4u64, 1u64).is_err() {
+        return fail_wsa(WSAEFAULT)
+    }
+    if check_writable(length_va, 4u64, 1u64) is .Err(code) {
+        let _ = guest_wr_u32(error_va, code)
+        return fail_wsa(code)
+    }
+    let filter = match guest_read_protocol_list(protocols_va) {
+        .Ok(f) => f
+        .Err(code) => {
+            let _ = guest_wr_u32(error_va, code)
+            return fail_wsa(code)
+        }
+    }
+    let matched: Vec<u64> = []
+    for k in 0u64..SOCKET_PROTOCOL_COUNT {
+        let idx = state.protocol_order[k]
+        let p = builtin_protocol(idx)
+        if proto_filter_contains(filter, p.protocol) {
+            matched.push(idx)
+        }
+    }
+    let needed = matched.len() * WSA_PROTOCOL_INFOW_SIZE
+    let .Some(cap) = guest_rd_u32(length_va) else {
+        let _ = guest_wr_u32(error_va, WSAEFAULT)
+        return fail_wsa(WSAEFAULT)
+    }
+    if buf_va == 0u64 || cap.to_u64() < needed {
+        let _ = guest_wr_u32(length_va, low_u32(needed))
+        let _ = guest_wr_u32(error_va, WSAENOBUFS)
+        return fail_wsa(WSAENOBUFS)
+    }
+    if needed != 0u64 {
+        if check_writable(buf_va, 1u64, needed) is .Err(code) {
+            let _ = guest_wr_u32(error_va, code)
+            return fail_wsa(code)
+        }
+    }
+    for i in 0u64..matched.len() {
+        let rec = encode_wsa_protocol_info_w(matched[i])
+        let _ = guest_wr_bytes(buf_va + i * WSA_PROTOCOL_INFOW_SIZE, rec.view_of())
+    }
+    low_u32(matched.len()).cast_signed()
+}
+
+priv fn wsc_write_provider_order(
+    mut state: WinsockExtState,
+    entries_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if entries_va == 0u64 || count.to_u64() != SOCKET_PROTOCOL_COUNT {
+        return WSAEINVAL.cast_signed()
+    }
+    if check_readable(entries_va, 4u64, count).is_err() {
+        return WSAEFAULT.cast_signed()
+    }
+    let indices: [u64; 4] = [0u64; 4]
+    let seen: [bool; 4] = [false; 4]
+    for i in 0u64..SOCKET_PROTOCOL_COUNT {
+        let .Some(cat_id) = guest_rd_u32(entries_va + i * 4u64) else {
+            return WSAEFAULT.cast_signed()
+        }
+        let pos: Option<u64> = .None
+        for j in 0u64..SOCKET_PROTOCOL_COUNT {
+            if builtin_protocol(j).catalog == cat_id {
+                pos = .Some(j)
+                break
+            }
+        }
+        let .Some(p_idx) = pos else { return WSAEINVAL.cast_signed() }
+        if seen[p_idx] { return WSAEINVAL.cast_signed() }
+        seen[p_idx] = true
+        indices[i] = p_idx
+    }
+    if !WinsockExtHost.can_write_catalog() {
+        return WSANO_RECOVERY.cast_signed()
+    }
+    let changed = state.protocol_order[0] != indices[0]
+        || state.protocol_order[1] != indices[1]
+        || state.protocol_order[2] != indices[2]
+        || state.protocol_order[3] != indices[3]
+    state.protocol_order = indices
+    if changed {
+        WinsockExtHost.on_provider_config_changed()
+    }
+    0i32
+}
+
+priv fn wsc_get_provider_path(
+    state: WinsockExtState,
+    provider_va: u64,
+    output_va: u64,
+    len_va: u64,
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let id = match guest_rd_guid(provider_va) {
+        .Ok(g) => g
+        .Err(_) => return spi_failure(error_va, WSAEFAULT)
+    }
+    if check_writable(error_va, 4u64, 1u64).is_err() || check_writable(len_va, 4u64, 1u64).is_err() {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let .Some(cap_raw) = guest_rd_u32(len_va) else {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let capacity = cap_raw.cast_signed()
+    if capacity <= 0i32 { return spi_failure(error_va, WSAEINVAL) }
+    let .Some(name) = configured_provider_path(state, id) else {
+        return spi_failure(error_va, WSAEINVAL)
+    }
+    let needed = win32_rt_base.utf16_code_unit_len(name) + 1u64
+    if capacity.cast_unsigned().to_u64() < needed || check_writable(output_va, 2u64, needed).is_err() {
+        let _ = guest_wr_u32(len_va, low_u32(needed))
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let _ = guest_write_wide_z(output_va, name)
+    let _ = guest_wr_u32(len_va, low_u32(needed))
+    0i32
+}
+
+priv fn wsc_get_provider_info(
+    state: WinsockExtState,
+    provider_va: u64,
+    kind: i32,
+    output_va: u64,
+    size_va: u64,
+    flags: u32,
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(error_va, 4u64, 1u64).is_err() { return SOCKET_ERROR }
+    let id = match guest_rd_guid(provider_va) {
+        .Ok(g) => g
+        .Err(_) => return spi_failure(error_va, WSAEFAULT)
+    }
+    if id == port_bytes.Guid.nil() { return spi_failure(error_va, WSANO_RECOVERY) }
+    if configured_provider_path(state, id).is_none() {
+        return spi_failure(error_va, WSAEINVALIDPROVIDER)
+    }
+    if kind == 1i32 { return spi_failure(error_va, ERROR_CALL_NOT_IMPLEMENTED) }
+    if kind != 0i32 || flags != 0u32 { return spi_failure(error_va, WSAEINVAL) }
+    if check_writable(size_va, 8u64, 1u64).is_err() {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let .Some(capacity) = guest_rd_u64(size_va) else {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let _ = guest_wr_u64(size_va, 4u64)
+    if capacity < 4u64 || check_writable(output_va, 4u64, 1u64).is_err() {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let _ = guest_wr_u32(output_va, 0u32)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Application category key normalization & WSC{Get,Set}ApplicationCategory
+// ---------------------------------------------------------------------------
+
+priv fn normalize_win_path_fallback(raw: str) -> str {
+    let slash = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        slash.push_byte(if b == '/' { '\\' } else { b })
+    }
+    let s = (try slash.to_str()).ok() ?? raw.clone()
+    if s.starts_with("\\\\?\\") && s.len() > 6u64 && s.byte(5u64) == ':' {
+        s = slice_str_bytes(s, 4u64, s.len())
+    }
+    let prefix: str = ""
+    let rest: str = s.clone()
+    let is_unc = s.starts_with("\\\\")
+    if is_unc {
+        prefix = "\\\\"
+        rest = slice_str_bytes(s, 2u64, s.len())
+    } else if s.len() >= 3u64 && s.byte(1u64) == ':' && s.byte(2u64) == '\\' {
+        prefix = slice_str_bytes(s, 0u64, 3u64)
+        rest = slice_str_bytes(s, 3u64, s.len())
+    } else if s.len() >= 2u64 && s.byte(1u64) == ':' {
+        let drv = slice_str_bytes(s, 0u64, 2u64)
+        prefix = "$drv\\"
+        rest = slice_str_bytes(s, 2u64, s.len())
+    } else if s.starts_with("\\") {
+        prefix = "C:\\"
+        rest = slice_str_bytes(s, 1u64, s.len())
+    } else {
+        prefix = "C:\\"
+        rest = s.clone()
+    }
+    let parts: Vec<str> = []
+    let n = rest.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && rest.byte(i) == '\\' { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && rest.byte(i) != '\\' { i += 1u64 }
+        let seg = slice_str_bytes(rest, start, i)
+        if seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() {
+                match (try parts.pop()) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            continue
+        }
+        parts.push(move seg)
+    }
+    let out = prefix
+    for k in 0u64..parts.len() {
+        if k > 0u64 { out.push("\\") }
+        out.push(parts[k])
+    }
+    move out
+}
+
+priv fn wupper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            out.push_byte(ascii_upper_byte(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn encode_hex_u16_bytes(raw: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for b in raw {
+        out.push_byte(digits.byte(((b >> 4) & 0xFu8).to_u64()))
+        out.push_byte(digits.byte((b & 0xFu8).to_u64()))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn read_app_key(
+    image_va: u64,
+    image_len: u32,
+    extra_va: u64,
+    extra_len: u32,
+) -> Result<AppCategoryKey, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if image_len > 32767u32 || image_len == 0u32 || image_va == 0u64 {
+        return .Err(WSAEINVAL)
+    }
+    if extra_len > 32767u32 || (extra_len != 0u32 && extra_va == 0u64) {
+        return .Err(WSAEINVAL)
+    }
+    let img_bytes = match guest_rd_bytes(image_va, image_len * 2u32) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < img_bytes.len() {
+        if img_bytes[i] == 0u8 && img_bytes[i + 1u64] == 0u8 { return .Err(WSAEINVAL) }
+        i += 2u64
+    }
+    let .Ok(img_utf8) = (try win32_rt_base.utf16le_to_utf8(img_bytes.view_of())) else {
+        return .Err(WSAEINVAL)
+    }
+    let abs_img = WinsockExtHost.canonicalize_path(img_utf8) ?? normalize_win_path_fallback(img_utf8)
+    let norm_img = wupper_str(abs_img)
+    let extra_hex: str = if extra_len == 0u32 {
+        ""
+    } else {
+        let ext_bytes = match guest_rd_bytes(extra_va, extra_len * 2u32) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        let j: u64 = 0u64
+        while j + 1u64 < ext_bytes.len() {
+            if ext_bytes[j] == 0u8 && ext_bytes[j + 1u64] == 0u8 { return .Err(WSAEINVAL) }
+            j += 2u64
+        }
+        encode_hex_u16_bytes(ext_bytes.view_of())
+    }
+    .Ok(AppCategoryKey { image: move norm_img, extra: move extra_hex })
+}
+
+priv fn wsc_get_application_category(
+    state: WinsockExtState,
+    image_va: u64,
+    image_len: u32,
+    extra_va: u64,
+    extra_len: u32,
+    result_va: u64,
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if result_va == 0u64 { return spi_failure(error_va, WSAEINVAL) }
+    if check_writable(error_va, 4u64, 1u64).is_err() || check_writable(result_va, 4u64, 1u64).is_err() {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let key = match read_app_key(image_va, image_len, extra_va, extra_len) {
+        .Ok(k) => k
+        .Err(code) => return spi_failure(error_va, code)
+    }
+    let .Some(mask) = state.app_categories.get_cloned(key) else {
+        return spi_failure(error_va, WSASERVICE_NOT_FOUND)
+    }
+    let _ = guest_wr_u32(result_va, mask)
+    0i32
+}
+
+priv fn wsc_set_application_category(
+    mut state: WinsockExtState,
+    image_va: u64,
+    image_len: u32,
+    extra_va: u64,
+    extra_len: u32,
+    categories: u32,
+    previous_va: u64,
+    error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(error_va, 4u64, 1u64).is_err()
+        || (previous_va != 0u64 && check_writable(previous_va, 4u64, 1u64).is_err()) {
+        return spi_failure(error_va, WSAEFAULT)
+    }
+    let key = match read_app_key(image_va, image_len, extra_va, extra_len) {
+        .Ok(k) => k
+        .Err(code) => return spi_failure(error_va, code)
+    }
+    if !WinsockExtHost.can_write_catalog() {
+        return spi_failure(error_va, WSANO_RECOVERY)
+    }
+    let prior = state.app_categories.get_cloned(key.clone()) ?? 0u32
+    state.app_categories.insert(move key, prior | categories)
+    if previous_va != 0u64 {
+        let _ = guest_wr_u32(previous_va, prior)
+    }
+    0i32
+}
+
+priv fn wsap_set_post_routine(
+    mut state: WinsockExtState,
+    routine: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return fail_wsa(WSANOTINITIALISED) }
+    state.post_routine = routine
+    WinsockExtHost.on_post_routine_set(routine)
+    0i32
+}
+
+priv fn ws2_wsa_recv_msg(
+    sock: u64,
+    msg_va: u64,
+    bytes_recvd_va: u64,
+    overlapped_va: u64,
+    completion_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if WinsockExtHost.wsa_recv_msg(sock, msg_va, bytes_recvd_va, overlapped_va, completion_va) is .Some(rc) {
+        return rc
+    }
+    fail_wsa(WSAEOPNOTSUPP)
+}

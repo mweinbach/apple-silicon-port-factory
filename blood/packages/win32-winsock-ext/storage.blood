@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mswsock/storage.rs,
+// crates/win32-rt/src/misc/mswsock.rs, and
+// crates/win32-rt/src/misc/ws2_32/namespace/lookup/location.rs.
+// Copyright (C) 2001 Stefan Leichter, 2003 André Johansen, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Checked arithmetic, shared Win32/WSA `LastError` helpers (TLS slot `3`),
+/// unaligned-safe (`align 1`) `port_guest_mem` codecs, self-contained `Packed`
+/// guest output staging buffer, ASCII helpers, and IPv4/IPv6 parsers/formatters.
+namespace win32_winsock_ext
+
+// ---------------------------------------------------------------------------
+// Bit/integer conversions and shared LastError helpers
+// ---------------------------------------------------------------------------
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    if v != 0i32 { 1u64 } else { 0u64 }
+}
+
+priv fn vm_free_best_effort(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.vm_free(addr, len)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn wsa_get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn wsa_set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn fail_wsa(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_set_last_error(code)
+    SOCKET_ERROR
+}
+
+priv fn fail_wsa_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_set_last_error(code)
+    FALSE_BOOL
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    match (try port_bytes.checked_add_u64(a, b)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    match (try port_bytes.checked_mul_u64(a, b)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn align_up64(v: u64, align: u64) -> Option<u64> {
+    match (try port_bytes.align_up_u64(v, align)) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_u16_le_slice(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8)
+}
+
+priv fn read_u16_be_slice(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1u64].to_u16()
+}
+
+priv fn read_u32_le_slice(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8)
+        | (b[off + 2u64].to_u32() << 16)
+        | (b[off + 3u64].to_u32() << 24)
+}
+
+priv fn push_u32_le_vec(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8) & 0xFFu32).to_u8())
+    v.push(((x >> 16) & 0xFFu32).to_u8())
+    v.push(((x >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn set_u32_le_vec(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = (x & 0xFFu32).to_u8()
+    v[at + 1u64] = ((x >> 8) & 0xFFu32).to_u8()
+    v[at + 2u64] = ((x >> 16) & 0xFFu32).to_u8()
+    v[at + 3u64] = ((x >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn push_slice_vec(mut v: Vec<u8>, s: [u8]) {
+    for b in s {
+        v.push(b)
+    }
+}
+
+priv fn push_zeros_vec(mut v: Vec<u8>, count: u64) {
+    for _ in 0u64..count {
+        v.push(0u8)
+    }
+}
+
+priv fn make_zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// ASCII helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn is_ascii_ws_or_vtab(b: u8) -> bool {
+    is_ascii_ws(b) || b == 0x0Bu8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10u8).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10u8).to_u32()) }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn ascii_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ascii_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn cmp_ascii(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if na < nb { return -1i32 }
+    if na > nb { return 1i32 }
+    0i32
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn slice_str_bytes(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe (`align 1`) guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn valid_span_raw(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { WinsockExtHost } {
+    if len == 0u64 { return true }
+    if !valid_span_raw(addr, len) { return false }
+    if WinsockExtHost.probe_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn check_readable(addr: u64, elem_size: u64, count: u32) -> Result<(), u32> needs { WinsockExtHost } {
+    if count == 0u32 { return .Ok(()) }
+    let .Some(len) = checked_mul64(count.to_u64(), elem_size) else { return .Err(WSAEINVAL) }
+    if addr == 0u64 || len > 0xFFFF_FFFFu64 || !can_access(addr, len, false) {
+        return .Err(WSAEFAULT)
+    }
+    .Ok(())
+}
+
+priv fn check_writable(addr: u64, elem_size: u64, count: u64) -> Result<(), u32> needs { WinsockExtHost } {
+    let .Some(len) = checked_mul64(count, elem_size) else { return .Err(WSAEINVAL) }
+    if addr == 0u64 || !can_access(addr, len, true) {
+        return .Err(WSAEFAULT)
+    }
+    .Ok(())
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 1u64, false) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 2u64, false) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 4u64, false) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 8u64, false) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_rd_guid(addr: u64) -> Result<port_bytes.Guid, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_readable(addr, GUID_SIZE, 1u32) is .Err(e) { return .Err(e) }
+    let buf: [u8; 16] = [0u8; 16]
+    if (try port_guest_mem.read_into(addr, mut buf)).is_err() {
+        return .Err(WSAEFAULT)
+    }
+    .Ok(port_bytes.Guid.from_le_bytes(buf))
+}
+
+priv fn guest_rd_bytes(addr: u64, len: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if len == 0u32 { return .Ok([]) }
+    if check_readable(addr, 1u64, len) is .Err(e) { return .Err(e) }
+    let out = make_zero_vec(len.to_u64())
+    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len.to_u64()))).is_err() {
+        return .Err(WSAEFAULT)
+    }
+    .Ok(move out)
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 4u64, true) { return false }
+    (try port_guest_mem.wr_u32(addr, val)).is_ok()
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 8u64, true) { return false }
+    (try port_guest_mem.wr_u64(addr, val)).is_ok()
+}
+
+priv fn guest_wr_rel_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !can_access(addr, 8u64, true) { return false }
+    (try port_guest_mem.wr_rel_u64(addr, val)).is_ok()
+}
+
+priv fn guest_wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if src.is_empty() { return true }
+    if !can_access(addr, src.len(), true) { return false }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let raw = g.to_le_bytes()
+    guest_wr_bytes(addr, raw)
+}
+
+priv fn bytes_to_str_lossy(raw: [u8]) -> str {
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => s
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len())
+            for b in raw {
+                if b < 0x80u8 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(0xEFu8)
+                    out.push_byte(0xBFu8)
+                    out.push_byte(0xBDu8)
+                }
+            }
+            (try out.to_str()).ok() ?? ""
+        }
+    }
+}
+
+/// Read a bounded NUL-terminated ANSI/UTF-8 or UTF-16LE string from guest memory.
+/// Null returns `Ok("")` matching `mswsock::storage::string`.
+priv fn guest_read_string_max(
+    addr: u64,
+    wide: bool,
+    max_elems: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if addr == 0u64 { return .Ok("") }
+    if !wide {
+        let raw = std.bytes.Bytes.new()
+        let cur = addr
+        for _ in 0u64..max_elems {
+            let .Some(b) = guest_rd_u8(cur) else { return .Err(WSAEFAULT) }
+            if b == 0u8 {
+                return .Ok(bytes_to_str_lossy(raw.view_of()))
+            }
+            raw.push_byte(b)
+            let .Some(next) = checked_add64(cur, 1u64) else { return .Err(WSAEFAULT) }
+            cur = next
+        }
+        return .Err(WSAEINVAL)
+    }
+    let raw = std.bytes.Bytes.new()
+    let cur = addr
+    for _ in 0u64..max_elems {
+        let .Some(u) = guest_rd_u16(cur) else { return .Err(WSAEFAULT) }
+        if u == 0u16 {
+            let s = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+            return .Ok(move s)
+        }
+        raw.push_u16_le(u)
+        let .Some(next) = checked_add64(cur, 2u64) else { return .Err(WSAEFAULT) }
+        cur = next
+    }
+    .Err(WSAEINVAL)
+}
+
+priv fn guest_read_string(
+    addr: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    guest_read_string_max(addr, wide, DEFAULT_MAX_STR_LEN)
+}
+
+/// Read a bounded zero-terminated `INT*` protocol list from guest memory.
+priv fn guest_read_protocol_list(
+    addr: u64,
+) -> Result<Option<Vec<i32>>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if addr == 0u64 { return .Ok(.None) }
+    let max_items = DEFAULT_MAX_STR_LEN / 4u64
+    let out: Vec<i32> = []
+    let cur = addr
+    for _ in 0u64..max_items {
+        let .Some(raw) = guest_rd_u32(cur) else { return .Err(WSAEFAULT) }
+        let val = raw.cast_signed()
+        if val == 0i32 {
+            return .Ok(.Some(move out))
+        }
+        out.push(val)
+        let .Some(next) = checked_add64(cur, 4u64) else { return .Err(WSAEFAULT) }
+        cur = next
+    }
+    .Err(WSAEINVAL)
+}
+
+priv fn guest_write_ansi_z(
+    addr: u64,
+    text: str,
+) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let raw = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    raw.push_str(text)
+    raw.push_byte(0u8)
+    guest_wr_bytes(addr, raw.view_of())
+}
+
+priv fn guest_write_wide_z(
+    addr: u64,
+    text: str,
+) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    guest_wr_bytes(addr, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Self-contained `Packed` output buffer (offset-based pointer relocation)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct PackedPtr {
+    slot: u64
+    target: u64
+}
+
+/// Stages packed Win64 output structs and internal pointer fixups prior to
+/// validating capacity and writing into guest memory in one pass.
+priv struct Packed {
+    data: Vec<u8>
+    pointers: Vec<PackedPtr>
+}
+
+priv fn packed_new() -> Packed {
+    Packed { data: [], pointers: [] }
+}
+
+priv fn packed_len(p: Packed) -> u64 {
+    p.data.len()
+}
+
+priv fn packed_reserve(mut p: Packed, size: u64, align: u64) -> Result<u64, u32> {
+    let end = p.data.len()
+    let .Some(start) = align_up64(end, align) else { return .Err(WSAENOBUFS) }
+    let .Some(new_end) = checked_add64(start, size) else { return .Err(WSAENOBUFS) }
+    if new_end > 0xFFFF_FFFFu64 { return .Err(WSAENOBUFS) }
+    push_zeros_vec(mut p.data, new_end - end)
+    .Ok(start)
+}
+
+priv fn packed_dword(mut p: Packed, at: u64, value: u32) {
+    set_u32_le_vec(mut p.data, at, value)
+}
+
+priv fn packed_point(mut p: Packed, slot: u64, target: u64) {
+    p.pointers.push(PackedPtr { slot, target })
+}
+
+priv fn packed_payload(mut p: Packed, slot: u64, bytes: [u8], align: u64) -> Result<(), u32> {
+    if bytes.is_empty() { return .Ok(()) }
+    let start = match packed_reserve(mut p, bytes.len(), align) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..bytes.len() {
+        p.data[start + i] = bytes[i]
+    }
+    packed_point(mut p, slot, start)
+    .Ok(())
+}
+
+priv fn packed_text(mut p: Packed, slot: u64, value: str, wide: bool) -> Result<(), u32> {
+    let start: u64 = if wide {
+        let encoded = win32_rt_base.utf8_to_utf16le_z(value)
+        let s = match packed_reserve(mut p, encoded.len(), 2u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        for i in 0u64..encoded.len() {
+            p.data[s + i] = encoded[i]
+        }
+        s
+    } else {
+        let s = match packed_reserve(mut p, value.len() + 1u64, 1u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        for i in 0u64..value.len() {
+            p.data[s + i] = value.byte(i)
+        }
+        s
+    }
+    packed_point(mut p, slot, start)
+    .Ok(())
+}
+
+priv fn packed_publish(
+    p: Packed,
+    out_va: u64,
+    length_va: u64,
+    short_err: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let .Some(cap_u32) = guest_rd_u32(length_va) else { return .Err(WSAEFAULT) }
+    if check_writable(length_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+    let needed = p.data.len()
+    if out_va == 0u64 || cap_u32.to_u64() < needed {
+        let _ = guest_wr_u32(length_va, low_u32(needed))
+        return .Err(short_err)
+    }
+    if check_writable(out_va, 1u64, needed) is .Err(e) { return .Err(e) }
+    if !guest_wr_bytes(out_va, p.data.view_of()) { return .Err(WSAEFAULT) }
+    for fix in p.pointers {
+        if !guest_wr_u64(out_va + fix.slot, out_va + fix.target) {
+            return .Err(WSAEFAULT)
+        }
+    }
+    let _ = guest_wr_u32(length_va, low_u32(needed))
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 / IPv6 strict parser, RFC 5952 formatter, and WinSock sockaddr codecs
+// ---------------------------------------------------------------------------
+
+priv fn parse_ipv4_strict(s: str) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8; 4]
+    let n = s.len()
+    let part_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if part_idx >= 4u64 { return .None }
+        let start = i
+        while i < n && s.byte(i) != '.' {
+            i += 1u64
+        }
+        let plen = i - start
+        if plen == 0u64 || plen > 3u64 { return .None }
+        if plen > 1u64 && s.byte(start) == '0' { return .None }
+        let val: u32 = 0u32
+        for j in start..i {
+            let b = s.byte(j)
+            if !is_ascii_digit(b) { return .None }
+            val = val * 10u32 + (b - '0').to_u32()
+        }
+        if val > 255u32 { return .None }
+        out[part_idx] = val.to_u8()
+        part_idx += 1u64
+        if i == n { break }
+        i += 1u64
+    }
+    if part_idx != 4u64 { return .None }
+    .Some(out)
+}
+
+priv fn parse_ipv6_strict(s: str) -> Option<[u8; 16]> {
+    let n = s.len()
+    if n < 2u64 { return .None }
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let saw_dc = false
+    let i: u64 = 0u64
+    if s.byte(0u64) == ':' {
+        if s.byte(1u64) != ':' { return .None }
+        saw_dc = true
+        i = 2u64
+    }
+    while i < n {
+        let start = i
+        let has_dot = false
+        while i < n && s.byte(i) != ':' {
+            if s.byte(i) == '.' { has_dot = true }
+            i += 1u64
+        }
+        if has_dot {
+            if i != n { return .None }
+            let .Some(v4) = parse_ipv4_strict(slice_str_bytes(s, start, n)) else { return .None }
+            let hi = (v4[0].to_u16() << 8) | v4[1].to_u16()
+            let lo = (v4[2].to_u16() << 8) | v4[3].to_u16()
+            if saw_dc {
+                tail.push(hi)
+                tail.push(lo)
+            } else {
+                head.push(hi)
+                head.push(lo)
+            }
+            break
+        }
+        let plen = i - start
+        if plen == 0u64 || plen > 4u64 { return .None }
+        let val: u32 = 0u32
+        for j in start..i {
+            let .Some(d) = hex_val(s.byte(j)) else { return .None }
+            val = (val << 4) | d
+        }
+        if saw_dc { tail.push(val.to_u16()) } else { head.push(val.to_u16()) }
+        if i == n { break }
+        i += 1u64
+        if i == n { return .None }
+        if s.byte(i) == ':' {
+            if saw_dc { return .None }
+            saw_dc = true
+            i += 1u64
+        }
+    }
+    let total = head.len() + tail.len()
+    if saw_dc {
+        if total >= 8u64 { return .None }
+    } else if total != 8u64 {
+        return .None
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0u64
+    for h in head {
+        out[pos] = ((h >> 8) & 0xFFu16).to_u8()
+        out[pos + 1u64] = (h & 0xFFu16).to_u8()
+        pos += 2u64
+    }
+    pos = (8u64 - tail.len()) * 2u64
+    for t in tail {
+        out[pos] = ((t >> 8) & 0xFFu16).to_u8()
+        out[pos + 1u64] = (t & 0xFFu16).to_u8()
+        pos += 2u64
+    }
+    .Some(out)
+}
+
+priv fn parse_ip_addr(s: str) -> Option<IpAddress> {
+    if parse_ipv4_strict(s) is .Some(v4) {
+        return .Some(.V4 { octets: v4 })
+    }
+    if parse_ipv6_strict(s) is .Some(v6) {
+        return .Some(.V6 { octets: v6 })
+    }
+    .None
+}
+
+priv fn push_u16_hex_lower(mut out: str, v: u16) {
+    let digits = "0123456789abcdef"
+    let started = false
+    for k in 0u64..4u64 {
+        let shift = (3u64 - k) * 4u64
+        let nib = ((v.to_u64() >> shift) & 0xFu64)
+        if nib != 0u64 || started || k == 3u64 {
+            started = true
+            out.push(slice_str_bytes(digits, nib, nib + 1u64))
+        }
+    }
+}
+
+priv fn format_ipv4(o: [u8; 4]) -> str {
+    "${o[0]}.${o[1]}.${o[2]}.${o[3]}"
+}
+
+priv fn format_ipv6(o: [u8; 16]) -> str {
+    let segs: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        segs[i] = (o[i * 2u64].to_u16() << 8) | o[i * 2u64 + 1u64].to_u16()
+    }
+    // IPv4-mapped `::ffff:a.b.c.d`.
+    if segs[0] == 0u16 && segs[1] == 0u16 && segs[2] == 0u16 && segs[3] == 0u16
+        && segs[4] == 0u16 && segs[5] == 0xFFFFu16 {
+        return "::ffff:${o[12]}.${o[13]}.${o[14]}.${o[15]}"
+    }
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for i in 0u64..8u64 {
+        if segs[i] == 0u16 {
+            if cur_len == 0u64 { cur_start = i }
+            cur_len += 1u64
+            if cur_len > best_len && cur_len >= 2u64 {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if best_len >= 2u64 && i == best_start {
+            out.push("::")
+            i += best_len
+            continue
+        }
+        if i > 0u64 && !(best_len >= 2u64 && i == best_start + best_len) {
+            out.push(":")
+        }
+        push_u16_hex_lower(mut out, segs[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn format_subnet(addr: IpAddress, prefix: u8) -> Option<str> {
+    match addr {
+        .V4 { octets } => {
+            if prefix > 32u8 { return .None }
+            let raw = (octets[0].to_u32() << 24)
+                | (octets[1].to_u32() << 16)
+                | (octets[2].to_u32() << 8)
+                | octets[3].to_u32()
+            let mask: u32 = if prefix == 0u8 { 0u32 } else { 0xFFFF_FFFFu32 << (32u8 - prefix).to_u32() }
+            let m = raw & mask
+            let res: [u8; 4] = [
+                ((m >> 24) & 0xFFu32).to_u8()
+                ((m >> 16) & 0xFFu32).to_u8()
+                ((m >> 8) & 0xFFu32).to_u8()
+                (m & 0xFFu32).to_u8()
+            ]
+            .Some("${format_ipv4(res)}/$prefix")
+        }
+        .V6 { octets } => {
+            if prefix > 128u8 { return .None }
+            let res: [u8; 16] = [0u8; 16]
+            let rem = prefix
+            for i in 0u64..16u64 {
+                if rem >= 8u8 {
+                    res[i] = octets[i]
+                    rem -= 8u8
+                } else if rem > 0u8 {
+                    let shift = 8u8 - rem
+                    let mask = ((0xFFu32 << shift.to_u32()) & 0xFFu32).to_u8()
+                    res[i] = octets[i] & mask
+                    rem = 0u8
+                }
+            }
+            .Some("${format_ipv6(res)}/$prefix")
+        }
+    }
+}
+
+priv fn encode_win_sockaddr(ip: IpAddress, port: u16) -> Vec<u8> {
+    match ip {
+        .V4 { octets } => {
+            let b = make_zero_vec(16u64)
+            b[0] = 2u8
+            b[2] = ((port >> 8) & 0xFFu16).to_u8()
+            b[3] = (port & 0xFFu16).to_u8()
+            for i in 0u64..4u64 { b[4u64 + i] = octets[i] }
+            move b
+        }
+        .V6 { octets } => {
+            let b = make_zero_vec(28u64)
+            b[0] = 23u8
+            b[2] = ((port >> 8) & 0xFFu16).to_u8()
+            b[3] = (port & 0xFFu16).to_u8()
+            for i in 0u64..16u64 { b[8u64 + i] = octets[i] }
+            move b
+        }
+    }
+}
+
+priv fn encode_unspecified_sockaddr(ip: IpAddress) -> Vec<u8> {
+    match ip {
+        .V4 { .. } => encode_win_sockaddr(.V4 { octets: [0u8; 4] }, 0u16)
+        .V6 { .. } => encode_win_sockaddr(.V6 { octets: [0u8; 16] }, 0u16)
+    }
+}
+
+priv fn ip_is_v4(ip: IpAddress) -> bool {
+    ip is .V4 { .. }
+}
+
+priv fn ip_is_v6(ip: IpAddress) -> bool {
+    ip is .V6 { .. }
+}

@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mswsock.rs and
+// crates/win32-rt/src/misc/ws2_32.rs (Wine 11.23 dlls/mswsock/, Wine 12.0-rc2
+// dlls/wsock32/protocol.c and dlls/ws2_32/socket.c, include/mswsock.h).
+// Copyright (C) 2001 Stefan Leichter, 2003 André Johansen, 2008 Hans Leidekker,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `mswsock.dll` extension exports (`AcceptEx`, `GetAcceptExSockaddrs`,
+/// `TransmitFile`, `EnumProtocolsA/W`, `WSARecvEx`), `WSAPROTOCOL_INFOW`
+/// encoder shared with `WSCEnumProtocols*`/`WSC*`, and service/provider entry
+/// points (`MigrateWinsockConfiguration`, `NPLoadNameSpaces`, `NSPStartup`,
+/// `WSPStartup`, `ServiceMain`, `StartWsdpService`, `StopWsdpService`,
+/// `SvchostPushServiceGlobals`).
+namespace win32_winsock_ext
+
+priv fn finish_i32(res: Result<i32, u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(v) => v
+        .Err(code) => fail_wsa(code)
+    }
+}
+
+priv fn proto_filter_contains(filter: Option<Vec<i32>>, proto: i32) -> bool {
+    let .Some(list) = filter else { return true }
+    for p in list {
+        if p == proto { return true }
+    }
+    false
+}
+
+/// Encode one 628-byte `WSAPROTOCOL_INFOW` record for `builtin_protocol(index)`.
+priv fn encode_wsa_protocol_info_w(index: u64) -> Vec<u8> {
+    let p = builtin_protocol(index)
+    let name = builtin_protocol_name(index)
+    let is_udp = p.sock_type == SOCK_DGRAM
+    let sockaddr_size: u32 = if p.family == 2i32 { 16u32 } else { 28u32 }
+    let provider_bytes = builtin_protocol_provider_guid(p.family).to_le_bytes()
+    let buf = make_zero_vec(WSA_PROTOCOL_INFOW_SIZE)
+    set_u32_le_vec(mut buf, 0u64, if is_udp { 0x0002_0609u32 } else { 0x0002_0066u32 })
+    set_u32_le_vec(mut buf, 16u64, 8u32) // PFL_MATCHES_PROTOCOL_ZERO
+    for i in 0u64..16u64 {
+        buf[20u64 + i] = provider_bytes[i]
+    }
+    set_u32_le_vec(mut buf, 36u64, p.catalog)
+    set_u32_le_vec(mut buf, 40u64, 1u32) // BASE_PROTOCOL
+    set_u32_le_vec(mut buf, 72u64, 2u32) // iVersion
+    set_u32_le_vec(mut buf, 76u64, p.family.cast_unsigned())
+    set_u32_le_vec(mut buf, 80u64, sockaddr_size)
+    set_u32_le_vec(mut buf, 84u64, sockaddr_size)
+    set_u32_le_vec(mut buf, 88u64, p.sock_type.cast_unsigned())
+    set_u32_le_vec(mut buf, 92u64, p.protocol.cast_unsigned())
+    set_u32_le_vec(mut buf, 108u64, if is_udp { 0xFFBBu32 } else { 0u32 })
+    let wide_name = win32_rt_base.utf8_to_utf16le_z(name)
+    let limit = if wide_name.len() <= 512u64 { wide_name.len() } else { 510u64 }
+    for i in 0u64..limit {
+        buf[116u64 + i] = wide_name[i]
+    }
+    move buf
+}
+
+/// `mswsock.dll!EnumProtocolsA` / `EnumProtocolsW` (40-byte Winsock 1.1
+/// `PROTOCOL_INFOA/W` records with trailing NUL-terminated protocol names).
+priv fn enum_protocols_1_1(
+    state: WinsockExtState,
+    protocols_va: u64,
+    out_va: u64,
+    length_va: u64,
+    wide: bool,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let filter = match guest_read_protocol_list(protocols_va) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let matched: Vec<u64> = []
+    for k in 0u64..SOCKET_PROTOCOL_COUNT {
+        let idx = state.protocol_order[k]
+        let p = builtin_protocol(idx)
+        if proto_filter_contains(filter, p.protocol) {
+            matched.push(idx)
+        }
+    }
+    if matched.is_empty() {
+        if check_writable(length_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+        let _ = guest_wr_u32(length_va, 0u32)
+        return .Ok(0i32)
+    }
+    let packed = packed_new()
+    if packed_reserve(mut packed, matched.len() * PROTOCOL_INFO_SIZE, 8u64) is .Err(e) { return .Err(e) }
+    for i in 0u64..matched.len() {
+        let idx = matched[i]
+        let p = builtin_protocol(idx)
+        let sockaddr_len: u32 = if p.family == 2i32 { 16u32 } else { 28u32 }
+        let flags: u32 = if p.protocol == IPPROTO_TCP {
+            XP_GUARANTEED_DELIVERY | XP_GUARANTEED_ORDER | XP_GRACEFUL_CLOSE | XP_EXPEDITED_DATA
+        } else {
+            XP_CONNECTIONLESS | XP_MESSAGE_ORIENTED | XP_SUPPORTS_MULTICAST | XP_SUPPORTS_BROADCAST
+        }
+        let msg_size: u32 = if p.protocol == IPPROTO_TCP { 0u32 } else { 0xFFBBu32 }
+        let at = i * PROTOCOL_INFO_SIZE
+        packed_dword(mut packed, at + 0u64, flags)
+        packed_dword(mut packed, at + 4u64, p.family.cast_unsigned())
+        packed_dword(mut packed, at + 8u64, sockaddr_len)
+        packed_dword(mut packed, at + 12u64, sockaddr_len)
+        packed_dword(mut packed, at + 16u64, p.sock_type.cast_unsigned())
+        packed_dword(mut packed, at + 20u64, p.protocol.cast_unsigned())
+        packed_dword(mut packed, at + 24u64, msg_size)
+        if packed_text(mut packed, at + 32u64, builtin_protocol_name(idx), wide) is .Err(e) { return .Err(e) }
+    }
+    if packed_publish(packed, out_va, length_va, WSAENOBUFS) is .Err(e) { return .Err(e) }
+    .Ok(low_u32(matched.len()).cast_signed())
+}
+
+priv fn mswsock_enum_protocols_a(
+    state: WinsockExtState,
+    protocols_va: u64,
+    out_va: u64,
+    length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    finish_i32(enum_protocols_1_1(state, protocols_va, out_va, length_va, false))
+}
+
+priv fn mswsock_enum_protocols_w(
+    state: WinsockExtState,
+    protocols_va: u64,
+    out_va: u64,
+    length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    finish_i32(enum_protocols_1_1(state, protocols_va, out_va, length_va, true))
+}
+
+/// `mswsock.dll!AcceptEx` — delegates live accept/overlapped I/O to `WinsockExtHost`.
+priv fn mswsock_accept_ex(
+    s_listen: u64,
+    s_accept: u64,
+    out_buf_va: u64,
+    recv_data_len: u32,
+    local_addr_len: u32,
+    remote_addr_len: u32,
+    bytes_recvd_va: u64,
+    overlapped_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if WinsockExtHost.accept_ex(
+        s_listen,
+        s_accept,
+        out_buf_va,
+        recv_data_len,
+        local_addr_len,
+        remote_addr_len,
+        bytes_recvd_va,
+        overlapped_va,
+    ) is .Some(rc) {
+        return rc
+    }
+    fail_wsa_bool(WSAEOPNOTSUPP)
+}
+
+priv fn accept_ex_sockaddr_size(
+    ptr_va: u64,
+    slot_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if slot_len < 2u32 { return 0i32 }
+    let .Some(fam) = guest_rd_u16(ptr_va) else { return 0i32 }
+    let want: u32 = match fam {
+        2u16 => 16u32
+        23u16 => 28u32
+        _ => 0u32
+    }
+    let sz = if want < slot_len { want } else { slot_len }
+    sz.cast_signed()
+}
+
+/// `mswsock.dll!GetAcceptExSockaddrs` — pure guest-memory pointer/length decode.
+priv fn mswsock_get_accept_ex_sockaddrs(
+    out_buf_va: u64,
+    recv_data_len: u32,
+    local_addr_len: u32,
+    remote_addr_len: u32,
+    local_sa_va: u64,
+    local_sa_len_va: u64,
+    remote_sa_va: u64,
+    remote_sa_len_va: u64,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if out_buf_va == 0u64 {
+        if local_sa_va != 0u64 { let _ = guest_wr_u64(local_sa_va, 0u64) }
+        if local_sa_len_va != 0u64 { let _ = guest_wr_u32(local_sa_len_va, 0u32) }
+        if remote_sa_va != 0u64 { let _ = guest_wr_u64(remote_sa_va, 0u64) }
+        if remote_sa_len_va != 0u64 { let _ = guest_wr_u32(remote_sa_len_va, 0u32) }
+        return
+    }
+    let local_off = recv_data_len.to_u64()
+    let remote_off = local_off + local_addr_len.to_u64()
+    let local_ptr: u64 = if local_addr_len > 0u32 {
+        checked_add64(out_buf_va, local_off) ?? 0u64
+    } else {
+        0u64
+    }
+    let remote_ptr: u64 = if remote_addr_len > 0u32 {
+        checked_add64(out_buf_va, remote_off) ?? 0u64
+    } else {
+        0u64
+    }
+    if local_sa_va != 0u64 { let _ = guest_wr_u64(local_sa_va, local_ptr) }
+    if local_sa_len_va != 0u64 {
+        let sz = if local_ptr == 0u64 { 0i32 } else { accept_ex_sockaddr_size(local_ptr, local_addr_len) }
+        let _ = guest_wr_u32(local_sa_len_va, sz.cast_unsigned())
+    }
+    if remote_sa_va != 0u64 { let _ = guest_wr_u64(remote_sa_va, remote_ptr) }
+    if remote_sa_len_va != 0u64 {
+        let sz = if remote_ptr == 0u64 { 0i32 } else { accept_ex_sockaddr_size(remote_ptr, remote_addr_len) }
+        let _ = guest_wr_u32(remote_sa_len_va, sz.cast_unsigned())
+    }
+}
+
+/// `mswsock.dll!TransmitFile` — delegates live file/socket send to `WinsockExtHost`.
+priv fn mswsock_transmit_file(
+    sock: u64,
+    h_file: u64,
+    bytes_to_write: u32,
+    bytes_per_send: u32,
+    overlapped_va: u64,
+    buffers_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if WinsockExtHost.transmit_file(
+        sock,
+        h_file,
+        bytes_to_write,
+        bytes_per_send,
+        overlapped_va,
+        buffers_va,
+        flags,
+    ) is .Some(rc) {
+        return rc
+    }
+    fail_wsa_bool(WSAEOPNOTSUPP)
+}
+
+/// `mswsock.dll!WSARecvEx` — output-only flags (`0` or `MSG_PARTIAL`), rejects
+/// zero-length receive on `SOCK_STREAM` sockets.
+priv fn mswsock_wsa_recv_ex(
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if len < 0i32 {
+        return fail_wsa(WSAEINVAL)
+    }
+    let ulen = len.cast_unsigned()
+    if check_writable(flags_va, 4u64, 1u64).is_err()
+        || (ulen != 0u32 && check_writable(buf_va, 1u64, ulen.to_u64()).is_err()) {
+        return fail_wsa(WSAEFAULT)
+    }
+    if ulen == 0u32 {
+        match WinsockExtHost.socket_type(sock) {
+            .None => return fail_wsa(WSAEOPNOTSUPP)
+            .Some(.Err { code }) => return fail_wsa(code)
+            .Some(.Ok { kind }) => {
+                if kind == SOCK_STREAM {
+                    return fail_wsa(WSAEINVAL)
+                }
+            }
+        }
+    }
+    match WinsockExtHost.wsa_recv_sync(sock, buf_va, ulen) {
+        .None => fail_wsa(WSAEOPNOTSUPP)
+        .Some(.Ok { bytes }) => {
+            let _ = guest_wr_u32(flags_va, 0u32)
+            bytes.cast_signed()
+        }
+        .Some(.Truncated { bytes }) => {
+            let _ = guest_wr_u32(flags_va, MSG_PARTIAL.cast_unsigned())
+            bytes.cast_signed()
+        }
+        .Some(.Err { code }) => fail_wsa(code)
+    }
+}
+
+priv fn mswsock_migrate_winsock_configuration() -> u32 { 0u32 }
+
+priv fn mswsock_np_load_namespaces() -> i32 needs { port_guest_mem.GuestMemSys } {
+    fail_wsa(WSAEPROVIDERFAILEDINIT)
+}
+
+priv fn mswsock_nsp_startup() -> i32 needs { port_guest_mem.GuestMemSys } {
+    fail_wsa(WSAEPROVIDERFAILEDINIT)
+}
+
+priv fn mswsock_wsp_startup() -> i32 {
+    WSAEPROVIDERFAILEDINIT.cast_signed()
+}
+
+priv fn mswsock_start_wsdp_service() -> u32 { ERROR_NOT_SUPPORTED }
+
+priv fn mswsock_stop_wsdp_service() -> u32 { 0u32 }

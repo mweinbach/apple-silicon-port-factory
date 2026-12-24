@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ws2_32/namespace/lookup/{location,notify}.rs
+// (Wine 12.0-rc2 include/{mswsock,winsock2}.h and dlls/ws2_32/protocol.c).
+// Copyright (C) 1993-1997 John Brezak, Erik Bos, Alex Korobka, 2001 Stefan Leichter,
+// 2004 Hans Leidekker, 2005 Marcus Meissner, 2006-2008 Kai Blin,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Read-only Network Location Awareness (NLA) subnet snapshots/deltas and
+/// `SIO_NSP_NOTIFY_CHANGE` completion handling for `WSALookupService` / `WSANSPIoctl`.
+namespace win32_winsock_ext
+
+priv const NLA_INTERFACE: u32 = 1u32
+priv const NLA_CONNECTIVITY: u32 = 3u32
+priv const NLA_NETWORK_UNKNOWN: u32 = 3u32
+priv const NLA_INTERNET_UNKNOWN: u32 = 0u32
+
+/// One `(instance, dwOutputFlags)` row queued inside a `LookupCursor`.
+@derive(Eq)
+pub struct LookupRow {
+    pub instance: ServiceInstance
+    pub output_flags: u32
+}
+
+/// Filter parameters for an active NLA cursor.
+@derive(Eq)
+pub struct NlaFilter {
+    pub name: str
+    pub ipv4: bool
+    pub ipv6: bool
+}
+
+/// One sorted `(subnet_name, instance)` entry in an NLA snapshot.
+@derive(Eq)
+pub struct NlaSnapshotEntry {
+    pub name: str
+    pub instance: ServiceInstance
+}
+
+/// Per-cursor NLA tracking state (reusable delta cursor).
+@derive(Eq)
+pub struct NlaLocations {
+    pub filter: NlaFilter
+    pub previous: Vec<NlaSnapshotEntry>
+    pub pending: Option<Vec<NlaSnapshotEntry>>
+    pub subscribed: bool
+    pub watching: bool
+    pub exclusive: bool
+}
+
+/// Completion sink for one queued `WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE)` wait.
+@derive(Copy, Eq, Show)
+pub enum NotifyDestination {
+    Event { pub h_event: u64 }
+    Port { pub h_port: u64, pub key: u64 }
+    Apc { pub thread_token: u64, pub routine: u64 }
+}
+
+/// One armed async `SIO_NSP_NOTIFY_CHANGE` waiter.
+@derive(Copy, Eq, Show)
+pub struct PendingNotify {
+    pub overlapped: u64
+    pub destination: NotifyDestination
+}
+
+/// State backing an active `WSALookupServiceBegin` handle.
+@derive(Eq)
+pub struct LookupCursor {
+    pub revision: u64
+    pub local: bool
+    pub locations: Option<NlaLocations>
+    pub waiting: Vec<PendingNotify>
+    pub entries: Vec<LookupRow>
+    pub delimited: bool
+    pub index: u64
+    pub flags: u32
+    pub short: bool
+}
+
+priv struct NlaGroup {
+    name: str
+    members: Vec<NetworkLocationAdapter>
+}
+
+priv fn cmp_adapter(a: NetworkLocationAdapter, b: NetworkLocationAdapter) -> i32 {
+    let c = cmp_ascii(a.name, b.name)
+    if c != 0i32 { return c }
+    if a.if_type < b.if_type { return -1i32 }
+    if a.if_type > b.if_type { return 1i32 }
+    if a.speed < b.speed { return -1i32 }
+    if a.speed > b.speed { return 1i32 }
+    0i32
+}
+
+priv fn describe_nla_network(name: str, members: [NetworkLocationAdapter]) -> ServiceInstance {
+    // Sort and dedup members deterministically (insertion sort; tiny list).
+    let sorted: Vec<NetworkLocationAdapter> = []
+    for m in members {
+        let dup = for s in sorted {
+            if cmp_adapter(s, m) == 0i32 && s.networks == m.networks {
+                break true
+            }
+        } else { false }
+        if !dup { sorted.push(m.clone()) }
+    }
+    for i in 1u64..sorted.len() {
+        let j = i
+        while j > 0u64 && cmp_adapter(sorted[j - 1u64].clone(), sorted[j].clone()) > 0i32 {
+            let tmp = sorted[j - 1u64].clone()
+            sorted[j - 1u64] = sorted[j].clone()
+            sorted[j] = move tmp
+            j -= 1u64
+        }
+    }
+    let blob: Vec<u8> = []
+    for adapter in sorted {
+        let start = blob.len()
+        let raw_size = 20u64 + adapter.name.len() + 1u64
+        let size = (raw_size + 3u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 3u64)
+        let sz32 = low_u32(size)
+        push_u32_le_vec(mut blob, NLA_INTERFACE)
+        push_u32_le_vec(mut blob, sz32)
+        push_u32_le_vec(mut blob, sz32)
+        push_u32_le_vec(mut blob, adapter.if_type)
+        push_u32_le_vec(mut blob, adapter.speed)
+        for k in 0u64..adapter.name.len() {
+            blob.push(adapter.name.byte(k))
+        }
+        let target_len = start + size
+        if blob.len() < target_len {
+            push_zeros_vec(mut blob, target_len - blob.len())
+        }
+    }
+    push_u32_le_vec(mut blob, NLA_CONNECTIVITY)
+    push_u32_le_vec(mut blob, 20u32)
+    push_u32_le_vec(mut blob, 0u32)
+    push_u32_le_vec(mut blob, NLA_NETWORK_UNKNOWN)
+    push_u32_le_vec(mut blob, NLA_INTERNET_UNKNOWN)
+    let inst = make_empty_instance(NS_NLA, guid_nla_class(), name)
+    inst.blob = .Some(move blob)
+    move inst
+}
+
+priv fn nla_build_snapshot(
+    filter: NlaFilter,
+    adapters: [NetworkLocationAdapter],
+) -> Vec<NlaSnapshotEntry> {
+    let groups: Vec<NlaGroup> = []
+    for adapter in adapters {
+        for net in adapter.networks {
+            if (ip_is_v4(net.address) && !filter.ipv4) || (ip_is_v6(net.address) && !filter.ipv6) {
+                continue
+            }
+            let .Some(key) = format_subnet(net.address, net.prefix) else { continue }
+            if !filter.name.is_empty() && !eq_ci(filter.name, key) { continue }
+            let found: Option<u64> = .None
+            for i in 0u64..groups.len() {
+                if groups[i].name == key {
+                    found = .Some(i)
+                    break
+                }
+            }
+            if found is .Some(idx) {
+                let g = groups[idx].members.clone()
+                g.push(adapter.clone())
+                groups[idx].members = move g
+            } else {
+                groups.push(NlaGroup { name: move key, members: [adapter.clone()] })
+            }
+        }
+    }
+    // Sort groups by ASCII name matching Rust `BTreeMap`.
+    for i in 1u64..groups.len() {
+        let j = i
+        while j > 0u64 && cmp_ascii(groups[j - 1u64].name, groups[j].name) > 0i32 {
+            let tmp = groups[j - 1u64].clone()
+            groups[j - 1u64] = groups[j].clone()
+            groups[j] = move tmp
+            j -= 1u64
+        }
+    }
+    let out: Vec<NlaSnapshotEntry> = Vec.with_capacity(groups.len())
+    for g in groups {
+        let inst = describe_nla_network(g.name, g.members.view_of())
+        out.push(NlaSnapshotEntry { name: g.name.clone(), instance: move inst })
+    }
+    move out
+}
+
+priv fn nla_find_entry(snap: [NlaSnapshotEntry], name: str) -> Option<ServiceInstance> {
+    for e in snap {
+        if e.name == name { return .Some(e.instance.clone()) }
+    }
+    .None
+}
+
+priv fn nla_observe(mut loc: NlaLocations, adapters: [NetworkLocationAdapter]) {
+    if loc.pending.is_none() {
+        let snap = nla_build_snapshot(loc.filter, adapters)
+        if snap != loc.previous {
+            loc.pending = .Some(move snap)
+        }
+    }
+}
+
+priv fn nla_subscribe(
+    mut loc: NlaLocations,
+    asynchronous: bool,
+    mut want_watch: bool,
+) -> Result<(), u32> needs { WinsockExtHost } {
+    if asynchronous && loc.pending.is_none() {
+        if !WinsockExtHost.set_network_location_watch(true) {
+            return .Err(WSASYSNOTREADY)
+        }
+        loc.watching = true
+        want_watch = true
+    }
+    if loc.pending.is_none() {
+        let .Some(adapters) = WinsockExtHost.network_location_adapters() else {
+            loc.watching = false
+            return .Err(WSASYSNOTREADY)
+        }
+        nla_observe(mut loc, adapters.view_of())
+    }
+    loc.subscribed = true
+    .Ok(())
+}
+
+priv fn nla_take_changes(
+    mut loc: NlaLocations,
+) -> Result<Vec<LookupRow>, u32> needs { WinsockExtHost } {
+    if !loc.subscribed { return .Ok([]) }
+    if loc.pending.is_none() {
+        let .Some(adapters) = WinsockExtHost.network_location_adapters() else {
+            return .Err(WSASYSNOTREADY)
+        }
+        nla_observe(mut loc, adapters.view_of())
+    }
+    let current = match std.mem.take(mut loc.pending) {
+        .Some(c) => c
+        .None => return .Ok([])
+    }
+    let rows: Vec<LookupRow> = []
+    for cur in current {
+        if nla_find_entry(loc.previous.view_of(), cur.name) is .Some(prior) {
+            if prior != cur.instance {
+                rows.push(LookupRow { instance: cur.instance.clone(), output_flags: RESULT_IS_CHANGED })
+            }
+        } else {
+            rows.push(LookupRow { instance: cur.instance.clone(), output_flags: RESULT_IS_ADDED })
+        }
+    }
+    for prior in loc.previous {
+        if nla_find_entry(current.view_of(), prior.name).is_none() {
+            rows.push(LookupRow { instance: prior.instance.clone(), output_flags: RESULT_IS_DELETED })
+        }
+    }
+    loc.previous = move current
+    .Ok(move rows)
+}
+
+priv fn sync_nla_watch(mut state: WinsockExtState) needs { WinsockExtHost } {
+    let any_watching = for k in state.cursors.keys_view() {
+        if state.cursors.get_view(k) is .Some(c) {
+            if c.locations is .Some(loc) && loc.watching {
+                break true
+            }
+        }
+    } else { false }
+    if any_watching != state.nla_watch_active {
+        let _ = WinsockExtHost.set_network_location_watch(any_watching)
+        state.nla_watch_active = any_watching
+    }
+}
+
+priv fn publish_pending_ov(
+    pending: PendingNotify,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_writable(pending.overlapped, OVERLAPPED_SIZE, 1u64).is_ok() {
+        let _ = guest_wr_u64(pending.overlapped + OVERLAPPED_OFF_INTERNAL_HIGH, 0u64)
+        let _ = guest_wr_rel_u64(pending.overlapped + OVERLAPPED_OFF_INTERNAL, status)
+    }
+}
+
+priv fn deliver_pending(
+    pending: PendingNotify,
+    status: u64,
+) needs { WinsockExtHost } {
+    match pending.destination {
+        .Event { h_event } => WinsockExtHost.set_event(h_event)
+        .Port { h_port, key } => WinsockExtHost.post_iocp(h_port, 0u32, key, pending.overlapped, status)
+        .Apc { thread_token, routine } => {
+            let err_code: u32 = if status == STATUS_CANCELLED_U64 { WSA_OPERATION_ABORTED } else { 0u32 }
+            WinsockExtHost.queue_io_apc(thread_token, routine, err_code, 0u32, pending.overlapped, 0u32)
+        }
+    }
+}
+
+priv fn cursor_is_stale(cursor: LookupCursor, revision: u64) -> bool {
+    if cursor.local && cursor.revision != revision { return true }
+    if cursor.locations is .Some(loc) && loc.pending.is_some() { return true }
+    false
+}
+
+priv fn catalog_changed(
+    mut state: WinsockExtState,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    state.catalog_revision += 1u64
+    deliver_lookup_changes(mut state, .None)
+}
+
+priv fn deliver_lookup_changes(
+    mut state: WinsockExtState,
+    adapters_opt: Option<[NetworkLocationAdapter]>,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let keys: Vec<u32> = Vec.with_capacity(state.cursors.len())
+    for k in state.cursors.keys_view() {
+        keys.push(k)
+    }
+    let to_deliver: Vec<PendingNotify> = []
+    let rev = state.catalog_revision
+    for k in keys {
+        let .Some(cursor) = state.cursors.remove(k) else { continue }
+        if !cursor.waiting.is_empty() {
+            if adapters_opt is .Some(adapters) {
+                if std.mem.take(mut cursor.locations) is .Some(loc) {
+                    nla_observe(mut loc, adapters)
+                    cursor.locations = .Some(move loc)
+                }
+            }
+            if cursor_is_stale(cursor, rev) {
+                if std.mem.take(mut cursor.locations) is .Some(loc) {
+                    loc.watching = false
+                    cursor.locations = .Some(move loc)
+                }
+                let ready = std.mem.take(mut cursor.waiting)
+                for p in ready {
+                    publish_pending_ov(p, STATUS_SUCCESS_U64)
+                    to_deliver.push(p)
+                }
+            }
+        }
+        state.cursors.insert(k, move cursor)
+    }
+    sync_nla_watch(mut state)
+    for p in to_deliver {
+        deliver_pending(p, STATUS_SUCCESS_U64)
+    }
+}
+
+priv fn cancel_cursor_waiters(
+    mut cursor: LookupCursor,
+    notify: bool,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if std.mem.take(mut cursor.locations) is .Some(loc) {
+        loc.watching = false
+        cursor.locations = .Some(move loc)
+    }
+    let aborted = std.mem.take(mut cursor.waiting)
+    for p in aborted {
+        publish_pending_ov(p, STATUS_CANCELLED_U64)
+    }
+    if notify {
+        for p in aborted {
+            deliver_pending(p, STATUS_CANCELLED_U64)
+        }
+    }
+}
+
+priv fn cleanup_all_cursors(
+    mut state: WinsockExtState,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let keys: Vec<u32> = Vec.with_capacity(state.cursors.len())
+    for k in state.cursors.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if state.cursors.remove(k) is .Some(cursor) {
+            cancel_cursor_waiters(mut cursor, false)
+        }
+    }
+    sync_nla_watch(mut state)
+}

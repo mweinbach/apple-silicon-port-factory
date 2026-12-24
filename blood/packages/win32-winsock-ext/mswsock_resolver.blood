@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mswsock/resolver.rs
+// (Wine 11.23/12.0-rc2 include/nspapi.h).
+// Copyright (C) 2001 Stefan Leichter, 2003 André Johansen, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CSADDR_INFO` packing, numeric/localhost service synthesis, and
+/// `mswsock.dll!GetAddressByNameA/W`.
+namespace win32_winsock_ext
+
+priv fn pack_csaddr_info(mut packed: Packed, addresses: [ServiceAddr]) -> Result<u64, u32> {
+    let start = match packed_reserve(mut packed, addresses.len() * CSADDR_INFO_SIZE, 8u64) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..addresses.len() {
+        let a = addresses[i]
+        let at = start + i * CSADDR_INFO_SIZE
+        if packed_payload(mut packed, at + 0u64, a.local.view_of(), 4u64) is .Err(e) { return .Err(e) }
+        packed_dword(mut packed, at + 8u64, low_u32(a.local.len()))
+        if packed_payload(mut packed, at + 16u64, a.remote.view_of(), 4u64) is .Err(e) { return .Err(e) }
+        packed_dword(mut packed, at + 24u64, low_u32(a.remote.len()))
+        packed_dword(mut packed, at + 32u64, a.socket_type.cast_unsigned())
+        packed_dword(mut packed, at + 36u64, a.protocol.cast_unsigned())
+    }
+    .Ok(start)
+}
+
+priv fn make_service_addr_for(ip: IpAddress, tr: TransportSpec, bind_mode: bool) -> ServiceAddr {
+    let remote = encode_win_sockaddr(ip, tr.port)
+    let local = encode_unspecified_sockaddr(ip)
+    let kind: u32 = if ip_is_v4(ip) { AF_INET.to_u32() } else { AF_INET6.to_u32() }
+    if bind_mode {
+        ServiceAddr {
+            local: move remote
+            remote: move local
+            socket_type: tr.socket_type
+            protocol: tr.protocol
+            kind
+            flags: 0u32
+        }
+    } else {
+        ServiceAddr {
+            local: move local
+            remote: move remote
+            socket_type: tr.socket_type
+            protocol: tr.protocol
+            kind
+            flags: 0u32
+        }
+    }
+}
+
+priv fn is_ip_namespace(ns_id: u32) -> bool {
+    ns_id == 0u32 || ns_id == NS_TCPIP_LOCAL || ns_id == NS_TCPIP_HOSTS || ns_id == NS_DNS
+}
+
+priv fn numeric_service(
+    state: WinsockExtState,
+    ns_id: u32,
+    id_opt: Option<port_bytes.Guid>,
+    name: str,
+) -> Option<ServiceInstance> {
+    if !is_ip_namespace(ns_id) { return .None }
+    let id = id_opt ?? guid_svcid_hostaddrbyname()
+    let ips: Vec<IpAddress> = if eq_ci(name, "localhost") || eq_ci(name, "localhost.") {
+        [
+            IpAddress.V4 { octets: [127u8, 0u8, 0u8, 1u8] }
+            IpAddress.V6 { octets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] }
+        ]
+    } else {
+        let .Some(parsed) = parse_ip_addr(name) else { return .None }
+        [parsed]
+    }
+    let transports = resolve_transports(state, id)
+    if transports.is_empty() { return .None }
+    let addresses: Vec<ServiceAddr> = []
+    for ip in ips {
+        for tr in transports {
+            addresses.push(make_service_addr_for(ip, tr, false))
+        }
+    }
+    let eff_ns = if ns_id == 0u32 { NS_TCPIP_LOCAL } else { ns_id }
+    let inst = make_empty_instance(eff_ns, id, name)
+    inst.addresses = move addresses
+    .Some(move inst)
+}
+
+priv fn resolve_addresses_by_name(
+    state: WinsockExtState,
+    ns_id: u32,
+    id: port_bytes.Guid,
+    name: str,
+    flags: u32,
+    bind_mode: bool,
+) -> Vec<ServiceAddr> needs { WinsockExtHost } {
+    if !is_ip_namespace(ns_id) { return [] }
+    if bind_mode {
+        let out: Vec<ServiceAddr> = []
+        let transports = resolve_transports(state, id)
+        for tr in transports {
+            out.push(make_service_addr_for(.V4 { octets: [0u8; 4] }, tr, true))
+            out.push(make_service_addr_for(.V6 { octets: [0u8; 16] }, tr, true))
+        }
+        return move out
+    }
+    let addresses: Vec<ServiceAddr> = []
+    let snap = catalog_snapshot(state, ns_id, .Some(id), name, "")
+    for entry in snap {
+        for a in entry.addresses {
+            addresses.push(a.clone())
+        }
+        if (flags & RES_FIND_MULTIPLE) == 0u32 && !addresses.is_empty() {
+            return move addresses
+        }
+    }
+    if numeric_service(state, ns_id, .Some(id), name) is .Some(svc) {
+        for a in svc.addresses {
+            addresses.push(a.clone())
+        }
+    } else if addresses.is_empty()
+        && (flags & RES_SOFT_SEARCH) == 0u32
+        && (ns_id == 0u32 || ns_id == NS_DNS)
+        && !name.is_empty()
+        && is_internet_id(id) {
+        let tr = port_and_proto_from_svcid(.Some(id))
+        if WinsockExtHost.resolve_host_ips(name, tr.port) is .Some(ips) {
+            for ip in ips {
+                let candidate = make_service_addr_for(ip, tr, false)
+                if !addr_list_contains(addresses.view_of(), candidate) {
+                    addresses.push(move candidate)
+                }
+            }
+        }
+    }
+    move addresses
+}
+
+priv fn get_address_by_name_impl(
+    state: WinsockExtState,
+    ns_id: u32,
+    service_type_va: u64,
+    service_name_va: u64,
+    protocols_va: u64,
+    resolution: u32,
+    async_info_va: u64,
+    out_va: u64,
+    len_va: u64,
+    aliases_va: u64,
+    alias_len_va: u64,
+    wide: bool,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let valid_flags = RES_SERVICE | RES_SOFT_SEARCH | RES_FIND_MULTIPLE
+    if async_info_va != 0u64 || (resolution & (0xFFFF_FFFFu32 ^ valid_flags)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if check_writable(len_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+    let id = if service_type_va == 0u64 {
+        guid_svcid_hostaddrbyname()
+    } else {
+        match guest_rd_guid(service_type_va) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+    }
+    let bind_mode = (resolution & RES_SERVICE) != 0u32 || service_name_va == 0u64
+    let name = if bind_mode {
+        ""
+    } else {
+        match guest_read_string(service_name_va, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+    }
+    let filter = match guest_read_protocol_list(protocols_va) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let addresses = resolve_addresses_by_name(state, ns_id, id, name, resolution, bind_mode)
+    if addresses.is_empty() {
+        wsa_set_last_error(WSAHOST_NOT_FOUND)
+        return .Ok(0i32)
+    }
+    if filter is .Some(allowed) {
+        let kept: Vec<ServiceAddr> = []
+        for a in addresses {
+            let hit = for p in allowed {
+                if p == a.protocol {
+                    break true
+                }
+            } else { false }
+            if hit { kept.push(a.clone()) }
+        }
+        addresses = move kept
+        if addresses.is_empty() {
+            wsa_set_last_error(WSAEAFNOSUPPORT)
+            return .Ok(0i32)
+        }
+    }
+    let packed = packed_new()
+    if pack_csaddr_info(mut packed, addresses.view_of()) is .Err(e) { return .Err(e) }
+    let alias_size: u64 = if wide {
+        win32_rt_base.utf16_code_unit_len(name) + 2u64
+    } else {
+        name.len() + 2u64
+    }
+    let alias_short = false
+    if aliases_va != 0u64 {
+        let .Some(cap_u32) = guest_rd_u32(alias_len_va) else { return .Err(WSAEFAULT) }
+        if check_writable(alias_len_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+        if cap_u32.to_u64() < alias_size {
+            alias_short = true
+        } else {
+            let elem_sz: u64 = if wide { 2u64 } else { 1u64 }
+            if check_writable(aliases_va, elem_sz, alias_size) is .Err(e) { return .Err(e) }
+        }
+    }
+    if alias_short {
+        let _ = guest_wr_u32(alias_len_va, low_u32(alias_size))
+        let _ = guest_wr_u32(len_va, low_u32(packed_len(packed)))
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if packed_publish(packed, out_va, len_va, ERROR_INSUFFICIENT_BUFFER) is .Err(e) { return .Err(e) }
+    if aliases_va != 0u64 {
+        if wide {
+            let _ = guest_write_wide_z(aliases_va, name)
+            let _ = guest_wr_bytes(aliases_va + (alias_size - 1u64) * 2u64, [0u8, 0u8])
+        } else {
+            let _ = guest_write_ansi_z(aliases_va, name)
+            let _ = guest_wr_bytes(aliases_va + (alias_size - 1u64), [0u8])
+        }
+        let _ = guest_wr_u32(alias_len_va, low_u32(alias_size))
+    }
+    .Ok(low_u32(addresses.len()).cast_signed())
+}
+
+priv fn mswsock_get_address_by_name_a(
+    state: WinsockExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    finish_i32(get_address_by_name_impl(
+        state,
+        low_u32(a.rcx),
+        a.rdx,
+        a.r8,
+        a.r9,
+        a.arg_u32(4u64),
+        a.arg(5u64),
+        a.arg(6u64),
+        a.arg(7u64),
+        a.arg(8u64),
+        a.arg(9u64),
+        false,
+    ))
+}
+
+priv fn mswsock_get_address_by_name_w(
+    state: WinsockExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    finish_i32(get_address_by_name_impl(
+        state,
+        low_u32(a.rcx),
+        a.rdx,
+        a.r8,
+        a.r9,
+        a.arg_u32(4u64),
+        a.arg(5u64),
+        a.arg(6u64),
+        a.arg(7u64),
+        a.arg(8u64),
+        a.arg(9u64),
+        true,
+    ))
+}

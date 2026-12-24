@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mswsock.rs and
+// crates/win32-rt/src/misc/dnsapi/wire.rs (Wine 11.23/12.0-rc2 dlls/mswsock/).
+// Copyright (C) 2003 André Johansen and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// RFC 1035 DNS decompression (`dn_expand`) and BSD/legacy networking helpers
+/// (`inet_network`, `getnetbyname`, `s_perror`, `sethostname`, `rresvport`,
+/// `rcmd`, `rexec`).
+namespace win32_winsock_ext
+
+priv const NETENT_MIN_PAGE: u64 = 16384u64
+
+priv fn is_dns_escaped(ch: u8) -> bool {
+    ch == '.' || ch == '\\' || ch == ';' || ch == '@' || ch == '$' || ch == '"' || ch == '(' || ch == ')'
+}
+
+/// Decompress RFC 1035 domain name labels from `packet[start..]`, enforcing the
+/// 255-byte wire bound and strict backward-only compression pointers.
+/// Returns `(consumed_end_offset, expanded_bytes_without_nul)`.
+priv fn dns_expand_wire(packet: [u8], start: u64) -> Option<(u64, Vec<u8>)> {
+    let segment = start
+    let pos = start
+    let limit = packet.len()
+    let consumed: Option<u64> = .None
+    let expanded: u64 = 1u64 // root label
+    let out: Vec<u8> = []
+    loop {
+        if pos >= limit { return .None }
+        let size = packet[pos]
+        pos += 1u64
+        if size == 0u8 {
+            return .Some((consumed ?? pos, move out))
+        }
+        if size >= 1u8 && size <= 63u8 {
+            expanded += 1u64 + size.to_u64()
+            if expanded > 255u64 { return .None }
+            let end = pos + size.to_u64()
+            if end > limit { return .None }
+            if !out.is_empty() { out.push('.') }
+            for i in pos..end {
+                let ch = packet[i]
+                if is_dns_escaped(ch) {
+                    out.push('\\')
+                    out.push(ch)
+                } else if ch >= 0x21u8 && ch <= 0x7Eu8 {
+                    out.push(ch)
+                } else {
+                    out.push('\\')
+                    out.push('0' + (ch / 100u8))
+                    out.push('0' + ((ch / 10u8) % 10u8))
+                    out.push('0' + (ch % 10u8))
+                }
+            }
+            pos = end
+        } else if size >= 0xC0u8 {
+            if pos >= limit { return .None }
+            let low = packet[pos]
+            let target = ((size & 0x3Fu8).to_u64() << 8) | low.to_u64()
+            if target >= segment { return .None }
+            if consumed.is_none() { consumed = .Some(pos + 1u64) }
+            limit = segment
+            segment = target
+            pos = target
+        } else {
+            return .None
+        }
+    }
+}
+
+/// `mswsock.dll!dn_expand`.
+priv fn mswsock_dn_expand(
+    msg_va: u64,
+    eom_va: u64,
+    comp_va: u64,
+    exp_va: u64,
+    length: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if msg_va == 0u64 || eom_va == 0u64 || comp_va == 0u64 || exp_va == 0u64 || length <= 0i32 {
+        return -1i32
+    }
+    if eom_va < msg_va || comp_va < msg_va { return -1i32 }
+    let packet_len = eom_va - msg_va
+    let start = comp_va - msg_va
+    if packet_len > 65535u64 || start >= packet_len { return -1i32 }
+    let packet = match guest_rd_bytes(msg_va, low_u32(packet_len)) {
+        .Ok(b) => b
+        .Err(_) => return -1i32
+    }
+    let .Some((end, out)) = dns_expand_wire(packet.view_of(), start) else { return -1i32 }
+    out.push(0u8)
+    if out.len() > length.cast_unsigned().to_u64() { return -1i32 }
+    if check_writable(exp_va, 1u64, out.len()).is_err() { return -1i32 }
+    if !guest_wr_bytes(exp_va, out.view_of()) { return -1i32 }
+    low_u32(end - start).cast_signed()
+}
+
+priv fn parse_radix_u32(s: str, radix: u32) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let r64 = radix.to_u64()
+    for i in 0u64..s.len() {
+        let .Some(d) = hex_val(s.byte(i)) else { return .None }
+        if d >= radix { return .None }
+        acc = acc * r64 + d.to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(low_u32(acc))
+}
+
+/// BSD `inet_network` parser: 1..4 octets, each `0..=255`, hex/octal/decimal,
+/// stopped at first ASCII whitespace, rejecting leading `+`.
+priv fn parse_bsd_network_number(text: str) -> Option<u32> {
+    let n = text.len()
+    let end: u64 = 0u64
+    while end < n && !is_ascii_ws(text.byte(end)) {
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    let result: u32 = 0u32
+    let part_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= end {
+        if part_idx == 4u64 { return .None }
+        let start = i
+        while i < end && text.byte(i) != '.' {
+            i += 1u64
+        }
+        if i == start || !is_ascii_digit(text.byte(start)) { return .None }
+        let part = slice_str_bytes(text, start, i)
+        let (digits, radix): (str, u32) = if part.starts_with("0x") || part.starts_with("0X") {
+            (slice_str_bytes(part, 2u64, part.len()), 16u32)
+        } else if part.starts_with("0") {
+            (part, 8u32)
+        } else {
+            (part, 10u32)
+        }
+        let .Some(val) = parse_radix_u32(digits, radix) else { return .None }
+        if val > 255u32 { return .None }
+        result = (result << 8) | val
+        part_idx += 1u64
+        if i == end { break }
+        i += 1u64
+    }
+    .Some(result)
+}
+
+/// `mswsock.dll!inet_network` — packs 1..4 octets into host-order `u32`.
+priv fn mswsock_inet_network(
+    cp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let text = match guest_read_string(cp_va, false) {
+        .Ok(s) => s
+        .Err(_) => return 0xFFFF_FFFFu32
+    }
+    parse_bsd_network_number(text) ?? 0xFFFF_FFFFu32
+}
+
+priv struct NetworkRecord {
+    name: str
+    aliases: Vec<str>
+    number: u32
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1u64 }
+        out.push(slice_str_bytes(s, start, i))
+    }
+    move out
+}
+
+priv fn find_network_record(database: str, target: str) -> Option<NetworkRecord> {
+    for raw in database.lines() {
+        let cut = raw.len()
+        for i in 0u64..raw.len() {
+            if raw.byte(i) == '#' {
+                cut = i
+                break
+            }
+        }
+        let cols = split_ascii_ws(slice_str_bytes(raw, 0u64, cut))
+        if cols.len() < 2u64 { continue }
+        let name = cols[0]
+        let addr = cols[1]
+        let matched = eq_ci(name, target)
+        if !matched {
+            for k in 2u64..cols.len() {
+                if eq_ci(cols[k], target) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched { continue }
+        let .Some(num) = parse_bsd_network_number(addr) else { continue }
+        let number = if eq_ci(name, "loopback") && num == 127u32 { 0x7F00_0000u32 } else { num }
+        let aliases: Vec<str> = []
+        for k in 2u64..cols.len() {
+            aliases.push(cols[k].clone())
+        }
+        return .Some(NetworkRecord { name: name.clone(), aliases: move aliases, number })
+    }
+    .None
+}
+
+priv fn write_netent_payload(
+    base: u64,
+    rec: NetworkRecord,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let alias_ptrs_off = WIN_NETENT_SIZE
+    let alias_ptrs_bytes = (rec.aliases.len() + 1u64) * 8u64
+    let cur = alias_ptrs_off + alias_ptrs_bytes
+    let name_va = base + cur
+    port_guest_mem.write_from(name_va, rec.name)?
+    port_guest_mem.wr_u8(name_va + rec.name.len(), 0u8)?
+    cur += rec.name.len() + 1u64
+    for i in 0u64..rec.aliases.len() {
+        let a = rec.aliases[i]
+        let a_va = base + cur
+        port_guest_mem.write_from(a_va, a)?
+        port_guest_mem.wr_u8(a_va + a.len(), 0u8)?
+        port_guest_mem.wr_u64(base + alias_ptrs_off + i * 8u64, a_va)?
+        cur += a.len() + 1u64
+    }
+    port_guest_mem.wr_u64(base + alias_ptrs_off + rec.aliases.len() * 8u64, 0u64)?
+    port_guest_mem.wr_u64(base + 0u64, name_va)?
+    port_guest_mem.wr_u64(base + 8u64, base + alias_ptrs_off)?
+    port_guest_mem.wr_u16(base + 16u64, AF_INET)?
+    port_guest_mem.wr_u16(base + 18u64, 0u16)?
+    port_guest_mem.wr_u32(base + 20u64, rec.number)?
+}
+
+priv fn publish_netent(
+    mut state: WinsockExtState,
+    rec: NetworkRecord,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let alias_ptrs_off = WIN_NETENT_SIZE // 24 (8-byte aligned)
+    let alias_ptrs_bytes = (rec.aliases.len() + 1u64) * 8u64
+    let str_off = alias_ptrs_off + alias_ptrs_bytes
+    let total = str_off + rec.name.len() + 1u64
+    for a in rec.aliases {
+        total += a.len() + 1u64
+    }
+    let tid = port_guest_mem.thr_self_id()
+    let base: u64 = 0u64
+    if state.netent_by_thread.get_cloned(tid) is .Some(slot) && slot.cap >= total {
+        base = slot.va
+    } else {
+        if state.netent_by_thread.remove(tid) is .Some(old) {
+            if old.va != 0u64 && old.cap != 0u64 {
+                vm_free_best_effort(old.va, old.cap)
+            }
+        }
+        let .Some(req) = align_up64(if total < NETENT_MIN_PAGE { NETENT_MIN_PAGE } else { total }, NETENT_MIN_PAGE) else {
+            wsa_set_last_error(WSA_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let .Ok(mapped) = (try port_guest_mem.vm_alloc(0u64, req, port_guest_mem.PROT_RW, false)) else {
+            wsa_set_last_error(WSA_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        state.netent_by_thread.insert(tid, NetentSlot { va: mapped, cap: req })
+        base = mapped
+    }
+    if (try write_netent_payload(base, rec)).is_err() {
+        wsa_set_last_error(WSAEFAULT)
+        return 0u64
+    }
+    base
+}
+
+/// `mswsock.dll!getnetbyname` — checks host `/etc/networks` then built-in
+/// `loopback` (`0x7F00_0000`), publishing into a thread-keyed guest RW slot.
+priv fn mswsock_getnetbyname(
+    mut state: WinsockExtState,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if name_va == 0u64 {
+        wsa_set_last_error(WSAEFAULT)
+        return 0u64
+    }
+    let target = match guest_read_string(name_va, false) {
+        .Ok(s) => s
+        .Err(_) => {
+            wsa_set_last_error(WSAEFAULT)
+            return 0u64
+        }
+    }
+    let found: Option<NetworkRecord> = .None
+    if WinsockExtHost.read_etc_networks() is .Some(db) {
+        found = find_network_record(db, target)
+    }
+    if found.is_none() && eq_ci(target, "loopback") {
+        found = .Some(NetworkRecord { name: "loopback", aliases: [], number: 0x7F00_0000u32 })
+    }
+    let .Some(rec) = found else {
+        wsa_set_last_error(WSAHOST_NOT_FOUND)
+        return 0u64
+    }
+    publish_netent(mut state, rec)
+}
+
+/// `mswsock.dll!s_perror`.
+priv fn mswsock_s_perror(
+    s_va: u64,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let err = wsa_get_last_error()
+    let prefix: str = if s_va == 0u64 {
+        ""
+    } else {
+        match guest_read_string_max(s_va, false, 512u64) {
+            .Ok(p) => p
+            .Err(_) => {
+                wsa_set_last_error(WSAEFAULT)
+                return
+            }
+        }
+    }
+    WinsockExtHost.log_perror(prefix, err)
+}
+
+/// `mswsock.dll!sethostname`.
+priv fn mswsock_sethostname(
+    name_va: u64,
+    len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || len < 0i32 {
+        return fail_wsa(WSAEFAULT)
+    }
+    fail_wsa(WSAEACCES)
+}
+
+/// `mswsock.dll!rresvport`.
+priv fn mswsock_rresvport(
+    port_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if port_va == 0u64 || check_writable(port_va, 4u64, 1u64).is_err() {
+        wsa_set_last_error(WSAEFAULT)
+        return INVALID_SOCKET
+    }
+    let .Some(start_raw) = guest_rd_u32(port_va) else {
+        wsa_set_last_error(WSAEFAULT)
+        return INVALID_SOCKET
+    }
+    let start_port = start_raw.cast_signed()
+    let .Some(sock) = WinsockExtHost.socket_open_tcp_v4() else {
+        wsa_set_last_error(WSAEOPNOTSUPP)
+        return INVALID_SOCKET
+    }
+    if sock == INVALID_SOCKET { return INVALID_SOCKET }
+    let try_port: u16 = if start_port >= 512i32 && start_port < 1024i32 {
+        start_port.cast_unsigned().to_u16()
+    } else {
+        1023u16
+    }
+    let last_wsa: u32 = WSAEOPNOTSUPP
+    loop {
+        let .Some(rc) = WinsockExtHost.socket_bind_ipv4_any(sock, try_port) else {
+            last_wsa = WSAEOPNOTSUPP
+            break
+        }
+        if rc == 0i32 {
+            let _ = guest_wr_u32(port_va, try_port.to_u32())
+            return sock
+        }
+        let err = wsa_get_last_error()
+        if err == WSAEACCES || try_port <= 512u16 {
+            last_wsa = err
+            break
+        }
+        try_port -= 1u16
+    }
+    WinsockExtHost.socket_close(sock)
+    wsa_set_last_error(last_wsa)
+    INVALID_SOCKET
+}
+
+/// `mswsock.dll!rcmd`.
+priv fn mswsock_rcmd(
+    ahost_va: u64,
+    locuser_va: u64,
+    remuser_va: u64,
+    cmd_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ahost_va == 0u64 || locuser_va == 0u64 || remuser_va == 0u64 || cmd_va == 0u64 {
+        wsa_set_last_error(WSAEFAULT)
+        return INVALID_SOCKET
+    }
+    wsa_set_last_error(WSAECONNREFUSED)
+    INVALID_SOCKET
+}
+
+/// `mswsock.dll!rexec`.
+priv fn mswsock_rexec(
+    ahost_va: u64,
+    user_va: u64,
+    passwd_va: u64,
+    cmd_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ahost_va == 0u64 || user_va == 0u64 || passwd_va == 0u64 || cmd_va == 0u64 {
+        wsa_set_last_error(WSAEFAULT)
+        return INVALID_SOCKET
+    }
+    wsa_set_last_error(WSAECONNREFUSED)
+    INVALID_SOCKET
+}

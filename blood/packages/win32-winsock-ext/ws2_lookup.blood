@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ws2_32/namespace/lookup.rs and
+// lookup/{location,notify}.rs (Wine 12.0-rc2 include/winsock2.h,
+// dlls/ws2_32/protocol.c).
+// Copyright (C) 1993-1997 John Brezak, Erik Bos, Alex Korobka, 2001 Stefan Leichter,
+// 2004 Hans Leidekker, 2005 Marcus Meissner, 2006-2008 Kai Blin,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Winsock 2 service registration, cursor enumeration, and change notification:
+/// `WSASetServiceA/W`, `WSALookupServiceBeginA/W`, `WSALookupServiceNextA/W`,
+/// `WSALookupServiceEnd`, and `WSANSPIoctl`.
+namespace win32_winsock_ext
+
+@derive(Eq)
+priv struct RawQuerySet {
+    name_ptr: u64
+    id_ptr: u64
+    version_ptr: u64
+    comment_ptr: u64
+    ns_id: u32
+    provider_ptr: u64
+    context_ptr: u64
+    protocol_count: u32
+    protocols_ptr: u64
+    query_ptr: u64
+    addr_count: u32
+    addresses_ptr: u64
+    blob_ptr: u64
+}
+
+@derive(Copy, Eq)
+priv struct ProtoPair {
+    family: i32
+    protocol: i32
+}
+
+priv fn read_query_set(
+    va: u64,
+) -> Result<RawQuerySet, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let .Some(sz) = guest_rd_u32(va) else { return .Err(WSAEFAULT) }
+    if sz.to_u64() != WSAQUERYSET_SIZE { return .Err(WSAEINVAL) }
+    if check_readable(va, WSAQUERYSET_SIZE, 1u32) is .Err(e) { return .Err(e) }
+    let .Some(name_ptr) = guest_rd_u64(va + 8u64) else { return .Err(WSAEFAULT) }
+    let .Some(id_ptr) = guest_rd_u64(va + 16u64) else { return .Err(WSAEFAULT) }
+    let .Some(version_ptr) = guest_rd_u64(va + 24u64) else { return .Err(WSAEFAULT) }
+    let .Some(comment_ptr) = guest_rd_u64(va + 32u64) else { return .Err(WSAEFAULT) }
+    let .Some(ns_id) = guest_rd_u32(va + 40u64) else { return .Err(WSAEFAULT) }
+    let .Some(provider_ptr) = guest_rd_u64(va + 48u64) else { return .Err(WSAEFAULT) }
+    let .Some(context_ptr) = guest_rd_u64(va + 56u64) else { return .Err(WSAEFAULT) }
+    let .Some(protocol_count) = guest_rd_u32(va + 64u64) else { return .Err(WSAEFAULT) }
+    let .Some(protocols_ptr) = guest_rd_u64(va + 72u64) else { return .Err(WSAEFAULT) }
+    let .Some(query_ptr) = guest_rd_u64(va + 80u64) else { return .Err(WSAEFAULT) }
+    let .Some(addr_count) = guest_rd_u32(va + 88u64) else { return .Err(WSAEFAULT) }
+    let .Some(addresses_ptr) = guest_rd_u64(va + 96u64) else { return .Err(WSAEFAULT) }
+    let .Some(blob_ptr) = guest_rd_u64(va + 112u64) else { return .Err(WSAEFAULT) }
+    if provider_ptr != 0u64 {
+        let prov = match guest_rd_guid(provider_ptr) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+        if prov != guid_tcpip_provider() && prov != guid_nla_provider() {
+            return .Err(WSAEINVAL)
+        }
+    }
+    .Ok(RawQuerySet {
+        name_ptr
+        id_ptr
+        version_ptr
+        comment_ptr
+        ns_id
+        provider_ptr
+        context_ptr
+        protocol_count
+        protocols_ptr
+        query_ptr
+        addr_count
+        addresses_ptr
+        blob_ptr
+    })
+}
+
+priv fn read_socket_address(
+    sa_ptr: u64,
+    sa_len: i32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if sa_len == 0i32 { return .Ok([]) }
+    if sa_len < 2i32 || sa_len > 128i32 { return .Err(WSAEINVAL) }
+    let .Some(family) = guest_rd_u16(sa_ptr) else { return .Err(WSAEFAULT) }
+    let min_len: i32 = match family {
+        2u16 => 16i32
+        23u16 => 28i32
+        _ => return .Err(WSAEAFNOSUPPORT)
+    }
+    if sa_len < min_len { return .Err(WSAEINVAL) }
+    guest_rd_bytes(sa_ptr, sa_len.cast_unsigned())
+}
+
+priv fn read_query_addresses(
+    q: RawQuerySet,
+) -> Result<Vec<ServiceAddr>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if check_readable(q.addresses_ptr, CSADDR_INFO_SIZE, q.addr_count) is .Err(e) { return .Err(e) }
+    let out: Vec<ServiceAddr> = []
+    for i in 0u64..q.addr_count.to_u64() {
+        let at = q.addresses_ptr + i * CSADDR_INFO_SIZE
+        let .Some(l_ptr) = guest_rd_u64(at + 0u64) else { return .Err(WSAEFAULT) }
+        let .Some(l_len) = guest_rd_u32(at + 8u64) else { return .Err(WSAEFAULT) }
+        let .Some(r_ptr) = guest_rd_u64(at + 16u64) else { return .Err(WSAEFAULT) }
+        let .Some(r_len) = guest_rd_u32(at + 24u64) else { return .Err(WSAEFAULT) }
+        let .Some(sock_type) = guest_rd_u32(at + 32u64) else { return .Err(WSAEFAULT) }
+        let .Some(proto) = guest_rd_u32(at + 36u64) else { return .Err(WSAEFAULT) }
+        let local = match read_socket_address(l_ptr, l_len.cast_signed()) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        let remote = match read_socket_address(r_ptr, r_len.cast_signed()) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if local.is_empty() && remote.is_empty() { return .Err(WSAEINVAL) }
+        if !local.is_empty() && !remote.is_empty() && (local[0] != remote[0] || local[1] != remote[1]) {
+            return .Err(WSAEINVAL)
+        }
+        let fam_lo = if remote.is_empty() { local[0] } else { remote[0] }
+        let fam_hi = if remote.is_empty() { local[1] } else { remote[1] }
+        let kind = (fam_lo.to_u16() | (fam_hi.to_u16() << 8)).to_u32()
+        let entry = ServiceAddr {
+            local: move local
+            remote: move remote
+            socket_type: sock_type.cast_signed()
+            protocol: proto.cast_signed()
+            kind
+            flags: 0u32
+        }
+        if !addr_list_contains(out.view_of(), entry.clone()) {
+            out.push(move entry)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn wsa_set_service_impl(
+    mut state: WinsockExtState,
+    va: u64,
+    operation: i32,
+    flags: u32,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    let action: ServiceAction = match operation {
+        0i32 => .Register
+        1i32 => .Deregister
+        2i32 => .Delete
+        _ => return .Err(WSAEINVAL)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ SERVICE_MULTIPLE)) != 0u32 { return .Err(WSAEINVAL) }
+    let q = match read_query_set(va) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if q.provider_ptr == 0u64 {
+        if q.ns_id != 0u32 && q.ns_id != NS_TCPIP_LOCAL { return .Err(WSAEOPNOTSUPP) }
+    } else {
+        let prov = match guest_rd_guid(q.provider_ptr) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+        if prov == guid_nla_provider() { return .Err(WSAEOPNOTSUPP) }
+    }
+    let multiple = (flags & SERVICE_MULTIPLE) != 0u32
+    if q.id_ptr == 0u64 || (multiple && q.addr_count == 0u32) { return .Err(WSAEINVAL) }
+    let id = match guest_rd_guid(q.id_ptr) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    if id == guid_nla_class() { return .Err(WSAEOPNOTSUPP) }
+    let name = match guest_read_string(q.name_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if id == port_bytes.Guid.nil() || name.is_empty() { return .Err(WSAEINVAL) }
+    let context = match guest_read_string(q.context_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let entry = make_empty_instance(NS_TCPIP_LOCAL, id, name)
+    entry.context = move context
+    if (action is .Register) || multiple {
+        entry.addresses = match read_query_addresses(q) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+    }
+    if action is .Register {
+        entry.comment = match guest_read_string(q.comment_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if q.version_ptr != 0u64 {
+            if check_readable(q.version_ptr, 4u64, 2u32) is .Err(e) { return .Err(e) }
+            let .Some(ver) = guest_rd_u32(q.version_ptr) else { return .Err(WSAEFAULT) }
+            entry.version = .Some(ver)
+        }
+        if q.blob_ptr != 0u64 {
+            if check_readable(q.blob_ptr, BLOB_SIZE, 1u32) is .Err(e) { return .Err(e) }
+            let .Some(b_sz) = guest_rd_u32(q.blob_ptr) else { return .Err(WSAEFAULT) }
+            let .Some(b_ptr) = guest_rd_u64(q.blob_ptr + 8u64) else { return .Err(WSAEFAULT) }
+            let b = match guest_rd_bytes(b_ptr, b_sz) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            entry.blob = .Some(move b)
+        }
+    }
+    catalog_update(mut state, move entry, action, multiple)
+}
+
+priv fn nla_locations_begin(
+    q: RawQuerySet,
+    wide: bool,
+) -> Result<Option<NlaLocations>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let provider: Option<port_bytes.Guid> = if q.provider_ptr == 0u64 {
+        .None
+    } else {
+        match guest_rd_guid(q.provider_ptr) {
+            .Ok(g) => .Some(g)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let id: Option<port_bytes.Guid> = if q.id_ptr == 0u64 {
+        .None
+    } else {
+        match guest_rd_guid(q.id_ptr) {
+            .Ok(g) => .Some(g)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let nla_prov = guid_nla_provider()
+    let nla_cls = guid_nla_class()
+    let exclusive = q.ns_id == NS_NLA || provider == .Some(nla_prov) || id == .Some(nla_cls)
+    if exclusive {
+        if (q.ns_id != 0u32 && q.ns_id != NS_NLA)
+            || (provider is .Some(p) && p != nla_prov) {
+            return .Err(WSAEINVAL)
+        }
+        if id is .Some(g) && g != nla_cls {
+            return .Err(WSASERVICE_NOT_FOUND)
+        }
+        let ctx_s = match guest_read_string(q.context_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let qry_s = match guest_read_string(q.query_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if q.version_ptr != 0u64 || !ctx_s.is_empty() || !qry_s.is_empty() {
+            return .Err(WSAEINVAL)
+        }
+    } else {
+        if q.ns_id != 0u32 || provider.is_some() || id.is_some() || q.version_ptr != 0u64 {
+            return .Ok(.None)
+        }
+        let name_s = match guest_read_string(q.name_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let ctx_s = match guest_read_string(q.context_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let qry_s = match guest_read_string(q.query_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if !name_s.is_empty() || !ctx_s.is_empty() || !qry_s.is_empty() {
+            return .Ok(.None)
+        }
+    }
+    let name = match guest_read_string(q.name_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let ipv4 = q.protocol_count == 0u32
+    let ipv6 = q.protocol_count == 0u32
+    if check_readable(q.protocols_ptr, 8u64, q.protocol_count) is .Err(e) { return .Err(e) }
+    for i in 0u64..q.protocol_count.to_u64() {
+        let at = q.protocols_ptr + i * 8u64
+        let .Some(f_raw) = guest_rd_u32(at) else { return .Err(WSAEFAULT) }
+        let .Some(p_raw) = guest_rd_u32(at + 4u64) else { return .Err(WSAEFAULT) }
+        let fam = f_raw.cast_signed()
+        let proto = p_raw.cast_signed()
+        let fam_ok = fam == 0i32 || fam == 2i32 || fam == 23i32
+        let proto_ok = proto >= 0i32 && proto <= 255i32
+        if !fam_ok || !proto_ok {
+            if exclusive { return .Err(WSAEINVAL) }
+            continue
+        }
+        if fam == 0i32 || fam == 2i32 { ipv4 = true }
+        if fam == 0i32 || fam == 23i32 { ipv6 = true }
+    }
+    if !ipv4 && !ipv6 { return .Ok(.None) }
+    let .Some(adapters) = WinsockExtHost.network_location_adapters() else {
+        return .Err(WSASYSNOTREADY)
+    }
+    let filter = NlaFilter { name: move name, ipv4, ipv6 }
+    let previous = nla_build_snapshot(filter, adapters.view_of())
+    .Ok(.Some(NlaLocations {
+        filter: move filter
+        previous: move previous
+        pending: .None
+        subscribed: false
+        watching: false
+        exclusive
+    }))
+}
+
+priv fn lookup_restrictions(
+    state: WinsockExtState,
+    q: RawQuerySet,
+    wide: bool,
+) -> Result<Vec<ServiceInstance>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if q.ns_id != 0u32 && q.ns_id != NS_TCPIP_LOCAL && q.ns_id != NS_DNS {
+        return .Err(WSASERVICE_NOT_FOUND)
+    }
+    if q.query_ptr != 0u64 {
+        let qs = match guest_read_string(q.query_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if !qs.is_empty() { return .Err(WSAEOPNOTSUPP) }
+    }
+    let id: Option<port_bytes.Guid> = if q.id_ptr == 0u64 {
+        .None
+    } else {
+        match guest_rd_guid(q.id_ptr) {
+            .Ok(g) => .Some(g)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let name = match guest_read_string(q.name_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let context = match guest_read_string(q.context_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let entries = catalog_snapshot(state, q.ns_id, id, name, context)
+    if entries.is_empty() && context.is_empty() && !name.is_empty() {
+        if numeric_service(state, q.ns_id, id, name) is .Some(rec) {
+            entries.push(move rec)
+        }
+    }
+    if entries.is_empty() && (!name.is_empty() || id.is_some() || !context.is_empty()) {
+        return .Err(WSASERVICE_NOT_FOUND)
+    }
+    let found = !entries.is_empty()
+    if q.version_ptr != 0u64 {
+        if check_readable(q.version_ptr, 4u64, 2u32) is .Err(e) { return .Err(e) }
+        let .Some(wanted) = guest_rd_u32(q.version_ptr) else { return .Err(WSAEFAULT) }
+        let .Some(cmp) = guest_rd_u32(q.version_ptr + 4u64) else { return .Err(WSAEFAULT) }
+        if cmp > 1u32 { return .Err(WSAEINVAL) }
+        let kept: Vec<ServiceInstance> = []
+        for s in entries {
+            if s.version is .Some(v) && (v == wanted || (cmp == 1u32 && v > wanted)) {
+                kept.push(s.clone())
+            }
+        }
+        entries = move kept
+    }
+    if q.protocol_count != 0u32 {
+        if check_readable(q.protocols_ptr, 8u64, q.protocol_count) is .Err(e) { return .Err(e) }
+        let pairs: Vec<ProtoPair> = Vec.with_capacity(q.protocol_count.to_u64())
+        for i in 0u64..q.protocol_count.to_u64() {
+            let at = q.protocols_ptr + i * 8u64
+            let .Some(f_raw) = guest_rd_u32(at) else { return .Err(WSAEFAULT) }
+            let .Some(p_raw) = guest_rd_u32(at + 4u64) else { return .Err(WSAEFAULT) }
+            pairs.push(ProtoPair { family: f_raw.cast_signed(), protocol: p_raw.cast_signed() })
+        }
+        let kept: Vec<ServiceInstance> = []
+        for s in entries {
+            let kept_addrs: Vec<ServiceAddr> = []
+            for a in s.addresses {
+                let ok = for pr in pairs {
+                    if (pr.family == 0i32 || pr.family == a.kind.cast_signed())
+                        && (pr.protocol == 0i32 || pr.protocol == a.protocol) {
+                        break true
+                    }
+                } else { false }
+                if ok { kept_addrs.push(a.clone()) }
+            }
+            if !kept_addrs.is_empty() {
+                let ns = s.clone()
+                ns.addresses = move kept_addrs
+                kept.push(move ns)
+            }
+        }
+        entries = move kept
+    }
+    if found && entries.is_empty() { return .Err(WSANO_DATA) }
+    .Ok(move entries)
+}
+
+@overflow(wrap)
+priv fn next_cursor_step(cur: u32) -> u32 {
+    let n = cur + CURSOR_ID_STEP
+    if n == 0u32 { FIRST_CURSOR_ID } else { n }
+}
+
+priv fn alloc_cursor_id(mut state: WinsockExtState) -> u32 {
+    let id = state.next_cursor_id
+    while id == 0u32 || state.cursors.contains(id) {
+        id = next_cursor_step(id)
+    }
+    state.next_cursor_id = next_cursor_step(id)
+    id
+}
+
+priv fn wsa_lookup_begin_impl(
+    mut state: WinsockExtState,
+    va: u64,
+    flags: u32,
+    out_handle_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if check_writable(out_handle_va, 8u64, 1u64) is .Err(e) { return .Err(e) }
+    let q = match read_query_set(va) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ 0x3FFFu32)) != 0u32 { return .Err(WSAEOPNOTSUPP) }
+    if (flags & LUP_CONTAINERS) != 0u32 {
+        return .Err(if (flags & LUP_NOCONTAINERS) != 0u32 { WSAEINVAL } else { WSANO_DATA })
+    }
+    let locations = match nla_locations_begin(q, wide) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    let revision = state.catalog_revision
+    let is_exclusive = if locations is .Some(loc) { loc.exclusive } else { false }
+    let is_local = (q.ns_id == 0u32 || q.ns_id == NS_TCPIP_LOCAL) && !is_exclusive
+    let local_rows: Vec<LookupRow> = []
+    if !is_exclusive {
+        match lookup_restrictions(state, q, wide) {
+            .Ok(records) => {
+                for r in records {
+                    local_rows.push(LookupRow { instance: r.clone(), output_flags: 0u32 })
+                }
+            }
+            .Err(WSANO_DATA) => {
+                if locations.is_none() { return .Err(WSANO_DATA) }
+            }
+            .Err(code) => return .Err(code)
+        }
+    }
+    let nla_rows: Vec<LookupRow> = []
+    if locations is .Some(loc) {
+        for e in loc.previous {
+            nla_rows.push(LookupRow { instance: e.instance.clone(), output_flags: 0u32 })
+        }
+    }
+    let entries: Vec<LookupRow> = []
+    if state.nla_first {
+        for r in nla_rows { entries.push(r.clone()) }
+        for r in local_rows { entries.push(r.clone()) }
+    } else {
+        for r in local_rows { entries.push(r.clone()) }
+        for r in nla_rows { entries.push(r.clone()) }
+    }
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    let handle = alloc_cursor_id(mut state)
+    state.cursors.insert(handle, LookupCursor {
+        revision
+        local: is_local
+        locations: move locations
+        waiting: []
+        entries: move entries
+        delimited: false
+        index: 0u64
+        flags
+        short: false
+    })
+    let _ = guest_wr_u64(out_handle_va, handle.to_u64())
+    .Ok(())
+}
+
+priv fn pack_lookup_result(
+    s: ServiceInstance,
+    output_flags: u32,
+    flags: u32,
+    wide: bool,
+) -> Result<Packed, u32> {
+    let packed = packed_new()
+    if packed_reserve(mut packed, WSAQUERYSET_SIZE, 8u64) is .Err(e) { return .Err(e) }
+    packed_dword(mut packed, 0u64, low_u32(WSAQUERYSET_SIZE))
+    packed_dword(mut packed, 40u64, s.ns_id)
+    packed_dword(mut packed, 104u64, output_flags)
+    let prov = if s.ns_id == NS_NLA { guid_nla_provider() } else { guid_tcpip_provider() }
+    let prov_bytes = prov.to_le_bytes()
+    if packed_payload(mut packed, 48u64, prov_bytes, 4u64) is .Err(e) { return .Err(e) }
+    if !s.context.is_empty() {
+        if packed_text(mut packed, 56u64, s.context, wide) is .Err(e) { return .Err(e) }
+    }
+    if (flags & LUP_RETURN_NAME) != 0u32 {
+        if packed_text(mut packed, 8u64, s.name, wide) is .Err(e) { return .Err(e) }
+    }
+    if (flags & LUP_RETURN_TYPE) != 0u32 {
+        let id_bytes = s.id.to_le_bytes()
+        if packed_payload(mut packed, 16u64, id_bytes, 4u64) is .Err(e) { return .Err(e) }
+    }
+    if (flags & LUP_RETURN_VERSION) != 0u32 {
+        if s.version is .Some(ver) {
+            let at = match packed_reserve(mut packed, 8u64, 4u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            packed_point(mut packed, 24u64, at)
+            packed_dword(mut packed, at, ver)
+        }
+    }
+    if (flags & LUP_RETURN_COMMENT) != 0u32 && !s.comment.is_empty() {
+        if packed_text(mut packed, 32u64, s.comment, wide) is .Err(e) { return .Err(e) }
+    }
+    if (flags & LUP_RETURN_ADDR) != 0u32 && !s.addresses.is_empty() {
+        packed_dword(mut packed, 88u64, low_u32(s.addresses.len()))
+        let at = match pack_csaddr_info(mut packed, s.addresses.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        packed_point(mut packed, 96u64, at)
+    }
+    if (flags & LUP_RETURN_BLOB) != 0u32 {
+        if s.blob is .Some(b) {
+            let at = match packed_reserve(mut packed, BLOB_SIZE, 8u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            packed_point(mut packed, 112u64, at)
+            packed_dword(mut packed, at + 0u64, low_u32(b.len()))
+            if packed_payload(mut packed, at + 8u64, b.view_of(), 8u64) is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok(move packed)
+}
+
+priv fn wsa_lookup_next_impl(
+    mut state: WinsockExtState,
+    handle: u64,
+    flags: u32,
+    len_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .Err(WSA_INVALID_HANDLE) }
+    let key = handle.to_u32()
+    let .Some(cursor) = state.cursors.remove(key) else { return .Err(WSA_INVALID_HANDLE) }
+    let res: Result<(), u32> = .Ok(())
+    if (flags & (0xFFFF_FFFFu32 ^ 0x3FFFu32)) != 0u32 {
+        res = .Err(WSAEOPNOTSUPP)
+    } else if (flags & LUP_CONTAINERS) != 0u32 {
+        res = .Err(WSANO_DATA)
+    } else {
+        if cursor.short && (flags & LUP_FLUSHPREVIOUS) != 0u32 {
+            cursor.index += 1u64
+            cursor.short = false
+        }
+        if cursor.index == cursor.entries.len() {
+            if !cursor.delimited {
+                cursor.delimited = true
+                res = .Err(WSA_E_NO_MORE)
+            } else if cursor.waiting.is_empty() && std.mem.take(mut cursor.locations) is .Some(loc) {
+                match nla_take_changes(mut loc) {
+                    .Ok(batch) => {
+                        cursor.locations = .Some(move loc)
+                        if batch.is_empty() {
+                            res = .Err(WSA_E_NO_MORE)
+                        } else {
+                            cursor.entries = move batch
+                            cursor.index = 0u64
+                            cursor.delimited = false
+                        }
+                    }
+                    .Err(e) => {
+                        cursor.locations = .Some(move loc)
+                        res = .Err(e)
+                    }
+                }
+            } else {
+                res = .Err(WSA_E_NO_MORE)
+            }
+        }
+        if res.is_ok() {
+            if cursor.index >= cursor.entries.len() {
+                res = .Err(WSA_E_NO_MORE)
+            } else {
+                let row = cursor.entries[cursor.index].clone()
+                let mask: u32 = if (flags & LUP_RETURN_ALL) == 0u32 {
+                    cursor.flags
+                } else {
+                    cursor.flags & flags
+                }
+                match pack_lookup_result(row.instance, row.output_flags, mask, wide) {
+                    .Err(e) => { res = .Err(e) }
+                    .Ok(packed) => {
+                        if guest_rd_u32(len_va) is .Some(avail) {
+                            if check_writable(len_va, 4u64, 1u64) is .Err(e) {
+                                res = .Err(e)
+                            } else {
+                                cursor.short = out_va == 0u64 || avail.to_u64() < packed_len(packed)
+                                match packed_publish(packed, out_va, len_va, WSAEFAULT) {
+                                    .Ok(()) => {
+                                        cursor.index += 1u64
+                                        cursor.short = false
+                                    }
+                                    .Err(e) => { res = .Err(e) }
+                                }
+                            }
+                        } else {
+                            res = .Err(WSAEFAULT)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state.cursors.insert(key, move cursor)
+    res
+}
+
+priv fn wsa_lookup_end_impl(
+    mut state: WinsockExtState,
+    handle: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .Err(WSA_INVALID_HANDLE) }
+    let key = handle.to_u32()
+    let .Some(cursor) = state.cursors.remove(key) else { return .Err(WSA_INVALID_HANDLE) }
+    cancel_cursor_waiters(mut cursor, true)
+    sync_nla_watch(mut state)
+    .Ok(())
+}
+
+priv fn capture_pending_notify(
+    kind: u32,
+    completion_va: u64,
+) -> Result<PendingNotify, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if kind == NSP_NOTIFY_HWND { return .Err(WSAEOPNOTSUPP) }
+    if kind != NSP_NOTIFY_EVENT && kind != NSP_NOTIFY_PORT && kind != NSP_NOTIFY_APC {
+        return .Err(WSAEINVAL)
+    }
+    let .Some(ov_va) = guest_rd_u64(completion_va + 8u64) else { return .Err(WSAEFAULT) }
+    if check_writable(ov_va, OVERLAPPED_SIZE, 1u64) is .Err(e) { return .Err(e) }
+    let dest: NotifyDestination = if kind == NSP_NOTIFY_EVENT {
+        let .Some(raw_ev) = guest_rd_u64(ov_va + OVERLAPPED_OFF_EVENT) else { return .Err(WSAEFAULT) }
+        let h_event = raw_ev & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 1u64)
+        if !WinsockExtHost.validate_event(h_event) { return .Err(WSAEINVAL) }
+        .Event { h_event }
+    } else if kind == NSP_NOTIFY_PORT {
+        let .Some(h_port) = guest_rd_u64(completion_va + 16u64) else { return .Err(WSAEFAULT) }
+        let .Some(key) = guest_rd_u64(completion_va + 24u64) else { return .Err(WSAEFAULT) }
+        if !WinsockExtHost.validate_iocp(h_port) { return .Err(WSAEINVAL) }
+        .Port { h_port, key }
+    } else {
+        let .Some(routine) = guest_rd_u64(completion_va + 16u64) else { return .Err(WSAEFAULT) }
+        if routine == 0u64 { return .Err(WSAEINVAL) }
+        let .Some(thread_token) = WinsockExtHost.validate_apc_thread() else {
+            return .Err(WSAEOPNOTSUPP)
+        }
+        .Apc { thread_token, routine }
+    }
+    .Ok(PendingNotify { overlapped: ov_va, destination: dest })
+}
+
+priv fn wsa_nsp_ioctl_impl(
+    mut state: WinsockExtState,
+    handle: u64,
+    code: u32,
+    returned_va: u64,
+    completion_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
+    if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .Err(WSA_INVALID_HANDLE) }
+    let key = handle.to_u32()
+    let .Some(cursor) = state.cursors.remove(key) else { return .Err(WSA_INVALID_HANDLE) }
+    let rev = state.catalog_revision
+    let ready_to_deliver: Option<PendingNotify> = .None
+    let res: Result<(), u32> = .Ok(())
+    if code != SIO_NSP_NOTIFY_CHANGE || (!cursor.local && cursor.locations.is_none()) {
+        res = .Err(WSAEOPNOTSUPP)
+    } else if returned_va != 0u64 && check_writable(returned_va, 4u64, 1u64).is_err() {
+        res = .Err(WSAEFAULT)
+    } else {
+        let kind_opt: Option<u32> = if completion_va == 0u64 {
+            .Some(NSP_NOTIFY_IMMEDIATELY)
+        } else if check_readable(completion_va, 1u64, low_u32(WSACOMPLETION_SIZE)).is_err() {
+            .None
+        } else {
+            guest_rd_u32(completion_va)
+        }
+        let .Some(kind) = kind_opt else {
+            state.cursors.insert(key, move cursor)
+            return .Err(WSAEFAULT)
+        }
+        if cursor.locations.is_some() && !cursor.waiting.is_empty() {
+            res = .Err(WSAEALREADY)
+        } else if kind == NSP_NOTIFY_IMMEDIATELY {
+            let sub_ok = true
+            let dummy_watch = false
+            if std.mem.take(mut cursor.locations) is .Some(loc) {
+                if nla_subscribe(mut loc, false, mut dummy_watch) is .Err(e) {
+                    res = .Err(e)
+                    sub_ok = false
+                }
+                cursor.locations = .Some(move loc)
+            }
+            if sub_ok {
+                if !cursor_is_stale(cursor, rev) {
+                    res = .Err(WSAEWOULDBLOCK)
+                } else if returned_va != 0u64 {
+                    let _ = guest_wr_u32(returned_va, 0u32)
+                }
+            }
+        } else {
+            match capture_pending_notify(kind, completion_va) {
+                .Err(e) => { res = .Err(e) }
+                .Ok(pending) => {
+                    let dup = for w in cursor.waiting {
+                        if w.overlapped == pending.overlapped {
+                            break true
+                        }
+                    } else { false }
+                    if dup {
+                        res = .Err(WSAEALREADY)
+                    } else {
+                        let sub_ok = true
+                        let want_watch = false
+                        if std.mem.take(mut cursor.locations) is .Some(loc) {
+                            if nla_subscribe(mut loc, true, mut want_watch) is .Err(e) {
+                                res = .Err(e)
+                                sub_ok = false
+                            }
+                            cursor.locations = .Some(move loc)
+                        }
+                        if want_watch { state.nla_watch_active = true }
+                        if sub_ok {
+                            if pending.destination is .Event { h_event } {
+                                WinsockExtHost.reset_event(h_event)
+                            }
+                            if returned_va != 0u64 {
+                                let _ = guest_wr_u32(returned_va, 0u32)
+                            }
+                            if cursor_is_stale(cursor, rev) {
+                                if std.mem.take(mut cursor.locations) is .Some(loc) {
+                                    loc.watching = false
+                                    cursor.locations = .Some(move loc)
+                                }
+                                publish_pending_ov(pending, STATUS_SUCCESS_U64)
+                                ready_to_deliver = .Some(pending)
+                            } else {
+                                publish_pending_ov(pending, STATUS_PENDING_U64)
+                                cursor.waiting.push(pending)
+                            }
+                            res = .Err(WSA_IO_PENDING)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state.cursors.insert(key, move cursor)
+    sync_nla_watch(mut state)
+    if ready_to_deliver is .Some(p) {
+        deliver_pending(p, STATUS_SUCCESS_U64)
+    }
+    res
+}

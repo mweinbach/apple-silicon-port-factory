@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Decoupled fail-closed host service contract for `win32_winsock_ext` (slot 0x5F).
+
+/// Decoupled host bridge connecting `win32_winsock_ext` to guest memory
+/// probing, `win32_ws2` socket/startup state, `kernel32` event/IOCP/APC
+/// completion sinks, guest token admin checks, DNS resolution, `/etc/networks`,
+/// and IP Helper / NSI snapshots.
+///
+/// The default `WinsockExtHost.Unavailable` layer is strictly fail-closed:
+/// startup and admin checks return `false`, all optional socket/DNS/MIB/NLA
+/// queries return `.None`, and all event/IOCP/APC handle validators reject.
+namespace win32_winsock_ext
+
+/// Host callback service for `win32_winsock_ext`.
+pub service WinsockExtHost default WinsockExtHost.Unavailable {
+    // -- Memory probe, runtime flags, and OS helpers --
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_wsa_initialized() -> bool
+    fn can_write_catalog() -> bool
+    fn canonicalize_path(path: str) -> Option<str>
+    fn read_etc_networks() -> Option<str>
+    fn log_perror(prefix: str, wsa_err: u32)
+
+    // -- Winsock2 socket and resolver bridge --
+    fn getsockopt(sock: u64, level: i32, optname: i32, val_va: u64, len_va: u64) -> Option<i32>
+    fn setsockopt(sock: u64, level: i32, optname: i32, val_va: u64, len: i32) -> Option<i32>
+    fn socket_type(sock: u64) -> Option<SocketTypeResult>
+    fn wsa_recv_sync(sock: u64, buf_va: u64, len: u32) -> Option<WsaRecvOutcome>
+    fn wsa_recv_msg(
+        sock: u64,
+        msg_va: u64,
+        bytes_recvd_va: u64,
+        overlapped_va: u64,
+        completion_va: u64,
+    ) -> Option<i32>
+    fn accept_ex(
+        s_listen: u64,
+        s_accept: u64,
+        out_buf_va: u64,
+        recv_data_len: u32,
+        local_addr_len: u32,
+        remote_addr_len: u32,
+        bytes_recvd_va: u64,
+        overlapped_va: u64,
+    ) -> Option<i32>
+    fn transmit_file(
+        sock: u64,
+        h_file: u64,
+        bytes_to_write: u32,
+        bytes_per_send: u32,
+        overlapped_va: u64,
+        buffers_va: u64,
+        flags: u32,
+    ) -> Option<i32>
+    fn socket_open_tcp_v4() -> Option<u64>
+    fn socket_bind_ipv4_any(sock: u64, port: u16) -> Option<i32>
+    fn socket_close(sock: u64)
+    fn resolve_host_ips(name: str, port: u16) -> Option<Vec<IpAddress>>
+
+    // -- Catalog change, post routine, and kernel32 completion sinks --
+    fn on_provider_config_changed()
+    fn on_post_routine_set(routine: u64)
+    fn validate_event(h_event: u64) -> bool
+    fn reset_event(h_event: u64)
+    fn set_event(h_event: u64)
+    fn validate_iocp(h_port: u64) -> bool
+    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, status: u64)
+    fn validate_apc_thread() -> Option<u64>
+    fn queue_io_apc(
+        thread_token: u64,
+        routine: u64,
+        wsa_err: u32,
+        bytes: u32,
+        overlapped: u64,
+        reserved: u32,
+    )
+
+    // -- NLA / NSI / IP Helper snapshots --
+    fn network_location_adapters() -> Option<Vec<NetworkLocationAdapter>>
+    fn set_network_location_watch(active: bool) -> bool
+    fn enumerate_host_interfaces() -> Option<Vec<HostInterfaceInfo>>
+    fn proxy_arp_snapshot(iface_index: u32) -> Option<Vec<ProxyArpEntry>>
+    fn get_if_entry(iface_index: u32) -> Option<MibBytesResult>
+    fn get_mib_table(kind: MibTableKind) -> Option<MibBytesResult>
+    fn get_mib_stats(kind: MibStatsKind) -> Option<MibBytesResult>
+    fn get_ip_net_rows() -> Option<MibNetRowsResult>
+}
+
+/// Strictly fail-closed default layer for `WinsockExtHost`.
+pub layer WinsockExtHost.Unavailable: WinsockExtHost {
+    fn probe_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_wsa_initialized() -> bool { false }
+    fn can_write_catalog() -> bool { false }
+    fn canonicalize_path(_path: str) -> Option<str> { .None }
+    fn read_etc_networks() -> Option<str> { .None }
+    fn log_perror(_prefix: str, _wsa_err: u32) {}
+
+    fn getsockopt(_s: u64, _l: i32, _o: i32, _v: u64, _ln: u64) -> Option<i32> { .None }
+    fn setsockopt(_s: u64, _l: i32, _o: i32, _v: u64, _ln: i32) -> Option<i32> { .None }
+    fn socket_type(_s: u64) -> Option<SocketTypeResult> { .None }
+    fn wsa_recv_sync(_s: u64, _b: u64, _ln: u32) -> Option<WsaRecvOutcome> { .None }
+    fn wsa_recv_msg(_s: u64, _m: u64, _br: u64, _ov: u64, _cr: u64) -> Option<i32> { .None }
+    fn accept_ex(
+        _sl: u64, _sa: u64, _ob: u64, _rd: u32, _la: u32, _ra: u32, _br: u64, _ov: u64,
+    ) -> Option<i32> { .None }
+    fn transmit_file(
+        _s: u64, _hf: u64, _bw: u32, _bs: u32, _ov: u64, _bf: u64, _fl: u32,
+    ) -> Option<i32> { .None }
+    fn socket_open_tcp_v4() -> Option<u64> { .None }
+    fn socket_bind_ipv4_any(_s: u64, _port: u16) -> Option<i32> { .None }
+    fn socket_close(_s: u64) {}
+    fn resolve_host_ips(_name: str, _port: u16) -> Option<Vec<IpAddress>> { .None }
+
+    fn on_provider_config_changed() {}
+    fn on_post_routine_set(_routine: u64) {}
+    fn validate_event(_h: u64) -> bool { false }
+    fn reset_event(_h: u64) {}
+    fn set_event(_h: u64) {}
+    fn validate_iocp(_h: u64) -> bool { false }
+    fn post_iocp(_h: u64, _b: u32, _k: u64, _ov: u64, _st: u64) {}
+    fn validate_apc_thread() -> Option<u64> { .None }
+    fn queue_io_apc(_tt: u64, _r: u64, _e: u32, _b: u32, _ov: u64, _res: u32) {}
+
+    fn network_location_adapters() -> Option<Vec<NetworkLocationAdapter>> { .None }
+    fn set_network_location_watch(_active: bool) -> bool { false }
+    fn enumerate_host_interfaces() -> Option<Vec<HostInterfaceInfo>> { .None }
+    fn proxy_arp_snapshot(_idx: u32) -> Option<Vec<ProxyArpEntry>> { .None }
+    fn get_if_entry(_idx: u32) -> Option<MibBytesResult> { .None }
+    fn get_mib_table(_kind: MibTableKind) -> Option<MibBytesResult> { .None }
+    fn get_mib_stats(_kind: MibStatsKind) -> Option<MibBytesResult> { .None }
+    fn get_ip_net_rows() -> Option<MibNetRowsResult> { .None }
+}

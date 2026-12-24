@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mswsock,ws2_32,wsock32}.rs and
+// submodules (Wine 11.23/12.0-rc2 dlls/{mswsock,ws2_32,wsock32}/,
+// include/{mswsock,nspapi,winsock2,ws2spi}.h).
+// Copyright (C) 1993-1997 John Brezak, Erik Bos, Alex Korobka, 1999 Ove Kaaven,
+// 1999, 2005 Marcus Meissner, 2000 James Hatheway, 2001 Francois Gouget,
+// 2001 Patrik Stridvall, 2001 Stefan Leichter, 2002 Andrew Hughes,
+// 2003 André Johansen, 2003 Juan Lang, 2004, 2008 Hans Leidekker,
+// 2006-2008 Kai Blin, 2009 Alexandre Julliard, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `win32_winsock_ext`: Wave W4 singleton slice `0x5F` covering all `85`
+/// remaining `db/win32_apis.tsv` `impl` (`real` + `partial`) exports across
+/// `mswsock.dll` (`32`), `ws2_32.dll` (`33`), and `wsock32.dll` (`20`, with
+/// all `20` fixed `wsock32.spec` ordinals) without overlapping `win32_ws2`
+/// (`109` direct `ws2_32.dll` exports) or `port-runner`'s `46` Wave W0/W1
+/// `wsock32.dll -> ws2_32.dll` forwards:
+/// - `mswsock.dll`: `32` concrete `FnPtr` exports (extensions, Winsock 1.1
+///   `EnumProtocolsA/W` 40-byte `PROTOCOL_INFOA/W`, NSP service/resolver APIs,
+///   RFC 1035 `dn_expand`, BSD helpers, and service/provider entry points)
+/// - `ws2_32.dll`: `33` concrete `FnPtr` exports (service classes,
+///   `WSASetService`/`WSALookupService`/`WSANSPIoctl` incl. NLA snapshots,
+///   `WSC*` catalog/provider/namespace/category configuration,
+///   `WPUCompleteOverlappedRequest`, `WSApSetPostRoutine`, and direct `WSARecvMsg`)
+/// - `wsock32.dll`: `4` concrete `FnPtr` exports (`getsockopt` `#7`,
+///   `setsockopt` `#21`, `WsControl` `#1001`, `inet_network` `#1100`) plus
+///   `16` dual-key (`.Name` + `.Ordinal`) `.Forward` entries to `mswsock.dll`
+///   (`#1101`, `#1107..#1114`, `#1117..#1120`, `#1140..#1142`)
+///
+/// Strict leaf pure Blood package (`caps: []`, `ffi: Ffi { symbols: [] }`, zero
+/// C/ObjC sources, zero `*_TAG: u64` top-byte constants, zero new TLS or
+/// process-global slots). All mutable state lives inside `WinsockExtState` with
+/// idempotent `.destroy()`. External socket/OS/IP-Helper hooks flow through
+/// `WinsockExtHost` (default `.Unavailable`, strictly fail-closed).
+Package {
+    name: "win32_winsock_ext"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

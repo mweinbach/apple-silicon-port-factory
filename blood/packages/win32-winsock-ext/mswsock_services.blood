@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mswsock/services.rs
+// (Wine 12.0-rc2 include/nspapi.h and dlls/wsock32/service.c).
+// Copyright (C) 2001 Stefan Leichter, 2002 Andrew Hughes, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Winsock 1.1 NSP registration and property queries:
+/// `GetTypeByNameA/W`, `GetNameByTypeA/W`, `SetServiceA/W`, `GetServiceA/W`.
+namespace win32_winsock_ext
+
+priv fn get_type_impl(
+    state: WinsockExtState,
+    name_va: u64,
+    id_va: u64,
+    wide: bool,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if name_va == 0u64 { return .Err(WSAEFAULT) }
+    if check_writable(id_va, GUID_SIZE, 1u64) is .Err(e) { return .Err(e) }
+    let name = match guest_read_string(name_va, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let .Some(g) = lookup_service_type(state, name) else {
+        return .Err(ERROR_SERVICE_DOES_NOT_EXIST)
+    }
+    if !guest_wr_guid(id_va, g) { return .Err(WSAEFAULT) }
+    .Ok(0i32)
+}
+
+priv fn get_name_impl(
+    state: WinsockExtState,
+    id_va: u64,
+    name_va: u64,
+    len_bytes: u32,
+    wide: bool,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if name_va == 0u64 { return .Err(WSAEFAULT) }
+    let id = match guest_rd_guid(id_va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let .Some(value) = lookup_service_name(state, id) else {
+        return .Err(WSATYPE_NOT_FOUND)
+    }
+    let needed: u64 = if wide {
+        (win32_rt_base.utf16_code_unit_len(value) + 1u64) * 2u64
+    } else {
+        value.len() + 1u64
+    }
+    if len_bytes.to_u64() < needed {
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if check_writable(name_va, 1u64, needed) is .Err(e) { return .Err(e) }
+    if wide {
+        let _ = guest_write_wide_z(name_va, value)
+    } else {
+        let _ = guest_write_ansi_z(name_va, value)
+    }
+    .Ok(0i32)
+}
+
+priv fn legacy_install_type(
+    mut state: WinsockExtState,
+    id: port_bytes.Guid,
+    blob_size: u32,
+    blob_data_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if blob_size.to_u64() < TYPE_INFO_HEADER_SIZE { return .Err(WSAEINVAL) }
+    if check_readable(blob_data_va, 1u64, blob_size) is .Err(e) { return .Err(e) }
+    let .Some(name_ptr) = guest_rd_u64(blob_data_va) else { return .Err(WSAEFAULT) }
+    let .Some(count) = guest_rd_u32(blob_data_va + 8u64) else { return .Err(WSAEFAULT) }
+    let name = match guest_read_string(name_ptr, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let available = blob_size.to_u64() - TYPE_INFO_HEADER_SIZE
+    if name.is_empty() || count.to_u64() > available / TYPE_VALUE_SIZE {
+        return .Err(WSAEINVAL)
+    }
+    if lookup_service_type(state, name).is_some() || lookup_service_name(state, id).is_some() {
+        return .Err(ERROR_ALREADY_REGISTERED)
+    }
+    let values_base = blob_data_va + TYPE_INFO_HEADER_SIZE
+    let values: Vec<ClassValue> = []
+    for i in 0u64..count.to_u64() {
+        let at = values_base + i * TYPE_VALUE_SIZE
+        let .Some(v_ns) = guest_rd_u32(at + 0u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_kind) = guest_rd_u32(at + 4u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_size) = guest_rd_u32(at + 8u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_name_ptr) = guest_rd_u64(at + 16u64) else { return .Err(WSAEFAULT) }
+        let .Some(v_data_ptr) = guest_rd_u64(at + 24u64) else { return .Err(WSAEFAULT) }
+        if v_ns != 0u32 && v_ns != NS_TCPIP_LOCAL { continue }
+        let key = match guest_read_string(v_name_ptr, wide) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if key.is_empty() { return .Err(WSAEINVAL) }
+        let data = match guest_rd_bytes(v_data_ptr, v_size) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+        values.push(ClassValue { name: move key, ns_id: v_ns, kind: v_kind, data: move data })
+    }
+    if count > 0u32 && values.is_empty() {
+        return .Err(ERROR_SERVICE_NOT_FOUND)
+    }
+    match catalog_install(mut state, ServiceClass { id, name: move name, values: move values }) {
+        .Ok(()) => .Ok(())
+        .Err(_) => .Err(ERROR_ALREADY_REGISTERED)
+    }
+}
+
+priv fn legacy_read_addresses(
+    state: WinsockExtState,
+    id: port_bytes.Guid,
+    addrs_va: u64,
+) -> Result<Vec<ServiceAddr>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    if addrs_va == 0u64 { return .Ok([]) }
+    let .Some(count) = guest_rd_u32(addrs_va) else { return .Err(WSAEFAULT) }
+    if count == 0u32 { return .Ok([]) }
+    let .Some(base) = checked_add64(addrs_va, 8u64) else { return .Err(WSAEFAULT) }
+    if check_readable(base, SERVICE_ADDRESS_SIZE, count) is .Err(e) { return .Err(e) }
+    let transports = resolve_transports(state, id)
+    let out: Vec<ServiceAddr> = []
+    for i in 0u64..count.to_u64() {
+        let at = base + i * SERVICE_ADDRESS_SIZE
+        let .Some(a_type) = guest_rd_u32(at + 0u64) else { return .Err(WSAEFAULT) }
+        let .Some(a_flags) = guest_rd_u32(at + 4u64) else { return .Err(WSAEFAULT) }
+        let .Some(a_len) = guest_rd_u32(at + 8u64) else { return .Err(WSAEFAULT) }
+        let .Some(p_len) = guest_rd_u32(at + 12u64) else { return .Err(WSAEFAULT) }
+        let .Some(a_ptr) = guest_rd_u64(at + 16u64) else { return .Err(WSAEFAULT) }
+        let .Some(p_ptr) = guest_rd_u64(at + 24u64) else { return .Err(WSAEFAULT) }
+        if p_len != 0u32 || p_ptr != 0u64 || (a_flags & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let min_len: u32 = if a_type == 2u32 {
+            16u32
+        } else if a_type == 23u32 {
+            28u32
+        } else {
+            return .Err(WSAEAFNOSUPPORT)
+        }
+        if a_len < min_len || a_len > 128u32 {
+            return .Err(WSAEINVAL)
+        }
+        let remote = match guest_rd_bytes(a_ptr, a_len) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if read_u16_le_slice(remote.view_of(), 0u64).to_u32() != a_type {
+            return .Err(WSAEINVAL)
+        }
+        let local = if a_type == 2u32 {
+            encode_win_sockaddr(.V4 { octets: [0u8; 4] }, 0u16)
+        } else {
+            encode_win_sockaddr(.V6 { octets: [0u8; 16] }, 0u16)
+        }
+        let port = read_u16_be_slice(remote.view_of(), 2u64)
+        let sock_type: i32 = 0i32
+        let proto: i32 = 0i32
+        if transports.len() == 1u64 {
+            sock_type = transports[0].socket_type
+            proto = transports[0].protocol
+        } else {
+            for tr in transports {
+                if tr.port == port {
+                    sock_type = tr.socket_type
+                    proto = tr.protocol
+                    break
+                }
+            }
+        }
+        out.push(ServiceAddr {
+            local: move local
+            remote: move remote
+            socket_type: sock_type
+            protocol: proto
+            kind: a_type
+            flags: a_flags
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn set_service_impl(
+    mut state: WinsockExtState,
+    ns_id: u32,
+    operation: u32,
+    flags: u32,
+    info_va: u64,
+    reserved_va: u64,
+    status_va: u64,
+    wide: bool,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let valid_flags = SERVICE_FLAG_DEFER | SERVICE_FLAG_HARD
+    if reserved_va != 0u64
+        || (flags & (0xFFFF_FFFFu32 ^ valid_flags)) != 0u32
+        || (flags != 0u32 && operation != SERVICE_REGISTER && operation != SERVICE_DEREGISTER) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if ns_id != 0u32 && ns_id != NS_TCPIP_LOCAL {
+        return .Err(ERROR_SERVICE_NOT_FOUND)
+    }
+    if status_va != 0u64 {
+        if check_writable(status_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+    }
+    if operation == SERVICE_FLUSH {
+        if catalog_flush(mut state, ns_id) is .Err(e) { return .Err(e) }
+    } else {
+        if check_readable(info_va, SERVICE_INFO_SIZE, 1u32) is .Err(e) { return .Err(e) }
+        let .Some(type_ptr) = guest_rd_u64(info_va + 0u64) else { return .Err(WSAEFAULT) }
+        let .Some(name_ptr) = guest_rd_u64(info_va + 8u64) else { return .Err(WSAEFAULT) }
+        let .Some(comment_ptr) = guest_rd_u64(info_va + 16u64) else { return .Err(WSAEFAULT) }
+        let .Some(locale_ptr) = guest_rd_u64(info_va + 24u64) else { return .Err(WSAEFAULT) }
+        let .Some(display) = guest_rd_u32(info_va + 32u64) else { return .Err(WSAEFAULT) }
+        let .Some(version) = guest_rd_u32(info_va + 36u64) else { return .Err(WSAEFAULT) }
+        let .Some(time_val) = guest_rd_u32(info_va + 40u64) else { return .Err(WSAEFAULT) }
+        let .Some(machine_ptr) = guest_rd_u64(info_va + 48u64) else { return .Err(WSAEFAULT) }
+        let .Some(addrs_ptr) = guest_rd_u64(info_va + 56u64) else { return .Err(WSAEFAULT) }
+        let .Some(blob_size) = guest_rd_u32(info_va + 64u64) else { return .Err(WSAEFAULT) }
+        let .Some(blob_ptr) = guest_rd_u64(info_va + 72u64) else { return .Err(WSAEFAULT) }
+        if type_ptr == 0u64 { return .Err(WSAEINVAL) }
+        let id = match guest_rd_guid(type_ptr) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+        if id == port_bytes.Guid.nil() { return .Err(WSAEINVAL) }
+        if operation == SERVICE_ADD_TYPE {
+            if legacy_install_type(mut state, id, blob_size, blob_ptr, wide) is .Err(e) {
+                return .Err(e)
+            }
+        } else if operation == SERVICE_DELETE_TYPE {
+            if catalog_remove(mut state, id) is .Err(e) {
+                return .Err(if e == WSATYPE_NOT_FOUND { ERROR_SERVICE_DOES_NOT_EXIST } else { e })
+            }
+        } else if operation == SERVICE_REGISTER || operation == SERVICE_DEREGISTER {
+            let name = match guest_read_string(name_ptr, wide) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            if name.is_empty() { return .Err(WSAEINVAL) }
+            let entry = make_empty_instance(NS_TCPIP_LOCAL, id, name)
+            let action: ServiceAction = if operation == SERVICE_REGISTER {
+                entry.comment = match guest_read_string(comment_ptr, wide) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                entry.locale = match guest_read_string(locale_ptr, wide) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                entry.machine = match guest_read_string(machine_ptr, wide) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                entry.display = display
+                entry.version = .Some(version)
+                entry.time = time_val
+                entry.addresses = match legacy_read_addresses(state, id, addrs_ptr) {
+                    .Ok(a) => a
+                    .Err(e) => return .Err(e)
+                }
+                if blob_size != 0u32 {
+                    let b = match guest_rd_bytes(blob_ptr, blob_size) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    entry.blob = .Some(move b)
+                }
+                .Register
+            } else {
+                .Delete
+            }
+            let defer_op = (flags & SERVICE_FLAG_DEFER) != 0u32
+            if catalog_legacy_update(mut state, move entry, action, defer_op) is .Err(e) {
+                return .Err(e)
+            }
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if status_va != 0u64 {
+        let _ = guest_wr_u32(status_va, 0u32)
+    }
+    .Ok(0i32)
+}
+
+priv fn pack_legacy_addresses(
+    mut packed: Packed,
+    slot: u64,
+    values: [ServiceAddr],
+) -> Result<(), u32> {
+    if values.is_empty() { return .Ok(()) }
+    let list = match packed_reserve(mut packed, 8u64 + values.len() * SERVICE_ADDRESS_SIZE, 8u64) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    packed_point(mut packed, slot, list)
+    packed_dword(mut packed, list, low_u32(values.len()))
+    for i in 0u64..values.len() {
+        let a = values[i]
+        let at = list + 8u64 + i * SERVICE_ADDRESS_SIZE
+        let data = if a.remote.is_empty() { a.local.view_of() } else { a.remote.view_of() }
+        packed_dword(mut packed, at + 0u64, a.kind)
+        packed_dword(mut packed, at + 4u64, a.flags)
+        packed_dword(mut packed, at + 8u64, low_u32(data.len()))
+        if packed_payload(mut packed, at + 16u64, data, 4u64) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn pack_ns_service_info(
+    mut packed: Packed,
+    record: u64,
+    entry: ServiceInstance,
+    fields: u32,
+    wide: bool,
+) -> Result<(), u32> {
+    packed_dword(mut packed, record, entry.ns_id)
+    let base = record + 8u64
+    let id_bytes = entry.id.to_le_bytes()
+    if packed_payload(mut packed, base + 0u64, id_bytes, 4u64) is .Err(e) { return .Err(e) }
+    if packed_text(mut packed, base + 8u64, entry.name, wide) is .Err(e) { return .Err(e) }
+    if (fields & PROP_COMMENT) != 0u32 && !entry.comment.is_empty() {
+        if packed_text(mut packed, base + 16u64, entry.comment, wide) is .Err(e) { return .Err(e) }
+    }
+    if (fields & PROP_LOCALE) != 0u32 && !entry.locale.is_empty() {
+        if packed_text(mut packed, base + 24u64, entry.locale, wide) is .Err(e) { return .Err(e) }
+    }
+    if (fields & PROP_MACHINE) != 0u32 && !entry.machine.is_empty() {
+        if packed_text(mut packed, base + 48u64, entry.machine, wide) is .Err(e) { return .Err(e) }
+    }
+    if (fields & PROP_DISPLAY_HINT) != 0u32 { packed_dword(mut packed, base + 32u64, entry.display) }
+    if (fields & PROP_VERSION) != 0u32 { packed_dword(mut packed, base + 36u64, entry.version ?? 0u32) }
+    if (fields & PROP_START_TIME) != 0u32 { packed_dword(mut packed, base + 40u64, entry.time) }
+    if (fields & PROP_ADDRESSES) != 0u32 {
+        if pack_legacy_addresses(mut packed, base + 56u64, entry.addresses.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if (fields & PROP_SD) != 0u32 {
+        if entry.blob is .Some(b) {
+            packed_dword(mut packed, base + 64u64, low_u32(b.len()))
+            if packed_payload(mut packed, base + 72u64, b.view_of(), 8u64) is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn get_service_impl(
+    state: WinsockExtState,
+    ns_id: u32,
+    id_va: u64,
+    name_va: u64,
+    properties: u32,
+    out_va: u64,
+    len_va: u64,
+    reserved_va: u64,
+    wide: bool,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    let valid_props = PROP_ALL | 0x33Fu32
+    if reserved_va != 0u64 || (properties & (0xFFFF_FFFFu32 ^ valid_props)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if check_writable(len_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
+    let id = match guest_rd_guid(id_va) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let name = match guest_read_string(name_va, wide) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let entries = catalog_snapshot(state, ns_id, .Some(id), name, "")
+    if entries.is_empty() {
+        wsa_set_last_error(ERROR_SERVICE_NOT_FOUND)
+        return .Ok(0i32)
+    }
+    let fields: u32 = if properties == 0u32 || (properties & PROP_ALL) != 0u32 {
+        0xFFFF_FFFFu32
+    } else {
+        properties
+    }
+    let packed = packed_new()
+    if packed_reserve(mut packed, entries.len() * NS_SERVICE_INFO_SIZE, 8u64) is .Err(e) { return .Err(e) }
+    for i in 0u64..entries.len() {
+        if pack_ns_service_info(mut packed, i * NS_SERVICE_INFO_SIZE, entries[i].clone(), fields, wide) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if packed_publish(packed, out_va, len_va, ERROR_INSUFFICIENT_BUFFER) is .Err(e) { return .Err(e) }
+    .Ok(low_u32(entries.len()).cast_signed())
+}
