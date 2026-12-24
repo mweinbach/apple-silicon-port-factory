@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/comwin110.rs (retail Win10/11
+// x64 combase.dll WIP table and DDE class-cache exports).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Window-property interface (WIP) table and DDE class-cache exports:
+/// `InternalRegisterWindowPropInterface`, `InternalGetWindowPropInterface`,
+/// `InternalCCGetClassInformationForDde`, `InternalCCGetClassInformationFromKey`,
+/// and `InternalCCSetDdeServerWindow`, plus apartment/class-object/window hooks.
+namespace win32_combase_c
+
+priv const WIP_COOKIE_BASE: u64 = 0x1388u64
+priv const STDOBJREF_SIZE: u64 = 0x28u64
+priv const OXID_INFO_SIZE: u64 = 0x40u64
+priv const DDE_CLASS_INFO_SIZE: u64 = 0x20u64
+
+priv const REGCLS_MULTIPLEUSE: u32 = 1u32
+priv const REGCLS_MULTI_SEPARATE: u32 = 2u32
+priv const REGCLS_SUSPENDED: u32 = 4u32
+priv const REGCLS_SURROGATE: u32 = 8u32
+priv const REGCLS_MULTI_MASK: u32 = REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE | REGCLS_SURROGATE
+priv const CLS_SINGLEUSE_USED: u32 = 0x10u32
+
+@derive(Copy, Eq, Show)
+priv struct DdeClassInfoWire {
+    dw_context_mask: u32
+    f_claim_factory: i32
+    dw_context: u32
+    dw_flags: u32
+    dw_thread_id: u32
+    dw_registration_key: u32
+    punk_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum DdeLookupOutcome {
+    NotFound
+    FailedClearPunk
+    SuccessNoFactory(DdeClassInfoWire)
+    ClaimFactory { info: DdeClassInfoWire, punk_va: u64 }
+}
+
+priv fn is_live_window(hwnd: u64, expected_token: u64) -> bool needs { CombaseCHost } {
+    if hwnd == 0u64 { return false }
+    CombaseCHost.window_token(hwnd) == .Some(expected_token)
+}
+
+priv fn purge_dead_wip(mut state: CombaseCState) needs { CombaseCHost } {
+    let dead: Vec<u64> = []
+    let keys = state.wip_entries.keys_view()
+    for k in keys {
+        if state.wip_entries.get_view(k) is .Some(e) {
+            if !is_live_window(e.hwnd, e.win_token) {
+                dead.push(k)
+            }
+        }
+    }
+    for k in dead {
+        let _ = state.wip_entries.remove(k)
+    }
+}
+
+priv fn read_std_obj_ref(addr: u64) -> StdObjRef needs { port_guest_mem.GuestMemSys } {
+    StdObjRef {
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr)
+        c_public_refs: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64)
+        oxid: port_guest_mem.GuestMemSys.rd_u64(addr + 0x08u64)
+        oid: port_guest_mem.GuestMemSys.rd_u64(addr + 0x10u64)
+        ipid: guest_read_guid_raw(addr + 0x18u64)
+    }
+}
+
+priv fn write_std_obj_ref(addr: u64, s: StdObjRef) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, s.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, s.c_public_refs)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x08u64, s.oxid)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x10u64, s.oid)
+    guest_write_guid_raw(addr + 0x18u64, s.ipid)
+}
+
+priv fn read_oxid_info(addr: u64) -> (OxidInfoData, u64) needs { port_guest_mem.GuestMemSys } {
+    let data = OxidInfoData {
+        dw_tid: port_guest_mem.GuestMemSys.rd_u32(addr)
+        dw_pid: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64)
+        dw_authn_hint: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08u64)
+        version_major: port_guest_mem.GuestMemSys.rd_u16(addr + 0x0Cu64)
+        version_minor: port_guest_mem.GuestMemSys.rd_u16(addr + 0x0Eu64)
+        ipid_rem_unknown: guest_read_guid_raw(addr + 0x10u64)
+        dw_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x20u64)
+        guid_process_id: guest_read_guid_raw(addr + 0x30u64)
+    }
+    let psa = port_guest_mem.GuestMemSys.rd_u64(addr + 0x28u64)
+    (data, psa)
+}
+
+priv fn write_oxid_info(addr: u64, d: OxidInfoData, psa: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.dw_tid)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, d.dw_pid)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08u64, d.dw_authn_hint)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 0x0Cu64, d.version_major)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 0x0Eu64, d.version_minor)
+    guest_write_guid_raw(addr + 0x10u64, d.ipid_rem_unknown)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x20u64, d.dw_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x24u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x28u64, psa)
+    guest_write_guid_raw(addr + 0x30u64, d.guid_process_id)
+}
+
+priv fn read_dual_string_array(psa: u64) -> Option<(u16, Vec<u16>)> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if psa == 0u64 || !readable_range(psa, 4u64) { return .None }
+    let num_entries = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let sec_offset = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if sec_offset > num_entries { return .None }
+    let n = num_entries.to_u64()
+    let .Some(byte_len) = checked_add64(4u64, n * 2u64) else { return .None }
+    if !readable_range(psa, byte_len) { return .None }
+    let entries: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        entries.push(port_guest_mem.GuestMemSys.rd_u16(psa + 4u64 + i * 2u64))
+    }
+    .Some((sec_offset, move entries))
+}
+
+priv fn alloc_dual_string_array(
+    mut state: CombaseCState,
+    sec_offset: u16,
+    entries: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if entries.len() > 0xFFFFu64 { return .Err(E_INVALIDARG) }
+    let byte_len = 4u64 + entries.len() * 2u64
+    let raw = task_alloc(mut state, byte_len)
+    if raw == 0u64 { return .Err(E_OUTOFMEMORY) }
+    port_guest_mem.GuestMemSys.wr_u16(raw, entries.len().to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(raw + 2u64, sec_offset)
+    for i in 0u64..entries.len() {
+        port_guest_mem.GuestMemSys.wr_u16(raw + 4u64 + i * 2u64, entries[i])
+    }
+    .Ok(raw)
+}
+
+@overflow(wrap)
+priv fn next_wip_cookie_step(v: u64) -> u64 {
+    let n = v + 1u64
+    if n < WIP_COOKIE_BASE { WIP_COOKIE_BASE } else { n }
+}
+
+/// `HRESULT WINAPI InternalRegisterWindowPropInterface(HWND, const STDOBJREF*, const OXID_INFO*, BOOL, DWORD_PTR*)`
+pub fn internal_register_window_prop_interface(
+    mut state: CombaseCState,
+    hwnd: u64,
+    p_std: u64,
+    p_oxid_info: u64,
+    _f_drag_drop: i32,
+    pdw_cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !writable_range(pdw_cookie, 8u64) { return E_INVALIDARG }
+    port_guest_mem.GuestMemSys.wr_u64(pdw_cookie, 0u64)
+    if !readable_range(p_std, STDOBJREF_SIZE) || !readable_range(p_oxid_info, OXID_INFO_SIZE) {
+        return E_INVALIDARG
+    }
+    if hwnd == 0u64 { return E_INVALIDARG }
+    let .Some(win_token) = CombaseCHost.window_token(hwnd) else { return E_INVALIDARG }
+    let std_ref = read_std_obj_ref(p_std)
+    let (oxid_info, psa_va) = read_oxid_info(p_oxid_info)
+    let .Some((psa_security_offset, psa_entries)) = read_dual_string_array(psa_va) else {
+        return E_INVALIDARG
+    }
+    purge_dead_wip(mut state)
+    let next = if state.wip_next_cookie < WIP_COOKIE_BASE { WIP_COOKIE_BASE } else { state.wip_next_cookie }
+    while state.wip_entries.contains(next) {
+        next = next_wip_cookie_step(next)
+    }
+    state.wip_next_cookie = next_wip_cookie_step(next)
+    state.wip_entries.insert(
+        next,
+        WipEntry {
+            hwnd
+            win_token
+            std_ref
+            oxid_info
+            psa_security_offset
+            psa_entries: move psa_entries
+        },
+    )
+    port_guest_mem.GuestMemSys.wr_u64(pdw_cookie, next)
+    S_OK
+}
+
+/// `HRESULT WINAPI InternalGetWindowPropInterface(HWND, DWORD_PTR, BOOL, STDOBJREF*, OXID_INFO*)`
+pub fn internal_get_window_prop_interface(
+    mut state: CombaseCState,
+    hwnd: u64,
+    dw_cookie: u64,
+    f_revoke: i32,
+    p_std: u64,
+    p_oxid_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !writable_range(p_std, STDOBJREF_SIZE)
+        || !writable_range(p_oxid_info, OXID_INFO_SIZE)
+        || ranges_overlap(p_std, STDOBJREF_SIZE, p_oxid_info, OXID_INFO_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    if dw_cookie < WIP_COOKIE_BASE { return E_INVALIDARG }
+    purge_dead_wip(mut state)
+    let std_ref = StdObjRef {}
+    let oxid_info = OxidInfoData {}
+    let sec_offset: u16 = 0u16
+    let expected_token: u64 = 0u64
+    let entries_copy: Vec<u16> = []
+    match state.wip_entries.get_view(dw_cookie) {
+        .Some(e) => {
+            if e.hwnd != hwnd { return E_ACCESSDENIED }
+            std_ref = e.std_ref
+            oxid_info = e.oxid_info
+            sec_offset = e.psa_security_offset
+            expected_token = e.win_token
+            for u in e.psa_entries {
+                entries_copy.push(u)
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+    let psa_ptr = match alloc_dual_string_array(mut state, sec_offset, entries_copy.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if f_revoke != WIN32_FALSE {
+        let same = match state.wip_entries.get_view(dw_cookie) {
+            .Some(e) => e.hwnd == hwnd && e.win_token == expected_token && is_live_window(e.hwnd, e.win_token)
+            .None => false
+        }
+        if !same || state.wip_entries.remove(dw_cookie).is_none() {
+            task_free(mut state, psa_ptr)
+            return E_INVALIDARG
+        }
+    }
+    if !writable_range(p_std, STDOBJREF_SIZE) || !writable_range(p_oxid_info, OXID_INFO_SIZE) {
+        task_free(mut state, psa_ptr)
+        return E_POINTER
+    }
+    write_std_obj_ref(p_std, std_ref)
+    write_oxid_info(p_oxid_info, oxid_info, psa_ptr)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// DDE class cache & lifecycle hooks
+// ---------------------------------------------------------------------------
+
+priv fn read_dde_class_info(addr: u64) -> DdeClassInfoWire needs { port_guest_mem.GuestMemSys } {
+    DdeClassInfoWire {
+        dw_context_mask: port_guest_mem.GuestMemSys.rd_u32(addr)
+        f_claim_factory: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64).cast_signed()
+        dw_context: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08u64)
+        dw_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0Cu64)
+        dw_thread_id: port_guest_mem.GuestMemSys.rd_u32(addr + 0x10u64)
+        dw_registration_key: port_guest_mem.GuestMemSys.rd_u32(addr + 0x14u64)
+        punk_va: port_guest_mem.GuestMemSys.rd_u64(addr + 0x18u64)
+    }
+}
+
+priv fn write_dde_class_info(addr: u64, info: DdeClassInfoWire) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, info.dw_context_mask)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, info.f_claim_factory.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08u64, info.dw_context)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0Cu64, info.dw_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10u64, info.dw_thread_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14u64, info.dw_registration_key)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x18u64, info.punk_va)
+}
+
+priv fn notify_dde_server_revoke(hwnd: u64, win_token: u64) needs { CombaseCHost } {
+    if hwnd != 0u64 && is_live_window(hwnd, win_token) {
+        let _ = CombaseCHost.send_message_w(hwnd, WM_USER, 0u64, 0i64)
+    }
+}
+
+/// Lifecycle hook invoked from `CoRegisterClassObject` (adds a reference on `punk_va`).
+pub fn on_class_object_registered(
+    mut state: CombaseCState,
+    cookie: u32,
+    clsid: Guid,
+    punk_va: u64,
+    cls_context: u32,
+    reg_flags: u32,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if punk_va != 0u64 {
+        let _ = com_call_add_ref(mut state, punk_va)
+    }
+    let apt = CombaseCHost.current_apartment()
+    let apartment_id = if apt.kind != .None {
+        apt_id_u32(apt.kind, apt.id)
+    } else {
+        CombaseCHost.current_thread_id()
+    }
+    state.dde_entries.push(DdeClassEntry {
+        cookie
+        clsid
+        punk_va
+        cls_context
+        reg_flags
+        dde_flags: 0u32
+        owner_kind: apt.kind
+        owner_id: apt.id
+        apartment_id
+        suspended: (reg_flags & REGCLS_SUSPENDED) != 0u32
+        dde_hwnd: 0u64
+        dde_win_token: 0u64
+    })
+}
+
+/// Lifecycle hook invoked from `CoRevokeClassObject` outside registry locks.
+pub fn on_class_object_revoked(
+    mut state: CombaseCState,
+    cookie: u32,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let kept: Vec<DdeClassEntry> = []
+    let removed: Option<DdeClassEntry> = .None
+    for e in state.dde_entries {
+        if removed.is_none() && e.cookie == cookie {
+            removed = .Some(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    state.dde_entries = move kept
+    if removed is .Some(entry) {
+        notify_dde_server_revoke(entry.dde_hwnd, entry.dde_win_token)
+        if entry.punk_va != 0u64 {
+            let _ = com_call_release(mut state, entry.punk_va)
+        }
+    }
+}
+
+/// Lifecycle hook keeping the DDE index synchronized with `CoSuspend/ResumeClassObjects`.
+pub fn on_class_objects_suspended(mut state: CombaseCState, suspend: bool) {
+    for i in 0u64..state.dde_entries.len() {
+        let e = state.dde_entries[i]
+        if !suspend || (e.cls_context & CLSCTX_LOCAL_SERVER) != 0u32 {
+            state.dde_entries[i].suspended = suspend
+        }
+    }
+}
+
+/// Lifecycle hook invoked when a COM apartment retires.
+pub fn comwin_uninitialize(
+    mut state: CombaseCState,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if apt_kind == .None { return }
+    let kept: Vec<DdeClassEntry> = []
+    let drained: Vec<DdeClassEntry> = []
+    for e in state.dde_entries {
+        if e.owner_kind == apt_kind && e.owner_id == apt_id {
+            drained.push(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    state.dde_entries = move kept
+    for entry in drained {
+        notify_dde_server_revoke(entry.dde_hwnd, entry.dde_win_token)
+        if entry.punk_va != 0u64 {
+            let _ = com_call_release(mut state, entry.punk_va)
+        }
+    }
+}
+
+/// Lifecycle hook invoked when a user32 window is destroyed.
+pub fn comwin_on_window_destroyed(mut state: CombaseCState, hwnd: u64) needs { CombaseCHost } {
+    let dead: Vec<u64> = []
+    let keys = state.wip_entries.keys_view()
+    for k in keys {
+        if state.wip_entries.get_view(k) is .Some(e) {
+            if e.hwnd == hwnd || !is_live_window(e.hwnd, e.win_token) {
+                dead.push(k)
+            }
+        }
+    }
+    for k in dead {
+        let _ = state.wip_entries.remove(k)
+    }
+    for i in 0u64..state.dde_entries.len() {
+        let e = state.dde_entries[i]
+        if e.dde_hwnd != 0u64 && (e.dde_hwnd == hwnd || !is_live_window(e.dde_hwnd, e.dde_win_token)) {
+            state.dde_entries[i].dde_hwnd = 0u64
+            state.dde_entries[i].dde_win_token = 0u64
+        }
+    }
+}
+
+priv fn populate_dde_info(
+    mut state: CombaseCState,
+    idx: u64,
+    req: DdeClassInfoWire,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) -> DdeLookupOutcome {
+    let e = state.dde_entries[idx]
+    if (e.cls_context & req.dw_context_mask) == 0u32
+        || e.owner_kind != apt_kind
+        || e.owner_id != apt_id
+    {
+        return .FailedClearPunk
+    }
+    let info = DdeClassInfoWire {
+        dw_context_mask: req.dw_context_mask
+        f_claim_factory: req.f_claim_factory
+        dw_context: e.cls_context
+        dw_flags: e.dde_flags
+        dw_thread_id: e.apartment_id
+        dw_registration_key: e.cookie
+        punk_va: req.punk_va
+    }
+    if info.f_claim_factory != 1i32 {
+        info.punk_va = 0u64
+        return .SuccessNoFactory(info)
+    }
+    if e.suspended { return .FailedClearPunk }
+    if (e.reg_flags & REGCLS_MULTI_MASK) == 0u32 {
+        if (e.dde_flags & CLS_SINGLEUSE_USED) != 0u32 { return .FailedClearPunk }
+        state.dde_entries[idx].dde_flags = e.dde_flags | CLS_SINGLEUSE_USED
+        state.dde_entries[idx].cls_context = 0u32
+    }
+    .ClaimFactory { info, punk_va: e.punk_va }
+}
+
+priv fn finish_dde_outcome(
+    mut state: CombaseCState,
+    lp_dde_info: u64,
+    outcome: DdeLookupOutcome,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    match outcome {
+        .NotFound => WIN32_FALSE
+        .FailedClearPunk => {
+            port_guest_mem.GuestMemSys.wr_u64(lp_dde_info + 0x18u64, 0u64)
+            WIN32_FALSE
+        }
+        .SuccessNoFactory(info) => {
+            write_dde_class_info(lp_dde_info, info)
+            WIN32_TRUE
+        }
+        .ClaimFactory { info, punk_va } => {
+            let out_info = info
+            if com_method_hr(punk_va, 0u64).is_err() {
+                out_info.punk_va = 0u64
+                write_dde_class_info(lp_dde_info, out_info)
+                return WIN32_FALSE
+            }
+            let _ = com_call_add_ref(mut state, punk_va)
+            let (hr, factory) = com_call_qi(mut state, punk_va, IID_ICLASS_FACTORY)
+            let _ = com_call_release(mut state, punk_va)
+            if !writable_range(lp_dde_info, DDE_CLASS_INFO_SIZE) {
+                if hr >= 0i32 && factory != 0u64 {
+                    safe_release_fresh(mut state, factory)
+                }
+                return WIN32_FALSE
+            }
+            if hr < 0i32 || factory == 0u64 {
+                out_info.punk_va = 0u64
+                write_dde_class_info(lp_dde_info, out_info)
+                return WIN32_FALSE
+            }
+            out_info.punk_va = factory
+            write_dde_class_info(lp_dde_info, out_info)
+            WIN32_TRUE
+        }
+    }
+}
+
+priv fn find_dde_idx(
+    state: CombaseCState,
+    target: Guid,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) -> Option<u64> {
+    let i = state.dde_entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = state.dde_entries[i]
+        if e.clsid == target
+            && (e.cls_context & CLSCTX_LOCAL_SERVER) != 0u32
+            && e.owner_kind == apt_kind
+            && e.owner_id == apt_id
+        {
+            return .Some(i)
+        }
+    }
+    let j = state.dde_entries.len()
+    while j > 0u64 {
+        j -= 1u64
+        let e = state.dde_entries[j]
+        if e.clsid == target && (e.cls_context & CLSCTX_LOCAL_SERVER) != 0u32 {
+            return .Some(j)
+        }
+    }
+    .None
+}
+
+/// `BOOL WINAPI InternalCCGetClassInformationForDde(REFCLSID rclsid, LPDDECLASSINFO lpDdeInfo)`
+pub fn internal_cc_get_class_info_for_dde(
+    mut state: CombaseCState,
+    rclsid_va: u64,
+    lp_dde_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !readable_range(rclsid_va, 16u64) || !writable_range(lp_dde_info, DDE_CLASS_INFO_SIZE) {
+        return WIN32_FALSE
+    }
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind == .None || apt.closing { return WIN32_FALSE }
+    let original = guest_read_guid_raw(rclsid_va)
+    let (treat_hr, treat_as) = CombaseCHost.co_get_treat_as_class(original)
+    if treat_hr < 0i32 {
+        port_guest_mem.GuestMemSys.wr_u64(lp_dde_info + 0x18u64, 0u64)
+        return WIN32_FALSE
+    }
+    let req = read_dde_class_info(lp_dde_info)
+    let idx = find_dde_idx(state, original, apt.kind, apt.id)
+    if idx.is_none() && treat_hr == S_OK && treat_as != original {
+        idx = find_dde_idx(state, treat_as, apt.kind, apt.id)
+    }
+    let outcome: DdeLookupOutcome = match idx {
+        .Some(i) => populate_dde_info(mut state, i, req, apt.kind, apt.id)
+        .None => .NotFound
+    }
+    finish_dde_outcome(mut state, lp_dde_info, outcome)
+}
+
+/// `BOOL WINAPI InternalCCGetClassInformationFromKey(LPDDECLASSINFO lpDdeInfo)`
+pub fn internal_cc_get_class_info_from_key(
+    mut state: CombaseCState,
+    lp_dde_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !writable_range(lp_dde_info, DDE_CLASS_INFO_SIZE) { return WIN32_FALSE }
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind == .None || apt.closing { return WIN32_FALSE }
+    let req = read_dde_class_info(lp_dde_info)
+    if req.dw_registration_key == 0u32 { return WIN32_FALSE }
+    let found: Option<u64> = .None
+    for i in 0u64..state.dde_entries.len() {
+        if state.dde_entries[i].cookie == req.dw_registration_key {
+            found = .Some(i)
+            break
+        }
+    }
+    let outcome: DdeLookupOutcome = match found {
+        .Some(i) => populate_dde_info(mut state, i, req, apt.kind, apt.id)
+        .None => .NotFound
+    }
+    finish_dde_outcome(mut state, lp_dde_info, outcome)
+}
+
+/// `BOOL WINAPI InternalCCSetDdeServerWindow(DWORD dwKey, HWND hwndDdeServer)`
+pub fn internal_cc_set_dde_server_window(
+    mut state: CombaseCState,
+    dw_key: u32,
+    hwnd_dde_server: u64,
+) -> i32 needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind == .None || apt.closing || dw_key == 0u32 { return WIN32_FALSE }
+    let srv_hwnd: u64 = 0u64
+    let srv_token: u64 = 0u64
+    if hwnd_dde_server != 0u64 {
+        let .Some(tok) = CombaseCHost.window_token(hwnd_dde_server) else { return WIN32_FALSE }
+        srv_hwnd = hwnd_dde_server
+        srv_token = tok
+    }
+    for i in 0u64..state.dde_entries.len() {
+        let e = state.dde_entries[i]
+        if e.cookie == dw_key && e.owner_kind == apt.kind && e.owner_id == apt.id {
+            state.dde_entries[i].dde_hwnd = srv_hwnd
+            state.dde_entries[i].dde_win_token = srv_token
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}

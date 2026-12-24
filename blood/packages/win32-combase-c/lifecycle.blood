@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/lifecycle.rs, adapted from
+// Wine 12.0-rc2 dlls/combase/{combase,roapi}.c, dlls/ole32/tests/{compobj,
+// marshal}.c, and include/{objbase.h,objidl.idl}.
+// Copyright 2004-2006 Robert Shearman for CodeWeavers, 2005 Juan Lang,
+// 2014 Martin Storsjo and 2016 Michael Müller.
+
+/// COM initialization observers, apartment shutdown registration, and class
+/// suspension: `CoRegisterInitializeSpy`, `CoRevokeInitializeSpy`,
+/// `RoRegisterForApartmentShutdown`, `RoUnregisterForApartmentShutdown`,
+/// `CoSuspendClassObjects`, and `CoResumeClassObjects`.
+namespace win32_combase_c
+
+priv fn query_observer(
+    mut state: CombaseCState,
+    object_va: u64,
+    iid: Guid,
+    last_slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    match com_method_hr(object_va, 0u64) {
+        .Ok(_) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    let (hr, result) = com_call_qi(mut state, object_va, iid)
+    if hr < 0i32 { return .Err(hr) }
+    if result == 0u64 { return .Err(E_NOINTERFACE) }
+    match com_method_hr(result, 2u64) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    for slot in 1u64..=last_slot {
+        match com_method_hr(result, slot) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = com_call_release(mut state, result)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(result)
+}
+
+/// `HRESULT WINAPI CoRegisterInitializeSpy(IInitializeSpy *pSpy, ULARGE_INTEGER *puliCookie)`
+pub fn co_register_initialize_spy(
+    mut state: CombaseCState,
+    object_va: u64,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if object_va == 0u64 || cookie_va == 0u64 || !writable_range(cookie_va, 8u64) {
+        return E_INVALIDARG
+    }
+    if CombaseCHost.current_apartment().closing { return CO_E_NOTINITIALIZED }
+    let spy_va = match query_observer(mut state, object_va, IID_IINITIALIZE_SPY, 6u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let list = state.init_spies.remove(tid) ?? []
+    let id: u32 = 0u32
+    while true {
+        let taken = for e in list {
+            if e.id == id { break true }
+        } else {
+            false
+        }
+        if !taken { break }
+        id = sat_add32(id, 1u32)
+    }
+    let seq = state.next_spy_seq
+    state.next_spy_seq = sat_add64(seq, 1u64)
+    let updated: Vec<SpyEntry> = Vec.with_capacity(list.len() + 1u64)
+    updated.push(SpyEntry { seq, object_va: spy_va, id, active: true })
+    for e in list {
+        updated.push(e)
+    }
+    state.init_spies.insert(tid, move updated)
+    let cookie = (tid.to_u64() << 32u64) | id.to_u64()
+    if !writable_range(cookie_va, 8u64) {
+        let _ = co_revoke_initialize_spy(mut state, cookie)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(cookie_va, cookie)
+    S_OK
+}
+
+/// `HRESULT WINAPI CoRevokeInitializeSpy(ULARGE_INTEGER uliCookie)`
+pub fn co_revoke_initialize_spy(
+    mut state: CombaseCState,
+    cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    if ((cookie >> 32u64) & 0xFFFF_FFFFu64).to_u32() != tid { return E_INVALIDARG }
+    let target_id = (cookie & 0xFFFF_FFFFu64).to_u32()
+    let .Some(list) = state.init_spies.remove(tid) else { return E_INVALIDARG }
+    let kept: Vec<SpyEntry> = []
+    let removed_va: u64 = 0u64
+    let found = false
+    for e in list {
+        if !found && e.id == target_id {
+            found = true
+            removed_va = e.object_va
+        } else {
+            kept.push(e)
+        }
+    }
+    if kept.len() > 0u64 {
+        state.init_spies.insert(tid, move kept)
+    }
+    if !found { return E_INVALIDARG }
+    if removed_va != 0u64 {
+        let _ = com_call_release(mut state, removed_va)
+    }
+    S_OK
+}
+
+/// Unregister and release all `IInitializeSpy` instances on thread `tid` before exit.
+pub fn lifecycle_clear_thread(
+    mut state: CombaseCState,
+    tid: u32,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(list) = state.init_spies.remove(tid) else { return }
+    for e in list {
+        if e.object_va != 0u64 {
+            let _ = com_call_release(mut state, e.object_va)
+        }
+    }
+}
+
+priv fn spy_is_still_active(state: CombaseCState, tid: u32, seq: u64) -> bool {
+    let .Some(list) = state.init_spies.get_view(tid) else { return false }
+    for i in 0u64..list.len() {
+        let e = list[i]
+        if e.seq == seq && e.active { return true }
+    }
+    false
+}
+
+/// Notify all registered `IInitializeSpy` observers on the current thread.
+/// `slot`: `3` (`PreInitialize`), `4` (`PostInitialize`), `5` (`PreUninitialize`), `6` (`PostUninitialize`).
+pub fn lifecycle_notify(
+    mut state: CombaseCState,
+    slot: u64,
+    flags: u32,
+    refs: u32,
+    initial_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let hr = initial_hr
+    let apt = CombaseCHost.current_apartment()
+    if slot == 4u64 && hr == S_FALSE && refs > 1u32 {
+        CombaseCHost.trace_coinitialize_reinit(flags, apt.model, hr)
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let snapshot: Vec<SpyEntry> = []
+    if state.init_spies.get_view(tid) is .Some(list) {
+        for i in 0u64..list.len() {
+            snapshot.push(list[i])
+        }
+    }
+    for entry in snapshot {
+        if !spy_is_still_active(state, tid, entry.seq) { continue }
+        let status: Option<u64> = match slot {
+            3u64 => {
+                let args: [u64; 2] = [flags.to_u64(), refs.to_u64()]
+                com_call_raw(mut state, entry.object_va, 3u64, args)
+            }
+            4u64 => {
+                let args: [u64; 3] = [hr.cast_unsigned().to_u64(), flags.to_u64(), refs.to_u64()]
+                com_call_raw(mut state, entry.object_va, 4u64, args)
+            }
+            5u64 | 6u64 => {
+                let args: [u64; 1] = [refs.to_u64()]
+                com_call_raw(mut state, entry.object_va, slot, args)
+            }
+            _ => return E_INVALIDARG
+        }
+        if slot == 4u64 {
+            if status is .Some(val) {
+                hr = (val & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            }
+        }
+    }
+    hr
+}
+
+/// `HRESULT WINAPI RoRegisterForApartmentShutdown(IApartmentShutdown *callbackObject, UINT64 *apartmentIdentifier, APARTMENT_SHUTDOWN_REGISTRATION_COOKIE *regCookie)`
+pub fn ro_register_for_apartment_shutdown(
+    mut state: CombaseCState,
+    object_va: u64,
+    identifier_va: u64,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if object_va == 0u64
+        || identifier_va == 0u64
+        || cookie_va == 0u64
+        || !writable_range(identifier_va, 8u64)
+        || !writable_range(cookie_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind == .None || apt.closing { return CO_E_NOTINITIALIZED }
+    let callback_va = match query_observer(mut state, object_va, IID_IAPARTMENT_SHUTDOWN, 3u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let apt_after = CombaseCHost.current_apartment()
+    if apt_after.kind != apt.kind || apt_after.id != apt.id {
+        let _ = com_call_release(mut state, callback_va)
+        return CO_E_NOTINITIALIZED
+    }
+    let key = state.next_shutdown_cookie
+    state.next_shutdown_cookie = sat_add64(key, 1u64)
+    state.shutdown_callbacks.push(ShutdownEntry {
+        owner_kind: apt.kind
+        owner_id: apt.id
+        cookie: key
+        callback_va
+    })
+    port_guest_mem.GuestMemSys.wr_u64(identifier_va, apt.id)
+    port_guest_mem.GuestMemSys.wr_u64(cookie_va, key)
+    S_OK
+}
+
+/// `HRESULT WINAPI RoUnregisterForApartmentShutdown(APARTMENT_SHUTDOWN_REGISTRATION_COOKIE regCookie)`
+pub fn ro_unregister_for_apartment_shutdown(
+    mut state: CombaseCState,
+    cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if cookie == 0u64 { return E_INVALIDARG }
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind == .None { return CO_E_NOTINITIALIZED }
+    let kept: Vec<ShutdownEntry> = []
+    let removed_va: u64 = 0u64
+    let found = false
+    for e in state.shutdown_callbacks {
+        if !found && e.owner_kind == apt.kind && e.owner_id == apt.id && e.cookie == cookie {
+            found = true
+            removed_va = e.callback_va
+        } else {
+            kept.push(e)
+        }
+    }
+    state.shutdown_callbacks = move kept
+    if !found { return E_INVALIDARG }
+    let _ = com_call_release(mut state, removed_va)
+    S_OK
+}
+
+/// Fire and release all `IApartmentShutdown::OnUninitialize` callbacks for an apartment (LIFO).
+pub fn lifecycle_uninitialize_apartment(
+    mut state: CombaseCState,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if apt_kind == .None { return }
+    let kept: Vec<ShutdownEntry> = []
+    let retired: Vec<ShutdownEntry> = []
+    for e in state.shutdown_callbacks {
+        if e.owner_kind == apt_kind && e.owner_id == apt_id {
+            retired.push(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    state.shutdown_callbacks = move kept
+    let i = retired.len()
+    while i > 0u64 {
+        i -= 1u64
+        let item = retired[i]
+        let args: [u64; 1] = [apt_id]
+        let _ = com_call_raw(mut state, item.callback_va, 3u64, args)
+        let _ = com_call_release(mut state, item.callback_va)
+    }
+}
+
+/// `HRESULT WINAPI CoSuspendClassObjects(void)`
+pub fn co_suspend_class_objects() -> i32 needs { CombaseCHost } {
+    CombaseCHost.suspend_class_objects(true)
+    S_OK
+}
+
+/// `HRESULT WINAPI CoResumeClassObjects(void)`
+pub fn co_resume_class_objects() -> i32 needs { CombaseCHost } {
+    CombaseCHost.suspend_class_objects(false)
+    S_OK
+}

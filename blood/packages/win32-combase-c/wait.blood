@@ -1,0 +1,914 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/wait.rs (adapted from Wine
+// 12.0-rc2 dlls/combase/combase.c and dlls/ole32/tests/compobj.c; Copyright
+// 2005 Juan Lang, 2005-2006 Robert Shearman (for CodeWeavers)) and
+// crates/win32-rt/src/misc/combase/wait/controller513.rs.
+
+/// Apartment-aware COM waits, `IMessageFilter` registration,
+/// `InternalOleModalLoopBlockFn`, and the per-Classic-STA `CAptCallCtrl`
+/// (`InternalSetAptCallCtrlOnTlsIfRequired`).
+namespace win32_combase_c
+
+priv const COWAIT_WAITALL: u32 = 1u32
+priv const COWAIT_ALERTABLE: u32 = 2u32
+priv const COWAIT_INPUTAVAILABLE: u32 = 4u32
+priv const COWAIT_DISPATCH_WINDOW_MESSAGES: u32 = 0x10u32
+priv const MAX_MODAL_FRAMES: u64 = 32u64
+priv const MAX_MODAL_BLOCK_DEPTH: u32 = 16u32
+priv const MAX_SEND_RECEIVE_BLOCK_WAIT_MS: u32 = 250u32
+priv const PENDINGMSG_CANCELCALL: i32 = 0i32
+priv const PENDINGTYPE_TOPLEVEL: u64 = 1u64
+priv const PENDINGTYPE_NESTED: u64 = 2u64
+priv const APT_CALL_CTRL_SIZE: u64 = 0x30u64
+priv const INVALID_HWND_VAL: u64 = std.u64.MAX
+priv const WIN64_MSG_SIZE: u64 = 48u64
+
+@derive(Copy, Eq, Show)
+priv enum ModalLoopMatch {
+    None
+    Nested(u32)
+    OtherLogicalThread
+}
+
+priv fn new_apt_call_ctrl(apt_kind: ApartmentKind, apt_id: u64) -> AptCallCtrlEntry {
+    AptCallCtrlEntry {
+        apt_kind
+        apt_id
+        in_msg_filter: false
+        range0: MessageRange { hwnd: INVALID_HWND_VAL, first_msg: 0u32, last_msg: 0u32 }
+        range1: MessageRange { hwnd: 0u64, first_msg: WM_DDE_FIRST, last_msg: WM_DDE_LAST }
+        frames: []
+        mirror_va: 0u64
+        retired: false
+    }
+}
+
+priv fn write_ctrl_mirror(ctrl: AptCallCtrlEntry) -> bool needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if ctrl.retired || ctrl.mirror_va == 0u64 || !writable_range(ctrl.mirror_va, APT_CALL_CTRL_SIZE) {
+        return false
+    }
+    let p = ctrl.mirror_va
+    port_guest_mem.GuestMemSys.wr_u32(p, if ctrl.in_msg_filter { 1u32 } else { 0u32 })
+    port_guest_mem.GuestMemSys.wr_u32(p + 0x04u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(p + 0x08u64, 0u64) // Never expose host pointers
+    port_guest_mem.GuestMemSys.wr_u64(p + 0x10u64, ctrl.range0.hwnd)
+    port_guest_mem.GuestMemSys.wr_u32(p + 0x18u64, ctrl.range0.first_msg)
+    port_guest_mem.GuestMemSys.wr_u32(p + 0x1Cu64, ctrl.range0.last_msg)
+    port_guest_mem.GuestMemSys.wr_u64(p + 0x20u64, ctrl.range1.hwnd)
+    port_guest_mem.GuestMemSys.wr_u32(p + 0x28u64, ctrl.range1.first_msg)
+    port_guest_mem.GuestMemSys.wr_u32(p + 0x2Cu64, ctrl.range1.last_msg)
+    true
+}
+
+priv fn ensure_ctrl_mirror(
+    mut state: CombaseCState,
+    mut ctrl: AptCallCtrlEntry,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if ctrl.retired { return .Err(E_UNEXPECTED) }
+    if ctrl.mirror_va != 0u64 {
+        if write_ctrl_mirror(ctrl) { return .Ok(ctrl.mirror_va) }
+        return .Err(E_POINTER)
+    }
+    let p = priv_alloc_zero(mut state, APT_CALL_CTRL_SIZE)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    ctrl.mirror_va = p
+    if !write_ctrl_mirror(ctrl) {
+        ctrl.mirror_va = 0u64
+        priv_free(mut state, p)
+        return .Err(E_POINTER)
+    }
+    .Ok(p)
+}
+
+priv fn retire_ctrl(
+    mut state: CombaseCState,
+    move ctrl: AptCallCtrlEntry,
+    clear_tls: bool,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if ctrl.mirror_va != 0u64 {
+        if clear_tls {
+            CombaseCHost.tls_clear_call_ctrl(ctrl.mirror_va)
+        }
+        priv_free(mut state, ctrl.mirror_va)
+    }
+}
+
+priv fn require_classic_sta_for_ctrl() -> Result<u64, i32> needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.closing || apt.com_refs == 0u32 { return .Err(E_UNEXPECTED) }
+    if apt.model != OLETLS_APARTMENTTHREADED { return .Err(CO_E_NOT_SUPPORTED) }
+    match apt.kind {
+        .Sta => .Ok(apt.id)
+        .Mta => .Err(CO_E_NOT_SUPPORTED)
+        .None => .Err(E_UNEXPECTED)
+    }
+}
+
+priv fn acquire_ctrl_for_sta(
+    mut state: CombaseCState,
+    tid: u32,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let existing = state.call_ctrls.remove(tid)
+    let ctrl = match existing {
+        .Some(c) => {
+            if c.apt_kind == .Sta && c.apt_id == apt_id && !c.retired {
+                c
+            } else {
+                retire_ctrl(mut state, move c, true)
+                new_apt_call_ctrl(.Sta, apt_id)
+            }
+        }
+        .None => new_apt_call_ctrl(.Sta, apt_id)
+    }
+    if CombaseCHost.tls_read_call_ctrl() is .Value(0u64) {
+        if ensure_ctrl_mirror(mut state, mut ctrl) is .Ok(addr) {
+            let _ = CombaseCHost.tls_set_call_ctrl(addr)
+        }
+    }
+    state.call_ctrls.insert(tid, move ctrl)
+}
+
+priv fn ctrl_set_in_msg_filter(
+    mut state: CombaseCState,
+    tid: u32,
+    active: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(ctrl) = state.call_ctrls.remove(tid) else { return false }
+    let prev = ctrl.in_msg_filter
+    let updated = ctrl
+    updated.in_msg_filter = active
+    let _ = write_ctrl_mirror(updated)
+    state.call_ctrls.insert(tid, move updated)
+    prev
+}
+
+priv fn ctrl_is_in_msg_filter(state: CombaseCState, tid: u32) -> bool {
+    match state.call_ctrls.get_view(tid) {
+        .Some(c) => c.in_msg_filter
+        .None => false
+    }
+}
+
+priv fn ctrl_is_retired_or_wrong(state: CombaseCState, tid: u32, apt_id: u64) -> bool {
+    match state.call_ctrls.get_view(tid) {
+        .Some(c) => c.retired || c.apt_kind != .Sta || c.apt_id != apt_id
+        .None => true
+    }
+}
+
+priv fn ctrl_peek_ranges(
+    state: CombaseCState,
+    tid: u32,
+    msg_va: u64,
+    remove_flags: u32,
+) -> bool needs { CombaseCHost } {
+    let r0 = MessageRange { hwnd: INVALID_HWND_VAL, first_msg: 0u32, last_msg: 0u32 }
+    let r1 = MessageRange { hwnd: INVALID_HWND_VAL, first_msg: 0u32, last_msg: 0u32 }
+    match state.call_ctrls.get_view(tid) {
+        .Some(c) => {
+            if c.retired { return false }
+            r0 = c.range0
+            r1 = c.range1
+        }
+        .None => return false
+    }
+    if r0.hwnd != INVALID_HWND_VAL
+        && CombaseCHost.peek_message_w(msg_va, r0.hwnd, r0.first_msg, r0.last_msg, remove_flags)
+    {
+        return true
+    }
+    if r1.hwnd != INVALID_HWND_VAL
+        && CombaseCHost.peek_message_w(msg_va, r1.hwnd, r1.first_msg, r1.last_msg, remove_flags)
+    {
+        return true
+    }
+    false
+}
+
+priv fn ctrl_push_frame(mut state: CombaseCState, tid: u32, frame: ModalLoopFrame) -> bool {
+    let .Some(ctrl) = state.call_ctrls.remove(tid) else { return false }
+    let updated = ctrl
+    if updated.frames.len() >= MAX_MODAL_FRAMES {
+        state.call_ctrls.insert(tid, move updated)
+        return false
+    }
+    updated.frames.push(frame)
+    state.call_ctrls.insert(tid, move updated)
+    true
+}
+
+priv fn ctrl_pop_frame(mut state: CombaseCState, tid: u32, token: u64) -> Option<ModalLoopFrame> {
+    let .Some(ctrl) = state.call_ctrls.remove(tid) else { return .None }
+    let updated = ctrl
+    let kept: Vec<ModalLoopFrame> = []
+    let removed: Option<ModalLoopFrame> = .None
+    let idx: Option<u64> = .None
+    let i = updated.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if updated.frames[i].token == token {
+            idx = .Some(i)
+            break
+        }
+    }
+    for j in 0u64..updated.frames.len() {
+        if idx == .Some(j) {
+            removed = .Some(updated.frames[j])
+        } else {
+            kept.push(updated.frames[j])
+        }
+    }
+    updated.frames = move kept
+    state.call_ctrls.insert(tid, move updated)
+    removed
+}
+
+priv fn ctrl_get_frame(state: CombaseCState, tid: u32, token: u64) -> Option<ModalLoopFrame> {
+    let .Some(ctrl) = state.call_ctrls.get_view(tid) else { return .None }
+    let i = ctrl.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctrl.frames[i].token == token { return .Some(ctrl.frames[i]) }
+    }
+    .None
+}
+
+priv fn ctrl_top_frame(state: CombaseCState, tid: u32) -> Option<ModalLoopFrame> {
+    let .Some(ctrl) = state.call_ctrls.get_view(tid) else { return .None }
+    if ctrl.retired || ctrl.frames.is_empty() { return .None }
+    .Some(ctrl.frames[ctrl.frames.len() - 1u64])
+}
+
+priv fn ctrl_update_frame(mut state: CombaseCState, tid: u32, frame: ModalLoopFrame) {
+    let .Some(ctrl) = state.call_ctrls.remove(tid) else { return }
+    let updated = ctrl
+    let i = updated.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if updated.frames[i].token == frame.token {
+            updated.frames[i] = frame
+            break
+        }
+    }
+    state.call_ctrls.insert(tid, move updated)
+}
+
+priv fn frame_is_pending(hr: i32) -> bool {
+    hr == RPC_S_WAITONTIMER || hr == RPC_S_CALLPENDING
+}
+
+priv fn elapsed_ms_since(start_ms: u64) -> u32 needs { CombaseCHost } {
+    let now = CombaseCHost.monotonic_ms()
+    let diff = sat_sub64(now, start_ms)
+    if diff > std.u32.MAX.to_u64() { std.u32.MAX } else { diff.to_u32() }
+}
+
+priv fn frame_remaining_ms(f: ModalLoopFrame) -> u32 needs { CombaseCHost } {
+    if f.timeout_ms == INFINITE { return INFINITE }
+    sat_sub32(f.timeout_ms, elapsed_ms_since(f.timer_start_ms))
+}
+
+priv fn frame_block_wait_ms(f: ModalLoopFrame) -> u32 needs { CombaseCHost } {
+    if !f.is_send_receive { return frame_remaining_ms(f) }
+    if f.hr == RPC_S_WAITONTIMER {
+        let rem = frame_remaining_ms(f)
+        if rem < MAX_SEND_RECEIVE_BLOCK_WAIT_MS { rem } else { MAX_SEND_RECEIVE_BLOCK_WAIT_MS }
+    } else {
+        MAX_SEND_RECEIVE_BLOCK_WAIT_MS
+    }
+}
+
+priv fn active_modal_loop_for_incoming(
+    state: CombaseCState,
+    tid: u32,
+    apt_id: u64,
+    logical_tid: Guid,
+) -> ModalLoopMatch needs { CombaseCHost } {
+    let matches: Vec<(Guid, u64)> = []
+    match state.call_ctrls.get_view(tid) {
+        .Some(c) => {
+            if c.apt_kind != .Sta || c.apt_id != apt_id || c.retired {
+                return .None
+            }
+            for f in c.frames {
+                if f.apt_kind == .Sta && f.apt_id == apt_id {
+                    matches.push((f.logical_tid, f.start_ms))
+                }
+            }
+        }
+        .None => return .None
+    }
+    if matches.is_empty() { return .None }
+    let i = matches.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (lt, st) = matches[i]
+        if lt == logical_tid {
+            return .Nested(elapsed_ms_since(st))
+        }
+    }
+    .OtherLogicalThread
+}
+
+/// `HRESULT WINAPI InternalSetAptCallCtrlOnTlsIfRequired(void)`
+pub fn internal_set_apt_call_ctrl_on_tls_if_required(
+    mut state: CombaseCState,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let apt_id = match require_classic_sta_for_ctrl() {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    let (hr, tls_ptr) = CombaseCHost.tls_alloc_data()
+    if hr != S_OK { return hr }
+    if tls_ptr == 0u64 { return E_UNEXPECTED }
+    if require_classic_sta_for_ctrl() != .Ok(apt_id) { return E_UNEXPECTED }
+
+    let tid = CombaseCHost.current_thread_id()
+    let existing = state.call_ctrls.remove(tid)
+    let is_new = false
+    let ctrl = match existing {
+        .Some(c) => {
+            if c.apt_kind == .Sta && c.apt_id == apt_id && !c.retired {
+                c
+            } else {
+                retire_ctrl(mut state, move c, true)
+                is_new = true
+                new_apt_call_ctrl(.Sta, apt_id)
+            }
+        }
+        .None => {
+            is_new = true
+            new_apt_call_ctrl(.Sta, apt_id)
+        }
+    }
+    let expected_addr = ctrl.mirror_va
+    match CombaseCHost.tls_read_call_ctrl() {
+        .Uninstalled => {
+            if !is_new { state.call_ctrls.insert(tid, move ctrl) }
+            return E_UNEXPECTED
+        }
+        .Inaccessible => {
+            if !is_new { state.call_ctrls.insert(tid, move ctrl) }
+            return E_POINTER
+        }
+        .Value(0u64) => {}
+        .Value(cur) => {
+            if expected_addr == 0u64 || expected_addr != cur {
+                if !is_new { state.call_ctrls.insert(tid, move ctrl) }
+                return CO_E_NOT_SUPPORTED
+            }
+        }
+    }
+    let mirror_addr = match ensure_ctrl_mirror(mut state, mut ctrl) {
+        .Ok(addr) => addr
+        .Err(err) => {
+            if is_new {
+                retire_ctrl(mut state, move ctrl, false)
+            } else {
+                state.call_ctrls.insert(tid, move ctrl)
+            }
+            return err
+        }
+    }
+    if !CombaseCHost.tls_set_call_ctrl(mirror_addr) {
+        if is_new {
+            retire_ctrl(mut state, move ctrl, false)
+        } else {
+            if expected_addr == 0u64 {
+                priv_free(mut state, ctrl.mirror_va)
+                ctrl.mirror_va = 0u64
+            }
+            state.call_ctrls.insert(tid, move ctrl)
+        }
+        return E_POINTER
+    }
+    state.call_ctrls.insert(tid, move ctrl)
+    S_OK
+}
+
+/// Return the current Classic STA's `CAptCallCtrl` mirror VA if installed.
+pub fn wait_current_call_ctrl_mirror(state: CombaseCState) -> Option<u64> needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind != .Sta { return .None }
+    let tid = CombaseCHost.current_thread_id()
+    match state.call_ctrls.get_view(tid) {
+        .Some(c) => {
+            if c.apt_kind == .Sta && c.apt_id == apt.id && !c.retired && c.mirror_va != 0u64 {
+                .Some(c.mirror_va)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Return the registered `IMessageFilter` VA for the current thread's STA if active.
+pub fn wait_registered_message_filter(state: CombaseCState, apt_id: u64) -> u64 needs { CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    match state.msg_filters.get_cloned(tid) {
+        .Some(e) => if e.apt_kind == .Sta && e.apt_id == apt_id { e.filter_va } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+/// Drop the thread's `CAptCallCtrl` mirror when `ole_tls` is cleaned up.
+pub fn wait_cleanup_tls(mut state: CombaseCState, tid: u32) needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if state.call_ctrls.remove(tid) is .Some(ctrl) {
+        retire_ctrl(mut state, move ctrl, false)
+    }
+}
+
+/// Clean up `InternalSTAInvoke`, `CAptCallCtrl`, and `IMessageFilter` on apartment exit.
+pub fn wait_uninitialize(
+    mut state: CombaseCState,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    sta_uninitialize(mut state, apt_kind, apt_id)
+    let tid = CombaseCHost.current_thread_id()
+    if state.call_ctrls.remove(tid) is .Some(ctrl) {
+        if ctrl.apt_kind == apt_kind && ctrl.apt_id == apt_id {
+            retire_ctrl(mut state, move ctrl, true)
+        } else {
+            state.call_ctrls.insert(tid, move ctrl)
+        }
+    }
+    if state.msg_filters.remove(tid) is .Some(entry) {
+        if entry.apt_kind == apt_kind && entry.apt_id == apt_id {
+            if entry.filter_va != 0u64 {
+                let _ = com_call_release(mut state, entry.filter_va)
+            }
+        } else {
+            state.msg_filters.insert(tid, entry)
+        }
+    }
+}
+
+/// Push a `SendReceive` modal loop frame for `win32_combase_core!InternalCMLSendReceive`.
+/// Returns the opaque modal loop token to pass back to `wait_leave_send_receive`.
+pub fn wait_enter_send_receive(
+    mut state: CombaseCState,
+    apt_id: u64,
+    wake_mask: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    acquire_ctrl_for_sta(mut state, tid, apt_id)
+    let valid_mask = QS_ALLINPUT | QS_ALLPOSTMESSAGE
+    let masked = wake_mask & valid_mask
+    let sanitized = if masked == 0u32 { QS_ALLINPUT } else { masked }
+    let logical_tid = CombaseCHost.current_logical_thread_id()
+    let nested = match state.call_ctrls.get_view(tid) {
+        .Some(c) => !c.frames.is_empty()
+        .None => false
+    }
+    let now = CombaseCHost.monotonic_ms()
+    let token = state.next_modal_token
+    state.next_modal_token = sat_add64(token, 1u64)
+    let frame = ModalLoopFrame {
+        token
+        apt_kind: .Sta
+        apt_id
+        logical_tid
+        is_send_receive: true
+        flags: 0u32
+        timeout_ms: MAX_SEND_RECEIVE_BLOCK_WAIT_MS
+        start_ms: now
+        timer_start_ms: now
+        wake_mask: sanitized
+        dispatch_windows: false
+        nested_loop: nested
+        hr: RPC_S_CALLPENDING
+        has_quit: false
+        quit_code: 0i32
+        block_depth: 0u32
+    }
+    if !ctrl_push_frame(mut state, tid, frame) { return .Err(E_UNEXPECTED) }
+    .Ok(token)
+}
+
+/// Pop a `SendReceive` modal loop frame and re-post any deferred `WM_QUIT`.
+pub fn wait_leave_send_receive(mut state: CombaseCState, token: u64) needs { CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    if ctrl_pop_frame(mut state, tid, token) is .Some(f) {
+        if f.has_quit { CombaseCHost.post_quit_message(f.quit_code) }
+    }
+}
+
+/// Record a deferred `WM_QUIT` code on an active `SendReceive` frame.
+pub fn wait_send_receive_record_quit(mut state: CombaseCState, token: u64, code: i32) needs { CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    if ctrl_get_frame(state, tid, token) is .Some(f) {
+        let u = f
+        u.has_quit = true
+        u.quit_code = code
+        ctrl_update_frame(mut state, tid, u)
+    }
+}
+
+/// `HRESULT WINAPI CoRegisterMessageFilter(LPMESSAGEFILTER lpMessageFilter, LPMESSAGEFILTER *lplpMessageFilter)`
+pub fn co_register_message_filter(
+    mut state: CombaseCState,
+    filter_va: u64,
+    previous_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind != .Sta || apt.closing { return CO_E_NOT_SUPPORTED }
+    let has_prev = previous_va != 0u64
+    let prev_gen: u64 = 0u64
+    if has_prev {
+        if !writable_range(previous_va, 8u64) { return E_POINTER }
+        prev_gen = CombaseCHost.span_generation(previous_va, 8u64)
+    }
+    if filter_va != 0u64 {
+        let slots: [u64; 3] = [1u64, 2u64, 5u64]
+        for s in slots {
+            if com_method_hr(filter_va, s) is .Err(hr) { return hr }
+        }
+    }
+    let retained: u64 = 0u64
+    if filter_va != 0u64 {
+        if com_call_add_ref(mut state, filter_va) is .Some(r) && r > 0u32 {
+            retained = filter_va
+        }
+    }
+    let apt_after = CombaseCHost.current_apartment()
+    if apt_after.kind != .Sta || apt_after.id != apt.id || apt_after.closing {
+        if retained != 0u64 { let _ = com_call_release(mut state, retained) }
+        return CO_E_NOT_SUPPORTED
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let old = state.msg_filters.get_cloned(tid)
+    let old_ptr: u64 = match old {
+        .Some(e) => e.filter_va
+        .None => 0u64
+    }
+    if has_prev {
+        if !span_live(previous_va, 8u64, true, prev_gen) {
+            if retained != 0u64 { let _ = com_call_release(mut state, retained) }
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(previous_va, old_ptr)
+    }
+    if retained != 0u64 {
+        state.msg_filters.insert(tid, MsgFilterEntry { apt_kind: .Sta, apt_id: apt.id, filter_va: retained })
+    } else {
+        let _ = state.msg_filters.remove(tid)
+    }
+    if !has_prev && old_ptr != 0u64 {
+        let _ = com_call_release(mut state, old_ptr)
+    }
+    S_OK
+}
+
+priv fn notify_message_filter(
+    mut state: CombaseCState,
+    tid: u32,
+    apt_id: u64,
+    elapsed_ms: u32,
+    nested: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(entry) = state.msg_filters.get_cloned(tid) else { return S_OK }
+    if entry.apt_kind != .Sta || entry.apt_id != apt_id || entry.filter_va == 0u64 {
+        return S_OK
+    }
+    let ptr = entry.filter_va
+    let .Some(refs) = com_call_add_ref(mut state, ptr) else { return E_POINTER }
+    if refs == 0u32 { return E_POINTER }
+    let apt_now = CombaseCHost.current_apartment()
+    let cur_ptr = wait_registered_message_filter(state, apt_id)
+    if apt_now.kind != .Sta || apt_now.id != apt_id || cur_ptr != ptr {
+        let _ = com_call_release(mut state, ptr)
+        return S_OK
+    }
+    let target = match com_method_hr(ptr, 5u64) {
+        .Ok(t) => t
+        .Err(hr) => {
+            let _ = com_call_release(mut state, ptr)
+            return hr
+        }
+    }
+    let pending = if nested { PENDINGTYPE_NESTED } else { PENDINGTYPE_TOPLEVEL }
+    let args: [u64; 4] = [ptr, 0u64, elapsed_ms.to_u64(), pending]
+    let raw = invoke_target(mut state, target, args)
+    let _ = com_call_release(mut state, ptr)
+    let action = ((raw ?? 1u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if action == PENDINGMSG_CANCELCALL { RPC_E_CALL_CANCELED } else { S_OK }
+}
+
+priv fn pump_modal_messages(
+    mut state: CombaseCState,
+    tid: u32,
+    token: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let remove_flags = PM_REMOVE | PM_NOYIELD
+    let paint_flags = remove_flags | ((QS_PAINT | QS_SENDMESSAGE) << 16u32)
+    let msg_va = priv_alloc_zero(mut state, WIN64_MSG_SIZE)
+    if msg_va == 0u64 { return false }
+    let has_last_paint = false
+    let last_paint_hwnd: u64 = 0u64
+    let full_batch = true
+    for _ in 0u64..100u64 {
+        let .Some(f) = ctrl_get_frame(state, tid, token) else {
+            full_batch = false
+            break
+        }
+        let apt = CombaseCHost.current_apartment()
+        if !frame_is_pending(f.hr)
+            || ctrl_is_retired_or_wrong(state, tid, f.apt_id)
+            || apt.kind != .Sta
+            || apt.id != f.apt_id
+        {
+            full_batch = false
+            break
+        }
+        let _ = guest_zero(msg_va, WIN64_MSG_SIZE)
+        let got = if ctrl_peek_ranges(state, tid, msg_va, remove_flags) {
+            true
+        } else if f.dispatch_windows {
+            CombaseCHost.peek_message_w(msg_va, 0u64, 0u32, 0u32, remove_flags)
+        } else {
+            CombaseCHost.peek_message_w(msg_va, 0u64, 0u32, 0u32, paint_flags)
+        }
+        if !got {
+            full_batch = false
+            break
+        }
+        let hwnd = port_guest_mem.GuestMemSys.rd_u64(msg_va)
+        let message = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
+        let wparam = port_guest_mem.GuestMemSys.rd_u64(msg_va + 16u64)
+        if message == WM_QUIT {
+            let u = f
+            u.has_quit = true
+            u.quit_code = (wparam & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            ctrl_update_frame(mut state, tid, u)
+            continue
+        }
+        if message == WM_PAINT {
+            if has_last_paint && last_paint_hwnd == hwnd {
+                full_batch = false
+                break
+            }
+            has_last_paint = true
+            last_paint_hwnd = hwnd
+        }
+        let _ = CombaseCHost.translate_message(msg_va)
+        let _ = CombaseCHost.dispatch_message_w(msg_va)
+    }
+    priv_free(mut state, msg_va)
+    full_batch
+}
+
+priv fn modal_handle_wake_for_msg(
+    mut state: CombaseCState,
+    tid: u32,
+    token: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(f) = ctrl_get_frame(state, tid, token) else { return false }
+    let decision = if ctrl_is_in_msg_filter(state, tid) {
+        S_OK
+    } else {
+        let prev = ctrl_set_in_msg_filter(mut state, tid, true)
+        let d = notify_message_filter(mut state, tid, f.apt_id, elapsed_ms_since(f.start_ms), f.nested_loop)
+        let _ = ctrl_set_in_msg_filter(mut state, tid, prev)
+        d
+    }
+    if decision != S_OK {
+        if ctrl_get_frame(state, tid, token) is .Some(cur) {
+            let u = cur
+            u.hr = decision
+            ctrl_update_frame(mut state, tid, u)
+        }
+        return false
+    }
+    pump_modal_messages(mut state, tid, token)
+}
+
+priv fn finish_wait(
+    result: u32,
+    index_va: u64,
+    index_gen: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if result == WAIT_TIMEOUT { return RPC_S_CALLPENDING }
+    if result == WAIT_FAILED {
+        return win32_hr(CombaseCHost.last_error())
+    }
+    if span_live(index_va, 4u64, true, index_gen) {
+        port_guest_mem.GuestMemSys.wr_u32(index_va, result)
+        S_OK
+    } else {
+        E_POINTER
+    }
+}
+
+/// `HRESULT WINAPI CoWaitForMultipleObjects(DWORD dwFlags, DWORD dwTimeout, ULONG cHandles, const HANDLE *pHandles, LPDWORD lpdwindex)`
+pub fn co_wait_for_multiple_objects(
+    mut state: CombaseCState,
+    flags: u32,
+    timeout: u32,
+    count: u32,
+    handles_va: u64,
+    index_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 || count > 56u32 {
+        return E_INVALIDARG
+    }
+    co_wait_for_multiple_handles(mut state, flags << 3u32, timeout, count, handles_va, index_va)
+}
+
+/// `HRESULT WINAPI CoWaitForMultipleHandles(DWORD dwFlags, DWORD dwTimeout, ULONG cHandles, LPHANDLE pHandles, LPDWORD lpdwindex)`
+pub fn co_wait_for_multiple_handles(
+    mut state: CombaseCState,
+    flags: u32,
+    timeout: u32,
+    count: u32,
+    handles_va: u64,
+    index_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if index_va == 0u64 { return E_INVALIDARG }
+    if !writable_range(index_va, 4u64) { return E_POINTER }
+    let index_gen = CombaseCHost.span_generation(index_va, 4u64)
+    port_guest_mem.GuestMemSys.wr_u32(index_va, 0u32)
+    if handles_va == 0u64 { return E_INVALIDARG }
+    if count == 0u32 { return RPC_E_NO_SYNC }
+    if count > 64u32 { return E_INVALIDARG }
+    let n = count.to_u64()
+    if !readable_range(handles_va, n * 8u64) { return E_POINTER }
+    let handles: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        handles.push(port_guest_mem.GuestMemSys.rd_u64(handles_va + i * 8u64))
+    }
+    let wait_all = (flags & COWAIT_WAITALL) != 0u32
+    let alertable = (flags & COWAIT_ALERTABLE) != 0u32
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind != .Sta || apt.closing {
+        let r = CombaseCHost.wait_for_multiple_objects_ex(handles.view_of(), wait_all, timeout, alertable)
+        return finish_wait(r, index_va, index_gen)
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let apt_id = apt.id
+    acquire_ctrl_for_sta(mut state, tid, apt_id)
+    let start_ms = CombaseCHost.monotonic_ms()
+    let dispatch_windows = (flags & COWAIT_DISPATCH_WINDOW_MESSAGES) != 0u32
+    let wake_mask = if dispatch_windows {
+        QS_ALLINPUT | QS_ALLPOSTMESSAGE
+    } else {
+        QS_SENDMESSAGE | QS_ALLPOSTMESSAGE | QS_PAINT
+    }
+    let logical_tid = CombaseCHost.current_logical_thread_id()
+    let nested = match state.call_ctrls.get_view(tid) {
+        .Some(c) => !c.frames.is_empty()
+        .None => false
+    }
+    let token = state.next_modal_token
+    state.next_modal_token = sat_add64(token, 1u64)
+    let frame = ModalLoopFrame {
+        token
+        apt_kind: .Sta
+        apt_id
+        logical_tid
+        is_send_receive: false
+        flags
+        timeout_ms: timeout
+        start_ms
+        timer_start_ms: start_ms
+        wake_mask
+        dispatch_windows
+        nested_loop: nested
+        hr: RPC_S_WAITONTIMER
+        has_quit: false
+        quit_code: 0i32
+        block_depth: 0u32
+    }
+    if !ctrl_push_frame(mut state, tid, frame) { return E_UNEXPECTED }
+
+    let out_hr: i32 = RPC_S_CALLPENDING
+    let done = false
+    if !wait_all || alertable {
+        let r0 = CombaseCHost.wait_for_multiple_objects_ex(handles.view_of(), wait_all, 0u32, alertable)
+        if r0 != WAIT_TIMEOUT {
+            out_hr = finish_wait(r0, index_va, index_gen)
+            done = true
+        }
+    }
+    let check_input = !wait_all || (flags & COWAIT_INPUTAVAILABLE) != 0u32
+    while !done {
+        let .Some(cur) = ctrl_get_frame(state, tid, token) else {
+            out_hr = E_UNEXPECTED
+            break
+        }
+        if cur.hr == RPC_E_SERVERCALL_RETRYLATER {
+            out_hr = RPC_S_CALLPENDING
+            break
+        }
+        if !frame_is_pending(cur.hr) {
+            out_hr = cur.hr
+            break
+        }
+        let elapsed = elapsed_ms_since(cur.start_ms)
+        let remaining = frame_remaining_ms(cur)
+        let apt_now = CombaseCHost.current_apartment()
+        if ctrl_is_retired_or_wrong(state, tid, apt_id) || apt_now.kind != .Sta || apt_now.id != apt_id {
+            let r = CombaseCHost.wait_for_multiple_objects_ex(handles.view_of(), wait_all, remaining, alertable)
+            out_hr = finish_wait(r, index_va, index_gen)
+            break
+        }
+        if timeout != INFINITE && elapsed > timeout {
+            out_hr = RPC_S_CALLPENDING
+            break
+        }
+        let mode = flags & (COWAIT_WAITALL | COWAIT_ALERTABLE)
+        if check_input { mode = mode | COWAIT_INPUTAVAILABLE }
+        let res = CombaseCHost.msg_wait_for_multiple_objects_ex(handles.view_of(), remaining, wake_mask, mode)
+        if res != count || res == WAIT_FAILED {
+            out_hr = finish_wait(res, index_va, index_gen)
+            break
+        }
+        check_input = modal_handle_wake_for_msg(mut state, tid, token)
+    }
+    if ctrl_pop_frame(mut state, tid, token) is .Some(popped) {
+        if popped.has_quit { CombaseCHost.post_quit_message(popped.quit_code) }
+    }
+    out_hr
+}
+
+/// `HRESULT WINAPI InternalOleModalLoopBlockFn(void)`
+pub fn internal_ole_modal_loop_block_fn(
+    mut state: CombaseCState,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.kind != .Sta { return E_UNEXPECTED }
+    let tid = CombaseCHost.current_thread_id()
+    let .Some(top) = ctrl_top_frame(state, tid) else { return E_UNEXPECTED }
+    if ctrl_is_retired_or_wrong(state, tid, top.apt_id) || apt.id != top.apt_id {
+        return E_UNEXPECTED
+    }
+    if top.block_depth >= MAX_MODAL_BLOCK_DEPTH { return E_UNEXPECTED }
+    let u = top
+    u.block_depth += 1u32
+    ctrl_update_frame(mut state, tid, u)
+
+    let token = top.token
+    let out_hr: i32 = if !frame_is_pending(u.hr) {
+        u.hr
+    } else {
+        let remaining = frame_block_wait_ms(u)
+        let mode = if !u.is_send_receive {
+            u.flags & (COWAIT_WAITALL | COWAIT_ALERTABLE | COWAIT_INPUTAVAILABLE)
+        } else {
+            COWAIT_INPUTAVAILABLE
+        }
+        let empty: [u64; 0] = []
+        let res = CombaseCHost.msg_wait_for_multiple_objects_ex(empty, remaining, u.wake_mask, mode)
+        if res == WAIT_OBJECT_0 {
+            let _ = modal_handle_wake_for_msg(mut state, tid, token)
+            match ctrl_get_frame(state, tid, token) {
+                .Some(f) => f.hr
+                .None => E_UNEXPECTED
+            }
+        } else if res == WAIT_TIMEOUT {
+            match ctrl_get_frame(state, tid, token) {
+                .Some(f) => {
+                    if f.hr == RPC_S_WAITONTIMER && f.timeout_ms != INFINITE {
+                        let nf = f
+                        nf.hr = RPC_E_SERVERCALL_RETRYLATER
+                        ctrl_update_frame(mut state, tid, nf)
+                        RPC_E_SERVERCALL_RETRYLATER
+                    } else {
+                        let _ = modal_handle_wake_for_msg(mut state, tid, token)
+                        match ctrl_get_frame(state, tid, token) {
+                            .Some(f2) => f2.hr
+                            .None => E_UNEXPECTED
+                        }
+                    }
+                }
+                .None => E_UNEXPECTED
+            }
+        } else if res == WAIT_FAILED {
+            if ctrl_get_frame(state, tid, token) is .Some(f) {
+                let nf = f
+                nf.hr = RPC_E_SERVERCALL_RETRYLATER
+                ctrl_update_frame(mut state, tid, nf)
+            }
+            RPC_E_SERVERCALL_RETRYLATER
+        } else {
+            if ctrl_get_frame(state, tid, token) is .Some(f) {
+                let nf = f
+                nf.hr = S_OK
+                ctrl_update_frame(mut state, tid, nf)
+            }
+            S_OK
+        }
+    }
+    if ctrl_get_frame(state, tid, token) is .Some(cur) {
+        let nf = cur
+        nf.block_depth = sat_sub32(nf.block_depth, 1u32)
+        ctrl_update_frame(mut state, tid, nf)
+    }
+    out_hr
+}

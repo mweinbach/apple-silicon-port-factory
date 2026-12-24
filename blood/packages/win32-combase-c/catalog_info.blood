@@ -1,0 +1,1297 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/catalog469.rs
+// (retail Windows 10/11 x64 combase.dll catalog behavior; replaces Wine 12
+// stub entry in db/wine12_exports.tsv).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Registry query helpers and COM/WinRT catalog metadata objects
+/// (`CComProcessInfo`, `CComClassInfo`, `CRuntimeClassInfo`).
+namespace win32_combase_c
+
+priv const THREADING_APARTMENT: u32 = 0u32
+priv const THREADING_FREE: u32 = 1u32
+priv const THREADING_SINGLE: u32 = 2u32
+priv const THREADING_BOTH: u32 = 3u32
+priv const THREADING_NEUTRAL: u32 = 4u32
+
+priv const WINRT_ACTIVATION_INPROCESS: u32 = 0u32
+priv const WINRT_ACTIVATION_OUTOFPROCESS: u32 = 1u32
+priv const WINRT_THREADING_BOTH: u32 = 0u32
+priv const WINRT_THREADING_STA: u32 = 1u32
+priv const WINRT_THREADING_MTA: u32 = 2u32
+priv const WINRT_SCOPE_PER_MACHINE: u32 = 0u32
+priv const WINRT_SCOPE_PER_USER: u32 = 1u32
+
+priv const REGISTRATION_SOURCE_SYSTEM_REGISTRY: u32 = 2u32
+priv const LOCAL_SERVER_TYPE_32: u32 = 0u32
+
+priv const PROCESS_TYPE_NORMAL: u32 = 0u32
+priv const PROCESS_TYPE_SERVICE: u32 = 2u32
+priv const PROCESS_TYPE_LEGACY_SURROGATE: u32 = 3u32
+
+priv const RUNAS_SPECIFIED_USER: u32 = 0u32
+priv const RUNAS_INTERACTIVE_USER: u32 = 1u32
+priv const RUNAS_LAUNCHING_USER: u32 = 2u32
+
+priv const MAX_LIVE_OBJECTS: u64 = 4096u64
+priv const MAX_REG_BYTES: u64 = 32768u64
+priv const MAX_GUID_REG_BYTES: u64 = 128u64
+priv const MAX_REG_KEY_CHARS: u64 = 255u64
+
+// ---------------------------------------------------------------------------
+// Registry & string validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_reg_component(name: str) -> bool {
+    if name.is_empty() || utf16_len_of_str(name) > MAX_REG_KEY_CHARS {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 92u8 || b == 47u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn truncate_at_nul(s: str) -> str {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return s[0u64..i].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn expand_env_string_checked(raw: str, max_wchars: u64) -> Option<str> needs { CombaseCHost } {
+    if !raw.contains("%") {
+        if utf16_len_of_str(raw) < max_wchars {
+            return .Some(raw.clone())
+        }
+        return .None
+    }
+    let .Some(expanded) = CombaseCHost.expand_env_strings(raw) else { return .None }
+    let trimmed = truncate_at_nul(expanded)
+    if utf16_len_of_str(trimmed) < max_wchars {
+        .Some(move trimmed)
+    } else {
+        .None
+    }
+}
+
+priv fn reg_query_string_checked(
+    root: u64,
+    subkey: str,
+    value_name: str,
+    max_bytes: u64,
+) -> Result<Option<str>, i32> needs { CombaseCHost } {
+    if max_bytes < 2u64 { return .Err(REGDB_E_INVALIDVALUE) }
+    match CombaseCHost.reg_query_value(root, subkey, value_name) {
+        .NotFound => .Ok(.None)
+        .StringVal { ty, value } => {
+            if ty != REG_SZ && ty != REG_EXPAND_SZ {
+                return .Err(REGDB_E_INVALIDVALUE)
+            }
+            let raw_cb = (utf16_len_of_str(value) + 1u64) * 2u64
+            if raw_cb > max_bytes {
+                return .Err(REGDB_E_INVALIDVALUE)
+            }
+            let text = truncate_at_nul(value)
+            if ty == REG_EXPAND_SZ {
+                let .Some(exp) = expand_env_string_checked(text, max_bytes / 2u64) else {
+                    return .Err(REGDB_E_INVALIDVALUE)
+                }
+                .Ok(.Some(move exp))
+            } else {
+                .Ok(.Some(move text))
+            }
+        }
+        .DwordVal(_) => .Err(REGDB_E_INVALIDVALUE)
+        .Invalid => .Err(REGDB_E_INVALIDVALUE)
+    }
+}
+
+priv fn reg_query_string_value(root: u64, subkey: str, value_name: str) -> Option<str> needs {
+    CombaseCHost
+} {
+    match reg_query_string_checked(root, subkey, value_name, MAX_REG_BYTES) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn reg_query_dword_checked(
+    root: u64,
+    subkey: str,
+    value_name: str,
+) -> Result<Option<u32>, i32> needs { CombaseCHost } {
+    match CombaseCHost.reg_query_value(root, subkey, value_name) {
+        .NotFound => .Ok(.None)
+        .DwordVal(v) => .Ok(.Some(v))
+        .StringVal { ty: _, value: _ } => .Err(REGDB_E_INVALIDVALUE)
+        .Invalid => .Err(REGDB_E_INVALIDVALUE)
+    }
+}
+
+priv fn reg_query_dword_value(root: u64, subkey: str, value_name: str) -> Option<u32> needs {
+    CombaseCHost
+} {
+    match reg_query_dword_checked(root, subkey, value_name) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn reg_query_subkey_default(root: u64, subkey: str) -> Option<str> needs { CombaseCHost } {
+    if !CombaseCHost.reg_key_exists(root, subkey) { return .None }
+    reg_query_string_value(root, subkey, "")
+}
+
+priv fn reg_query_guid_value(root: u64, subkey: str, value_name: str) -> Option<Guid> needs {
+    CombaseCHost
+} {
+    match reg_query_string_checked(root, subkey, value_name, MAX_GUID_REG_BYTES) {
+        .Ok(.Some(s)) => parse_non_null_braced_guid(s)
+        _ => .None
+    }
+}
+
+priv fn reg_query_subkey_guid(root: u64, subkey: str) -> Option<Guid> needs { CombaseCHost } {
+    if !CombaseCHost.reg_key_exists(root, subkey) { return .None }
+    reg_query_guid_value(root, subkey, "")
+}
+
+priv fn opt_str_non_empty(opt: Option<str>) -> bool {
+    match opt {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+}
+
+priv fn parse_com_threading_model(raw: Option<str>, has_inproc: bool) -> Option<u32> {
+    match raw {
+        .Some(s) => {
+            let t = s.trim()
+            if ascii_eq_ci(t, "Apartment") {
+                .Some(THREADING_APARTMENT)
+            } else if ascii_eq_ci(t, "Free") {
+                .Some(THREADING_FREE)
+            } else if ascii_eq_ci(t, "Both") {
+                .Some(THREADING_BOTH)
+            } else if ascii_eq_ci(t, "Neutral") {
+                .Some(THREADING_NEUTRAL)
+            } else if ascii_eq_ci(t, "Single") {
+                .Some(THREADING_SINGLE)
+            } else {
+                .None
+            }
+        }
+        .None => {
+            if has_inproc { .Some(THREADING_SINGLE) } else { .None }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CComProcessInfo (HKCR\AppID\{appid}, IComProcessInfo {000001ed-...})
+// ---------------------------------------------------------------------------
+
+priv fn free_process_info_entry(
+    mut state: CombaseCState,
+    base: u64,
+    e: ProcessInfoEntry,
+) needs { port_guest_mem.GuestMemSys } {
+    priv_free(mut state, e.process_id_va)
+    priv_free(mut state, e.process_name_va)
+    priv_free(mut state, e.surrogate_path_va)
+    priv_free(mut state, e.service_name_va)
+    priv_free(mut state, e.service_params_va)
+    priv_free(mut state, e.run_as_user_va)
+    priv_free(mut state, e.remote_server_name_va)
+    priv_free(mut state, base)
+}
+
+priv fn create_process_info(
+    mut state: CombaseCState,
+    appid: Guid,
+    riid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if riid != IID_IUNKNOWN && riid != IID_ICOM_PROCESS_INFO {
+        return E_NOINTERFACE
+    }
+    if appid == GUID_ZERO {
+        return REGDB_E_CLASSNOTREG
+    }
+    let key_path = "AppID\\${guid_to_braced(appid, true)}"
+    if !CombaseCHost.reg_key_exists(HKEY_CLASSES_ROOT, key_path) {
+        return REGDB_E_CLASSNOTREG
+    }
+    let process_name = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "")
+    let surrogate_path = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "DllSurrogate")
+    let service_name = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "LocalService")
+    let service_params = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "ServiceParameters")
+    let activate_at_storage: i32 = match reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "ActivateAtStorage") {
+        .Some(s) => {
+            if ascii_eq_ci(s, "Y") || s == "1" { 1i32 } else { 0i32 }
+        }
+        .None => 0i32
+    }
+    let run_as_user = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "RunAs")
+    let run_as_type = match run_as_user {
+        .Some(s) => {
+            if ascii_eq_ci(s, "Interactive User") {
+                RUNAS_INTERACTIVE_USER
+            } else if !s.is_empty() {
+                RUNAS_SPECIFIED_USER
+            } else {
+                RUNAS_LAUNCHING_USER
+            }
+        }
+        .None => RUNAS_LAUNCHING_USER
+    }
+    let process_type = if opt_str_non_empty(service_name) {
+        PROCESS_TYPE_SERVICE
+    } else if surrogate_path.is_some() {
+        PROCESS_TYPE_LEGACY_SURROGATE
+    } else {
+        PROCESS_TYPE_NORMAL
+    }
+    let (has_auth_level, auth_level) = match reg_query_dword_value(HKEY_CLASSES_ROOT, key_path, "AuthenticationLevel") {
+        .Some(lvl) => (true, lvl)
+        .None => (false, 0u32)
+    }
+    let remote_server_name = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "RemoteServerName")
+
+    if state.live_process_infos.len() >= MAX_LIVE_OBJECTS {
+        return E_OUTOFMEMORY
+    }
+    if !ensure_vtables(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let base = priv_alloc(mut state, 8u64)
+    if base == 0u64 {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(base, state.vtables.proc_info)
+
+    let entry = ProcessInfoEntry {
+        refs: 1u32
+        process_id_va: 0u64
+        process_name_va: 0u64
+        process_type
+        surrogate_path_va: 0u64
+        service_name_va: 0u64
+        service_params_va: 0u64
+        activate_at_storage
+        run_as_type
+        run_as_user_va: 0u64
+        has_auth_level
+        auth_level
+        remote_server_name_va: 0u64
+    }
+    let .Ok(pid_va) = alloc_guid_view(mut state, appid) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.process_id_va = pid_va
+    let .Ok(pn_va) = alloc_opt_wide_z_str(mut state, process_name) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.process_name_va = pn_va
+    let .Ok(sp_va) = alloc_opt_wide_z_str(mut state, surrogate_path) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.surrogate_path_va = sp_va
+    let .Ok(sn_va) = alloc_opt_wide_z_str(mut state, service_name) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.service_name_va = sn_va
+    let .Ok(sprm_va) = alloc_opt_wide_z_str(mut state, service_params) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.service_params_va = sprm_va
+    let .Ok(rau_va) = alloc_opt_wide_z_str(mut state, run_as_user) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.run_as_user_va = rau_va
+    let .Ok(rsn_va) = alloc_opt_wide_z_str(mut state, remote_server_name) else {
+        free_process_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.remote_server_name_va = rsn_va
+
+    state.live_process_infos.insert(base, entry)
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+priv fn write_borrowed_ptr_or_fail(out_va: u64, ptr: u64, missing_hr: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if !writable_range(out_va, 8u64) { return E_POINTER }
+    if ptr != 0u64 {
+        let _ = guest_wr_u64(out_va, ptr)
+        S_OK
+    } else {
+        missing_hr
+    }
+}
+
+priv fn dispatch_proc_info_vtable(
+    mut state: CombaseCState,
+    rel: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let base = a.rcx
+    let .Some(entry) = state.live_process_infos.lookup(base) else {
+        if rel == 1u64 || rel == 2u64 { return res_u32(0u32) }
+        return res_i32(E_INVALIDARG)
+    }
+    match rel {
+        0u64 => {
+            if clear_guest_ptr(a.r8).is_err() { return res_i32(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICOM_PROCESS_INFO {
+                let updated = entry
+                updated.refs = add_ref_u32(updated.refs)
+                state.live_process_infos.insert(base, updated)
+                let _ = guest_wr_u64(a.r8, base)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let updated = entry
+            let next = add_ref_u32(updated.refs)
+            updated.refs = next
+            state.live_process_infos.insert(base, updated)
+            res_u32(next)
+        }
+        2u64 => {
+            match release_u32(entry.refs) {
+                .Some(rem) => {
+                    let updated = entry
+                    updated.refs = rem
+                    state.live_process_infos.insert(base, updated)
+                    res_u32(rem)
+                }
+                .None => {
+                    let _ = state.live_process_infos.remove(base)
+                    free_process_info_entry(mut state, base, entry)
+                    res_u32(0u32)
+                }
+            }
+        }
+        3u64 => {
+            if write_guest_u64(a.rdx, entry.process_id_va).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        4u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.process_name_va, E_FAIL))
+        5u64 => {
+            if write_guest_u32(a.rdx, entry.process_type).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        6u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.surrogate_path_va, E_FAIL))
+        7u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.service_name_va, E_FAIL))
+        8u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.service_params_va, E_FAIL))
+        9u64 => {
+            if write_guest_i32(a.rdx, entry.activate_at_storage).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        10u64 => {
+            if write_guest_u32(a.rdx, entry.run_as_type).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        11u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.run_as_user_va, E_FAIL))
+        12u64 => {
+            if clear_guest_ptr(a.rdx).is_err() || write_guest_u32(a.r8, 0u32).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(REGDB_E_KEYMISSING)
+            }
+        }
+        13u64 => {
+            if clear_guest_ptr(a.rdx).is_err() || write_guest_u32(a.r8, 0u32).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(REGDB_E_KEYMISSING)
+            }
+        }
+        14u64 => {
+            if !writable_range(a.rdx, 4u64) { return res_i32(E_POINTER) }
+            if entry.has_auth_level {
+                let _ = guest_wr_u32(a.rdx, entry.auth_level)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_FAIL)
+            }
+        }
+        15u64 => {
+            if !writable_range(a.rdx, 4u64) { res_i32(E_POINTER) } else { res_i32(E_FAIL) }
+        }
+        16u64 => {
+            if write_guest_u32(a.rdx, 0u32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        17u64 => {
+            if write_guest_u32(a.rdx, 0u32).is_err() || clear_guest_ptr(a.r8).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOTIMPL)
+            }
+        }
+        18u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.remote_server_name_va, E_FAIL))
+        19u64 => {
+            if write_guest_i32(a.rdx, 0i32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        _ => .Unimplemented
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CComClassInfo (HKCR\CLSID\{clsid})
+// ---------------------------------------------------------------------------
+
+priv fn class_info_slot_for_iid(iid: Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN || iid == IID_ICOM_CLASS_INFO {
+        .Some(0u64)
+    } else if iid == IID_ICLASS_CLASSIC_INFO {
+        .Some(1u64)
+    } else if iid == IID_ICLASS_CLASSIC_INFO2 {
+        .Some(2u64)
+    } else if iid == IID_IREGISTRATION {
+        .Some(3u64)
+    } else {
+        .None
+    }
+}
+
+priv fn free_class_info_entry(
+    mut state: CombaseCState,
+    base: u64,
+    e: ClassInfoEntry,
+) needs { port_guest_mem.GuestMemSys } {
+    priv_free(mut state, e.configured_clsid_va)
+    priv_free(mut state, e.implemented_clsid_va)
+    priv_free(mut state, e.prog_id_va)
+    priv_free(mut state, e.class_name_va)
+    priv_free(mut state, e.inproc_server32_va)
+    priv_free(mut state, e.inproc_handler32_va)
+    priv_free(mut state, e.local_server32_va)
+    priv_free(mut state, e.remote_server_name_va)
+    priv_free(mut state, base)
+}
+
+priv fn lookup_class_info(
+    mut state: CombaseCState,
+    clsid: Guid,
+    riid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(slot) = class_info_slot_for_iid(riid) else {
+        return E_NOINTERFACE
+    }
+    if clsid == GUID_ZERO {
+        return REGDB_E_CLASSNOTREG
+    }
+    let key_path = "CLSID\\${guid_to_braced(clsid, true)}"
+    if !CombaseCHost.reg_key_exists(HKEY_CLASSES_ROOT, key_path) {
+        return REGDB_E_CLASSNOTREG
+    }
+    let class_name = reg_query_string_value(HKEY_CLASSES_ROOT, key_path, "")
+    let prog_id = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${key_path}\\ProgID")
+    let treat_as = reg_query_subkey_guid(HKEY_CLASSES_ROOT, "${key_path}\\TreatAs")
+    let app_id_opt = reg_query_guid_value(HKEY_CLASSES_ROOT, key_path, "AppID")
+
+    let avail_ctx: u32 = 0u32
+    let inproc_key = "${key_path}\\InprocServer32"
+    let inproc_server32: Option<str> = .None
+    let threading_opt: Option<u32> = .None
+    if CombaseCHost.reg_key_exists(HKEY_CLASSES_ROOT, inproc_key) {
+        let p_opt = reg_query_string_value(HKEY_CLASSES_ROOT, inproc_key, "")
+        let has_path = opt_str_non_empty(p_opt)
+        if has_path {
+            avail_ctx = avail_ctx | CLSCTX_INPROC_SERVER
+        }
+        inproc_server32 = move p_opt
+        threading_opt = match reg_query_string_checked(HKEY_CLASSES_ROOT, inproc_key, "ThreadingModel", MAX_REG_BYTES) {
+            .Ok(raw) => parse_com_threading_model(raw, has_path)
+            .Err(_) => .None
+        }
+    }
+
+    let inproc_handler32 = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${key_path}\\InprocHandler32")
+    if opt_str_non_empty(inproc_handler32) {
+        avail_ctx = avail_ctx | CLSCTX_INPROC_HANDLER
+    }
+    let local_server32 = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${key_path}\\LocalServer32")
+    if opt_str_non_empty(local_server32) {
+        avail_ctx = avail_ctx | CLSCTX_LOCAL_SERVER
+    }
+    let remote_server_name: Option<str> = match app_id_opt {
+        .Some(aid) => {
+            let app_path = "AppID\\${guid_to_braced(aid, true)}"
+            if CombaseCHost.reg_key_exists(HKEY_CLASSES_ROOT, app_path) {
+                reg_query_string_value(HKEY_CLASSES_ROOT, app_path, "RemoteServerName")
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    if opt_str_non_empty(remote_server_name) {
+        avail_ctx = avail_ctx | CLSCTX_REMOTE_SERVER
+    }
+
+    if state.live_class_infos.len() >= MAX_LIVE_OBJECTS {
+        return E_OUTOFMEMORY
+    }
+    if !ensure_vtables(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let base = priv_alloc(mut state, 32u64)
+    if base == 0u64 {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(base, state.vtables.ci_primary)
+    let _ = guest_wr_u64(base + 8u64, state.vtables.ci_classic)
+    let _ = guest_wr_u64(base + 16u64, state.vtables.ci_classic2)
+    let _ = guest_wr_u64(base + 24u64, state.vtables.ci_reg)
+
+    let (has_threading_model, threading_model) = match threading_opt {
+        .Some(tm) => (true, tm)
+        .None => (false, 0u32)
+    }
+    let (has_app_id, app_id) = match app_id_opt {
+        .Some(aid) => (true, aid)
+        .None => (false, GUID_ZERO)
+    }
+    let entry = ClassInfoEntry {
+        refs: 1u32
+        configured_clsid_va: 0u64
+        implemented_clsid_va: 0u64
+        prog_id_va: 0u64
+        class_name_va: 0u64
+        inproc_server32_va: 0u64
+        inproc_handler32_va: 0u64
+        local_server32_va: 0u64
+        remote_server_name_va: 0u64
+        avail_ctx
+        has_threading_model
+        threading_model
+        has_app_id
+        app_id
+    }
+    let .Ok(cfg_va) = alloc_guid_view(mut state, clsid) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.configured_clsid_va = cfg_va
+    let .Ok(imp_va) = alloc_guid_view(mut state, treat_as ?? clsid) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.implemented_clsid_va = imp_va
+    let .Ok(pid_va) = alloc_opt_wide_z_str(mut state, prog_id) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.prog_id_va = pid_va
+    let .Ok(cn_va) = alloc_opt_wide_z_str(mut state, class_name) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.class_name_va = cn_va
+    let .Ok(is_va) = alloc_opt_wide_z_str(mut state, inproc_server32) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.inproc_server32_va = is_va
+    let .Ok(ih_va) = alloc_opt_wide_z_str(mut state, inproc_handler32) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.inproc_handler32_va = ih_va
+    let .Ok(ls_va) = alloc_opt_wide_z_str(mut state, local_server32) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.local_server32_va = ls_va
+    let .Ok(rs_va) = alloc_opt_wide_z_str(mut state, remote_server_name) else {
+        free_class_info_entry(mut state, base, entry)
+        return E_OUTOFMEMORY
+    }
+    entry.remote_server_name_va = rs_va
+
+    state.live_class_infos.insert(base, entry)
+    let _ = guest_wr_u64(ppv_va, base + slot * 8u64)
+    S_OK
+}
+
+priv fn ci_iunknown(
+    mut state: CombaseCState,
+    slot: u64,
+    method: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = checked_sub64(a.rcx, slot * 8u64) else {
+        if method == 0u64 { return res_i32(E_INVALIDARG) }
+        return res_u32(0u32)
+    }
+    let .Some(entry) = state.live_class_infos.lookup(base) else {
+        if method == 0u64 { return res_i32(E_INVALIDARG) }
+        return res_u32(0u32)
+    }
+    if method == 0u64 {
+        if clear_guest_ptr(a.r8).is_err() { return res_i32(E_POINTER) }
+        let .Ok(iid) = read_guest_guid(a.rdx) else { return res_i32(E_POINTER) }
+        let .Some(target_slot) = class_info_slot_for_iid(iid) else { return res_i32(E_NOINTERFACE) }
+        let updated = entry
+        updated.refs = add_ref_u32(updated.refs)
+        state.live_class_infos.insert(base, updated)
+        let _ = guest_wr_u64(a.r8, base + target_slot * 8u64)
+        res_i32(S_OK)
+    } else if method == 1u64 {
+        let updated = entry
+        let next = add_ref_u32(updated.refs)
+        updated.refs = next
+        state.live_class_infos.insert(base, updated)
+        res_u32(next)
+    } else {
+        match release_u32(entry.refs) {
+            .Some(rem) => {
+                let updated = entry
+                updated.refs = rem
+                state.live_class_infos.insert(base, updated)
+                res_u32(rem)
+            }
+            .None => {
+                let _ = state.live_class_infos.remove(base)
+                free_class_info_entry(mut state, base, entry)
+                res_u32(0u32)
+            }
+        }
+    }
+}
+
+priv fn dispatch_class_info_vtable(
+    mut state: CombaseCState,
+    rel: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let (slot, sub) = if rel < 17u64 {
+        (0u64, rel)
+    } else if rel < 27u64 {
+        (1u64, rel - 17u64)
+    } else if rel < 31u64 {
+        (2u64, rel - 27u64)
+    } else {
+        (3u64, rel - 31u64)
+    }
+    if sub < 3u64 {
+        return ci_iunknown(mut state, slot, sub, a)
+    }
+    let .Some(base) = checked_sub64(a.rcx, slot * 8u64) else {
+        return res_i32(E_INVALIDARG)
+    }
+    let .Some(entry) = state.live_class_infos.lookup(base) else {
+        return res_i32(E_INVALIDARG)
+    }
+    match rel {
+        3u64 => {
+            if write_guest_u64(a.rdx, entry.configured_clsid_va).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        4u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.prog_id_va, E_FAIL))
+        5u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.class_name_va, E_FAIL))
+        6u64 | 11u64 => {
+            if clear_guest_ptr(a.r8).is_err() || read_guest_guid(a.rdx).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOTIMPL)
+            }
+        }
+        7u64 => {
+            if write_guest_u32(a.r8, entry.avail_ctx & a.u32(1u64)).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(S_OK)
+            }
+        }
+        8u64 => {
+            if write_guest_u32(a.r8, 0u32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        9u64 | 10u64 => {
+            if clear_guest_ptr(a.r8).is_err() { res_i32(E_POINTER) } else { res_i32(E_NOTIMPL) }
+        }
+        12u64 | 13u64 => {
+            if write_guest_i32(a.rdx, 0i32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        14u64 => {
+            if !writable_range(a.rdx, 4u64) || !writable_range(a.r8, 4u64) {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOTIMPL)
+            }
+        }
+        15u64 | 16u64 => res_i32(E_NOTIMPL)
+        // IClassClassicInfo (slot 1)
+        20u64 => {
+            if !writable_range(a.rdx, 4u64) { return res_i32(E_POINTER) }
+            if entry.has_threading_model {
+                let _ = guest_wr_u32(a.rdx, entry.threading_model)
+                res_i32(S_OK)
+            } else {
+                res_i32(REGDB_E_INVALIDVALUE)
+            }
+        }
+        21u64 => {
+            if !writable_range(a.r8, 8u64) { return res_i32(E_POINTER) }
+            let clsctx = a.u32(1u64)
+            if clsctx == 0u32 || (clsctx & (clsctx - 1u32)) != 0u32 {
+                return res_i32(E_FAIL)
+            }
+            if (entry.avail_ctx & clsctx) == 0u32 {
+                return res_i32(E_FAIL)
+            }
+            let ptr = match clsctx {
+                CLSCTX_INPROC_SERVER => entry.inproc_server32_va
+                CLSCTX_INPROC_HANDLER => entry.inproc_handler32_va
+                CLSCTX_LOCAL_SERVER => entry.local_server32_va
+                _ => 0u64
+            }
+            if ptr != 0u64 {
+                let _ = guest_wr_u64(a.r8, ptr)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_FAIL)
+            }
+        }
+        22u64 => {
+            if write_guest_u64(a.rdx, entry.implemented_clsid_va).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        23u64 => {
+            if clear_guest_ptr(a.r8).is_err() { return res_i32(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if entry.has_app_id {
+                res_i32(create_process_info(mut state, entry.app_id, iid, a.r8))
+            } else {
+                res_i32(E_FAIL)
+            }
+        }
+        24u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.remote_server_name_va, E_FAIL))
+        25u64 => {
+            if !writable_range(a.rdx, 4u64) { return res_i32(E_POINTER) }
+            if entry.local_server32_va != 0u64 {
+                let _ = guest_wr_u32(a.rdx, LOCAL_SERVER_TYPE_32)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_FAIL)
+            }
+        }
+        26u64 => {
+            if !writable_range(a.rdx, 8u64) { res_i32(E_POINTER) } else { res_i32(E_FAIL) }
+        }
+        // IClassClassicInfo2 (slot 2)
+        30u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, entry.local_server32_va, E_FAIL))
+        // IRegistration (slot 3)
+        34u64 => {
+            if write_guest_u32(a.rdx, REGISTRATION_SOURCE_SYSTEM_REGISTRY).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(S_OK)
+            }
+        }
+        35u64 => {
+            if write_guest_u64(a.rdx, 0u64).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        36u64 => {
+            if write_guest_i32(a.rdx, 1i32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        _ => .Unimplemented
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRuntimeClassInfo (WinRT Activation Store + built-in WinRT server catalog)
+// ---------------------------------------------------------------------------
+
+priv struct WinRtClassRecord {
+    dll_path: Option<str>
+    server_name: Option<str>
+    clsid: Option<Guid>
+    activation_type: u32
+    threading_type: u32
+    trust_level: u32
+    registration_scope: u32
+}
+
+priv fn rt_info_slot_for_iid(iid: Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN || iid == IID_ICOM_CLASS_INFO {
+        .Some(0u64)
+    } else if iid == IID_ICLASS_CLASSIC_INFO {
+        .Some(1u64)
+    } else if iid == IID_IWINRT_RUNTIME_CLASS_INFO {
+        .Some(2u64)
+    } else if iid == IID_IREGISTRATION {
+        .Some(3u64)
+    } else {
+        .None
+    }
+}
+
+priv fn lookup_winrt_registry_record(
+    root: u64,
+    class_id: str,
+    scope: u32,
+) -> Result<Option<WinRtClassRecord>, i32> needs { CombaseCHost } {
+    if !is_valid_reg_component(class_id) {
+        return .Ok(.None)
+    }
+    let subkey = "SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\${class_id}"
+    if !CombaseCHost.reg_key_exists(root, subkey) {
+        return .Ok(.None)
+    }
+    let act_opt = match reg_query_dword_checked(root, subkey, "ActivationType") {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let activation_type = act_opt ?? WINRT_ACTIVATION_INPROCESS
+    if activation_type > WINRT_ACTIVATION_OUTOFPROCESS {
+        return .Err(REGDB_E_INVALIDVALUE)
+    }
+    let thr_opt = match reg_query_dword_checked(root, subkey, "Threading") {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let threading_type = thr_opt ?? WINRT_THREADING_BOTH
+    if threading_type > WINRT_THREADING_MTA {
+        return .Err(REGDB_E_INVALIDVALUE)
+    }
+    let trust_opt = match reg_query_dword_checked(root, subkey, "TrustLevel") {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let trust_level = trust_opt ?? 0u32
+    if trust_level > 2u32 {
+        return .Err(REGDB_E_INVALIDVALUE)
+    }
+    let dll_path: Option<str> = if activation_type == WINRT_ACTIVATION_INPROCESS {
+        match reg_query_string_checked(root, subkey, "DllPath", MAX_REG_BYTES) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        .None
+    }
+    let server_name: Option<str> = if activation_type == WINRT_ACTIVATION_OUTOFPROCESS {
+        match reg_query_string_checked(root, subkey, "Server", MAX_REG_BYTES) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        .None
+    }
+    let clsid_str = match reg_query_string_checked(root, subkey, "CLSID", MAX_GUID_REG_BYTES) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let clsid: Option<Guid> = match clsid_str {
+        .Some(s) => {
+            if s.is_empty() {
+                .None
+            } else {
+                let .Some(g) = parse_non_null_braced_guid(s) else {
+                    return .Err(REGDB_E_INVALIDVALUE)
+                }
+                .Some(g)
+            }
+        }
+        .None => .None
+    }
+    .Ok(.Some(WinRtClassRecord {
+        dll_path: move dll_path
+        server_name: move server_name
+        clsid
+        activation_type
+        threading_type
+        trust_level
+        registration_scope: scope
+    }))
+}
+
+priv fn builtin_winrt_dll(class_id: str) -> Option<str> {
+    if class_id == "Windows.Foundation.PropertyValue" || class_id == "Windows.Foundation.Uri" {
+        .Some("combase.dll")
+    } else if class_id == "Windows.Foundation.Metadata.ApiInformation" {
+        .Some("wintypes.dll")
+    } else if class_id == "Windows.System.DispatcherQueueController"
+        || class_id == "Windows.System.DispatcherQueue"
+    {
+        .Some("coremessaging.dll")
+    } else if class_id == "Windows.Security.Cryptography.CryptographicBuffer"
+        || class_id == "Windows.Security.Cryptography.Core.HashAlgorithmProvider"
+        || class_id == "Windows.Security.Cryptography.Core.HashAlgorithmNames"
+        || class_id == "Windows.Security.Credentials.KeyCredentialManager"
+    {
+        .Some("cryptowinrt.dll")
+    } else if class_id == "Windows.Management.Deployment.PackageManager" {
+        .Some("appxdeploymentclient.dll")
+    } else if class_id == "Windows.Security.Authorization.AppCapabilityAccess.AppCapability" {
+        .Some("capabilityaccessmanagerclient.dll")
+    } else if class_id == "Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager" {
+        .Some("dataexchange.dll")
+    } else if class_id == "Windows.Devices.Geolocation.Geolocator" {
+        .Some("geolocation.dll")
+    } else if class_id == "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost" {
+        .Some("hvsimanagementapi.dll")
+    } else if class_id == "Windows.UI.Notifications.ToastNotificationManager"
+        || class_id == "Windows.UI.Notifications.ToastNotification"
+    {
+        .Some("wpnapps.dll")
+    } else {
+        .None
+    }
+}
+
+priv fn lookup_builtin_winrt_record(class_id: str) -> Option<WinRtClassRecord> {
+    let .Some(dll) = builtin_winrt_dll(class_id) else { return .None }
+    .Some(WinRtClassRecord {
+        dll_path: .Some("${SYSTEM_DIR}\\${dll}")
+        server_name: .None
+        clsid: .None
+        activation_type: WINRT_ACTIVATION_INPROCESS
+        threading_type: WINRT_THREADING_BOTH
+        trust_level: 0u32
+        registration_scope: WINRT_SCOPE_PER_MACHINE
+    })
+}
+
+priv fn free_runtime_info_entry(
+    mut state: CombaseCState,
+    base: u64,
+    class_name_va: u64,
+    dll_path_va: u64,
+    server_name_va: u64,
+    clsid_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    priv_free(mut state, class_name_va)
+    priv_free(mut state, dll_path_va)
+    priv_free(mut state, server_name_va)
+    priv_free(mut state, clsid_va)
+    priv_free(mut state, base)
+}
+
+priv fn lookup_runtime_class_info(
+    mut state: CombaseCState,
+    class_id: str,
+    riid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(slot) = rt_info_slot_for_iid(riid) else {
+        return E_NOINTERFACE
+    }
+    let record = match lookup_winrt_registry_record(HKEY_LOCAL_MACHINE, class_id, WINRT_SCOPE_PER_MACHINE) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => {
+            match lookup_winrt_registry_record(HKEY_CURRENT_USER, class_id, WINRT_SCOPE_PER_USER) {
+                .Ok(.Some(rec)) => move rec
+                .Ok(.None) => {
+                    match lookup_builtin_winrt_record(class_id) {
+                        .Some(rec) => move rec
+                        .None => return REGDB_E_CLASSNOTREG
+                    }
+                }
+                .Err(hr) => return hr
+            }
+        }
+        .Err(hr) => return hr
+    }
+
+    if state.live_runtime_infos.len() >= MAX_LIVE_OBJECTS {
+        return E_OUTOFMEMORY
+    }
+    if !ensure_vtables(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let base = priv_alloc(mut state, 32u64)
+    if base == 0u64 {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(base, state.vtables.rt_class)
+    let _ = guest_wr_u64(base + 8u64, state.vtables.rt_classic)
+    let _ = guest_wr_u64(base + 16u64, state.vtables.rt_winrt)
+    let _ = guest_wr_u64(base + 24u64, state.vtables.rt_reg)
+
+    let class_name_va = alloc_wide_z_str(mut state, class_id)
+    if class_name_va == 0u64 {
+        free_runtime_info_entry(mut state, base, 0u64, 0u64, 0u64, 0u64)
+        return E_OUTOFMEMORY
+    }
+    let .Ok(dll_path_va) = alloc_opt_wide_z_str(mut state, record.dll_path) else {
+        free_runtime_info_entry(mut state, base, class_name_va, 0u64, 0u64, 0u64)
+        return E_OUTOFMEMORY
+    }
+    let .Ok(server_name_va) = alloc_opt_wide_z_str(mut state, record.server_name) else {
+        free_runtime_info_entry(mut state, base, class_name_va, dll_path_va, 0u64, 0u64)
+        return E_OUTOFMEMORY
+    }
+    let clsid_va: u64 = match record.clsid {
+        .Some(g) => {
+            match alloc_guid_view(mut state, g) {
+                .Ok(v) => v
+                .Err(hr) => {
+                    free_runtime_info_entry(mut state, base, class_name_va, dll_path_va, server_name_va, 0u64)
+                    return hr
+                }
+            }
+        }
+        .None => 0u64
+    }
+
+    let entry = RuntimeClassInfoEntry {
+        refs: 1u32
+        class_id: class_id.clone()
+        class_name_va
+        dll_path_va
+        server_name_va
+        clsid_va
+        activation_type: record.activation_type
+        threading_type: record.threading_type
+        trust_level: record.trust_level
+        registration_scope: record.registration_scope
+    }
+    state.live_runtime_infos.insert(base, move entry)
+    let _ = guest_wr_u64(ppv_va, base + slot * 8u64)
+    S_OK
+}
+
+priv fn rt_iunknown(
+    mut state: CombaseCState,
+    slot: u64,
+    method: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = checked_sub64(a.rcx, slot * 8u64) else {
+        if method == 0u64 { return res_i32(E_INVALIDARG) }
+        return res_u32(0u32)
+    }
+    let .Some(entry) = state.live_runtime_infos.remove(base) else {
+        if method == 0u64 { return res_i32(E_INVALIDARG) }
+        return res_u32(0u32)
+    }
+    if method == 0u64 {
+        if clear_guest_ptr(a.r8).is_err() {
+            state.live_runtime_infos.insert(base, move entry)
+            return res_i32(E_POINTER)
+        }
+        let .Ok(iid) = read_guest_guid(a.rdx) else {
+            state.live_runtime_infos.insert(base, move entry)
+            return res_i32(E_POINTER)
+        }
+        let .Some(target_slot) = rt_info_slot_for_iid(iid) else {
+            state.live_runtime_infos.insert(base, move entry)
+            return res_i32(E_NOINTERFACE)
+        }
+        entry.refs = add_ref_u32(entry.refs)
+        state.live_runtime_infos.insert(base, move entry)
+        let _ = guest_wr_u64(a.r8, base + target_slot * 8u64)
+        res_i32(S_OK)
+    } else if method == 1u64 {
+        let next = add_ref_u32(entry.refs)
+        entry.refs = next
+        state.live_runtime_infos.insert(base, move entry)
+        res_u32(next)
+    } else {
+        match release_u32(entry.refs) {
+            .Some(rem) => {
+                entry.refs = rem
+                state.live_runtime_infos.insert(base, move entry)
+                res_u32(rem)
+            }
+            .None => {
+                free_runtime_info_entry(
+                    mut state,
+                    base,
+                    entry.class_name_va,
+                    entry.dll_path_va,
+                    entry.server_name_va,
+                    entry.clsid_va,
+                )
+                res_u32(0u32)
+            }
+        }
+    }
+}
+
+priv fn dispatch_runtime_info_vtable(
+    mut state: CombaseCState,
+    rel: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let (slot, sub) = if rel < 17u64 {
+        (0u64, rel)
+    } else if rel < 27u64 {
+        (1u64, rel - 17u64)
+    } else if rel < 44u64 {
+        (2u64, rel - 27u64)
+    } else {
+        (3u64, rel - 44u64)
+    }
+    if sub < 3u64 {
+        return rt_iunknown(mut state, slot, sub, a)
+    }
+    let .Some(base) = checked_sub64(a.rcx, slot * 8u64) else {
+        return res_i32(E_INVALIDARG)
+    }
+    let .Some(v) = state.live_runtime_infos.get_view(base) else {
+        return res_i32(E_INVALIDARG)
+    }
+    let class_name_va = v.class_name_va
+    let dll_path_va = v.dll_path_va
+    let server_name_va = v.server_name_va
+    let clsid_va = v.clsid_va
+    let activation_type = v.activation_type
+    let threading_type = v.threading_type
+    let trust_level = v.trust_level
+    let registration_scope = v.registration_scope
+    let class_id = if rel == 30u64 { v.class_id.clone() } else { "" }
+
+    match rel {
+        // IComClassInfo (slot 0)
+        3u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, clsid_va, E_NOTIMPL))
+        4u64 => {
+            if !writable_range(a.rdx, 8u64) { res_i32(E_POINTER) } else { res_i32(E_NOTIMPL) }
+        }
+        5u64 => {
+            if write_guest_u64(a.rdx, class_name_va).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        6u64 | 11u64 => {
+            if clear_guest_ptr(a.r8).is_err() || read_guest_guid(a.rdx).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOTIMPL)
+            }
+        }
+        7u64 => {
+            let avail = if activation_type == WINRT_ACTIVATION_OUTOFPROCESS {
+                CLSCTX_LOCAL_SERVER
+            } else {
+                CLSCTX_INPROC_SERVER
+            }
+            if write_guest_u32(a.r8, avail & a.u32(1u64)).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        8u64 => {
+            if write_guest_u32(a.r8, 0u32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        9u64 | 10u64 => {
+            if clear_guest_ptr(a.r8).is_err() { res_i32(E_POINTER) } else { res_i32(E_NOTIMPL) }
+        }
+        12u64 | 13u64 => {
+            if write_guest_i32(a.rdx, 0i32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        14u64 => {
+            if !writable_range(a.rdx, 4u64) || !writable_range(a.r8, 4u64) {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOTIMPL)
+            }
+        }
+        15u64 | 16u64 => res_i32(E_NOTIMPL)
+        // IClassClassicInfo (slot 1)
+        20u64 => {
+            if !writable_range(a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let com_model = match threading_type {
+                WINRT_THREADING_BOTH => THREADING_BOTH
+                WINRT_THREADING_STA => THREADING_APARTMENT
+                WINRT_THREADING_MTA => THREADING_FREE
+                _ => return res_i32(REGDB_E_INVALIDVALUE)
+            }
+            let _ = guest_wr_u32(a.rdx, com_model)
+            res_i32(S_OK)
+        }
+        21u64 => {
+            if !writable_range(a.r8, 8u64) { return res_i32(E_POINTER) }
+            if a.u32(1u64) != CLSCTX_INPROC_SERVER || activation_type != WINRT_ACTIVATION_INPROCESS {
+                return res_i32(E_FAIL)
+            }
+            res_i32(write_borrowed_ptr_or_fail(a.r8, dll_path_va, E_FAIL))
+        }
+        22u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, clsid_va, E_FAIL))
+        23u64 => {
+            if clear_guest_ptr(a.r8).is_err() || read_guest_guid(a.rdx).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_FAIL)
+            }
+        }
+        24u64 | 26u64 => {
+            if !writable_range(a.rdx, 8u64) { res_i32(E_POINTER) } else { res_i32(E_FAIL) }
+        }
+        25u64 => {
+            if !writable_range(a.rdx, 4u64) { res_i32(E_POINTER) } else { res_i32(E_FAIL) }
+        }
+        // IWinRTRuntimeClassInfo (slot 2)
+        30u64 => {
+            if write_guest_u64(a.rdx, 0u64).is_err() { return res_i32(E_POINTER) }
+            match CombaseCHost.hstring_create(class_id) {
+                .Ok(h) => {
+                    let _ = guest_wr_u64(a.rdx, h)
+                    res_i32(S_OK)
+                }
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        31u64 => {
+            if write_guest_u32(a.rdx, activation_type).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        32u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, dll_path_va, E_FAIL))
+        33u64 => res_i32(write_borrowed_ptr_or_fail(a.rdx, server_name_va, E_FAIL))
+        34u64 => {
+            if write_guest_u32(a.rdx, threading_type).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        35u64 => {
+            if write_guest_u32(a.rdx, trust_level).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        36u64 => {
+            if write_guest_u32(a.rdx, registration_scope).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        37u64 => {
+            if write_guest_u64(a.rdx, 0u64).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        38u64 | 43u64 => {
+            if clear_guest_ptr(a.rdx).is_err() { res_i32(E_POINTER) } else { res_i32(E_NOTIMPL) }
+        }
+        39u64 => {
+            if write_guest_u32(a.rdx, 0u32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        40u64 | 41u64 => {
+            if write_guest_i32(a.rdx, 0i32).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        42u64 => {
+            if clear_guest_ptr(a.r8).is_err() || read_guest_guid(a.rdx).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        // IRegistration (slot 3)
+        47u64 => {
+            if write_guest_u32(a.rdx, REGISTRATION_SOURCE_SYSTEM_REGISTRY).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(S_OK)
+            }
+        }
+        48u64 => {
+            if write_guest_u64(a.rdx, 0u64).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        49u64 => {
+            let is_machine: i32 = if registration_scope == WINRT_SCOPE_PER_MACHINE { 1i32 } else { 0i32 }
+            if write_guest_i32(a.rdx, is_machine).is_err() { res_i32(E_POINTER) } else { res_i32(S_OK) }
+        }
+        _ => .Unimplemented
+    }
+}

@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/agg477.rs (retail Win10/11 x64
+// combase!InternalCreateCAggId and controlling outer CAggId object).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Controlling outer `CAggId` (`IUnknown`, `IMultiQI`, `IAggregatedIdentity`)
+/// and `InternalCreateCAggId`.
+namespace win32_combase_c
+
+@derive(Copy, Eq, Show)
+priv enum AggMqiSlot {
+    Prepopulated
+    LocalHit(u64)
+    BadIid
+    HandlerResult(u64, i32)
+}
+
+@derive(Copy, Eq, Show)
+priv enum AggQiPlan {
+    Bound(WatchedUnknown)
+    Create { clsid: Guid, std_id_base: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AggPostCreate {
+    UseWinner(WatchedUnknown)
+    BindCreated(WatchedUnknown)
+    Fail(i32)
+}
+
+priv fn agg_is_self_or_inner(base: u64, std_id_base: u64, p_unk: u64) -> bool {
+    let std_end = sat_add64(std_id_base, STD_IDENTITY_SLOTS * 8u64)
+    p_unk == base || (p_unk >= std_id_base && p_unk < std_end)
+}
+
+priv fn agg_clear_creating(mut state: CombaseCState, base: u64) {
+    if state.live_agg_ids.get_cloned(base) is .Some(e) {
+        let u = e
+        u.creating = false
+        state.live_agg_ids.insert(base, u)
+    }
+}
+
+priv fn agg_reset_binding(mut state: CombaseCState, base: u64) {
+    if state.live_agg_ids.get_cloned(base) is .Some(e) {
+        if e.handler is .Binding {
+            let u = e
+            u.handler = .Unbound
+            state.live_agg_ids.insert(base, u)
+        }
+    }
+}
+
+priv fn agg_add_ref_by_base(mut state: CombaseCState, base: u64) -> u32 {
+    let .Some(e) = state.live_agg_ids.get_cloned(base) else { return 0u32 }
+    let u = e
+    u.refs = add_ref_u32(u.refs)
+    state.live_agg_ids.insert(base, u)
+    u.refs
+}
+
+priv fn agg_release_by_base(mut state: CombaseCState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let .Some(e) = state.live_agg_ids.get_cloned(base) else { return 0u32 }
+    match release_u32(e.refs) {
+        .Some(rem) => {
+            let u = e
+            u.refs = rem
+            state.live_agg_ids.insert(base, u)
+            rem
+        }
+        .None => {
+            let _ = state.live_agg_ids.remove(base)
+            if e.handler is .Bound(h) {
+                let _ = watched_release(mut state, h)
+            }
+            std_release_owned_by_agg(mut state, e.std_id_base)
+            priv_free(mut state, base)
+            0u32
+        }
+    }
+}
+
+priv fn agg_is_implemented(mut state: CombaseCState, base: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let .Some(e) = state.live_agg_ids.get_cloned(base) else { return .Err(E_INVALIDARG) }
+    if iid == IID_IUNKNOWN || iid == IID_IMULTI_QI || iid == IID_IAGGREGATED_IDENTITY {
+        let u = e
+        u.refs = add_ref_u32(u.refs)
+        state.live_agg_ids.insert(base, u)
+        return .Ok(base)
+    }
+    if iid == IID_ISTD_IDENTITY {
+        let u = e
+        u.refs = add_ref_u32(u.refs)
+        state.live_agg_ids.insert(base, u)
+        if !state.live_std_ids.contains(e.std_id_base) {
+            let _ = agg_release_by_base(mut state, base)
+            return .Err(E_FAIL)
+        }
+        return .Ok(std_slot_ptr(e.std_id_base, SLOT_PROXY_MGR))
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn agg_lazy_create_handler(
+    mut state: CombaseCState,
+    base: u64,
+    this_va: u64,
+    clsid: Guid,
+    std_id_base: u64,
+) -> Result<WatchedUnknown, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let (hr, created) = CombaseCHost.co_create_instance(
+        clsid, this_va, CLSCTX_INPROC_HANDLER | CLSCTX_NO_CUSTOM_MARSHAL, IID_IUNKNOWN,
+    )
+    let created_watch: Option<WatchedUnknown> = if hr >= 0i32 && created != 0u64
+        && !agg_is_self_or_inner(base, std_id_base, created)
+    {
+        watched_capture(created).ok()
+    } else {
+        .None
+    }
+    let post: AggPostCreate = match state.live_agg_ids.get_cloned(base) {
+        .Some(e) => {
+            let u = e
+            u.creating = false
+            let res: AggPostCreate = if u.refs <= 1u32 {
+                .Fail(E_INVALIDARG)
+            } else {
+                match u.handler {
+                    .Bound(winner) => .UseWinner(winner)
+                    .Binding => .Fail(E_UNEXPECTED)
+                    .Unbound => {
+                        if hr < 0i32 {
+                            .Fail(hr)
+                        } else if created == 0u64 {
+                            .Fail(E_NOINTERFACE)
+                        } else if created_watch is .Some(w) {
+                            u.handler = .Binding
+                            created_watch = .None
+                            .BindCreated(w)
+                        } else {
+                            .Fail(E_FAIL)
+                        }
+                    }
+                }
+            }
+            state.live_agg_ids.insert(base, u)
+            res
+        }
+        .None => .Fail(E_INVALIDARG)
+    }
+    match post {
+        .Fail(err) => {
+            if created_watch is .Some(loser) { let _ = watched_release(mut state, loser) }
+            .Err(err)
+        }
+        .UseWinner(winner) => {
+            if created_watch is .Some(loser) { let _ = watched_release(mut state, loser) }
+            let still_live = match state.live_agg_ids.get_cloned(base) {
+                .Some(e) => e.refs > 1u32
+                .None => false
+            }
+            if !still_live { return .Err(E_INVALIDARG) }
+            if watched_target(winner, 0u64).is_err() { return .Err(E_POINTER) }
+            .Ok(winner)
+        }
+        .BindCreated(w) => {
+            let add_res = watched_add_ref(mut state, w)
+            let added = match add_res {
+                .Ok(n) => n > 0u32
+                .Err(_) => false
+            }
+            let targets_ok = watched_target(w, 0u64).is_ok() && watched_target(w, 2u64).is_ok()
+            if !added || !targets_ok {
+                agg_reset_binding(mut state, base)
+                if added { let _ = watched_release(mut state, w) }
+                let _ = watched_release(mut state, w)
+                return .Err(if add_res.is_err() || !targets_ok { E_POINTER } else { E_FAIL })
+            }
+            let .Some(e) = state.live_agg_ids.get_cloned(base) else {
+                let _ = watched_release(mut state, w)
+                let _ = watched_release(mut state, w)
+                return .Err(E_INVALIDARG)
+            }
+            let u = e
+            u.handler = .Bound(w)
+            let still_ext = u.refs > 1u32
+            state.live_agg_ids.insert(base, u)
+            let _ = watched_release(mut state, w)
+            if !still_ext { return .Err(E_INVALIDARG) }
+            let still_after = match state.live_agg_ids.get_cloned(base) {
+                .Some(cur) => cur.refs > 1u32
+                .None => false
+            }
+            if !still_after { return .Err(E_INVALIDARG) }
+            if watched_target(w, 0u64).is_err() { return .Err(E_POINTER) }
+            .Ok(w)
+        }
+    }
+}
+
+priv fn agg_qi(
+    mut state: CombaseCState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if this_va == 0u64 || !state.live_agg_ids.contains(this_va) { return E_INVALIDARG }
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let out_gen = CombaseCHost.span_generation(ppv_va, 8u64)
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    match agg_is_implemented(mut state, this_va, iid) {
+        .Ok(ptr) => {
+            if !span_live(ppv_va, 8u64, true, out_gen) {
+                let _ = agg_release_by_base(mut state, this_va)
+                return E_POINTER
+            }
+            port_guest_mem.GuestMemSys.wr_u64(ppv_va, ptr)
+            return S_OK
+        }
+        .Err(hr) => {
+            if hr != E_NOINTERFACE { return hr }
+        }
+    }
+    let .Some(e) = state.live_agg_ids.get_cloned(this_va) else { return E_INVALIDARG }
+    let plan: AggQiPlan = match e.handler {
+        .Bound(h) => {
+            let u = e
+            u.refs = add_ref_u32(u.refs)
+            state.live_agg_ids.insert(this_va, u)
+            .Bound(h)
+        }
+        .Binding => return E_UNEXPECTED
+        .Unbound => {
+            if e.creating { return E_UNEXPECTED }
+            if CombaseCHost.current_apartment().closing { return CO_E_NOTINITIALIZED }
+            let u = e
+            u.creating = true
+            u.refs = add_ref_u32(u.refs)
+            state.live_agg_ids.insert(this_va, u)
+            .Create { clsid: e.clsid, std_id_base: e.std_id_base }
+        }
+    }
+    let handler = match plan {
+        .Bound(h) => h
+        .Create { clsid, std_id_base } => {
+            if !enter_active_op(mut state, OP_AGG_LAZY_CREATE, this_va) {
+                agg_clear_creating(mut state, this_va)
+                let _ = agg_release_by_base(mut state, this_va)
+                return E_UNEXPECTED
+            }
+            let hres = agg_lazy_create_handler(mut state, this_va, this_va, clsid, std_id_base)
+            leave_active_op(mut state, OP_AGG_LAZY_CREATE, this_va)
+            match hres {
+                .Ok(h) => h
+                .Err(hr) => {
+                    let _ = agg_release_by_base(mut state, this_va)
+                    return hr
+                }
+            }
+        }
+    }
+    if !enter_active_op(mut state, OP_AGG_DELEGATE_QI, this_va) {
+        let _ = agg_release_by_base(mut state, this_va)
+        return E_UNEXPECTED
+    }
+    let qres = watched_qi(mut state, handler, iid)
+    leave_active_op(mut state, OP_AGG_DELEGATE_QI, this_va)
+    let (qhr, result_ptr) = match qres {
+        .Ok(v) => v
+        .Err(hr) => {
+            let _ = agg_release_by_base(mut state, this_va)
+            return hr
+        }
+    }
+    if qhr >= 0i32 {
+        if !span_live(ppv_va, 8u64, true, out_gen) {
+            safe_release_fresh(mut state, result_ptr)
+            let _ = agg_release_by_base(mut state, this_va)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, result_ptr)
+    }
+    let _ = agg_release_by_base(mut state, this_va)
+    qhr
+}
+
+priv fn agg_rollback_local(mut state: CombaseCState, base: u64, count: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    for _ in 0u64..count {
+        let _ = agg_release_by_base(mut state, base)
+    }
+}
+
+priv fn agg_query_multiple_interfaces(
+    mut state: CombaseCState,
+    this_va: u64,
+    c_mqis: u32,
+    p_mqis: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if this_va == 0u64 || !state.live_agg_ids.contains(this_va) { return E_INVALIDARG }
+    let count = c_mqis.to_u64()
+    if count == 0u64 { return S_OK }
+    if count > MAX_MULTI_QI { return E_INVALIDARG }
+    let .Some(total_bytes) = checked_mul64(count, MULTI_QI_BYTES) else { return E_INVALIDARG }
+    if !writable_range(p_mqis, total_bytes) { return E_POINTER }
+    let mqis_gen = CombaseCHost.span_generation(p_mqis, total_bytes)
+    let inputs = snapshot_mqi_inputs(count, p_mqis)
+    if agg_add_ref_by_base(mut state, this_va) == 0u32 { return E_INVALIDARG }
+
+    let slots: Vec<AggMqiSlot> = Vec.with_capacity(count)
+    let unresolved_idx: Vec<u64> = []
+    let unresolved_iid: Vec<Guid> = []
+    let prepop_hits: u64 = 0u64
+    let local_hits: u64 = 0u64
+    for i in 0u64..count {
+        match inputs[i] {
+            .Prepopulated => {
+                slots.push(.Prepopulated)
+                prepop_hits += 1u64
+            }
+            .BadIid => slots.push(.BadIid)
+            .Pending(iid) => {
+                match agg_is_implemented(mut state, this_va, iid) {
+                    .Ok(ptr) => {
+                        slots.push(.LocalHit(ptr))
+                        local_hits += 1u64
+                    }
+                    .Err(hr) => {
+                        if hr == E_NOINTERFACE {
+                            slots.push(.HandlerResult(0u64, E_NOINTERFACE))
+                            unresolved_idx.push(i)
+                            unresolved_iid.push(iid)
+                        } else {
+                            agg_rollback_local(mut state, this_va, local_hits)
+                            let _ = agg_release_by_base(mut state, this_va)
+                            return hr
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let handler_hits: u64 = 0u64
+    let handler_acquired: Vec<u64> = []
+    let mqi_hr: i32 = E_NOINTERFACE
+    if !unresolved_idx.is_empty() {
+        let .Some(e) = state.live_agg_ids.get_cloned(this_va) else {
+            agg_rollback_local(mut state, this_va, local_hits)
+            let _ = agg_release_by_base(mut state, this_va)
+            return E_INVALIDARG
+        }
+        let handler_opt: Option<WatchedUnknown> = match e.handler {
+            .Bound(h) => .Some(h)
+            .Binding => {
+                agg_rollback_local(mut state, this_va, local_hits)
+                let _ = agg_release_by_base(mut state, this_va)
+                return E_UNEXPECTED
+            }
+            .Unbound => {
+                if e.creating {
+                    agg_rollback_local(mut state, this_va, local_hits)
+                    let _ = agg_release_by_base(mut state, this_va)
+                    return E_UNEXPECTED
+                }
+                .None
+            }
+        }
+        if handler_opt is .Some(handler) {
+            if !enter_active_op(mut state, OP_AGG_DELEGATE_MQI, this_va) {
+                agg_rollback_local(mut state, this_va, local_hits)
+                let _ = agg_release_by_base(mut state, this_va)
+                return E_UNEXPECTED
+            }
+            let qres = watched_qi(mut state, handler, IID_IMULTI_QI)
+            let (qhr, handler_mqi) = match qres {
+                .Ok(v) => v
+                .Err(err) => {
+                    leave_active_op(mut state, OP_AGG_DELEGATE_MQI, this_va)
+                    agg_rollback_local(mut state, this_va, local_hits)
+                    let _ = agg_release_by_base(mut state, this_va)
+                    return err
+                }
+            }
+            if qhr < 0i32 || handler_mqi == 0u64 {
+                leave_active_op(mut state, OP_AGG_DELEGATE_MQI, this_va)
+                agg_rollback_local(mut state, this_va, local_hits)
+                let _ = agg_release_by_base(mut state, this_va)
+                return if qhr < 0i32 { qhr } else { E_NOINTERFACE }
+            }
+            let mqi_fn = match com_method_hr(handler_mqi, 3u64) {
+                .Ok(t) => t
+                .Err(_) => {
+                    safe_release_fresh(mut state, handler_mqi)
+                    leave_active_op(mut state, OP_AGG_DELEGATE_MQI, this_va)
+                    agg_rollback_local(mut state, this_va, local_hits)
+                    let _ = agg_release_by_base(mut state, this_va)
+                    return E_FAIL
+                }
+            }
+            let unres_count = unresolved_idx.len()
+            let mqis_bytes = unres_count * MULTI_QI_BYTES
+            let guids_bytes = unres_count * 16u64
+            let stage = priv_alloc(mut state, mqis_bytes + guids_bytes)
+            if stage == 0u64 {
+                safe_release_fresh(mut state, handler_mqi)
+                leave_active_op(mut state, OP_AGG_DELEGATE_MQI, this_va)
+                agg_rollback_local(mut state, this_va, local_hits)
+                let _ = agg_release_by_base(mut state, this_va)
+                return E_OUTOFMEMORY
+            }
+            for k in 0u64..unres_count {
+                let g_ptr = stage + mqis_bytes + k * 16u64
+                guest_write_guid_raw(g_ptr, unresolved_iid[k])
+                let s_slot = stage + k * MULTI_QI_BYTES
+                port_guest_mem.GuestMemSys.wr_u64(s_slot, g_ptr)
+                port_guest_mem.GuestMemSys.wr_u64(s_slot + 8u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u32(s_slot + 16u64, E_NOINTERFACE.cast_unsigned())
+            }
+            let m_args: [u64; 3] = [handler_mqi, unres_count, stage]
+            mqi_hr = ((invoke_target(mut state, mqi_fn, m_args) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            safe_release_fresh(mut state, handler_mqi)
+            if readable_range(stage, mqis_bytes + guids_bytes) {
+                for k in 0u64..unres_count {
+                    let s_slot = stage + k * MULTI_QI_BYTES
+                    let itf = port_guest_mem.GuestMemSys.rd_u64(s_slot + 8u64)
+                    let hr = port_guest_mem.GuestMemSys.rd_u32(s_slot + 16u64).cast_signed()
+                    let orig = unresolved_idx[k]
+                    if hr >= 0i32 && itf != 0u64 {
+                        slots[orig] = .HandlerResult(itf, hr)
+                        handler_acquired.push(itf)
+                        handler_hits += 1u64
+                    } else if hr >= 0i32 {
+                        slots[orig] = .HandlerResult(0u64, E_NOINTERFACE)
+                    } else {
+                        slots[orig] = .HandlerResult(0u64, hr)
+                    }
+                }
+            }
+            priv_free(mut state, stage)
+            leave_active_op(mut state, OP_AGG_DELEGATE_MQI, this_va)
+            let still_live = match state.live_agg_ids.get_cloned(this_va) {
+                .Some(cur) => cur.refs > sat_add32(1u32, local_hits.to_u32())
+                .None => false
+            }
+            if !still_live {
+                for itf in handler_acquired { safe_release_fresh(mut state, itf) }
+                agg_rollback_local(mut state, this_va, local_hits)
+                let _ = agg_release_by_base(mut state, this_va)
+                return E_INVALIDARG
+            }
+        }
+    }
+
+    if !span_live(p_mqis, total_bytes, true, mqis_gen) {
+        for itf in handler_acquired { safe_release_fresh(mut state, itf) }
+        agg_rollback_local(mut state, this_va, local_hits)
+        let _ = agg_release_by_base(mut state, this_va)
+        return E_POINTER
+    }
+    for i in 0u64..count {
+        let slot = p_mqis + i * MULTI_QI_BYTES
+        match slots[i] {
+            .Prepopulated => {}
+            .LocalHit(ptr) => {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, ptr)
+                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, S_OK.cast_unsigned())
+            }
+            .BadIid => {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, E_POINTER.cast_unsigned())
+            }
+            .HandlerResult(ptr, hr) => {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, ptr)
+                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, hr.cast_unsigned())
+            }
+        }
+    }
+    let _ = agg_release_by_base(mut state, this_va)
+    let total_hits = prepop_hits + local_hits + handler_hits
+    if total_hits == count {
+        S_OK
+    } else if total_hits > 0u64 {
+        S_FALSE
+    } else if mqi_hr < 0i32 && mqi_hr != E_NOINTERFACE {
+        mqi_hr
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn agg_set_handler(
+    mut state: CombaseCState,
+    this_va: u64,
+    p_unk: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    if !enter_active_op(mut state, OP_AGG_SET_HANDLER, this_va) { return E_FAIL }
+    let .Ok(watched) = watched_capture(p_unk) else {
+        leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+        return E_INVALIDARG
+    }
+    let .Some(e) = state.live_agg_ids.get_cloned(this_va) else {
+        leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+        return E_INVALIDARG
+    }
+    if agg_is_self_or_inner(this_va, e.std_id_base, p_unk) {
+        leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+        return E_INVALIDARG
+    }
+    if !(e.handler is .Unbound) {
+        leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+        return E_FAIL
+    }
+    let u = e
+    u.handler = .Binding
+    u.refs = add_ref_u32(u.refs)
+    state.live_agg_ids.insert(this_va, u)
+
+    let add_res = watched_add_ref(mut state, watched)
+    let added = match add_res {
+        .Ok(n) => n > 0u32
+        .Err(_) => false
+    }
+    let targets_ok = watched_target(watched, 0u64).is_ok() && watched_target(watched, 2u64).is_ok()
+    if !added || !targets_ok {
+        agg_reset_binding(mut state, this_va)
+        if added { let _ = watched_release(mut state, watched) }
+        let _ = agg_release_by_base(mut state, this_va)
+        leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+        return if add_res.is_err() || !targets_ok { E_POINTER } else { E_FAIL }
+    }
+    let .Some(cur) = state.live_agg_ids.get_cloned(this_va) else {
+        let _ = watched_release(mut state, watched)
+        leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+        return E_INVALIDARG
+    }
+    let u2 = cur
+    u2.handler = .Bound(watched)
+    state.live_agg_ids.insert(this_va, u2)
+    let _ = agg_release_by_base(mut state, this_va)
+    leave_active_op(mut state, OP_AGG_SET_HANDLER, this_va)
+    S_OK
+}
+
+priv fn dispatch_agg_id_vtable(
+    mut state: CombaseCState,
+    rel: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    match rel {
+        0u64 => res_i32(agg_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => res_u32(agg_add_ref_by_base(mut state, a.rcx))
+        2u64 => res_u32(agg_release_by_base(mut state, a.rcx))
+        3u64 => res_i32(agg_query_multiple_interfaces(mut state, a.rcx, a.u32(1u64), a.r8))
+        4u64 => res_i32(agg_set_handler(mut state, a.rcx, a.rdx))
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI InternalCreateCAggId(REFCLSID rclsid, void **ppAggId)`
+pub fn internal_create_cagg_id(
+    mut state: CombaseCState,
+    rclsid_va: u64,
+    pp_agg_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(pp_agg_id_va).is_err() { return E_POINTER }
+    let out_gen = CombaseCHost.span_generation(pp_agg_id_va, 8u64)
+    let .Ok(clsid) = read_guest_guid(rclsid_va) else { return E_POINTER }
+    if CombaseCHost.current_apartment().closing { return CO_E_NOTINITIALIZED }
+    if state.live_agg_ids.len() >= AGG_MAX_LIVE_OBJECTS { return E_OUTOFMEMORY }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let agg_base = priv_alloc(mut state, 8u64)
+    if agg_base == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(agg_base, state.vtables.agg_id)
+    let .Ok(agg_outer) = watched_capture(agg_base) else {
+        priv_free(mut state, agg_base)
+        return E_OUTOFMEMORY
+    }
+    let (apt_kind, apt_id) = current_identity_apt()
+    let std_id_base = match create_std_identity_raw(
+        mut state, .Some(agg_outer), true, STDID_CLIENT | STDID_NOIEC, apt_kind, apt_id,
+    ) {
+        .Ok(b) => b
+        .Err(hr) => {
+            priv_free(mut state, agg_base)
+            return hr
+        }
+    }
+    state.live_agg_ids.insert(
+        agg_base,
+        AggIdEntry {
+            refs: 1u32
+            clsid
+            creating: false
+            handler: .Unbound
+            std_id_base
+        },
+    )
+    if !span_live(pp_agg_id_va, 8u64, true, out_gen) {
+        let _ = agg_release_by_base(mut state, agg_base)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_agg_id_va, agg_base)
+    S_OK
+}

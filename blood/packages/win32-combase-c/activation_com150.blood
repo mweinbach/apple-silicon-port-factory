@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/activation.rs (Wine 12.0-rc2
+// include/{objidlbase.idl,objidl.idl} and dlls/combase/{combase.c,rpc.c};
+// Copyright Ove Kåven, Marcus Meissner, Mike Hearn, Robert Shearman) and
+// crates/win32-rt/src/misc/combase/com150.rs.
+
+/// Process-wide COM activation filter, surrogate, channel hook, ORPC debugger
+/// registrations (`activation.rs`), and cleanup flags (`SetCleanupFlag` /
+/// `ClearCleanupFlag`, `com150.rs`).
+namespace win32_combase_c
+
+priv const MAX_ACTIVATION_DEPTH: u32 = 32u32
+
+/// Activation source passed to `IActivationFilter::HandleActivation`.
+@derive(Copy, Eq, Show)
+pub enum ActivationSource {
+    Unspecified
+    Moniker
+    Data
+    Storage
+    Stream
+    File
+}
+
+pub fn ActivationSource.to_u64(src: ActivationSource) -> u64 {
+    match src {
+        .Unspecified => 0u64
+        .Moniker => 1u64
+        .Data => 2u64
+        .Storage => 4u64
+        .Stream => 8u64
+        .File => 16u64
+    }
+}
+
+priv fn retain_interface(
+    mut state: CombaseCState,
+    obj_va: u64,
+    last_slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if obj_va == 0u64 { return .Err(E_INVALIDARG) }
+    for i in 0u64..=last_slot {
+        match com_method_hr(obj_va, i) {
+            .Ok(_) => {}
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let .Some(refs) = com_call_add_ref(mut state, obj_va) else { return .Err(E_INVALIDARG) }
+    if refs == 0u32 { return .Err(E_INVALIDARG) }
+    .Ok(obj_va)
+}
+
+/// `HRESULT WINAPI CoRegisterActivationFilter(IActivationFilter *pActivationFilter)`
+pub fn co_register_activation_filter(
+    mut state: CombaseCState,
+    filter_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let retained = match retain_interface(mut state, filter_va, 3u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if state.activation_filter != 0u64 {
+        let _ = com_call_release(mut state, retained)
+        return CO_E_ALREADYINITIALIZED
+    }
+    state.activation_filter = retained
+    S_OK
+}
+
+/// `HRESULT WINAPI CoRegisterSurrogate(LPSURROGATE pSurrogate)`
+pub fn co_register_surrogate(
+    mut state: CombaseCState,
+    surrogate_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let retained = match retain_interface(mut state, surrogate_va, 4u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if state.surrogate != 0u64 {
+        let _ = com_call_release(mut state, retained)
+        return CO_E_ALREADYINITIALIZED
+    }
+    state.surrogate = retained
+    S_OK
+}
+
+/// `BOOL WINAPI InternalCoIsSurrogateProcess(void)`
+pub fn internal_co_is_surrogate_process(state: CombaseCState) -> i32 {
+    if state.surrogate != 0u64 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `HRESULT WINAPI CoRegisterChannelHook(REFGUID ExtensionUuid, IChannelHook *pChannelHook)`
+pub fn co_register_channel_hook(
+    mut state: CombaseCState,
+    ext_va: u64,
+    hook_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !readable_range(ext_va, 16u64) { return E_INVALIDARG }
+    let id = guest_read_guid_raw(ext_va)
+    let retained = match retain_interface(mut state, hook_va, 8u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    state.channel_hooks.push(ChannelHookEntry { extension: id, hook_va: retained })
+    S_OK
+}
+
+/// `BOOL WINAPI DllDebugObjectRPCHook(BOOL fTrace, LPCPORPC_INIT_ARGS pInit)`
+pub fn dll_debug_object_rpc_hook(
+    mut state: CombaseCState,
+    enable: i32,
+    init_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let next_dbg: u64 = 0u64
+    if enable != WIN32_FALSE {
+        if !readable_range(init_va, 32u64) { return WIN32_FALSE }
+        let object = port_guest_mem.GuestMemSys.rd_u64(init_va)
+        let psn = port_guest_mem.GuestMemSys.rd_u64(init_va + 8u64)
+        let reserved1 = port_guest_mem.GuestMemSys.rd_u64(init_va + 16u64)
+        let reserved2 = port_guest_mem.GuestMemSys.rd_u64(init_va + 24u64)
+        if psn != 0u64 || reserved1 != 0u64 || reserved2 != 0u64 || object == 0u64 {
+            return WIN32_FALSE
+        }
+        let .Ok(retained) = retain_interface(mut state, object, 8u64) else {
+            return WIN32_FALSE
+        }
+        next_dbg = retained
+    }
+    let old = state.debugger_hook
+    state.debugger_hook = next_dbg
+    if old != 0u64 {
+        let _ = com_call_release(mut state, old)
+    }
+    WIN32_TRUE
+}
+
+/// Invoke the registered `IActivationFilter::HandleActivation` (slot 3) if set.
+pub fn activation_resolve(
+    mut state: CombaseCState,
+    source: ActivationSource,
+    original: Guid,
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let filter_va = state.activation_filter
+    if filter_va == 0u64 { return .Ok(original) }
+    let target = match com_method_hr(filter_va, 3u64) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let depth = state.activation_depth.get_cloned(tid) ?? 0u32
+    if depth >= MAX_ACTIVATION_DEPTH { return .Err(RPC_E_CALL_REJECTED) }
+    let scratch = priv_alloc(mut state, 32u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, original)
+    guest_write_guid_raw(scratch + 16u64, original)
+    state.activation_depth.insert(tid, depth + 1u32)
+    let args: [u64; 4] = [filter_va, source.to_u64(), scratch, scratch + 16u64]
+    let raw = invoke_target(mut state, target, args)
+    if depth == 0u32 {
+        let _ = state.activation_depth.remove(tid)
+    } else {
+        state.activation_depth.insert(tid, depth)
+    }
+    let replacement = if readable_range(scratch, 32u64) {
+        guest_read_guid_raw(scratch + 16u64)
+    } else {
+        original
+    }
+    priv_free(mut state, scratch)
+    let .Some(rv) = raw else { return .Err(E_FAIL) }
+    let hr = (rv & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if hr == S_OK && replacement != GUID_ZERO {
+        .Ok(replacement)
+    } else {
+        .Ok(original)
+    }
+}
+
+/// Look up a registered class factory, asking the registered `ISurrogate`
+/// (`LoadDllServer`, slot 3) to load the in-process DLL server when configured.
+pub fn activation_registered_factory(
+    mut state: CombaseCState,
+    clsid: Guid,
+    context: u32,
+    local: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let found = CombaseCHost.find_registered_class_object(clsid, context)
+    if found != 0u64 || !local || (context & CLSCTX_LOCAL_SERVER) == 0u32 {
+        return .Ok(found)
+    }
+    let surrogate_va = state.surrogate
+    if surrogate_va == 0u64 { return .Ok(0u64) }
+    let tid = CombaseCHost.current_thread_id()
+    let loading = state.activation_loading.get_cloned(tid) ?? false
+    if loading || !CombaseCHost.has_dll_surrogate(clsid) {
+        return .Ok(0u64)
+    }
+    let target = match com_method_hr(surrogate_va, 3u64) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let scratch = priv_alloc(mut state, 16u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, clsid)
+    state.activation_loading.insert(tid, true)
+    let args: [u64; 2] = [surrogate_va, scratch]
+    let raw = invoke_target(mut state, target, args)
+    let _ = state.activation_loading.remove(tid)
+    priv_free(mut state, scratch)
+    let .Some(rv) = raw else { return .Err(E_FAIL) }
+    let hr = (rv & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    let after = CombaseCHost.find_registered_class_object(clsid, context)
+    if after == 0u64 { .Err(REGDB_E_CLASSNOTREG) } else { .Ok(after) }
+}
+
+/// Number of currently registered `IChannelHook` entries (for wiring/diagnostics).
+pub fn channel_hook_count(state: CombaseCState) -> u64 {
+    state.channel_hooks.len()
+}
+
+// ---------------------------------------------------------------------------
+// com150: SetCleanupFlag / ClearCleanupFlag
+// ---------------------------------------------------------------------------
+
+/// `void WINAPI SetCleanupFlag(DWORD dwFlag)`
+pub fn set_cleanup_flag(mut state: CombaseCState, dw_flag: u32) {
+    state.cleanup_flags = state.cleanup_flags | dw_flag
+}
+
+/// `void WINAPI ClearCleanupFlag(DWORD dwFlag)`
+pub fn clear_cleanup_flag(mut state: CombaseCState, dw_flag: u32) {
+    state.cleanup_flags = state.cleanup_flags & (dw_flag ^ 0xFFFF_FFFFu32)
+}
+
+/// Read the raw process-wide cleanup flag bitmask.
+pub fn cleanup_flags(state: CombaseCState) -> u32 {
+    state.cleanup_flags
+}
+
+/// Return `true` iff `CLEANUP_FLAG_ROT` (`0x1`) is set.
+pub fn rot_cleanup_enabled(state: CombaseCState) -> bool {
+    (state.cleanup_flags & CLEANUP_FLAG_ROT) != 0u32
+}
+
+/// Mark `CLEANUP_FLAG_ROT` when the process ROT singleton is created.
+pub fn on_rot_created(mut state: CombaseCState) {
+    set_cleanup_flag(mut state, CLEANUP_FLAG_ROT)
+}
+
+/// Clear `CLEANUP_FLAG_ROT` when the process ROT singleton is destroyed.
+pub fn on_rot_destroyed(mut state: CombaseCState) {
+    clear_cleanup_flag(mut state, CLEANUP_FLAG_ROT)
+}
+
+/// Run `ProcessUninitialize` cleanup-flag consumers when the last COM apartment exits.
+pub fn on_process_uninitialize(mut state: CombaseCState) needs { CombaseCHost } {
+    if rot_cleanup_enabled(state) {
+        CombaseCHost.detach_rot_table()
+    }
+    if (state.cleanup_flags & CLEANUP_FLAG_PAT_EXT) != 0u32 {
+        clear_cleanup_flag(mut state, CLEANUP_FLAG_PAT_EXT)
+    }
+}

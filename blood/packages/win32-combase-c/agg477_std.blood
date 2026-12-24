@@ -1,0 +1,1007 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/agg477.rs (retail Win10/11 x64
+// combase!InternalCreateIdentityHandler and CStdIdentity COM sub-interfaces).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Client/handler `CStdIdentity` (9-slot COM shell) and
+/// `InternalCreateIdentityHandler`, plus shared `agg477` apartment/reentry/MQI
+/// helpers.
+namespace win32_combase_c
+
+priv const AGG_MAX_LIVE_OBJECTS: u64 = 4096u64
+priv const MAX_MULTI_QI: u64 = 4096u64
+priv const MULTI_QI_BYTES: u64 = 24u64
+priv const STD_OBJREF_SIZE: u32 = 88u32
+priv const MSHCTX_INPROC: u32 = 3u32
+priv const MSHCTX_CROSSCTX: u32 = 5u32
+priv const INVALID_MSHLFLAGS_MASK: u32 = 0x7FF8_FFC0u32
+
+priv const STDID_CLIENT: u32 = 0x0001u32
+priv const STDID_AGGREGATED: u32 = 0x0010u32
+priv const STDID_HAVEHANDLER: u32 = 0x0400u32
+priv const STDID_NOIEC: u32 = 0x0800u32
+
+priv const SMFLAGS_CLIENT_SIDE: u32 = 0x0001u32
+priv const SMFLAGS_PENDINGDISCONNECT: u32 = 0x0002u32
+priv const SMFLAGS_DISCONNECTED: u32 = 0x0008u32
+priv const SMFLAGS_HANDLER: u32 = 0x0200u32
+
+priv const RPCOPT_SET_MASK: u32 = 0x0001_0132u32
+priv const RPCOPT_MAX_PROP: u32 = 16u32
+
+priv const SLOT_PROXY_MGR: u64 = 0u64
+priv const SLOT_MARSHAL: u64 = 1u64
+priv const SLOT_CLIENT_SEC: u64 = 2u64
+priv const SLOT_RPC_OPT: u64 = 3u64
+priv const SLOT_CALL_FACTORY: u64 = 4u64
+priv const SLOT_FG_TRANSFER: u64 = 5u64
+priv const SLOT_PROXY_SERVER_ID: u64 = 6u64
+priv const SLOT_INTERNAL_UNK: u64 = 7u64
+priv const SLOT_MULTI_QI: u64 = 8u64
+priv const STD_IDENTITY_SLOTS: u64 = 9u64
+
+priv const OP_AGG_SET_HANDLER: u8 = 1u8
+priv const OP_AGG_LAZY_CREATE: u8 = 2u8
+priv const OP_AGG_DELEGATE_QI: u8 = 3u8
+priv const OP_AGG_DELEGATE_MQI: u8 = 4u8
+priv const OP_STD_OUTER_QI: u8 = 5u8
+priv const OP_STD_OUTER_ADDREF: u8 = 6u8
+priv const OP_STD_OUTER_RELEASE: u8 = 7u8
+
+@derive(Copy, Eq, Show)
+priv enum QiResolution {
+    Inner(u64)
+    OuterDelegating { ptr: u64, outer: WatchedUnknown, apt_kind: ApartmentKind, apt_id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AcquiredRelease {
+    Inner(u64)
+    Outer(WatchedUnknown)
+}
+
+@derive(Copy, Eq, Show)
+priv struct AcquiredItf {
+    ptr: u64
+    rel: AcquiredRelease
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqiInput {
+    Prepopulated
+    Pending(Guid)
+    BadIid
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqiOutput {
+    Prepopulated
+    Resolved(AcquiredItf)
+    Failed(i32)
+}
+
+priv fn current_identity_apt() -> (ApartmentKind, u64) needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.closing { return (.None, 0u64) }
+    (apt.kind, apt.id)
+}
+
+priv fn identity_apt_matches(owner_kind: ApartmentKind, owner_id: u64) -> bool needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.closing { return false }
+    apt.kind == owner_kind && apt.id == owner_id
+}
+
+priv fn enter_active_op(mut state: CombaseCState, kind: u8, base: u64) -> bool needs { CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    let stack = state.active_ops.remove(tid) ?? []
+    for op in stack {
+        if op.kind == kind && op.base == base {
+            state.active_ops.insert(tid, move stack)
+            return false
+        }
+    }
+    stack.push(ActiveOp { kind, base })
+    state.active_ops.insert(tid, move stack)
+    true
+}
+
+priv fn leave_active_op(mut state: CombaseCState, kind: u8, base: u64) needs { CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    let .Some(stack) = state.active_ops.remove(tid) else { return }
+    let idx: Option<u64> = .None
+    let i = stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if stack[i].kind == kind && stack[i].base == base {
+            idx = .Some(i)
+            break
+        }
+    }
+    let kept: Vec<ActiveOp> = []
+    for j in 0u64..stack.len() {
+        if idx != .Some(j) { kept.push(stack[j]) }
+    }
+    if !kept.is_empty() {
+        state.active_ops.insert(tid, move kept)
+    }
+}
+
+priv fn std_base(this_va: u64, slot: u64) -> Option<u64> {
+    let off = slot * 8u64
+    if this_va == 0u64 || this_va < off { return .None }
+    .Some(this_va - off)
+}
+
+priv fn std_slot_ptr(base: u64, slot: u64) -> u64 {
+    base + slot * 8u64
+}
+
+priv fn create_std_identity_raw(
+    mut state: CombaseCState,
+    outer: Option<WatchedUnknown>,
+    owned_by_agg: bool,
+    base_flags: u32,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.live_std_ids.len() >= AGG_MAX_LIVE_OBJECTS { return .Err(E_OUTOFMEMORY) }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let base = priv_alloc(mut state, STD_IDENTITY_SLOTS * 8u64)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    port_guest_mem.GuestMemSys.wr_u64(base + 0u64, state.vtables.std_proxy_mgr)
+    port_guest_mem.GuestMemSys.wr_u64(base + 8u64, state.vtables.std_marshal)
+    port_guest_mem.GuestMemSys.wr_u64(base + 16u64, state.vtables.std_client_sec)
+    port_guest_mem.GuestMemSys.wr_u64(base + 24u64, state.vtables.std_rpc_opt)
+    port_guest_mem.GuestMemSys.wr_u64(base + 32u64, state.vtables.std_call_factory)
+    port_guest_mem.GuestMemSys.wr_u64(base + 40u64, state.vtables.std_fg_transfer)
+    port_guest_mem.GuestMemSys.wr_u64(base + 48u64, state.vtables.std_proxy_srvid)
+    port_guest_mem.GuestMemSys.wr_u64(base + 56u64, state.vtables.std_internal_unk)
+    port_guest_mem.GuestMemSys.wr_u64(base + 64u64, state.vtables.std_multi_qi)
+    let flags = if outer.is_some() { base_flags | STDID_AGGREGATED } else { base_flags }
+    state.live_std_ids.insert(
+        base,
+        StdIdEntry {
+            refs: 1u32
+            flags
+            marshal_flags: SMFLAGS_CLIENT_SIDE | SMFLAGS_DISCONNECTED | SMFLAGS_HANDLER
+            apt_kind
+            apt_id
+            outer
+            owned_by_agg
+            lock_count: 1u32
+            hr_connect: S_OK
+        },
+    )
+    .Ok(base)
+}
+
+priv fn std_inner_add_ref_by_base(mut state: CombaseCState, base: u64) -> u32 {
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return 0u32 }
+    let u = e
+    u.refs = add_ref_u32(u.refs)
+    state.live_std_ids.insert(base, u)
+    u.refs
+}
+
+priv fn std_inner_release_by_base(mut state: CombaseCState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return 0u32 }
+    if e.owned_by_agg && e.refs <= 1u32 { return 1u32 }
+    match release_u32(e.refs) {
+        .Some(rem) => {
+            let u = e
+            u.refs = rem
+            state.live_std_ids.insert(base, u)
+            rem
+        }
+        .None => {
+            let _ = state.live_std_ids.remove(base)
+            priv_free(mut state, base)
+            0u32
+        }
+    }
+}
+
+priv fn std_release_owned_by_agg(mut state: CombaseCState, base: u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return }
+    let u = e
+    u.owned_by_agg = false
+    match release_u32(u.refs) {
+        .Some(rem) => {
+            u.refs = rem
+            state.live_std_ids.insert(base, u)
+        }
+        .None => {
+            let _ = state.live_std_ids.remove(base)
+            priv_free(mut state, base)
+        }
+    }
+}
+
+priv fn release_acquired_itf(mut state: CombaseCState, acq: AcquiredItf) needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    match acq.rel {
+        .Inner(base) => { let _ = std_inner_release_by_base(mut state, base) }
+        .Outer(w) => { let _ = watched_release(mut state, w) }
+    }
+}
+
+priv fn std_resolve_inner_qi(
+    mut state: CombaseCState,
+    base: u64,
+    iid: Guid,
+) -> Result<QiResolution, i32> needs { CombaseCHost } {
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return .Err(E_INVALIDARG) }
+    if !identity_apt_matches(e.apt_kind, e.apt_id) { return .Err(RPC_E_WRONG_THREAD) }
+    let aggregated = (e.flags & STDID_AGGREGATED) != 0u32
+    let u = e
+    if iid == IID_IUNKNOWN {
+        u.refs = add_ref_u32(u.refs)
+        state.live_std_ids.insert(base, u)
+        return .Ok(.Inner(std_slot_ptr(base, SLOT_MULTI_QI)))
+    }
+    if iid == IID_IINTERNAL_UNKNOWN {
+        if aggregated {
+            u.refs = add_ref_u32(u.refs)
+            state.live_std_ids.insert(base, u)
+            return .Ok(.Inner(std_slot_ptr(base, SLOT_INTERNAL_UNK)))
+        }
+        return .Err(E_NOINTERFACE)
+    }
+    let del_slot: Option<u64> = if iid == IID_IMARSHAL || iid == IID_IMARSHAL2 {
+        .Some(SLOT_MARSHAL)
+    } else if iid == IID_ISTD_IDENTITY || iid == IID_IPROXY_MANAGER {
+        .Some(SLOT_PROXY_MGR)
+    } else {
+        .None
+    }
+    if del_slot is .Some(slot) {
+        let ptr = std_slot_ptr(base, slot)
+        u.refs = add_ref_u32(u.refs)
+        state.live_std_ids.insert(base, u)
+        return match u.outer {
+            .Some(outer) => .Ok(.OuterDelegating { ptr, outer, apt_kind: u.apt_kind, apt_id: u.apt_id })
+            .None => .Ok(.Inner(ptr))
+        }
+    }
+    if aggregated { return .Err(E_NOINTERFACE) }
+    let standalone: Option<u64> = if iid == IID_IMULTI_QI {
+        .Some(SLOT_MULTI_QI)
+    } else if iid == IID_ICLIENT_SECURITY {
+        .Some(SLOT_CLIENT_SEC)
+    } else if iid == IID_IRPC_OPTIONS {
+        .Some(SLOT_RPC_OPT)
+    } else if iid == IID_ICALL_FACTORY {
+        .Some(SLOT_CALL_FACTORY)
+    } else if iid == IID_IFOREGROUND_TRANSFER {
+        .Some(SLOT_FG_TRANSFER)
+    } else if iid == IID_IPROXY_SERVER_IDENTITY {
+        .Some(SLOT_PROXY_SERVER_ID)
+    } else {
+        .None
+    }
+    if standalone is .Some(slot) {
+        u.refs = add_ref_u32(u.refs)
+        state.live_std_ids.insert(base, u)
+        return .Ok(.Inner(std_slot_ptr(base, slot)))
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn std_retain_resolution(
+    mut state: CombaseCState,
+    base: u64,
+    resolution: QiResolution,
+    min_extra_pins: u32,
+) -> Result<(AcquiredItf, bool), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    match resolution {
+        .Inner(ptr) => .Ok((AcquiredItf { ptr, rel: .Inner(base) }, false))
+        .OuterDelegating { ptr, outer, apt_kind, apt_id } => {
+            let added = match watched_add_ref(mut state, outer) {
+                .Ok(n) => n > 0u32
+                .Err(hr) => {
+                    let _ = std_inner_release_by_base(mut state, base)
+                    return .Err(hr)
+                }
+            }
+            if !added {
+                let _ = std_inner_release_by_base(mut state, base)
+                return .Err(E_FAIL)
+            }
+            let still_live = match state.live_std_ids.get_cloned(base) {
+                .Some(e) => e.refs > min_extra_pins || e.owned_by_agg
+                .None => false
+            }
+            let apt_ok = identity_apt_matches(apt_kind, apt_id)
+            if !still_live || !apt_ok {
+                let _ = watched_release(mut state, outer)
+                let _ = std_inner_release_by_base(mut state, base)
+                return .Err(if !apt_ok { RPC_E_WRONG_THREAD } else { E_INVALIDARG })
+            }
+            .Ok((AcquiredItf { ptr, rel: .Outer(outer) }, true))
+        }
+    }
+}
+
+priv fn std_inner_qi_resolved(
+    mut state: CombaseCState,
+    base: u64,
+    iid: Guid,
+    out_va: u64,
+    out_gen: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let resolution = match std_resolve_inner_qi(mut state, base, iid) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let (acq, pinned) = match std_retain_resolution(mut state, base, resolution, 1u32) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if !span_live(out_va, 8u64, true, out_gen) {
+        release_acquired_itf(mut state, acq)
+        if pinned { let _ = std_inner_release_by_base(mut state, base) }
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, acq.ptr)
+    if pinned { let _ = std_inner_release_by_base(mut state, base) }
+    S_OK
+}
+
+priv fn std_inner_qi(
+    mut state: CombaseCState,
+    this_va: u64,
+    slot: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, slot) else { return E_INVALIDARG }
+    if !state.live_std_ids.contains(base) { return E_INVALIDARG }
+    if clear_guest_ptr(out_va).is_err() { return E_POINTER }
+    let out_gen = CombaseCHost.span_generation(out_va, 8u64)
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    std_inner_qi_resolved(mut state, base, iid, out_va, out_gen)
+}
+
+priv fn std_outer_qi(
+    mut state: CombaseCState,
+    this_va: u64,
+    slot: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, slot) else { return E_INVALIDARG }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
+    let .Some(outer_ref) = e.outer else {
+        return std_inner_qi(mut state, this_va, slot, riid_va, out_va)
+    }
+    let _ = std_inner_add_ref_by_base(mut state, base)
+    if clear_guest_ptr(out_va).is_err() {
+        let _ = std_inner_release_by_base(mut state, base)
+        return E_POINTER
+    }
+    let out_gen = CombaseCHost.span_generation(out_va, 8u64)
+    let .Ok(iid) = read_guest_guid(riid_va) else {
+        let _ = std_inner_release_by_base(mut state, base)
+        return E_POINTER
+    }
+    if !enter_active_op(mut state, OP_STD_OUTER_QI, base) {
+        let _ = std_inner_release_by_base(mut state, base)
+        return E_UNEXPECTED
+    }
+    let qres = watched_qi(mut state, outer_ref, iid)
+    leave_active_op(mut state, OP_STD_OUTER_QI, base)
+    let (hr, result_ptr) = match qres {
+        .Ok(v) => v
+        .Err(err) => {
+            let _ = std_inner_release_by_base(mut state, base)
+            return err
+        }
+    }
+    if hr >= 0i32 {
+        if !span_live(out_va, 8u64, true, out_gen) {
+            safe_release_fresh(mut state, result_ptr)
+            let _ = std_inner_release_by_base(mut state, base)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(out_va, result_ptr)
+    }
+    let _ = std_inner_release_by_base(mut state, base)
+    hr
+}
+
+priv fn std_outer_add_ref(
+    mut state: CombaseCState,
+    this_va: u64,
+    slot: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, slot) else { return 0u32 }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return 0u32 }
+    match e.outer {
+        .Some(outer_ref) => {
+            if !enter_active_op(mut state, OP_STD_OUTER_ADDREF, base) { return 0u32 }
+            let r = watched_add_ref(mut state, outer_ref).ok() ?? 0u32
+            leave_active_op(mut state, OP_STD_OUTER_ADDREF, base)
+            r
+        }
+        .None => std_inner_add_ref_by_base(mut state, base)
+    }
+}
+
+priv fn std_outer_release(
+    mut state: CombaseCState,
+    this_va: u64,
+    slot: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, slot) else { return 0u32 }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return 0u32 }
+    match e.outer {
+        .Some(outer_ref) => {
+            if !enter_active_op(mut state, OP_STD_OUTER_RELEASE, base) { return 0u32 }
+            let r = watched_release(mut state, outer_ref)
+            leave_active_op(mut state, OP_STD_OUTER_RELEASE, base)
+            r
+        }
+        .None => std_inner_release_by_base(mut state, base)
+    }
+}
+
+priv fn std_query_internal_interface(
+    mut state: CombaseCState,
+    this_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, SLOT_INTERNAL_UNK) else { return E_INVALIDARG }
+    if !state.live_std_ids.contains(base) { return E_INVALIDARG }
+    if clear_guest_ptr(out_va).is_err() { return E_POINTER }
+    let out_gen = CombaseCHost.span_generation(out_va, 8u64)
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
+    if !identity_apt_matches(e.apt_kind, e.apt_id) { return RPC_E_WRONG_THREAD }
+    if (e.flags & STDID_AGGREGATED) == 0u32 { return E_NOTIMPL }
+    let u = e
+    let resolution: QiResolution = if iid == IID_IUNKNOWN || iid == IID_IMULTI_QI {
+        u.refs = add_ref_u32(u.refs)
+        state.live_std_ids.insert(base, u)
+        .Inner(std_slot_ptr(base, SLOT_MULTI_QI))
+    } else if iid == IID_IINTERNAL_UNKNOWN {
+        u.refs = add_ref_u32(u.refs)
+        state.live_std_ids.insert(base, u)
+        .Inner(std_slot_ptr(base, SLOT_INTERNAL_UNK))
+    } else {
+        let slot: Option<u64> = if iid == IID_ISTD_IDENTITY || iid == IID_IPROXY_MANAGER {
+            .Some(SLOT_PROXY_MGR)
+        } else if iid == IID_ICLIENT_SECURITY {
+            .Some(SLOT_CLIENT_SEC)
+        } else if iid == IID_IRPC_OPTIONS {
+            .Some(SLOT_RPC_OPT)
+        } else if iid == IID_ICALL_FACTORY {
+            .Some(SLOT_CALL_FACTORY)
+        } else if iid == IID_IFOREGROUND_TRANSFER {
+            .Some(SLOT_FG_TRANSFER)
+        } else if iid == IID_IPROXY_SERVER_IDENTITY {
+            .Some(SLOT_PROXY_SERVER_ID)
+        } else {
+            .None
+        }
+        let .Some(s) = slot else { return E_NOINTERFACE }
+        let ptr = std_slot_ptr(base, s)
+        u.refs = add_ref_u32(u.refs)
+        state.live_std_ids.insert(base, u)
+        match u.outer {
+            .Some(outer) => .OuterDelegating { ptr, outer, apt_kind: u.apt_kind, apt_id: u.apt_id }
+            .None => .Inner(ptr)
+        }
+    }
+    let (acq, pinned) = match std_retain_resolution(mut state, base, resolution, 1u32) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if !span_live(out_va, 8u64, true, out_gen) {
+        release_acquired_itf(mut state, acq)
+        if pinned { let _ = std_inner_release_by_base(mut state, base) }
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, acq.ptr)
+    if pinned { let _ = std_inner_release_by_base(mut state, base) }
+    S_OK
+}
+
+priv fn snapshot_mqi_inputs(count: u64, p_mqis: u64) -> Vec<MqiInput> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let inputs: Vec<MqiInput> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let slot = p_mqis + i * MULTI_QI_BYTES
+        let p_iid = port_guest_mem.GuestMemSys.rd_u64(slot)
+        let existing = port_guest_mem.GuestMemSys.rd_u64(slot + 8u64)
+        if existing != 0u64 {
+            inputs.push(.Prepopulated)
+        } else {
+            match read_guest_guid(p_iid) {
+                .Ok(iid) => inputs.push(.Pending(iid))
+                .Err(_) => inputs.push(.BadIid)
+            }
+        }
+    }
+    inputs
+}
+
+priv fn release_mqi_outputs(mut state: CombaseCState, outputs: [MqiOutput]) needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    for item in outputs {
+        if item is .Resolved(acq) {
+            release_acquired_itf(mut state, acq)
+        }
+    }
+}
+
+priv fn std_query_multiple_interfaces(
+    mut state: CombaseCState,
+    this_va: u64,
+    c_mqis: u32,
+    p_mqis: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, SLOT_MULTI_QI) else { return E_INVALIDARG }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
+    if !identity_apt_matches(e.apt_kind, e.apt_id) { return RPC_E_WRONG_THREAD }
+    let count = c_mqis.to_u64()
+    if count == 0u64 { return S_OK }
+    if count > MAX_MULTI_QI { return E_INVALIDARG }
+    let .Some(total_bytes) = checked_mul64(count, MULTI_QI_BYTES) else { return E_INVALIDARG }
+    if !writable_range(p_mqis, total_bytes) { return E_POINTER }
+    let mqis_gen = CombaseCHost.span_generation(p_mqis, total_bytes)
+    let inputs = snapshot_mqi_inputs(count, p_mqis)
+    if std_inner_add_ref_by_base(mut state, base) == 0u32 { return E_INVALIDARG }
+    let outputs: Vec<MqiOutput> = Vec.with_capacity(count)
+    let inner_hits: u32 = 0u32
+    let succeeded: u64 = 0u64
+    for input in inputs {
+        match input {
+            .Prepopulated => {
+                outputs.push(.Prepopulated)
+                succeeded += 1u64
+            }
+            .BadIid => outputs.push(.Failed(E_POINTER))
+            .Pending(iid) => {
+                match std_resolve_inner_qi(mut state, base, iid) {
+                    .Ok(res) => {
+                        let is_inner = res is .Inner(_)
+                        match std_retain_resolution(mut state, base, res, sat_add32(2u32, inner_hits)) {
+                            .Ok((acq, pinned)) => {
+                                if pinned { let _ = std_inner_release_by_base(mut state, base) }
+                                if is_inner { inner_hits = sat_add32(inner_hits, 1u32) }
+                                outputs.push(.Resolved(acq))
+                                succeeded += 1u64
+                            }
+                            .Err(hr) => {
+                                if hr == RPC_E_WRONG_THREAD || hr == E_INVALIDARG {
+                                    release_mqi_outputs(mut state, outputs.view_of())
+                                    let _ = std_inner_release_by_base(mut state, base)
+                                    return hr
+                                }
+                                outputs.push(.Failed(hr))
+                            }
+                        }
+                    }
+                    .Err(hr) => {
+                        if hr == RPC_E_WRONG_THREAD || hr == E_INVALIDARG {
+                            release_mqi_outputs(mut state, outputs.view_of())
+                            let _ = std_inner_release_by_base(mut state, base)
+                            return hr
+                        }
+                        outputs.push(.Failed(hr))
+                    }
+                }
+            }
+        }
+    }
+    if !span_live(p_mqis, total_bytes, true, mqis_gen) {
+        release_mqi_outputs(mut state, outputs.view_of())
+        let _ = std_inner_release_by_base(mut state, base)
+        return E_POINTER
+    }
+    for i in 0u64..count {
+        let slot = p_mqis + i * MULTI_QI_BYTES
+        match outputs[i] {
+            .Prepopulated => {}
+            .Resolved(acq) => {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, acq.ptr)
+                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, S_OK.cast_unsigned())
+            }
+            .Failed(hr) => {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, hr.cast_unsigned())
+            }
+        }
+    }
+    let _ = std_inner_release_by_base(mut state, base)
+    if succeeded == count { S_OK } else if succeeded > 0u64 { S_FALSE } else { E_NOINTERFACE }
+}
+
+// --- IProxyManager (slot 0) ---
+
+priv fn std_pm_create_server(state: CombaseCState, this_va: u64, rclsid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let .Some(base) = std_base(this_va, SLOT_PROXY_MGR) else { return E_INVALIDARG }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
+    if (e.flags & STDID_HAVEHANDLER) == 0u32 { return E_NOTIMPL }
+    if !identity_apt_matches(e.apt_kind, e.apt_id) { return RPC_E_WRONG_THREAD }
+    if read_guest_guid(rclsid_va).is_err() { return E_POINTER }
+    let apt = CombaseCHost.current_apartment()
+    if apt.closing || apt.kind == .None { return CO_E_NOTINITIALIZED }
+    CO_E_NOT_SUPPORTED
+}
+
+priv fn std_pm_is_connected(state: CombaseCState, this_va: u64) -> i32 {
+    let .Some(base) = std_base(this_va, SLOT_PROXY_MGR) else { return WIN32_FALSE }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return WIN32_FALSE }
+    if (e.marshal_flags & (SMFLAGS_PENDINGDISCONNECT | SMFLAGS_DISCONNECTED)) == 0u32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+@overflow(wrap)
+priv fn step_lock_count(cur: u32, lock: bool) -> u32 {
+    if lock { cur + 1u32 } else { cur - 1u32 }
+}
+
+priv fn std_pm_lock_connection(mut state: CombaseCState, this_va: u64, f_lock: i32) -> i32 needs {
+    CombaseCHost
+} {
+    let .Some(base) = std_base(this_va, SLOT_PROXY_MGR) else { return E_INVALIDARG }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
+    if !identity_apt_matches(e.apt_kind, e.apt_id) { return RPC_E_WRONG_THREAD }
+    let need = STDID_HAVEHANDLER | STDID_CLIENT
+    if (e.flags & need) != need { return E_NOTIMPL }
+    if e.apt_kind != .Sta { return S_OK }
+    let u = e
+    u.lock_count = step_lock_count(u.lock_count, f_lock != 0i32)
+    state.live_std_ids.insert(base, u)
+    if u.lock_count != 1u32 { return S_OK }
+    if (u.marshal_flags & (SMFLAGS_PENDINGDISCONNECT | SMFLAGS_DISCONNECTED)) != 0u32 {
+        CO_E_OBJNOTCONNECTED
+    } else {
+        S_OK
+    }
+}
+
+// --- IMarshal / IMarshal2 (slot 1) ---
+
+priv fn std_marshal_unmarshal_interface(
+    mut state: CombaseCState,
+    this_va: u64,
+    p_stm: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, SLOT_MARSHAL) else { return E_INVALIDARG }
+    let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let out_gen = CombaseCHost.span_generation(ppv_va, 8u64)
+    if !identity_apt_matches(e.apt_kind, e.apt_id) { return RPC_E_WRONG_THREAD }
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if p_stm == 0u64 { return E_INVALIDARG }
+    let apt = CombaseCHost.current_apartment()
+    if apt.closing || apt.kind == .None { return CO_E_NOTINITIALIZED }
+    if std_inner_add_ref_by_base(mut state, base) == 0u32 { return E_INVALIDARG }
+    let (hr, std_m) = CombaseCHost.internal_std_marshal_object(IID_IMARSHAL, MSHCTX_INPROC, 0u64)
+    if hr < 0i32 || std_m == 0u64 {
+        let _ = std_inner_release_by_base(mut state, base)
+        return if hr < 0i32 { hr } else { E_OUTOFMEMORY }
+    }
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 {
+        safe_release_fresh(mut state, std_m)
+        let _ = std_inner_release_by_base(mut state, base)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(scratch, iid)
+    let uhr: i32 = match com_method_hr(std_m, 6u64) {
+        .Ok(target) => {
+            let args: [u64; 4] = [std_m, p_stm, scratch, scratch + 16u64]
+            ((invoke_target(mut state, target, args) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        }
+        .Err(err) => err
+    }
+    safe_release_fresh(mut state, std_m)
+    let unmarshaled = if readable_range(scratch, 24u64) {
+        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    } else {
+        0u64
+    }
+    priv_free(mut state, scratch)
+    if uhr >= 0i32 {
+        let still_live = match state.live_std_ids.get_cloned(base) {
+            .Some(cur) => cur.refs > 1u32 || cur.owned_by_agg
+            .None => false
+        }
+        let apt_ok = identity_apt_matches(e.apt_kind, e.apt_id)
+        if !still_live || !apt_ok {
+            safe_release_fresh(mut state, unmarshaled)
+            let _ = std_inner_release_by_base(mut state, base)
+            return if !apt_ok { RPC_E_WRONG_THREAD } else { E_INVALIDARG }
+        }
+        if !span_live(ppv_va, 8u64, true, out_gen) {
+            safe_release_fresh(mut state, unmarshaled)
+            let _ = std_inner_release_by_base(mut state, base)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, unmarshaled)
+    }
+    let _ = std_inner_release_by_base(mut state, base)
+    uhr
+}
+
+priv fn std_marshal_release_data(
+    mut state: CombaseCState,
+    this_va: u64,
+    p_stm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = std_base(this_va, SLOT_MARSHAL) else { return E_INVALIDARG }
+    if std_inner_add_ref_by_base(mut state, base) == 0u32 { return E_INVALIDARG }
+    if p_stm == 0u64 {
+        let _ = std_inner_release_by_base(mut state, base)
+        return E_INVALIDARG
+    }
+    let (hr, std_m) = CombaseCHost.internal_std_marshal_object(IID_IMARSHAL, MSHCTX_INPROC, 0u64)
+    if hr < 0i32 || std_m == 0u64 {
+        let _ = std_inner_release_by_base(mut state, base)
+        return if hr < 0i32 { hr } else { E_OUTOFMEMORY }
+    }
+    let rhr: i32 = match com_method_hr(std_m, 7u64) {
+        .Ok(target) => {
+            let args: [u64; 2] = [std_m, p_stm]
+            ((invoke_target(mut state, target, args) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        }
+        .Err(err) => err
+    }
+    safe_release_fresh(mut state, std_m)
+    let _ = std_inner_release_by_base(mut state, base)
+    rhr
+}
+
+// --- IClientSecurity (slot 2) ---
+
+priv fn std_cs_query_blanket(state: CombaseCState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let .Some(base) = std_base(a.rcx, SLOT_CLIENT_SEC) else { return E_INVALIDARG }
+    if !state.live_std_ids.contains(base) { return E_INVALIDARG }
+    if !is_valid_iunknown(a.rdx) { return E_INVALIDARG }
+    let p_authn = a.r8
+    let p_authz = a.r9
+    let p_princ = a.arg(4u64)
+    let p_level = a.arg(5u64)
+    let p_imp = a.arg(6u64)
+    let p_info = a.arg(7u64)
+    let p_caps = a.arg(8u64)
+    if (p_authn != 0u64 && !writable_range(p_authn, 4u64))
+        || (p_authz != 0u64 && !writable_range(p_authz, 4u64))
+        || (p_princ != 0u64 && !writable_range(p_princ, 8u64))
+        || (p_level != 0u64 && !writable_range(p_level, 4u64))
+        || (p_imp != 0u64 && !writable_range(p_imp, 4u64))
+        || (p_info != 0u64 && !writable_range(p_info, 8u64))
+        || (p_caps != 0u64 && !writable_range(p_caps, 4u64))
+    {
+        return E_POINTER
+    }
+    if p_authn != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_authn, 10u32) }
+    if p_authz != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_authz, 0u32) }
+    if p_princ != 0u64 { port_guest_mem.GuestMemSys.wr_u64(p_princ, 0u64) }
+    if p_level != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_level, 0u32) }
+    if p_imp != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_imp, 0u32) }
+    if p_info != 0u64 { port_guest_mem.GuestMemSys.wr_u64(p_info, 0u64) }
+    if p_caps != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_caps, 0u32) }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_std_id_vtable(
+    mut state: CombaseCState,
+    rel: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    match rel {
+        // IProxyManager (slot 0, 0..8)
+        0u64 => res_i32(std_outer_qi(mut state, a.rcx, 0u64, a.rdx, a.r8))
+        1u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 0u64))
+        2u64 => res_u32(std_outer_release(mut state, a.rcx, 0u64))
+        3u64 => res_i32(std_pm_create_server(state, a.rcx, a.rdx))
+        4u64 => res_i32(std_pm_is_connected(state, a.rcx))
+        5u64 => res_i32(std_pm_lock_connection(mut state, a.rcx, a.i32(1u64)))
+        6u64 => {
+            if std_base(a.rcx, SLOT_PROXY_MGR) is .Some(base) {
+                if state.live_std_ids.get_cloned(base) is .Some(e) {
+                    let u = e
+                    u.marshal_flags = u.marshal_flags | SMFLAGS_DISCONNECTED
+                    state.live_std_ids.insert(base, u)
+                }
+            }
+            res_u32(0u32)
+        }
+        7u64 => {
+            let hr = match std_base(a.rcx, SLOT_PROXY_MGR) {
+                .Some(base) => match state.live_std_ids.get_cloned(base) {
+                    .Some(e) => e.hr_connect
+                    .None => E_INVALIDARG
+                }
+                .None => E_INVALIDARG
+            }
+            res_i32(hr)
+        }
+        // IMarshal / IMarshal2 (slot 1, 8..17)
+        8u64 => res_i32(std_outer_qi(mut state, a.rcx, 1u64, a.rdx, a.r8))
+        9u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 1u64))
+        10u64 => res_u32(std_outer_release(mut state, a.rcx, 1u64))
+        11u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_MARSHAL) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            if write_guest_guid(a.arg(6u64), CLSID_STD_MARSHAL).is_err() { return res_i32(E_POINTER) }
+            res_i32(S_OK)
+        }
+        12u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_MARSHAL) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            let p_size = a.arg(6u64)
+            if !writable_range(p_size, 4u64) { return res_i32(E_POINTER) }
+            if a.u32(3u64) > MSHCTX_CROSSCTX || a.arg(4u64) != 0u64 || (a.u32(5u64) & INVALID_MSHLFLAGS_MASK) != 0u32 {
+                return res_i32(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(p_size, STD_OBJREF_SIZE)
+            res_i32(S_OK)
+        }
+        13u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_MARSHAL) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.live_std_ids.get_cloned(base) else { return res_i32(E_INVALIDARG) }
+            if !identity_apt_matches(e.apt_kind, e.apt_id) { return res_i32(RPC_E_WRONG_THREAD) }
+            if a.rdx == 0u64 || a.r9 == 0u64 || a.u32(4u64) > MSHCTX_CROSSCTX || a.arg(5u64) != 0u64
+                || (a.u32(6u64) & INVALID_MSHLFLAGS_MASK) != 0u32
+            {
+                return res_i32(E_INVALIDARG)
+            }
+            if read_guest_guid(a.r8).is_err() { return res_i32(E_POINTER) }
+            res_i32(CO_E_OBJNOTCONNECTED)
+        }
+        14u64 => res_i32(std_marshal_unmarshal_interface(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        15u64 => res_i32(std_marshal_release_data(mut state, a.rcx, a.rdx))
+        16u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_MARSHAL) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.live_std_ids.get_cloned(base) else { return res_i32(E_INVALIDARG) }
+            if !identity_apt_matches(e.apt_kind, e.apt_id) { return res_i32(RPC_E_WRONG_THREAD) }
+            res_i32(S_OK)
+        }
+        // IClientSecurity (slot 2, 17..23)
+        17u64 => res_i32(std_outer_qi(mut state, a.rcx, 2u64, a.rdx, a.r8))
+        18u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 2u64))
+        19u64 => res_u32(std_outer_release(mut state, a.rcx, 2u64))
+        20u64 => res_i32(std_cs_query_blanket(state, a))
+        21u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_CLIENT_SEC) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) || !is_valid_iunknown(a.rdx) { return res_i32(E_INVALIDARG) }
+            res_i32(E_NOINTERFACE)
+        }
+        22u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_CLIENT_SEC) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            if clear_guest_ptr(a.r8).is_err() { return res_i32(E_POINTER) }
+            if !is_valid_iunknown(a.rdx) { return res_i32(E_INVALIDARG) }
+            res_i32(E_NOINTERFACE)
+        }
+        // IRpcOptions (slot 3, 23..28)
+        23u64 => res_i32(std_outer_qi(mut state, a.rcx, 3u64, a.rdx, a.r8))
+        24u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 3u64))
+        25u64 => res_u32(std_outer_release(mut state, a.rcx, 3u64))
+        26u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_RPC_OPT) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            let prop = a.u32(2u64)
+            if !is_valid_iunknown(a.rdx) || prop > RPCOPT_MAX_PROP || ((RPCOPT_SET_MASK >> prop) & 1u32) == 0u32 {
+                return res_i32(E_INVALIDARG)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        27u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_RPC_OPT) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            let prop = a.u32(2u64)
+            if !is_valid_iunknown(a.rdx) || !writable_range(a.r9, 8u64) || (prop != 1u32 && prop != 2u32) {
+                return res_i32(E_INVALIDARG)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        // ICallFactory (slot 4, 28..32)
+        28u64 => res_i32(std_outer_qi(mut state, a.rcx, 4u64, a.rdx, a.r8))
+        29u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 4u64))
+        30u64 => res_u32(std_outer_release(mut state, a.rcx, 4u64))
+        31u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_CALL_FACTORY) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            if clear_guest_ptr(a.arg(4u64)).is_err() { return res_i32(E_INVALIDARG) }
+            if read_guest_guid(a.rdx).is_err() { return res_i32(E_POINTER) }
+            let .Ok(iid2) = read_guest_guid(a.r9) else { return res_i32(E_POINTER) }
+            if a.r8 != 0u64 && iid2 != IID_IUNKNOWN { return res_i32(E_INVALIDARG) }
+            res_i32(E_NOINTERFACE)
+        }
+        // IForegroundTransfer (slot 5, 32..36)
+        32u64 => res_i32(std_outer_qi(mut state, a.rcx, 5u64, a.rdx, a.r8))
+        33u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 5u64))
+        34u64 => res_u32(std_outer_release(mut state, a.rcx, 5u64))
+        35u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_FG_TRANSFER) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            res_i32(CO_E_OBJNOTCONNECTED)
+        }
+        // IProxyServerIdentity (slot 6, 36..41)
+        36u64 => res_i32(std_outer_qi(mut state, a.rcx, 6u64, a.rdx, a.r8))
+        37u64 => res_u32(std_outer_add_ref(mut state, a.rcx, 6u64))
+        38u64 => res_u32(std_outer_release(mut state, a.rcx, 6u64))
+        39u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_PROXY_SERVER_ID) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            if write_guest_u32(a.rdx, 0u32).is_err() { return res_i32(E_POINTER) }
+            res_i32(CO_E_OBJNOTCONNECTED)
+        }
+        40u64 => {
+            let .Some(base) = std_base(a.rcx, SLOT_PROXY_SERVER_ID) else { return res_i32(E_INVALIDARG) }
+            if !state.live_std_ids.contains(base) { return res_i32(E_INVALIDARG) }
+            if clear_guest_ptr(a.r9).is_err() { return res_i32(E_POINTER) }
+            res_i32(CO_E_OBJNOTCONNECTED)
+        }
+        // IInternalUnknown (slot 7, 41..45)
+        41u64 => res_i32(std_inner_qi(mut state, a.rcx, 7u64, a.rdx, a.r8))
+        42u64 => res_u32(match std_base(a.rcx, 7u64) { .Some(b) => std_inner_add_ref_by_base(mut state, b), .None => 0u32 })
+        43u64 => res_u32(match std_base(a.rcx, 7u64) { .Some(b) => std_inner_release_by_base(mut state, b), .None => 0u32 })
+        44u64 => res_i32(std_query_internal_interface(mut state, a.rcx, a.rdx, a.r8))
+        // IMultiQI (slot 8, 45..49)
+        45u64 => res_i32(std_inner_qi(mut state, a.rcx, 8u64, a.rdx, a.r8))
+        46u64 => res_u32(match std_base(a.rcx, 8u64) { .Some(b) => std_inner_add_ref_by_base(mut state, b), .None => 0u32 })
+        47u64 => res_u32(match std_base(a.rcx, 8u64) { .Some(b) => std_inner_release_by_base(mut state, b), .None => 0u32 })
+        48u64 => res_i32(std_query_multiple_interfaces(mut state, a.rcx, a.u32(1u64), a.r8))
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI InternalCreateIdentityHandler(IUnknown *pUnkOuter, REFIID riid, void **ppv)`
+pub fn internal_create_identity_handler(
+    mut state: CombaseCState,
+    punk_outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let out_gen = CombaseCHost.span_generation(ppv_va, 8u64)
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if CombaseCHost.current_apartment().closing { return CO_E_NOTINITIALIZED }
+    let outer: Option<WatchedUnknown> = if punk_outer == 0u64 {
+        .None
+    } else {
+        let .Ok(w) = watched_capture(punk_outer) else { return E_INVALIDARG }
+        if iid != IID_IUNKNOWN && iid != IID_IINTERNAL_UNKNOWN {
+            if iid == IID_IMARSHAL || iid == IID_IMARSHAL2
+                || iid == IID_ISTD_IDENTITY || iid == IID_IPROXY_MANAGER
+            {
+                return E_INVALIDARG
+            }
+            return E_NOINTERFACE
+        }
+        .Some(w)
+    }
+    let (apt_kind, apt_id) = current_identity_apt()
+    let base = match create_std_identity_raw(mut state, outer, false, STDID_CLIENT | STDID_HAVEHANDLER, apt_kind, apt_id) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let hr = std_inner_qi_resolved(mut state, base, iid, ppv_va, out_gen)
+    let _ = std_inner_release_by_base(mut state, base)
+    hr
+}

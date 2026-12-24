@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/combase.rs
+// (Wine 11.23 / 12.0-rc2 dlls/combase/combase.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Win64 GPR/stack ABI dispatcher for all 100 `combase.dll` exports owned by
+/// `win32_combase_c` plus the 246 internal COM vtable tokens (`COM_VTABLE_BASE..END`).
+namespace win32_combase_c
+
+priv fn proxy_index_from_offset(off: u32) -> u32 {
+    // ASCII order of 3..=32: "10".."29" (0..20), "3" (20), "30".."32" (21..24), "4".."9" (24..30).
+    if off < 20u32 {
+        10u32 + off
+    } else if off == 20u32 {
+        3u32
+    } else if off < 24u32 {
+        30u32 + (off - 21u32)
+    } else {
+        4u32 + (off - 24u32)
+    }
+}
+
+priv fn dispatch_primary(
+    mut state: CombaseCState,
+    id: u32,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if id >= 28u32 && id <= 57u32 {
+        let idx = proxy_index_from_offset(id - 28u32)
+        let name = EXPORT_NAMES[id.to_u64()]
+        let self_va = state.dispatch_base + id.to_u64() * state.dispatch_stride
+        return res_i64(ndr_proxy_forwarding_fn(idx, name, self_va, a))
+    }
+    if id >= 58u32 && id <= 87u32 {
+        let idx = proxy_index_from_offset(id - 58u32)
+        return res_i64(object_stubless_client_fn(idx, a))
+    }
+    match id {
+        0u32 => {
+            clear_cleanup_flag(mut state, a.u32(0u64))
+            res_u32(0u32)
+        } // ClearCleanupFlag
+        1u32 => res_i32(co_register_activation_filter(mut state, a.rcx)) // CoRegisterActivationFilter
+        2u32 => res_i32(co_register_channel_hook(mut state, a.rcx, a.rdx)) // CoRegisterChannelHook
+        3u32 => res_i32(co_register_initialize_spy(mut state, a.rcx, a.rdx)) // CoRegisterInitializeSpy
+        4u32 => res_i32(co_register_message_filter(mut state, a.rcx, a.rdx)) // CoRegisterMessageFilter
+        5u32 => res_i32(co_register_surrogate(mut state, a.rcx)) // CoRegisterSurrogate
+        6u32 => res_i32(co_resume_class_objects()) // CoResumeClassObjects
+        7u32 => res_i32(co_revoke_initialize_spy(mut state, a.rcx)) // CoRevokeInitializeSpy
+        8u32 => res_i32(co_suspend_class_objects()) // CoSuspendClassObjects
+        9u32 => res_i32(co_vrf_check_thread_state(mut state, a.rcx)) // CoVrfCheckThreadState
+        10u32 => res_i32(co_vrf_get_thread_state(mut state, a.rcx)) // CoVrfGetThreadState
+        11u32 => {
+            co_vrf_release_thread_state(mut state, a.rcx)
+            res_u32(0u32)
+        } // CoVrfReleaseThreadState
+        12u32 => res_i32(co_wait_for_multiple_handles(mut state, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64))) // CoWaitForMultipleHandles
+        13u32 => res_i32(co_wait_for_multiple_objects(mut state, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64))) // CoWaitForMultipleObjects
+        14u32 => res_i32(dll_debug_object_rpc_hook(mut state, a.i32(0u64), a.rdx)) // DllDebugObjectRPCHook
+        15u32 => res_i32(get_catalog_helper(mut state, a.rcx, a.rdx)) // GetCatalogHelper
+        16u32 => res_i32(internal_cc_get_class_info_for_dde(mut state, a.rcx, a.rdx)) // InternalCCGetClassInformationForDde
+        17u32 => res_i32(internal_cc_get_class_info_from_key(mut state, a.rcx)) // InternalCCGetClassInformationFromKey
+        18u32 => res_i32(internal_cc_set_dde_server_window(mut state, a.u32(0u64), a.rdx)) // InternalCCSetDdeServerWindow
+        19u32 => res_i32(internal_co_is_surrogate_process(state)) // InternalCoIsSurrogateProcess
+        20u32 => res_i32(internal_create_cagg_id(mut state, a.rcx, a.rdx)) // InternalCreateCAggId
+        21u32 => res_i32(internal_create_identity_handler(mut state, a.rcx, a.rdx, a.r8)) // InternalCreateIdentityHandler
+        22u32 => res_i32(internal_get_window_prop_interface(mut state, a.rcx, a.rdx, a.i32(2u64), a.r9, a.arg(4u64))) // InternalGetWindowPropInterface
+        23u32 => res_i32(internal_ole_modal_loop_block_fn(mut state)) // InternalOleModalLoopBlockFn
+        24u32 => res_i32(internal_register_window_prop_interface(mut state, a.rcx, a.rdx, a.r8, a.i32(3u64), a.arg(4u64))) // InternalRegisterWindowPropInterface
+        25u32 => res_i32(internal_sta_invoke(mut state, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))) // InternalSTAInvoke
+        26u32 => res_i32(internal_set_apt_call_ctrl_on_tls_if_required(mut state)) // InternalSetAptCallCtrlOnTlsIfRequired
+        27u32 => res_i32(is_error_propagation_enabled()) // IsErrorPropagationEnabled
+        88u32 => res_i32(ro_capture_error_context(mut state, a.i32(0u64))) // RoCaptureErrorContext
+        89u32 => {
+            ro_free_parameterized_type_extra(mut state, a.rcx)
+            res_u32(0u32)
+        } // RoFreeParameterizedTypeExtra
+        90u32 => res_i32(ro_get_matching_restricted_error_info(mut state, a.i32(0u64), a.rdx)) // RoGetMatchingRestrictedErrorInfo
+        91u32 => res_i32(ro_get_parameterized_type_instance_iid(mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))) // RoGetParameterizedTypeInstanceIID
+        92u32 => res_i32(ro_inspect_captured_stack_back_trace(mut state, a.rcx, a.u16(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // RoInspectCapturedStackBackTrace
+        93u32 => res_i32(ro_inspect_thread_error_info(mut state, a.rcx, a.u16(1u64), a.r8, a.r9, a.arg(4u64))) // RoInspectThreadErrorInfo
+        94u32 => res_u64(ro_parameterized_type_extra_get_type_signature(state, a.rcx)) // RoParameterizedTypeExtraGetTypeSignature
+        95u32 => res_i32(ro_register_for_apartment_shutdown(mut state, a.rcx, a.rdx, a.r8)) // RoRegisterForApartmentShutdown
+        96u32 => res_i32(ro_report_failed_delegate(mut state, a.rcx, a.rdx)) // RoReportFailedDelegate
+        97u32 => res_i32(ro_resolve_restricted_error_info_reference(mut state, a.rcx, a.rdx)) // RoResolveRestrictedErrorInfoReference
+        98u32 => res_i32(ro_unregister_for_apartment_shutdown(mut state, a.rcx)) // RoUnregisterForApartmentShutdown
+        99u32 => {
+            set_cleanup_flag(mut state, a.u32(0u64))
+            res_u32(0u32)
+        } // SetCleanupFlag
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_com_vtable(
+    mut state: CombaseCState,
+    slot: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if state.destroyed { return .Unimplemented }
+    if slot < 10u64 {
+        return res_i32(dispatch_meta_builder_state(mut state, slot, a))
+    }
+    if slot < 15u64 {
+        return dispatch_agg_id_vtable(mut state, slot - 10u64, a)
+    }
+    if slot < 64u64 {
+        return dispatch_std_id_vtable(mut state, slot - 15u64, a)
+    }
+    if slot < 84u64 {
+        return dispatch_proc_info_vtable(mut state, slot - 64u64, a)
+    }
+    if slot < 121u64 {
+        return dispatch_class_info_vtable(mut state, slot - 84u64, a)
+    }
+    if slot < 171u64 {
+        return dispatch_runtime_info_vtable(mut state, slot - 121u64, a)
+    }
+    if slot < 246u64 {
+        return dispatch_catalog_vtable(mut state, slot - 171u64, a)
+    }
+    .Unimplemented
+}
+
+/// Dispatch a primary export by dense ID (`0..100`) with active `CombaseCHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: CombaseCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_primary(mut state, id, a))
+}
+
+/// Dispatch a primary export by dense ID (`0..100`) with `CombaseCHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: CombaseCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys } {
+    provide { CombaseCHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a primary export VA or internal COM vtable token with active `CombaseCHost`.
+pub fn dispatch_va_with_host(
+    mut state: CombaseCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if state.destroyed { return .None }
+    state.dispatch_base = base
+    state.dispatch_stride = stride
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return .Some(dispatch_primary(mut state, id, a))
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_com_vtable(mut state, slot, a))
+    }
+    .None
+}
+
+/// Dispatch a primary export VA or internal COM vtable token with `CombaseCHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: CombaseCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys } {
+    provide { CombaseCHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and `CombaseCHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: CombaseCState,
+    token: u64,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `CombaseCHost`.
+pub fn dispatch_token_with_host(
+    mut state: CombaseCState,
+    token: u64,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name with `CombaseCHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: CombaseCState,
+    name: str,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name with active `CombaseCHost`.
+pub fn dispatch_by_name_with_host(
+    mut state: CombaseCState,
+    name: str,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}

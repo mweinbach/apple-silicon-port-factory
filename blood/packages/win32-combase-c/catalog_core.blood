@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/catalog469.rs
+// (retail Windows 10/11 x64 combase.dll catalog behavior; replaces Wine 12
+// stub entry in db/wine12_exports.tsv).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// `CComCatalog` singleton (9 COM interfaces, 75 vtable slots) and exported
+/// `GetCatalogHelper(REFIID riid, void **ppv)`.
+namespace win32_combase_c
+
+priv const WINRT_CATALOG_RESERVED_FLAGS: u32 = 0x0040_0CE8u32
+
+priv fn catalog_slot_for_iid(iid: Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN || iid == IID_ICOM_CATALOG {
+        .Some(0u64)
+    } else if iid == IID_ICOM_CATALOG_SCM {
+        .Some(1u64)
+    } else if iid == IID_ICOM_CATALOG_INTERNAL {
+        .Some(2u64)
+    } else if iid == IID_ICOM_CATALOG2 {
+        .Some(3u64)
+    } else if iid == IID_ICOM_CATALOG2_INTERNAL {
+        .Some(4u64)
+    } else if iid == IID_IWINRT_CATALOG_INTERNAL {
+        .Some(5u64)
+    } else if iid == IID_ICOM_CATALOG_SETTINGS {
+        .Some(6u64)
+    } else if iid == IID_ICOM_CATALOG_TREAT_AS_CLASS {
+        .Some(7u64)
+    } else if iid == IID_ITYPELIB_CATALOG_INTERNAL {
+        .Some(8u64)
+    } else {
+        .None
+    }
+}
+
+priv fn ensure_catalog_singleton(mut state: CombaseCState) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.destroyed {
+        return .Err(E_OUTOFMEMORY)
+    }
+    if state.catalog_base != 0u64 {
+        return .Ok(state.catalog_base)
+    }
+    if !ensure_vtables(mut state) {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let base = priv_alloc(mut state, 72u64)
+    if base == 0u64 {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = guest_wr_u64(base, state.vtables.cat0)
+    let _ = guest_wr_u64(base + 8u64, state.vtables.cat1)
+    let _ = guest_wr_u64(base + 16u64, state.vtables.cat2)
+    let _ = guest_wr_u64(base + 24u64, state.vtables.cat3)
+    let _ = guest_wr_u64(base + 32u64, state.vtables.cat4)
+    let _ = guest_wr_u64(base + 40u64, state.vtables.cat5)
+    let _ = guest_wr_u64(base + 48u64, state.vtables.cat6)
+    let _ = guest_wr_u64(base + 56u64, state.vtables.cat7)
+    let _ = guest_wr_u64(base + 64u64, state.vtables.cat8)
+    state.catalog_base = base
+    if state.catalog_refs == 0u32 {
+        state.catalog_refs = 1u32
+    }
+    .Ok(base)
+}
+
+priv fn verify_catalog_this(state: CombaseCState, slot: u64, this_va: u64) -> bool {
+    if state.destroyed || state.catalog_base == 0u64 {
+        return false
+    }
+    let .Some(base) = checked_sub64(this_va, slot * 8u64) else {
+        return false
+    }
+    base == state.catalog_base
+}
+
+priv fn catalog_add_ref_inner(mut state: CombaseCState) -> u32 {
+    let next = sat_add32(state.catalog_refs, 1u32)
+    if next == 0u32 { next = 1u32 }
+    state.catalog_refs = next
+    next
+}
+
+priv fn catalog_release_inner(mut state: CombaseCState) -> u32 {
+    // Singleton stays alive across guest over-release (floor = 1)
+    // and stays pinned if refcount saturated at u32::MAX.
+    let cur = state.catalog_refs
+    if cur <= 1u32 {
+        state.catalog_refs = 1u32
+        return 1u32
+    }
+    if cur == std.u32.MAX {
+        return std.u32.MAX
+    }
+    let next = cur - 1u32
+    state.catalog_refs = next
+    next
+}
+
+priv fn cat_iunknown(
+    mut state: CombaseCState,
+    slot: u64,
+    method: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !verify_catalog_this(state, slot, a.rcx) {
+        if method == 0u64 { return res_i32(E_INVALIDARG) }
+        return res_u32(0u32)
+    }
+    if method == 0u64 {
+        if clear_guest_ptr(a.r8).is_err() { return res_i32(E_POINTER) }
+        let .Ok(iid) = read_guest_guid(a.rdx) else { return res_i32(E_POINTER) }
+        let .Ok(base) = ensure_catalog_singleton(mut state) else { return res_i32(E_OUTOFMEMORY) }
+        let .Some(target_slot) = catalog_slot_for_iid(iid) else { return res_i32(E_NOINTERFACE) }
+        let _ = catalog_add_ref_inner(mut state)
+        let _ = guest_wr_u64(a.r8, base + target_slot * 8u64)
+        res_i32(S_OK)
+    } else if method == 1u64 {
+        res_u32(catalog_add_ref_inner(mut state))
+    } else {
+        res_u32(catalog_release_inner(mut state))
+    }
+}
+
+priv fn lookup_class_info_from_progid(
+    mut state: CombaseCState,
+    progid_va: u64,
+    riid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Ok(progid) = read_guest_wide_strict(state, progid_va, MAX_REG_KEY_CHARS) else {
+        return E_INVALIDARG
+    }
+    if !is_valid_reg_component(progid) {
+        return E_INVALIDARG
+    }
+    let .Some(clsid) = reg_query_subkey_guid(HKEY_CLASSES_ROOT, "${progid}\\CLSID") else {
+        return REGDB_E_CLASSNOTREG
+    }
+    lookup_class_info(mut state, clsid, riid, ppv_va)
+}
+
+priv fn lookup_proxy_stub_clsid(iid: Guid, out_clsid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if iid == GUID_ZERO {
+        return REGDB_E_IIDNOTREG
+    }
+    let key = "Interface\\${guid_to_braced(iid, true)}\\ProxyStubClsid32"
+    let .Some(clsid) = reg_query_subkey_guid(HKEY_CLASSES_ROOT, key) else {
+        return REGDB_E_IIDNOTREG
+    }
+    guest_write_guid_raw(out_clsid_va, clsid)
+    S_OK
+}
+
+priv fn cat_common_get_class_info(
+    mut state: CombaseCState,
+    clsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let .Ok(clsid) = read_guest_guid(clsid_va) else { return E_POINTER }
+    let .Ok(riid) = read_guest_guid(riid_va) else { return E_POINTER }
+    lookup_class_info(mut state, clsid, riid, ppv_va)
+}
+
+priv fn cat_common_get_process_info(
+    mut state: CombaseCState,
+    appid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let .Ok(appid) = read_guest_guid(appid_va) else { return E_POINTER }
+    let .Ok(riid) = read_guest_guid(riid_va) else { return E_POINTER }
+    create_process_info(mut state, appid, riid, ppv_va)
+}
+
+priv fn cat_common_get_progid(
+    mut state: CombaseCState,
+    progid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let .Ok(riid) = read_guest_guid(riid_va) else { return E_POINTER }
+    lookup_class_info_from_progid(mut state, progid_va, riid, ppv_va)
+}
+
+priv fn cat_not_impl_ppv(ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { E_POINTER } else { E_NOTIMPL }
+}
+
+priv fn cat3_get_native_registry_catalog(
+    mut state: CombaseCState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Ok(base) = ensure_catalog_singleton(mut state) else { return E_OUTOFMEMORY }
+    // Preserve canonical COM IUnknown identity (slot 0) on the shared singleton.
+    let target_slot: u64 = if iid == IID_IUNKNOWN || iid == IID_ICOM_CATALOG {
+        0u64
+    } else if iid == IID_ICOM_CATALOG_INTERNAL {
+        2u64
+    } else if iid == IID_ICOM_CATALOG_SETTINGS {
+        6u64
+    } else if iid == IID_ICOM_CATALOG_TREAT_AS_CLASS {
+        7u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = catalog_add_ref_inner(mut state)
+    let _ = guest_wr_u64(ppv_va, base + target_slot * 8u64)
+    S_OK
+}
+
+priv fn cat5_get_runtime_class_info(
+    mut state: CombaseCState,
+    flags: u32,
+    class_id_va: u64,
+    pkg_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    if (flags & WINRT_CATALOG_RESERVED_FLAGS) != 0u32 { return E_INVALIDARG }
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Ok(class_id) = read_guest_wide_strict(state, class_id_va, MAX_REG_KEY_CHARS) else {
+        return E_INVALIDARG
+    }
+    if !is_valid_reg_component(class_id) { return E_INVALIDARG }
+    if pkg_va != 0u64 {
+        let .Ok(pkg) = read_guest_wide_strict(state, pkg_va, MAX_REG_KEY_CHARS) else {
+            return E_INVALIDARG
+        }
+        if !pkg.is_empty() { return REGDB_E_CLASSNOTREG }
+    }
+    lookup_runtime_class_info(mut state, class_id, iid, ppv_va)
+}
+
+priv fn cat5_get_proxy_stub_clsid(
+    state: CombaseCState,
+    iid_va: u64,
+    pkg_va: u64,
+    out_clsid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if write_guest_guid(out_clsid_va, GUID_ZERO).is_err() { return E_POINTER }
+    let .Ok(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    if pkg_va != 0u64 {
+        let .Ok(pkg) = read_guest_wide_strict(state, pkg_va, MAX_REG_KEY_CHARS) else {
+            return E_INVALIDARG
+        }
+        if !pkg.is_empty() { return REGDB_E_IIDNOTREG }
+    }
+    lookup_proxy_stub_clsid(iid, out_clsid_va)
+}
+
+priv fn cat7_get_treat_as_class(clsid_old_va: u64, out_new_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if !writable_range(out_new_va, 16u64) { return E_POINTER }
+    let .Ok(old) = read_guest_guid(clsid_old_va) else { return E_POINTER }
+    if old == GUID_ZERO { return REGDB_E_CLASSNOTREG }
+    let key = "CLSID\\${guid_to_braced(old, true)}\\TreatAs"
+    let .Some(target) = reg_query_subkey_guid(HKEY_CLASSES_ROOT, key) else {
+        return REGDB_E_CLASSNOTREG
+    }
+    if write_guest_guid(out_new_va, target).is_err() { E_POINTER } else { S_OK }
+}
+
+priv fn cat8_get_typelib_path(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let typelib_id_va = a.rdx
+    let major = a.u32(2u64)
+    let minor = a.u32(3u64)
+    let lcid = a.u32(5u64)
+    let out_path_va = a.arg(6u64)
+    let out_major_va = a.arg(7u64)
+    let out_minor_va = a.arg(8u64)
+    if write_guest_u64(out_path_va, 0u64).is_err() { return E_POINTER }
+    if out_major_va != 0u64 && write_guest_u32(out_major_va, 0u32).is_err() { return E_POINTER }
+    if out_minor_va != 0u64 && write_guest_u32(out_minor_va, 0u32).is_err() { return E_POINTER }
+    let .Ok(lib_id) = read_guest_guid(typelib_id_va) else { return E_POINTER }
+    if lib_id == GUID_ZERO { return TYPE_E_LIBNOTREGISTERED }
+
+    let maj_s = format_u32_hex_lower(major)
+    let min_s = format_u32_hex_lower(minor)
+    let ver_root = "TypeLib\\${guid_to_braced(lib_id, true)}\\${maj_s}.${min_s}"
+    let found: Option<str> = .None
+    if lcid != 0u32 {
+        let lcid_s = format_u32_hex_lower(lcid)
+        let c1 = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${ver_root}\\${lcid_s}\\win64")
+        if opt_str_non_empty(c1) { found = move c1 }
+    }
+    if found.is_none() {
+        let c2 = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${ver_root}\\0\\win64")
+        if opt_str_non_empty(c2) { found = move c2 }
+    }
+    if found.is_none() && lcid != 0u32 {
+        let lcid_s = format_u32_hex_lower(lcid)
+        let c3 = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${ver_root}\\${lcid_s}\\win32")
+        if opt_str_non_empty(c3) { found = move c3 }
+    }
+    if found.is_none() {
+        let c4 = reg_query_subkey_default(HKEY_CLASSES_ROOT, "${ver_root}\\0\\win32")
+        if opt_str_non_empty(c4) { found = move c4 }
+    }
+    let .Some(tlb_path) = found else { return TYPE_E_LIBNOTREGISTERED }
+    let h = match CombaseCHost.hstring_create(tlb_path) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let _ = guest_wr_u64(out_path_va, h)
+    if out_major_va != 0u64 { let _ = guest_wr_u32(out_major_va, major) }
+    if out_minor_va != 0u64 { let _ = guest_wr_u32(out_minor_va, minor) }
+    S_OK
+}
+
+priv fn cat8_get_help_directory(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let out_dir_va = a.arg(5u64)
+    if write_guest_u64(out_dir_va, 0u64).is_err() { return E_POINTER }
+    let .Ok(lib_id) = read_guest_guid(a.rdx) else { return E_POINTER }
+    if lib_id == GUID_ZERO { return TYPE_E_LIBNOTREGISTERED }
+    let maj_s = format_u32_hex_lower(a.u32(2u64))
+    let min_s = format_u32_hex_lower(a.u32(3u64))
+    let sub = "TypeLib\\${guid_to_braced(lib_id, true)}\\${maj_s}.${min_s}\\HELPDIR"
+    let dir_opt = reg_query_subkey_default(HKEY_CLASSES_ROOT, sub)
+    if !opt_str_non_empty(dir_opt) { return TYPE_E_LIBNOTREGISTERED }
+    let .Some(dir) = dir_opt else { return TYPE_E_LIBNOTREGISTERED }
+    match CombaseCHost.hstring_create(dir) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_dir_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn cat8_is_typelib_registered(state: CombaseCState, a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if !verify_catalog_this(state, 8u64, a.rcx) { return 0u32 }
+    let .Ok(lib_id) = read_guest_guid(a.rdx) else { return 0u32 }
+    if lib_id == GUID_ZERO { return 0u32 }
+    let pkg_id = a.r8
+    if pkg_id != 0u64 {
+        let .Some(pkg) = CombaseCHost.hstring_read(pkg_id) else { return 0u32 }
+        if !pkg.is_empty() { return 0u32 }
+    }
+    let key = "TypeLib\\${guid_to_braced(lib_id, true)}"
+    if CombaseCHost.reg_key_exists(HKEY_CLASSES_ROOT, key) { 1u32 } else { 0u32 }
+}
+
+priv fn dispatch_catalog_vtable(
+    mut state: CombaseCState,
+    rel: u64,
+    a: Win64Args,
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let (slot, sub) = if rel < 13u64 {
+        (0u64, rel)
+    } else if rel < 27u64 {
+        (1u64, rel - 13u64)
+    } else if rel < 41u64 {
+        (2u64, rel - 27u64)
+    } else if rel < 48u64 {
+        (3u64, rel - 41u64)
+    } else if rel < 53u64 {
+        (4u64, rel - 48u64)
+    } else if rel < 59u64 {
+        (5u64, rel - 53u64)
+    } else if rel < 64u64 {
+        (6u64, rel - 59u64)
+    } else if rel < 68u64 {
+        (7u64, rel - 64u64)
+    } else {
+        (8u64, rel - 68u64)
+    }
+    if sub < 3u64 {
+        return cat_iunknown(mut state, slot, sub, a)
+    }
+    // Special non-HRESULT return values first.
+    if rel == 63u64 {
+        if verify_catalog_this(state, 6u64, a.rcx) {
+            return res_u64(HKEY_CLASSES_ROOT)
+        }
+        return res_u64(0u64)
+    }
+    if rel == 74u64 {
+        return res_u32(cat8_is_typelib_registered(state, a))
+    }
+    if !verify_catalog_this(state, slot, a.rcx) {
+        return res_i32(E_INVALIDARG)
+    }
+    match rel {
+        // IComCatalog (slot 0)
+        3u64 => res_i32(cat_common_get_class_info(mut state, a.rdx, a.r8, a.r9))
+        4u64 | 6u64 | 7u64 | 8u64 | 9u64 | 10u64 => res_i32(cat_not_impl_ppv(a.r9))
+        5u64 => res_i32(cat_common_get_process_info(mut state, a.rdx, a.r8, a.r9))
+        11u64 => res_i32(E_NOTIMPL)
+        12u64 => res_i32(cat_common_get_progid(mut state, a.rdx, a.r8, a.r9))
+        // IComCatalogSCM (slot 1)
+        16u64 => res_i32(cat_common_get_class_info(mut state, a.r9, a.arg(4u64), a.arg(5u64)))
+        17u64 | 19u64 | 20u64 | 21u64 | 22u64 | 23u64 => res_i32(cat_not_impl_ppv(a.arg(4u64)))
+        18u64 => res_i32(cat_common_get_process_info(mut state, a.r9, a.arg(4u64), a.arg(5u64)))
+        24u64 | 26u64 => res_i32(E_NOTIMPL)
+        25u64 => res_i32(cat_common_get_progid(mut state, a.r8, a.r9, a.arg(4u64)))
+        // IComCatalogInternal (slot 2)
+        30u64 => res_i32(cat_common_get_class_info(mut state, a.r9, a.arg(4u64), a.arg(5u64)))
+        31u64 | 33u64 | 34u64 | 35u64 | 36u64 | 37u64 => res_i32(cat_not_impl_ppv(a.arg(4u64)))
+        32u64 => res_i32(cat_common_get_process_info(mut state, a.r8, a.r9, a.arg(4u64)))
+        38u64 => res_i32(E_NOTIMPL)
+        39u64 => res_i32(cat_common_get_progid(mut state, a.r8, a.r9, a.arg(4u64)))
+        40u64 => {
+            if write_guest_guid(a.r8, GUID_ZERO).is_err() { return res_i32(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return res_i32(E_POINTER) }
+            res_i32(lookup_proxy_stub_clsid(iid, a.r8))
+        }
+        // IComCatalog2 (slot 3)
+        44u64 => res_i32(cat_not_impl_ppv(a.arg(4u64)))
+        45u64 => res_i32(cat_not_impl_ppv(a.arg(5u64)))
+        46u64 => res_i32(cat3_get_native_registry_catalog(mut state, a.rdx, a.r8))
+        47u64 => {
+            if clear_guest_ptr(a.r8).is_err() || read_guest_guid(a.rdx).is_err() {
+                res_i32(E_POINTER)
+            } else {
+                res_i32(E_NOTIMPL)
+            }
+        }
+        // IComCatalog2Internal (slot 4)
+        51u64 => res_i32(cat_not_impl_ppv(a.arg(6u64)))
+        52u64 => res_i32(cat_not_impl_ppv(a.arg(7u64)))
+        // IWinRTCatalogInternal (slot 5)
+        56u64 => res_i32(cat5_get_runtime_class_info(mut state, a.u32(1u64), a.r9, a.arg(4u64), a.arg(6u64), a.arg(7u64)))
+        57u64 => res_i32(cat_not_impl_ppv(a.arg(6u64)))
+        58u64 => res_i32(cat5_get_proxy_stub_clsid(state, a.r8, a.r9, a.arg(4u64)))
+        // IComCatalogSettings (slot 6)
+        62u64 => res_i32(E_NOTIMPL)
+        // IComCatalogTreatAsClass (slot 7)
+        67u64 => res_i32(cat7_get_treat_as_class(a.rdx, a.r8))
+        // ITypeLibCatalogInternal (slot 8)
+        71u64 => res_i32(cat8_get_typelib_path(a))
+        72u64 => res_i32(cat8_get_help_directory(a))
+        73u64 => res_i32(cat_not_impl_ppv(a.rdx))
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI GetCatalogHelper(REFIID riid, void **ppv)`
+///
+/// Initializes the owned `CComCatalog` singleton and queries it for `riid`.
+/// Does not require COM apartment initialization (`CoInitializeEx`).
+pub fn get_catalog_helper(
+    mut state: CombaseCState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
+    let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Ok(base) = ensure_catalog_singleton(mut state) else { return E_OUTOFMEMORY }
+    let .Some(slot) = catalog_slot_for_iid(iid) else { return E_NOINTERFACE }
+    let _ = catalog_add_ref_inner(mut state)
+    let _ = guest_wr_u64(ppv_va, base + slot * 8u64)
+    S_OK
+}

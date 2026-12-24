@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/error.rs (Win64 WinRT
+// restricted error identity and inspection exports, roerrorapi.h).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Restricted error identity and local WinRT diagnostics:
+/// `IsErrorPropagationEnabled`, `RoCaptureErrorContext`,
+/// `RoGetMatchingRestrictedErrorInfo`, `RoInspectCapturedStackBackTrace`,
+/// `RoInspectThreadErrorInfo`, `RoReportFailedDelegate`, and
+/// `RoResolveRestrictedErrorInfoReference`, plus `error_report` and registry
+/// helpers for `win32_combase_core` (`0x16`) wiring.
+namespace win32_combase_c
+
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const MAX_ERROR_FRAMES: u32 = 128u32
+priv const ERROR_REF_LEN: u64 = 19u64 // "RO-" + 16 uppercase hex digits
+
+/// Allocate the next unique restricted-error reference string (`RO-XXXXXXXXXXXXXXXX`).
+pub fn error_next_reference(mut state: CombaseCState) -> str {
+    let id = state.next_error_ref_id
+    state.next_error_ref_id = sat_add64(id, 1u64)
+    let s = std.text.with_capacity(19u64)
+    s.push("RO-")
+    s.push(format_u64_hex16_upper(id))
+    s
+}
+
+/// Register a live `RestrictedErrorObj` created by `win32_combase_core` (`0x16`).
+pub fn error_register(mut state: CombaseCState, obj_va: u64, hr: i32, reference: str) -> bool {
+    if obj_va == 0u64 || state.destroyed { return false }
+    state.live_errors.insert(
+        obj_va,
+        LiveErrorEntry {
+            hr
+            reference: reference.clone()
+            trace_addr: 0u64
+            trace_count: 0u32
+            trace_frames: []
+            owns_trace_alloc: false
+        },
+    )
+    true
+}
+
+/// Unregister a released `RestrictedErrorObj` and free any owned trace buffer.
+pub fn error_unregister(mut state: CombaseCState, obj_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.live_errors.remove(obj_va) is .Some(entry) {
+        if entry.owns_trace_alloc && entry.trace_addr != 0u64 {
+            priv_free(mut state, entry.trace_addr)
+        }
+    }
+}
+
+/// Return the current thread's `RestrictedErrorObj` VA if tracked as a live system object.
+pub fn error_current_system_object(state: CombaseCState) -> u64 needs { CombaseCHost } {
+    let cur = CombaseCHost.peek_restricted_error_info()
+    if cur != 0u64 && state.live_errors.contains(cur) { cur } else { 0u64 }
+}
+
+/// Return the captured backtrace frames for the current thread's error object if matching `hr`.
+pub fn error_report_capture(state: CombaseCState, hr: i32) -> Vec<u64> needs { CombaseCHost } {
+    let cur = CombaseCHost.peek_restricted_error_info()
+    if cur == 0u64 { return [] }
+    let out: Vec<u64> = []
+    if state.live_errors.get_view(cur) is .Some(entry) {
+        if entry.hr == hr {
+            for f in entry.trace_frames {
+                out.push(f)
+            }
+        }
+    }
+    out
+}
+
+priv fn live_error_hr(state: CombaseCState, obj_va: u64) -> Option<i32> {
+    if obj_va == 0u64 { return .None }
+    match state.live_errors.get_view(obj_va) {
+        .Some(e) => .Some(e.hr)
+        .None => .None
+    }
+}
+
+/// `HRESULT WINAPI RoResolveRestrictedErrorInfoReference(LPCWSTR reference, IRestrictedErrorInfo **ppRestrictedErrorInfo)`
+pub fn ro_resolve_restricted_error_info_reference(
+    mut state: CombaseCState,
+    ref_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(out_va).is_err() { return E_POINTER }
+    let units: Vec<u16> = Vec.with_capacity(ERROR_REF_LEN)
+    for i in 0u64..=ERROR_REF_LEN {
+        let len = (i + 1u64) * 2u64
+        if !readable_range(ref_va, len) { return E_INVALIDARG }
+        let ch = port_guest_mem.GuestMemSys.rd_u16(ref_va + i * 2u64)
+        if i == ERROR_REF_LEN {
+            if ch != 0u16 { return E_INVALIDARG }
+            break
+        }
+        if ch == 0u16 { return E_INVALIDARG }
+        units.push(ch)
+    }
+    let .Ok(target_ref) = decode_utf16_strict(units.view_of()) else { return E_INVALIDARG }
+    let found: u64 = 0u64
+    let keys = state.live_errors.keys_view()
+    for k in keys {
+        if state.live_errors.get_view(k) is .Some(e) {
+            if e.reference == target_ref {
+                found = k
+                break
+            }
+        }
+    }
+    if found == 0u64 { return E_INVALIDARG }
+    let _ = com_call_add_ref(mut state, found)
+    if !writable_range(out_va, 8u64) {
+        let _ = com_call_release(mut state, found)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, found)
+    S_OK
+}
+
+/// `HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, IRestrictedErrorInfo **ppRestrictedErrorInfo)`
+pub fn ro_get_matching_restricted_error_info(
+    mut state: CombaseCState,
+    hr: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if clear_guest_ptr(out_va).is_err() { return E_POINTER }
+    if hr >= 0i32 { return E_INVALIDARG }
+    let (get_hr, old) = CombaseCHost.get_restricted_error_info()
+    if get_hr < 0i32 { return get_hr }
+    if live_error_hr(state, old) == .Some(hr) {
+        port_guest_mem.GuestMemSys.wr_u64(out_va, old)
+        return S_OK
+    }
+    if old != 0u64 {
+        let _ = com_call_release(mut state, old)
+    }
+    let info = CombaseCHost.create_restricted_error_info(hr)
+    if info == 0u64 { return E_OUTOFMEMORY }
+    if !state.live_errors.contains(info) {
+        let r = error_next_reference(mut state)
+        let _ = error_register(mut state, info, hr, r)
+    }
+    if !writable_range(out_va, 8u64) {
+        let _ = com_call_release(mut state, info)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, info)
+    S_OK
+}
+
+/// `HRESULT WINAPI RoCaptureErrorContext(HRESULT hr)`
+pub fn ro_capture_error_context(
+    mut state: CombaseCState,
+    hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if hr >= 0i32 { return E_INVALIDARG }
+    let frames = CombaseCHost.guest_backtrace(MAX_ERROR_FRAMES)
+    if frames.is_empty() { return E_FAIL }
+    let (tls_hr, _tls) = CombaseCHost.tls_alloc_data()
+    if tls_hr < 0i32 { return tls_hr }
+    let old = CombaseCHost.peek_restricted_error_info()
+    let target: u64 = 0u64
+    if live_error_hr(state, old) == .Some(hr) {
+        let .Some(r) = com_call_add_ref(mut state, old) else { return E_OUTOFMEMORY }
+        if r == 0u32 { return E_OUTOFMEMORY }
+        target = old
+    } else {
+        target = CombaseCHost.create_restricted_error_info(hr)
+        if target == 0u64 { return E_OUTOFMEMORY }
+        if !state.live_errors.contains(target) {
+            let ref_str = error_next_reference(mut state)
+            let _ = error_register(mut state, target, hr, ref_str)
+        }
+    }
+    let count = if frames.len() > MAX_ERROR_FRAMES.to_u64() { MAX_ERROR_FRAMES.to_u64() } else { frames.len() }
+    let existing = state.live_errors.remove(target)
+    if existing is .Some(entry) {
+        let updated = entry
+        if updated.trace_count == 0u32 {
+            let buf = priv_alloc(mut state, count * 8u64)
+            if buf == 0u64 {
+                state.live_errors.insert(target, move updated)
+                let _ = com_call_release(mut state, target)
+                return E_OUTOFMEMORY
+            }
+            let saved_frames: Vec<u64> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                let ip = frames[i]
+                port_guest_mem.GuestMemSys.wr_u64(buf + i * 8u64, ip)
+                saved_frames.push(ip)
+            }
+            updated.trace_addr = buf
+            updated.trace_count = count.to_u32()
+            updated.trace_frames = move saved_frames
+            updated.owns_trace_alloc = true
+        }
+        let trace_va = target + RESTRICTED_ERROR_TRACE_OFFSET
+        if writable_range(trace_va, 24u64) {
+            port_guest_mem.GuestMemSys.wr_u64(trace_va, RESTRICTED_ERROR_TRACE_SIGNATURE)
+            port_guest_mem.GuestMemSys.wr_u64(trace_va + 8u64, updated.trace_addr)
+            port_guest_mem.GuestMemSys.wr_u32(trace_va + 16u64, updated.trace_count)
+            port_guest_mem.GuestMemSys.wr_u32(trace_va + 20u64, 0u32)
+        }
+        state.live_errors.insert(target, move updated)
+    }
+    let set_hr = CombaseCHost.set_restricted_error_info(target)
+    let _ = com_call_release(mut state, target)
+    set_hr
+}
+
+priv fn validate_inspect_reader(machine: u16, callback: u64) -> i32 needs { CombaseCHost } {
+    if machine != IMAGE_FILE_MACHINE_AMD64 || callback == 0u64 { return E_INVALIDARG }
+    match validate_function(callback) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn inspect_read_bytes(
+    mut state: CombaseCState,
+    callback: u64,
+    context: u64,
+    base: u64,
+    offset: u64,
+    n: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if base == 0u64 || n == 0u64 { return E_INVALIDARG }
+    let .Some(address) = checked_add64(base, offset) else { return E_INVALIDARG }
+    if checked_add64(address, n - 1u64).is_none() { return E_INVALIDARG }
+    let args: [u64; 4] = [context, address, n, dst_va]
+    let .Some(raw) = invoke_target(mut state, callback, args) else { return E_FAIL }
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { hr } else if hr != S_OK { E_FAIL } else { S_OK }
+}
+
+/// `HRESULT WINAPI RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USHORT machine, PINSPECT_MEMORY_CALLBACK readMemoryCallback, PVOID context, UINT_PTR *targetErrorInfoAddress)`
+pub fn ro_inspect_thread_error_info(
+    mut state: CombaseCState,
+    teb_va: u64,
+    machine: u16,
+    callback: u64,
+    context: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !writable_range(out_va, 8u64) { return E_POINTER }
+    let vr = validate_inspect_reader(machine, callback)
+    if vr < 0i32 { return vr }
+    let scratch = priv_alloc_zero(mut state, 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let hr1 = inspect_read_bytes(mut state, callback, context, teb_va, TEB_RESERVED_FOR_OLE, 8u64, scratch)
+    if hr1 < 0i32 {
+        priv_free(mut state, scratch)
+        return hr1
+    }
+    let tls_va = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let result_addr: u64 = 0u64
+    if tls_va != 0u64 {
+        let hr2 = inspect_read_bytes(mut state, callback, context, tls_va, OLE_TLS_ERROR_OFFSET, 8u64, scratch)
+        if hr2 < 0i32 {
+            priv_free(mut state, scratch)
+            return hr2
+        }
+        result_addr = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    }
+    priv_free(mut state, scratch)
+    if !writable_range(out_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, result_addr)
+    if result_addr == 0u64 { S_FALSE } else { S_OK }
+}
+
+/// `HRESULT WINAPI RoInspectCapturedStackBackTrace(UINT_PTR targetErrorInfoAddress, USHORT machine, PINSPECT_MEMORY_CALLBACK readMemoryCallback, PVOID context, UINT32 *frameCount, UINT_PTR *targetBackTraceAddress)`
+pub fn ro_inspect_captured_stack_back_trace(
+    mut state: CombaseCState,
+    info_va: u64,
+    machine: u16,
+    callback: u64,
+    context: u64,
+    count_va: u64,
+    frames_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !writable_range(count_va, 4u64) || !writable_range(frames_va, 8u64) { return E_POINTER }
+    let vr = validate_inspect_reader(machine, callback)
+    if vr < 0i32 { return vr }
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let hr = inspect_read_bytes(mut state, callback, context, info_va, RESTRICTED_ERROR_TRACE_OFFSET, 24u64, scratch)
+    if hr < 0i32 {
+        priv_free(mut state, scratch)
+        return hr
+    }
+    let sig = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let address = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    let count = port_guest_mem.GuestMemSys.rd_u32(scratch + 16u64)
+    priv_free(mut state, scratch)
+    if sig != RESTRICTED_ERROR_TRACE_SIGNATURE { return E_INVALIDARG }
+    let out_count: u32 = 0u32
+    let out_addr: u64 = 0u64
+    if count != 0u32 {
+        let .Some(span) = checked_mul64(8u64, count.to_u64()) else { return E_INVALIDARG }
+        if count > MAX_ERROR_FRAMES || address == 0u64 || checked_add64(address, span).is_none() {
+            return E_INVALIDARG
+        }
+        out_count = count
+        out_addr = address
+    }
+    if !writable_range(count_va, 4u64) || !writable_range(frames_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(count_va, out_count)
+    port_guest_mem.GuestMemSys.wr_u64(frames_va, out_addr)
+    S_OK
+}
+
+/// `BOOL WINAPI IsErrorPropagationEnabled(void)`
+pub fn is_error_propagation_enabled() -> i32 needs { CombaseCHost } {
+    let (major, minor) = CombaseCHost.os_version()
+    if major > 6u32 || (major == 6u32 && minor >= 3u32) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// Shared implementation of `RoReportUnhandledError` (exported by `win32_combase_core`
+/// `0x16` and called by `RoReportFailedDelegate`).
+pub fn error_report(mut state: CombaseCState, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let .Some(err_hr) = live_error_hr(state, info_va) else { return E_INVALIDARG }
+    let .Some(r) = com_call_add_ref(mut state, info_va) else { return E_POINTER }
+    if r == 0u32 { return E_POINTER }
+    let hr = CombaseCHost.report_unhandled_error(info_va, err_hr)
+    let _ = com_call_release(mut state, info_va)
+    hr
+}
+
+/// `HRESULT WINAPI RoReportFailedDelegate(IUnknown *punkDelegate, IRestrictedErrorInfo *pRestrictedErrorInfo)`
+pub fn ro_report_failed_delegate(
+    mut state: CombaseCState,
+    delegate_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if delegate_va == 0u64 || info_va == 0u64 { return E_INVALIDARG }
+    let held = match query_observer(mut state, delegate_va, IID_IUNKNOWN, 2u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let hr = error_report(mut state, info_va)
+    let _ = com_call_release(mut state, held)
+    hr
+}

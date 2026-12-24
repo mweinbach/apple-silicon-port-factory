@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/parameterized.rs, adapted from
+// Wine 12.0-rc2 include/roparameterizediid.idl and tools/widl/typetree.c.
+// Copyright 2017 Alex Henrie, 2008 Robert Shearman.
+
+/// WinRT parameterized interface and delegate IIDs (RFC 4122 UUIDv5 via
+/// `CombaseCHost.sha1_digest`): `RoGetParameterizedTypeInstanceIID`,
+/// `RoParameterizedTypeExtraGetTypeSignature`, `RoFreeParameterizedTypeExtra`,
+/// and the 10-slot `IRoSimpleMetaDataBuilder` vtable.
+namespace win32_combase_c
+
+priv const PARAM_MAX_ELEMENTS: u64 = 4096u64
+priv const PARAM_MAX_TEXT: u64 = 1_048_576u64
+priv const PARAM_MAX_DEPTH: u64 = 64u64
+priv const PARAM_MAX_NAME_UNITS: u64 = 32_768u64
+priv const INVALID_EXTRA: u64 = std.u64.MAX
+
+// WinRT parameterized IID namespace: {11f47ad5-7b73-42c0-abae-878b1e16adee}
+priv const WINRT_PIID_NS: [u8; 16] = [
+    0x11u8, 0xF4u8, 0x7Au8, 0xD5u8, 0x7Bu8, 0x73u8, 0x42u8, 0xC0u8,
+    0xABu8, 0xAEu8, 0x87u8, 0x8Bu8, 0x1Eu8, 0x16u8, 0xADu8, 0xEEu8,
+]
+
+@derive(Copy, Eq, Show)
+priv enum SigKind {
+    Interface
+    GenericInterface
+    GenericDelegate
+    Other
+}
+
+priv fn is_forbidden_winrt_scalar(cp: u32) -> bool {
+    if cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return true }
+    match cp {
+        0x3Bu32 | 0x28u32 | 0x29u32 | 0x7Bu32 | 0x7Du32 | 0x3Cu32 | 0x3Eu32 | 0x2Cu32 => true
+        _ => false
+    }
+}
+
+priv fn read_winrt_name(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < PARAM_MAX_NAME_UNITS {
+        let .Some(addr) = checked_add64(ptr, i * 2u64) else { return .Err(E_INVALIDARG) }
+        if !readable_range(addr, 2u64) { return .Err(E_INVALIDARG) }
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    if i == PARAM_MAX_NAME_UNITS { return .Err(E_INVALIDARG) }
+    let decoded = match decode_utf16_strict(units.view_of()) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if decoded.is_empty() { return .Err(E_INVALIDARG) }
+    for cp in decoded.chars() {
+        if is_forbidden_winrt_scalar(cp) { return .Err(E_INVALIDARG) }
+    }
+    .Ok(move decoded)
+}
+
+priv fn read_winrt_names(count: u32, ptr: u64) -> Result<Vec<str>, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let len = count.to_u64()
+    if len == 0u64 || len > PARAM_MAX_ELEMENTS || ptr == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(bytes) = checked_mul64(len, 8u64) else { return .Err(E_INVALIDARG) }
+    if !readable_range(ptr, bytes) { return .Err(E_INVALIDARG) }
+    let budget = PARAM_MAX_TEXT
+    let out: Vec<str> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let item_va = port_guest_mem.GuestMemSys.rd_u64(ptr + i * 8u64)
+        let item = match read_winrt_name(item_va) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        if item.len() > budget { return .Err(E_INVALIDARG) }
+        budget -= item.len()
+        out.push(move item)
+    }
+    .Ok(move out)
+}
+
+priv fn read_winrt_guid(ptr: u64) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if ptr == 0u64 || !readable_range(ptr, 16u64) { return .Err(E_INVALIDARG) }
+    .Ok(guest_read_guid_raw(ptr))
+}
+
+priv fn meta_record_into(mut mb: MetaBuilderState, move res: Result<MetaRecord, i32>) -> i32 {
+    match mb {
+        .Err(hr) => hr
+        .Ok(_) => {
+            mb = .Err(E_INVALIDARG)
+            E_INVALIDARG
+        }
+        .Empty => {
+            match res {
+                .Ok(rec) => {
+                    mb = .Ok(move rec)
+                    S_OK
+                }
+                .Err(hr) => {
+                    mb = .Err(hr)
+                    hr
+                }
+            }
+        }
+    }
+}
+
+priv fn meta_parse_simple(prefix: str, ty_va: u64, default_va: u64, iid_va: u64) -> Result<MetaRecord, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let default_name = match read_winrt_name(default_va) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let def_itf = if iid_va == 0u64 {
+        MetaDefaultInterface.Named(move default_name)
+    } else {
+        match read_winrt_guid(iid_va) {
+            .Ok(g) => MetaDefaultInterface.Known(g)
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let ty_name = match read_winrt_name(ty_va) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(.Group { prefix: prefix.clone(), name: move ty_name, default_itf: move def_itf })
+}
+
+priv fn meta_parse_generic_default(prefix: str, ty_va: u64, count: u32, list_va: u64) -> Result<MetaRecord, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let ty_name = match read_winrt_name(ty_va) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let parts = match read_winrt_names(count, list_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(.Group { prefix: prefix.clone(), name: move ty_name, default_itf: .Generic(move parts) })
+}
+
+priv fn meta_parse_generic(iid_va: u64, count: u32, is_delegate: bool) -> Result<MetaRecord, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let arity = count.to_u64()
+    if arity == 0u64 || arity >= PARAM_MAX_ELEMENTS { return .Err(E_INVALIDARG) }
+    let piid = match read_winrt_guid(iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(.Generic { piid, arity, is_delegate })
+}
+
+/// Dispatch one `IRoSimpleMetaDataBuilder` vtable slot (`0..10`) directly into
+/// a caller-owned `MetaBuilderState` (for hosts avoiding re-entrant state locks).
+pub fn dispatch_meta_builder_standalone(
+    mut mb: MetaBuilderState,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    match slot {
+        0u64 => { // SetWinRtInterface(this, iid)
+            let res: Result<MetaRecord, i32> = match read_winrt_guid(a.rdx) {
+                .Ok(iid) => {
+                    if iid == IID_IINSPECTABLE || iid == IID_IUNKNOWN {
+                        .Err(E_INVALIDARG)
+                    } else {
+                        .Ok(MetaRecord.Interface(iid))
+                    }
+                }
+                .Err(hr) => .Err(hr)
+            }
+            meta_record_into(mut mb, move res)
+        }
+        1u64 => { // SetDelegate(this, iid)
+            let res: Result<MetaRecord, i32> = match read_winrt_guid(a.rdx) {
+                .Ok(iid) => .Ok(MetaRecord.Delegate(iid))
+                .Err(hr) => .Err(hr)
+            }
+            meta_record_into(mut mb, move res)
+        }
+        2u64 => { // SetInterfaceGroupSimpleDefault
+            let res = meta_parse_simple("ig(", a.rdx, a.r8, a.r9)
+            meta_record_into(mut mb, move res)
+        }
+        3u64 => { // SetInterfaceGroupParameterizedDefault
+            let res = meta_parse_generic_default("ig(", a.rdx, a.u32(2u64), a.r9)
+            meta_record_into(mut mb, move res)
+        }
+        4u64 => { // SetRuntimeClassSimpleDefault
+            let res = meta_parse_simple("rc(", a.rdx, a.r8, a.r9)
+            meta_record_into(mut mb, move res)
+        }
+        5u64 => { // SetRuntimeClassParameterizedDefault
+            let res = meta_parse_generic_default("rc(", a.rdx, a.u32(2u64), a.r9)
+            meta_record_into(mut mb, move res)
+        }
+        6u64 => { // SetStruct
+            let res: Result<MetaRecord, i32> = match read_winrt_name(a.rdx) {
+                .Ok(n) => {
+                    match read_winrt_names(a.u32(2u64), a.r9) {
+                        .Ok(fields) => .Ok(MetaRecord.Struct { name: move n, fields: move fields })
+                        .Err(hr) => .Err(hr)
+                    }
+                }
+                .Err(hr) => .Err(hr)
+            }
+            meta_record_into(mut mb, move res)
+        }
+        7u64 => { // SetEnum
+            let res: Result<MetaRecord, i32> = match read_winrt_name(a.rdx) {
+                .Ok(n) => {
+                    match read_winrt_name(a.r8) {
+                        .Ok(base) => {
+                            if base == "Int32" {
+                                .Ok(MetaRecord.Enum { name: move n, base_code: "i4" })
+                            } else if base == "UInt32" {
+                                .Ok(MetaRecord.Enum { name: move n, base_code: "u4" })
+                            } else {
+                                .Err(E_INVALIDARG)
+                            }
+                        }
+                        .Err(hr) => .Err(hr)
+                    }
+                }
+                .Err(hr) => .Err(hr)
+            }
+            meta_record_into(mut mb, move res)
+        }
+        8u64 => { // SetParameterizedInterface
+            let res = meta_parse_generic(a.rdx, a.u32(2u64), false)
+            meta_record_into(mut mb, move res)
+        }
+        9u64 => { // SetParameterizedDelegate
+            let res = meta_parse_generic(a.rdx, a.u32(2u64), true)
+            meta_record_into(mut mb, move res)
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn dispatch_meta_builder_state(
+    mut state: CombaseCState,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let this_va = a.rcx
+    let .Some(mb) = state.meta_builders.remove(this_va) else { return E_INVALIDARG }
+    let hr = dispatch_meta_builder_standalone(mut mb, slot, a)
+    state.meta_builders.insert(this_va, move mb)
+    hr
+}
+
+priv fn locate_metadata(
+    mut state: CombaseCState,
+    locator_va: u64,
+    ty: str,
+) -> Result<MetaRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let target = match com_method_hr(locator_va, 0u64) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let text_va = alloc_wide_z_str(mut state, ty)
+    if text_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let builder_va = priv_alloc(mut state, 8u64)
+    if builder_va == 0u64 {
+        priv_free(mut state, text_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(builder_va, state.vtables.meta_builder)
+    let call_res = CombaseCHost.call_meta_locator(locator_va, text_va, builder_va)
+    let hr: i32 = E_FAIL
+    let mb: MetaBuilderState = .Empty
+    match call_res {
+        .Handled { hr: h, builder: b } => {
+            hr = h
+            mb = move b
+        }
+        .UseCallGuest => {
+            state.meta_builders.insert(builder_va, .Empty)
+            let args: [u64; 3] = [locator_va, text_va, builder_va]
+            let raw = invoke_target(mut state, target, args)
+            mb = state.meta_builders.remove(builder_va) ?? .Empty
+            hr = match raw {
+                .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => E_FAIL
+            }
+        }
+    }
+    priv_free(mut state, builder_va)
+    priv_free(mut state, text_va)
+    match mb {
+        .Err(err) => .Err(err)
+        .Ok(rec) => {
+            if hr < 0i32 { .Err(hr) } else { .Ok(move rec) }
+        }
+        .Empty => {
+            if hr < 0i32 { .Err(hr) } else { .Err(E_INVALIDARG) }
+        }
+    }
+}
+
+priv fn winrt_primitive(ty: str) -> Option<str> {
+    if ty == "UInt8" { return .Some("u1") }
+    if ty == "Int16" { return .Some("i2") }
+    if ty == "UInt16" { return .Some("u2") }
+    if ty == "Int32" { return .Some("i4") }
+    if ty == "UInt32" { return .Some("u4") }
+    if ty == "Int64" { return .Some("i8") }
+    if ty == "UInt64" { return .Some("u8") }
+    if ty == "Single" { return .Some("f4") }
+    if ty == "Double" { return .Some("f8") }
+    if ty == "Boolean" { return .Some("b1") }
+    if ty == "Char16" { return .Some("c2") }
+    if ty == "String" { return .Some("string") }
+    if ty == "Guid" { return .Some("g16") }
+    if ty == "Object" { return .Some("cinterface(IInspectable)") }
+    .None
+}
+
+priv struct SigBuilder {
+    locator_va: u64
+    text: str
+    remaining: u64
+    expanding: Set<str>
+}
+
+priv fn sig_append(mut sb: SigBuilder, s: str) -> Result<(), i32> {
+    if sb.text.len() + s.len() > PARAM_MAX_TEXT { return .Err(E_INVALIDARG) }
+    sb.text.push(s)
+    .Ok(())
+}
+
+priv fn sig_whole(
+    mut state: CombaseCState,
+    mut sb: SigBuilder,
+    list: [str],
+    depth: u64,
+) -> Result<SigKind, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let cursor: u64 = 0u64
+    let kind = match sig_one(mut state, mut sb, list, mut cursor, depth) {
+        .Ok(k) => k
+        .Err(hr) => return .Err(hr)
+    }
+    if cursor != list.len() { return .Err(E_INVALIDARG) }
+    .Ok(kind)
+}
+
+priv fn sig_one(
+    mut state: CombaseCState,
+    mut sb: SigBuilder,
+    list: [str],
+    mut cursor: u64,
+    depth: u64,
+) -> Result<SigKind, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if depth >= PARAM_MAX_DEPTH || sb.remaining == 0u64 { return .Err(E_INVALIDARG) }
+    sb.remaining -= 1u64
+    if cursor >= list.len() { return .Err(E_INVALIDARG) }
+    let ty = list[cursor]
+    cursor += 1u64
+    if winrt_primitive(ty) is .Some(code) {
+        match sig_append(mut sb, code) {
+            .Ok(_) => return .Ok(.Other)
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let meta = match locate_metadata(mut state, sb.locator_va, ty) {
+        .Ok(m) => m
+        .Err(hr) => return .Err(hr)
+    }
+    match meta {
+        .Interface(iid) => {
+            match sig_append(mut sb, guid_to_braced(iid, false)) {
+                .Ok(_) => return .Ok(.Interface)
+                .Err(hr) => return .Err(hr)
+            }
+        }
+        .Delegate(iid) => {
+            if sig_append(mut sb, "delegate(") is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, guid_to_braced(iid, false)) is .Err(hr) { return .Err(hr) }
+        }
+        .Generic { piid, arity, is_delegate } => {
+            if list.len() - cursor < arity { return .Err(E_INVALIDARG) }
+            if sig_append(mut sb, "pinterface(") is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, guid_to_braced(piid, false)) is .Err(hr) { return .Err(hr) }
+            for _ in 0u64..arity {
+                if sig_append(mut sb, ";") is .Err(hr) { return .Err(hr) }
+                if sig_one(mut state, mut sb, list, mut cursor, depth + 1u64) is .Err(hr) {
+                    return .Err(hr)
+                }
+            }
+            if sig_append(mut sb, ")") is .Err(hr) { return .Err(hr) }
+            return .Ok(if is_delegate { .GenericDelegate } else { .GenericInterface })
+        }
+        .Enum { name: ename, base_code } => {
+            if sig_append(mut sb, "enum(") is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, ename) is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, ";") is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, base_code) is .Err(hr) { return .Err(hr) }
+        }
+        .Struct { name: sname, fields } => {
+            if !sb.expanding.insert(sname.clone()) { return .Err(E_INVALIDARG) }
+            if sig_append(mut sb, "struct(") is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, sname) is .Err(hr) { return .Err(hr) }
+            for field in fields {
+                if sig_append(mut sb, ";") is .Err(hr) { return .Err(hr) }
+                let one: [str; 1] = [field.clone()]
+                if sig_whole(mut state, mut sb, one, depth + 1u64) is .Err(hr) {
+                    return .Err(hr)
+                }
+            }
+            let _ = sb.expanding.remove(sname)
+        }
+        .Group { prefix, name: gname, default_itf } => {
+            if !sb.expanding.insert(gname.clone()) { return .Err(E_INVALIDARG) }
+            if sig_append(mut sb, prefix) is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, gname) is .Err(hr) { return .Err(hr) }
+            if sig_append(mut sb, ";") is .Err(hr) { return .Err(hr) }
+            match default_itf {
+                .Known(iid) => {
+                    if sig_append(mut sb, guid_to_braced(iid, false)) is .Err(hr) { return .Err(hr) }
+                }
+                .Named(dname) => {
+                    let one: [str; 1] = [dname]
+                    let k = match sig_whole(mut state, mut sb, one, depth + 1u64) {
+                        .Ok(v) => v
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if k != .Interface { return .Err(E_INVALIDARG) }
+                }
+                .Generic(parts) => {
+                    let k = match sig_whole(mut state, mut sb, parts.view_of(), depth + 1u64) {
+                        .Ok(v) => v
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if k != .GenericInterface { return .Err(E_INVALIDARG) }
+                }
+            }
+            let _ = sb.expanding.remove(gname)
+        }
+    }
+    if sig_append(mut sb, ")") is .Err(hr) { return .Err(hr) }
+    .Ok(.Other)
+}
+
+priv fn compute_instance_iid(signature: str) -> Result<Guid, i32> needs { CombaseCHost } {
+    let payload: Vec<u8> = Vec.with_capacity(16u64 + signature.len())
+    for b in WINRT_PIID_NS {
+        payload.push(b)
+    }
+    for i in 0u64..signature.len() {
+        payload.push(signature.byte(i))
+    }
+    let .Some(raw) = CombaseCHost.sha1_digest(payload.view_of()) else {
+        return .Err(E_NOTIMPL)
+    }
+    let b6 = (raw[6u64] & 0x0Fu8) | 0x50u8
+    let b8 = (raw[8u64] & 0x3Fu8) | 0x80u8
+    let d1 = (raw[0u64].to_u32() << 24u32)
+        | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32)
+        | raw[3u64].to_u32()
+    let d2 = (raw[4u64].to_u16() << 8u16) | raw[5u64].to_u16()
+    let d3 = (b6.to_u16() << 8u16) | raw[7u64].to_u16()
+    let d4: [u8; 8] = [b8, raw[9u64], raw[10u64], raw[11u64], raw[12u64], raw[13u64], raw[14u64], raw[15u64]]
+    .Ok(Guid { d1, d2, d3, d4 })
+}
+
+@overflow(wrap)
+priv fn next_extra_step(v: u64) -> u64 { v + 1u64 }
+
+priv fn save_param_extra(mut state: CombaseCState, signature: str) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    for i in 0u64..signature.len() {
+        if signature.byte(i) == 0u8 { return .Err(E_INVALIDARG) }
+    }
+    let cstr_va = alloc_cstr(mut state, signature)
+    if cstr_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    while true {
+        let id = state.next_extra_id
+        state.next_extra_id = next_extra_step(id)
+        if id != 0u64 && id != INVALID_EXTRA && !state.param_extras.contains(id) {
+            state.param_extras.insert(id, cstr_va)
+            return .Ok(id)
+        }
+    }
+    .Err(E_OUTOFMEMORY)
+}
+
+/// `void WINAPI RoFreeParameterizedTypeExtra(ROPARAMIIDHANDLE extra)`
+pub fn ro_free_parameterized_type_extra(
+    mut state: CombaseCState,
+    extra: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.param_extras.remove(extra) is .Some(va) {
+        priv_free(mut state, va)
+    }
+}
+
+/// `PCSTR WINAPI RoParameterizedTypeExtraGetTypeSignature(ROPARAMIIDHANDLE extra)`
+pub fn ro_parameterized_type_extra_get_type_signature(state: CombaseCState, extra: u64) -> u64 {
+    state.param_extras.get_cloned(extra) ?? 0u64
+}
+
+/// `HRESULT WINAPI RoGetParameterizedTypeInstanceIID(UINT32 nameElementCount, PCWSTR *nameElements, const IRoMetaDataLocator &metaDataLocator, GUID *iid, ROPARAMIIDHANDLE *pExtra)`
+pub fn ro_get_parameterized_type_instance_iid(
+    mut state: CombaseCState,
+    count: u32,
+    elements_va: u64,
+    locator_va: u64,
+    iid_va: u64,
+    extra_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !writable_range(iid_va, 16u64) || (extra_va != 0u64 && !writable_range(extra_va, 8u64)) {
+        return E_POINTER
+    }
+    guest_write_guid_raw(iid_va, GUID_ZERO)
+    if extra_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(extra_va, INVALID_EXTRA)
+    }
+    if locator_va == 0u64 || count < 2u32 { return E_INVALIDARG }
+    let inputs = match read_winrt_names(count, elements_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let sb = SigBuilder {
+        locator_va
+        text: ""
+        remaining: PARAM_MAX_ELEMENTS
+        expanding: Set.new()
+    }
+    match sig_whole(mut state, mut sb, inputs.view_of(), 0u64) {
+        .Ok(.GenericInterface) | .Ok(.GenericDelegate) => {}
+        .Ok(_) => return E_INVALIDARG
+        .Err(hr) => return hr
+    }
+    if !writable_range(iid_va, 16u64) || (extra_va != 0u64 && !writable_range(extra_va, 8u64)) {
+        return E_POINTER
+    }
+    let value = match compute_instance_iid(sb.text) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if extra_va != 0u64 {
+        let handle = match save_param_extra(mut state, sb.text) {
+            .Ok(h) => h
+            .Err(hr) => return hr
+        }
+        port_guest_mem.GuestMemSys.wr_u64(extra_va, handle)
+    }
+    guest_write_guid_raw(iid_va, value)
+    S_OK
+}

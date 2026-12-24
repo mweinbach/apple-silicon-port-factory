@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/wait/sta428.rs (restricted
+// retail Win10/11 x64 combase!InternalSTAInvoke / DDEInvokeInApartment).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Restricted Classic STA `InternalSTAInvoke` (`DDEInvokeInApartment`),
+/// `IMessageFilter::HandleInComingCall` dispatch with logical-thread modal loop
+/// classification, server call category stack, and private
+/// `IInternalChannelBuffer` retry response construction.
+namespace win32_combase_c
+
+priv const CALLCAT_SYNCHRONOUS: u32 = 1u32
+priv const CALLCAT_ASYNC: u32 = 2u32
+priv const CALLCAT_INPUTSYNC: u32 = 3u32
+
+priv const CALLTYPE_TOPLEVEL: u32 = 1u32
+priv const CALLTYPE_NESTED: u32 = 2u32
+priv const CALLTYPE_ASYNC: u32 = 3u32
+priv const CALLTYPE_TOPLEVEL_CALLPENDING: u32 = 4u32
+priv const CALLTYPE_ASYNC_CALLPENDING: u32 = 5u32
+
+priv const SERVERCALL_ISHANDLED: u32 = 0u32
+priv const SERVERCALL_REJECTED: u32 = 1u32
+priv const SERVERCALL_RETRYLATER: u32 = 2u32
+
+priv const MSHCTX_DIFFERENTMACHINE: u32 = 2u32
+priv const MSHCTX_CONTAINER: u32 = 5u32
+
+priv const RPCOLEMESSAGE_SIZE: u64 = 0x50u64
+priv const RPC_SERVER_INTERFACE_IID_OFFSET: u64 = 4u64
+priv const RPC_SERVER_INTERFACE_MIN_BYTES: u64 = 20u64
+priv const IMESSAGE_FILTER_SLOT_HANDLE_INCOMING: u64 = 3u64
+priv const IRPC_STUB_SLOT_INVOKE: u64 = 5u64
+priv const IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX: u64 = 6u64
+priv const IINTERNAL_CHANNEL_SLOT_GET_BUFFER2: u64 = 20u64
+priv const IINTERNAL_CHANNEL_VTABLE_SLOTS: u64 = 21u64
+priv const IINTERNAL_CHANNEL_VTABLE_BYTES: u64 = 168u64
+
+priv const MAX_STA_INVOKE_DEPTH: u32 = 16u32
+priv const MAX_ACTIVE_RETRY_FRAMES: u32 = 32u32
+priv const MAX_RETRY_COPY_BYTES: u64 = 16_777_216u64
+
+@derive(Copy, Eq, Show)
+priv struct RpcOleMessageSnap {
+    buffer: u64
+    cb_buffer: u32
+    i_method: u32
+    iface_ptr: u64
+}
+
+priv fn read_rpc_ole_message(addr: u64) -> RpcOleMessageSnap needs { port_guest_mem.GuestMemSys } {
+    RpcOleMessageSnap {
+        buffer: port_guest_mem.GuestMemSys.rd_u64(addr + 0x10u64)
+        cb_buffer: port_guest_mem.GuestMemSys.rd_u32(addr + 0x18u64)
+        i_method: port_guest_mem.GuestMemSys.rd_u32(addr + 0x1Cu64)
+        iface_ptr: port_guest_mem.GuestMemSys.rd_u64(addr + 0x28u64)
+    }
+}
+
+priv fn sta_uninitialize(
+    mut state: CombaseCState,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { CombaseCHost } {
+    let tid = CombaseCHost.current_thread_id()
+    let .Some(stack) = state.server_call_stack.remove(tid) else { return }
+    let kept: Vec<ServerCallFrame> = []
+    for f in stack {
+        if f.apt_kind != apt_kind || f.apt_id != apt_id {
+            kept.push(f)
+        }
+    }
+    if !kept.is_empty() {
+        state.server_call_stack.insert(tid, move kept)
+    }
+}
+
+priv fn require_classic_sta_invoke() -> Result<u64, i32> needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    if apt.closing || apt.com_refs == 0u32 { return .Err(CO_E_NOTINITIALIZED) }
+    if apt.model != OLETLS_APARTMENTTHREADED || apt.kind != .Sta {
+        return .Err(RPC_E_WRONG_THREAD)
+    }
+    .Ok(apt.id)
+}
+
+priv fn is_bypass_system_iid(iid: Guid) -> bool {
+    iid == IID_IRUNDOWN || iid == IID_IREM_UNKNOWN || iid == IID_IREM_UNKNOWN2 || iid == IID_IREM_UNKNOWN3
+}
+
+priv fn is_retry_result(hr: i32) -> bool {
+    hr == RPC_E_CALL_REJECTED
+        || hr == RPC_E_SERVERCALL_RETRYLATER
+        || hr == RPC_E_UNEXPECTED
+        || hr == RPC_E_RETRY_ALT
+}
+
+priv fn sta_push_scs(mut state: CombaseCState, tid: u32, apt_id: u64, call_cat: u32) -> u64 {
+    let token = state.next_scs_token
+    state.next_scs_token = sat_add64(token, 1u64)
+    let stack = state.server_call_stack.remove(tid) ?? []
+    stack.push(ServerCallFrame { token, apt_kind: .Sta, apt_id, call_cat })
+    state.server_call_stack.insert(tid, move stack)
+    token
+}
+
+priv fn sta_pop_scs(mut state: CombaseCState, tid: u32, token: u64) {
+    let .Some(stack) = state.server_call_stack.remove(tid) else { return }
+    let idx: Option<u64> = .None
+    let i = stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if stack[i].token == token {
+            idx = .Some(i)
+            break
+        }
+    }
+    let kept: Vec<ServerCallFrame> = []
+    for j in 0u64..stack.len() {
+        if idx != .Some(j) { kept.push(stack[j]) }
+    }
+    if !kept.is_empty() {
+        state.server_call_stack.insert(tid, move kept)
+    }
+}
+
+priv fn sta_leave_depth(mut state: CombaseCState, tid: u32) {
+    let cur = state.sta_invoke_depth.get_cloned(tid) ?? 0u32
+    if cur <= 1u32 {
+        let _ = state.sta_invoke_depth.remove(tid)
+    } else {
+        state.sta_invoke_depth.insert(tid, cur - 1u32)
+    }
+}
+
+priv fn classic_sta_handle_incoming_call(
+    mut state: CombaseCState,
+    tid: u32,
+    apt_id: u64,
+    iid: Guid,
+    call_cat: u32,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if is_bypass_system_iid(iid) { return .Ok(S_OK) }
+    let ptr = wait_registered_message_filter(state, apt_id)
+    if ptr == 0u64 { return .Ok(S_OK) }
+    let add_ref = match com_method_hr(ptr, 1u64) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    if com_method_hr(ptr, 2u64) is .Err(hr) { return .Err(hr) }
+    if com_method_hr(ptr, IMESSAGE_FILTER_SLOT_HANDLE_INCOMING) is .Err(hr) { return .Err(hr) }
+    let vtbl_orig = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    let obj_gen = CombaseCHost.span_generation(ptr, 8u64)
+    let vtbl_gen = CombaseCHost.span_generation(vtbl_orig, 32u64)
+    let ar_args: [u64; 1] = [ptr]
+    let ar_res = ((invoke_target(mut state, add_ref, ar_args) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+    if ar_res == 0u32 { return .Err(E_POINTER) }
+    let rel_ok = com_method_hr(ptr, 2u64)
+    if rel_ok.is_err() || !span_live(ptr, 8u64, false, obj_gen)
+        || port_guest_mem.GuestMemSys.rd_u64(ptr) != vtbl_orig
+        || !span_live(vtbl_orig, 32u64, false, vtbl_gen)
+    {
+        return .Err(E_POINTER)
+    }
+    let rel_target = match rel_ok {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let sta_now = require_classic_sta_invoke()
+    match sta_now {
+        .Ok(id) => {
+            if id != apt_id {
+                let _ = invoke_target(mut state, rel_target, ar_args)
+                return .Err(RPC_E_WRONG_THREAD)
+            }
+        }
+        .Err(hr) => {
+            let _ = invoke_target(mut state, rel_target, ar_args)
+            return .Err(hr)
+        }
+    }
+    if wait_registered_message_filter(state, apt_id) != ptr {
+        let _ = invoke_target(mut state, rel_target, ar_args)
+        return .Ok(S_OK)
+    }
+    let handle_incoming = match com_method_hr(ptr, IMESSAGE_FILTER_SLOT_HANDLE_INCOMING) {
+        .Ok(t) => t
+        .Err(hr) => {
+            let _ = invoke_target(mut state, rel_target, ar_args)
+            return .Err(hr)
+        }
+    }
+    let logical_tid = CombaseCHost.current_logical_thread_id()
+    let modal = active_modal_loop_for_incoming(state, tid, apt_id, logical_tid)
+    let (dw_call_type, dw_tick_count): (u32, u32) = if call_cat == CALLCAT_ASYNC {
+        match modal {
+            .None => (CALLTYPE_ASYNC, 0u32)
+            _ => (CALLTYPE_ASYNC_CALLPENDING, 0u32)
+        }
+    } else {
+        match modal {
+            .None => (CALLTYPE_TOPLEVEL, 0u32)
+            .Nested(elapsed) => (CALLTYPE_NESTED, elapsed)
+            .OtherLogicalThread => (CALLTYPE_TOPLEVEL_CALLPENDING, 0u32)
+        }
+    }
+    let hi_args: [u64; 4] = [ptr, dw_call_type.to_u64(), 0u64, dw_tick_count.to_u64()]
+    let action = ((invoke_target(mut state, handle_incoming, hi_args) ?? 0xFFFFu64) & 0xFFFF_FFFFu64).to_u32()
+    if span_live(ptr, 8u64, false, obj_gen) && port_guest_mem.GuestMemSys.rd_u64(ptr) == vtbl_orig
+        && span_live(vtbl_orig, 32u64, false, vtbl_gen)
+    {
+        let _ = invoke_target(mut state, rel_target, ar_args)
+    }
+    match require_classic_sta_invoke() {
+        .Ok(id) => if id != apt_id { return .Err(RPC_E_WRONG_THREAD) }
+        .Err(hr) => return .Err(hr)
+    }
+    if action == SERVERCALL_ISHANDLED || call_cat == CALLCAT_ASYNC || call_cat == CALLCAT_INPUTSYNC {
+        return .Ok(S_OK)
+    }
+    if action == SERVERCALL_REJECTED { return .Ok(RPC_E_CALL_REJECTED) }
+    if action == SERVERCALL_RETRYLATER { return .Ok(RPC_E_SERVERCALL_RETRYLATER) }
+    .Ok(RPC_E_UNEXPECTED)
+}
+
+priv fn validate_retry_slot(vtbl: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let target = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    if target == 0u64 { return .Err(E_NOTIMPL) }
+    if CombaseCHost.has_guest_dispatcher() {
+        if CombaseCHost.is_validated_guest_code(target) {
+            .Ok(target)
+        } else {
+            .Err(CO_E_NOT_SUPPORTED)
+        }
+    } else {
+        validate_function(target)
+    }
+}
+
+priv fn make_classic_retry_response(
+    mut state: CombaseCState,
+    apt_id: u64,
+    p_msg: u64,
+    msg_gen: u64,
+    pdw_fault: u64,
+    fault_gen: u64,
+    iid: Guid,
+    p_chnl: u64,
+    chnl_gen: u64,
+    entry_buf: u64,
+    entry_cb: u64,
+    entry_buf_gen: u64,
+    retry_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if !span_live(p_chnl, 8u64, false, chnl_gen) || !readable_checked_extent(state, p_chnl, 8u64) {
+        return E_POINTER
+    }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    if vtbl == 0u64 { return E_POINTER }
+    if CombaseCHost.has_guest_dispatcher() {
+        let prefix = (IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX + 1u64) * 8u64
+        if !readable_checked_extent(state, vtbl, prefix) { return E_POINTER }
+        if validate_retry_slot(vtbl, IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX) is .Err(hr) { return hr }
+    }
+    if !readable_checked_extent(state, vtbl, IINTERNAL_CHANNEL_VTABLE_BYTES) { return E_POINTER }
+    let get_dest_ctx = match validate_retry_slot(vtbl, IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let get_buffer2 = match validate_retry_slot(vtbl, IINTERNAL_CHANNEL_SLOT_GET_BUFFER2) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    for slot in 0u64..IINTERNAL_CHANNEL_VTABLE_SLOTS {
+        if slot == IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX || slot == IINTERNAL_CHANNEL_SLOT_GET_BUFFER2 {
+            continue
+        }
+        if port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64) != 0u64 {
+            if validate_retry_slot(vtbl, slot) is .Err(hr) { return hr }
+        }
+    }
+    let chnl_vtbl_gen = CombaseCHost.span_generation(vtbl, IINTERNAL_CHANNEL_VTABLE_BYTES)
+    if !span_live(p_msg, RPCOLEMESSAGE_SIZE, true, msg_gen) { return E_POINTER }
+    let pre_msg = read_rpc_ole_message(p_msg)
+    if entry_cb > 0u64 && !span_live(entry_buf, entry_cb, false, entry_buf_gen) { return E_POINTER }
+    if state.active_retry_frames >= MAX_ACTIVE_RETRY_FRAMES { return E_OUTOFMEMORY }
+    let stage = priv_alloc_zero(mut state, 24u64)
+    if stage == 0u64 { return E_OUTOFMEMORY }
+    if ranges_overlap(stage, 24u64, p_msg, RPCOLEMESSAGE_SIZE)
+        || ranges_overlap(stage, 24u64, pdw_fault, 4u64)
+        || ranges_overlap(stage, 24u64, p_chnl, 8u64)
+        || ranges_overlap(stage, 24u64, pre_msg.buffer, pre_msg.cb_buffer.to_u64())
+    {
+        priv_free(mut state, stage)
+        return E_POINTER
+    }
+    state.active_retry_frames += 1u32
+    port_guest_mem.GuestMemSys.wr_u32(stage, 0u32)
+    guest_write_guid_raw(stage + 8u64, iid)
+
+    let dc_args: [u64; 3] = [p_chnl, stage, 0u64]
+    let hr_dest = ((invoke_target(mut state, get_dest_ctx, dc_args) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr_dest < 0i32 {
+        state.active_retry_frames -= 1u32
+        priv_free(mut state, stage)
+        return hr_dest
+    }
+    match require_classic_sta_invoke() {
+        .Ok(id) => {
+            if id != apt_id {
+                state.active_retry_frames -= 1u32
+                priv_free(mut state, stage)
+                return RPC_E_WRONG_THREAD
+            }
+        }
+        .Err(hr) => {
+            state.active_retry_frames -= 1u32
+            priv_free(mut state, stage)
+            return hr
+        }
+    }
+    if !readable_checked_extent(state, stage, 4u64) {
+        state.active_retry_frames -= 1u32
+        priv_free(mut state, stage)
+        return E_POINTER
+    }
+    let dest_ctx = port_guest_mem.GuestMemSys.rd_u32(stage)
+    if dest_ctx == MSHCTX_DIFFERENTMACHINE || dest_ctx == MSHCTX_CONTAINER {
+        state.active_retry_frames -= 1u32
+        priv_free(mut state, stage)
+        return CO_E_NOT_SUPPORTED
+    }
+    if !span_live(p_msg, RPCOLEMESSAGE_SIZE, true, msg_gen) {
+        state.active_retry_frames -= 1u32
+        priv_free(mut state, stage)
+        return E_POINTER
+    }
+    let before_msg = read_rpc_ole_message(p_msg)
+    let old_buf = before_msg.buffer
+    let old_cb = before_msg.cb_buffer.to_u64()
+    if old_cb > MAX_RETRY_COPY_BYTES {
+        state.active_retry_frames -= 1u32
+        priv_free(mut state, stage)
+        return E_INVALIDARG
+    }
+    if old_cb > 0u64 {
+        if old_buf == 0u64 {
+            state.active_retry_frames -= 1u32
+            priv_free(mut state, stage)
+            return E_INVALIDARG
+        }
+        if entry_cb == 0u64 || old_buf != entry_buf || old_cb > entry_cb
+            || !span_live(entry_buf, entry_cb, false, entry_buf_gen)
+            || !readable_checked_extent(state, old_buf, old_cb)
+        {
+            state.active_retry_frames -= 1u32
+            priv_free(mut state, stage)
+            return E_POINTER
+        }
+        if ranges_overlap(p_msg, RPCOLEMESSAGE_SIZE, old_buf, old_cb)
+            || ranges_overlap(pdw_fault, 4u64, old_buf, old_cb)
+            || ranges_overlap(stage, 24u64, old_buf, old_cb)
+        {
+            state.active_retry_frames -= 1u32
+            priv_free(mut state, stage)
+            return E_INVALIDARG
+        }
+    }
+    if !span_live(p_chnl, 8u64, false, chnl_gen)
+        || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != vtbl
+        || !span_live(vtbl, IINTERNAL_CHANNEL_VTABLE_BYTES, false, chnl_vtbl_gen)
+        || port_guest_mem.GuestMemSys.rd_u64(vtbl + IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX * 8u64) != get_dest_ctx
+        || port_guest_mem.GuestMemSys.rd_u64(vtbl + IINTERNAL_CHANNEL_SLOT_GET_BUFFER2 * 8u64) != get_buffer2
+    {
+        state.active_retry_frames -= 1u32
+        priv_free(mut state, stage)
+        return E_POINTER
+    }
+    guest_write_guid_raw(stage + 8u64, iid)
+    let gb_args: [u64; 3] = [p_chnl, p_msg, stage + 8u64]
+    let hr_buf = ((invoke_target(mut state, get_buffer2, gb_args) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let out_hr: i32 = if hr_buf < 0i32 {
+        hr_buf
+    } else {
+        match require_classic_sta_invoke() {
+            .Ok(id) => {
+                if id != apt_id {
+                    RPC_E_WRONG_THREAD
+                } else if !span_live(pdw_fault, 4u64, true, fault_gen) {
+                    E_POINTER
+                } else {
+                    port_guest_mem.GuestMemSys.wr_u32(pdw_fault, 0u32)
+                    if !span_live(p_msg, RPCOLEMESSAGE_SIZE, true, msg_gen) {
+                        E_POINTER
+                    } else {
+                        let after_msg = read_rpc_ole_message(p_msg)
+                        let new_buf = after_msg.buffer
+                        let new_cb = after_msg.cb_buffer.to_u64()
+                        if new_cb > old_cb || new_cb > MAX_RETRY_COPY_BYTES {
+                            E_INVALIDARG
+                        } else if new_cb == 0u64 {
+                            retry_hr
+                        } else if old_cb == 0u64
+                            || ranges_overlap(old_buf, old_cb, new_buf, new_cb)
+                            || ranges_overlap(p_msg, RPCOLEMESSAGE_SIZE, new_buf, new_cb)
+                            || ranges_overlap(pdw_fault, 4u64, new_buf, new_cb)
+                            || ranges_overlap(stage, 24u64, new_buf, new_cb)
+                        {
+                            E_INVALIDARG
+                        } else if new_buf == 0u64
+                            || !span_live(entry_buf, entry_cb, false, entry_buf_gen)
+                            || !readable_checked_extent(state, old_buf, new_cb)
+                            || !writable_checked_extent(state, new_buf, new_cb)
+                        {
+                            E_POINTER
+                        } else {
+                            let _ = guest_copy(new_buf, old_buf, new_cb)
+                            retry_hr
+                        }
+                    }
+                }
+            }
+            .Err(hr) => hr
+        }
+    }
+    state.active_retry_frames -= 1u32
+    priv_free(mut state, stage)
+    out_hr
+}
+
+/// `HRESULT WINAPI InternalSTAInvoke(RPCOLEMESSAGE *pMsg, DWORD CallCat, IRpcStubBuffer *pStub, IInternalChannelBuffer *pChnl, void *_pIPIDEntry, void *_pv, DWORD *pdwFault)`
+pub fn internal_sta_invoke(
+    mut state: CombaseCState,
+    p_msg: u64,
+    call_cat: u32,
+    p_stub: u64,
+    p_chnl: u64,
+    _p_ipid_entry: u64,
+    _pv: u64,
+    pdw_fault: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if pdw_fault == 0u64 || !writable_checked_extent(state, pdw_fault, 4u64) { return E_POINTER }
+    let fault_gen = CombaseCHost.span_generation(pdw_fault, 4u64)
+    let apt_id = match require_classic_sta_invoke() {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let depth = state.sta_invoke_depth.get_cloned(tid) ?? 0u32
+    if depth >= MAX_STA_INVOKE_DEPTH { return E_UNEXPECTED }
+    state.sta_invoke_depth.insert(tid, depth + 1u32)
+
+    if call_cat != CALLCAT_SYNCHRONOUS && call_cat != CALLCAT_ASYNC && call_cat != CALLCAT_INPUTSYNC {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    if p_msg == 0u64 || p_stub == 0u64 || p_chnl == 0u64 {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    if !writable_checked_extent(state, p_msg, RPCOLEMESSAGE_SIZE) {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    let msg_gen = CombaseCHost.span_generation(p_msg, RPCOLEMESSAGE_SIZE)
+    if ranges_overlap(pdw_fault, 4u64, p_msg, RPCOLEMESSAGE_SIZE)
+        || ranges_overlap(pdw_fault, 4u64, p_stub, 8u64)
+        || ranges_overlap(pdw_fault, 4u64, p_chnl, 8u64)
+    {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    let entry_msg = read_rpc_ole_message(p_msg)
+    let iface_ptr = entry_msg.iface_ptr
+    if iface_ptr == 0u64 {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    if !readable_checked_extent(state, iface_ptr, RPC_SERVER_INTERFACE_MIN_BYTES) {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    if ranges_overlap(pdw_fault, 4u64, iface_ptr, RPC_SERVER_INTERFACE_MIN_BYTES) {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    let iface_gen = CombaseCHost.span_generation(iface_ptr, RPC_SERVER_INTERFACE_MIN_BYTES)
+    let iid = guest_read_guid_raw(iface_ptr + RPC_SERVER_INTERFACE_IID_OFFSET)
+
+    let entry_buf = entry_msg.buffer
+    let entry_cb = entry_msg.cb_buffer.to_u64()
+    let entry_buf_gen: u64 = 0u64
+    if entry_cb > 0u64 {
+        if entry_buf == 0u64 {
+            sta_leave_depth(mut state, tid)
+            return E_INVALIDARG
+        }
+        if checked_add64(entry_buf, entry_cb).is_none() {
+            sta_leave_depth(mut state, tid)
+            return E_POINTER
+        }
+        if ranges_overlap(pdw_fault, 4u64, entry_buf, entry_cb)
+            || ranges_overlap(p_msg, RPCOLEMESSAGE_SIZE, entry_buf, entry_cb)
+            || entry_cb > MAX_RETRY_COPY_BYTES
+        {
+            sta_leave_depth(mut state, tid)
+            return E_INVALIDARG
+        }
+        if !readable_checked_extent(state, entry_buf, entry_cb) {
+            sta_leave_depth(mut state, tid)
+            return E_POINTER
+        }
+        entry_buf_gen = CombaseCHost.span_generation(entry_buf, entry_cb)
+    }
+
+    let stub_invoke_va = match com_method_hr(p_stub, IRPC_STUB_SLOT_INVOKE) {
+        .Ok(t) => t
+        .Err(hr) => {
+            sta_leave_depth(mut state, tid)
+            return hr
+        }
+    }
+    let stub_gen = CombaseCHost.span_generation(p_stub, 8u64)
+    let stub_vtbl = port_guest_mem.GuestMemSys.rd_u64(p_stub)
+    let stub_vtbl_gen = CombaseCHost.span_generation(stub_vtbl, (IRPC_STUB_SLOT_INVOKE + 1u64) * 8u64)
+    let stub_cb_gen = CombaseCHost.callback_generation(stub_invoke_va)
+    if ranges_overlap(pdw_fault, 4u64, stub_vtbl, (IRPC_STUB_SLOT_INVOKE + 1u64) * 8u64) {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    if !readable_checked_extent(state, p_chnl, 8u64) {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    let chnl_gen = CombaseCHost.span_generation(p_chnl, 8u64)
+    let chnl_vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    if chnl_vtbl == 0u64 || !readable_checked_extent(state, chnl_vtbl, 8u64) {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    if ranges_overlap(pdw_fault, 4u64, chnl_vtbl, 8u64) {
+        sta_leave_depth(mut state, tid)
+        return E_INVALIDARG
+    }
+    let chnl_vtbl0_gen = CombaseCHost.span_generation(chnl_vtbl, 8u64)
+
+    if !span_live(pdw_fault, 4u64, true, fault_gen) {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pdw_fault, 0u32)
+
+    let filter_hr = match classic_sta_handle_incoming_call(mut state, tid, apt_id, iid, call_cat) {
+        .Ok(hr) => hr
+        .Err(hr) => {
+            sta_leave_depth(mut state, tid)
+            return hr
+        }
+    }
+
+    if !span_live(p_msg, RPCOLEMESSAGE_SIZE, true, msg_gen)
+        || !span_live(iface_ptr, RPC_SERVER_INTERFACE_MIN_BYTES, false, iface_gen)
+        || !span_live(chnl_vtbl, 8u64, false, chnl_vtbl0_gen)
+        || (entry_cb > 0u64 && !span_live(entry_buf, entry_cb, false, entry_buf_gen))
+        || !span_live(p_chnl, 8u64, false, chnl_gen)
+        || !span_live(pdw_fault, 4u64, true, fault_gen)
+    {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    let cur_msg = read_rpc_ole_message(p_msg)
+    if cur_msg.buffer != entry_msg.buffer
+        || cur_msg.cb_buffer != entry_msg.cb_buffer
+        || cur_msg.iface_ptr != iface_ptr
+        || cur_msg.i_method != entry_msg.i_method
+        || guest_read_guid_raw(iface_ptr + RPC_SERVER_INTERFACE_IID_OFFSET) != iid
+        || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != chnl_vtbl
+    {
+        sta_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pdw_fault, 0u32)
+
+    if filter_hr == S_OK {
+        if !span_live(p_stub, 8u64, false, stub_gen)
+            || port_guest_mem.GuestMemSys.rd_u64(p_stub) != stub_vtbl
+            || !span_live(stub_vtbl, (IRPC_STUB_SLOT_INVOKE + 1u64) * 8u64, false, stub_vtbl_gen)
+            || port_guest_mem.GuestMemSys.rd_u64(stub_vtbl + IRPC_STUB_SLOT_INVOKE * 8u64) != stub_invoke_va
+            || CombaseCHost.callback_generation(stub_invoke_va) != stub_cb_gen
+        {
+            sta_leave_depth(mut state, tid)
+            return E_POINTER
+        }
+        let scs_tok = sta_push_scs(mut state, tid, apt_id, call_cat)
+        let inv_args: [u64; 3] = [p_stub, p_msg, p_chnl]
+        let raw = invoke_target(mut state, stub_invoke_va, inv_args)
+        sta_pop_scs(mut state, tid, scs_tok)
+        sta_leave_depth(mut state, tid)
+        return ((raw ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
+    if !is_retry_result(filter_hr) {
+        sta_leave_depth(mut state, tid)
+        return filter_hr
+    }
+    let out_hr = make_classic_retry_response(
+        mut state, apt_id, p_msg, msg_gen, pdw_fault, fault_gen,
+        iid, p_chnl, chnl_gen, entry_buf, entry_cb, entry_buf_gen, filter_hr,
+    )
+    sta_leave_depth(mut state, tid)
+    out_hr
+}

@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/{activation,agg477,catalog469,
+// com150,comwin110,error,lifecycle,parameterized,proxy,verifier457,wait}.rs.
+// Copyright (C) 1993-2026 the Wine project authors; Robert Shearman for
+// CodeWeavers, Juan Lang, Alexandre Julliard, and Alex Henrie.
+
+/// Decoupled fail-closed host service contract (`CombaseCHost`, default
+/// `CombaseCHost.Unavailable`) bridging `win32_combase_c` to `port-runner`,
+/// sibling `combase` slices, `ole32`, `rpcrt4`, `win32_registry`, `win32_bcrypt`,
+/// `user32`, `kernel32`, and guest Win64 callback execution.
+namespace win32_combase_c
+
+/// Distinguishes a host-handled pointer allocation (`0` = OOM) from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// COM apartment kind for the active thread.
+@derive(Copy, Eq, Hash, Show)
+pub enum ApartmentKind {
+    None
+    Sta
+    Mta
+}
+
+/// Snapshot of the calling thread's COM apartment and OLE init counts.
+@derive(Copy, Default, Eq, Show)
+pub struct ApartmentInfo {
+    pub kind: ApartmentKind = .None
+    pub id: u64 = 0u64
+    pub com_refs: u32 = 0u32
+    pub ole_refs: u32 = 0u32
+    pub model: u32 = 0u32
+    pub closing: bool = false
+}
+
+pub fn ApartmentInfo.same_apartment(a: ApartmentInfo, kind: ApartmentKind, id: u64) -> bool {
+    a.kind == kind && a.id == id && a.kind != .None
+}
+
+/// State of the `pCallCtrl` slot at `TEB->ReservedForOle + 0xB0` (from `ole_tls`).
+@derive(Copy, Eq, Show)
+pub enum CallCtrlSlot {
+    Uninstalled
+    Inaccessible
+    Value(u64)
+}
+
+/// Result of querying a single Windows registry value.
+@derive(Eq, Show)
+pub enum RegQueryResult {
+    NotFound
+    StringVal { pub ty: u32, pub value: str }
+    DwordVal(u32)
+    Invalid
+}
+
+/// Identity snapshot for a loaded non-builtin guest `verifier.dll` module.
+@derive(Eq, Show)
+pub struct VerifierModuleId {
+    pub hmod: u64 = 0u64
+    pub has_image_info: bool = false
+    pub image_timestamp: u32 = 0u32
+    pub image_size: u64 = 0u64
+    pub has_file_id: bool = false
+    pub vol_serial: u64 = 0u64
+    pub file_index: u64 = 0u64
+    pub has_path: bool = false
+    pub win_path: str = ""
+    pub generation: u64 = 0u64
+}
+
+/// Default interface payload captured by `IRoSimpleMetaDataBuilder` for a class/group.
+@derive(Eq, Show)
+pub enum MetaDefaultInterface {
+    Known(Guid)
+    Named(str)
+    Generic(Vec<str>)
+}
+
+/// Metadata payload recorded by one `IRoMetaDataLocator::Locate` invocation.
+@derive(Eq, Show)
+pub enum MetaRecord {
+    Interface(Guid)
+    Delegate(Guid)
+    Generic { pub piid: Guid, pub arity: u64, pub is_delegate: bool }
+    Group { pub prefix: str, pub name: str, pub default_itf: MetaDefaultInterface }
+    Struct { pub name: str, pub fields: Vec<str> }
+    Enum { pub name: str, pub base_code: str }
+}
+
+/// Mutable state for a single synchronous `IRoSimpleMetaDataBuilder` invocation.
+@derive(Eq, Show)
+pub enum MetaBuilderState {
+    Empty
+    Ok(MetaRecord)
+    Err(i32)
+}
+
+/// Optional host-managed `IRoMetaDataLocator::Locate` invocation result allowing
+/// hosts without re-entrant `CombaseCState` borrowing to drive `MetaBuilderState`
+/// via `dispatch_meta_builder_standalone`.
+@derive(Eq, Show)
+pub enum MetaLocateResult {
+    UseCallGuest
+    Handled { pub hr: i32, pub builder: MetaBuilderState }
+}
+
+/// Host hook service for `win32_combase_c`. Defaults to `CombaseCHost.Unavailable`.
+pub service CombaseCHost default CombaseCHost.Unavailable {
+    // Memory, heap, span watching & guest callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn is_validated_guest_code(fn_va: u64) -> bool
+    fn has_guest_dispatcher() -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn span_generation(addr: u64, len: u64) -> u64
+    fn callback_generation(fn_va: u64) -> u64
+
+    // Thread, TEB/PEB, LastError, OS version & clock
+    fn current_thread_id() -> u32
+    fn current_teb() -> u64
+    fn current_peb() -> u64
+    fn last_error() -> u32
+    fn set_last_error(code: u32)
+    fn os_version() -> (u32, u32)
+    fn monotonic_ms() -> u64
+
+    // COM apartment, ole32, ole_tls, ctx171 & sibling combase slices
+    fn current_apartment() -> ApartmentInfo
+    fn current_logical_thread_id() -> Guid
+    fn service_context_identity() -> Option<(u64, Guid)>
+    fn default_context_identity() -> Option<(u64, Guid)>
+    fn tls_alloc_data() -> (i32, u64)
+    fn tls_refresh()
+    fn tls_read_call_ctrl() -> CallCtrlSlot
+    fn tls_set_call_ctrl(addr: u64) -> bool
+    fn tls_clear_call_ctrl(expected: u64)
+    fn suspend_class_objects(suspend: bool)
+    fn co_create_instance(clsid: Guid, outer_va: u64, clsctx: u32, riid: Guid) -> (i32, u64)
+    fn co_get_treat_as_class(clsid: Guid) -> (i32, Guid)
+    fn find_registered_class_object(clsid: Guid, clsctx: u32) -> u64
+    fn has_dll_surrogate(clsid: Guid) -> bool
+    fn internal_std_marshal_object(riid: Guid, dest_ctx: u32, pv_dest_ctx: u64) -> (i32, u64)
+    fn detach_rot_table()
+    fn trace_coinitialize_reinit(flags: u32, model: u32, hr: i32)
+
+    // WinRT HSTRING, RestrictedErrorInfo, unhandled errors, backtrace & SHA-1
+    fn hstring_create(text: str) -> Result<u64, i32>
+    fn hstring_read(hstr: u64) -> Option<str>
+    fn get_restricted_error_info() -> (i32, u64)
+    fn set_restricted_error_info(info_va: u64) -> i32
+    fn peek_restricted_error_info() -> u64
+    fn create_restricted_error_info(hr: i32) -> u64
+    fn report_unhandled_error(info_va: u64, hr: i32) -> i32
+    fn guest_backtrace(max_frames: u32) -> Vec<u64>
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]>
+    fn call_meta_locator(locator_va: u64, type_name_va: u64, builder_va: u64) -> MetaLocateResult
+
+    // RPCRT4 stubless proxy interpreter
+    fn rpc_registered_proxy_connected(outer_va: u64) -> Option<bool>
+    fn rpc_registered_stubless_call(index: u32, args: [u64; 8]) -> Option<i64>
+    fn rpc_builtin_thunk(dll: str, name: str) -> Option<u64>
+
+    // Registry & environment expansion
+    fn reg_key_exists(root: u64, subkey: str) -> bool
+    fn reg_query_value(root: u64, subkey: str, value_name: str) -> RegQueryResult
+    fn expand_env_strings(raw: str) -> Option<str>
+
+    // User32 windows & kernel32/user32 waits
+    fn window_token(hwnd: u64) -> Option<u64>
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64
+    fn wait_for_multiple_objects_ex(handles: [u64], wait_all: bool, timeout_ms: u32, alertable: bool) -> u32
+    fn msg_wait_for_multiple_objects_ex(handles: [u64], timeout_ms: u32, wake_mask: u32, flags: u32) -> u32
+    fn peek_message_w(msg_va: u64, hwnd: u64, first: u32, last: u32, remove_flags: u32) -> bool
+    fn translate_message(msg_va: u64) -> bool
+    fn dispatch_message_w(msg_va: u64) -> i64
+    fn post_quit_message(exit_code: i32)
+
+    // Module loader (Application Verifier)
+    fn lookup_verifier_module() -> Option<VerifierModuleId>
+    fn is_verifier_module_live(module: VerifierModuleId) -> bool
+    fn resolve_verifier_proc(module: VerifierModuleId, name: str) -> Option<u64>
+    fn current_exe_leaf() -> Option<str>
+}
+
+/// Fail-closed default `CombaseCHost` layer when no external host is wired.
+pub layer CombaseCHost.Unavailable: CombaseCHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn is_validated_guest_code(_fn_va: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+
+    fn current_thread_id() -> u32 { 1u32 }
+    fn current_teb() -> u64 { 0u64 }
+    fn current_peb() -> u64 { 0u64 }
+    fn last_error() -> u32 { 0u32 }
+    fn set_last_error(_code: u32) {}
+    fn os_version() -> (u32, u32) { (10u32, 0u32) }
+    fn monotonic_ms() -> u64 { 0u64 }
+
+    fn current_apartment() -> ApartmentInfo { ApartmentInfo {} }
+    fn current_logical_thread_id() -> Guid { GUID_ZERO }
+    fn service_context_identity() -> Option<(u64, Guid)> { .None }
+    fn default_context_identity() -> Option<(u64, Guid)> { .None }
+    fn tls_alloc_data() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn tls_refresh() {}
+    fn tls_read_call_ctrl() -> CallCtrlSlot { .Uninstalled }
+    fn tls_set_call_ctrl(_addr: u64) -> bool { false }
+    fn tls_clear_call_ctrl(_expected: u64) {}
+    fn suspend_class_objects(_suspend: bool) {}
+    fn co_create_instance(_clsid: Guid, _outer_va: u64, _clsctx: u32, _riid: Guid) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn co_get_treat_as_class(clsid: Guid) -> (i32, Guid) { (S_FALSE, clsid) }
+    fn find_registered_class_object(_clsid: Guid, _clsctx: u32) -> u64 { 0u64 }
+    fn has_dll_surrogate(_clsid: Guid) -> bool { false }
+    fn internal_std_marshal_object(_riid: Guid, _dest_ctx: u32, _pv_dest_ctx: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn detach_rot_table() {}
+    fn trace_coinitialize_reinit(_flags: u32, _model: u32, _hr: i32) {}
+
+    fn hstring_create(_text: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn hstring_read(_hstr: u64) -> Option<str> { .None }
+    fn get_restricted_error_info() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn set_restricted_error_info(_info_va: u64) -> i32 { E_NOTIMPL }
+    fn peek_restricted_error_info() -> u64 { 0u64 }
+    fn create_restricted_error_info(_hr: i32) -> u64 { 0u64 }
+    fn report_unhandled_error(_info_va: u64, _hr: i32) -> i32 { E_NOTIMPL }
+    fn guest_backtrace(_max_frames: u32) -> Vec<u64> { [] }
+    fn sha1_digest(_data: [u8]) -> Option<[u8; 20]> { .None }
+    fn call_meta_locator(_locator_va: u64, _type_name_va: u64, _builder_va: u64) -> MetaLocateResult {
+        .UseCallGuest
+    }
+
+    fn rpc_registered_proxy_connected(_outer_va: u64) -> Option<bool> { .None }
+    fn rpc_registered_stubless_call(_index: u32, _args: [u64; 8]) -> Option<i64> { .None }
+    fn rpc_builtin_thunk(_dll: str, _name: str) -> Option<u64> { .None }
+
+    fn reg_key_exists(_root: u64, _subkey: str) -> bool { false }
+    fn reg_query_value(_root: u64, _subkey: str, _value_name: str) -> RegQueryResult { .NotFound }
+    fn expand_env_strings(_raw: str) -> Option<str> { .None }
+
+    fn window_token(_hwnd: u64) -> Option<u64> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn wait_for_multiple_objects_ex(_handles: [u64], _wait_all: bool, _timeout_ms: u32, _alertable: bool) -> u32 {
+        WAIT_FAILED
+    }
+    fn msg_wait_for_multiple_objects_ex(_handles: [u64], _timeout_ms: u32, _wake_mask: u32, _flags: u32) -> u32 {
+        WAIT_FAILED
+    }
+    fn peek_message_w(_msg_va: u64, _hwnd: u64, _first: u32, _last: u32, _remove_flags: u32) -> bool { false }
+    fn translate_message(_msg_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> i64 { 0i64 }
+    fn post_quit_message(_exit_code: i32) {}
+
+    fn lookup_verifier_module() -> Option<VerifierModuleId> { .None }
+    fn is_verifier_module_live(_module: VerifierModuleId) -> bool { false }
+    fn resolve_verifier_proc(_module: VerifierModuleId, _name: str) -> Option<u64> { .None }
+    fn current_exe_leaf() -> Option<str> { .None }
+}

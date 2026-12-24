@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/*.rs unit tests and Wine
+// 12.0-rc2 dlls/combase/tests/ / dlls/ole32/tests/{compobj,marshal}.c.
+// Copyright (C) 1993-2026 the Wine project authors; Robert Shearman for
+// CodeWeavers, Juan Lang, Alexandre Julliard, and Alex Henrie.
+
+/// Additional unit tests for `win32_combase_c` (parameterized, verifier457,
+/// wait/controller513/sta428, agg477, and catalog469).
+namespace win32_combase_c
+
+// ---------------------------------------------------------------------------
+// 7. Parameterized WinRT IIDs (4 RFC 4122 UUIDv5 vectors + fail-closed + cycle)
+// ---------------------------------------------------------------------------
+
+priv fn t_str_array(mut st: CombaseCState, items: [str]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let arr = t_alloc(mut st, items.len() * 8u64)
+    for i in 0u64..items.len() {
+        port_guest_mem.GuestMemSys.wr_u64(arr + i * 8u64, t_wide(mut st, items[i]))
+    }
+    arr
+}
+
+test "parameterized type instance iid four rfc4122 v5 vectors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x200u64)
+        let loc = t_make_com_obj(mut st, [FN_META_LOCATOR])
+        let iid_out = t_alloc(mut st, 24u64) + 1u64
+        let extra_out = t_alloc(mut st, 16u64) + 1u64
+        let stk = t_alloc(mut st, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(stk, extra_out)
+
+        // Fail-closed E_NOTIMPL when sha1_digest is .None
+        provide { MockHost(cfg) } {
+            let a1 = t_str_array(mut st, ["Reference", "UInt32"])
+            assert(t_call_host_i32(mut st, "RoGetParameterizedTypeInstanceIID", Win64Args {
+                rcx: 2u64, rdx: a1, r8: loc, r9: iid_out, stack_args_va: stk
+            }) == E_NOTIMPL)
+
+            // Enable test-only SHA-1 and verify all 4 exact UUIDv5 vectors
+            cfg_wr(cfg, 0xE8u64, 1u64)
+            assert(t_call_host_i32(mut st, "RoGetParameterizedTypeInstanceIID", Win64Args {
+                rcx: 2u64, rdx: a1, r8: loc, r9: iid_out, stack_args_va: stk
+            }) == S_OK)
+            let g1 = guest_read_guid_raw(iid_out)
+            assert(guid_to_braced(g1, false) == "{513ef3af-e784-5325-a91e-97c2b8111cf3}")
+            let extra = port_guest_mem.GuestMemSys.rd_u64(extra_out)
+            assert(extra != 0u64)
+            let sig_va = t_call_host_u64(mut st, "RoParameterizedTypeExtraGetTypeSignature", Win64Args { rcx: extra })
+            assert(t_read_cstr(sig_va) == "pinterface({61c17706-2d65-11e0-9ae8-d48564015472};u4)")
+            let _ = dispatch_by_name_with_host(mut st, "RoFreeParameterizedTypeExtra", Win64Args { rcx: extra })
+            assert(t_call_host_u64(mut st, "RoParameterizedTypeExtraGetTypeSignature", Win64Args { rcx: extra }) == 0u64)
+
+            port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+            let a2 = t_str_array(mut st, ["Vector", "String"])
+            assert(t_call_host_i32(mut st, "RoGetParameterizedTypeInstanceIID", Win64Args {
+                rcx: 2u64, rdx: a2, r8: loc, r9: iid_out, stack_args_va: stk
+            }) == S_OK)
+            assert(guid_to_braced(guest_read_guid_raw(iid_out), false) == "{2f13c006-a03a-5f69-b090-75a43e33423e}")
+
+            let a3 = t_str_array(mut st, ["Vector", "Reference", "UInt32"])
+            assert(t_call_host_i32(mut st, "RoGetParameterizedTypeInstanceIID", Win64Args {
+                rcx: 3u64, rdx: a3, r8: loc, r9: iid_out, stack_args_va: stk
+            }) == S_OK)
+            assert(guid_to_braced(guest_read_guid_raw(iid_out), false) == "{5e10beb8-b8f7-5284-b71f-95fbbec4ae23}")
+
+            let a4 = t_str_array(mut st, ["Reference", "Example.Payload"])
+            assert(t_call_host_i32(mut st, "RoGetParameterizedTypeInstanceIID", Win64Args {
+                rcx: 2u64, rdx: a4, r8: loc, r9: iid_out, stack_args_va: stk
+            }) == S_OK)
+            assert(guid_to_braced(guest_read_guid_raw(iid_out), false) == "{b0ba67b9-fbcc-5808-8825-c65c7e04d4de}")
+
+            // Cycle rejected with E_INVALIDARG
+            let ac = t_str_array(mut st, ["Reference", "Cycle.A"])
+            assert(t_call_host_i32(mut st, "RoGetParameterizedTypeInstanceIID", Win64Args {
+                rcx: 2u64, rdx: ac, r8: loc, r9: iid_out, stack_args_va: stk
+            }) == E_INVALIDARG)
+
+            // Standalone MetaBuilder helper rejects IInspectable/IUnknown and duplicate write
+            let mb = MetaBuilderState.Empty
+            let g_insp = t_guid(mut st, IID_IINSPECTABLE)
+            assert(dispatch_meta_builder_standalone(mut mb, 0u64, Win64Args { rdx: g_insp }) == E_INVALIDARG)
+            let mb2 = MetaBuilderState.Empty
+            let g_ok = t_guid(mut st, TEST_IID_CUSTOM)
+            assert(dispatch_meta_builder_standalone(mut mb2, 0u64, Win64Args { rdx: g_ok }) == S_OK)
+            assert(dispatch_meta_builder_standalone(mut mb2, 0u64, Win64Args { rdx: g_ok }) == E_INVALIDARG)
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Verifier457 (4-part gate, IFEO override, 0x20 block, stop codes)
+// ---------------------------------------------------------------------------
+
+test "verifier457 gate ifeo thread state block and stop codes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x200u64)
+        let peb = t_alloc(mut st, 0x100u64)
+        let teb = t_alloc(mut st, 0x1800u64)
+        let tls = t_alloc(mut st, 0x100u64)
+        cfg_wr(cfg, 0x38u64, peb)
+        cfg_wr(cfg, 0x30u64, teb)
+        cfg_wr(cfg, 0x70u64, tls)
+        cfg_wr(cfg, 0x190u64, 0x100u64) // RTL_VRF_FLG_COM_CHECKS
+        cfg_wr(cfg, 0xC8u64, 1u64)      // default context id
+        let ppv = t_alloc(mut st, 8u64)
+
+        provide { MockHost(cfg) } {
+            // Disabled gate returns S_OK and nulls *ppv
+            port_guest_mem.GuestMemSys.wr_u64(ppv, 0x999u64)
+            assert(t_call_host_i32(mut st, "CoVrfGetThreadState", Win64Args { rcx: ppv }) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(ppv) == 0u64)
+
+            // Enable PEB flag + verifier module
+            port_guest_mem.GuestMemSys.wr_u32(peb + PEB_NT_GLOBAL_FLAG, 0x100u32)
+            cfg_wr(cfg, 0xA0u64, 1u64)
+            // IFEO override disables
+            cfg_wr(cfg, 0xA8u64, 1u64)
+            assert(t_call_host_i32(mut st, "CoVrfGetThreadState", Win64Args { rcx: ppv }) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(ppv) == 0u64)
+            cfg_wr(cfg, 0xA8u64, 0u64)
+
+            cfg_wr(cfg, 0x10u64, 2u64) // com_refs
+            cfg_wr(cfg, 0x18u64, 1u64) // ole_refs
+            assert(t_call_host_i32(mut st, "CoVrfGetThreadState", Win64Args { rcx: ppv }) == S_OK)
+            let blk = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(blk != 0u64)
+            assert(port_guest_mem.GuestMemSys.rd_u32(blk) == 2u32)
+            assert(port_guest_mem.GuestMemSys.rd_u32(blk + 4u64) == 1u32)
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: blk }) == S_OK)
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: 0xDEADu64 }) == E_INVALIDARG)
+
+            // OleInit mismatch -> 0x10000404
+            cfg_wr(cfg, 0x18u64, 2u64)
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: blk }) == S_FALSE)
+            assert(cfg_rd(cfg, 0xB0u64) == 0x1000_0404u64)
+
+            // CoInit mismatch -> 0x10000403
+            cfg_wr(cfg, 0x18u64, 1u64)
+            cfg_wr(cfg, 0x10u64, 3u64)
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: blk }) == S_FALSE)
+            assert(cfg_rd(cfg, 0xB0u64) == 0x1000_0403u64)
+
+            // Service domain mismatch -> 0x10000405
+            cfg_wr(cfg, 0x10u64, 2u64)
+            cfg_wr(cfg, 0xC0u64, 9u64)
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: blk }) == S_FALSE)
+            assert(cfg_rd(cfg, 0xB0u64) == 0x1000_0405u64)
+
+            // OLE32 unloaded (ReservedForOle cleared) -> 0x10000400
+            port_guest_mem.GuestMemSys.wr_u64(teb + TEB_RESERVED_FOR_OLE, 0u64)
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: blk }) == S_FALSE)
+            assert(cfg_rd(cfg, 0xB0u64) == 0x1000_0400u64)
+
+            let _ = dispatch_by_name_with_host(mut st, "CoVrfReleaseThreadState", Win64Args { rcx: blk })
+            assert(t_call_host_i32(mut st, "CoVrfCheckThreadState", Win64Args { rcx: blk }) == E_INVALIDARG)
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Wait, controller513, and sta428
+// ---------------------------------------------------------------------------
+
+test "wait message filter call ctrl mirror wm quit defer and sta invoke" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x200u64)
+        let teb = t_alloc(mut st, 0x1800u64)
+        let tls = t_alloc(mut st, 0x100u64)
+        port_guest_mem.GuestMemSys.wr_u64(teb + TEB_RESERVED_FOR_OLE, tls)
+        cfg_wr(cfg, 0x30u64, teb)
+        cfg_wr(cfg, 0x70u64, tls)
+        cfg_wr(cfg, 0x00u64, 1u64) // STA
+        cfg_wr(cfg, 0x08u64, 5u64)
+        cfg_wr(cfg, 0x10u64, 1u64) // com_refs
+
+        provide { MockHost(cfg) } {
+            // CAptCallCtrl mirror on TLS
+            assert(t_call_host_i32(mut st, "InternalSetAptCallCtrlOnTlsIfRequired", Win64Args {}) == S_OK)
+            let mirror = port_guest_mem.GuestMemSys.rd_u64(tls + OLE_TLS_CALL_CTRL_OFFSET)
+            assert(mirror != 0u64)
+            assert(t_call_host_i32(mut st, "InternalOleModalLoopBlockFn", Win64Args {}) == E_UNEXPECTED)
+
+            // CoWaitForMultipleHandles with WM_QUIT defer and timeout
+            let h_arr = t_alloc(mut st, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(h_arr, 0x123u64)
+            let idx_out = t_alloc(mut st, 8u64)
+            let stk = t_alloc(mut st, 24u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk, idx_out)
+            cfg_wr(cfg, 0x80u64, 3u64)
+            cfg_wr(cfg, 0x88u64, 1u64)
+            assert(t_call_host_i32(mut st, "CoWaitForMultipleHandles", Win64Args {
+                rcx: 0u64, rdx: 100u64, r8: 1u64, r9: h_arr, stack_args_va: stk
+            }) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(idx_out) == 0u32)
+            assert(cfg_rd(cfg, 0x90u64) == 1u64)
+            assert(cfg_rd(cfg, 0x98u64) == 42u64)
+
+            cfg_wr(cfg, 0x80u64, 1u64)
+            assert(t_call_host_i32(mut st, "CoWaitForMultipleObjects", Win64Args {
+                rcx: 0u64, rdx: 0u64, r8: 1u64, r9: h_arr, stack_args_va: stk
+            }) == RPC_S_CALLPENDING)
+
+            // CoRegisterMessageFilter + InternalSTAInvoke
+            let mf = t_make_com_obj(mut st, [FN_QI_SELF, FN_ADDREF, FN_RELEASE, FN_MSG_FILTER, FN_NOOP_OK, FN_NOOP_OK])
+            let prev_mf = t_alloc(mut st, 8u64)
+            assert(t_call_host_i32(mut st, "CoRegisterMessageFilter", Win64Args { rcx: mf, rdx: prev_mf }) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(prev_mf) == 0u64)
+
+            let stub = t_make_com_obj(mut st, [FN_QI_SELF, FN_ADDREF, FN_RELEASE, FN_NOOP_OK, FN_NOOP_OK, FN_STUB_INVOKE])
+            let chnl_fns: Vec<u64> = []
+            for _ in 0u64..21u64 { chnl_fns.push(FN_NOOP_OK) }
+            chnl_fns[0u64] = FN_QI_SELF
+            chnl_fns[1u64] = FN_ADDREF
+            chnl_fns[2u64] = FN_RELEASE
+            chnl_fns[6u64] = FN_CHNL_DEST
+            chnl_fns[20u64] = FN_CHNL_GETBUF2
+            let chnl = t_make_com_obj(mut st, chnl_fns.view_of())
+            let iface = t_alloc(mut st, 32u64)
+            guest_write_guid_raw(iface + 4u64, TEST_IID_CUSTOM)
+            let msg_buf = t_alloc(mut st, 16u64)
+            port_guest_mem.GuestMemSys.wr_u32(msg_buf, 0xCAFE_BABEu32)
+            let retry_buf = t_alloc(mut st, 16u64)
+            cfg_wr(cfg, 0x128u64, retry_buf)
+            let rpc_msg = t_alloc(mut st, 0x60u64)
+            port_guest_mem.GuestMemSys.wr_u64(rpc_msg + 0x10u64, msg_buf)
+            port_guest_mem.GuestMemSys.wr_u32(rpc_msg + 0x18u64, 4u32)
+            port_guest_mem.GuestMemSys.wr_u32(rpc_msg + 0x1Cu64, 3u32)
+            port_guest_mem.GuestMemSys.wr_u64(rpc_msg + 0x28u64, iface)
+            let fault = t_alloc(mut st, 4u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, fault)
+
+            // SERVERCALL_ISHANDLED (0) invokes stub
+            cfg_wr(cfg, 0x110u64, 0u64)
+            assert(t_call_host_i32(mut st, "InternalSTAInvoke", Win64Args {
+                rcx: rpc_msg, rdx: 1u64, r8: stub, r9: chnl, stack_args_va: stk
+            }) == S_OK)
+            assert(cfg_rd(cfg, 0x118u64) == 1u64)
+
+            // SERVERCALL_REJECTED (1) uses GetBuffer2 and copies payload into retry_buf
+            cfg_wr(cfg, 0x110u64, 1u64)
+            assert(t_call_host_i32(mut st, "InternalSTAInvoke", Win64Args {
+                rcx: rpc_msg, rdx: 1u64, r8: stub, r9: chnl, stack_args_va: stk
+            }) == RPC_E_CALL_REJECTED)
+            assert(cfg_rd(cfg, 0x130u64) == 1u64)
+            assert(port_guest_mem.GuestMemSys.rd_u32(retry_buf) == 0xCAFE_BABEu32)
+
+            // SERVERCALL_RETRYLATER (2) rejects overlapping buffer, succeeds with fresh buffer
+            cfg_wr(cfg, 0x110u64, 2u64)
+            assert(t_call_host_i32(mut st, "InternalSTAInvoke", Win64Args {
+                rcx: rpc_msg, rdx: 1u64, r8: stub, r9: chnl, stack_args_va: stk
+            }) == E_INVALIDARG)
+            let retry_buf2 = t_alloc(mut st, 16u64)
+            cfg_wr(cfg, 0x128u64, retry_buf2)
+            assert(t_call_host_i32(mut st, "InternalSTAInvoke", Win64Args {
+                rcx: rpc_msg, rdx: 1u64, r8: stub, r9: chnl, stack_args_va: stk
+            }) == RPC_E_SERVERCALL_RETRYLATER)
+            assert(cfg_rd(cfg, 0x130u64) == 3u64)
+            assert(port_guest_mem.GuestMemSys.rd_u32(retry_buf2) == 0xCAFE_BABEu32)
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. agg477 (CStdIdentity and CAggId)
+// ---------------------------------------------------------------------------
+
+test "agg477 identity handler and caggid lifecycle and delegation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x200u64)
+        cfg_wr(cfg, 0x00u64, 2u64) // MTA
+        cfg_wr(cfg, 0x08u64, 1u64)
+        provide { MockHost(cfg) } {
+            let ppv = t_alloc(mut st, 8u64)
+            let g_unk = t_guid(mut st, IID_IUNKNOWN)
+            let g_pm = t_guid(mut st, IID_IPROXY_MANAGER)
+            let g_agg = t_guid(mut st, IID_IAGGREGATED_IDENTITY)
+            let g_std = t_guid(mut st, IID_ISTD_IDENTITY)
+            let g_mqi = t_guid(mut st, IID_IMULTI_QI)
+            let g_clsid = t_guid(mut st, TEST_CLSID_A)
+
+            // Standalone CStdIdentity
+            assert(t_call_host_i32(mut st, "InternalCreateIdentityHandler", Win64Args {
+                rcx: 0u64, rdx: g_pm, r8: ppv
+            }) == S_OK)
+            let std_p = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(std_p != 0u64)
+            assert(t_com_hr(mut st, std_p, 0u64, [g_mqi, ppv]) == S_OK)
+            let mqi_p = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_u32(mut st, mqi_p, 2u64, []) == 1u32)
+            assert(t_com_u32(mut st, std_p, 2u64, []) == 0u32)
+
+            // CAggId creation, QI for IAggregatedIdentity & IStdIdentity, SetHandler rules
+            assert(t_call_host_i32(mut st, "InternalCreateCAggId", Win64Args {
+                rcx: g_clsid, rdx: ppv
+            }) == S_OK)
+            let agg_p = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_hr(mut st, agg_p, 0u64, [g_agg, ppv]) == S_OK)
+            let _ = t_com_u32(mut st, agg_p, 2u64, [])
+            assert(t_com_hr(mut st, agg_p, 0u64, [g_std, ppv]) == S_OK)
+            let std_from_agg = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            // Outer QI on inner IStdIdentity delegates back to CAggId
+            assert(t_com_hr(mut st, std_from_agg, 0u64, [g_unk, ppv]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(ppv) == agg_p)
+            let _ = t_com_u32(mut st, agg_p, 2u64, [])
+            let _ = t_com_u32(mut st, std_from_agg, 2u64, [])
+
+            // Self-handler rejected with E_INVALIDARG
+            assert(t_com_hr(mut st, agg_p, 4u64, [agg_p]) == E_INVALIDARG)
+            let handler = t_make_com_obj(mut st, [FN_QI_NONE, FN_ADDREF, FN_RELEASE])
+            assert(t_com_hr(mut st, agg_p, 4u64, [handler]) == S_OK)
+            // Double SetHandler rejected with E_FAIL
+            assert(t_com_hr(mut st, agg_p, 4u64, [handler]) == E_FAIL)
+            assert(t_com_u32(mut st, agg_p, 2u64, []) == 0u32)
+
+            // Lazy handler creation on unknown IID QI
+            let lazy_h = t_make_com_obj(mut st, [FN_QI_NONE, FN_ADDREF, FN_RELEASE])
+            cfg_wr(cfg, 0x170u64, lazy_h)
+            assert(t_call_host_i32(mut st, "InternalCreateCAggId", Win64Args {
+                rcx: g_clsid, rdx: ppv
+            }) == S_OK)
+            let agg2 = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let g_cust = t_guid(mut st, TEST_IID_CUSTOM)
+            assert(t_com_hr(mut st, agg2, 0u64, [g_cust, ppv]) == E_NOINTERFACE)
+            assert(cfg_rd(cfg, 0x178u64) == 1u64)
+            assert(t_com_u32(mut st, agg2, 2u64, []) == 0u32)
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. catalog469 (GetCatalogHelper, 9 interfaces, Class/Process/RuntimeInfo)
+// ---------------------------------------------------------------------------
+
+test "catalog469 singleton interfaces class process runtime and typelib" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x200u64)
+        let hs_buf = t_alloc(mut st, 0x100u64)
+        cfg_wr(cfg, 0x160u64, hs_buf)
+        cfg_wr(cfg, 0x168u64, 1u64)
+        provide { MockHost(cfg) } {
+            // Works without CoInitializeEx (apt_kind == .None)
+            let ppv = t_alloc(mut st, 16u64) + 1u64
+            let g_cat0 = t_guid_unaligned(mut st, IID_ICOM_CATALOG)
+            assert(t_call_host_i32(mut st, "GetCatalogHelper", Win64Args { rcx: g_cat0, rdx: ppv }) == S_OK)
+            let cat0 = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(cat0 != 0u64)
+
+            // Over-release keeps singleton floor at 1
+            for _ in 0u64..5u64 {
+                let _ = t_com_u32(mut st, cat0, 2u64, [])
+            }
+            assert(t_com_u32(mut st, cat0, 2u64, []) == 1u32)
+
+            // Query all 8 other catalog interfaces
+            let iids: [Guid; 8] = [
+                IID_ICOM_CATALOG_SCM, IID_ICOM_CATALOG_INTERNAL, IID_ICOM_CATALOG2,
+                IID_ICOM_CATALOG2_INTERNAL, IID_IWINRT_CATALOG_INTERNAL,
+                IID_ICOM_CATALOG_SETTINGS, IID_ICOM_CATALOG_TREAT_AS_CLASS,
+                IID_ITYPELIB_CATALOG_INTERNAL,
+            ]
+            for i in 0u64..8u64 {
+                let gi = t_guid(mut st, iids[i])
+                assert(t_com_hr(mut st, cat0, 0u64, [gi, ppv]) == S_OK)
+                assert(port_guest_mem.GuestMemSys.rd_u64(ppv) == cat0 + (i + 1u64) * 8u64)
+            }
+            let cat2 = cat0 + 16u64
+            let cat3 = cat0 + 24u64
+            let cat5 = cat0 + 40u64
+            let cat6 = cat0 + 48u64
+            let cat7 = cat0 + 56u64
+            let cat8 = cat0 + 64u64
+
+            // CComClassInfo via ProgID and CLSID
+            let prog_w = t_wide(mut st, "Test.ProgA")
+            let g_ci = t_guid(mut st, IID_ICOM_CLASS_INFO)
+            assert(t_com_hr(mut st, cat0, 12u64, [prog_w, g_ci, ppv]) == S_OK)
+            let ci = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let out_w = t_alloc(mut st, 8u64)
+            assert(t_com_hr(mut st, ci, 4u64, [out_w]) == S_OK)
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == "Test.ProgA")
+            assert(t_com_hr(mut st, ci, 5u64, [out_w]) == S_OK)
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == "Test Class A")
+            let out_u32 = t_alloc(mut st, 4u64)
+            assert(t_com_hr(mut st, ci, 7u64, [0xFFu64, out_u32]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(out_u32) == (CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER | CLSCTX_REMOTE_SERVER))
+
+            let g_cc = t_guid(mut st, IID_ICLASS_CLASSIC_INFO)
+            assert(t_com_hr(mut st, ci, 0u64, [g_cc, ppv]) == S_OK)
+            let cc = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_hr(mut st, cc, 3u64, [out_u32]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(out_u32) == 3u32) // Both
+            assert(t_com_hr(mut st, cc, 4u64, [CLSCTX_INPROC_SERVER.to_u64(), out_w]) == S_OK)
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == r"C:\test\a.dll")
+            assert(t_com_hr(mut st, cc, 4u64, [3u64, out_w]) == E_FAIL) // non-single-bit CLSCTX
+
+            // CComProcessInfo via IClassClassicInfo::GetProcess
+            let g_pi = t_guid(mut st, IID_ICOM_PROCESS_INFO)
+            assert(t_com_hr(mut st, cc, 6u64, [g_pi, ppv]) == S_OK)
+            let pi = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_hr(mut st, pi, 5u64, [out_u32]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(out_u32) == 3u32) // legacy surrogate
+            assert(t_com_hr(mut st, pi, 10u64, [out_u32]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(out_u32) == 1u32) // Interactive User
+            assert(t_com_hr(mut st, pi, 14u64, [out_u32]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(out_u32) == 5u32)
+            assert(t_com_u32(mut st, pi, 2u64, []) == 0u32)
+            assert(t_com_u32(mut st, cc, 2u64, []) == 1u32)
+            assert(t_com_u32(mut st, ci, 2u64, []) == 0u32)
+
+            // CRuntimeClassInfo: reserved flags, registry STA/MTA mapping, built-in WinRT
+            let g_rt = t_guid(mut st, IID_IWINRT_RUNTIME_CLASS_INFO)
+            let w_sta = t_wide(mut st, "Sample.StaClass")
+            assert(t_com_hr(mut st, cat5, 3u64, [0x0040_0000u64, 0u64, w_sta, 0u64, 0u64, g_rt, ppv, 0u64]) == E_INVALIDARG)
+            assert(t_com_hr(mut st, cat5, 3u64, [0u64, 0u64, w_sta, 0u64, 0u64, g_rt, ppv, 0u64]) == S_OK)
+            let rt_sta = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_hr(mut st, rt_sta, 3u64, [out_w]) == S_OK) // HSTRING class id
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == "Sample.StaClass")
+            assert(t_com_hr(mut st, rt_sta, 0u64, [g_cc, ppv]) == S_OK)
+            let rt_cc = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_hr(mut st, rt_cc, 3u64, [out_u32]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(out_u32) == 0u32) // STA(1) -> Apartment(0)
+            let _ = t_com_u32(mut st, rt_cc, 2u64, [])
+            let _ = t_com_u32(mut st, rt_sta, 2u64, [])
+
+            let w_builtin = t_wide(mut st, "Windows.Foundation.Uri")
+            assert(t_com_hr(mut st, cat5, 3u64, [0u64, 0u64, w_builtin, 0u64, 0u64, g_rt, ppv, 0u64]) == S_OK)
+            let rt_uri = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert(t_com_hr(mut st, rt_uri, 5u64, [out_w]) == S_OK)
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == r"C:\Windows\system32\combase.dll")
+            let _ = t_com_u32(mut st, rt_uri, 2u64, [])
+
+            // GetNativeRegistryCatalog, GetHKCR, TreatAs, ProxyStubClsid32, TypeLib
+            let g_set = t_guid(mut st, IID_ICOM_CATALOG_SETTINGS)
+            let g_scm = t_guid(mut st, IID_ICOM_CATALOG_SCM)
+            assert(t_com_hr(mut st, cat3, 5u64, [g_set, ppv]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(ppv) == cat6)
+            assert(t_com_hr(mut st, cat3, 5u64, [g_scm, ppv]) == E_NOINTERFACE)
+            assert(t_com_call(mut st, cat6, 4u64, []) == HKEY_CLASSES_ROOT)
+
+            let out_g = t_alloc(mut st, 16u64)
+            let g_ca = t_guid(mut st, TEST_CLSID_A)
+            assert(t_com_hr(mut st, cat7, 3u64, [g_ca, out_g]) == S_OK)
+            assert(guest_read_guid_raw(out_g) == TEST_CLSID_B)
+
+            let g_itf = t_guid(mut st, TEST_IID_CUSTOM)
+            assert(t_com_hr(mut st, cat2, 13u64, [g_itf, out_g]) == S_OK)
+            assert(guest_read_guid_raw(out_g) == TEST_CLSID_B)
+
+            let g_tlb = t_guid(mut st, TEST_TLBID)
+            assert(t_com_u32(mut st, cat8, 6u64, [g_tlb, 0u64, 0u64]) == 1u32)
+            let omaj = t_alloc(mut st, 4u64)
+            let omin = t_alloc(mut st, 4u64)
+            assert(t_com_hr(mut st, cat8, 3u64, [g_tlb, 1u64, 2u64, 0u64, 0u64, out_w, omaj, omin]) == S_OK)
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == r"C:\test\lib.tlb")
+            assert(port_guest_mem.GuestMemSys.rd_u32(omaj) == 1u32)
+            assert(port_guest_mem.GuestMemSys.rd_u32(omin) == 2u32)
+            assert(t_com_hr(mut st, cat8, 4u64, [g_tlb, 1u64, 2u64, 0u64, out_w]) == S_OK)
+            assert(t_read_wide(port_guest_mem.GuestMemSys.rd_u64(out_w)) == r"C:\test\help")
+        }
+        st.destroy()
+    }
+}

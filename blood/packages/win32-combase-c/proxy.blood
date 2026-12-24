@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/proxy.rs, adapted from Wine
+// 12.0-rc2 dlls/rpcrt4/thunks.c and dlls/rpcrt4/{cproxy.c,cpsf.h}.
+// Copyright 2009, 2023 Alexandre Julliard.
+
+/// Numbered Win64 stubless COM proxy thunks (`ObjectStublessClient3..32` and
+/// `NdrProxyForwardingFunction3..32`, 60 exports total).
+namespace win32_combase_c
+
+priv fn proxy_bad_stub_result() -> i64 {
+    HRESULT_RPC_X_BAD_STUB_DATA.to_i64()
+}
+
+priv fn proxy_base_object(
+    outer_va: u64,
+    index: u32,
+    name: str,
+    self_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if CombaseCHost.rpc_registered_proxy_connected(outer_va).is_some()
+        || !readable_range(outer_va, 40u64)
+    {
+        return .None
+    }
+    let table_va = port_guest_mem.GuestMemSys.rd_u64(outer_va)
+    let .Some(needed) = checked_mul64(index.to_u64() + 1u64, 8u64) else { return .None }
+    if table_va == 0u64 || !readable_range(table_va, needed) { return .None }
+    let target = port_guest_mem.GuestMemSys.rd_u64(table_va + index.to_u64() * 8u64)
+    if target != self_va && CombaseCHost.rpc_builtin_thunk(COMBASE_DLL, name) != .Some(target) {
+        return .None
+    }
+    let base = port_guest_mem.GuestMemSys.rd_u64(outer_va + 32u64)
+    if base != 0u64 && base != outer_va { .Some(base) } else { .None }
+}
+
+priv fn read_proxy_args8(a: Win64Args) -> [u64; 8] needs { port_guest_mem.GuestMemSys } {
+    [
+        a.rcx
+        a.rdx
+        a.r8
+        a.r9
+        a.arg(4u64)
+        a.arg(5u64)
+        a.arg(6u64)
+        a.arg(7u64)
+    ]
+}
+
+/// Shared body for `ObjectStublessClient3..32`.
+pub fn object_stubless_client_fn(index: u32, a: Win64Args) -> i64 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let args = read_proxy_args8(a)
+    CombaseCHost.rpc_registered_stubless_call(index, args) ?? proxy_bad_stub_result()
+}
+
+/// Shared body for `NdrProxyForwardingFunction3..32`.
+pub fn ndr_proxy_forwarding_fn(
+    index: u32,
+    name: str,
+    self_va: u64,
+    a: Win64Args,
+) -> i64 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    let .Some(base) = proxy_base_object(a.rcx, index, name, self_va) else {
+        return proxy_bad_stub_result()
+    }
+    let args = [
+        base
+        a.rdx
+        a.r8
+        a.r9
+        a.arg(4u64)
+        a.arg(5u64)
+        a.arg(6u64)
+        a.arg(7u64)
+    ]
+    CombaseCHost.rpc_registered_stubless_call(index, args) ?? proxy_bad_stub_result()
+}
