@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/signing.rs (following
+// StrongName.h / ICLRStrongName, ECMA-335 II.23.1.1 / II.25, and coreclr
+// src/strongname/api/strongname.cpp; shares CAPI/StrongName validation with
+// Wine 12.0-rc2 dlls/fusion/assembly.c).
+// Copyright 2008 James Hawkins, and the Wine project authors.
+
+/// Strong-name key generation, in-process guest-local key containers, public
+/// key extraction, and PE assembly signing (`7` exports): `StrongNameKeyGen`,
+/// `StrongNameKeyGenEx`, `StrongNameKeyInstall`, `StrongNameKeyDelete`,
+/// `StrongNameGetPublicKey`, `StrongNameSignatureGeneration`,
+/// `StrongNameSignatureGenerationEx`.
+namespace win32_mscoree_clr
+
+priv const SN_LEAVE_KEY: u32 = 0x0000_0001u32
+priv const SN_SIGN_ALL_FILES: u32 = 0x0000_0001u32
+priv const SN_TEST_SIGN: u32 = 0x0000_0002u32
+priv const COMIMAGE_FLAGS_STRONGNAMESIGNED: u32 = 0x0000_0008u32
+priv const MAX_PRIV_KEY: u64 = 16384u64
+priv const METADATA_TABLE_FILE_IDX: u64 = 0x26u64
+
+priv fn read_optional_container(
+    name_va: u64,
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if name_va == 0u64 { return .Ok(.None) }
+    let .Some(units) = read_terminated_wide_units(name_va, 1024u64) else {
+        return .Err(HR_POINTER)
+    }
+    if units.is_empty() { return .Err(HR_INVALIDARG) }
+    let text = units_to_utf8_lossy(units.view_of())
+    if text.is_empty() { return .Err(HR_INVALIDARG) }
+    .Ok(.Some(ascii_lower_str(text)))
+}
+
+priv fn read_required_container(
+    name_va: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    match read_optional_container(name_va) {
+        .Ok(.Some(s)) => .Ok(move s)
+        .Ok(.None) => .Err(HR_INVALIDARG)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn read_guest_key_blob(
+    ptr_va: u64,
+    len: u32,
+    max_len: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if ptr_va == 0u64 { return .Err(HR_POINTER) }
+    let sz = len.to_u64()
+    if sz == 0u64 || sz > max_len { return .Err(CORSEC_E_INVALID_PUBLICKEY) }
+    let .Some(bytes) = guest_read_checked(ptr_va, sz) else {
+        return .Err(HR_POINTER)
+    }
+    .Ok(move bytes)
+}
+
+priv fn load_signing_key(
+    st: MscoreeClrState,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+) -> Result<ParsedCapiRsa, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let bytes: Vec<u8> = if blob_va != 0u64 {
+        match read_guest_key_blob(blob_va, len, MAX_PRIV_KEY) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        let name = match read_required_container(container_va) {
+            .Ok(n) => move n
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(stored) = st.sn_containers.get_cloned_str(name) else {
+            return .Err(NTE_BAD_KEYSET)
+        }
+        move stored
+    }
+    let .Some(rsa) = parse_capi_rsa_blob(bytes.view_of()) else {
+        return .Err(CORSEC_E_INVALID_PUBLICKEY)
+    }
+    if !rsa.is_private || !valid_rsa_modulus(rsa) {
+        return .Err(CORSEC_E_INVALID_PUBLICKEY)
+    }
+    .Ok(move rsa)
+}
+
+priv fn keygen_impl(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    flags: u32,
+    key_size: u32,
+    out_blob_va: u64,
+    out_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if (flags & (std.u32.MAX ^ SN_LEAVE_KEY)) != 0u32 { return HR_INVALIDARG }
+    if out_blob_va != 0u64 {
+        let chr = check_output_pair(out_blob_va, out_len_va)
+        if chr != HR_OK { return chr }
+        guest_wr_u64(out_blob_va, 0u64)
+        guest_wr_u32(out_len_va, 0u32)
+    } else if out_len_va != 0u64 {
+        if !writable_u32(out_len_va) { return HR_POINTER }
+        guest_wr_u32(out_len_va, 0u32)
+    }
+    let name = match read_optional_container(container_va) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    if out_blob_va == 0u64 && name.is_none() { return HR_INVALIDARG }
+    let keep = out_blob_va == 0u64 || (flags & SN_LEAVE_KEY) != 0u32
+    let store_name: Option<str> = if keep { move name } else { .None }
+    if store_name is .Some(key) {
+        if st.sn_containers.contains_str(key) { return NTE_EXISTS }
+    }
+    let bits = if key_size == 0u32 { 1024u32 } else { key_size }
+    if bits < 384u32 || bits > 16384u32 || (bits % 8u32) != 0u32 {
+        return HR_INVALIDARG
+    }
+    let priv_blob = match MscoreeClrHost.rsa_generate_capi_private(bits) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    if store_name is .Some(key) {
+        if st.sn_containers.contains_str(key) { return NTE_EXISTS }
+        st.sn_containers.insert(key.clone(), priv_blob.clone())
+    }
+    if out_blob_va != 0u64 {
+        let chr = check_output_pair(out_blob_va, out_len_va)
+        if chr != HR_OK { return chr }
+        let phr = publish_sn_buffer(mut st, out_blob_va, out_len_va, priv_blob.view_of())
+        if phr != HR_OK { return phr }
+    }
+    HR_OK
+}
+
+/// `BOOLEAN StrongNameKeyGen(LPCWSTR wszKeyContainer, DWORD dwFlags, BYTE **ppbKeyBlob, ULONG *pcbKeyBlob)`.
+pub fn strong_name_key_gen(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    flags: u32,
+    out_blob_va: u64,
+    out_len_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(mut st, keygen_impl(mut st, container_va, flags, 1024u32, out_blob_va, out_len_va))
+}
+
+/// `BOOLEAN StrongNameKeyGenEx(LPCWSTR wszKeyContainer, DWORD dwFlags, DWORD dwKeySize, BYTE **ppbKeyBlob, ULONG *pcbKeyBlob)`.
+pub fn strong_name_key_gen_ex(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    flags: u32,
+    key_size: u32,
+    out_blob_va: u64,
+    out_len_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(mut st, keygen_impl(mut st, container_va, flags, key_size, out_blob_va, out_len_va))
+}
+
+priv fn key_install_impl(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let name = match read_required_container(container_va) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    let bytes = match read_guest_key_blob(blob_va, len, MAX_PRIV_KEY) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let .Some(rsa) = parse_capi_rsa_blob(bytes.view_of()) else { return NTE_BAD_DATA }
+    if !rsa.is_private || !valid_rsa_modulus(rsa) { return NTE_BAD_DATA }
+    st.sn_containers.insert(move name, move bytes)
+    HR_OK
+}
+
+/// `BOOLEAN StrongNameKeyInstall(LPCWSTR wszKeyContainer, BYTE *pbKeyBlob, ULONG cbKeyBlob)`.
+pub fn strong_name_key_install(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(mut st, key_install_impl(mut st, container_va, blob_va, len))
+}
+
+priv fn key_delete_impl(
+    mut st: MscoreeClrState,
+    container_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let name = match read_required_container(container_va) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    if st.sn_containers.remove(name).is_none() { return NTE_BAD_KEYSET }
+    HR_OK
+}
+
+/// `BOOLEAN StrongNameKeyDelete(LPCWSTR wszKeyContainer)`.
+pub fn strong_name_key_delete(
+    mut st: MscoreeClrState,
+    container_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(mut st, key_delete_impl(mut st, container_va))
+}
+
+priv fn get_public_key_impl(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+    out_pub_va: u64,
+    out_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let chr = check_output_pair(out_pub_va, out_len_va)
+    if chr != HR_OK { return chr }
+    guest_wr_u64(out_pub_va, 0u64)
+    guest_wr_u32(out_len_va, 0u32)
+    let pub_blob: Vec<u8> = if blob_va != 0u64 {
+        let bytes = match read_guest_key_blob(blob_va, len, MAX_PRIV_KEY) {
+            .Ok(b) => move b
+            .Err(hr) => return hr
+        }
+        if bytes.len() <= MAX_SN_KEY && validate_public_key_blob(bytes.view_of()) == HR_OK {
+            move bytes
+        } else {
+            let .Some(rsa) = parse_capi_rsa_blob(bytes.view_of()) else {
+                return CORSEC_E_INVALID_PUBLICKEY
+            }
+            match wrap_public_key_blob(rsa) {
+                .Ok(w) => move w
+                .Err(hr) => return hr
+            }
+        }
+    } else {
+        let name = match read_required_container(container_va) {
+            .Ok(n) => move n
+            .Err(hr) => return hr
+        }
+        let .Some(bytes) = st.sn_containers.get_cloned_str(name) else {
+            return NTE_BAD_KEYSET
+        }
+        let .Some(rsa) = parse_capi_rsa_blob(bytes.view_of()) else {
+            return CORSEC_E_INVALID_PUBLICKEY
+        }
+        match wrap_public_key_blob(rsa) {
+            .Ok(w) => move w
+            .Err(hr) => return hr
+        }
+    }
+    let chr2 = check_output_pair(out_pub_va, out_len_va)
+    if chr2 != HR_OK { return chr2 }
+    publish_sn_buffer(mut st, out_pub_va, out_len_va, pub_blob.view_of())
+}
+
+/// `BOOLEAN StrongNameGetPublicKey(LPCWSTR wszKeyContainer, BYTE *pbKeyBlob, ULONG cbKeyBlob, BYTE **ppbPublicKeyBlob, ULONG *pcbPublicKeyBlob)`.
+pub fn strong_name_get_public_key(
+    mut st: MscoreeClrState,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+    out_pub_va: u64,
+    out_len_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(mut st, get_public_key_impl(mut st, container_va, blob_va, len, out_pub_va, out_len_va))
+}
+
+priv fn sign_impl(
+    mut st: MscoreeClrState,
+    path_va: u64,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+    out_sig_va: u64,
+    out_len_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if (flags & (std.u32.MAX ^ (SN_SIGN_ALL_FILES | SN_TEST_SIGN))) != 0u32 {
+        return HR_INVALIDARG
+    }
+    if out_sig_va != 0u64 {
+        let chr = check_output_pair(out_sig_va, out_len_va)
+        if chr != HR_OK { return chr }
+        guest_wr_u64(out_sig_va, 0u64)
+        guest_wr_u32(out_len_va, 0u32)
+    } else if out_len_va != 0u64 {
+        if !writable_u32(out_len_va) { return HR_POINTER }
+        guest_wr_u32(out_len_va, 0u32)
+    }
+    let rsa = match load_signing_key(st, container_va, blob_va, len) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let k = rsa.n_be.len()
+    if path_va == 0u64 {
+        if !writable_u32(out_len_va) { return HR_POINTER }
+        guest_wr_u32(out_len_va, k.to_u32())
+        return HR_OK
+    }
+    let path_str = match read_local_path(path_va, true) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let raw = match MscoreeClrHost.read_win_file(path_str, MAX_SN_IMAGE) {
+        .Ok(b) => {
+            if b.len() > MAX_SN_IMAGE { return HR_OUTOFMEMORY }
+            move b
+        }
+        .Err(hr) => return hr
+    }
+    let parsed = match SnManifest.parse(raw.view_of()) {
+        .Ok(m) => move m
+        .Err(hr) => return hr
+    }
+    if (flags & SN_SIGN_ALL_FILES) != 0u32 && parsed.image.table_counts[METADATA_TABLE_FILE_IDX] > 0u32 {
+        return HR_NOTIMPL
+    }
+    let sig_len = parsed.signature.end - parsed.signature.start
+    if sig_len == 0u64 { return CORSEC_E_MISSING_STRONGNAME }
+    if sig_len != k { return CORSEC_E_INVALID_IMAGE_FORMAT }
+    let row = parsed.image.assemblies[0u64]
+    let test_sign = (flags & SN_TEST_SIGN) != 0u32
+    let hash_alg: DigestAlg = if row.public_key != 0u32 {
+        let embedded = parsed.image.get_blob_vec(row.public_key)
+        let khr = validate_public_key_blob(embedded.view_of())
+        if khr != HR_OK { return khr }
+        if is_ecma_key(embedded.view_of()) {
+            if !test_sign { return CORSEC_E_INVALID_PUBLICKEY }
+            .Sha1
+        } else {
+            if !test_sign {
+                let expected = to_capi_public_blob(rsa, CALG_RSA_SIGN)
+                if embedded.len() < 12u64
+                    || !slice_eq(embedded.view_of()[12u64..embedded.len()], expected.view_of())
+                {
+                    return CORSEC_E_INVALID_PUBLICKEY
+                }
+            }
+            let .Some(hid) = slice_u32(embedded.view_of(), 4u64) else {
+                return CORSEC_E_INVALID_PUBLICKEY
+            }
+            match digest_from_alg_id(hid) {
+                .Ok(a) => a
+                .Err(hr) => return hr
+            }
+        }
+    } else if test_sign {
+        .Sha1
+    } else {
+        return CORSEC_E_MISSING_STRONGNAME
+    }
+    let sig_start = parsed.signature.start
+    let flags_off = parsed.flags
+    if !test_sign {
+        let .Some(current) = slice_u32(raw.view_of(), flags_off) else {
+            return CORSEC_E_INVALID_IMAGE_FORMAT
+        }
+        let next_flags = current | COMIMAGE_FLAGS_STRONGNAMESIGNED
+        raw[flags_off] = (next_flags & 0xFFu32).to_u8()
+        raw[flags_off + 1u64] = ((next_flags >> 8u32) & 0xFFu32).to_u8()
+        raw[flags_off + 2u64] = ((next_flags >> 16u32) & 0xFFu32).to_u8()
+        raw[flags_off + 3u64] = ((next_flags >> 24u32) & 0xFFu32).to_u8()
+    }
+    let updated = match SnManifest.parse(raw.view_of()) {
+        .Ok(m) => move m
+        .Err(hr) => return hr
+    }
+    let digest = match updated.digest(hash_alg) {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let sig_be = match MscoreeClrHost.rsa_sign_pkcs1(rsa.raw_blob.view_of(), hash_alg, digest.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    // CryptoAPI stores RSA signatures least-significant byte first.
+    let sig_le = reverse_vec_u8(sig_be.view_of())
+    if sig_le.len() != sig_len { return CORSEC_E_CRYPTO }
+    if out_sig_va != 0u64 {
+        let chr = check_output_pair(out_sig_va, out_len_va)
+        if chr != HR_OK { return chr }
+        return publish_sn_buffer(mut st, out_sig_va, out_len_va, sig_le.view_of())
+    }
+    for i in 0u64..sig_len {
+        raw[sig_start + i] = sig_le[i]
+    }
+    match MscoreeClrHost.write_win_file_existing(path_str, raw.view_of()) {
+        .Ok => {}
+        .Err(hr) => return hr
+    }
+    if out_len_va != 0u64 {
+        if !writable_u32(out_len_va) { return HR_POINTER }
+        guest_wr_u32(out_len_va, sig_len.to_u32())
+    }
+    HR_OK
+}
+
+/// `BOOLEAN StrongNameSignatureGeneration(LPCWSTR wszFilePath, LPCWSTR wszKeyContainer, BYTE *pbKeyBlob, ULONG cbKeyBlob, BYTE **ppbSignatureBlob, ULONG *pcbSignatureBlob)`.
+pub fn strong_name_signature_generation(
+    mut st: MscoreeClrState,
+    path_va: u64,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+    out_sig_va: u64,
+    out_len_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(
+        mut st,
+        sign_impl(mut st, path_va, container_va, blob_va, len, out_sig_va, out_len_va, 0u32),
+    )
+}
+
+/// `BOOLEAN StrongNameSignatureGenerationEx(LPCWSTR wszFilePath, LPCWSTR wszKeyContainer, BYTE *pbKeyBlob, ULONG cbKeyBlob, BYTE **ppbSignatureBlob, ULONG *pcbSignatureBlob, DWORD dwFlags)`.
+pub fn strong_name_signature_generation_ex(
+    mut st: MscoreeClrState,
+    path_va: u64,
+    container_va: u64,
+    blob_va: u64,
+    len: u32,
+    out_sig_va: u64,
+    out_len_va: u64,
+    flags: u32,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    sn_bool_result(
+        mut st,
+        sign_impl(mut st, path_va, container_va, blob_va, len, out_sig_va, out_len_va, flags),
+    )
+}

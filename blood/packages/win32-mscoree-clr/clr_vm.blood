@@ -1,0 +1,816 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm.rs and crates/win32-rt/src/misc/clr/mod.rs.
+
+/// Embedded ECMA-335 CLR VM data models, caller-owned `ClrVm` (zero process
+/// globals), 64-bit `Mono*` struct guest writers, boxing/unboxing, formatting,
+/// AppDomain lifecycle (`Perf_Contexts.cContexts` tracking), and synthetic
+/// delegate trampoline allocation/dispatch (`0..256`).
+namespace win32_mscoree_clr
+
+/// Execution / loading error produced by the embedded `ClrVm`.
+@derive(Eq, Show)
+pub enum VmError {
+    FileNotFound(str)
+    BadImage(str)
+    MethodNotFound(str)
+    Unsupported(str)
+    ManagedException { pub exc_obj: u64, pub message: str }
+}
+
+/// Convert a `VmError` to the matching CLR `HRESULT`.
+pub fn vm_err_to_hresult(e: VmError) -> i32 {
+    match e {
+        .FileNotFound(_) => COR_E_FILENOTFOUND
+        .BadImage(_) => E_BADIMAGEFORMAT
+        .MethodNotFound(_) => COR_E_MISSINGMETHOD
+        .Unsupported(_) | .ManagedException { .. } => HR_FAIL
+    }
+}
+
+pub fn clone_method_sig(sig: MethodSig) -> MethodSig {
+    let params: Vec<SigType> = Vec.with_capacity(sig.params.len())
+    for i in 0u64..sig.params.len() {
+        params.push(sig.params[i])
+    }
+    MethodSig {
+        has_this: sig.has_this
+        explicit_this: sig.explicit_this
+        ret: sig.ret
+        params: move params
+    }
+}
+
+pub fn clone_method_body(body: MethodBody) -> MethodBody {
+    let code: Vec<u8> = Vec.with_capacity(body.code.len())
+    code.push_bytes(body.code.view_of())
+    let eh: Vec<ExceptionClause> = Vec.with_capacity(body.eh_clauses.len())
+    for i in 0u64..body.eh_clauses.len() {
+        eh.push(body.eh_clauses[i])
+    }
+    MethodBody {
+        local_var_sig_tok: body.local_var_sig_tok
+        code: move code
+        eh_clauses: move eh
+    }
+}
+
+/// Parsed `MonoMethodDesc` query (`[ns.]class:method[(args)]`).
+@derive(Eq, Show)
+pub struct MonoMethodDesc {
+    pub ns: Option<str>
+    pub class_name: Option<str>
+    pub method_name: str
+    pub param_count: Option<u64>
+    pub include_namespace: bool
+}
+
+/// Cache key for `(call_token, runtime_class_id)` virtual dispatch lookups.
+@derive(Copy, Eq, Hash, Show)
+pub struct VDispatchKey {
+    pub token: u32
+    pub rcid: u64
+}
+
+/// Metadata-backed P/Invoke `ImplMap` binding stored on `MethodInfo`.
+@derive(Eq, Show)
+pub struct PInvokeInfo {
+    pub dll: str
+    pub entry: str
+    pub mapping_flags: u16
+}
+
+/// Loaded assembly metadata and per-assembly O(1) resolution caches.
+pub struct LoadedAssembly {
+    pub id: u64
+    pub name: str
+    pub path: Option<str>
+    pub image: Option<AssemblyImage>
+    pub mono_assembly: u64
+    pub mono_image: u64
+    pub class_ids: Vec<u64>
+    pub method_ids: Vec<u64>
+    pub field_ids: Vec<u64>
+
+    pub classes_by_short_name: Map<str, Vec<u64>>
+    pub field_rvas: Map<u32, u32>
+    pub user_strings: Map<u32, u64>
+    pub type_cache: Map<u32, u64>
+    pub field_cache: Map<u32, ResolvedField>
+    pub call_cache: Map<u32, CachedCallEntry>
+    pub newobj_cache: Map<u32, CachedNewObjEntry>
+    pub standalone_sig_cache: Map<u32, MethodSig>
+    pub vdispatch_cache: Map<VDispatchKey, u64>
+}
+
+pub struct ClassInfo {
+    pub ns: str
+    pub name: str
+    pub parent_class_id: Option<u64>
+    pub is_value_type: bool
+    pub is_delegate: bool
+    pub is_exception: bool
+    pub primitive_sig: Option<SigType>
+    pub elem_size: u64
+    pub instance_payload_size: u64
+    pub fields: Vec<u64>
+    pub methods: Vec<u64>
+    pub properties: Vec<u64>
+    pub cctor_method_id: Option<u64>
+    pub cctor_ran: bool
+    pub mono_class: u64
+    pub mono_vtable: u64
+}
+
+pub fn ClassInfo.full_name(c: ClassInfo) -> str {
+    if c.ns.is_empty() {
+        c.name.clone()
+    } else {
+        let ns = c.ns
+        let nm = c.name
+        "$ns.$nm"
+    }
+}
+
+pub struct FieldInfo {
+    pub class_id: u64
+    pub name: str
+    pub sig: SigType
+    pub kind: StorageKind
+    pub is_static: bool
+    pub struct_offset: u64
+    pub size: u64
+    pub static_value: CilVal
+    pub mono_field: u64
+}
+
+pub struct MethodInfo {
+    pub asm_id: u64
+    pub class_id: u64
+    pub name: str
+    pub flags: u16
+    pub impl_flags: u16
+    pub sig: MethodSig
+    pub argc: u64
+    pub is_virtual: bool
+    pub is_void_ret: bool
+    pub body: Option<MethodBody>
+    pub locals_sig: Vec<SigType>
+    pub local_init_plan: Option<Vec<LocalInit>>
+    pub pinvoke: Option<PInvokeInfo>
+    pub pinvoke_fn_ptr: Option<u64>
+    pub cached_target: Option<ResolvedTarget>
+    pub mono_method: u64
+}
+
+pub struct PropertyInfo {
+    pub name: str
+    pub getter_method_id: Option<u64>
+    pub setter_method_id: Option<u64>
+    pub mono_prop: u64
+}
+
+@derive(Default, Eq, Show)
+pub struct CoreClasses {
+    pub object: u64 = 0u64
+    pub string: u64 = 0u64
+    pub array: u64 = 0u64
+    pub exception: u64 = 0u64
+    pub invalid_cast: u64 = 0u64
+    pub null_ref: u64 = 0u64
+    pub index_out_of_range: u64 = 0u64
+    pub div_by_zero: u64 = 0u64
+    pub overflow: u64 = 0u64
+    pub type_cls: u64 = 0u64
+    pub string_builder: u64 = 0u64
+    pub list_cls: u64 = 0u64
+    pub dict_cls: u64 = 0u64
+    pub void_cls: u64 = 0u64
+    pub boolean: u64 = 0u64
+    pub char_cls: u64 = 0u64
+    pub sbyte: u64 = 0u64
+    pub byte: u64 = 0u64
+    pub int16: u64 = 0u64
+    pub uint16: u64 = 0u64
+    pub int32: u64 = 0u64
+    pub uint32: u64 = 0u64
+    pub int64: u64 = 0u64
+    pub uint64: u64 = 0u64
+    pub single: u64 = 0u64
+    pub double: u64 = 0u64
+    pub intptr: u64 = 0u64
+    pub uintptr: u64 = 0u64
+}
+
+/// Caller-owned embedded ECMA-335 CLR VM instance.
+pub struct ClrVm {
+    pub heap: ManagedHeap
+    pub assemblies: Vec<LoadedAssembly>
+    pub classes: Vec<ClassInfo>
+    pub fields: Vec<FieldInfo>
+    pub methods: Vec<MethodInfo>
+    pub properties: Vec<PropertyInfo>
+    pub core: CoreClasses
+    pub corlib_class_count: u64
+    pub classes_by_short_name: Map<str, Vec<u64>>
+    pub empty_string_obj: u64
+
+    pub root_domain: u64
+    pub current_domain: u64
+    pub domains: Map<u64, u32>
+    pub domains_by_id: Map<u32, u64>
+    pub next_domain_id: u32
+    pub pending_context_delta: i32
+
+    pub threads: Map<u64, u64>
+    pub assembly_by_ptr: Map<u64, u64>
+    pub image_by_ptr: Map<u64, u64>
+    pub class_by_ptr: Map<u64, u64>
+    pub vtable_by_ptr: Map<u64, u64>
+    pub method_by_ptr: Map<u64, u64>
+    pub field_by_ptr: Map<u64, u64>
+    pub prop_by_ptr: Map<u64, u64>
+    pub method_descs: Map<u64, MonoMethodDesc>
+
+    pub internal_calls: Map<str, u64>
+    pub search_dirs: Vec<str>
+    pub env_exit_code: i32
+    pub command_line_args: Vec<str>
+
+    pub marshal_allocs: Set<u64>
+    pub delegate_trampolines: Vec<DelegateBinding>
+}
+
+pub fn ClrVm.new() -> ClrVm needs { port_guest_mem.GuestMemSys } {
+    let vm = ClrVm {
+        heap: ManagedHeap.new()
+        assemblies: []
+        classes: []
+        fields: []
+        methods: []
+        properties: []
+        core: CoreClasses {}
+        corlib_class_count: 0u64
+        classes_by_short_name: Map.new()
+        empty_string_obj: 0u64
+        root_domain: 0u64
+        current_domain: 0u64
+        domains: Map.new()
+        domains_by_id: Map.new()
+        next_domain_id: 1u32
+        pending_context_delta: 0i32
+        threads: Map.new()
+        assembly_by_ptr: Map.new()
+        image_by_ptr: Map.new()
+        class_by_ptr: Map.new()
+        vtable_by_ptr: Map.new()
+        method_by_ptr: Map.new()
+        field_by_ptr: Map.new()
+        prop_by_ptr: Map.new()
+        method_descs: Map.new()
+        internal_calls: Map.new()
+        search_dirs: []
+        env_exit_code: 0i32
+        command_line_args: []
+        marshal_allocs: Set.new()
+        delegate_trampolines: []
+    }
+    let dom = vm.create_domain("DefaultDomain")
+    vm.root_domain = dom
+    vm.current_domain = dom
+    vm.init_corlib()
+    vm
+}
+
+pub fn ClrVm.destroy(mut vm: ClrVm) needs { port_guest_mem.GuestMemSys } {
+    vm.assemblies.clear()
+    vm.classes.clear()
+    vm.fields.clear()
+    vm.methods.clear()
+    vm.properties.clear()
+    vm.classes_by_short_name.clear()
+    vm.domains.clear()
+    vm.domains_by_id.clear()
+    vm.threads.clear()
+    vm.assembly_by_ptr.clear()
+    vm.image_by_ptr.clear()
+    vm.class_by_ptr.clear()
+    vm.vtable_by_ptr.clear()
+    vm.method_by_ptr.clear()
+    vm.field_by_ptr.clear()
+    vm.prop_by_ptr.clear()
+    vm.method_descs.clear()
+    vm.internal_calls.clear()
+    vm.search_dirs.clear()
+    vm.command_line_args.clear()
+    vm.marshal_allocs.clear()
+    vm.delegate_trampolines.clear()
+    vm.pending_context_delta = 0i32
+    vm.heap.destroy()
+}
+
+pub fn ClrVm.take_context_delta(mut vm: ClrVm) -> i32 {
+    let d = vm.pending_context_delta
+    vm.pending_context_delta = 0i32
+    d
+}
+
+pub fn ClrVm.intern_cstr(mut vm: ClrVm, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = s.len()
+    let has_nul = str_contains_byte(s, 0u8)
+    let eff = if has_nul { 0u64 } else { n }
+    let ptr = vm.heap.alloc_raw(eff + 1u64)
+    if ptr == 0u64 { return 0u64 }
+    if eff > 0u64 {
+        let bytes = std.bytes.of_str(s)
+        guest_write_bytes(ptr, bytes.view_of())
+    }
+    guest_wr_u8(ptr + eff, 0u8)
+    ptr
+}
+
+pub fn ClrVm.create_domain(mut vm: ClrVm, name: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = vm.next_domain_id
+    vm.next_domain_id = wrap_add32(id, 1u32)
+    let name_ptr = vm.intern_cstr(name)
+    let ptr = vm.heap.alloc_raw(16u64)
+    if ptr == 0u64 { return 0u64 }
+    guest_wr_u32(ptr, id)
+    guest_wr_u64(ptr + 8u64, name_ptr)
+    vm.domains.insert(ptr, id)
+    let existed = vm.domains_by_id.contains(id)
+    vm.domains_by_id.insert(id, ptr)
+    if !existed {
+        vm.pending_context_delta = wrap_addi32(vm.pending_context_delta, 1i32)
+    }
+    ptr
+}
+
+pub fn ClrVm.unload_domain(mut vm: ClrVm, domain_id: u32) -> bool {
+    let .Some(ptr) = vm.domains_by_id.remove(domain_id) else { return false }
+    let _ = vm.domains.remove(ptr)
+    if vm.root_domain == ptr { vm.root_domain = 0u64 }
+    if vm.current_domain == ptr { vm.current_domain = vm.root_domain }
+    vm.pending_context_delta = wrap_addi32(vm.pending_context_delta, -1i32)
+    true
+}
+
+pub fn ClrVm.is_valid_domain(vm: ClrVm, dom: u64) -> bool {
+    dom != 0u64 && vm.domains.contains(dom)
+}
+
+pub fn ClrVm.attach_current_thread(
+    mut vm: ClrVm,
+    domain: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let dom = if vm.is_valid_domain(domain) { domain } else { vm.root_domain }
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    if vm.threads.get_cloned(tid) is .Some(existing) {
+        return existing
+    }
+    let ptr = vm.heap.alloc_raw(16u64)
+    if ptr == 0u64 { return 0u64 }
+    guest_wr_u64(ptr, tid)
+    guest_wr_u64(ptr + 8u64, dom)
+    vm.threads.insert(tid, ptr)
+    ptr
+}
+
+pub fn ClrVm.detach_thread(mut vm: ClrVm, thread: u64) {
+    let to_remove: Vec<u64> = []
+    let keys = vm.threads.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if vm.threads.get_cloned(k) is .Some(v) && v == thread {
+            to_remove.push(k)
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = vm.threads.remove(to_remove[i])
+    }
+}
+
+pub fn ClrVm.current_thread(vm: ClrVm) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    vm.threads.get_cloned(tid) ?? 0u64
+}
+
+pub fn ClrVm.corlib_image(vm: ClrVm) -> u64 {
+    if vm.assemblies.is_empty() { 0u64 } else { vm.assemblies[0u64].mono_image }
+}
+
+pub fn ClrVm.value_type_size(vm: ClrVm, class_id: u64) -> u64 {
+    if class_id >= vm.classes.len() { return 8u64 }
+    let c = vm.classes[class_id]
+    let m = std.num.max(c.instance_payload_size, c.elem_size)
+    if m < 1u64 { 1u64 } else { m }
+}
+
+pub fn ClrVm.empty_string(mut vm: ClrVm) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if vm.empty_string_obj == 0u64 {
+        let empty: Vec<u16> = []
+        vm.empty_string_obj = vm.alloc_string_utf16(empty.view_of())
+    }
+    vm.empty_string_obj
+}
+
+pub fn ClrVm.class_id_for_sig(vm: ClrVm, asm_id: u64, sig: SigType) -> u64 {
+    match sig {
+        .Void => vm.core.void_cls
+        .Boolean => vm.core.boolean
+        .Char => vm.core.char_cls
+        .I1 => vm.core.sbyte
+        .U1 => vm.core.byte
+        .I2 => vm.core.int16
+        .U2 => vm.core.uint16
+        .I4 => vm.core.int32
+        .U4 => vm.core.uint32
+        .I8 => vm.core.int64
+        .U8 => vm.core.uint64
+        .R4 => vm.core.single
+        .R8 => vm.core.double
+        .String => vm.core.string
+        .IntPtr => vm.core.intptr
+        .UIntPtr => vm.core.uintptr
+        .Object => vm.core.object
+        .SzArray | .Array(_) => vm.core.array
+        .ValueType(tok) | .Class(tok) => vm.resolve_type_token(asm_id, tok) ?? vm.core.object
+        .GenericInst { token, .. } => vm.resolve_type_token(asm_id, token) ?? vm.core.object
+        _ => vm.core.object
+    }
+}
+
+pub fn ClrVm.resolve_type_token(vm: ClrVm, asm_id: u64, token: u32) -> Option<u64> {
+    let tbl = ((token >> 24u32) & 0xFFu32).to_u8()
+    let rid = (token & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 || asm_id >= vm.assemblies.len() { return .None }
+    let asm = vm.assemblies[asm_id]
+    if tbl == MD_TBL_TYPE_DEF {
+        if rid <= asm.class_ids.len() { return .Some(asm.class_ids[rid - 1u64]) }
+        return .None
+    }
+    if tbl == MD_TBL_TYPE_REF || tbl == MD_TBL_TYPE_SPEC {
+        if asm.type_cache.get_cloned(token) is .Some(cid) { return .Some(cid) }
+        let .Some(img) = asm.image else { return .None }
+        let (ns, name) = img.resolve_type_token_name(token)?
+        return vm.find_class_by_name_any(ns, name)
+    }
+    .None
+}
+
+pub fn ClrVm.is_instance_of(
+    vm: ClrVm,
+    obj: u64,
+    target_class_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return false }
+    let .Some(obj_cid) = vm.object_class_id(obj) else { return false }
+    vm.is_subclass_of(obj_cid, target_class_id)
+}
+
+pub fn ClrVm.is_subclass_of(vm: ClrVm, sub: u64, sup: u64) -> bool {
+    if sub == sup || sup == vm.core.object { return true }
+    let cur: Option<u64> = if sub < vm.classes.len() { vm.classes[sub].parent_class_id } else { .None }
+    let guard = 0u64
+    while cur is .Some(c) {
+        if c == sup { return true }
+        cur = if c < vm.classes.len() { vm.classes[c].parent_class_id } else { .None }
+        guard += 1u64
+        if guard > 64u64 { break }
+    }
+    false
+}
+
+priv fn ClrVm.class_id_for_heap_slot(vm: ClrVm, slot: u64) -> u64 {
+    match vm.heap.entries[slot].kind {
+        .Object { class_id } => class_id
+        .Boxed { class_id, .. } => class_id
+        .Delegate { class_id, .. } => class_id
+        .Exception { class_id, .. } => class_id
+        .RawStruct { class_id } => class_id
+        .String => vm.core.string
+        .Array { .. } => vm.core.array
+        .TypeObj { .. } => vm.core.type_cls
+        .StringBuilder { .. } => vm.core.string_builder
+        .List { .. } => vm.core.list_cls
+        .Dictionary { .. } => vm.core.dict_cls
+    }
+}
+
+pub fn ClrVm.object_class_id(
+    vm: ClrVm,
+    obj: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let slot = vm.heap.slot_for_managed(obj)?
+    .Some(vm.class_id_for_heap_slot(slot))
+}
+
+pub fn ClrVm.object_class_id_untrusted(vm: ClrVm, obj: u64) -> Option<u64> {
+    let slot = vm.heap.slot_for_untrusted(obj)?
+    .Some(vm.class_id_for_heap_slot(slot))
+}
+
+pub fn ClrVm.alloc_string(mut vm: ClrVm, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = vm.classes[vm.core.string].mono_vtable
+    vm.heap.alloc_string(vt, s)
+}
+
+pub fn ClrVm.alloc_string_utf16(
+    mut vm: ClrVm,
+    u16s: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = vm.classes[vm.core.string].mono_vtable
+    vm.heap.alloc_string_utf16(vt, u16s)
+}
+
+pub fn ClrVm.alloc_object_for_class(
+    mut vm: ClrVm,
+    class_id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if class_id >= vm.classes.len() { return 0u64 }
+    let vt = vm.classes[class_id].mono_vtable
+    let payload = vm.classes[class_id].instance_payload_size
+    vm.heap.alloc_object(vt, class_id, payload)
+}
+
+pub fn ClrVm.alloc_array_for_class(
+    mut vm: ClrVm,
+    elem_class_id: u64,
+    length: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = vm.classes[vm.core.array].mono_vtable
+    let raw_sz = if elem_class_id < vm.classes.len() { vm.classes[elem_class_id].elem_size } else { 8u64 }
+    let elem_sz = if raw_sz < 1u64 { 1u64 } else { raw_sz }
+    vm.heap.alloc_array(vt, elem_class_id, elem_sz, length)
+}
+
+pub fn ClrVm.box_value(
+    mut vm: ClrVm,
+    class_id: u64,
+    val: CilVal,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if class_id >= vm.classes.len() { return val.as_obj() }
+    let cls = vm.classes[class_id]
+    if !cls.is_value_type { return val.as_obj() }
+    let vt = cls.mono_vtable
+    let sig = cls.primitive_sig ?? .ValueType(0u32)
+    let vt_size = std.num.max(std.num.max(cls.instance_payload_size, cls.elem_size), 1u64)
+    match val {
+        .ValueType { class_id: vcid, ptr } => {
+            let sz = std.num.min(vm.value_type_size(vcid.to_u64()), vt_size)
+            let bytes = if ptr != 0u64 && sz > 0u64 { guest_read_vec(ptr, sz) } else { [] }
+            vm.heap.alloc_boxed(vt, class_id, sig, bytes.view_of())
+        }
+        _ => {
+            let bytes = write_sig_to_bytes(sig, val)
+            vm.heap.alloc_boxed(vt, class_id, sig, bytes.view_of())
+        }
+    }
+}
+
+pub fn ClrVm.unbox_any(
+    vm: ClrVm,
+    obj: u64,
+    class_id: u64,
+) -> Result<CilVal, VmError> needs { port_guest_mem.GuestMemSys } {
+    if class_id >= vm.classes.len() { return .Ok(.Obj(obj)) }
+    let cls = vm.classes[class_id]
+    if !cls.is_value_type {
+        if obj == 0u64 || vm.is_instance_of(obj, class_id) {
+            return .Ok(.Obj(obj))
+        }
+        let fnm = cls.full_name()
+        return .Err(.ManagedException { exc_obj: 0u64, message: "InvalidCastException to $fnm" })
+    }
+    if obj == 0u64 {
+        return .Err(.ManagedException { exc_obj: 0u64, message: "NullReferenceException in unbox.any" })
+    }
+    let payload_ptr = obj + MONO_OBJECT_HEADER_SIZE
+    if cls.primitive_sig is .Some(sig) {
+        return .Ok(read_kind_from_va(StorageKind.from_sig(sig), payload_ptr))
+    }
+    .Ok(.ValueType { class_id: class_id.to_u32(), ptr: payload_ptr })
+}
+
+pub fn ClrVm.make_exception(
+    mut vm: ClrVm,
+    class_id: u64,
+    msg: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cid = if class_id < vm.classes.len() { class_id } else { vm.core.exception }
+    let vt = vm.classes[cid].mono_vtable
+    vm.heap.alloc_exception(vt, cid, msg)
+}
+
+pub fn ClrVm.format_val_to_string(
+    vm: ClrVm,
+    val: CilVal,
+) -> str needs { port_guest_mem.GuestMemSys } {
+    match val {
+        .I32(v) => "$v"
+        .I64(v) => "$v"
+        .NativeInt(v) => "$v"
+        .F64(v) => "$v"
+        .Obj(p) => {
+            if p == 0u64 { return "" }
+            let .Some(slot) = vm.heap.slot_for_managed(p) else { return "Object@0x" }
+            match vm.heap.entries[slot].kind {
+                .String => vm.heap.read_string(p) ?? ""
+                .Boxed { sig, .. } => {
+                    let v = read_kind_from_va(StorageKind.from_sig(sig), p + MONO_OBJECT_HEADER_SIZE)
+                    vm.format_val_to_string(v)
+                }
+                .Exception { class_id, message } => {
+                    let fnm = vm.classes[class_id].full_name()
+                    "$fnm: $message"
+                }
+                .StringBuilder { buf } => buf.clone()
+                .TypeObj { represented_class_id } => vm.classes[represented_class_id].full_name()
+                .Object { class_id } => vm.classes[class_id].full_name()
+                .Array { elem_class_id, .. } => {
+                    let fnm = vm.classes[elem_class_id].full_name()
+                    "$fnm[]"
+                }
+                .List { .. } => "System.Collections.Generic.List`1"
+                .Dictionary { .. } => "System.Collections.Generic.Dictionary`2"
+                _ => "Object@$p"
+            }
+        }
+        .ValueType { class_id, .. } => {
+            let cid = class_id.to_u64()
+            if cid < vm.classes.len() { vm.classes[cid].full_name() } else { "ValueType" }
+        }
+        _ => ""
+    }
+}
+
+/// Allocate (or reuse) a synthetic delegate trampoline VA in
+/// `[DELEGATE_TRAMPOLINE_BASE, DELEGATE_TRAMPOLINE_END)`.
+pub fn ClrVm.alloc_delegate_trampoline(
+    mut vm: ClrVm,
+    binding: DelegateBinding,
+) -> Result<u64, VmError> {
+    for i in 0u64..vm.delegate_trampolines.len() {
+        if vm.delegate_trampolines[i] == binding {
+            return .Ok(DELEGATE_TRAMPOLINE_BASE + i * DISPATCH_STRIDE)
+        }
+    }
+    let idx = vm.delegate_trampolines.len()
+    if idx >= DELEGATE_TRAMPOLINE_COUNT {
+        return .Err(.Unsupported("exhausted 256 static CLR delegate trampoline slots"))
+    }
+    vm.delegate_trampolines.push(binding)
+    .Ok(DELEGATE_TRAMPOLINE_BASE + idx * DISPATCH_STRIDE)
+}
+
+// ---------------------------------------------------------------------------
+// `MscoreeClrState` public VM entry points & delegate trampoline dispatch
+// ---------------------------------------------------------------------------
+
+/// Ensure `st.vm` is initialized and flush its default-domain context delta.
+pub fn ensure_vm_initialized(mut st: MscoreeClrState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || st.vm.is_some() { return }
+    let vm = ClrVm.new()
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+}
+
+/// Create a new AppDomain on `st.vm` (returning `(MonoDomain VA, domain_id)`).
+pub fn vm_create_domain(
+    mut st: MscoreeClrState,
+    name: str,
+) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    ensure_vm_initialized(mut st)
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return .None }
+    let ptr = vm.create_domain(name)
+    let id = vm.domains.get_cloned(ptr) ?? 0u32
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    if ptr == 0u64 { .None } else { .Some((ptr, id)) }
+}
+
+/// Unload an AppDomain by `domain_id` and flush `Perf_Contexts.cContexts`.
+pub fn vm_unload_domain(
+    mut st: MscoreeClrState,
+    domain_id: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return false }
+    let ok = vm.unload_domain(domain_id)
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    ok
+}
+
+/// Parse and load a PE32/PE32+ `.NET` assembly byte image into `st.vm`.
+pub fn vm_load_assembly_bytes(
+    mut st: MscoreeClrState,
+    data: [u8],
+    path: Option<str>,
+) -> Result<u64, VmError> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .Err(.Unsupported("state destroyed")) }
+    ensure_vm_initialized(mut st)
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else {
+        return .Err(.Unsupported("vm unavailable"))
+    }
+    let res = vm.load_assembly_bytes(data, path.clone())
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    res
+}
+
+/// Execute a managed method by global `method_id` on `st.vm`.
+pub fn vm_execute_method(
+    mut st: MscoreeClrState,
+    method_id: u64,
+    move args: Vec<CilVal>,
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if st.destroyed { return .Err(.Unsupported("state destroyed")) }
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else {
+        return .Err(.MethodNotFound("vm not initialized"))
+    }
+    let res = clr_execute_method_with_vm(mut vm, method_id, move args)
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    res
+}
+
+priv fn marshal_win64_arg_to_cil(
+    mut vm: ClrVm,
+    pty: SigType,
+    raw: u64,
+    wide_strings: bool,
+) -> CilVal needs { port_guest_mem.GuestMemSys } {
+    match pty {
+        .Boolean => .I32(if low_u32(raw) != 0u32 { 1i32 } else { 0i32 })
+        .I1 => .I32(low_u8(raw).to_i8().to_i32())
+        .U1 => .I32(low_u8(raw).to_i32())
+        .I2 => .I32(low_u16(raw).to_i16().to_i32())
+        .U2 | .Char => .I32(low_u16(raw).to_i32())
+        .I4 | .U4 => .I32(low_u32(raw).cast_signed())
+        .I8 | .U8 => .I64(raw.cast_signed())
+        .R4 => .F64(std.f32.from_bits(low_u32(raw)).to_f64())
+        .R8 => .F64(std.f64.from_bits(raw))
+        .IntPtr | .UIntPtr | .Ptr | .FnPtr => .NativeInt(raw.cast_signed())
+        .String => {
+            if raw == 0u64 { return .Obj(0u64) }
+            if vm.heap.slot_for_untrusted(raw).is_some() { return .Obj(raw) }
+            let s = if wide_strings {
+                read_wide_z_unchecked(raw, 65536u64)
+            } else {
+                read_ansi_z_unchecked(raw, 65536u64)
+            }
+            .Obj(vm.alloc_string(s))
+        }
+        _ => .Obj(raw)
+    }
+}
+
+/// Dispatch an internal delegate trampoline slot (`0..256`) in `DELEGATE_TRAMPOLINE_BASE`.
+pub fn dispatch_delegate_slot(
+    mut st: MscoreeClrState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if st.destroyed { return .None }
+    let idx = slot.to_u64()
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return .Some(0u64) }
+    if idx >= vm.delegate_trampolines.len() {
+        st.vm = .Some(move vm)
+        return .Some(0u64)
+    }
+    let binding = vm.delegate_trampolines[idx]
+    if binding.method_id >= vm.methods.len() {
+        st.vm = .Some(move vm)
+        return .Some(0u64)
+    }
+    let sig = clone_method_sig(vm.methods[binding.method_id].sig)
+    let cil_args: Vec<CilVal> = Vec.with_capacity(sig.params.len() + 1u64)
+    if binding.target_obj != 0u64 {
+        cil_args.push(.Obj(binding.target_obj))
+    }
+    for i in 0u64..sig.params.len() {
+        let raw = if i < 8u64 { a.arg(i) } else { 0u64 }
+        cil_args.push(marshal_win64_arg_to_cil(mut vm, sig.params[i], raw, false))
+    }
+    let res = clr_execute_method_with_vm(mut vm, binding.method_id, move cil_args)
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    match res {
+        .Ok(.Some(val)) => match sig.ret {
+            .Void => .Some(0u64)
+            .R4 => .Some(std.f32.to_bits(val.as_f64().to_f32()).to_u64())
+            .R8 => .Some(std.f64.to_bits(val.as_f64()))
+            .I4 | .U4 | .Boolean | .Char | .I1 | .U1 | .I2 | .U2 => {
+                .Some(val.as_i32().cast_unsigned().to_u64())
+            }
+            _ => .Some(val.as_u64_bits())
+        }
+        _ => .Some(0u64)
+    }
+}

@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/clr54.rs (shares runtime
+// version parsing and framework library resolution with runtime.rs, adapted
+// from Wine 12.0-rc2 dlls/mscoree/mscoree_main.c).
+// Copyright 2006 Paul Chitescu, and the Wine project authors.
+
+/// `mscoree.dll` managed startup, path, policy-shim, and vtable-target exports
+/// (`9` exports): `GetCORRootDirectory`, `GetStartupFlags`,
+/// `GetHostConfigurationFile`, `CorBindToRuntimeByPath`,
+/// `CorBindToRuntimeByPathEx`, `CorDllMainWorker`, `LoadLibraryWithPolicyShim`,
+/// `GetTargetForVTableEntry`, `SetTargetForVTableEntry`.
+namespace win32_mscoree_clr
+
+priv const STARTUP_CONCURRENT_GC: u32 = 0x1u32
+priv const STARTUP_LOADER_OPTIMIZATION_MULTI_DOMAIN_HOST: u32 = 0x6u32
+priv const DLL_PROCESS_DETACH: u32 = 0u32
+priv const DLL_THREAD_DETACH: u32 = 3u32
+priv const MAX_RUNTIME_PATH_CHARS: u64 = 260u64
+
+priv fn has_bad_runtime_path_char(s: str) -> bool {
+    if str_has_control(s) { return true }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_runtime_path(path: str) -> i32 needs { MscoreeClrHost } {
+    if path.is_empty()
+        || win32_rt_base.utf16_code_unit_len(path) >= MAX_RUNTIME_PATH_CHARS
+        || has_bad_runtime_path_char(path)
+    {
+        return HR_INVALIDARG
+    }
+    let .Some(sep) = str_rfind_sep(path) else { return HR_INVALIDARG }
+    let dir_part = path[0u64..sep].clone()
+    let file_name = path[(sep + 1u64)..path.len()].clone()
+    if file_name.is_empty() || dir_part.is_empty() { return HR_INVALIDARG }
+    let trimmed = str_trim_end_seps(dir_part)
+    let parent = match str_rfind_sep(trimmed) {
+        .Some(p) => trimmed[(p + 1u64)..trimmed.len()].clone()
+        .None => trimmed.clone()
+    }
+    if parent.len() >= 4u64 {
+        let p4 = parent[0u64..4u64].clone()
+        if eq_ascii_icase(p4, "v1.0") || eq_ascii_icase(p4, "v1.1") {
+            return HOST_E_INVALIDOPERATION
+        }
+    }
+    let installed_ver = MscoreeClrHost.embedded_runtime_version()
+    let .Some(installed) = parse_clr_version(installed_ver) else { return CLR_E_SHIM_RUNTIME }
+    let .Some(requested) = parse_clr_version(parent) else { return CLR_E_SHIM_RUNTIME }
+    if !clr_version_eq(requested, installed) { return CLR_E_SHIM_RUNTIME }
+    let known_engine = eq_ascii_icase(file_name, "clr.dll")
+        || eq_ascii_icase(file_name, "mscorwks.dll")
+        || eq_ascii_icase(file_name, "mscorsvr.dll")
+        || eq_ascii_icase(file_name, "coreclr.dll")
+    if !known_engine && !MscoreeClrHost.win_path_is_file(path) {
+        return CLR_E_SHIM_RUNTIME
+    }
+    HR_OK
+}
+
+priv fn bind_by_path_impl(
+    mut st: MscoreeClrState,
+    swz_full_path_va: u64,
+    p_bind_success_va: u64,
+    effective_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if p_bind_success_va != 0u64 {
+        if !writable_u32(p_bind_success_va) { return HR_POINTER }
+        guest_wr_i32(p_bind_success_va, WIN32_FALSE)
+    }
+    if st.runtime_started || st.runtime_bound_by_path || MscoreeClrHost.is_runtime_started() {
+        return HR_OK
+    }
+    if swz_full_path_va != 0u64 {
+        let .Some(path) = read_terminated_text_w(swz_full_path_va, 32768u64) else {
+            return HR_POINTER
+        }
+        let vhr = validate_runtime_path(path)
+        if vhr != HR_OK { return vhr }
+    }
+    let bhr = MscoreeClrHost.mscoree_bind()
+    if bhr != HR_OK { return bhr }
+    st.startup_flags = effective_flags
+    MscoreeClrHost.set_startup_flags(effective_flags)
+    st.runtime_bound_by_path = true
+    if p_bind_success_va != 0u64 {
+        guest_wr_i32(p_bind_success_va, WIN32_TRUE)
+    }
+    HR_OK
+}
+
+priv fn resolve_policy_version(
+    requested: Option<str>,
+    safe_mode: bool,
+) -> Option<Option<str>> needs { MscoreeClrHost } {
+    let .Some(ver) = requested else { return .Some(.None) }
+    let .Some(req_parsed) = parse_clr_version(ver) else { return .None }
+    let installed_str = MscoreeClrHost.embedded_runtime_version()
+    let .Some(inst_parsed) = parse_clr_version(installed_str) else { return .None }
+    if !safe_mode && clr_version_le(req_parsed, inst_parsed) {
+        .Some(.Some(move installed_str))
+    } else {
+        .Some(.Some(ver.clone()))
+    }
+}
+
+/// `HRESULT GetCORRootDirectory(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength)`.
+pub fn get_cor_root_directory(
+    pbuffer_va: u64,
+    cch_buffer: u32,
+    dw_length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u32(dw_length_va) { return HR_POINTER }
+    let .Some(win_dir) = MscoreeClrHost.windows_directory() else {
+        return file_error(ERROR_NOT_SUPPORTED)
+    }
+    if win_dir.is_empty() || win32_rt_base.utf16_code_unit_len(win_dir) >= MAX_RUNTIME_PATH_CHARS {
+        return file_error(ERROR_NOT_SUPPORTED)
+    }
+    let trimmed = str_trim_end_backslash(win_dir)
+    let root = "$trimmed\\Microsoft.NET"
+    let raw = win32_rt_base.utf8_to_utf16le_z(root)
+    let need = raw.len() / 2u64
+    let bytes = raw.len()
+    if pbuffer_va != 0u64
+        && cch_buffer.to_u64() >= need
+        && regions_overlap(pbuffer_va, bytes, dw_length_va, 4u64)
+    {
+        return HR_INVALIDARG
+    }
+    guest_wr_u32(dw_length_va, need.to_u32())
+    if pbuffer_va == 0u64 || cch_buffer.to_u64() < need {
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    if !is_accessible(pbuffer_va, bytes, true) { return HR_POINTER }
+    guest_write_bytes(pbuffer_va, raw.view_of())
+    HR_OK
+}
+
+/// `DWORD GetStartupFlags(void)`.
+pub fn get_startup_flags(st: MscoreeClrState) -> u32 needs { MscoreeClrHost } {
+    MscoreeClrHost.get_startup_flags() ?? st.startup_flags
+}
+
+/// `HRESULT GetHostConfigurationFile(LPWSTR wzConfigFile, SIZE_T *pdwLength)`.
+pub fn get_host_configuration_file(
+    st: MscoreeClrState,
+    wz_config_va: u64,
+    pdw_length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(pdw_length_va) { return HR_POINTER }
+    let cfg = MscoreeClrHost.get_host_config_file() ?? st.host_config_file.clone()
+    if cfg.is_empty() { return HR_OK }
+    let raw = win32_rt_base.utf8_to_utf16le_z(cfg)
+    let need = raw.len() / 2u64
+    let bytes = raw.len()
+    let cap = guest_rd_u64(pdw_length_va)
+    if cap < need {
+        guest_wr_u64(pdw_length_va, need)
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    if wz_config_va == 0u64 { return HR_POINTER }
+    if regions_overlap(wz_config_va, bytes, pdw_length_va, 8u64) {
+        return HR_INVALIDARG
+    }
+    if !is_accessible(wz_config_va, bytes, true) { return HR_POINTER }
+    guest_write_bytes(wz_config_va, raw.view_of())
+    guest_wr_u64(pdw_length_va, need)
+    HR_OK
+}
+
+/// `HRESULT CorBindToRuntimeByPath(LPCWSTR swzFullPath, BOOL *pBindSuccess)`.
+pub fn cor_bind_to_runtime_by_path(
+    mut st: MscoreeClrState,
+    swz_full_path_va: u64,
+    p_bind_success_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    bind_by_path_impl(
+        mut st,
+        swz_full_path_va,
+        p_bind_success_va,
+        STARTUP_LOADER_OPTIMIZATION_MULTI_DOMAIN_HOST,
+    )
+}
+
+/// `HRESULT CorBindToRuntimeByPathEx(LPCWSTR swzFullPath, BOOL *pBindSuccess, DWORD dwFlags)`.
+pub fn cor_bind_to_runtime_by_path_ex(
+    mut st: MscoreeClrState,
+    swz_full_path_va: u64,
+    p_bind_success_va: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let flags = if dw_flags == 0u32 { STARTUP_CONCURRENT_GC } else { dw_flags }
+    bind_by_path_impl(mut st, swz_full_path_va, p_bind_success_va, flags)
+}
+
+/// `BOOL CorDllMainWorker(HINSTANCE hInst, DWORD dwReason, LPVOID lpReserved)`.
+pub fn cor_dll_main_worker(
+    st: MscoreeClrState,
+    hinst: u64,
+    reason: u32,
+    reserved: u64,
+) -> i32 needs { MscoreeClrHost } {
+    if reason > DLL_THREAD_DETACH { return WIN32_FALSE }
+    let loaded = st.runtime_started || st.runtime_bound_by_path || MscoreeClrHost.is_runtime_started()
+    if reason == DLL_PROCESS_DETACH && !loaded { return WIN32_FALSE }
+    MscoreeClrHost.cor_dll_main(hinst, reason, reserved)
+}
+
+/// `HRESULT LoadLibraryWithPolicyShim(LPCWSTR szDllName, LPCWSTR szVersion, BOOL bSafeMode, HMODULE *phModDll)`.
+pub fn load_library_with_policy_shim(
+    sz_dll_name_va: u64,
+    sz_version_va: u64,
+    b_safe_mode: i32,
+    ph_mod_dll_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(ph_mod_dll_va) || sz_dll_name_va == 0u64 {
+        return HR_POINTER
+    }
+    let .Some(name) = read_terminated_text_w(sz_dll_name_va, 32768u64) else {
+        return HR_POINTER
+    }
+    let requested: Option<str> = if sz_version_va == 0u64 {
+        .None
+    } else {
+        let .Some(v) = read_terminated_text_w(sz_version_va, 32768u64) else {
+            return HR_POINTER
+        }
+        .Some(move v)
+    }
+    let .Some(effective_ver) = resolve_policy_version(requested, b_safe_mode != WIN32_FALSE) else {
+        guest_wr_u64(ph_mod_dll_va, 0u64)
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return HR_HANDLE
+    }
+    match load_framework_library(name, effective_ver) {
+        .Ok(hmod) => {
+            guest_wr_u64(ph_mod_dll_va, hmod)
+            HR_OK
+        }
+        .Err(code) => {
+            guest_wr_u64(ph_mod_dll_va, 0u64)
+            set_last_error(code)
+            HR_HANDLE
+        }
+    }
+}
+
+/// `LPVOID GetTargetForVTableEntry(HINSTANCE hInst, LPVOID *pEntry)` (read-only).
+pub fn get_target_for_vtable_entry(
+    _hinst: u64,
+    entry_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if entry_va == 0u64 || !is_accessible(entry_va, 8u64, false) {
+        return 0u64
+    }
+    guest_rd_u64(entry_va)
+}
+
+/// `void SetTargetForVTableEntry(HINSTANCE hInst, LPVOID *pEntry, LPVOID pTarget)`.
+/// Only writes slots proven writable in one private guest data region via
+/// `MscoreeClrHost.is_private_rw_writable` (fail-closed `false` under
+/// `.Unavailable`). Never changes page protection or makes code writable.
+pub fn set_target_for_vtable_entry(
+    _hinst: u64,
+    entry_va: u64,
+    target_va: u64,
+) needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if entry_va == 0u64 || !is_valid_guest_span(entry_va, 8u64) { return }
+    if !MscoreeClrHost.is_private_rw_writable(entry_va, 8u64) { return }
+    guest_wr_u64(entry_va, target_va)
+}

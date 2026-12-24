@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/value.rs.
+
+/// Compact CIL evaluation-stack values, managed addresses, unaligned-safe
+/// guest memory load/store primitives, and arithmetic/comparison/conversion
+/// helpers for the embedded `ClrVm`.
+namespace win32_mscoree_clr
+
+/// Managed interior or frame-slot address (`ldloca`/`ldarga`/`ldsflda`/`byref`).
+@derive(Copy, Eq, Show)
+pub enum ManagedAddr {
+    Raw(u64)
+    Local { pub frame: u32, pub idx: u32 }
+    Arg { pub frame: u32, pub idx: u32 }
+    StaticField(u32)
+}
+
+/// Compact CIL runtime value on the contiguous evaluation stack.
+@derive(Copy, Show)
+pub enum CilVal {
+    I32(i32)
+    I64(i64)
+    NativeInt(i64)
+    F64(f64)
+    Obj(u64)
+    RawPtr(u64)
+    LocalPtr { pub frame: u32, pub idx: u32 }
+    ArgPtr { pub frame: u32, pub idx: u32 }
+    StaticFieldPtr(u32)
+    ValueType { pub class_id: u32, pub ptr: u64 }
+}
+
+pub fn CilVal.as_managed_addr(v: CilVal) -> Option<ManagedAddr> {
+    match v {
+        .RawPtr(p) => .Some(.Raw(p))
+        .LocalPtr { frame, idx } => .Some(.Local { frame, idx })
+        .ArgPtr { frame, idx } => .Some(.Arg { frame, idx })
+        .StaticFieldPtr(fid) => .Some(.StaticField(fid))
+        _ => .None
+    }
+}
+
+pub fn CilVal.is_managed_ptr(v: CilVal) -> bool {
+    v is .RawPtr(_) | .LocalPtr { .. } | .ArgPtr { .. } | .StaticFieldPtr(_)
+}
+
+pub fn CilVal.is_f64(v: CilVal) -> bool { v is .F64(_) }
+pub fn CilVal.is_i64(v: CilVal) -> bool { v is .I64(_) }
+pub fn CilVal.is_native_int(v: CilVal) -> bool { v is .NativeInt(_) }
+pub fn CilVal.is_obj(v: CilVal) -> bool { v is .Obj(_) }
+
+@overflow(wrap)
+pub fn CilVal.as_i32(v: CilVal) -> i32 {
+    match v {
+        .I32(x) => x
+        .I64(x) => x.to_i32()
+        .NativeInt(x) => x.to_i32()
+        .F64(x) => if std.f64.is_finite(x) { x.to_i32() } else { 0i32 }
+        .Obj(p) => p.to_i32()
+        .RawPtr(p) => p.to_i32()
+        _ => 0i32
+    }
+}
+
+@overflow(wrap)
+pub fn CilVal.as_i64(v: CilVal) -> i64 {
+    match v {
+        .I32(x) => x.to_i64()
+        .I64(x) => x
+        .NativeInt(x) => x
+        .F64(x) => if std.f64.is_finite(x) { x.to_i64() } else { 0i64 }
+        .Obj(p) => p.cast_signed()
+        .RawPtr(p) => p.cast_signed()
+        _ => 0i64
+    }
+}
+
+pub fn CilVal.as_u64_bits(v: CilVal) -> u64 {
+    match v {
+        .I32(x) => x.cast_unsigned().to_u64()
+        .I64(x) => x.cast_unsigned()
+        .NativeInt(x) => x.cast_unsigned()
+        .F64(x) => std.f64.to_bits(x)
+        .Obj(p) => p
+        .RawPtr(p) => p
+        .ValueType { ptr, .. } => ptr
+        _ => 0u64
+    }
+}
+
+pub fn CilVal.as_f64(v: CilVal) -> f64 {
+    match v {
+        .F64(x) => x
+        .I32(x) => x.to_f64()
+        .I64(x) => x.to_f64()
+        .NativeInt(x) => x.to_f64()
+        _ => 0.0
+    }
+}
+
+pub fn CilVal.as_obj(v: CilVal) -> u64 {
+    match v {
+        .Obj(p) => p
+        .NativeInt(p) => p.cast_unsigned()
+        .I64(p) => p.cast_unsigned()
+        .I32(p) => p.cast_unsigned().to_u64()
+        _ => 0u64
+    }
+}
+
+pub fn CilVal.is_truthy(v: CilVal) -> bool {
+    match v {
+        .I32(x) => x != 0i32
+        .I64(x) => x != 0i64
+        .NativeInt(x) => x != 0i64
+        .Obj(p) => p != 0u64
+        .F64(x) => x != 0.0
+        .RawPtr(p) => p != 0u64
+        .LocalPtr { .. } | .ArgPtr { .. } | .StaticFieldPtr(_) => true
+        .ValueType { ptr, .. } => ptr != 0u64
+    }
+}
+
+pub fn StorageKind.default_val(k: StorageKind) -> CilVal {
+    match k {
+        .Bool | .I1 | .U1 | .I2 | .U2 | .I4 | .U4 => .I32(0i32)
+        .I8 | .U8 => .I64(0i64)
+        .R4 | .R8 => .F64(0.0)
+        .NativeInt => .NativeInt(0i64)
+        .Ref => .Obj(0u64)
+    }
+}
+
+pub fn default_val_for_sig(sig: SigType) -> CilVal {
+    StorageKind.from_sig(sig).default_val()
+}
+
+pub fn write_sig_to_bytes(sig: SigType, val: CilVal) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64)
+    match sig {
+        .Boolean => out.push(if val.is_truthy() { 1u8 } else { 0u8 })
+        .I1 | .U1 => out.push((val.as_i32().cast_unsigned() & 0xFFu32).to_u8())
+        .Char | .I2 | .U2 => out.push_u16_le((val.as_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+        .I4 | .U4 => out.push_u32_le(val.as_i32().cast_unsigned())
+        .I8 | .U8 => out.push_u64_le(val.as_i64().cast_unsigned())
+        .R4 => out.push_u32_le(std.f32.to_bits(val.as_f64().to_f32()))
+        .R8 => out.push_u64_le(std.f64.to_bits(val.as_f64()))
+        .IntPtr | .UIntPtr | .Ptr | .FnPtr => out.push_u64_le(val.as_i64().cast_unsigned())
+        _ => out.push_u64_le(val.as_obj())
+    }
+    out
+}
+
+pub fn read_kind_from_va(
+    kind: StorageKind,
+    addr: u64,
+) -> CilVal needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return kind.default_val() }
+    match kind {
+        .Bool | .U1 => .I32(port_guest_mem.GuestMemSys.rd_u8(addr).to_i32())
+        .I1 => .I32(port_guest_mem.GuestMemSys.rd_u8(addr).to_i8().to_i32())
+        .U2 => .I32(port_guest_mem.GuestMemSys.rd_u16(addr).to_i32())
+        .I2 => .I32(port_guest_mem.GuestMemSys.rd_u16(addr).to_i16().to_i32())
+        .I4 | .U4 => .I32(port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed())
+        .I8 | .U8 => .I64(port_guest_mem.GuestMemSys.rd_u64(addr).cast_signed())
+        .R4 => .F64(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr)).to_f64())
+        .R8 => .F64(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(addr)))
+        .NativeInt => .NativeInt(port_guest_mem.GuestMemSys.rd_u64(addr).cast_signed())
+        .Ref => .Obj(port_guest_mem.GuestMemSys.rd_u64(addr))
+    }
+}
+
+pub fn write_kind_to_va(
+    kind: StorageKind,
+    addr: u64,
+    val: CilVal,
+) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return }
+    match kind {
+        .Bool => port_guest_mem.GuestMemSys.wr_u8(addr, if val.is_truthy() { 1u8 } else { 0u8 })
+        .I1 | .U1 => port_guest_mem.GuestMemSys.wr_u8(addr, (val.as_i32().cast_unsigned() & 0xFFu32).to_u8())
+        .I2 | .U2 => port_guest_mem.GuestMemSys.wr_u16(addr, (val.as_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+        .I4 | .U4 => port_guest_mem.GuestMemSys.wr_u32(addr, val.as_i32().cast_unsigned())
+        .I8 | .U8 => port_guest_mem.GuestMemSys.wr_u64(addr, val.as_i64().cast_unsigned())
+        .R4 => port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(val.as_f64().to_f32()))
+        .R8 => port_guest_mem.GuestMemSys.wr_u64(addr, std.f64.to_bits(val.as_f64()))
+        .NativeInt => port_guest_mem.GuestMemSys.wr_u64(addr, val.as_i64().cast_unsigned())
+        .Ref => port_guest_mem.GuestMemSys.wr_u64(addr, val.as_obj())
+    }
+}
+
+pub fn field_base_ptr(target: CilVal) -> Option<u64> {
+    match target {
+        .Obj(p) => if p != 0u64 { .Some(p + MONO_OBJECT_HEADER_SIZE) } else { .None }
+        .RawPtr(p) => if p != 0u64 { .Some(p) } else { .None }
+        .ValueType { ptr, .. } => if ptr != 0u64 { .Some(ptr) } else { .None }
+        .NativeInt(p) => if p != 0i64 { .Some(p.cast_unsigned()) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn raw_ptr_from_val(v: CilVal) -> Option<u64> {
+    match v {
+        .RawPtr(p) => if p != 0u64 { .Some(p) } else { .None }
+        .NativeInt(p) => if p != 0i64 { .Some(p.cast_unsigned()) } else { .None }
+        .I64(p) => if p != 0i64 { .Some(p.cast_unsigned()) } else { .None }
+        .Obj(p) => if p != 0u64 { .Some(p) } else { .None }
+        .ValueType { ptr, .. } => if ptr != 0u64 { .Some(ptr) } else { .None }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, comparison, and conversion helpers
+// ---------------------------------------------------------------------------
+
+pub fn cil_arith_bin(a: CilVal, b: CilVal, op: u8) -> CilVal {
+    if a.is_f64() || b.is_f64() {
+        let x = a.as_f64()
+        let y = b.as_f64()
+        return .F64(if op == 0u8 { x + y } else if op == 1u8 { x - y } else { x * y })
+    }
+    if a.is_i64() || b.is_i64() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        return .I64(if op == 0u8 { wrap_addi64(x, y) } else if op == 1u8 { wrap_subi64(x, y) } else { wrap_muli64(x, y) })
+    }
+    if a.is_native_int() || b.is_native_int() || a.is_managed_ptr() || b.is_managed_ptr() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        return .NativeInt(if op == 0u8 { wrap_addi64(x, y) } else if op == 1u8 { wrap_subi64(x, y) } else { wrap_muli64(x, y) })
+    }
+    let x = a.as_i32()
+    let y = b.as_i32()
+    .I32(if op == 0u8 { wrap_addi32(x, y) } else if op == 1u8 { wrap_subi32(x, y) } else { wrap_muli32(x, y) })
+}
+
+/// Returns `.Ok(val)`, `.Err(true)` on divide-by-zero, `.Err(false)` on overflow.
+pub fn cil_arith_div(a: CilVal, b: CilVal, unsigned: bool) -> Result<CilVal, bool> {
+    if a.is_f64() || b.is_f64() {
+        return .Ok(.F64(a.as_f64() / b.as_f64()))
+    }
+    if a.is_i64() || b.is_i64() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        if y == 0i64 { return .Err(true) }
+        if unsigned { return .Ok(.I64((x.cast_unsigned() / y.cast_unsigned()).cast_signed())) }
+        if x == std.i64.MIN && y == -1i64 { return .Err(false) }
+        return .Ok(.I64(x / y))
+    }
+    let x = a.as_i32()
+    let y = b.as_i32()
+    if y == 0i32 { return .Err(true) }
+    if unsigned { return .Ok(.I32((x.cast_unsigned() / y.cast_unsigned()).cast_signed())) }
+    if x == std.i32.MIN && y == -1i32 { return .Err(false) }
+    .Ok(.I32(x / y))
+}
+
+pub fn cil_arith_rem(a: CilVal, b: CilVal, unsigned: bool) -> Result<CilVal, bool> {
+    if a.is_f64() || b.is_f64() {
+        return .Ok(.F64(a.as_f64() % b.as_f64()))
+    }
+    if a.is_i64() || b.is_i64() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        if y == 0i64 { return .Err(true) }
+        if unsigned { return .Ok(.I64((x.cast_unsigned() % y.cast_unsigned()).cast_signed())) }
+        if x == std.i64.MIN && y == -1i64 { return .Err(false) }
+        return .Ok(.I64(x % y))
+    }
+    let x = a.as_i32()
+    let y = b.as_i32()
+    if y == 0i32 { return .Err(true) }
+    if unsigned { return .Ok(.I32((x.cast_unsigned() % y.cast_unsigned()).cast_signed())) }
+    if x == std.i32.MIN && y == -1i32 { return .Err(false) }
+    .Ok(.I32(x % y))
+}
+
+pub fn cil_arith_checked(op: u8, a: CilVal, b: CilVal) -> Option<CilVal> {
+    if a.is_i64() || b.is_i64() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        let r: Option<i64> = match op {
+            0xD6u8 => (try std.i64.checked_add(x, y)).ok()
+            0xD7u8 => (try std.u64.checked_add(x.cast_unsigned(), y.cast_unsigned())).ok().map { move v => v.cast_signed() }
+            0xD8u8 => (try std.i64.checked_mul(x, y)).ok()
+            0xD9u8 => (try std.u64.checked_mul(x.cast_unsigned(), y.cast_unsigned())).ok().map { move v => v.cast_signed() }
+            0xDAu8 => (try std.i64.checked_sub(x, y)).ok()
+            0xDBu8 => (try std.u64.checked_sub(x.cast_unsigned(), y.cast_unsigned())).ok().map { move v => v.cast_signed() }
+            _ => .None
+        }
+        return r.map { move v => CilVal.I64(v) }
+    }
+    let x = a.as_i32()
+    let y = b.as_i32()
+    let r: Option<i32> = match op {
+        0xD6u8 => (try std.i32.checked_add(x, y)).ok()
+        0xD7u8 => (try std.u32.checked_add(x.cast_unsigned(), y.cast_unsigned())).ok().map { move v => v.cast_signed() }
+        0xD8u8 => (try std.i32.checked_mul(x, y)).ok()
+        0xD9u8 => (try std.u32.checked_mul(x.cast_unsigned(), y.cast_unsigned())).ok().map { move v => v.cast_signed() }
+        0xDAu8 => (try std.i32.checked_sub(x, y)).ok()
+        0xDBu8 => (try std.u32.checked_sub(x.cast_unsigned(), y.cast_unsigned())).ok().map { move v => v.cast_signed() }
+        _ => .None
+    }
+    r.map { move v => CilVal.I32(v) }
+}
+
+pub fn cil_bitwise_bin(a: CilVal, b: CilVal, op: u8) -> CilVal {
+    if a.is_i64() || b.is_i64() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        return .I64(if op == 0u8 { x & y } else if op == 1u8 { x | y } else { x ^ y })
+    }
+    if a.is_native_int() || b.is_native_int() {
+        let x = a.as_i64()
+        let y = b.as_i64()
+        return .NativeInt(if op == 0u8 { x & y } else if op == 1u8 { x | y } else { x ^ y })
+    }
+    let x = a.as_i32()
+    let y = b.as_i32()
+    .I32(if op == 0u8 { x & y } else if op == 1u8 { x | y } else { x ^ y })
+}
+
+@overflow(wrap)
+pub fn cil_shift_bin(a: CilVal, b: CilVal, op: u8) -> CilVal {
+    let sh = b.as_i32().cast_unsigned()
+    if a.is_i64() || a.is_native_int() {
+        let x = a.as_i64()
+        let s = (sh & 63u32).to_u64()
+        let res = if op == 0u8 {
+            (x.cast_unsigned() << s).cast_signed()
+        } else if op == 1u8 {
+            x >> s.to_i64()
+        } else {
+            (x.cast_unsigned() >> s).cast_signed()
+        }
+        return if a.is_i64() { .I64(res) } else { .NativeInt(res) }
+    }
+    let x = a.as_i32()
+    let s = sh & 31u32
+    let res = if op == 0u8 {
+        (x.cast_unsigned() << s).cast_signed()
+    } else if op == 1u8 {
+        x >> s.to_i32()
+    } else {
+        (x.cast_unsigned() >> s).cast_signed()
+    }
+    .I32(res)
+}
+
+pub fn cil_eval_branch_cmp(kind: u8, a: CilVal, b: CilVal) -> bool {
+    if a.is_f64() || b.is_f64() {
+        let x = a.as_f64()
+        let y = b.as_f64()
+        return match kind {
+            0u8 => x == y
+            1u8 => x >= y
+            2u8 => x > y
+            3u8 => x <= y
+            4u8 => x < y
+            5u8 => !(x == y)
+            6u8 => !(x < y)
+            7u8 => !(x <= y)
+            8u8 => !(x > y)
+            _ => !(x >= y)
+        }
+    }
+    let wide = a.is_i64() || b.is_i64() || a.is_native_int() || b.is_native_int() || a.is_obj() || b.is_obj()
+    if wide {
+        let sx = a.as_i64()
+        let sy = b.as_i64()
+        let ux = a.as_u64_bits()
+        let uy = b.as_u64_bits()
+        return match kind {
+            0u8 => ux == uy
+            1u8 => sx >= sy
+            2u8 => sx > sy
+            3u8 => sx <= sy
+            4u8 => sx < sy
+            5u8 => ux != uy
+            6u8 => ux >= uy
+            7u8 => ux > uy
+            8u8 => ux <= uy
+            _ => ux < uy
+        }
+    }
+    let sx = a.as_i32()
+    let sy = b.as_i32()
+    let ux = sx.cast_unsigned()
+    let uy = sy.cast_unsigned()
+    match kind {
+        0u8 => sx == sy
+        1u8 => sx >= sy
+        2u8 => sx > sy
+        3u8 => sx <= sy
+        4u8 => sx < sy
+        5u8 => sx != sy
+        6u8 => ux >= uy
+        7u8 => ux > uy
+        8u8 => ux <= uy
+        _ => ux < uy
+    }
+}
+
+pub fn cil_eval_cmp_op(op2: u8, a: CilVal, b: CilVal) -> bool {
+    match op2 {
+        0x01u8 => cil_eval_branch_cmp(0u8, a, b)
+        0x02u8 => cil_eval_branch_cmp(2u8, a, b)
+        0x03u8 => cil_eval_branch_cmp(7u8, a, b)
+        0x04u8 => cil_eval_branch_cmp(4u8, a, b)
+        0x05u8 => cil_eval_branch_cmp(9u8, a, b)
+        _ => false
+    }
+}
+
+pub fn cil_conv_checked(op: u8, v: CilVal) -> Option<CilVal> {
+    if op >= 0x82u8 && op <= 0x8Au8 {
+        let u: u64 = match v {
+            .I32(x) => x.cast_unsigned().to_u64()
+            .I64(x) => x.cast_unsigned()
+            .NativeInt(x) => x.cast_unsigned()
+            .F64(x) => {
+                if !std.f64.is_finite(x) || x < 0.0 || x >= 18446744073709551616.0 { return .None }
+                x.to_u64()
+            }
+            _ => return .None
+        }
+        return match op {
+            0x82u8 => if u <= 127u64 { .Some(.I32(u.to_i32())) } else { .None }
+            0x83u8 => if u <= 32767u64 { .Some(.I32(u.to_i32())) } else { .None }
+            0x84u8 => if u <= 2147483647u64 { .Some(.I32(u.to_i32())) } else { .None }
+            0x85u8 => if u <= 9223372036854775807u64 { .Some(.I64(u.cast_signed())) } else { .None }
+            0x86u8 => if u <= 255u64 { .Some(.I32(u.to_i32())) } else { .None }
+            0x87u8 => if u <= 65535u64 { .Some(.I32(u.to_i32())) } else { .None }
+            0x88u8 => if u <= 4294967295u64 { .Some(.I32(u.to_u32().cast_signed())) } else { .None }
+            0x89u8 => .Some(.I64(u.cast_signed()))
+            0x8Au8 => if u <= 9223372036854775807u64 { .Some(.NativeInt(u.cast_signed())) } else { .None }
+            _ => .None
+        }
+    }
+    let s: i64 = match v {
+        .I32(x) => x.to_i64()
+        .I64(x) => x
+        .NativeInt(x) => x
+        .F64(x) => {
+            if !std.f64.is_finite(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0 {
+                return .None
+            }
+            x.to_i64()
+        }
+        _ => return .None
+    }
+    match op {
+        0xB3u8 => if s >= -128i64 && s <= 127i64 { .Some(.I32(s.to_i32())) } else { .None }
+        0xB4u8 => if s >= 0i64 && s <= 255i64 { .Some(.I32(s.to_i32())) } else { .None }
+        0xB5u8 => if s >= -32768i64 && s <= 32767i64 { .Some(.I32(s.to_i32())) } else { .None }
+        0xB6u8 => if s >= 0i64 && s <= 65535i64 { .Some(.I32(s.to_i32())) } else { .None }
+        0xB7u8 => if s >= -2147483648i64 && s <= 2147483647i64 { .Some(.I32(s.to_i32())) } else { .None }
+        0xB8u8 => if s >= 0i64 && s <= 4294967295i64 { .Some(.I32(s.to_u32().cast_signed())) } else { .None }
+        0xB9u8 => .Some(.I64(s))
+        0xBAu8 => if s >= 0i64 { .Some(.I64(s)) } else { .None }
+        0xD4u8 => .Some(.NativeInt(s))
+        0xD5u8 => if s >= 0i64 { .Some(.NativeInt(s)) } else { .None }
+        _ => .None
+    }
+}

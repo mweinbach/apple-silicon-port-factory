@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/bcl/string.rs.
+
+/// `System.String` and `System.Text.StringBuilder` BCL intrinsics.
+namespace win32_mscoree_clr
+
+priv fn unit_to_utf8_str(u: u16) -> str {
+    let units: [u16; 1] = [u]
+    units_to_utf8_lossy(units)
+}
+
+pub fn bcl_dispatch_string(
+    mut vm: ClrVm,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys } {
+    match intr {
+        .StringGetLength => {
+            let obj = arg_obj(args, 0u64)
+            if obj == 0u64 {
+                return .Err(.ManagedException {
+                    exc_obj: vm.make_exception(vm.core.null_ref, "NullReferenceException")
+                    message: "NullReferenceException"
+                })
+            }
+            let len = guest_rd_u32(obj + MONO_STRING_LEN_OFFSET).cast_signed()
+            .Ok(.Some(.I32(len)))
+        }
+        .StringGetChars => {
+            let obj = arg_obj(args, 0u64)
+            let idx = arg_i32(args, 1u64)
+            let .Some(len) = vm.heap.string_len(obj) else {
+                return .Err(.ManagedException {
+                    exc_obj: vm.make_exception(vm.core.null_ref, "NullReferenceException")
+                    message: "NullReferenceException"
+                })
+            }
+            if idx < 0i32 || idx.to_u64() >= len {
+                return .Err(.ManagedException {
+                    exc_obj: vm.make_exception(vm.core.index_out_of_range, "IndexOutOfRangeException")
+                    message: "IndexOutOfRangeException"
+                })
+            }
+            let ch = guest_rd_u16(obj + MONO_STRING_CHARS_OFFSET + idx.to_u64() * 2u64)
+            .Ok(.Some(.I32(ch.to_i32())))
+        }
+        .StringConcatArray => {
+            let out = ""
+            let arr = arg_obj(args, 0u64)
+            if vm.heap.array_info(arr) is .Some(info) {
+                for i in 0u64..info.0 {
+                    let elem = guest_rd_u64(arr + MONO_ARRAY_DATA_OFFSET + i * 8u64)
+                    out.push(vm.format_val_to_string(.Obj(elem)))
+                }
+            }
+            .Ok(.Some(.Obj(vm.alloc_string(out))))
+        }
+        .StringConcat => {
+            let out = ""
+            for i in 0u64..args.len() {
+                out.push(vm.format_val_to_string(args[i]))
+            }
+            .Ok(.Some(.Obj(vm.alloc_string(out))))
+        }
+        .StringOpEquality | .StringEquals => {
+            let a = arg_obj(args, 0u64)
+            let b = arg_obj(args, 1u64)
+            let eq = if a == b {
+                true
+            } else if a == 0u64 || b == 0u64 {
+                false
+            } else {
+                vm.heap.strings_equal(a, b)
+            }
+            .Ok(.Some(.I32(if eq { 1i32 } else { 0i32 })))
+        }
+        .StringOpInequality => {
+            let a = arg_obj(args, 0u64)
+            let b = arg_obj(args, 1u64)
+            let neq = if a == b {
+                false
+            } else if a == 0u64 || b == 0u64 {
+                true
+            } else {
+                !vm.heap.strings_equal(a, b)
+            }
+            .Ok(.Some(.I32(if neq { 1i32 } else { 0i32 })))
+        }
+        .StringCompare => {
+            let a = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let b = vm.heap.read_string(arg_obj(args, 1u64)) ?? ""
+            .Ok(.Some(.I32(compare_str_lex(a, b))))
+        }
+        .StringIsNullOrEmpty => {
+            let a = arg_obj(args, 0u64)
+            let empty = a == 0u64 || (vm.heap.string_len(a) ?? 0u64) == 0u64
+            .Ok(.Some(.I32(if empty { 1i32 } else { 0i32 })))
+        }
+        .StringIsNullOrWhiteSpace => {
+            let a = arg_obj(args, 0u64)
+            let empty = if a == 0u64 {
+                true
+            } else {
+                match vm.heap.read_string(a) {
+                    .Some(s) => s.trim().is_empty()
+                    .None => true
+                }
+            }
+            .Ok(.Some(.I32(if empty { 1i32 } else { 0i32 })))
+        }
+        .StringSubstring => {
+            let u16s = vm.heap.read_string_utf16(arg_obj(args, 0u64)) ?? []
+            let si = arg_i32(args, 1u64)
+            let start = if si > 0i32 { si.to_u64() } else { 0u64 }
+            let len: u64 = if args.len() >= 3u64 {
+                let li = arg_i32(args, 2u64)
+                if li > 0i32 { li.to_u64() } else { 0u64 }
+            } else {
+                sat_sub64(u16s.len(), start)
+            }
+            let end = std.num.min(sat_add64(start, len), u16s.len())
+            if start < end {
+                let sub = u16s.slice(start, end)
+                .Ok(.Some(.Obj(vm.alloc_string_utf16(sub.view_of()))))
+            } else {
+                .Ok(.Some(.Obj(vm.empty_string())))
+            }
+        }
+        .StringContains => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let needle = vm.heap.read_string(arg_obj(args, 1u64)) ?? ""
+            .Ok(.Some(.I32(if s.contains(needle) { 1i32 } else { 0i32 })))
+        }
+        .StringStartsWith => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let needle = vm.heap.read_string(arg_obj(args, 1u64)) ?? ""
+            .Ok(.Some(.I32(if s.starts_with(needle) { 1i32 } else { 0i32 })))
+        }
+        .StringEndsWith => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let needle = vm.heap.read_string(arg_obj(args, 1u64)) ?? ""
+            .Ok(.Some(.I32(if s.ends_with(needle) { 1i32 } else { 0i32 })))
+        }
+        .StringIndexOfChar => {
+            let obj = arg_obj(args, 0u64)
+            let target = (arg_i32(args, 1u64).cast_unsigned() & 0xFFFFu32).to_u16()
+            let si = arg_i32(args, 2u64)
+            let start = if si > 0i32 { si.to_u64() } else { 0u64 }
+            let found = -1i32
+            if vm.heap.string_len(obj) is .Some(len) {
+                for i in start..len {
+                    if vm.heap.string_char_at(obj, i) is .Some(c) && c == target {
+                        found = i.to_i32()
+                        break
+                    }
+                }
+            }
+            .Ok(.Some(.I32(found)))
+        }
+        .StringIndexOfStr => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let needle = vm.heap.read_string(arg_obj(args, 1u64)) ?? ""
+            let idx = match try s.find(needle) {
+                .Ok(b) => win32_rt_base.utf16_code_unit_len(s[0u64..b]).to_i32()
+                .Err(_) => -1i32
+            }
+            .Ok(.Some(.I32(idx)))
+        }
+        .StringToUpper => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            .Ok(.Some(.Obj(vm.alloc_string(ascii_upper_str(s)))))
+        }
+        .StringToLower => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            .Ok(.Some(.Obj(vm.alloc_string(ascii_lower_str(s)))))
+        }
+        .StringTrim => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            .Ok(.Some(.Obj(vm.alloc_string(s.trim()))))
+        }
+        .StringReplaceChar => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let old_s = unit_to_utf8_str((arg_i32(args, 1u64).cast_unsigned() & 0xFFFFu32).to_u16())
+            let new_s = unit_to_utf8_str((arg_i32(args, 2u64).cast_unsigned() & 0xFFFFu32).to_u16())
+            .Ok(.Some(.Obj(vm.alloc_string(s.replace(old_s, new_s)))))
+        }
+        .StringReplaceStr => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let old_s = vm.heap.read_string(arg_obj(args, 1u64)) ?? ""
+            let new_s = vm.heap.read_string(arg_obj(args, 2u64)) ?? ""
+            .Ok(.Some(.Obj(vm.alloc_string(s.replace(old_s, new_s)))))
+        }
+        .StringToCharArray => {
+            let u16s = vm.heap.read_string_utf16(arg_obj(args, 0u64)) ?? []
+            let arr = vm.alloc_array_for_class(vm.core.char_cls, u16s.len())
+            for i in 0u64..u16s.len() {
+                if arr != 0u64 { guest_wr_u16(arr + MONO_ARRAY_DATA_OFFSET + i * 2u64, u16s[i]) }
+            }
+            .Ok(.Some(.Obj(arr)))
+        }
+        .StringFormat => {
+            let fmt_s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            for i in 1u64..args.len() {
+                let k = i - 1u64
+                let rep = vm.format_val_to_string(args[i])
+                fmt_s = fmt_s.replace("{$k}", rep)
+            }
+            .Ok(.Some(.Obj(vm.alloc_string(fmt_s))))
+        }
+        .StringToString => .Ok(.Some(arg_or(args, 0u64, .Obj(0u64))))
+        .StringGetHashCode => {
+            let h = vm.heap.string_hash_u64(arg_obj(args, 0u64)) ?? 5381u64
+            .Ok(.Some(.I32(low_u32(h).cast_signed())))
+        }
+        .SbAppendChar => {
+            let sb = arg_obj(args, 0u64)
+            let piece = unit_to_utf8_str((arg_i32(args, 1u64).cast_unsigned() & 0xFFFFu32).to_u16())
+            if vm.heap.slot_for_managed(sb) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .StringBuilder { buf } => {
+                        buf.push(piece)
+                        vm.heap.entries[slot].kind = .StringBuilder { buf: move buf }
+                    }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.Some(.Obj(sb)))
+        }
+        .SbAppendVal => {
+            let sb = arg_obj(args, 0u64)
+            let piece = if args.len() >= 2u64 { vm.format_val_to_string(args[1u64]) } else { "" }
+            if vm.heap.slot_for_managed(sb) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .StringBuilder { buf } => {
+                        buf.push(piece)
+                        vm.heap.entries[slot].kind = .StringBuilder { buf: move buf }
+                    }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.Some(.Obj(sb)))
+        }
+        .SbToString => {
+            let sb = arg_obj(args, 0u64)
+            let s = match vm.heap.slot_for_managed(sb) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .StringBuilder { buf } => buf.clone()
+                    _ => ""
+                }
+                .None => ""
+            }
+            .Ok(.Some(.Obj(vm.alloc_string(s))))
+        }
+        .SbGetLength => {
+            let sb = arg_obj(args, 0u64)
+            let l = match vm.heap.slot_for_managed(sb) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .StringBuilder { buf } => win32_rt_base.utf16_code_unit_len(buf).to_i32()
+                    _ => 0i32
+                }
+                .None => 0i32
+            }
+            .Ok(.Some(.I32(l)))
+        }
+        .SbClear => {
+            let sb = arg_obj(args, 0u64)
+            if vm.heap.slot_for_managed(sb) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .StringBuilder { .. } => vm.heap.entries[slot].kind = .StringBuilder { buf: "" }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.Some(.Obj(sb)))
+        }
+        _ => .Ok(.None)
+    }
+}

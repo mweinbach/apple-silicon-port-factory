@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/bcl/collections.rs.
+
+/// `System.Array`, `System.Buffer`, `System.Collections.Generic.List<T>`, and
+/// `System.Collections.Generic.Dictionary<TKey, TValue>` BCL intrinsics.
+namespace win32_mscoree_clr
+
+priv fn nonneg_u64(v: i32) -> u64 {
+    if v > 0i32 { v.to_u64() } else { 0u64 }
+}
+
+priv fn cil_key_hash(vm: ClrVm, key: CilVal) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if key is .Obj(p) {
+        if vm.heap.string_hash_u64(p) is .Some(h) {
+            return h ^ 0x517C_C1B7_2722_0A95u64
+        }
+    }
+    key.as_u64_bits()
+}
+
+priv fn cil_vals_equal(vm: ClrVm, a: CilVal, b: CilVal) -> bool needs { port_guest_mem.GuestMemSys } {
+    if a is .Obj(pa) && b is .Obj(pb) {
+        if pa == pb { return true }
+        if vm.heap.is_string(pa) && vm.heap.is_string(pb) {
+            return vm.heap.strings_equal(pa, pb)
+        }
+        return false
+    }
+    a.as_u64_bits() == b.as_u64_bits()
+}
+
+priv fn find_dict_entry(
+    vm: ClrVm,
+    dict_obj: u64,
+    key: CilVal,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let hash = cil_key_hash(vm, key)
+    let slot = vm.heap.slot_for_managed(dict_obj)?
+    let .Dictionary { entries, index } = vm.heap.entries[slot].kind else { return .None }
+    let .Some(bucket) = index.get_view(hash) else { return .None }
+    for i in 0u64..bucket.len() {
+        let ei = bucket[i]
+        if ei < entries.len() && cil_vals_equal(vm, entries[ei].key, key) {
+            return .Some((hash, ei))
+        }
+    }
+    .None
+}
+
+priv fn vec_remove_cil(mut items: Vec<CilVal>, idx: u64) {
+    let n = items.len()
+    if idx >= n { return }
+    for i in idx..(n - 1u64) { items[i] = items[i + 1u64] }
+    let _ = (try items.pop()).is_ok()
+}
+
+priv fn bcl_dispatch_dict(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys } {
+    match intr {
+        .DictAdd | .DictSetItem => {
+            let obj = arg_obj(args, 0u64)
+            let key = ex.maybe_promote_static_val(mut vm, arg_or(args, 1u64, .Obj(0u64)))
+            let val = ex.maybe_promote_static_val(mut vm, arg_or(args, 2u64, .Obj(0u64)))
+            let existing = find_dict_entry(vm, obj, key)
+            let hash = cil_key_hash(vm, key)
+            if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .Dictionary { entries, index } => {
+                        match existing {
+                            .Some(p) => entries[p.1].value = val
+                            .None => {
+                                let ei = entries.len()
+                                entries.push(DictEntry { key, value: val })
+                                let b = index.remove(hash) ?? []
+                                b.push(ei)
+                                index.insert(hash, move b)
+                            }
+                        }
+                        vm.heap.entries[slot].kind = .Dictionary { entries: move entries, index: move index }
+                    }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.None)
+        }
+        .DictGetCount => {
+            let n = match vm.heap.slot_for_managed(arg_obj(args, 0u64)) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .Dictionary { entries, .. } => entries.len().to_i32()
+                    _ => 0i32
+                }
+                .None => 0i32
+            }
+            .Ok(.Some(.I32(n)))
+        }
+        .DictGetItem => {
+            let obj = arg_obj(args, 0u64)
+            let key = arg_or(args, 1u64, .Obj(0u64))
+            if find_dict_entry(vm, obj, key) is .Some(p) {
+                if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                    if vm.heap.entries[slot].kind is .Dictionary { entries, .. } {
+                        return .Ok(.Some(entries[p.1].value))
+                    }
+                }
+            }
+            .Err(.ManagedException {
+                exc_obj: vm.make_exception(vm.core.exception, "KeyNotFoundException")
+                message: "KeyNotFoundException"
+            })
+        }
+        .DictContainsKey => {
+            let found = find_dict_entry(vm, arg_obj(args, 0u64), arg_or(args, 1u64, .Obj(0u64))).is_some()
+            .Ok(.Some(.I32(if found { 1i32 } else { 0i32 })))
+        }
+        .DictTryGetValue => {
+            let obj = arg_obj(args, 0u64)
+            let key = arg_or(args, 1u64, .Obj(0u64))
+            let out_ptr = arg_or(args, 2u64, .RawPtr(0u64))
+            if find_dict_entry(vm, obj, key) is .Some(p) {
+                let val: CilVal = match vm.heap.slot_for_managed(obj) {
+                    .Some(slot) => match vm.heap.entries[slot].kind {
+                        .Dictionary { entries, .. } => entries[p.1].value
+                        _ => .Obj(0u64)
+                    }
+                    .None => .Obj(0u64)
+                }
+                ex.write_ptr_kind(mut vm, out_ptr, .Ref, val)
+                .Ok(.Some(.I32(1i32)))
+            } else {
+                ex.write_ptr_kind(mut vm, out_ptr, .Ref, .I32(0i32))
+                .Ok(.Some(.I32(0i32)))
+            }
+        }
+        .DictRemove => {
+            let obj = arg_obj(args, 0u64)
+            let key = arg_or(args, 1u64, .Obj(0u64))
+            let .Some(found) = find_dict_entry(vm, obj, key) else { return .Ok(.Some(.I32(0i32))) }
+            let ei = found.1
+            let .Some(slot) = vm.heap.slot_for_managed(obj) else { return .Ok(.Some(.I32(0i32))) }
+            let swapped_key: Option<CilVal> = match vm.heap.entries[slot].kind {
+                .Dictionary { entries, .. } => {
+                    let last = entries.len() - 1u64
+                    if last != ei { .Some(entries[last].key) } else { .None }
+                }
+                _ => .None
+            }
+            let removed_hash = cil_key_hash(vm, key)
+            let swapped_hash: Option<u64> = match swapped_key {
+                .Some(sk) => .Some(cil_key_hash(vm, sk))
+                .None => .None
+            }
+            let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+            match move kind {
+                .Dictionary { entries, index } => {
+                    let last = entries.len() - 1u64
+                    if ei != last { entries[ei] = entries[last] }
+                    let _ = (try entries.pop()).is_ok()
+                    if index.remove(removed_hash) is .Some(b) {
+                        let nb: Vec<u64> = []
+                        for i in 0u64..b.len() { if b[i] != ei { nb.push(b[i]) } }
+                        if !nb.is_empty() { index.insert(removed_hash, move nb) }
+                    }
+                    if swapped_hash is .Some(sh) {
+                        if index.remove(sh) is .Some(b) {
+                            for i in 0u64..b.len() { if b[i] == last { b[i] = ei } }
+                            index.insert(sh, move b)
+                        }
+                    }
+                    vm.heap.entries[slot].kind = .Dictionary { entries: move entries, index: move index }
+                }
+                other => vm.heap.entries[slot].kind = move other
+            }
+            .Ok(.Some(.I32(1i32)))
+        }
+        .DictClear => {
+            if vm.heap.slot_for_managed(arg_obj(args, 0u64)) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .Dictionary { .. } => vm.heap.entries[slot].kind = .Dictionary { entries: [], index: Map.new() }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.None)
+        }
+        _ => .Ok(.None)
+    }
+}
+
+pub fn bcl_dispatch_collections(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys } {
+    if intr is .DictAdd | .DictGetCount | .DictGetItem | .DictSetItem
+        | .DictContainsKey | .DictTryGetValue | .DictRemove | .DictClear
+    {
+        return bcl_dispatch_dict(mut vm, mut ex, intr, args)
+    }
+    match intr {
+        .ArrayGetLength => {
+            let len = match vm.heap.array_info(arg_obj(args, 0u64)) {
+                .Some(p) => p.0
+                .None => 0u64
+            }
+            .Ok(.Some(.I32(len.to_i32())))
+        }
+        .ArrayGetLongLength => {
+            let len = match vm.heap.array_info(arg_obj(args, 0u64)) {
+                .Some(p) => p.0
+                .None => 0u64
+            }
+            .Ok(.Some(.I64(len.cast_signed())))
+        }
+        .ArrayGetRank => .Ok(.Some(.I32(1i32)))
+        .ArrayCopy => {
+            let src = arg_obj(args, 0u64)
+            let si = if args.len() >= 5u64 { nonneg_u64(arg_i32(args, 1u64)) } else { 0u64 }
+            let dst = if args.len() >= 5u64 { arg_obj(args, 2u64) } else { arg_obj(args, 1u64) }
+            let di = if args.len() >= 5u64 { nonneg_u64(arg_i32(args, 3u64)) } else { 0u64 }
+            let cnt = if args.len() >= 5u64 { nonneg_u64(arg_i32(args, 4u64)) } else { nonneg_u64(arg_i32(args, 2u64)) }
+            if vm.heap.array_info(src) is .Some(i1) && vm.heap.array_info(dst) is .Some(i2) {
+                let es = std.num.min(i1.1, i2.1)
+                let n = std.num.min(cnt, std.num.min(sat_sub64(i1.0, si), sat_sub64(i2.0, di)))
+                if n > 0u64 {
+                    port_guest_mem.GuestMemSys.move_bytes(
+                        dst + MONO_ARRAY_DATA_OFFSET + di * es,
+                        src + MONO_ARRAY_DATA_OFFSET + si * es,
+                        n * es,
+                    )
+                }
+            }
+            .Ok(.None)
+        }
+        .ArrayClear => {
+            let arr = arg_obj(args, 0u64)
+            if vm.heap.array_info(arr) is .Some(info) {
+                let idx = nonneg_u64(arg_i32(args, 1u64))
+                let raw_cnt = if args.len() >= 3u64 { nonneg_u64(arg_i32(args, 2u64)) } else { info.0 }
+                let cnt = std.num.min(raw_cnt, sat_sub64(info.0, idx))
+                if cnt > 0u64 {
+                    port_guest_mem.GuestMemSys.zero(
+                        arr + MONO_ARRAY_DATA_OFFSET + idx * info.1,
+                        cnt * info.1,
+                    )
+                }
+            }
+            .Ok(.None)
+        }
+        .ArrayEmpty => .Ok(.Some(.Obj(vm.alloc_array_for_class(vm.core.object, 0u64))))
+        .BufferBlockCopy => {
+            let src = arg_obj(args, 0u64)
+            let soff = nonneg_u64(arg_i32(args, 1u64))
+            let dst = arg_obj(args, 2u64)
+            let doff = nonneg_u64(arg_i32(args, 3u64))
+            let cnt = nonneg_u64(arg_i32(args, 4u64))
+            if vm.heap.array_info(src) is .Some(i1) && vm.heap.array_info(dst) is .Some(i2) {
+                let max1 = sat_mul64(i1.0, i1.1)
+                let max2 = sat_mul64(i2.0, i2.1)
+                let n = std.num.min(cnt, std.num.min(sat_sub64(max1, soff), sat_sub64(max2, doff)))
+                if n > 0u64 {
+                    port_guest_mem.GuestMemSys.move_bytes(
+                        dst + MONO_ARRAY_DATA_OFFSET + doff,
+                        src + MONO_ARRAY_DATA_OFFSET + soff,
+                        n,
+                    )
+                }
+            }
+            .Ok(.None)
+        }
+        .BufferByteLength => {
+            let bl = match vm.heap.array_info(arg_obj(args, 0u64)) {
+                .Some(p) => sat_mul64(p.0, p.1).to_i32()
+                .None => 0i32
+            }
+            .Ok(.Some(.I32(bl)))
+        }
+        .BufferGetByte => {
+            let arr = arg_obj(args, 0u64)
+            let idx = nonneg_u64(arg_i32(args, 1u64))
+            let b = if arr != 0u64 { guest_rd_u8(arr + MONO_ARRAY_DATA_OFFSET + idx) } else { 0u8 }
+            .Ok(.Some(.I32(b.to_i32())))
+        }
+        .BufferSetByte => {
+            let arr = arg_obj(args, 0u64)
+            let idx = nonneg_u64(arg_i32(args, 1u64))
+            let b = (arg_i32(args, 2u64).cast_unsigned() & 0xFFu32).to_u8()
+            if arr != 0u64 { guest_wr_u8(arr + MONO_ARRAY_DATA_OFFSET + idx, b) }
+            .Ok(.None)
+        }
+        .BufferMemoryCopy => {
+            let src = arg_i64(args, 0u64).cast_unsigned()
+            let dst = arg_i64(args, 1u64).cast_unsigned()
+            let dl_i = arg_i64(args, 2u64)
+            let c_i = arg_i64(args, 3u64)
+            let dst_len = if dl_i > 0i64 { dl_i.cast_unsigned() } else { 0u64 }
+            let cnt = if c_i > 0i64 { c_i.cast_unsigned() } else { 0u64 }
+            let n = std.num.min(cnt, dst_len)
+            if n > 0u64 && src != 0u64 && dst != 0u64 {
+                port_guest_mem.GuestMemSys.move_bytes(dst, src, n)
+            }
+            .Ok(.None)
+        }
+        .ListAdd => {
+            let obj = arg_obj(args, 0u64)
+            let val = ex.maybe_promote_static_val(mut vm, arg_or(args, 1u64, .Obj(0u64)))
+            if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .List { items } => {
+                        items.push(val)
+                        vm.heap.entries[slot].kind = .List { items: move items }
+                    }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.None)
+        }
+        .ListGetCount => {
+            let n = match vm.heap.slot_for_managed(arg_obj(args, 0u64)) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .List { items } => items.len().to_i32()
+                    _ => 0i32
+                }
+                .None => 0i32
+            }
+            .Ok(.Some(.I32(n)))
+        }
+        .ListGetItem => {
+            let obj = arg_obj(args, 0u64)
+            let idx = arg_i32(args, 1u64)
+            if idx >= 0i32 {
+                if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                    if vm.heap.entries[slot].kind is .List { items } {
+                        let iu = idx.to_u64()
+                        if iu < items.len() { return .Ok(.Some(items[iu])) }
+                    }
+                }
+            }
+            .Err(.ManagedException {
+                exc_obj: vm.make_exception(vm.core.index_out_of_range, "ArgumentOutOfRangeException in List.get_Item")
+                message: "ArgumentOutOfRangeException in List.get_Item"
+            })
+        }
+        .ListSetItem => {
+            let obj = arg_obj(args, 0u64)
+            let idx = arg_i32(args, 1u64)
+            let val = ex.maybe_promote_static_val(mut vm, arg_or(args, 2u64, .Obj(0u64)))
+            let ok = false
+            if idx >= 0i32 {
+                if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                    let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                    match move kind {
+                        .List { items } => {
+                            let iu = idx.to_u64()
+                            if iu < items.len() {
+                                items[iu] = val
+                                ok = true
+                            }
+                            vm.heap.entries[slot].kind = .List { items: move items }
+                        }
+                        other => vm.heap.entries[slot].kind = move other
+                    }
+                }
+            }
+            if ok {
+                .Ok(.None)
+            } else {
+                .Err(.ManagedException {
+                    exc_obj: vm.make_exception(vm.core.index_out_of_range, "ArgumentOutOfRangeException in List.set_Item")
+                    message: "ArgumentOutOfRangeException in List.set_Item"
+                })
+            }
+        }
+        .ListClear => {
+            if vm.heap.slot_for_managed(arg_obj(args, 0u64)) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .List { .. } => vm.heap.entries[slot].kind = .List { items: [] }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Ok(.None)
+        }
+        .ListContains | .ListIndexOf => {
+            let obj = arg_obj(args, 0u64)
+            let needle = arg_or(args, 1u64, .Obj(0u64))
+            let found = -1i32
+            if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                if vm.heap.entries[slot].kind is .List { items } {
+                    for i in 0u64..items.len() {
+                        if cil_vals_equal(vm, items[i], needle) {
+                            found = i.to_i32()
+                            break
+                        }
+                    }
+                }
+            }
+            if intr is .ListContains {
+                .Ok(.Some(.I32(if found >= 0i32 { 1i32 } else { 0i32 })))
+            } else {
+                .Ok(.Some(.I32(found)))
+            }
+        }
+        .ListRemoveAt => {
+            let idx = arg_i32(args, 1u64)
+            if idx >= 0i32 {
+                if vm.heap.slot_for_managed(arg_obj(args, 0u64)) is .Some(slot) {
+                    let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                    match move kind {
+                        .List { items } => {
+                            vec_remove_cil(mut items, idx.to_u64())
+                            vm.heap.entries[slot].kind = .List { items: move items }
+                        }
+                        other => vm.heap.entries[slot].kind = move other
+                    }
+                }
+            }
+            .Ok(.None)
+        }
+        .ListRemove => {
+            let obj = arg_obj(args, 0u64)
+            let needle = arg_or(args, 1u64, .Obj(0u64))
+            let pos: Option<u64> = .None
+            if vm.heap.slot_for_managed(obj) is .Some(slot) {
+                if vm.heap.entries[slot].kind is .List { items } {
+                    for i in 0u64..items.len() {
+                        if cil_vals_equal(vm, items[i], needle) { pos = .Some(i); break }
+                    }
+                }
+                if pos is .Some(pi) {
+                    let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                    match move kind {
+                        .List { items } => {
+                            vec_remove_cil(mut items, pi)
+                            vm.heap.entries[slot].kind = .List { items: move items }
+                        }
+                        other => vm.heap.entries[slot].kind = move other
+                    }
+                }
+            }
+            .Ok(.Some(.I32(if pos.is_some() { 1i32 } else { 0i32 })))
+        }
+        .ListToArray => {
+            let snap: Vec<CilVal> = []
+            if vm.heap.slot_for_managed(arg_obj(args, 0u64)) is .Some(slot) {
+                if vm.heap.entries[slot].kind is .List { items } {
+                    for i in 0u64..items.len() { snap.push(items[i]) }
+                }
+            }
+            let arr = vm.alloc_array_for_class(vm.core.object, snap.len())
+            for i in 0u64..snap.len() {
+                if arr != 0u64 { guest_wr_u64(arr + MONO_ARRAY_DATA_OFFSET + i * 8u64, snap[i].as_u64_bits()) }
+            }
+            .Ok(.Some(.Obj(arr)))
+        }
+        _ => .Ok(.None)
+    }
+}

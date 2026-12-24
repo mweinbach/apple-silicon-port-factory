@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/strong.rs (see Wine 12
+// include/strongname.h and corerror.h, ECMA-335 II.25, and coreclr
+// release/1.0.0 src/strongname/api/strongname.cpp).
+// Copyright 2006 Paul Chitescu, and the Wine project authors.
+
+/// Strong-name PE verification, comparison, blob collection, and signature-size
+/// exports (`6` exports): `StrongNameSignatureVerification`,
+/// `StrongNameSignatureVerificationFromImage`, `StrongNameCompareAssemblies`,
+/// `StrongNameGetBlob`, `StrongNameGetBlobFromImage`, `StrongNameSignatureSize`.
+/// (`StrongNameSignatureVerificationEx` lives in `win32_media_extra`.)
+///
+/// This verifier always delegates the real RSA PKCS#1 v1.5 check through
+/// `MscoreeClrHost.rsa_verify_pkcs1` — no skip-verification list, no trusted
+/// cache, and no shortcut for `COMIMAGE_FLAGS_STRONGNAMESIGNED`.
+namespace win32_mscoree_clr
+
+priv const SN_INFLAGS_MASK: u32 = 0x8000_001Fu32
+priv const SN_OUTFLAG_WAS_VERIFIED: u32 = 1u32
+priv const SN_CMP_DIFFERENT: u32 = 0u32
+priv const SN_CMP_IDENTICAL: u32 = 1u32
+priv const SN_CMP_SIGONLY: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn range_overlaps(a: ByteRange, b: ByteRange) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+priv fn range_contains(r: ByteRange, pos: u64) -> bool {
+    pos >= r.start && pos < r.end
+}
+
+/// Validated strong-name PE assembly manifest layout.
+pub struct SnManifest {
+    pub image: AssemblyImage
+    pub checksum: u64
+    pub security: u64
+    pub flags: u64
+    pub header_end: u64
+    pub signature: ByteRange
+}
+
+priv fn find_single_section_range(
+    image: AssemblyImage,
+    raw_sections: [ByteRange],
+    rva: u32,
+    len: u32,
+) -> Result<ByteRange, i32> {
+    if len == 0u32 { return .Err(CORSEC_E_INVALID_IMAGE_FORMAT) }
+    let .Some(start) = image.rva_to_offset(rva) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(end) = checked_add64(start, len.to_u64()) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    for i in 0u64..raw_sections.len() {
+        let r = raw_sections[i]
+        if start >= r.start && end <= r.end {
+            return .Ok(ByteRange { start, end })
+        }
+    }
+    .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+}
+
+/// Parse and strictly validate a PE32/PE32+ strong-name manifest.
+pub fn SnManifest.parse(bytes: [u8]) -> Result<SnManifest, i32> {
+    let image = match AssemblyImage.parse(bytes) {
+        .Ok(img) => move img
+        .Err(_) => return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let nsec = image.sections.len()
+    if image.assemblies.len() != 1u64 || nsec < 1u64 || nsec > 96u64 {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(pe_off32) = slice_u32(bytes, 0x3Cu64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(opt) = checked_add64(pe_off32.to_u64(), 24u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(header_len16) = slice_u16(bytes, opt - 4u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let header_len = header_len16.to_u64()
+    let .Some(magic) = slice_u16(bytes, opt) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let dd: u64 = if magic == 0x10Bu16 && header_len == 224u64 {
+        opt + 96u64
+    } else if magic == 0x20Bu16 && header_len == 240u64 {
+        opt + 112u64
+    } else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(sec_bytes) = checked_mul64(nsec, 40u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(opt_end) = checked_add64(opt, header_len) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(header_end) = checked_add64(opt_end, sec_bytes) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let soh = image.size_of_headers.to_u64()
+    if soh < header_end || soh > bytes.len() {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let raw_ranges: Vec<ByteRange> = []
+    let virt_ranges: Vec<ByteRange> = []
+    for i in 0u64..nsec {
+        let s = image.sections[i]
+        if s.raw_size == 0u32 { continue }
+        let start = s.raw_offset.to_u64()
+        let .Some(end) = checked_add64(start, s.raw_size.to_u64()) else {
+            return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+        }
+        let disk = ByteRange { start, end }
+        let vstart = s.rva.to_u64()
+        let .Some(vend) = checked_add64(vstart, s.raw_size.to_u64()) else {
+            return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+        }
+        let mapped = ByteRange { start: vstart, end: vend }
+        if start < soh || end > bytes.len() || s.rva < image.size_of_headers || vend > std.u32.MAX_U64 {
+            return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+        }
+        for j in 0u64..raw_ranges.len() {
+            if range_overlaps(raw_ranges[j], disk) || range_overlaps(virt_ranges[j], mapped) {
+                return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+            }
+        }
+        raw_ranges.push(disk)
+        virt_ranges.push(mapped)
+    }
+    let .Some(cor_rva) = slice_u32(bytes, dd + 14u64 * 8u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(cor_sz) = slice_u32(bytes, dd + 14u64 * 8u64 + 4u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let cor = match find_single_section_range(image, raw_ranges.view_of(), cor_rva, cor_sz) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr)
+    }
+    let md = match find_single_section_range(
+        image, raw_ranges.view_of(), image.cor20.metadata_rva, image.cor20.metadata_size,
+    ) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(sig_rva) = slice_u32(bytes, cor.start + 32u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let .Some(sig_len) = slice_u32(bytes, cor.start + 36u64) else {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    let signature = if sig_rva == 0u32 && sig_len == 0u32 {
+        ByteRange { start: 0u64, end: 0u64 }
+    } else {
+        match find_single_section_range(image, raw_ranges.view_of(), sig_rva, sig_len) {
+            .Ok(r) => r
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if range_overlaps(md, cor) || range_overlaps(signature, cor) || range_overlaps(signature, md) {
+        return .Err(CORSEC_E_INVALID_IMAGE_FORMAT)
+    }
+    .Ok(SnManifest {
+        image: move image
+        checksum: opt + 64u64
+        security: dd + 4u64 * 8u64
+        flags: cor.start + 16u64
+        header_end
+        signature
+    })
+}
+
+/// Collect the canonical strong-name byte stream (zeroing checksum and security
+/// directory; omitting the signature slot iff `signing == true`).
+pub fn SnManifest.collect_bytes(m: SnManifest, signing: bool) -> Vec<u8> {
+    let raw = m.image.raw.view_of()
+    let out: Vec<u8> = Vec.with_capacity(m.image.raw.len())
+    out.push_bytes(raw[0u64..m.checksum])
+    out.push_u32_le(0u32)
+    out.push_bytes(raw[(m.checksum + 4u64)..m.security])
+    out.push_u64_le(0u64)
+    out.push_bytes(raw[(m.security + 8u64)..m.header_end])
+    for i in 0u64..m.image.sections.len() {
+        let s = m.image.sections[i]
+        if s.raw_size == 0u32 { continue }
+        let start = s.raw_offset.to_u64()
+        let end = start + s.raw_size.to_u64()
+        if signing && m.signature.start < m.signature.end && m.signature.start >= start && m.signature.start < end {
+            out.push_bytes(raw[start..m.signature.start])
+            out.push_bytes(raw[m.signature.end..end])
+        } else {
+            out.push_bytes(raw[start..end])
+        }
+    }
+    out
+}
+
+/// Compute the strong-name digest over the signed PE regions via `MscoreeClrHost`.
+pub fn SnManifest.digest(m: SnManifest, alg: DigestAlg) -> Result<Vec<u8>, i32> needs { MscoreeClrHost } {
+    let payload = m.collect_bytes(true)
+    match MscoreeClrHost.hash_bytes(alg, payload.view_of()) {
+        .Ok(d) => .Ok(move d)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn manifest_verify(m: SnManifest) -> i32 needs { MscoreeClrHost } {
+    let row = m.image.assemblies[0u64]
+    if row.public_key == 0u32 || m.signature.start == m.signature.end {
+        return CORSEC_E_MISSING_STRONGNAME
+    }
+    let key = m.image.get_blob_vec(row.public_key)
+    let khr = validate_public_key_blob(key.view_of())
+    if khr != HR_OK { return khr }
+    if is_ecma_key(key.view_of()) {
+        return CORSEC_E_INVALID_PUBLICKEY
+    }
+    let .Some(halg_id) = slice_u32(key.view_of(), 4u64) else {
+        return CORSEC_E_INVALID_PUBLICKEY
+    }
+    let hash_alg = match digest_from_alg_id(halg_id) {
+        .Ok(a) => a
+        .Err(hr) => return hr
+    }
+    let .Some(rsa) = parse_capi_rsa_blob(key.view_of()[12u64..key.len()]) else {
+        return CORSEC_E_INVALID_PUBLICKEY
+    }
+    let k = rsa.n_be.len()
+    if !valid_rsa_modulus(rsa) || k != key.len() - 32u64 {
+        return CORSEC_E_INVALID_PUBLICKEY
+    }
+    let sig_len = m.signature.end - m.signature.start
+    if sig_len != k {
+        return CORSEC_E_INVALID_NAME
+    }
+    let sig_be = reverse_vec_u8(m.image.raw.view_of()[m.signature.start..m.signature.end])
+    let digest = match m.digest(hash_alg) {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let der = encode_rsa_public_der(rsa)
+    match MscoreeClrHost.rsa_verify_pkcs1(der.view_of(), rsa.bitlen, hash_alg, digest.view_of(), sig_be.view_of()) {
+        .Valid => HR_OK
+        .Invalid => CORSEC_E_INVALID_NAME
+        .Err(hr) => hr
+    }
+}
+
+priv fn manifest_compare(a: SnManifest, b: SnManifest) -> u32 {
+    let ba = a.image.raw.view_of()
+    let bb = b.image.raw.view_of()
+    if slice_eq(ba, bb) { return SN_CMP_IDENTICAL }
+    if ba.len() != bb.len()
+        || a.signature != b.signature
+        || a.flags != b.flags
+        || a.checksum != b.checksum
+    {
+        return SN_CMP_DIFFERENT
+    }
+    let r_cs = ByteRange { start: a.checksum, end: a.checksum + 4u64 }
+    let r_fl = ByteRange { start: a.flags, end: a.flags + 4u64 }
+    for i in 0u64..ba.len() {
+        if ba[i] != bb[i] {
+            if !range_contains(r_cs, i) && !range_contains(r_fl, i) && !range_contains(a.signature, i) {
+                return SN_CMP_DIFFERENT
+            }
+        }
+    }
+    SN_CMP_SIGONLY
+}
+
+priv fn snapshot_manifest_from_image(
+    base_va: u64,
+    size: u32,
+) -> Result<SnManifest, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if base_va == 0u64 { return .Err(HR_POINTER) }
+    if size.to_u64() > MAX_SN_IMAGE { return .Err(HR_OUTOFMEMORY) }
+    let .Some(bytes) = guest_read_checked(base_va, size.to_u64()) else {
+        return .Err(HR_POINTER)
+    }
+    SnManifest.parse(bytes.view_of())
+}
+
+priv fn load_manifest_from_file(
+    name_va: u64,
+) -> Result<SnManifest, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let bytes = match read_local_image(name_va) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    SnManifest.parse(bytes.view_of())
+}
+
+priv fn verify_manifest_common(
+    flags: u32,
+    out_flags_va: u64,
+    manifest_res: Result<SnManifest, i32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let _ = flags
+    match manifest_res {
+        .Ok(m) => {
+            if out_flags_va != 0u64 {
+                guest_wr_u32(out_flags_va, 0u32)
+            }
+            let hr = manifest_verify(m)
+            if hr != HR_OK { return hr }
+            if out_flags_va != 0u64 {
+                guest_wr_u32(out_flags_va, SN_OUTFLAG_WAS_VERIFIED)
+            }
+            HR_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn verify_preflight(flags: u32, out_flags_va: u64) -> i32 needs { MscoreeClrHost } {
+    if (flags & (std.u32.MAX ^ SN_INFLAGS_MASK)) != 0u32 { return HR_INVALIDARG }
+    if out_flags_va != 0u64 && !writable_u32(out_flags_va) { return HR_POINTER }
+    HR_OK
+}
+
+/// `BOOLEAN StrongNameSignatureVerification(LPCWSTR wszFilePath, DWORD dwInFlags, DWORD *pdwOutFlags)`.
+pub fn strong_name_signature_verification(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    flags: u32,
+    out_flags_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let pre = verify_preflight(flags, out_flags_va)
+    if pre != HR_OK { return sn_bool_result(mut st, pre) }
+    let m = load_manifest_from_file(name_va)
+    sn_bool_result(mut st, verify_manifest_common(flags, out_flags_va, m))
+}
+
+/// `BOOLEAN StrongNameSignatureVerificationFromImage(BYTE *pbBase, DWORD dwLength, DWORD dwInFlags, DWORD *pdwOutFlags)`.
+pub fn strong_name_signature_verification_from_image(
+    mut st: MscoreeClrState,
+    base_va: u64,
+    size: u32,
+    flags: u32,
+    out_flags_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let pre = verify_preflight(flags, out_flags_va)
+    if pre != HR_OK { return sn_bool_result(mut st, pre) }
+    let m = snapshot_manifest_from_image(base_va, size)
+    sn_bool_result(mut st, verify_manifest_common(flags, out_flags_va, m))
+}
+
+/// `BOOLEAN StrongNameCompareAssemblies(LPCWSTR wszAssembly1, LPCWSTR wszAssembly2, DWORD *pdwResult)`.
+pub fn strong_name_compare_assemblies(
+    mut st: MscoreeClrState,
+    first_va: u64,
+    second_va: u64,
+    result_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u32(result_va) { return sn_bool_result(mut st, HR_POINTER) }
+    let a = match load_manifest_from_file(first_va) {
+        .Ok(m) => move m
+        .Err(hr) => return sn_bool_result(mut st, hr)
+    }
+    let b = match load_manifest_from_file(second_va) {
+        .Ok(m) => move m
+        .Err(hr) => return sn_bool_result(mut st, hr)
+    }
+    guest_wr_u32(result_va, manifest_compare(a, b))
+    1u8
+}
+
+priv fn collect_blob_preflight(
+    out_va: u64,
+    size_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u32(size_va) { return .Err(HR_POINTER) }
+    if out_va == 0u64 || !is_accessible(size_va, 4u64, false) { return .Err(HR_POINTER) }
+    .Ok(guest_rd_u32(size_va).to_u64())
+}
+
+priv fn collect_blob_write(
+    out_va: u64,
+    size_va: u64,
+    capacity: u64,
+    m: SnManifest,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let payload = m.collect_bytes(false)
+    let needed = payload.len()
+    if capacity < needed {
+        guest_wr_u32(size_va, needed.to_u32())
+        return HR_INVALIDARG
+    }
+    if !is_accessible(out_va, needed, true) { return HR_POINTER }
+    guest_write_bytes(out_va, payload.view_of())
+    guest_wr_u32(size_va, needed.to_u32())
+    HR_OK
+}
+
+/// `BOOLEAN StrongNameGetBlob(LPCWSTR wszFilePath, BYTE *pbBlob, DWORD *pcbBlob)`.
+pub fn strong_name_get_blob(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    out_va: u64,
+    size_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let cap = match collect_blob_preflight(out_va, size_va) {
+        .Ok(c) => c
+        .Err(hr) => return sn_bool_result(mut st, hr)
+    }
+    let m = match load_manifest_from_file(name_va) {
+        .Ok(v) => move v
+        .Err(hr) => return sn_bool_result(mut st, hr)
+    }
+    sn_bool_result(mut st, collect_blob_write(out_va, size_va, cap, m))
+}
+
+/// `BOOLEAN StrongNameGetBlobFromImage(BYTE *pbBase, DWORD dwLength, BYTE *pbBlob, DWORD *pcbBlob)`.
+pub fn strong_name_get_blob_from_image(
+    mut st: MscoreeClrState,
+    base_va: u64,
+    len: u32,
+    out_va: u64,
+    size_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let cap = match collect_blob_preflight(out_va, size_va) {
+        .Ok(c) => c
+        .Err(hr) => return sn_bool_result(mut st, hr)
+    }
+    let m = match snapshot_manifest_from_image(base_va, len) {
+        .Ok(v) => move v
+        .Err(hr) => return sn_bool_result(mut st, hr)
+    }
+    sn_bool_result(mut st, collect_blob_write(out_va, size_va, cap, m))
+}
+
+/// `BOOLEAN StrongNameSignatureSize(BYTE *pbPublicKeyBlob, ULONG cbPublicKeyBlob, DWORD *pcbSize)`.
+pub fn strong_name_signature_size(
+    mut st: MscoreeClrState,
+    key_va: u64,
+    len: u32,
+    out_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u32(out_va) { return sn_bool_result(mut st, HR_POINTER) }
+    if key_va == 0u64 { return sn_bool_result(mut st, HR_POINTER) }
+    if len.to_u64() > MAX_SN_KEY { return sn_bool_result(mut st, CORSEC_E_INVALID_PUBLICKEY) }
+    let .Some(bytes) = guest_read_checked(key_va, len.to_u64()) else {
+        return sn_bool_result(mut st, HR_POINTER)
+    }
+    let khr = validate_public_key_blob(bytes.view_of())
+    if khr != HR_OK { return sn_bool_result(mut st, khr) }
+    let size = if is_ecma_key(bytes.view_of()) { 128u32 } else { len - 32u32 }
+    guest_wr_u32(out_va, size)
+    1u8
+}

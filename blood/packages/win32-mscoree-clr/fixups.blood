@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/fixups.rs, following
+// GetTokenForVTableEntry in Wine 12.0-rc2 dlls/mscoree/corruntimehost.c.
+// Copyright 2008 Alistair Leslie-Hughes, and the Wine project authors.
+
+/// `GetTokenForVTableEntry` (`1` export) and module lifecycle snapshot hooks
+/// (`attach_vtable_fixups`, `detach_vtable_fixups`). Keeps original ECMA-335
+/// `MethodDef` tokens from `IMAGE_COR_VTABLEFIXUP` records separately from
+/// live IJW entries; never patches or executes their slots.
+namespace win32_mscoree_clr
+
+priv const COM_DESC_DIR_IDX: u64 = 14u64
+priv const VTABLE_TYPE_64BIT: u16 = 2u16
+priv const VTABLE_TYPE_MASK: u16 = 3u16
+priv const MAX_FIXUP_DIR_BYTES: u32 = 8u32 * 65536u32
+priv const MAX_FIXUP_TOTAL_SLOTS: u64 = 1_048_576u64
+
+/// Immutable snapshot of one 64-bit `IMAGE_COR_VTABLEFIXUP` contiguous run.
+@derive(Eq, Show)
+pub struct FixupSlots {
+    pub rva: u64
+    pub tokens: Vec<u32>
+}
+
+priv fn read_mapped_span(
+    base: u64,
+    size: u64,
+    offset: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let end = checked_add64(offset, len)?
+    if end > size { return .None }
+    let addr = checked_add64(base, offset)?
+    guest_read_checked(addr, len)
+}
+
+priv fn read_mapped_u32(
+    base: u64,
+    size: u64,
+    offset: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let b = read_mapped_span(base, size, offset, 4u64)?
+    slice_u32(b.view_of(), 0u64)
+}
+
+priv fn read_section_span(
+    pe: pe_image.Pe,
+    base: u64,
+    size: u64,
+    rva: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let end = checked_add64(rva, len)?
+    if end > pe.headers.size_of_image.to_u64() { return .None }
+    if rva > std.u32.MAX_U64 { return .None }
+    let owner = pe.section_for_rva(rva.to_u32())?
+    let span = std.num.max(owner.raw_size, owner.virtual_size).to_u64()
+    if end > owner.rva.to_u64() + span { return .None }
+    read_mapped_span(base, size, rva, len)
+}
+
+/// Snapshot all 64-bit `IMAGE_COR_VTABLEFIXUP` `MethodDef` tokens from a
+/// mapped PE32+ image at `[base, base + size)`.
+pub fn snapshot_vtable_fixups(
+    base: u64,
+    size: u64,
+) -> Option<Vec<FixupSlots>> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let nt = read_mapped_u32(base, size, 0x3Cu64)?.to_u64()
+    let hdr_sz_off = checked_add64(nt, 84u64)?
+    let header_size = read_mapped_u32(base, size, hdr_sz_off)?.to_u64()
+    if header_size < 64u64 || header_size > 1024u64 * 1024u64 { return .None }
+    let headers = read_mapped_span(base, size, 0u64, header_size)?
+    let .Ok(pe) = try pe_image.Pe.parse_mapped(headers.view_of()) else { return .None }
+    if pe.headers.size_of_image.to_u64() > size { return .None }
+    let cli = pe.headers.data_dirs[COM_DESC_DIR_IDX]
+    if cli.size < 72u32 || cli.rva == 0u32 { return .None }
+    let clr_bytes = read_section_span(pe, base, size, cli.rva.to_u64(), 72u64)?
+    let .Ok(clr) = try pe_image.ClrHeader.from_bytes(clr_bytes.view_of()) else { return .None }
+    if clr.cb < 72u32 || clr.cb > cli.size { return .None }
+    let dir = clr.vtable_fixups
+    if dir.rva == 0u32 || dir.size == 0u32 || (dir.size % 8u32) != 0u32 || dir.size > MAX_FIXUP_DIR_BYTES {
+        return .None
+    }
+    let records = read_section_span(pe, base, size, dir.rva.to_u64(), dir.size.to_u64())?
+    let n_records = records.len() / 8u64
+    let result: Vec<FixupSlots> = []
+    let total: u64 = 0u64
+    for i in 0u64..n_records {
+        let ro = i * 8u64
+        let rva = slice_u32(records.view_of(), ro)?.to_u64()
+        let count = slice_u16(records.view_of(), ro + 4u64)?.to_u64()
+        let flags = slice_u16(records.view_of(), ro + 6u64)?
+        if (flags & VTABLE_TYPE_MASK) != VTABLE_TYPE_64BIT || count == 0u64 {
+            continue
+        }
+        total += count
+        if total > MAX_FIXUP_TOTAL_SLOTS { return .None }
+        let slot_bytes = read_section_span(pe, base, size, rva, 8u64 * count)?
+        let tokens: Vec<u32> = Vec.with_capacity(count)
+        for j in 0u64..count {
+            let token = slice_u64(slot_bytes.view_of(), j * 8u64)?
+            // An already-patched slot is an address, not a MethodDef token.
+            if (token >> 24u64) != 6u64 || (token & 0x00FF_FFFFu64) == 0u64 {
+                return .None
+            }
+            tokens.push(low_u32(token))
+        }
+        // Insert sorted by `rva`.
+        let entry = FixupSlots { rva, tokens: move tokens }
+        let pos: u64 = result.len()
+        while pos > 0u64 && result[pos - 1u64].rva > rva {
+            pos -= 1u64
+        }
+        if (try result.insert(pos, move entry)).is_err() { return .None }
+    }
+    if result.len() >= 2u64 {
+        for i in 0u64..(result.len() - 1u64) {
+            let end_i = checked_add64(result[i].rva, result[i].tokens.len() * 8u64)?
+            if end_i > result[i + 1u64].rva { return .None }
+        }
+    }
+    .Some(move result)
+}
+
+/// Snapshot and store `IMAGE_COR_VTABLEFIXUP` tokens for a newly mapped module
+/// (called from `0x82!_CorValidateImage` or `port-runner` loader hook).
+pub fn attach_vtable_fixups(
+    mut st: MscoreeClrState,
+    base: u64,
+) needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if st.destroyed || base == 0u64 || MscoreeClrHost.is_builtin_module(base) { return }
+    let .Some(size) = MscoreeClrHost.module_image_size(base) else { return }
+    attach_vtable_fixups_with_size(mut st, base, size)
+}
+
+/// Snapshot and store `IMAGE_COR_VTABLEFIXUP` tokens given an explicit image size.
+pub fn attach_vtable_fixups_with_size(
+    mut st: MscoreeClrState,
+    base: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if st.destroyed || base == 0u64 || st.fixup_tables.contains(base) { return }
+    let .Some(slots) = snapshot_vtable_fixups(base, size) else { return }
+    if !slots.is_empty() {
+        st.fixup_tables.insert(base, move slots)
+    }
+}
+
+/// Discard stored `IMAGE_COR_VTABLEFIXUP` tokens when a module unloads.
+pub fn detach_vtable_fixups(mut st: MscoreeClrState, base: u64) {
+    let _ = st.fixup_tables.remove(base)
+}
+
+/// `mdToken GetTokenForVTableEntry(HINSTANCE hInst, LPVOID *pEntry)`.
+pub fn get_token_for_vtable_entry(st: MscoreeClrState, base: u64, entry_va: u64) -> u32 {
+    let .Some(rva) = checked_sub64(entry_va, base) else { return 0u32 }
+    let .Some(slots) = st.fixup_tables.get_view(base) else { return 0u32 }
+    // Partition point: first index where `slots[i].rva > rva`.
+    let lo: u64 = 0u64
+    let hi: u64 = slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if slots[mid].rva <= rva {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { return 0u32 }
+    let table = slots[lo - 1u64]
+    let slot_idx = (rva - table.rva) / 8u64
+    if slot_idx >= table.tokens.len() { return 0u32 }
+    table.tokens[slot_idx]
+}

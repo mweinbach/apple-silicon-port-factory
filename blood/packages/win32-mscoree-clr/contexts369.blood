@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/mscoree/contexts369.rs.
+
+/// CLR private contexts performance counters (`GetPrivateContextsPerfCounters`,
+/// `1` export on `mscoree.dll`) and `workstation_get_private_contexts_perf_counters`
+/// helper for `mscorwks.dll` / `clr.dll`.
+///
+/// Allocates a single dedicated `PROT_RW` page (never inside the guest process
+/// heap, so `HeapFree` cannot release it) holding the 6-DWORD (`24`-byte)
+/// `Perf_Contexts` block (`+0x14` = `cContexts`, atomically updated via
+/// `port_guest_mem.GuestMemSys.atomic_rmw_u32`).
+namespace win32_mscoree_clr
+
+/// Byte size of the retail `Perf_Contexts` slice (`6` `DWORD`s).
+pub const PERF_CONTEXTS_SIZE: u64 = 24u64
+/// Byte offset of `cContexts` within `Perf_Contexts` (`Perf_Contexts + 0x14`).
+pub const PERF_CONTEXTS_CCONTEXTS_OFFSET: u64 = 20u64
+
+priv fn perf_ensure_block(mut st: MscoreeClrState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.perf_page_va != 0u64 { return st.perf_page_va }
+    let ps = port_guest_mem.GuestMemSys.page_size()
+    let alloc_len = if ps >= 4096u64 { ps } else { 4096u64 }
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, 0i32)
+    if va == 0u64 || (va % 4u64) != 0u64 {
+        if va != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(va, alloc_len)
+        }
+        return 0u64
+    }
+    let pending = st.perf_pending_contexts
+    st.perf_pending_contexts = 0i32
+    if pending != 0i32 {
+        port_guest_mem.GuestMemSys.atomic_store_u32(
+            va + PERF_CONTEXTS_CCONTEXTS_OFFSET,
+            pending.cast_unsigned(),
+            port_guest_mem.Ordering.Release.to_u32(),
+        )
+    }
+    st.perf_page_va = va
+    st.perf_page_len = alloc_len
+    va
+}
+
+priv fn perf_adjust_live_contexts_raw(
+    mut st: MscoreeClrState,
+    delta: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if delta == 0i32 { return }
+    if st.perf_page_va != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.atomic_rmw_u32(
+            st.perf_page_va + PERF_CONTEXTS_CCONTEXTS_OFFSET,
+            port_guest_mem.RmwOp.Add.to_u32(),
+            delta.cast_unsigned(),
+            port_guest_mem.Ordering.AcqRel.to_u32(),
+        )
+    } else {
+        st.perf_pending_contexts = wrap_addi32(st.perf_pending_contexts, delta)
+    }
+}
+
+/// Atomically adjust `Perf_Contexts.cContexts` by `delta` (wrapping, matching
+/// Rust `contexts369::adjust_live_contexts`).
+pub fn adjust_live_contexts(
+    mut st: MscoreeClrState,
+    delta: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    perf_adjust_live_contexts_raw(mut st, delta)
+}
+
+/// Increment `Perf_Contexts.cContexts` on AppDomain default-context creation.
+pub fn on_context_created(mut st: MscoreeClrState) needs { port_guest_mem.GuestMemSys } {
+    adjust_live_contexts(mut st, 1i32)
+}
+
+/// Decrement `Perf_Contexts.cContexts` on AppDomain default-context teardown.
+pub fn on_context_destroyed(mut st: MscoreeClrState) needs { port_guest_mem.GuestMemSys } {
+    adjust_live_contexts(mut st, -1i32)
+}
+
+/// `Perf_Contexts *GetPrivateContextsPerfCounters(void)` (`mscoree.dll`).
+/// Binds the process CLR shim via `MscoreeClrHost.mscoree_bind()` first,
+/// returning `0` (`NULL`) if binding fails.
+pub fn get_private_contexts_perf_counters(
+    mut st: MscoreeClrState,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if st.destroyed { return 0u64 }
+    if MscoreeClrHost.mscoree_bind() != HR_OK {
+        return 0u64
+    }
+    perf_ensure_block(mut st)
+}
+
+/// `Perf_Contexts *GetPrivateContextsPerfCounters(void)` (`mscorwks.dll` / `clr.dll`
+/// helper — returns the shared writable `Perf_Contexts` block without shim binding).
+pub fn workstation_get_private_contexts_perf_counters(
+    mut st: MscoreeClrState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    perf_ensure_block(mut st)
+}

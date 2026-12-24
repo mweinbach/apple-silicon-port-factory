@@ -1,0 +1,1336 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_mscoree_clr (slot 0x83, 38 mscoree.dll exports +
+// embedded ECMA-335 CLR metadata parser and interpreter).
+// Copyright 2006 Paul Chitescu, 2008 James Hawkins,
+// 2008 Alistair Leslie-Hughes, 2010 Vincent Povirk for CodeWeavers,
+// 2010 Louis Lenders, 2011 André Hentschel, and the Wine project authors.
+
+namespace win32_mscoree_clr
+
+// ---------------------------------------------------------------------------
+// Test-only scratch allocator & deterministic mock MscoreeClrHost
+// ---------------------------------------------------------------------------
+
+priv struct MockHandle {
+    pub file_type: u32
+    pub data: Vec<u8>
+}
+
+priv struct MockState {
+    pub rw_start: u64
+    pub rw_end: u64
+    pub ro_start: u64
+    pub ro_end: u64
+    pub files: Map<str, Vec<u8>>
+    pub handles: Map<u64, MockHandle>
+    pub module_sizes: Map<u64, u64>
+    pub win_dir: Option<str>
+    pub runtime_ver: str
+    pub runtime_dir: str
+    pub bind_hr: i32
+    pub runtime_started: bool
+    pub startup_flags: Option<u32>
+    pub host_cfg: Option<str>
+    pub cor_dll_calls: u32
+    pub cor_host_va: u64
+    pub clr_host_va: u64
+    pub metahost_va: u64
+    pub config_stream: Option<Vec<u8>>
+    pub loaded_paths: Vec<str>
+    pub sn_errors: Vec<i32>
+    pub hash_algs: Map<u64, DigestAlg>
+    pub hash_bufs: Map<u64, Vec<u8>>
+    pub next_hash_id: u64
+    pub env_map: Map<str, str>
+    pub exit_seen: Option<i32>
+    pub console_lines: Vec<str>
+    pub bstr_cur: u64
+    pub bstr_end: u64
+    pub exports: Map<str, u64>
+    pub guest8_ret: u64
+    pub guest8_calls: u32
+}
+
+priv fn mock_new(rw_start: u64, rw_end: u64, ro_start: u64, ro_end: u64) -> MockState {
+    MockState {
+        rw_start
+        rw_end
+        ro_start
+        ro_end
+        files: Map.new()
+        handles: Map.new()
+        module_sizes: Map.new()
+        win_dir: .Some(r"C:\Windows")
+        runtime_ver: "v4.0.30319"
+        runtime_dir: r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+        bind_hr: HR_OK
+        runtime_started: false
+        startup_flags: .None
+        host_cfg: .None
+        cor_dll_calls: 0u32
+        cor_host_va: 0x0000_0000_2000_1000u64
+        clr_host_va: 0x0000_0000_2000_2000u64
+        metahost_va: 0x0000_0000_2000_3000u64
+        config_stream: .None
+        loaded_paths: []
+        sn_errors: []
+        hash_algs: Map.new()
+        hash_bufs: Map.new()
+        next_hash_id: 1u64
+        env_map: Map.new()
+        exit_seen: .None
+        console_lines: []
+        bstr_cur: 0u64
+        bstr_end: 0u64
+        exports: Map.new()
+        guest8_ret: 0u64
+        guest8_calls: 0u32
+    }
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv fn span_inside(addr: u64, len: u64, lo: u64, hi: u64) -> bool {
+    if len == 0u64 { return true }
+    if lo == 0u64 || addr < lo { return false }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    end <= hi
+}
+
+@overflow(wrap)
+priv fn mock_digest(alg: DigestAlg, data: [u8]) -> Vec<u8> {
+    let out_len = alg.byte_len().to_u64()
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64 ^ (out_len * 0x101u64)
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    for i in 0u64..out_len {
+        let shift = ((i % 8u64) * 8u64)
+        out.push(((h >> shift) & 0xFFu64).to_u8() ^ (i.to_u8()))
+        if (i % 8u64) == 7u64 {
+            h = (h ^ (i + 1u64)) * 0x0000_0100_0000_01B3u64
+        }
+    }
+    out
+}
+
+priv fn make_synthetic_capi_rsa_priv(bits: u32, seed: u8) -> Vec<u8> {
+    let mod_len = (bits / 8u32).to_u64()
+    let half = mod_len / 2u64
+    let out: Vec<u8> = []
+    out.push(0x07u8) // PRIVATEKEYBLOB
+    out.push(0x02u8) // CUR_BLOB_VERSION
+    out.push_u16_le(0u16)
+    out.push_u32_le(CALG_RSA_SIGN)
+    out.push_u32_le(0x3241_5352u32) // "RSA2"
+    out.push_u32_le(bits)
+    out.push_u32_le(65537u32)
+    // Little-endian modulus: byte 0 odd, byte mod_len-1 has MSB set.
+    for i in 0u64..mod_len {
+        let b = wrap_add32(seed.to_u32(), i.to_u32()).to_u8()
+        if i == 0u64 { b = b | 1u8 }
+        if i + 1u64 == mod_len { b = b | 0x80u8 }
+        out.push(b)
+    }
+    // prime1, prime2, exponent1, exponent2, coefficient (5 * half) + privateExponent (mod_len)
+    let tail = half * 5u64 + mod_len
+    for i in 0u64..tail {
+        out.push((wrap_add32(seed.to_u32() + 17u32, i.to_u32()) | 1u32).to_u8())
+    }
+    out
+}
+
+priv fn mock_sign_from_der(pub_der: [u8], key_bits: u32, alg: DigestAlg, digest: [u8]) -> Vec<u8> {
+    let combined: Vec<u8> = []
+    combined.push_bytes(pub_der)
+    combined.push(alg.byte_len().to_u8())
+    combined.push_bytes(digest)
+    let tag = mock_digest(.Sha256, combined.view_of())
+    let sig_len = (key_bits / 8u32).to_u64()
+    let sig: Vec<u8> = Vec.with_capacity(sig_len)
+    for i in 0u64..sig_len {
+        sig.push(tag[i % tag.len()] ^ 0xA5u8)
+    }
+    sig
+}
+
+priv layer MockHost(move shared: std.sync.Shared<std.sync.Mutex<MockState>>): MscoreeClrHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move shared)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return true }
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if span_inside(addr, len, s.rw_start, s.rw_end) { return true }
+            if !write && span_inside(addr, len, s.ro_start, s.ro_end) { return true }
+            false
+        }
+    }
+    fn is_private_rw_writable(addr: u64, len: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            span_inside(addr, len, s.rw_start, s.rw_end)
+        }
+    }
+    fn valid_callback(_fn_va: u64) -> bool { false }
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.guest8_calls += 1u32
+            .Some(s.guest8_ret)
+        }
+    }
+    fn module_image_size(base: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.module_sizes.get_cloned(base) }
+    }
+    fn is_builtin_module(_base: u64) -> bool { false }
+    fn load_library_exact(win_path: str) -> HostU64 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.loaded_paths.push(win_path.clone())
+            let idx = s.loaded_paths.len()
+            .Ok(0x0000_0001_0000_0000u64 + idx * 0x1000u64)
+        }
+    }
+    fn lookup_export(dll: str, name: str) -> Option<u64> {
+        let key = "${ascii_lower_str(dll)}!$name"
+        std.sync.Shared.with_mutex(shared) { mut s => s.exports.get_cloned(key) }
+    }
+    fn load_and_get_proc(dll: str, name: str) -> Option<u64> {
+        let key = "${ascii_lower_str(dll)}!$name"
+        std.sync.Shared.with_mutex(shared) { mut s => s.exports.get_cloned(key) }
+    }
+    fn windows_directory() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.win_dir.clone() }
+    }
+    fn embedded_runtime_version() -> str {
+        std.sync.Shared.with_mutex(shared) { mut s => s.runtime_ver.clone() }
+    }
+    fn embedded_runtime_dir() -> str {
+        std.sync.Shared.with_mutex(shared) { mut s => s.runtime_dir.clone() }
+    }
+    fn win_path_is_file(win_path: str) -> bool {
+        let key = ascii_lower_str(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s => s.files.contains(key) }
+    }
+    fn read_win_file(win_path: str, max_bytes: u64) -> HostBytes {
+        let key = ascii_lower_str(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.files.get_cloned(key) {
+                .Some(b) => if b.len() > max_bytes { .Err(HR_OUTOFMEMORY) } else { .Ok(move b) }
+                .None => .Err(file_error(ERROR_FILE_NOT_FOUND))
+            }
+        }
+    }
+    fn write_win_file_existing(win_path: str, data: [u8]) -> HostUnit {
+        let key = ascii_lower_str(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !s.files.contains(key) { return .Err(file_error(ERROR_FILE_NOT_FOUND)) }
+            let copy: Vec<u8> = []
+            copy.push_bytes(data)
+            s.files.insert(move key, move copy)
+            .Ok
+        }
+    }
+    fn file_handle_type(handle: u64) -> HostU32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.handles.get_view(handle) {
+                .Some(h) => .Ok(h.file_type)
+                .None => .Err(ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn file_handle_size(handle: u64) -> HostU64 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.handles.get_view(handle) {
+                .Some(h) => .Ok(h.data.len())
+                .None => .Err(ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn file_handle_read_at(handle: u64, offset: u64, len: u64) -> HostWinBytes {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.handles.get_view(handle) {
+                .Some(h) => {
+                    if offset >= h.data.len() { return .Ok([]) }
+                    let end = std.num.min(sat_add64(offset, len), h.data.len())
+                    .Ok(slice_copy_vec(h.data.view_of(), offset, end - offset))
+                }
+                .None => .Err(ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn decode_acp(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn clr_create_instance(class_guid: [u8], iid_guid: [u8], out_va: u64) -> i32 {
+        if out_va == 0u64 { return HR_POINTER }
+        if guid_eq_bytes(class_guid, CLSID_CLR_METAHOST) && guid_eq_bytes(iid_guid, IID_ICLR_METAHOST) {
+            let va = std.sync.Shared.with_mutex(shared) { mut s => s.metahost_va }
+            port_guest_mem.GuestMemSys.wr_u64(out_va, va)
+            return HR_OK
+        }
+        HR_CLASSNOTAVAILABLE
+    }
+    fn get_cor_runtime_host() -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s => .Some(s.cor_host_va) }
+    }
+    fn get_clr_runtime_host() -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s => .Some(s.clr_host_va) }
+    }
+    fn mscoree_bind() -> i32 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.bind_hr }
+    }
+    fn is_runtime_started() -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.runtime_started }
+    }
+    fn get_startup_flags() -> Option<u32> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.startup_flags }
+    }
+    fn set_startup_flags(flags: u32) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.startup_flags = .Some(flags) }
+    }
+    fn get_host_config_file() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.host_cfg.clone() }
+    }
+    fn cor_dll_main(_hinst: u64, _reason: u32, _reserved: u64) -> i32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.cor_dll_calls += 1u32
+            WIN32_TRUE
+        }
+    }
+    fn record_strong_name_error(hr: i32) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.sn_errors.push(hr) }
+    }
+    fn alloc_strong_name_buffer(_data: [u8]) -> Option<u64> { .None }
+    fn read_config_stream_bytes(_stream_va: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.config_stream.clone() {
+                .Some(b) => .Ok(move b)
+                .None => .Err(HR_FAIL)
+            }
+        }
+    }
+    fn read_config_file_bytes(win_path: str) -> HostBytes {
+        let key = ascii_lower_str(win_path)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.files.get_cloned(key) {
+                .Some(b) => .Ok(move b)
+                .None => .Err(file_error(ERROR_FILE_NOT_FOUND))
+            }
+        }
+    }
+    fn hash_bytes(alg: DigestAlg, data: [u8]) -> HostBytes {
+        .Ok(mock_digest(alg, data))
+    }
+    fn hash_begin(alg: DigestAlg) -> HostHrU64 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let id = s.next_hash_id
+            s.next_hash_id += 1u64
+            s.hash_algs.insert(id, alg)
+            s.hash_bufs.insert(id, [])
+            .Ok(id)
+        }
+    }
+    fn hash_update(handle: u64, data: [u8]) -> HostUnit {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(buf) = s.hash_bufs.remove(handle) else { return .Err(HR_HANDLE) }
+            buf.push_bytes(data)
+            s.hash_bufs.insert(handle, move buf)
+            .Ok
+        }
+    }
+    fn hash_finish(handle: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(alg) = s.hash_algs.remove(handle) else { return .Err(HR_HANDLE) }
+            let .Some(buf) = s.hash_bufs.remove(handle) else { return .Err(HR_HANDLE) }
+            .Ok(mock_digest(alg, buf.view_of()))
+        }
+    }
+    fn hash_abort(handle: u64) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let _ = s.hash_algs.remove(handle)
+            let _ = s.hash_bufs.remove(handle)
+        }
+    }
+    fn rsa_verify_pkcs1(
+        pub_der: [u8], key_bits: u32, alg: DigestAlg, digest: [u8], sig_be: [u8],
+    ) -> HostVerify {
+        let expected = mock_sign_from_der(pub_der, key_bits, alg, digest)
+        if slice_eq(expected.view_of(), sig_be) { .Valid } else { .Invalid }
+    }
+    fn rsa_generate_capi_private(bits: u32) -> HostBytes {
+        if bits < 512u32 || bits > 8192u32 || (bits % 8u32) != 0u32 {
+            return .Err(CORSEC_E_CRYPTO)
+        }
+        .Ok(make_synthetic_capi_rsa_priv(bits, 0x33u8))
+    }
+    fn rsa_sign_pkcs1(priv_capi_blob: [u8], alg: DigestAlg, digest: [u8]) -> HostBytes {
+        let .Some(rsa) = parse_capi_rsa_blob(priv_capi_blob) else { return .Err(CORSEC_E_CRYPTO) }
+        let der = encode_rsa_public_der(rsa)
+        .Ok(mock_sign_from_der(der.view_of(), rsa.bitlen, alg, digest))
+    }
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64> {
+        let blen = units.len() * 2u64
+        let total = (4u64 + blen + 2u64 + 7u64) & (std.u64.MAX ^ 7u64)
+        let base = std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.bstr_cur == 0u64 || s.bstr_cur + total > s.bstr_end { return 0u64 }
+            let p = s.bstr_cur
+            s.bstr_cur += total
+            p
+        }
+        if base == 0u64 { return .None }
+        let data_va = base + 4u64
+        port_guest_mem.GuestMemSys.wr_u32(base, blen.to_u32())
+        for i in 0u64..units.len() {
+            port_guest_mem.GuestMemSys.wr_u16(data_va + i * 2u64, units[i])
+        }
+        port_guest_mem.GuestMemSys.wr_u16(data_va + blen, 0u16)
+        .Some(data_va)
+    }
+    fn tick_count64() -> u64 { 0x1_0000_002Au64 }
+    fn processor_count() -> u32 { 8u32 }
+    fn cwd() -> str { r"C:\Work" }
+    fn machine_name() -> str { "TEST-MACHINE" }
+    fn get_env(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.env_map.get_cloned(key) }
+    }
+    fn set_env(key: str, value: Option<str>) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match value {
+                .Some(v) => s.env_map.insert(key.clone(), v.clone())
+                .None => { let _ = s.env_map.remove(key) }
+            }
+        }
+    }
+    fn env_vars() -> Vec<EnvPair> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let out: Vec<EnvPair> = []
+            let ks = s.env_map.keys_view()
+            for i in 0u64..ks.len() {
+                let k = ks[i]
+                if s.env_map.get_cloned(k) is .Some(v) {
+                    out.push(EnvPair { key: k.clone(), value: move v })
+                }
+            }
+            out
+        }
+    }
+    fn expand_env(raw: str) -> str { raw.replace("%FOO%", "bar") }
+    fn on_env_exit(code: i32) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.exit_seen = .Some(code) }
+    }
+    fn console_write(msg: str) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.console_lines.push(msg.clone()) }
+    }
+    fn marshal_alloc(_size: u64) -> Option<u64> { .None }
+    fn marshal_realloc(_ptr: u64, _size: u64) -> Option<u64> { .None }
+    fn marshal_free(_ptr: u64) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch guest memory & string helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Scratch {
+    pub cur: u64
+    pub end: u64
+}
+
+priv fn Scratch.alloc(mut sc: Scratch, len: u64) -> u64 {
+    let aligned = (len + 15u64) & (std.u64.MAX ^ 15u64)
+    assert sc.cur + aligned <= sc.end
+    let p = sc.cur
+    sc.cur += aligned
+    p
+}
+
+priv fn Scratch.write_w(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = sc.alloc(raw.len())
+    guest_write_bytes(p, raw.view_of())
+    p
+}
+
+priv fn Scratch.write_a(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = std.bytes.of_str(s)
+    let p = sc.alloc(bytes.len() + 1u64)
+    if !bytes.is_empty() { guest_write_bytes(p, bytes.view_of()) }
+    guest_wr_u8(p + bytes.len(), 0u8)
+    p
+}
+
+priv fn Scratch.write_bytes(mut sc: Scratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = sc.alloc(if data.is_empty() { 16u64 } else { data.len() })
+    if !data.is_empty() { guest_write_bytes(p, data) }
+    p
+}
+
+priv fn Scratch.write_guid(mut sc: Scratch, g: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v: Vec<u8> = []
+    for i in 0u64..16u64 { v.push(g[i]) }
+    sc.write_bytes(v.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal synthetic PE32+ .NET assembly builder
+// ---------------------------------------------------------------------------
+
+priv fn push_str_entry(mut heap: Vec<u8>, s: str) -> u16 {
+    let off = heap.len().to_u16()
+    let b = std.bytes.of_str(s)
+    heap.push_bytes(b.view_of())
+    heap.push(0u8)
+    off
+}
+
+priv fn push_blob_entry(mut heap: Vec<u8>, data: [u8]) -> u16 {
+    let off = heap.len().to_u16()
+    let n = data.len()
+    if n < 128u64 {
+        heap.push(n.to_u8())
+    } else {
+        heap.push((0x80u64 | (n >> 8u64)).to_u8())
+        heap.push((n & 0xFFu64).to_u8())
+    }
+    heap.push_bytes(data)
+    off
+}
+
+priv fn pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 { v.push(0u8) }
+}
+
+priv fn set_u32_le(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off] = (val & 0xFFu32).to_u8()
+    v[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn set_u16_le(mut v: Vec<u8>, off: u64, val: u16) {
+    v[off] = (val & 0xFFu16).to_u8()
+    v[off + 1u64] = ((val >> 8u16) & 0xFFu16).to_u8()
+}
+
+/// Build a valid PE32+ .NET assembly with `Demo.Counter` (`.cctor`, `.ctor`,
+/// `Add(i32, i32) -> i32`, `get_Value() -> i32` + property `Value`, `TryTest() -> i32`),
+/// optional `public_key` blob, optional `sig_len` strong-name placeholder (all zeros),
+/// and an optional 2-slot 64-bit `VTableFixups` directory.
+priv fn build_test_pe(
+    asm_name: str,
+    version_str: str,
+    pub_key: [u8],
+    sig_len: u32,
+    signed_flag: bool,
+    with_fixups: bool,
+) -> Vec<u8> {
+    // 1. Metadata heaps
+    let strings: Vec<u8> = [0u8]
+    let s_mod = push_str_entry(mut strings, "Demo.dll")
+    let s_asm = push_str_entry(mut strings, asm_name)
+    let s_mmod = push_str_entry(mut strings, "<Module>")
+    let s_demo = push_str_entry(mut strings, "Demo")
+    let s_counter = push_str_entry(mut strings, "Counter")
+    let s_val = push_str_entry(mut strings, "_val")
+    let s_sval = push_str_entry(mut strings, "Seed")
+    let s_cctor = push_str_entry(mut strings, ".cctor")
+    let s_ctor = push_str_entry(mut strings, ".ctor")
+    let s_add = push_str_entry(mut strings, "Add")
+    let s_getv = push_str_entry(mut strings, "get_Value")
+    let s_try = push_str_entry(mut strings, "TryTest")
+    let s_prop = push_str_entry(mut strings, "Value")
+    let s_sys = push_str_entry(mut strings, "System")
+    let s_obj = push_str_entry(mut strings, "Object")
+    pad4(mut strings)
+
+    let blobs: Vec<u8> = [0u8]
+    let b_fld_i4 = push_blob_entry(mut blobs, [0x06u8, MD_ELEM_I4])
+    let b_sig_svoid = push_blob_entry(mut blobs, [0x00u8, 0x00u8, MD_ELEM_VOID])
+    let b_sig_ivoid = push_blob_entry(mut blobs, [0x20u8, 0x00u8, MD_ELEM_VOID])
+    let b_sig_add = push_blob_entry(mut blobs, [0x20u8, 0x02u8, MD_ELEM_I4, MD_ELEM_I4, MD_ELEM_I4])
+    let b_sig_gi4 = push_blob_entry(mut blobs, [0x20u8, 0x00u8, MD_ELEM_I4])
+    let b_prop_i4 = push_blob_entry(mut blobs, [0x28u8, 0x00u8, MD_ELEM_I4])
+    let b_pk: u16 = if pub_key.is_empty() { 0u16 } else { push_blob_entry(mut blobs, pub_key) }
+    pad4(mut blobs)
+
+    let guids: Vec<u8> = []
+    for _ in 0u64..16u64 { guids.push(0x11u8) }
+    let us: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+
+    // 2. Method IL bodies placed inside .text at fixed offsets relative to section RVA 0x2000.
+    // Section layout: [0x00..0x48] COR20 (72B), [0x50..] IL bodies, [0x100..] strong name sig,
+    // [0x200..] VTableFixups, [0x300..] metadata BSJB.
+    let sec_rva: u32 = 0x2000u32
+    let il_cctor_rva = sec_rva + 0x50u32
+    // .cctor: ldc.i4.s 10; stsfld 0x04000002; ret  (8 bytes)
+    let il_cctor: Vec<u8> = [0x1Fu8, 10u8, 0x80u8, 0x02u8, 0x00u8, 0x00u8, 0x04u8, 0x2Au8]
+    let il_ctor_rva = sec_rva + 0x60u32
+    // .ctor: ldarg.0; ldsfld 0x04000002; stfld 0x04000001; ret (12 bytes)
+    let il_ctor: Vec<u8> = [0x02u8, 0x7Eu8, 0x02u8, 0x00u8, 0x00u8, 0x04u8, 0x7Du8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 0x2Au8]
+    let il_add_rva = sec_rva + 0x78u32
+    // Add(a, b): ldarg.0; ldfld 0x04000001; ldarg.1; add; ldarg.2; add; ret (11 bytes)
+    let il_add: Vec<u8> = [0x02u8, 0x7Bu8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 0x03u8, 0x58u8, 0x04u8, 0x58u8, 0x2Au8]
+    let il_getv_rva = sec_rva + 0x90u32
+    // get_Value(): ldarg.0; ldfld 0x04000001; ret (7 bytes)
+    let il_getv: Vec<u8> = [0x02u8, 0x7Bu8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 0x2Au8]
+    let il_try_rva = sec_rva + 0xA0u32
+    // Fat method TryTest(): try { ldc.i4.1; ldc.i4.0; div; pop; leave.s +4 } catch { pop; leave.s +1 } ldc.i4.s 77; ret
+    // code (11B): 0:17 1:16 2:5B 3:26 4:DE 03 6:26 7:DE 00 9:1F 4D 11:2A -> len 12
+    let il_try: Vec<u8> = [0x17u8, 0x16u8, 0x5Bu8, 0x26u8, 0xDEu8, 0x03u8, 0x26u8, 0xDEu8, 0x00u8, 0x1Fu8, 77u8, 0x2Au8]
+
+    // 3. #~ tables stream: Module(0), TypeRef(1), TypeDef(2), Field(4), MethodDef(6),
+    //    PropertyMap(21), Property(23), MethodSemantics(24), Assembly(32)
+    let valid_mask: u64 = (1u64 << 0u64) | (1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 4u64)
+        | (1u64 << 6u64) | (1u64 << 21u64) | (1u64 << 23u64) | (1u64 << 24u64) | (1u64 << 32u64)
+    let tilde: Vec<u8> = []
+    tilde.push_u32_le(0u32) // Reserved
+    tilde.push(2u8); tilde.push(0u8) // Major, Minor
+    tilde.push(0u8) // HeapSizes (all 2-byte)
+    tilde.push(1u8) // Reserved
+    tilde.push_u64_le(valid_mask)
+    tilde.push_u64_le(0u64) // Sorted
+    // Row counts: 1, 1, 2, 2, 5, 1, 1, 1, 1
+    tilde.push_u32_le(1u32) // Module
+    tilde.push_u32_le(1u32) // TypeRef
+    tilde.push_u32_le(2u32) // TypeDef
+    tilde.push_u32_le(2u32) // Field
+    tilde.push_u32_le(5u32) // MethodDef
+    tilde.push_u32_le(1u32) // PropertyMap
+    tilde.push_u32_le(1u32) // Property
+    tilde.push_u32_le(1u32) // MethodSemantics
+    tilde.push_u32_le(1u32) // Assembly
+    // Module row (gen u16, name u16, mvid u16, encid u16, encbaseid u16)
+    tilde.push_u16_le(0u16); tilde.push_u16_le(s_mod); tilde.push_u16_le(1u16)
+    tilde.push_u16_le(0u16); tilde.push_u16_le(0u16)
+    // TypeRef row 1: System.Object (ResolutionScope=0)
+    tilde.push_u16_le(0u16); tilde.push_u16_le(s_obj); tilde.push_u16_le(s_sys)
+    // TypeDef row 1: <Module>
+    tilde.push_u32_le(0u32); tilde.push_u16_le(s_mmod); tilde.push_u16_le(0u16)
+    tilde.push_u16_le(0u16); tilde.push_u16_le(1u16); tilde.push_u16_le(1u16)
+    // TypeDef row 2: public class Demo.Counter : System.Object (coded TypeRef 1 = (1<<2)|1 = 5)
+    tilde.push_u32_le(0x0010_0001u32); tilde.push_u16_le(s_counter); tilde.push_u16_le(s_demo)
+    tilde.push_u16_le(5u16); tilde.push_u16_le(1u16); tilde.push_u16_le(1u16)
+    // Field 1: _val (i32 instance)
+    tilde.push_u16_le(0x0001u16); tilde.push_u16_le(s_val); tilde.push_u16_le(b_fld_i4)
+    // Field 2: Seed (i32 static)
+    tilde.push_u16_le(0x0011u16); tilde.push_u16_le(s_sval); tilde.push_u16_le(b_fld_i4)
+    // MethodDef 1: .cctor (private static rtspecialname specialname)
+    tilde.push_u32_le(il_cctor_rva); tilde.push_u16_le(0u16); tilde.push_u16_le(0x1811u16)
+    tilde.push_u16_le(s_cctor); tilde.push_u16_le(b_sig_svoid); tilde.push_u16_le(1u16)
+    // MethodDef 2: .ctor (public rtspecialname specialname)
+    tilde.push_u32_le(il_ctor_rva); tilde.push_u16_le(0u16); tilde.push_u16_le(0x1806u16)
+    tilde.push_u16_le(s_ctor); tilde.push_u16_le(b_sig_ivoid); tilde.push_u16_le(1u16)
+    // MethodDef 3: Add (public)
+    tilde.push_u32_le(il_add_rva); tilde.push_u16_le(0u16); tilde.push_u16_le(0x0006u16)
+    tilde.push_u16_le(s_add); tilde.push_u16_le(b_sig_add); tilde.push_u16_le(1u16)
+    // MethodDef 4: get_Value (public specialname)
+    tilde.push_u32_le(il_getv_rva); tilde.push_u16_le(0u16); tilde.push_u16_le(0x0806u16)
+    tilde.push_u16_le(s_getv); tilde.push_u16_le(b_sig_gi4); tilde.push_u16_le(1u16)
+    // MethodDef 5: TryTest (public)
+    tilde.push_u32_le(il_try_rva); tilde.push_u16_le(0u16); tilde.push_u16_le(0x0006u16)
+    tilde.push_u16_le(s_try); tilde.push_u16_le(b_sig_gi4); tilde.push_u16_le(1u16)
+    // PropertyMap 1: parent=TypeDef 2, prop_list=1
+    tilde.push_u16_le(2u16); tilde.push_u16_le(1u16)
+    // Property 1: Value
+    tilde.push_u16_le(0u16); tilde.push_u16_le(s_prop); tilde.push_u16_le(b_prop_i4)
+    // MethodSemantics 1: Getter(2), method=4, assoc=Property 1 coded ((1<<1)|1 = 3)
+    tilde.push_u16_le(MD_SEMANTICS_GETTER); tilde.push_u16_le(4u16); tilde.push_u16_le(3u16)
+    // Assembly 1: HashAlg=SHA1, ver=1.2.3.4, flags=PublicKey(1), pk, name, culture=0
+    tilde.push_u32_le(CALG_SHA1)
+    tilde.push_u16_le(1u16); tilde.push_u16_le(2u16); tilde.push_u16_le(3u16); tilde.push_u16_le(4u16)
+    tilde.push_u32_le(if b_pk != 0u16 { 1u32 } else { 0u32 })
+    tilde.push_u16_le(b_pk); tilde.push_u16_le(s_asm); tilde.push_u16_le(0u16)
+    pad4(mut tilde)
+
+    // 4. BSJB metadata root
+    let ver_bytes = std.bytes.of_str(version_str)
+    let ver_padded = (ver_bytes.len() + 1u64 + 3u64) & (std.u64.MAX ^ 3u64)
+    let md: Vec<u8> = []
+    md.push_u32_le(BSJB_SIGNATURE)
+    md.push_u16_le(1u16); md.push_u16_le(1u16)
+    md.push_u32_le(0u32)
+    md.push_u32_le(ver_padded.to_u32())
+    md.push_bytes(ver_bytes.view_of())
+    for _ in ver_bytes.len()..ver_padded { md.push(0u8) }
+    md.push_u16_le(0u16) // Flags
+    md.push_u16_le(5u16) // 5 streams
+    // Stream header placeholders
+    let hdr_pos = md.len()
+    let s0_off = hdr_pos
+    md.push_u32_le(0u32); md.push_u32_le(tilde.len().to_u32()); md.push_bytes(std.bytes.of_str("#~").view_of()); md.push(0u8); pad4(mut md)
+    let s1_off = md.len()
+    md.push_u32_le(0u32); md.push_u32_le(strings.len().to_u32()); md.push_bytes(std.bytes.of_str("#Strings").view_of()); md.push(0u8); pad4(mut md)
+    let s2_off = md.len()
+    md.push_u32_le(0u32); md.push_u32_le(us.len().to_u32()); md.push_bytes(std.bytes.of_str("#US").view_of()); md.push(0u8); pad4(mut md)
+    let s3_off = md.len()
+    md.push_u32_le(0u32); md.push_u32_le(guids.len().to_u32()); md.push_bytes(std.bytes.of_str("#GUID").view_of()); md.push(0u8); pad4(mut md)
+    let s4_off = md.len()
+    md.push_u32_le(0u32); md.push_u32_le(blobs.len().to_u32()); md.push_bytes(std.bytes.of_str("#Blob").view_of()); md.push(0u8); pad4(mut md)
+
+    set_u32_le(mut md, s0_off, md.len().to_u32()); md.push_bytes(tilde.view_of())
+    set_u32_le(mut md, s1_off, md.len().to_u32()); md.push_bytes(strings.view_of())
+    set_u32_le(mut md, s2_off, md.len().to_u32()); md.push_bytes(us.view_of())
+    set_u32_le(mut md, s3_off, md.len().to_u32()); md.push_bytes(guids.view_of())
+    set_u32_le(mut md, s4_off, md.len().to_u32()); md.push_bytes(blobs.view_of())
+
+    // 5. Assemble PE32+ file (0x200 headers, 0x1000 raw .text)
+    let pe: Vec<u8> = Vec.with_capacity(0x1200u64)
+    pe.resize_u8(0x1200u64, 0u8)
+    pe[0u64] = 0x4Du8; pe[1u64] = 0x5Au8 // MZ
+    set_u32_le(mut pe, 0x3Cu64, 0x80u32) // e_lfanew
+    pe[0x80u64] = 0x50u8; pe[0x81u64] = 0x45u8 // PE\0\0
+    set_u16_le(mut pe, 0x84u64, 0x8664u16) // AMD64
+    set_u16_le(mut pe, 0x86u64, 1u16) // 1 section
+    set_u16_le(mut pe, 0x94u64, 0xF0u16) // SizeOfOptionalHeader (PE32+ = 240)
+    set_u16_le(mut pe, 0x96u64, 0x2022u16) // Characteristics
+    // Optional header at 0x98
+    set_u16_le(mut pe, 0x98u64, 0x020Bu16) // PE32+ magic
+    set_u32_le(mut pe, 0xB8u64, 0x1000u32) // SectionAlignment
+    set_u32_le(mut pe, 0xBCu64, 0x200u32) // FileAlignment
+    set_u32_le(mut pe, 0xD0u64, 0x3000u32) // SizeOfImage
+    set_u32_le(mut pe, 0xD4u64, 0x200u32) // SizeOfHeaders
+    set_u32_le(mut pe, 0x104u64, 16u32) // NumberOfRvaAndSizes
+    // DataDirectory[14] (COM descriptor) at 0x98 + 0x70 + 14*8 = 0x178
+    set_u32_le(mut pe, 0x178u64, sec_rva)
+    set_u32_le(mut pe, 0x17Cu64, 72u32)
+    // Section header 0 at 0x98 + 0xF0 = 0x188
+    let sn = std.bytes.of_str(".text")
+    for i in 0u64..sn.len() { pe[0x188u64 + i] = sn[i] }
+    set_u32_le(mut pe, 0x190u64, 0x1000u32) // VirtualSize
+    set_u32_le(mut pe, 0x194u64, sec_rva) // VirtualAddress
+    set_u32_le(mut pe, 0x198u64, 0x1000u32) // SizeOfRawData
+    set_u32_le(mut pe, 0x19Cu64, 0x200u32) // PointerToRawData
+    set_u32_le(mut pe, 0x1ACu64, 0x6000_0020u32)
+
+    let raw_base = 0x200u64
+    // COR20 header at raw_base
+    set_u32_le(mut pe, raw_base, 72u32)
+    set_u16_le(mut pe, raw_base + 4u64, 2u16)
+    set_u16_le(mut pe, raw_base + 6u64, 5u16)
+    set_u32_le(mut pe, raw_base + 8u64, sec_rva + 0x300u32) // MetaData RVA
+    set_u32_le(mut pe, raw_base + 12u64, md.len().to_u32())
+    set_u32_le(mut pe, raw_base + 16u64, 1u32 | if signed_flag { 8u32 } else { 0u32 }) // ILONLY | STRONGNAMESIGNED
+    set_u32_le(mut pe, raw_base + 20u64, 0x0600_0005u32) // EntryPoint = TryTest
+    if sig_len != 0u32 {
+        set_u32_le(mut pe, raw_base + 32u64, sec_rva + 0x100u32)
+        set_u32_le(mut pe, raw_base + 36u64, sig_len)
+    }
+    if with_fixups {
+        set_u32_le(mut pe, raw_base + 48u64, sec_rva + 0x200u32) // VTableFixups RVA
+        set_u32_le(mut pe, raw_base + 52u64, 8u32) // 1 entry
+        // Fixup entry: rva=sec_rva+0x220, count=2, type=COR_VTABLE_64BIT(0x02)
+        set_u32_le(mut pe, raw_base + 0x200u64, sec_rva + 0x220u32)
+        set_u16_le(mut pe, raw_base + 0x204u64, 2u16)
+        set_u16_le(mut pe, raw_base + 0x206u64, 0x02u16)
+        // Two 8-byte slots holding tokens 0x06000003 and 0x06000004
+        set_u32_le(mut pe, raw_base + 0x220u64, 0x0600_0003u32)
+        set_u32_le(mut pe, raw_base + 0x228u64, 0x0600_0004u32)
+    }
+
+    // Write tiny IL method bodies
+    pe[raw_base + 0x50u64] = ((il_cctor.len().to_u8()) << 2u8) | 0x02u8
+    for i in 0u64..il_cctor.len() { pe[raw_base + 0x51u64 + i] = il_cctor[i] }
+    pe[raw_base + 0x60u64] = ((il_ctor.len().to_u8()) << 2u8) | 0x02u8
+    for i in 0u64..il_ctor.len() { pe[raw_base + 0x61u64 + i] = il_ctor[i] }
+    pe[raw_base + 0x78u64] = ((il_add.len().to_u8()) << 2u8) | 0x02u8
+    for i in 0u64..il_add.len() { pe[raw_base + 0x79u64 + i] = il_add[i] }
+    pe[raw_base + 0x90u64] = ((il_getv.len().to_u8()) << 2u8) | 0x02u8
+    for i in 0u64..il_getv.len() { pe[raw_base + 0x91u64 + i] = il_getv[i] }
+    // Fat header for TryTest at 0xA0 (flags: FatFormat(3) | MoreSects(8) | size=3<<12 = 0x300B)
+    set_u16_le(mut pe, raw_base + 0xA0u64, 0x300Bu16)
+    set_u16_le(mut pe, raw_base + 0xA2u64, 4u16) // MaxStack
+    set_u32_le(mut pe, raw_base + 0xA4u64, il_try.len().to_u32())
+    set_u32_le(mut pe, raw_base + 0xA8u64, 0u32) // LocalVarSigTok
+    for i in 0u64..il_try.len() { pe[raw_base + 0xACu64 + i] = il_try[i] }
+    // Small EH section at 0xB8 (4B header + 12B clause = 16B)
+    pe[raw_base + 0xB8u64] = 0x01u8 // EHTable
+    pe[raw_base + 0xB9u64] = 16u8 // DataSize
+    set_u16_le(mut pe, raw_base + 0xBCu64, 0u16) // Exception
+    set_u16_le(mut pe, raw_base + 0xBEu64, 0u16) // TryOffset
+    pe[raw_base + 0xC0u64] = 6u8 // TryLength
+    set_u16_le(mut pe, raw_base + 0xC1u64, 6u16) // HandlerOffset
+    pe[raw_base + 0xC3u64] = 3u8 // HandlerLength
+    set_u32_le(mut pe, raw_base + 0xC4u64, 0u32) // catch all
+
+    // Write metadata root at 0x300
+    for i in 0u64..md.len() { pe[raw_base + 0x300u64 + i] = md[i] }
+    pe
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "export table is sorted, exact 38 count, zero overlap, exact HRESULT hex values" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_8300_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 38u64
+    assert ORDINAL_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 38u64 * 16u64
+    assert DISPATCH_END < COM_VTABLE_BASE
+    assert COM_VTABLE_END < DELEGATE_TRAMPOLINE_BASE
+    assert DELEGATE_TRAMPOLINE_END < DISPATCH_BAND_END
+    assert HANDLE_ID_SEED == 0x0083_0001u32
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i.to_u32()) else { assert false; break }
+        assert export_id_by_name(name) == .Some(i.to_u32())
+        assert ordinal_for_id(i.to_u32()).is_none()
+        let .Some(tok) = export_token(i.to_u32()) else { assert false; break }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok + 1u64).is_none()
+        assert is_export_va(tok)
+        assert is_dispatch_va(tok)
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id((i - 1u64).to_u32()) else { assert false; break }
+            assert compare_str_lex(prev, name) < 0i32
+        }
+    }
+    assert export_name_by_id(38u32).is_none()
+    assert export_token(38u32).is_none()
+    assert is_dispatch_va(COM_VTABLE_BASE) && is_dispatch_va(DELEGATE_TRAMPOLINE_BASE)
+    assert !is_export_va(COM_VTABLE_BASE) && !is_export_va(DELEGATE_TRAMPOLINE_BASE)
+    assert !is_dispatch_va(COM_VTABLE_END) && !is_dispatch_va(DELEGATE_TRAMPOLINE_END)
+
+    // Verify 0 overlap with win32-media-extra's 15 exports and 0x82 representative exports.
+    let media_extra: [str; 15] = [
+        "CLRCreateInstance", "CorBindToRuntimeEx", "CorBindToRuntimeHost", "CorExitProcess",
+        "GetCORSystemDirectory", "GetCORVersion", "GetRealProcAddress", "GetRequestedRuntimeVersion",
+        "GetVersionFromProcess", "LoadLibraryShim", "StrongNameErrorInfo", "StrongNameFreeBuffer",
+        "StrongNameSignatureVerificationEx", "_CorDllMain", "_CorExeMain",
+    ]
+    for i in 0u64..15u64 { assert export_id_by_name(media_extra[i]).is_none() }
+    assert export_id_by_name("InitErrors").is_none()
+    assert export_id_by_name("StrongNameTokenFromAssembly").is_none()
+    assert export_id_by_name("GetCLRIdentityManager").is_none()
+
+    // Exact unsigned HRESULT bit patterns.
+    assert E_BADIMAGEFORMAT.cast_unsigned() == 0x8007_000Bu32
+    assert E_NOT_SUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
+    assert NTE_BAD_DATA.cast_unsigned() == 0x8009_0005u32
+    assert NTE_BAD_ALGID.cast_unsigned() == 0x8009_0008u32
+    assert NTE_EXISTS.cast_unsigned() == 0x8009_000Fu32
+    assert NTE_BAD_KEYSET.cast_unsigned() == 0x8009_0016u32
+    assert HOST_E_INVALIDOPERATION.cast_unsigned() == 0x8013_1022u32
+    assert FUSION_E_INVALID_NAME.cast_unsigned() == 0x8013_1047u32
+    assert CORSEC_E_CRYPTO.cast_unsigned() == 0x8013_1430u32
+    assert CORSEC_E_INVALID_NAME.cast_unsigned() == 0x8013_141Au32
+    assert CORSEC_E_MISSING_STRONGNAME.cast_unsigned() == 0x8013_141Bu32
+    assert CORSEC_E_INVALID_IMAGE_FORMAT.cast_unsigned() == 0x8013_141Du32
+    assert CORSEC_E_INVALID_PUBLICKEY.cast_unsigned() == 0x8013_141Eu32
+    assert COR_E_MISSINGMETHOD.cast_unsigned() == 0x8013_1513u32
+    assert COR_E_MEMBERACCESS.cast_unsigned() == 0x8013_151Au32
+    assert COR_E_TYPELOAD.cast_unsigned() == 0x8013_1522u32
+    assert COR_E_TYPEINITIALIZATION.cast_unsigned() == 0x8013_1534u32
+    assert COR_E_FILENOTFOUND.cast_unsigned() == 0x8007_0002u32
+    assert CLR_E_SHIM_RUNTIME.cast_unsigned() == 0x8013_1700u32
+    assert DISP_E_UNKNOWNINTERFACE.cast_unsigned() == 0x8002_0001u32
+    assert DISP_E_MEMBERNOTFOUND.cast_unsigned() == 0x8002_0003u32
+    assert DISP_E_TYPEMISMATCH.cast_unsigned() == 0x8002_0005u32
+    assert DISP_E_UNKNOWNNAME.cast_unsigned() == 0x8002_0006u32
+    assert DISP_E_NONAMEDARGS.cast_unsigned() == 0x8002_0007u32
+    assert DISP_E_BADINDEX.cast_unsigned() == 0x8002_000Bu32
+    assert DISP_E_BADPARAMCOUNT.cast_unsigned() == 0x8002_000Eu32
+}
+
+test "register_exports validates base/stride, preserves concrete, upgrades stub, is idempotent" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+
+    // Pre-register one concrete export and one WineStub.
+    reg.register_export(MSCOREE_DLL, .Name("StrongNameHashSize"), .FnPtr(0x1111u64))
+    reg.register_export(MSCOREE_DLL, .Name("GetStartupFlags"), .WineStub { module: MSCOREE_DLL, key: .Name("GetStartupFlags"), syscall: false })
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 37u64
+    assert stats.ord_added == 0u64
+    assert stats.fwd_added == 0u64
+    assert stats.skipped_existing == 1u64
+
+    let r1 = (try reg.resolve_detailed(MSCOREE_DLL, .Name("StrongNameHashSize"))).ok()
+    assert r1 is .Some(d) && d.target == .FnPtr(0x1111u64)
+    let r2 = (try reg.resolve_detailed(MSCOREE_DLL, .Name("GetStartupFlags"))).ok()
+    let expected_flags_va = export_token(export_id_by_name("GetStartupFlags") ?? 0u32) ?? 0u64
+    assert r2 is .Some(d) && d.target == .FnPtr(expected_flags_va)
+
+    // Second pass is idempotent (all 38 skipped).
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.skipped_existing == 38u64
+}
+
+test "lifecycle destroy is idempotent and fail-closed under Unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65536u64, port_guest_mem.PROT_RW, 0i32)
+        assert page != 0u64
+        let sc = Scratch { cur: page, end: page + 65536u64 }
+        let st = new()
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+
+        let out_u32 = sc.alloc(16u64)
+        let out_u64 = sc.alloc(16u64)
+        let out_buf = sc.alloc(64u64)
+        let w_path = sc.write_w(r"C:\test.dll")
+        let a_path = sc.write_a(r"C:\test.dll")
+        let g_iunk = sc.write_guid(IID_IUNKNOWN)
+        let g_meta = sc.write_guid(CLSID_CLR_METAHOST)
+        let g_imeta = sc.write_guid(IID_ICLR_METAHOST)
+        let g_cor = sc.write_guid(CLSID_COR_RUNTIME_HOST)
+        let g_icor = sc.write_guid(IID_ICOR_RUNTIME_HOST)
+        let w_sb = sc.write_w("System.Text.StringBuilder")
+        let w_name = sc.write_w("mscorwks.dll")
+
+        // SetTargetForVTableEntry MUST NOT overwrite under Unavailable.
+        guest_wr_u64(out_u64, 0xCAFE_BABEu64)
+        let va_set = export_token(export_id_by_name("SetTargetForVTableEntry") ?? 0u32) ?? 0u64
+        assert dispatch_va(mut st, va_set, Win64Args.from_host_call(0u64, out_u64, 0xDEADu64, 0u64, 0u64)) == .Some(0u64)
+        assert guest_rd_u64(out_u64) == 0xCAFE_BABEu64
+
+        // GetPrivateContextsPerfCounters returns 0 without binding.
+        let va_perf = export_token(export_id_by_name("GetPrivateContextsPerfCounters") ?? 0u32) ?? 0u64
+        assert dispatch_va(mut st, va_perf, Win64Args.zero()) == .Some(0u64)
+
+        // Fail-closed checks for remaining Unavailable-blocked exports.
+        assert dispatch_by_name(mut st, "GetCORRootDirectory", Win64Args.from_host_call(out_buf, 32u64, out_u32, 0u64, 0u64)) != .Some(0u64)
+        assert dispatch_by_name(mut st, "CorBindToRuntimeByPath", Win64Args.from_host_call(w_path, out_u32, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(CLR_E_SHIM_RUNTIME))
+        assert dispatch_by_name(mut st, "CorBindToRuntimeByPathEx", Win64Args.from_host_call(w_path, out_u32, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(CLR_E_SHIM_RUNTIME))
+        assert dispatch_by_name(mut st, "CreateInterface", Win64Args.from_host_call(g_meta, g_imeta, out_u64, 0u64, 0u64)) == .Some(i32_to_rax(HR_NOTIMPL))
+        assert dispatch_by_name(mut st, "CorDllMainWorker", Win64Args.from_host_call(0x100000u64, 1u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "LoadLibraryWithPolicyShim", Win64Args.from_host_call(w_name, 0u64, 0u64, out_u64, 0u64)) != .Some(0u64)
+        assert dispatch_by_name(mut st, "CorBindToCurrentRuntime", Win64Args.from_host_call(0u64, g_cor, g_icor, out_u64, 0u64)) != .Some(0u64)
+        assert dispatch_by_name(mut st, "ClrCreateManagedInstance", Win64Args.from_host_call(w_sb, g_iunk, out_u64, 0u64, 0u64)) == .Some(i32_to_rax(CLR_E_SHIM_RUNTIME))
+        assert dispatch_by_name(mut st, "StrongNameSignatureVerification", Win64Args.from_host_call(w_path, 0u64, out_u32, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, "StrongNameKeyGen", Win64Args.from_host_call(0u64, 0u64, out_u64, out_u32, 0u64)) == .Some(0u64)
+        let stk = sc.alloc(64u64)
+        guest_wr_u64(stk + 0x20u64, 64u64)
+        guest_wr_u64(stk + 0x28u64, out_u32)
+        let alg_va = sc.alloc(16u64)
+        guest_wr_u32(alg_va, CALG_SHA1)
+        assert dispatch_by_name(mut st, "GetHashFromBlob", Win64Args.from_host_call(a_path, 4u64, alg_va, out_buf, stk)) == .Some(i32_to_rax(HR_NOTIMPL))
+        guest_wr_u64(stk + 0x20u64, out_u32)
+        assert dispatch_by_name(mut st, "GetHashFromFileW", Win64Args.from_host_call(w_path, alg_va, out_buf, 64u64, stk)) == .Some(i32_to_rax(HR_NOTIMPL))
+
+        // Post-destroy returns .None across all 3 dispatch sub-bands.
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy_with_host()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.zero()).is_none()
+        assert dispatch_va(mut st, COM_VTABLE_BASE, Win64Args.zero()).is_none()
+        assert dispatch_va(mut st, DELEGATE_TRAMPOLINE_BASE, Win64Args.zero()).is_none()
+        let _ = port_guest_mem.GuestMemSys.vm_free(page, 65536u64)
+    }
+}
+
+test "StrongNameHashSize, SignatureSize, CAPI RSA parsing, and key containers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65536u64, port_guest_mem.PROT_RW, 0i32)
+        let sc = Scratch { cur: page, end: page + 65536u64 }
+        let shared = std.sync.Shared.new_mutex(mock_new(page, page + 65536u64, 0u64, 0u64))
+        let st = new()
+        provide { MockHost(move shared) } {
+            let unaligned_u32 = sc.alloc(16u64) + 1u64
+            let algs: [u32; 8] = [0u32, CALG_MD2, CALG_MD4, CALG_MD5, CALG_SHA1, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512]
+            let lens: [u32; 8] = [20u32, 16u32, 16u32, 16u32, 20u32, 32u32, 48u32, 64u32]
+            for i in 0u64..8u64 {
+                assert strong_name_hash_size(mut st, algs[i], unaligned_u32) == 1u8
+                assert guest_rd_u32(unaligned_u32) == lens[i]
+            }
+            assert strong_name_hash_size(mut st, 0x9999u32, unaligned_u32) == 0u8
+            assert last_sn_error(st) == NTE_BAD_ALGID
+
+            // Synthetic RSA-1024 private key blob -> parse, DER, install, get public key, delete.
+            let priv_blob = make_synthetic_capi_rsa_priv(1024u32, 0x21u8)
+            let .Some(parsed) = parse_capi_rsa_blob(priv_blob.view_of()) else { assert false; return }
+            assert parsed.bitlen == 1024u32 && valid_rsa_modulus(parsed)
+            let .Ok(wrapped_pk) = wrap_public_key_blob(parsed) else { assert false; return }
+            assert validate_public_key_blob(wrapped_pk.view_of()) == HR_OK
+            assert encode_rsa_public_der(parsed).len() > 130u64
+
+            let pk_va = sc.write_bytes(wrapped_pk.view_of())
+            assert strong_name_signature_size(mut st, pk_va, wrapped_pk.len().to_u32(), unaligned_u32) == 1u8
+            assert guest_rd_u32(unaligned_u32) == 128u32
+            let ecma_va = sc.write_bytes(ECMA_KEY)
+            assert strong_name_signature_size(mut st, ecma_va, 16u32, unaligned_u32) == 1u8
+            assert guest_rd_u32(unaligned_u32) == 128u32
+            assert strong_name_signature_size(mut st, 0u64, 16u32, unaligned_u32) == 0u8
+
+            let cname = sc.write_w("MyKeyContainer")
+            let cname_lo = sc.write_w("mykeycontainer")
+            let priv_va = sc.write_bytes(priv_blob.view_of())
+            assert strong_name_key_install(mut st, cname, priv_va, priv_blob.len().to_u32()) == 1u8
+            assert strong_name_key_install(mut st, cname_lo, priv_va, priv_blob.len().to_u32()) == 1u8
+            let out_ptr = sc.alloc(16u64)
+            let out_len = sc.alloc(16u64)
+            assert strong_name_key_gen_ex(mut st, cname_lo, 0u32, 1024u32, 0u64, 0u64) == 0u8
+            assert last_sn_error(st) == NTE_EXISTS
+            assert strong_name_get_public_key(mut st, cname_lo, 0u64, 0u32, out_ptr, out_len) == 1u8
+            let got_va = guest_rd_u64(out_ptr)
+            let got_len = guest_rd_u32(out_len).to_u64()
+            assert got_len == wrapped_pk.len()
+            assert slice_eq(guest_read_vec(got_va, got_len).view_of(), wrapped_pk.view_of())
+            assert free_strong_name_buffer(mut st, got_va)
+            assert !free_strong_name_buffer(mut st, got_va)
+
+            assert strong_name_key_delete(mut st, cname_lo) == 1u8
+            assert strong_name_key_delete(mut st, cname) == 0u8
+            assert last_sn_error(st) == NTE_BAD_KEYSET
+
+            // KeyGenEx ephemeral (container=0) -> returns private blob in sn_buffers.
+            assert strong_name_key_gen_ex(mut st, 0u64, 0u32, 1024u32, out_ptr, out_len) == 1u8
+            let gen_va = guest_rd_u64(out_ptr)
+            assert gen_va != 0u64 && guest_rd_u32(out_len) > 500u32
+            assert free_strong_name_buffer(mut st, gen_va)
+
+            on_thread_exit(mut st, port_guest_mem.GuestMemSys.thr_self_id())
+            assert last_sn_error(st) == HR_OK
+        }
+        st.destroy()
+        let _ = port_guest_mem.GuestMemSys.vm_free(page, 65536u64)
+    }
+}
+
+test "clr54, runtime, config XML, and 11-arg GetRequestedRuntimeInfo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let rw = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65536u64, port_guest_mem.PROT_RW, 0i32)
+        let ro = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, 0i32)
+        guest_wr_u64(ro, 0x1234_5678u64)
+        let _ = port_guest_mem.GuestMemSys.vm_protect(ro, 4096u64, port_guest_mem.PROT_READ)
+        let sc = Scratch { cur: rw, end: rw + 65536u64 }
+        let shared = std.sync.Shared.new_mutex(mock_new(rw, rw + 65536u64, ro, ro + 4096u64))
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let cfg_bytes = std.bytes.of_str("<configuration><startup><supportedRuntime version=\"v4.0\"/></startup></configuration>")
+            s.config_stream = .Some(move cfg_bytes)
+            s.files.insert(r"c:\windows\microsoft.net\framework64\v4.0.30319\mscorwks.dll", [0x4Du8, 0x5Au8])
+        }
+        let st = new()
+        provide { MockHost(move shared) } {
+            let buf = sc.alloc(512u64)
+            let cnt = sc.alloc(16u64)
+            assert get_cor_root_directory(buf, 4u32, cnt) == E_NOT_SUFFICIENT_BUFFER
+            let need = guest_rd_u32(cnt)
+            assert get_cor_root_directory(buf, need, cnt) == HR_OK
+            assert read_wide_z_unchecked(buf, 256u64) == r"C:\Windows\Microsoft.NET"
+            // Overlap rejected.
+            assert get_cor_root_directory(cnt, 64u32, cnt) == HR_INVALIDARG
+
+            // GetHostConfigurationFile (64-bit SIZE_T length).
+            let sz_va = sc.alloc(16u64)
+            guest_wr_u64(sz_va, 0u64)
+            assert get_host_configuration_file(st, buf, sz_va) == HR_OK
+            set_host_config_file(mut st, r"C:\app.config")
+            assert get_host_configuration_file(st, buf, sz_va) == E_NOT_SUFFICIENT_BUFFER
+            let cneed = guest_rd_u64(sz_va)
+            assert get_host_configuration_file(st, buf, sz_va) == HR_OK
+            assert read_wide_z_unchecked(buf, 256u64) == r"C:\app.config"
+            assert guest_rd_u64(sz_va) == cneed
+
+            // VTable entry target read/write protection.
+            assert get_target_for_vtable_entry(0u64, ro) == 0x1234_5678u64
+            set_target_for_vtable_entry(0u64, ro, 0x9999u64)
+            assert guest_rd_u64(ro) == 0x1234_5678u64
+            let slot_va = sc.alloc(16u64)
+            set_target_for_vtable_entry(0u64, slot_va, 0xABCDu64)
+            assert get_target_for_vtable_entry(0u64, slot_va) == 0xABCDu64
+
+            // LoadLibraryWithPolicyShim: safe mode keeps v2.0 (missing -> E_HANDLE), policy redirects to v4.0, traversal/device rejected.
+            let hmod_va = sc.alloc(16u64)
+            assert load_library_with_policy_shim(sc.write_w("mscorwks.dll"), sc.write_w("v2.0.50727"), 1i32, hmod_va) == HR_HANDLE
+            assert load_library_with_policy_shim(sc.write_w("mscorwks.dll"), sc.write_w("v2.0.50727"), 0i32, hmod_va) == HR_OK
+            assert load_library_with_policy_shim(sc.write_w(r"..\evil.dll"), 0u64, 0i32, hmod_va) == HR_HANDLE
+            assert get_last_error() == ERROR_MOD_NOT_FOUND
+            assert load_library_with_policy_shim(sc.write_w("CON.dll"), 0u64, 0i32, hmod_va) == HR_HANDLE
+            assert get_last_error() == ERROR_MOD_NOT_FOUND
+
+            // CreateInterface + CorBindToRuntime + CorBindToRuntimeByCfg + CorBindToCurrentRuntime.
+            let out_va = sc.alloc(16u64)
+            assert create_interface(sc.write_guid(CLSID_CLR_METAHOST), sc.write_guid(IID_ICLR_METAHOST), out_va) == HR_OK
+            assert guest_rd_u64(out_va) == 0x0000_0000_2000_3000u64
+            let g_cor = sc.write_guid(CLSID_COR_RUNTIME_HOST)
+            let g_icor = sc.write_guid(IID_ICOR_RUNTIME_HOST)
+            assert cor_bind_to_runtime(mut st, sc.write_w("v4.0.30319"), sc.write_w("bad"), g_cor, g_icor, out_va) == HR_INVALIDARG
+            assert cor_bind_to_runtime(mut st, sc.write_w("v4.0.30319"), sc.write_w("svr"), g_cor, g_icor, out_va) == CLR_E_SHIM_RUNTIME
+            assert cor_bind_to_runtime(mut st, sc.write_w("v4.0"), sc.write_w("wks"), g_cor, g_icor, out_va) == CLR_E_SHIM_RUNTIME
+            assert cor_bind_to_runtime(mut st, sc.write_w("v4.0.30319"), sc.write_w("wks"), g_cor, g_icor, out_va) == HR_OK
+            assert guest_rd_u64(out_va) == 0x0000_0000_2000_1000u64
+            assert cor_bind_to_runtime_by_cfg(mut st, 0x100u64, 0u32, 0u32, g_cor, g_icor, out_va) == HR_OK
+            assert cor_bind_to_current_runtime(0u64, g_cor, g_icor, out_va) == HR_OK
+
+            // DTD rejected by config_xml_matches.
+            let inst = parse_clr_version("v4.0.30319") ?? ClrVersion { major: 4u32, minor: 0u32, build: 30319u32 }
+            assert config_xml_matches(std.bytes.of_str("<!DOCTYPE x><configuration/>").view_of(), inst).is_none()
+            assert config_xml_matches(std.bytes.of_str("<configuration><startup><supportedRuntime version=\"v4.0\"/></startup></configuration>").view_of(), inst) == .Some(true)
+
+            // 11-arg GetRequestedRuntimeInfo via dispatch_va_with_host.
+            let dir_buf = sc.alloc(256u64)
+            let dir_len = sc.alloc(16u64)
+            let ver_buf = sc.alloc(256u64)
+            let ver_len = sc.alloc(16u64)
+            let stk = sc.alloc(128u64)
+            guest_wr_u64(stk + 0x20u64, 1u64) // arg 4: RUNTIME_INFO_UPGRADE_VERSION
+            guest_wr_u64(stk + 0x28u64, dir_buf) // arg 5
+            guest_wr_u64(stk + 0x30u64, 128u64) // arg 6
+            guest_wr_u64(stk + 0x38u64, dir_len) // arg 7
+            guest_wr_u64(stk + 0x40u64, ver_buf) // arg 8
+            guest_wr_u64(stk + 0x48u64, 128u64) // arg 9
+            guest_wr_u64(stk + 0x50u64, ver_len) // arg 10
+            let va_info = export_token(export_id_by_name("GetRequestedRuntimeInfo") ?? 0u32) ?? 0u64
+            let r = dispatch_va_with_host(mut st, va_info, Win64Args.from_host_call(0u64, sc.write_w("V4.0"), 0u64, 0u64, stk))
+            assert r == .Some(0u64)
+            assert read_wide_z_unchecked(ver_buf, 64u64) == "V4.0.30319"
+
+            // CorBindToRuntimeByPathEx: v1.1 rejected, valid path succeeds and stores flags.
+            let ok_va = sc.alloc(16u64)
+            let st2 = new()
+            assert cor_bind_to_runtime_by_path_ex(mut st2, sc.write_w(r"C:\Windows\Microsoft.NET\Framework64\v1.1.4322\mscorwks.dll"), ok_va, 0u32) == HOST_E_INVALIDOPERATION
+            assert cor_bind_to_runtime_by_path_ex(mut st2, sc.write_w(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clr.dll"), ok_va, 0x0000_0002u32) == HR_OK
+            assert guest_rd_u32(ok_va) == 1u32
+            assert get_startup_flags(st2) == 0x0000_0002u32
+            assert cor_dll_main_worker(st2, 0x1000u64, 1u32, 0u64) == WIN32_TRUE
+            assert cor_dll_main_worker(st2, 0x1000u64, 99u32, 0u64) == WIN32_FALSE
+            st2.destroy()
+        }
+        st.destroy()
+        let _ = port_guest_mem.GuestMemSys.vm_free(rw, 65536u64)
+        let _ = port_guest_mem.GuestMemSys.vm_free(ro, 4096u64)
+    }
+}
+
+test "hash streaming, synthetic PE32+ sign/verify/compare/fixups/identity" {
+    provide { port_guest_mem.GuestMemSys } {
+        let rw = port_guest_mem.GuestMemSys.vm_alloc(0u64, 131072u64, port_guest_mem.PROT_RW, 0i32)
+        let sc = Scratch { cur: rw, end: rw + 131072u64 }
+        let priv_blob = make_synthetic_capi_rsa_priv(1024u32, 0x44u8)
+        let .Some(rsa) = parse_capi_rsa_blob(priv_blob.view_of()) else { assert false; return }
+        let .Ok(pk) = wrap_public_key_blob(rsa) else { assert false; return }
+        let pe1 = build_test_pe("Demo", "v4.0.30319", pk.view_of(), 128u32, true, true)
+        let pe2 = build_test_pe("Demo", "v4.0.30319", pk.view_of(), 128u32, true, true)
+
+        let shared = std.sync.Shared.new_mutex(mock_new(rw, rw + 131072u64, 0u64, 0u64))
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.files.insert(r"c:\demo.dll", pe1.clone())
+            s.files.insert(r"c:\demo2.dll", pe2.clone())
+            s.handles.insert(0x100u64, MockHandle { file_type: 1u32, data: std.bytes.of_str("hello world") })
+            s.handles.insert(0x200u64, MockHandle { file_type: 3u32, data: [] })
+        }
+        let st = new()
+        provide { MockHost(move shared) } {
+            let alg_va = sc.alloc(16u64)
+            let out_va = sc.alloc(64u64)
+            let wr_va = sc.alloc(16u64)
+            guest_wr_u32(alg_va, 0u32)
+            assert get_hash_from_handle(mut st, 0x100u64, alg_va, out_va, 64u32, wr_va) == HR_OK
+            assert guest_rd_u32(alg_va) == CALG_SHA1 && guest_rd_u32(wr_va) == 20u32
+            assert slice_eq(guest_read_vec(out_va, 20u64).view_of(), mock_digest(.Sha1, std.bytes.of_str("hello world").view_of()).view_of())
+            assert get_hash_from_handle(mut st, 0x200u64, alg_va, out_va, 64u32, wr_va) != HR_OK
+
+            // GetFileVersion + GetHashFromAssemblyFileW.
+            let w_demo = sc.write_w(r"C:\demo.dll")
+            let vbuf = sc.alloc(128u64)
+            assert get_file_version(w_demo, vbuf, 64u32, wr_va) == HR_OK
+            assert read_wide_z_unchecked(vbuf, 64u64) == "v4.0.30319"
+            guest_wr_u32(alg_va, 0u32)
+            assert get_hash_from_assembly_file_w(mut st, w_demo, alg_va, out_va, 64u32, wr_va) == HR_OK
+            assert guest_rd_u32(alg_va) == CALG_SHA1 && guest_rd_u32(wr_va) == 20u32
+
+            // Sign demo.dll and verify + compare assemblies + StrongNameGetBlob.
+            let priv_va = sc.write_bytes(priv_blob.view_of())
+            let sig_ptr = sc.alloc(16u64)
+            let sig_len = sc.alloc(16u64)
+            // Detached signature generation (out_sig != 0) leaves file unsigned; out_sig == 0 signs in place.
+            assert strong_name_signature_generation(mut st, 0u64, 0u64, priv_va, priv_blob.len().to_u32(), 0u64, sig_len) == 1u8
+            assert guest_rd_u32(sig_len) == 128u32
+            assert strong_name_signature_generation(mut st, w_demo, 0u64, priv_va, priv_blob.len().to_u32(), sig_ptr, sig_len) == 1u8
+            assert guest_rd_u32(sig_len) == 128u32
+            let detached = guest_read_vec(guest_rd_u64(sig_ptr), 128u64)
+            assert free_strong_name_buffer(mut st, guest_rd_u64(sig_ptr))
+            assert strong_name_signature_generation(mut st, w_demo, 0u64, priv_va, priv_blob.len().to_u32(), 0u64, sig_len) == 1u8
+            assert guest_rd_u32(sig_len) == 128u32
+
+            let flags_va = sc.alloc(16u64)
+            assert strong_name_signature_verification(mut st, w_demo, 1u32, flags_va) == 1u8
+            assert (guest_rd_u32(flags_va) & 1u32) != 0u32
+            // demo2.dll still has zeroed signature -> verification fails, compare reports 2 (sig diff).
+            let w_demo2 = sc.write_w(r"C:\demo2.dll")
+            assert strong_name_signature_verification(mut st, w_demo2, 1u32, flags_va) == 0u8
+            assert strong_name_compare_assemblies(mut st, w_demo, w_demo, flags_va) == 1u8
+            assert guest_rd_u32(flags_va) == 1u32 // identical
+            assert strong_name_compare_assemblies(mut st, w_demo, w_demo2, flags_va) == 1u8
+            assert guest_rd_u32(flags_va) == 2u32 // differs only by signature
+
+            let blob_small = sc.alloc(256u64)
+            guest_wr_u32(wr_va, 256u32)
+            assert strong_name_get_blob(mut st, w_demo, blob_small, wr_va) == 0u8
+            assert last_sn_error(st) == HR_INVALIDARG
+            let need_blob = guest_rd_u32(wr_va)
+            assert need_blob > 256u32 && need_blob <= 0x2000u32
+            let blob_va = sc.alloc(need_blob.to_u64())
+            assert strong_name_get_blob(mut st, w_demo, blob_va, wr_va) == 1u8
+            assert guest_rd_u32(wr_va) == need_blob
+            assert detached.len() == 128u64
+
+            // VTableFixups snapshot & GetTokenForVTableEntry on mapped image.
+            let mapped = sc.alloc(0x3000u64)
+            guest_write_bytes(mapped, pe1.view_of()[0u64..0x200u64])
+            guest_write_bytes(mapped + 0x2000u64, pe1.view_of()[0x200u64..0x1200u64])
+            attach_vtable_fixups_with_size(mut st, mapped, 0x3000u64)
+            assert get_token_for_vtable_entry(st, mapped, mapped + 0x2220u64) == 0x0600_0003u32
+            assert get_token_for_vtable_entry(st, mapped, mapped + 0x2228u64) == 0x0600_0004u32
+            assert get_token_for_vtable_entry(st, mapped, mapped + 0x2224u64) == 0x0600_0003u32
+            assert get_token_for_vtable_entry(st, mapped, mapped + 0x2230u64) == 0u32
+            detach_vtable_fixups(mut st, mapped)
+            assert get_token_for_vtable_entry(st, mapped, mapped + 0x2220u64) == 0u32
+
+            // AssemblyQuery & assembly_display_name.
+            let .Ok(img) = AssemblyImage.parse(pe1.view_of()) else { assert false; return }
+            let .Ok(q) = AssemblyQuery.parse("Demo, Version=1.2.3.4, Culture=neutral") else { assert false; return }
+            assert q.matches(img, pe1.view_of())
+            let .Ok(dn) = assembly_display_name(img) else { assert false; return }
+            assert dn.starts_with("Demo, Version=1.2.3.4, Culture=neutral, PublicKeyToken=")
+        }
+        st.destroy()
+        let _ = port_guest_mem.GuestMemSys.vm_free(rw, 131072u64)
+    }
+}
+
+test "contexts369 Perf_Contexts and ClrVm domain lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        on_context_created(mut st)
+        let blk = workstation_get_private_contexts_perf_counters(mut st)
+        assert blk != 0u64 && (blk % 4u64) == 0u64
+        assert guest_rd_u32(blk + PERF_CONTEXTS_CCONTEXTS_OFFSET) == 1u32
+        ensure_vm_initialized(mut st)
+        assert guest_rd_u32(blk + PERF_CONTEXTS_CCONTEXTS_OFFSET) == 2u32
+        let .Some((_, did)) = vm_create_domain(mut st, "Extra") else { assert false; return }
+        assert guest_rd_u32(blk + PERF_CONTEXTS_CCONTEXTS_OFFSET) == 3u32
+        assert vm_unload_domain(mut st, did)
+        assert guest_rd_u32(blk + PERF_CONTEXTS_CCONTEXTS_OFFSET) == 2u32
+        assert !vm_unload_domain(mut st, did)
+        on_context_destroyed(mut st)
+        assert guest_rd_u32(blk + PERF_CONTEXTS_CCONTEXTS_OFFSET) == 1u32
+        st.destroy()
+    }
+}
+
+test "ClrVm execution and ClrCreateManagedInstance IDispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let rw = port_guest_mem.GuestMemSys.vm_alloc(0u64, 131072u64, port_guest_mem.PROT_RW, 0i32)
+        let sc = Scratch { cur: rw, end: rw + 65536u64 }
+        let shared = std.sync.Shared.new_mutex(mock_new(rw, rw + 131072u64, 0u64, 0u64))
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.bstr_cur = rw + 65536u64
+            s.bstr_end = rw + 131072u64
+        }
+        let st = new()
+        let pe = build_test_pe("Demo", "v4.0.30319", [], 0u32, false, false)
+        assert vm_load_assembly_bytes(mut st, pe.view_of(), .None).is_ok()
+
+        provide { MockHost(move shared) } {
+            let g_idisp = sc.write_guid(IID_IDISPATCH)
+            let g_zero = sc.write_guid([0u8; 16])
+            let obj_va_ptr = sc.alloc(16u64)
+
+            // 1. Instantiate Demo.Counter (runs .cctor Seed=10 and .ctor _val=10).
+            assert clr_create_managed_instance(mut st, sc.write_w("Demo.Counter, Demo"), g_idisp, obj_va_ptr) == HR_OK
+            let ccw = guest_rd_u64(obj_va_ptr)
+            assert ccw != 0u64
+            let vtbl = guest_rd_u64(ccw)
+            assert guest_rd_u64(vtbl) == COM_VTABLE_BASE
+            // AddRef / Release
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 16u64, Win64Args.from_host_call(ccw, 0u64, 0u64, 0u64, 0u64)) == .Some(2u64)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 32u64, Win64Args.from_host_call(ccw, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            // GetIDsOfNames("Add")
+            let names_va = sc.alloc(16u64)
+            guest_wr_u64(names_va, sc.write_w("Add"))
+            let dispid_va = sc.alloc(16u64)
+            let stk = sc.alloc(128u64)
+            guest_wr_u64(stk + 0x20u64, 0u64) // lcid
+            guest_wr_u64(stk + 0x28u64, dispid_va)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 5u64 * 16u64, Win64Args.from_host_call(ccw, g_zero, names_va, 1u64, stk)) == .Some(0u64)
+            let id_add = guest_rd_u32(dispid_va).to_u64()
+            // Invoke Add(7, 5) -> 10 + 7 + 5 = 22 (reverse order in rgvarg).
+            let rgvarg = sc.alloc(48u64)
+            port_guest_mem.GuestMemSys.zero(rgvarg, 48u64)
+            guest_wr_u16(rgvarg, 3u16); guest_wr_u64(rgvarg + 8u64, 5u64)
+            guest_wr_u16(rgvarg + 24u64, 3u16); guest_wr_u64(rgvarg + 32u64, 7u64)
+            let dp = sc.alloc(32u64)
+            port_guest_mem.GuestMemSys.zero(dp, 32u64)
+            guest_wr_u64(dp, rgvarg); guest_wr_u32(dp + 16u64, 2u32)
+            let res_v = sc.alloc(32u64)
+            guest_wr_u64(stk + 0x20u64, 1u64) // DISPATCH_METHOD
+            guest_wr_u64(stk + 0x28u64, dp)
+            guest_wr_u64(stk + 0x30u64, res_v)
+            guest_wr_u64(stk + 0x38u64, 0u64)
+            guest_wr_u64(stk + 0x40u64, 0u64)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 6u64 * 16u64, Win64Args.from_host_call(ccw, id_add, g_zero, 0u64, stk)) == .Some(0u64)
+            assert guest_rd_u16(res_v) == 3u16 && guest_rd_u32(res_v + 8u64) == 22u32
+
+            // Invoke property Value -> 10.
+            guest_wr_u64(names_va, sc.write_w("Value"))
+            guest_wr_u64(stk + 0x28u64, dispid_va)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 5u64 * 16u64, Win64Args.from_host_call(ccw, g_zero, names_va, 1u64, stk)) == .Some(0u64)
+            let id_val = guest_rd_u32(dispid_va).to_u64()
+            guest_wr_u32(dp + 16u64, 0u32)
+            guest_wr_u64(stk + 0x20u64, 2u64) // DISPATCH_PROPERTYGET
+            guest_wr_u64(stk + 0x28u64, dp)
+            guest_wr_u64(stk + 0x30u64, res_v)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 6u64 * 16u64, Win64Args.from_host_call(ccw, id_val, g_zero, 0u64, stk)) == .Some(0u64)
+            assert guest_rd_u32(res_v + 8u64) == 10u32
+
+            // Invoke TryTest() (div-by-zero caught by EH clause -> returns 77).
+            guest_wr_u64(names_va, sc.write_w("TryTest"))
+            guest_wr_u64(stk + 0x28u64, dispid_va)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 5u64 * 16u64, Win64Args.from_host_call(ccw, g_zero, names_va, 1u64, stk)) == .Some(0u64)
+            let id_try = guest_rd_u32(dispid_va).to_u64()
+            guest_wr_u64(stk + 0x20u64, 1u64)
+            guest_wr_u64(stk + 0x28u64, dp)
+            guest_wr_u64(stk + 0x30u64, res_v)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 6u64 * 16u64, Win64Args.from_host_call(ccw, id_try, g_zero, 0u64, stk)) == .Some(0u64)
+            assert guest_rd_u32(res_v + 8u64) == 77u32
+
+            // Release Counter.
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 32u64, Win64Args.from_host_call(ccw, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            // 2. Instantiate System.Text.StringBuilder and call ToString (BSTR) + Append.
+            assert clr_create_managed_instance(mut st, sc.write_w("System.Text.StringBuilder"), g_idisp, obj_va_ptr) == HR_OK
+            let sb = guest_rd_u64(obj_va_ptr)
+            guest_wr_u64(names_va, sc.write_w("Append"))
+            guest_wr_u64(stk + 0x28u64, dispid_va)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 5u64 * 16u64, Win64Args.from_host_call(sb, g_zero, names_va, 1u64, stk)) == .Some(0u64)
+            let id_app = guest_rd_u32(dispid_va).to_u64()
+            let bstr_raw = sc.alloc(32u64)
+            guest_wr_u32(bstr_raw, 4u32) // "Hi" = 2 UTF-16 units = 4 bytes
+            guest_wr_u16(bstr_raw + 4u64, 72u16); guest_wr_u16(bstr_raw + 6u64, 105u16); guest_wr_u16(bstr_raw + 8u64, 0u16)
+            guest_wr_u16(rgvarg, 8u16); guest_wr_u64(rgvarg + 8u64, bstr_raw + 4u64)
+            guest_wr_u32(dp + 16u64, 1u32)
+            guest_wr_u64(stk + 0x20u64, 1u64)
+            guest_wr_u64(stk + 0x28u64, dp)
+            guest_wr_u64(stk + 0x30u64, res_v)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 6u64 * 16u64, Win64Args.from_host_call(sb, id_app, g_zero, 0u64, stk)) == .Some(0u64)
+            // Release returned VT_DISPATCH ref and read ToString.
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 32u64, Win64Args.from_host_call(sb, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            guest_wr_u64(names_va, sc.write_w("ToString"))
+            guest_wr_u64(stk + 0x28u64, dispid_va)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 5u64 * 16u64, Win64Args.from_host_call(sb, g_zero, names_va, 1u64, stk)) == .Some(0u64)
+            let id_ts = guest_rd_u32(dispid_va).to_u64()
+            guest_wr_u32(dp + 16u64, 0u32)
+            guest_wr_u64(stk + 0x20u64, 1u64)
+            guest_wr_u64(stk + 0x28u64, dp)
+            guest_wr_u64(stk + 0x30u64, res_v)
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 6u64 * 16u64, Win64Args.from_host_call(sb, id_ts, g_zero, 0u64, stk)) == .Some(0u64)
+            assert guest_rd_u16(res_v) == 8u16
+            assert read_wide_z_unchecked(guest_rd_u64(res_v + 8u64), 32u64) == "Hi"
+            assert dispatch_va_with_host(mut st, COM_VTABLE_BASE + 32u64, Win64Args.from_host_call(sb, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        }
+        st.destroy()
+        let _ = port_guest_mem.GuestMemSys.vm_free(rw, 131072u64)
+    }
+}

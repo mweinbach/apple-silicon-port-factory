@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/bcl/math_marshal.rs.
+
+/// `System.Math`, `System.MathF`, and `System.Runtime.InteropServices.Marshal`
+/// BCL intrinsics. `Marshal` allocations prefer `MscoreeClrHost.marshal_*` and
+/// fall back to `ClrVm`'s owned `ManagedHeap` tracked in `vm.marshal_allocs`.
+namespace win32_mscoree_clr
+
+pub fn bcl_dispatch_math(intr: BclIntrinsic, args: [CilVal]) -> CilVal {
+    let a = arg_or(args, 0u64, .I32(0i32))
+    let b = arg_or(args, 1u64, .I32(0i32))
+    let c = arg_or(args, 2u64, .I32(0i32))
+    match intr {
+        .MathAbsF64 => .F64(std.f64.abs(a.as_f64()))
+        .MathAbsI64 => {
+            let x = a.as_i64()
+            .I64(if x < 0i64 { wrap_negi64(x) } else { x })
+        }
+        .MathAbsI32 => {
+            let x = a.as_i32()
+            .I32(if x < 0i32 { wrap_negi32(x) } else { x })
+        }
+        .MathMinF64 => .F64(std.f64.min(a.as_f64(), b.as_f64()))
+        .MathMinI64 => .I64(std.num.min(a.as_i64(), b.as_i64()))
+        .MathMinI32 => .I32(std.num.min(a.as_i32(), b.as_i32()))
+        .MathMaxF64 => .F64(std.f64.max(a.as_f64(), b.as_f64()))
+        .MathMaxI64 => .I64(std.num.max(a.as_i64(), b.as_i64()))
+        .MathMaxI32 => .I32(std.num.max(a.as_i32(), b.as_i32()))
+        .MathClampF64 => .F64(std.f64.clamp(a.as_f64(), b.as_f64(), c.as_f64()))
+        .MathClampI64 => .I64(std.num.clamp(a.as_i64(), b.as_i64(), c.as_i64()))
+        .MathClampI32 => .I32(std.num.clamp(a.as_i32(), b.as_i32(), c.as_i32()))
+        .MathSignF64 => {
+            let x = a.as_f64()
+            .I32(if x > 0.0 { 1i32 } else if x < 0.0 { -1i32 } else { 0i32 })
+        }
+        .MathSignInt => {
+            let x = a.as_i64()
+            .I32(if x > 0i64 { 1i32 } else if x < 0i64 { -1i32 } else { 0i32 })
+        }
+        .MathSqrt => .F64(std.f64.sqrt(a.as_f64()))
+        .MathPow => .F64(std.f64.pow(a.as_f64(), b.as_f64()))
+        .MathExp => .F64(std.f64.exp(a.as_f64()))
+        .MathLog => if args.len() >= 2u64 {
+            .F64(std.f64.ln(a.as_f64()) / std.f64.ln(b.as_f64()))
+        } else {
+            .F64(std.f64.ln(a.as_f64()))
+        }
+        .MathLog10 => .F64(std.f64.log10(a.as_f64()))
+        .MathLog2 => .F64(std.f64.log2(a.as_f64()))
+        .MathSin => .F64(std.f64.sin(a.as_f64()))
+        .MathCos => .F64(std.f64.cos(a.as_f64()))
+        .MathTan => .F64(std.f64.tan(a.as_f64()))
+        .MathAsin => .F64(std.f64.asin(a.as_f64()))
+        .MathAcos => .F64(std.f64.acos(a.as_f64()))
+        .MathAtan => .F64(std.f64.atan(a.as_f64()))
+        .MathAtan2 => .F64(std.f64.atan2(a.as_f64(), b.as_f64()))
+        .MathSinh => .F64(std.f64.sinh(a.as_f64()))
+        .MathCosh => .F64(std.f64.cosh(a.as_f64()))
+        .MathTanh => .F64(std.f64.tanh(a.as_f64()))
+        .MathFloor => .F64(std.f64.floor(a.as_f64()))
+        .MathCeiling => .F64(std.f64.ceil(a.as_f64()))
+        .MathRound => .F64(std.f64.round(a.as_f64()))
+        .MathTruncate => .F64(std.f64.trunc(a.as_f64()))
+        .MathFma => .F64(std.f64.fma(a.as_f64(), b.as_f64(), c.as_f64()))
+        _ => .F64(0.0)
+    }
+}
+
+priv fn ptr_with_ofs(args: [CilVal], ofs_idx: u64) -> u64 {
+    let base = arg_i64(args, 0u64)
+    let ofs = arg_i32(args, ofs_idx).to_i64()
+    wrap_addi64(base, ofs).cast_unsigned()
+}
+
+priv fn marshal_alloc_impl(
+    mut vm: ClrVm,
+    sz: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let req = if sz < 1u64 { 1u64 } else { sz }
+    if MscoreeClrHost.marshal_alloc(req) is .Some(p) { return p }
+    let p = vm.heap.alloc_raw(req)
+    if p != 0u64 { let _ = vm.marshal_allocs.insert(p) }
+    p
+}
+
+pub fn bcl_dispatch_marshal(
+    mut vm: ClrVm,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    match intr {
+        .MarshalAllocHGlobal => {
+            let si = arg_i64(args, 0u64)
+            let sz = if si < 1i64 { 1u64 } else { si.cast_unsigned() }
+            .Ok(.Some(.NativeInt(marshal_alloc_impl(mut vm, sz).cast_signed())))
+        }
+        .MarshalReAllocHGlobal => {
+            let p = arg_i64(args, 0u64).cast_unsigned()
+            let si = arg_i64(args, 1u64)
+            let sz = if si < 1i64 { 1u64 } else { si.cast_unsigned() }
+            if vm.marshal_allocs.contains(p) {
+                let np = vm.heap.realloc_raw(p, sz)
+                if np != 0u64 && np != p {
+                    let _ = vm.marshal_allocs.remove(p)
+                    let _ = vm.marshal_allocs.insert(np)
+                }
+                return .Ok(.Some(.NativeInt(np.cast_signed())))
+            }
+            if MscoreeClrHost.marshal_realloc(p, sz) is .Some(np) {
+                return .Ok(.Some(.NativeInt(np.cast_signed())))
+            }
+            .Ok(.Some(.NativeInt(marshal_alloc_impl(mut vm, sz).cast_signed())))
+        }
+        .MarshalFreeHGlobal => {
+            let p = arg_i64(args, 0u64).cast_unsigned()
+            if p != 0u64 {
+                if vm.marshal_allocs.remove(p) {
+                    let _ = vm.heap.free_raw(p)
+                } else {
+                    let _ = MscoreeClrHost.marshal_free(p)
+                }
+            }
+            .Ok(.None)
+        }
+        .MarshalReadByte => {
+            let p = if args.len() >= 2u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            .Ok(.Some(.I32(if p != 0u64 { guest_rd_u8(p).to_i32() } else { 0i32 })))
+        }
+        .MarshalReadInt16 => {
+            let p = if args.len() >= 2u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            .Ok(.Some(.I32(if p != 0u64 { guest_rd_u16(p).to_i16().to_i32() } else { 0i32 })))
+        }
+        .MarshalReadInt32 => {
+            let p = if args.len() >= 2u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            .Ok(.Some(.I32(if p != 0u64 { guest_rd_u32(p).cast_signed() } else { 0i32 })))
+        }
+        .MarshalReadInt64 => {
+            let p = if args.len() >= 2u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            .Ok(.Some(.I64(if p != 0u64 { guest_rd_u64(p).cast_signed() } else { 0i64 })))
+        }
+        .MarshalReadIntPtr => {
+            let p = if args.len() >= 2u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            .Ok(.Some(.NativeInt(if p != 0u64 { guest_rd_u64(p).cast_signed() } else { 0i64 })))
+        }
+        .MarshalWriteByte => {
+            let p = if args.len() >= 3u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            let val = (arg_i32(args, if args.len() >= 3u64 { 2u64 } else { 1u64 }).cast_unsigned() & 0xFFu32).to_u8()
+            if p != 0u64 { guest_wr_u8(p, val) }
+            .Ok(.None)
+        }
+        .MarshalWriteInt16 => {
+            let p = if args.len() >= 3u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            let val = (arg_i32(args, if args.len() >= 3u64 { 2u64 } else { 1u64 }).cast_unsigned() & 0xFFFFu32).to_u16()
+            if p != 0u64 { guest_wr_u16(p, val) }
+            .Ok(.None)
+        }
+        .MarshalWriteInt32 => {
+            let p = if args.len() >= 3u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            let val = arg_i32(args, if args.len() >= 3u64 { 2u64 } else { 1u64 })
+            if p != 0u64 { guest_wr_i32(p, val) }
+            .Ok(.None)
+        }
+        .MarshalWriteInt64 | .MarshalWriteIntPtr => {
+            let p = if args.len() >= 3u64 { ptr_with_ofs(args, 1u64) } else { arg_i64(args, 0u64).cast_unsigned() }
+            let val = arg_i64(args, if args.len() >= 3u64 { 2u64 } else { 1u64 }).cast_unsigned()
+            if p != 0u64 { guest_wr_u64(p, val) }
+            .Ok(.None)
+        }
+        .MarshalCopyFromArray => {
+            if args.len() >= 4u64 {
+                let arr = arg_obj(args, 0u64)
+                let start = nonneg_u64(arg_i32(args, 1u64))
+                let dst = arg_i64(args, 2u64).cast_unsigned()
+                let cnt = nonneg_u64(arg_i32(args, 3u64))
+                if vm.heap.array_info(arr) is .Some(info) {
+                    let n = std.num.min(cnt, sat_sub64(info.0, start))
+                    if dst != 0u64 && n > 0u64 {
+                        port_guest_mem.GuestMemSys.copy(dst, arr + MONO_ARRAY_DATA_OFFSET + start * info.1, n * info.1)
+                    }
+                }
+            }
+            .Ok(.None)
+        }
+        .MarshalCopyToArray => {
+            if args.len() >= 4u64 {
+                let src = arg_i64(args, 0u64).cast_unsigned()
+                let arr = arg_obj(args, 1u64)
+                let start = nonneg_u64(arg_i32(args, 2u64))
+                let cnt = nonneg_u64(arg_i32(args, 3u64))
+                if vm.heap.array_info(arr) is .Some(info) {
+                    let n = std.num.min(cnt, sat_sub64(info.0, start))
+                    if src != 0u64 && n > 0u64 {
+                        port_guest_mem.GuestMemSys.copy(arr + MONO_ARRAY_DATA_OFFSET + start * info.1, src, n * info.1)
+                    }
+                }
+            }
+            .Ok(.None)
+        }
+        .MarshalStringToAnsi => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let bytes = std.bytes.of_str(s)
+            let p = marshal_alloc_impl(mut vm, bytes.len() + 1u64)
+            if p != 0u64 {
+                if !bytes.is_empty() { guest_write_bytes(p, bytes.view_of()) }
+                guest_wr_u8(p + bytes.len(), 0u8)
+            }
+            .Ok(.Some(.NativeInt(p.cast_signed())))
+        }
+        .MarshalStringToUni => {
+            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let raw = win32_rt_base.utf8_to_utf16le_z(s)
+            let p = marshal_alloc_impl(mut vm, raw.len())
+            if p != 0u64 { guest_write_bytes(p, raw.view_of()) }
+            .Ok(.Some(.NativeInt(p.cast_signed())))
+        }
+        .MarshalPtrToStringAnsi => {
+            let p = arg_i64(args, 0u64).cast_unsigned()
+            if p == 0u64 {
+                .Ok(.Some(.Obj(0u64)))
+            } else {
+                .Ok(.Some(.Obj(vm.alloc_string(read_ansi_z_unchecked(p, 65536u64)))))
+            }
+        }
+        .MarshalPtrToStringUni => {
+            let p = arg_i64(args, 0u64).cast_unsigned()
+            if p == 0u64 {
+                .Ok(.Some(.Obj(0u64)))
+            } else {
+                .Ok(.Some(.Obj(vm.alloc_string(read_wide_z_unchecked(p, 65536u64)))))
+            }
+        }
+        .MarshalGetLastWin32Error => .Ok(.Some(.I32(get_last_error().cast_signed())))
+        .MarshalSizeOf => {
+            let sz: u64 = if args.is_empty() {
+                8u64
+            } else {
+                match args[0u64] {
+                    .Obj(obj) => match vm.heap.slot_for_managed(obj) {
+                        .Some(slot) => match vm.heap.entries[slot].kind {
+                            .TypeObj { represented_class_id } => vm.classes[represented_class_id].elem_size
+                            _ => match vm.object_class_id(obj) {
+                                .Some(cid) => vm.classes[cid].elem_size
+                                .None => 8u64
+                            }
+                        }
+                        .None => 8u64
+                    }
+                    .ValueType { class_id, .. } => vm.value_type_size(class_id.to_u64())
+                    .I32(_) => 4u64
+                    _ => 8u64
+                }
+            }
+            .Ok(.Some(.I32(sz.to_i32())))
+        }
+        .MarshalGetFnPtrForDelegate => {
+            let del_obj = arg_obj(args, 0u64)
+            if vm.heap.slot_for_managed(del_obj) is .Some(slot) {
+                if vm.heap.entries[slot].kind is .Delegate { method_id, target_obj, .. } {
+                    let asm_id = vm.methods[method_id].asm_id
+                    return match vm.alloc_delegate_trampoline(DelegateBinding { asm_id, method_id, target_obj }) {
+                        .Ok(fp) => .Ok(.Some(.NativeInt(fp.cast_signed())))
+                        .Err(e) => .Err(move e)
+                    }
+                }
+            }
+            .Ok(.Some(.NativeInt(0i64)))
+        }
+        _ => .Ok(.None)
+    }
+}

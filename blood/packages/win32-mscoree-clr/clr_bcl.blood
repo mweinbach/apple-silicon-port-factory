@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/bcl.rs.
+
+/// Essential BCL intrinsics dispatcher (`bcl_dispatch_newobj` and
+/// `bcl_dispatch_intrinsic`) delegating string, collection, math, and marshal
+/// families to companion modules so every `match` stays strictly `<= 64` arms.
+namespace win32_mscoree_clr
+
+priv fn arg_or(args: [CilVal], idx: u64, fb: CilVal) -> CilVal {
+    if idx < args.len() { args[idx] } else { fb }
+}
+
+priv fn arg_obj(args: [CilVal], idx: u64) -> u64 {
+    if idx < args.len() { args[idx].as_obj() } else { 0u64 }
+}
+
+priv fn arg_i32(args: [CilVal], idx: u64) -> i32 {
+    if idx < args.len() { args[idx].as_i32() } else { 0i32 }
+}
+
+priv fn arg_i64(args: [CilVal], idx: u64) -> i64 {
+    if idx < args.len() { args[idx].as_i64() } else { 0i64 }
+}
+
+priv fn arg_f64(args: [CilVal], idx: u64) -> f64 {
+    if idx < args.len() { args[idx].as_f64() } else { 0.0 }
+}
+
+priv fn parse_i32_trimmed(s: str) -> i32 {
+    let t = s.trim()
+    let parsed: Option<i64> = try std.num.parse_i64(t)
+    let .Some(v) = parsed else { return 0i32 }
+    if v < -2147483648i64 || v > 2147483647i64 { return 0i32 }
+    v.to_i32()
+}
+
+priv fn parse_i64_trimmed(s: str) -> i64 {
+    let t = s.trim()
+    let parsed: Option<i64> = try std.num.parse_i64(t)
+    parsed ?? 0i64
+}
+
+priv fn parse_f64_trimmed(s: str) -> f64 {
+    let t = s.trim()
+    let parsed: Option<f64> = try std.num.parse_f64(t)
+    parsed ?? 0.0
+}
+
+pub fn bcl_dispatch_newobj(
+    mut vm: ClrVm,
+    intr: BclNewObjIntrinsic,
+    args: [CilVal],
+) -> Result<CilVal, VmError> needs { port_guest_mem.GuestMemSys } {
+    match intr {
+        .Object => .Ok(.Obj(vm.alloc_object_for_class(vm.core.object)))
+        .StringEmpty => .Ok(.Obj(vm.empty_string()))
+        .StringFromCharArray => {
+            let arr = arg_obj(args, 0u64)
+            if arr == 0u64 { return .Ok(.Obj(vm.empty_string())) }
+            let len = match vm.heap.array_info(arr) {
+                .Some(p) => p.0
+                .None => 0u64
+            }
+            let u16s: Vec<u16> = Vec.with_capacity(len)
+            for i in 0u64..len {
+                u16s.push(guest_rd_u16(arr + MONO_ARRAY_DATA_OFFSET + i * 2u64))
+            }
+            .Ok(.Obj(vm.alloc_string_utf16(u16s.view_of())))
+        }
+        .StringFromCharPtr => {
+            let ptr = arg_i64(args, 0u64).cast_unsigned()
+            if ptr == 0u64 {
+                .Ok(.Obj(vm.empty_string()))
+            } else {
+                .Ok(.Obj(vm.alloc_string(read_wide_z_unchecked(ptr, 65536u64))))
+            }
+        }
+        .StringFromCharCount => {
+            let ch = (arg_i32(args, 0u64).cast_unsigned() & 0xFFFFu32).to_u16()
+            let cnt_i = arg_i32(args, 1u64)
+            let cnt = if cnt_i > 0i32 { cnt_i.to_u64() } else { 0u64 }
+            let u16s: Vec<u16> = Vec.with_capacity(cnt)
+            for _ in 0u64..cnt { u16s.push(ch) }
+            .Ok(.Obj(vm.alloc_string_utf16(u16s.view_of())))
+        }
+        .StringFromCharArraySlice => {
+            let arr = arg_obj(args, 0u64)
+            let s_i = arg_i32(args, 1u64)
+            let c_i = arg_i32(args, 2u64)
+            let start = if s_i > 0i32 { s_i.to_u64() } else { 0u64 }
+            let cnt = if c_i > 0i32 { c_i.to_u64() } else { 0u64 }
+            let len = match vm.heap.array_info(arr) {
+                .Some(p) => p.0
+                .None => 0u64
+            }
+            let end = std.num.min(sat_add64(start, cnt), len)
+            let n = sat_sub64(end, start)
+            let u16s: Vec<u16> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                u16s.push(guest_rd_u16(arr + MONO_ARRAY_DATA_OFFSET + (start + i) * 2u64))
+            }
+            .Ok(.Obj(vm.alloc_string_utf16(u16s.view_of())))
+        }
+        .IntPtr => .Ok(.NativeInt(arg_i64(args, 0u64)))
+        .StringBuilderEmpty => {
+            let vt = vm.classes[vm.core.string_builder].mono_vtable
+            .Ok(.Obj(vm.heap.alloc_string_builder(vt, "")))
+        }
+        .StringBuilderFromString => {
+            let init = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let vt = vm.classes[vm.core.string_builder].mono_vtable
+            .Ok(.Obj(vm.heap.alloc_string_builder(vt, init)))
+        }
+        .ListEmpty => {
+            let vt = vm.classes[vm.core.list_cls].mono_vtable
+            .Ok(.Obj(vm.heap.alloc_list(vt, 0u64)))
+        }
+        .ListWithCapacity => {
+            let ci = arg_i32(args, 0u64)
+            let cap = if ci > 0i32 { ci.to_u64() } else { 0u64 }
+            let vt = vm.classes[vm.core.list_cls].mono_vtable
+            .Ok(.Obj(vm.heap.alloc_list(vt, cap)))
+        }
+        .DictionaryEmpty => {
+            let vt = vm.classes[vm.core.dict_cls].mono_vtable
+            .Ok(.Obj(vm.heap.alloc_dictionary(vt, 0u64)))
+        }
+        .DictionaryWithCapacity => {
+            let ci = arg_i32(args, 0u64)
+            let cap = if ci > 0i32 { ci.to_u64() } else { 0u64 }
+            let vt = vm.classes[vm.core.dict_cls].mono_vtable
+            .Ok(.Obj(vm.heap.alloc_dictionary(vt, cap)))
+        }
+        .Exception(cid) => {
+            let msg = vm.heap.read_string(arg_obj(args, 0u64)) ?? vm.classes[cid].full_name()
+            .Ok(.Obj(vm.make_exception(cid, msg)))
+        }
+        .GenericObject(cid) => .Ok(.Obj(vm.alloc_object_for_class(cid)))
+    }
+}
+
+priv fn bcl_dispatch_env(
+    mut vm: ClrVm,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Option<CilVal> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    match intr {
+        .EnvGetTickCount => .Some(.I32(low_u32(MscoreeClrHost.tick_count64()).cast_signed()))
+        .EnvGetTickCount64 => .Some(.I64(MscoreeClrHost.tick_count64().cast_signed()))
+        .EnvGetProcessorCount => .Some(.I32(MscoreeClrHost.processor_count().cast_signed()))
+        .EnvGetIs64Bit => .Some(.I32(1i32))
+        .EnvGetNewLine => .Some(.Obj(vm.alloc_string("\r\n")))
+        .EnvGetCurrentDirectory => .Some(.Obj(vm.alloc_string(MscoreeClrHost.cwd())))
+        .EnvGetMachineName => .Some(.Obj(vm.alloc_string(MscoreeClrHost.machine_name())))
+        .EnvGetUserName => {
+            let u = MscoreeClrHost.get_env("USERNAME") ?? "player"
+            .Some(.Obj(vm.alloc_string(u)))
+        }
+        .EnvGetEnvVar => {
+            let key = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            if key.is_empty() { return .Some(.Obj(0u64)) }
+            match MscoreeClrHost.get_env(key) {
+                .Some(val) => .Some(.Obj(vm.alloc_string(val)))
+                .None => .Some(.Obj(0u64))
+            }
+        }
+        .EnvSetEnvVar => {
+            let key = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let val = vm.heap.read_string(arg_obj(args, 1u64))
+            if !key.is_empty() && !str_contains_byte(key, 61u8) {
+                let eff: Option<str> = match move val {
+                    .Some(s) => if s.is_empty() { .None } else { .Some(move s) }
+                    .None => .None
+                }
+                MscoreeClrHost.set_env(key, eff)
+            }
+            .None
+        }
+        .EnvGetEnvVars => {
+            let vars = MscoreeClrHost.env_vars()
+            let dict_vt = vm.classes[vm.core.dict_cls].mono_vtable
+            let dict_obj = vm.heap.alloc_dictionary(dict_vt, vars.len())
+            let hashes: Vec<u64> = Vec.with_capacity(vars.len())
+            let kvals: Vec<CilVal> = Vec.with_capacity(vars.len())
+            let vvals: Vec<CilVal> = Vec.with_capacity(vars.len())
+            for i in 0u64..vars.len() {
+                let ko = vm.alloc_string(vars[i].key)
+                let vo = vm.alloc_string(vars[i].value)
+                let h = match vm.heap.string_hash_u64(ko) {
+                    .Some(hv) => hv ^ 0x517C_C1B7_2722_0A95u64
+                    .None => ko
+                }
+                hashes.push(h)
+                kvals.push(.Obj(ko))
+                vvals.push(.Obj(vo))
+            }
+            if vm.heap.slot_for_managed(dict_obj) is .Some(slot) {
+                let kind = std.mem.replace(mut vm.heap.entries[slot].kind, .String)
+                match move kind {
+                    .Dictionary { entries, index } => {
+                        for i in 0u64..hashes.len() {
+                            let ei = entries.len()
+                            entries.push(DictEntry { key: kvals[i], value: vvals[i] })
+                            let b = index.remove(hashes[i]) ?? []
+                            b.push(ei)
+                            index.insert(hashes[i], move b)
+                        }
+                        vm.heap.entries[slot].kind = .Dictionary { entries: move entries, index: move index }
+                    }
+                    other => vm.heap.entries[slot].kind = move other
+                }
+            }
+            .Some(.Obj(dict_obj))
+        }
+        .EnvExpandEnvVars => {
+            match vm.heap.read_string(arg_obj(args, 0u64)) {
+                .Some(s) => .Some(.Obj(vm.alloc_string(MscoreeClrHost.expand_env(s))))
+                .None => .Some(.Obj(0u64))
+            }
+        }
+        .EnvGetCommandLineArgs => {
+            let n = vm.command_line_args.len()
+            let arr = vm.alloc_array_for_class(vm.core.string, n)
+            for i in 0u64..n {
+                let s = vm.command_line_args[i].clone()
+                let so = vm.alloc_string(s)
+                if arr != 0u64 { guest_wr_u64(arr + MONO_ARRAY_DATA_OFFSET + i * 8u64, so) }
+            }
+            .Some(.Obj(arr))
+        }
+        .EnvGetExitCode => .Some(.I32(vm.env_exit_code))
+        .EnvSetExitCode => {
+            vm.env_exit_code = arg_i32(args, 0u64)
+            .None
+        }
+        .EnvExit => {
+            let code = arg_i32(args, 0u64)
+            vm.env_exit_code = code
+            MscoreeClrHost.on_env_exit(code)
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn bcl_dispatch_core(
+    mut vm: ClrVm,
+    ex: ExecState,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Option<CilVal> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    match intr {
+        .ObjectCtor | .BaseCtorNoop | .GcNoop => .None
+        .ObjectReferenceEquals => {
+            .Some(.I32(if arg_obj(args, 0u64) == arg_obj(args, 1u64) { 1i32 } else { 0i32 }))
+        }
+        .ObjectEquals => {
+            let a = arg_or(args, 0u64, .Obj(0u64))
+            let b = arg_or(args, 1u64, .Obj(0u64))
+            let eq = if a is .Obj(pa) && b is .Obj(pb) && vm.heap.is_string(pa) && vm.heap.is_string(pb) {
+                vm.heap.strings_equal(pa, pb)
+            } else {
+                a.as_u64_bits() == b.as_u64_bits()
+            }
+            .Some(.I32(if eq { 1i32 } else { 0i32 }))
+        }
+        .ObjectGetHashCode | .RuntimeHelpersGetHashCode => {
+            let v = arg_or(args, 0u64, .Obj(0u64)).as_u64_bits()
+            .Some(.I32(low_u32((v >> 32u64) ^ v).cast_signed()))
+        }
+        .ObjectToString | .ConvertToString => {
+            let s = vm.format_val_to_string(arg_or(args, 0u64, .Obj(0u64)))
+            .Some(.Obj(vm.alloc_string(s)))
+        }
+        .ObjectGetType => {
+            let cid = vm.object_class_id(arg_obj(args, 0u64)) ?? vm.core.object
+            let vt = vm.classes[vm.core.type_cls].mono_vtable
+            .Some(.Obj(vm.heap.alloc_type_obj(vt, cid)))
+        }
+        .TypeGetTypeFromHandle => {
+            let packed = arg_or(args, 0u64, .NativeInt(0i64)).as_u64_bits()
+            let aid = packed >> 32u64
+            let tok = low_u32(packed)
+            let cid = vm.resolve_type_token_cached(aid, tok) ?? vm.core.object
+            let vt = vm.classes[vm.core.type_cls].mono_vtable
+            .Some(.Obj(vm.heap.alloc_type_obj(vt, cid)))
+        }
+        .TypeGetName => {
+            let name = match vm.heap.slot_for_managed(arg_obj(args, 0u64)) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .TypeObj { represented_class_id } => vm.classes[represented_class_id].name.clone()
+                    _ => ""
+                }
+                .None => ""
+            }
+            .Some(.Obj(vm.alloc_string(name)))
+        }
+        .TypeGetFullName => {
+            let name = match vm.heap.slot_for_managed(arg_obj(args, 0u64)) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .TypeObj { represented_class_id } => vm.classes[represented_class_id].full_name()
+                    _ => ""
+                }
+                .None => ""
+            }
+            .Some(.Obj(vm.alloc_string(name)))
+        }
+        .TypeGetNamespace => {
+            let name = match vm.heap.slot_for_managed(arg_obj(args, 0u64)) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .TypeObj { represented_class_id } => vm.classes[represented_class_id].ns.clone()
+                    _ => ""
+                }
+                .None => ""
+            }
+            .Some(.Obj(vm.alloc_string(name)))
+        }
+        .RuntimeHelpersInitArray => {
+            let arr = arg_obj(args, 0u64)
+            let packed = arg_or(args, 1u64, .NativeInt(0i64)).as_u64_bits()
+            let aid = packed >> 32u64
+            let frid = low_u32(packed) & 0x00FF_FFFFu32
+            if vm.heap.array_info(arr) is .Some(info) && aid < vm.assemblies.len() {
+                let byte_len = sat_mul64(info.0, info.1)
+                if vm.assemblies[aid].field_rvas.get_cloned(frid) is .Some(rva) {
+                    if vm.assemblies[aid].image is .Some(img) {
+                        if img.bytes_at_rva_vec(rva, byte_len) is .Some(src) {
+                            guest_write_bytes(arr + MONO_ARRAY_DATA_OFFSET, src.view_of())
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .ConsoleWrite => {
+            let msg = if args.is_empty() {
+                ""
+            } else if args.len() == 1u64 {
+                vm.format_val_to_string(args[0u64])
+            } else {
+                let fmt_s = vm.format_val_to_string(args[0u64])
+                for i in 1u64..args.len() {
+                    let k = i - 1u64
+                    let rep = vm.format_val_to_string(args[i])
+                    fmt_s = fmt_s.replace("{$k}", rep)
+                }
+                move fmt_s
+            }
+            MscoreeClrHost.console_write(msg)
+            .None
+        }
+        .ExceptionGetMessage => {
+            let msg = match vm.heap.slot_for_managed(arg_obj(args, 0u64)) {
+                .Some(slot) => match vm.heap.entries[slot].kind {
+                    .Exception { message, .. } => message.clone()
+                    _ => ""
+                }
+                .None => ""
+            }
+            .Some(.Obj(vm.alloc_string(msg)))
+        }
+        .BitConvSingleToI32 => .Some(.I32(std.f32.to_bits(arg_f64(args, 0u64).to_f32()).cast_signed()))
+        .BitConvI32ToSingle => .Some(.F64(std.f32.from_bits(arg_i32(args, 0u64).cast_unsigned()).to_f64()))
+        .BitConvDoubleToI64 => .Some(.I64(std.f64.to_bits(arg_f64(args, 0u64)).cast_signed()))
+        .BitConvI64ToDouble => .Some(.F64(std.f64.from_bits(arg_i64(args, 0u64).cast_unsigned())))
+        .IntPtrToI32 => {
+            let v = ex.read_ptr_kind(vm, arg_or(args, 0u64, .NativeInt(0i64)), .NativeInt)
+            .Some(.I32(v.as_i32()))
+        }
+        .IntPtrToI64 => {
+            let v = ex.read_ptr_kind(vm, arg_or(args, 0u64, .NativeInt(0i64)), .NativeInt)
+            .Some(.I64(v.as_i64()))
+        }
+        .IntPtrToPtr => {
+            let v = ex.read_ptr_kind(vm, arg_or(args, 0u64, .NativeInt(0i64)), .NativeInt)
+            .Some(.NativeInt(v.as_i64()))
+        }
+        .IntPtrExplicitToI32 => .Some(.I32(arg_i32(args, 0u64)))
+        .IntPtrExplicitToI64 => .Some(.I64(arg_i64(args, 0u64)))
+        .IntPtrExplicitToNative => .Some(.NativeInt(arg_i64(args, 0u64)))
+        .IntPtrOpEq => .Some(.I32(if arg_i64(args, 0u64) == arg_i64(args, 1u64) { 1i32 } else { 0i32 }))
+        .IntPtrOpNeq => .Some(.I32(if arg_i64(args, 0u64) != arg_i64(args, 1u64) { 1i32 } else { 0i32 }))
+        .Int32Parse => .Some(.I32(parse_i32_trimmed(vm.heap.read_string(arg_obj(args, 0u64)) ?? "")))
+        .Int64Parse => .Some(.I64(parse_i64_trimmed(vm.heap.read_string(arg_obj(args, 0u64)) ?? "")))
+        .PrimToStringI32 => {
+            let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .I32(0i32)), .I4).as_i32()
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .PrimToStringU32 => {
+            let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .I32(0i32)), .U4).as_i32().cast_unsigned()
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .PrimToStringI64 => {
+            let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .I64(0i64)), .I8).as_i64()
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .PrimToStringU64 => {
+            let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .I64(0i64)), .U8).as_i64().cast_unsigned()
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .PrimToStringF32 => {
+            let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .F64(0.0)), .R4).as_f64().to_f32()
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .PrimToStringF64 => {
+            let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .F64(0.0)), .R8).as_f64()
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .PrimToStringBool => {
+            let b = ex.read_ptr_kind(vm, arg_or(args, 0u64, .I32(0i32)), .Bool).is_truthy()
+            .Some(.Obj(vm.alloc_string(if b { "True" } else { "False" })))
+        }
+        .PrimToStringU8 => {
+            let n = (ex.read_ptr_kind(vm, arg_or(args, 0u64, .I32(0i32)), .U1).as_i32().cast_unsigned() & 0xFFu32)
+            .Some(.Obj(vm.alloc_string("$n")))
+        }
+        .ConvertToI32 => {
+            let a = arg_or(args, 0u64, .I32(0i32))
+            let v = match a {
+                .Obj(p) => match vm.heap.read_string(p) {
+                    .Some(s) => parse_i32_trimmed(s)
+                    .None => a.as_i32()
+                }
+                _ => a.as_i32()
+            }
+            .Some(.I32(v))
+        }
+        .ConvertToI64 => {
+            let a = arg_or(args, 0u64, .I64(0i64))
+            let v = match a {
+                .Obj(p) => match vm.heap.read_string(p) {
+                    .Some(s) => parse_i64_trimmed(s)
+                    .None => a.as_i64()
+                }
+                _ => a.as_i64()
+            }
+            .Some(.I64(v))
+        }
+        .ConvertToF64 => {
+            let a = arg_or(args, 0u64, .F64(0.0))
+            let v = match a {
+                .Obj(p) => match vm.heap.read_string(p) {
+                    .Some(s) => parse_f64_trimmed(s)
+                    .None => a.as_f64()
+                }
+                _ => a.as_f64()
+            }
+            .Some(.F64(v))
+        }
+        _ => .None
+    }
+}
+
+pub fn bcl_dispatch_intrinsic(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    intr: BclIntrinsic,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if intr is .StringGetLength | .StringGetChars | .StringConcat | .StringConcatArray
+        | .StringOpEquality | .StringOpInequality | .StringEquals | .StringCompare
+        | .StringIsNullOrEmpty | .StringIsNullOrWhiteSpace | .StringSubstring
+        | .StringContains | .StringStartsWith | .StringEndsWith | .StringIndexOfChar
+        | .StringIndexOfStr | .StringToUpper | .StringToLower | .StringTrim
+        | .StringReplaceChar | .StringReplaceStr | .StringToCharArray | .StringFormat
+        | .StringToString | .StringGetHashCode | .SbAppendChar | .SbAppendVal
+        | .SbToString | .SbGetLength | .SbClear
+    {
+        return bcl_dispatch_string(mut vm, intr, args)
+    }
+    if intr is .ArrayGetLength | .ArrayGetLongLength | .ArrayGetRank | .ArrayCopy
+        | .ArrayClear | .ArrayEmpty | .BufferBlockCopy | .BufferByteLength
+        | .BufferGetByte | .BufferSetByte | .BufferMemoryCopy | .ListAdd
+        | .ListGetCount | .ListGetItem | .ListSetItem | .ListClear | .ListContains
+        | .ListIndexOf | .ListRemoveAt | .ListRemove | .ListToArray | .DictAdd
+        | .DictGetCount | .DictGetItem | .DictSetItem | .DictContainsKey
+        | .DictTryGetValue | .DictRemove | .DictClear
+    {
+        return bcl_dispatch_collections(mut vm, mut ex, intr, args)
+    }
+    if intr is .MathAbsF64 | .MathAbsI64 | .MathAbsI32 | .MathMinF64 | .MathMinI64
+        | .MathMinI32 | .MathMaxF64 | .MathMaxI64 | .MathMaxI32 | .MathClampF64
+        | .MathClampI64 | .MathClampI32 | .MathSignF64 | .MathSignInt | .MathSqrt
+        | .MathPow | .MathExp | .MathLog | .MathLog10 | .MathLog2 | .MathSin
+        | .MathCos | .MathTan | .MathAsin | .MathAcos | .MathAtan | .MathAtan2
+        | .MathSinh | .MathCosh | .MathTanh | .MathFloor | .MathCeiling
+        | .MathRound | .MathTruncate | .MathFma | .MathUnknown
+    {
+        return .Ok(.Some(bcl_dispatch_math(intr, args)))
+    }
+    if intr is .MarshalAllocHGlobal | .MarshalReAllocHGlobal | .MarshalFreeHGlobal
+        | .MarshalReadByte | .MarshalReadInt16 | .MarshalReadInt32 | .MarshalReadInt64
+        | .MarshalReadIntPtr | .MarshalWriteByte | .MarshalWriteInt16
+        | .MarshalWriteInt32 | .MarshalWriteInt64 | .MarshalWriteIntPtr
+        | .MarshalCopyFromArray | .MarshalCopyToArray | .MarshalStringToAnsi
+        | .MarshalStringToUni | .MarshalPtrToStringAnsi | .MarshalPtrToStringUni
+        | .MarshalGetLastWin32Error | .MarshalSizeOf | .MarshalGetFnPtrForDelegate
+    {
+        return bcl_dispatch_marshal(mut vm, intr, args)
+    }
+    if intr is .EnvGetTickCount | .EnvGetTickCount64 | .EnvGetProcessorCount
+        | .EnvGetIs64Bit | .EnvGetNewLine | .EnvGetCurrentDirectory
+        | .EnvGetMachineName | .EnvGetUserName | .EnvGetEnvVar | .EnvSetEnvVar
+        | .EnvGetEnvVars | .EnvExpandEnvVars | .EnvGetCommandLineArgs
+        | .EnvGetExitCode | .EnvSetExitCode | .EnvExit
+    {
+        return .Ok(bcl_dispatch_env(mut vm, intr, args))
+    }
+    .Ok(bcl_dispatch_core(mut vm, ex, intr, args))
+}

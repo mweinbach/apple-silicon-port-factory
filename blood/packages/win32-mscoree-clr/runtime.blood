@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/runtime.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/{mscoree_main.c,metahost.c,config.c,assembly.c,
+// corruntimehost.c,tests/mscoree.c}).
+// Copyright 2006 Paul Chitescu, 2008 James Hawkins,
+// 2008 Alistair Leslie-Hughes, 2010 Vincent Povirk for CodeWeavers,
+// 2010 Louis Lenders, 2011 André Hentschel, and the Wine project authors.
+
+/// Framework CLR version selection, strict DTD-prohibiting `<configuration>`
+/// runtime config parsing, and legacy host binding (`6` exports):
+/// `CreateInterface`, `GetFileVersion`, `GetRequestedRuntimeInfo`,
+/// `CorBindToRuntime`, `CorBindToRuntimeByCfg`, `CorBindToCurrentRuntime`.
+/// (`LoadLibraryShim`, `GetRequestedRuntimeVersion`, and `CorBindToRuntimeHost`
+/// live in `win32_media_extra`.)
+namespace win32_mscoree_clr
+
+priv const RUNTIME_INFO_UPGRADE_VERSION: u32 = 1u32
+priv const STARTUP_LOADER_SAFEMODE: u32 = 0x10u32
+
+@derive(Copy, Eq, Show)
+pub struct ClrVersion {
+    pub major: u32
+    pub minor: u32
+    pub build: u32
+}
+
+pub fn clr_version_eq(a: ClrVersion, b: ClrVersion) -> bool {
+    a.major == b.major && a.minor == b.minor && a.build == b.build
+}
+
+pub fn clr_version_le(a: ClrVersion, b: ClrVersion) -> bool {
+    if a.major != b.major { return a.major < b.major }
+    if a.minor != b.minor { return a.minor < b.minor }
+    a.build <= b.build
+}
+
+/// Parse a CLR version string (`"v4.0.30319"`, `"V4.0"`, `"v2.0.50727"`).
+pub fn parse_clr_version(value: str) -> Option<ClrVersion> {
+    if value.is_empty() { return .None }
+    let first = value.byte(0u64)
+    if first != 118u8 && first != 86u8 { return .None }
+    let rest = value[1u64..value.len()].clone()
+    let parts = rest.split(".")
+    if parts.len() > 3u64 { return .None }
+    let out: [u32; 3] = [0u32; 3]
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        out[i] = parse_u32_decimal(p)?
+    }
+    .Some(ClrVersion { major: out[0u64], minor: out[1u64], build: out[2u64] })
+}
+
+priv fn has_bad_shim_name_char(s: str) -> bool {
+    if str_has_control(s) { return true }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 || b == 58u8 || b == 42u8
+            || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shim_library_path(name: str, requested: Option<str>) -> Option<str> needs { MscoreeClrHost } {
+    if name.is_empty() || has_bad_shim_name_char(name) || is_windows_device_name(name) {
+        return .None
+    }
+    let last = name.byte(name.len() - 1u64)
+    if last == 46u8 || last == 32u8 { return .None }
+    let ext: str = match str_rfind_byte(name, 46u8) {
+        .None => ".dll"
+        .Some(dot) => {
+            if dot == 0u64 { return .None }
+            let suffix = name[(dot + 1u64)..name.len()].clone()
+            if !eq_ascii_icase(suffix, "dll") { return .None }
+            ""
+        }
+    }
+    let installed = MscoreeClrHost.embedded_runtime_version()
+    let version = requested ?? installed
+    let _ = parse_clr_version(version)?
+    let base_dir = str_trim_end_backslash(MscoreeClrHost.embedded_runtime_dir())
+    let dir_path = match str_rfind_sep(base_dir) {
+        .Some(sep) => {
+            let parent = base_dir[0u64..sep].clone()
+            "$parent\\$version"
+        }
+        .None => "C:\\Windows\\Microsoft.NET\\Framework64\\$version"
+    }
+    if dir_path.len() < 3u64
+        || !is_ascii_alpha(dir_path.byte(0u64))
+        || dir_path.byte(1u64) != 58u8
+        || dir_path.byte(2u64) != 92u8
+    {
+        return .None
+    }
+    .Some("$dir_path\\$name$ext")
+}
+
+/// Resolve and load a framework-directory DLL (never `System32` or builtins).
+pub fn load_framework_library(
+    name: str,
+    requested: Option<str>,
+) -> HostU64 needs { MscoreeClrHost } {
+    let .Some(path) = shim_library_path(name, requested) else {
+        return .Err(ERROR_MOD_NOT_FOUND)
+    }
+    if !MscoreeClrHost.win_path_is_file(path) {
+        return .Err(ERROR_MOD_NOT_FOUND)
+    }
+    MscoreeClrHost.load_library_exact(path)
+}
+
+// ---------------------------------------------------------------------------
+// Strict DTD-prohibiting XML parser for `<configuration>/<startup>/<supportedRuntime>`
+// ---------------------------------------------------------------------------
+
+priv fn xml_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn xml_skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len() && xml_is_ws(b[i]) { i += 1u64 }
+    i
+}
+
+priv fn xml_is_name_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8 || b == 58u8 || b >= 0x80u8
+}
+
+priv fn xml_is_name_char(b: u8) -> bool {
+    xml_is_name_start(b) || is_ascii_digit(b) || b == 45u8 || b == 46u8
+}
+
+priv fn xml_read_name(b: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos >= b.len() || !xml_is_name_start(b[pos]) { return .None }
+    let i = pos + 1u64
+    while i < b.len() && xml_is_name_char(b[i]) { i += 1u64 }
+    let .Ok(s) = try std.text.from_utf8_slice(b[pos..i]) else { return .None }
+    .Some((move s, i))
+}
+
+priv fn xml_unescape(raw: [u8]) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch == 60u8 { return .None } // raw '<' forbidden in attribute value
+        if ch != 38u8 {
+            out.push(ch)
+            i += 1u64
+            continue
+        }
+        let semi = i + 1u64
+        while semi < raw.len() && raw[semi] != 59u8 { semi += 1u64 }
+        if semi >= raw.len() { return .None }
+        let .Ok(ent) = try std.text.from_utf8_slice(raw[(i + 1u64)..semi]) else { return .None }
+        if ent == "lt" {
+            out.push(60u8)
+        } else if ent == "gt" {
+            out.push(62u8)
+        } else if ent == "amp" {
+            out.push(38u8)
+        } else if ent == "quot" {
+            out.push(34u8)
+        } else if ent == "apos" {
+            out.push(39u8)
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            let hex = ent[2u64..ent.len()].clone()
+            if hex.is_empty() || hex.len() > 6u64 { return .None }
+            let cp: u32 = 0u32
+            for j in 0u64..hex.len() {
+                let d = hex_val(hex.byte(j))?
+                cp = (cp << 4u32) | d.to_u32()
+            }
+            if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .None }
+            if out.push_scalar(cp) == 0u64 { return .None }
+        } else if ent.starts_with("#") {
+            let dec = ent[1u64..ent.len()].clone()
+            let cp = parse_u32_decimal(dec)?
+            if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .None }
+            if out.push_scalar(cp) == 0u64 { return .None }
+        } else {
+            return .None
+        }
+        i = semi + 1u64
+    }
+    let .Ok(s) = try std.text.from_utf8(out) else { return .None }
+    .Some(move s)
+}
+
+priv fn decode_xml_bytes_to_utf8(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        return .Some(slice_copy_vec(raw, 3u64, raw.len() - 3u64))
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        let .Ok(s) = try win32_rt_base.utf16le_to_utf8(raw[2u64..raw.len()]) else { return .None }
+        return .Some(std.bytes.of_str(s))
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+        let rest = raw[2u64..raw.len()]
+        if (rest.len() % 2u64) != 0u64 { return .None }
+        let le: Vec<u8> = Vec.with_capacity(rest.len())
+        let i: u64 = 0u64
+        while i < rest.len() {
+            le.push(rest[i + 1u64])
+            le.push(rest[i])
+            i += 2u64
+        }
+        let .Ok(s) = try win32_rt_base.utf16le_to_utf8(le.view_of()) else { return .None }
+        return .Some(std.bytes.of_str(s))
+    }
+    .Some(slice_copy_vec(raw, 0u64, raw.len()))
+}
+
+priv fn xml_starts_at(b: [u8], pos: u64, lit: str) -> bool {
+    let .Some(end) = checked_add64(pos, lit.len()) else { return false }
+    if end > b.len() { return false }
+    for i in 0u64..lit.len() {
+        if b[pos + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn xml_find_at(b: [u8], start: u64, lit: str) -> Option<u64> {
+    if lit.is_empty() || start > b.len() || b.len() - start < lit.len() { return .None }
+    let limit = b.len() - lit.len() + 1u64
+    for i in start..limit {
+        if xml_starts_at(b, i, lit) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn version_matches_installed(value: str, installed: ClrVersion) -> bool {
+    let .Some(v) = parse_clr_version(value) else { return false }
+    v.major == installed.major
+        && v.minor == installed.minor
+        && (v.build == installed.build || (v.major >= 4u32 && v.build == 0u32))
+}
+
+/// Strictly parse an XML `.config` stream with DTDs prohibited and return
+/// `.Some(true)` iff `<configuration>/<startup>/<supportedRuntime version="...">`
+/// matches `installed` (and the entire XML document is well-formed).
+pub fn config_xml_matches(raw: [u8], installed: ClrVersion) -> Option<bool> {
+    let buf = decode_xml_bytes_to_utf8(raw)?
+    let b = buf.view_of()
+    let pos = xml_skip_ws(b, 0u64)
+    let stack: Vec<str> = []
+    let saw_root = false
+    let startup_depth1 = false
+    let matched = false
+    let root_ok = true
+    while pos < b.len() {
+        if b[pos] != 60u8 {
+            // Character data outside root must be whitespace only.
+            if stack.is_empty() {
+                if !xml_is_ws(b[pos]) { return .None }
+                pos += 1u64
+            } else {
+                while pos < b.len() && b[pos] != 60u8 {
+                    if b[pos] == 38u8 {
+                        let semi = pos + 1u64
+                        while semi < b.len() && b[semi] != 59u8 { semi += 1u64 }
+                        if semi >= b.len() { return .None }
+                        pos = semi + 1u64
+                    } else {
+                        pos += 1u64
+                    }
+                }
+            }
+            continue
+        }
+        if xml_starts_at(b, pos, "<!--") {
+            let end = xml_find_at(b, pos + 4u64, "-->")?
+            pos = end + 3u64
+            continue
+        }
+        if xml_starts_at(b, pos, "<![CDATA[") {
+            if stack.is_empty() { return .None }
+            let end = xml_find_at(b, pos + 9u64, "]]>")?
+            pos = end + 3u64
+            continue
+        }
+        if xml_starts_at(b, pos, "<?") {
+            let end = xml_find_at(b, pos + 2u64, "?>")?
+            pos = end + 2u64
+            continue
+        }
+        if xml_starts_at(b, pos, "<!") {
+            // Prohibit `<!DOCTYPE ...>` and any other DTD markup.
+            return .None
+        }
+        if xml_starts_at(b, pos, "</") {
+            let (ename, after) = xml_read_name(b, pos + 2u64)?
+            let p2 = xml_skip_ws(b, after)
+            if p2 >= b.len() || b[p2] != 62u8 { return .None }
+            let .Ok(open_name) = try stack.pop() else { return .None }
+            if open_name != ename { return .None }
+            if stack.len() == 1u64 { startup_depth1 = false }
+            pos = p2 + 1u64
+            continue
+        }
+        // Start tag.
+        if stack.is_empty() && saw_root { return .None }
+        let (tname, cur_in) = xml_read_name(b, pos + 1u64)?
+        let cur = cur_in
+        let depth = stack.len()
+        if depth == 0u64 {
+            saw_root = true
+            if tname != "configuration" { root_ok = false }
+        }
+        let seen_attrs: Set<str> = Set.new()
+        let ver_attr: Option<str> = .None
+        let self_close = false
+        while true {
+            let ws_start = cur
+            cur = xml_skip_ws(b, cur)
+            if cur >= b.len() { return .None }
+            if b[cur] == 62u8 {
+                cur += 1u64
+                break
+            }
+            if xml_starts_at(b, cur, "/>") {
+                self_close = true
+                cur += 2u64
+                break
+            }
+            if cur == ws_start { return .None }
+            let (aname, aend) = xml_read_name(b, cur)?
+            if !seen_attrs.insert(aname.clone()) { return .None }
+            let eqp = xml_skip_ws(b, aend)
+            if eqp >= b.len() || b[eqp] != 61u8 { return .None }
+            let qp = xml_skip_ws(b, eqp + 1u64)
+            if qp >= b.len() { return .None }
+            let quote = b[qp]
+            if quote != 34u8 && quote != 39u8 { return .None }
+            let vstart = qp + 1u64
+            let vend = vstart
+            while vend < b.len() && b[vend] != quote { vend += 1u64 }
+            if vend >= b.len() { return .None }
+            let aval = xml_unescape(b[vstart..vend])?
+            if aname == "version" { ver_attr = .Some(move aval) }
+            cur = vend + 1u64
+        }
+        if root_ok {
+            if depth == 1u64 {
+                startup_depth1 = tname == "startup"
+            } else if depth == 2u64 && startup_depth1 && tname == "supportedRuntime" {
+                if ver_attr is .Some(v) {
+                    if version_matches_installed(v, installed) { matched = true }
+                }
+            }
+        }
+        if !self_close {
+            if stack.len() >= 256u64 { return .None }
+            stack.push(move tname)
+        } else if depth == 1u64 {
+            startup_depth1 = false
+        }
+        pos = cur
+    }
+    if !saw_root || !stack.is_empty() { return .None }
+    .Some(root_ok && matched)
+}
+
+priv fn read_file_clr_version(
+    name_va: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let path = match read_terminated_text_w(name_va, 32768u64) {
+        .Some(p) => move p
+        .None => return .Err(HR_POINTER)
+    }
+    let bytes = match MscoreeClrHost.read_win_file(path, MAX_SN_IMAGE) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    if bytes.is_empty() { return .Err(HR_FAIL) }
+    match read_assembly_version_from_bytes(bytes.view_of()) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err(HR_FAIL)
+    }
+}
+
+priv fn config_file_matches(
+    filename: str,
+    installed: ClrVersion,
+) -> Option<bool> needs { MscoreeClrHost } {
+    match MscoreeClrHost.read_config_file_bytes(filename) {
+        .Ok(bytes) => config_xml_matches(bytes.view_of(), installed)
+        .Err(_) => .None
+    }
+}
+
+priv fn select_runtime(
+    exe_va: u64,
+    requested: Option<str>,
+    config_va: u64,
+    flags: u32,
+) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let dir = MscoreeClrHost.embedded_runtime_dir()
+    let version = MscoreeClrHost.embedded_runtime_version()
+    let .Some(installed) = parse_clr_version(version) else {
+        return .Err(CLR_E_SHIM_RUNTIME)
+    }
+    let exe_name: Option<str> = match read_terminated_text_opt_w(exe_va, 32768u64) {
+        .Some(s) if !s.is_empty() => .Some(move s)
+        _ => .None
+    }
+    let cfg_name: Option<str> = match read_terminated_text_opt_w(config_va, 32768u64) {
+        .Some(c) => .Some(move c)
+        .None => match exe_name {
+            .Some(e) => .Some("$e.config")
+            .None => .None
+        }
+    }
+    let by_config: Option<bool> = match cfg_name {
+        .Some(c) => config_file_matches(c, installed)
+        .None => .None
+    }
+    if !(by_config is .Some(true)) {
+        let candidate: Option<str> = if requested.is_none() && exe_name.is_some() {
+            match read_file_clr_version(exe_va) {
+                .Ok(v) => .Some(move v)
+                .Err(hr) => return .Err(hr)
+            }
+        } else {
+            requested
+        }
+        let upgrade = (flags & RUNTIME_INFO_UPGRADE_VERSION) != 0u32
+        match candidate {
+            .Some(val) => {
+                let .Some(target) = parse_clr_version(val) else {
+                    return .Err(CLR_E_SHIM_RUNTIME)
+                }
+                if !clr_version_eq(target, installed) && !(upgrade && clr_version_le(target, installed)) {
+                    return .Err(CLR_E_SHIM_RUNTIME)
+                }
+            }
+            .None => {
+                if !upgrade { return .Err(CLR_E_SHIM_RUNTIME) }
+            }
+        }
+    }
+    let directory = if dir.ends_with("\\") { dir.clone() } else { "$dir\\" }
+    .Ok((move directory, move version))
+}
+
+priv fn bind_runtime_common(
+    version_opt: Option<str>,
+    config_va: u64,
+    flags: u32,
+    class_guid: [u8],
+    iid_guid: [u8],
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    match select_runtime(0u64, version_opt, config_va, flags) {
+        .Ok(_) => {}
+        .Err(hr) => return hr
+    }
+    let (host_opt, want_cor): (Option<u64>, bool) = if guid_eq_bytes(class_guid, CLSID_COR_RUNTIME_HOST) {
+        (MscoreeClrHost.get_cor_runtime_host(), true)
+    } else if guid_eq_bytes(class_guid, CLSID_CLR_RUNTIME_HOST) {
+        (MscoreeClrHost.get_clr_runtime_host(), false)
+    } else {
+        return HR_CLASSNOTAVAILABLE
+    }
+    let iid_ok = if want_cor {
+        guid_eq_bytes(iid_guid, IID_ICOR_RUNTIME_HOST) || guid_eq_bytes(iid_guid, IID_IUNKNOWN)
+    } else {
+        guid_eq_bytes(iid_guid, IID_ICLR_RUNTIME_HOST) || guid_eq_bytes(iid_guid, IID_IUNKNOWN)
+    }
+    if !iid_ok { return HR_NOINTERFACE }
+    let .Some(host_va) = host_opt else { return CLR_E_SHIM_RUNTIME }
+    if host_va == 0u64 { return CLR_E_SHIM_RUNTIME }
+    let bhr = MscoreeClrHost.mscoree_bind()
+    if bhr != HR_OK { return bhr }
+    guest_wr_u64(out_va, host_va)
+    HR_OK
+}
+
+/// `HRESULT CreateInterface(REFCLSID clsid, REFIID riid, LPVOID *ppInterface)`.
+pub fn create_interface(
+    class_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(out_va) { return HR_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    if !guid_eq_bytes(clsid.view_of(), CLSID_CLR_METAHOST) {
+        return HR_CLASSNOTAVAILABLE
+    }
+    if !guid_eq_bytes(iid.view_of(), IID_ICLR_METAHOST) && !guid_eq_bytes(iid.view_of(), IID_IUNKNOWN) {
+        return HR_NOINTERFACE
+    }
+    MscoreeClrHost.clr_create_instance(clsid.view_of(), iid.view_of(), out_va)
+}
+
+/// `HRESULT GetFileVersion(LPCWSTR szFilename, LPWSTR szBuffer, DWORD cchBuffer, DWORD *dwLength)`.
+pub fn get_file_version(
+    file_va: u64,
+    buffer_va: u64,
+    cap: u32,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if file_va == 0u64 || !writable_u32(count_va) { return HR_POINTER }
+    guest_wr_u32(count_va, cap)
+    match read_file_clr_version(file_va) {
+        .Ok(ver) => write_wide_output(ver, buffer_va, cap, count_va)
+        .Err(hr) => hr
+    }
+}
+
+/// `HRESULT GetRequestedRuntimeInfo(...)` (`11` Win64 args).
+pub fn get_requested_runtime_info(
+    exe_va: u64,
+    requested_va: u64,
+    config_va: u64,
+    _startup_flags: u32,
+    runtime_flags: u32,
+    directory_va: u64,
+    dir_cap: u32,
+    dir_len_va: u64,
+    version_va: u64,
+    version_cap: u32,
+    version_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let requested = read_terminated_text_opt_w(requested_va, 32768u64)
+    let upper_v = match requested {
+        .Some(r) => !r.is_empty() && r.byte(0u64) == 86u8
+        .None => false
+    }
+    let (path, raw_selected) = match select_runtime(exe_va, requested, config_va, runtime_flags) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    let selected = if upper_v && !raw_selected.is_empty() {
+        let tail = raw_selected[1u64..raw_selected.len()].clone()
+        "V$tail"
+    } else {
+        move raw_selected
+    }
+    let hr = write_wide_output(selected, version_va, version_cap, version_len_va)
+    if hr < 0i32 { return hr }
+    write_wide_output(path, directory_va, dir_cap, dir_len_va)
+}
+
+/// `HRESULT CorBindToRuntime(LPCWSTR pwszVersion, LPCWSTR pwszBuildFlavor, REFCLSID rclsid, REFIID riid, LPVOID FAR *ppv)`.
+pub fn cor_bind_to_runtime(
+    mut st: MscoreeClrState,
+    version_va: u64,
+    flavor_va: u64,
+    class_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(out_va) { return HR_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    if flavor_va != 0u64 {
+        let .Some(name) = read_terminated_text_w(flavor_va, 32768u64) else {
+            return HR_POINTER
+        }
+        if eq_ascii_icase(name, "svr") { return CLR_E_SHIM_RUNTIME }
+        if !eq_ascii_icase(name, "wks") { return HR_INVALIDARG }
+    }
+    let flags = if version_va == 0u64 { RUNTIME_INFO_UPGRADE_VERSION } else { 0u32 }
+    let ver_opt = read_terminated_text_opt_w(version_va, 32768u64)
+    let hr = bind_runtime_common(ver_opt, 0u64, flags, clsid.view_of(), iid.view_of(), out_va)
+    if hr == HR_OK {
+        st.startup_flags = 0u32
+        MscoreeClrHost.set_startup_flags(0u32)
+    }
+    hr
+}
+
+/// `HRESULT CorBindToRuntimeByCfg(IStream *pCfgStream, DWORD reserved, DWORD startupFlags, REFCLSID rclsid, REFIID riid, LPVOID *ppv)`.
+pub fn cor_bind_to_runtime_by_cfg(
+    mut st: MscoreeClrState,
+    stream_va: u64,
+    reserved: u32,
+    startup_flags: u32,
+    class_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(out_va) { return HR_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    if class_va == 0u64 || iid_va == 0u64 || stream_va == 0u64 { return HR_POINTER }
+    if reserved != 0u32 { return HR_INVALIDARG }
+    if (startup_flags & (std.u32.MAX ^ STARTUP_LOADER_SAFEMODE)) != 0u32 {
+        return CLR_E_SHIM_RUNTIME
+    }
+    // Snapshot both GUIDs before any `IStream::AddRef`/`Read` can re-enter.
+    let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    let stream_bytes = match MscoreeClrHost.read_config_stream_bytes(stream_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let version = MscoreeClrHost.embedded_runtime_version()
+    let .Some(installed) = parse_clr_version(version) else { return CLR_E_SHIM_RUNTIME }
+    if !(config_xml_matches(stream_bytes.view_of(), installed) is .Some(true)) {
+        return CLR_E_SHIM_RUNTIME
+    }
+    let hr = bind_runtime_common(.Some(move version), 0u64, 0u32, clsid.view_of(), iid.view_of(), out_va)
+    if hr == HR_OK {
+        st.startup_flags = startup_flags
+        MscoreeClrHost.set_startup_flags(startup_flags)
+    }
+    hr
+}
+
+/// `HRESULT CorBindToCurrentRuntime(LPCWSTR pwszFileName, REFCLSID rclsid, REFIID riid, LPVOID *ppv)`.
+pub fn cor_bind_to_current_runtime(
+    config_va: u64,
+    class_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(out_va) { return HR_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    bind_runtime_common(.None, config_va, RUNTIME_INFO_UPGRADE_VERSION, clsid.view_of(), iid.view_of(), out_va)
+}

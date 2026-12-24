@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/identity.rs (uses public-key
+// token computation from tokens.rs, adapted from Wine 12.0-rc2
+// dlls/fusion/assembly.c; ECMA-335 II.22.2).
+// Copyright 2008 James Hawkins, and the Wine project authors.
+
+/// Assembly display-name query parsing, matching, and formatting helpers
+/// (`AssemblyQuery`, `assembly_display_name`, `assembly_architecture`) shared
+/// across `mscorwks.dll` (`GetAssemblyIdentityFromFile`, `GetCLRIdentityManager`)
+/// and `mscoree.dll`. Not registered as `mscoree.dll` exports (per
+/// `db/win32_apis.tsv`, `GetAssemblyIdentityFromFile` is exported by
+/// `mscorwks.dll` / `fusion.dll`, owned by slot `0x80`).
+namespace win32_mscoree_clr
+
+/// Parsed partial or full Fusion-style assembly display name.
+@derive(Eq, Show)
+pub struct AssemblyQuery {
+    pub simple: str
+    pub culture: Option<str>
+    pub version: Vec<u16>
+    /// `.None` = unspecified; `.Some(.None)` = `PublicKeyToken=null`;
+    /// `.Some(.Some(8 bytes))` = explicit hex token.
+    pub token: Option<Option<Vec<u8>>>
+    pub architecture: Option<str>
+}
+
+priv fn valid_identity_component(s: str) -> bool {
+    if s.is_empty() || str_has_control(s) || is_windows_device_name(s) {
+        return false
+    }
+    let last = s.byte(s.len() - 1u64)
+    if last == 46u8 || last == 32u8 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 58u8 || b == 47u8 || b == 92u8 || b == 34u8 || b == 42u8
+            || b == 63u8 || b == 60u8 || b == 62u8 || b == 124u8
+            || b == 44u8 || b == 59u8 || b == 61u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_arch_name(value: str) -> bool {
+    eq_ascii_icase(value, "MSIL")
+        || eq_ascii_icase(value, "x86")
+        || eq_ascii_icase(value, "IA64")
+        || eq_ascii_icase(value, "AMD64")
+        || eq_ascii_icase(value, "ARM")
+        || eq_ascii_icase(value, "ARM64")
+}
+
+/// Parse a Fusion-style assembly display name into an `AssemblyQuery`.
+pub fn AssemblyQuery.parse(display: str) -> Result<AssemblyQuery, i32> {
+    let parts = display.split(",")
+    if parts.is_empty() { return .Err(FUSION_E_INVALID_NAME) }
+    let first = parts[0u64].trim()
+    if !valid_identity_component(first) { return .Err(FUSION_E_INVALID_NAME) }
+    let q = AssemblyQuery {
+        simple: move first
+        culture: .None
+        version: []
+        token: .None
+        architecture: .None
+    }
+    for i in 1u64..parts.len() {
+        let part = parts[i].trim()
+        let .Some(eq_pos) = str_find_byte(part, 61u8) else {
+            return .Err(FUSION_E_INVALID_NAME)
+        }
+        let attr = ascii_lower_str(part[0u64..eq_pos].trim())
+        let value = strip_quotes(part[(eq_pos + 1u64)..part.len()].trim())
+        if attr == "version" && q.version.is_empty() {
+            let pieces = value.split(".")
+            for j in 0u64..pieces.len() {
+                let piece = pieces[j]
+                if q.version.len() == 4u64 || !str_all_ascii_digits(piece) {
+                    return .Err(FUSION_E_INVALID_NAME)
+                }
+                let .Some(v) = parse_u32_decimal(piece) else {
+                    return .Err(FUSION_E_INVALID_NAME)
+                }
+                if v > 0xFFFFu32 { return .Err(FUSION_E_INVALID_NAME) }
+                q.version.push(v.to_u16())
+            }
+        } else if attr == "culture" && q.culture.is_none() {
+            if !valid_identity_component(value) { return .Err(FUSION_E_INVALID_NAME) }
+            q.culture = if eq_ascii_icase(value, "neutral") { .Some("") } else { .Some(move value) }
+        } else if attr == "publickeytoken" && q.token.is_none() {
+            if eq_ascii_icase(value, "null") {
+                q.token = .Some(.None)
+            } else {
+                if value.len() != 16u64 { return .Err(FUSION_E_INVALID_NAME) }
+                let tok: Vec<u8> = Vec.with_capacity(8u64)
+                for j in 0u64..8u64 {
+                    let .Some(hi) = hex_val(value.byte(j * 2u64)) else {
+                        return .Err(FUSION_E_INVALID_NAME)
+                    }
+                    let .Some(lo) = hex_val(value.byte(j * 2u64 + 1u64)) else {
+                        return .Err(FUSION_E_INVALID_NAME)
+                    }
+                    tok.push((hi << 4u8) | lo)
+                }
+                q.token = .Some(.Some(move tok))
+            }
+        } else if attr == "processorarchitecture" && q.architecture.is_none() && is_valid_arch_name(value) {
+            q.architecture = .Some(move value)
+        } else {
+            return .Err(FUSION_E_INVALID_NAME)
+        }
+    }
+    .Ok(move q)
+}
+
+/// Return the ECMA-335 processor architecture label for a parsed assembly image.
+pub fn assembly_architecture(image: AssemblyImage, bytes: [u8]) -> Option<str> {
+    let nt = slice_u32(bytes, 0x3Cu64)?.to_u64()
+    let machine = slice_u16(bytes, nt + 4u64)?
+    match machine {
+        0x014Cu16 => if (image.cor20.flags & 3u32) == 1u32 { .Some("MSIL") } else { .Some("x86") }
+        0x8664u16 => .Some("AMD64")
+        0x0200u16 => .Some("IA64")
+        0x01C4u16 => .Some("ARM")
+        0xAA64u16 => .Some("ARM64")
+        _ => .None
+    }
+}
+
+/// Check whether `image` satisfies every specified field in `q`.
+pub fn AssemblyQuery.matches(
+    q: AssemblyQuery,
+    image: AssemblyImage,
+    bytes: [u8],
+) -> bool needs { MscoreeClrHost } {
+    if image.assemblies.is_empty() { return false }
+    let row = image.assemblies[0u64]
+    if !eq_ascii_icase(image.get_string(row.name), q.simple) { return false }
+    for i in 0u64..q.version.len() {
+        if row.version[i] != q.version[i] { return false }
+    }
+    if q.culture is .Some(c) {
+        if !eq_ascii_icase(image.get_string(row.culture), c) { return false }
+    }
+    if q.architecture is .Some(a) {
+        match assembly_architecture(image, bytes) {
+            .Some(actual) => if !eq_ascii_icase(actual, a) { return false }
+            .None => return false
+        }
+    }
+    match q.token {
+        .None => true
+        .Some(.None) => row.public_key == 0u32
+        .Some(.Some(expected)) => {
+            let blob = image.get_blob_vec(row.public_key)
+            match public_key_token(blob.view_of()) {
+                .Ok(actual) => slice_eq(actual.view_of(), expected.view_of())
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+/// Format the canonical Fusion display name for `image`.
+pub fn assembly_display_name(
+    image: AssemblyImage,
+) -> Result<str, i32> needs { MscoreeClrHost } {
+    if image.assemblies.is_empty() { return .Err(E_BADIMAGEFORMAT) }
+    let row = image.assemblies[0u64]
+    let name = image.get_string(row.name)
+    let raw_culture = image.get_string(row.culture)
+    if !valid_identity_component(name) || (!raw_culture.is_empty() && !valid_identity_component(raw_culture)) {
+        return .Err(E_BADIMAGEFORMAT)
+    }
+    let culture = if raw_culture.is_empty() { "neutral" } else { raw_culture }
+    let key = if row.public_key == 0u32 {
+        "null"
+    } else {
+        let blob = image.get_blob_vec(row.public_key)
+        match public_key_token(blob.view_of()) {
+            .Ok(tok) => format_hex_lower(tok.view_of())
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let a = row.version[0u64].to_u64()
+    let b = row.version[1u64].to_u64()
+    let c = row.version[2u64].to_u64()
+    let d = row.version[3u64].to_u64()
+    let display = "$name, Version=$a.$b.$c.$d, Culture=$culture, PublicKeyToken=$key"
+    if assembly_architecture(image, image.raw.view_of()) is .Some(arch) {
+        display.push(", processorArchitecture=")
+        display.push(arch)
+    }
+    .Ok(move display)
+}

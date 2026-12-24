@@ -1,0 +1,781 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/interp.rs.
+
+/// Hot-loop ECMA-335 CIL bytecode interpreter (`clr_execute_method_with_vm`).
+/// Splits single-byte opcodes cleanly into compact helpers (`<= 64` arms per
+/// `match`) and delegates `call`/`newobj`/fields/`0xFE` to `clr_interp_ops.blood`.
+namespace win32_mscoree_clr
+
+priv fn interp_do_conv_unchecked(op: u8, v: CilVal) -> CilVal {
+    match op {
+        0x67u8 => .I32(low_u8(v.as_u64_bits()).to_i8().to_i32())
+        0x68u8 => .I32(low_u16(v.as_u64_bits()).to_i16().to_i32())
+        0x69u8 => .I32(v.as_i32())
+        0x6Au8 => .I64(v.as_i64())
+        0x6Bu8 => .F64(v.as_f64().to_f32().to_f64())
+        0x6Cu8 => .F64(v.as_f64())
+        0x6Du8 => .I32(low_u32(v.as_u64_bits()).cast_signed())
+        0x6Eu8 => match v {
+            .I32(x) => .I64(x.cast_unsigned().to_u64().cast_signed())
+            .I64(x) => .I64(x)
+            .NativeInt(x) => .I64(x)
+            .F64(x) => .I64(if std.f64.is_finite(x) && x >= 0.0 { x.to_u64().cast_signed() } else { 0i64 })
+            _ => .I64(v.as_u64_bits().cast_signed())
+        }
+        0x76u8 => match v {
+            .I32(x) => .F64(x.cast_unsigned().to_f64())
+            .I64(x) => .F64(x.cast_unsigned().to_f64())
+            .NativeInt(x) => .F64(x.cast_unsigned().to_f64())
+            .F64(x) => .F64(x)
+            _ => .F64(v.as_u64_bits().to_f64())
+        }
+        0xD1u8 => .I32(low_u16(v.as_u64_bits()).to_i32())
+        0xD2u8 => .I32(low_u8(v.as_u64_bits()).to_i32())
+        0xD3u8 => .NativeInt(v.as_i64())
+        _ => .NativeInt(v.as_u64_bits().cast_signed())
+    }
+}
+
+priv fn ldind_kind(op: u8) -> StorageKind {
+    match op {
+        0x46u8 => .I1
+        0x47u8 => .U1
+        0x48u8 => .I2
+        0x49u8 => .U2
+        0x4Au8 => .I4
+        0x4Bu8 => .U4
+        0x4Cu8 => .I8
+        0x4Du8 => .NativeInt
+        0x4Eu8 => .R4
+        0x4Fu8 => .R8
+        _ => .Ref
+    }
+}
+
+priv fn stind_kind(op: u8) -> StorageKind {
+    match op {
+        0x51u8 => .Ref
+        0x52u8 => .I1
+        0x53u8 => .I2
+        0x54u8 => .I4
+        0x55u8 => .I8
+        0x56u8 => .R4
+        0x57u8 => .R8
+        _ => .NativeInt
+    }
+}
+
+priv fn ldelem_kind(op: u8) -> StorageKind {
+    match op {
+        0x90u8 => .I1
+        0x91u8 => .U1
+        0x92u8 => .I2
+        0x93u8 => .U2
+        0x94u8 => .I4
+        0x95u8 => .U4
+        0x96u8 => .I8
+        0x97u8 => .NativeInt
+        0x98u8 => .R4
+        0x99u8 => .R8
+        _ => .Ref
+    }
+}
+
+priv fn stelem_kind(op: u8) -> StorageKind {
+    match op {
+        0x9Bu8 => .NativeInt
+        0x9Cu8 => .I1
+        0x9Du8 => .I2
+        0x9Eu8 => .I4
+        0x9Fu8 => .I8
+        0xA0u8 => .R4
+        0xA1u8 => .R8
+        _ => .Ref
+    }
+}
+
+priv fn interp_do_array_elem(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    f_idx: u64,
+    asm_id: u64,
+    instr_ip: u64,
+    ip: u64,
+    op: u8,
+    tok: Option<u32>,
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+    if (op >= 0x90u8 && op <= 0x9Au8) || op == 0xA3u8 {
+        let idx = ex_pop(mut ex, f_idx).as_i64()
+        let arr = ex_pop(mut ex, f_idx).as_obj()
+        return match array_elem_ptr(vm, arr, idx) {
+            .Ok(pair) => {
+                let ep = pair.0
+                let elem_sz = pair.1
+                if tok is .Some(t) {
+                    let cid = vm.resolve_type_token_cached(asm_id, t) ?? vm.core.object
+                    if vm.classes[cid].primitive_sig is .Some(ps) {
+                        ex.val_stack.push(read_kind_from_va(StorageKind.from_sig(ps), ep))
+                    } else if vm.classes[cid].is_value_type {
+                        let sz = std.num.min(vm.value_type_size(cid), elem_sz)
+                        let buf = ex.arena.alloc(mut vm.heap, sz)
+                        if buf != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.copy(buf, ep, sz) }
+                        ex.val_stack.push(.ValueType { class_id: cid.to_u32(), ptr: buf })
+                    } else {
+                        ex.val_stack.push(read_kind_from_va(.Ref, ep))
+                    }
+                } else {
+                    ex.val_stack.push(read_kind_from_va(ldelem_kind(op), ep))
+                }
+                .Ok(.Continue)
+            }
+            .Err(true) => ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.null_ref, "NullReferenceException in ldelem")
+            .Err(false) => ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.index_out_of_range, "IndexOutOfRangeException in ldelem")
+        }
+    }
+    let val = ex_pop(mut ex, f_idx)
+    let idx = ex_pop(mut ex, f_idx).as_i64()
+    let arr = ex_pop(mut ex, f_idx).as_obj()
+    match array_elem_ptr(vm, arr, idx) {
+        .Ok(pair) => {
+            let ep = pair.0
+            let elem_sz = pair.1
+            if val is .ValueType { class_id: vcid, ptr: sp } {
+                let sz = std.num.min(vm.value_type_size(vcid.to_u64()), elem_sz)
+                if sp != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.copy(ep, sp, sz) }
+            } else {
+                let kind = if op == 0xA4u8 {
+                    let cid = match tok {
+                        .Some(t) => vm.resolve_type_token_cached(asm_id, t) ?? vm.core.object
+                        .None => vm.core.object
+                    }
+                    match vm.classes[cid].primitive_sig {
+                        .Some(ps) => StorageKind.from_sig(ps)
+                        .None => StorageKind.Ref
+                    }
+                } else {
+                    stelem_kind(op)
+                }
+                write_kind_to_va(kind, ep, val)
+            }
+            .Ok(.Continue)
+        }
+        .Err(true) => ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.null_ref, "NullReferenceException in stelem")
+        .Err(false) => ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.index_out_of_range, "IndexOutOfRangeException in stelem")
+    }
+}
+
+priv fn interp_do_obj_ops(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    f_idx: u64,
+    asm_id: u64,
+    instr_ip: u64,
+    code: [u8],
+    mut ip: u64,
+    op: u8,
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+    let tok = code_u32(code, ip)
+    ip += 4u64
+    if op == 0x70u8 {
+        let src = ex_pop(mut ex, f_idx)
+        let dst = ex_pop(mut ex, f_idx)
+        let sz = match vm.resolve_type_token_cached(asm_id, tok) {
+            .Some(cid) => vm.classes[cid].elem_size
+            .None => 8u64
+        }
+        if raw_ptr_from_val(src) is .Some(sp) && raw_ptr_from_val(dst) is .Some(dp) && sz > 0u64 {
+            port_guest_mem.GuestMemSys.move_bytes(dp, sp, sz)
+        }
+        return .Ok(.Continue)
+    }
+    if op == 0x71u8 {
+        let src = ex_pop(mut ex, f_idx)
+        let cid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
+        if vm.classes[cid].primitive_sig is .Some(ps) {
+            ex.val_stack.push(ex.read_ptr_kind(vm, src, StorageKind.from_sig(ps)))
+        } else if !vm.classes[cid].is_value_type {
+            ex.val_stack.push(ex.read_ptr_kind(vm, src, .Ref))
+        } else {
+            let sz = vm.value_type_size(cid)
+            let dst_buf = ex.arena.alloc(mut vm.heap, sz)
+            let resolved: CilVal = match src {
+                .StaticFieldPtr(fid) => {
+                    let fi = fid.to_u64()
+                    if fi < vm.fields.len() { vm.fields[fi].static_value } else { .Obj(0u64) }
+                }
+                .LocalPtr { frame, idx } => ex.read_local(frame.to_u64(), idx.to_u64())
+                .ArgPtr { frame, idx } => ex.read_arg(frame.to_u64(), idx.to_u64())
+                _ => src
+            }
+            if raw_ptr_from_val(resolved) is .Some(sp) && dst_buf != 0u64 && sz > 0u64 {
+                port_guest_mem.GuestMemSys.copy(dst_buf, sp, sz)
+            }
+            ex.val_stack.push(.ValueType { class_id: cid.to_u32(), ptr: dst_buf })
+        }
+        return .Ok(.Continue)
+    }
+    // 0x81 stobj
+    let val = ex_pop(mut ex, f_idx)
+    let dst = ex_pop(mut ex, f_idx)
+    let cid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
+    if val is .ValueType { class_id: vcid, ptr: sp } {
+        if raw_ptr_from_val(dst) is .Some(dp) {
+            let sz = vm.value_type_size(vcid.to_u64())
+            if sp != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.copy(dp, sp, sz) }
+        } else if dst.as_managed_addr() is .Some(addr) {
+            ex.write_managed_addr_kind(mut vm, addr, .Ref, val)
+        }
+    } else {
+        let kind = match vm.classes[cid].primitive_sig {
+            .Some(ps) => StorageKind.from_sig(ps)
+            .None => StorageKind.Ref
+        }
+        ex.write_ptr_kind(mut vm, dst, kind, val)
+    }
+    .Ok(.Continue)
+}
+
+/// Execute a managed method (by global `method_id`) on `vm` with `args`.
+pub fn clr_execute_method_with_vm(
+    mut vm: ClrVm,
+    method_id: u64,
+    move args: Vec<CilVal>,
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if vm.classify_method_cached(method_id) is .Some(target) {
+        match move target {
+            .PInvoke(mid) => return invoke_pinvoke_standalone(mut vm, mid, args.view_of())
+            .InternalCall { fn_ptr, ret_sig } => return invoke_icall(fn_ptr, ret_sig, args.view_of())
+            _ => {}
+        }
+    }
+    let ex = ExecState.new()
+    let initial_argc = args.len()
+    for i in 0u64..initial_argc { ex.val_stack.push(args[i]) }
+    match ex.push_frame_in_place(mut vm, method_id, 0u64, initial_argc, .None) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e.clone())
+    }
+
+    while !ex.frames.is_empty() {
+        let f_idx = ex.frames.len() - 1u64
+        let body = clone_method_body(ex.frames[f_idx].body)
+        let code = body.code.view_of()
+        let asm_id = ex.frames[f_idx].asm_id
+        let arg_base = ex.frames[f_idx].arg_base
+        let local_base = ex.frames[f_idx].local_base
+        let ip = ex.frames[f_idx].ip
+        let constrained_tok = ex.frames[f_idx].constrained_token
+        ex.frames[f_idx].constrained_token = .None
+
+        let reload = false
+        while !reload {
+            if ip >= code.len() {
+                let out = ex.pop_frame(mut vm, .None)
+                if ex.frames.is_empty() { return .Ok(out) }
+                reload = true
+                break
+            }
+            let instr_ip = ip
+            let op = code[ip]
+            ip += 1u64
+            let constrained: Option<u32> = if op != 0xFEu8 {
+                let c = constrained_tok
+                constrained_tok = .None
+                c
+            } else {
+                .None
+            }
+
+            // Fast range checks (no `..=` match patterns in Blood).
+            if op == 0x00u8 || op == 0x01u8 {
+                // nop / break
+            } else if op >= 0x02u8 && op <= 0x05u8 {
+                let idx = (op - 0x02u8).to_u64()
+                let v: CilVal = if idx < ex.frames[f_idx].arg_count { ex.val_stack[arg_base + idx] } else { .I32(0i32) }
+                ex.val_stack.push(v)
+            } else if op >= 0x06u8 && op <= 0x09u8 {
+                let idx = (op - 0x06u8).to_u64()
+                let v: CilVal = if idx < ex.frames[f_idx].local_count { ex.val_stack[local_base + idx] } else { .I32(0i32) }
+                ex.val_stack.push(v)
+            } else if op >= 0x0Au8 && op <= 0x0Du8 {
+                let idx = (op - 0x0Au8).to_u64()
+                let v = ex_pop(mut ex, f_idx)
+                ex.store_local(vm, f_idx, idx, v)
+            } else if op >= 0x15u8 && op <= 0x1Eu8 {
+                ex.val_stack.push(.I32(op.to_i32() - 0x16i32))
+            } else if (op >= 0x2Eu8 && op <= 0x37u8) || (op >= 0x3Bu8 && op <= 0x44u8) {
+                let kind = if op <= 0x37u8 { op - 0x2Eu8 } else { op - 0x3Bu8 }
+                let d: i64 = if op <= 0x37u8 {
+                    let b = code_u8(code, ip).to_i8().to_i64()
+                    ip += 1u64
+                    b
+                } else {
+                    let w = code_u32(code, ip).cast_signed().to_i64()
+                    ip += 4u64
+                    w
+                }
+                let b = ex_pop(mut ex, f_idx)
+                let a = ex_pop(mut ex, f_idx)
+                if cil_eval_branch_cmp(kind, a, b) { ip = add_ip_rel(ip, d) }
+            } else if op >= 0x46u8 && op <= 0x50u8 {
+                let pv = ex_pop(mut ex, f_idx)
+                ex.val_stack.push(ex.read_ptr_kind(vm, pv, ldind_kind(op)))
+            } else if (op >= 0x51u8 && op <= 0x57u8) || op == 0xDFu8 {
+                let val = ex_pop(mut ex, f_idx)
+                let av = ex_pop(mut ex, f_idx)
+                ex.write_ptr_kind(mut vm, av, stind_kind(op), val)
+            } else if (op >= 0x67u8 && op <= 0x6Eu8) || op == 0x76u8 || op == 0xD1u8 || op == 0xD2u8 || op == 0xD3u8 || op == 0xE0u8 {
+                let v = ex_pop(mut ex, f_idx)
+                ex.val_stack.push(interp_do_conv_unchecked(op, v))
+            } else if (op >= 0x82u8 && op <= 0x8Au8) || (op >= 0xB3u8 && op <= 0xBCu8) || op == 0xD4u8 || op == 0xD5u8 {
+                let v = ex_pop(mut ex, f_idx)
+                match cil_conv_checked(op, v) {
+                    .Some(r) => ex.val_stack.push(r)
+                    .None => {
+                        match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.overflow, "OverflowException in conv.ovf") {
+                            .Ok(_) => { reload = true }
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                }
+            } else if op >= 0xD6u8 && op <= 0xDBu8 {
+                let b = ex_pop(mut ex, f_idx)
+                let a = ex_pop(mut ex, f_idx)
+                match cil_arith_checked(op, a, b) {
+                    .Some(r) => ex.val_stack.push(r)
+                    .None => {
+                        match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.overflow, "OverflowException in arithmetic") {
+                            .Ok(_) => { reload = true }
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                }
+            } else if (op >= 0x90u8 && op <= 0xA4u8) {
+                let tok: Option<u32> = if op == 0xA3u8 || op == 0xA4u8 {
+                    let t = code_u32(code, ip); ip += 4u64; .Some(t)
+                } else {
+                    .None
+                }
+                match interp_do_array_elem(mut vm, mut ex, f_idx, asm_id, instr_ip, ip, op, tok) {
+                    .Ok(.ReloadFrame) => { reload = true }
+                    .Ok(.Continue) => {}
+                    .Err(e) => return .Err(e.clone())
+                }
+            } else {
+                match op {
+                    0x0Eu8 => {
+                        let idx = code_u8(code, ip).to_u64(); ip += 1u64
+                        let v: CilVal = if idx < ex.frames[f_idx].arg_count { ex.val_stack[arg_base + idx] } else { .I32(0i32) }
+                        ex.val_stack.push(v)
+                    }
+                    0x0Fu8 => {
+                        let idx = code_u8(code, ip).to_u64(); ip += 1u64
+                        let pv = match ex.read_arg(f_idx, idx) {
+                            .ValueType { ptr, .. } => CilVal.RawPtr(ptr)
+                            _ => CilVal.ArgPtr { frame: f_idx.to_u32(), idx: idx.to_u32() }
+                        }
+                        ex.val_stack.push(pv)
+                    }
+                    0x10u8 => {
+                        let idx = code_u8(code, ip).to_u64(); ip += 1u64
+                        let v = ex_pop(mut ex, f_idx)
+                        ex.store_arg(vm, f_idx, idx, v)
+                        local_base = ex.frames[f_idx].local_base
+                    }
+                    0x11u8 => {
+                        let idx = code_u8(code, ip).to_u64(); ip += 1u64
+                        let v: CilVal = if idx < ex.frames[f_idx].local_count { ex.val_stack[local_base + idx] } else { .I32(0i32) }
+                        ex.val_stack.push(v)
+                    }
+                    0x12u8 => {
+                        let idx = code_u8(code, ip).to_u64(); ip += 1u64
+                        let pv = match ex.read_local(f_idx, idx) {
+                            .ValueType { ptr, .. } => CilVal.RawPtr(ptr)
+                            _ => CilVal.LocalPtr { frame: f_idx.to_u32(), idx: idx.to_u32() }
+                        }
+                        ex.val_stack.push(pv)
+                    }
+                    0x13u8 => {
+                        let idx = code_u8(code, ip).to_u64(); ip += 1u64
+                        let v = ex_pop(mut ex, f_idx)
+                        ex.store_local(vm, f_idx, idx, v)
+                    }
+                    0x14u8 => ex.val_stack.push(.Obj(0u64))
+                    0x1Fu8 => {
+                        let v = code_u8(code, ip).to_i8().to_i32(); ip += 1u64
+                        ex.val_stack.push(.I32(v))
+                    }
+                    0x20u8 => {
+                        let v = code_u32(code, ip).cast_signed(); ip += 4u64
+                        ex.val_stack.push(.I32(v))
+                    }
+                    0x21u8 => {
+                        let v = code_i64(code, ip); ip += 8u64
+                        ex.val_stack.push(.I64(v))
+                    }
+                    0x22u8 => {
+                        let bits = code_u32(code, ip); ip += 4u64
+                        ex.val_stack.push(.F64(std.f32.from_bits(bits).to_f64()))
+                    }
+                    0x23u8 => {
+                        let bits = code_i64(code, ip).cast_unsigned(); ip += 8u64
+                        ex.val_stack.push(.F64(std.f64.from_bits(bits)))
+                    }
+                    0x25u8 => ex.val_stack.push(ex_peek(ex, f_idx, .I32(0i32)))
+                    0x26u8 => { let _ = ex_pop(mut ex, f_idx) }
+                    0x27u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        let tmid: Option<u64> = if ((tok >> 24u32) & 0xFFu32).to_u8() == MD_TBL_METHOD_DEF {
+                            let rid = (tok & 0x00FF_FFFFu32).to_u64()
+                            if rid >= 1u64 && rid <= vm.assemblies[asm_id].method_ids.len() {
+                                .Some(vm.assemblies[asm_id].method_ids[rid - 1u64])
+                            } else { .None }
+                        } else {
+                            match vm.resolve_call_entry_cached(asm_id, tok) {
+                                .Some(e) => match e.target {
+                                    .Managed(mid) => .Some(mid)
+                                    _ => .None
+                                }
+                                .None => .None
+                            }
+                        }
+                        if tmid is .Some(mid) {
+                            match ex.replace_top_frame(mut vm, mid) {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                    }
+                    0x28u8 | 0x6Fu8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        match interp_do_call(mut vm, mut ex, f_idx, asm_id, instr_ip, ip, op == 0x6Fu8, tok, constrained) {
+                            .Ok(.ReloadFrame) => { reload = true }
+                            .Ok(.Continue) => {}
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    0x29u8 => {
+                        let sig_tok = code_u32(code, ip); ip += 4u64
+                        let fn_ptr = ex_pop(mut ex, f_idx).as_i64().cast_unsigned()
+                        ex.frames[f_idx].ip = ip
+                        let sig = vm.resolve_standalone_sig_cached(asm_id, sig_tok)
+                        let raw_args: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+                        let k = sig.params.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            let v = ex_pop(mut ex, f_idx)
+                            if k < 8u64 { raw_args[k] = v.as_u64_bits() }
+                        }
+                        if fn_ptr == 0u64 {
+                            match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.null_ref, "NullReferenceException in calli") {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        } else {
+                            match invoke_calli(fn_ptr, sig.ret, raw_args) {
+                                .Ok(.Some(r)) => ex.val_stack.push(r)
+                                .Ok(.None) => {}
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                    }
+                    0x2Au8 => {
+                        let ret_v: Option<CilVal> = if ex.frames[f_idx].newobj_result.is_some()
+                            || vm.methods[ex.frames[f_idx].method_id].is_void_ret
+                        {
+                            .None
+                        } else {
+                            .Some(ex_peek(ex, f_idx, .I32(0i32)))
+                        }
+                        let out = ex.pop_frame(mut vm, ret_v)
+                        if ex.frames.is_empty() { return .Ok(out) }
+                        reload = true
+                    }
+                    0x2Bu8 => { let d = code_u8(code, ip).to_i8().to_i64(); ip = add_ip_rel(ip + 1u64, d) }
+                    0x38u8 => { let d = code_u32(code, ip).cast_signed().to_i64(); ip = add_ip_rel(ip + 4u64, d) }
+                    0x2Cu8 | 0x39u8 => {
+                        let d = if op == 0x2Cu8 {
+                            let b = code_u8(code, ip).to_i8().to_i64(); ip += 1u64; b
+                        } else {
+                            let w = code_u32(code, ip).cast_signed().to_i64(); ip += 4u64; w
+                        }
+                        if !ex_pop(mut ex, f_idx).is_truthy() { ip = add_ip_rel(ip, d) }
+                    }
+                    0x2Du8 | 0x3Au8 => {
+                        let d = if op == 0x2Du8 {
+                            let b = code_u8(code, ip).to_i8().to_i64(); ip += 1u64; b
+                        } else {
+                            let w = code_u32(code, ip).cast_signed().to_i64(); ip += 4u64; w
+                        }
+                        if ex_pop(mut ex, f_idx).is_truthy() { ip = add_ip_rel(ip, d) }
+                    }
+                    0x45u8 => {
+                        let count = code_u32(code, ip).to_u64(); ip += 4u64
+                        let base_table = ip
+                        let next_ip = base_table + count * 4u64
+                        ip = next_ip
+                        let idx = ex_pop(mut ex, f_idx).as_i32().cast_unsigned().to_u64()
+                        if idx < count && base_table + idx * 4u64 + 4u64 <= code.len() {
+                            let rel = std.bytes.load_u32_le(code, base_table + idx * 4u64).cast_signed().to_i64()
+                            ip = add_ip_rel(next_ip, rel)
+                        }
+                    }
+                    0x58u8 | 0x59u8 | 0x5Au8 => {
+                        let b = ex_pop(mut ex, f_idx); let a = ex_pop(mut ex, f_idx)
+                        ex.val_stack.push(cil_arith_bin(a, b, op - 0x58u8))
+                    }
+                    0x5Bu8 | 0x5Cu8 => {
+                        let b = ex_pop(mut ex, f_idx); let a = ex_pop(mut ex, f_idx)
+                        match cil_arith_div(a, b, op == 0x5Cu8) {
+                            .Ok(v) => ex.val_stack.push(v)
+                            .Err(dz) => {
+                                let cls = if dz { vm.core.div_by_zero } else { vm.core.overflow }
+                                let msg = if dz { "DivideByZeroException" } else { "OverflowException in div" }
+                                match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, cls, msg) {
+                                    .Ok(_) => { reload = true }
+                                    .Err(e) => return .Err(e.clone())
+                                }
+                            }
+                        }
+                    }
+                    0x5Du8 | 0x5Eu8 => {
+                        let b = ex_pop(mut ex, f_idx); let a = ex_pop(mut ex, f_idx)
+                        match cil_arith_rem(a, b, op == 0x5Eu8) {
+                            .Ok(v) => ex.val_stack.push(v)
+                            .Err(dz) => {
+                                let cls = if dz { vm.core.div_by_zero } else { vm.core.overflow }
+                                let msg = if dz { "DivideByZeroException" } else { "OverflowException in rem" }
+                                match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, cls, msg) {
+                                    .Ok(_) => { reload = true }
+                                    .Err(e) => return .Err(e.clone())
+                                }
+                            }
+                        }
+                    }
+                    0x5Fu8 | 0x60u8 | 0x61u8 => {
+                        let b = ex_pop(mut ex, f_idx); let a = ex_pop(mut ex, f_idx)
+                        ex.val_stack.push(cil_bitwise_bin(a, b, op - 0x5Fu8))
+                    }
+                    0x62u8 | 0x63u8 | 0x64u8 => {
+                        let b = ex_pop(mut ex, f_idx); let a = ex_pop(mut ex, f_idx)
+                        ex.val_stack.push(cil_shift_bin(a, b, op - 0x62u8))
+                    }
+                    0x65u8 => {
+                        let a = ex_pop(mut ex, f_idx)
+                        let r: CilVal = match a {
+                            .I32(v) => .I32(wrap_negi32(v))
+                            .I64(v) => .I64(wrap_negi64(v))
+                            .NativeInt(v) => .NativeInt(wrap_negi64(v))
+                            .F64(v) => .F64(0.0 - v)
+                            _ => .I32(0i32)
+                        }
+                        ex.val_stack.push(r)
+                    }
+                    0x66u8 => {
+                        let a = ex_pop(mut ex, f_idx)
+                        let r: CilVal = match a {
+                            .I32(v) => .I32(v ^ -1i32)
+                            .I64(v) => .I64(v ^ -1i64)
+                            .NativeInt(v) => .NativeInt(v ^ -1i64)
+                            _ => .I32(0i32)
+                        }
+                        ex.val_stack.push(r)
+                    }
+                    0x70u8 | 0x71u8 | 0x81u8 => {
+                        match interp_do_obj_ops(mut vm, mut ex, f_idx, asm_id, instr_ip, code, mut ip, op) {
+                            .Ok(.ReloadFrame) => { reload = true }
+                            .Ok(.Continue) => {}
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    0x72u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        ex.val_stack.push(.Obj(vm.intern_user_string(asm_id, tok)))
+                    }
+                    0x73u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        match interp_do_newobj(mut vm, mut ex, f_idx, asm_id, instr_ip, ip, tok) {
+                            .Ok(.ReloadFrame) => { reload = true }
+                            .Ok(.Continue) => {}
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    0x74u8 | 0x75u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        let obj = ex_pop(mut ex, f_idx).as_obj()
+                        let tcid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
+                        if obj == 0u64 || vm.is_instance_of(obj, tcid) {
+                            ex.val_stack.push(.Obj(obj))
+                        } else if op == 0x75u8 {
+                            ex.val_stack.push(.Obj(0u64))
+                        } else {
+                            let tname = vm.classes[tcid].full_name()
+                            match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.invalid_cast, "InvalidCastException to $tname") {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                    }
+                    0x79u8 => {
+                        ip += 4u64
+                        let obj = ex_pop(mut ex, f_idx).as_obj()
+                        if obj == 0u64 {
+                            match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.null_ref, "NullReferenceException in unbox") {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        } else {
+                            ex.val_stack.push(.RawPtr(obj + MONO_OBJECT_HEADER_SIZE))
+                        }
+                    }
+                    0x7Au8 => {
+                        let exc = ex_pop(mut ex, f_idx).as_obj()
+                        let eo = if exc == 0u64 { vm.make_exception(vm.core.null_ref, "NullReferenceException (throw null)") } else { exc }
+                        match ex_throw_obj(mut vm, mut ex, f_idx, ip, instr_ip, eo) {
+                            .Ok(_) => { reload = true }
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    0x7Bu8 | 0x7Cu8 | 0x7Du8 | 0x7Eu8 | 0x7Fu8 | 0x80u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        match interp_do_field(mut vm, mut ex, f_idx, asm_id, instr_ip, ip, op, tok) {
+                            .Ok(.ReloadFrame) => { reload = true }
+                            .Ok(.Continue) => {}
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    0x8Cu8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        let val = ex_pop(mut ex, f_idx)
+                        let cid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
+                        ex.val_stack.push(.Obj(vm.box_value(cid, val)))
+                    }
+                    0x8Du8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        let len = ex_pop(mut ex, f_idx).as_i32()
+                        if len < 0i32 {
+                            match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.overflow, "OverflowException: negative array length") {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        } else {
+                            let ecid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
+                            ex.val_stack.push(.Obj(vm.alloc_array_for_class(ecid, len.to_u64())))
+                        }
+                    }
+                    0x8Eu8 => {
+                        let arr = ex_pop(mut ex, f_idx).as_obj()
+                        if arr == 0u64 {
+                            match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.null_ref, "NullReferenceException in ldlen") {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        } else {
+                            let len = match vm.heap.array_info(arr) {
+                                .Some(p) => p.0
+                                .None => guest_rd_u64(arr + MONO_ARRAY_LEN_OFFSET)
+                            }
+                            ex.val_stack.push(.NativeInt(len.cast_signed()))
+                        }
+                    }
+                    0x8Fu8 => {
+                        ip += 4u64
+                        let idx = ex_pop(mut ex, f_idx).as_i64()
+                        let arr = ex_pop(mut ex, f_idx).as_obj()
+                        match array_elem_ptr(vm, arr, idx) {
+                            .Ok(p) => ex.val_stack.push(.RawPtr(p.0))
+                            .Err(is_null) => {
+                                let cls = if is_null { vm.core.null_ref } else { vm.core.index_out_of_range }
+                                let msg = if is_null { "NullReferenceException in ldelema" } else { "IndexOutOfRangeException in ldelema" }
+                                match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, cls, msg) {
+                                    .Ok(_) => { reload = true }
+                                    .Err(e) => return .Err(e.clone())
+                                }
+                            }
+                        }
+                    }
+                    0xA5u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        let obj = ex_pop(mut ex, f_idx).as_obj()
+                        let cid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
+                        match vm.unbox_any(obj, cid) {
+                            .Ok(v) => ex.val_stack.push(v)
+                            .Err(.ManagedException { message, .. }) => {
+                                let cls = if obj == 0u64 { vm.core.null_ref } else { vm.core.invalid_cast }
+                                match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, cls, message) {
+                                    .Ok(_) => { reload = true }
+                                    .Err(e) => return .Err(e.clone())
+                                }
+                            }
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    0xC3u8 => {
+                        let v = ex_peek(ex, f_idx, .F64(0.0)).as_f64()
+                        if !std.f64.is_finite(v) {
+                            match ex_throw(mut vm, mut ex, f_idx, ip, instr_ip, vm.core.overflow, "ArithmeticException: non-finite float") {
+                                .Ok(_) => { reload = true }
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                    }
+                    0xD0u8 => {
+                        let tok = code_u32(code, ip); ip += 4u64
+                        let packed = (asm_id << 32u64) | tok.to_u64()
+                        ex.val_stack.push(.NativeInt(packed.cast_signed()))
+                    }
+                    0xDCu8 => {
+                        stack_truncate(mut ex.val_stack, ex.frames[f_idx].stack_base)
+                        let pl = ex.frames[f_idx].pending_leave
+                        if pl is .Some(l) {
+                            ex.frames[f_idx].pending_leave = .None
+                            if find_exited_finally(body.eh_clauses.view_of(), l.leave_ip, l.target_ip, l.next_eh_idx) is .Some(hf) {
+                                ex.frames[f_idx].pending_leave = .Some(PendingLeave {
+                                    target_ip: l.target_ip, leave_ip: l.leave_ip, next_eh_idx: hf.1,
+                                })
+                                ip = hf.0
+                            } else {
+                                ip = l.target_ip
+                            }
+                        } else if ex.frames[f_idx].pending_unwind is .Some(u) {
+                            ex.frames[f_idx].pending_unwind = .None
+                            ex.frames[f_idx].ip = ip
+                            if !dispatch_exception_from(mut vm, mut ex, u.exc_obj, u.throw_ip, u.next_eh_idx) {
+                                let msg = vm.format_val_to_string(.Obj(u.exc_obj))
+                                return .Err(.ManagedException { exc_obj: u.exc_obj, message: move msg })
+                            }
+                            reload = true
+                        }
+                    }
+                    0xDDu8 | 0xDEu8 => {
+                        let d = if op == 0xDEu8 {
+                            let b = code_u8(code, ip).to_i8().to_i64(); ip += 1u64; b
+                        } else {
+                            let w = code_u32(code, ip).cast_signed().to_i64(); ip += 4u64; w
+                        }
+                        let target = add_ip_rel(ip, d)
+                        stack_truncate(mut ex.val_stack, ex.frames[f_idx].stack_base)
+                        ex.frames[f_idx].caught_exc = .None
+                        if find_exited_finally(body.eh_clauses.view_of(), instr_ip, target, 0u64) is .Some(hf) {
+                            ex.frames[f_idx].pending_leave = .Some(PendingLeave {
+                                target_ip: target, leave_ip: instr_ip, next_eh_idx: hf.1,
+                            })
+                            ip = hf.0
+                        } else {
+                            ip = target
+                        }
+                    }
+                    0xFEu8 => {
+                        match interp_do_fe(mut vm, mut ex, f_idx, asm_id, instr_ip, code, mut ip, mut local_base, mut constrained_tok) {
+                            .Ok(.ReloadFrame) => { reload = true }
+                            .Ok(.Continue) => {}
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    _ => return .Err(.Unsupported("unimplemented CIL opcode $op at ip=$instr_ip"))
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}

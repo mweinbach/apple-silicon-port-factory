@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/hash.rs (listed in Wine
+// 12.0-rc2 dlls/mscoree/mscoree.spec; algorithm IDs follow Wine
+// include/wincrypt.h; GetHashFromAssemblyFile matches coreclr
+// src/strongname/api/strongname.cpp).
+// Copyright 2006 Paul Chitescu, and the Wine project authors.
+
+/// StrongName hash exports owned by `win32_mscoree_clr` (`7` exports):
+/// `StrongNameHashSize`, `GetHashFromBlob`, `GetHashFromHandle`,
+/// `GetHashFromFile`, `GetHashFromFileW`, `GetHashFromAssemblyFile`,
+/// `GetHashFromAssemblyFileW`. (`StrongNameErrorInfo` lives in
+/// `win32_media_extra` and receives failures via `MscoreeClrHost`.)
+namespace win32_mscoree_clr
+
+priv const HASH_FILE_CHUNK: u64 = 1024u64 * 1024u64
+priv const FILE_TYPE_DISK: u32 = 1u32
+
+/// `BOOLEAN StrongNameHashSize(ULONG ulHashAlg, DWORD *pcbSize)`.
+pub fn strong_name_hash_size(
+    mut st: MscoreeClrState,
+    alg_id: u32,
+    out_bytes_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u32(out_bytes_va) {
+        record_sn_failure(mut st, HR_POINTER)
+        return 0u8
+    }
+    match digest_from_alg_id(alg_id) {
+        .Ok(alg) => {
+            guest_wr_u32(out_bytes_va, alg.byte_len())
+            1u8
+        }
+        .Err(hr) => {
+            record_sn_failure(mut st, hr)
+            0u8
+        }
+    }
+}
+
+priv fn validate_hash_outputs(
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> Result<(DigestAlg, u32), i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u32(id_va) || !writable_u32(written_va) || !is_accessible(id_va, 4u64, false) {
+        return .Err(HR_POINTER)
+    }
+    let requested = guest_rd_u32(id_va)
+    let alg = match digest_from_alg_id(requested) {
+        .Ok(a) => a
+        .Err(hr) => return .Err(hr)
+    }
+    let length = alg.byte_len()
+    if requested == 0u32 {
+        guest_wr_u32(id_va, CALG_SHA1)
+    }
+    if capacity < length {
+        guest_wr_u32(written_va, length)
+        return .Err(E_NOT_SUFFICIENT_BUFFER)
+    }
+    if out_va == 0u64 || !is_accessible(out_va, length.to_u64(), true) {
+        return .Err(HR_POINTER)
+    }
+    .Ok((alg, length))
+}
+
+priv fn finish_hash_write(
+    out_va: u64,
+    length: u32,
+    written_va: u64,
+    digest: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if digest.len() != length.to_u64() { return HR_FAIL }
+    if !writable_u32(written_va) || !is_accessible(out_va, length.to_u64(), true) {
+        return HR_POINTER
+    }
+    guest_write_bytes(out_va, digest)
+    guest_wr_u32(written_va, length)
+    HR_OK
+}
+
+priv fn hash_hr(
+    mut st: MscoreeClrState,
+    hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if hr != HR_OK {
+        record_sn_failure(mut st, hr)
+    }
+    hr
+}
+
+priv fn compute_blob_digest(
+    alg: DigestAlg,
+    blob_va: u64,
+    size: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let data: Vec<u8> = if size == 0u32 {
+        []
+    } else {
+        if blob_va == 0u64 || !is_accessible(blob_va, size.to_u64(), false) {
+            return .Err(HR_POINTER)
+        }
+        guest_read_vec(blob_va, size.to_u64())
+    }
+    match MscoreeClrHost.hash_bytes(alg, data.view_of()) {
+        .Ok(d) => .Ok(move d)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn compute_handle_digest(
+    file_handle: u64,
+    alg: DigestAlg,
+) -> Result<Vec<u8>, i32> needs { MscoreeClrHost } {
+    match MscoreeClrHost.file_handle_type(file_handle) {
+        .Err(code) => return .Err(file_error(code))
+        .Ok(fty) => {
+            if fty == 0u32 { return .Err(HR_FAIL) }
+            if fty != FILE_TYPE_DISK { return .Err(HR_NOTIMPL) }
+        }
+    }
+    let length = match MscoreeClrHost.file_handle_size(file_handle) {
+        .Ok(sz) => sz
+        .Err(code) => return .Err(file_error(code))
+    }
+    if length == 0u64 {
+        let empty: Vec<u8> = []
+        return match MscoreeClrHost.hash_bytes(alg, empty.view_of()) {
+            .Ok(d) => .Ok(move d)
+            .Err(hr) => .Err(hr)
+        }
+    }
+    let h = match MscoreeClrHost.hash_begin(alg) {
+        .Ok(hh) => hh
+        .Err(hr) => return .Err(hr)
+    }
+    let offset: u64 = 0u64
+    while offset < length {
+        let count = std.num.min(length - offset, HASH_FILE_CHUNK)
+        let chunk = match MscoreeClrHost.file_handle_read_at(file_handle, offset, count) {
+            .Ok(bytes) => move bytes
+            .Err(code) => {
+                MscoreeClrHost.hash_abort(h)
+                return .Err(file_error(code))
+            }
+        }
+        if chunk.len() != count {
+            MscoreeClrHost.hash_abort(h)
+            return .Err(HR_FAIL)
+        }
+        match MscoreeClrHost.hash_update(h, chunk.view_of()) {
+            .Ok => {}
+            .Err(hr) => {
+                MscoreeClrHost.hash_abort(h)
+                return .Err(hr)
+            }
+        }
+        offset += count
+    }
+    match MscoreeClrHost.hash_finish(h) {
+        .Ok(d) => .Ok(move d)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn compute_path_digest(
+    name_va: u64,
+    wide: bool,
+    alg: DigestAlg,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let path = match read_local_path(name_va, wide) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    let bytes = match MscoreeClrHost.read_win_file(path, MAX_SN_IMAGE) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    match MscoreeClrHost.hash_bytes(alg, bytes.view_of()) {
+        .Ok(d) => .Ok(move d)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn compute_assembly_metadata_digest(
+    name_va: u64,
+    wide: bool,
+    alg: DigestAlg,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let path = match read_local_path(name_va, wide) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    let bytes = match MscoreeClrHost.read_win_file(path, MAX_SN_IMAGE) {
+        .Ok(b) => {
+            if b.len() > MAX_SN_IMAGE { return .Err(HR_OUTOFMEMORY) }
+            move b
+        }
+        .Err(hr) => return .Err(hr)
+    }
+    let asm = match AssemblyImage.parse(bytes.view_of()) {
+        .Ok(img) => move img
+        .Err(_) => return .Err(HR_INVALIDARG)
+    }
+    let .Some(root) = asm.bytes_at_rva_vec(asm.cor20.metadata_rva, asm.cor20.metadata_size.to_u64()) else {
+        return .Err(HR_INVALIDARG)
+    }
+    match MscoreeClrHost.hash_bytes(alg, root.view_of()) {
+        .Ok(d) => .Ok(move d)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+/// `HRESULT GetHashFromBlob(BYTE *pbBlob, DWORD cchBlob, unsigned int *piHashAlg, BYTE *pbHash, DWORD cchHash, DWORD *pchHash)`.
+pub fn get_hash_from_blob(
+    mut st: MscoreeClrState,
+    blob_va: u64,
+    size: u32,
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hash_hr(mut st, hr)
+    }
+    match compute_blob_digest(alg, blob_va, size) {
+        .Ok(d) => hash_hr(mut st, finish_hash_write(out_va, length, written_va, d.view_of()))
+        .Err(hr) => hash_hr(mut st, hr)
+    }
+}
+
+/// `HRESULT GetHashFromHandle(HANDLE hFile, unsigned int *piHashAlg, BYTE *pbHash, DWORD cchHash, DWORD *pchHash)`.
+pub fn get_hash_from_handle(
+    mut st: MscoreeClrState,
+    file_handle: u64,
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hash_hr(mut st, hr)
+    }
+    match compute_handle_digest(file_handle, alg) {
+        .Ok(d) => hash_hr(mut st, finish_hash_write(out_va, length, written_va, d.view_of()))
+        .Err(hr) => hash_hr(mut st, hr)
+    }
+}
+
+/// `HRESULT GetHashFromFile(LPCSTR wszFilePath, unsigned int *piHashAlg, BYTE *pbHash, DWORD cchHash, DWORD *pchHash)`.
+pub fn get_hash_from_file(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hash_hr(mut st, hr)
+    }
+    match compute_path_digest(name_va, false, alg) {
+        .Ok(d) => hash_hr(mut st, finish_hash_write(out_va, length, written_va, d.view_of()))
+        .Err(hr) => hash_hr(mut st, hr)
+    }
+}
+
+/// `HRESULT GetHashFromFileW(LPCWSTR wszFilePath, unsigned int *piHashAlg, BYTE *pbHash, DWORD cchHash, DWORD *pchHash)`.
+pub fn get_hash_from_file_w(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hash_hr(mut st, hr)
+    }
+    match compute_path_digest(name_va, true, alg) {
+        .Ok(d) => hash_hr(mut st, finish_hash_write(out_va, length, written_va, d.view_of()))
+        .Err(hr) => hash_hr(mut st, hr)
+    }
+}
+
+/// `HRESULT GetHashFromAssemblyFile(LPCSTR szFilePath, unsigned int *piHashAlg, BYTE *pbHash, DWORD cchHash, DWORD *pchHash)`.
+pub fn get_hash_from_assembly_file(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hash_hr(mut st, hr)
+    }
+    match compute_assembly_metadata_digest(name_va, false, alg) {
+        .Ok(d) => hash_hr(mut st, finish_hash_write(out_va, length, written_va, d.view_of()))
+        .Err(hr) => hash_hr(mut st, hr)
+    }
+}
+
+/// `HRESULT GetHashFromAssemblyFileW(LPCWSTR wszFilePath, unsigned int *piHashAlg, BYTE *pbHash, DWORD cchHash, DWORD *pchHash)`.
+pub fn get_hash_from_assembly_file_w(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    id_va: u64,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hash_hr(mut st, hr)
+    }
+    match compute_assembly_metadata_digest(name_va, true, alg) {
+        .Ok(d) => hash_hr(mut st, finish_hash_write(out_va, length, written_va, d.view_of()))
+        .Err(hr) => hash_hr(mut st, hr)
+    }
+}

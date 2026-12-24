@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/resolve.rs.
+
+/// Per-assembly metadata token resolution caches (`MethodDef`/`MemberRef`/
+/// `MethodSpec`, `Field`/`MemberRef`, `#US` user-string interning, `TypeRef`/
+/// `TypeSpec`, `StandAloneSig`, and virtual dispatch cache) plus `BclIntrinsic`
+/// classification (every `match` strictly `<= 64` arms).
+namespace win32_mscoree_clr
+
+@derive(Copy, Eq, Show)
+pub enum BclIntrinsic {
+    // System.Object
+    ObjectCtor
+    ObjectReferenceEquals
+    ObjectEquals
+    ObjectGetHashCode
+    ObjectToString
+    ObjectGetType
+
+    // System.Type
+    TypeGetTypeFromHandle
+    TypeGetName
+    TypeGetFullName
+    TypeGetNamespace
+
+    // System.String
+    StringGetLength
+    StringGetChars
+    StringConcat
+    StringConcatArray
+    StringOpEquality
+    StringOpInequality
+    StringEquals
+    StringCompare
+    StringIsNullOrEmpty
+    StringIsNullOrWhiteSpace
+    StringSubstring
+    StringContains
+    StringStartsWith
+    StringEndsWith
+    StringIndexOfChar
+    StringIndexOfStr
+    StringToUpper
+    StringToLower
+    StringTrim
+    StringReplaceChar
+    StringReplaceStr
+    StringToCharArray
+    StringFormat
+    StringToString
+    StringGetHashCode
+
+    // System.Text.StringBuilder
+    SbAppendChar
+    SbAppendVal
+    SbToString
+    SbGetLength
+    SbClear
+
+    // System.Math / System.MathF
+    MathAbsF64
+    MathAbsI64
+    MathAbsI32
+    MathMinF64
+    MathMinI64
+    MathMinI32
+    MathMaxF64
+    MathMaxI64
+    MathMaxI32
+    MathClampF64
+    MathClampI64
+    MathClampI32
+    MathSignF64
+    MathSignInt
+    MathSqrt
+    MathPow
+    MathExp
+    MathLog
+    MathLog10
+    MathLog2
+    MathSin
+    MathCos
+    MathTan
+    MathAsin
+    MathAcos
+    MathAtan
+    MathAtan2
+    MathSinh
+    MathCosh
+    MathTanh
+    MathFloor
+    MathCeiling
+    MathRound
+    MathTruncate
+    MathFma
+    MathUnknown
+
+    // System.Array
+    ArrayGetLength
+    ArrayGetLongLength
+    ArrayGetRank
+    ArrayCopy
+    ArrayClear
+    ArrayEmpty
+
+    // System.Buffer
+    BufferBlockCopy
+    BufferByteLength
+    BufferGetByte
+    BufferSetByte
+    BufferMemoryCopy
+
+    // System.Collections.Generic.List<T>
+    ListAdd
+    ListGetCount
+    ListGetItem
+    ListSetItem
+    ListClear
+    ListContains
+    ListIndexOf
+    ListRemoveAt
+    ListRemove
+    ListToArray
+
+    // System.Collections.Generic.Dictionary<K, V>
+    DictAdd
+    DictGetCount
+    DictGetItem
+    DictSetItem
+    DictContainsKey
+    DictTryGetValue
+    DictRemove
+    DictClear
+
+    // System.Environment
+    EnvGetTickCount
+    EnvGetTickCount64
+    EnvGetProcessorCount
+    EnvGetIs64Bit
+    EnvGetNewLine
+    EnvGetCurrentDirectory
+    EnvGetMachineName
+    EnvGetUserName
+    EnvGetEnvVar
+    EnvSetEnvVar
+    EnvGetEnvVars
+    EnvExpandEnvVars
+    EnvGetCommandLineArgs
+    EnvGetExitCode
+    EnvSetExitCode
+    EnvExit
+
+    // System.Runtime.InteropServices.Marshal
+    MarshalAllocHGlobal
+    MarshalReAllocHGlobal
+    MarshalFreeHGlobal
+    MarshalReadByte
+    MarshalReadInt16
+    MarshalReadInt32
+    MarshalReadInt64
+    MarshalReadIntPtr
+    MarshalWriteByte
+    MarshalWriteInt16
+    MarshalWriteInt32
+    MarshalWriteInt64
+    MarshalWriteIntPtr
+    MarshalCopyFromArray
+    MarshalCopyToArray
+    MarshalStringToAnsi
+    MarshalStringToUni
+    MarshalPtrToStringAnsi
+    MarshalPtrToStringUni
+    MarshalGetLastWin32Error
+    MarshalSizeOf
+    MarshalGetFnPtrForDelegate
+
+    // System.Runtime.CompilerServices.RuntimeHelpers
+    RuntimeHelpersInitArray
+    RuntimeHelpersGetHashCode
+
+    // System.Console
+    ConsoleWrite
+
+    // System.Exception
+    ExceptionGetMessage
+
+    // System.BitConverter
+    BitConvSingleToI32
+    BitConvI32ToSingle
+    BitConvDoubleToI64
+    BitConvI64ToDouble
+
+    // System.IntPtr / UIntPtr
+    IntPtrToI32
+    IntPtrToI64
+    IntPtrToPtr
+    IntPtrExplicitToI32
+    IntPtrExplicitToI64
+    IntPtrExplicitToNative
+    IntPtrOpEq
+    IntPtrOpNeq
+
+    // Primitives & System.Convert
+    Int32Parse
+    Int64Parse
+    PrimToStringI32
+    PrimToStringU32
+    PrimToStringI64
+    PrimToStringU64
+    PrimToStringF32
+    PrimToStringF64
+    PrimToStringBool
+    PrimToStringU8
+    ConvertToI32
+    ConvertToI64
+    ConvertToF64
+    ConvertToString
+
+    // System.GC & base .ctor fallback
+    GcNoop
+    BaseCtorNoop
+}
+
+@derive(Copy, Eq, Show)
+pub enum BclNewObjIntrinsic {
+    Object
+    StringFromCharArray
+    StringFromCharPtr
+    StringFromCharCount
+    StringFromCharArraySlice
+    StringEmpty
+    IntPtr
+    StringBuilderEmpty
+    StringBuilderFromString
+    ListEmpty
+    ListWithCapacity
+    DictionaryEmpty
+    DictionaryWithCapacity
+    Exception(u64)
+    GenericObject(u64)
+}
+
+@derive(Eq, Show)
+pub enum ResolvedTarget {
+    Managed(u64)
+    Bcl(BclIntrinsic)
+    PInvoke(u64)
+    InternalCall { pub fn_ptr: u64, pub ret_sig: SigType }
+    DelegateInvoke
+    UnsupportedBcl(str)
+}
+
+pub fn clone_resolved_target(t: ResolvedTarget) -> ResolvedTarget {
+    match t {
+        .Managed(id) => .Managed(id)
+        .Bcl(b) => .Bcl(b)
+        .PInvoke(id) => .PInvoke(id)
+        .InternalCall { fn_ptr, ret_sig } => .InternalCall { fn_ptr, ret_sig }
+        .DelegateInvoke => .DelegateInvoke
+        .UnsupportedBcl(s) => .UnsupportedBcl(s.clone())
+    }
+}
+
+@derive(Eq, Show)
+pub struct CachedCallEntry {
+    pub argc: u64
+    pub has_this: bool
+    pub param_count: i32
+    pub target: ResolvedTarget
+    pub method_name: str
+}
+
+pub fn clone_cached_call_entry(e: CachedCallEntry) -> CachedCallEntry {
+    CachedCallEntry {
+        argc: e.argc
+        has_this: e.has_this
+        param_count: e.param_count
+        target: clone_resolved_target(e.target)
+        method_name: e.method_name.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResolvedNewObj {
+    ManagedClass { pub ctor_mid: u64, pub class_id: u64 }
+    ManagedValueType { pub ctor_mid: u64, pub class_id: u64, pub size: u64 }
+    Delegate { pub class_id: u64 }
+    Bcl(BclNewObjIntrinsic)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CachedNewObjEntry {
+    pub argc: u64
+    pub kind: ResolvedNewObj
+}
+
+@derive(Copy, Show)
+pub enum ResolvedField {
+    Field {
+        pub field_id: u64
+        pub class_id: u64
+        pub struct_offset: u64
+        pub size: u64
+        pub is_static: bool
+        pub kind: StorageKind
+    }
+    BclConst(CilVal)
+}
+
+priv fn first_param(sig: MethodSig) -> Option<SigType> {
+    if sig.params.is_empty() { .None } else { .Some(sig.params[0u64]) }
+}
+
+priv fn classify_string_method(method: str, sig: MethodSig) -> Option<BclIntrinsic> {
+    let p0 = first_param(sig)
+    let r = match method {
+        "get_Length" => BclIntrinsic.StringGetLength
+        "get_Chars" => BclIntrinsic.StringGetChars
+        "Concat" => if sig.params.len() == 1u64 && p0 is .Some(.SzArray) {
+            BclIntrinsic.StringConcatArray
+        } else {
+            BclIntrinsic.StringConcat
+        }
+        "op_Equality" => BclIntrinsic.StringOpEquality
+        "op_Inequality" => BclIntrinsic.StringOpInequality
+        "Equals" => BclIntrinsic.StringEquals
+        "Compare" | "CompareOrdinal" => BclIntrinsic.StringCompare
+        "IsNullOrEmpty" => BclIntrinsic.StringIsNullOrEmpty
+        "IsNullOrWhiteSpace" => BclIntrinsic.StringIsNullOrWhiteSpace
+        "Substring" => BclIntrinsic.StringSubstring
+        "Contains" => BclIntrinsic.StringContains
+        "StartsWith" => BclIntrinsic.StringStartsWith
+        "EndsWith" => BclIntrinsic.StringEndsWith
+        "IndexOf" => if p0 is .Some(.Char) {
+            BclIntrinsic.StringIndexOfChar
+        } else {
+            BclIntrinsic.StringIndexOfStr
+        }
+        "ToUpper" | "ToUpperInvariant" => BclIntrinsic.StringToUpper
+        "ToLower" | "ToLowerInvariant" => BclIntrinsic.StringToLower
+        "Trim" => BclIntrinsic.StringTrim
+        "Replace" => if p0 is .Some(.Char) {
+            BclIntrinsic.StringReplaceChar
+        } else {
+            BclIntrinsic.StringReplaceStr
+        }
+        "ToCharArray" => BclIntrinsic.StringToCharArray
+        "Format" => BclIntrinsic.StringFormat
+        "ToString" => BclIntrinsic.StringToString
+        "GetHashCode" => BclIntrinsic.StringGetHashCode
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn classify_math_method(mname: str, sig: MethodSig) -> BclIntrinsic {
+    let is_f = sig.ret is .R4 | .R8
+    let is_i64 = sig.ret is .I8 | .U8
+    let p0 = first_param(sig)
+    match mname {
+        "Abs" => if is_f { .MathAbsF64 } else if is_i64 { .MathAbsI64 } else { .MathAbsI32 }
+        "Min" => if is_f { .MathMinF64 } else if is_i64 { .MathMinI64 } else { .MathMinI32 }
+        "Max" => if is_f { .MathMaxF64 } else if is_i64 { .MathMaxI64 } else { .MathMaxI32 }
+        "Clamp" => if is_f { .MathClampF64 } else if is_i64 { .MathClampI64 } else { .MathClampI32 }
+        "Sign" => if p0 is .Some(.R4) || p0 is .Some(.R8) { .MathSignF64 } else { .MathSignInt }
+        "Sqrt" => .MathSqrt
+        "Pow" => .MathPow
+        "Exp" => .MathExp
+        "Log" => .MathLog
+        "Log10" => .MathLog10
+        "Log2" => .MathLog2
+        "Sin" => .MathSin
+        "Cos" => .MathCos
+        "Tan" => .MathTan
+        "Asin" => .MathAsin
+        "Acos" => .MathAcos
+        "Atan" => .MathAtan
+        "Atan2" => .MathAtan2
+        "Sinh" => .MathSinh
+        "Cosh" => .MathCosh
+        "Tanh" => .MathTanh
+        "Floor" => .MathFloor
+        "Ceiling" => .MathCeiling
+        "Round" => .MathRound
+        "Truncate" => .MathTruncate
+        "FusedMultiplyAdd" => .MathFma
+        _ => .MathUnknown
+    }
+}
+
+priv fn classify_marshal_method(mname: str, sig: MethodSig) -> Option<BclIntrinsic> {
+    let p0 = first_param(sig)
+    let r = match mname {
+        "AllocHGlobal" | "AllocCoTaskMem" => BclIntrinsic.MarshalAllocHGlobal
+        "ReAllocHGlobal" => BclIntrinsic.MarshalReAllocHGlobal
+        "FreeHGlobal" | "FreeCoTaskMem" => BclIntrinsic.MarshalFreeHGlobal
+        "ReadByte" => BclIntrinsic.MarshalReadByte
+        "ReadInt16" => BclIntrinsic.MarshalReadInt16
+        "ReadInt32" => BclIntrinsic.MarshalReadInt32
+        "ReadInt64" => BclIntrinsic.MarshalReadInt64
+        "ReadIntPtr" => BclIntrinsic.MarshalReadIntPtr
+        "WriteByte" => BclIntrinsic.MarshalWriteByte
+        "WriteInt16" => BclIntrinsic.MarshalWriteInt16
+        "WriteInt32" => BclIntrinsic.MarshalWriteInt32
+        "WriteInt64" => BclIntrinsic.MarshalWriteInt64
+        "WriteIntPtr" => BclIntrinsic.MarshalWriteIntPtr
+        "Copy" => if p0 is .Some(.SzArray) {
+            BclIntrinsic.MarshalCopyFromArray
+        } else {
+            BclIntrinsic.MarshalCopyToArray
+        }
+        "StringToHGlobalAnsi" | "StringToCoTaskMemAnsi" | "StringToCoTaskMemUTF8" => {
+            BclIntrinsic.MarshalStringToAnsi
+        }
+        "StringToHGlobalUni" | "StringToCoTaskMemUni" => BclIntrinsic.MarshalStringToUni
+        "PtrToStringAnsi" | "PtrToStringUTF8" => BclIntrinsic.MarshalPtrToStringAnsi
+        "PtrToStringUni" => BclIntrinsic.MarshalPtrToStringUni
+        "GetLastWin32Error" => BclIntrinsic.MarshalGetLastWin32Error
+        "SizeOf" => BclIntrinsic.MarshalSizeOf
+        "GetFunctionPointerForDelegate" => BclIntrinsic.MarshalGetFnPtrForDelegate
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn classify_env_method(method: str) -> Option<BclIntrinsic> {
+    let r = match method {
+        "get_TickCount" => BclIntrinsic.EnvGetTickCount
+        "get_TickCount64" => BclIntrinsic.EnvGetTickCount64
+        "get_ProcessorCount" => BclIntrinsic.EnvGetProcessorCount
+        "get_Is64BitProcess" | "get_Is64BitOperatingSystem" => BclIntrinsic.EnvGetIs64Bit
+        "get_NewLine" => BclIntrinsic.EnvGetNewLine
+        "get_CurrentDirectory" => BclIntrinsic.EnvGetCurrentDirectory
+        "get_MachineName" => BclIntrinsic.EnvGetMachineName
+        "get_UserName" => BclIntrinsic.EnvGetUserName
+        "GetEnvironmentVariable" => BclIntrinsic.EnvGetEnvVar
+        "SetEnvironmentVariable" => BclIntrinsic.EnvSetEnvVar
+        "GetEnvironmentVariables" => BclIntrinsic.EnvGetEnvVars
+        "ExpandEnvironmentVariables" => BclIntrinsic.EnvExpandEnvVars
+        "GetCommandLineArgs" => BclIntrinsic.EnvGetCommandLineArgs
+        "get_ExitCode" => BclIntrinsic.EnvGetExitCode
+        "set_ExitCode" => BclIntrinsic.EnvSetExitCode
+        "Exit" => BclIntrinsic.EnvExit
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn classify_system_misc(ty: str, method: str, sig: MethodSig) -> Option<BclIntrinsic> {
+    if ty == "Object" {
+        return match method {
+            ".ctor" => .Some(.ObjectCtor)
+            "ReferenceEquals" => .Some(.ObjectReferenceEquals)
+            "Equals" => .Some(.ObjectEquals)
+            "GetHashCode" => .Some(.ObjectGetHashCode)
+            "ToString" => .Some(.ObjectToString)
+            "GetType" => .Some(.ObjectGetType)
+            _ => .None
+        }
+    }
+    if ty == "Type" {
+        return match method {
+            "GetTypeFromHandle" => .Some(.TypeGetTypeFromHandle)
+            "get_Name" => .Some(.TypeGetName)
+            "get_FullName" => .Some(.TypeGetFullName)
+            "get_Namespace" => .Some(.TypeGetNamespace)
+            _ => .None
+        }
+    }
+    if ty == "Array" {
+        return match method {
+            "get_Length" | "GetLength" => .Some(.ArrayGetLength)
+            "get_LongLength" => .Some(.ArrayGetLongLength)
+            "get_Rank" => .Some(.ArrayGetRank)
+            "Copy" => .Some(.ArrayCopy)
+            "Clear" => .Some(.ArrayClear)
+            "Empty" => .Some(.ArrayEmpty)
+            _ => .None
+        }
+    }
+    if ty == "Buffer" {
+        return match method {
+            "BlockCopy" => .Some(.BufferBlockCopy)
+            "ByteLength" => .Some(.BufferByteLength)
+            "GetByte" => .Some(.BufferGetByte)
+            "SetByte" => .Some(.BufferSetByte)
+            "MemoryCopy" => .Some(.BufferMemoryCopy)
+            _ => .None
+        }
+    }
+    if ty == "Console" && (method == "Write" || method == "WriteLine") {
+        return .Some(.ConsoleWrite)
+    }
+    if method == "get_Message" { return .Some(.ExceptionGetMessage) }
+    if ty == "BitConverter" {
+        return match method {
+            "SingleToInt32Bits" => .Some(.BitConvSingleToI32)
+            "Int32BitsToSingle" => .Some(.BitConvI32ToSingle)
+            "DoubleToInt64Bits" => .Some(.BitConvDoubleToI64)
+            "Int64BitsToDouble" => .Some(.BitConvI64ToDouble)
+            _ => .None
+        }
+    }
+    if ty == "IntPtr" || ty == "UIntPtr" {
+        return match method {
+            "ToInt32" => .Some(.IntPtrToI32)
+            "ToInt64" => .Some(.IntPtrToI64)
+            "ToPointer" => .Some(.IntPtrToPtr)
+            "op_Explicit" => match sig.ret {
+                .I4 | .U4 => .Some(.IntPtrExplicitToI32)
+                .I8 | .U8 => .Some(.IntPtrExplicitToI64)
+                _ => .Some(.IntPtrExplicitToNative)
+            }
+            "op_Equality" => .Some(.IntPtrOpEq)
+            "op_Inequality" => .Some(.IntPtrOpNeq)
+            _ => .None
+        }
+    }
+    if ty == "Convert" {
+        return match method {
+            "ToInt32" => .Some(.ConvertToI32)
+            "ToInt64" => .Some(.ConvertToI64)
+            "ToDouble" => .Some(.ConvertToF64)
+            "ToString" => .Some(.ConvertToString)
+            _ => .None
+        }
+    }
+    if ty == "GC" {
+        return match method {
+            "Collect" | "SuppressFinalize" | "KeepAlive" | "WaitForPendingFinalizers" => .Some(.GcNoop)
+            _ => .None
+        }
+    }
+    if method == "Parse" {
+        if ty == "Int32" { return .Some(.Int32Parse) }
+        if ty == "Int64" { return .Some(.Int64Parse) }
+    }
+    if method == "ToString" {
+        return match ty {
+            "Int32" => .Some(.PrimToStringI32)
+            "UInt32" => .Some(.PrimToStringU32)
+            "Int64" => .Some(.PrimToStringI64)
+            "UInt64" => .Some(.PrimToStringU64)
+            "Single" => .Some(.PrimToStringF32)
+            "Double" => .Some(.PrimToStringF64)
+            "Boolean" => .Some(.PrimToStringBool)
+            "Byte" => .Some(.PrimToStringU8)
+            _ => .None
+        }
+    }
+    .None
+}
+
+pub fn classify_bcl_method(
+    ns: str,
+    ty: str,
+    method: str,
+    sig: MethodSig,
+) -> Option<BclIntrinsic> {
+    if ns == "System" {
+        if ty == "String" { return classify_string_method(method, sig) }
+        if ty == "Math" || ty == "MathF" { return .Some(classify_math_method(method, sig)) }
+        if ty == "Environment" { return classify_env_method(method) }
+        if classify_system_misc(ty, method, sig) is .Some(i) { return .Some(i) }
+    } else if ns == "System.Text" && ty == "StringBuilder" {
+        let p0 = first_param(sig)
+        let r: Option<BclIntrinsic> = match method {
+            "Append" => .Some(if p0 is .Some(.Char) { .SbAppendChar } else { .SbAppendVal })
+            "ToString" => .Some(.SbToString)
+            "get_Length" => .Some(.SbGetLength)
+            "Clear" => .Some(.SbClear)
+            _ => .None
+        }
+        if r.is_some() { return r }
+    } else if ns == "System.Collections.Generic" {
+        if ty == "List`1" || ty == "List" {
+            let r: Option<BclIntrinsic> = match method {
+                "Add" => .Some(.ListAdd)
+                "get_Count" => .Some(.ListGetCount)
+                "get_Item" => .Some(.ListGetItem)
+                "set_Item" => .Some(.ListSetItem)
+                "Clear" => .Some(.ListClear)
+                "Contains" => .Some(.ListContains)
+                "IndexOf" => .Some(.ListIndexOf)
+                "RemoveAt" => .Some(.ListRemoveAt)
+                "Remove" => .Some(.ListRemove)
+                "ToArray" => .Some(.ListToArray)
+                _ => .None
+            }
+            if r.is_some() { return r }
+        } else if ty == "Dictionary`2" || ty == "Dictionary" {
+            let r: Option<BclIntrinsic> = match method {
+                "Add" => .Some(.DictAdd)
+                "get_Count" => .Some(.DictGetCount)
+                "get_Item" => .Some(.DictGetItem)
+                "set_Item" => .Some(.DictSetItem)
+                "ContainsKey" => .Some(.DictContainsKey)
+                "TryGetValue" => .Some(.DictTryGetValue)
+                "Remove" => .Some(.DictRemove)
+                "Clear" => .Some(.DictClear)
+                _ => .None
+            }
+            if r.is_some() { return r }
+        }
+    } else if ns == "System.Runtime.InteropServices" && ty == "Marshal" {
+        if classify_marshal_method(method, sig) is .Some(i) { return .Some(i) }
+    } else if ns == "System.Runtime.CompilerServices" && ty == "RuntimeHelpers" {
+        if method == "InitializeArray" { return .Some(.RuntimeHelpersInitArray) }
+        if method == "GetHashCode" { return .Some(.RuntimeHelpersGetHashCode) }
+    }
+    if method == "get_Message" && ty.ends_with("Exception") {
+        return .Some(.ExceptionGetMessage)
+    }
+    if method == ".ctor" { return .Some(.BaseCtorNoop) }
+    .None
+}
+
+priv fn classify_bcl_newobj(vm: ClrVm, ns: str, ty: str, sig: MethodSig) -> BclNewObjIntrinsic {
+    let p0 = first_param(sig)
+    if ns == "System" && ty == "Object" { return .Object }
+    if ns == "System" && ty == "String" {
+        let n = sig.params.len()
+        if n == 1u64 {
+            if p0 is .Some(.SzArray) { return .StringFromCharArray }
+            if p0 is .Some(.Ptr) { return .StringFromCharPtr }
+            return .StringEmpty
+        }
+        if n == 2u64 { return .StringFromCharCount }
+        if n == 3u64 { return .StringFromCharArraySlice }
+        return .StringEmpty
+    }
+    if ns == "System" && (ty == "IntPtr" || ty == "UIntPtr") { return .IntPtr }
+    if ns == "System.Text" && ty == "StringBuilder" {
+        if sig.params.len() == 1u64 && p0 is .Some(.String) { return .StringBuilderFromString }
+        return .StringBuilderEmpty
+    }
+    if ns == "System.Collections.Generic" && (ty == "List`1" || ty == "List") {
+        if sig.params.len() == 1u64 && p0 is .Some(.I4) { return .ListWithCapacity }
+        return .ListEmpty
+    }
+    if ns == "System.Collections.Generic" && (ty == "Dictionary`2" || ty == "Dictionary") {
+        if sig.params.len() == 1u64 && p0 is .Some(.I4) { return .DictionaryWithCapacity }
+        return .DictionaryEmpty
+    }
+    if ty.ends_with("Exception") {
+        return .Exception(vm.find_class_by_name_any(ns, ty) ?? vm.core.exception)
+    }
+    .GenericObject(vm.find_class_by_name_any(ns, ty) ?? vm.core.object)
+}
+
+pub fn ClrVm.resolve_type_token_cached(mut vm: ClrVm, asm_id: u64, token: u32) -> Option<u64> {
+    let tbl = ((token >> 24u32) & 0xFFu32).to_u8()
+    let rid = (token & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 || asm_id >= vm.assemblies.len() { return .None }
+    if tbl == MD_TBL_TYPE_DEF {
+        let asm = vm.assemblies[asm_id]
+        return if rid <= asm.class_ids.len() { .Some(asm.class_ids[rid - 1u64]) } else { .None }
+    }
+    if vm.assemblies[asm_id].type_cache.get_cloned(token) is .Some(cid) {
+        return .Some(cid)
+    }
+    let cid = vm.resolve_type_token(asm_id, token)?
+    vm.assemblies[asm_id].type_cache.insert(token, cid)
+    .Some(cid)
+}
+
+pub fn ClrVm.intern_user_string(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if vm.assemblies[asm_id].user_strings.get_cloned(token) is .Some(obj) {
+        return obj
+    }
+    let u16s: Vec<u16> = if vm.assemblies[asm_id].image is .Some(img) {
+        img.get_user_string(token)
+    } else {
+        []
+    }
+    let obj = vm.alloc_string_utf16(u16s.view_of())
+    vm.assemblies[asm_id].user_strings.insert(token, obj)
+    obj
+}
+
+pub fn ClrVm.resolve_standalone_sig_cached(mut vm: ClrVm, asm_id: u64, sig_tok: u32) -> MethodSig {
+    if vm.assemblies[asm_id].standalone_sig_cache.get_view(sig_tok) is .Some(s) {
+        return clone_method_sig(s)
+    }
+    let sig: MethodSig = if vm.assemblies[asm_id].image is .Some(img) {
+        img.parse_standalone_method_sig(sig_tok) ?? MethodSig.empty()
+    } else {
+        MethodSig.empty()
+    }
+    vm.assemblies[asm_id].standalone_sig_cache.insert(sig_tok, clone_method_sig(sig))
+    sig
+}
+
+pub fn ClrVm.classify_method_cached(mut vm: ClrVm, mid: u64) -> Option<ResolvedTarget> {
+    if mid >= vm.methods.len() { return .None }
+    if vm.methods[mid].cached_target is .Some(t) {
+        return .Some(clone_resolved_target(t))
+    }
+    let target = vm.classify_method_uncached(mid)?
+    vm.methods[mid].cached_target = .Some(clone_resolved_target(target))
+    .Some(move target)
+}
+
+priv fn ClrVm.classify_method_uncached(vm: ClrVm, mid: u64) -> Option<ResolvedTarget> {
+    if mid >= vm.methods.len() { return .None }
+    let m = vm.methods[mid]
+    let cls = vm.classes[m.class_id]
+    if cls.is_delegate && m.name == "Invoke" { return .Some(.DelegateInvoke) }
+    if (m.flags & MD_METHOD_PINVOKE_IMPL) != 0u16 && m.pinvoke.is_some() {
+        return .Some(.PInvoke(mid))
+    }
+    if (m.impl_flags & MD_METHOD_IMPL_INTERNAL_CALL) != 0u16 || m.body.is_none() {
+        if vm.lookup_internal_call(m.class_id, m.name) is .Some(fn_ptr) {
+            return .Some(.InternalCall { fn_ptr, ret_sig: m.sig.ret })
+        }
+        if m.body.is_none() {
+            if classify_bcl_method(cls.ns, cls.name, m.name, m.sig) is .Some(intr) {
+                return .Some(.Bcl(intr))
+            }
+            let cns = cls.ns
+            let cnm = cls.name
+            let mnm = m.name
+            return .Some(.UnsupportedBcl("$cns.$cnm::$mnm"))
+        }
+    }
+    .Some(.Managed(mid))
+}
+
+pub fn ClrVm.resolve_call_entry_cached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+) -> Option<CachedCallEntry> {
+    if asm_id >= vm.assemblies.len() { return .None }
+    if vm.assemblies[asm_id].call_cache.get_view(token) is .Some(e) {
+        return .Some(clone_cached_call_entry(e))
+    }
+    let entry = vm.resolve_call_entry_uncached(asm_id, token)?
+    vm.assemblies[asm_id].call_cache.insert(token, clone_cached_call_entry(entry))
+    .Some(move entry)
+}
+
+priv fn ClrVm.resolve_call_entry_uncached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+) -> Option<CachedCallEntry> {
+    let tbl = ((token >> 24u32) & 0xFFu32).to_u8()
+    let rid = (token & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 || asm_id >= vm.assemblies.len() { return .None }
+    if tbl == MD_TBL_METHOD_SPEC {
+        let .Some(img) = vm.assemblies[asm_id].image else { return .None }
+        if rid > img.method_specs.len() { return .None }
+        let underlying = img.method_specs[rid - 1u64].method
+        return vm.resolve_call_entry_uncached(asm_id, underlying)
+    }
+    if tbl == MD_TBL_METHOD_DEF {
+        if rid > vm.assemblies[asm_id].method_ids.len() { return .None }
+        let mid = vm.assemblies[asm_id].method_ids[rid - 1u64]
+        let target = vm.classify_method_cached(mid)?
+        let m = vm.methods[mid]
+        return .Some(CachedCallEntry {
+            argc: m.argc
+            has_this: m.sig.has_this
+            param_count: m.sig.params.len().to_i32()
+            target: move target
+            method_name: m.name.clone()
+        })
+    }
+    if tbl == MD_TBL_MEMBER_REF {
+        let mname = ""
+        let msig = MethodSig.empty()
+        let pns = ""
+        let pname = ""
+        let found = false
+        if vm.assemblies[asm_id].image is .Some(img) {
+            if rid <= img.member_refs.len() {
+                let mr = img.member_refs[rid - 1u64]
+                mname = img.get_string(mr.name)
+                msig = img.parse_method_sig(mr.signature)
+                if img.resolve_type_token_name(mr.class) is .Some(pair) {
+                    pns = pair.0
+                    pname = pair.1
+                }
+                found = true
+            }
+        }
+        if !found { return .None }
+        let pcnt = msig.params.len().to_i32()
+        let argc = msig.params.len() + if msig.has_this && !msig.explicit_this { 1u64 } else { 0u64 }
+        let resolved: Option<ResolvedTarget> = .None
+        if vm.find_class_by_name_any(pns, pname) is .Some(cid) {
+            if vm.classes[cid].is_delegate && mname == "Invoke" {
+                resolved = .Some(.DelegateInvoke)
+            } else if vm.find_method_in_class(cid, mname, pcnt) is .Some(mid) {
+                resolved = vm.classify_method_cached(mid)
+            } else if vm.lookup_internal_call(cid, mname) is .Some(fn_ptr) {
+                resolved = .Some(.InternalCall { fn_ptr, ret_sig: msig.ret })
+            }
+        }
+        let target: ResolvedTarget = match move resolved {
+            .Some(t) => move t
+            .None => match classify_bcl_method(pns, pname, mname, msig) {
+                .Some(intr) => .Bcl(intr)
+                .None => .UnsupportedBcl("$pns.$pname::$mname")
+            }
+        }
+        return .Some(CachedCallEntry {
+            argc
+            has_this: msig.has_this
+            param_count: pcnt
+            target: move target
+            method_name: move mname
+        })
+    }
+    .None
+}
+
+pub fn ClrVm.resolve_virtual_override_cached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+    rcid: u64,
+    method_name: str,
+    param_count: i32,
+) -> Option<u64> {
+    let key = VDispatchKey { token, rcid }
+    if vm.assemblies[asm_id].vdispatch_cache.get_cloned(key) is .Some(ov) {
+        return if ov == std.u64.MAX { .None } else { .Some(ov) }
+    }
+    let found = vm.find_method_in_class(rcid, method_name, param_count)
+    vm.assemblies[asm_id].vdispatch_cache.insert(key, found ?? std.u64.MAX)
+    found
+}
+
+pub fn ClrVm.resolve_newobj_cached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+) -> Option<CachedNewObjEntry> {
+    if asm_id >= vm.assemblies.len() { return .None }
+    if vm.assemblies[asm_id].newobj_cache.get_cloned(token) is .Some(e) {
+        return .Some(e)
+    }
+    let entry = vm.resolve_newobj_uncached(asm_id, token)?
+    vm.assemblies[asm_id].newobj_cache.insert(token, entry)
+    .Some(entry)
+}
+
+priv fn ClrVm.resolve_newobj_uncached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+) -> Option<CachedNewObjEntry> {
+    let tbl = ((token >> 24u32) & 0xFFu32).to_u8()
+    let rid = (token & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 || asm_id >= vm.assemblies.len() { return .None }
+    if tbl == MD_TBL_METHOD_SPEC {
+        let .Some(img) = vm.assemblies[asm_id].image else { return .None }
+        if rid > img.method_specs.len() { return .None }
+        return vm.resolve_newobj_uncached(asm_id, img.method_specs[rid - 1u64].method)
+    }
+    if tbl == MD_TBL_METHOD_DEF {
+        if rid > vm.assemblies[asm_id].method_ids.len() { return .None }
+        let ctor_mid = vm.assemblies[asm_id].method_ids[rid - 1u64]
+        let argc = vm.methods[ctor_mid].sig.params.len()
+        let cls_id = vm.methods[ctor_mid].class_id
+        let kind: ResolvedNewObj = if vm.classes[cls_id].is_delegate {
+            .Delegate { class_id: cls_id }
+        } else if vm.classes[cls_id].is_value_type {
+            .ManagedValueType { ctor_mid, class_id: cls_id, size: vm.value_type_size(cls_id) }
+        } else {
+            .ManagedClass { ctor_mid, class_id: cls_id }
+        }
+        return .Some(CachedNewObjEntry { argc, kind })
+    }
+    if tbl == MD_TBL_MEMBER_REF {
+        let msig = MethodSig.empty()
+        let pns = ""
+        let pname = ""
+        let found = false
+        if vm.assemblies[asm_id].image is .Some(img) {
+            if rid <= img.member_refs.len() {
+                let mr = img.member_refs[rid - 1u64]
+                msig = img.parse_method_sig(mr.signature)
+                if img.resolve_type_token_name(mr.class) is .Some(pair) {
+                    pns = pair.0
+                    pname = pair.1
+                }
+                found = true
+            }
+        }
+        if !found { return .None }
+        let argc = msig.params.len()
+        if vm.find_class_by_name_any(pns, pname) is .Some(cid) {
+            if vm.classes[cid].is_delegate {
+                return .Some(CachedNewObjEntry { argc, kind: .Delegate { class_id: cid } })
+            }
+            if vm.find_method_in_class(cid, ".ctor", argc.to_i32()) is .Some(ctor_mid) {
+                if vm.methods[ctor_mid].body.is_some() {
+                    let kind: ResolvedNewObj = if vm.classes[cid].is_value_type {
+                        .ManagedValueType { ctor_mid, class_id: cid, size: vm.value_type_size(cid) }
+                    } else {
+                        .ManagedClass { ctor_mid, class_id: cid }
+                    }
+                    return .Some(CachedNewObjEntry { argc, kind })
+                }
+            }
+        }
+        let intr = classify_bcl_newobj(vm, pns, pname, msig)
+        return .Some(CachedNewObjEntry { argc, kind: .Bcl(intr) })
+    }
+    .None
+}
+
+pub fn ClrVm.resolve_field_cached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+) -> Option<ResolvedField> needs { port_guest_mem.GuestMemSys } {
+    let tbl = ((token >> 24u32) & 0xFFu32).to_u8()
+    let rid = (token & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 || asm_id >= vm.assemblies.len() { return .None }
+    if tbl == MD_TBL_FIELD {
+        if rid > vm.assemblies[asm_id].field_ids.len() { return .None }
+        let fid = vm.assemblies[asm_id].field_ids[rid - 1u64]
+        if fid >= vm.fields.len() { return .None }
+        let f = vm.fields[fid]
+        return .Some(.Field {
+            field_id: fid
+            class_id: f.class_id
+            struct_offset: f.struct_offset
+            size: f.size
+            is_static: f.is_static
+            kind: f.kind
+        })
+    }
+    if vm.assemblies[asm_id].field_cache.get_cloned(token) is .Some(rf) {
+        return .Some(rf)
+    }
+    let rf = vm.resolve_field_member_ref_uncached(asm_id, rid)?
+    vm.assemblies[asm_id].field_cache.insert(token, rf)
+    .Some(rf)
+}
+
+priv fn ClrVm.resolve_field_member_ref_uncached(
+    mut vm: ClrVm,
+    asm_id: u64,
+    rid: u64,
+) -> Option<ResolvedField> needs { port_guest_mem.GuestMemSys } {
+    let fname = ""
+    let pns = ""
+    let pname = ""
+    let ok = false
+    if vm.assemblies[asm_id].image is .Some(img) {
+        if rid <= img.member_refs.len() {
+            let mr = img.member_refs[rid - 1u64]
+            fname = img.get_string(mr.name)
+            if img.resolve_type_token_name(mr.class) is .Some(pair) {
+                pns = pair.0
+                pname = pair.1
+                ok = true
+            }
+        }
+    }
+    if !ok { return .None }
+    if vm.find_class_by_name_any(pns, pname) is .Some(cid) {
+        if vm.find_field_in_class(cid, fname) is .Some(fid) {
+            let f = vm.fields[fid]
+            return .Some(.Field {
+                field_id: fid
+                class_id: f.class_id
+                struct_offset: f.struct_offset
+                size: f.size
+                is_static: f.is_static
+                kind: f.kind
+            })
+        }
+    }
+    if pns == "System" {
+        if pname == "String" && fname == "Empty" { return .Some(.BclConst(.Obj(vm.empty_string()))) }
+        if (pname == "IntPtr" || pname == "UIntPtr") && fname == "Zero" { return .Some(.BclConst(.NativeInt(0i64))) }
+        if pname == "Math" && fname == "PI" { return .Some(.BclConst(.F64(std.f64.PI))) }
+        if pname == "Math" && fname == "E" { return .Some(.BclConst(.F64(std.f64.E))) }
+        if pname == "MathF" && fname == "PI" { return .Some(.BclConst(.F64(std.f32.PI.to_f64()))) }
+        if pname == "MathF" && fname == "E" { return .Some(.BclConst(.F64(std.f32.E.to_f64()))) }
+        if pname == "BitConverter" && fname == "IsLittleEndian" { return .Some(.BclConst(.I32(1i32))) }
+    }
+    .None
+}
+
+pub fn ClrVm.resolve_method_id_for_ftn(
+    mut vm: ClrVm,
+    asm_id: u64,
+    token: u32,
+    virt_recv_obj: Option<u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tbl = ((token >> 24u32) & 0xFFu32).to_u8()
+    let rid = (token & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 || asm_id >= vm.assemblies.len() { return 0u64 }
+    if tbl == MD_TBL_METHOD_DEF {
+        if rid > vm.assemblies[asm_id].method_ids.len() { return 0u64 }
+        let base_mid = vm.assemblies[asm_id].method_ids[rid - 1u64]
+        if virt_recv_obj is .Some(recv) {
+            if vm.methods[base_mid].is_virtual {
+                if vm.object_class_id(recv) is .Some(rcid) {
+                    if rcid != vm.methods[base_mid].class_id {
+                        let mname = vm.methods[base_mid].name.clone()
+                        let pcnt = vm.methods[base_mid].sig.params.len().to_i32()
+                        if vm.resolve_virtual_override_cached(asm_id, token, rcid, mname, pcnt) is .Some(ov) {
+                            return ov
+                        }
+                    }
+                }
+            }
+        }
+        return base_mid
+    }
+    let .Some(entry) = vm.resolve_call_entry_cached(asm_id, token) else { return 0u64 }
+    if virt_recv_obj is .Some(recv) {
+        if vm.object_class_id(recv) is .Some(rcid) {
+            if rcid >= vm.corlib_class_count {
+                if vm.resolve_virtual_override_cached(asm_id, token, rcid, entry.method_name, entry.param_count) is .Some(ov) {
+                    return ov
+                }
+            }
+        }
+    }
+    match entry.target {
+        .Managed(mid) => mid
+        .PInvoke(mid) => mid
+        _ => 0u64
+    }
+}
+
+pub fn ClrVm.invalidate_resolution_caches(mut vm: ClrVm) {
+    for m in mut vm.methods {
+        m.cached_target = .None
+    }
+    for asm in mut vm.assemblies {
+        asm.call_cache.clear()
+        asm.newobj_cache.clear()
+        asm.field_cache.clear()
+        asm.type_cache.clear()
+        asm.vdispatch_cache.clear()
+    }
+}

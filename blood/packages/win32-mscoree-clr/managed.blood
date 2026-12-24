@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/managed.rs (activation follows
+// Wine 12.0-rc2 dlls/mscoree/mscoree_main.c and corruntimehost.c; the wrapper
+// uses this package's embedded CLR heap, interpreter, and Automation helpers).
+// Copyright 2006 Paul Chitescu, 2008 Alistair Leslie-Hughes,
+// and the Wine project authors.
+
+/// `ClrCreateManagedInstance` (`1` export) and late-bound `IDispatch` COM
+/// callable wrapper (`7` synthetic vtable slots in `[COM_VTABLE_BASE,
+/// COM_VTABLE_END)` backed by a read-only `PROT_READ` vtable page).
+namespace win32_mscoree_clr
+
+/// Target invoked by a late-bound `IDispatch` member on `ManagedWrapper`.
+pub enum ManagedTarget {
+    ToString
+    BuilderAppend
+    BuilderClear
+    BuilderLength
+    Cil { pub method_id: u64, pub sig: MethodSig }
+}
+
+pub struct ManagedMember {
+    pub name: str
+    pub property: bool
+    pub target: ManagedTarget
+}
+
+pub struct ManagedWrapper {
+    pub ref_count: u32
+    pub gc_handle: u32
+    pub members: Vec<ManagedMember>
+}
+
+priv fn ensure_idisp_vtable_va(
+    mut st: MscoreeClrState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.idisp_vtable_page_va != 0u64 { return st.idisp_vtable_page_va }
+    let ps = port_guest_mem.GuestMemSys.page_size()
+    let len = if ps >= 4096u64 { ps } else { 4096u64 }
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..COM_VTABLE_COUNT {
+        guest_wr_u64(va + i * 8u64, COM_VTABLE_BASE + i * DISPATCH_STRIDE)
+    }
+    let _ = port_guest_mem.GuestMemSys.vm_protect(va, len, port_guest_mem.PROT_READ)
+    st.idisp_vtable_page_va = va
+    st.idisp_vtable_page_len = len
+    va
+}
+
+priv fn managed_wide_name(
+    addr: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if addr == 0u64 { return .Err(HR_POINTER) }
+    match read_terminated_text_w_strict(addr, 32768u64) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(HR_INVALIDARG)
+    }
+}
+
+priv fn managed_identity_matches(
+    asm: LoadedAssembly,
+    filters: [str],
+) -> bool needs { MscoreeClrHost } {
+    if filters.is_empty() { return true }
+    let .Some(image) = asm.image else { return false }
+    if image.assemblies.is_empty() { return false }
+    let row = image.assemblies[0u64]
+    for i in 0u64..filters.len() {
+        let part = filters[i]
+        let .Some(eq_pos) = str_find_byte(part, 61u8) else { return false }
+        let prop = ascii_lower_str(part[0u64..eq_pos].trim())
+        let value = part[(eq_pos + 1u64)..part.len()].trim()
+        if prop == "version" {
+            let a = row.version[0u64].to_u64()
+            let b = row.version[1u64].to_u64()
+            let c = row.version[2u64].to_u64()
+            let d = row.version[3u64].to_u64()
+            if "$a.$b.$c.$d" != value { return false }
+        } else if prop == "culture" {
+            let raw_c = image.get_string(row.culture)
+            let cname = if raw_c.is_empty() { "neutral" } else { raw_c }
+            if !eq_ascii_icase(cname, value) { return false }
+        } else if prop == "publickeytoken" {
+            if row.public_key == 0u32 {
+                if !eq_ascii_icase(value, "null") { return false }
+            } else {
+                let blob = image.get_blob_vec(row.public_key)
+                match public_key_token(blob.view_of()) {
+                    .Ok(tok) => if !eq_ascii_icase(format_hex_lower(tok.view_of()), value) { return false }
+                    .Err(_) => return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn managed_resolve_type(
+    vm: ClrVm,
+    display: str,
+) -> Result<(u64, u64), i32> needs { MscoreeClrHost } {
+    let parts = display.split(",")
+    if parts.is_empty() { return .Err(HR_INVALIDARG) }
+    let full = parts[0u64].trim()
+    if full.is_empty() { return .Err(COR_E_TYPELOAD) }
+    for i in 0u64..full.len() {
+        let b = full.byte(i)
+        if b == 91u8 || b == 93u8 || b == 42u8 || b == 38u8 || b == 96u8 {
+            return .Err(COR_E_TYPELOAD)
+        }
+    }
+    let asm_filter: Option<str> = if parts.len() >= 2u64 { .Some(parts[1u64].trim()) } else { .None }
+    let filters: Vec<str> = []
+    if parts.len() > 2u64 {
+        for i in 2u64..parts.len() {
+            filters.push(parts[i].trim())
+        }
+    }
+    let idx = vm.assemblies.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let a = vm.assemblies[idx]
+        if asm_filter is .Some(aname) {
+            if !eq_ascii_icase(a.name, aname) { continue }
+        }
+        if !managed_identity_matches(a, filters.view_of()) { continue }
+        if vm.find_class_by_full_name_in_assembly(a.id, full) is .Some(cid) {
+            return .Ok((a.id, cid))
+        }
+    }
+    .Err(COR_E_TYPELOAD)
+}
+
+priv fn managed_is_scalar(sig: SigType) -> bool {
+    sig is .Boolean | .Char | .I1 | .U1 | .I2 | .U2 | .I4 | .U4 | .I8 | .U8 | .R4 | .R8 | .String
+}
+
+priv fn managed_plan_members(
+    vm: ClrVm,
+    aid: u64,
+    cid: u64,
+) -> Result<(Option<u64>, Vec<ManagedMember>), i32> {
+    let asm = vm.assemblies[aid]
+    let cls = vm.classes[cid]
+    let members: Vec<ManagedMember> = []
+    let ctor: Option<u64> = .None
+    if asm.image is .Some(image) {
+        let td_pos: Option<u64> = .None
+        for i in 0u64..asm.class_ids.len() {
+            if asm.class_ids[i] == cid {
+                td_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = td_pos else { return .Err(COR_E_TYPELOAD) }
+        if idx >= image.type_defs.len() { return .Err(COR_E_TYPELOAD) }
+        let ty = image.type_defs[idx]
+        if (ty.flags & 7u32) != 1u32 || (ty.flags & 0xA0u32) != 0u32 || cls.is_value_type || cls.is_delegate {
+            return .Err(COR_E_MEMBERACCESS)
+        }
+        for mi in 0u64..cls.methods.len() {
+            let mid = cls.methods[mi]
+            let m = vm.methods[mid]
+            let sig = m.sig
+            if (m.flags & 0x17u16) != 6u16 || !sig.has_this || sig.explicit_this || m.body.is_none() {
+                continue
+            }
+            if m.name == ".ctor" && sig.params.is_empty() && sig.ret is .Void {
+                ctor = .Some(mid)
+                continue
+            }
+            if m.name.starts_with(".") { continue }
+            let ok_params = for pi in 0u64..sig.params.len() {
+                if !managed_is_scalar(sig.params[pi]) { break false }
+            } else {
+                true
+            }
+            if !ok_params || (!(sig.ret is .Void) && !managed_is_scalar(sig.ret)) { continue }
+            let prop_name: Option<str> = .None
+            if sig.params.is_empty() {
+                for pri in 0u64..cls.properties.len() {
+                    let p = vm.properties[cls.properties[pri]]
+                    if p.getter_method_id is .Some(g) && g == mid {
+                        prop_name = .Some(p.name.clone())
+                        break
+                    }
+                }
+            }
+            if prop_name.is_none() && (m.flags & 0x0800u16) != 0u16 { continue }
+            let is_prop = prop_name.is_some()
+            let mname = prop_name ?? m.name.clone()
+            members.push(ManagedMember {
+                name: move mname
+                property: is_prop
+                target: .Cil { method_id: mid, sig: clone_method_sig(sig) }
+            })
+        }
+        if ctor.is_none() { return .Err(COR_E_MISSINGMETHOD) }
+    } else if cid == vm.core.string_builder {
+        members.push(ManagedMember { name: "Append", property: false, target: .BuilderAppend })
+        members.push(ManagedMember { name: "Clear", property: false, target: .BuilderClear })
+        members.push(ManagedMember { name: "Length", property: true, target: .BuilderLength })
+    } else if cid != vm.core.object {
+        return .Err(COR_E_MISSINGMETHOD)
+    }
+    let has_to_str = for i in 0u64..members.len() {
+        if eq_ascii_icase(members[i].name, "ToString") { break true }
+    } else {
+        false
+    }
+    if !has_to_str {
+        members.push(ManagedMember { name: "ToString", property: false, target: .ToString })
+    }
+    .Ok((ctor, move members))
+}
+
+priv fn managed_create_wrapper(
+    mut st: MscoreeClrState,
+    display: str,
+) -> Result<ManagedWrapper, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let bhr = MscoreeClrHost.mscoree_bind()
+    if bhr != HR_OK { return .Err(bhr) }
+    ensure_vm_initialized(mut st)
+    st.runtime_started = true
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return .Err(HR_FAIL) }
+    let resolved = managed_resolve_type(vm, display)
+    let (aid, cid) = match resolved {
+        .Ok(p) => p
+        .Err(hr) => {
+            st.vm = .Some(move vm)
+            return .Err(hr)
+        }
+    }
+    let planned = managed_plan_members(vm, aid, cid)
+    let (ctor, members) = match move planned {
+        .Ok(p) => p
+        .Err(hr) => {
+            st.vm = .Some(move vm)
+            return .Err(hr)
+        }
+    }
+    let cctor: Option<u64> = if vm.classes[cid].cctor_ran {
+        .None
+    } else {
+        vm.classes[cid].cctor_ran = true
+        vm.classes[cid].cctor_method_id
+    }
+    if cctor is .Some(cctor_mid) {
+        if clr_execute_method_with_vm(mut vm, cctor_mid, []).is_err() {
+            vm.classes[cid].cctor_ran = false
+            st.vm = .Some(move vm)
+            return .Err(COR_E_TYPEINITIALIZATION)
+        }
+    }
+    let object = if cid == vm.core.string_builder {
+        let vt = vm.classes[cid].mono_vtable
+        vm.heap.alloc_string_builder(vt, "")
+    } else {
+        vm.alloc_object_for_class(cid)
+    }
+    if object == 0u64 {
+        st.vm = .Some(move vm)
+        return .Err(HR_OUTOFMEMORY)
+    }
+    let gc_handle = vm.heap.gchandle_new(object, .Normal)
+    if ctor is .Some(ctor_mid) {
+        let args: Vec<CilVal> = [.Obj(object)]
+        match clr_execute_method_with_vm(mut vm, ctor_mid, move args) {
+            .Ok(_) => {}
+            .Err(err) => {
+                vm.heap.gchandle_free(gc_handle)
+                st.vm = .Some(move vm)
+                return .Err(vm_err_to_hresult(err))
+            }
+        }
+    }
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    .Ok(ManagedWrapper { ref_count: 1u32, gc_handle, members: move members })
+}
+
+priv fn managed_add_ref(mut st: MscoreeClrState, this_va: u64) -> u32 {
+    if this_va == 0u64 { return 0u32 }
+    let .Some(w) = st.managed_wrappers.remove(this_va) else { return 0u32 }
+    let rc = wrap_add32(w.ref_count, 1u32)
+    w.ref_count = rc
+    st.managed_wrappers.insert(this_va, move w)
+    rc
+}
+
+priv fn managed_release(
+    mut st: MscoreeClrState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u32 }
+    let .Some(w) = st.managed_wrappers.remove(this_va) else { return 0u32 }
+    if w.ref_count > 1u32 {
+        let rc = w.ref_count - 1u32
+        w.ref_count = rc
+        st.managed_wrappers.insert(this_va, move w)
+        return rc
+    }
+    let gh = w.gc_handle
+    if std.mem.replace(mut st.vm, .None) is .Some(vm) {
+        vm.heap.gchandle_free(gh)
+        st.vm = .Some(move vm)
+    }
+    let _ = heap_free(mut st, this_va)
+    0u32
+}
+
+priv fn managed_query_interface(
+    mut st: MscoreeClrState,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(out_va) { return HR_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    if this_va == 0u64 || !st.managed_wrappers.contains(this_va) { return HR_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    if guid_eq_bytes(iid.view_of(), IID_IUNKNOWN) || guid_eq_bytes(iid.view_of(), IID_IDISPATCH) {
+        let _ = managed_add_ref(mut st, this_va)
+        guest_wr_u64(out_va, this_va)
+        return HR_OK
+    }
+    HR_NOINTERFACE
+}
+
+priv fn managed_get_ids_of_names(
+    st: MscoreeClrState,
+    this_va: u64,
+    iid_va: u64,
+    names_va: u64,
+    count: u32,
+    ids_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if this_va == 0u64 || iid_va == 0u64 || names_va == 0u64 || ids_va == 0u64 {
+        return HR_POINTER
+    }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    if !guid_is_zero(iid.view_of()) { return DISP_E_UNKNOWNINTERFACE }
+    if count == 0u32 || count > 65535u32 { return HR_INVALIDARG }
+    let .Some(ids_bytes) = checked_mul64(count.to_u64(), 4u64) else { return HR_POINTER }
+    if !is_accessible(names_va, 8u64, false) || !is_accessible(ids_va, ids_bytes, true) {
+        return HR_POINTER
+    }
+    let first_ptr = guest_rd_u64(names_va)
+    let name_res = managed_wide_name(first_ptr)
+    for i in 0u64..count.to_u64() {
+        guest_wr_i32(ids_va + i * 4u64, -1i32)
+    }
+    let .Ok(name) = move name_res else { return DISP_E_UNKNOWNNAME }
+    let .Some(w) = st.managed_wrappers.get_view(this_va) else { return HR_POINTER }
+    let found: Option<u64> = .None
+    for i in 0u64..w.members.len() {
+        if eq_ascii_icase(w.members[i].name, name) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return DISP_E_UNKNOWNNAME }
+    guest_wr_i32(ids_va, (idx + 1u64).to_i32())
+    if count == 1u32 { HR_OK } else { DISP_E_UNKNOWNNAME }
+}
+
+priv fn read_bstr_units(
+    ptr: u64,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if ptr == 0u64 { return .Ok([]) }
+    let .Some(prefix) = checked_sub64(ptr, 4u64) else { return .Err(HR_POINTER) }
+    if !is_accessible(prefix, 4u64, false) { return .Err(HR_POINTER) }
+    let blen = guest_rd_u32(prefix).to_u64()
+    if (blen % 2u64) != 0u64 || blen > 64u64 * 1024u64 * 1024u64 || !is_accessible(ptr, blen, false) {
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    let count = blen / 2u64
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(guest_rd_u16(ptr + i * 2u64))
+    }
+    .Ok(move out)
+}
+
+priv fn variant_write_raw(
+    out_va: u64,
+    vt: u16,
+    value: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return }
+    port_guest_mem.GuestMemSys.zero(out_va, 24u64)
+    guest_wr_u16(out_va, vt)
+    guest_wr_u64(out_va + 8u64, value)
+}
+
+priv fn variant_write_bstr(
+    out_va: u64,
+    units: [u16],
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if out_va == 0u64 { return HR_OK }
+    let .Some(bstr) = MscoreeClrHost.sys_alloc_string_len(units) else {
+        return HR_OUTOFMEMORY
+    }
+    if bstr == 0u64 { return HR_OUTOFMEMORY }
+    variant_write_raw(out_va, 8u16, bstr)
+    HR_OK
+}
+
+priv fn variant_to_cil(
+    mut vm: ClrVm,
+    v_va: u64,
+    sig: SigType,
+) -> Result<CilVal, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let vt = guest_rd_u16(v_va)
+    let bits = guest_rd_u64(v_va + 8u64)
+    match sig {
+        .Boolean => if vt == 11u16 { .Ok(.I32(if low_u16(bits) != 0u16 { 1i32 } else { 0i32 })) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .I1 => if vt == 16u16 { .Ok(.I32(low_u8(bits).to_i8().to_i32())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .U1 => if vt == 17u16 { .Ok(.I32(low_u8(bits).to_i32())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .I2 => if vt == 2u16 { .Ok(.I32(low_u16(bits).to_i16().to_i32())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .U2 | .Char => if vt == 18u16 { .Ok(.I32(low_u16(bits).to_i32())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .I4 => if vt == 3u16 || vt == 22u16 { .Ok(.I32(low_u32(bits).cast_signed())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .U4 => if vt == 19u16 || vt == 23u16 { .Ok(.I32(low_u32(bits).cast_signed())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .I8 => if vt == 20u16 { .Ok(.I64(bits.cast_signed())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .U8 => if vt == 21u16 { .Ok(.I64(bits.cast_signed())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .R4 => if vt == 4u16 { .Ok(.F64(std.f32.from_bits(low_u32(bits)).to_f64())) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .R8 => if vt == 5u16 { .Ok(.F64(std.f64.from_bits(bits))) } else { .Err(DISP_E_TYPEMISMATCH) }
+        .String => {
+            if vt != 8u16 { return .Err(DISP_E_TYPEMISMATCH) }
+            if bits == 0u64 { return .Ok(.Obj(0u64)) }
+            let units = match read_bstr_units(bits) {
+                .Ok(u) => move u
+                .Err(hr) => return .Err(hr)
+            }
+            .Ok(.Obj(vm.alloc_string_utf16(units.view_of())))
+        }
+        _ => .Err(DISP_E_TYPEMISMATCH)
+    }
+}
+
+priv fn cil_to_variant(
+    vm: ClrVm,
+    out_va: u64,
+    sig: SigType,
+    val: Option<CilVal>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if sig is .Void && val.is_none() {
+        variant_write_raw(out_va, 0u16, 0u64)
+        return HR_OK
+    }
+    let .Some(v) = val else { return DISP_E_TYPEMISMATCH }
+    match sig {
+        .Boolean => match v {
+            .I32(i) => { variant_write_raw(out_va, 11u16, if i != 0i32 { 0xFFFFu64 } else { 0u64 }); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .I1 => match v {
+            .I32(i) => { variant_write_raw(out_va, 16u16, (i.cast_unsigned() & 0xFFu32).to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .U1 => match v {
+            .I32(i) => { variant_write_raw(out_va, 17u16, (i.cast_unsigned() & 0xFFu32).to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .I2 => match v {
+            .I32(i) => { variant_write_raw(out_va, 2u16, (i.cast_unsigned() & 0xFFFFu32).to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .U2 | .Char => match v {
+            .I32(i) => { variant_write_raw(out_va, 18u16, (i.cast_unsigned() & 0xFFFFu32).to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .I4 => match v {
+            .I32(i) => { variant_write_raw(out_va, 3u16, i.cast_unsigned().to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .U4 => match v {
+            .I32(i) => { variant_write_raw(out_va, 19u16, i.cast_unsigned().to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .I8 => match v {
+            .I64(i) => { variant_write_raw(out_va, 20u16, i.cast_unsigned()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .U8 => match v {
+            .I64(i) => { variant_write_raw(out_va, 21u16, i.cast_unsigned()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .R4 => match v {
+            .F64(n) => { variant_write_raw(out_va, 4u16, std.f32.to_bits(n.to_f32()).to_u64()); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .R8 => match v {
+            .F64(n) => { variant_write_raw(out_va, 5u16, std.f64.to_bits(n)); HR_OK }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        .String => match v {
+            .Obj(p) => {
+                if p == 0u64 {
+                    variant_write_raw(out_va, 8u16, 0u64)
+                    return HR_OK
+                }
+                let .Some(units) = vm.heap.read_string_utf16(p) else { return DISP_E_TYPEMISMATCH }
+                variant_write_bstr(out_va, units.view_of())
+            }
+            _ => DISP_E_TYPEMISMATCH
+        }
+        _ => DISP_E_TYPEMISMATCH
+    }
+}
+
+priv fn managed_invoke_inner(
+    mut st: MscoreeClrState,
+    this_va: u64,
+    disp_id: i32,
+    flags: u16,
+    params_va: u64,
+    out_va: u64,
+    arg_err_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let .Some(w) = st.managed_wrappers.get_view(this_va) else { return HR_POINTER }
+    if disp_id <= 0i32 { return DISP_E_MEMBERNOTFOUND }
+    let idx = (disp_id - 1i32).to_u64()
+    if idx >= w.members.len() { return DISP_E_MEMBERNOTFOUND }
+    let gc_handle = w.gc_handle
+    let is_prop = w.members[idx].property
+    let target_kind: u8 = match w.members[idx].target {
+        .ToString => 0u8
+        .BuilderAppend => 1u8
+        .BuilderClear => 2u8
+        .BuilderLength => 3u8
+        .Cil { .. } => 4u8
+    }
+    let cil_mid: u64 = match w.members[idx].target {
+        .Cil { method_id, .. } => method_id
+        _ => 0u64
+    }
+    let cil_sig: MethodSig = match w.members[idx].target {
+        .Cil { sig, .. } => clone_method_sig(sig)
+        _ => MethodSig.empty()
+    }
+    let kind_flag: u16 = if is_prop { 2u16 } else { 1u16 }
+    if (flags & kind_flag) == 0u16 { return DISP_E_MEMBERNOTFOUND }
+    if params_va == 0u64
+        || !is_accessible(params_va, 24u64, false)
+        || (out_va != 0u64 && !is_accessible(out_va, 24u64, true))
+    {
+        return HR_POINTER
+    }
+    let args_va = guest_rd_u64(params_va)
+    let count = guest_rd_u32(params_va + 16u64).to_u64()
+    if guest_rd_u32(params_va + 20u64) != 0u32 { return DISP_E_NONAMEDARGS }
+    let needed: u64 = if target_kind == 1u8 {
+        1u64
+    } else if target_kind == 4u8 {
+        cil_sig.params.len()
+    } else {
+        0u64
+    }
+    if count != needed { return DISP_E_BADPARAMCOUNT }
+    if count != 0u64 {
+        let .Some(ab) = checked_mul64(count, 24u64) else { return HR_POINTER }
+        if args_va == 0u64 || !is_accessible(args_va, ab, false) { return HR_POINTER }
+    }
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return HR_FAIL }
+    let object = vm.heap.gchandle_get(gc_handle)
+    if object == 0u64 {
+        st.vm = .Some(move vm)
+        return HR_FAIL
+    }
+    let hr: i32 = if target_kind == 0u8 {
+        let text = vm.format_val_to_string(.Obj(object))
+        let units = win32_rt_base.utf8_to_utf16_units(text)
+        variant_write_bstr(out_va, units.view_of())
+    } else if target_kind == 4u8 {
+        let values: Vec<CilVal> = Vec.with_capacity(count + 1u64)
+        values.push(.Obj(object))
+        let conv_hr = HR_OK
+        for i in 0u64..count {
+            let rev = count - i - 1u64
+            match variant_to_cil(mut vm, args_va + rev * 24u64, cil_sig.params[i]) {
+                .Ok(cv) => values.push(cv)
+                .Err(ehr) => {
+                    if arg_err_va != 0u64 && writable_u32(arg_err_va) {
+                        guest_wr_u32(arg_err_va, rev.to_u32())
+                    }
+                    conv_hr = ehr
+                    break
+                }
+            }
+        }
+        if conv_hr != HR_OK {
+            conv_hr
+        } else {
+            match clr_execute_method_with_vm(mut vm, cil_mid, move values) {
+                .Ok(ret_v) => cil_to_variant(vm, out_va, cil_sig.ret, ret_v)
+                .Err(err) => vm_err_to_hresult(err)
+            }
+        }
+    } else {
+        let .Some(slot) = vm.heap.slot_for_managed(object) else {
+            st.vm = .Some(move vm)
+            return HR_FAIL
+        }
+        match vm.heap.entries[slot].kind {
+            .StringBuilder { buf } => {
+                if target_kind == 3u8 {
+                    variant_write_raw(out_va, 3u16, win32_rt_base.utf16_code_unit_len(buf))
+                    HR_OK
+                } else if target_kind == 1u8 {
+                    if guest_rd_u16(args_va) != 8u16 {
+                        if arg_err_va != 0u64 && writable_u32(arg_err_va) {
+                            guest_wr_u32(arg_err_va, 0u32)
+                        }
+                        DISP_E_TYPEMISMATCH
+                    } else {
+                        match read_bstr_units(guest_rd_u64(args_va + 8u64)) {
+                            .Err(ehr) => ehr
+                            .Ok(units) => match units_to_utf8_strict(units.view_of()) {
+                                .None => DISP_E_TYPEMISMATCH
+                                .Some(piece) => {
+                                    let next = buf.clone()
+                                    next.push(piece)
+                                    vm.heap.entries[slot].kind = .StringBuilder { buf: move next }
+                                    if out_va != 0u64 {
+                                        let _ = managed_add_ref(mut st, this_va)
+                                        variant_write_raw(out_va, 9u16, this_va)
+                                    }
+                                    HR_OK
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    vm.heap.entries[slot].kind = .StringBuilder { buf: "" }
+                    if out_va != 0u64 {
+                        let _ = managed_add_ref(mut st, this_va)
+                        variant_write_raw(out_va, 9u16, this_va)
+                    }
+                    HR_OK
+                }
+            }
+            _ => HR_FAIL
+        }
+    }
+    let delta = vm.take_context_delta()
+    st.vm = .Some(move vm)
+    if delta != 0i32 { adjust_live_contexts(mut st, delta) }
+    hr
+}
+
+priv fn managed_invoke(
+    mut st: MscoreeClrState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let this_va = a.rcx
+    let disp_id = a.i32(1u64)
+    let iid_va = a.r8
+    let flags = a.u16(4u64)
+    let params_va = a.arg(5u64)
+    let out_va = a.arg(6u64)
+    let arg_err_va = a.arg(8u64)
+    if this_va == 0u64 || iid_va == 0u64 { return HR_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    if !guid_is_zero(iid.view_of()) { return DISP_E_UNKNOWNINTERFACE }
+    if !st.managed_wrappers.contains(this_va) { return HR_POINTER }
+    let _ = managed_add_ref(mut st, this_va)
+    let hr = managed_invoke_inner(mut st, this_va, disp_id, flags, params_va, out_va, arg_err_va)
+    let _ = managed_release(mut st, this_va)
+    hr
+}
+
+/// Dispatch an internal `IDispatch` vtable slot (`0..7`) in `COM_VTABLE_BASE`.
+pub fn dispatch_managed_com_slot(
+    mut st: MscoreeClrState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    match slot {
+        0u32 => .Some(i32_to_rax(managed_query_interface(mut st, a.rcx, a.rdx, a.r8)))
+        1u32 => .Some(managed_add_ref(mut st, a.rcx).to_u64())
+        2u32 => .Some(managed_release(mut st, a.rcx).to_u64())
+        3u32 => {
+            if !writable_u32(a.rdx) { return .Some(i32_to_rax(HR_POINTER)) }
+            guest_wr_u32(a.rdx, 0u32)
+            .Some(i32_to_rax(HR_OK))
+        }
+        4u32 => {
+            if !writable_u64(a.r9) { return .Some(i32_to_rax(HR_POINTER)) }
+            guest_wr_u64(a.r9, 0u64)
+            .Some(i32_to_rax(DISP_E_BADINDEX))
+        }
+        5u32 => .Some(i32_to_rax(managed_get_ids_of_names(
+            st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(5u64),
+        )))
+        6u32 => .Some(i32_to_rax(managed_invoke(mut st, a)))
+        _ => .None
+    }
+}
+
+/// `HRESULT ClrCreateManagedInstance(LPCWSTR pTypeName, REFIID riid, void **ppObject)`.
+pub fn clr_create_managed_instance(
+    mut st: MscoreeClrState,
+    name_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    if !writable_u64(out_va) { return HR_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }
+    let display = match managed_wide_name(name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let wrapper = match managed_create_wrapper(mut st, display) {
+        .Ok(w) => move w
+        .Err(hr) => return hr
+    }
+    if !writable_u64(out_va) {
+        if std.mem.replace(mut st.vm, .None) is .Some(vm) {
+            vm.heap.gchandle_free(wrapper.gc_handle)
+            st.vm = .Some(move vm)
+        }
+        return HR_POINTER
+    }
+    let vt_va = ensure_idisp_vtable_va(mut st)
+    let obj_va = heap_alloc_zero(mut st, 16u64)
+    if vt_va == 0u64 || obj_va == 0u64 {
+        if obj_va != 0u64 { let _ = heap_free(mut st, obj_va) }
+        if std.mem.replace(mut st.vm, .None) is .Some(vm) {
+            vm.heap.gchandle_free(wrapper.gc_handle)
+            st.vm = .Some(move vm)
+        }
+        return HR_OUTOFMEMORY
+    }
+    guest_wr_u64(obj_va, vt_va)
+    guest_wr_u32(obj_va + 8u64, 1u32)
+    st.managed_wrappers.insert(obj_va, move wrapper)
+    if guid_eq_bytes(iid.view_of(), IID_IUNKNOWN) || guid_eq_bytes(iid.view_of(), IID_IDISPATCH) {
+        guest_wr_u64(out_va, obj_va)
+        return HR_OK
+    }
+    let _ = managed_release(mut st, obj_va)
+    HR_NOINTERFACE
+}

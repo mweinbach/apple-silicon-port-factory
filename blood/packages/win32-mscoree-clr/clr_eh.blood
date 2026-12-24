@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/eh.rs.
+
+/// Execution stack state (`ExecState` / `ExecFrame`), slot & managed-pointer
+/// access, frame-scoped value-type reclamation, and ECMA-335 exception handling.
+namespace win32_mscoree_clr
+
+@derive(Copy, Show)
+pub enum LocalInit {
+    Val(CilVal)
+    Struct { pub class_id: u32, pub size: u32 }
+}
+
+priv fn clone_local_plan(plan: [LocalInit]) -> Vec<LocalInit> {
+    let out: Vec<LocalInit> = Vec.with_capacity(plan.len())
+    for i in 0u64..plan.len() { out.push(plan[i]) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingLeave {
+    pub target_ip: u64
+    pub leave_ip: u64
+    pub next_eh_idx: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingUnwind {
+    pub exc_obj: u64
+    pub throw_ip: u64
+    pub next_eh_idx: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActiveFilter {
+    pub exc_obj: u64
+    pub throw_ip: u64
+    pub clause_idx: u64
+}
+
+pub struct ExecFrame {
+    pub method_id: u64
+    pub asm_id: u64
+    pub body: MethodBody
+    pub ip: u64
+    pub call_ip: u64
+    pub arg_base: u64
+    pub arg_count: u64
+    pub local_base: u64
+    pub local_count: u64
+    pub stack_base: u64
+    pub arena_mark: u64
+    pub newobj_result: Option<CilVal>
+    pub pending_leave: Option<PendingLeave>
+    pub pending_unwind: Option<PendingUnwind>
+    pub caught_exc: Option<u64>
+    pub active_filter: Option<ActiveFilter>
+    pub constrained_token: Option<u32>
+}
+
+pub struct ExecState {
+    pub frames: Vec<ExecFrame>
+    pub val_stack: Vec<CilVal>
+    pub arena: FrameArena
+}
+
+pub fn ExecState.new() -> ExecState {
+    ExecState {
+        frames: Vec.with_capacity(16u64)
+        val_stack: Vec.with_capacity(128u64)
+        arena: FrameArena.new()
+    }
+}
+
+pub fn ExecState.push_frame_in_place(
+    mut ex: ExecState,
+    mut vm: ClrVm,
+    method_id: u64,
+    arg_base: u64,
+    provided_args: u64,
+    newobj_result: Option<CilVal>,
+) -> Result<(), VmError> needs { port_guest_mem.GuestMemSys } {
+    if method_id >= vm.methods.len() {
+        return .Err(.MethodNotFound("method_id $method_id"))
+    }
+    let asm_id = vm.methods[method_id].asm_id
+    let expected_argc = vm.methods[method_id].argc
+    let mname = vm.methods[method_id].name.clone()
+    let body: MethodBody = match vm.methods[method_id].body {
+        .Some(b) => clone_method_body(b)
+        .None => return .Err(.MethodNotFound("method $mname has no IL body"))
+    }
+    let local_plan: Vec<LocalInit> = match vm.methods[method_id].local_init_plan {
+        .Some(p) => clone_local_plan(p.view_of())
+        .None => build_and_cache_local_plan(mut vm, method_id)
+    }
+    let arena_mark = ex.arena.mark()
+    let arg_count = std.num.max(provided_args, expected_argc)
+    let want_end = arg_base + arg_count
+    while ex.val_stack.len() < want_end {
+        ex.val_stack.push(.I32(0i32))
+    }
+    let local_base = arg_base + arg_count
+    let local_count = local_plan.len()
+    for i in 0u64..local_count {
+        let v: CilVal = match local_plan[i] {
+            .Val(cv) => cv
+            .Struct { class_id, size } => {
+                let ptr = ex.arena.alloc(mut vm.heap, size.to_u64())
+                .ValueType { class_id, ptr }
+            }
+        }
+        ex.val_stack.push(v)
+    }
+    let stack_base = local_base + local_count
+    ex.frames.push(ExecFrame {
+        method_id
+        asm_id
+        body: move body
+        ip: 0u64
+        call_ip: 0u64
+        arg_base
+        arg_count
+        local_base
+        local_count
+        stack_base
+        arena_mark
+        newobj_result
+        pending_leave: .None
+        pending_unwind: .None
+        caught_exc: .None
+        active_filter: .None
+        constrained_token: .None
+    })
+    .Ok(())
+}
+
+priv fn stack_truncate(mut s: Vec<CilVal>, new_len: u64) {
+    while s.len() > new_len {
+        let _ = (try s.pop()).is_ok()
+    }
+}
+
+pub fn ExecState.replace_top_frame(
+    mut ex: ExecState,
+    mut vm: ClrVm,
+    method_id: u64,
+) -> Result<(), VmError> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(top) = try ex.frames.pop() else { return .Ok(()) }
+    stack_truncate(mut ex.val_stack, top.arg_base + top.arg_count)
+    ex.arena.reclaim(top.arena_mark)
+    ex.push_frame_in_place(mut vm, method_id, top.arg_base, top.arg_count, top.newobj_result)
+}
+
+pub fn ExecState.pop_frame(
+    mut ex: ExecState,
+    mut vm: ClrVm,
+    ret_in: Option<CilVal>,
+) -> Option<CilVal> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(finished) = try ex.frames.pop() else { return .None }
+    let ret_val = match finished.newobj_result {
+        .Some(no) => .Some(no)
+        .None => ret_in
+    }
+    stack_truncate(mut ex.val_stack, finished.arg_base)
+    if ret_val is .Some(.ValueType { class_id, ptr }) {
+        if ex.frames.is_empty() {
+            if ex.arena.contains_ptr(ptr) {
+                let sz = vm.value_type_size(class_id.to_u64())
+                let heap_ptr = vm.heap.alloc_raw_struct(class_id.to_u64(), sz)
+                if heap_ptr != 0u64 && ptr != 0u64 && sz > 0u64 {
+                    port_guest_mem.GuestMemSys.copy(heap_ptr, ptr, sz)
+                }
+                ret_val = .Some(.ValueType { class_id, ptr: heap_ptr })
+            }
+            ex.arena.reclaim(finished.arena_mark)
+        } else {
+            let _ = ex.arena.reclaim_keeping(finished.arena_mark, ptr)
+        }
+    } else {
+        ex.arena.reclaim(finished.arena_mark)
+    }
+    if !ex.frames.is_empty() {
+        if ret_val is .Some(v) { ex.val_stack.push(v) }
+    }
+    ret_val
+}
+
+pub fn ExecState.maybe_promote_static_val(
+    ex: ExecState,
+    mut vm: ClrVm,
+    val: CilVal,
+) -> CilVal needs { port_guest_mem.GuestMemSys } {
+    if val is .ValueType { class_id, ptr } {
+        if ex.arena.contains_ptr(ptr) {
+            let sz = vm.value_type_size(class_id.to_u64())
+            let heap_ptr = vm.heap.alloc_raw_struct(class_id.to_u64(), sz)
+            if heap_ptr != 0u64 && ptr != 0u64 && sz > 0u64 {
+                port_guest_mem.GuestMemSys.copy(heap_ptr, ptr, sz)
+            }
+            return .ValueType { class_id, ptr: heap_ptr }
+        }
+    }
+    val
+}
+
+pub fn ExecState.read_local(ex: ExecState, frame_idx: u64, idx: u64) -> CilVal {
+    if frame_idx >= ex.frames.len() { return .I32(0i32) }
+    let f = ex.frames[frame_idx]
+    if idx < f.local_count { ex.val_stack[f.local_base + idx] } else { .I32(0i32) }
+}
+
+pub fn ExecState.read_arg(ex: ExecState, frame_idx: u64, idx: u64) -> CilVal {
+    if frame_idx >= ex.frames.len() { return .I32(0i32) }
+    let f = ex.frames[frame_idx]
+    if idx < f.arg_count { ex.val_stack[f.arg_base + idx] } else { .I32(0i32) }
+}
+
+priv fn insert_zero_slots(mut s: Vec<CilVal>, pos: u64, count: u64) {
+    let old_len = s.len()
+    for _ in 0u64..count { s.push(.I32(0i32)) }
+    let i = old_len
+    while i > pos {
+        i -= 1u64
+        s[i + count] = s[i]
+    }
+    for k in 0u64..count {
+        s[pos + k] = .I32(0i32)
+    }
+}
+
+priv fn store_val_at(
+    vm: ClrVm,
+    mut s: Vec<CilVal>,
+    pos: u64,
+    val: CilVal,
+) needs { port_guest_mem.GuestMemSys } {
+    let cur = s[pos]
+    if cur is .ValueType { class_id: dcid, ptr: dp } && val is .ValueType { class_id: scid, ptr: sp } {
+        if dp != 0u64 && sp != 0u64 {
+            let sz = std.num.min(vm.value_type_size(dcid.to_u64()), vm.value_type_size(scid.to_u64()))
+            if sz > 0u64 { port_guest_mem.GuestMemSys.copy(dp, sp, sz) }
+            return
+        }
+    }
+    s[pos] = val
+}
+
+pub fn ExecState.store_local(
+    mut ex: ExecState,
+    vm: ClrVm,
+    frame_idx: u64,
+    idx: u64,
+    val: CilVal,
+) needs { port_guest_mem.GuestMemSys } {
+    if frame_idx >= ex.frames.len() { return }
+    let lc = ex.frames[frame_idx].local_count
+    let lb = ex.frames[frame_idx].local_base
+    if idx < lc {
+        store_val_at(vm, mut ex.val_stack, lb + idx, val)
+        return
+    }
+    if frame_idx + 1u64 == ex.frames.len() {
+        let extra = idx + 1u64 - lc
+        let insert_at = ex.frames[frame_idx].stack_base
+        insert_zero_slots(mut ex.val_stack, insert_at, extra)
+        ex.frames[frame_idx].local_count += extra
+        ex.frames[frame_idx].stack_base += extra
+        store_val_at(vm, mut ex.val_stack, lb + idx, val)
+    }
+}
+
+pub fn ExecState.store_arg(
+    mut ex: ExecState,
+    vm: ClrVm,
+    frame_idx: u64,
+    idx: u64,
+    val: CilVal,
+) needs { port_guest_mem.GuestMemSys } {
+    if frame_idx >= ex.frames.len() { return }
+    let ac = ex.frames[frame_idx].arg_count
+    let ab = ex.frames[frame_idx].arg_base
+    if idx < ac {
+        store_val_at(vm, mut ex.val_stack, ab + idx, val)
+        return
+    }
+    if frame_idx + 1u64 == ex.frames.len() {
+        let extra = idx + 1u64 - ac
+        let insert_at = ex.frames[frame_idx].local_base
+        insert_zero_slots(mut ex.val_stack, insert_at, extra)
+        ex.frames[frame_idx].arg_count += extra
+        ex.frames[frame_idx].local_base += extra
+        ex.frames[frame_idx].stack_base += extra
+        store_val_at(vm, mut ex.val_stack, ab + idx, val)
+    }
+}
+
+pub fn ExecState.read_ptr_kind(
+    ex: ExecState,
+    vm: ClrVm,
+    ptr_val: CilVal,
+    kind: StorageKind,
+) -> CilVal needs { port_guest_mem.GuestMemSys } {
+    match ptr_val {
+        .LocalPtr { frame, idx } => ex.read_local(frame.to_u64(), idx.to_u64())
+        .ArgPtr { frame, idx } => ex.read_arg(frame.to_u64(), idx.to_u64())
+        .StaticFieldPtr(fid) => {
+            let i = fid.to_u64()
+            if i < vm.fields.len() { vm.fields[i].static_value } else { kind.default_val() }
+        }
+        _ => match raw_ptr_from_val(ptr_val) {
+            .Some(p) => read_kind_from_va(kind, p)
+            .None => kind.default_val()
+        }
+    }
+}
+
+pub fn ExecState.write_ptr_kind(
+    mut ex: ExecState,
+    mut vm: ClrVm,
+    addr_val: CilVal,
+    kind: StorageKind,
+    val: CilVal,
+) needs { port_guest_mem.GuestMemSys } {
+    if addr_val.as_managed_addr() is .Some(addr) {
+        ex.write_managed_addr_kind(mut vm, addr, kind, val)
+    } else if raw_ptr_from_val(addr_val) is .Some(p) {
+        write_kind_to_va(kind, p, val)
+    }
+}
+
+pub fn ExecState.write_managed_addr_kind(
+    mut ex: ExecState,
+    mut vm: ClrVm,
+    addr: ManagedAddr,
+    kind: StorageKind,
+    val: CilVal,
+) needs { port_guest_mem.GuestMemSys } {
+    match addr {
+        .Local { frame, idx } => ex.store_local(vm, frame.to_u64(), idx.to_u64(), val)
+        .Arg { frame, idx } => ex.store_arg(vm, frame.to_u64(), idx.to_u64(), val)
+        .StaticField(fid) => {
+            let promoted = ex.maybe_promote_static_val(mut vm, val)
+            let i = fid.to_u64()
+            if i < vm.fields.len() { vm.fields[i].static_value = promoted }
+        }
+        .Raw(p) => if p != 0u64 { write_kind_to_va(kind, p, val) }
+    }
+}
+
+priv fn build_and_cache_local_plan(mut vm: ClrVm, method_id: u64) -> Vec<LocalInit> {
+    let asm_id = vm.methods[method_id].asm_id
+    let lsigs: Vec<SigType> = []
+    for i in 0u64..vm.methods[method_id].locals_sig.len() {
+        lsigs.push(vm.methods[method_id].locals_sig[i])
+    }
+    let plan: Vec<LocalInit> = Vec.with_capacity(lsigs.len())
+    for i in 0u64..lsigs.len() {
+        let lsig = lsigs[i]
+        let vt_tok: Option<u32> = match lsig {
+            .ValueType(tok) => .Some(tok)
+            .GenericInst { is_val, token } => if is_val { .Some(token) } else { .None }
+            _ => .None
+        }
+        let entry: LocalInit = match vt_tok {
+            .Some(tok) => match vm.resolve_type_token_cached(asm_id, tok) {
+                .Some(cid) => match vm.classes[cid].primitive_sig {
+                    .Some(ps) => .Val(default_val_for_sig(ps))
+                    .None => .Struct {
+                        class_id: cid.to_u32()
+                        size: vm.value_type_size(cid).to_u32()
+                    }
+                }
+                .None => .Val(.I32(0i32))
+            }
+            .None => .Val(default_val_for_sig(lsig))
+        }
+        plan.push(entry)
+    }
+    vm.methods[method_id].local_init_plan = .Some(clone_local_plan(plan.view_of()))
+    plan
+}
+
+pub fn find_exited_finally(
+    clauses: [ExceptionClause],
+    leave_ip: u64,
+    target_ip: u64,
+    start_idx: u64,
+) -> Option<(u64, u64)> {
+    for i in start_idx..clauses.len() {
+        let c = clauses[i]
+        if c.flags == MD_EH_FINALLY {
+            let try_end = c.try_offset + c.try_length
+            let in_try = leave_ip >= c.try_offset && leave_ip < try_end
+            let target_in_try = target_ip >= c.try_offset && target_ip < try_end
+            if in_try && !target_in_try {
+                return .Some((c.handler_offset, i + 1u64))
+            }
+        }
+    }
+    .None
+}
+
+pub fn dispatch_exception(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    exc_obj: u64,
+    throw_ip: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    dispatch_exception_from(mut vm, mut ex, exc_obj, throw_ip, 0u64)
+}
+
+pub fn dispatch_exception_from(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    exc_obj: u64,
+    ip_in: u64,
+    start_in: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let ip = ip_in
+    let start_clause = start_in
+    while !ex.frames.is_empty() {
+        let f_idx = ex.frames.len() - 1u64
+        let asm_id = ex.frames[f_idx].asm_id
+        let n_clauses = ex.frames[f_idx].body.eh_clauses.len()
+        for i in start_clause..n_clauses {
+            let c = ex.frames[f_idx].body.eh_clauses[i]
+            let try_end = c.try_offset + c.try_length
+            if ip < c.try_offset || ip >= try_end { continue }
+            if c.flags == MD_EH_FINALLY || c.flags == MD_EH_FAULT {
+                let sb = ex.frames[f_idx].stack_base
+                stack_truncate(mut ex.val_stack, sb)
+                ex.frames[f_idx].pending_unwind = .Some(PendingUnwind {
+                    exc_obj
+                    throw_ip: ip
+                    next_eh_idx: i + 1u64
+                })
+                ex.frames[f_idx].ip = c.handler_offset
+                return true
+            }
+            if c.flags == MD_EH_FILTER {
+                let sb = ex.frames[f_idx].stack_base
+                stack_truncate(mut ex.val_stack, sb)
+                ex.val_stack.push(.Obj(exc_obj))
+                ex.frames[f_idx].active_filter = .Some(ActiveFilter {
+                    exc_obj
+                    throw_ip: ip
+                    clause_idx: i
+                })
+                ex.frames[f_idx].ip = c.class_token_or_filter_offset.to_u64()
+                return true
+            }
+            if c.flags == MD_EH_EXCEPTION {
+                let matches = if c.class_token_or_filter_offset == 0u32 {
+                    true
+                } else if vm.resolve_type_token_cached(asm_id, c.class_token_or_filter_offset) is .Some(cid) {
+                    vm.is_instance_of(exc_obj, cid)
+                } else {
+                    true
+                }
+                if matches {
+                    let sb = ex.frames[f_idx].stack_base
+                    stack_truncate(mut ex.val_stack, sb)
+                    ex.val_stack.push(.Obj(exc_obj))
+                    ex.frames[f_idx].caught_exc = .Some(exc_obj)
+                    ex.frames[f_idx].ip = c.handler_offset
+                    return true
+                }
+            }
+        }
+        let .Ok(popped) = try ex.frames.pop() else { break }
+        stack_truncate(mut ex.val_stack, popped.arg_base)
+        ex.arena.reclaim(popped.arena_mark)
+        if !ex.frames.is_empty() {
+            ip = ex.frames[ex.frames.len() - 1u64].call_ip
+            start_clause = 0u64
+        }
+    }
+    false
+}

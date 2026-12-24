@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Decoupled, fail-closed host hook service (`MscoreeClrHost`) and supporting
+/// DTOs for `win32_mscoree_clr` (slot `0x83`).
+///
+/// The default `MscoreeClrHost.Unavailable` layer never fakes success, never
+/// leaks host OS paths/files/keychains, never performs unaudited crypto, and
+/// rejects writable vtable-slot patching (`SetTargetForVTableEntry`) unless a
+/// live guest VM tracker proves the slot lies in one private writable region.
+namespace win32_mscoree_clr
+
+/// Cryptographic digest algorithm selector bridged to Apple `CommonCrypto`
+/// (or a host provider) via `MscoreeClrHost`.
+@derive(Copy, Eq, Show)
+pub enum DigestAlg {
+    Md2
+    Md4
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+/// Return the digest output length in bytes.
+pub fn DigestAlg.byte_len(alg: DigestAlg) -> u32 {
+    match alg {
+        .Md2 => 16u32
+        .Md4 => 16u32
+        .Md5 => 16u32
+        .Sha1 => 20u32
+        .Sha256 => 32u32
+        .Sha384 => 48u32
+        .Sha512 => 64u32
+    }
+}
+
+/// Virtual Windows process environment key/value pair for `System.Environment`.
+@derive(Eq, Show)
+pub struct EnvPair {
+    pub key: str
+    pub value: str
+}
+
+/// Result of looking up or reading from an optional `MscoreeClrHost` file/stream.
+@derive(Eq, Show)
+pub enum HostBytes {
+    Ok(Vec<u8>)
+    Err(i32)
+}
+
+/// Result of a `MscoreeClrHost` unit operation returning an `HRESULT`.
+@derive(Copy, Eq, Show)
+pub enum HostUnit {
+    Ok
+    Err(i32)
+}
+
+/// Result of a `MscoreeClrHost` `u64` operation returning a Win32 error code.
+@derive(Copy, Eq, Show)
+pub enum HostU64 {
+    Ok(u64)
+    Err(u32)
+}
+
+/// Result of a `MscoreeClrHost` `u32` operation returning a Win32 error code.
+@derive(Copy, Eq, Show)
+pub enum HostU32 {
+    Ok(u32)
+    Err(u32)
+}
+
+/// Result of a `MscoreeClrHost` byte read returning a Win32 error code.
+@derive(Eq, Show)
+pub enum HostWinBytes {
+    Ok(Vec<u8>)
+    Err(u32)
+}
+
+/// Result of a `MscoreeClrHost` `u64` operation returning an `HRESULT`.
+@derive(Copy, Eq, Show)
+pub enum HostHrU64 {
+    Ok(u64)
+    Err(i32)
+}
+
+/// Result of RSA PKCS#1 v1.5 signature verification.
+@derive(Copy, Eq, Show)
+pub enum HostVerify {
+    Valid
+    Invalid
+    Err(i32)
+}
+
+/// Optional host hooks connecting `win32_mscoree_clr` to `port-runner`,
+/// `win32_mscoree_core` (`0x82`), `win32_media_extra`, `win32_kernel32`,
+/// `win32_bcrypt`, `win32_oleaut32`, and guest callback execution.
+pub service MscoreeClrHost default MscoreeClrHost.Unavailable {
+    // --- Guest memory & callback probing ---
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_private_rw_writable(addr: u64, len: u64) -> bool
+    fn valid_callback(fn_va: u64) -> bool
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // --- Loader & module lookup ---
+    fn module_image_size(base: u64) -> Option<u64>
+    fn is_builtin_module(base: u64) -> bool
+    fn load_library_exact(win_path: str) -> HostU64
+    fn lookup_export(dll: str, name: str) -> Option<u64>
+    fn load_and_get_proc(dll: str, name: str) -> Option<u64>
+
+    // --- Paths & confined VFS file access ---
+    fn windows_directory() -> Option<str>
+    fn embedded_runtime_version() -> str
+    fn embedded_runtime_dir() -> str
+    fn win_path_is_file(win_path: str) -> bool
+    fn read_win_file(win_path: str, max_bytes: u64) -> HostBytes
+    fn write_win_file_existing(win_path: str, data: [u8]) -> HostUnit
+    fn file_handle_type(handle: u64) -> HostU32
+    fn file_handle_size(handle: u64) -> HostU64
+    fn file_handle_read_at(handle: u64, offset: u64, len: u64) -> HostWinBytes
+    fn decode_acp(bytes: [u8]) -> Option<Vec<u16>>
+
+    // --- Cross-slice `mscoree` (`0x82` / `win32_media_extra`) hooks ---
+    fn clr_create_instance(class_guid: [u8], iid_guid: [u8], out_va: u64) -> i32
+    fn get_cor_runtime_host() -> Option<u64>
+    fn get_clr_runtime_host() -> Option<u64>
+    fn mscoree_bind() -> i32
+    fn is_runtime_started() -> bool
+    fn get_startup_flags() -> Option<u32>
+    fn set_startup_flags(flags: u32)
+    fn get_host_config_file() -> Option<str>
+    fn cor_dll_main(hinst: u64, reason: u32, reserved: u64) -> i32
+    fn record_strong_name_error(hr: i32)
+    fn alloc_strong_name_buffer(data: [u8]) -> Option<u64>
+    fn read_config_stream_bytes(stream_va: u64) -> HostBytes
+    fn read_config_file_bytes(win_path: str) -> HostBytes
+
+    // --- Cryptography (backed by Apple CommonCrypto / Security.framework) ---
+    fn hash_bytes(alg: DigestAlg, data: [u8]) -> HostBytes
+    fn hash_begin(alg: DigestAlg) -> HostHrU64
+    fn hash_update(handle: u64, data: [u8]) -> HostUnit
+    fn hash_finish(handle: u64) -> HostBytes
+    fn hash_abort(handle: u64)
+    fn rsa_verify_pkcs1(
+        pub_der: [u8],
+        key_bits: u32,
+        alg: DigestAlg,
+        digest: [u8],
+        sig_be: [u8],
+    ) -> HostVerify
+    fn rsa_generate_capi_private(bits: u32) -> HostBytes
+    fn rsa_sign_pkcs1(priv_capi_blob: [u8], alg: DigestAlg, digest: [u8]) -> HostBytes
+
+    // --- OLE Automation (`oleaut32`) ---
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64>
+
+    // --- CLR VM `System.Environment` / `Marshal` / `Console` ---
+    fn tick_count64() -> u64
+    fn processor_count() -> u32
+    fn cwd() -> str
+    fn machine_name() -> str
+    fn get_env(key: str) -> Option<str>
+    fn set_env(key: str, value: Option<str>)
+    fn env_vars() -> Vec<EnvPair>
+    fn expand_env(raw: str) -> str
+    fn on_env_exit(code: i32)
+    fn console_write(msg: str)
+    fn marshal_alloc(size: u64) -> Option<u64>
+    fn marshal_realloc(ptr: u64, size: u64) -> Option<u64>
+    fn marshal_free(ptr: u64) -> bool
+}
+
+/// Default strictly fail-closed `MscoreeClrHost` implementation.
+pub layer MscoreeClrHost.Unavailable: MscoreeClrHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr <= 0xFFFFu64 { return false }
+        is_valid_guest_span(addr, len)
+    }
+    fn is_private_rw_writable(_addr: u64, _len: u64) -> bool { false }
+    fn valid_callback(_fn_va: u64) -> bool { false }
+    fn call_guest8(
+        _fn_va: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn module_image_size(_base: u64) -> Option<u64> { .None }
+    fn is_builtin_module(_base: u64) -> bool { false }
+    fn load_library_exact(_win_path: str) -> HostU64 { .Err(ERROR_MOD_NOT_FOUND) }
+    fn lookup_export(_dll: str, _name: str) -> Option<u64> { .None }
+    fn load_and_get_proc(_dll: str, _name: str) -> Option<u64> { .None }
+
+    fn windows_directory() -> Option<str> { .None }
+    fn embedded_runtime_version() -> str { DEFAULT_RUNTIME_VERSION }
+    fn embedded_runtime_dir() -> str { DEFAULT_RUNTIME_DIR }
+    fn win_path_is_file(_win_path: str) -> bool { false }
+    fn read_win_file(_win_path: str, _max_bytes: u64) -> HostBytes { .Err(HR_NOTIMPL) }
+    fn write_win_file_existing(_win_path: str, _data: [u8]) -> HostUnit { .Err(HR_NOTIMPL) }
+    fn file_handle_type(_handle: u64) -> HostU32 { .Err(ERROR_INVALID_HANDLE) }
+    fn file_handle_size(_handle: u64) -> HostU64 { .Err(ERROR_INVALID_HANDLE) }
+    fn file_handle_read_at(_handle: u64, _offset: u64, _len: u64) -> HostWinBytes {
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn decode_acp(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+
+    fn clr_create_instance(_class_guid: [u8], _iid_guid: [u8], _out_va: u64) -> i32 {
+        HR_NOTIMPL
+    }
+    fn get_cor_runtime_host() -> Option<u64> { .None }
+    fn get_clr_runtime_host() -> Option<u64> { .None }
+    fn mscoree_bind() -> i32 { CLR_E_SHIM_RUNTIME }
+    fn is_runtime_started() -> bool { false }
+    fn get_startup_flags() -> Option<u32> { .None }
+    fn set_startup_flags(_flags: u32) {}
+    fn get_host_config_file() -> Option<str> { .None }
+    fn cor_dll_main(_hinst: u64, _reason: u32, _reserved: u64) -> i32 { WIN32_FALSE }
+    fn record_strong_name_error(_hr: i32) {}
+    fn alloc_strong_name_buffer(_data: [u8]) -> Option<u64> { .None }
+    fn read_config_stream_bytes(_stream_va: u64) -> HostBytes { .Err(HR_NOTIMPL) }
+    fn read_config_file_bytes(_win_path: str) -> HostBytes { .Err(HR_NOTIMPL) }
+
+    fn hash_bytes(_alg: DigestAlg, _data: [u8]) -> HostBytes { .Err(HR_NOTIMPL) }
+    fn hash_begin(_alg: DigestAlg) -> HostHrU64 { .Err(HR_NOTIMPL) }
+    fn hash_update(_handle: u64, _data: [u8]) -> HostUnit { .Err(HR_NOTIMPL) }
+    fn hash_finish(_handle: u64) -> HostBytes { .Err(HR_NOTIMPL) }
+    fn hash_abort(_handle: u64) {}
+    fn rsa_verify_pkcs1(
+        _pub_der: [u8],
+        _key_bits: u32,
+        _alg: DigestAlg,
+        _digest: [u8],
+        _sig_be: [u8],
+    ) -> HostVerify { .Err(CORSEC_E_CRYPTO) }
+    fn rsa_generate_capi_private(_bits: u32) -> HostBytes { .Err(CORSEC_E_CRYPTO) }
+    fn rsa_sign_pkcs1(_priv_capi_blob: [u8], _alg: DigestAlg, _digest: [u8]) -> HostBytes {
+        .Err(CORSEC_E_CRYPTO)
+    }
+
+    fn sys_alloc_string_len(_units: [u16]) -> Option<u64> { .None }
+
+    fn tick_count64() -> u64 { 0u64 }
+    fn processor_count() -> u32 { 1u32 }
+    fn cwd() -> str { r"C:\" }
+    fn machine_name() -> str { win32_rt_base.AppIdentity.default_identity().computer_name }
+    fn get_env(_key: str) -> Option<str> { .None }
+    fn set_env(_key: str, _value: Option<str>) {}
+    fn env_vars() -> Vec<EnvPair> { [] }
+    fn expand_env(raw: str) -> str { raw.clone() }
+    fn on_env_exit(_code: i32) {}
+    fn console_write(_msg: str) {}
+    fn marshal_alloc(_size: u64) -> Option<u64> { .None }
+    fn marshal_realloc(_ptr: u64, _size: u64) -> Option<u64> { .None }
+    fn marshal_free(_ptr: u64) -> bool { false }
+}

@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree.rs and submodules
+// ({clr54,contexts369,fixups,hash,identity,managed,runtime,signing,strong}.rs),
+// plus crates/win32-rt/src/misc/clr/{metadata,vm}.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/{mscoree_main.c,corruntimehost.c,metahost.c,config.c}).
+// Copyright 2006 Paul Chitescu, 2008 James Hawkins,
+// 2008 Alistair Leslie-Hughes, 2010 Vincent Povirk for CodeWeavers,
+// 2010 Louis Lenders, 2011 André Hentschel, and the Wine project authors.
+
+/// Core constants, Win64 ABI argument wrapper (`Win64Args`), dispatch band
+/// bounds (slot `0x83`, `0xFFFF_4000_8300_0000`, stride `16`), caller-owned
+/// `MscoreeClrState` with idempotent `.destroy()` / `.destroy_with_host()`,
+/// and shared lazy `GuestHeap` / `StrongName` buffer helpers for
+/// `win32_mscoree_clr`.
+namespace win32_mscoree_clr
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const MSCOREE_DLL: str = "mscoree.dll"
+
+/// Default synthetic dispatch base (exclusive `16 MiB` band
+/// `[0xFFFF_4000_8300_0000, 0xFFFF_4000_8400_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8300_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved `16 MiB` slot `0x83` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_8400_0000u64
+
+/// Number of primary `mscoree.dll` local `.FnPtr` exports (`0..38`).
+pub const EXPORT_COUNT: u64 = 38u64
+/// Number of fixed ordinal exports (all `6` belong to slot `0x82`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Number of cross-DLL `.Forward` entries (none).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of `.DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Internal COM vtable thunk sub-band for `ClrCreateManagedInstance` `IDispatch`
+/// (`7` slots: `QueryInterface`, `AddRef`, `Release`, `GetTypeInfoCount`,
+/// `GetTypeInfo`, `GetIDsOfNames`, `Invoke`).
+pub const COM_VTABLE_BASE: u64 = 0xFFFF_4000_8301_0000u64
+pub const COM_VTABLE_COUNT: u64 = 7u64
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Internal synthetic trampoline sub-band for `Marshal.GetFunctionPointerForDelegate`
+/// (`256` slots, matching `crates/win32-rt/src/misc/clr/mod.rs`).
+pub const DELEGATE_TRAMPOLINE_BASE: u64 = 0xFFFF_4000_8302_0000u64
+pub const DELEGATE_TRAMPOLINE_COUNT: u64 = 256u64
+pub const DELEGATE_TRAMPOLINE_END: u64 = DELEGATE_TRAMPOLINE_BASE + (DELEGATE_TRAMPOLINE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Dense `0x00`-top-byte ID seed for slot `0x83` (disjoint from `0x82`'s `0x0082_0001`).
+pub const HANDLE_ID_SEED: u32 = 0x0083_0001u32
+
+/// Default embedded .NET Framework version and virtual directory.
+pub const DEFAULT_RUNTIME_VERSION: str = "v4.0.30319"
+pub const DEFAULT_RUNTIME_DIR: str = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / CLR / StrongName / IDispatch status constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+
+pub const HR_OK: i32 = win32_abi_core.S_OK
+pub const HR_FALSE: i32 = win32_abi_core.S_FALSE
+pub const HR_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const HR_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const HR_POINTER: i32 = win32_abi_core.E_POINTER
+pub const HR_FAIL: i32 = win32_abi_core.E_FAIL
+pub const HR_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const HR_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const HR_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const HR_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+pub const E_BADIMAGEFORMAT: i32 = -0x7FF8_FFF5i32 // 0x8007_000B
+pub const E_NOT_SUFFICIENT_BUFFER: i32 = -0x7FF8_FF86i32 // 0x8007_007A
+pub const NTE_BAD_DATA: i32 = -0x7FF6_FFFBi32 // 0x8009_0005
+pub const NTE_BAD_ALGID: i32 = -0x7FF6_FFF8i32 // 0x8009_0008
+pub const NTE_EXISTS: i32 = -0x7FF6_FFF1i32 // 0x8009_000F
+pub const NTE_BAD_KEYSET: i32 = -0x7FF6_FFEAi32 // 0x8009_0016
+pub const HOST_E_INVALIDOPERATION: i32 = -0x7FEC_EFDEi32 // 0x8013_1022
+pub const FUSION_E_INVALID_NAME: i32 = -0x7FEC_EFB9i32 // 0x8013_1047
+pub const CORSEC_E_CRYPTO: i32 = -0x7FEC_EBD0i32 // 0x8013_1430
+pub const CORSEC_E_INVALID_NAME: i32 = -0x7FEC_EBE6i32 // 0x8013_141A
+pub const CORSEC_E_MISSING_STRONGNAME: i32 = -0x7FEC_EBE5i32 // 0x8013_141B
+pub const CORSEC_E_INVALID_IMAGE_FORMAT: i32 = -0x7FEC_EBE3i32 // 0x8013_141D
+pub const CORSEC_E_INVALID_PUBLICKEY: i32 = -0x7FEC_EBE2i32 // 0x8013_141E
+pub const COR_E_MISSINGMETHOD: i32 = -0x7FEC_EAEDi32 // 0x8013_1513
+pub const COR_E_MEMBERACCESS: i32 = -0x7FEC_EAE6i32 // 0x8013_151A
+pub const COR_E_TYPELOAD: i32 = -0x7FEC_EADEi32 // 0x8013_1522
+pub const COR_E_TYPEINITIALIZATION: i32 = -0x7FEC_EACCi32 // 0x8013_1534
+pub const COR_E_FILENOTFOUND: i32 = -0x7FF8_FFFEi32 // 0x8007_0002
+pub const CLR_E_SHIM_RUNTIME: i32 = -0x7FEC_E900i32 // 0x8013_1700
+
+pub const DISP_E_UNKNOWNINTERFACE: i32 = -0x7FFD_FFFFi32 // 0x8002_0001
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFDi32 // 0x8002_0003
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFBi32 // 0x8002_0005
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFAi32 // 0x8002_0006
+pub const DISP_E_NONAMEDARGS: i32 = -0x7FFD_FFF9i32 // 0x8002_0007
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5i32 // 0x8002_000B
+pub const DISP_E_BADPARAMCOUNT: i32 = -0x7FFD_FFF2i32 // 0x8002_000E
+
+pub const CALG_MD2: u32 = 0x0000_8001u32
+pub const CALG_MD4: u32 = 0x0000_8002u32
+pub const CALG_MD5: u32 = 0x0000_8003u32
+pub const CALG_SHA1: u32 = 0x0000_8004u32
+pub const CALG_SHA_256: u32 = 0x0000_800Cu32
+pub const CALG_SHA_384: u32 = 0x0000_800Du32
+pub const CALG_SHA_512: u32 = 0x0000_800Eu32
+pub const CALG_RSA_SIGN: u32 = 0x0000_2400u32
+
+// Standard CLR/COM GUIDs (little-endian 16-byte layout).
+pub const IID_IUNKNOWN: [u8; 16] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+pub const IID_IDISPATCH: [u8; 16] = [
+    0x00u8, 0x04u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+pub const CLSID_COR_RUNTIME_HOST: [u8; 16] = [
+    0x23u8, 0x67u8, 0x2Fu8, 0xCBu8, 0x3Au8, 0xABu8, 0xD2u8, 0x11u8,
+    0x9Cu8, 0x40u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x0Au8, 0x3Eu8,
+]
+pub const IID_ICOR_RUNTIME_HOST: [u8; 16] = [
+    0x22u8, 0x67u8, 0x2Fu8, 0xCBu8, 0x3Au8, 0xABu8, 0xD2u8, 0x11u8,
+    0x9Cu8, 0x40u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x0Au8, 0x3Eu8,
+]
+pub const CLSID_CLR_RUNTIME_HOST: [u8; 16] = [
+    0x6Eu8, 0xA0u8, 0xF1u8, 0x90u8, 0x12u8, 0x77u8, 0x62u8, 0x47u8,
+    0x86u8, 0xB5u8, 0x7Au8, 0x5Eu8, 0xBAu8, 0x6Bu8, 0xDBu8, 0x02u8,
+]
+pub const IID_ICLR_RUNTIME_HOST: [u8; 16] = [
+    0x6Cu8, 0xA0u8, 0xF1u8, 0x90u8, 0x12u8, 0x77u8, 0x62u8, 0x47u8,
+    0x86u8, 0xB5u8, 0x7Au8, 0x5Eu8, 0xBAu8, 0x6Bu8, 0xDBu8, 0x02u8,
+]
+pub const CLSID_CLR_METAHOST: [u8; 16] = [
+    0x8Du8, 0x18u8, 0x80u8, 0x92u8, 0x8Eu8, 0x0Eu8, 0x67u8, 0x48u8,
+    0xB3u8, 0x0Cu8, 0x7Fu8, 0xA8u8, 0x38u8, 0x84u8, 0xE8u8, 0xDEu8,
+]
+pub const IID_ICLR_METAHOST: [u8; 16] = [
+    0x9Eu8, 0xDBu8, 0x32u8, 0xD3u8, 0xB3u8, 0xB9u8, 0x25u8, 0x41u8,
+    0x82u8, 0x07u8, 0xA1u8, 0x48u8, 0x84u8, 0xF5u8, 0x32u8, 0x16u8,
+]
+
+// ---------------------------------------------------------------------------
+// Win64 integer/pointer call arguments (up to 11 args; 0 XMM)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer arguments passed from `InterpStop.HostCall` (`stack_off
+/// = 0x20`) or raw callee entry (`stack_off = 0x28`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub stack_off: u64 = WIN64_HOST_CALL_STACK_OFFSET
+}
+
+/// Construct a zeroed `Win64Args` frame.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args {}
+}
+
+/// Construct `Win64Args` from an `InterpStop.HostCall` frame (`[rsp+0x20]` = arg 4).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, stack_off: WIN64_HOST_CALL_STACK_OFFSET }
+}
+
+/// Construct `Win64Args` from raw callee entry (`[rsp+0x28]` = arg 4).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, stack_off: WIN64_CALLEE_ENTRY_STACK_OFFSET }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        stack_off: WIN64_HOST_CALL_STACK_OFFSET
+    }
+}
+
+/// Read zero-based Win64 argument `idx` (`0..=3` regs, `>=4` unaligned stack slot).
+pub fn Win64Args.arg(a: Win64Args, idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if idx == 0u64 { return a.rcx }
+    if idx == 1u64 { return a.rdx }
+    if idx == 2u64 { return a.r8 }
+    if idx == 3u64 { return a.r9 }
+    let .Some(rel) = checked_mul64(idx - 4u64, 8u64) else { return 0u64 }
+    let .Some(off) = checked_add64(a.stack_off, rel) else { return 0u64 }
+    let .Some(addr) = checked_add64(a.rsp, off) else { return 0u64 }
+    if !is_valid_guest_span(addr, 8u64) { return 0u64 }
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+pub fn Win64Args.u32(a: Win64Args, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(idx))
+}
+
+pub fn Win64Args.i32(a: Win64Args, idx: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(idx)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, idx: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(idx))
+}
+
+pub fn Win64Args.u8(a: Win64Args, idx: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(idx))
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`MscoreeClrState`)
+// ---------------------------------------------------------------------------
+
+/// Binding stored for a `Marshal.GetFunctionPointerForDelegate` synthetic VA.
+@derive(Copy, Eq, Show)
+pub struct DelegateBinding {
+    pub asm_id: u64
+    pub method_id: u64
+    pub target_obj: u64
+}
+
+/// Caller-owned, global-free runtime state for `win32_mscoree_clr` (slot `0x83`).
+pub struct MscoreeClrState {
+    pub destroyed: bool
+    /// Lazy 16-byte-aligned `GuestHeap` for `StrongName*` buffers, managed
+    /// `IDispatch` COM objects, `Marshal.AllocHGlobal`, and `ClrVm` heap/arena.
+    pub heap: Option<win32_rt_base.GuestHeap>
+
+    // Local mirrors of `mscoree` startup/bind/config state (synchronized with
+    // `0x82` through `MscoreeClrHost` when wired).
+    pub runtime_started: bool
+    pub runtime_bound_by_path: bool
+    pub startup_flags: u32
+    pub host_config_file: str
+
+    // Per-thread `StrongNameErrorInfo` map (`tid -> HRESULT`, zero new TLS slots).
+    pub last_sn_error: Map<u64, i32>
+    // Tracked locally allocated `StrongName*` guest buffers (freeable via `free_strong_name_buffer`).
+    pub sn_buffers: Set<u64>
+    // In-process guest-local strong-name RSA key containers (`lowercase(name) -> CAPI PRIVATEKEYBLOB`).
+    pub sn_containers: Map<str, Vec<u8>>
+
+    // `GetTokenForVTableEntry` immutable token snapshots keyed by module base VA.
+    pub fixup_tables: Map<u64, Vec<FixupSlots>>
+
+    // `GetPrivateContextsPerfCounters` lazily mapped 1-page `PROT_RW` block (24-byte `Perf_Contexts`).
+    pub perf_page_va: u64
+    pub perf_page_len: u64
+    pub perf_pending_contexts: i32
+
+    // `ClrCreateManagedInstance` `IDispatch` COM callable wrapper state.
+    pub idisp_vtable_page_va: u64
+    pub idisp_vtable_page_len: u64
+    pub managed_wrappers: Map<u64, ManagedWrapper>
+
+    // Lazily initialized embedded ECMA-335 CLR VM (owns `ManagedHeap.mem`,
+    // `marshal_allocs`, and `delegate_trampolines`).
+    pub vm: Option<ClrVm>
+}
+
+/// Construct a fresh, pure `MscoreeClrState` (no OS allocation until needed).
+pub fn MscoreeClrState.new() -> MscoreeClrState {
+    MscoreeClrState {
+        destroyed: false
+        heap: .None
+        runtime_started: false
+        runtime_bound_by_path: false
+        startup_flags: 0u32
+        host_config_file: ""
+        last_sn_error: Map.new()
+        sn_buffers: Set.new()
+        sn_containers: Map.new()
+        fixup_tables: Map.new()
+        perf_page_va: 0u64
+        perf_page_len: 0u64
+        perf_pending_contexts: 0i32
+        idisp_vtable_page_va: 0u64
+        idisp_vtable_page_len: 0u64
+        managed_wrappers: Map.new()
+        vm: .None
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> MscoreeClrState { MscoreeClrState.new() }
+
+/// Return `true` iff `destroy()` has already been called.
+pub fn MscoreeClrState.is_destroyed(st: MscoreeClrState) -> bool { st.destroyed }
+
+/// Release all tracked guest mappings, unmap `Perf_Contexts` and `IDispatch`
+/// vtable pages, destroy the embedded `ClrVm` (updating live context delta),
+/// and destroy the owned `GuestHeap`. Idempotent; subsequent dispatch returns `.None`.
+pub fn MscoreeClrState.destroy(mut st: MscoreeClrState) needs { port_guest_mem.GuestMemSys } {
+    st.destroy_with_host()
+}
+
+/// Compatibility alias for `destroy()` (no `MscoreeClrHost` operations required).
+pub fn MscoreeClrState.destroy_with_host(
+    mut st: MscoreeClrState,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    // Account for remaining live CLR domains and destroy VM heap before unmapping perf block.
+    if std.mem.replace(mut st.vm, .None) is .Some(vm) {
+        let remaining = vm.domains_by_id.len()
+        if remaining != 0u64 {
+            let neg = wrap_negi32(low_u32(remaining).cast_signed())
+            perf_adjust_live_contexts_raw(mut st, neg)
+        }
+        vm.destroy()
+    }
+
+    st.managed_wrappers.clear()
+    st.fixup_tables.clear()
+    st.sn_containers.clear()
+    st.last_sn_error.clear()
+    st.sn_buffers.clear()
+
+    if st.perf_page_va != 0u64 && st.perf_page_len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(st.perf_page_va, st.perf_page_len)
+        st.perf_page_va = 0u64
+        st.perf_page_len = 0u64
+    }
+    st.perf_pending_contexts = 0i32
+
+    if st.idisp_vtable_page_va != 0u64 && st.idisp_vtable_page_len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(st.idisp_vtable_page_va, st.idisp_vtable_page_len)
+        st.idisp_vtable_page_va = 0u64
+        st.idisp_vtable_page_len = 0u64
+    }
+
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap` helpers & `StrongName` error/buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc_zero(mut st: MscoreeClrState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let h = match std.mem.replace(mut st.heap, .None) {
+        .Some(existing) => move existing
+        .None => {
+            let .Ok(created) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+                return 0u64
+            }
+            move created
+        }
+    }
+    let ptr = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    ptr
+}
+
+priv fn heap_free(mut st: MscoreeClrState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return false }
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return false }
+    let ok = (try h.free(ptr)).is_ok()
+    st.heap = .Some(move h)
+    ok
+}
+
+/// Record the calling thread's most recent strong-name failure `HRESULT`
+/// (keyed by OS thread ID inside `st`, zero new TLS slots, and forwarded to
+/// `MscoreeClrHost.record_strong_name_error` for cross-slice `StrongNameErrorInfo`).
+pub fn record_sn_failure(
+    mut st: MscoreeClrState,
+    hr: i32,
+) needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    st.last_sn_error.insert(tid, hr)
+    MscoreeClrHost.record_strong_name_error(hr)
+}
+
+/// Read the calling thread's locally recorded strong-name error `HRESULT`.
+pub fn last_sn_error(st: MscoreeClrState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    st.last_sn_error.get_cloned(tid) ?? HR_OK
+}
+
+/// Drop per-thread strong-name error entry when a guest thread exits.
+pub fn on_thread_exit(mut st: MscoreeClrState, tid: u64) {
+    let _ = st.last_sn_error.remove(tid)
+}
+
+/// Release a buffer previously published by `StrongName*` in this slice (bridge
+/// hook for `win32_media_extra!StrongNameFreeBuffer` / `0x82`). Returns `true`
+/// iff `ptr` was owned and freed by `st`.
+pub fn free_strong_name_buffer(
+    mut st: MscoreeClrState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return false }
+    if !st.sn_buffers.remove(ptr) { return false }
+    heap_free(mut st, ptr)
+}
+
+/// Configure the local host configuration file path mirror (when `0x82` is not wired).
+pub fn set_host_config_file(mut st: MscoreeClrState, cfg: str) {
+    st.host_config_file = cfg.clone()
+}

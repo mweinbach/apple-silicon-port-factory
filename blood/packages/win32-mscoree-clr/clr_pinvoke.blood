@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/clr/vm/pinvoke.rs.
+
+/// P/Invoke resolution & marshalling, Mono internal-call dispatch, and `calli`
+/// native invocation bridged through `MscoreeClrHost.{lookup_export,
+/// load_and_get_proc, call_guest8}` with unaligned-safe temporary guest buffers.
+namespace win32_mscoree_clr
+
+priv struct ResolvedPInvoke {
+    pub fn_ptr: u64
+    pub unicode: bool
+    pub sig: MethodSig
+}
+
+@derive(Copy, Show)
+priv struct ByRefSlot {
+    pub addr: ManagedAddr
+    pub kind: StorageKind
+    pub guest_va: u64
+}
+
+priv fn lookup_builtin_pinvoke(
+    dll: str,
+    entry: str,
+    mapping_flags: u16,
+) -> Option<u64> needs { MscoreeClrHost } {
+    if MscoreeClrHost.lookup_export(dll, entry) is .Some(p) { return .Some(p) }
+    if (mapping_flags & MD_PINVOKE_NO_MANGLE) == 0u16 {
+        let cs = mapping_flags & MD_PINVOKE_CHAR_SET_MASK
+        let first_w = cs == MD_PINVOKE_CHAR_SET_UNICODE || cs == MD_PINVOKE_CHAR_SET_AUTO
+        let s0 = if first_w { "W" } else { "A" }
+        let s1 = if first_w { "A" } else { "W" }
+        if MscoreeClrHost.lookup_export(dll, "$entry$s0") is .Some(p) { return .Some(p) }
+        if MscoreeClrHost.lookup_export(dll, "$entry$s1") is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn resolve_pinvoke_for_method(
+    mut vm: ClrVm,
+    method_id: u64,
+) -> Result<ResolvedPInvoke, VmError> needs { MscoreeClrHost } {
+    let mname = vm.methods[method_id].name.clone()
+    let .Some(pi) = vm.methods[method_id].pinvoke else {
+        return .Err(.MethodNotFound("method $mname has no P/Invoke metadata"))
+    }
+    let dll = pi.dll.clone()
+    let entry = pi.entry.clone()
+    let flags = pi.mapping_flags
+    let sig = clone_method_sig(vm.methods[method_id].sig)
+    let cs = flags & MD_PINVOKE_CHAR_SET_MASK
+    let unicode = cs == MD_PINVOKE_CHAR_SET_UNICODE || cs == MD_PINVOKE_CHAR_SET_AUTO
+    if vm.methods[method_id].pinvoke_fn_ptr is .Some(fp) {
+        return .Ok(ResolvedPInvoke { fn_ptr: fp, unicode, sig: move sig })
+    }
+    if lookup_builtin_pinvoke(dll, entry, flags) is .Some(fp) {
+        vm.methods[method_id].pinvoke_fn_ptr = .Some(fp)
+        return .Ok(ResolvedPInvoke { fn_ptr: fp, unicode, sig: move sig })
+    }
+    if MscoreeClrHost.load_and_get_proc(dll, entry) is .Some(fp) {
+        vm.methods[method_id].pinvoke_fn_ptr = .Some(fp)
+        return .Ok(ResolvedPInvoke { fn_ptr: fp, unicode, sig: move sig })
+    }
+    .Err(.MethodNotFound("P/Invoke $dll!$entry not found"))
+}
+
+priv fn marshal_pinvoke_arg_raw(
+    mut vm: ClrVm,
+    pty: SigType,
+    val: CilVal,
+    cur_byref: CilVal,
+    unicode: bool,
+    mut temp_va: Vec<u64>,
+    mut byrefs: Vec<ByRefSlot>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match pty {
+        .String => {
+            let obj = val.as_obj()
+            if obj == 0u64 { return 0u64 }
+            let s = vm.heap.read_string(obj) ?? ""
+            if unicode {
+                let raw = win32_rt_base.utf8_to_utf16le_z(s)
+                let p = vm.heap.alloc_raw(raw.len())
+                if p != 0u64 {
+                    guest_write_bytes(p, raw.view_of())
+                    temp_va.push(p)
+                }
+                p
+            } else {
+                let p = vm.intern_cstr(s)
+                if p != 0u64 { temp_va.push(p) }
+                p
+            }
+        }
+        .SzArray | .Array(_) => {
+            let obj = val.as_obj()
+            if obj == 0u64 { 0u64 } else { obj + MONO_ARRAY_DATA_OFFSET }
+        }
+        .ByRef(kind) => match val.as_managed_addr() {
+            .Some(.Raw(p)) => p
+            .Some(addr) => {
+                let slot_va = vm.heap.alloc_raw(8u64)
+                if slot_va == 0u64 { return 0u64 }
+                write_kind_to_va(kind, slot_va, cur_byref)
+                temp_va.push(slot_va)
+                byrefs.push(ByRefSlot { addr, kind, guest_va: slot_va })
+                slot_va
+            }
+            .None => val.as_u64_bits()
+        }
+        .R4 => std.f32.to_bits(val.as_f64().to_f32()).to_u64()
+        _ => val.as_u64_bits()
+    }
+}
+
+priv fn unmarshal_native_return(
+    mut vm: ClrVm,
+    ret: SigType,
+    raw: u64,
+    unicode: bool,
+) -> CilVal needs { port_guest_mem.GuestMemSys } {
+    match ret {
+        .Boolean => .I32(if low_u32(raw) != 0u32 { 1i32 } else { 0i32 })
+        .I1 => .I32(low_u8(raw).to_i8().to_i32())
+        .U1 => .I32(low_u8(raw).to_i32())
+        .I2 => .I32(low_u16(raw).to_i16().to_i32())
+        .U2 | .Char => .I32(low_u16(raw).to_i32())
+        .I4 | .U4 => .I32(low_u32(raw).cast_signed())
+        .I8 | .U8 => .I64(raw.cast_signed())
+        .IntPtr | .UIntPtr | .Ptr | .FnPtr => .NativeInt(raw.cast_signed())
+        .R4 => .F64(std.f32.from_bits(low_u32(raw)).to_f64())
+        .R8 => .F64(std.f64.from_bits(raw))
+        .String => {
+            if raw == 0u64 { return .Obj(0u64) }
+            let s = if unicode {
+                read_wide_z_unchecked(raw, 65536u64)
+            } else {
+                read_ansi_z_unchecked(raw, 65536u64)
+            }
+            .Obj(vm.alloc_string(s))
+        }
+        _ => .Obj(raw)
+    }
+}
+
+priv fn unmarshal_icall_return(ret: SigType, raw: u64) -> CilVal {
+    match ret {
+        .Boolean => .I32(if low_u8(raw) != 0u8 { 1i32 } else { 0i32 })
+        .I1 | .U1 | .I2 | .U2 | .Char | .I4 | .U4 => .I32(low_u32(raw).cast_signed())
+        .I8 | .U8 => .I64(raw.cast_signed())
+        .IntPtr | .UIntPtr | .Ptr | .FnPtr => .NativeInt(raw.cast_signed())
+        .R4 => .F64(std.f32.from_bits(low_u32(raw)).to_f64())
+        .R8 => .F64(std.f64.from_bits(raw))
+        _ => .Obj(raw)
+    }
+}
+
+priv fn free_temp_vas(mut vm: ClrVm, temp_va: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..temp_va.len() {
+        let _ = vm.heap.free_raw(temp_va[i])
+    }
+}
+
+pub fn invoke_pinvoke_standalone(
+    mut vm: ClrVm,
+    method_id: u64,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let resolved = match move resolve_pinvoke_for_method(mut vm, method_id) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.clone())
+    }
+    let raw_args: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let temp_va: Vec<u64> = []
+    let byrefs: Vec<ByRefSlot> = []
+    let n = std.num.min(args.len(), 8u64)
+    for i in 0u64..n {
+        let pty: SigType = if i < resolved.sig.params.len() { resolved.sig.params[i] } else { .IntPtr }
+        let cur: CilVal = match pty {
+            .ByRef(kind) => match args[i] {
+                .StaticFieldPtr(fid) => {
+                    let fi = fid.to_u64()
+                    if fi < vm.fields.len() { vm.fields[fi].static_value } else { kind.default_val() }
+                }
+                _ => kind.default_val()
+            }
+            _ => .I32(0i32)
+        }
+        raw_args[i] = marshal_pinvoke_arg_raw(
+            mut vm, pty, args[i], cur, resolved.unicode, mut temp_va, mut byrefs,
+        )
+    }
+    let .Some(raw_ret) = MscoreeClrHost.call_guest8(
+        resolved.fn_ptr,
+        raw_args[0u64], raw_args[1u64], raw_args[2u64], raw_args[3u64],
+        raw_args[4u64], raw_args[5u64], raw_args[6u64], raw_args[7u64],
+    ) else {
+        free_temp_vas(mut vm, temp_va.view_of())
+        return .Err(.Unsupported("host call_guest8 unavailable for P/Invoke"))
+    }
+    for i in 0u64..byrefs.len() {
+        let br = byrefs[i]
+        let v = read_kind_from_va(br.kind, br.guest_va)
+        match br.addr {
+            .StaticField(fid) => {
+                let fi = fid.to_u64()
+                if fi < vm.fields.len() { vm.fields[fi].static_value = v }
+            }
+            .Raw(p) => if p != 0u64 { write_kind_to_va(br.kind, p, v) }
+            _ => {}
+        }
+    }
+    free_temp_vas(mut vm, temp_va.view_of())
+    if resolved.sig.ret is .Void {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(unmarshal_native_return(mut vm, resolved.sig.ret, raw_ret, resolved.unicode)))
+    }
+}
+
+pub fn invoke_pinvoke_exec(
+    mut vm: ClrVm,
+    mut ex: ExecState,
+    method_id: u64,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    let resolved = match move resolve_pinvoke_for_method(mut vm, method_id) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.clone())
+    }
+    let raw_args: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let temp_va: Vec<u64> = []
+    let byrefs: Vec<ByRefSlot> = []
+    let n = std.num.min(args.len(), 8u64)
+    for i in 0u64..n {
+        let pty: SigType = if i < resolved.sig.params.len() { resolved.sig.params[i] } else { .IntPtr }
+        let cur: CilVal = match pty {
+            .ByRef(kind) => ex.read_ptr_kind(vm, args[i], kind)
+            _ => .I32(0i32)
+        }
+        raw_args[i] = marshal_pinvoke_arg_raw(
+            mut vm, pty, args[i], cur, resolved.unicode, mut temp_va, mut byrefs,
+        )
+    }
+    let .Some(raw_ret) = MscoreeClrHost.call_guest8(
+        resolved.fn_ptr,
+        raw_args[0u64], raw_args[1u64], raw_args[2u64], raw_args[3u64],
+        raw_args[4u64], raw_args[5u64], raw_args[6u64], raw_args[7u64],
+    ) else {
+        free_temp_vas(mut vm, temp_va.view_of())
+        return .Err(.Unsupported("host call_guest8 unavailable for P/Invoke"))
+    }
+    for i in 0u64..byrefs.len() {
+        let br = byrefs[i]
+        let v = read_kind_from_va(br.kind, br.guest_va)
+        ex.write_managed_addr_kind(mut vm, br.addr, br.kind, v)
+    }
+    free_temp_vas(mut vm, temp_va.view_of())
+    if resolved.sig.ret is .Void {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(unmarshal_native_return(mut vm, resolved.sig.ret, raw_ret, resolved.unicode)))
+    }
+}
+
+pub fn invoke_icall(
+    fn_ptr: u64,
+    ret_sig: SigType,
+    args: [CilVal],
+) -> Result<Option<CilVal>, VmError> needs { MscoreeClrHost } {
+    let raw_args: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let n = std.num.min(args.len(), 8u64)
+    for i in 0u64..n { raw_args[i] = args[i].as_u64_bits() }
+    let .Some(raw_ret) = MscoreeClrHost.call_guest8(
+        fn_ptr,
+        raw_args[0u64], raw_args[1u64], raw_args[2u64], raw_args[3u64],
+        raw_args[4u64], raw_args[5u64], raw_args[6u64], raw_args[7u64],
+    ) else {
+        return .Err(.Unsupported("host call_guest8 unavailable for internal call"))
+    }
+    if ret_sig is .Void { .Ok(.None) } else { .Ok(.Some(unmarshal_icall_return(ret_sig, raw_ret))) }
+}
+
+pub fn invoke_calli(
+    fn_ptr: u64,
+    ret_sig: SigType,
+    raw_args: [u64; 8],
+) -> Result<Option<CilVal>, VmError> needs { MscoreeClrHost } {
+    let .Some(raw_ret) = MscoreeClrHost.call_guest8(
+        fn_ptr,
+        raw_args[0u64], raw_args[1u64], raw_args[2u64], raw_args[3u64],
+        raw_args[4u64], raw_args[5u64], raw_args[6u64], raw_args[7u64],
+    ) else {
+        return .Err(.Unsupported("host call_guest8 unavailable for calli"))
+    }
+    if ret_sig is .Void { .Ok(.None) } else { .Ok(.Some(unmarshal_icall_return(ret_sig, raw_ret))) }
+}
