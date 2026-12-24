@@ -1,0 +1,795 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Core ABI constants, Win64 argument/result frames, fail-closed `NetRas5Host`
+// service hook, and unaligned-safe `port_guest_mem` (`align 1`) helpers for
+// `win32_t3_net_ras_5` (slot 0xA8, 16 MiB band
+// `[0xFFFF_4000_A800_0000, 0xFFFF_4000_A900_0000)`).
+
+/// Core ABI types, dispatch band bounds, host service contract, and memory
+/// helpers for `win32_t3_net_ras_5` (Wave W5 slot `0xA8`).
+///
+/// Zero new TLS or process-global slots are claimed, and zero top-byte handle
+/// tag constants are defined (all opaque handles use dense `u32` IDs with a
+/// `0x00` top byte).
+namespace win32_t3_net_ras_5
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL names covered by slice `0xA8`.
+pub const DAVCLNT_DLL: str = "davclnt.dll"
+pub const DHCPCSVC_DLL: str = "dhcpcsvc.dll"
+pub const MGMTAPI_DLL: str = "mgmtapi.dll"
+pub const MPRAPI_DLL: str = "mprapi.dll"
+pub const MSNET32_DLL: str = "msnet32.dll"
+pub const QWAVE_DLL: str = "qwave.dll"
+pub const RTUTILS_DLL: str = "rtutils.dll"
+pub const WKSCLI_DLL: str = "wkscli.dll"
+pub const WSDAPI_DLL: str = "wsdapi.dll"
+pub const NETAPI32_DLL: str = "netapi32.dll"
+
+/// Reserved Wave W5 slot `0xA8` synthetic dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A800_0000
+/// Exclusive upper limit of the 16 MiB slot `0xA8` dispatch band.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_A900_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Total concrete `.FnPtr` dispatch slots in `[DISPATCH_BASE, EXPORT_DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 318
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0
+/// Number of `.Forward` exports (`2` `davclnt.dll` + `14` `wkscli.dll` -> `netapi32.dll`).
+pub const FORWARD_EXPORT_COUNT: u64 = 16
+/// Number of fixed `.Ordinal(N)` bindings (`msnet32.dll` ordinals `1..=96`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 96
+
+/// Exclusive upper bound of the 318 concrete export tokens (`0xFFFF_4000_A800_13E0`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First slot index reserved for synthetic `wsdapi.dll` COM vtable thunks.
+pub const VTABLE_BASE_INDEX: u64 = 384
+/// Base VA of the COM vtable thunk sub-band (`0xFFFF_4000_A800_1800`).
+pub const VTABLE_DISPATCH_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+/// Relative vtable slot offsets for the 9 synthetic `wsdapi.dll` COM interfaces (`122` slots).
+pub const VT_BASE_WSD_XML_CTX: u64 = 0
+pub const VT_LEN_WSD_XML_CTX: u64 = 7
+pub const VT_BASE_WSD_UDP_ADDR: u64 = 7
+pub const VT_LEN_WSD_UDP_ADDR: u64 = 20
+pub const VT_BASE_WSD_HTTP_ADDR: u64 = 27
+pub const VT_LEN_WSD_HTTP_ADDR: u64 = 14
+pub const VT_BASE_WSD_UDP_MP: u64 = 41
+pub const VT_LEN_WSD_UDP_MP: u64 = 10
+pub const VT_BASE_WSD_HTTP_MP: u64 = 51
+pub const VT_LEN_WSD_HTTP_MP: u64 = 17
+pub const VT_BASE_WSD_PUBLISHER: u64 = 68
+pub const VT_LEN_WSD_PUBLISHER: u64 = 16
+pub const VT_BASE_WSD_PROVIDER: u64 = 84
+pub const VT_LEN_WSD_PROVIDER: u64 = 10
+pub const VT_BASE_WSD_DEV_PROXY: u64 = 94
+pub const VT_LEN_WSD_DEV_PROXY: u64 = 13
+pub const VT_BASE_WSD_DEV_HOST: u64 = 107
+pub const VT_LEN_WSD_DEV_HOST: u64 = 15
+
+/// Total synthetic COM vtable slots across all 9 `wsdapi.dll` interfaces.
+pub const VTABLE_SLOT_COUNT: u64 = 122
+/// Exclusive upper slot index of the COM vtable sub-band.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+
+/// First slot index reserved for internal host-registered callback thunks.
+pub const CALLBACK_BASE_INDEX: u64 = 512
+/// Internal callback token offset for `dhcpcsvc.dll!ServiceMain`'s `LPHANDLER_FUNCTION_EX`.
+pub const CB_DHCP_SERVICE_HANDLER: u64 = 0
+/// Total internal callback dispatch slots.
+pub const CALLBACK_SLOT_COUNT: u64 = 1
+/// Exclusive upper slot index covering exports, COM vtables, and internal callbacks.
+pub const CALLBACK_END_INDEX: u64 = CALLBACK_BASE_INDEX + CALLBACK_SLOT_COUNT
+/// Base VA of the internal callback thunk sub-band (`0xFFFF_4000_A800_2000`).
+pub const CALLBACK_DISPATCH_BASE: u64 = DISPATCH_BASE + (CALLBACK_BASE_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound of the populated default dispatch band (`0xFFFF_4000_A800_2010`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (CALLBACK_END_INDEX * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Export slot indices for `msnet32.dll` (matching `EXPORT_ENTRIES`).
+pub const ID_MSNET32_57: u64 = 192
+pub const ID_MSNET32_UNSUPPORTED: u64 = 193
+/// Highest fixed ordinal in `msnet32.dll` (`1..=96`).
+pub const MSNET32_MAX_ORDINAL: u16 = 96
+
+// Shared Win32 / HRESULT constants not exposed directly by `win32_abi_core`.
+priv const ERR_NOT_READY: u32 = 21
+priv const ERR_BAD_NETPATH: u32 = 53
+priv const ERR_INVALID_LEVEL: u32 = 124
+priv const ERR_NO_DATA: u32 = 232
+priv const ERR_NO_SUCH_DOMAIN: u32 = 1355
+priv const ERR_NO_SYSTEM_RESOURCES: u32 = 1450
+priv const ERR_UNKNOWN_MPR: u32 = 600
+
+priv const NERR_BASE: u32 = 2100
+priv const NERR_SUCCESS: u32 = 0
+priv const NERR_WKSTA_NOT_STARTED: u32 = 2138
+priv const NERR_INVALID_COMPUTER: u32 = 2351
+priv const NERR_SETUP_NOT_JOINED: u32 = 2692
+priv const NERR_INVALID_WORKGROUP_NAME: u32 = 2695
+
+priv const HR_STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFF // 0x8003_0001
+priv const HR_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86   // 0x8007_007A
+priv const HR_WSAHOST_NOT_FOUND: i32 = -0x7FF8_D507     // 0x8007_2AF9
+
+priv const WIN_AF_INET: u16 = 2
+priv const WIN_AF_INET6: u16 = 23
+priv const MAX_GUEST_STR_UNITS: u64 = 65536
+priv const DEFAULT_MAX_STR_LEN: u64 = 32768
+
+priv const REG_SZ: u32 = 1
+priv const REG_BINARY: u32 = 3
+priv const REG_DWORD: u32 = 4
+priv const KEY_QUERY_VALUE: u32 = 0x0001
+priv const KEY_SET_VALUE: u32 = 0x0002
+priv const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008
+priv const KEY_READ: u32 = 0x0002_0019
+
+// ---------------------------------------------------------------------------
+// Registration & Win64 ABI dispatch structs
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at*` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports_stats` / `register_exports_at_stats`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for an exported global data symbol (`data_exports` returns empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a fixed-ordinal export binding (`msnet32.dll` `1..=96`).
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: Option<str>
+    pub ordinal_only: bool
+    pub id: u64
+}
+
+/// Descriptor for a cross-DLL `.Forward` export binding.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Win64 call registers (`rcx..r9`, `rsp`) plus the low 64 IEEE-754 bits of
+/// `xmm0..xmm3` (72 B; intentionally non-`Copy`).
+///
+/// Zero non-variadic exports in slot `0xA8` take or return `f32`/`f64` in XMM.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, adj)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Read Win64 stack argument `4 + k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u8_arg(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host` (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+pub fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+pub fn ret_void() -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: i32_to_rax(v), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: i32_to_rax(hr), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_bool(b: bool) -> DispatchResult {
+    DispatchResult { rax: if b { 1u64 } else { 0u64 }, xmm0: 0u64, returns_xmm0: false }
+}
+
+// ---------------------------------------------------------------------------
+// Host service DTOs & `NetRas5Host` (default `.Unavailable`, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Result of opening a guest registry key via `NetRas5Host`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegOpenResult {
+    pub status: u32 = 2u32
+    pub handle: u64 = 0u64
+}
+
+/// Result of querying a guest registry value via `NetRas5Host`.
+@derive(Default, Eq, Show)
+pub struct RegValueResult {
+    pub status: u32 = 2u32
+    pub reg_type: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Pair returned by `NetRas5Host.create_named_server_event`.
+/// `server_id` is an opaque host token kept outside the guest handle table.
+@derive(Copy, Default, Eq, Show)
+pub struct ServerEventPair {
+    pub server_id: u64 = 0u64
+    pub client_handle: u64 = 0u64
+}
+
+/// Snapshot of one live host network adapter (POSIX `getifaddrs`).
+@derive(Default, Eq)
+pub struct HostAdapterInfo {
+    pub name: str = ""
+    pub index: u32 = 0u32
+    pub is_loopback: bool = false
+    pub mtu: u16 = 1500u16
+    /// Optional IPv4 address packed in big-endian byte order (`[a, b, c, d]`).
+    pub ipv4_addr: Option<[u8; 4]> = .None
+    pub ipv4_mask: Option<[u8; 4]> = .None
+    pub ipv4_broadcast: Option<[u8; 4]> = .None
+}
+
+/// Snapshot of one active guest MPR redirector mapping (`mpr::uses`).
+@derive(Default, Eq, Show)
+pub struct MprMapping {
+    pub local: str = ""
+    pub remote: str = ""
+    pub user: str = ""
+    pub domain: str = ""
+    pub assignment: u32 = 0u32
+    pub count: u32 = 0u32
+}
+
+/// Decoupled host bridge connecting `win32_t3_net_ras_5` to `port-runner`
+/// (guest heap / `LocalAlloc` / `NetApiBuffer` / `SnmpUtilMem`, kernel events &
+/// handles, guest callbacks / threadpool / IOCP, guest `HKLM` registry, guest
+/// token auth, guest SCM, host network interfaces / routes / DNS, `ws2_32`
+/// `setsockopt`, and MPR redirector mappings).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service NetRas5Host default NetRas5Host.Unavailable {
+    // Heap / allocator hooks
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64)
+    fn local_alloc(size: u64, zero: bool) -> u64
+    fn local_free(ptr: u64)
+    fn net_api_buffer_alloc(size: u64) -> Option<u64>
+    fn net_api_buffer_free(ptr: u64)
+    fn snmp_mem_alloc(size: u32) -> u64
+    fn guest_memory_accessible(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    // Kernel events / handles / sync / threadpool / IOCP / callbacks
+    fn create_event(manual_reset: bool, initial_state: bool, name: Option<str>) -> u64
+    fn open_event(access: u32, name: str) -> u64
+    fn create_named_server_event(name: str) -> Option<ServerEventPair>
+    fn release_server_event(server_id: u64)
+    fn signal_server_event(server_id: u64)
+    fn set_event(handle: u64) -> bool
+    fn handle_is_valid(handle: u64) -> bool
+    fn close_handle(handle: u64) -> bool
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn valid_callback(fn_va: u64) -> bool
+    fn queue_user_work(fn_va: u64, ctx: u64) -> bool
+    fn bind_io_completion_callback(file_handle: u64, completion_proc: u64) -> bool
+    fn rtutils_notify_waiter()
+    fn call_guest4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64>
+
+    // Guest registry (`HKLM`)
+    fn reg_open_hklm(subkey: str, sam: u32) -> RegOpenResult
+    fn reg_open_subkey(parent: u64, subkey: str, sam: u32) -> RegOpenResult
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value(hkey: u64, name: str) -> RegValueResult
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_enum_subkeys(hkey: u64, max_count: u64) -> Vec<str>
+
+    // Identity, clock, auth, SCM, network discovery, sockets, MPR, NetAPI
+    fn computer_name() -> str
+    fn current_username() -> str
+    fn now_unix_nanos() -> u64
+    fn is_guest_authenticated() -> bool
+    fn is_guest_dhcp_admin() -> bool
+    fn net_can_write() -> bool
+    fn net_set_workgroup(name: str) -> bool
+    fn net_ds_get_dc_name(server: Option<str>, domain: str) -> u32
+    fn nt_product_type() -> Option<u32>
+    fn scm_workstation_run_secs() -> Option<u32>
+    fn scm_register_ctrl_handler(name: str, handler_va: u64, context: u64) -> u64
+    fn scm_set_service_status(
+        svc_handle: u64,
+        svc_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        exit_code: u32,
+    )
+    fn host_adapters() -> Vec<HostAdapterInfo>
+    fn host_default_gateways_v4(if_index: u32) -> Vec<[u8; 4]>
+    fn resolv_conf_text() -> Option<str>
+    fn ws2_setsockopt(socket: u64, level: i32, optname: i32, optval: [u8]) -> i32
+    fn mpr_mappings(local_filter: Option<str>) -> Vec<MprMapping>
+    fn mpr_alias_disk(drive: str, remote: str, user: Option<str>, provider: str) -> u32
+    fn mpr_remove_if_remote(key: str, force: u32, expected_remote: Option<str>) -> u32
+}
+
+/// Default fail-closed `NetRas5Host` implementation.
+pub layer NetRas5Host.Unavailable: NetRas5Host {
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) {}
+    fn local_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) {}
+    fn net_api_buffer_alloc(_size: u64) -> Option<u64> { .None }
+    fn net_api_buffer_free(_ptr: u64) {}
+    fn snmp_mem_alloc(_size: u32) -> u64 { 0u64 }
+    fn guest_memory_accessible(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+
+    fn create_event(_manual_reset: bool, _initial_state: bool, _name: Option<str>) -> u64 { 0u64 }
+    fn open_event(_access: u32, _name: str) -> u64 { 0u64 }
+    fn create_named_server_event(_name: str) -> Option<ServerEventPair> { .None }
+    fn release_server_event(_server_id: u64) {}
+    fn signal_server_event(_server_id: u64) {}
+    fn set_event(_handle: u64) -> bool { false }
+    fn handle_is_valid(_handle: u64) -> bool { false }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn valid_callback(_fn_va: u64) -> bool { false }
+    fn queue_user_work(_fn_va: u64, _ctx: u64) -> bool { false }
+    fn bind_io_completion_callback(_file_handle: u64, _completion_proc: u64) -> bool { false }
+    fn rtutils_notify_waiter() {}
+    fn call_guest4(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> { .None }
+
+    fn reg_open_hklm(_subkey: str, _sam: u32) -> RegOpenResult { RegOpenResult.default() }
+    fn reg_open_subkey(_parent: u64, _subkey: str, _sam: u32) -> RegOpenResult { RegOpenResult.default() }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: str) -> RegValueResult { RegValueResult.default() }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 {
+        win32_abi_core.ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { win32_abi_core.ERROR_FILE_NOT_FOUND }
+    fn reg_enum_subkeys(_hkey: u64, _max_count: u64) -> Vec<str> { [] }
+
+    fn computer_name() -> str { "" }
+    fn current_username() -> str { "user" }
+    fn now_unix_nanos() -> u64 { 0u64 }
+    fn is_guest_authenticated() -> bool { false }
+    fn is_guest_dhcp_admin() -> bool { false }
+    fn net_can_write() -> bool { false }
+    fn net_set_workgroup(_name: str) -> bool { false }
+    fn net_ds_get_dc_name(_server: Option<str>, _domain: str) -> u32 { ERR_NO_SUCH_DOMAIN }
+    fn nt_product_type() -> Option<u32> { .None }
+    fn scm_workstation_run_secs() -> Option<u32> { .None }
+    fn scm_register_ctrl_handler(_name: str, _handler_va: u64, _context: u64) -> u64 { 0u64 }
+    fn scm_set_service_status(
+        _svc_handle: u64,
+        _svc_type: u32,
+        _current_state: u32,
+        _controls_accepted: u32,
+        _exit_code: u32,
+    ) {}
+    fn host_adapters() -> Vec<HostAdapterInfo> { [] }
+    fn host_default_gateways_v4(_if_index: u32) -> Vec<[u8; 4]> { [] }
+    fn resolv_conf_text() -> Option<str> { .None }
+    fn ws2_setsockopt(_socket: u64, _level: i32, _optname: i32, _optval: [u8]) -> i32 { -1i32 }
+    fn mpr_mappings(_local_filter: Option<str>) -> Vec<MprMapping> { [] }
+    fn mpr_alias_disk(_drive: str, _remote: str, _user: Option<str>, _provider: str) -> u32 { 50u32 }
+    fn mpr_remove_if_remote(_key: str, _force: u32, _expected_remote: Option<str>) -> u32 { 2250u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory, TLS LastError & checked arithmetic helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { NetRas5Host } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    match NetRas5Host.guest_memory_accessible(addr, len, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let a_end = checked_add64(a_start, a_len) ?? std.u64.MAX
+    let b_end = checked_add64(b_start, b_len) ?? std.u64.MAX
+    a_start < b_end && b_start < a_end
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u64(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, v.cast_unsigned())
+}
+
+priv fn guest_zero_u64(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u64(addr, 0u64) }
+}
+
+priv fn guest_zero_u32(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u32(addr, 0u32) }
+}
+
+priv fn guest_zero_u16(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u16(addr, 0u16) }
+}
+
+priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_span_ok(addr, len) { return .None }
+    let out = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut out.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    if !guest_span_ok(addr, data.len()) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_fill_bytes(addr: u64, byte: u8, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.fill(addr, byte, len)).is_ok()
+}
+
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let raw = guest_rd_bytes(addr, 16u64)?
+    (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
+}
+
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    guest_wr_bytes(addr, raw)
+}
+
+priv fn guest_rd_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn guest_rd_wstr_checked(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if addr == 0u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let off = checked_mul64(i, 2u64)?
+        let cur = checked_add64(addr, off)?
+        if !guest_accessible(cur, 2u64, false) { return .None }
+        let u = guest_rd_u16(cur)?
+        if u == 0u16 {
+            return (try win32_rt_base.utf16le_to_utf8_lossy(out.view_of())).ok()
+        }
+        out.push_u16_le(u)
+    }
+    .None
+}
+
+priv fn guest_rd_wstr_bounded_no_nul(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let off = checked_mul64(i, 2u64)?
+        let cur = checked_add64(addr, off)?
+        let u = guest_rd_u16(cur)?
+        if u == 0u16 { break }
+        out.push_u16_le(u)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(out.view_of())).ok()
+}
+
+priv fn guest_rd_cstr(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
+}
+
+priv fn guest_wcslen(addr: u64, max_units: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.wstr_len_u16(addr, max_units)).ok()
+}
+
+priv fn free_vm_region(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 && len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(addr, len)).is_ok()
+    }
+}
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps == 0u64 { 4096u64 } else { ps }
+}
+
+priv fn alloc_heap_wide_z(text: str) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let ptr = NetRas5Host.heap_alloc(raw.len(), true)
+    if ptr == 0u64 { return 0u64 }
+    if !guest_wr_bytes(ptr, raw.view_of()) {
+        NetRas5Host.heap_free(ptr)
+        return 0u64
+    }
+    ptr
+}
+
+priv fn alloc_local_wide_z(text: str) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let ptr = NetRas5Host.local_alloc(raw.len(), true)
+    if ptr == 0u64 { return 0u64 }
+    if !guest_wr_bytes(ptr, raw.view_of()) {
+        NetRas5Host.local_free(ptr)
+        return 0u64
+    }
+    ptr
+}
+
+priv fn random_fill_16() -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
+    let a = port_guest_mem.random_u64()
+    let b = port_guest_mem.random_u64()
+    let out = [0u8; 16]
+    for i in 0u64..8u64 {
+        out[i] = ((a >> (i * 8u64)) & 0xFFu64).to_u8()
+        out[8u64 + i] = ((b >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn reg_query_wide_z(hkey: u64, name: str) -> Option<str> needs { NetRas5Host } {
+    let r = NetRas5Host.reg_query_value(hkey, name)
+    if r.status != 0u32 || r.reg_type != REG_SZ || r.data.len() < 2u64 || r.data.len() > 65536u64 {
+        return .None
+    }
+    let pairs = r.data.len() / 2u64
+    let trimmed = std.bytes.Bytes.with_capacity(pairs * 2u64)
+    for i in 0u64..pairs {
+        let lo = r.data[i * 2u64]
+        let hi = r.data[i * 2u64 + 1u64]
+        if lo == 0u8 && hi == 0u8 { break }
+        trimmed.push_byte(lo)
+        trimmed.push_byte(hi)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(trimmed.view_of())).ok()
+}
+
+priv fn reg_query_dword(hkey: u64, name: str) -> Option<u32> needs { NetRas5Host } {
+    let r = NetRas5Host.reg_query_value(hkey, name)
+    if r.status != 0u32 || r.reg_type != REG_DWORD || r.data.len() != 4u64 {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(r.data.view_of(), 0u64))
+}
+
+priv fn effective_computer_name() -> str needs { NetRas5Host } {
+    let cfg = NetRas5Host.computer_name()
+    if !cfg.is_empty() { cfg } else { "WORKSTATION" }
+}

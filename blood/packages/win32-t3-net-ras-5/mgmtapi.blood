@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mgmtapi.rs (ported from Wine 11.23
+// dlls/mgmtapi/ and include/mgmtapi.h).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `mgmtapi.dll`: Windows SNMP Management API (9 exports).
+///
+/// Tracks `SnmpMgrOpen`/`SnmpMgrClose`/`SnmpMgrCtl` sessions inside
+/// `NetRas5State`, implements dotted and symbolic MIB-2 OID conversion via
+/// `NetRas5Host.snmp_mem_alloc` (honoring `AsnObjectIdentifier`'s 12-byte
+/// `#[repr(C, packed(4))]` Win64 layout), and reports honest timeout/no-traps
+/// failures when no SNMP agent or Trap Service is running.
+namespace win32_t3_net_ras_5
+
+priv const MGMCTL_SETAGENTPORT: u32 = 0x01
+priv const SNMP_MGMTAPI_TIMEOUT: u32 = 40
+priv const SNMP_MGMTAPI_NOTRAPS: u32 = 44
+priv const SNMP_MGMTAPI_INVALID_CTL: u32 = 46
+priv const SNMP_MGMTAPI_INVALID_SESSION: u32 = 47
+priv const SNMP_MGMTAPI_INVALID_BUFFER: u32 = 48
+
+priv const SNMP_PDU_GET: u8 = 0xA0
+priv const SNMP_PDU_GETNEXT: u8 = 0xA1
+priv const SNMP_PDU_SET: u8 = 0xA3
+priv const SNMP_MAX_OID_LEN: u64 = 128
+
+priv const SNMP_SESSION_BASE: u32 = 0x5B00_0001
+
+priv struct SnmpMgrSession {
+    agent: str
+    community: str
+    timeout_ms: i32
+    retries: i32
+    port: u32
+}
+
+priv fn snmp_push_prefix(mut out: Vec<u32>, vals: [u32]) {
+    for v in vals { out.push(v) }
+}
+
+priv fn snmp_resolve_symbolic_prefix(tok: str, mut out: Vec<u32>) -> bool {
+    match tok {
+        "iso" => { snmp_push_prefix(mut out, [1u32]); true }
+        "org" => { snmp_push_prefix(mut out, [1u32, 3u32]); true }
+        "dod" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32]); true }
+        "internet" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32]); true }
+        "directory" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 1u32]); true }
+        "mgmt" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32]); true }
+        "mib-2" | "mib_2" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32]); true }
+        "system" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32]); true }
+        "sysDescr" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 1u32]); true }
+        "sysObjectID" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 2u32]); true }
+        "sysUpTime" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 3u32]); true }
+        "sysContact" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 4u32]); true }
+        "sysName" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 5u32]); true }
+        "sysLocation" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 6u32]); true }
+        "sysServices" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 7u32]); true }
+        "interfaces" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32]); true }
+        "at" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 3u32]); true }
+        "ip" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 4u32]); true }
+        "icmp" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 5u32]); true }
+        "tcp" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 6u32]); true }
+        "udp" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 7u32]); true }
+        "egp" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 8u32]); true }
+        "transmission" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 10u32]); true }
+        "snmp" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 11u32]); true }
+        "experimental" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 3u32]); true }
+        "private" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 4u32]); true }
+        "enterprises" => { snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 4u32, 1u32]); true }
+        _ => false
+    }
+}
+
+priv fn snmp_oid_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn snmp_resolve_child_symbol(parent: [u32], tok: str) -> Option<u32> {
+    let n = parent.len()
+    if n == 1u64 && parent[0u64] == 1u32 && tok == "org" { return .Some(3u32) }
+    if n == 2u64 && snmp_oid_eq(parent, [1u32, 3u32]) && tok == "dod" { return .Some(6u32) }
+    if n == 3u64 && snmp_oid_eq(parent, [1u32, 3u32, 6u32]) && tok == "internet" { return .Some(1u32) }
+    if n == 4u64 && snmp_oid_eq(parent, [1u32, 3u32, 6u32, 1u32]) {
+        return match tok {
+            "directory" => .Some(1u32)
+            "mgmt" => .Some(2u32)
+            "experimental" => .Some(3u32)
+            "private" => .Some(4u32)
+            _ => .None
+        }
+    }
+    if n == 5u64 && snmp_oid_eq(parent, [1u32, 3u32, 6u32, 1u32, 2u32]) && (tok == "mib-2" || tok == "mib_2") {
+        return .Some(1u32)
+    }
+    if n == 5u64 && snmp_oid_eq(parent, [1u32, 3u32, 6u32, 1u32, 4u32]) && tok == "enterprises" {
+        return .Some(1u32)
+    }
+    if n == 6u64 && snmp_oid_eq(parent, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32]) {
+        return match tok {
+            "system" => .Some(1u32)
+            "interfaces" => .Some(2u32)
+            "at" => .Some(3u32)
+            "ip" => .Some(4u32)
+            "icmp" => .Some(5u32)
+            "tcp" => .Some(6u32)
+            "udp" => .Some(7u32)
+            "egp" => .Some(8u32)
+            "transmission" => .Some(10u32)
+            "snmp" => .Some(11u32)
+            _ => .None
+        }
+    }
+    if n == 7u64 && snmp_oid_eq(parent, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32]) {
+        return match tok {
+            "sysDescr" => .Some(1u32)
+            "sysObjectID" => .Some(2u32)
+            "sysUpTime" => .Some(3u32)
+            "sysContact" => .Some(4u32)
+            "sysName" => .Some(5u32)
+            "sysLocation" => .Some(6u32)
+            "sysServices" => .Some(7u32)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn snmp_parse_oid_str(raw: str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let absolute = trimmed.starts_with(".")
+    let body = if absolute { trimmed[1u64..trimmed.len()].clone() } else { trimmed.clone() }
+    if body.is_empty() { return .None }
+    let parts = body.split(".")
+    if parts.is_empty() || parts[0u64].is_empty() { return .None }
+
+    let out: Vec<u32> = []
+    if parse_dec_u32_strict(parts[0u64]) is .Some(num) {
+        if !absolute {
+            snmp_push_prefix(mut out, [1u32, 3u32, 6u32, 1u32, 2u32, 1u32])
+        }
+        out.push(num)
+    } else if !snmp_resolve_symbolic_prefix(parts[0u64], mut out) {
+        return .None
+    }
+
+    for i in 1u64..parts.len() {
+        let tok = parts[i]
+        if tok.is_empty() { return .None }
+        if parse_dec_u32_strict(tok) is .Some(num) {
+            out.push(num)
+        } else if snmp_resolve_child_symbol(out.view_of(), tok) is .Some(sub) {
+            out.push(sub)
+        } else {
+            return .None
+        }
+        if out.len() > SNMP_MAX_OID_LEN { return .None }
+    }
+    if out.is_empty() || out.len() > SNMP_MAX_OID_LEN { return .None }
+    .Some(move out)
+}
+
+priv fn snmp_mgr_open(
+    mut st: NetRas5State,
+    agent_va: u64,
+    community_va: u64,
+    timeout_ms: i32,
+    retries: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if agent_va == 0u64 || community_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(agent) = guest_rd_cstr(agent_va, MAX_GUEST_STR_UNITS) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if agent.trim().is_empty() {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(community) = guest_rd_cstr(community_va, MAX_GUEST_STR_UNITS) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let id = st.snmp_next_session
+    st.snmp_next_session = wrap_add_u32(st.snmp_next_session, 1u32)
+    if st.snmp_next_session == 0u32 { st.snmp_next_session = SNMP_SESSION_BASE }
+    let h = id.to_u64()
+    st.snmp_sessions.insert(h, SnmpMgrSession { agent, community, timeout_ms, retries, port: 161u32 })
+    h
+}
+
+priv fn snmp_mgr_close(mut st: NetRas5State, session: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if session == 0u64 {
+        set_last_error(SNMP_MGMTAPI_INVALID_SESSION)
+        return false
+    }
+    if st.snmp_sessions.remove(session).is_some() {
+        true
+    } else {
+        set_last_error(SNMP_MGMTAPI_INVALID_SESSION)
+        false
+    }
+}
+
+priv fn snmp_mgr_ctl(
+    mut st: NetRas5State,
+    session: u64,
+    ctl_code: u32,
+    in_buf: u64,
+    in_len: u32,
+    bytes_needed_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if session == 0u64 {
+        set_last_error(SNMP_MGMTAPI_INVALID_SESSION)
+        return false
+    }
+    let .Some(entry) = st.snmp_sessions.remove(session) else {
+        set_last_error(SNMP_MGMTAPI_INVALID_SESSION)
+        return false
+    }
+    if ctl_code == MGMCTL_SETAGENTPORT {
+        if bytes_needed_va != 0u64 { let _ = guest_wr_u32(bytes_needed_va, 4u32) }
+        if in_buf == 0u64 || in_len < 4u32 {
+            st.snmp_sessions.insert(session, move entry)
+            set_last_error(SNMP_MGMTAPI_INVALID_BUFFER)
+            return false
+        }
+        let .Some(port) = guest_rd_u32(in_buf) else {
+            st.snmp_sessions.insert(session, move entry)
+            set_last_error(SNMP_MGMTAPI_INVALID_BUFFER)
+            return false
+        }
+        if port == 0u32 || port > 65535u32 {
+            st.snmp_sessions.insert(session, move entry)
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return false
+        }
+        entry.port = port
+        let _ = (entry.agent.len(), entry.community.len(), entry.timeout_ms, entry.retries)
+        st.snmp_sessions.insert(session, move entry)
+        true
+    } else {
+        st.snmp_sessions.insert(session, move entry)
+        set_last_error(SNMP_MGMTAPI_INVALID_CTL)
+        false
+    }
+}
+
+priv fn snmp_mgr_request(
+    st: NetRas5State,
+    session: u64,
+    req_type: u8,
+    var_binds: u64,
+    err_status_va: u64,
+    err_index_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u32(err_status_va)
+    guest_zero_u32(err_index_va)
+    if session == 0u64 || !st.snmp_sessions.contains(session) {
+        set_last_error(SNMP_MGMTAPI_INVALID_SESSION)
+        return false
+    }
+    if var_binds == 0u64 || err_status_va == 0u64 || err_index_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if req_type != SNMP_PDU_GET && req_type != SNMP_PDU_GETNEXT && req_type != SNMP_PDU_SET {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    set_last_error(SNMP_MGMTAPI_TIMEOUT)
+    false
+}
+
+priv fn snmp_mgr_str_to_oid(str_va: u64, oid_va: u64) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if str_va == 0u64 || oid_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let .Some(raw) = guest_rd_cstr(str_va, MAX_GUEST_STR_UNITS) else {
+        let _ = guest_wr_u32(oid_va, 0u32)
+        let _ = guest_wr_u64(oid_va + 4u64, 0u64)
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let .Some(ids) = snmp_parse_oid_str(raw) else {
+        let _ = guest_wr_u32(oid_va, 0u32)
+        let _ = guest_wr_u64(oid_va + 4u64, 0u64)
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let byte_len = ids.len() * 4u64
+    let mem = NetRas5Host.snmp_mem_alloc(byte_len.to_u32())
+    if mem == 0u64 {
+        let _ = guest_wr_u32(oid_va, 0u32)
+        let _ = guest_wr_u64(oid_va + 4u64, 0u64)
+        return false
+    }
+    let raw_bytes = std.bytes.Bytes.with_capacity(byte_len)
+    for v in ids { raw_bytes.push_u32_le(v) }
+    let _ = guest_wr_bytes(mem, raw_bytes.view_of())
+    // `AsnObjectIdentifier` is `#[repr(C, packed(4))]` (12 bytes): idLength @ 0, ids @ 4.
+    let _ = guest_wr_u32(oid_va, ids.len().to_u32())
+    let _ = guest_wr_u64(oid_va + 4u64, mem)
+    true
+}
+
+priv fn snmp_mgr_oid_to_str(oid_va: u64, str_out_va: u64) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    guest_zero_u64(str_out_va)
+    if oid_va == 0u64 || str_out_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let id_len = (guest_rd_u32(oid_va) ?? 0u32).to_u64()
+    let ids_va = guest_rd_u64(oid_va + 4u64) ?? 0u64
+    if id_len == 0u64 || ids_va == 0u64 || id_len > SNMP_MAX_OID_LEN {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let formatted = std.bytes.Bytes.new()
+    for i in 0u64..id_len {
+        formatted.push_byte(46u8) // '.'
+        let sub = guest_rd_u32(ids_va + i * 4u64) ?? 0u32
+        formatted.push_u64(sub.to_u64())
+    }
+    formatted.push_byte(0u8)
+    let mem = NetRas5Host.snmp_mem_alloc(formatted.len().to_u32())
+    if mem == 0u64 { return false }
+    let _ = guest_wr_bytes(mem, formatted.view_of())
+    let _ = guest_wr_u64(str_out_va, mem)
+    true
+}
+
+priv fn snmp_mgr_trap_listen(ph_trap_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(ph_trap_va)
+    if ph_trap_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    set_last_error(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    false
+}
+
+priv fn snmp_mgr_get_trap() -> bool needs { port_guest_mem.GuestMemSys } {
+    set_last_error(SNMP_MGMTAPI_NOTRAPS)
+    false
+}

@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Win64 ABI dispatch for all 318 `win32_t3_net_ras_5` concrete `.FnPtr` exports
+// (4 bands <= 96 arms each), the 122-slot `wsdapi.dll` COM vtable sub-band, and
+// the 1-slot internal callback sub-band (`dhcpcsvc.dll!ServiceMain` handler).
+// Zero non-variadic exports take or return `f32`/`f64` in XMM registers.
+// Derived from `crates/win32-rt/src/misc/` (ported from Wine 11.23
+// `dlls/{davclnt,dhcpcsvc,mgmtapi,mprapi,msnet32,qwave,rtutils,wkscli,wsdapi}/`).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Win64 ABI dispatch entry points for `win32_t3_net_ras_5` (slot `0xA8`).
+namespace win32_t3_net_ras_5
+
+priv fn ok_void(_u: ()) -> Option<DispatchResult> {
+    .Some(ret_void())
+}
+
+priv fn dhcp_free_mem(ptr: u64) needs { NetRas5Host } {
+    if ptr != 0u64 { NetRas5Host.heap_free(ptr) }
+}
+
+priv fn mpr_info_block_remove_rc(hdr_va: u64, info_type: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let res = mpr_info_block_remove(hdr_va, info_type, out_va)
+    res.0
+}
+
+priv fn dispatch_band_0(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    match id {
+        0u64 => .Some(ret_u32(dav_cancel_connections_to_server(a.rcx))) // davclnt.dll!DavCancelConnectionsToServer
+        1u64 => .Some(ret_u32(dav_np_add_connection3(a.rcx, a.rdx, a.r8, 0u32))) // davclnt.dll!NPAddConnection
+        2u64 => .Some(ret_u32(dav_np_add_connection3(a.rdx, a.r8, a.r9, a.u32_arg(4u64)))) // davclnt.dll!NPAddConnection3
+        3u64 => .Some(ret_u32(dav_np_cancel_connection(a.rcx, a.u32_arg(1u64)))) // davclnt.dll!NPCancelConnection
+        4u64 => .Some(ret_u32(dav_np_close_enum(mut st, a.rcx))) // davclnt.dll!NPCloseEnum
+        5u64 => .Some(ret_u32(dav_np_enum_resource(mut st, a.rcx, a.rdx, a.r8, a.r9))) // davclnt.dll!NPEnumResource
+        6u64 => .Some(ret_u32(dav_np_format_network_name(a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.u32_arg(4u64)))) // davclnt.dll!NPFormatNetworkName
+        7u64 => .Some(ret_u32(dav_np_get_caps(a.u32_arg(0u64)))) // davclnt.dll!NPGetCaps
+        8u64 => .Some(ret_u32(dav_np_get_connection(a.rcx, a.rdx, a.r8))) // davclnt.dll!NPGetConnection
+        9u64 => .Some(ret_u32(dav_np_get_resource_info(a.rcx, a.rdx, a.r8, a.r9))) // davclnt.dll!NPGetResourceInformation
+        10u64 => .Some(ret_u32(dav_np_get_resource_parent(a.rcx, a.rdx, a.r8))) // davclnt.dll!NPGetResourceParent
+        11u64 => .Some(ret_u32(dav_np_get_universal_name(a.rcx, a.u32_arg(1u64), a.r8, a.r9))) // davclnt.dll!NPGetUniversalName
+        12u64 => .Some(ret_u32(dav_np_get_user(a.rcx, a.rdx, a.r8))) // davclnt.dll!NPGetUser
+        13u64 => .Some(ret_u32(dav_np_open_enum(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64), a.r9, a.arg(4u64)))) // davclnt.dll!NPOpenEnum
+        14u64 => ok_void(dhcp_capi_cleanup(mut st)) // dhcpcsvc.dll!DhcpCApiCleanup
+        15u64 => .Some(ret_u32(dhcp_capi_initialize(mut st, a.rcx))) // dhcpcsvc.dll!DhcpCApiInitialize
+        16u64 => .Some(ret_u32(dhcp_dereg_conn_state_notif(mut st, a.u32_arg(0u64), a.rdx))) // dhcpcsvc.dll!DhcpDeRegisterConnectionStateNotification
+        17u64 => .Some(ret_u32(dhcp_deregister_param_change(mut st, 0u32, 0u64, a.rcx))) // dhcpcsvc.dll!DhcpDeRegisterOptions
+        18u64 => .Some(ret_u32(dhcp_deregister_param_change(mut st, a.u32_arg(0u64), a.rdx, a.r8))) // dhcpcsvc.dll!DhcpDeRegisterParamChange
+        19u64 => .Some(ret_u32(dhcp_undo_request_params(mut st, 0u32, 0u64, a.rcx, a.rdx))) // dhcpcsvc.dll!DhcpDelPersistentRequestParams
+        20u64 => .Some(ret_u32(dhcp_enum_classes(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.r9))) // dhcpcsvc.dll!DhcpEnumClasses
+        21u64 => .Some(ret_u32(dhcp_refresh_params(a.rcx))) // dhcpcsvc.dll!DhcpFallbackRefreshParams
+        22u64 => ok_void(dhcp_free_mem(a.rcx)) // dhcpcsvc.dll!DhcpFreeMem
+        23u64 => .Some(ret_u32(dhcp_get_serviced_connections(a.u32_arg(0u64), a.rdx, a.r8))) // dhcpcsvc.dll!DhcpGetDhcpServicedConnctions
+        24u64 => .Some(ret_u32(dhcp_get_serviced_connections(a.u32_arg(0u64), a.rdx, a.r8))) // dhcpcsvc.dll!DhcpGetDhcpServicedConnections
+        25u64 => .Some(ret_u32(dhcp_get_notif_status(mut st, a.rcx, a.rdx))) // dhcpcsvc.dll!DhcpGetNotificationStatus
+        26u64 => .Some(ret_u32(dhcp_handle_pnp_event(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8, a.r9, a.arg(4u64)))) // dhcpcsvc.dll!DhcpHandlePnPEvent
+        27u64 => .Some(ret_u32(dhcp_notify_config_change(mut st, a.rdx))) // dhcpcsvc.dll!DhcpNotifyConfigChange
+        28u64 => .Some(ret_u32(dhcp_notify_config_change(mut st, a.rdx))) // dhcpcsvc.dll!DhcpNotifyConfigChangeEx
+        29u64 => .Some(ret_u64(dhcp_open_global_event())) // dhcpcsvc.dll!DhcpOpenGlobalEvent
+        30u64 => .Some(ret_u32(dhcp_request_params(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.r9, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))) // dhcpcsvc.dll!DhcpPersistentRequestParams
+        31u64 => .Some(ret_u32(dhcp_reg_conn_state_notif(mut st, a.u32_arg(0u64), a.rdx, a.r8))) // dhcpcsvc.dll!DhcpRegisterConnectionStateNotification
+        32u64 => .Some(ret_u32(dhcp_register_options(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9))) // dhcpcsvc.dll!DhcpRegisterOptions
+        33u64 => .Some(ret_u32(dhcp_register_param_change(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.arg(4u64), a.arg(5u64)))) // dhcpcsvc.dll!DhcpRegisterParamChange
+        34u64 => .Some(ret_u32(win32_abi_core.ERROR_NOT_SUPPORTED)) // dhcpcsvc.dll!DhcpReleaseIpAddressLease
+        35u64 => .Some(ret_u32(0u32)) // dhcpcsvc.dll!DhcpRemoveDNSRegistration
+        36u64 => .Some(ret_u32(win32_abi_core.ERROR_NOT_SUPPORTED)) // dhcpcsvc.dll!DhcpRenewIpAddressLease
+        37u64 => .Some(ret_u32(dhcp_request_params(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.r9, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))) // dhcpcsvc.dll!DhcpRequestCachedParams
+        38u64 => .Some(ret_u32(dhcp_request_options(a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // dhcpcsvc.dll!DhcpRequestOptions
+        39u64 => .Some(ret_u32(dhcp_request_params(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.r9, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))) // dhcpcsvc.dll!DhcpRequestParams
+        40u64 => .Some(ret_u32(dhcp_set_msft_vendor_options(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.r9, a.arg(4u64)))) // dhcpcsvc.dll!DhcpSetMSFTVendorSpecificOptions
+        41u64 => .Some(ret_u32(dhcp_refresh_params(a.rcx))) // dhcpcsvc.dll!DhcpStaticRefreshParams
+        42u64 => .Some(ret_u32(dhcp_undo_request_params(mut st, a.u32_arg(0u64), a.rdx, a.r8, a.r9))) // dhcpcsvc.dll!DhcpUndoRequestParams
+        43u64 => ok_void(mcast_api_cleanup(mut st)) // dhcpcsvc.dll!McastApiCleanup
+        44u64 => .Some(ret_u32(mcast_api_startup(mut st, a.rcx))) // dhcpcsvc.dll!McastApiStartup
+        45u64 => .Some(ret_u32(mcast_enumerate_scopes(mut st, a.u16_arg(0u64), a.u32_arg(1u64), a.r8, a.r9, a.arg(4u64)))) // dhcpcsvc.dll!McastEnumerateScopes
+        46u64 => .Some(ret_u32(mcast_gen_uid(st, a.rcx))) // dhcpcsvc.dll!McastGenUID
+        47u64 => .Some(ret_u32(mcast_release_address(mut st, a.u16_arg(0u64), a.rdx, a.r8))) // dhcpcsvc.dll!McastReleaseAddress
+        48u64 => .Some(ret_u32(mcast_renew_address(mut st, a.u16_arg(0u64), a.rdx, a.r8, a.r9))) // dhcpcsvc.dll!McastRenewAddress
+        49u64 => .Some(ret_u32(mcast_request_address(mut st, a.u16_arg(0u64), a.rdx, a.r8, a.r9, a.arg(4u64)))) // dhcpcsvc.dll!McastRequestAddress
+        50u64 => ok_void(dhcp_service_main(mut st, a.u32_arg(0u64), a.rdx)) // dhcpcsvc.dll!ServiceMain
+        51u64 => .Some(ret_bool(snmp_mgr_close(mut st, a.rcx))) // mgmtapi.dll!SnmpMgrClose
+        52u64 => .Some(ret_bool(snmp_mgr_ctl(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.arg(6u64)))) // mgmtapi.dll!SnmpMgrCtl
+        53u64 => .Some(ret_bool(snmp_mgr_get_trap())) // mgmtapi.dll!SnmpMgrGetTrap
+        54u64 => .Some(ret_bool(snmp_mgr_get_trap())) // mgmtapi.dll!SnmpMgrGetTrapEx
+        55u64 => .Some(ret_bool(snmp_mgr_oid_to_str(a.rcx, a.rdx))) // mgmtapi.dll!SnmpMgrOidToStr
+        56u64 => .Some(ret_u64(snmp_mgr_open(mut st, a.rcx, a.rdx, a.i32_arg(2u64), a.i32_arg(3u64)))) // mgmtapi.dll!SnmpMgrOpen
+        57u64 => .Some(ret_bool(snmp_mgr_request(st, a.rcx, a.u8_arg(1u64), a.r8, a.r9, a.arg(4u64)))) // mgmtapi.dll!SnmpMgrRequest
+        58u64 => .Some(ret_bool(snmp_mgr_str_to_oid(a.rcx, a.rdx))) // mgmtapi.dll!SnmpMgrStrToOid
+        59u64 => .Some(ret_bool(snmp_mgr_trap_listen(a.rcx))) // mgmtapi.dll!SnmpMgrTrapListen
+        60u64 => .Some(ret_u32(mpr_compress_phone_number(a.rcx, a.rdx))) // mprapi.dll!CompressPhoneNumber
+        61u64 => .Some(ret_u32(mpr_buffer_free(a.rcx))) // mprapi.dll!MprAdminBufferFree
+        62u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminConnectionClearStats
+        63u64 => .Some(mpr_unsup_pdd(a.r8, a.arg(4u64), a.arg(5u64))) // mprapi.dll!MprAdminConnectionEnum
+        64u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprAdminConnectionGetInfo
+        65u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminDeregisterConnectionNotification
+        66u64 => .Some(mpr_unsup_pd(a.r8, a.r9)) // mprapi.dll!MprAdminDeviceEnum
+        67u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminEstablishDomainRasServer
+        68u64 => .Some(ret_u32(mpr_admin_get_error_string(a.u32_arg(0u64), a.rdx))) // mprapi.dll!MprAdminGetErrorString
+        69u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminGetPDCServer
+        70u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceConnect
+        71u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprAdminInterfaceCreate
+        72u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceDelete
+        73u64 => .Some(mpr_unsup_p(a.arg(4u64))) // mprapi.dll!MprAdminInterfaceDeviceGetInfo
+        74u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceDeviceSetInfo
+        75u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceDisconnect
+        76u64 => .Some(mpr_unsup_pdd(a.r8, a.arg(4u64), a.arg(5u64))) // mprapi.dll!MprAdminInterfaceEnum
+        77u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceGetCredentials
+        78u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprAdminInterfaceGetCredentialsEx
+        79u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprAdminInterfaceGetHandle
+        80u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprAdminInterfaceGetInfo
+        81u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceQueryUpdateResult
+        82u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceSetCredentials
+        83u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceSetCredentialsEx
+        84u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceSetInfo
+        85u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceTransportAdd
+        86u64 => .Some(mpr_unsup_pd(a.r9, a.arg(4u64))) // mprapi.dll!MprAdminInterfaceTransportGetInfo
+        87u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceTransportRemove
+        88u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceTransportSetInfo
+        89u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceUpdatePhonebookInfo
+        90u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminInterfaceUpdateRoutes
+        91u64 => .Some(mpr_unsup_d(a.r8)) // mprapi.dll!MprAdminIsDomainRasServer
+        92u64 => .Some(ret_bool(false)) // mprapi.dll!MprAdminIsServiceRunning
+        93u64 => .Some(ret_u32(mpr_buffer_free(a.rcx))) // mprapi.dll!MprAdminMIBBufferFree
+        94u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminMIBEntryCreate
+        95u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminMIBEntryDelete
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    match id {
+        96u64 => .Some(mpr_unsup_pd(a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprAdminMIBEntryGet
+        97u64 => .Some(mpr_unsup_pd(a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprAdminMIBEntryGetFirst
+        98u64 => .Some(mpr_unsup_pd(a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprAdminMIBEntryGetNext
+        99u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminMIBEntrySet
+        100u64 => .Some(mpr_unsup_p(a.rdx)) // mprapi.dll!MprAdminMIBServerConnect
+        101u64 => .Some(ret_void()) // mprapi.dll!MprAdminMIBServerDisconnect
+        102u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminPortClearStats
+        103u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminPortDisconnect
+        104u64 => .Some(mpr_unsup_pdd(a.r9, a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprAdminPortEnum
+        105u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprAdminPortGetInfo
+        106u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminPortReset
+        107u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminRegisterConnectionNotification
+        108u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminSendUserMessage
+        109u64 => .Some(mpr_unsup_p(a.rdx)) // mprapi.dll!MprAdminServerConnect
+        110u64 => .Some(ret_void()) // mprapi.dll!MprAdminServerDisconnect
+        111u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprAdminServerGetCredentials
+        112u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprAdminServerGetInfo
+        113u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminServerSetCredentials
+        114u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminTransportCreate
+        115u64 => .Some(mpr_unsup_pdpd(a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // mprapi.dll!MprAdminTransportGetInfo
+        116u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminTransportSetInfo
+        117u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUpgradeUsers
+        118u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserClose
+        119u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserGetInfo
+        120u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprAdminUserOpen
+        121u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserRead
+        122u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserReadProfFlags
+        123u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprAdminUserServerConnect
+        124u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserServerDisconnect
+        125u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserSetInfo
+        126u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserWrite
+        127u64 => .Some(mpr_unsup()) // mprapi.dll!MprAdminUserWriteProfFlags
+        128u64 => .Some(ret_u32(mpr_buffer_free(a.rcx))) // mprapi.dll!MprConfigBufferFree
+        129u64 => .Some(ret_u32(mpr_config_get_friendly_name(st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64)))) // mprapi.dll!MprConfigGetFriendlyName
+        130u64 => .Some(ret_u32(mpr_config_get_guid_name(st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64)))) // mprapi.dll!MprConfigGetGuidName
+        131u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprConfigInterfaceCreate
+        132u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigInterfaceDelete
+        133u64 => .Some(mpr_unsup_pdd(a.r8, a.arg(4u64), a.arg(5u64))) // mprapi.dll!MprConfigInterfaceEnum
+        134u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprConfigInterfaceGetHandle
+        135u64 => .Some(mpr_unsup_pd(a.r9, a.arg(4u64))) // mprapi.dll!MprConfigInterfaceGetInfo
+        136u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigInterfaceSetInfo
+        137u64 => .Some(mpr_unsup_p(a.arg(6u64))) // mprapi.dll!MprConfigInterfaceTransportAdd
+        138u64 => .Some(mpr_unsup_pdd(a.r9, a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprConfigInterfaceTransportEnum
+        139u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!MprConfigInterfaceTransportGetHandle
+        140u64 => .Some(mpr_unsup_pd(a.r9, a.arg(4u64))) // mprapi.dll!MprConfigInterfaceTransportGetInfo
+        141u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigInterfaceTransportRemove
+        142u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigInterfaceTransportSetInfo
+        143u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigServerBackup
+        144u64 => .Some(ret_u32(mpr_config_server_connect(mut st, a.rcx, a.rdx))) // mprapi.dll!MprConfigServerConnect
+        145u64 => ok_void(mpr_config_server_disconnect(mut st, a.rcx)) // mprapi.dll!MprConfigServerDisconnect
+        146u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprConfigServerGetInfo
+        147u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigServerInstall
+        148u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigServerRefresh
+        149u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigServerRestore
+        150u64 => .Some(mpr_unsup_p(a.arg(8u64))) // mprapi.dll!MprConfigTransportCreate
+        151u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigTransportDelete
+        152u64 => .Some(mpr_unsup_pdd(a.r8, a.arg(4u64), a.arg(5u64))) // mprapi.dll!MprConfigTransportEnum
+        153u64 => .Some(mpr_unsup_p(a.r8)) // mprapi.dll!MprConfigTransportGetHandle
+        154u64 => .Some(mpr_unsup_pdpdp(a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprConfigTransportGetInfo
+        155u64 => .Some(mpr_unsup()) // mprapi.dll!MprConfigTransportSetInfo
+        156u64 => .Some(mpr_unsup()) // mprapi.dll!MprDomainQueryAccess
+        157u64 => .Some(mpr_unsup()) // mprapi.dll!MprDomainQueryRasServer
+        158u64 => .Some(mpr_unsup()) // mprapi.dll!MprDomainRegisterRasServer
+        159u64 => .Some(mpr_unsup()) // mprapi.dll!MprDomainSetAccess
+        160u64 => .Some(mpr_unsup()) // mprapi.dll!MprGetUsrParams
+        161u64 => .Some(ret_u32(mpr_info_block_add(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.arg(5u64)))) // mprapi.dll!MprInfoBlockAdd
+        162u64 => .Some(ret_u32(mpr_info_block_find(a.rcx, a.u32_arg(1u64), a.r8, a.r9, a.arg(4u64)))) // mprapi.dll!MprInfoBlockFind
+        163u64 => .Some(ret_u32(mpr_info_block_query_size(a.rcx))) // mprapi.dll!MprInfoBlockQuerySize
+        164u64 => .Some(ret_u32(mpr_info_block_remove_rc(a.rcx, a.u32_arg(1u64), a.r8))) // mprapi.dll!MprInfoBlockRemove
+        165u64 => .Some(ret_u32(mpr_info_block_set(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.arg(5u64)))) // mprapi.dll!MprInfoBlockSet
+        166u64 => .Some(ret_u32(mpr_info_create(a.u32_arg(0u64), a.rdx))) // mprapi.dll!MprInfoCreate
+        167u64 => .Some(ret_u32(mpr_info_delete(a.rcx))) // mprapi.dll!MprInfoDelete
+        168u64 => .Some(ret_u32(mpr_info_duplicate(a.rcx, a.rdx))) // mprapi.dll!MprInfoDuplicate
+        169u64 => .Some(ret_u32(mpr_info_remove_all(a.rcx, a.rdx))) // mprapi.dll!MprInfoRemoveAll
+        170u64 => .Some(mpr_unsup()) // mprapi.dll!MprPortSetUsage
+        171u64 => .Some(mpr_unsup()) // mprapi.dll!MprSetupIpInIpInterfaceFriendlyNameCreate
+        172u64 => .Some(mpr_unsup()) // mprapi.dll!MprSetupIpInIpInterfaceFriendlyNameDelete
+        173u64 => .Some(mpr_unsup_pd(a.rdx, a.r8)) // mprapi.dll!MprSetupIpInIpInterfaceFriendlyNameEnum
+        174u64 => .Some(ret_u32(mpr_buffer_free(a.rcx))) // mprapi.dll!MprSetupIpInIpInterfaceFriendlyNameFree
+        175u64 => .Some(ret_u32(mpr_buffer_free(a.rcx))) // mprapi.dll!RasAdminBufferFree
+        176u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminConnectionClearStats
+        177u64 => .Some(mpr_unsup_pdd(a.r8, a.arg(4u64), a.arg(5u64))) // mprapi.dll!RasAdminConnectionEnum
+        178u64 => .Some(mpr_unsup_p(a.r9)) // mprapi.dll!RasAdminConnectionGetInfo
+        179u64 => .Some(ret_u32(ras_admin_get_error_string(a.u32_arg(0u64), a.rdx, a.u32_arg(2u64)))) // mprapi.dll!RasAdminGetErrorString
+        180u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminGetPDCServer
+        181u64 => .Some(ret_bool(false)) // mprapi.dll!RasAdminIsServiceRunning
+        182u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminPortClearStats
+        183u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminPortDisconnect
+        184u64 => .Some(mpr_unsup_pw(a.rdx, a.r8)) // mprapi.dll!RasAdminPortEnum
+        185u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminPortGetInfo
+        186u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminPortReset
+        187u64 => .Some(mpr_unsup_p(a.rdx)) // mprapi.dll!RasAdminServerConnect
+        188u64 => .Some(ret_void()) // mprapi.dll!RasAdminServerDisconnect
+        189u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminUserGetInfo
+        190u64 => .Some(mpr_unsup()) // mprapi.dll!RasAdminUserSetInfo
+        191u64 => .Some(mpr_unsup()) // mprapi.dll!RasPrivilegeAndCallBackNumber
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    match id {
+        192u64 => .Some(ret_i32(msnet32_57())) // msnet32.dll!MSNET32_57
+        193u64 => .Some(ret_i32(msnet32_unsupported())) // msnet32.dll!MSNET32_Unsupported
+        194u64 => .Some(ret_u32(win32_abi_core.ERROR_NOT_SUPPORTED)) // qwave.dll!QDLHPathDiagnostics
+        195u64 => .Some(ret_u32(win32_abi_core.ERROR_NOT_SUPPORTED)) // qwave.dll!QDLHStartDiagnosingPath
+        196u64 => .Some(ret_bool(qos_add_socket_to_flow(mut st, a.rcx, a.rdx, a.u32_arg(3u64), a.arg(5u64)))) // qwave.dll!QOSAddSocketToFlow
+        197u64 => .Some(ret_bool(qos_cancel(st, a.rcx))) // qwave.dll!QOSCancel
+        198u64 => .Some(ret_bool(qos_close_handle(mut st, a.rcx))) // qwave.dll!QOSCloseHandle
+        199u64 => .Some(ret_bool(qos_create_handle(mut st, a.rcx, a.rdx))) // qwave.dll!QOSCreateHandle
+        200u64 => .Some(ret_bool(qos_enumerate_flows(st, a.rcx, a.rdx, a.r8))) // qwave.dll!QOSEnumerateFlows
+        201u64 => .Some(ret_bool(qos_notify_flow(st, a.rcx, a.u32_arg(1u64)))) // qwave.dll!QOSNotifyFlow
+        202u64 => .Some(ret_bool(qos_query_flow(st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9, a.arg(4u64)))) // qwave.dll!QOSQueryFlow
+        203u64 => .Some(ret_bool(qos_remove_socket_from_flow(mut st, a.rcx, a.rdx, a.u32_arg(2u64)))) // qwave.dll!QOSRemoveSocketFromFlow
+        204u64 => .Some(ret_bool(qos_set_flow(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64)))) // qwave.dll!QOSSetFlow
+        205u64 => .Some(ret_bool(qos_track_client(mut st, a.rcx, a.rdx, true))) // qwave.dll!QOSStartTrackingClient
+        206u64 => .Some(ret_bool(qos_track_client(mut st, a.rcx, a.rdx, false))) // qwave.dll!QOSStopTrackingClient
+        207u64 => .Some(ret_void()) // qwave.dll!ServiceMain
+        208u64 => .Some(ret_u64(wt_create_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.u32_arg(5u64), a.arg(6u64), a.arg(7u64), a.u32_arg(8u64), a.u32_arg(9u64)))) // rtutils.dll!CreateWaitEvent
+        209u64 => .Some(ret_u64(wt_create_event_binding(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.u32_arg(4u64)))) // rtutils.dll!CreateWaitEventBinding
+        210u64 => .Some(ret_u64(wt_create_timer(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.u32_arg(3u64)))) // rtutils.dll!CreateWaitTimer
+        211u64 => .Some(ret_u32(wt_deregister_event_binding(mut st, a.rcx))) // rtutils.dll!DeRegisterWaitEventBinding
+        212u64 => .Some(ret_u32(wt_deregister_event_binding(mut st, a.rcx))) // rtutils.dll!DeRegisterWaitEventBindingSelf
+        213u64 => .Some(ret_u32(wt_deregister_events_timers(mut st, a.rcx, a.rdx))) // rtutils.dll!DeRegisterWaitEventsTimers
+        214u64 => .Some(ret_u32(wt_deregister_events_timers(mut st, a.rcx, a.rdx))) // rtutils.dll!DeRegisterWaitEventsTimersSelf
+        215u64 => .Some(ret_void()) // rtutils.dll!DebugPrintWaitWorkerThreads
+        216u64 => .Some(ret_void()) // rtutils.dll!LogErrorA
+        217u64 => .Some(ret_void()) // rtutils.dll!LogErrorW
+        218u64 => .Some(ret_void()) // rtutils.dll!LogEventA
+        219u64 => .Some(ret_void()) // rtutils.dll!LogEventW
+        220u64 => .Some(ret_u32(wt_mpr_setup_protocol_enum(a.u32_arg(0u64), a.rdx, a.r8))) // rtutils.dll!MprSetupProtocolEnum
+        221u64 => .Some(ret_u32(wt_mpr_setup_protocol_free(a.rcx))) // rtutils.dll!MprSetupProtocolFree
+        222u64 => .Some(ret_u32(wt_queue_work_item(a.rcx, a.rdx))) // rtutils.dll!QueueWorkItem
+        223u64 => .Some(ret_u32(wt_register_event_binding(mut st, a.rcx))) // rtutils.dll!RegisterWaitEventBinding
+        224u64 => .Some(ret_u32(wt_register_events_timers(mut st, a.rcx, a.rdx))) // rtutils.dll!RegisterWaitEventsTimers
+        225u64 => .Some(ret_void()) // rtutils.dll!RouterAssert
+        226u64 => .Some(ret_u32(rt_router_get_error_string(a.u32_arg(0u64), a.rdx, false))) // rtutils.dll!RouterGetErrorStringA
+        227u64 => .Some(ret_u32(rt_router_get_error_string(a.u32_arg(0u64), a.rdx, true))) // rtutils.dll!RouterGetErrorStringW
+        228u64 => ok_void(rt_router_log_deregister(mut st, a.rcx)) // rtutils.dll!RouterLogDeregisterA
+        229u64 => ok_void(rt_router_log_deregister(mut st, a.rcx)) // rtutils.dll!RouterLogDeregisterW
+        230u64 => ok_void(rt_router_log_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.u32_arg(5u64), false)) // rtutils.dll!RouterLogEventA
+        231u64 => ok_void(rt_router_log_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), 0u32, false)) // rtutils.dll!RouterLogEventDataA
+        232u64 => ok_void(rt_router_log_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), 0u32, true)) // rtutils.dll!RouterLogEventDataW
+        233u64 => ok_void(rt_router_log_event_valist(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), move va_cursor_from_args(a, 5u64), false)) // rtutils.dll!RouterLogEventExA
+        234u64 => ok_void(rt_router_log_event_valist(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), move va_cursor_from_args(a, 5u64), true)) // rtutils.dll!RouterLogEventExW
+        235u64 => ok_void(rt_router_log_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.u32_arg(5u64), false)) // rtutils.dll!RouterLogEventStringA
+        236u64 => ok_void(rt_router_log_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.u32_arg(5u64), true)) // rtutils.dll!RouterLogEventStringW
+        237u64 => ok_void(rt_router_log_event_valist(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), move va_cursor_from_list(a.arg(5u64)), false)) // rtutils.dll!RouterLogEventValistExA
+        238u64 => ok_void(rt_router_log_event_valist(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), move va_cursor_from_list(a.arg(5u64)), true)) // rtutils.dll!RouterLogEventValistExW
+        239u64 => ok_void(rt_router_log_event(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.u32_arg(5u64), true)) // rtutils.dll!RouterLogEventW
+        240u64 => .Some(ret_u64(rt_router_log_register(mut st, a.rcx, false))) // rtutils.dll!RouterLogRegisterA
+        241u64 => .Some(ret_u64(rt_router_log_register(mut st, a.rcx, true))) // rtutils.dll!RouterLogRegisterW
+        242u64 => .Some(ret_u32(wt_set_io_completion_proc(a.rcx, a.rdx))) // rtutils.dll!SetIoCompletionProc
+        243u64 => .Some(ret_u32(rt_trace_deregister(mut st, a.u32_arg(0u64)))) // rtutils.dll!TraceDeregisterA
+        244u64 => .Some(ret_u32(rt_trace_deregister(mut st, a.u32_arg(0u64)))) // rtutils.dll!TraceDeregisterExA
+        245u64 => .Some(ret_u32(rt_trace_deregister(mut st, a.u32_arg(0u64)))) // rtutils.dll!TraceDeregisterExW
+        246u64 => .Some(ret_u32(rt_trace_deregister(mut st, a.u32_arg(0u64)))) // rtutils.dll!TraceDeregisterW
+        247u64 => .Some(ret_u32(rt_trace_dump(mut st, a.u32_arg(0u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64), a.arg(6u64), false))) // rtutils.dll!TraceDumpExA
+        248u64 => .Some(ret_u32(rt_trace_dump(mut st, a.u32_arg(0u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64), a.arg(6u64), true))) // rtutils.dll!TraceDumpExW
+        249u64 => .Some(ret_u32(rt_trace_get_console(st, a.u32_arg(0u64), a.rdx))) // rtutils.dll!TraceGetConsoleA
+        250u64 => .Some(ret_u32(rt_trace_get_console(st, a.u32_arg(0u64), a.rdx))) // rtutils.dll!TraceGetConsoleW
+        251u64 => .Some(ret_u32(rt_trace_vprintf(mut st, a.u32_arg(0u64), a.rdx, move va_cursor_from_args(a, 2u64), false))) // rtutils.dll!TracePrintfA
+        252u64 => .Some(ret_u32(rt_trace_vprintf(mut st, a.u32_arg(0u64), a.r8, move va_cursor_from_args(a, 3u64), false))) // rtutils.dll!TracePrintfExA
+        253u64 => .Some(ret_u32(rt_trace_vprintf(mut st, a.u32_arg(0u64), a.r8, move va_cursor_from_args(a, 3u64), true))) // rtutils.dll!TracePrintfExW
+        254u64 => .Some(ret_u32(rt_trace_vprintf(mut st, a.u32_arg(0u64), a.rdx, move va_cursor_from_args(a, 2u64), true))) // rtutils.dll!TracePrintfW
+        255u64 => .Some(ret_u32(rt_trace_puts(mut st, a.u32_arg(0u64), a.r8, false))) // rtutils.dll!TracePutsExA
+        256u64 => .Some(ret_u32(rt_trace_puts(mut st, a.u32_arg(0u64), a.r8, true))) // rtutils.dll!TracePutsExW
+        257u64 => .Some(ret_u32(rt_trace_register(mut st, a.rcx, a.u32_arg(1u64), false))) // rtutils.dll!TraceRegisterExA
+        258u64 => .Some(ret_u32(rt_trace_register(mut st, a.rcx, a.u32_arg(1u64), true))) // rtutils.dll!TraceRegisterExW
+        259u64 => .Some(ret_u32(rt_trace_vprintf(mut st, a.u32_arg(0u64), a.r8, move va_cursor_from_list(a.r9), false))) // rtutils.dll!TraceVprintfExA
+        260u64 => .Some(ret_u32(rt_trace_vprintf(mut st, a.u32_arg(0u64), a.r8, move va_cursor_from_list(a.r9), true))) // rtutils.dll!TraceVprintfExW
+        261u64 => .Some(ret_u32(wt_update_timer(mut st, a.rcx, a.rdx))) // rtutils.dll!UpdateWaitTimer
+        262u64 => ok_void(wt_free_event(mut st, a.rcx)) // rtutils.dll!WTFreeEvent
+        263u64 => ok_void(wt_free_timer(mut st, a.rcx)) // rtutils.dll!WTFreeTimer
+        264u64 => .Some(ret_u32(wks_net_alt_name_op(a.rcx, a.rdx, a.u32_arg(4u64)))) // wkscli.dll!NetAddAlternateComputerName
+        265u64 => .Some(ret_u32(wks_net_enum_computer_names(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9, a.arg(4u64)))) // wkscli.dll!NetEnumerateComputerNames
+        266u64 => .Some(ret_u32(wks_net_get_joinable_ous(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // wkscli.dll!NetGetJoinableOUs
+        267u64 => .Some(ret_u32(wks_net_join_domain(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32_arg(5u64)))) // wkscli.dll!NetJoinDomain
+        268u64 => .Some(ret_u32(wks_net_alt_name_op(a.rcx, a.rdx, a.u32_arg(4u64)))) // wkscli.dll!NetRemoveAlternateComputerName
+        269u64 => .Some(ret_u32(wks_net_rename_machine_in_domain(a.rcx, a.rdx, a.r8, a.r9))) // wkscli.dll!NetRenameMachineInDomain
+        270u64 => .Some(ret_u32(wks_net_alt_name_op(a.rcx, a.rdx, a.u32_arg(4u64)))) // wkscli.dll!NetSetPrimaryComputerName
+        271u64 => .Some(ret_u32(wks_net_unjoin_domain(a.rcx, a.rdx, a.r8))) // wkscli.dll!NetUnjoinDomain
+        272u64 => .Some(ret_u32(wks_net_wksta_statistics_get(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9))) // wkscli.dll!NetWkstaStatisticsGet
+        273u64 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // wsdapi.dll!WSDAddFirewallCheck
+        274u64 => .Some(ret_u64(wsd_alloc_linked(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDAllocateLinkedMemory
+        275u64 => ok_void(wsd_attach_linked(mut st, a.rcx, a.rdx)) // wsdapi.dll!WSDAttachLinkedMemory
+        276u64 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // wsdapi.dll!WSDCancelNetworkChangeNotify
+        277u64 => .Some(ret_bool(wsd_compare_endpoints(a.rcx, a.rdx))) // wsdapi.dll!WSDCompareEndpoints
+        278u64 => .Some(ret_hr(wsd_copy_endpoint(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDCopyEndpoint
+        279u64 => .Some(ret_hr(wsd_copy_name_list(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDCopyNameList
+        280u64 => .Some(ret_hr(wsd_create_device_host(mut st, a.rcx, a.rdx, a.r8))) // wsdapi.dll!WSDCreateDeviceHost
+        281u64 => .Some(ret_hr(wsd_create_device_host2(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64)))) // wsdapi.dll!WSDCreateDeviceHost2
+        282u64 => .Some(ret_hr(wsd_create_device_host_adv(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64)))) // wsdapi.dll!WSDCreateDeviceHostAdvanced
+        283u64 => .Some(ret_hr(wsd_create_device_proxy(mut st, a.rcx, a.rdx, a.r8, a.r9))) // wsdapi.dll!WSDCreateDeviceProxy
+        284u64 => .Some(ret_hr(wsd_create_device_proxy2(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64), a.arg(5u64)))) // wsdapi.dll!WSDCreateDeviceProxy2
+        285u64 => .Some(ret_hr(wsd_create_device_proxy(mut st, a.rcx, a.r8, a.r9, a.arg(4u64)))) // wsdapi.dll!WSDCreateDeviceProxyAdvanced
+        286u64 => .Some(ret_hr(wsd_create_provider(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDCreateDiscoveryProvider
+        287u64 => .Some(ret_hr(wsd_create_provider2(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9))) // wsdapi.dll!WSDCreateDiscoveryProvider2
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_3(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    match id {
+        288u64 => .Some(ret_hr(wsd_create_publisher(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDCreateDiscoveryPublisher
+        289u64 => .Some(ret_hr(wsd_create_publisher2(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9))) // wsdapi.dll!WSDCreateDiscoveryPublisher2
+        290u64 => .Some(ret_hr(wsd_create_http_address(mut st, a.rcx))) // wsdapi.dll!WSDCreateHttpAddress
+        291u64 => .Some(ret_hr(wsd_create_http_mp(mut st, a.rcx))) // wsdapi.dll!WSDCreateHttpMessageParameters
+        292u64 => .Some(ret_hr(wsd_notimpl_out(a.rdx))) // wsdapi.dll!WSDCreateHttpTransport
+        293u64 => .Some(ret_hr(wsd_notimpl_out(a.rdx))) // wsdapi.dll!WSDCreateMetadataAgent
+        294u64 => .Some(ret_hr(wsd_notimpl_out(a.rcx))) // wsdapi.dll!WSDCreateOutboundAttachment
+        295u64 => .Some(ret_hr(wsd_create_udp_address(mut st, a.rcx))) // wsdapi.dll!WSDCreateUdpAddress
+        296u64 => .Some(ret_hr(wsd_create_udp_mp(mut st, a.rcx))) // wsdapi.dll!WSDCreateUdpMessageParameters
+        297u64 => .Some(ret_hr(wsd_notimpl_out(a.rdx))) // wsdapi.dll!WSDCreateUdpTransport
+        298u64 => ok_void(wsd_detach_linked(mut st, a.rcx)) // wsdapi.dll!WSDDetachLinkedMemory
+        299u64 => ok_void(wsd_free_linked(mut st, a.rcx)) // wsdapi.dll!WSDFreeLinkedMemory
+        300u64 => .Some(ret_hr(wsd_generate_fault(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // wsdapi.dll!WSDGenerateFault
+        301u64 => .Some(ret_hr(wsd_generate_fault_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // wsdapi.dll!WSDGenerateFaultEx
+        302u64 => .Some(ret_u32(wsd_generate_random_delay(a.u32_arg(0u64)))) // wsdapi.dll!WSDGenerateRandomDelay
+        303u64 => .Some(ret_hr(wsd_get_config_option(st, a.u32_arg(0u64), a.rdx, a.u32_arg(2u64)))) // wsdapi.dll!WSDGetConfigurationOption
+        304u64 => .Some(ret_hr(wsd_notimpl_out(a.r8))) // wsdapi.dll!WSDNotifyNetworkChange
+        305u64 => .Some(ret_hr(wsd_process_fault(a.rcx, a.rdx))) // wsdapi.dll!WSDProcessFault
+        306u64 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // wsdapi.dll!WSDRemoveFirewallCheck
+        307u64 => .Some(ret_hr(wsd_set_config_option(mut st, a.u32_arg(0u64), a.rdx, a.u32_arg(2u64)))) // wsdapi.dll!WSDSetConfigurationOption
+        308u64 => .Some(ret_hr(wsd_uri_decode(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9))) // wsdapi.dll!WSDUriDecode
+        309u64 => .Some(ret_hr(wsd_uri_encode(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9))) // wsdapi.dll!WSDUriEncode
+        310u64 => .Some(ret_hr(wsd_xml_add_child(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDXMLAddChild
+        311u64 => .Some(ret_hr(wsd_xml_add_sibling(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDXMLAddSibling
+        312u64 => .Some(ret_hr(wsd_xml_build_any_single(mut st, a.rcx, a.rdx, a.r8))) // wsdapi.dll!WSDXMLBuildAnyForSingleElement
+        313u64 => .Some(ret_hr(wsd_xml_cleanup_element(mut st, a.rcx))) // wsdapi.dll!WSDXMLCleanupElement
+        314u64 => .Some(ret_bool(wsd_xml_compare_names(a.rcx, a.rdx))) // wsdapi.dll!WSDXMLCompareNames
+        315u64 => .Some(ret_hr(wsd_xml_create_context(mut st, a.rcx))) // wsdapi.dll!WSDXMLCreateContext
+        316u64 => .Some(ret_hr(wsd_xml_get_name_builtin(mut st, a.rcx, a.rdx, a.r8))) // wsdapi.dll!WSDXMLGetNameFromBuiltinNamespace
+        317u64 => .Some(ret_hr(wsd_xml_get_value_from_any(a.rcx, a.rdx, a.r8, a.r9))) // wsdapi.dll!WSDXMLGetValueFromAny
+        _ => .None
+    }
+}
+
+priv fn dispatch_callback_slot(
+    mut st: NetRas5State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    match slot {
+        CB_DHCP_SERVICE_HANDLER => .Some(ret_u32(dhcp_service_handler_cb(mut st, a.u32_arg(0u64), a.r9)))
+        _ => .None
+    }
+}
+
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with active `NetRas5Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.destroyed { return .None }
+    if id < 96u64 { return dispatch_band_0(mut st, id, a) }
+    if id < 192u64 { return dispatch_band_1(mut st, id, a) }
+    if id < 288u64 { return dispatch_band_2(mut st, id, a) }
+    if id < EXPORT_COUNT { return dispatch_band_3(mut st, id, a) }
+    .None
+}
+
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) using `NetRas5Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas5Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch an export, COM vtable, or internal callback VA relative to `(base, stride)`
+/// with active `NetRas5Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: NetRas5State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return wsd_dispatch_vtable_slot(mut st, slot, a)
+    }
+    if callback_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_callback_slot(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch an export, COM vtable, or internal callback VA relative to `(base, stride)`
+/// using `NetRas5Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: NetRas5State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas5Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band VA with active `NetRas5Host`.
+pub fn dispatch_va_with_host(
+    mut st: NetRas5State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band VA using `NetRas5Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: NetRas5State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas5Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Dispatch an exact `(dll, name)` (lowercase DLL key) with active `NetRas5Host`.
+pub fn dispatch_by_name_with_host(
+    mut st: NetRas5State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an exact `(dll, name)` (lowercase DLL key) using `NetRas5Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: NetRas5State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas5Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` with active `NetRas5Host`.
+/// Returns `false` without modifying `ctx` on miss or destroyed state.
+pub fn dispatch_context_with_host(
+    mut st: NetRas5State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using `NetRas5Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: NetRas5State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas5Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

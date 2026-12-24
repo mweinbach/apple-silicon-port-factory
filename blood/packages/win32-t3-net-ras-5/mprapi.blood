@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mprapi.rs (ported from Wine 11.23
+// dlls/mprapi/).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `mprapi.dll`: Windows Routing and Remote Access (RRAS) administration and
+/// configuration API (132 exports).
+///
+/// Implements `MprConfigServerConnect`/`Disconnect`, interface GUID <->
+/// friendly-name translation backed by `NetRas5Host.host_adapters`,
+/// `CompressPhoneNumber`, `MprAdminGetErrorString`/`RasAdminGetErrorString`,
+/// buffer free helpers, all 9 `MprInfo*` router information block helpers, and
+/// honest `ERROR_NOT_SUPPORTED` / void disconnect handlers (zeroing documented
+/// out-parameters) for the remaining 109 RRAS exports.
+namespace win32_t3_net_ras_5
+
+priv const MPR_CONFIG_HANDLE_BASE: u32 = 0x4D50_5201
+priv const RTR_INFO_BLOCK_VERSION: u32 = 1
+priv const RTR_HDR_SIZE: u64 = 12
+priv const RTR_TOC_SIZE: u64 = 16
+priv const MAX_RTR_INFO_SIZE: u64 = 64 * 1024 * 1024
+
+priv struct MprConfigServer {
+    server_name: str
+    custom_names: Map<str, str>
+}
+
+@derive(Copy)
+priv struct RtrTocEntry {
+    info_type: u32
+    info_size: u32
+    count: u32
+    offset: u32
+}
+
+priv struct RtrBlock {
+    toc: RtrTocEntry
+    data: Vec<u8>
+}
+
+priv fn mpr_is_local_server(name_opt: Option<str>) -> bool needs { NetRas5Host } {
+    let .Some(s) = name_opt else { return true }
+    let trimmed = trim_start_byte(s, 92u8)
+    trimmed.is_empty() || eq_ascii_ci(trimmed, "localhost") || trimmed == "."
+        || trimmed == "127.0.0.1" || eq_ascii_ci(trimmed, effective_computer_name())
+}
+
+priv fn mpr_deterministic_iface_guid(name: str) -> str {
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64
+    let h2: u64 = 0x1000_0000_01B3_5679u64
+    for i in 0u64..name.len() {
+        let b = name.byte(i).to_u64()
+        h1 = wrap_mul_u64(h1 ^ b, 0x0000_0100_0000_01B3u64)
+        h2 = wrap_add_u64(wrap_mul_u64(h2, 31u64), b ^ 0xA5u64)
+    }
+    let bytes = [0u8; 16]
+    for i in 0u64..8u64 {
+        bytes[i] = ((h1 >> (i * 8u64)) & 0xFFu64).to_u8()
+        bytes[8u64 + i] = ((h2 >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    bytes[7u64] = (bytes[7u64] & 0x0Fu8) | 0x40u8
+    bytes[8u64] = (bytes[8u64] & 0x3Fu8) | 0x80u8
+    let g = make_guid(
+        u32_from_le4(bytes[0u64], bytes[1u64], bytes[2u64], bytes[3u64]),
+        u16_from_le2(bytes[4u64], bytes[5u64]),
+        u16_from_le2(bytes[6u64], bytes[7u64]),
+        [bytes[8u64], bytes[9u64], bytes[10u64], bytes[11u64], bytes[12u64], bytes[13u64], bytes[14u64], bytes[15u64]],
+    )
+    format_guid_braced_upper(g)
+}
+
+priv fn mpr_host_interface_pairs() -> Vec<(str, str)> needs { NetRas5Host } {
+    let adapters = NetRas5Host.host_adapters()
+    let names: Vec<str> = []
+    for a in adapters {
+        if !a.name.is_empty() && !str_vec_contains(names.view_of(), a.name) {
+            names.push(a.name.clone())
+        }
+    }
+    if names.is_empty() { names.push("lo0") }
+    let out: Vec<(str, str)> = []
+    for n in move names {
+        let g = mpr_deterministic_iface_guid(n)
+        out.push((move g, move n))
+    }
+    move out
+}
+
+priv fn mpr_write_wide_bytes_checked(dst: u64, buf_bytes: u32, text: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    if dst == 0u64 || buf_bytes.to_u64() < raw.len() {
+        return win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+    }
+    let _ = guest_wr_bytes(dst, raw.view_of())
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_error_description(code: u32) -> Option<str> {
+    match code {
+        0u32 => .Some("The operation completed successfully.")
+        5u32 => .Some("Access is denied.")
+        6u32 => .Some("The handle is invalid.")
+        8u32 | 14u32 => .Some("Not enough memory resources are available.")
+        50u32 => .Some("The request is not supported.")
+        53u32 => .Some("The network path was not found.")
+        87u32 => .Some("The parameter is incorrect.")
+        122u32 => .Some("The data area passed to a system call is too small.")
+        259u32 => .Some("No more data is available.")
+        1168u32 => .Some("Element not found.")
+        ERR_UNKNOWN_MPR => .Some("An operation is pending.")
+        _ => .None
+    }
+}
+
+priv fn mpr_admin_get_error_string(code: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(msg) = mpr_error_description(code) else { return win32_abi_core.ERROR_MR_MID_NOT_FOUND }
+    let mem = alloc_heap_wide_z(msg)
+    if mem == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn ras_admin_get_error_string(code: u32, buf_va: u64, buflen: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(msg) = mpr_error_description(code) else { return win32_abi_core.ERROR_MR_MID_NOT_FOUND }
+    if buf_va == 0u64 || buflen == 0u32 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let _ = (try win32_rt_base.write_wstr_u16_trunc(buf_va, buflen.to_u64(), msg)).is_ok()
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_config_server_connect(
+    mut st: NetRas5State,
+    server_va: u64,
+    out_h_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_h_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_h_va, 0u64)
+    let name_opt: Option<str> = if server_va == 0u64 { .None } else { guest_rd_wstr(server_va, DEFAULT_MAX_STR_LEN) }
+    if !mpr_is_local_server(name_opt) { return ERR_BAD_NETPATH }
+    let id = st.mpr_next_handle
+    let next = wrap_add_u32(id, 1u32)
+    st.mpr_next_handle = if next < MPR_CONFIG_HANDLE_BASE { MPR_CONFIG_HANDLE_BASE } else { next }
+    let h = id.to_u64()
+    let sname = match name_opt {
+        .Some(s) => s
+        .None => effective_computer_name()
+    }
+    st.mpr_configs.insert(h, MprConfigServer { server_name: move sname, custom_names: Map.new() })
+    let _ = guest_wr_u64(out_h_va, h)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_config_server_disconnect(mut st: NetRas5State, h: u64) {
+    if h != 0u64 { let _ = st.mpr_configs.remove(h) }
+}
+
+priv fn mpr_buffer_free(buf_va: u64) -> u32 needs { NetRas5Host } {
+    if buf_va != 0u64 { NetRas5Host.heap_free(buf_va) }
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_config_get_friendly_name(
+    st: NetRas5State,
+    h: u64,
+    guid_va: u64,
+    buf_va: u64,
+    buf_bytes: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if h == 0u64 { return win32_abi_core.ERROR_INVALID_HANDLE }
+    if guid_va == 0u64 || buf_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(target) = guest_rd_wstr(guid_va, DEFAULT_MAX_STR_LEN) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if target.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(cfg) = st.mpr_configs.get_view(h) else { return win32_abi_core.ERROR_INVALID_HANDLE }
+    let _ = cfg.server_name.len()
+    for k in cfg.custom_names.keys_view() {
+        if eq_ascii_ci(k, target) {
+            if cfg.custom_names.get_view(k) is .Some(f) {
+                return mpr_write_wide_bytes_checked(buf_va, buf_bytes, f)
+            }
+        }
+    }
+    for pair in mpr_host_interface_pairs() {
+        if eq_ascii_ci(pair.0, target) {
+            return mpr_write_wide_bytes_checked(buf_va, buf_bytes, pair.1)
+        }
+    }
+    win32_abi_core.ERROR_NOT_FOUND
+}
+
+priv fn mpr_config_get_guid_name(
+    st: NetRas5State,
+    h: u64,
+    friendly_va: u64,
+    buf_va: u64,
+    buf_bytes: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if h == 0u64 { return win32_abi_core.ERROR_INVALID_HANDLE }
+    if friendly_va == 0u64 || buf_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(target) = guest_rd_wstr(friendly_va, DEFAULT_MAX_STR_LEN) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if target.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(cfg) = st.mpr_configs.get_view(h) else { return win32_abi_core.ERROR_INVALID_HANDLE }
+    for k in cfg.custom_names.keys_view() {
+        if cfg.custom_names.get_view(k) is .Some(f) && eq_ascii_ci(f, target) {
+            return mpr_write_wide_bytes_checked(buf_va, buf_bytes, k)
+        }
+    }
+    for pair in mpr_host_interface_pairs() {
+        if eq_ascii_ci(pair.1, target) {
+            return mpr_write_wide_bytes_checked(buf_va, buf_bytes, pair.0)
+        }
+    }
+    win32_abi_core.ERROR_NOT_FOUND
+}
+
+priv fn mpr_compress_phone_number(src_va: u64, dst_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 || dst_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(raw) = guest_rd_wstr(src_va, DEFAULT_MAX_STR_LEN) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64 + 2u64)
+    for cp in raw.chars() {
+        if cp == 32u32 || cp == 9u32 || cp == 45u32 || cp == 40u32 || cp == 41u32 || cp == 46u32 { continue }
+        if cp <= 0xFFFFu32 {
+            out.push_u16_le(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push_u16_le((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push_u16_le((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push_u16_le(0u16)
+    let _ = guest_wr_bytes(dst_va, out.view_of())
+    win32_abi_core.ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `MprInfo*` router information block helpers
+// ---------------------------------------------------------------------------
+
+priv fn mpr_rd_hdr(va: u64) -> Option<(u32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    let ver = guest_rd_u32(va)?
+    let sz = guest_rd_u32(va + 4u64)?
+    let cnt = guest_rd_u32(va + 8u64)?
+    .Some((ver, sz, cnt))
+}
+
+priv fn mpr_rd_toc(va: u64) -> Option<RtrTocEntry> needs { port_guest_mem.GuestMemSys } {
+    .Some(RtrTocEntry {
+        info_type: guest_rd_u32(va)?
+        info_size: guest_rd_u32(va + 4u64)?
+        count: guest_rd_u32(va + 8u64)?
+        offset: guest_rd_u32(va + 12u64)?
+    })
+}
+
+priv fn mpr_validate_hdr(sz: u32, cnt: u32) -> Option<(u64, u64)> {
+    let total = sz.to_u64()
+    if total < RTR_HDR_SIZE || total > MAX_RTR_INFO_SIZE { return .None }
+    let count = cnt.to_u64()
+    if count > (total - RTR_HDR_SIZE) / RTR_TOC_SIZE { return .None }
+    .Some((total, count))
+}
+
+priv fn mpr_validate_toc_span(toc: RtrTocEntry, total: u64) -> Option<(u64, u64)> {
+    let off = toc.offset.to_u64()
+    let blen = checked_mul64(toc.info_size.to_u64(), toc.count.to_u64())?
+    let end = checked_add64(off, blen)?
+    if off > total || end > total { return .None }
+    .Some((off, blen))
+}
+
+priv fn mpr_align8(len: u64) -> Option<u64> {
+    let s = checked_add64(len, 7u64)?
+    .Some(s & 0xFFFF_FFFF_FFFF_FFF8u64)
+}
+
+priv fn mpr_serialize_blocks(version: u32, blocks: [RtrBlock]) -> (u32, u64) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(toc_bytes) = checked_mul64(blocks.len(), RTR_TOC_SIZE) else {
+        return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, 0u64)
+    }
+    let .Some(data_start) = checked_add64(RTR_HDR_SIZE, toc_bytes) else {
+        return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, 0u64)
+    }
+    let total = data_start
+    for i in 0u64..blocks.len() {
+        let .Some(p) = mpr_align8(blocks[i].data.len()) else { return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, 0u64) }
+        let .Some(nt) = checked_add64(total, p) else { return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, 0u64) }
+        total = nt
+    }
+    if total > MAX_RTR_INFO_SIZE || total > 0xFFFF_FFFFu64 {
+        return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, 0u64)
+    }
+    let out = NetRas5Host.heap_alloc(total, true)
+    if out == 0u64 { return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, 0u64) }
+    let _ = guest_wr_u32(out, version)
+    let _ = guest_wr_u32(out + 4u64, total.to_u32())
+    let _ = guest_wr_u32(out + 8u64, blocks.len().to_u32())
+    let cur = data_start
+    for i in 0u64..blocks.len() {
+        let b = blocks[i]
+        let tva = out + RTR_HDR_SIZE + i * RTR_TOC_SIZE
+        let _ = guest_wr_u32(tva, b.toc.info_type)
+        let _ = guest_wr_u32(tva + 4u64, b.toc.info_size)
+        let _ = guest_wr_u32(tva + 8u64, b.toc.count)
+        let _ = guest_wr_u32(tva + 12u64, cur.to_u32())
+        if !b.data.is_empty() { let _ = guest_wr_bytes(out + cur, b.data.view_of()) }
+        cur += (b.data.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    }
+    (win32_abi_core.ERROR_SUCCESS, out)
+}
+
+priv fn mpr_info_create(version: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if version != RTR_INFO_BLOCK_VERSION { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let raw = NetRas5Host.heap_alloc(RTR_HDR_SIZE, true)
+    if raw == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_wr_u32(raw, version)
+    let _ = guest_wr_u32(raw + 4u64, RTR_HDR_SIZE.to_u32())
+    let _ = guest_wr_u32(raw + 8u64, 0u32)
+    let _ = guest_wr_u64(out_va, raw)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_info_delete(hdr_va: u64) -> u32 needs { NetRas5Host } {
+    if hdr_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    NetRas5Host.heap_free(hdr_va)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_info_duplicate(hdr_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if hdr_va == 0u64 || out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some((_, sz, cnt)) = mpr_rd_hdr(hdr_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some((total, _)) = mpr_validate_hdr(sz, cnt) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(bytes) = guest_rd_bytes(hdr_va, total) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let copy = NetRas5Host.heap_alloc(total, false)
+    if copy == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_wr_bytes(copy, bytes.view_of())
+    let _ = guest_wr_u64(out_va, copy)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mpr_info_remove_all(hdr_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if hdr_va == 0u64 || out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some((ver, _, _)) = mpr_rd_hdr(hdr_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    mpr_info_create(ver, out_va)
+}
+
+priv fn mpr_info_block_query_size(hdr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if hdr_va == 0u64 { return 0u32 }
+    guest_rd_u32(hdr_va + 4u64) ?? 0u32
+}
+
+priv fn mpr_info_block_find(
+    hdr_va: u64,
+    info_type: u32,
+    size_va: u64,
+    count_va: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if hdr_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some((_, sz, cnt)) = mpr_rd_hdr(hdr_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some((total, count)) = mpr_validate_hdr(sz, cnt) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    for i in 0u64..count {
+        let .Some(toc) = mpr_rd_toc(hdr_va + RTR_HDR_SIZE + i * RTR_TOC_SIZE) else {
+            return win32_abi_core.ERROR_INVALID_PARAMETER
+        }
+        if toc.info_type == info_type {
+            let .Some((off, _)) = mpr_validate_toc_span(toc, total) else {
+                return win32_abi_core.ERROR_INVALID_PARAMETER
+            }
+            if size_va != 0u64 { let _ = guest_wr_u32(size_va, toc.info_size) }
+            if count_va != 0u64 { let _ = guest_wr_u32(count_va, toc.count) }
+            if data_va != 0u64 { let _ = guest_wr_u64(data_va, hdr_va + off) }
+            return win32_abi_core.ERROR_SUCCESS
+        }
+    }
+    win32_abi_core.ERROR_NOT_FOUND
+}
+
+priv fn mpr_info_block_add(
+    hdr_va: u64,
+    info_type: u32,
+    item_size: u32,
+    item_count: u32,
+    item_data_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if hdr_va == 0u64 || out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some((ver, old_sz, old_cnt)) = mpr_rd_hdr(hdr_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some((total, count)) = mpr_validate_hdr(old_sz, old_cnt) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(new_len) = checked_mul64(item_size.to_u64(), item_count.to_u64()) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if new_len > MAX_RTR_INFO_SIZE { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let blocks: Vec<RtrBlock> = Vec.with_capacity(count + 1u64)
+    for i in 0u64..count {
+        let .Some(toc) = mpr_rd_toc(hdr_va + RTR_HDR_SIZE + i * RTR_TOC_SIZE) else {
+            return win32_abi_core.ERROR_INVALID_PARAMETER
+        }
+        if toc.info_type == info_type { return win32_abi_core.ERROR_ALREADY_EXISTS }
+        let .Some((off, blen)) = mpr_validate_toc_span(toc, total) else {
+            return win32_abi_core.ERROR_INVALID_PARAMETER
+        }
+        let data = if blen == 0u64 { [] } else {
+            let .Some(d) = guest_rd_bytes(hdr_va + off, blen) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+            move d
+        }
+        blocks.push(RtrBlock { toc, data })
+    }
+    let new_data = if new_len == 0u64 { [] } else if item_data_va != 0u64 {
+        let .Some(d) = guest_rd_bytes(item_data_va, new_len) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+        move d
+    } else {
+        Vec.zeroed_u8(new_len)
+    }
+    blocks.push(RtrBlock {
+        toc: RtrTocEntry { info_type, info_size: item_size, count: item_count, offset: 0u32 }
+        data: move new_data
+    })
+    let (rc, out) = mpr_serialize_blocks(ver, blocks.view_of())
+    if rc == win32_abi_core.ERROR_SUCCESS { let _ = guest_wr_u64(out_va, out) }
+    rc
+}
+
+priv fn mpr_info_block_remove(
+    hdr_va: u64,
+    info_type: u32,
+    out_va: u64,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if hdr_va == 0u64 { return (win32_abi_core.ERROR_INVALID_PARAMETER, 0u64) }
+    if out_va != 0u64 { let _ = guest_wr_u64(out_va, 0u64) }
+    let .Some((ver, old_sz, old_cnt)) = mpr_rd_hdr(hdr_va) else { return (win32_abi_core.ERROR_INVALID_PARAMETER, 0u64) }
+    let .Some((total, count)) = mpr_validate_hdr(old_sz, old_cnt) else { return (win32_abi_core.ERROR_INVALID_PARAMETER, 0u64) }
+    let blocks: Vec<RtrBlock> = Vec.with_capacity(count)
+    let found = false
+    for i in 0u64..count {
+        let .Some(toc) = mpr_rd_toc(hdr_va + RTR_HDR_SIZE + i * RTR_TOC_SIZE) else {
+            return (win32_abi_core.ERROR_INVALID_PARAMETER, 0u64)
+        }
+        if toc.info_type == info_type { found = true; continue }
+        let .Some((off, blen)) = mpr_validate_toc_span(toc, total) else {
+            return (win32_abi_core.ERROR_INVALID_PARAMETER, 0u64)
+        }
+        let data = if blen == 0u64 { [] } else {
+            let .Some(d) = guest_rd_bytes(hdr_va + off, blen) else { return (win32_abi_core.ERROR_INVALID_PARAMETER, 0u64) }
+            move d
+        }
+        blocks.push(RtrBlock { toc, data })
+    }
+    if !found { return (win32_abi_core.ERROR_NOT_FOUND, 0u64) }
+    let (rc, out) = mpr_serialize_blocks(ver, blocks.view_of())
+    if rc == win32_abi_core.ERROR_SUCCESS && out_va != 0u64 { let _ = guest_wr_u64(out_va, out) }
+    (rc, out)
+}
+
+priv fn mpr_info_block_set(
+    hdr_va: u64,
+    info_type: u32,
+    item_size: u32,
+    item_count: u32,
+    item_data_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if hdr_va == 0u64 || out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let (rc, inter) = mpr_info_block_remove(hdr_va, info_type, 0u64)
+    let base = if rc == win32_abi_core.ERROR_SUCCESS { inter } else { hdr_va }
+    let add_rc = mpr_info_block_add(base, info_type, item_size, item_count, item_data_va, out_va)
+    if inter != 0u64 { NetRas5Host.heap_free(inter) }
+    add_rc
+}
+
+// Honest `ERROR_NOT_SUPPORTED` out-parameter zeroing helpers for the remaining 109 RRAS exports.
+priv fn mpr_unsup() -> DispatchResult { ret_u32(win32_abi_core.ERROR_NOT_SUPPORTED) }
+
+priv fn mpr_unsup_p(p: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(p)
+    mpr_unsup()
+}
+
+priv fn mpr_unsup_d(d: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u32(d)
+    mpr_unsup()
+}
+
+priv fn mpr_unsup_pd(p: u64, d: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(p)
+    guest_zero_u32(d)
+    mpr_unsup()
+}
+
+priv fn mpr_unsup_pw(p: u64, w: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(p)
+    guest_zero_u16(w)
+    mpr_unsup()
+}
+
+priv fn mpr_unsup_pdd(p: u64, d1: u64, d2: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(p)
+    guest_zero_u32(d1)
+    guest_zero_u32(d2)
+    mpr_unsup()
+}
+
+priv fn mpr_unsup_pdpd(p1: u64, d1: u64, p2: u64, d2: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(p1)
+    guest_zero_u32(d1)
+    guest_zero_u64(p2)
+    guest_zero_u32(d2)
+    mpr_unsup()
+}
+
+priv fn mpr_unsup_pdpdp(p1: u64, d1: u64, p2: u64, d2: u64, p3: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_u64(p1)
+    guest_zero_u32(d1)
+    guest_zero_u64(p2)
+    guest_zero_u32(d2)
+    guest_zero_u64(p3)
+    mpr_unsup()
+}

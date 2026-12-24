@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Owned `NetRas5State`, idempotent `.destroy()` / `.destroy_with_host()`, sealed
+// `PROT_READ` COM vtable page (122 slots), owned 16-byte-aligned guest VM block
+// allocator, and `wsdapi.dll` COM object slot management for
+// `win32_t3_net_ras_5` (Wave W5 slot 0xA8).
+
+/// Owned runtime state container, sealed COM vtable page, and 16-byte-aligned
+/// guest VM allocator for `win32_t3_net_ras_5`.
+///
+/// All mutable state across all 9 DLLs lives strictly inside `NetRas5State`
+/// (zero process-global or TLS slots). Call `.destroy_with_host()` (or
+/// `.destroy()`) before dropping to release host-tracked event/heap resources
+/// and unmap every owned guest VM page.
+namespace win32_t3_net_ras_5
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return all exported global data symbols owned by `win32_t3_net_ras_5` (none).
+pub fn data_exports(_st: NetRas5State) -> Vec<DataExport> {
+    []
+}
+
+/// Default `WSDAPI_OPTION_MAX_INBOUND_MESSAGE_SIZE` (32 KiB).
+priv const WSD_DEFAULT_MAX_INBOUND: u32 = 32_768
+/// Largest power-of-two size class served from `wsd_slab_pages`.
+priv const WSD_MAX_SLAB_CLASS: u64 = 2048
+/// Size in bytes of each `wsdapi.dll` COM object header (`lpVtbl` + 8 B pad).
+priv const WSD_COM_SLOT_BYTES: u64 = 16
+
+/// Caller-owned container holding all runtime state for `win32_t3_net_ras_5`.
+pub struct NetRas5State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+
+    // mgmtapi.dll
+    snmp_next_session: u32
+    snmp_sessions: Map<u64, SnmpMgrSession>
+
+    // qwave.dll
+    qos_next_handle: u32
+    qos_next_flow_id: u32
+    qos_handles: Map<u64, QosHandleState>
+
+    // wkscli.dll
+    wks_workgroup: Option<str>
+
+    // davclnt.dll
+    dav_next_enum: u32
+    dav_enums: Map<u64, DavEnumHandle>
+
+    // mprapi.dll
+    mpr_next_handle: u32
+    mpr_configs: Map<u64, MprConfigServer>
+
+    // rtutils.dll (trace, router log, wait timers/events/bindings)
+    rt_next_trace_id: u32
+    rt_traces: Map<u32, TraceClient>
+    rt_next_router_handle: u32
+    rt_router_logs: Map<u64, RouterLogClient>
+    rt_next_wt_id: u32
+    rt_timers: Map<u64, WtTimerRecord>
+    rt_events: Map<u64, WtEventRecord>
+    rt_bindings: Map<u64, WtBindingRecord>
+
+    // dhcpcsvc.dll (core, MADCAP, connection-state/vendor-option notifications)
+    dhcp_init_refcount: u32
+    dhcp_persistent: Vec<DhcpPersistentReq>
+    dhcp_regs: Map<u64, DhcpParamChangeReg>
+    dhcp_next_svc_token: u64
+    dhcp_svc_instances: Map<u64, (u64, u64)>
+    mcast_users: u32
+    mcast_cached_v4: Vec<McastScope>
+    mcast_cached_v4_valid: bool
+    mcast_cached_v6: Vec<McastScope>
+    mcast_cached_v6_valid: bool
+    mcast_leases: Vec<McastLease>
+    dhcp_conn_entries: Vec<DhcpConnStateEntry>
+    dhcp_total_queued: u64
+    dhcp_next_conn_id: u64
+    dhcp_adapters: Map<str, DhcpAdapterBacking>
+
+    // wsdapi.dll (sealed PROT_READ vtable page, 16-byte-aligned VM allocator,
+    // linked memory tree, COM objects, and global configuration options)
+    vtbl_page_va: u64
+    vtbl_page_len: u64
+    wsd_slab_pages: Vec<(u64, u64)>
+    wsd_free_bins: Map<u64, Vec<u64>>
+    wsd_small_blocks: Map<u64, u64>
+    wsd_large_blocks: Map<u64, u64>
+    wsd_linked: Map<u64, WsdLinkedNode>
+    wsd_com_objs: Map<u64, WsdComEntry>
+    wsd_xml_ctxs: Map<u64, WsdXmlCtxState>
+    wsd_udp_addrs: Map<u64, WsdUdpAddrState>
+    wsd_http_addrs: Map<u64, WsdHttpAddrState>
+    wsd_udp_mps: Map<u64, WsdUdpMpState>
+    wsd_http_mps: Map<u64, WsdHttpMpState>
+    wsd_publishers: Map<u64, WsdPublisherState>
+    wsd_providers: Map<u64, WsdProviderState>
+    wsd_dev_proxies: Map<u64, WsdDevProxyState>
+    wsd_dev_hosts: Map<u64, WsdDevHostState>
+    wsd_max_inbound: u32
+    wsd_trace_dbg: i32
+    wsd_trace_file: str
+}
+
+/// Construct a new `NetRas5State` bound to the default slot `0xA8` dispatch band.
+pub fn NetRas5State.new() -> NetRas5State {
+    NetRas5State.new_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a new `NetRas5State` whose synthetic COM vtable and callback tokens
+/// are emitted at `base + idx * stride`.
+pub fn NetRas5State.new_at(base: u64, stride: u64) -> NetRas5State {
+    NetRas5State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        snmp_next_session: SNMP_SESSION_BASE
+        snmp_sessions: Map.new()
+        qos_next_handle: QOS_HANDLE_BASE
+        qos_next_flow_id: 1u32
+        qos_handles: Map.new()
+        wks_workgroup: .None
+        dav_next_enum: DAV_ENUM_HANDLE_BASE
+        dav_enums: Map.new()
+        mpr_next_handle: MPR_CONFIG_HANDLE_BASE
+        mpr_configs: Map.new()
+        rt_next_trace_id: 1u32
+        rt_traces: Map.new()
+        rt_next_router_handle: RT_ROUTER_HANDLE_BASE
+        rt_router_logs: Map.new()
+        rt_next_wt_id: 1u32
+        rt_timers: Map.new()
+        rt_events: Map.new()
+        rt_bindings: Map.new()
+        dhcp_init_refcount: 0u32
+        dhcp_persistent: []
+        dhcp_regs: Map.new()
+        dhcp_next_svc_token: 1u64
+        dhcp_svc_instances: Map.new()
+        mcast_users: 0u32
+        mcast_cached_v4: []
+        mcast_cached_v4_valid: false
+        mcast_cached_v6: []
+        mcast_cached_v6_valid: false
+        mcast_leases: []
+        dhcp_conn_entries: []
+        dhcp_total_queued: 0u64
+        dhcp_next_conn_id: 1u64
+        dhcp_adapters: Map.new()
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        wsd_slab_pages: []
+        wsd_free_bins: Map.new()
+        wsd_small_blocks: Map.new()
+        wsd_large_blocks: Map.new()
+        wsd_linked: Map.new()
+        wsd_com_objs: Map.new()
+        wsd_xml_ctxs: Map.new()
+        wsd_udp_addrs: Map.new()
+        wsd_http_addrs: Map.new()
+        wsd_udp_mps: Map.new()
+        wsd_http_mps: Map.new()
+        wsd_publishers: Map.new()
+        wsd_providers: Map.new()
+        wsd_dev_proxies: Map.new()
+        wsd_dev_hosts: Map.new()
+        wsd_max_inbound: WSD_DEFAULT_MAX_INBOUND
+        wsd_trace_dbg: 0i32
+        wsd_trace_file: ""
+    }
+}
+
+/// Idempotently destroy `st`, releasing host-backed DHCP server events, `rtutils`
+/// wait-timer/event/binding guest heap records and owned event handles, and
+/// unmapping every owned guest VM page.
+pub fn NetRas5State.destroy_with_host(mut st: NetRas5State) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.destroyed { return }
+
+    // Release each unique DHCP connection-state server event token once.
+    let released_sids: Vec<u64> = []
+    for i in 0u64..st.dhcp_conn_entries.len() {
+        let sid = st.dhcp_conn_entries[i].server_event_id
+        if sid != 0u64 && !released_sids.contains(sid) {
+            released_sids.push(sid)
+            NetRas5Host.release_server_event(sid)
+        }
+    }
+    st.dhcp_conn_entries = []
+    st.dhcp_total_queued = 0u64
+    st.dhcp_adapters = Map.new()
+    st.dhcp_persistent = []
+    st.dhcp_regs = Map.new()
+    st.dhcp_svc_instances = Map.new()
+    st.dhcp_init_refcount = 0u32
+    st.mcast_users = 0u32
+    st.mcast_cached_v4 = []
+    st.mcast_cached_v4_valid = false
+    st.mcast_cached_v6 = []
+    st.mcast_cached_v6_valid = false
+    st.mcast_leases = []
+
+    // Free rtutils wait timers, bindings, and owned events.
+    let timer_keys: Vec<u64> = []
+    for k in st.rt_timers.keys_view() { timer_keys.push(k) }
+    for k in timer_keys {
+        if st.rt_timers.remove(k) is .Some(rec) {
+            if rec.owned_ctx != 0u64 { NetRas5Host.heap_free(rec.owned_ctx) }
+        }
+        NetRas5Host.heap_free(k)
+    }
+    let bind_keys: Vec<u64> = []
+    for k in st.rt_bindings.keys_view() { bind_keys.push(k) }
+    for k in bind_keys {
+        if st.rt_bindings.remove(k) is .Some(rec) {
+            if rec.owned_ctx != 0u64 { NetRas5Host.heap_free(rec.owned_ctx) }
+        }
+        NetRas5Host.heap_free(k)
+    }
+    let ev_keys: Vec<u64> = []
+    for k in st.rt_events.keys_view() { ev_keys.push(k) }
+    for k in ev_keys {
+        if st.rt_events.remove(k) is .Some(rec) {
+            if rec.delete_event && rec.handle != 0u64 {
+                let _ = NetRas5Host.close_handle(rec.handle)
+            }
+        }
+        NetRas5Host.heap_free(k)
+    }
+    st.rt_traces = Map.new()
+    st.rt_router_logs = Map.new()
+
+    // Clear other pure-state DLL maps.
+    st.snmp_sessions = Map.new()
+    st.qos_handles = Map.new()
+    st.wks_workgroup = .None
+    st.dav_enums = Map.new()
+    st.mpr_configs = Map.new()
+
+    // Clear wsdapi metadata and unmap every owned VM region.
+    st.wsd_linked = Map.new()
+    st.wsd_com_objs = Map.new()
+    st.wsd_xml_ctxs = Map.new()
+    st.wsd_udp_addrs = Map.new()
+    st.wsd_http_addrs = Map.new()
+    st.wsd_udp_mps = Map.new()
+    st.wsd_http_mps = Map.new()
+    st.wsd_publishers = Map.new()
+    st.wsd_providers = Map.new()
+    st.wsd_dev_proxies = Map.new()
+    st.wsd_dev_hosts = Map.new()
+    st.wsd_free_bins = Map.new()
+    st.wsd_small_blocks = Map.new()
+    for i in 0u64..st.wsd_slab_pages.len() {
+        let p = st.wsd_slab_pages[i]
+        free_vm_region(p.0, p.1)
+    }
+    st.wsd_slab_pages = []
+    let large_keys: Vec<u64> = []
+    for k in st.wsd_large_blocks.keys_view() { large_keys.push(k) }
+    for k in large_keys {
+        if st.wsd_large_blocks.remove(k) is .Some(len) {
+            free_vm_region(k, len)
+        }
+    }
+    free_vm_region(st.vtbl_page_va, st.vtbl_page_len)
+    st.vtbl_page_va = 0u64
+    st.vtbl_page_len = 0u64
+    st.wsd_max_inbound = WSD_DEFAULT_MAX_INBOUND
+    st.wsd_trace_dbg = 0i32
+    st.wsd_trace_file = ""
+
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` using fail-closed `NetRas5Host.Unavailable`.
+pub fn NetRas5State.destroy(mut st: NetRas5State) needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas5Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sealed `PROT_READ` COM vtable page (122 slots, strict W^X)
+// ---------------------------------------------------------------------------
+
+priv fn wsd_ensure_vtbl_page(mut st: NetRas5State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 {
+        return .Some(st.vtbl_page_va)
+    }
+    let raw_bytes = VTABLE_SLOT_COUNT * 8u64
+    let ps = host_page_size()
+    let page_len = (try port_bytes.align_up_u64(raw_bytes, ps)).ok()?
+    let va = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)).ok()?
+    for s in 0u64..VTABLE_SLOT_COUNT {
+        let tok_off = checked_mul64(VTABLE_BASE_INDEX + s, st.dispatch_stride)
+        let .Some(off) = tok_off else {
+            free_vm_region(va, page_len)
+            return .None
+        }
+        let .Some(tok) = checked_add64(st.dispatch_base, off) else {
+            free_vm_region(va, page_len)
+            return .None
+        }
+        if !guest_wr_u64(va + s * 8u64, tok) {
+            free_vm_region(va, page_len)
+            return .None
+        }
+    }
+    if (try port_guest_mem.vm_protect(va, page_len, port_guest_mem.PROT_READ)).is_err() {
+        free_vm_region(va, page_len)
+        return .None
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = page_len
+    .Some(va)
+}
+
+// ---------------------------------------------------------------------------
+// Owned 16-byte-aligned zero-initialized guest VM block allocator
+// ---------------------------------------------------------------------------
+
+priv fn wsd_size_class(req: u64, ps: u64) -> Option<u64> {
+    let half = ps / 2u64
+    let cap = if half < WSD_MAX_SLAB_CLASS { half } else { WSD_MAX_SLAB_CLASS }
+    if req > cap { return .None }
+    let cls: u64 = 16u64
+    while cls < req && cls < cap {
+        cls *= 2u64
+    }
+    if cls >= req { .Some(cls) } else { .None }
+}
+
+priv fn wsd_alloc_aligned(mut st: NetRas5State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let req = if size == 0u64 { 16u64 } else { size }
+    let ps = host_page_size()
+    if wsd_size_class(req, ps) is .Some(cls) {
+        if st.wsd_free_bins.remove(cls) is .Some(bin) {
+            let mut_bin = move bin
+            if (try mut_bin.pop()) is .Ok(va) {
+                if !mut_bin.is_empty() {
+                    st.wsd_free_bins.insert(cls, move mut_bin)
+                }
+                if !guest_fill_bytes(va, 0u8, cls) {
+                    return 0u64
+                }
+                st.wsd_small_blocks.insert(va, cls)
+                return va
+            }
+        }
+        let .Ok(page_va) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+            return 0u64
+        }
+        st.wsd_slab_pages.push((page_va, ps))
+        let count = ps / cls
+        if count > 1u64 {
+            let rem: Vec<u64> = Vec.with_capacity(count - 1u64)
+            let i = count
+            while i > 1u64 {
+                i -= 1u64
+                rem.push(page_va + i * cls)
+            }
+            st.wsd_free_bins.insert(cls, move rem)
+        }
+        st.wsd_small_blocks.insert(page_va, cls)
+        return page_va
+    }
+    let .Ok(alloc_len) = try port_bytes.align_up_u64(req, ps) else { return 0u64 }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else {
+        return 0u64
+    }
+    st.wsd_large_blocks.insert(va, alloc_len)
+    va
+}
+
+priv fn wsd_free_aligned(mut st: NetRas5State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    if st.wsd_small_blocks.remove(va) is .Some(cls) {
+        let bin: Vec<u64> = match st.wsd_free_bins.remove(cls) {
+            .Some(existing) => move existing
+            .None => []
+        }
+        bin.push(va)
+        st.wsd_free_bins.insert(cls, move bin)
+        return
+    }
+    if st.wsd_large_blocks.remove(va) is .Some(len) {
+        free_vm_region(va, len)
+    }
+}
+
+priv fn wsd_alloc_wide_z(mut st: NetRas5State, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let va = wsd_alloc_aligned(mut st, raw.len())
+    if va == 0u64 { return 0u64 }
+    if !guest_wr_bytes(va, raw.view_of()) {
+        wsd_free_aligned(mut st, va)
+        return 0u64
+    }
+    va
+}
+
+priv fn wsd_replace_cached_wide(mut st: NetRas5State, old_va: u64, next: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if old_va != 0u64 { wsd_free_aligned(mut st, old_va) }
+    match next {
+        .Some(s) => wsd_alloc_wide_z(mut st, s)
+        .None => 0u64
+    }
+}
+
+priv fn wsd_spawn_com_header(
+    mut st: NetRas5State,
+    kind: WsdComKind,
+    vtbl_base_slot: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vpage = wsd_ensure_vtbl_page(mut st)?
+    let obj_va = wsd_alloc_aligned(mut st, WSD_COM_SLOT_BYTES)
+    if obj_va == 0u64 { return .None }
+    if !guest_wr_u64(obj_va, vpage + vtbl_base_slot * 8u64) {
+        wsd_free_aligned(mut st, obj_va)
+        return .None
+    }
+    st.wsd_com_objs.insert(obj_va, WsdComEntry { kind, refs: 1u32 })
+    .Some(obj_va)
+}

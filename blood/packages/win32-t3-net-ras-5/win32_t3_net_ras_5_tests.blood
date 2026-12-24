@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit and integration tests for `win32_t3_net_ras_5` (Wave W5 slot 0xA8).
+
+/// Tests covering the export catalog contract, dispatch band layout, registry
+/// conflict/upgrade rules, `msnet32.dll` ordinals, fail-closed `.Unavailable`,
+/// unaligned guest addresses, idempotent `.destroy()` / `.destroy_with_host()`,
+/// and stateful flows across all 9 DLLs.
+namespace win32_t3_net_ras_5
+
+priv fn must_rax(r: Option<DispatchResult>) -> u64 {
+    let .Some(x) = r else {
+        assert false
+        return 0u64
+    }
+    x.rax
+}
+
+priv fn alloc_test_buf(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_size()
+    let len = ps * pages
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        assert false
+        return (0u64, 0u64)
+    }
+    (va, len)
+}
+
+priv fn write_test_wstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert guest_wr_bytes(dst, raw.view_of())
+    dst
+}
+
+priv fn write_test_cstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 1u64)
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out.push(0u8)
+    assert guest_wr_bytes(dst, out.view_of())
+    dst
+}
+
+// Config page layout for `MockNetRas5Host`:
+//   +0:  bump_cursor
+//   +8:  bump_end
+//   +16: next_handle
+//   +24: now_unix_nanos
+//   +32: flags (bit0=auth, bit1=dhcp_admin, bit2=net_can_write, bit3=set_wg_ok, bit4=valid_cb, bit5=event_signaled)
+//   +40: released_server_events_count
+//   +48: closed_handles_count
+//   +56: guest_calls_count
+//   +64: last_guest_call_fn
+//   +72: last_guest_call_a0
+//   +80: last_setsockopt_dscp
+//   +88: next_server_event_id
+//   +96: last_svc_state
+//  +104: queued_work_count
+priv const MFLAG_AUTH: u64 = 1
+priv const MFLAG_DHCP_ADMIN: u64 = 2
+priv const MFLAG_NET_WRITE: u64 = 4
+priv const MFLAG_WG_OK: u64 = 8
+priv const MFLAG_VALID_CB: u64 = 16
+priv const MFLAG_EV_SIG: u64 = 32
+
+priv fn mock_bump(cfg: u64, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = guest_rd_u64(cfg) ?? 0u64
+    let end = guest_rd_u64(cfg + 8u64) ?? 0u64
+    if cur == 0u64 { return 0u64 }
+    let step0 = (size + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    let step = if step0 == 0u64 { 16u64 } else { step0 }
+    if cur + step > end { return 0u64 }
+    let _ = guest_wr_u64(cfg, cur + step)
+    if zero && size > 0u64 { let _ = guest_fill_bytes(cur, 0u8, size) }
+    cur
+}
+
+priv fn mock_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = (guest_rd_u64(cfg + off) ?? 0u64) + 1u64
+    let _ = guest_wr_u64(cfg + off, v)
+    v
+}
+
+priv fn mock_flag(cfg: u64, bit: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    ((guest_rd_u64(cfg + 32u64) ?? 0u64) & bit) != 0u64
+}
+
+priv layer MockNetRas5Host(cfg: u64): NetRas5Host needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(size: u64, zero: bool) -> u64 { mock_bump(cfg, size, zero) }
+    fn heap_free(_ptr: u64) {}
+    fn local_alloc(size: u64, zero: bool) -> u64 { mock_bump(cfg, size, zero) }
+    fn local_free(_ptr: u64) {}
+    fn net_api_buffer_alloc(size: u64) -> Option<u64> {
+        let p = mock_bump(cfg, size, true)
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn net_api_buffer_free(_ptr: u64) {}
+    fn snmp_mem_alloc(size: u32) -> u64 { mock_bump(cfg, size.to_u64(), true) }
+    fn guest_memory_accessible(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(true) }
+
+    fn create_event(_manual_reset: bool, _initial_state: bool, _name: Option<str>) -> u64 {
+        let h = (guest_rd_u64(cfg + 16u64) ?? 0x100u64) + 4u64
+        let _ = guest_wr_u64(cfg + 16u64, h)
+        h
+    }
+    fn open_event(_access: u32, _name: str) -> u64 { 0x0000_0000_0000_0400u64 }
+    fn create_named_server_event(_name: str) -> Option<ServerEventPair> {
+        let sid = mock_inc(cfg, 88u64)
+        let ch = (guest_rd_u64(cfg + 16u64) ?? 0x100u64) + 4u64
+        let _ = guest_wr_u64(cfg + 16u64, ch)
+        .Some(ServerEventPair { server_id: sid, client_handle: ch })
+    }
+    fn release_server_event(_server_id: u64) { let _ = mock_inc(cfg, 40u64) }
+    fn signal_server_event(_server_id: u64) {}
+    fn set_event(_handle: u64) -> bool { true }
+    fn handle_is_valid(handle: u64) -> bool { handle >= 0x100u64 }
+    fn close_handle(_handle: u64) -> bool {
+        let _ = mock_inc(cfg, 48u64)
+        true
+    }
+    fn wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 {
+        if mock_flag(cfg, MFLAG_EV_SIG) { 0u32 } else { 258u32 }
+    }
+    fn valid_callback(_fn_va: u64) -> bool { mock_flag(cfg, MFLAG_VALID_CB) }
+    fn queue_user_work(_fn_va: u64, _ctx: u64) -> bool {
+        let _ = mock_inc(cfg, 104u64)
+        true
+    }
+    fn bind_io_completion_callback(_file_handle: u64, _completion_proc: u64) -> bool { true }
+    fn rtutils_notify_waiter() {}
+    fn call_guest4(fn_va: u64, a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> {
+        let _ = mock_inc(cfg, 56u64)
+        let _ = guest_wr_u64(cfg + 64u64, fn_va)
+        let _ = guest_wr_u64(cfg + 72u64, a0)
+        .Some(0u64)
+    }
+
+    fn reg_open_hklm(_subkey: str, _sam: u32) -> RegOpenResult { RegOpenResult.default() }
+    fn reg_open_subkey(_parent: u64, _subkey: str, _sam: u32) -> RegOpenResult { RegOpenResult.default() }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: str) -> RegValueResult { RegValueResult.default() }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 { 0u32 }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { 0u32 }
+    fn reg_enum_subkeys(_hkey: u64, _max_count: u64) -> Vec<str> { [] }
+
+    fn computer_name() -> str { "TESTBOX" }
+    fn current_username() -> str { "tester" }
+    fn now_unix_nanos() -> u64 { guest_rd_u64(cfg + 24u64) ?? 1_700_000_000_000_000_000u64 }
+    fn is_guest_authenticated() -> bool { mock_flag(cfg, MFLAG_AUTH) }
+    fn is_guest_dhcp_admin() -> bool { mock_flag(cfg, MFLAG_DHCP_ADMIN) }
+    fn net_can_write() -> bool { mock_flag(cfg, MFLAG_NET_WRITE) }
+    fn net_set_workgroup(_name: str) -> bool { mock_flag(cfg, MFLAG_WG_OK) }
+    fn net_ds_get_dc_name(_server: Option<str>, _domain: str) -> u32 { 1355u32 }
+    fn nt_product_type() -> Option<u32> { .Some(1u32) }
+    fn scm_workstation_run_secs() -> Option<u32> { .Some(42u32) }
+    fn scm_register_ctrl_handler(_name: str, _handler_va: u64, _context: u64) -> u64 { 0x777u64 }
+    fn scm_set_service_status(_h: u64, _t: u32, state: u32, _acc: u32, _exit: u32) {
+        let _ = guest_wr_u64(cfg + 96u64, state.to_u64())
+    }
+    fn host_adapters() -> Vec<HostAdapterInfo> {
+        [
+            HostAdapterInfo {
+                name: "en0"
+                index: 1u32
+                is_loopback: false
+                mtu: 1500u16
+                ipv4_addr: .Some([192u8, 168u8, 1u8, 10u8])
+                ipv4_mask: .Some([255u8, 255u8, 255u8, 0u8])
+                ipv4_broadcast: .Some([192u8, 168u8, 1u8, 255u8])
+            }
+        ]
+    }
+    fn host_default_gateways_v4(_if_index: u32) -> Vec<[u8; 4]> { [[192u8, 168u8, 1u8, 1u8]] }
+    fn resolv_conf_text() -> Option<str> { .Some("domain local.test\nnameserver 1.1.1.1\n") }
+    fn ws2_setsockopt(_socket: u64, _level: i32, _optname: i32, optval: [u8]) -> i32 {
+        if optval.len() >= 4u64 {
+            let v = u32_from_le4(optval[0], optval[1], optval[2], optval[3])
+            let _ = guest_wr_u64(cfg + 80u64, v.to_u64())
+        }
+        0i32
+    }
+    fn mpr_mappings(local_filter: Option<str>) -> Vec<MprMapping> {
+        let item = MprMapping {
+            local: "Z:"
+            remote: "\\\\files.example.com@SSL\\DavWWWRoot\\docs"
+            user: "tester"
+            domain: "TESTBOX"
+            assignment: 0u32
+            count: 1u32
+        }
+        match local_filter {
+            .Some(f) => if eq_ascii_ci(f, "Z:") { [move item] } else { [] }
+            .None => [move item]
+        }
+    }
+    fn mpr_alias_disk(_drive: str, _remote: str, _user: Option<str>, _provider: str) -> u32 { 0u32 }
+    fn mpr_remove_if_remote(_key: str, _force: u32, _expected_remote: Option<str>) -> u32 { 0u32 }
+}
+
+priv fn setup_mock_mem() -> (u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let (base, len) = alloc_test_buf(8u64)
+    let cfg = base
+    let heap = base + 4096u64
+    let heap_end = base + len
+    let _ = guest_wr_u64(cfg, heap)
+    let _ = guest_wr_u64(cfg + 8u64, heap_end)
+    let _ = guest_wr_u64(cfg + 16u64, 0x100u64)
+    let _ = guest_wr_u64(cfg + 24u64, 1_700_000_000_000_000_000u64)
+    let _ = guest_wr_u64(cfg + 32u64, MFLAG_AUTH | MFLAG_DHCP_ADMIN | MFLAG_NET_WRITE | MFLAG_WG_OK | MFLAG_VALID_CB)
+    (base, len, cfg, base + 1024u64)
+}
+
+test "net_ras_5 catalog ordering, counts, and band bounds" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_A800_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert EXPORT_COUNT == 318u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 16u64
+    assert ORDINAL_EXPORT_COUNT == 96u64
+    assert SLICE_DLL_NAMES.len() == 9u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 9u64
+    assert EXPORT_ENTRIES.len() == EXPORT_COUNT
+    assert FORWARD_ENTRIES.len() == FORWARD_EXPORT_COUNT
+    assert all_internal_dispatch_vas().len() == 123u64
+    for i in 1u64..EXPORT_COUNT {
+        let prev = EXPORT_ENTRIES[i - 1u64]
+        let cur = EXPORT_ENTRIES[i]
+        assert prev.0 < cur.0 || (prev.0 == cur.0 && prev.1 < cur.1)
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        assert export_name_by_id(i) == .Some(e.1.clone())
+        assert export_dll_by_id(i) == .Some(e.0.clone())
+        assert export_id_by_name(e.0, e.1) == .Some(i)
+        let .Some(va) = export_va(i) else {
+            assert false
+            break
+        }
+        assert export_id_from_va(va) == .Some(i)
+        assert is_export_va(va)
+        assert !is_export_va(va + 1u64)
+        assert is_dispatch_va(va)
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert export_dll_by_id(EXPORT_COUNT).is_none()
+    assert export_va(EXPORT_COUNT).is_none()
+    assert ordinal_for_id(ID_MSNET32_57) == .Some(57u16)
+    assert ordinal_for_id(ID_MSNET32_UNSUPPORTED).is_none()
+    assert ordinal_exports().len() == 96u64
+    assert forward_exports().len() == 16u64
+    assert is_vtable_va(VTABLE_DISPATCH_BASE)
+    assert !is_vtable_va(VTABLE_DISPATCH_BASE + VTABLE_SLOT_COUNT * DISPATCH_STRIDE)
+    assert is_callback_va(CALLBACK_DISPATCH_BASE)
+    assert !is_callback_va(DISPATCH_END)
+    let st = NetRas5State.new()
+    assert data_exports(st).is_empty()
+}
+
+test "net_ras_5 registry registration, bounds errors, preservation, and ordinals" {
+    let reg = win32_abi_core.DllRegistry.new()
+    let r_null = try register_exports_at_stats(mut reg, 0u64, 16u64)
+    assert r_null is .Err(.NullBase)
+    let r_zero = try register_exports_at_stats(mut reg, DISPATCH_BASE, 0u64)
+    assert r_zero is .Err(.ZeroStride)
+    let r_ovf = try register_exports_at_stats(mut reg, std.u64.MAX - 16u64, 16u64)
+    assert r_ovf is .Err(.AddressOverflow)
+    assert reg.builtin_count() == 0u64
+
+    let stats = register_exports_stats(mut reg)
+    assert stats.fn_added == 318u64
+    assert stats.data_added == 0u64
+    assert stats.fwd_added == 16u64
+    assert stats.ord_added == 96u64
+    assert stats.skipped_existing == 0u64
+
+    // Idempotent second pass skips all 430 bindings.
+    let stats2 = register_exports_stats(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.fwd_added == 0u64
+    assert stats2.ord_added == 0u64
+    assert stats2.skipped_existing == 430u64
+
+    // Verify all 96 msnet32 ordinals and zero `#N` names.
+    let va_57 = export_va(ID_MSNET32_57) ?? 0u64
+    let va_un = export_va(ID_MSNET32_UNSUPPORTED) ?? 0u64
+    for ord in 1u16..=96u16 {
+        let .Ok(t) = try reg.resolve_ordinal("msnet32.dll", ord) else {
+            assert false
+            break
+        }
+        if ord == 57u16 {
+            assert t == .FnPtr(va_57)
+        } else {
+            assert t == .FnPtr(va_un)
+        }
+        assert !reg.contains_direct("msnet32.dll", .Name("#$ord"))
+    }
+
+    // Preservation of existing concrete `.FnPtr`/`.DataPtr` and upgrade of `.WineStub`/`.Forward`.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export("qwave.dll", .Name("QOSCreateHandle"), .FnPtr(0x1111u64))
+    reg2.register_export("qwave.dll", .Name("QOSCloseHandle"), .DataPtr(0x2222u64))
+    reg2.register_export("qwave.dll", .Name("QOSCancel"), .WineStub { module: "qwave", key: .Name("QOSCancel"), syscall: false })
+    reg2.register_forward("qwave.dll", .Name("QOSSetFlow"), "other.dll", .Name("Other"))
+    reg2.register_export("wkscli.dll", .Name("NetUseAdd"), .FnPtr(0x3333u64))
+    reg2.register_export("wkscli.dll", .Name("NetUseDel"), .WineStub { module: "wkscli", key: .Name("NetUseDel"), syscall: false })
+    reg2.register_forward("wkscli.dll", .Name("NetUseEnum"), "custom.dll", .Name("CustomEnum"))
+    let s = register_exports_stats(mut reg2)
+    assert s.skipped_existing == 4u64
+    assert s.fn_added == 316u64
+    assert s.fwd_added == 14u64
+    assert (try reg2.resolve_name("qwave.dll", "QOSCreateHandle")).ok() == .Some(.FnPtr(0x1111u64))
+    assert (try reg2.resolve_name("qwave.dll", "QOSCloseHandle")).ok() == .Some(.DataPtr(0x2222u64))
+    let q_cancel_va = export_va(export_id_by_name("qwave.dll", "QOSCancel") ?? 0u64) ?? 0u64
+    assert (try reg2.resolve_name("qwave.dll", "QOSCancel")).ok() == .Some(.FnPtr(q_cancel_va))
+    let q_set_va = export_va(export_id_by_name("qwave.dll", "QOSSetFlow") ?? 0u64) ?? 0u64
+    assert (try reg2.resolve_name("qwave.dll", "QOSSetFlow")).ok() == .Some(.FnPtr(q_set_va))
+    assert (try reg2.resolve_name("wkscli.dll", "NetUseAdd")).ok() == .Some(.FnPtr(0x3333u64))
+    reg2.register_export("netapi32.dll", .Name("NetUseDel"), .FnPtr(0x4444u64))
+    assert (try reg2.resolve_name("wkscli.dll", "NetUseDel")).ok() == .Some(.FnPtr(0x4444u64))
+    reg2.register_export("custom.dll", .Name("CustomEnum"), .FnPtr(0x5555u64))
+    assert (try reg2.resolve_name("wkscli.dll", "NetUseEnum")).ok() == .Some(.FnPtr(0x5555u64))
+}
+
+test "net_ras_5 fail-closed unavailable and destroyed state behavior" {
+    provide { port_guest_mem.GuestMemSys } {
+    let st = NetRas5State.new()
+    let r57 = dispatch_by_name(mut st, "msnet32.dll", "MSNET32_57", Win64Args.zero())
+    assert r57 is .Some(res) && res.rax == 0xFFFF_FFFFu64
+    assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOT_SUPPORTED
+
+    let ropen = dispatch_by_name(mut st, "dhcpcsvc.dll", "DhcpOpenGlobalEvent", Win64Args.zero())
+    assert ropen is .Some(res) && res.rax == 0u64
+
+    let rmpr = dispatch_by_name(mut st, "mprapi.dll", "MprAdminIsServiceRunning", Win64Args.zero())
+    assert rmpr is .Some(res) && res.rax == 0u64
+
+    let (buf, blen) = alloc_test_buf(1u64)
+    defer free_vm_region(buf, blen)
+    // Unaligned out-pointer tests for mprapi unsupported zeroing.
+    let p_out = buf + 3u64
+    let p_cnt = buf + 17u64
+    let _ = guest_wr_u64(p_out, 0xDEAD_BEEFu64)
+    let _ = guest_wr_u16(p_cnt, 0x1234u16)
+    let rr = dispatch_by_name(mut st, "mprapi.dll", "RasAdminPortEnum", Win64Args.from_host_call(0u64, p_out, p_cnt, 0u64, 0u64))
+    assert rr is .Some(res) && res.rax == win32_abi_core.ERROR_NOT_SUPPORTED.to_u64()
+    assert guest_rd_u64(p_out) == .Some(0u64)
+    assert guest_rd_u16(p_cnt) == .Some(0u16)
+
+    // MprInfoBlockRemove rejects null out_va.
+    let rmr = dispatch_by_name(mut st, "mprapi.dll", "MprInfoBlockRemove", Win64Args.from_host_call(0u64, 1u64, 0u64, 0u64, 0u64))
+    assert rmr is .Some(res) && res.rax == win32_abi_core.ERROR_INVALID_PARAMETER.to_u64()
+
+    st.destroy()
+    st.destroy()
+    assert st.destroyed
+    assert dispatch_by_name(mut st, "msnet32.dll", "MSNET32_57", Win64Args.zero()).is_none()
+    }
+}
+
+test "net_ras_5 mgmtapi qwave davclnt wkscli mprapi dhcpcsvc rtutils flows" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (base, len, cfg, scratch) = setup_mock_mem()
+    defer free_vm_region(base, len)
+    let st = NetRas5State.new()
+    provide { MockNetRas5Host(cfg) } {
+        // mgmtapi: open/close + OID round-trip on unaligned struct.
+        let agent = write_test_cstr(scratch, "127.0.0.1")
+        let comm = write_test_cstr(scratch + 32u64, "public")
+        let rs = dispatch_by_name_with_host(mut st, "mgmtapi.dll", "SnmpMgrOpen", Win64Args.from_host_call(agent, comm, 1000u64, 2u64, 0u64))
+        assert rs.is_some()
+        let sres = rs ?? DispatchResult.default()
+        assert sres.rax != 0u64
+        let oid_txt = write_test_cstr(scratch + 64u64, ".1.3.6.1.2.1.1.1.0")
+        let oid_va = scratch + 101u64 // unaligned
+        let rso = dispatch_by_name_with_host(mut st, "mgmtapi.dll", "SnmpMgrStrToOid", Win64Args.from_host_call(oid_txt, oid_va, 0u64, 0u64, 0u64))
+        assert rso is .Some(x) && x.rax == 1u64
+        assert guest_rd_u32(oid_va) == .Some(9u32)
+        let str_out = scratch + 131u64
+        let ros = dispatch_by_name_with_host(mut st, "mgmtapi.dll", "SnmpMgrOidToStr", Win64Args.from_host_call(oid_va, str_out, 0u64, 0u64, 0u64))
+        assert ros is .Some(x) && x.rax == 1u64
+        let out_p = guest_rd_u64(str_out) ?? 0u64
+        assert guest_rd_cstr(out_p, 64u64) == .Some(".1.3.6.1.2.1.1.1.0")
+        let rc = dispatch_by_name_with_host(mut st, "mgmtapi.dll", "SnmpMgrClose", Win64Args.from_host_call(sres.rax, 0u64, 0u64, 0u64, 0u64))
+        assert rc is .Some(x) && x.rax == 1u64
+
+        // qwave: create handle, add socket to voice flow, enumerate, close.
+        let ver_va = scratch + 201u64
+        let _ = guest_wr_u16(ver_va, 1u16)
+        let _ = guest_wr_u16(ver_va + 2u64, 0u16)
+        let qh_va = scratch + 209u64
+        assert must_rax(dispatch_by_name_with_host(mut st, "qwave.dll", "QOSCreateHandle", Win64Args.from_host_call(ver_va, qh_va, 0u64, 0u64, 0u64))) == 1u64
+        let qh = guest_rd_u64(qh_va) ?? 0u64
+        let fid_va = scratch + 225u64
+        let _ = guest_wr_u32(fid_va, 0u32)
+        let stk = scratch + 256u64
+        let _ = guest_wr_u64(stk + 0x20u64, 0u64) // flags
+        let _ = guest_wr_u64(stk + 0x28u64, fid_va) // flow_id_ptr
+        assert must_rax(dispatch_by_name_with_host(mut st, "qwave.dll", "QOSAddSocketToFlow", Win64Args.from_host_call(qh, 42u64, 0u64, 4u64, stk))) == 1u64
+        assert (guest_rd_u32(fid_va) ?? 0u32) != 0u32
+        assert (guest_rd_u64(cfg + 80u64) ?? 0u64) == (56u64 << 2u64)
+        assert must_rax(dispatch_by_name_with_host(mut st, "qwave.dll", "QOSCloseHandle", Win64Args.from_host_call(qh, 0u64, 0u64, 0u64, 0u64))) == 1u64
+
+        // davclnt: NPGetCaps + NPGetConnection.
+        let caps = dispatch_by_name_with_host(mut st, "davclnt.dll", "NPGetCaps", Win64Args.from_host_call(2u64, 0u64, 0u64, 0u64, 0u64))
+        assert caps is .Some(x) && x.rax != 0u64
+        let drv = write_test_wstr(scratch + 320u64, "Z:")
+        let rem_buf = scratch + 340u64
+        let rem_len = scratch + 520u64
+        let _ = guest_wr_u32(rem_len, 80u32)
+        let rgc = dispatch_by_name_with_host(mut st, "davclnt.dll", "NPGetConnection", Win64Args.from_host_call(drv, rem_buf, rem_len, 0u64, 0u64))
+        assert rgc is .Some(x) && x.rax == 0u64
+
+        // wkscli: NetWkstaStatisticsGet level 0.
+        let stat_out = scratch + 540u64
+        let rws = dispatch_by_name_with_host(mut st, "wkscli.dll", "NetWkstaStatisticsGet", Win64Args.from_host_call(0u64, 0u64, 0u64, stat_out, 0u64))
+        assert rws is .Some(x) && x.rax == 0u64
+        assert (guest_rd_u64(stat_out) ?? 0u64) != 0u64
+
+        // mprapi: MprInfoCreate -> MprInfoBlockAdd -> MprInfoBlockFind -> MprInfoDelete.
+        let hdr_p = scratch + 560u64
+        assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprInfoCreate", Win64Args.from_host_call(1u64, hdr_p, 0u64, 0u64, 0u64))) == 0u64
+        let hdr = guest_rd_u64(hdr_p) ?? 0u64
+        let payload = write_test_cstr(scratch + 580u64, "abc")
+        let hdr2_p = scratch + 600u64
+        let _ = guest_wr_u64(stk + 0x20u64, payload)
+        let _ = guest_wr_u64(stk + 0x28u64, hdr2_p)
+        assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprInfoBlockAdd", Win64Args.from_host_call(hdr, 7u64, 4u64, 1u64, stk))) == 0u64
+        let hdr2 = guest_rd_u64(hdr2_p) ?? 0u64
+        let fsz = scratch + 616u64
+        let fcnt = scratch + 624u64
+        let fdata = scratch + 632u64
+        let _ = guest_wr_u64(stk + 0x20u64, fdata)
+        assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprInfoBlockFind", Win64Args.from_host_call(hdr2, 7u64, fsz, fcnt, stk))) == 0u64
+        assert guest_rd_u32(fsz) == .Some(4u32)
+        assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprInfoDelete", Win64Args.from_host_call(hdr2, 0u64, 0u64, 0u64, 0u64))) == 0u64
+
+        // dhcpcsvc: CApi init + register conn-state notif (released on destroy_with_host).
+        let dv = scratch + 650u64
+        assert must_rax(dispatch_by_name_with_host(mut st, "dhcpcsvc.dll", "DhcpCApiInitialize", Win64Args.from_host_call(dv, 0u64, 0u64, 0u64, 0u64))) == 0u64
+        let ev_out = scratch + 664u64
+        let nm_out = scratch + 672u64
+        assert must_rax(dispatch_by_name_with_host(mut st, "dhcpcsvc.dll", "DhcpRegisterConnectionStateNotification", Win64Args.from_host_call(0x3u64, ev_out, nm_out, 0u64, 0u64))) == 0u64
+
+        // rtutils: trace register + TracePrintfA + wait timer poll + cleanup on destroy.
+        let tname = write_test_cstr(scratch + 700u64, "NET")
+        let tid = must_rax(dispatch_by_name_with_host(mut st, "rtutils.dll", "TraceRegisterExA", Win64Args.from_host_call(tname, 1u64, 0u64, 0u64, 0u64))).to_u32()
+        assert tid != INVALID_TRACEID
+        let tfmt = write_test_cstr(scratch + 720u64, "v=%u")
+        let _ = dispatch_by_name_with_host(mut st, "rtutils.dll", "TracePrintfA", Win64Args.from_host_call(tid.to_u64(), tfmt, 99u64, 0u64, 0u64))
+        let hist = rtutils_trace_history(st, tid)
+        assert hist.len() == 1u64 && hist[0] == "v=99"
+        let pte = must_rax(dispatch_by_name_with_host(mut st, "rtutils.dll", "CreateWaitTimer", Win64Args.from_host_call(0x1000u64, 0x55u64, 0u64, 0u64, 0u64)))
+        assert pte != 0u64
+        let _ = poll_wait_timers_and_events(mut st)
+
+        st.destroy_with_host()
+        assert guest_rd_u64(cfg + 40u64) == .Some(1u64) // 1 unique server event released across 2 notif bits
+    }
+    }
+}
+
+test "net_ras_5 wsdapi linked memory, xml, uri, config, faults, and COM objects" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (base, len) = alloc_test_buf(2u64)
+    defer free_vm_region(base, len)
+    let st = NetRas5State.new()
+    let s = base
+
+    // Linked memory 16-byte alignment, attach, cycle guard, detach, free.
+    let p = must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDAllocateLinkedMemory", Win64Args.from_host_call(0u64, 24u64, 0u64, 0u64, 0u64)))
+    let c = must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDAllocateLinkedMemory", Win64Args.from_host_call(p, 17u64, 0u64, 0u64, 0u64)))
+    assert p != 0u64 && (p % 16u64) == 0u64
+    assert c != 0u64 && (c % 16u64) == 0u64
+    let _ = dispatch_by_name(mut st, "wsdapi.dll", "WSDAttachLinkedMemory", Win64Args.from_host_call(c, p, 0u64, 0u64, 0u64)) // cycle ignored
+    let _ = dispatch_by_name(mut st, "wsdapi.dll", "WSDFreeLinkedMemory", Win64Args.from_host_call(p, 0u64, 0u64, 0u64, 0u64))
+
+    // URI encode / decode round-trip.
+    let src = write_test_wstr(s, "a b/c~1")
+    let enc_out = s + 64u64
+    let enc_len = s + 72u64
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDUriEncode", Win64Args.from_host_call(src, 7u64, enc_out, enc_len, 0u64))) == 0u64
+    let enc_p = guest_rd_u64(enc_out) ?? 0u64
+    assert guest_rd_wstr(enc_p, 64u64) == .Some("a%20b%2Fc~1")
+    assert guest_rd_u32(enc_len) == .Some(11u32)
+    let dec_out = s + 80u64
+    let dec_len = s + 88u64
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDUriDecode", Win64Args.from_host_call(enc_p, 11u64, dec_out, dec_len, 0u64))) == 0u64
+    let dec_p = guest_rd_u64(dec_out) ?? 0u64
+    assert guest_rd_wstr(dec_p, 64u64) == .Some("a b/c~1")
+    let _ = dispatch_by_name(mut st, "wsdapi.dll", "WSDFreeLinkedMemory", Win64Args.from_host_call(enc_p, 0u64, 0u64, 0u64, 0u64))
+    let _ = dispatch_by_name(mut st, "wsdapi.dll", "WSDFreeLinkedMemory", Win64Args.from_host_call(dec_p, 0u64, 0u64, 0u64, 0u64))
+
+    // Config option round-trip and validation.
+    let cfg_v = s + 100u64
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDGetConfigurationOption", Win64Args.from_host_call(1u64, cfg_v, 4u64, 0u64, 0u64))) == 0u64
+    assert guest_rd_u32(cfg_v) == .Some(32_768u32)
+    let _ = guest_wr_u32(cfg_v, 65_536u32)
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDSetConfigurationOption", Win64Args.from_host_call(1u64, cfg_v, 4u64, 0u64, 0u64))) == 0u64
+
+    // IWSDUdpAddress via sealed vtable dispatch.
+    let pp_udp = s + 120u64
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDCreateUdpAddress", Win64Args.from_host_call(pp_udp, 0u64, 0u64, 0u64, 0u64))) == 0u64
+    let udp = guest_rd_u64(pp_udp) ?? 0u64
+    let vtbl = guest_rd_u64(udp) ?? 0u64
+    let fn_deser = guest_rd_u64(vtbl + 4u64 * 8u64) ?? 0u64
+    let fn_ser = guest_rd_u64(vtbl + 3u64 * 8u64) ?? 0u64
+    let fn_rel = guest_rd_u64(vtbl + 2u64 * 8u64) ?? 0u64
+    let addr_in = write_test_wstr(s + 140u64, "10.0.0.2:3702")
+    assert must_rax(dispatch_va(mut st, fn_deser, Win64Args.from_host_call(udp, addr_in, 0u64, 0u64, 0u64))) == 0u64
+    let ser_buf = s + 200u64
+    assert must_rax(dispatch_va(mut st, fn_ser, Win64Args.from_host_call(udp, ser_buf, 64u64, 0u64, 0u64))) == 0u64
+    assert guest_rd_wstr(ser_buf, 64u64) == .Some("10.0.0.2:3702")
+
+    // IWSDUdpMessageParameters retains and releases IWSDUdpAddress.
+    let pp_mp = s + 340u64
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDCreateUdpMessageParameters", Win64Args.from_host_call(pp_mp, 0u64, 0u64, 0u64, 0u64))) == 0u64
+    let mp = guest_rd_u64(pp_mp) ?? 0u64
+    let mp_vt = guest_rd_u64(mp) ?? 0u64
+    let fn_set_loc = guest_rd_u64(mp_vt + 4u64 * 8u64) ?? 0u64
+    let fn_mp_rel = guest_rd_u64(mp_vt + 2u64 * 8u64) ?? 0u64
+    assert must_rax(dispatch_va(mut st, fn_set_loc, Win64Args.from_host_call(mp, udp, 0u64, 0u64, 0u64))) == 0u64
+    assert must_rax(dispatch_va(mut st, fn_rel, Win64Args.from_host_call(udp, 0u64, 0u64, 0u64, 0u64))) == 1u64
+    assert must_rax(dispatch_va(mut st, fn_mp_rel, Win64Args.from_host_call(mp, 0u64, 0u64, 0u64, 0u64))) == 0u64
+
+    // WSDXMLCreateContext + WSDGenerateFault.
+    let pp_ctx = s + 360u64
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDXMLCreateContext", Win64Args.from_host_call(pp_ctx, 0u64, 0u64, 0u64, 0u64))) == 0u64
+    let ctx = guest_rd_u64(pp_ctx) ?? 0u64
+    let code_w = write_test_wstr(s + 380u64, "Sender")
+    let reason_w = write_test_wstr(s + 420u64, "bad request")
+    let pp_fault = s + 480u64
+    let stk = s + 512u64
+    let _ = guest_wr_u64(stk + 0x20u64, ctx)
+    let _ = guest_wr_u64(stk + 0x28u64, pp_fault)
+    assert must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDGenerateFault", Win64Args.from_host_call(code_w, 0u64, reason_w, 0u64, stk))) == 0u64
+    let fault = guest_rd_u64(pp_fault) ?? 0u64
+    assert fault != 0u64
+    let _ = dispatch_by_name(mut st, "wsdapi.dll", "WSDFreeLinkedMemory", Win64Args.from_host_call(fault, 0u64, 0u64, 0u64, 0u64))
+
+    // WSDGenerateRandomDelay(10) < 10.
+    let dly = must_rax(dispatch_by_name(mut st, "wsdapi.dll", "WSDGenerateRandomDelay", Win64Args.from_host_call(10u64, 0u64, 0u64, 0u64, 0u64)))
+    assert dly < 10u64
+
+    st.destroy()
+    assert st.destroyed
+    }
+}
+
+test "net_ras_5 wsdapi http/disco/host, mcast, mpr config, wks join, and context dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len, cfg, s) = setup_mock_mem()
+        defer free_vm_region(base, len)
+        let st = NetRas5State.new()
+        provide { MockNetRas5Host(cfg) } {
+            // IWSDHttpAddress deserialize/serialize + QI.
+            let pp_http = s
+            assert must_rax(dispatch_by_name_with_host(mut st, "wsdapi.dll", "WSDCreateHttpAddress", Win64Args.from_host_call(pp_http, 0u64, 0u64, 0u64, 0u64))) == 0u64
+            let http = guest_rd_u64(pp_http) ?? 0u64
+            let hv = guest_rd_u64(http) ?? 0u64
+            let url_in = write_test_wstr(s + 16u64, "https://[::1]:8443/wsd")
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(hv + 32u64) ?? 0u64, Win64Args.from_host_call(http, url_in, 0u64, 0u64, 0u64))) == 0u64
+            let url_out = s + 96u64
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(hv + 24u64) ?? 0u64, Win64Args.from_host_call(http, url_out, 64u64, 0u64, 0u64))) == 0u64
+            assert guest_rd_wstr(url_out, 64u64) == .Some("https://[::1]:8443/wsd")
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(hv + 80u64) ?? 0u64, Win64Args.from_host_call(http, 0u64, 0u64, 0u64, 0u64))) == 0u64
+
+            // IWSDiscoveryPublisher: set address family once, second call fails STG_E_INVALIDFUNCTION.
+            let pp_pub = s + 240u64
+            assert must_rax(dispatch_by_name_with_host(mut st, "wsdapi.dll", "WSDCreateDiscoveryPublisher", Win64Args.from_host_call(0u64, pp_pub, 0u64, 0u64, 0u64))) == 0u64
+            let pub_obj = guest_rd_u64(pp_pub) ?? 0u64
+            let pv = guest_rd_u64(pub_obj) ?? 0u64
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(pv + 24u64) ?? 0u64, Win64Args.from_host_call(pub_obj, 1u64, 0u64, 0u64, 0u64))) == 0u64
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(pv + 24u64) ?? 0u64, Win64Args.from_host_call(pub_obj, 2u64, 0u64, 0u64, 0u64))) == i32_to_rax(HR_STG_E_INVALIDFUNCTION)
+
+            // IWSDDeviceHost: start/stop/register_service/retire_service.
+            let loc_id = write_test_wstr(s + 260u64, "urn:uuid:11111111-2222-3333-4444-555555555555")
+            let pp_host = s + 380u64
+            assert must_rax(dispatch_by_name_with_host(mut st, "wsdapi.dll", "WSDCreateDeviceHost", Win64Args.from_host_call(loc_id, 0u64, pp_host, 0u64, 0u64))) == 0u64
+            let host = guest_rd_u64(pp_host) ?? 0u64
+            let dv = guest_rd_u64(host) ?? 0u64
+            let svc_id = write_test_wstr(s + 400u64, "svc0")
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(dv + 72u64) ?? 0u64, Win64Args.from_host_call(host, svc_id, http, 0u64, 0u64))) == 0u64
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(dv + 80u64) ?? 0u64, Win64Args.from_host_call(host, svc_id, 0u64, 0u64, 0u64))) == 0u64
+            let _ = dispatch_va_with_host(mut st, guest_rd_u64(dv + 16u64) ?? 0u64, Win64Args.from_host_call(host, 0u64, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_host(mut st, guest_rd_u64(pv + 16u64) ?? 0u64, Win64Args.from_host_call(pub_obj, 0u64, 0u64, 0u64, 0u64))
+            assert must_rax(dispatch_va_with_host(mut st, guest_rd_u64(hv + 16u64) ?? 0u64, Win64Args.from_host_call(http, 0u64, 0u64, 0u64, 0u64))) == 0u64
+
+            // McastApiStartup / McastGenUID / McastApiCleanup.
+            let mv = s + 440u64
+            let _ = guest_wr_u32(mv, 1u32)
+            assert must_rax(dispatch_by_name_with_host(mut st, "dhcpcsvc.dll", "McastApiStartup", Win64Args.from_host_call(mv, 0u64, 0u64, 0u64, 0u64))) == 0u64
+            let uid_buf = s + 460u64
+            let uid_req = s + 500u64
+            let _ = guest_wr_u64(uid_req, uid_buf)
+            let _ = guest_wr_u32(uid_req + 8u64, 17u32)
+            assert must_rax(dispatch_by_name_with_host(mut st, "dhcpcsvc.dll", "McastGenUID", Win64Args.from_host_call(uid_req, 0u64, 0u64, 0u64, 0u64))) == 0u64
+            let _ = dispatch_by_name_with_host(mut st, "dhcpcsvc.dll", "McastApiCleanup", Win64Args.zero())
+
+            // MprConfigServerConnect + GetGuidName / GetFriendlyName + CompressPhoneNumber.
+            let hc_out = s + 520u64
+            assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprConfigServerConnect", Win64Args.from_host_call(0u64, hc_out, 0u64, 0u64, 0u64))) == 0u64
+            let hc = guest_rd_u64(hc_out) ?? 0u64
+            let en0 = write_test_wstr(s + 540u64, "en0")
+            let gbuf = s + 560u64
+            assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprConfigGetGuidName", Win64Args.from_host_call(hc, en0, gbuf, 128u64, 0u64))) == 0u64
+            let fbuf = s + 700u64
+            assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "MprConfigGetFriendlyName", Win64Args.from_host_call(hc, gbuf, fbuf, 128u64, 0u64))) == 0u64
+            assert guest_rd_wstr(fbuf, 32u64) == .Some("en0")
+            let ph_in = write_test_wstr(s + 840u64, "1 (555) 123-4567")
+            let ph_out = s + 900u64
+            assert must_rax(dispatch_by_name_with_host(mut st, "mprapi.dll", "CompressPhoneNumber", Win64Args.from_host_call(ph_in, ph_out, 0u64, 0u64, 0u64))) == 0u64
+            assert guest_rd_wstr(ph_out, 32u64) == .Some("15551234567")
+            let _ = dispatch_by_name_with_host(mut st, "mprapi.dll", "MprConfigServerDisconnect", Win64Args.from_host_call(hc, 0u64, 0u64, 0u64, 0u64))
+
+            // wkscli: NetJoinDomain workgroup (options = 0).
+            let wg = write_test_wstr(s + 960u64, "HOMEGRP")
+            let stk = s + 1024u64
+            let _ = guest_wr_u64(stk + 0x20u64, 0u64)
+            let _ = guest_wr_u64(stk + 0x28u64, 0u64)
+            assert must_rax(dispatch_by_name_with_host(mut st, "wkscli.dll", "NetJoinDomain", Win64Args.from_host_call(0u64, wg, 0u64, 0u64, stk))) == 0u64
+
+            // dispatch_context_with_host on a valid VA and a miss VA.
+            let ctx = win32_abi_core.Context.zeroed()
+            let va_caps = export_va(export_id_by_name("davclnt.dll", "NPGetCaps") ?? 0u64) ?? 0u64
+            ctx.gpr[win32_abi_core.RCX] = 2u64
+            assert dispatch_context_with_host(mut st, va_caps, mut ctx)
+            assert ctx.gpr[win32_abi_core.RAX] != 0u64
+            let prev_rax = ctx.gpr[win32_abi_core.RAX]
+            assert !dispatch_context_with_host(mut st, DISPATCH_END, mut ctx)
+            assert ctx.gpr[win32_abi_core.RAX] == prev_rax
+
+            st.destroy_with_host()
+        }
+    }
+}

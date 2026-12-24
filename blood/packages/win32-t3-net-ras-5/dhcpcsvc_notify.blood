@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/dhcpcsvc/notify115.rs (clean-room
+// guest-local connection-state notification, class enumeration, PnP refresh,
+// MSFT vendor options, and serviced-adapter enumeration on `dhcpcsvc.dll`).
+
+/// Retail `dhcpcsvc.dll` connection-state, class, PnP, vendor-option, and
+/// serviced-adapter exports (8 exports, including historical XP/2003 spelling
+/// `DhcpGetDhcpServicedConnctions`).
+namespace win32_t3_net_ras_5
+
+priv const DHCP_NOTIFICATION_TYPE_DHCP_ENABLED: u16 = 0x0001
+priv const DHCP_NOTIFICATION_TYPE_MEDIA_DISCONNECTED: u16 = 0x0002
+priv const DHCP_NOTIFICATION_TYPE_DHCP_DISABLED: u16 = 0x0004
+priv const DHCP_NOTIFICATION_TYPE_LEASE_CHANGED: u16 = 0x0008
+priv const DHCP_NOTIFICATION_TYPE_MASK: u32 = 0x0000_000F
+priv const DHCP_NOTIFICATION_BITS: [u16; 4] = [0x0001u16, 0x0002u16, 0x0004u16, 0x0008u16]
+
+priv const MAX_CONN_STATE_ENTRIES: u64 = 256
+priv const MAX_QUEUED_ADAPTERS_PER_ENTRY: u64 = 64
+priv const MAX_TOTAL_QUEUED_ADAPTERS: u64 = 2048
+priv const MAX_ADAPTER_NAME_LEN: u64 = 260
+priv const DHCP_CALLER_TCPUI: u32 = 1
+
+priv const MSFT_VENDOR_FLAG_SET: u32 = 1
+priv const MSFT_VENDOR_FLAG_QUERY_SIZE: u32 = 2
+priv const MSFT_VENDOR_FLAG_DELETE: u32 = 3
+priv const MSFT_VENDOR_FORBIDDEN_OPT: u32 = 220
+priv const DHCP_MAX_MESSAGE_SIZE: u64 = 4096
+priv const DHCP_MAX_VENDOR_OPTIONS: u64 = 256
+priv const DHCP_MAX_CLASS_ID_BYTES: u64 = 255
+priv const DHCP_MAX_VENDOR_OPT_DATA_BYTES: u64 = 4096
+priv const MAX_TRACKED_ADAPTERS: u64 = 64
+priv const MAX_CLASSES_PER_ADAPTER: u64 = 32
+priv const MAX_VENDOR_OPTIONS_PER_ADAPTER: u64 = 256
+
+priv const REG_VAL_DHCP_CLASS_ID: str = "DhcpClassId"
+priv const REG_VAL_DHCP_CLASS_ID_BIN: str = "DhcpClassIdBin"
+priv const REG_VAL_ENABLE_DHCP: str = "EnableDHCP"
+
+priv const DHCP_NOTIF_STATUS_SIZE: u64 = 24
+priv const DHCP_NOTIF_ARR_SIZE: u64 = 16
+priv const DHCP_CLASS_INFO_SIZE: u64 = 40
+priv const DHCP_PNP_CHANGE_SIZE: u64 = 20
+
+priv struct DhcpConnStateEntry {
+    id: u64
+    event_name: str
+    event_type: u16
+    server_event_id: u64
+    pending_adapters: Vec<str>
+}
+
+priv struct DhcpAdapterClass {
+    name: str
+    data: Vec<u8>
+}
+
+priv struct DhcpVendorOpt {
+    class_id: Vec<u8>
+    option_id: u32
+    is_vendor: bool
+    data: Vec<u8>
+}
+
+priv struct DhcpAdapterBacking {
+    active_class: Option<DhcpAdapterClass>
+    dhcp_enabled: Option<bool>
+    vendor_options: Vec<DhcpVendorOpt>
+}
+
+priv fn dhcp_class_clone(c: DhcpAdapterClass) -> DhcpAdapterClass {
+    DhcpAdapterClass { name: c.name.clone(), data: bytes_clone(c.data.view_of()) }
+}
+
+priv fn dhcp_opt_clone(o: DhcpVendorOpt) -> DhcpVendorOpt {
+    DhcpVendorOpt {
+        class_id: bytes_clone(o.class_id.view_of()), option_id: o.option_id,
+        is_vendor: o.is_vendor, data: bytes_clone(o.data.view_of()),
+    }
+}
+
+priv fn dhcp_backing_empty() -> DhcpAdapterBacking {
+    DhcpAdapterBacking { active_class: .None, dhcp_enabled: .None, vendor_options: [] }
+}
+
+priv fn dhcp_canonical_key(a: DhcpAdapter) -> str {
+    if !a.guid_str.is_empty() { ascii_to_upper(a.guid_str) } else { ascii_to_lower(a.name) }
+}
+
+priv fn dhcp_is_auth() -> bool needs { NetRas5Host } {
+    NetRas5Host.is_guest_authenticated() || NetRas5Host.is_guest_dhcp_admin()
+}
+
+priv fn dhcp_iface_candidates(caller_key: str, guid_str: str, os_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !caller_key.is_empty() { out.push(caller_key.clone()) }
+    if !guid_str.is_empty() && !str_vec_contains_ci(out.view_of(), guid_str) { out.push(guid_str.clone()) }
+    if !os_name.is_empty() && !str_vec_contains_ci(out.view_of(), os_name) { out.push(os_name.clone()) }
+    move out
+}
+
+priv fn dhcp_open_iface_key(adapter_key: str, sam: u32) -> (u32, u64) needs { NetRas5Host } {
+    let r = NetRas5Host.reg_open_hklm("$TCPIP_INTERFACES_ROOT\\$adapter_key", sam)
+    if r.status == win32_abi_core.ERROR_FILE_NOT_FOUND { return (0u32, 0u64) }
+    (r.status, r.handle)
+}
+
+priv fn dhcp_is_explicitly_disabled(caller_key: str, guid_str: str, os_name: str) -> bool needs { NetRas5Host } {
+    for key in dhcp_iface_candidates(caller_key, guid_str, os_name) {
+        let (st, h) = dhcp_open_iface_key(key, KEY_QUERY_VALUE)
+        if st != 0u32 || h == 0u64 { continue }
+        let q = NetRas5Host.reg_query_value(h, REG_VAL_ENABLE_DHCP)
+        NetRas5Host.reg_close_key(h)
+        if q.status == 0u32 && q.reg_type == REG_DWORD && q.data.len() >= 4u64 {
+            return std.bytes.load_u32_le(q.data.view_of(), 0u64) == 0u32
+        }
+    }
+    false
+}
+
+priv fn dhcp_read_local_class(caller_key: str, guid_str: str, os_name: str) -> Option<DhcpAdapterClass> needs { NetRas5Host } {
+    for key in dhcp_iface_candidates(caller_key, guid_str, os_name) {
+        let (st, h) = dhcp_open_iface_key(key, KEY_QUERY_VALUE)
+        if st != 0u32 || h == 0u64 { continue }
+        let qn = NetRas5Host.reg_query_value(h, REG_VAL_DHCP_CLASS_ID)
+        let qb = NetRas5Host.reg_query_value(h, REG_VAL_DHCP_CLASS_ID_BIN)
+        NetRas5Host.reg_close_key(h)
+        let name_opt: Option<str> = if qn.status == 0u32 && qn.reg_type == REG_SZ && qn.data.len() <= 65536u64 {
+            let s = truncate_utf8_bytes(decode_reg_sz_bytes(qn.data.view_of()), DHCP_MAX_CLASS_ID_BYTES)
+            if s.is_empty() { .None } else { .Some(move s) }
+        } else { .None }
+        let bin_opt: Option<Vec<u8>> = if qb.status == 0u32 && qb.reg_type == REG_BINARY && !qb.data.is_empty() {
+            let take = if qb.data.len() > DHCP_MAX_CLASS_ID_BYTES { DHCP_MAX_CLASS_ID_BYTES } else { qb.data.len() }
+            let b: Vec<u8> = Vec.with_capacity(take)
+            for i in 0u64..take { b.push(qb.data[i]) }
+            .Some(move b)
+        } else { .None }
+        if name_opt is .Some(n) {
+            if bin_opt is .Some(d) { return .Some(DhcpAdapterClass { name: move n, data: move d }) }
+            let d = std.bytes.of_str(n)
+            return .Some(DhcpAdapterClass { name: move n, data: move d })
+        }
+        if bin_opt is .Some(d) {
+            let n = std.text.from_utf8_lossy(d.view_of())
+            return .Some(DhcpAdapterClass { name: move n, data: move d })
+        }
+    }
+    .None
+}
+
+priv fn dhcp_fixup_class_id(caller_key: str, guid_str: str, os_name: str) -> Option<DhcpAdapterClass> needs { NetRas5Host } {
+    let cands = dhcp_iface_candidates(caller_key, guid_str, os_name)
+    let hit_idx: Option<u64> = .None
+    let found: Option<DhcpAdapterClass> = .None
+    for i in 0u64..cands.len() {
+        let (st, h) = dhcp_open_iface_key(cands[i], KEY_QUERY_VALUE | KEY_SET_VALUE)
+        if st != 0u32 || h == 0u64 { continue }
+        let qn = NetRas5Host.reg_query_value(h, REG_VAL_DHCP_CLASS_ID)
+        if qn.status == 0u32 && qn.reg_type == REG_SZ && qn.data.len() <= 65536u64 {
+            let name = truncate_utf8_bytes(decode_reg_sz_bytes(qn.data.view_of()), DHCP_MAX_CLASS_ID_BYTES)
+            if !name.is_empty() {
+                let data = std.bytes.of_str(name)
+                let _ = NetRas5Host.reg_set_value(h, REG_VAL_DHCP_CLASS_ID_BIN, REG_BINARY, data.view_of())
+                hit_idx = .Some(i)
+                found = .Some(DhcpAdapterClass { name: move name, data: move data })
+                NetRas5Host.reg_close_key(h)
+                break
+            }
+        }
+        NetRas5Host.reg_close_key(h)
+    }
+    for i in 0u64..cands.len() {
+        if hit_idx == .Some(i) { continue }
+        let (st, h) = dhcp_open_iface_key(cands[i], KEY_QUERY_VALUE | KEY_SET_VALUE)
+        if st == 0u32 && h != 0u64 {
+            let _ = NetRas5Host.reg_delete_value(h, REG_VAL_DHCP_CLASS_ID_BIN)
+            NetRas5Host.reg_close_key(h)
+        }
+    }
+    move found
+}
+
+priv fn dhcp_sync_adapter_class(mut st: NetRas5State, caller_key: str, adapter: DhcpAdapter) -> Option<DhcpAdapterClass> needs { NetRas5Host } {
+    let cur = dhcp_read_local_class(caller_key, adapter.guid_str, adapter.name)
+    let key = dhcp_canonical_key(adapter)
+    if st.dhcp_adapters.remove(key) is .Some(b) {
+        b.active_class = match cur { .Some(c) => .Some(dhcp_class_clone(c)), .None => .None }
+        st.dhcp_adapters.insert(move key, move b)
+    } else if cur is .Some(c) && st.dhcp_adapters.len() < MAX_TRACKED_ADAPTERS {
+        st.dhcp_adapters.insert(move key, DhcpAdapterBacking {
+            active_class: .Some(dhcp_class_clone(c)), dhcp_enabled: .None, vendor_options: [],
+        })
+    }
+    move cur
+}
+
+priv fn dhcp_read_class_id(class_id_va: u64) -> (u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if class_id_va == 0u64 { return (0u32, .None) }
+    if !guest_accessible(class_id_va, DHCP_CLASS_ID_SIZE, false) { return (win32_abi_core.ERROR_INVALID_PARAMETER, .None) }
+    let flags = guest_rd_u32(class_id_va) ?? 1u32
+    let data_va = guest_rd_u64(class_id_va + 8u64) ?? 0u64
+    let n = (guest_rd_u32(class_id_va + 16u64) ?? 0u32).to_u64()
+    if flags != 0u32 || n == 0u64 || n > DHCP_MAX_CLASS_ID_BYTES || !guest_accessible(data_va, n, false) {
+        return (win32_abi_core.ERROR_INVALID_PARAMETER, .None)
+    }
+    match guest_rd_bytes(data_va, n) {
+        .Some(b) => (0u32, .Some(move b))
+        .None => (win32_abi_core.ERROR_INVALID_PARAMETER, .None)
+    }
+}
+
+priv fn dhcp_upsert_selected(mut sel: Vec<DhcpVendorOpt>, o: DhcpVendorOpt) {
+    for i in 0u64..sel.len() {
+        if sel[i].option_id == o.option_id && sel[i].is_vendor == o.is_vendor {
+            sel[i].data = bytes_clone(o.data.view_of())
+            return
+        }
+    }
+    sel.push(dhcp_opt_clone(o))
+}
+
+priv fn dhcp_select_options(opts: [DhcpVendorOpt], explicit_opt: Option<Vec<u8>>, eff_class: [u8]) -> Vec<DhcpVendorOpt> {
+    let sel: Vec<DhcpVendorOpt> = []
+    if explicit_opt is .Some(cls) {
+        for i in 0u64..opts.len() {
+            if bytes_eq(opts[i].class_id.view_of(), cls.view_of()) {
+                dhcp_upsert_selected(mut sel, opts[i])
+            }
+        }
+        return move sel
+    }
+    for i in 0u64..opts.len() {
+        if opts[i].class_id.is_empty() { dhcp_upsert_selected(mut sel, opts[i]) }
+    }
+    if !eff_class.is_empty() {
+        for i in 0u64..opts.len() {
+            if bytes_eq(opts[i].class_id.view_of(), eff_class) { dhcp_upsert_selected(mut sel, opts[i]) }
+        }
+    }
+    move sel
+}
+
+priv fn dhcp_collect_effective_options(
+    mut st: NetRas5State,
+    caller_key: str,
+    adapter: DhcpAdapter,
+    explicit_opt: Option<Vec<u8>>,
+) -> (Vec<u8>, Vec<DhcpVendorOpt>) needs { NetRas5Host } {
+    let synced = dhcp_sync_adapter_class(mut st, caller_key, adapter)
+    let key = dhcp_canonical_key(adapter)
+    let eff = match explicit_opt {
+        .Some(c) => bytes_clone(c.view_of())
+        .None => match synced { .Some(s) => s.data, .None => [] }
+    }
+    let .Some(b) = st.dhcp_adapters.get_view(key) else { return (move eff, []) }
+    let sel = dhcp_select_options(b.vendor_options.view_of(), explicit_opt, eff.view_of())
+    (move eff, move sel)
+}
+
+priv fn dhcp_compute_msg_size(has_ipv4: bool, eff_class: [u8], options: [DhcpVendorOpt]) -> u64 needs { NetRas5Host } {
+    let size: u64 = 243u64 // 240 BOOTP+cookie + 3 Option 53
+    if !eff_class.is_empty() {
+        let cl = if eff_class.len() > DHCP_MAX_CLASS_ID_BYTES { DHCP_MAX_CLASS_ID_BYTES } else { eff_class.len() }
+        size += 2u64 + cl
+    }
+    if has_ipv4 { size += 6u64 }
+    let hn = NetRas5Host.computer_name()
+    let hlen = if hn.len() > 255u64 { 255u64 } else { hn.len() }
+    if hlen > 0u64 { size += 2u64 + hlen }
+    size += 10u64 // Option 60 "MSFT 5.0"
+    let vsub: u64 = 0u64
+    for i in 0u64..options.len() {
+        if options[i].is_vendor {
+            vsub = std.u64.saturating_add(vsub, 2u64 + options[i].data.len())
+        } else {
+            size = std.u64.saturating_add(size, 2u64 + options[i].data.len())
+        }
+    }
+    if vsub > 0u64 {
+        let chunks = (vsub + 254u64) / 255u64
+        size = std.u64.saturating_add(size, vsub + chunks * 2u64)
+    }
+    std.u64.saturating_add(size, 1u64) // Option 255 END
+}
+
+priv fn dhcp_post_conn_event(mut st: NetRas5State, event_type: u16, adapter_name: str) needs { NetRas5Host } {
+    if adapter_name.is_empty() || adapter_name.len() > MAX_ADAPTER_NAME_LEN { return }
+    let to_signal: Vec<u64> = []
+    for i in 0u64..st.dhcp_conn_entries.len() {
+        if st.dhcp_conn_entries[i].event_type != event_type { continue }
+        if !str_vec_contains_ci(st.dhcp_conn_entries[i].pending_adapters.view_of(), adapter_name) {
+            if st.dhcp_conn_entries[i].pending_adapters.len() >= MAX_QUEUED_ADAPTERS_PER_ENTRY {
+                let trimmed: Vec<str> = []
+                for j in 1u64..st.dhcp_conn_entries[i].pending_adapters.len() {
+                    trimmed.push(st.dhcp_conn_entries[i].pending_adapters[j].clone())
+                }
+                st.dhcp_conn_entries[i].pending_adapters = move trimmed
+                st.dhcp_total_queued = std.u64.saturating_sub(st.dhcp_total_queued, 1u64)
+            }
+            if st.dhcp_total_queued < MAX_TOTAL_QUEUED_ADAPTERS {
+                st.dhcp_conn_entries[i].pending_adapters.push(adapter_name.clone())
+                st.dhcp_total_queued += 1u64
+            } else if !st.dhcp_conn_entries[i].pending_adapters.is_empty() {
+                let trimmed: Vec<str> = []
+                for j in 1u64..st.dhcp_conn_entries[i].pending_adapters.len() {
+                    trimmed.push(st.dhcp_conn_entries[i].pending_adapters[j].clone())
+                }
+                trimmed.push(adapter_name.clone())
+                st.dhcp_conn_entries[i].pending_adapters = move trimmed
+            }
+        }
+        let sid = st.dhcp_conn_entries[i].server_event_id
+        if !to_signal.contains(sid) { to_signal.push(sid) }
+    }
+    for sid in to_signal { NetRas5Host.signal_server_event(sid) }
+}
+
+priv fn dhcp_release_server_ev_if_unused(st: NetRas5State, sid: u64) needs { NetRas5Host } {
+    for i in 0u64..st.dhcp_conn_entries.len() {
+        if st.dhcp_conn_entries[i].server_event_id == sid { return }
+    }
+    NetRas5Host.release_server_event(sid)
+}
+
+priv fn dhcp_reg_conn_state_notif(
+    mut st: NetRas5State,
+    notif_type: u32,
+    out_ev_va: u64,
+    out_name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_ev_va == 0u64 || out_name_va == 0u64
+        || !guest_accessible(out_ev_va, 8u64, true)
+        || !guest_accessible(out_name_va, 8u64, true)
+        || ranges_overlap(out_ev_va, 8u64, out_name_va, 8u64)
+        || (notif_type & DHCP_NOTIFICATION_TYPE_MASK) == 0u32
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if !dhcp_is_auth() { return win32_abi_core.ERROR_ACCESS_DENIED }
+    let bit_cnt: u64 = 0u64
+    for bit in DHCP_NOTIFICATION_BITS {
+        if (notif_type & bit.to_u32()) != 0u32 { bit_cnt += 1u64 }
+    }
+    if st.dhcp_conn_entries.len() + bit_cnt > MAX_CONN_STATE_ENTRIES {
+        return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+    }
+    let name = ""
+    let pair = ServerEventPair.default()
+    let created = for _ in 0u64..16u64 {
+        let cand = "Global\\${format_uuid_v4_lower(random_fill_16())}"
+        if NetRas5Host.create_named_server_event(cand) is .Some(p) {
+            name = move cand
+            pair = p
+            break true
+        }
+    } else { false }
+    if !created { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let name_ptr = alloc_heap_wide_z(name)
+    if name_ptr == 0u64 {
+        let _ = NetRas5Host.close_handle(pair.client_handle)
+        NetRas5Host.release_server_event(pair.server_id)
+        return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+    }
+    for bit in DHCP_NOTIFICATION_BITS {
+        if (notif_type & bit.to_u32()) != 0u32 {
+            let id = st.dhcp_next_conn_id
+            st.dhcp_next_conn_id = wrap_add_u64(id, 1u64)
+            st.dhcp_conn_entries.push(DhcpConnStateEntry {
+                id, event_name: name.clone(), event_type: bit,
+                server_event_id: pair.server_id, pending_adapters: [],
+            })
+        }
+    }
+    let _ = guest_wr_u64(out_ev_va, pair.client_handle)
+    let _ = guest_wr_u64(out_name_va, name_ptr)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn dhcp_dereg_conn_state_notif(mut st: NetRas5State, notif_type: u32, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if (notif_type & DHCP_NOTIFICATION_TYPE_MASK) == 0u32 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(name) = guest_rd_wstr_checked(name_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if name.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if !dhcp_is_auth() { return win32_abi_core.ERROR_ACCESS_DENIED }
+    let kept: Vec<DhcpConnStateEntry> = []
+    let removed_sids: Vec<u64> = []
+    let removed_any = false
+    for e in move std.mem.take(mut st.dhcp_conn_entries) {
+        if e.event_name == name && (e.event_type.to_u32() & notif_type) != 0u32 {
+            removed_any = true
+            st.dhcp_total_queued = std.u64.saturating_sub(st.dhcp_total_queued, e.pending_adapters.len())
+            if !removed_sids.contains(e.server_event_id) { removed_sids.push(e.server_event_id) }
+        } else {
+            kept.push(move e)
+        }
+    }
+    st.dhcp_conn_entries = move kept
+    for sid in removed_sids { dhcp_release_server_ev_if_unused(st, sid) }
+    if removed_any { win32_abi_core.ERROR_SUCCESS } else { win32_abi_core.ERROR_INVALID_PARAMETER }
+}
+
+priv fn dhcp_get_notif_status(mut st: NetRas5State, name_va: u64, arr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(name) = guest_rd_wstr_checked(name_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if name.is_empty() || arr_va == 0u64 || !guest_accessible(arr_va, DHCP_NOTIF_ARR_SIZE, true) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let in_elems = guest_rd_u64(arr_va) ?? 1u64
+    let in_num = guest_rd_u32(arr_va + 8u64) ?? 1u32
+    if in_elems != 0u64 || in_num != 0u32 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if !dhcp_is_auth() { return win32_abi_core.ERROR_ACCESS_DENIED }
+
+    let idxs: Vec<u64> = []
+    for i in 0u64..st.dhcp_conn_entries.len() {
+        if st.dhcp_conn_entries[i].event_name == name { idxs.push(i) }
+    }
+    if idxs.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let elems_ptr = NetRas5Host.heap_alloc(idxs.len() * DHCP_NOTIF_STATUS_SIZE, true)
+    if elems_ptr == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let allocs: Vec<u64> = []
+    for k in 0u64..idxs.len() {
+        let ei = idxs[k]
+        let ev_type = st.dhcp_conn_entries[ei].event_type
+        let acnt = st.dhcp_conn_entries[ei].pending_adapters.len()
+        let arr_ptr: u64 = 0u64
+        if acnt > 0u64 {
+            arr_ptr = NetRas5Host.heap_alloc(acnt * 8u64, true)
+            if arr_ptr == 0u64 {
+                for p in allocs { NetRas5Host.heap_free(p) }
+                NetRas5Host.heap_free(elems_ptr)
+                return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+            }
+            allocs.push(arr_ptr)
+            for j in 0u64..acnt {
+                let sp = alloc_heap_wide_z(st.dhcp_conn_entries[ei].pending_adapters[j])
+                if sp == 0u64 {
+                    for p in allocs { NetRas5Host.heap_free(p) }
+                    NetRas5Host.heap_free(elems_ptr)
+                    return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+                }
+                allocs.push(sp)
+                let _ = guest_wr_u64(arr_ptr + j * 8u64, sp)
+            }
+        }
+        let eva = elems_ptr + k * DHCP_NOTIF_STATUS_SIZE
+        let _ = guest_wr_u16(eva, ev_type)
+        let _ = guest_wr_u64(eva + 8u64, arr_ptr)
+        let _ = guest_wr_u32(eva + 16u64, acnt.to_u32())
+    }
+    // Commit drain only after all guest allocations succeed.
+    for ei in idxs {
+        st.dhcp_total_queued = std.u64.saturating_sub(st.dhcp_total_queued, st.dhcp_conn_entries[ei].pending_adapters.len())
+        st.dhcp_conn_entries[ei].pending_adapters = []
+    }
+    let _ = guest_wr_u64(arr_va, elems_ptr)
+    let _ = guest_wr_u32(arr_va + 8u64, idxs.len().to_u32())
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn dhcp_enum_classes(
+    mut st: NetRas5State,
+    flags: u32,
+    adapter_va: u64,
+    size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if flags != 0u32 || size_va == 0u64 || !guest_accessible(size_va, 4u64, true) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let .Some(adapter_str) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let caller_bytes = (guest_rd_u32(size_va) ?? 0u32).to_u64()
+    if buf_va == 0u64 && caller_bytes != 0u64 { return win32_abi_core.ERROR_INVALID_DATA }
+    if buf_va != 0u64 && caller_bytes > 0u64
+        && (!guest_accessible(buf_va, caller_bytes, true) || ranges_overlap(size_va, 4u64, buf_va, caller_bytes))
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let trimmed = adapter_str.trim()
+    if trimmed.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if !dhcp_is_auth() { return win32_abi_core.ERROR_ACCESS_DENIED }
+    let .Some(adapter) = dhcp_find_adapter(trimmed) else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let .Some(cls) = dhcp_sync_adapter_class(mut st, trimmed, adapter) else {
+        let _ = guest_wr_u32(size_va, 0u32)
+        return win32_abi_core.ERROR_SUCCESS
+    }
+    let name_b = win32_rt_base.utf8_to_utf16le_z(cls.name)
+    let data_padded = (cls.data.len() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let required = DHCP_CLASS_INFO_SIZE + data_padded + name_b.len() + 2u64
+    if required > 0xFFFF_FFFFu64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if caller_bytes < required || buf_va == 0u64 {
+        let _ = guest_wr_u32(size_va, required.to_u32())
+        return win32_abi_core.ERROR_MORE_DATA
+    }
+    let _ = guest_fill_bytes(buf_va, 0u8, required)
+    let data_off = DHCP_CLASS_INFO_SIZE
+    let _ = guest_wr_bytes(buf_va + data_off, cls.data.view_of())
+    let name_off = data_off + data_padded
+    let _ = guest_wr_bytes(buf_va + name_off, name_b.view_of())
+    let _ = guest_wr_u64(buf_va + 8u64, buf_va + name_off)
+    let _ = guest_wr_u64(buf_va + 24u64, buf_va + data_off)
+    let _ = guest_wr_u32(buf_va + 32u64, cls.data.len().to_u32())
+    let _ = guest_wr_u32(size_va, 1u32)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn dhcp_handle_pnp_event(
+    mut st: NetRas5State,
+    flags: u32,
+    caller: u32,
+    adapter_va: u64,
+    changes_va: u64,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if flags != 0u32 || caller != DHCP_CALLER_TCPUI || reserved != 0u64
+        || changes_va == 0u64 || !guest_accessible(changes_va, DHCP_PNP_CHANGE_SIZE, false)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let version = guest_rd_u32(changes_va) ?? 1u32
+    let class_changed = (guest_rd_u32(changes_va + 16u64) ?? 0u32) != 0u32
+    if version > 0u32 { return win32_abi_core.ERROR_NOT_SUPPORTED }
+    let .Some(adapter_str) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let trimmed = adapter_str.trim()
+    if trimmed.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if !NetRas5Host.is_guest_dhcp_admin() { return win32_abi_core.ERROR_ACCESS_DENIED }
+    let .Some(adapter) = dhcp_find_adapter(trimmed) else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let active_class = if class_changed {
+        dhcp_fixup_class_id(trimmed, adapter.guid_str, adapter.name)
+    } else {
+        dhcp_read_local_class(trimmed, adapter.guid_str, adapter.name)
+    }
+    let cur_enabled = !dhcp_is_explicitly_disabled(trimmed, adapter.guid_str, adapter.name)
+    let rrc = dhcp_refresh_params(adapter_va)
+    if rrc != 0u32 { return rrc }
+    let key = dhcp_canonical_key(adapter)
+    let prev_enabled: Option<bool> = .None
+    if st.dhcp_adapters.remove(key) is .Some(b) {
+        prev_enabled = b.dhcp_enabled
+        b.active_class = move active_class
+        b.dhcp_enabled = .Some(cur_enabled)
+        st.dhcp_adapters.insert(move key, move b)
+    } else {
+        if st.dhcp_adapters.len() >= MAX_TRACKED_ADAPTERS { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+        st.dhcp_adapters.insert(move key, DhcpAdapterBacking {
+            active_class: move active_class, dhcp_enabled: .Some(cur_enabled), vendor_options: [],
+        })
+    }
+    for h in st.dhcp_regs.keys_view() {
+        if st.dhcp_regs.get_view(h) is .Some(reg) {
+            let m = match reg.adapter {
+                .None => true
+                .Some(a) => eq_ascii_ci(a, adapter.name) || eq_ascii_ci(a, adapter.guid_str)
+            }
+            if m && NetRas5Host.handle_is_valid(h) { let _ = NetRas5Host.set_event(h) }
+        }
+    }
+    if !cur_enabled && prev_enabled != .Some(false) {
+        dhcp_post_conn_event(mut st, DHCP_NOTIFICATION_TYPE_DHCP_DISABLED, adapter.name)
+    } else if cur_enabled && prev_enabled == .Some(false) {
+        dhcp_post_conn_event(mut st, DHCP_NOTIFICATION_TYPE_DHCP_ENABLED, adapter.name)
+    }
+    dhcp_post_conn_event(mut st, DHCP_NOTIFICATION_TYPE_LEASE_CHANGED, adapter.name)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn dhcp_distinct_non_empty_classes(opts: [DhcpVendorOpt]) -> u64 {
+    let seen: Vec<Vec<u8>> = []
+    for i in 0u64..opts.len() {
+        let c = opts[i].class_id.view_of()
+        if !c.is_empty() && !bytes_vec_contains(seen.view_of(), c) { seen.push(bytes_clone(c)) }
+    }
+    seen.len()
+}
+
+priv fn dhcp_set_msft_vendor_options(
+    mut st: NetRas5State,
+    flags: u32,
+    adapter_va: u64,
+    class_id_va: u64,
+    params_arr_va: u64,
+    rem_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if flags < MSFT_VENDOR_FLAG_SET || flags > MSFT_VENDOR_FLAG_DELETE {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let .Some(adapter_str) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let trimmed = adapter_str.trim()
+    if trimmed.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let (cid_rc, explicit_class) = dhcp_read_class_id(class_id_va)
+    if cid_rc != 0u32 { return cid_rc }
+    if params_arr_va == 0u64 || !guest_accessible(params_arr_va, DHCP_PARAMS_ARR_SIZE, false) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let n_params = (guest_rd_u32(params_arr_va) ?? 0u32).to_u64()
+    let params_va = guest_rd_u64(params_arr_va + 8u64) ?? 0u64
+    if flags != MSFT_VENDOR_FLAG_QUERY_SIZE && (n_params == 0u64 || params_va == 0u64 || n_params > DHCP_MAX_VENDOR_OPTIONS) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if flags == MSFT_VENDOR_FLAG_QUERY_SIZE {
+        if rem_size_va == 0u64 || !guest_accessible(rem_size_va, 4u64, true) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    } else if rem_size_va != 0u64 && !guest_accessible(rem_size_va, 4u64, true) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let parsed: Vec<DhcpVendorOpt> = []
+    if flags != MSFT_VENDOR_FLAG_QUERY_SIZE {
+        if !guest_accessible(params_va, n_params * DHCP_PARAMS_ELEM_SIZE, false) {
+            return win32_abi_core.ERROR_INVALID_PARAMETER
+        }
+        for i in 0u64..n_params {
+            let pva = params_va + i * DHCP_PARAMS_ELEM_SIZE
+            let opt_id = guest_rd_u32(pva + 4u64) ?? 0u32
+            let is_vendor = (guest_rd_u32(pva + 8u64) ?? 0u32) != 0u32
+            let data_va = guest_rd_u64(pva + 16u64) ?? 0u64
+            let nbytes = (guest_rd_u32(pva + 24u64) ?? 0u32).to_u64()
+            if opt_id == MSFT_VENDOR_FORBIDDEN_OPT { return win32_abi_core.ERROR_NOT_SUPPORTED }
+            if opt_id == 0u32 || opt_id >= 255u32 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+            let data: Vec<u8> = if flags == MSFT_VENDOR_FLAG_SET {
+                if nbytes == 0u64 || data_va == 0u64 || nbytes > DHCP_MAX_VENDOR_OPT_DATA_BYTES
+                    || !guest_accessible(data_va, nbytes, false)
+                {
+                    return win32_abi_core.ERROR_INVALID_PARAMETER
+                }
+                let .Some(b) = guest_rd_bytes(data_va, nbytes) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+                move b
+            } else { [] }
+            parsed.push(DhcpVendorOpt { class_id: [], option_id: opt_id, is_vendor, data: move data })
+        }
+    }
+    if flags == MSFT_VENDOR_FLAG_QUERY_SIZE {
+        if !dhcp_is_auth() { return win32_abi_core.ERROR_ACCESS_DENIED }
+    } else if !NetRas5Host.is_guest_dhcp_admin() {
+        return win32_abi_core.ERROR_ACCESS_DENIED
+    }
+    let .Some(adapter) = dhcp_find_adapter(trimmed) else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    if flags == MSFT_VENDOR_FLAG_QUERY_SIZE {
+        let (eff, opts) = dhcp_collect_effective_options(mut st, trimmed, adapter, explicit_class)
+        let used = dhcp_compute_msg_size(adapter.ipv4_addr.is_some(), eff.view_of(), opts.view_of())
+        if used >= DHCP_MAX_MESSAGE_SIZE {
+            let _ = guest_wr_u32(rem_size_va, 0u32)
+            return win32_abi_core.ERROR_MORE_DATA
+        }
+        let _ = guest_wr_u32(rem_size_va, (DHCP_MAX_MESSAGE_SIZE - used).to_u32())
+        return win32_abi_core.ERROR_SUCCESS
+    }
+    let active_cls = dhcp_sync_adapter_class(mut st, trimmed, adapter)
+    let storage_cls = match explicit_class { .Some(c) => bytes_clone(c.view_of()), .None => [] }
+    let eff_cls = match explicit_class {
+        .Some(c) => bytes_clone(c.view_of())
+        .None => match active_cls { .Some(a) => a.data, .None => [] }
+    }
+    let key = dhcp_canonical_key(adapter)
+    if flags == MSFT_VENDOR_FLAG_SET && !st.dhcp_adapters.contains(key) && st.dhcp_adapters.len() >= MAX_TRACKED_ADAPTERS {
+        return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+    }
+    let had_key = st.dhcp_adapters.contains(key)
+    let backing = st.dhcp_adapters.remove(key) ?? dhcp_backing_empty()
+    let cand: Vec<DhcpVendorOpt> = []
+    for o in backing.vendor_options { cand.push(dhcp_opt_clone(o)) }
+    for p in move parsed {
+        let next_cand: Vec<DhcpVendorOpt> = []
+        for o in move cand {
+            if !(bytes_eq(o.class_id.view_of(), storage_cls.view_of()) && o.option_id == p.option_id && o.is_vendor == p.is_vendor) {
+                next_cand.push(move o)
+            }
+        }
+        cand = move next_cand
+        if flags == MSFT_VENDOR_FLAG_SET {
+            cand.push(DhcpVendorOpt {
+                class_id: bytes_clone(storage_cls.view_of()), option_id: p.option_id,
+                is_vendor: p.is_vendor, data: p.data,
+            })
+        }
+    }
+    let rc = win32_abi_core.ERROR_SUCCESS
+    let out_rem: u32 = 0u32
+    let exp_copy: Option<Vec<u8>> = match explicit_class { .Some(c) => .Some(bytes_clone(c.view_of())), .None => .None }
+    if flags == MSFT_VENDOR_FLAG_SET {
+        if cand.len() > MAX_VENDOR_OPTIONS_PER_ADAPTER || dhcp_distinct_non_empty_classes(cand.view_of()) > MAX_CLASSES_PER_ADAPTER {
+            if had_key { st.dhcp_adapters.insert(move key, move backing) }
+            return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+        }
+        let cand_eff = dhcp_select_options(cand.view_of(), exp_copy, eff_cls.view_of())
+        let new_sz = dhcp_compute_msg_size(adapter.ipv4_addr.is_some(), eff_cls.view_of(), cand_eff.view_of())
+        if new_sz > DHCP_MAX_MESSAGE_SIZE {
+            let cur_eff = dhcp_select_options(backing.vendor_options.view_of(), explicit_class, eff_cls.view_of())
+            let cur_sz = dhcp_compute_msg_size(adapter.ipv4_addr.is_some(), eff_cls.view_of(), cur_eff.view_of())
+            out_rem = std.u64.saturating_sub(DHCP_MAX_MESSAGE_SIZE, cur_sz).to_u32()
+            rc = win32_abi_core.ERROR_MORE_DATA
+            if had_key { st.dhcp_adapters.insert(move key, move backing) }
+        } else {
+            backing.vendor_options = move cand
+            st.dhcp_adapters.insert(move key, move backing)
+            out_rem = (DHCP_MAX_MESSAGE_SIZE - new_sz).to_u32()
+        }
+    } else {
+        let after_eff = dhcp_select_options(cand.view_of(), exp_copy, eff_cls.view_of())
+        let after_sz = dhcp_compute_msg_size(adapter.ipv4_addr.is_some(), eff_cls.view_of(), after_eff.view_of())
+        if had_key {
+            backing.vendor_options = move cand
+            st.dhcp_adapters.insert(move key, move backing)
+        }
+        out_rem = std.u64.saturating_sub(DHCP_MAX_MESSAGE_SIZE, after_sz).to_u32()
+    }
+    if rem_size_va != 0u64 { let _ = guest_wr_u32(rem_size_va, out_rem) }
+    rc
+}
+
+priv fn dhcp_get_serviced_connections(
+    flags: u32,
+    out_names_va: u64,
+    out_cnt_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if flags != 0u32 || out_names_va == 0u64 || out_cnt_va == 0u64
+        || !guest_accessible(out_names_va, 8u64, true)
+        || !guest_accessible(out_cnt_va, 4u64, true)
+        || ranges_overlap(out_names_va, 8u64, out_cnt_va, 4u64)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if !dhcp_is_auth() { return win32_abi_core.ERROR_ACCESS_DENIED }
+    let serviced: Vec<str> = []
+    for a in dhcp_enumerate_adapters() {
+        if !a.is_loopback && a.ipv4_addr.is_some() && !dhcp_is_explicitly_disabled("", a.guid_str, a.name) {
+            serviced.push(a.guid_str.clone())
+        }
+    }
+    let outer = NetRas5Host.heap_alloc(serviced.len() * 8u64, true)
+    if outer == 0u64 && !serviced.is_empty() { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    if outer == 0u64 {
+        let probe = NetRas5Host.heap_alloc(1u64, true)
+        if probe == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+        outer = probe
+    }
+    let allocs: Vec<u64> = []
+    for i in 0u64..serviced.len() {
+        let sp = alloc_heap_wide_z(serviced[i])
+        if sp == 0u64 {
+            for p in allocs { NetRas5Host.heap_free(p) }
+            NetRas5Host.heap_free(outer)
+            return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+        }
+        allocs.push(sp)
+        let _ = guest_wr_u64(outer + i * 8u64, sp)
+    }
+    let _ = guest_wr_u64(out_names_va, outer)
+    let _ = guest_wr_u32(out_cnt_va, serviced.len().to_u32())
+    win32_abi_core.ERROR_SUCCESS
+}

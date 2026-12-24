@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/dhcpcsvc/retail.rs (clean-room
+// guest-local DHCP notification and option-query exports).
+
+/// Retail `dhcpcsvc.dll` notification and option-query exports (4 exports):
+/// `DhcpOpenGlobalEvent`, `DhcpRegisterOptions`, `DhcpDeRegisterOptions`, and
+/// `DhcpRequestOptions`.
+namespace win32_t3_net_ras_5
+
+priv const DHCP_GLOBAL_EVENT_ACCESS: u32 = 0x0010_0002 // SYNCHRONIZE | EVENT_MODIFY_STATE
+priv const DHCP_GLOBAL_EVENT_NAME: str = "DHCPNEWIPADDRESS"
+priv const DHCP_MAX_OPTION_LEN: u64 = 255
+priv const DHCP_REG_MERGED_MAX_LEN: u64 = 256
+priv const DHCP_KEY_RW: u32 = 0x0000_000F
+priv const TCPIP_INTERFACES_ROOT: str = "System\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces"
+priv const REG_VAL_DHCP_REQUEST_OPTIONS: str = "DhcpRequestOptions"
+
+priv fn dhcp_open_global_event() -> u64 needs { NetRas5Host } {
+    let existing = NetRas5Host.open_event(DHCP_GLOBAL_EVENT_ACCESS, DHCP_GLOBAL_EVENT_NAME)
+    if existing != 0u64 { return existing }
+    NetRas5Host.create_event(true, false, .Some(DHCP_GLOBAL_EVENT_NAME))
+}
+
+priv fn dhcp_merge_request_options(adapter_key: str, new_opts: [u8]) -> u32 needs { NetRas5Host } {
+    let subkey = "$TCPIP_INTERFACES_ROOT\\$adapter_key"
+    let opened = NetRas5Host.reg_open_hklm(subkey, DHCP_KEY_RW)
+    if opened.status == win32_abi_core.ERROR_FILE_NOT_FOUND { return win32_abi_core.ERROR_SUCCESS }
+    if opened.status != 0u32 { return opened.status }
+    if opened.handle == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let q = NetRas5Host.reg_query_value(opened.handle, REG_VAL_DHCP_REQUEST_OPTIONS)
+    if q.status != 0u32 && q.status != win32_abi_core.ERROR_FILE_NOT_FOUND {
+        NetRas5Host.reg_close_key(opened.handle)
+        return q.status
+    }
+    if q.status == 0u32 && q.reg_type != REG_BINARY {
+        NetRas5Host.reg_close_key(opened.handle)
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let to_write: Vec<u8> = if q.status == 0u32 && q.reg_type == REG_BINARY && !q.data.is_empty() {
+        if q.data.len() >= DHCP_REG_MERGED_MAX_LEN {
+            NetRas5Host.reg_close_key(opened.handle)
+            return win32_abi_core.ERROR_INVALID_PARAMETER
+        }
+        let merged = bytes_clone(q.data.view_of())
+        let orig_len = merged.len()
+        for i in 0u64..new_opts.len() {
+            let opt = new_opts[i]
+            if !merged.contains(opt) {
+                if merged.len() >= DHCP_REG_MERGED_MAX_LEN {
+                    NetRas5Host.reg_close_key(opened.handle)
+                    return win32_abi_core.ERROR_INVALID_PARAMETER
+                }
+                merged.push(opt)
+            }
+        }
+        if merged.len() == orig_len {
+            NetRas5Host.reg_close_key(opened.handle)
+            return win32_abi_core.ERROR_SUCCESS
+        }
+        move merged
+    } else {
+        bytes_clone(new_opts)
+    }
+    let set_rc = NetRas5Host.reg_set_value(opened.handle, REG_VAL_DHCP_REQUEST_OPTIONS, REG_BINARY, to_write.view_of())
+    NetRas5Host.reg_close_key(opened.handle)
+    set_rc
+}
+
+priv fn dhcp_register_options(
+    mut st: NetRas5State,
+    adapter_va: u64,
+    opts_va: u64,
+    opts_len: u32,
+    out_ev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_ev_va == 0u64 || !guest_accessible(out_ev_va, 8u64, true) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(out_ev_va, 0u64)
+    let len = opts_len.to_u64()
+    if len == 0u64 || len > DHCP_MAX_OPTION_LEN || !guest_accessible(opts_va, len, false) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let .Some(opts) = guest_rd_bytes(opts_va, len) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(adapter_str) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let trimmed = adapter_str.trim()
+    if trimmed.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(adapter) = dhcp_find_adapter(trimmed) else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let ev = NetRas5Host.create_event(false, false, .None)
+    if ev == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    if !dhcp_has_reg_capacity(mut st) {
+        let _ = NetRas5Host.close_handle(ev)
+        return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+    }
+    let mrc = dhcp_merge_request_options(trimmed, opts.view_of())
+    if mrc != 0u32 {
+        let _ = NetRas5Host.close_handle(ev)
+        return mrc
+    }
+    st.dhcp_regs.insert(ev, DhcpParamChangeReg { adapter: .Some(adapter.name) })
+    let _ = guest_wr_u64(out_ev_va, ev)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn dhcp_request_options(
+    adapter_va: u64,
+    req_opts_va: u64,
+    num_opts: u32,
+    pp_list_va: u64,
+    pdw_list_sz_va: u64,
+    pp_ret_va: u64,
+    pdw_ret_cnt_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if pp_list_va == 0u64 || pdw_list_sz_va == 0u64 || pp_ret_va == 0u64 || pdw_ret_cnt_va == 0u64
+        || !guest_accessible(pp_list_va, 8u64, true)
+        || !guest_accessible(pdw_list_sz_va, 4u64, true)
+        || !guest_accessible(pp_ret_va, 8u64, true)
+        || !guest_accessible(pdw_ret_cnt_va, 4u64, true)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if adapter_va == 0u64 || req_opts_va == 0u64 || num_opts == 0u32 {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if num_opts.to_u64() >= DHCP_MAX_OPTION_LEN { return ERR_NO_SYSTEM_RESOURCES }
+    if !guest_accessible(req_opts_va, num_opts.to_u64(), false) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(req_opts) = guest_rd_bytes(req_opts_va, num_opts.to_u64()) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let .Some(adapter_str) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u32(pdw_list_sz_va, 0u32)
+    let _ = guest_wr_u32(pdw_ret_cnt_va, 0u32)
+    let _ = guest_wr_u64(pp_list_va, 0u64)
+    let _ = guest_wr_u64(pp_ret_va, 0u64)
+    let trimmed = adapter_str.trim()
+    if trimmed.is_empty() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(adapter) = dhcp_find_adapter(trimmed) else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+
+    let seen = [false; 256]
+    let ret_ids = std.bytes.Bytes.new()
+    let list_buf = std.bytes.Bytes.new()
+    for opt_id in req_opts {
+        let idx = opt_id.to_u64()
+        if seen[idx] { continue }
+        seen[idx] = true
+        let id32 = opt_id.to_u32()
+        if id32 != OPTION_SUBNET_MASK && id32 != OPTION_HOST_NAME && id32 != OPTION_DEFAULT_TTL
+            && id32 != OPTION_MTU && id32 != OPTION_BROADCAST_ADDRESS
+        {
+            continue
+        }
+        if dhcp_resolve_option(adapter, id32) is .Some(data) {
+            let take = if data.len() > DHCP_MAX_OPTION_LEN { DHCP_MAX_OPTION_LEN } else { data.len() }
+            ret_ids.push_byte(opt_id)
+            list_buf.push_byte(take.to_u8())
+            for j in 0u64..take { list_buf.push_byte(data[j]) }
+        }
+    }
+    let ret_alloc = if ret_ids.len() == 0u64 { 1u64 } else { ret_ids.len() }
+    let list_alloc = if list_buf.len() == 0u64 { 1u64 } else { list_buf.len() }
+    let ret_ptr = NetRas5Host.local_alloc(ret_alloc, true)
+    if ret_ptr == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let list_ptr = NetRas5Host.local_alloc(list_alloc, true)
+    if list_ptr == 0u64 {
+        NetRas5Host.local_free(ret_ptr)
+        return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_wr_bytes(ret_ptr, ret_ids.view_of())
+    let _ = guest_wr_bytes(list_ptr, list_buf.view_of())
+    let _ = guest_wr_u32(pdw_ret_cnt_va, ret_ids.len().to_u32())
+    let _ = guest_wr_u64(pp_ret_va, ret_ptr)
+    let _ = guest_wr_u32(pdw_list_sz_va, list_buf.len().to_u32())
+    let _ = guest_wr_u64(pp_list_va, list_ptr)
+    win32_abi_core.ERROR_SUCCESS
+}

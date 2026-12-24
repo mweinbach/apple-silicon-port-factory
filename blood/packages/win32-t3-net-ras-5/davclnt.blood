@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/davclnt.rs (cross-referenced against
+// Wine 12 include/{npapi.h,winnetwk.h} and MinGW-w64 npapi.h / wnnc.h).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `davclnt.dll`: guest-local WebDAV Network Provider (`NP*`) operations and
+/// `DavCancelConnectionsToServer` (14 direct `.FnPtr` exports; the remaining 2
+/// exports `DavRegisterAuthCallback` and `DavUnregisterAuthCallback` are
+/// registered as `.Forward` bindings to `netapi32.dll`).
+namespace win32_t3_net_ras_5
+
+priv const DAV_PROVIDER_NAME: str = "Web Client Network"
+priv const DAV_WWW_ROOT: str = "DavWWWRoot"
+priv const DAV_ENUM_HANDLE_BASE: u32 = 0x4441_5601
+
+priv const WNNC_NET_DAV: u32 = 0x002E_0000
+priv const WNNC_SPEC_VERSION: u32 = 0x0000_0001
+priv const WNNC_SPEC_VERSION51: u32 = 0x0005_0001
+priv const WNNC_NET_TYPE: u32 = 0x0000_0002
+priv const WNNC_DRIVER_VERSION: u32 = 0x0000_0003
+priv const WNNC_USER: u32 = 0x0000_0004
+priv const WNNC_USR_GETUSER: u32 = 0x0000_0001
+priv const WNNC_CONNECTION: u32 = 0x0000_0006
+priv const WNNC_CON_ADDCONNECTION: u32 = 0x0000_0001
+priv const WNNC_CON_CANCELCONNECTION: u32 = 0x0000_0002
+priv const WNNC_CON_GETCONNECTIONS: u32 = 0x0000_0004
+priv const WNNC_CON_ADDCONNECTION3: u32 = 0x0000_0008
+priv const WNNC_DIALOG: u32 = 0x0000_0008
+priv const WNNC_DLG_FORMATNETWORKNAME: u32 = 0x0000_0080
+priv const WNNC_DLG_GETRESOURCEPARENT: u32 = 0x0000_0200
+priv const WNNC_DLG_GETRESOURCEINFORMATION: u32 = 0x0000_0800
+priv const WNNC_ADMIN: u32 = 0x0000_0009
+priv const WNNC_ENUMERATION: u32 = 0x0000_000B
+priv const WNNC_ENUM_LOCAL: u32 = 0x0000_0002
+priv const WNNC_START: u32 = 0x0000_000C
+priv const WNNC_WAIT_FOR_START: u32 = 0x0000_0001
+
+priv const WNFMT_MULTILINE: u32 = 0x01
+priv const WNFMT_ABBREVIATED: u32 = 0x02
+priv const WNFMT_INENUM: u32 = 0x10
+priv const WNFMT_CONNECTION: u32 = 0x20
+priv const WNFMT_VALID_MASK: u32 = 0x33
+
+priv const RESOURCE_CONNECTED: u32 = 1
+priv const RESOURCE_GLOBALNET: u32 = 2
+priv const RESOURCE_REMEMBERED: u32 = 3
+priv const RESOURCE_RECENT: u32 = 4
+priv const RESOURCE_CONTEXT: u32 = 5
+priv const RESOURCETYPE_ANY: u32 = 0
+priv const RESOURCETYPE_DISK: u32 = 1
+priv const RESOURCETYPE_PRINT: u32 = 2
+priv const RESOURCEUSAGE_CONNECTABLE: u32 = 1
+priv const RESOURCEUSAGE_CONTAINER: u32 = 2
+priv const RESOURCEDISPLAYTYPE_SERVER: u32 = 2
+priv const RESOURCEDISPLAYTYPE_SHARE: u32 = 3
+priv const RESOURCEDISPLAYTYPE_NETWORK: u32 = 6
+priv const UNIVERSAL_NAME_INFO_LEVEL: u32 = 1
+priv const REMOTE_NAME_INFO_LEVEL: u32 = 2
+priv const CONNECT_INTERACTIVE: u32 = 0x0008
+priv const CONNECT_PROMPT: u32 = 0x0010
+priv const CONNECT_DEFERRED: u32 = 0x0400
+
+priv const WN_SUCCESS: u32 = 0
+priv const WN_BAD_HANDLE: u32 = 6
+priv const WN_NOT_SUPPORTED: u32 = 50
+priv const WN_BAD_DEV_TYPE: u32 = 66
+priv const WN_BAD_NETNAME: u32 = 67
+priv const WN_BAD_VALUE: u32 = 87
+priv const WN_BAD_LEVEL: u32 = 124
+priv const WN_MORE_DATA: u32 = 234
+priv const WN_NO_MORE_ENTRIES: u32 = 259
+priv const WN_BAD_POINTER: u32 = 487
+priv const WN_BAD_LOCALNAME: u32 = 1200
+priv const WN_BAD_PROVIDER: u32 = 1204
+priv const WN_NOT_CONNECTED: u32 = 2250
+
+priv const NET_RESOURCE_W_SIZE: u64 = 48
+
+priv struct DavEnumItem {
+    local_name: Option<str>
+    remote_name: str
+}
+
+priv struct DavEnumHandle {
+    items: Vec<DavEnumItem>
+    cursor: u64
+}
+
+priv struct DavPath {
+    host: str
+    secure: bool
+    port: Option<u16>
+    unc_server: str
+    share: Option<str>
+    suffix: str
+    is_explicit_dav: bool
+    from_url: bool
+}
+
+priv fn dav_finish_wnet(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if code != WN_SUCCESS { set_last_error(code) }
+    code
+}
+
+priv fn dav_is_provider(name: str) -> bool { eq_ascii_ci(name, DAV_PROVIDER_NAME) }
+
+priv fn dav_is_drive(name: str) -> bool {
+    name.len() == 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8
+}
+
+priv fn dav_is_lpt(name: str) -> bool {
+    let port = if name.ends_with(":") { name[0u64..name.len() - 1u64] } else { name[0u64..name.len()] }
+    port.len() == 4u64 && starts_with_ascii_ci(port, "LPT") && port.byte(3u64) >= 49u8 && port.byte(3u64) <= 57u8
+}
+
+priv fn dav_rd_wstr_req(p: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if p == 0u64 { return .None }
+    guest_rd_wstr_checked(p, DEFAULT_MAX_STR_LEN)
+}
+
+priv fn dav_rd_wstr_opt(p: u64) -> (bool, Option<str>) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if p == 0u64 { return (true, .None) }
+    match guest_rd_wstr_checked(p, DEFAULT_MAX_STR_LEN) {
+        .Some(s) => (true, .Some(move s))
+        .None => (false, .None)
+    }
+}
+
+priv fn dav_write_wide_sized(s: str, dst: u64, cap_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if cap_va == 0u64 || !guest_accessible(cap_va, 4u64, true) { return WN_BAD_POINTER }
+    let cap = (guest_rd_u32(cap_va) ?? 0u32).to_u64()
+    if dst == 0u64 && cap > 0u64 { return WN_BAD_POINTER }
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let needed_units = raw.len() / 2u64
+    if needed_units > 0xFFFF_FFFFu64 { return WN_BAD_VALUE }
+    if dst == 0u64 || cap < needed_units {
+        let _ = guest_wr_u32(cap_va, needed_units.to_u32())
+        return WN_MORE_DATA
+    }
+    if !guest_accessible(dst, raw.len(), true) { return WN_BAD_POINTER }
+    if !guest_wr_bytes(dst, raw.view_of()) { return WN_BAD_POINTER }
+    WN_SUCCESS
+}
+
+priv fn dav_default_port(secure: bool) -> u16 { if secure { 443u16 } else { 80u16 } }
+
+priv fn dav_parse_port(s: str) -> Option<u16> {
+    let p = parse_dec_u16_strict(s)?
+    if p > 0u16 { .Some(p) } else { .None }
+}
+
+priv fn dav_valid_host(host: str) -> bool {
+    if host.is_empty() || host == "." || host == ".." || host == "?" { return false }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if b <= 0x20u8 || b == 92u8 || b == 47u8 || b == 58u8 || b == 64u8 || b == 63u8
+            || b == 35u8 || b == 42u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dav_parse_url(url: str) -> Option<DavPath> {
+    let secure = if starts_with_ascii_ci(url, "https://") { true }
+        else if starts_with_ascii_ci(url, "http://") { false }
+        else { return .None }
+    let off = if secure { 8u64 } else { 7u64 }
+    let rest = url[off..url.len()]
+    if rest.contains("\\") || rest.contains("?") || rest.contains("#") { return .None }
+    let (authority, tail_raw) = match split_once_ascii(rest, 47u8) {
+        .Some((a, t)) => (a, t)
+        .None => (rest.clone(), "")
+    }
+    let host = ""
+    let raw_port: Option<u16> = .None
+    if split_once_ascii(authority, 58u8) is .Some((h, p)) {
+        if p.contains(":") { return .None }
+        raw_port = .Some(dav_parse_port(p)?)
+        host = move h
+    } else {
+        host = move authority
+    }
+    if !dav_valid_host(host) { return .None }
+    let port: Option<u16> = match raw_port {
+        .Some(p) if p != dav_default_port(secure) => .Some(p)
+        _ => .None
+    }
+    let unc_server = host.clone()
+    if secure { unc_server.push("@SSL") }
+    if port is .Some(p) {
+        unc_server.push("@")
+        std.text.push_u64(mut unc_server, p.to_u64())
+    }
+    let tail = trim_end_byte(tail_raw, 47u8)
+    if tail.starts_with("/") || tail.contains("//") { return .None }
+    if !tail.is_empty() {
+        for seg in tail.split("/") {
+            if seg.is_empty() || seg == "." || seg == ".." { return .None }
+        }
+    }
+    .Some(DavPath {
+        host
+        secure
+        port
+        unc_server
+        share: .Some(DAV_WWW_ROOT)
+        suffix: tail.replace("/", "\\")
+        is_explicit_dav: true
+        from_url: true
+    })
+}
+
+priv fn dav_parse_unc(path: str) -> Option<DavPath> {
+    let rest = if starts_with_ascii_ci(path, "\\\\?\\UNC\\") {
+        path[8u64..path.len()]
+    } else if path.starts_with("\\\\") {
+        path[2u64..path.len()]
+    } else {
+        return .None
+    }
+    if rest.is_empty() || rest.contains(":") || rest.contains("/") || rest.contains("\\\\") {
+        return .None
+    }
+    let (server_token, tail_raw) = match split_once_ascii(rest, 92u8) {
+        .Some((s, t)) => (s, t)
+        .None => (rest.clone(), "")
+    }
+    let tags = server_token.split("@")
+    if tags.is_empty() || tags.len() > 3u64 { return .None }
+    let host = tags[0u64].clone()
+    if !dav_valid_host(host) { return .None }
+    let secure = false
+    let port_idx: u64 = 1u64
+    if tags.len() >= 2u64 && eq_ascii_ci(tags[1u64], "SSL") {
+        secure = true
+        port_idx = 2u64
+    }
+    let explicit_port: Option<u16> = .None
+    if tags.len() > port_idx {
+        if tags.len() != port_idx + 1u64 { return .None }
+        explicit_port = .Some(dav_parse_port(tags[port_idx])?)
+    }
+    let has_tag = secure || explicit_port.is_some()
+    let port: Option<u16> = match explicit_port {
+        .Some(p) if p != dav_default_port(secure) => .Some(p)
+        _ => .None
+    }
+    let tail = if tail_raw.ends_with("\\") { tail_raw[0u64..tail_raw.len() - 1u64] } else { tail_raw[0u64..tail_raw.len()] }
+    let share: Option<str> = .None
+    let suffix = ""
+    if !tail.is_empty() {
+        let (s, rem) = match split_once_ascii(tail, 92u8) {
+            .Some((a, b)) => (a, b)
+            .None => (tail.clone(), "")
+        }
+        if s.is_empty() || s == "." || s == ".." { return .None }
+        if !rem.is_empty() {
+            for seg in rem.split("\\") {
+                if seg.is_empty() || seg == "." || seg == ".." { return .None }
+            }
+        }
+        share = .Some(move s)
+        suffix = move rem
+    }
+    let share_is_root = match share {
+        .Some(s) => eq_ascii_ci(s, DAV_WWW_ROOT)
+        .None => false
+    }
+    .Some(DavPath {
+        host
+        secure
+        port
+        unc_server: server_token
+        share
+        suffix
+        is_explicit_dav: has_tag || share_is_root
+        from_url: false
+    })
+}
+
+priv fn dav_parse_path(raw: str) -> Option<DavPath> {
+    if raw.is_empty() { return .None }
+    if starts_with_ascii_ci(raw, "http://") || starts_with_ascii_ci(raw, "https://") {
+        return dav_parse_url(raw)
+    }
+    dav_parse_unc(raw)
+}
+
+priv fn dav_host_display(p: DavPath) -> str {
+    match p.port {
+        .Some(port) => {
+            let s = p.host.clone()
+            s.push(":")
+            std.text.push_u64(mut s, port.to_u64())
+            move s
+        }
+        .None => p.host.clone()
+    }
+}
+
+priv fn dav_canonical_server(p: DavPath) -> str {
+    let s = p.host.clone()
+    if p.secure { s.push("@SSL") }
+    if p.port is .Some(port) {
+        s.push("@")
+        std.text.push_u64(mut s, port.to_u64())
+    }
+    move s
+}
+
+priv fn dav_server_unc(p: DavPath) -> str { "\\\\${p.unc_server}" }
+
+priv fn dav_share_unc(p: DavPath) -> Option<str> {
+    match p.share {
+        .Some(sh) => .Some("\\\\${p.unc_server}\\$sh")
+        .None => .None
+    }
+}
+
+priv fn dav_full_unc(p: DavPath) -> str {
+    match p.share {
+        .Some(sh) if !p.suffix.is_empty() => "\\\\${p.unc_server}\\$sh\\${p.suffix}"
+        .Some(sh) => "\\\\${p.unc_server}\\$sh"
+        .None => dav_server_unc(p)
+    }
+}
+
+priv fn dav_canonical_key(p: DavPath) -> str {
+    let srv = dav_canonical_server(p)
+    let full = match p.share {
+        .Some(sh) if !p.suffix.is_empty() => "\\\\$srv\\$sh\\${p.suffix}"
+        .Some(sh) => "\\\\$srv\\$sh"
+        .None => "\\\\$srv"
+    }
+    ascii_to_lower(full)
+}
+
+priv fn dav_canonical_url(p: DavPath) -> str {
+    let scheme = if p.secure { "https" } else { "http" }
+    let base = "$scheme://${dav_host_display(p)}"
+    if p.suffix.is_empty() { base } else { "$base/${p.suffix.replace("\\", "/")}" }
+}
+
+priv fn dav_char_count(s: str) -> u64 {
+    let c: u64 = 0u64
+    for _ in s.chars() { c += 1u64 }
+    c
+}
+
+priv fn dav_abbreviate(text: str, max_chars: u64) -> str {
+    if max_chars < 4u64 || dav_char_count(text) <= max_chars { return text.clone() }
+    let keep = max_chars - 3u64
+    let taken: u64 = 0u64
+    let byte_end: u64 = 0u64
+    while byte_end < text.len() && taken < keep {
+        let dec = std.text.decode_char(text, byte_end)
+        byte_end += dec.len
+        taken += 1u64
+    }
+    let out = text[0u64..byte_end].clone()
+    out.push("...")
+    move out
+}
+
+priv fn dav_format_name(p: DavPath, flags: u32, ave_cpl: u32) -> str {
+    let multiline = (flags & WNFMT_MULTILINE) != 0u32
+    let abbreviated = (flags & WNFMT_ABBREVIATED) != 0u32
+    let limit = ave_cpl.to_u64()
+    if abbreviated {
+        let host = dav_host_display(p)
+        let target: Option<str> = match p.share {
+            .Some(sh) if eq_ascii_ci(sh, DAV_WWW_ROOT) && !p.suffix.is_empty() => {
+                if p.from_url { .Some(p.suffix.replace("\\", "/")) } else { .Some(p.suffix.clone()) }
+            }
+            .Some(sh) if !p.suffix.is_empty() => .Some("$sh\\${p.suffix}")
+            .Some(sh) => .Some(sh.clone())
+            .None => .None
+        }
+        if target is .Some(t) {
+            let single = "$t on '$host'"
+            if limit > 0u64 && dav_char_count(single) > limit {
+                if multiline { return "$t\non '$host'" }
+                if limit >= 4u64 { return dav_abbreviate(single, limit) }
+            }
+            return move single
+        }
+        if limit >= 4u64 && dav_char_count(host) > limit { return dav_abbreviate(host, limit) }
+        return move host
+    }
+    if p.from_url {
+        let full = dav_canonical_url(p)
+        if multiline && limit > 0u64 && dav_char_count(full) > limit && !p.suffix.is_empty() {
+            let scheme = if p.secure { "https" } else { "http" }
+            return "$scheme://${dav_host_display(p)}\n/${p.suffix.replace("\\", "/")}"
+        }
+        return move full
+    }
+    let full = dav_full_unc(p)
+    if multiline && limit > 0u64 && dav_char_count(full) > limit {
+        if p.share is .Some(sh) {
+            if p.suffix.is_empty() { return "\\\\${p.unc_server}\n\\$sh" }
+            return "\\\\${p.unc_server}\n\\$sh\\${p.suffix}"
+        }
+    }
+    move full
+}
+
+priv fn dav_is_mapping(m: MprMapping) -> bool {
+    if m.assignment != 0u32 { return false }
+    match dav_parse_path(m.remote) {
+        .Some(p) => p.is_explicit_dav && p.share.is_some()
+        .None => false
+    }
+}
+
+priv fn dav_mappings() -> Vec<MprMapping> needs { NetRas5Host } {
+    let all = NetRas5Host.mpr_mappings(.None)
+    let out: Vec<MprMapping> = []
+    for m in move all {
+        if dav_is_mapping(m) { out.push(move m) }
+    }
+    move out
+}
+
+priv fn dav_find_drive(drive: str) -> Option<MprMapping> needs { NetRas5Host } {
+    let ms = NetRas5Host.mpr_mappings(.Some(drive.clone()))
+    for m in move ms {
+        if dav_is_mapping(m) && eq_ascii_ci(m.local, drive) { return .Some(move m) }
+    }
+    .None
+}
+
+priv fn dav_find_mapping(name: str) -> Option<MprMapping> needs { NetRas5Host } {
+    if dav_is_drive(name) { return dav_find_drive(name) }
+    let qkey: Option<str> = match dav_parse_path(name) {
+        .Some(p) => .Some(dav_canonical_key(p))
+        .None => .None
+    }
+    let dms = dav_mappings()
+    for m in move dms {
+        if eq_ascii_ci(m.remote, name) { return .Some(move m) }
+        if qkey is .Some(qk) {
+            if dav_parse_path(m.remote) is .Some(mp) && dav_canonical_key(mp) == qk {
+                return .Some(move m)
+            }
+        }
+    }
+    .None
+}
+
+priv fn dav_find_prefix_conn(p: DavPath) -> Option<(str, str)> needs { NetRas5Host } {
+    let target_srv = dav_canonical_server(p)
+    let .Some(target_sh) = p.share else { return .None }
+    let tsegs: Vec<str> = if p.suffix.is_empty() { [] } else { p.suffix.split("\\") }
+    let best_score: u64 = 0u64
+    let best_conn = ""
+    let best_rem = ""
+    let dms = dav_mappings()
+    for m in move dms {
+        let .Some(mp) = dav_parse_path(m.remote) else { continue }
+        let .Some(msh) = mp.share else { continue }
+        if !eq_ascii_ci(dav_canonical_server(mp), target_srv) || !eq_ascii_ci(msh, target_sh) { continue }
+        let msegs: Vec<str> = if mp.suffix.is_empty() { [] } else { mp.suffix.split("\\") }
+        if tsegs.len() < msegs.len() { continue }
+        let matched = for i in 0u64..msegs.len() {
+            if !eq_ascii_ci(msegs[i], tsegs[i]) { break false }
+        } else { true }
+        if !matched { continue }
+        let score = 1u64 + msegs.len()
+        if score > best_score {
+            best_score = score
+            best_conn = trim_end_byte(m.remote, 92u8)
+            if tsegs.len() == msegs.len() {
+                best_rem = ""
+            } else {
+                let rem = ""
+                for i in msegs.len()..tsegs.len() {
+                    rem.push("\\")
+                    rem.push(tsegs[i])
+                }
+                best_rem = move rem
+            }
+        }
+    }
+    if best_score == 0u64 { .None } else { .Some((move best_conn, move best_rem)) }
+}
+
+priv fn dav_rd_nr(va: u64) -> Option<(u32, u64, u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    // Returns (dw_type, lp_local_name, lp_remote_name, lp_provider).
+    let dw_type = guest_rd_u32(va + 4u64)?
+    let lp_local = guest_rd_u64(va + 16u64)?
+    let lp_remote = guest_rd_u64(va + 24u64)?
+    let lp_prov = guest_rd_u64(va + 40u64)?
+    .Some((dw_type, lp_local, lp_remote, lp_prov))
+}
+
+priv fn dav_wr_nr(
+    va: u64,
+    scope: u32,
+    ty: u32,
+    disp: u32,
+    usage: u32,
+    p_local: u64,
+    p_remote: u64,
+    p_prov: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(va, scope)
+    let _ = guest_wr_u32(va + 4u64, ty)
+    let _ = guest_wr_u32(va + 8u64, disp)
+    let _ = guest_wr_u32(va + 12u64, usage)
+    let _ = guest_wr_u64(va + 16u64, p_local)
+    let _ = guest_wr_u64(va + 24u64, p_remote)
+    let _ = guest_wr_u64(va + 32u64, 0u64)
+    let _ = guest_wr_u64(va + 40u64, p_prov)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `davclnt.dll` implementations
+// ---------------------------------------------------------------------------
+
+priv fn dav_np_get_caps(idx: u32) -> u32 {
+    match idx {
+        WNNC_SPEC_VERSION => WNNC_SPEC_VERSION51
+        WNNC_NET_TYPE => WNNC_NET_DAV
+        WNNC_DRIVER_VERSION => 0x0001_0000u32
+        WNNC_USER => WNNC_USR_GETUSER
+        WNNC_CONNECTION => WNNC_CON_ADDCONNECTION | WNNC_CON_ADDCONNECTION3 | WNNC_CON_CANCELCONNECTION | WNNC_CON_GETCONNECTIONS
+        WNNC_DIALOG => WNNC_DLG_FORMATNETWORKNAME | WNNC_DLG_GETRESOURCEPARENT | WNNC_DLG_GETRESOURCEINFORMATION
+        WNNC_ADMIN => 0u32
+        WNNC_ENUMERATION => WNNC_ENUM_LOCAL
+        WNNC_START => WNNC_WAIT_FOR_START
+        _ => 0u32
+    }
+}
+
+priv fn dav_np_format_network_name(
+    remote_va: u64,
+    fmt_va: u64,
+    len_va: u64,
+    flags: u32,
+    ave_cpl: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if (flags & (WNFMT_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 { return dav_finish_wnet(WN_BAD_VALUE) }
+    if remote_va == 0u64 || len_va == 0u64 || !guest_accessible(len_va, 4u64, true) {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    let .Some(remote) = dav_rd_wstr_req(remote_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some(parsed) = dav_parse_path(remote) else { return dav_finish_wnet(WN_BAD_NETNAME) }
+    if !parsed.is_explicit_dav && dav_find_mapping(remote).is_none() {
+        return dav_finish_wnet(WN_BAD_NETNAME)
+    }
+    let formatted = dav_format_name(parsed, flags, ave_cpl)
+    dav_finish_wnet(dav_write_wide_sized(formatted, fmt_va, len_va))
+}
+
+priv fn dav_np_get_resource_info(
+    nr_va: u64,
+    buf_va: u64,
+    cb_va: u64,
+    sys_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if nr_va == 0u64 || cb_va == 0u64 || !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) || !guest_accessible(cb_va, 4u64, true) {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    if sys_va != 0u64 && !guest_accessible(sys_va, 8u64, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+    let cap = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+    if buf_va == 0u64 && cap > 0u64 { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some((dw_type, _, lp_remote, lp_prov)) = dav_rd_nr(nr_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    let (pok, prov_opt) = dav_rd_wstr_opt(lp_prov)
+    if !pok { return dav_finish_wnet(WN_BAD_POINTER) }
+    let explicit_prov = false
+    if prov_opt is .Some(ps) && !ps.is_empty() {
+        if !dav_is_provider(ps) { return dav_finish_wnet(WN_BAD_PROVIDER) }
+        explicit_prov = true
+    }
+    if dw_type != RESOURCETYPE_ANY && dw_type != RESOURCETYPE_DISK { return dav_finish_wnet(WN_BAD_DEV_TYPE) }
+    let (rok, rem_opt) = dav_rd_wstr_opt(lp_remote)
+    if !rok { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some(remote) = rem_opt else { return dav_finish_wnet(WN_BAD_NETNAME) }
+    let .Some(parsed) = dav_parse_path(remote) else { return dav_finish_wnet(WN_BAD_NETNAME) }
+    let active = dav_find_prefix_conn(parsed)
+    if !parsed.is_explicit_dav && !explicit_prov && active.is_none() { return dav_finish_wnet(WN_BAD_NETNAME) }
+
+    let res_remote = ""
+    let sys_str = ""
+    let res_type = RESOURCETYPE_DISK
+    let disp_type = RESOURCEDISPLAYTYPE_SHARE
+    let usage = RESOURCEUSAGE_CONNECTABLE
+    if active is .Some((conn, rem)) {
+        res_remote = move conn
+        sys_str = move rem
+    } else if dav_share_unc(parsed) is .Some(sh_root) {
+        res_remote = move sh_root
+        if !parsed.suffix.is_empty() { sys_str = "\\${parsed.suffix}" }
+    } else {
+        if dw_type == RESOURCETYPE_DISK { return dav_finish_wnet(WN_BAD_DEV_TYPE) }
+        res_remote = dav_server_unc(parsed)
+        res_type = RESOURCETYPE_ANY
+        disp_type = RESOURCEDISPLAYTYPE_SERVER
+        usage = RESOURCEUSAGE_CONTAINER
+    }
+    let rem_b = win32_rt_base.utf8_to_utf16le_z(res_remote)
+    let prov_b = win32_rt_base.utf8_to_utf16le_z(DAV_PROVIDER_NAME)
+    let sys_b: Vec<u8> = if sys_str.is_empty() { [] } else { win32_rt_base.utf8_to_utf16le_z(sys_str) }
+    let needed = NET_RESOURCE_W_SIZE + rem_b.len() + prov_b.len() + sys_b.len()
+    if needed > 0xFFFF_FFFFu64 { return dav_finish_wnet(WN_BAD_VALUE) }
+    if buf_va == 0u64 || cap < needed {
+        let _ = guest_wr_u32(cb_va, needed.to_u32())
+        return dav_finish_wnet(WN_MORE_DATA)
+    }
+    if !guest_accessible(buf_va, needed, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+    let off = NET_RESOURCE_W_SIZE
+    let p_rem = buf_va + off
+    let _ = guest_wr_bytes(p_rem, rem_b.view_of())
+    off += rem_b.len()
+    let p_prov = buf_va + off
+    let _ = guest_wr_bytes(p_prov, prov_b.view_of())
+    off += prov_b.len()
+    if sys_va != 0u64 {
+        if sys_b.is_empty() {
+            let _ = guest_wr_u64(sys_va, 0u64)
+        } else {
+            let p_sys = buf_va + off
+            let _ = guest_wr_bytes(p_sys, sys_b.view_of())
+            let _ = guest_wr_u64(sys_va, p_sys)
+        }
+    }
+    dav_wr_nr(buf_va, 0u32, res_type, disp_type, usage, 0u64, p_rem, p_prov)
+    WN_SUCCESS
+}
+
+priv fn dav_np_get_resource_parent(
+    nr_va: u64,
+    buf_va: u64,
+    cb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if nr_va == 0u64 || cb_va == 0u64 || !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) || !guest_accessible(cb_va, 4u64, true) {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    let cap = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+    if buf_va == 0u64 && cap > 0u64 { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some((dw_type, _, lp_remote, lp_prov)) = dav_rd_nr(nr_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    let (pok, prov_opt) = dav_rd_wstr_opt(lp_prov)
+    if !pok { return dav_finish_wnet(WN_BAD_POINTER) }
+    if !(prov_opt is .Some(ps) && dav_is_provider(ps)) { return dav_finish_wnet(WN_BAD_PROVIDER) }
+    if dw_type != RESOURCETYPE_ANY && dw_type != RESOURCETYPE_DISK { return dav_finish_wnet(WN_BAD_DEV_TYPE) }
+    let (rok, rem_opt) = dav_rd_wstr_opt(lp_remote)
+    if !rok { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some(remote) = rem_opt else { return dav_finish_wnet(WN_BAD_NETNAME) }
+    let .Some(parsed) = dav_parse_path(remote) else { return dav_finish_wnet(WN_BAD_NETNAME) }
+
+    let rem_b: Vec<u8> = []
+    let disp_type = RESOURCEDISPLAYTYPE_NETWORK
+    if parsed.share.is_some() {
+        rem_b = win32_rt_base.utf8_to_utf16le_z(dav_server_unc(parsed))
+        disp_type = RESOURCEDISPLAYTYPE_SERVER
+    } else if dw_type == RESOURCETYPE_DISK {
+        return dav_finish_wnet(WN_BAD_DEV_TYPE)
+    }
+    let prov_b = win32_rt_base.utf8_to_utf16le_z(DAV_PROVIDER_NAME)
+    let needed = NET_RESOURCE_W_SIZE + rem_b.len() + prov_b.len()
+    if needed > 0xFFFF_FFFFu64 { return dav_finish_wnet(WN_BAD_VALUE) }
+    if buf_va == 0u64 || cap < needed {
+        let _ = guest_wr_u32(cb_va, needed.to_u32())
+        return dav_finish_wnet(WN_MORE_DATA)
+    }
+    if !guest_accessible(buf_va, needed, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+    let off = NET_RESOURCE_W_SIZE
+    let p_rem = if rem_b.is_empty() { 0u64 } else {
+        let p = buf_va + off
+        let _ = guest_wr_bytes(p, rem_b.view_of())
+        off += rem_b.len()
+        p
+    }
+    let p_prov = buf_va + off
+    let _ = guest_wr_bytes(p_prov, prov_b.view_of())
+    dav_wr_nr(buf_va, 0u32, RESOURCETYPE_ANY, disp_type, RESOURCEUSAGE_CONTAINER, 0u64, p_rem, p_prov)
+    WN_SUCCESS
+}
+
+priv fn dav_np_get_universal_name(
+    local_va: u64,
+    level: u32,
+    buf_va: u64,
+    cb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if local_va == 0u64 || cb_va == 0u64 || !guest_accessible(cb_va, 4u64, true) {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    let cap = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+    if buf_va == 0u64 && cap > 0u64 { return dav_finish_wnet(WN_BAD_POINTER) }
+    if level != UNIVERSAL_NAME_INFO_LEVEL && level != REMOTE_NAME_INFO_LEVEL {
+        return dav_finish_wnet(WN_BAD_LEVEL)
+    }
+    let .Some(local_path) = dav_rd_wstr_req(local_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    if local_path.len() < 2u64 || !is_ascii_alpha(local_path.byte(0u64)) || local_path.byte(1u64) != 58u8 {
+        return dav_finish_wnet(WN_BAD_LOCALNAME)
+    }
+    let drive = local_path[0u64..2u64]
+    let .Some(mapping) = dav_find_drive(drive) else { return dav_finish_wnet(WN_NOT_CONNECTED) }
+    let conn = trim_end_byte(mapping.remote, 92u8)
+    let tail = local_path[2u64..local_path.len()]
+    let rem = if tail.is_empty() || tail.starts_with("\\") { tail.clone() } else { "\\$tail" }
+    let univ = "$conn$rem"
+    let univ_b = win32_rt_base.utf8_to_utf16le_z(univ)
+    if level == UNIVERSAL_NAME_INFO_LEVEL {
+        let needed = 8u64 + univ_b.len()
+        if needed > 0xFFFF_FFFFu64 { return dav_finish_wnet(WN_BAD_VALUE) }
+        if buf_va == 0u64 || cap < needed {
+            let _ = guest_wr_u32(cb_va, needed.to_u32())
+            return dav_finish_wnet(WN_MORE_DATA)
+        }
+        if !guest_accessible(buf_va, needed, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+        let p_u = buf_va + 8u64
+        let _ = guest_wr_bytes(p_u, univ_b.view_of())
+        let _ = guest_wr_u64(buf_va, p_u)
+        return WN_SUCCESS
+    }
+    let conn_b = win32_rt_base.utf8_to_utf16le_z(conn)
+    let rem_b = win32_rt_base.utf8_to_utf16le_z(rem)
+    let needed = 24u64 + univ_b.len() + conn_b.len() + rem_b.len()
+    if needed > 0xFFFF_FFFFu64 { return dav_finish_wnet(WN_BAD_VALUE) }
+    if buf_va == 0u64 || cap < needed {
+        let _ = guest_wr_u32(cb_va, needed.to_u32())
+        return dav_finish_wnet(WN_MORE_DATA)
+    }
+    if !guest_accessible(buf_va, needed, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+    let p_u = buf_va + 24u64
+    let _ = guest_wr_bytes(p_u, univ_b.view_of())
+    let p_c = p_u + univ_b.len()
+    let _ = guest_wr_bytes(p_c, conn_b.view_of())
+    let p_r = p_c + conn_b.len()
+    let _ = guest_wr_bytes(p_r, rem_b.view_of())
+    let _ = guest_wr_u64(buf_va, p_u)
+    let _ = guest_wr_u64(buf_va + 8u64, p_c)
+    let _ = guest_wr_u64(buf_va + 16u64, p_r)
+    WN_SUCCESS
+}
+
+priv fn dav_np_get_connection(
+    local_va: u64,
+    remote_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if local_va == 0u64 || len_va == 0u64 || !guest_accessible(len_va, 4u64, true) {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    let cap = guest_rd_u32(len_va) ?? 0u32
+    if remote_va == 0u64 && cap > 0u32 { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some(local) = dav_rd_wstr_req(local_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    if dav_is_drive(local) {
+        let .Some(m) = dav_find_drive(local) else { return dav_finish_wnet(WN_NOT_CONNECTED) }
+        return dav_finish_wnet(dav_write_wide_sized(m.remote, remote_va, len_va))
+    }
+    if dav_is_lpt(local) { return dav_finish_wnet(WN_NOT_CONNECTED) }
+    dav_finish_wnet(WN_BAD_LOCALNAME)
+}
+
+priv fn dav_np_get_user(
+    name_va: u64,
+    user_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if len_va == 0u64 || !guest_accessible(len_va, 4u64, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+    let cap = guest_rd_u32(len_va) ?? 0u32
+    if user_va == 0u64 && cap > 0u32 { return dav_finish_wnet(WN_BAD_POINTER) }
+    let (ok, name_opt) = dav_rd_wstr_opt(name_va)
+    if !ok { return dav_finish_wnet(WN_BAD_POINTER) }
+    let user = if name_opt is .Some(n) && !n.is_empty() {
+        let .Some(m) = dav_find_mapping(n) else { return dav_finish_wnet(WN_NOT_CONNECTED) }
+        if !m.domain.is_empty() && !m.user.is_empty() {
+            "${m.domain}\\${m.user}"
+        } else if !m.user.is_empty() {
+            m.user.clone()
+        } else {
+            NetRas5Host.current_username()
+        }
+    } else {
+        NetRas5Host.current_username()
+    }
+    dav_finish_wnet(dav_write_wide_sized(user, user_va, len_va))
+}
+
+priv fn dav_np_add_connection3(
+    nr_va: u64,
+    password_va: u64,
+    user_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if nr_va == 0u64 || !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    if password_va != 0u64 || (flags & (CONNECT_INTERACTIVE | CONNECT_PROMPT | CONNECT_DEFERRED)) != 0u32 {
+        return dav_finish_wnet(WN_NOT_SUPPORTED)
+    }
+    let .Some((dw_type, lp_local, lp_remote, _)) = dav_rd_nr(nr_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    if dw_type != RESOURCETYPE_DISK && dw_type != RESOURCETYPE_ANY { return dav_finish_wnet(WN_BAD_DEV_TYPE) }
+    let .Some(remote) = dav_rd_wstr_req(lp_remote) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    let (lok, local_opt) = dav_rd_wstr_opt(lp_local)
+    let (uok, user_opt) = dav_rd_wstr_opt(user_va)
+    if !lok || !uok { return dav_finish_wnet(WN_BAD_POINTER) }
+    let .Some(drive) = local_opt else { return dav_finish_wnet(WN_NOT_SUPPORTED) }
+    if drive.is_empty() { return dav_finish_wnet(WN_NOT_SUPPORTED) }
+    if !dav_is_drive(drive) { return dav_finish_wnet(WN_BAD_LOCALNAME) }
+    let .Some(p) = dav_parse_path(remote) else { return dav_finish_wnet(WN_BAD_NETNAME) }
+    if !p.is_explicit_dav || p.share.is_none() { return dav_finish_wnet(WN_BAD_NETNAME) }
+    let .Some(source) = dav_find_mapping(remote) else { return dav_finish_wnet(WN_BAD_NETNAME) }
+    dav_finish_wnet(NetRas5Host.mpr_alias_disk(drive, source.remote, user_opt, DAV_PROVIDER_NAME))
+}
+
+priv fn dav_cancel_connections_to_server(name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(name) = dav_rd_wstr_req(name_va) else { return WN_BAD_VALUE }
+    if name.is_empty() { return WN_BAD_VALUE }
+    let bare = dav_valid_host(name)
+    let .Some(target) = (if bare { dav_parse_unc("\\\\$name") } else { dav_parse_path(name) }) else {
+        return WN_BAD_NETNAME
+    }
+    let key = dav_canonical_key(target)
+    let removed_any = false
+    for m in NetRas5Host.mpr_mappings(.None) {
+        if m.assignment != 0u32 { continue }
+        let .Some(path) = dav_parse_path(m.remote) else { continue }
+        if !path.is_explicit_dav || path.share.is_none() || !eq_ascii_ci(target.host, path.host) { continue }
+        let hit = if bare || (target.share.is_none() && !target.is_explicit_dav) {
+            true
+        } else if target.share.is_none() || (target.from_url && target.suffix.is_empty()) {
+            path.secure == target.secure && path.port == target.port
+        } else {
+            dav_canonical_key(path) == key
+        }
+        if hit {
+            let k = if !m.local.is_empty() { m.local.clone() } else { m.remote.clone() }
+            if NetRas5Host.mpr_remove_if_remote(k, 2u32, .Some(m.remote.clone())) == WN_SUCCESS {
+                removed_any = true
+            }
+        }
+    }
+    if removed_any { WN_SUCCESS } else { WN_NOT_CONNECTED }
+}
+
+priv fn dav_np_cancel_connection(name_va: u64, force_flag: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(name) = dav_rd_wstr_req(name_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+    if name.is_empty() { return dav_finish_wnet(WN_NOT_CONNECTED) }
+    let .Some(m) = dav_find_mapping(name) else { return dav_finish_wnet(WN_NOT_CONNECTED) }
+    let key = if !m.local.is_empty() { m.local.clone() } else { m.remote.clone() }
+    let force = if force_flag != 0u32 { 2u32 } else { 1u32 }
+    let rc = NetRas5Host.mpr_remove_if_remote(key, force, .Some(m.remote.clone()))
+    dav_finish_wnet(if rc == WN_SUCCESS { WN_SUCCESS } else { WN_NOT_CONNECTED })
+}
+
+priv fn dav_np_open_enum(
+    mut st: NetRas5State,
+    scope: u32,
+    ty: u32,
+    usage: u32,
+    nr_va: u64,
+    out_h_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_h_va == 0u64 || !guest_accessible(out_h_va, 8u64, true) { return dav_finish_wnet(WN_BAD_POINTER) }
+    let _ = guest_wr_u64(out_h_va, 0u64)
+    if ty != RESOURCETYPE_ANY && ty != RESOURCETYPE_DISK && ty != RESOURCETYPE_PRINT {
+        return dav_finish_wnet(WN_BAD_VALUE)
+    }
+    if nr_va != 0u64 {
+        if !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) { return dav_finish_wnet(WN_BAD_POINTER) }
+        let .Some((_, _, _, lp_prov)) = dav_rd_nr(nr_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
+        let (pok, prov_opt) = dav_rd_wstr_opt(lp_prov)
+        if !pok { return dav_finish_wnet(WN_BAD_POINTER) }
+        if prov_opt is .Some(ps) && !ps.is_empty() && !dav_is_provider(ps) {
+            return dav_finish_wnet(WN_BAD_PROVIDER)
+        }
+    }
+    if scope == RESOURCE_CONNECTED {
+        let include_disk = ty == RESOURCETYPE_ANY || ty == RESOURCETYPE_DISK
+        let include_usage = usage == 0u32 || (usage & RESOURCEUSAGE_CONNECTABLE) != 0u32
+        let items: Vec<DavEnumItem> = []
+        if include_disk && include_usage {
+            let dms = dav_mappings()
+    for m in move dms {
+                let loc: Option<str> = if m.local.is_empty() { .None } else { .Some(m.local) }
+                items.push(DavEnumItem { local_name: move loc, remote_name: m.remote })
+            }
+        }
+        let id = st.dav_next_enum
+        let next = wrap_add_u32(id, 1u32)
+        st.dav_next_enum = if next < DAV_ENUM_HANDLE_BASE { DAV_ENUM_HANDLE_BASE } else { next }
+        let h = id.to_u64()
+        st.dav_enums.insert(h, DavEnumHandle { items, cursor: 0u64 })
+        let _ = guest_wr_u64(out_h_va, h)
+        return WN_SUCCESS
+    }
+    if scope == RESOURCE_GLOBALNET || scope == RESOURCE_REMEMBERED || scope == RESOURCE_RECENT || scope == RESOURCE_CONTEXT {
+        return dav_finish_wnet(WN_NOT_SUPPORTED)
+    }
+    dav_finish_wnet(WN_BAD_VALUE)
+}
+
+priv fn dav_enum_item_bytes(item: DavEnumItem, prov_bytes: u64) -> u64 {
+    let loc_b = match item.local_name {
+        .Some(s) => (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+        .None => 0u64
+    }
+    let rem_b = (win32_rt_base.utf16_code_unit_len(item.remote_name) + 1u64) * 2u64
+    NET_RESOURCE_W_SIZE + loc_b + rem_b + prov_bytes
+}
+
+priv fn dav_np_enum_resource(
+    mut st: NetRas5State,
+    h_enum: u64,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if h_enum == 0u64 { return dav_finish_wnet(WN_BAD_HANDLE) }
+    if count_va == 0u64 || buf_va == 0u64 || size_va == 0u64
+        || !guest_accessible(count_va, 4u64, true)
+        || !guest_accessible(size_va, 4u64, true)
+    {
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    let requested = guest_rd_u32(count_va) ?? 0u32
+    if requested == 0u32 { return dav_finish_wnet(WN_BAD_VALUE) }
+    let cap = (guest_rd_u32(size_va) ?? 0u32).to_u64()
+    let .Some(en) = st.dav_enums.remove(h_enum) else { return dav_finish_wnet(WN_BAD_HANDLE) }
+    if en.cursor >= en.items.len() {
+        st.dav_enums.insert(h_enum, move en)
+        let _ = guest_wr_u32(count_va, 0u32)
+        return dav_finish_wnet(WN_NO_MORE_ENTRIES)
+    }
+    let rem_count = en.items.len() - en.cursor
+    let limit = if requested == 0xFFFF_FFFFu32 { rem_count } else {
+        let r = requested.to_u64()
+        if r < rem_count { r } else { rem_count }
+    }
+    let prov_b = win32_rt_base.utf8_to_utf16le_z(DAV_PROVIDER_NAME)
+    let first_need = dav_enum_item_bytes(en.items[en.cursor], prov_b.len())
+    if cap < first_need {
+        st.dav_enums.insert(h_enum, move en)
+        let _ = guest_wr_u32(count_va, 0u32)
+        let _ = guest_wr_u32(size_va, first_need.to_u32())
+        return dav_finish_wnet(WN_MORE_DATA)
+    }
+    let count: u64 = 0u64
+    let total: u64 = 0u64
+    while count < limit {
+        let add = dav_enum_item_bytes(en.items[en.cursor + count], prov_b.len())
+        if total + add > cap { break }
+        total += add
+        count += 1u64
+    }
+    if !guest_accessible(buf_va, total, true) {
+        st.dav_enums.insert(h_enum, move en)
+        return dav_finish_wnet(WN_BAD_POINTER)
+    }
+    let str_off = count * NET_RESOURCE_W_SIZE
+    for idx in 0u64..count {
+        let item = en.items[en.cursor + idx]
+        let p_loc = if item.local_name is .Some(ls) {
+            let lb = win32_rt_base.utf8_to_utf16le_z(ls)
+            let p = buf_va + str_off
+            let _ = guest_wr_bytes(p, lb.view_of())
+            str_off += lb.len()
+            p
+        } else { 0u64 }
+        let rb = win32_rt_base.utf8_to_utf16le_z(item.remote_name)
+        let p_rem = buf_va + str_off
+        let _ = guest_wr_bytes(p_rem, rb.view_of())
+        str_off += rb.len()
+        let p_prov = buf_va + str_off
+        let _ = guest_wr_bytes(p_prov, prov_b.view_of())
+        str_off += prov_b.len()
+        dav_wr_nr(buf_va + idx * NET_RESOURCE_W_SIZE, RESOURCE_CONNECTED, RESOURCETYPE_DISK, RESOURCEDISPLAYTYPE_SHARE, RESOURCEUSAGE_CONNECTABLE, p_loc, p_rem, p_prov)
+    }
+    en.cursor += count
+    st.dav_enums.insert(h_enum, move en)
+    let _ = guest_wr_u32(count_va, count.to_u32())
+    WN_SUCCESS
+}
+
+priv fn dav_np_close_enum(mut st: NetRas5State, h_enum: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_enum == 0u64 { return dav_finish_wnet(WN_BAD_HANDLE) }
+    if st.dav_enums.remove(h_enum).is_some() { WN_SUCCESS } else { dav_finish_wnet(WN_BAD_HANDLE) }
+}

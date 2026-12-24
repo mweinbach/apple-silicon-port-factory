@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/dhcpcsvc/madcap.rs (clean-room RFC 2730
+// / MinGW-w64 madcapcl.h guest-local multicast scope and lease management).
+
+/// MADCAP client exports on `dhcpcsvc.dll` (7 exports):
+/// `McastApiStartup`, `McastApiCleanup`, `McastGenUID`, `McastEnumerateScopes`,
+/// `McastRequestAddress`, `McastRenewAddress`, and `McastReleaseAddress`.
+namespace win32_t3_net_ras_5
+
+priv const MCAST_API_CURRENT_VERSION: u32 = 1
+priv const MCAST_CLIENT_ID_LEN: u64 = 17
+priv const MCAST_MAX_CLIENT_ID_LEN: u64 = 256
+priv const MCAST_SCOPES_SUBKEY: str = "SYSTEM\\CurrentControlSet\\Services\\Dhcp\\Parameters\\McastScopes"
+priv const MCAST_DEFAULT_LEASE_DUR: u32 = 3600
+priv const MCAST_DEFAULT_MAX_LEASE_DUR: u32 = 86_400
+priv const MCAST_MAX_SCOPES: u64 = 256
+priv const MCAST_MAX_LEASES: u64 = 4096
+
+priv const MCAST_SCOPE_CTX_SIZE: u64 = 48
+priv const MCAST_SCOPE_ENTRY_SIZE: u64 = 88
+priv const MCAST_LEASE_REQ_SIZE: u64 = 48
+priv const MCAST_LEASE_RESP_SIZE: u64 = 40
+
+priv struct McastScope {
+    family: u16
+    scope_raw: [u8; 16]
+    last_raw: [u8; 16]
+    iface_raw: [u8; 16]
+    server_raw: [u8; 16]
+    scope_num: Addr128
+    last_num: Addr128
+    iface_num: Addr128
+    server_num: Addr128
+    ttl: u32
+    desc: str
+    default_dur: u32
+    max_dur: u32
+}
+
+priv struct McastLease {
+    family: u16
+    client_uid: Vec<u8>
+    scope_num: Addr128
+    iface_num: Addr128
+    server_num: Addr128
+    server_raw: [u8; 16]
+    addresses: Vec<Addr128>
+    end_time: i64
+}
+
+priv fn mcast_family_len(family: u16) -> Option<u64> {
+    if family == WIN_AF_INET { .Some(4u64) } else if family == WIN_AF_INET6 { .Some(16u64) } else { .None }
+}
+
+priv fn mcast_now_secs() -> i64 needs { NetRas5Host } {
+    let ns = NetRas5Host.now_unix_nanos()
+    if ns == 0u64 { return 1i64 }
+    let s = ns / 1_000_000_000u64
+    if s > 0x7FFF_FFFFu64 { 0x7FFF_FFFFi64 } else { s.cast_signed() }
+}
+
+priv fn mcast_raw_v4(b: [u8; 4]) -> [u8; 16] {
+    let out = [0u8; 16]
+    out[0u64] = b[0u64]; out[1u64] = b[1u64]; out[2u64] = b[2u64]; out[3u64] = b[3u64]
+    out
+}
+
+priv fn mcast_ipng_to_addr(raw: [u8], family: u16) -> Addr128 {
+    if family == WIN_AF_INET {
+        addr128_from_v4([raw[0u64], raw[1u64], raw[2u64], raw[3u64]])
+    } else {
+        let b = [0u8; 16]
+        for i in 0u64..16u64 { b[i] = raw[i] }
+        addr128_from_v6(b)
+    }
+}
+
+priv fn mcast_rd_ipng(va: u64, family: u16) -> Option<Addr128> needs { port_guest_mem.GuestMemSys } {
+    let raw = guest_rd_bytes(va, 16u64)?
+    .Some(mcast_ipng_to_addr(raw.view_of(), family))
+}
+
+priv fn mcast_scope_matches_ctx(s: McastScope, sc: Addr128, iface: Addr128, srv: Addr128) -> bool {
+    s.scope_num == sc && s.server_num == srv && (addr128_is_zero(iface) || s.iface_num == iface)
+}
+
+priv fn mcast_scope_clone(s: McastScope) -> McastScope {
+    McastScope {
+        family: s.family, scope_raw: s.scope_raw, last_raw: s.last_raw,
+        iface_raw: s.iface_raw, server_raw: s.server_raw, scope_num: s.scope_num,
+        last_num: s.last_num, iface_num: s.iface_num, server_num: s.server_num,
+        ttl: s.ttl, desc: s.desc.clone(), default_dur: s.default_dur, max_dur: s.max_dur,
+    }
+}
+
+priv fn mcast_parse_scope_key(family: u16, subkey_name: str, hkey: u64) -> Option<McastScope> needs { NetRas5Host } {
+    let s_id = reg_query_wide_z(hkey, "ScopeID")?
+    let s_last = reg_query_wide_z(hkey, "LastAddr")?
+    let s_srv = reg_query_wide_z(hkey, "ServerID")?
+    let s_iface = reg_query_wide_z(hkey, "Interface")
+    let scope_raw = [0u8; 16]
+    let last_raw = [0u8; 16]
+    let server_raw = [0u8; 16]
+    let iface_raw = [0u8; 16]
+    let scope_num = Addr128.default()
+    let last_num = Addr128.default()
+    let server_num = Addr128.default()
+    let iface_num = Addr128.default()
+    if family == WIN_AF_INET {
+        let first = parse_ipv4(s_id.trim())?
+        let last = parse_ipv4(s_last.trim())?
+        let srv = parse_ipv4(s_srv.trim())?
+        if !ipv4_is_multicast(first) || !ipv4_is_multicast(last) || ipv4_is_unspecified(srv) { return .None }
+        let fn_ = addr128_from_v4(first)
+        let ln_ = addr128_from_v4(last)
+        if addr128_lt(ln_, fn_) { return .None }
+        let iface = match s_iface {
+            .Some(si) if !si.trim().is_empty() => parse_ipv4(si.trim())?
+            _ => [127u8, 0u8, 0u8, 1u8]
+        }
+        scope_raw = mcast_raw_v4(first); last_raw = mcast_raw_v4(last)
+        server_raw = mcast_raw_v4(srv); iface_raw = mcast_raw_v4(iface)
+        scope_num = fn_; last_num = ln_; server_num = addr128_from_v4(srv); iface_num = addr128_from_v4(iface)
+    } else if family == WIN_AF_INET6 {
+        let first = parse_ipv6(s_id.trim())?
+        let last = parse_ipv6(s_last.trim())?
+        let srv = parse_ipv6(s_srv.trim())?
+        if !ipv6_is_multicast(first) || !ipv6_is_multicast(last) || ipv6_is_unspecified(srv) { return .None }
+        let fn_ = addr128_from_v6(first)
+        let ln_ = addr128_from_v6(last)
+        if addr128_lt(ln_, fn_) { return .None }
+        let lo = [0u8; 16]
+        lo[15u64] = 1u8
+        let iface = match s_iface {
+            .Some(si) if !si.trim().is_empty() => parse_ipv6(si.trim())?
+            _ => lo
+        }
+        scope_raw = first; last_raw = last; server_raw = srv; iface_raw = iface
+        scope_num = fn_; last_num = ln_; server_num = addr128_from_v6(srv); iface_num = addr128_from_v6(iface)
+    } else {
+        return .None
+    }
+    let ttl = reg_query_dword(hkey, "TTL") ?? 1u32
+    if ttl > 255u32 { return .None }
+    let default_dur = reg_query_dword(hkey, "DefaultLeaseDuration") ?? MCAST_DEFAULT_LEASE_DUR
+    if default_dur == 0u32 { return .None }
+    let fallback_max = if MCAST_DEFAULT_MAX_LEASE_DUR > default_dur { MCAST_DEFAULT_MAX_LEASE_DUR } else { default_dur }
+    let max_dur = reg_query_dword(hkey, "MaxLeaseDuration") ?? fallback_max
+    if max_dur < default_dur { return .None }
+    let desc = reg_query_wide_z(hkey, "ScopeDesc") ?? subkey_name.clone()
+    if win32_rt_base.utf16_code_unit_len(desc) > 32766u64 { return .None }
+    .Some(McastScope {
+        family, scope_raw, last_raw, iface_raw, server_raw,
+        scope_num, last_num, iface_num, server_num, ttl, desc, default_dur, max_dur,
+    })
+}
+
+priv fn mcast_load_scopes(family: u16) -> Vec<McastScope> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let saved_err = get_last_error()
+    let root = NetRas5Host.reg_open_hklm(MCAST_SCOPES_SUBKEY, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS)
+    let scopes: Vec<McastScope> = []
+    if root.status == 0u32 && root.handle != 0u64 {
+        let names = NetRas5Host.reg_enum_subkeys(root.handle, MCAST_MAX_SCOPES)
+        names.sort()
+        for name in names {
+            let sub = NetRas5Host.reg_open_subkey(root.handle, name, KEY_QUERY_VALUE)
+            if sub.status != 0u32 || sub.handle == 0u64 { continue }
+            if mcast_parse_scope_key(family, name, sub.handle) is .Some(sc) {
+                let dup = for e in scopes {
+                    if e.family == sc.family && e.scope_num == sc.scope_num
+                        && e.server_num == sc.server_num && e.iface_num == sc.iface_num
+                    {
+                        break true
+                    }
+                } else { false }
+                if !dup { scopes.push(move sc) }
+            }
+            NetRas5Host.reg_close_key(sub.handle)
+        }
+        NetRas5Host.reg_close_key(root.handle)
+    }
+    set_last_error(saved_err)
+    move scopes
+}
+
+priv fn mcast_scopes_for_enum(mut st: NetRas5State, family: u16, requery: bool) -> Vec<McastScope> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if !requery {
+        if family == WIN_AF_INET && st.mcast_cached_v4_valid {
+            let out: Vec<McastScope> = []
+            for s in st.mcast_cached_v4 { out.push(mcast_scope_clone(s)) }
+            return move out
+        }
+        if family == WIN_AF_INET6 && st.mcast_cached_v6_valid {
+            let out: Vec<McastScope> = []
+            for s in st.mcast_cached_v6 { out.push(mcast_scope_clone(s)) }
+            return move out
+        }
+    }
+    let loaded = mcast_load_scopes(family)
+    let copy: Vec<McastScope> = []
+    for s in loaded { copy.push(mcast_scope_clone(s)) }
+    if family == WIN_AF_INET {
+        st.mcast_cached_v4 = move copy
+        st.mcast_cached_v4_valid = true
+    } else {
+        st.mcast_cached_v6 = move copy
+        st.mcast_cached_v6_valid = true
+    }
+    move loaded
+}
+
+priv fn mcast_purge_expired(mut st: NetRas5State, now: i64) {
+    let kept: Vec<McastLease> = []
+    for l in move std.mem.take(mut st.mcast_leases) {
+        if l.end_time > now { kept.push(move l) }
+    }
+    st.mcast_leases = move kept
+}
+
+priv fn mcast_rd_client_uid(req_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if req_va == 0u64 || !guest_accessible(req_va, 12u64, false) { return .None }
+    let ptr = guest_rd_u64(req_va)?
+    let len = (guest_rd_u32(req_va + 8u64)?).to_u64()
+    if ptr == 0u64 || len < MCAST_CLIENT_ID_LEN || len > MCAST_MAX_CLIENT_ID_LEN || !guest_accessible(ptr, len, false) {
+        return .None
+    }
+    guest_rd_bytes(ptr, len)
+}
+
+priv fn mcast_rd_addr_list(family: u16, buf_va: u64, count: u64) -> Option<Vec<Addr128>> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let elem = mcast_family_len(family)?
+    let total = checked_mul64(count, elem)?
+    if count == 0u64 || buf_va == 0u64 || !guest_accessible(buf_va, total, false) { return .None }
+    let raw = guest_rd_bytes(buf_va, total)?
+    let out: Vec<Addr128> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let off = i * elem
+        if family == WIN_AF_INET {
+            out.push(addr128_from_v4([raw[off], raw[off + 1u64], raw[off + 2u64], raw[off + 3u64]]))
+        } else {
+            let b = [0u8; 16]
+            for j in 0u64..16u64 { b[j] = raw[off + j] }
+            out.push(addr128_from_v6(b))
+        }
+    }
+    .Some(move out)
+}
+
+priv fn mcast_wr_addr_list(family: u16, buf_va: u64, addrs: [Addr128]) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(elem) = mcast_family_len(family) else { return false }
+    let .Some(total) = checked_mul64(addrs.len(), elem) else { return false }
+    if buf_va == 0u64 || !guest_accessible(buf_va, total, true) { return false }
+    let raw = std.bytes.Bytes.with_capacity(total)
+    for a in addrs {
+        if family == WIN_AF_INET {
+            raw.push_u32_be(low_u32(a.lo))
+        } else {
+            let b = addr128_to_v6(a)
+            for j in 0u64..16u64 { raw.push_byte(b[j]) }
+        }
+    }
+    guest_wr_bytes(buf_va, raw.view_of())
+}
+
+priv fn mcast_resolve_window(now: i64, start_in: i32, max_start: i32, dur: u32, min_dur: u32, scope: McastScope) -> Option<(i64, i64)> {
+    let start = if start_in == 0i32 { now } else if start_in < 0i32 { return .None } else { start_in.to_i64() }
+    if max_start != 0i32 && (max_start < 0i32 || max_start.to_i64() < start) { return .None }
+    if dur != 0u32 && min_dur > dur { return .None }
+    if min_dur > scope.max_dur { return .None }
+    let desired = if dur == 0u32 { scope.default_dur } else { dur }
+    let g = if desired < scope.max_dur { desired } else { scope.max_dur }
+    let g2 = if g > min_dur { g } else { min_dur }
+    let granted = if g2 == 0u32 { 1u32 } else { g2 }
+    let end_raw = start + granted.to_i64()
+    let end = if end_raw > 0x7FFF_FFFFi64 { 0x7FFF_FFFFi64 } else { end_raw }
+    if end <= start { .None } else { .Some((start, end)) }
+}
+
+priv fn mcast_allocate_from_scope(
+    scope: McastScope,
+    leased: [Addr128],
+    req_opt: Option<Vec<Addr128>>,
+    min_cnt: u64,
+    max_cnt: u64,
+) -> (u32, Vec<Addr128>) {
+    if req_opt is .Some(req_addrs) {
+        let seen: Vec<Addr128> = []
+        let avail: Vec<Addr128> = []
+        for a in req_addrs {
+            if addr128_lt(a, scope.scope_num) || addr128_gt(a, scope.last_num) || addr128_slice_contains(seen.view_of(), a) {
+                return (win32_abi_core.ERROR_INVALID_PARAMETER, [])
+            }
+            seen.push(a)
+            if !addr128_slice_contains(leased, a) { avail.push(a) }
+        }
+        if avail.len() < min_cnt { return (ERR_NO_DATA, []) }
+        let out: Vec<Addr128> = []
+        let take = if avail.len() < max_cnt { avail.len() } else { max_cnt }
+        for i in 0u64..take { out.push(avail[i]) }
+        return (win32_abi_core.ERROR_SUCCESS, move out)
+    }
+    // Prefer a contiguous block of `max_cnt` addresses.
+    let cur = scope.scope_num
+    while addr128_le(cur, scope.last_num) {
+        let .Some(run_end) = addr128_checked_add_u64(cur, max_cnt - 1u64) else { break }
+        if addr128_gt(run_end, scope.last_num) { break }
+        let has_blocker = false
+        let blocker = cur
+        for l in leased {
+            if addr128_le(cur, l) && addr128_le(l, run_end) {
+                if !has_blocker || addr128_gt(l, blocker) { has_blocker = true; blocker = l }
+            }
+        }
+        if !has_blocker {
+            let out: Vec<Addr128> = []
+            for i in 0u64..max_cnt {
+                if addr128_checked_add_u64(cur, i) is .Some(a) { out.push(a) }
+            }
+            return (win32_abi_core.ERROR_SUCCESS, move out)
+        }
+        let .Some(next) = addr128_checked_add_u64(blocker, 1u64) else { break }
+        cur = next
+    }
+    // Fallback: gather up to `max_cnt` available addresses (bounded by `leased.len() + max_cnt`).
+    let picked: Vec<Addr128> = []
+    let scan = scope.scope_num
+    let budget = leased.len() + max_cnt + 1u64
+    let steps: u64 = 0u64
+    while addr128_le(scan, scope.last_num) && picked.len() < max_cnt && steps < budget {
+        if !addr128_slice_contains(leased, scan) { picked.push(scan) }
+        let .Some(next) = addr128_checked_add_u64(scan, 1u64) else { break }
+        scan = next
+        steps += 1u64
+    }
+    if picked.len() < min_cnt { return (ERR_NO_DATA, []) }
+    (win32_abi_core.ERROR_SUCCESS, move picked)
+}
+
+priv fn mcast_api_startup(mut st: NetRas5State, ver_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if ver_va == 0u64 || !guest_accessible(ver_va, 4u64, true) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let req = guest_rd_u32(ver_va) ?? 0u32
+    let _ = guest_wr_u32(ver_va, MCAST_API_CURRENT_VERSION)
+    if req != 0u32 && req != MCAST_API_CURRENT_VERSION { return win32_abi_core.ERROR_NOT_SUPPORTED }
+    if st.mcast_users == 0xFFFF_FFFFu32 { return ERR_NO_SYSTEM_RESOURCES }
+    st.mcast_users += 1u32
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mcast_api_cleanup(mut st: NetRas5State) {
+    if st.mcast_users > 0u32 {
+        st.mcast_users -= 1u32
+        if st.mcast_users == 0u32 {
+            st.mcast_cached_v4 = []
+            st.mcast_cached_v4_valid = false
+            st.mcast_cached_v6 = []
+            st.mcast_cached_v6_valid = false
+        }
+    }
+}
+
+priv fn mcast_gen_uid(st: NetRas5State, req_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.mcast_users == 0u32 { return ERR_NOT_READY }
+    if req_va == 0u64 || !guest_accessible(req_va, 12u64, true) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let dst = guest_rd_u64(req_va) ?? 0u64
+    let len = (guest_rd_u32(req_va + 8u64) ?? 0u32).to_u64()
+    if len < MCAST_CLIENT_ID_LEN || dst == 0u64 || !guest_accessible(dst, MCAST_CLIENT_ID_LEN, true) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let rnd = random_fill_16()
+    let id = [0u8; 17]
+    for i in 0u64..16u64 { id[1u64 + i] = rnd[i] }
+    let _ = guest_wr_bytes(dst, id)
+    let _ = guest_wr_u32(req_va + 8u64, MCAST_CLIENT_ID_LEN.to_u32())
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mcast_enumerate_scopes(
+    mut st: NetRas5State,
+    family: u16,
+    requery: u32,
+    list_va: u64,
+    len_va: u64,
+    cnt_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.mcast_users == 0u32 { return ERR_NOT_READY }
+    if mcast_family_len(family).is_none()
+        || len_va == 0u64 || !guest_accessible(len_va, 4u64, true)
+        || cnt_va == 0u64 || !guest_accessible(cnt_va, 4u64, true)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let scopes = mcast_scopes_for_enum(mut st, family, requery != 0u32)
+    if scopes.is_empty() {
+        let _ = guest_wr_u32(len_va, 0u32)
+        let _ = guest_wr_u32(cnt_va, 0u32)
+        return ERR_NO_DATA
+    }
+    let .Some(arr_bytes) = checked_mul64(scopes.len(), MCAST_SCOPE_ENTRY_SIZE) else { return ERR_NO_SYSTEM_RESOURCES }
+    let total = arr_bytes
+    let descs: Vec<Vec<u8>> = []
+    for s in scopes {
+        let raw = win32_rt_base.utf8_to_utf16le_z(s.desc)
+        let .Some(nt) = checked_add64(total, raw.len()) else { return ERR_NO_SYSTEM_RESOURCES }
+        total = nt
+        descs.push(move raw)
+    }
+    if total > 0xFFFF_FFFFu64 { return ERR_NO_SYSTEM_RESOURCES }
+    let avail = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+    if list_va == 0u64 || avail < total {
+        let _ = guest_wr_u32(len_va, total.to_u32())
+        let _ = guest_wr_u32(cnt_va, scopes.len().to_u32())
+        return win32_abi_core.ERROR_MORE_DATA
+    }
+    if !guest_accessible(list_va, total, true) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let str_off = arr_bytes
+    for i in 0u64..scopes.len() {
+        let s = scopes[i]
+        let db = descs[i]
+        let sp = list_va + str_off
+        let _ = guest_wr_bytes(sp, db.view_of())
+        let eva = list_va + i * MCAST_SCOPE_ENTRY_SIZE
+        let _ = guest_fill_bytes(eva, 0u8, MCAST_SCOPE_ENTRY_SIZE)
+        let _ = guest_wr_bytes(eva, s.scope_raw)
+        let _ = guest_wr_bytes(eva + 16u64, s.iface_raw)
+        let _ = guest_wr_bytes(eva + 32u64, s.server_raw)
+        let _ = guest_wr_bytes(eva + 48u64, s.last_raw)
+        let _ = guest_wr_u32(eva + 64u64, s.ttl)
+        let _ = guest_wr_u16(eva + 72u64, (db.len() - 2u64).to_u16())
+        let _ = guest_wr_u16(eva + 74u64, db.len().to_u16())
+        let _ = guest_wr_u64(eva + 80u64, sp)
+        str_off += db.len()
+    }
+    let _ = guest_wr_u32(len_va, total.to_u32())
+    let _ = guest_wr_u32(cnt_va, scopes.len().to_u32())
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mcast_request_address(
+    mut st: NetRas5State,
+    family: u16,
+    req_id_va: u64,
+    ctx_va: u64,
+    req_va: u64,
+    resp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.mcast_users == 0u32 { return ERR_NOT_READY }
+    if mcast_family_len(family).is_none() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(uid) = mcast_rd_client_uid(req_id_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if ctx_va == 0u64 || !guest_accessible(ctx_va, MCAST_SCOPE_CTX_SIZE, false)
+        || req_va == 0u64 || !guest_accessible(req_va, MCAST_LEASE_REQ_SIZE, false)
+        || resp_va == 0u64 || !guest_accessible(resp_va, MCAST_LEASE_RESP_SIZE, true)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let sc_id = mcast_rd_ipng(ctx_va, family) ?? Addr128.default()
+    let sc_if = mcast_rd_ipng(ctx_va + 16u64, family) ?? Addr128.default()
+    let sc_srv = mcast_rd_ipng(ctx_va + 32u64, family) ?? Addr128.default()
+    let start_in = guest_rd_i32(req_va) ?? 0i32
+    let max_start = guest_rd_i32(req_va + 4u64) ?? 0i32
+    let dur = guest_rd_u32(req_va + 8u64) ?? 0u32
+    let min_dur = guest_rd_u32(req_va + 12u64) ?? 0u32
+    let req_srv = mcast_rd_ipng(req_va + 16u64, family) ?? Addr128.default()
+    let min_ac = (guest_rd_u16(req_va + 32u64) ?? 0u16).to_u64()
+    let ac = (guest_rd_u16(req_va + 34u64) ?? 0u16).to_u64()
+    let req_buf = guest_rd_u64(req_va + 40u64) ?? 0u64
+    let resp_ac = (guest_rd_u16(resp_va + 24u64) ?? 0u16).to_u64()
+    let resp_buf = guest_rd_u64(resp_va + 32u64) ?? 0u64
+    if ac == 0u64 || min_ac > ac || resp_buf == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let min_cnt = if min_ac == 0u64 { ac } else { min_ac }
+    let max_cnt = ac
+    if resp_ac != 0u64 {
+        if resp_ac < min_cnt { return win32_abi_core.ERROR_INSUFFICIENT_BUFFER }
+        if resp_ac < max_cnt { max_cnt = resp_ac }
+    }
+    let req_spec: Option<Vec<Addr128>> = if req_buf != 0u64 {
+        let .Some(list) = mcast_rd_addr_list(family, req_buf, ac) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+        let all_zero = for a in list { if !addr128_is_zero(a) { break false } } else { true }
+        if all_zero { .None } else { .Some(move list) }
+    } else { .None }
+    let scopes = mcast_load_scopes(family)
+    let now = mcast_now_secs()
+    mcast_purge_expired(mut st, now)
+    if st.mcast_leases.len() >= MCAST_MAX_LEASES { return ERR_NO_SYSTEM_RESOURCES }
+    for l in st.mcast_leases {
+        if l.family == family && bytes_eq(l.client_uid.view_of(), uid.view_of()) {
+            return win32_abi_core.ERROR_ALREADY_EXISTS
+        }
+    }
+    let matched_scope: Option<McastScope> = .None
+    for s in move scopes {
+        if mcast_scope_matches_ctx(s, sc_id, sc_if, sc_srv) { matched_scope = .Some(move s); break }
+    }
+    let .Some(scope) = matched_scope else { return ERR_NO_DATA }
+    if !addr128_is_zero(req_srv) && req_srv != scope.server_num { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let .Some((start_t, end_t)) = mcast_resolve_window(now, start_in, max_start, dur, min_dur, scope) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let leased: Vec<Addr128> = []
+    for l in st.mcast_leases {
+        if l.family == family {
+            for a in l.addresses { leased.push(a) }
+        }
+    }
+    let (arc, granted) = mcast_allocate_from_scope(scope, leased.view_of(), req_spec, min_cnt, max_cnt)
+    if arc != 0u32 { return arc }
+    if !mcast_wr_addr_list(family, resp_buf, granted.view_of()) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let g_len = granted.len().to_u16()
+    st.mcast_leases.push(McastLease {
+        family, client_uid: move uid, scope_num: scope.scope_num, iface_num: scope.iface_num,
+        server_num: scope.server_num, server_raw: scope.server_raw, addresses: move granted, end_time: end_t,
+    })
+    let _ = guest_fill_bytes(resp_va, 0u8, MCAST_LEASE_RESP_SIZE)
+    let _ = guest_wr_i32(resp_va, low_i32(start_t.cast_unsigned()))
+    let _ = guest_wr_i32(resp_va + 4u64, low_i32(end_t.cast_unsigned()))
+    let _ = guest_wr_bytes(resp_va + 8u64, scope.server_raw)
+    let _ = guest_wr_u16(resp_va + 24u64, g_len)
+    let _ = guest_wr_u64(resp_va + 32u64, resp_buf)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mcast_renew_address(
+    mut st: NetRas5State,
+    family: u16,
+    req_id_va: u64,
+    req_va: u64,
+    resp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.mcast_users == 0u32 { return ERR_NOT_READY }
+    if mcast_family_len(family).is_none() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(uid) = mcast_rd_client_uid(req_id_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if req_va == 0u64 || !guest_accessible(req_va, MCAST_LEASE_REQ_SIZE, false)
+        || resp_va == 0u64 || !guest_accessible(resp_va, MCAST_LEASE_RESP_SIZE, true)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let start_in = guest_rd_i32(req_va) ?? 0i32
+    let max_start = guest_rd_i32(req_va + 4u64) ?? 0i32
+    let dur = guest_rd_u32(req_va + 8u64) ?? 0u32
+    let min_dur = guest_rd_u32(req_va + 12u64) ?? 0u32
+    let req_srv = mcast_rd_ipng(req_va + 16u64, family) ?? Addr128.default()
+    let ac = (guest_rd_u16(req_va + 34u64) ?? 0u16).to_u64()
+    let req_buf = guest_rd_u64(req_va + 40u64) ?? 0u64
+    let resp_ac = (guest_rd_u16(resp_va + 24u64) ?? 0u16).to_u64()
+    let resp_buf = guest_rd_u64(resp_va + 32u64) ?? 0u64
+    if ac == 0u64 || resp_buf == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if resp_ac != 0u64 && resp_ac < ac { return win32_abi_core.ERROR_INSUFFICIENT_BUFFER }
+    let .Some(req_addrs) = mcast_rd_addr_list(family, req_buf, ac) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let scopes = mcast_load_scopes(family)
+    let now = mcast_now_secs()
+    mcast_purge_expired(mut st, now)
+    let found_pos: Option<u64> = .None
+    for i in 0u64..st.mcast_leases.len() {
+        if st.mcast_leases[i].family == family && bytes_eq(st.mcast_leases[i].client_uid.view_of(), uid.view_of()) {
+            found_pos = .Some(i); break
+        }
+    }
+    let .Some(pos) = found_pos else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let l_srv_num = st.mcast_leases[pos].server_num
+    let l_srv_raw = st.mcast_leases[pos].server_raw
+    let l_sc_num = st.mcast_leases[pos].scope_num
+    let l_if_num = st.mcast_leases[pos].iface_num
+    if !addr128_is_zero(req_srv) && req_srv != l_srv_num { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    if !addr128_list_eq(st.mcast_leases[pos].addresses.view_of(), req_addrs.view_of()) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let matched_scope: Option<McastScope> = .None
+    for s in move scopes {
+        if mcast_scope_matches_ctx(s, l_sc_num, l_if_num, l_srv_num) { matched_scope = .Some(move s); break }
+    }
+    let .Some(scope) = matched_scope else { return ERR_NO_DATA }
+    let .Some((start_t, end_t)) = mcast_resolve_window(now, start_in, max_start, dur, min_dur, scope) else {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if !mcast_wr_addr_list(family, resp_buf, req_addrs.view_of()) { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    st.mcast_leases[pos].end_time = end_t
+    let _ = guest_fill_bytes(resp_va, 0u8, MCAST_LEASE_RESP_SIZE)
+    let _ = guest_wr_i32(resp_va, low_i32(start_t.cast_unsigned()))
+    let _ = guest_wr_i32(resp_va + 4u64, low_i32(end_t.cast_unsigned()))
+    let _ = guest_wr_bytes(resp_va + 8u64, l_srv_raw)
+    let _ = guest_wr_u16(resp_va + 24u64, req_addrs.len().to_u16())
+    let _ = guest_wr_u64(resp_va + 32u64, resp_buf)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mcast_release_address(
+    mut st: NetRas5State,
+    family: u16,
+    req_id_va: u64,
+    req_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if st.mcast_users == 0u32 { return ERR_NOT_READY }
+    if mcast_family_len(family).is_none() { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(uid) = mcast_rd_client_uid(req_id_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if req_va == 0u64 || !guest_accessible(req_va, MCAST_LEASE_REQ_SIZE, false) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let req_srv = mcast_rd_ipng(req_va + 16u64, family) ?? Addr128.default()
+    let ac = (guest_rd_u16(req_va + 34u64) ?? 0u16).to_u64()
+    let req_buf = guest_rd_u64(req_va + 40u64) ?? 0u64
+    if ac == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(req_addrs) = mcast_rd_addr_list(family, req_buf, ac) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    mcast_purge_expired(mut st, mcast_now_secs())
+    let found_pos: Option<u64> = .None
+    for i in 0u64..st.mcast_leases.len() {
+        if st.mcast_leases[i].family == family && bytes_eq(st.mcast_leases[i].client_uid.view_of(), uid.view_of()) {
+            found_pos = .Some(i); break
+        }
+    }
+    let .Some(pos) = found_pos else { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    if !addr128_is_zero(req_srv) && req_srv != st.mcast_leases[pos].server_num {
+        return win32_abi_core.ERROR_FILE_NOT_FOUND
+    }
+    if !addr128_list_eq(st.mcast_leases[pos].addresses.view_of(), req_addrs.view_of()) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let kept: Vec<McastLease> = []
+    for i in 0u64..st.mcast_leases.len() {
+        let l = st.mcast_leases[i]
+        if i != pos {
+            kept.push(McastLease {
+                family: l.family, client_uid: bytes_clone(l.client_uid.view_of()),
+                scope_num: l.scope_num, iface_num: l.iface_num, server_num: l.server_num,
+                server_raw: l.server_raw, addresses: mcast_clone_addrs(l.addresses.view_of()), end_time: l.end_time,
+            })
+        }
+    }
+    st.mcast_leases = move kept
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn mcast_clone_addrs(xs: [Addr128]) -> Vec<Addr128> {
+    let out: Vec<Addr128> = Vec.with_capacity(xs.len())
+    for a in xs { out.push(a) }
+    move out
+}

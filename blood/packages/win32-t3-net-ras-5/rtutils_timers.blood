@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/rtutils/timers.rs (clean-room
+// MinGW-w64 rtutils.h ABI, struct layouts, and guest-local wait-timer,
+// wait-event, worker-queue, IOCP binding, and protocol enumeration).
+
+/// `rtutils.dll` wait-timer, wait-event, work-item, IOCP binding, and routing
+/// protocol enumeration utilities (17 exports), plus `poll_wait_timers_and_events`
+/// so a host scheduler can drive expiration/edge callbacks without spawning a
+/// detached OS thread inside this `caps: []` leaf package.
+namespace win32_t3_net_ras_5
+
+pub const TIMER_INACTIVE: u32 = 3
+pub const TIMER_ACTIVE: u32 = 4
+priv const ERROR_WT_EVENT_ALREADY_DELETED: u32 = 2
+priv const PID_IP: u32 = 0x0000_0021
+priv const PID_IPX: u32 = 0x0000_002B
+priv const MAX_LIST_WALK: u64 = 4096
+priv const MAX_CONTEXT_COPY: u64 = 1024 * 1024
+priv const FILETIME_EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000
+
+priv const WT_TIMER_ENTRY_SIZE: u64 = 88
+priv const WT_TIMER_LINKS_OFF: u64 = 64
+priv const WT_WORK_ITEM_SIZE: u64 = 64
+priv const WT_EVENT_ENTRY_SIZE: u64 = 120
+priv const WT_EVENT_LINKS_OFF: u64 = 88
+priv const MPR_PROTOCOL_0_SIZE: u64 = 184
+
+@derive(Copy)
+priv struct WtTimerRecord {
+    function: u64
+    context: u64
+    owned_ctx: u64
+    registered: bool
+    has_due: bool
+    due_unix_nanos: u64
+}
+
+@derive(Copy)
+priv struct WtBindingRecord {
+    event_ptr: u64
+    function: u64
+    context: u64
+    owned_ctx: u64
+    registered: bool
+}
+
+priv struct WtEventRecord {
+    handle: u64
+    manual_reset: bool
+    delete_event: bool
+    registered: bool
+    signaled_edge: bool
+    bindings: Vec<u64>
+}
+
+priv fn wt_now_nanos() -> u64 needs { NetRas5Host } {
+    NetRas5Host.now_unix_nanos()
+}
+
+priv fn wt_now_filetime_100ns() -> i64 needs { NetRas5Host } {
+    let ticks = (wt_now_nanos() / 100u64).cast_signed()
+    ticks + FILETIME_EPOCH_DIFF_100NS
+}
+
+priv fn wt_compute_due(raw_time: i64) -> u64 needs { NetRas5Host } {
+    let now = wt_now_nanos()
+    if raw_time == 0i64 { return now }
+    if raw_time < 0i64 {
+        let ticks = if raw_time == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (0i64 - raw_time).to_u64() }
+        let nanos = checked_mul64(ticks, 100u64) ?? std.u64.MAX
+        return checked_add64(now, nanos) ?? std.u64.MAX
+    }
+    let cur = wt_now_filetime_100ns()
+    if raw_time <= cur { return now }
+    let delta = (raw_time - cur).to_u64()
+    let nanos = checked_mul64(delta, 100u64) ?? std.u64.MAX
+    checked_add64(now, nanos) ?? std.u64.MAX
+}
+
+priv fn wt_copy_context(ctx: u64, sz: u32) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if sz == 0u32 || ctx == 0u64 { return .Some((ctx, 0u64)) }
+    let len = sz.to_u64()
+    if len > MAX_CONTEXT_COPY || !guest_accessible(ctx, len, false) { return .None }
+    let bytes = guest_rd_bytes(ctx, len)?
+    let copy = NetRas5Host.heap_alloc(len, true)
+    if copy == 0u64 { return .None }
+    if !guest_wr_bytes(copy, bytes.view_of()) {
+        NetRas5Host.heap_free(copy)
+        return .None
+    }
+    .Some((copy, copy))
+}
+
+priv fn wt_init_list_head(head_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(head_va, head_va)
+    let _ = guest_wr_u64(head_va + 8u64, head_va)
+}
+
+priv fn wt_walk_list(head_va: u64, link_off: u64) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if head_va == 0u64 { return .Some([]) }
+    if !guest_accessible(head_va, 16u64, false) { return .None }
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let cur = guest_rd_u64(head_va)?
+    while cur != 0u64 && cur != head_va {
+        if out.len() >= MAX_LIST_WALK || !seen.insert(cur) { return .None }
+        if !guest_accessible(cur, 16u64, false) { return .None }
+        let base = checked_sub64(cur, link_off)?
+        out.push(base)
+        cur = guest_rd_u64(cur)?
+    }
+    .Some(move out)
+}
+
+priv fn wt_next_id(mut st: NetRas5State) -> u32 {
+    let id = st.rt_next_wt_id
+    st.rt_next_wt_id = wrap_add_u32(st.rt_next_wt_id, 1u32)
+    if st.rt_next_wt_id == 0u32 { st.rt_next_wt_id = 1u32 }
+    id
+}
+
+/// Poll registered `rtutils.dll` timers and events once against
+/// `NetRas5Host.now_unix_nanos` / `wait_for_single_object(..., 0)` and queue
+/// expired/signaled callbacks via `NetRas5Host.queue_user_work`.
+/// Returns the number of callbacks queued.
+pub fn poll_wait_timers_and_events(mut st: NetRas5State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let jobs: Vec<(u64, u64)> = []
+    let now = wt_now_nanos()
+
+    let tkeys: Vec<u64> = []
+    for k in st.rt_timers.keys_view() { tkeys.push(k) }
+    for ptr in tkeys {
+        let .Some(rec) = st.rt_timers.remove(ptr) else { continue }
+        if rec.registered && rec.has_due && rec.due_unix_nanos <= now {
+            rec.has_due = false
+            if guest_accessible(ptr, WT_TIMER_ENTRY_SIZE, true) {
+                let _ = guest_wr_u32(ptr + 32u64, TIMER_INACTIVE)
+            }
+            if rec.function != 0u64 { jobs.push((rec.function, rec.context)) }
+        }
+        st.rt_timers.insert(ptr, move rec)
+    }
+
+    let ekeys: Vec<u64> = []
+    for k in st.rt_events.keys_view() { ekeys.push(k) }
+    for ep in ekeys {
+        let .Some(ev) = st.rt_events.remove(ep) else { continue }
+        if ev.registered && ev.handle != 0u64 {
+            let signaled = NetRas5Host.wait_for_single_object(ev.handle, 0u32) == 0u32
+            if signaled {
+                if !ev.manual_reset || !ev.signaled_edge {
+                    ev.signaled_edge = ev.manual_reset
+                    for bptr in ev.bindings {
+                        if st.rt_bindings.get_view(bptr) is .Some(b) {
+                            if b.registered && b.function != 0u64 { jobs.push((b.function, b.context)) }
+                        }
+                    }
+                }
+            } else {
+                ev.signaled_edge = false
+            }
+        }
+        st.rt_events.insert(ep, move ev)
+    }
+
+    let queued: u64 = 0u64
+    for job in jobs {
+        if NetRas5Host.queue_user_work(job.0, job.1) { queued += 1u64 }
+    }
+    queued
+}
+
+priv fn wt_create_timer(
+    mut st: NetRas5State,
+    fn_va: u64,
+    ctx_va: u64,
+    ctx_sz: u32,
+    run_in_server: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if fn_va == 0u64 || !NetRas5Host.valid_callback(fn_va) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some((ctx_val, owned_ctx)) = wt_copy_context(ctx_va, ctx_sz) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let mem = NetRas5Host.heap_alloc(WT_TIMER_ENTRY_SIZE, true)
+    if mem == 0u64 {
+        if owned_ctx != 0u64 { NetRas5Host.heap_free(owned_ctx) }
+        set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let tid = wt_next_id(mut st)
+    let _ = guest_wr_i64(mem, 0i64)
+    let _ = guest_wr_u64(mem + 8u64, fn_va)
+    let _ = guest_wr_u64(mem + 16u64, ctx_val)
+    let _ = guest_wr_u32(mem + 24u64, ctx_sz)
+    let _ = guest_wr_u32(mem + 28u64, run_in_server)
+    let _ = guest_wr_u32(mem + 32u64, TIMER_INACTIVE)
+    let _ = guest_wr_u32(mem + 36u64, 0u32)
+    let _ = guest_wr_u64(mem + 40u64, 0u64)
+    wt_init_list_head(mem + 48u64)
+    wt_init_list_head(mem + WT_TIMER_LINKS_OFF)
+    let _ = guest_wr_u32(mem + 80u64, 0u32)
+    let _ = guest_wr_u32(mem + 84u64, tid)
+    st.rt_timers.insert(mem, WtTimerRecord {
+        function: fn_va, context: ctx_val, owned_ctx, registered: false, has_due: false, due_unix_nanos: 0u64,
+    })
+    mem
+}
+
+priv fn wt_update_timer(mut st: NetRas5State, pte: u64, time_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if pte == 0u64 || time_va == 0u64 || !guest_accessible(time_va, 8u64, false) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let .Some(raw_time) = guest_rd_i64(time_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(rec) = st.rt_timers.remove(pte) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    rec.has_due = true
+    rec.due_unix_nanos = wt_compute_due(raw_time)
+    let reg = rec.registered
+    st.rt_timers.insert(pte, move rec)
+    let _ = guest_wr_i64(pte, raw_time)
+    let _ = guest_wr_u32(pte + 32u64, TIMER_ACTIVE)
+    if reg { NetRas5Host.rtutils_notify_waiter() }
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn wt_free_timer(mut st: NetRas5State, pte: u64) needs { NetRas5Host } {
+    if pte == 0u64 { return }
+    if st.rt_timers.remove(pte) is .Some(rec) {
+        if rec.owned_ctx != 0u64 { NetRas5Host.heap_free(rec.owned_ctx) }
+        NetRas5Host.heap_free(pte)
+        NetRas5Host.rtutils_notify_waiter()
+    }
+}
+
+priv fn wt_create_event(
+    mut st: NetRas5State,
+    p_event: u64,
+    manual_reset: u32,
+    initial_state: u32,
+    name_va: u64,
+    high_priority: u32,
+    fn_va: u64,
+    ctx_va: u64,
+    ctx_sz: u32,
+    run_in_server: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if fn_va != 0u64 && !NetRas5Host.valid_callback(fn_va) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let ev_h = p_event
+    let del_ev = false
+    if ev_h == 0u64 {
+        let name_opt: Option<str> = if name_va == 0u64 { .None } else { guest_rd_cstr(name_va, MAX_GUEST_STR_UNITS) }
+        ev_h = NetRas5Host.create_event(manual_reset != 0u32, initial_state != 0u32, name_opt)
+        if ev_h == 0u64 { return 0u64 }
+        del_ev = true
+    }
+    let mem = NetRas5Host.heap_alloc(WT_EVENT_ENTRY_SIZE, true)
+    if mem == 0u64 {
+        if del_ev { let _ = NetRas5Host.close_handle(ev_h) }
+        set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let eid = wt_next_id(mut st)
+    let _ = guest_wr_u64(mem, ev_h)
+    let _ = guest_wr_u32(mem + 8u64, manual_reset)
+    let _ = guest_wr_u32(mem + 12u64, initial_state)
+    let _ = guest_wr_u32(mem + 16u64, if del_ev { 1u32 } else { 0u32 })
+    let _ = guest_wr_u32(mem + 24u64, high_priority)
+    wt_init_list_head(mem + 32u64)
+    let _ = guest_wr_u32(mem + 52u64, if del_ev { 1u32 } else { 0u32 })
+    let _ = guest_wr_i32(mem + 56u64, -1i32)
+    wt_init_list_head(mem + 72u64)
+    wt_init_list_head(mem + WT_EVENT_LINKS_OFF)
+    let _ = guest_wr_u32(mem + 104u64, 1u32)
+    let _ = guest_wr_u32(mem + 112u64, eid)
+    st.rt_events.insert(mem, WtEventRecord {
+        handle: ev_h, manual_reset: manual_reset != 0u32, delete_event: del_ev,
+        registered: false, signaled_edge: false, bindings: [],
+    })
+    if fn_va != 0u64 {
+        let binding = wt_create_event_binding(mut st, mem, fn_va, ctx_va, ctx_sz, run_in_server)
+        if binding == 0u64 {
+            wt_free_event(mut st, mem)
+            return 0u64
+        }
+        if st.rt_bindings.remove(binding) is .Some(b_in) {
+            let b = b_in
+            b.registered = true
+            st.rt_bindings.insert(binding, b)
+        }
+    }
+    mem
+}
+
+priv fn wt_create_event_binding(
+    mut st: NetRas5State,
+    pee: u64,
+    fn_va: u64,
+    ctx_va: u64,
+    ctx_sz: u32,
+    run_in_server: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if pee == 0u64 || fn_va == 0u64 || !NetRas5Host.valid_callback(fn_va) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some((ctx_val, owned_ctx)) = wt_copy_context(ctx_va, ctx_sz) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !st.rt_events.contains(pee) {
+        if owned_ctx != 0u64 { NetRas5Host.heap_free(owned_ctx) }
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let mem = NetRas5Host.heap_alloc(WT_WORK_ITEM_SIZE, true)
+    if mem == 0u64 {
+        if owned_ctx != 0u64 { NetRas5Host.heap_free(owned_ctx) }
+        set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = guest_wr_u64(mem, fn_va)
+    let _ = guest_wr_u64(mem + 8u64, ctx_val)
+    let _ = guest_wr_u32(mem + 16u64, ctx_sz)
+    let _ = guest_wr_u32(mem + 20u64, run_in_server)
+    let _ = guest_wr_u64(mem + 24u64, pee)
+    wt_init_list_head(mem + 32u64)
+    wt_init_list_head(mem + 48u64)
+    st.rt_bindings.insert(mem, WtBindingRecord {
+        event_ptr: pee, function: fn_va, context: ctx_val, owned_ctx, registered: false,
+    })
+    if st.rt_events.remove(pee) is .Some(ev) {
+        ev.bindings.push(mem)
+        st.rt_events.insert(pee, move ev)
+        let rc = guest_rd_u32(pee + 104u64) ?? 1u32
+        let _ = guest_wr_u32(pee + 104u64, std.u32.saturating_add(rc, 1u32))
+    }
+    mem
+}
+
+priv fn wt_register_event_binding(mut st: NetRas5State, pwi: u64) -> u32 needs { NetRas5Host } {
+    if pwi == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(b) = st.rt_bindings.remove(pwi) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if !st.rt_events.contains(b.event_ptr) {
+        st.rt_bindings.insert(pwi, move b)
+        return ERROR_WT_EVENT_ALREADY_DELETED
+    }
+    b.registered = true
+    st.rt_bindings.insert(pwi, move b)
+    NetRas5Host.rtutils_notify_waiter()
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn wt_deregister_event_binding(mut st: NetRas5State, pwi: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if pwi == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(rec) = st.rt_bindings.remove(pwi) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if st.rt_events.remove(rec.event_ptr) is .Some(ev) {
+        let kept: Vec<u64> = []
+        for p in ev.bindings { if p != pwi { kept.push(p) } }
+        ev.bindings = move kept
+        st.rt_events.insert(rec.event_ptr, move ev)
+        if guest_accessible(rec.event_ptr, WT_EVENT_ENTRY_SIZE, true) {
+            let rc = guest_rd_u32(rec.event_ptr + 104u64) ?? 1u32
+            let _ = guest_wr_u32(rec.event_ptr + 104u64, std.u32.saturating_sub(rc, 1u32))
+        }
+    }
+    NetRas5Host.rtutils_notify_waiter()
+    if rec.owned_ctx != 0u64 { NetRas5Host.heap_free(rec.owned_ctx) }
+    NetRas5Host.heap_free(pwi)
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn wt_free_event(mut st: NetRas5State, pee: u64) needs { NetRas5Host } {
+    if pee == 0u64 { return }
+    let .Some(ev) = st.rt_events.remove(pee) else { return }
+    for bptr in ev.bindings {
+        if st.rt_bindings.remove(bptr) is .Some(b) {
+            if b.owned_ctx != 0u64 { NetRas5Host.heap_free(b.owned_ctx) }
+            NetRas5Host.heap_free(bptr)
+        }
+    }
+    if ev.delete_event && ev.handle != 0u64 { let _ = NetRas5Host.close_handle(ev.handle) }
+    NetRas5Host.heap_free(pee)
+    NetRas5Host.rtutils_notify_waiter()
+}
+
+priv fn wt_register_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(events) = wt_walk_list(ev_list, WT_EVENT_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(timers) = wt_walk_list(tm_list, WT_TIMER_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    for ep in events { if !st.rt_events.contains(ep) { return win32_abi_core.ERROR_INVALID_PARAMETER } }
+    for tp in timers { if !st.rt_timers.contains(tp) { return win32_abi_core.ERROR_INVALID_PARAMETER } }
+    for ep in events {
+        if st.rt_events.remove(ep) is .Some(ev) {
+            ev.registered = true
+            ev.signaled_edge = false
+            st.rt_events.insert(ep, move ev)
+            let _ = guest_wr_u32(ep + 108u64, 1u32)
+        }
+    }
+    for tp in timers {
+        if st.rt_timers.remove(tp) is .Some(tm_in) {
+            let tm = tm_in
+            tm.registered = true
+            let _ = guest_wr_u32(tp + 80u64, 1u32)
+            let status = guest_rd_u32(tp + 32u64) ?? 0u32
+            if status == TIMER_ACTIVE && !tm.has_due {
+                let raw_t = guest_rd_i64(tp) ?? 0i64
+                tm.has_due = true
+                tm.due_unix_nanos = wt_compute_due(raw_t)
+            }
+            st.rt_timers.insert(tp, tm)
+        }
+    }
+    NetRas5Host.rtutils_notify_waiter()
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn wt_deregister_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let .Some(events) = wt_walk_list(ev_list, WT_EVENT_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    let .Some(timers) = wt_walk_list(tm_list, WT_TIMER_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    for ep in events {
+        if st.rt_events.remove(ep) is .Some(ev) {
+            ev.registered = false
+            st.rt_events.insert(ep, move ev)
+            if guest_accessible(ep, WT_EVENT_ENTRY_SIZE, true) { let _ = guest_wr_u32(ep + 108u64, 0u32) }
+        }
+    }
+    for tp in timers {
+        if st.rt_timers.remove(tp) is .Some(tm_in) {
+            let tm = tm_in
+            tm.registered = false
+            tm.has_due = false
+            st.rt_timers.insert(tp, tm)
+            if guest_accessible(tp, WT_TIMER_ENTRY_SIZE, true) {
+                let _ = guest_wr_u32(tp + 80u64, 0u32)
+                let _ = guest_wr_u32(tp + 32u64, TIMER_INACTIVE)
+            }
+        }
+    }
+    NetRas5Host.rtutils_notify_waiter()
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn wt_queue_work_item(fn_va: u64, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if fn_va == 0u64 || !NetRas5Host.valid_callback(fn_va) {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if NetRas5Host.queue_user_work(fn_va, ctx_va) {
+        win32_abi_core.ERROR_SUCCESS
+    } else {
+        let e = get_last_error()
+        if e == 0u32 { win32_abi_core.ERROR_NOT_ENOUGH_MEMORY } else { e }
+    }
+}
+
+priv fn wt_set_io_completion_proc(file_h: u64, proc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if file_h == 0u64 || file_h == std.u64.MAX || proc_va == 0u64 {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    if NetRas5Host.bind_io_completion_callback(file_h, proc_va) {
+        win32_abi_core.ERROR_SUCCESS
+    } else {
+        let e = get_last_error()
+        if e == 0u32 { win32_abi_core.ERROR_INVALID_PARAMETER } else { e }
+    }
+}
+
+priv struct MprProtoRec {
+    proto_id: u32
+    title: str
+    dll_name: str
+}
+
+priv fn wt_mpr_setup_protocol_enum(
+    transport_id: u32,
+    out_buf_va: u64,
+    out_cnt_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if out_buf_va == 0u64 || out_cnt_va == 0u64
+        || !guest_accessible(out_buf_va, 8u64, true)
+        || !guest_accessible(out_cnt_va, 4u64, true)
+    {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(out_buf_va, 0u64)
+    let _ = guest_wr_u32(out_cnt_va, 0u32)
+    let subkey = if transport_id == PID_IP {
+        "SOFTWARE\\Microsoft\\Router\\CurrentVersion\\RouterManagers\\Ip"
+    } else if transport_id == PID_IPX {
+        "SOFTWARE\\Microsoft\\Router\\CurrentVersion\\RouterManagers\\Ipx"
+    } else {
+        return win32_abi_core.ERROR_NO_MORE_ITEMS
+    }
+    let root = NetRas5Host.reg_open_hklm(subkey, KEY_READ)
+    if root.status != 0u32 || root.handle == 0u64 { return win32_abi_core.ERROR_SUCCESS }
+    let subkeys = NetRas5Host.reg_enum_subkeys(root.handle, 256u64)
+    let entries: Vec<MprProtoRec> = []
+    for name in subkeys {
+        let child = NetRas5Host.reg_open_subkey(root.handle, name, KEY_READ)
+        if child.status != 0u32 || child.handle == 0u64 { continue }
+        let proto_id = reg_query_dword(child.handle, "ProtocolId") ?? 0u32
+        let title = reg_query_wide_z(child.handle, "Title") ?? name.clone()
+        let dll_name = reg_query_wide_z(child.handle, "DLLName") ?? ""
+        NetRas5Host.reg_close_key(child.handle)
+        if proto_id == 0u32 && dll_name.is_empty() { continue }
+        entries.push(MprProtoRec { proto_id, title, dll_name })
+    }
+    NetRas5Host.reg_close_key(root.handle)
+    if entries.is_empty() { return win32_abi_core.ERROR_SUCCESS }
+    let total = entries.len() * MPR_PROTOCOL_0_SIZE
+    let mem = NetRas5Host.local_alloc(total, true)
+    if mem == 0u64 { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_fill_bytes(mem, 0u8, total)
+    for i in 0u64..entries.len() {
+        let base = mem + i * MPR_PROTOCOL_0_SIZE
+        let rec = entries[i]
+        let _ = guest_wr_u32(base, rec.proto_id)
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(base + 4u64, 41u64, rec.title)).is_ok()
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(base + 86u64, 49u64, rec.dll_name)).is_ok()
+    }
+    let _ = guest_wr_u64(out_buf_va, mem)
+    let _ = guest_wr_u32(out_cnt_va, entries.len().to_u32())
+    win32_abi_core.ERROR_SUCCESS
+}
+
+priv fn wt_mpr_setup_protocol_free(buf_va: u64) -> u32 needs { NetRas5Host } {
+    if buf_va != 0u64 { NetRas5Host.local_free(buf_va) }
+    win32_abi_core.ERROR_SUCCESS
+}

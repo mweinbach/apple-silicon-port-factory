@@ -1,0 +1,990 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wsdapi.rs (ported from Wine 11.23
+// dlls/wsdapi/).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wsdapi.dll` COM object lifecycle, IID dispatch, transport addressing
+/// (`IWSDUdpAddress`, `IWSDHttpAddress`), message parameters
+/// (`IWSDUdpMessageParameters`, `IWSDHttpMessageParameters`), WS-Discovery
+/// (`IWSDiscoveryPublisher`, `IWSDiscoveryProvider`), and device proxy/host
+/// (`IWSDDeviceProxy`, `IWSDDeviceHost`).
+namespace win32_t3_net_ras_5
+
+priv const WSDAPI_ADDRESSFAMILY_IPV4: u32 = 1
+priv const WSDAPI_ADDRESSFAMILY_IPV6: u32 = 2
+priv const WSD_UDP_ONE_WAY: u32 = 0
+priv const WSD_SOCKADDR_STORAGE_SIZE: u64 = 128
+
+@derive(Copy, Eq, Show)
+priv enum WsdComKind {
+    XmlCtx
+    UdpAddr
+    HttpAddr
+    UdpMp
+    HttpMp
+    Publisher
+    Provider
+    DevProxy
+    DevHost
+}
+
+@derive(Copy, Eq, Show)
+priv struct WsdComEntry {
+    kind: WsdComKind
+    refs: u32
+}
+
+priv struct WsdUdpAddrState {
+    sockaddr: [u8; 128]
+    port: u16
+    message_type: u32
+    exclusive: bool
+    ttl: u32
+    alias: Option<port_bytes.Guid>
+    cached_unsafe_str: Option<str>
+    cached_unsafe_va: u64
+    cached_safe_str: Option<str>
+    cached_safe_va: u64
+}
+
+priv struct WsdHttpAddrState {
+    host_str: str
+    host_va: u64
+    port: u16
+    secure: bool
+    path_str: str
+    path_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct WsdUdpRetransmit {
+    send_delay: u32
+    repeat: u32
+    min_delay: u32
+    max_delay: u32
+    upper_delay: u32
+}
+
+@derive(Copy)
+priv struct WsdUdpMpState {
+    local_address: u64
+    remote_address: u64
+    retransmit: WsdUdpRetransmit
+}
+
+@derive(Copy)
+priv struct WsdHttpMpState {
+    local_address: u64
+    remote_address: u64
+    inbound_va: u64
+    outbound_va: u64
+    id_va: u64
+    context: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct WsdPublishedRecord {
+    metadata_version: u64
+    instance_id: u64
+    message_number: u64
+}
+
+priv struct WsdPublisherState {
+    xml_context: u64
+    address_family: u32
+    started: bool
+    sinks: Vec<u64>
+    scope_rules: Vec<u64>
+    published: Map<str, WsdPublishedRecord>
+}
+
+@derive(Copy)
+priv struct WsdProviderState {
+    xml_context: u64
+    address_family: u32
+    sink: u64
+}
+
+priv struct WsdDevProxyState {
+    device_id: str
+    local_id: str
+    xml_context: u64
+}
+
+priv struct WsdDevHostState {
+    local_id: str
+    xml_context: u64
+    host_addresses: Vec<u64>
+    started: bool
+    services: Map<str, u64>
+}
+
+// ---------------------------------------------------------------------------
+// 1. IIDs & shared COM AddRef / Release / QueryInterface
+// ---------------------------------------------------------------------------
+
+priv fn iid_iunknown() -> port_bytes.Guid {
+    make_guid(0x0000_0000u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+priv fn iid_iwsd_address() -> port_bytes.Guid {
+    make_guid(0xB957_4C6Cu32, 0x12A6u16, 0x4F74u16, [0x93u8, 0xA1u8, 0x33u8, 0x18u8, 0xFFu8, 0x60u8, 0x57u8, 0x59u8])
+}
+priv fn iid_iwsd_transport_address() -> port_bytes.Guid {
+    make_guid(0x70D2_3498u32, 0x4EE6u16, 0x4340u16, [0xA3u8, 0xDFu8, 0xD8u8, 0x45u8, 0xD2u8, 0x23u8, 0x54u8, 0x67u8])
+}
+priv fn iid_iwsd_udp_address() -> port_bytes.Guid {
+    make_guid(0x74D6_124Au32, 0xA441u16, 0x4F78u16, [0xA1u8, 0xEBu8, 0x97u8, 0xA8u8, 0xD1u8, 0x99u8, 0x68u8, 0x93u8])
+}
+priv fn iid_iwsd_http_address() -> port_bytes.Guid {
+    make_guid(0xD09A_C7BDu32, 0x2A3Eu16, 0x4B85u16, [0x86u8, 0x05u8, 0x27u8, 0x37u8, 0xFFu8, 0x3Eu8, 0x4Eu8, 0xA0u8])
+}
+priv fn iid_iwsd_message_params() -> port_bytes.Guid {
+    make_guid(0x1FAF_E8A2u32, 0xE6FCu16, 0x4B80u16, [0xB6u8, 0xCFu8, 0xB7u8, 0xD4u8, 0x5Cu8, 0x41u8, 0x6Du8, 0x7Cu8])
+}
+priv fn iid_iwsd_udp_message_params() -> port_bytes.Guid {
+    make_guid(0x9934_149Fu32, 0x8F0Cu16, 0x447Bu16, [0xAAu8, 0x0Bu8, 0x73u8, 0x12u8, 0x4Bu8, 0x0Cu8, 0xA7u8, 0xF0u8])
+}
+priv fn iid_iwsd_http_message_params() -> port_bytes.Guid {
+    make_guid(0x540B_D122u32, 0x5C83u16, 0x4DECu16, [0xB3u8, 0x96u8, 0xEAu8, 0x62u8, 0xA2u8, 0x69u8, 0x7Fu8, 0xDFu8])
+}
+priv fn iid_iwsd_xml_context() -> port_bytes.Guid {
+    make_guid(0x75D8_F3EEu32, 0x3E5Au16, 0x43B4u16, [0xA1u8, 0x5Au8, 0xBCu8, 0xF6u8, 0x88u8, 0x74u8, 0x60u8, 0xC0u8])
+}
+priv fn iid_iwsd_discovery_provider() -> port_bytes.Guid {
+    make_guid(0x8FFC_8E55u32, 0xF0EBu16, 0x480Fu16, [0x88u8, 0xB7u8, 0xB4u8, 0x35u8, 0xDDu8, 0x28u8, 0x1Du8, 0x45u8])
+}
+priv fn iid_iwsd_discovery_publisher() -> port_bytes.Guid {
+    make_guid(0xAE01_E1A8u32, 0x3FF9u16, 0x4148u16, [0x81u8, 0x16u8, 0x05u8, 0x7Cu8, 0xC6u8, 0x16u8, 0xFEu8, 0x13u8])
+}
+priv fn iid_iwsd_device_proxy() -> port_bytes.Guid {
+    make_guid(0xEEE0_C031u32, 0xC578u16, 0x4C0Eu16, [0x9Au8, 0x3Bu8, 0x97u8, 0x3Cu8, 0x35u8, 0xF4u8, 0x09u8, 0xDBu8])
+}
+priv fn iid_iwsd_device_host() -> port_bytes.Guid {
+    make_guid(0x917F_E891u32, 0x3D13u16, 0x4138u16, [0x98u8, 0x09u8, 0x93u8, 0x4Cu8, 0x8Au8, 0xBEu8, 0xB1u8, 0x2Cu8])
+}
+
+priv fn wsd_kind_supports_iid(kind: WsdComKind, g: port_bytes.Guid) -> bool {
+    if g == iid_iunknown() { return true }
+    match kind {
+        .XmlCtx => g == iid_iwsd_xml_context()
+        .UdpAddr => g == iid_iwsd_udp_address() || g == iid_iwsd_transport_address() || g == iid_iwsd_address()
+        .HttpAddr => g == iid_iwsd_http_address() || g == iid_iwsd_transport_address() || g == iid_iwsd_address()
+        .UdpMp => g == iid_iwsd_udp_message_params() || g == iid_iwsd_message_params()
+        .HttpMp => g == iid_iwsd_http_message_params() || g == iid_iwsd_message_params()
+        .Publisher => g == iid_iwsd_discovery_publisher()
+        .Provider => g == iid_iwsd_discovery_provider()
+        .DevProxy => g == iid_iwsd_device_proxy()
+        .DevHost => g == iid_iwsd_device_host()
+    }
+}
+
+priv fn wsd_com_qi(
+    mut st: NetRas5State,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_u64(ppv_va)
+    if this_va == 0u64 || riid_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(riid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(ent) = st.wsd_com_objs.get_cloned(this_va) else { return win32_abi_core.E_NOINTERFACE }
+    if !wsd_kind_supports_iid(ent.kind, riid) { return win32_abi_core.E_NOINTERFACE }
+    let _ = wsd_com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    win32_abi_core.S_OK
+}
+
+priv fn wsd_com_add_ref(mut st: NetRas5State, ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if ptr == 0u64 { return 0u32 }
+    if st.wsd_com_objs.remove(ptr) is .Some(ent) {
+        let next = std.u32.saturating_add(ent.refs, 1u32)
+        st.wsd_com_objs.insert(ptr, WsdComEntry { kind: ent.kind, refs: next })
+        return next
+    }
+    let .Some(vtbl) = guest_rd_u64(ptr) else { return 0u32 }
+    let .Some(fn_va) = guest_rd_u64(vtbl + 8u64) else { return 0u32 }
+    if fn_va == 0u64 { return 0u32 }
+    low_u32(NetRas5Host.call_guest4(fn_va, ptr, 0u64, 0u64, 0u64) ?? 0u64)
+}
+
+priv fn wsd_com_drop_payload(
+    mut st: NetRas5State,
+    kind: WsdComKind,
+    ptr: u64,
+    mut to_release: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys } {
+    match kind {
+        .XmlCtx => { let _ = st.wsd_xml_ctxs.remove(ptr) }
+        .UdpAddr => {
+            if st.wsd_udp_addrs.remove(ptr) is .Some(u) {
+                wsd_free_aligned(mut st, u.cached_unsafe_va)
+                wsd_free_aligned(mut st, u.cached_safe_va)
+            }
+        }
+        .HttpAddr => {
+            if st.wsd_http_addrs.remove(ptr) is .Some(h) {
+                wsd_free_aligned(mut st, h.host_va)
+                wsd_free_aligned(mut st, h.path_va)
+            }
+        }
+        .UdpMp => {
+            if st.wsd_udp_mps.remove(ptr) is .Some(m) {
+                if m.local_address != 0u64 { to_release.push(m.local_address) }
+                if m.remote_address != 0u64 { to_release.push(m.remote_address) }
+            }
+        }
+        .HttpMp => {
+            if st.wsd_http_mps.remove(ptr) is .Some(m) {
+                wsd_free_aligned(mut st, m.inbound_va)
+                wsd_free_aligned(mut st, m.outbound_va)
+                wsd_free_aligned(mut st, m.id_va)
+                if m.local_address != 0u64 { to_release.push(m.local_address) }
+                if m.remote_address != 0u64 { to_release.push(m.remote_address) }
+                if m.context != 0u64 { to_release.push(m.context) }
+            }
+        }
+        .Publisher => {
+            if st.wsd_publishers.remove(ptr) is .Some(p) {
+                for i in 0u64..p.sinks.len() { to_release.push(p.sinks[i]) }
+                for i in 0u64..p.scope_rules.len() { to_release.push(p.scope_rules[i]) }
+                if p.xml_context != 0u64 { to_release.push(p.xml_context) }
+            }
+        }
+        .Provider => {
+            if st.wsd_providers.remove(ptr) is .Some(p) {
+                if p.sink != 0u64 { to_release.push(p.sink) }
+                if p.xml_context != 0u64 { to_release.push(p.xml_context) }
+            }
+        }
+        .DevProxy => {
+            if st.wsd_dev_proxies.remove(ptr) is .Some(p) {
+                if p.xml_context != 0u64 { to_release.push(p.xml_context) }
+            }
+        }
+        .DevHost => {
+            if st.wsd_dev_hosts.remove(ptr) is .Some(h) {
+                for v in h.services.values_view() { to_release.push(v) }
+                for i in 0u64..h.host_addresses.len() { to_release.push(h.host_addresses[i]) }
+                if h.xml_context != 0u64 { to_release.push(h.xml_context) }
+            }
+        }
+    }
+}
+
+priv fn wsd_com_release_many(mut st: NetRas5State, move initial: Vec<u64>) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let stack = move initial
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        if cur == 0u64 { continue }
+        if st.wsd_com_objs.remove(cur) is .Some(ent) {
+            if ent.refs <= 1u32 {
+                wsd_com_drop_payload(mut st, ent.kind, cur, mut stack)
+                let _ = guest_wr_u64(cur, 0u64)
+                wsd_free_aligned(mut st, cur)
+            } else {
+                st.wsd_com_objs.insert(cur, WsdComEntry { kind: ent.kind, refs: ent.refs - 1u32 })
+            }
+        } else if guest_rd_u64(cur) is .Some(vtbl) {
+            if guest_rd_u64(vtbl + 16u64) is .Some(fn_va) {
+                if fn_va != 0u64 {
+                    let _ = NetRas5Host.call_guest4(fn_va, cur, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+    }
+}
+
+priv fn wsd_com_release(mut st: NetRas5State, ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if ptr == 0u64 { return 0u32 }
+    if st.wsd_com_objs.remove(ptr) is .Some(ent) {
+        if ent.refs > 1u32 {
+            let next = ent.refs - 1u32
+            st.wsd_com_objs.insert(ptr, WsdComEntry { kind: ent.kind, refs: next })
+            return next
+        }
+        let children: Vec<u64> = []
+        wsd_com_drop_payload(mut st, ent.kind, ptr, mut children)
+        let _ = guest_wr_u64(ptr, 0u64)
+        wsd_free_aligned(mut st, ptr)
+        wsd_com_release_many(mut st, move children)
+        return 0u32
+    }
+    let .Some(vtbl) = guest_rd_u64(ptr) else { return 0u32 }
+    let .Some(fn_va) = guest_rd_u64(vtbl + 16u64) else { return 0u32 }
+    if fn_va == 0u64 { return 0u32 }
+    low_u32(NetRas5Host.call_guest4(fn_va, ptr, 0u64, 0u64, 0u64) ?? 0u64)
+}
+
+priv fn wsd_retain_or_create_ctx(
+    mut st: NetRas5State,
+    ctx_va: u64,
+    register_defaults: bool,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let out_ctx: u64 = 0u64
+    if ctx_va == 0u64 {
+        let .Some(va) = wsd_spawn_com_header(mut st, .XmlCtx, VT_BASE_WSD_XML_CTX) else {
+            return (win32_abi_core.E_OUTOFMEMORY, 0u64)
+        }
+        st.wsd_xml_ctxs.insert(va, WsdXmlCtxState { namespaces: [], next_unknown_prefix: 0u32 })
+        out_ctx = va
+    } else {
+        let _ = wsd_com_add_ref(mut st, ctx_va)
+        out_ctx = ctx_va
+    }
+    if register_defaults && out_ctx != 0u64 {
+        wsd_register_default_namespaces(mut st, out_ctx)
+    }
+    (win32_abi_core.S_OK, out_ctx)
+}
+
+priv fn wsd_write_wide_to_buf(dst_va: u64, cch_len: u32, text: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    if (cch_len.to_u64()) * 2u64 < raw.len() {
+        return HR_INSUFFICIENT_BUFFER
+    }
+    let _ = guest_wr_bytes(dst_va, raw.view_of())
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 2. IWSDUdpAddress (20 slots)
+// ---------------------------------------------------------------------------
+
+priv fn wsd_format_sockaddr(sa: [u8; 128], f_safe: bool) -> Option<str> {
+    let family = u16_from_le2(sa[0], sa[1])
+    if family == WIN_AF_INET {
+        let port = u16_from_be2(sa[2], sa[3])
+        let ip = format_ipv4([sa[4], sa[5], sa[6], sa[7]])
+        return .Some(if port != 0u16 { "$ip:$port" } else { move ip })
+    }
+    if family == WIN_AF_INET6 {
+        let port = u16_from_be2(sa[2], sa[3])
+        let oct = [0u8; 16]
+        for i in 0u64..16u64 { oct[i] = sa[8u64 + i] }
+        let body = format_ipv6(oct)
+        let scope = u32_from_le4(sa[24], sa[25], sa[26], sa[27])
+        if f_safe && scope != 0u32 { body.push("%$scope") }
+        return .Some(if port != 0u16 { "[$body]:$port" } else { move body })
+    }
+    .None
+}
+
+priv fn wsd_write_sa_v4(v4: [u8; 4], port: u16) -> [u8; 128] {
+    let sa = [0u8; 128]
+    sa[0] = (WIN_AF_INET & 0xFFu16).to_u8()
+    sa[1] = ((WIN_AF_INET >> 8u16) & 0xFFu16).to_u8()
+    sa[2] = ((port >> 8u16) & 0xFFu16).to_u8()
+    sa[3] = (port & 0xFFu16).to_u8()
+    sa[4] = v4[0]
+    sa[5] = v4[1]
+    sa[6] = v4[2]
+    sa[7] = v4[3]
+    sa
+}
+
+priv fn wsd_write_sa_v6(v6: [u8; 16], port: u16, scope: u32) -> [u8; 128] {
+    let sa = [0u8; 128]
+    sa[0] = (WIN_AF_INET6 & 0xFFu16).to_u8()
+    sa[1] = ((WIN_AF_INET6 >> 8u16) & 0xFFu16).to_u8()
+    sa[2] = ((port >> 8u16) & 0xFFu16).to_u8()
+    sa[3] = (port & 0xFFu16).to_u8()
+    for i in 0u64..16u64 { sa[8u64 + i] = v6[i] }
+    sa[24] = (scope & 0xFFu32).to_u8()
+    sa[25] = ((scope >> 8u32) & 0xFFu32).to_u8()
+    sa[26] = ((scope >> 16u32) & 0xFFu32).to_u8()
+    sa[27] = ((scope >> 24u32) & 0xFFu32).to_u8()
+    sa
+}
+
+priv fn wsd_split_v6_scope(s: str) -> (str, u32) {
+    match split_once_ascii(s, '%') {
+        .Some(p) => (p.0.clone(), parse_dec_u32_strict(p.1) ?? 0u32)
+        .None => (s.clone(), 0u32)
+    }
+}
+
+priv fn wsd_parse_udp_addr(s: str) -> Option<[u8; 128]> {
+    if parse_ipv4(s) is .Some(v4) {
+        return .Some(wsd_write_sa_v4(v4, 0u16))
+    }
+    if s.starts_with("[") {
+        let rest = s[1u64..s.len()].clone()
+        let .Some(br) = split_once_ascii(rest, ']') else { return .None }
+        let port: u16 = if br.1.is_empty() {
+            0u16
+        } else if br.1.starts_with(":") {
+            parse_dec_u16_strict(br.1[1u64..br.1.len()].clone())?
+        } else {
+            return .None
+        }
+        let (ip_s, scope) = wsd_split_v6_scope(br.0)
+        let v6 = parse_ipv6(ip_s)?
+        return .Some(wsd_write_sa_v6(v6, port, scope))
+    }
+    let (ip_s, scope) = wsd_split_v6_scope(s)
+    if parse_ipv6(ip_s) is .Some(v6) {
+        return .Some(wsd_write_sa_v6(v6, 0u16, scope))
+    }
+    .None
+}
+
+priv fn wsd_sa_eq(a: [u8; 128], b: [u8; 128]) -> bool {
+    for i in 0u64..128u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn wsd_udp_set_sa(mut st: NetRas5State, mut u: WsdUdpAddrState, sa: [u8; 128]) needs { port_guest_mem.GuestMemSys } {
+    if wsd_sa_eq(u.sockaddr, sa) { return }
+    u.sockaddr = sa
+    let nu = wsd_format_sockaddr(sa, false)
+    if u.cached_unsafe_str != nu {
+        u.cached_unsafe_va = wsd_replace_cached_wide(mut st, u.cached_unsafe_va, nu)
+        u.cached_unsafe_str = move nu
+    }
+    let ns = wsd_format_sockaddr(sa, true)
+    if u.cached_safe_str != ns {
+        u.cached_safe_va = wsd_replace_cached_wide(mut st, u.cached_safe_va, ns)
+        u.cached_safe_str = move ns
+    }
+}
+
+priv fn wsd_udp_addr_dispatch(
+    mut st: NetRas5State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let tv = a.rcx
+    if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
+    if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
+    if slot == 2u64 { return ret_u32(wsd_com_release(mut st, tv)) }
+    if tv == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let .Some(u_in) = st.wsd_udp_addrs.remove(tv) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let u = move u_in
+    let hr = win32_abi_core.S_OK
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else if wsd_format_sockaddr(u.sockaddr, a.u32_arg(3u64) != 0u32) is .Some(txt0) {
+                let txt = move txt0
+                if u.port != 0u16 && !txt.contains("]:") {
+                    let fam = u16_from_le2(u.sockaddr[0], u.sockaddr[1])
+                    if fam == WIN_AF_INET && !txt.contains(":") {
+                        txt = "$txt:${u.port}"
+                    } else if fam == WIN_AF_INET6 && !txt.starts_with("[") {
+                        txt = "[$txt]:${u.port}"
+                    }
+                }
+                hr = wsd_write_wide_to_buf(a.rdx, a.u32_arg(2u64), txt)
+            } else {
+                hr = win32_abi_core.E_FAIL
+            }
+        }
+        4u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_INVALIDARG
+            } else {
+                let s = guest_rd_wstr(a.rdx, MAX_GUEST_STR_UNITS) ?? ""
+                let parsed: Option<[u8; 128]> = wsd_parse_udp_addr(s)
+                if parsed.is_none() {
+                    if rsplit_once_ascii(s, ':') is .Some(p) {
+                        if parse_ipv4(p.0) is .Some(v4) {
+                            if parse_dec_u16_strict(p.1) is .Some(pt) {
+                                parsed = .Some(wsd_write_sa_v4(v4, pt))
+                            }
+                        }
+                    }
+                }
+                if parsed is .Some(sa) {
+                    let pt = u16_from_be2(sa[2], sa[3])
+                    wsd_udp_set_sa(mut st, mut u, sa)
+                    if pt != 0u16 { u.port = pt }
+                } else {
+                    hr = win32_abi_core.E_INVALIDARG
+                }
+            }
+        }
+        5u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u16(a.rdx, u.port) }
+        }
+        6u64 => { u.port = a.u16_arg(1u64) }
+        7u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, u.cached_unsafe_va) }
+        }
+        8u64 => {
+            if a.r8 == 0u64 { hr = win32_abi_core.E_POINTER }
+            else {
+                let p = if a.u32_arg(1u64) != 0u32 { u.cached_safe_va } else { u.cached_unsafe_va }
+                let _ = guest_wr_u64(a.r8, p)
+            }
+        }
+        9u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_INVALIDARG
+            } else {
+                let s = guest_rd_wstr(a.rdx, MAX_GUEST_STR_UNITS) ?? ""
+                if wsd_parse_udp_addr(s) is .Some(sa) {
+                    wsd_udp_set_sa(mut st, mut u, sa)
+                } else {
+                    hr = HR_WSAHOST_NOT_FOUND
+                }
+            }
+        }
+        10u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else if guest_rd_bytes(a.rdx, WSD_SOCKADDR_STORAGE_SIZE) is .Some(raw) {
+                let sa = [0u8; 128]
+                for i in 0u64..128u64 { sa[i] = raw[i] }
+                wsd_udp_set_sa(mut st, mut u, sa)
+            } else {
+                hr = win32_abi_core.E_INVALIDARG
+            }
+        }
+        11u64 => {
+            let fam = u16_from_le2(u.sockaddr[0], u.sockaddr[1])
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else if fam != WIN_AF_INET && fam != WIN_AF_INET6 {
+                hr = win32_abi_core.E_FAIL
+            } else {
+                let _ = guest_wr_bytes(a.rdx, u.sockaddr)
+            }
+        }
+        12u64 => { u.exclusive = a.u32_arg(1u64) != 0u32 }
+        13u64 => { hr = if u.exclusive { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE } }
+        14u64 => { u.message_type = a.u32_arg(1u64) }
+        15u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u32(a.rdx, u.message_type) }
+        }
+        16u64 => { u.ttl = a.u32_arg(1u64) }
+        17u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u32(a.rdx, u.ttl) }
+        }
+        18u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_INVALIDARG }
+            else if guest_rd_guid(a.rdx) is .Some(g) { u.alias = .Some(g) }
+            else { hr = win32_abi_core.E_INVALIDARG }
+        }
+        19u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else if u.alias is .Some(g) { let _ = guest_wr_guid(a.rdx, g) }
+            else { hr = win32_abi_core.E_FAIL }
+        }
+        _ => { hr = win32_abi_core.E_NOTIMPL }
+    }
+    st.wsd_udp_addrs.insert(tv, move u)
+    ret_hr(hr)
+}
+
+priv fn wsd_create_udp_address(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_u64(pp_va)
+    let .Some(va) = wsd_spawn_com_header(mut st, .UdpAddr, VT_BASE_WSD_UDP_ADDR) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.wsd_udp_addrs.insert(va, WsdUdpAddrState {
+        sockaddr: [0u8; 128]
+        port: 0u16
+        message_type: WSD_UDP_ONE_WAY
+        exclusive: false
+        ttl: 1u32
+        alias: .None
+        cached_unsafe_str: .None
+        cached_unsafe_va: 0u64
+        cached_safe_str: .None
+        cached_safe_va: 0u64
+    })
+    let _ = guest_wr_u64(pp_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. IWSDHttpAddress (14 slots)
+// ---------------------------------------------------------------------------
+
+priv fn wsd_http_addr_dispatch(
+    mut st: NetRas5State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let tv = a.rcx
+    if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
+    if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
+    if slot == 2u64 { return ret_u32(wsd_com_release(mut st, tv)) }
+    if tv == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let .Some(h_in) = st.wsd_http_addrs.remove(tv) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let h = move h_in
+    let hr = win32_abi_core.S_OK
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else if h.host_str.is_empty() {
+                hr = win32_abi_core.E_FAIL
+            } else {
+                let scheme = if h.secure { "https" } else { "http" }
+                let host_fmt = if h.host_str.contains(":") && !h.host_str.starts_with("[") {
+                    "[${h.host_str}]"
+                } else {
+                    h.host_str.clone()
+                }
+                let p_fmt = if h.path_str.is_empty() {
+                    "/"
+                } else if h.path_str.starts_with("/") {
+                    h.path_str.clone()
+                } else {
+                    "/${h.path_str}"
+                }
+                let url = "$scheme://$host_fmt:${h.port}$p_fmt"
+                hr = wsd_write_wide_to_buf(a.rdx, a.u32_arg(2u64), url)
+            }
+        }
+        4u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_INVALIDARG
+            } else {
+                let raw = guest_rd_wstr(a.rdx, MAX_GUEST_STR_UNITS) ?? ""
+                let (ok_scheme, secure, rest) = if raw.starts_with("https://") {
+                    (true, true, raw[8u64..raw.len()].clone())
+                } else if raw.starts_with("http://") {
+                    (true, false, raw[7u64..raw.len()].clone())
+                } else {
+                    (false, false, "")
+                }
+                if !ok_scheme {
+                    hr = win32_abi_core.E_INVALIDARG
+                } else {
+                    let (auth, path_part) = match split_once_ascii(rest, '/') {
+                        .Some(p) => (p.0.clone(), "/${p.1}")
+                        .None => (rest.clone(), "/")
+                    }
+                    if auth.is_empty() {
+                        hr = win32_abi_core.E_INVALIDARG
+                    } else {
+                        let def_port: u16 = if secure { 443u16 } else { 80u16 }
+                        let (ok_hp, host, port) = if auth.starts_with("[") {
+                            let after = auth[1u64..auth.len()].clone()
+                            match split_once_ascii(after, ']') {
+                                .Some(br) => {
+                                    if br.1.is_empty() {
+                                        (true, br.0.clone(), def_port)
+                                    } else if br.1.starts_with(":") {
+                                        match parse_dec_u16_strict(br.1[1u64..br.1.len()].clone()) {
+                                            .Some(pt) => (true, br.0.clone(), pt)
+                                            .None => (false, "", 0u16)
+                                        }
+                                    } else {
+                                        (false, "", 0u16)
+                                    }
+                                }
+                                .None => (false, "", 0u16)
+                            }
+                        } else if rsplit_once_ascii(auth, ':') is .Some(p) {
+                            match parse_dec_u16_strict(p.1) {
+                                .Some(pt) => (true, p.0.clone(), pt)
+                                .None => (false, "", 0u16)
+                            }
+                        } else {
+                            (true, auth.clone(), def_port)
+                        }
+                        if !ok_hp {
+                            hr = win32_abi_core.E_INVALIDARG
+                        } else {
+                            h.secure = secure
+                            h.port = port
+                            h.host_va = wsd_replace_cached_wide(mut st, h.host_va, .Some(host.clone()))
+                            h.host_str = move host
+                            h.path_va = wsd_replace_cached_wide(mut st, h.path_va, .Some(path_part.clone()))
+                            h.path_str = move path_part
+                        }
+                    }
+                }
+            }
+        }
+        5u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u16(a.rdx, h.port) }
+        }
+        6u64 => { h.port = a.u16_arg(1u64) }
+        7u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, h.host_va) }
+        }
+        8u64 => {
+            if a.r8 == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.r8, h.host_va) }
+        }
+        9u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_INVALIDARG
+            } else {
+                let s = guest_rd_wstr(a.rdx, MAX_GUEST_STR_UNITS) ?? ""
+                h.host_va = wsd_replace_cached_wide(mut st, h.host_va, .Some(s.clone()))
+                h.host_str = move s
+            }
+        }
+        10u64 => { hr = if h.secure { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE } }
+        11u64 => { h.secure = a.u32_arg(1u64) != 0u32 }
+        12u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, h.path_va) }
+        }
+        13u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_INVALIDARG
+            } else {
+                let s = guest_rd_wstr(a.rdx, MAX_GUEST_STR_UNITS) ?? ""
+                h.path_va = wsd_replace_cached_wide(mut st, h.path_va, .Some(s.clone()))
+                h.path_str = move s
+            }
+        }
+        _ => { hr = win32_abi_core.E_NOTIMPL }
+    }
+    st.wsd_http_addrs.insert(tv, move h)
+    ret_hr(hr)
+}
+
+priv fn wsd_create_http_address(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_u64(pp_va)
+    let .Some(va) = wsd_spawn_com_header(mut st, .HttpAddr, VT_BASE_WSD_HTTP_ADDR) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.wsd_http_addrs.insert(va, WsdHttpAddrState {
+        host_str: ""
+        host_va: 0u64
+        port: 80u16
+        secure: false
+        path_str: ""
+        path_va: 0u64
+    })
+    let _ = guest_wr_u64(pp_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 4. Message parameters: IWSDUdpMessageParameters (10) & IWSDHttpMessageParameters (17)
+// ---------------------------------------------------------------------------
+
+priv fn wsd_mp_get_addr(
+    mut st: NetRas5State,
+    ptr: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if pp_out == 0u64 { return win32_abi_core.E_POINTER }
+    if ptr == 0u64 { return HR_E_ABORT }
+    let _ = wsd_com_add_ref(mut st, ptr)
+    let _ = guest_wr_u64(pp_out, ptr)
+    win32_abi_core.S_OK
+}
+
+priv fn wsd_udp_mp_dispatch(
+    mut st: NetRas5State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let tv = a.rcx
+    if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
+    if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
+    if slot == 2u64 { return ret_u32(wsd_com_release(mut st, tv)) }
+    if slot == 7u64 { return ret_hr(wsd_notimpl_out(a.rdx)) }
+    if tv == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let .Some(m_in) = st.wsd_udp_mps.remove(tv) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let m = move m_in
+    let hr = win32_abi_core.S_OK
+    let to_rel: u64 = 0u64
+    let to_get: Option<(u64, u64)> = .None
+    match slot {
+        3u64 => { to_get = .Some((m.local_address, a.rdx)) }
+        4u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else {
+                let _ = wsd_com_add_ref(mut st, a.rdx)
+                to_rel = m.local_address
+                m.local_address = a.rdx
+            }
+        }
+        5u64 => { to_get = .Some((m.remote_address, a.rdx)) }
+        6u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else {
+                let _ = wsd_com_add_ref(mut st, a.rdx)
+                to_rel = m.remote_address
+                m.remote_address = a.rdx
+            }
+        }
+        8u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_INVALIDARG
+            } else {
+                m.retransmit = WsdUdpRetransmit {
+                    send_delay: guest_rd_u32(a.rdx + 0u64) ?? 0u32
+                    repeat: guest_rd_u32(a.rdx + 4u64) ?? 0u32
+                    min_delay: guest_rd_u32(a.rdx + 8u64) ?? 0u32
+                    max_delay: guest_rd_u32(a.rdx + 12u64) ?? 0u32
+                    upper_delay: guest_rd_u32(a.rdx + 16u64) ?? 0u32
+                }
+            }
+        }
+        9u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else {
+                let _ = guest_wr_u32(a.rdx + 0u64, m.retransmit.send_delay)
+                let _ = guest_wr_u32(a.rdx + 4u64, m.retransmit.repeat)
+                let _ = guest_wr_u32(a.rdx + 8u64, m.retransmit.min_delay)
+                let _ = guest_wr_u32(a.rdx + 12u64, m.retransmit.max_delay)
+                let _ = guest_wr_u32(a.rdx + 16u64, m.retransmit.upper_delay)
+            }
+        }
+        _ => { hr = win32_abi_core.E_NOTIMPL }
+    }
+    st.wsd_udp_mps.insert(tv, move m)
+    if to_rel != 0u64 { let _ = wsd_com_release(mut st, to_rel) }
+    if to_get is .Some(g) { hr = wsd_mp_get_addr(mut st, g.0, g.1) }
+    ret_hr(hr)
+}
+
+priv fn wsd_create_udp_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_u64(pp_va)
+    let .Some(va) = wsd_spawn_com_header(mut st, .UdpMp, VT_BASE_WSD_UDP_MP) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.wsd_udp_mps.insert(va, WsdUdpMpState {
+        local_address: 0u64
+        remote_address: 0u64
+        retransmit: WsdUdpRetransmit {
+            send_delay: 0u32
+            repeat: 1u32
+            min_delay: 50u32
+            max_delay: 250u32
+            upper_delay: 450u32
+        }
+    })
+    let _ = guest_wr_u64(pp_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn wsd_set_opt_cached_wstr(mut st: NetRas5State, old_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 {
+        return wsd_replace_cached_wide(mut st, old_va, .None)
+    }
+    let s = guest_rd_wstr(src_va, MAX_GUEST_STR_UNITS) ?? ""
+    wsd_replace_cached_wide(mut st, old_va, .Some(move s))
+}
+
+priv fn wsd_http_mp_dispatch(
+    mut st: NetRas5State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    let tv = a.rcx
+    if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
+    if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
+    if slot == 2u64 { return ret_u32(wsd_com_release(mut st, tv)) }
+    if slot == 7u64 { return ret_hr(wsd_notimpl_out(a.rdx)) }
+    if tv == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let .Some(m_in) = st.wsd_http_mps.remove(tv) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let m = move m_in
+    let hr = win32_abi_core.S_OK
+    let to_rel: u64 = 0u64
+    let to_get: Option<(u64, u64)> = .None
+    let to_get_ctx: Option<(u64, u64)> = .None
+    match slot {
+        3u64 => { to_get = .Some((m.local_address, a.rdx)) }
+        4u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else {
+                let _ = wsd_com_add_ref(mut st, a.rdx)
+                to_rel = m.local_address
+                m.local_address = a.rdx
+            }
+        }
+        5u64 => { to_get = .Some((m.remote_address, a.rdx)) }
+        6u64 => {
+            if a.rdx == 0u64 {
+                hr = win32_abi_core.E_POINTER
+            } else {
+                let _ = wsd_com_add_ref(mut st, a.rdx)
+                to_rel = m.remote_address
+                m.remote_address = a.rdx
+            }
+        }
+        8u64 => { m.inbound_va = wsd_set_opt_cached_wstr(mut st, m.inbound_va, a.rdx) }
+        9u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, m.inbound_va) }
+        }
+        10u64 => { m.outbound_va = wsd_set_opt_cached_wstr(mut st, m.outbound_va, a.rdx) }
+        11u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, m.outbound_va) }
+        }
+        12u64 => { m.id_va = wsd_set_opt_cached_wstr(mut st, m.id_va, a.rdx) }
+        13u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, m.id_va) }
+        }
+        14u64 => {
+            if a.rdx != 0u64 { let _ = wsd_com_add_ref(mut st, a.rdx) }
+            to_rel = m.context
+            m.context = a.rdx
+        }
+        15u64 => {
+            if a.rdx == 0u64 { hr = win32_abi_core.E_POINTER }
+            else { to_get_ctx = .Some((m.context, a.rdx)) }
+        }
+        16u64 => {
+            m.inbound_va = wsd_replace_cached_wide(mut st, m.inbound_va, .None)
+            m.outbound_va = wsd_replace_cached_wide(mut st, m.outbound_va, .None)
+            m.id_va = wsd_replace_cached_wide(mut st, m.id_va, .None)
+            to_rel = m.context
+            m.context = 0u64
+        }
+        _ => { hr = win32_abi_core.E_NOTIMPL }
+    }
+    st.wsd_http_mps.insert(tv, move m)
+    if to_rel != 0u64 { let _ = wsd_com_release(mut st, to_rel) }
+    if to_get is .Some(g) { hr = wsd_mp_get_addr(mut st, g.0, g.1) }
+    if to_get_ctx is .Some(g) {
+        if g.0 != 0u64 {
+            let _ = wsd_com_add_ref(mut st, g.0)
+            let _ = guest_wr_u64(g.1, g.0)
+        } else {
+            guest_zero_u64(g.1)
+        }
+    }
+    ret_hr(hr)
+}
+
+priv fn wsd_create_http_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_u64(pp_va)
+    let .Some(va) = wsd_spawn_com_header(mut st, .HttpMp, VT_BASE_WSD_HTTP_MP) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.wsd_http_mps.insert(va, WsdHttpMpState {
+        local_address: 0u64
+        remote_address: 0u64
+        inbound_va: 0u64
+        outbound_va: 0u64
+        id_va: 0u64
+        context: 0u64
+    })
+    let _ = guest_wr_u64(pp_va, va)
+    win32_abi_core.S_OK
+}
+

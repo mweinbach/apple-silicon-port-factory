@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/qwave.rs (ported from Wine 11.23
+// dlls/qwave/ and include/qos2.h).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `qwave.dll`: Quality Windows Audio/Video Experience (qWave / QoS2) API
+/// (14 exports).
+///
+/// Tracks QoS handles, per-flow socket associations, DSCP / `IP_TOS` marking
+/// via `NetRas5Host.ws2_setsockopt`, flow enumeration, `QOSQueryFlow` /
+/// `QOSSetFlow`, and tracked client IP keys inside `NetRas5State`.
+namespace win32_t3_net_ras_5
+
+priv const QOS_TRAFFIC_BEST_EFFORT: u32 = 0
+priv const QOS_TRAFFIC_BACKGROUND: u32 = 1
+priv const QOS_TRAFFIC_EXCELLENT_EFFORT: u32 = 2
+priv const QOS_TRAFFIC_AUDIO_VIDEO: u32 = 3
+priv const QOS_TRAFFIC_VOICE: u32 = 4
+priv const QOS_TRAFFIC_CONTROL: u32 = 5
+
+priv const QOS_QUERY_FLOW_FUNDAMENTALS: u32 = 0
+priv const QOS_QUERY_PACKET_PRIORITY: u32 = 1
+priv const QOS_QUERY_OUTGOING_RATE: u32 = 2
+
+priv const QOS_SET_TRAFFIC_TYPE: u32 = 0
+priv const QOS_SET_OUTGOING_RATE: u32 = 1
+priv const QOS_SET_OUTGOING_DSCP_VALUE: u32 = 2
+
+priv const IPPROTO_IP: i32 = 0
+priv const IP_TOS: i32 = 3
+priv const QOS_HANDLE_BASE: u32 = 0x5157_0001
+
+priv struct QosFlow {
+    traffic_type: u32
+    dscp: u32
+    outgoing_bandwidth: u64
+    shaping_behavior: u32
+    sockets: Set<u64>
+}
+
+priv struct QosHandleState {
+    flows: Map<u32, QosFlow>
+    tracked_clients: Vec<Vec<u8>>
+}
+
+priv fn qos_default_dscp(traffic_type: u32) -> u32 {
+    match traffic_type {
+        QOS_TRAFFIC_BEST_EFFORT => 0u32
+        QOS_TRAFFIC_BACKGROUND => 8u32
+        QOS_TRAFFIC_EXCELLENT_EFFORT => 40u32
+        QOS_TRAFFIC_AUDIO_VIDEO => 40u32
+        QOS_TRAFFIC_VOICE => 56u32
+        QOS_TRAFFIC_CONTROL => 56u32
+        _ => 0u32
+    }
+}
+
+priv fn qos_apply_socket_dscp(socket: u64, dscp: u32) needs { NetRas5Host } {
+    if socket == 0u64 || socket == std.u64.MAX { return }
+    let tos: u32 = (dscp & 0x3Fu32) << 2u32
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(tos)
+    let _ = NetRas5Host.ws2_setsockopt(socket, IPPROTO_IP, IP_TOS, b.view_of())
+}
+
+priv fn qos_create_handle(mut st: NetRas5State, version_va: u64, out_handle_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if version_va == 0u64 || out_handle_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let maj = guest_rd_u16(version_va) ?? 0u16
+    let min = guest_rd_u16(version_va + 2u64) ?? 0u16
+    if maj != 1u16 || min != 0u16 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let id = st.qos_next_handle
+    st.qos_next_handle = wrap_add_u32(st.qos_next_handle, 1u32)
+    if st.qos_next_handle == 0u32 { st.qos_next_handle = QOS_HANDLE_BASE }
+    let h = id.to_u64()
+    st.qos_handles.insert(h, QosHandleState { flows: Map.new(), tracked_clients: [] })
+    let _ = guest_wr_u64(out_handle_va, h)
+    true
+}
+
+priv fn qos_close_handle(mut st: NetRas5State, qos_handle: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.qos_handles.remove(qos_handle).is_some() {
+        true
+    } else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        false
+    }
+}
+
+priv fn qos_add_socket_to_flow(
+    mut st: NetRas5State,
+    qos_handle: u64,
+    socket: u64,
+    traffic_type: u32,
+    flow_id_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if flow_id_va == 0u64 || traffic_type > QOS_TRAFFIC_CONTROL {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let req_id = guest_rd_u32(flow_id_va) ?? 0u32
+    let .Some(hs) = st.qos_handles.remove(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    let dscp_to_apply: u32 = 0u32
+    let final_id: u32 = 0u32
+    if req_id == 0u32 {
+        let new_id = st.qos_next_flow_id
+        st.qos_next_flow_id = wrap_add_u32(st.qos_next_flow_id, 1u32)
+        if st.qos_next_flow_id == 0u32 { st.qos_next_flow_id = 1u32 }
+        let dscp = qos_default_dscp(traffic_type)
+        let sockets: Set<u64> = Set.new()
+        if socket != 0u64 && socket != std.u64.MAX {
+            let _ = sockets.insert(socket)
+        }
+        hs.flows.insert(new_id, QosFlow {
+            traffic_type
+            dscp
+            outgoing_bandwidth: 100_000_000u64
+            shaping_behavior: 0u32
+            sockets
+        })
+        final_id = new_id
+        dscp_to_apply = dscp
+    } else {
+        let .Some(flow) = hs.flows.remove(req_id) else {
+            st.qos_handles.insert(qos_handle, move hs)
+            set_last_error(win32_abi_core.ERROR_NOT_FOUND)
+            return false
+        }
+        if socket != 0u64 && socket != std.u64.MAX {
+            let _ = flow.sockets.insert(socket)
+        }
+        final_id = req_id
+        dscp_to_apply = flow.dscp
+        hs.flows.insert(req_id, move flow)
+    }
+    st.qos_handles.insert(qos_handle, move hs)
+    qos_apply_socket_dscp(socket, dscp_to_apply)
+    let _ = guest_wr_u32(flow_id_va, final_id)
+    true
+}
+
+priv fn qos_remove_socket_from_flow(
+    mut st: NetRas5State,
+    qos_handle: u64,
+    socket: u64,
+    flow_id: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(hs) = st.qos_handles.remove(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    if flow_id == 0u32 {
+        let keys: Vec<u32> = []
+        for k in hs.flows.keys_view() { keys.push(k) }
+        for k in keys {
+            if hs.flows.remove(k) is .Some(flow) {
+                let _ = flow.sockets.remove(socket)
+                if !flow.sockets.is_empty() {
+                    hs.flows.insert(k, move flow)
+                }
+            }
+        }
+        st.qos_handles.insert(qos_handle, move hs)
+        return true
+    }
+    let .Some(flow) = hs.flows.remove(flow_id) else {
+        st.qos_handles.insert(qos_handle, move hs)
+        set_last_error(win32_abi_core.ERROR_NOT_FOUND)
+        return false
+    }
+    let _ = flow.sockets.remove(socket)
+    if !flow.sockets.is_empty() {
+        hs.flows.insert(flow_id, move flow)
+    }
+    st.qos_handles.insert(qos_handle, move hs)
+    true
+}
+
+priv fn qos_enumerate_flows(
+    st: NetRas5State,
+    qos_handle: u64,
+    size_va: u64,
+    buf_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if size_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let .Some(hs) = st.qos_handles.get_view(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    let ids: Vec<u32> = []
+    for k in hs.flows.keys_view() { ids.push(k) }
+    ids.sort()
+    let needed = (ids.len() * 4u64).to_u32()
+    let avail = guest_rd_u32(size_va) ?? 0u32
+    let _ = guest_wr_u32(size_va, needed)
+    if needed == 0u32 { return true }
+    if buf_va == 0u64 || avail < needed {
+        set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+        return false
+    }
+    for i in 0u64..ids.len() {
+        let _ = guest_wr_u32(buf_va + i * 4u64, ids[i])
+    }
+    true
+}
+
+priv fn qos_query_flow(
+    st: NetRas5State,
+    qos_handle: u64,
+    flow_id: u32,
+    operation: u32,
+    size_va: u64,
+    buf_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if size_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let .Some(hs) = st.qos_handles.get_view(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    let .Some(flow) = hs.flows.get_view(flow_id) else {
+        set_last_error(win32_abi_core.ERROR_NOT_FOUND)
+        return false
+    }
+    let avail = guest_rd_u32(size_va) ?? 0u32
+    match operation {
+        QOS_QUERY_FLOW_FUNDAMENTALS => {
+            // `QOS_FLOW_FUNDAMENTALS` is 40 bytes on Win64.
+            let needed: u32 = 40u32
+            let _ = guest_wr_u32(size_va, needed)
+            if buf_va == 0u64 || avail < needed {
+                set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+                return false
+            }
+            let _ = guest_fill_bytes(buf_va, 0u8, 40u64)
+            let _ = guest_wr_u32(buf_va, 1u32)
+            let _ = guest_wr_u64(buf_va + 8u64, 1_000_000_000u64)
+            let _ = guest_wr_u32(buf_va + 16u64, 1u32)
+            let _ = guest_wr_u64(buf_va + 24u64, flow.outgoing_bandwidth)
+            let _ = guest_wr_u32(buf_va + 32u64, 1u32)
+            let _ = guest_wr_u32(buf_va + 36u64, 5u32)
+            true
+        }
+        QOS_QUERY_PACKET_PRIORITY => {
+            let needed: u32 = 16u32
+            let _ = guest_wr_u32(size_va, needed)
+            if buf_va == 0u64 || avail < needed {
+                set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+                return false
+            }
+            let _ = guest_wr_u32(buf_va, flow.dscp)
+            let _ = guest_wr_u32(buf_va + 4u64, 0u32)
+            let _ = guest_wr_u32(buf_va + 8u64, 0u32)
+            let _ = guest_wr_u32(buf_va + 12u64, 0u32)
+            true
+        }
+        QOS_QUERY_OUTGOING_RATE => {
+            let needed: u32 = 8u32
+            let _ = guest_wr_u32(size_va, needed)
+            if buf_va == 0u64 || avail < needed {
+                set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+                return false
+            }
+            let _ = guest_wr_u64(buf_va, flow.outgoing_bandwidth)
+            true
+        }
+        _ => {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            false
+        }
+    }
+}
+
+priv fn qos_set_flow(
+    mut st: NetRas5State,
+    qos_handle: u64,
+    flow_id: u32,
+    operation: u32,
+    size: u32,
+    buf_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    if buf_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let .Some(hs) = st.qos_handles.remove(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    let .Some(flow) = hs.flows.remove(flow_id) else {
+        st.qos_handles.insert(qos_handle, move hs)
+        set_last_error(win32_abi_core.ERROR_NOT_FOUND)
+        return false
+    }
+    let remark_dscp: Option<u32> = .None
+    let ok = true
+    match operation {
+        QOS_SET_TRAFFIC_TYPE => {
+            if size < 4u32 {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                ok = false
+            } else {
+                let tt = guest_rd_u32(buf_va) ?? 0xFFFF_FFFFu32
+                if tt > QOS_TRAFFIC_CONTROL {
+                    set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                    ok = false
+                } else {
+                    flow.traffic_type = tt
+                    flow.dscp = qos_default_dscp(tt)
+                    remark_dscp = .Some(flow.dscp)
+                }
+            }
+        }
+        QOS_SET_OUTGOING_RATE => {
+            if size < 16u32 {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                ok = false
+            } else {
+                flow.outgoing_bandwidth = guest_rd_u64(buf_va) ?? flow.outgoing_bandwidth
+                flow.shaping_behavior = guest_rd_u32(buf_va + 8u64) ?? flow.shaping_behavior
+                let _ = flow.shaping_behavior
+            }
+        }
+        QOS_SET_OUTGOING_DSCP_VALUE => {
+            if size < 4u32 {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                ok = false
+            } else {
+                let dscp = guest_rd_u32(buf_va) ?? 0xFFFF_FFFFu32
+                if dscp > 63u32 {
+                    set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                    ok = false
+                } else {
+                    flow.dscp = dscp
+                    remark_dscp = .Some(dscp)
+                }
+            }
+        }
+        _ => {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            ok = false
+        }
+    }
+    let sockets_copy: Vec<u64> = []
+    if ok && remark_dscp.is_some() {
+        for s in flow.sockets.items_view() { sockets_copy.push(s) }
+    }
+    hs.flows.insert(flow_id, move flow)
+    st.qos_handles.insert(qos_handle, move hs)
+    if !ok { return false }
+    if remark_dscp is .Some(d) {
+        for s in sockets_copy { qos_apply_socket_dscp(s, d) }
+    }
+    true
+}
+
+priv fn qos_notify_flow(st: NetRas5State, qos_handle: u64, flow_id: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(hs) = st.qos_handles.get_view(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    if !hs.flows.contains(flow_id) {
+        set_last_error(win32_abi_core.ERROR_NOT_FOUND)
+        return false
+    }
+    set_last_error(win32_abi_core.ERROR_NOT_SUPPORTED)
+    false
+}
+
+priv fn qos_cancel(st: NetRas5State, qos_handle: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !st.qos_handles.contains(qos_handle) {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    true
+}
+
+priv fn qos_extract_client_ip_key(dest_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 { return .None }
+    let family = guest_rd_u16(dest_va)?
+    if family == WIN_AF_INET {
+        let addr = guest_rd_bytes(dest_va + 4u64, 4u64)?
+        let key: Vec<u8> = [2u8]
+        for b in addr { key.push(b) }
+        return .Some(move key)
+    }
+    if family == WIN_AF_INET6 {
+        let addr = guest_rd_bytes(dest_va + 8u64, 16u64)?
+        let key: Vec<u8> = [23u8]
+        for b in addr { key.push(b) }
+        return .Some(move key)
+    }
+    .None
+}
+
+priv fn qos_track_client(
+    mut st: NetRas5State,
+    qos_handle: u64,
+    dest_va: u64,
+    start: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(hs) = st.qos_handles.remove(qos_handle) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return false
+    }
+    let .Some(key) = qos_extract_client_ip_key(dest_va) else {
+        st.qos_handles.insert(qos_handle, move hs)
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if start {
+        if !bytes_vec_contains(hs.tracked_clients, key.view_of()) {
+            hs.tracked_clients.push(move key)
+        }
+    } else {
+        let kept: Vec<Vec<u8>> = []
+        for item in move hs.tracked_clients {
+            if !bytes_eq(item.view_of(), key.view_of()) {
+                kept.push(move item)
+            }
+        }
+        hs.tracked_clients = move kept
+    }
+    st.qos_handles.insert(qos_handle, move hs)
+    true
+}
