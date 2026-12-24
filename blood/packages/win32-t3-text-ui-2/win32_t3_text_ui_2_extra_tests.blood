@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{bcp47langs,
+// mlang,uianimation,uiautomationcore}.rs (ported from Wine 11.23 and
+// Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Unit and integration tests (part 2/2) for `win32_t3_text_ui_2` (slot `0xAF`):
+/// `bcp47langs.dll` (including all 24 `E_NOTIMPL` exports), `uianimation.dll`
+/// (including XMM and stack-arg-4 sinusoidal transition), `uiautomationcore.dll`
+/// (including XMM outbound callbacks, shared disconnect, cache, and patterns),
+/// and `mlang.dll` (flat APIs, ordinals, entitization, 5-face `CMultiLanguage`,
+/// enumerators, `IMLangConvertCharset`, and `IMLangFontLink`).
+namespace win32_t3_text_ui_2
+
+// ---------------------------------------------------------------------------
+// 6. bcp47langs.dll
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 bcp47langs parse profile and 24 notimpl" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi2Host(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let out_h = buf + 0x10u64
+            let out_i = buf + 0x18u64
+            let out_f = buf + 0x20u64
+
+            let h_zh = mk_h(mock, "zh-hans-cn")
+            let h_en = mk_h(mock, "en-us")
+            let h_ar = mk_h(mock, "ar-EG")
+            let h_ext = mk_h(mock, "en-US-u-ca-gregory-t-fr")
+            let h_bad = mk_h(mock, "123456789")
+
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47IsWellFormed", t_a2(h_zh, out_i)).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(out_i) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47IsWellFormed", t_a2(h_bad, out_i)).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(out_i) == win32_abi_core.FALSE
+
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47Normalize", t_a2(h_zh, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "zh-Hans-CN"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetNlsForm", t_a2(h_zh, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "zh-Hans-CN"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetNlsForm", t_a2(mk_h(mock, "en-latn-us"), out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "en-US"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetNeutralForm", t_a2(h_zh, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "zh-Hans"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetIsoLanguageCode", t_a2(h_zh, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "zh"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetIsoScriptCode", t_a2(h_zh, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "Hans"
+            assert low_i32(t_ord(mut st, DLL_BCP47LANGS, 1u16, t_a2(h_zh, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "CN"
+
+            // Directionality: en-US LTR (0), ar-EG RTL (1).
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetDirectionality", t_a2(h_en, out_i)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(out_i) == 0u32
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetDirectionality", t_a2(h_ar, out_i)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(out_i) == 1u32
+
+            // Extensions sorted by singleton (t before u).
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetExtensionSingletons", t_a2(h_ext, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "tu"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetExtensionSubstring", t_a3(h_ext, 0x75u64, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "ca-gregory"
+
+            // Distance & TSV-only GetDistanceOfClosestLanguageInList.
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47GetDistance", t_a3(h_en, h_en, out_f)).rax) == win32_abi_core.S_OK
+            assert t_near64(t_rd_f64(out_f), 1.0f64, 0.0001f64)
+            t_wr_wstr(buf + 0x100u64, "en-GB")
+            t_wr_wstr(buf + 0x140u64, "ja-JP;en-US")
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "GetDistanceOfClosestLanguageInList", t_a4(buf + 0x100u64, buf + 0x140u64, 0x3Bu64, out_f)).rax) == win32_abi_core.S_OK
+            assert t_near64(t_rd_f64(out_f), 0.5f64, 0.0001f64)
+
+            // LCID roundtrip & ResolveLanguages.
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "LcidFromBcp47", t_a2(h_en, out_i)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(out_i) == 0x0409u32
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47FromLcid", t_a2(0x0411u64, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "ja-JP"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "ResolveLanguages", t_a4(mk_h(mock, "ja-JP;en-GB"), mk_h(mock, "en-US;fr-FR"), 0x3Bu64, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "en-US"
+
+            // Profile overrides, manifest, opt-out, append.
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "SetApplicationManifestLanguages", t_a2(mk_h(mock, "de-DE;en-US"), 0x3Bu64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "GetApplicationLanguages", t_a2(0x3Bu64, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "de-DE;en-US"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "SetApplicationLanguageOverride", t_a1(mk_h(mock, "ja-JP"))).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "GetApplicationLanguages", t_a2(0x3Bu64, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "ja-JP"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "ClearApplicationLanguageOverride", t_a0()).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "SetHttpAcceptLanguageOptOut", t_a1(1u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "GetHttpAcceptLanguageOptOut", t_a1(out_i)).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(out_i) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "AppendUserLanguages", t_a2(mk_h(mock, "ja-JP;en-US"), 0x3Bu64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "GetUserLanguages", t_a2(0x3Bu64, out_h)).rax) == win32_abi_core.S_OK
+            assert mk_read_h(mock, port_guest_mem.GuestMemSys.rd_u64(out_h)) == "en-US;ja-JP"
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "DllGetClassObject", t_a3(0u64, 0u64, out_h)).rax) == win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+            assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "DllGetActivationFactory", t_a2(0u64, out_h)).rax) == win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+            // All 24 honest E_NOTIMPL exports.
+            let notimpl: [str; 24] = [
+                "AppendUserLanguageInputMethods", "AppendUserLanguageInternal",
+                "Bcp47FromCompactTagInternal", "Bcp47FromHkl",
+                "Bcp47GetSubtagMapInternal", "CompactTagFromBcp47Internal",
+                "GetAppropriateUserLocaleForUserLanguages",
+                "GetAppropriateUserPreferredAndDisplayLanguagesForUser",
+                "GetInputMethodOverrideForUser", "GetPendingUserDisplayLanguage",
+                "GetRelevantLocalesFromLanguageTags", "GetSerializedUserLanguageProfile",
+                "GetSerializedUserLanguagesForUser", "GetStartingUserDisplayLanguage",
+                "GetUserLanguageInputMethods", "GetUserLanguageInputMethodsForUser",
+                "RemoveInputsForAllLanguagesInternal", "RemoveUserLanguageInputMethods",
+                "SetInputMethodOverride", "SetPreviousUserDisplayLanguages",
+                "SetStartingUserDisplayLanguage", "SetUserLanguageInputMethods",
+                "SetUserLanguagesInternal", "SetUserLanguagesInternalCore",
+            ]
+            for i in 0u64..24u64 {
+                assert low_i32(t_exp(mut st, DLL_BCP47LANGS, notimpl[i], t_a0()).rax) == win32_abi_core.E_NOTIMPL
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. uianimation.dll (XMM f64 & stack-arg-4 sinusoidal transition)
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 uianimation lifecycle xmm and timer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64, qpc: 25_000_000i64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi2Host(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = buf + 0x200u64
+            let sc = buf + 0x300u64
+            let p_out = buf + 0x400u64
+
+            let mgr = t_co_create(mut st, DLL_UIANIMATION, CLSID_UIANIMATION_MANAGER, IID_IUIANIMATION_MANAGER, sc)
+            let lib = t_co_create(mut st, DLL_UIANIMATION, CLSID_UIANIMATION_TRANSITION_LIBRARY, IID_IUIANIMATION_TRANSITION_LIBRARY, sc)
+            let tmr = t_co_create(mut st, DLL_UIANIMATION, CLSID_UIANIMATION_TIMER, IID_IUIANIMATION_TIMER, sc)
+
+            // 2-face QI to IUIAnimationTimerUpdateHandler.
+            t_wr_guid(sc, IID_IUIANIMATION_TIMER_UPDATE_HANDLER)
+            assert low_i32(t_com(mut st, mgr, 0u64, t_a3(mgr, sc, p_out)).rax) == win32_abi_core.S_OK
+            let upd = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert upd != mgr
+            let _ = t_com(mut st, upd, 2u64, t_a1(upd))
+
+            // CreateAnimationVariable(10.0) with upper bound 90.0.
+            let a_cv = Win64Args.from_regs_xmm(mgr, 0u64, p_out, 0u64, 0u64, 0u64, f64b(10.0f64), 0u64, 0u64)
+            assert low_i32(t_com(mut st, mgr, 3u64, a_cv).rax) == win32_abi_core.S_OK
+            let var = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            let a_ub = Win64Args.from_regs_xmm(var, 0u64, 0u64, 0u64, 0u64, 0u64, f64b(90.0f64), 0u64, 0u64)
+            assert low_i32(t_com(mut st, var, 11u64, a_ub).rax) == win32_abi_core.S_OK
+
+            // CreateLinearTransition(dur=2.0, final=100.0) -> clamped to 90.0.
+            let a_lin = Win64Args.from_regs_xmm(lib, 0u64, 0u64, p_out, 0u64, 0u64, f64b(2.0f64), f64b(100.0f64), 0u64)
+            assert low_i32(t_com(mut st, lib, 6u64, a_lin).rax) == win32_abi_core.S_OK
+            let tr = port_guest_mem.GuestMemSys.rd_u64(p_out)
+
+            // CreateSinusoidalTransitionFromRange(dur=4.0, min=0.0, max=20.0, period=1.0 [rsp+0x20], slope=0, out).
+            let p_sin = buf + 0x408u64
+            let a_sin = t_axmm_stk(lib, 0u64, 0u64, 0u64, stk, [f64b(1.0f64), 0u64, p_sin], 0u64, f64b(4.0f64), f64b(0.0f64), f64b(20.0f64))
+            assert low_i32(t_com(mut st, lib, 9u64, a_sin).rax) == win32_abi_core.S_OK
+            let sin_tr = port_guest_mem.GuestMemSys.rd_u64(p_sin)
+            assert sin_tr != 0u64
+            let _ = t_com(mut st, sin_tr, 2u64, t_a1(sin_tr))
+
+            // Storyboard: AddTransition, Schedule, verify sealed on 2nd AddTransition, Update at t=1.0 and t=2.0.
+            assert low_i32(t_com(mut st, mgr, 5u64, t_a2(mgr, p_out)).rax) == win32_abi_core.S_OK
+            let sb = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_com(mut st, sb, 3u64, t_a3(sb, var, tr)).rax) == win32_abi_core.S_OK
+            let a_sch = Win64Args.from_regs_xmm(sb, 0u64, buf + 0x410u64, 0u64, 0u64, 0u64, f64b(0.0f64), 0u64, 0u64)
+            assert low_i32(t_com(mut st, sb, 11u64, a_sch).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, sb, 3u64, t_a3(sb, var, tr)).rax) == HR_UI_E_OBJECT_SEALED
+            let a_u1 = Win64Args.from_regs_xmm(mgr, 0u64, buf + 0x414u64, 0u64, 0u64, 0u64, f64b(1.0f64), 0u64, 0u64)
+            assert low_i32(t_com(mut st, mgr, 8u64, a_u1).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, var, 3u64, t_a2(var, buf + 0x418u64)).rax) == win32_abi_core.S_OK
+            assert t_near64(t_rd_f64(buf + 0x418u64), 55.0f64, 0.01f64)
+            let a_u2 = Win64Args.from_regs_xmm(mgr, 0u64, 0u64, 0u64, 0u64, 0u64, f64b(2.0f64), 0u64, 0u64)
+            assert low_i32(t_com(mut st, mgr, 8u64, a_u2).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, var, 3u64, t_a2(var, buf + 0x418u64)).rax) == win32_abi_core.S_OK
+            assert t_near64(t_rd_f64(buf + 0x418u64), 90.0f64, 0.01f64)
+
+            // Timer enable/disable/get-time ((50M - 25M) / 10M = 2.5s).
+            assert low_i32(t_com(mut st, tmr, 5u64, t_a1(tmr)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, tmr, 7u64, t_a1(tmr)).rax) == win32_abi_core.S_OK
+            std.sync.Shared.with_mutex(mock) { mut s => s.qpc = 50_000_000i64 }
+            assert low_i32(t_com(mut st, tmr, 8u64, t_a2(tmr, buf + 0x420u64)).rax) == win32_abi_core.S_OK
+            assert t_near64(t_rd_f64(buf + 0x420u64), 2.5f64, 0.001f64)
+
+            assert low_i32(t_com(mut st, mgr, 21u64, t_a1(mgr)).rax) == win32_abi_core.S_OK
+            let _ = t_com(mut st, tr, 2u64, t_a1(tr))
+            let _ = t_com(mut st, sb, 2u64, t_a1(sb))
+            let _ = t_com(mut st, var, 2u64, t_a1(var))
+            let _ = t_com(mut st, tmr, 2u64, t_a1(tmr))
+            let _ = t_com(mut st, lib, 2u64, t_a1(lib))
+            let _ = t_com(mut st, mgr, 2u64, t_a1(mgr))
+            assert low_i32(t_exp(mut st, DLL_UIANIMATION, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. uiautomationcore.dll
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 uiautomationcore core events patterns xmm" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let stk = buf + 0x200u64
+        let sc = buf + 0x300u64
+        // Build mock COM vtables & objects in guest memory.
+        let p_vt = buf + 0x500u64
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 0u64, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 8u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 24u64, MK_FN_PROV_GETOPT)
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 32u64, MK_FN_PROV_GETPAT)
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 40u64, MK_FN_PROV_GETPROP)
+        port_guest_mem.GuestMemSys.wr_u64(p_vt + 48u64, MK_FN_PROV_GETHOST)
+        let prov = buf + 0x580u64
+        port_guest_mem.GuestMemSys.wr_u64(prov, p_vt)
+
+        let inv_vt = buf + 0x600u64; port_guest_mem.GuestMemSys.wr_u64(inv_vt, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(inv_vt + 8u64, MK_FN_NOOP_OK); port_guest_mem.GuestMemSys.wr_u64(inv_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(inv_vt + 24u64, MK_FN_PAT_INVOKE)
+        let pat_inv = buf + 0x630u64; port_guest_mem.GuestMemSys.wr_u64(pat_inv, inv_vt)
+
+        let rng_vt = buf + 0x640u64; port_guest_mem.GuestMemSys.wr_u64(rng_vt, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(rng_vt + 8u64, MK_FN_NOOP_OK); port_guest_mem.GuestMemSys.wr_u64(rng_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(rng_vt + 24u64, MK_FN_PAT_SETRANGE)
+        let pat_rng = buf + 0x670u64; port_guest_mem.GuestMemSys.wr_u64(pat_rng, rng_vt)
+
+        let scr_vt = buf + 0x680u64; port_guest_mem.GuestMemSys.wr_u64(scr_vt, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(scr_vt + 8u64, MK_FN_NOOP_OK); port_guest_mem.GuestMemSys.wr_u64(scr_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(scr_vt + 32u64, MK_FN_PAT_SETSCROLL)
+        let pat_scr = buf + 0x6C0u64; port_guest_mem.GuestMemSys.wr_u64(pat_scr, scr_vt)
+
+        let xf_vt = buf + 0x700u64; port_guest_mem.GuestMemSys.wr_u64(xf_vt, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(xf_vt + 8u64, MK_FN_NOOP_OK); port_guest_mem.GuestMemSys.wr_u64(xf_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(xf_vt + 24u64, MK_FN_PAT_MOVE)
+        let pat_xf = buf + 0x730u64; port_guest_mem.GuestMemSys.wr_u64(pat_xf, xf_vt)
+
+        let txt_vt = buf + 0x780u64; port_guest_mem.GuestMemSys.wr_u64(txt_vt, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(txt_vt + 8u64, MK_FN_NOOP_OK); port_guest_mem.GuestMemSys.wr_u64(txt_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(txt_vt + 56u64, MK_FN_TEXT_DOCRANGE)
+        let pat_txt = buf + 0x7D0u64; port_guest_mem.GuestMemSys.wr_u64(pat_txt, txt_vt)
+
+        let tr_vt = buf + 0x800u64; port_guest_mem.GuestMemSys.wr_u64(tr_vt, MK_FN_PROV_QI)
+        port_guest_mem.GuestMemSys.wr_u64(tr_vt + 8u64, MK_FN_NOOP_OK); port_guest_mem.GuestMemSys.wr_u64(tr_vt + 16u64, MK_FN_NOOP_OK)
+        port_guest_mem.GuestMemSys.wr_u64(tr_vt + 24u64, MK_FN_TR_CLONE)
+        port_guest_mem.GuestMemSys.wr_u64(tr_vt + 96u64, MK_FN_TR_GETTEXT)
+        port_guest_mem.GuestMemSys.wr_u64(tr_vt + 104u64, MK_FN_TR_MOVE)
+        let tr_obj = buf + 0x900u64; port_guest_mem.GuestMemSys.wr_u64(tr_obj, tr_vt)
+
+        let wins: Set<u64> = Set.new()
+        let _ = wins.insert(0x2000u64)
+        let mock = std.sync.Shared.new_mutex(MockState {
+            next_alloc: buf + 0x4000u64, windows: move wins, focus_hwnd: 0x2000u64, point_hwnd: 0x2000u64,
+            uia_prov: prov, uia_pat_invoke: pat_inv, uia_pat_range: pat_rng,
+            uia_pat_scroll: pat_scr, uia_pat_xform: pat_xf, uia_pat_text: pat_txt, uia_tr_obj: tr_obj,
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi2Host(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let p_out = buf + 0x400u64
+
+            // Reserved singletons are distinct and support IUnknown.
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetReservedNotSupportedValue", t_a1(p_out)).rax) == win32_abi_core.S_OK
+            let ns = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetReservedMixedAttributeValue", t_a1(p_out)).rax) == win32_abi_core.S_OK
+            let mx = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert ns != 0u64 && mx != 0u64 && ns != mx
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_FALSE
+
+            // CUIAutomation8 64-slot vtable timeouts & AutoSetFocus.
+            let cli = t_co_create(mut st, DLL_UIAUTOMATIONCORE, CLSID_CUI_AUTOMATION8, IID_IUI_AUTOMATION2, sc)
+            assert low_i32(t_com(mut st, cli, 59u64, t_a2(cli, 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, cli, 58u64, t_a2(cli, buf + 0x408u64)).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(buf + 0x408u64) == win32_abi_core.FALSE
+            assert low_i32(t_com(mut st, cli, 61u64, t_a2(cli, 4321u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, cli, 60u64, t_a2(cli, buf + 0x408u64)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x408u64) == 4321u32
+            let _ = t_com(mut st, cli, 2u64, t_a1(cli))
+
+            // UiaLookupId.
+            t_wr_guid(sc, UIA_PROP_GUIDS[0u64])
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaLookupId", t_a2(0u64, sc)).rax) == UIA_PROP_IDS[0u64]
+
+            // Register provider, node from handle, property value, runtime ID, patterns & XMM outbound.
+            let tok = t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaReturnRawElementProvider", t_a4(0x2000u64, 1u64, UIA_ROOT_OBJECT_ID.cast_unsigned(), prov)).rax
+            assert tok != 0u64
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaHasServerSideProvider", t_a1(0x2000u64)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaNodeFromHandle", t_a2(0x2000u64, p_out)).rax) == win32_abi_core.S_OK
+            let hnode = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            let p_var = buf + 0x420u64
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetPropertyValue", t_a3(hnode, 30005u64, p_var)).rax) == win32_abi_core.S_OK
+            let .Some(vr) = guest_rd_variant(p_var) else { assert false; return }
+            assert vr.vt == VT_BSTR && t_rd_wstr(vr.val1) == "MockButton"
+
+            // Invoke, RangeValue (XMM1), ScrollPercent (XMM1/XMM2 + NaN reject), Transform Move.
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetPatternProvider", t_a3(hnode, 10000u64, p_out)).rax) == win32_abi_core.S_OK
+            let hi = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "InvokePattern_Invoke", t_a1(hi)).rax) == win32_abi_core.S_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.uia_invoke_count } == 1u32
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetPatternProvider", t_a3(hnode, 10003u64, p_out)).rax) == win32_abi_core.S_OK
+            let hrng = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "RangeValuePattern_SetValue", Win64Args.from_regs_xmm(hrng, 0u64, 0u64, 0u64, 0u64, 0u64, f64b(42.5f64), 0u64, 0u64)).rax) == win32_abi_core.S_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.uia_last_x1 } == f64b(42.5f64)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetPatternProvider", t_a3(hnode, 10004u64, p_out)).rax) == win32_abi_core.S_OK
+            let hscr = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "ScrollPattern_SetScrollPercent", Win64Args.from_regs_xmm(hscr, 0u64, 0u64, 0u64, 0u64, 0u64, f64b(std.f64.NAN), f64b(50.0f64), 0u64)).rax) == win32_abi_core.E_INVALIDARG
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "ScrollPattern_SetScrollPercent", Win64Args.from_regs_xmm(hscr, 0u64, 0u64, 0u64, 0u64, 0u64, f64b(-1.0f64), f64b(75.0f64), 0u64)).rax) == win32_abi_core.S_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.uia_last_x2 } == f64b(75.0f64)
+
+            // TextPattern & TextRange.
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaGetPatternProvider", t_a3(hnode, 10014u64, p_out)).rax) == win32_abi_core.S_OK
+            let htxt = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "TextPattern_get_DocumentRange", t_a2(htxt, p_out)).rax) == win32_abi_core.S_OK
+            let htr = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "TextRange_GetText", t_a3(htr, (-1i32).cast_unsigned().to_u64(), p_out)).rax) == win32_abi_core.S_OK
+            assert t_rd_wstr(port_guest_mem.GuestMemSys.rd_u64(p_out)) == "hello"
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "TextRange_Move", t_a4(htr, 1u64, 3u64, buf + 0x450u64)).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(buf + 0x450u64) == 3i32
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "TextRange_Move", t_a4(htr, 99u64, 1u64, buf + 0x450u64)).rax) == win32_abi_core.E_INVALIDARG
+
+            // Events (8th arg at [rsp+0x38]), UiaNavigate/UiaFind nulling, UiaRaise*.
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaClientsAreListening", t_a0()).rax) == win32_abi_core.FALSE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaAddEvent", t_astk(hnode, 20000u64, 0u64, 0u64, stk, [0u64, 0u64, 0u64, p_out])).rax) == win32_abi_core.S_OK
+            let hev = port_guest_mem.GuestMemSys.rd_u64(p_out)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaClientsAreListening", t_a0()).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaRemoveEvent", t_a1(hev)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaClientsAreListening", t_a0()).rax) == win32_abi_core.FALSE
+            port_guest_mem.GuestMemSys.wr_u64(buf + 0x460u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(buf + 0x468u64, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(buf + 0x470u64, 3u64)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaNavigate", t_astk(hnode, 0u64, 0u64, 0u64, stk, [buf + 0x460u64, buf + 0x468u64])).rax) == win32_abi_core.S_FALSE
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 0x460u64) == 0u64 && port_guest_mem.GuestMemSys.rd_u64(buf + 0x468u64) == 0u64
+            port_guest_mem.GuestMemSys.wr_u64(buf + 0x460u64, 1u64)
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaFind", t_astk(hnode, 0u64, 0u64, buf + 0x460u64, stk, [buf + 0x468u64, buf + 0x470u64])).rax) == win32_abi_core.S_FALSE
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 0x460u64) == 0u64 && port_guest_mem.GuestMemSys.rd_u64(buf + 0x470u64) == 0u64
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaRaiseAsyncContentLoadedEvent", t_a3(0u64, 0u64, 0u64)).rax) == win32_abi_core.E_INVALIDARG
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaRaiseAsyncContentLoadedEvent", Win64Args.from_regs_xmm(prov, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, f64b(50.0f64), 0u64)).rax) == win32_abi_core.S_OK
+            // UiaNodeFromPoint rejects NaN/Inf.
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaNodeFromPoint", t_axmm_stk(0u64, 0u64, 0u64, buf + 0x460u64, stk, [buf + 0x468u64], f64b(std.f64.INFINITY), f64b(0.0f64), 0u64, 0u64)).rax) == win32_abi_core.E_INVALIDARG
+
+            // Disconnect provider invalidates derived handles.
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaDisconnectProvider", t_a1(prov)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "InvokePattern_Invoke", t_a1(hi)).rax) == HR_UIA_E_ELEMENTNOTAVAILABLE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaTextRangeRelease", t_a1(htr)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaPatternRelease", t_a1(hi)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaPatternRelease", t_a1(hrng)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaPatternRelease", t_a1(hscr)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaPatternRelease", t_a1(htxt)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaNodeRelease", t_a1(hnode)).rax) == win32_abi_core.TRUE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. mlang.dll
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 mlang flat apis com entitize and fontlink" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi2Host(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = buf + 0x200u64
+            let sc = buf + 0x300u64
+
+            // RFC1766 <-> LCID via ordinals 120..123.
+            let rbuf = buf + 0x10u64
+            assert low_i32(t_ord(mut st, DLL_MLANG, 120u16, t_a3(0x0409u64, rbuf, 16u64)).rax) == win32_abi_core.S_OK
+            assert t_rd_cstr(rbuf, 5u64) == "en-us"
+            let p_lcid = buf + 0x40u64
+            assert low_i32(t_ord(mut st, DLL_MLANG, 122u16, t_a2(p_lcid, rbuf)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(p_lcid) == 0x0409u32
+
+            // ConvertINetString UTF-8 -> CP 1252 ("€" 0xE2 0x82 0xAC -> 0x80) via ordinal 111.
+            let src = buf + 0x60u64
+            port_guest_mem.GuestMemSys.wr_u8(src, 0xE2u8)
+            port_guest_mem.GuestMemSys.wr_u8(src + 1u64, 0x82u8)
+            port_guest_mem.GuestMemSys.wr_u8(src + 2u64, 0xACu8)
+            let p_slen = buf + 0x70u64; t_wr_i32(p_slen, 3i32)
+            let dst = buf + 0x80u64
+            let p_dlen = buf + 0x90u64; t_wr_i32(p_dlen, 16i32)
+            assert low_i32(t_ord(mut st, DLL_MLANG, 111u16, t_astk(0u64, 65001u64, 1252u64, src, stk, [p_slen, dst, p_dlen])).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(p_dlen) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u8(dst) == 0x80u8
+
+            // CMultiLanguage 5-face QI & HTML4 named entitization ("©" -> "&copy;").
+            let ml3 = t_co_create(mut st, DLL_MLANG, CLSID_CMULTILANGUAGE, IID_IMULTILANGUAGE3, sc)
+            let p_cnt = buf + 0xA0u64
+            assert low_i32(t_com(mut st, ml3, 3u64, t_a2(ml3, p_cnt)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cnt) == 74u32
+
+            let wsrc = buf + 0xC0u64
+            port_guest_mem.GuestMemSys.wr_u16(wsrc, 0x00A9u16) // ©
+            t_wr_i32(p_slen, 1i32)
+            t_wr_i32(p_dlen, 32i32)
+            assert low_i32(t_com(mut st, ml3, 20u64, t_astk(ml3, 0u64, 20127u64, wsrc, stk, [p_slen, dst, p_dlen, 4u64, 0u64])).rax) == win32_abi_core.S_OK
+            assert t_rd_cstr(dst, t_rd_i32(p_dlen).to_u64()) == "&copy;"
+
+            // DetectInputCodepage on UTF-8 BOM (slot 22 of ML3).
+            let bom = buf + 0xE0u64
+            port_guest_mem.GuestMemSys.wr_u8(bom, 0xEFu8); port_guest_mem.GuestMemSys.wr_u8(bom + 1u64, 0xBBu8)
+            port_guest_mem.GuestMemSys.wr_u8(bom + 2u64, 0xBFu8); port_guest_mem.GuestMemSys.wr_u8(bom + 3u64, 0x41u8)
+            t_wr_i32(p_slen, 4i32)
+            let p_det = buf + 0x100u64; t_wr_i32(p_dlen, 4i32)
+            assert low_i32(t_com(mut st, ml3, 22u64, t_astk(ml3, 0u64, 0u64, bom, stk, [p_slen, p_det, p_dlen])).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(p_det + 4u64) == 65001u32
+
+            // QI to IMLangFontLink2 & CodePageToCodePages (slot 5) & IMLangLineBreakConsole.
+            let p_face = buf + 0x120u64
+            t_wr_guid(sc, IID_IMLANGFONTLINK2)
+            assert low_i32(t_com(mut st, ml3, 0u64, t_a3(ml3, sc, p_face)).rax) == win32_abi_core.S_OK
+            let fl2 = port_guest_mem.GuestMemSys.rd_u64(p_face)
+            assert low_i32(t_com(mut st, fl2, 5u64, t_a3(fl2, 1252u64, p_cnt)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cnt) == 1u32
+            let _ = t_com(mut st, fl2, 2u64, t_a1(fl2))
+            t_wr_guid(sc, IID_IMLANGLINEBREAKCONSOLE)
+            assert low_i32(t_com(mut st, ml3, 0u64, t_a3(ml3, sc, p_face)).rax) == win32_abi_core.S_OK
+            let lb = port_guest_mem.GuestMemSys.rd_u64(p_face)
+            t_wr_wstr(wsrc, "hello world")
+            assert low_i32(t_com(mut st, lb, 4u64, t_astk(lb, 0x0409u64, wsrc, 11u64, stk, [5i64.cast_unsigned(), p_slen, p_dlen])).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(p_slen) == 5i32
+            let _ = t_com(mut st, lb, 2u64, t_a1(lb))
+
+            // EnumScripts (slot 28 of ML3) yields 14 non-default scripts.
+            assert low_i32(t_com(mut st, ml3, 28u64, t_a4(ml3, 0u64, 0u64, p_face)).rax) == win32_abi_core.S_OK
+            let es = port_guest_mem.GuestMemSys.rd_u64(p_face)
+            assert low_i32(t_com(mut st, es, 4u64, t_a4(es, 1u64, buf + 0x1000u64, p_cnt)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cnt) == 1u32
+            let _ = t_com(mut st, es, 2u64, t_a1(es))
+
+            // IMLangConvertCharset (CLSID_CMLANGCONVERTCHARSET).
+            let cc = t_co_create(mut st, DLL_MLANG, CLSID_CMLANGCONVERTCHARSET, IID_IMLANGCONVERTCHARSET, sc)
+            assert low_i32(t_com(mut st, cc, 3u64, t_a4(cc, 65001u64, 1252u64, 0u64)).rax) == win32_abi_core.S_OK
+            t_wr_cstr(src, "Hi")
+            t_wr_i32(p_slen, 2i32)
+            t_wr_i32(p_dlen, 8i32)
+            assert low_i32(t_com(mut st, cc, 7u64, t_astk(cc, src, p_slen, dst, stk, [p_dlen])).rax) == win32_abi_core.S_OK
+            assert t_rd_cstr(dst, 2u64) == "Hi"
+            let _ = t_com(mut st, cc, 2u64, t_a1(cc))
+
+            let _ = t_com(mut st, ml3, 2u64, t_a1(ml3))
+            assert low_i32(t_exp(mut st, DLL_MLANG, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+        }
+    }
+}

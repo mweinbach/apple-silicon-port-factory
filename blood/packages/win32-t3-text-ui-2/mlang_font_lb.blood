@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mlang.rs (based on Wine 11.23 and
+// 12.0-rc2 dlls/mlang/mlang.c and include/mlang.idl).
+// Copyright 2002 Lionel Ulmer, 2003-2004 Mike McCormack,
+// 2004-2005 Dmitry Timoshkov and 2009 Detlef Riekenberg.
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `mlang.dll` `IMLangCodePages` / `IMLangFontLink` (11 slots),
+/// `IMLangFontLink2` (14 slots), shared linked-font cache, and
+/// `IMLangLineBreakConsole` (6 slots).
+namespace win32_t3_text_ui_2
+
+priv fn ml_cp_to_fs_bit(cp: u32) -> Option<u32> needs { TextUi2Host } {
+    let (_, _, csb0) = TextUi2Host.gdi_translate_charset_info(cp, 2u32)?
+    .Some(csb0)
+}
+
+priv fn ml_font_charset(mask: u32) -> Option<(u8, u32)> needs { TextUi2Host } {
+    let (cs, acp, _) = TextUi2Host.gdi_translate_charset_info(mask, 3u32)?
+    .Some((cs, acp))
+}
+
+priv fn ml_char_codepages_mask(ch: u16) -> u32 needs { TextUi2Host } {
+    let mask = 0u32
+    let unit: [u16; 1] = [ch]
+    for si in 0u64..MLANG_SCRIPT_COUNT {
+        let cp = ML_SCR_FAMILY[si]
+        if cp == CP_UNICODE { continue }
+        let .Some(bit) = ml_cp_to_fs_bit(cp) else { continue }
+        if ch < 0x80u16 {
+            mask = mask | bit
+        } else if ml_wide_to_mb(cp, WC_NO_BEST_FIT_CHARS, unit) is .Some((_, subst)) {
+            if !subst { mask = mask | bit }
+        }
+    }
+    mask
+}
+
+priv fn ml_fl_get_str_cps(src: u64, src_len: i32, prio: u32, cps_va: u64, ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if (cps_va != 0u64 && !guest_writable(cps_va, 4u64)) || (ret_va != 0u64 && !guest_writable(ret_va, 4u64)) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if cps_va != 0u64 { let _ = guest_wr_u32(cps_va, 0u32) }
+    if ret_va != 0u64 { let _ = guest_wr_i32(ret_va, 0i32) }
+    if src_len <= 0i32 || !guest_readable(src, src_len.to_u64() * 2u64) { return win32_abi_core.E_INVALIDARG }
+    let cps = 0u32
+    let run = 0i32
+    for i in 0i32..src_len {
+        let ch = guest_rd_u16(src + i.to_u64() * 2u64) ?? 0u16
+        let cp = ml_char_codepages_mask(ch)
+        if cps == 0u32 {
+            cps = cp; run = i + 1i32
+        } else if (cps & cp) != 0u32 && ((prio & cps) ^ (prio & cp)) == 0u32 {
+            cps = cps & cp; run = i + 1i32
+        } else {
+            break
+        }
+    }
+    if cps_va != 0u64 { let _ = guest_wr_u32(cps_va, cps) }
+    if ret_va != 0u64 { let _ = guest_wr_i32(ret_va, run) }
+    win32_abi_core.S_OK
+}
+
+priv fn ml_probe_sig(hdc: u64, hfont: u64) -> Option<(u32, u32)> needs { TextUi2Host } {
+    if hdc == 0u64 || TextUi2Host.gdi_get_current_object(hdc, ML_OBJ_FONT) == 0u64 { return .None }
+    let probe = TextUi2Host.gdi_create_compatible_dc(hdc)
+    if probe == 0u64 { return .None }
+    let old = TextUi2Host.gdi_select_object(probe, hfont)
+    if old == 0u64 { let _ = TextUi2Host.gdi_delete_dc(probe); return .None }
+    let sig = TextUi2Host.gdi_get_text_charset_info(probe)
+    let _ = TextUi2Host.gdi_select_object(probe, old)
+    let _ = TextUi2Host.gdi_delete_dc(probe)
+    sig
+}
+
+priv fn ml_probe_contains(probe_dc: u64, hfont: u64, ch: u16) -> bool needs { TextUi2Host } {
+    let old = TextUi2Host.gdi_select_object(probe_dc, hfont)
+    if old == 0u64 { return false }
+    let g = TextUi2Host.gdi_get_glyph_index(probe_dc, ch)
+    let _ = TextUi2Host.gdi_select_object(probe_dc, old)
+    match g { .Some(v) => v != 0u16 && v != std.u16.MAX, .None => false }
+}
+
+priv fn ml_target_eq(e: MlLinkedFont, src: u64, is_char: bool, cs: u8, mask: u32, ch: u16) -> bool {
+    if e.source != src || e.is_char != is_char { return false }
+    if is_char { e.ch == ch } else { e.charset == cs && e.mask == mask }
+}
+
+priv fn ml_create_linked_font(
+    mut st: TextUi2State,
+    hdc: u64,
+    src: u64,
+    is_char: bool,
+    req_cs: u8,
+    req_mask: u32,
+    req_ch: u16,
+    base_lf: [u8],
+) -> Result<Option<u64>, i32> needs { TextUi2Host } {
+    for i in 0u64..st.ml_linked_fonts.len() {
+        if ml_target_eq(st.ml_linked_fonts[i], src, is_char, req_cs, req_mask, req_ch) {
+            let h = st.ml_linked_fonts[i].handle
+            if TextUi2Host.gdi_get_object_type(h) == ML_OBJ_FONT { return .Ok(.Some(h)) }
+            let next: Vec<MlLinkedFont> = Vec.new()
+            for j in 0u64..st.ml_linked_fonts.len() {
+                if st.ml_linked_fonts[j].handle != h { next.push(st.ml_linked_fonts[j]) }
+            }
+            st.ml_linked_fonts = move next
+            break
+        }
+    }
+    if hdc == 0u64 || TextUi2Host.gdi_get_current_object(hdc, ML_OBJ_FONT) == 0u64 { return .Err(win32_abi_core.E_FAIL) }
+    let probe = TextUi2Host.gdi_create_compatible_dc(hdc)
+    if probe == 0u64 { return .Err(win32_abi_core.E_FAIL) }
+    let enum_cs = if is_char { DEFAULT_CHARSET.to_u32() } else { req_cs.to_u32() }
+    let .Some(fams) = TextUi2Host.gdi_enum_font_families(hdc, enum_cs) else {
+        let _ = TextUi2Host.gdi_delete_dc(probe)
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    let found = 0u64
+    let prev: str = ""
+    let lf: Vec<u8> = Vec.zeroed_u8(92u64)
+    for k in 0u64..92u64 { lf[k] = base_lf[k] }
+    for i in 0u64..fams.len() {
+        let name = fams[i].0
+        let cs = fams[i].1
+        if name.is_empty() || name == prev { continue }
+        let nu = win32_rt_base.utf8_to_utf16_units(name)
+        if nu.len() >= 32u64 { continue }
+        prev = name.clone()
+        for k in 4u64..8u64 { lf[k] = 0u8 }
+        lf[23u64] = cs
+        for k in 28u64..92u64 { lf[k] = 0u8 }
+        for k in 0u64..nu.len() {
+            lf[28u64 + k * 2u64] = (nu[k] & 0xFFu16).to_u8()
+            lf[28u64 + k * 2u64 + 1u64] = (nu[k] >> 8u16).to_u8()
+        }
+        let font = TextUi2Host.gdi_create_font_indirect_w(lf.view_of())
+        if font == 0u64 { continue }
+        let ok = if is_char {
+            ml_probe_contains(probe, font, req_ch)
+        } else {
+            let old = TextUi2Host.gdi_select_object(probe, font)
+            if old == 0u64 {
+                false
+            } else {
+                let sig = TextUi2Host.gdi_get_text_charset_info(probe)
+                let _ = TextUi2Host.gdi_select_object(probe, old)
+                match sig { .Some((act_cs, bits)) => act_cs == req_cs.to_u32() && (bits & req_mask) != 0u32, .None => false }
+            }
+        }
+        if ok { found = font; break }
+        let _ = TextUi2Host.gdi_delete_object(font)
+    }
+    let _ = TextUi2Host.gdi_delete_dc(probe)
+    if found == 0u64 { return .Ok(.None) }
+    st.ml_linked_fonts.push(MlLinkedFont { source: src, is_char, charset: req_cs, mask: req_mask, ch: req_ch, handle: found })
+    .Ok(.Some(found))
+}
+
+priv fn ml_map_font(mut st: TextUi2State, hdc: u64, src: u64, cps: u32, ch_opt: Option<u16>, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if hdc == 0u64 || src == 0u64 { return win32_abi_core.E_FAIL }
+    if out_va != 0u64 && !guest_writable(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    if TextUi2Host.gdi_get_current_object(hdc, ML_OBJ_FONT) == 0u64
+        || TextUi2Host.gdi_get_object_type(src) != ML_OBJ_FONT
+    {
+        return win32_abi_core.E_FAIL
+    }
+    let .Some(lf) = TextUi2Host.gdi_get_object_bytes(src, 92u32) else { return win32_abi_core.E_FAIL }
+    if lf.len() != 92u64 { return win32_abi_core.E_FAIL }
+    for bi in 0u32..32u32 {
+        let mask = cps & (1u32 << bi)
+        if mask == 0u32 { continue }
+        if ml_font_charset(mask) is .Some((cs, _)) {
+            match ml_create_linked_font(mut st, hdc, src, false, cs, mask, 0u16, lf.view_of()) {
+                .Ok(.Some(f)) => { if out_va != 0u64 { let _ = guest_wr_u64(out_va, f) }; return win32_abi_core.S_OK }
+                .Ok(.None) => {}
+                .Err(hr) => return hr
+            }
+        }
+    }
+    if ch_opt is .Some(ch) {
+        match ml_create_linked_font(mut st, hdc, src, true, 0u8, 0u32, ch, lf.view_of()) {
+            .Ok(.Some(f)) => { if out_va != 0u64 { let _ = guest_wr_u64(out_va, f) }; return win32_abi_core.S_OK }
+            .Ok(.None) => {}
+            .Err(hr) => return hr
+        }
+    }
+    win32_abi_core.E_FAIL
+}
+
+priv fn ml_fl_release_font(mut st: TextUi2State, hfont: u64) -> i32 needs { TextUi2Host } {
+    let found = false
+    let entry = MlLinkedFont.default()
+    let next: Vec<MlLinkedFont> = Vec.new()
+    for i in 0u64..st.ml_linked_fonts.len() {
+        if !found && st.ml_linked_fonts[i].handle == hfont {
+            found = true; entry = st.ml_linked_fonts[i]
+        } else {
+            next.push(st.ml_linked_fonts[i])
+        }
+    }
+    if !found { return win32_abi_core.E_FAIL }
+    st.ml_linked_fonts = move next
+    if TextUi2Host.gdi_get_object_type(entry.handle) != ML_OBJ_FONT { return win32_abi_core.E_FAIL }
+    if TextUi2Host.gdi_delete_object(entry.handle) {
+        win32_abi_core.S_OK
+    } else {
+        st.ml_linked_fonts.push(entry)
+        win32_abi_core.E_FAIL
+    }
+}
+
+priv fn ml_fl_reset_mapping(mut st: TextUi2State) -> i32 needs { TextUi2Host } {
+    let old = std.mem.replace(mut st.ml_linked_fonts, Vec.new())
+    let res = win32_abi_core.S_OK
+    for i in 0u64..old.len() {
+        if TextUi2Host.gdi_get_object_type(old[i].handle) != ML_OBJ_FONT {
+            res = win32_abi_core.E_FAIL
+        } else if !TextUi2Host.gdi_delete_object(old[i].handle) {
+            st.ml_linked_fonts.push(old[i])
+            res = win32_abi_core.E_FAIL
+        }
+    }
+    res
+}
+
+priv fn ml_dispatch_fl(mut st: TextUi2State, is_fl2: bool, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(fe) = com_lookup_face(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let oid = fe.obj_id
+    match slot {
+        0u64 => ret_hr(ml_core_qi(mut st, oid, a.rdx, a.r8))
+        1u64 => {
+            let .Some(o) = st.ml_cores.remove(oid) else { return ret_u32(0u32) }
+            o.refs = sat_add_u32(o.refs, 1u32); let nr = o.refs
+            st.ml_cores.insert(oid, o)
+            ret_u32(nr)
+        }
+        2u64 => ret_u32(ml_core_release(mut st, oid))
+        3u64 => {
+            if !guest_writable(a.r8, 4u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, ml_char_codepages_mask(a.u16(1u64)))
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => ret_hr(ml_fl_get_str_cps(a.rdx, a.i32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64)))
+        5u64 => {
+            if !guest_writable(a.r8, 4u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            match ml_cp_to_fs_bit(a.u32(1u64)) {
+                .Some(m) => { let _ = guest_wr_u32(a.r8, m); ret_hr(win32_abi_core.S_OK) }
+                .None => { let _ = guest_wr_u32(a.r8, 0u32); ret_hr(win32_abi_core.E_FAIL) }
+            }
+        }
+        6u64 => {
+            if !guest_writable(a.r9, 4u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r9, 0u32)
+            let cps = a.u32(1u64); let def_cp = a.u32(2u64)
+            if ml_cp_to_fs_bit(def_cp) is .Some(db) {
+                if (cps & db) != 0u32 { let _ = guest_wr_u32(a.r9, def_cp); return ret_hr(win32_abi_core.S_OK) }
+            }
+            for bi in 0u32..32u32 {
+                let m = 1u32 << bi
+                if (cps & m) != 0u32 {
+                    if ml_font_charset(m) is .Some((_, cp)) { let _ = guest_wr_u32(a.r9, cp); return ret_hr(win32_abi_core.S_OK) }
+                }
+            }
+            ret_hr(win32_abi_core.E_FAIL)
+        }
+        7u64 => {
+            if a.r9 != 0u64 {
+                if !guest_writable(a.r9, 4u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                let _ = guest_wr_u32(a.r9, 0u32)
+            }
+            if TextUi2Host.gdi_get_object_type(a.r8) != ML_OBJ_FONT { return ret_hr(win32_abi_core.E_FAIL) }
+            let .Some((_, mask)) = ml_probe_sig(a.rdx, a.r8) else { return ret_hr(win32_abi_core.E_FAIL) }
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, mask) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        8u64 => ret_hr(if is_fl2 { ml_fl_release_font(mut st, a.rdx) } else { ml_map_font(mut st, a.rdx, a.r9, a.u32(2u64), .None, a.arg(4u64)) })
+        9u64 => ret_hr(if is_fl2 { ml_fl_reset_mapping(mut st) } else { ml_fl_release_font(mut st, a.rdx) })
+        10u64 => {
+            if !is_fl2 { return ret_hr(ml_fl_reset_mapping(mut st)) }
+            let hdc = a.rdx; let cps = a.u32(2u64); let ch = a.u16(3u64); let out_va = a.arg(4u64)
+            if hdc == 0u64 { return ret_hr(win32_abi_core.E_FAIL) }
+            if cps == 0u32 && out_va == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if cps == 0u32 && ch >= 0xD800u16 && ch <= 0xDFFFu16 { return ret_hr(win32_abi_core.E_FAIL) }
+            let src = TextUi2Host.gdi_get_current_object(hdc, ML_OBJ_FONT)
+            ret_hr(ml_map_font(mut st, hdc, src, cps, if cps == 0u32 { .Some(ch) } else { .None }, out_va))
+        }
+        11u64 => {
+            if !is_fl2 { return ret_hr(win32_abi_core.E_NOTIMPL) }
+            if !guest_writable(a.r8, 4u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(ranges) = TextUi2Host.gdi_get_font_unicode_ranges(a.rdx) else { return ret_hr(win32_abi_core.E_FAIL) }
+            let total = ranges.len()
+            if a.r9 == 0u64 { let _ = guest_wr_u32(a.r8, total.to_u32()); return ret_hr(win32_abi_core.S_OK) }
+            let cnt = min_u64(total, (guest_rd_u32(a.r8) ?? 0u32).to_u64())
+            if cnt > 0u64 && !guest_writable(a.r9, cnt * 4u64) { return ret_hr(win32_abi_core.E_FAIL) }
+            for i in 0u64..cnt {
+                let from = ranges[i].0; let glyphs = ranges[i].1
+                if glyphs == 0u16 || from.to_u32() + (glyphs - 1u16).to_u32() > 0xFFFFu32 { return ret_hr(win32_abi_core.E_FAIL) }
+                let _ = guest_wr_u16(a.r9 + i * 4u64, from)
+                let _ = guest_wr_u16(a.r9 + i * 4u64 + 2u64, from + glyphs - 1u16)
+            }
+            let _ = guest_wr_u32(a.r8, cnt.to_u32())
+            ret_hr(win32_abi_core.S_OK)
+        }
+        12u64 => {
+            if !is_fl2 { return ret_hr(win32_abi_core.E_NOTIMPL) }
+            if !guest_writable(a.r9, 4u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let sid = a.u8(1u64); let flags = a.u32(2u64); let out_va = a.arg(4u64)
+            let eff = if flags == 0u32 { SCRIPTCONTF_PROPORTIONAL_FONT } else { flags }
+            let matching = 0u64
+            for si in 0u64..MLANG_SCRIPT_COUNT { if ML_SCR_SID[si] == sid { matching += 1u64 } }
+            let cap = if out_va == 0u64 {
+                0u64
+            } else {
+                let c = min_u64(matching, (guest_rd_u32(a.r9) ?? 0u32).to_u64())
+                if c > 0u64 && !guest_writable(out_va, c * SIZEOF_SCRIPTFONTINFO) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                c
+            }
+            let written = 0u64
+            for si in 0u64..MLANG_SCRIPT_COUNT {
+                if ML_SCR_SID[si] == sid {
+                    if out_va != 0u64 {
+                        if written >= cap { break }
+                        let font = if eff == SCRIPTCONTF_FIXED_FONT { ML_SCR_FIXED[si] } else { ML_SCR_PROP[si] }
+                        ml_wr_scriptfontinfo(out_va + written * SIZEOF_SCRIPTFONTINFO, sid, font)
+                    }
+                    written += 1u64
+                }
+            }
+            let _ = guest_wr_u32(a.r9, written.to_u32())
+            ret_hr(win32_abi_core.S_OK)
+        }
+        13u64 => {
+            if !is_fl2 { return ret_hr(win32_abi_core.E_NOTIMPL) }
+            let cp = a.u32(1u64)
+            if cp == CP_UNICODE { return ret_hr(win32_abi_core.E_FAIL) }
+            for si in 0u64..MLANG_SCRIPT_COUNT {
+                if ML_SCR_FAMILY[si] == cp {
+                    if a.r8 != 0u64 {
+                        if !guest_writable(a.r8, 1u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                        let _ = guest_wr_u8(a.r8, ML_SCR_SID[si])
+                    }
+                    return ret_hr(win32_abi_core.S_OK)
+                }
+            }
+            ret_hr(win32_abi_core.E_FAIL)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IMLangLineBreakConsole (6 slots) ---
+
+priv fn ml_is_hard_break(u: u16) -> bool {
+    (u >= 0x0Au16 && u <= 0x0Du16) || u == 0x85u16 || u == 0x2028u16 || u == 0x2029u16
+}
+
+priv fn ml_console_line(locale: u32, units: [u16], cols: u64) -> Result<(u64, u64), i32> needs { TextUi2Host } {
+    let hard = units.len()
+    for i in 0u64..units.len() { if ml_is_hard_break(units[i]) { hard = i; break } }
+    let after = if hard == units.len() {
+        hard
+    } else if units[hard] == 13u16 && hard + 1u64 < units.len() && units[hard + 1u64] == 10u16 {
+        hard + 2u64
+    } else {
+        hard + 1u64
+    }
+    if hard == 0u64 { return .Ok((0u64, after)) }
+    let .Some(res) = TextUi2Host.nls_resolve_lcid(locale) else { return .Err(win32_abi_core.E_FAIL) }
+    let has_non_ascii = for i in 0u64..hard { if units[i] > 0x7Fu16 { break true } } else { false }
+    if has_non_ascii && !TextUi2Host.icu_has_console_layout() { return .Err(win32_abi_core.E_FAIL) }
+    let sub: Vec<u16> = Vec.with_capacity(hard)
+    for i in 0u64..hard { sub.push(units[i]) }
+    let .Some((line, next)) = TextUi2Host.icu_break_console_line(res.icu_id, sub.view_of(), cols) else {
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    if line > next || next > hard { return .Err(win32_abi_core.E_FAIL) }
+    .Ok((line, if next == hard { after } else { next }))
+}
+
+priv fn ml_console_decode(page: u32, bytes: [u8]) -> Result<Vec<u16>, i32> needs { TextUi2Host } {
+    if page == CP_UNICODE || page == CP_UTF16BE {
+        return ml_mb_to_unicode_bytes(page, bytes)
+    }
+    if mime_converter_name(page) is .Some(nm) {
+        return match TextUi2Host.icu_cnv_decode(nm, bytes) { .Some(u) => .Ok(move u), .None => .Err(win32_abi_core.E_FAIL) }
+    }
+    if page >= 50220u32 && page <= 50222u32 {
+        let .Some(sjis) = jis_to_sjis(bytes, page) else { return .Err(win32_abi_core.E_FAIL) }
+        return match ml_mb_to_wide(932u32, 8u32, sjis.view_of()) { .Some(u) => .Ok(move u), .None => .Err(win32_abi_core.E_FAIL) }
+    }
+    let flags = if page == 42u32 || page == CP_UTF7 { 0u32 } else { 8u32 }
+    match ml_mb_to_wide(page, flags, bytes) { .Some(u) => .Ok(move u), .None => .Err(win32_abi_core.E_FAIL) }
+}
+
+priv fn ml_bytes_starts_with(hay: [u8], pref: [u8]) -> bool {
+    if pref.len() > hay.len() { return false }
+    for i in 0u64..pref.len() { if hay[i] != pref[i] { return false } }
+    true
+}
+
+priv fn ml_console_byte_pos(page: u32, bytes: [u8], units: [u16], end: u64) -> Result<u64, i32> needs { TextUi2Host } {
+    if end == units.len() { return .Ok(bytes.len()) }
+    if end == 0u64 { return .Ok(0u64) }
+    if page == CP_UNICODE || page == CP_UTF16BE { return .Ok(end * 2u64) }
+    let pref: Vec<u16> = Vec.with_capacity(end)
+    for i in 0u64..end { pref.push(units[i]) }
+    let tail: Vec<u16> = Vec.with_capacity(units.len() - end)
+    for i in end..units.len() { tail.push(units[i]) }
+    if page == CP_UTF8 {
+        let .Some(s) = utf16_units_to_strict_str(pref.view_of()) else { return .Err(win32_abi_core.E_FAIL) }
+        return .Ok(s.len())
+    }
+    if page == CP_UTF7 || (page >= 50220u32 && page <= 50222u32) || mime_converter_name(page).is_some() {
+        let enc = ml_encode_units(page, pref.view_of(), MlEncodeOpts { flags: MLCONVCHARF_NOBESTFITCHARS, fallback_va: 0u64 })?
+        if !ml_bytes_starts_with(bytes, enc.view_of()) { return .Err(win32_abi_core.E_FAIL) }
+        let rem: Vec<u8> = Vec.with_capacity(bytes.len() - enc.len())
+        for i in enc.len()..bytes.len() { rem.push(bytes[i]) }
+        let dec = ml_console_decode(page, rem.view_of())?
+        return if utf16_units_eq(dec.view_of(), tail.view_of()) { .Ok(enc.len()) } else { .Err(win32_abi_core.E_FAIL) }
+    }
+    if bytes.len() == units.len() { return .Ok(end) }
+    let pos = 0u64
+    for _ in 0u64..end {
+        if pos >= bytes.len() { return .Err(win32_abi_core.E_FAIL) }
+        pos += 1u64 + (if TextUi2Host.nls_is_dbcs_lead_byte_ex(page, bytes[pos]) { 1u64 } else { 0u64 })
+    }
+    if pos > bytes.len() { return .Err(win32_abi_core.E_FAIL) }
+    let head: Vec<u8> = Vec.with_capacity(pos)
+    for i in 0u64..pos { head.push(bytes[i]) }
+    let dec = ml_console_decode(page, head.view_of())?
+    if utf16_units_eq(dec.view_of(), pref.view_of()) { .Ok(pos) } else { .Err(win32_abi_core.E_FAIL) }
+}
+
+priv fn ml_dispatch_lb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(fe) = com_lookup_face(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let oid = fe.obj_id
+    match slot {
+        0u64 => ret_hr(ml_core_qi(mut st, oid, a.rdx, a.r8))
+        1u64 => {
+            let .Some(o) = st.ml_cores.remove(oid) else { return ret_u32(0u32) }
+            o.refs = sat_add_u32(o.refs, 1u32); let nr = o.refs
+            st.ml_cores.insert(oid, o)
+            ret_u32(nr)
+        }
+        2u64 => ret_u32(ml_core_release(mut st, oid))
+        3u64 => ret_hr(win32_abi_core.E_NOTIMPL)
+        4u64 => {
+            let cch = a.i32(3u64); let cols = a.i32(4u64); let pl = a.arg(5u64); let ps = a.arg(6u64)
+            if cch < 0i32 || cols <= 0i32 || !guest_writable(pl, 4u64) || !guest_writable(ps, 4u64) {
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let .Some(units) = ml_rd_wide_units(a.r8, cch) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            match ml_console_line(a.u32(1u64), units.view_of(), cols.to_u64()) {
+                .Ok((line, next)) => {
+                    let _ = guest_wr_i32(pl, line.to_i32())
+                    let _ = guest_wr_i32(ps, (next - line).to_i32())
+                    ret_hr(win32_abi_core.S_OK)
+                }
+                .Err(hr) => ret_hr(hr)
+            }
+        }
+        5u64 => {
+            let cch = a.i32(4u64); let cols = a.i32(5u64); let pl = a.arg(6u64); let ps = a.arg(7u64)
+            if cch < 0i32 || cols <= 0i32 || (cch > 0i32 && !guest_readable(a.r9, cch.to_u64()))
+                || !guest_writable(pl, 4u64) || !guest_writable(ps, 4u64)
+            {
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let bytes: Vec<u8> = if cch == 0i32 { Vec.new() } else { guest_rd_bytes(a.r9, cch.to_u64()) ?? Vec.new() }
+            let raw_cp = a.u32(2u64)
+            let p0 = if raw_cp == 50932u32 { detect_japanese_code(bytes.view_of()) } else { raw_cp }
+            let page = TextUi2Host.nls_resolve_cp(if p0 == 51932u32 { 20932u32 } else { p0 })
+            let units = match ml_console_decode(page, bytes.view_of()) { .Ok(u) => move u, .Err(hr) => return ret_hr(hr) }
+            let (line, next) = match ml_console_line(a.u32(1u64), units.view_of(), cols.to_u64()) { .Ok(p) => p, .Err(hr) => return ret_hr(hr) }
+            let first = match ml_console_byte_pos(page, bytes.view_of(), units.view_of(), line) { .Ok(v) => v, .Err(hr) => return ret_hr(hr) }
+            let second = if line == next {
+                first
+            } else {
+                match ml_console_byte_pos(page, bytes.view_of(), units.view_of(), next) { .Ok(v) => v, .Err(hr) => return ret_hr(hr) }
+            }
+            if first > second || second > bytes.len() { return ret_hr(win32_abi_core.E_FAIL) }
+            let _ = guest_wr_i32(pl, first.to_i32())
+            let _ = guest_wr_i32(ps, (second - first).to_i32())
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}

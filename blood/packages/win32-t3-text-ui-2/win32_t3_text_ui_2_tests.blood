@@ -1,0 +1,940 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{bcp47langs,
+// fontsub,magnification,mlang,mmcndmgr,msftedit,thumbcache,uianimation,
+// uiautomationcore,uiribbon}.rs (ported from Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Unit and integration tests (part 1/2) for `win32_t3_text_ui_2` (slot `0xAF`):
+/// contract/layout, registration/ordinal/DataPtr/Forward/preservation/upgrade,
+/// lifecycle and fail-closed `TextUi2Host.Unavailable`, shared `MockTextUi2Host`,
+/// plus `fontsub`, `magnification`, `mmcndmgr`, `msftedit`, `uiribbon`, and
+/// `thumbcache`.
+namespace win32_t3_text_ui_2
+
+priv const TBUF_LEN: u64 = 131_072u64
+
+priv const MK_FN_BASE: u64 = 0x0000_0001_AF00_0000u64
+priv const MK_FN_ALLOC: u64 = MK_FN_BASE + 0x10u64
+priv const MK_FN_SI_QI: u64 = MK_FN_BASE + 0x20u64
+priv const MK_FN_SI_ADDREF: u64 = MK_FN_BASE + 0x30u64
+priv const MK_FN_SI_RELEASE: u64 = MK_FN_BASE + 0x40u64
+priv const MK_FN_SI_GETNAME: u64 = MK_FN_BASE + 0x50u64
+priv const MK_FN_RIB_APP_QI: u64 = MK_FN_BASE + 0x60u64
+priv const MK_FN_RIB_APP_ONVIEW: u64 = MK_FN_BASE + 0x70u64
+priv const MK_FN_NOOP_OK: u64 = MK_FN_BASE + 0x80u64
+priv const MK_FN_PROV_QI: u64 = MK_FN_BASE + 0x90u64
+priv const MK_FN_PROV_GETOPT: u64 = MK_FN_BASE + 0xA0u64
+priv const MK_FN_PROV_GETPAT: u64 = MK_FN_BASE + 0xB0u64
+priv const MK_FN_PROV_GETPROP: u64 = MK_FN_BASE + 0xC0u64
+priv const MK_FN_PROV_GETHOST: u64 = MK_FN_BASE + 0xD0u64
+priv const MK_FN_PAT_INVOKE: u64 = MK_FN_BASE + 0xE0u64
+priv const MK_FN_PAT_SETRANGE: u64 = MK_FN_BASE + 0xF0u64
+priv const MK_FN_PAT_SETSCROLL: u64 = MK_FN_BASE + 0x100u64
+priv const MK_FN_PAT_MOVE: u64 = MK_FN_BASE + 0x110u64
+priv const MK_FN_TEXT_DOCRANGE: u64 = MK_FN_BASE + 0x120u64
+priv const MK_FN_TR_CLONE: u64 = MK_FN_BASE + 0x130u64
+priv const MK_FN_TR_GETTEXT: u64 = MK_FN_BASE + 0x140u64
+priv const MK_FN_TR_MOVE: u64 = MK_FN_BASE + 0x150u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_a0() -> Win64Args { Win64Args.zero() }
+priv fn t_a1(a0: u64) -> Win64Args { Win64Args.from_host_call(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, a2, 0u64, 0u64) }
+priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, a2, a3, 0u64) }
+
+priv fn t_astk(
+    a0: u64, a1: u64, a2: u64, a3: u64, rsp: u64, extra: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(a0, a1, a2, a3, rsp)
+}
+
+priv fn t_axmm_stk(
+    a0: u64, a1: u64, a2: u64, a3: u64, rsp: u64, extra: [u64],
+    x0: u64, x1: u64, x2: u64, x3: u64,
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_regs_xmm(a0, a1, a2, a3, rsp, x0, x1, x2, x3)
+}
+
+priv fn f32b(v: f32) -> u64 { std.f32.to_bits(v).to_u64() }
+priv fn f64b(v: f64) -> u64 { std.f64.to_bits(v) }
+priv fn t_rd_i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.rd_u32(va).cast_signed() }
+priv fn t_wr_i32(va: u64, v: i32) needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.wr_u32(va, v.cast_unsigned()) }
+priv fn t_rd_f32(va: u64) -> f32 needs { port_guest_mem.GuestMemSys } { std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(va)) }
+priv fn t_rd_f64(va: u64) -> f64 needs { port_guest_mem.GuestMemSys } { std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(va)) }
+priv fn t_near64(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = s
+    if raw.len() > 0u64 { port_guest_mem.GuestMemSys.write_from(va, raw, raw.len()) }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let wz = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, wz.view_of(), wz.len())
+}
+
+priv fn t_rd_cstr(va: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = guest_rd_bytes(va, len) else { return "" }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    guest_rd_wstr(va, 512u64) ?? ""
+}
+
+priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    assert guest_wr_guid(va, g)
+}
+
+priv fn t_exp(
+    mut st: TextUi2State, dll: str, name: str, a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let id = export_id_by_name(dll, name) ?? 9999u32
+    assert id < EXPORT_COUNT.to_u32()
+    let va = export_va_by_id(id) ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_ord(
+    mut st: TextUi2State, dll: str, ord: u16, a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let id = export_id_by_ordinal(dll, ord) ?? 9999u32
+    assert id < EXPORT_COUNT.to_u32()
+    let va = export_va_by_id(id) ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_com(
+    mut st: TextUi2State, obj: u64, slot: u64, a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    assert obj != 0u64
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    assert vtbl != 0u64
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_co_create(
+    mut st: TextUi2State, dll: str, clsid: port_bytes.Guid, iid: port_bytes.Guid, scratch: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let p_clsid = scratch
+    let p_icf = scratch + 16u64
+    let p_iid = scratch + 32u64
+    let p_cf = scratch + 48u64
+    let p_obj = scratch + 56u64
+    t_wr_guid(p_clsid, clsid)
+    t_wr_guid(p_icf, IID_ICLASS_FACTORY)
+    t_wr_guid(p_iid, iid)
+    assert low_i32(t_exp(mut st, dll, "DllGetClassObject", t_a3(p_clsid, p_icf, p_cf)).rax) == win32_abi_core.S_OK
+    let cf = port_guest_mem.GuestMemSys.rd_u64(p_cf)
+    assert cf != 0u64
+    assert low_i32(t_com(mut st, cf, 3u64, t_a4(cf, 0u64, p_iid, p_obj)).rax) == win32_abi_core.S_OK
+    let _ = t_com(mut st, cf, 2u64, t_a1(cf))
+    let obj = port_guest_mem.GuestMemSys.rd_u64(p_obj)
+    assert obj != 0u64
+    obj
+}
+
+// ---------------------------------------------------------------------------
+// Shared mock `TextUi2Host`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MockSa {
+    vt: u16
+    data_va: u64
+    elem_sz: u64
+    count: u64
+}
+
+priv struct MockState {
+    next_alloc: u64 = 0u64
+    next_hstr: u64 = 0x1000u64
+    next_gdi: u64 = 0x2000u64
+    next_sa: u64 = 0x3000u64
+    hstrings: Map<u64, str> = Map.new()
+    sas: Map<u64, MockSa> = Map.new()
+    windows: Set<u64> = Set.new()
+    focus_hwnd: u64 = 0u64
+    point_hwnd: u64 = 0u64
+    mag_reg_count: u32 = 0u32
+    mag_wndproc: u64 = 0u64
+    riched_ret: Option<i64> = .None
+    shell_item_name: str = "C:\\mock\\photo.png"
+    dib_count: u32 = 0u32
+    dib_dims: Map<u64, (i32, i32)> = Map.new()
+    rib_on_view_count: u32 = 0u32
+    qpc: i64 = 10_000_000i64
+    // Mock UIA provider & pattern objects
+    uia_prov: u64 = 0u64
+    uia_pat_invoke: u64 = 0u64
+    uia_pat_range: u64 = 0u64
+    uia_pat_scroll: u64 = 0u64
+    uia_pat_xform: u64 = 0u64
+    uia_pat_text: u64 = 0u64
+    uia_tr_obj: u64 = 0u64
+    uia_invoke_count: u32 = 0u32
+    uia_last_x1: u64 = 0u64
+    uia_last_x2: u64 = 0u64
+    uia_last_move_unit: i32 = -1i32
+    uia_last_move_cnt: i32 = 0i32
+    // Mock NLS / locale
+    user_locale: str = "en-US"
+    allow_cp1252: bool = true
+}
+
+priv fn mk_bump(mut s: MockState, len: u64) -> u64 {
+    if s.next_alloc == 0u64 { return 0u64 }
+    let need = if len == 0u64 { 16u64 } else { (len + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 }
+    let p = s.next_alloc
+    s.next_alloc += need
+    p
+}
+
+priv fn mk_alloc_bstr(mut s: MockState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let blen = units.len() * 2u64
+    let p = mk_bump(mut s, blen + 6u64)
+    if p == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(p, blen.to_u32())
+    let data = p + 4u64
+    for i in 0u64..units.len() { port_guest_mem.GuestMemSys.wr_u16(data + i * 2u64, units[i]) }
+    port_guest_mem.GuestMemSys.wr_u16(data + blen, 0u16)
+    data
+}
+
+priv fn mk_hstr(mut s: MockState, text: str) -> u64 {
+    let h = s.next_hstr
+    s.next_hstr += 4u64
+    s.hstrings.insert(h, text.clone())
+    h
+}
+
+priv fn mk_call8(
+    mut s: MockState, fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if fn_va == MK_FN_NOOP_OK || fn_va == MK_FN_SI_ADDREF || fn_va == MK_FN_SI_RELEASE {
+        return .Some(1u64)
+    }
+    if fn_va == MK_FN_ALLOC { return .Some(mk_bump(mut s, a0)) }
+    if fn_va == MK_FN_SI_QI || fn_va == MK_FN_RIB_APP_QI {
+        port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_RIB_APP_ONVIEW {
+        s.rib_on_view_count += 1u32
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_SI_GETNAME {
+        let wz = win32_rt_base.utf8_to_utf16le_z(s.shell_item_name)
+        let p = mk_bump(mut s, wz.len())
+        port_guest_mem.GuestMemSys.write_from(p, wz.view_of(), wz.len())
+        port_guest_mem.GuestMemSys.wr_u64(a2, p)
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_PROV_QI {
+        let .Some(iid) = guest_rd_guid(a1) else { return .Some(hr_to_rax(win32_abi_core.E_POINTER)) }
+        let ok = iid == IID_IUNKNOWN
+            || (a0 == s.uia_prov && iid == IID_IRAW_ELEMENT_PROVIDER_SIMPLE)
+            || (a0 == s.uia_tr_obj && iid == UIA_RANGE_IID)
+            || (a0 == s.uia_pat_invoke && uia_pattern_iid(10000i32) == .Some(iid))
+            || (a0 == s.uia_pat_range && uia_pattern_iid(10003i32) == .Some(iid))
+            || (a0 == s.uia_pat_scroll && uia_pattern_iid(10004i32) == .Some(iid))
+            || (a0 == s.uia_pat_text && uia_pattern_iid(10014i32) == .Some(iid))
+            || (a0 == s.uia_pat_xform && uia_pattern_iid(10016i32) == .Some(iid))
+        port_guest_mem.GuestMemSys.wr_u64(a2, if ok { a0 } else { 0u64 })
+        return .Some(if ok { 0u64 } else { hr_to_rax(win32_abi_core.E_NOINTERFACE) })
+    }
+    if fn_va == MK_FN_PROV_GETOPT { port_guest_mem.GuestMemSys.wr_u32(a1, 2u32); return .Some(0u64) }
+    if fn_va == MK_FN_PROV_GETPAT {
+        let pid = low_i32(a1)
+        let target = if pid == 10000i32 { s.uia_pat_invoke }
+            else if pid == 10003i32 { s.uia_pat_range }
+            else if pid == 10004i32 { s.uia_pat_scroll }
+            else if pid == 10014i32 { s.uia_pat_text }
+            else if pid == 10016i32 { s.uia_pat_xform }
+            else { 0u64 }
+        port_guest_mem.GuestMemSys.wr_u64(a2, target)
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_PROV_GETPROP {
+        let prop = low_i32(a1)
+        if prop == 30005i32 {
+            let u = win32_rt_base.utf8_to_utf16_units("MockButton")
+            let bs = mk_alloc_bstr(mut s, u.view_of())
+            let _ = guest_wr_variant(a2, VariantRaw { vt: VT_BSTR, val1: bs })
+        } else {
+            let _ = guest_wr_variant(a2, VariantRaw { vt: VT_EMPTY })
+        }
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_PROV_GETHOST { port_guest_mem.GuestMemSys.wr_u64(a1, 0u64); return .Some(0u64) }
+    if fn_va == MK_FN_PAT_INVOKE { s.uia_invoke_count += 1u32; return .Some(0u64) }
+    if fn_va == MK_FN_TEXT_DOCRANGE || fn_va == MK_FN_TR_CLONE {
+        port_guest_mem.GuestMemSys.wr_u64(a1, s.uia_tr_obj)
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_TR_GETTEXT {
+        let u = win32_rt_base.utf8_to_utf16_units("hello")
+        let bs = mk_alloc_bstr(mut s, u.view_of())
+        port_guest_mem.GuestMemSys.wr_u64(a2, bs)
+        return .Some(0u64)
+    }
+    if fn_va == MK_FN_TR_MOVE {
+        s.uia_last_move_unit = low_i32(a1)
+        s.uia_last_move_cnt = low_i32(a2)
+        t_wr_i32(a3, low_i32(a2))
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn mk_sa_alloc(mut s: MockState, vt: u16, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let esz: u64 = if vt == VT_VARIANT { 24u64 } else if vt == VT_I4 { 4u64 } else { 8u64 }
+    let data = mk_bump(mut s, max_u64(count * esz, 16u64))
+    let psa = s.next_sa
+    s.next_sa += 16u64
+    // Write minimal SAFEARRAY header for uia_adapt_vector if needed (cDims at 0, cElements at 16)
+    s.sas.insert(psa, MockSa { vt, data_va: data, elem_sz: esz, count })
+    let _ = port_guest_mem.GuestMemSys.rd_u8(data)
+    psa
+}
+
+priv layer MockTextUi2Host(
+    move ms: std.sync.Shared<std.sync.Mutex<MockState>>,
+): TextUi2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn heap_block_size(_addr: u64) -> Option<u64> { .None }
+    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn is_validated_guest_callback(addr: u64) -> bool { addr >= MK_FN_BASE && addr < MK_FN_BASE + 0x1000u64 }
+    fn has_guest_xmm_dispatcher() -> bool { true }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { mut s => mk_call8(mut s, fn_va, a0, a1, a2, a3) }
+    }
+    fn call_guest8_xmm(
+        fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+        _x0: u64, x1: u64, x2: u64, _x3: u64,
+    ) -> Option<u64> {
+        if fn_va == MK_FN_PAT_SETRANGE || fn_va == MK_FN_PAT_SETSCROLL || fn_va == MK_FN_PAT_MOVE {
+            std.sync.Shared.with_mutex(ms) { mut s => s.uia_last_x1 = x1; s.uia_last_x2 = x2 }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn cotaskmem_free(_addr: u64) {}
+    fn sys_alloc_string(units: [u16]) -> u64 { std.sync.Shared.with_mutex(ms) { mut s => mk_alloc_bstr(mut s, units) } }
+    fn sys_free_string(_bstr: u64) {}
+    fn variant_clear(var_va: u64) -> i32 { let _ = guest_zero_bytes(var_va, 24u64); win32_abi_core.S_OK }
+    fn safe_array_create(vt: u16, dims: u16, bounds: [u32]) -> u64 {
+        let total = if dims == 2u16 && bounds.len() >= 2u64 { bounds[0u64].to_u64() * bounds[1u64].to_u64() }
+            else if bounds.len() >= 1u64 { bounds[0u64].to_u64() } else { 0u64 }
+        std.sync.Shared.with_mutex(ms) { mut s => mk_sa_alloc(mut s, vt, total) }
+    }
+    fn safe_array_create_vector(vt: u16, _lbound: i32, count: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s => mk_sa_alloc(mut s, vt, count.to_u64()) }
+    }
+    fn safe_array_destroy(psa: u64) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => let _ = s.sas.remove(psa) }
+        win32_abi_core.S_OK
+    }
+    fn safe_array_get_vartype(psa: u64) -> Option<u16> {
+        std.sync.Shared.with_mutex(ms) { s => match s.sas.get_cloned(psa) { .Some(x) => .Some(x.vt), .None => .None } }
+    }
+    fn safe_array_access_data(psa: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { s => match s.sas.get_cloned(psa) { .Some(x) => .Some(x.data_va), .None => .None } }
+    }
+    fn safe_array_unaccess_data(_psa: u64) -> i32 { win32_abi_core.S_OK }
+    fn safe_array_put_element(psa: u64, indices: [i32], elem_va: u64) -> i32 {
+        let info = std.sync.Shared.with_mutex(ms) { s => s.sas.get_cloned(psa) }
+        let .Some(sa) = info else { return win32_abi_core.E_INVALIDARG }
+        let idx = if indices.len() >= 2u64 { indices[1u64].to_u64() } else if indices.len() == 1u64 { indices[0u64].to_u64() } else { 0u64 }
+        if idx >= sa.count { return win32_abi_core.E_INVALIDARG }
+        if guest_rd_bytes(elem_va, sa.elem_sz) is .Some(b) {
+            let _ = guest_wr_bytes(sa.data_va + idx * sa.elem_sz, b.view_of())
+        }
+        win32_abi_core.S_OK
+    }
+    fn get_error_info() -> Option<u64> { .None }
+    fn window_from_accessible_object(_pacc: u64) -> Option<u64> { .None }
+    fn hstring_read(hstr: u64) -> Option<str> { std.sync.Shared.with_mutex(ms) { s => s.hstrings.get_cloned(hstr) } }
+    fn hstring_create(text: str) -> Option<u64> { .Some(std.sync.Shared.with_mutex(ms) { mut s => mk_hstr(mut s, text) }) }
+    fn user_register_class_w(name: str, _style: u32, _wnd_extra: i32, wndproc_va: u64) -> bool {
+        if name == "Magnifier" {
+            std.sync.Shared.with_mutex(ms) { mut s => s.mag_reg_count += 1u32; s.mag_wndproc = wndproc_va }
+        }
+        true
+    }
+    fn user_def_window_proc_w(_hwnd: u64, msg: u32, _wparam: u64, _lparam: i64) -> i64 { (0x1000u32 + msg).to_i64() }
+    fn user_is_window(hwnd: u64) -> bool { std.sync.Shared.with_mutex(ms) { s => s.windows.contains(hwnd) } }
+    fn user_get_window_text_w(_hwnd: u64, _max_units: u32) -> Option<str> { .Some("TestWin") }
+    fn user_get_focus() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.focus_hwnd } }
+    fn user_set_focus(hwnd: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s => let p = s.focus_hwnd; s.focus_hwnd = hwnd; p }
+    }
+    fn user_window_from_point(_x: i32, _y: i32) -> u64 { std.sync.Shared.with_mutex(ms) { s => s.point_hwnd } }
+    fn riched20_wndproc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> Option<i64> {
+        std.sync.Shared.with_mutex(ms) { s => s.riched_ret }
+    }
+    fn gdi_create_dib_section_32(width: i32, height: i32) -> Option<(u64, u64)> {
+        if width <= 0i32 || height <= 0i32 { return .None }
+        let bytes = width.to_u64() * height.to_u64() * 4u64
+        .Some(std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.next_gdi; s.next_gdi += 4u64
+            let bits = mk_bump(mut s, bytes)
+            s.dib_count += 1u32
+            s.dib_dims.insert(h, (width, height))
+            (h, bits)
+        })
+    }
+    fn gdi_get_object_bytes(h: u64, buf_len: u32) -> Option<Vec<u8>> {
+        let dims = std.sync.Shared.with_mutex(ms) { s => s.dib_dims.get_cloned(h) }?
+        if buf_len < 32u32 { return .None }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(0u32)
+        b.push_u32_le(dims.0.cast_unsigned())
+        b.push_u32_le(dims.1.cast_unsigned())
+        b.push_u32_le((dims.0 * 4i32).cast_unsigned())
+        b.push_u16_le(1u16)
+        b.push_u16_le(32u16)
+        b.push_u64_le(0u64)
+        while b.len() < buf_len.to_u64() { b.push_byte(0u8) }
+        .Some(std.bytes.Bytes.into_vec(move b))
+    }
+    fn gdi_get_object_type(h: u64) -> u32 {
+        std.sync.Shared.with_mutex(ms) { s => if s.dib_dims.contains(h) { 7u32 } else { 0u32 } }
+    }
+    fn gdi_get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_select_object(_hdc: u64, _h: u64) -> u64 { 0u64 }
+    fn gdi_delete_object(_h: u64) -> bool { true }
+    fn gdi_translate_charset_info(src: u32, flags: u32) -> Option<(u8, u32, u32)> {
+        if flags == 2u32 && src == 1252u32 { return .Some((0u8, 1252u32, 1u32)) }
+        if flags == 1u32 && src == 0u32 { return .Some((0u8, 1252u32, 1u32)) }
+        if flags == 4u32 && src == 1u32 { return .Some((0u8, 1252u32, 1u32)) }
+        .None
+    }
+    fn gdi_get_text_charset_info(_hdc: u64) -> Option<(u32, u32)> { .None }
+    fn gdi_get_glyph_index(_hdc: u64, _ch: u16) -> Option<u16> { .None }
+    fn gdi_create_font_indirect_w(_logfont: [u8]) -> u64 { 0u64 }
+    fn gdi_enum_font_families(_hdc: u64, _charset: u32) -> Option<Vec<(str, u8)>> { .None }
+    fn gdi_get_font_unicode_ranges(_hdc: u64) -> Option<Vec<(u16, u16)>> { .None }
+    fn qpc_now() -> i64 { std.sync.Shared.with_mutex(ms) { s => s.qpc } }
+    fn qpc_freq() -> i64 { 10_000_000i64 }
+    fn nls_user_default_locale_name() -> Option<str> {
+        .Some(std.sync.Shared.with_mutex(ms) { s => s.user_locale.clone() })
+    }
+    fn nls_lcid_to_locale_name(lcid: u32) -> Option<str> {
+        if lcid == 0x0409u32 { return .Some("en-US") }
+        if lcid == 0x0411u32 { return .Some("ja-JP") }
+        if lcid == 0x007Fu32 { return .Some("") }
+        .None
+    }
+    fn nls_locale_name_to_lcid(name: str) -> u32 {
+        if ascii_eq_ignore_case(name, "en-US") { return 0x0409u32 }
+        if ascii_eq_ignore_case(name, "ja-JP") { return 0x0411u32 }
+        0u32
+    }
+    fn nls_get_acp() -> u32 { 1252u32 }
+    fn nls_resolve_cp(cp: u32) -> u32 { if cp == 0u32 { 1252u32 } else { cp } }
+    fn nls_is_valid_code_page(cp: u32) -> bool {
+        let allow = std.sync.Shared.with_mutex(ms) { s => s.allow_cp1252 }
+        cp == 65001u32 || cp == 20127u32 || cp == 28591u32 || (allow && cp == 1252u32)
+    }
+    fn nls_is_dbcs_lead_byte_ex(_cp: u32, _b: u8) -> bool { false }
+    fn nls_resolve_lcid(lcid: u32) -> Option<HostLocaleInfo> {
+        if lcid == 0x0409u32 { return .Some(HostLocaleInfo { lcid, invariant: false, bcp47: "en-US", icu_id: "en_US" }) }
+        if lcid == 0x0411u32 { return .Some(HostLocaleInfo { lcid, invariant: false, bcp47: "ja-JP", icu_id: "ja_JP" }) }
+        .None
+    }
+    fn nls_resolve_locale_tag(tag: str) -> Option<u32> {
+        if ascii_eq_ignore_case(tag, "en") || ascii_eq_ignore_case(tag, "en-US") { return .Some(0x0409u32) }
+        if ascii_eq_ignore_case(tag, "ja") || ascii_eq_ignore_case(tag, "ja-JP") { return .Some(0x0411u32) }
+        .None
+    }
+    fn nls_convert_default_locale(lcid: u32) -> u32 { lcid }
+    fn nls_language_group_lcids() -> Vec<u32> { [0x0409u32, 0x0411u32] }
+    fn nls_mb_to_wide(cp: u32, _flags: u32, input: [u8]) -> Option<Vec<u16>> {
+        let allow = std.sync.Shared.with_mutex(ms) { s => s.allow_cp1252 }
+        if cp != 1252u32 || !allow { return .None }
+        let out: Vec<u16> = Vec.with_capacity(input.len())
+        for i in 0u64..input.len() { out.push(if input[i] == 0x80u8 { 0x20ACu16 } else { input[i].to_u16() }) }
+        .Some(move out)
+    }
+    fn nls_wide_to_mb(cp: u32, _flags: u32, input: [u16]) -> Option<(Vec<u8>, bool)> {
+        let allow = std.sync.Shared.with_mutex(ms) { s => s.allow_cp1252 }
+        if cp != 1252u32 || !allow { return .None }
+        let out: Vec<u8> = Vec.with_capacity(input.len())
+        let used_def = false
+        for i in 0u64..input.len() {
+            let u = input[i]
+            if u == 0x20ACu16 { out.push(0x80u8) }
+            else if u < 0x80u16 || (u >= 0xA0u16 && u <= 0xFFu16) { out.push(u.to_u8()) }
+            else { out.push(0x3Fu8); used_def = true }
+        }
+        .Some((move out, used_def))
+    }
+    fn icu_converter_supported(_name: str) -> bool { false }
+    fn icu_cnv_encode(_name: str, _input: [u16]) -> Option<Vec<u8>> { .None }
+    fn icu_cnv_decode(_name: str, _input: [u8]) -> Option<Vec<u16>> { .None }
+    fn icu_detect_encoding(_data: [u8], _html_filter: bool) -> Option<Vec<HostDetectMatch>> { .None }
+    fn icu_locale_display_name(icu_id: str, _display_icu_id: str, lang_only: bool) -> Option<str> {
+        if icu_id == "en_US" { return .Some(if lang_only { "English" } else { "English (United States)" }) }
+        if icu_id == "ja_JP" { return .Some(if lang_only { "Japanese" } else { "Japanese (Japan)" }) }
+        .None
+    }
+    fn icu_str_to_upper_first(_ch_u16: u16, _display_icu_id: str) -> Option<Vec<u16>> { .None }
+    fn icu_char_type(_cp: u32) -> Option<i32> { .None }
+    fn icu_has_console_layout() -> bool { false }
+    fn icu_break_console_line(_icu_id: str, text: [u16], columns: u64) -> Option<(u64, u64)> {
+        if columns == 5u64 && text.len() >= 11u64 { .Some((5u64, 6u64)) } else { .None }
+    }
+}
+
+priv fn mk_h(
+    mock: std.sync.Shared<std.sync.Mutex<MockState>>, text: str,
+) -> u64 {
+    std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, text) }
+}
+
+priv fn mk_read_h(
+    mock: std.sync.Shared<std.sync.Mutex<MockState>>, h: u64,
+) -> str {
+    if h == 0u64 { return "" }
+    let res: Option<str> = std.sync.Shared.with_mutex(mock) { s => s.hstrings.get_cloned(h) }
+    res ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract & layout
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 contract layout and token roundtrip" {
+    assert abi_version() == ABI_VERSION
+    assert DISPATCH_BASE == 0xFFFF_4000_AF00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert EXPORT_COUNT == 231u64
+    assert DATA_EXPORT_COUNT == 5u64
+    assert FORWARD_COUNT == 4u64
+    assert ORDINAL_COUNT == 24u64
+    assert ALL_DLL_NAMES.len() == 10u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 10u64
+    let sum = 0u64
+    for k in 0u64..COM_KIND_COUNT {
+        assert VT_BASES[k] == sum
+        for s in 0u64..VT_LENS[k] {
+            let va = com_slot_va(k.to_u32(), s)
+            assert is_vtable_va(va)
+            assert vtable_target_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some((k.to_u32(), s))
+        }
+        sum += VT_LENS[k]
+    }
+    assert sum == VTABLE_SLOT_COUNT
+    assert sum == 371u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert !is_ordinal_only(id)
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert export_entry_by_id(id) == .Some((dll.clone(), name.clone()))
+        assert export_id_by_name(dll, name) == .Some(id)
+        let .Some(va) = export_va_by_id(id) else { assert false; return }
+        assert export_token(id) == .Some(va)
+        assert is_export_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        if ordinal_for_id(id) is .Some(ord) {
+            assert export_id_by_ordinal(dll, ord) == .Some(id)
+        }
+    }
+    assert export_va_by_id(231u32).is_none()
+    let .Some(cb_va) = callback_va(CB_MAGNIFIER_WNDPROC) else { assert false; return }
+    assert is_callback_va(cb_va)
+    assert callback_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, cb_va) == .Some(CB_MAGNIFIER_WNDPROC)
+    assert callback_va(1u64).is_none()
+    assert ordinal_exports().len() == 24u64
+    assert forward_exports().len() == 4u64
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Registration, preservation, upgrade, ordinals, DataPtr, Forward
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 registration bounds ordinals data and forwards" {
+    provide { port_guest_mem.GuestMemSys } {
+        let empty = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut empty, 0u64, 16u64)) == .Err(.NullBase)
+        assert (try register_exports_at(mut empty, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+        assert (try register_exports_at(mut empty, 0xFFFF_FFFF_FFFF_F000u64, 16u64)) == .Err(.AddressOverflow)
+        assert empty.builtin_count() == 0u64
+
+        let r0 = win32_abi_core.DllRegistry.new()
+        let s0 = register_exports(mut r0)
+        assert s0.fn_added == 231u64
+        assert s0.data_added == 0u64
+        assert s0.fwd_added == 4u64
+        assert s0.ord_added == 19u64
+        assert s0.skipped_existing == 0u64
+        // Second call is idempotent.
+        let s0b = register_exports(mut r0)
+        assert s0b.fn_added == 0u64 && s0b.fwd_added == 0u64 && s0b.ord_added == 0u64
+        assert s0b.skipped_existing == 254u64
+
+        // Full registration with state binds all 5 msftedit.dll .DataPtr IIDs + 5 ordinals.
+        let st = new()
+        defer st.destroy()
+        assert data_exports(st).is_empty()
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("riched20.dll", .Name("CreateTextServices"), .FnPtr(0x1111_0000u64))
+        reg.register_export("riched20.dll", .Name("REExtendedRegisterClass"), .FnPtr(0x1111_0010u64))
+        reg.register_export("riched20.dll", .Name("RichEdit10ANSIWndProc"), .FnPtr(0x1111_0020u64))
+        reg.register_export("riched20.dll", .Name("RichEditANSIWndProc"), .FnPtr(0x1111_0030u64))
+        let sf = register_exports_with_state(mut st, mut reg)
+        assert sf.fn_added == 231u64
+        assert sf.data_added == 5u64
+        assert sf.fwd_added == 4u64
+        assert sf.ord_added == 24u64
+        assert sf.skipped_existing == 0u64
+        assert st.msftedit_iids_va() != 0u64
+
+        // Verify all 5 msftedit IID .DataPtr bytes and dual ordinals @2/@3/@5/@6/@7.
+        let expected_names: [str; 5] = [
+            "IID_IRichEditOle", "IID_IRichEditOleCallback",
+            "IID_ITextServices", "IID_ITextHost", "IID_ITextHost2",
+        ]
+        let expected_ords: [u16; 5] = [2u16, 3u16, 5u16, 6u16, 7u16]
+        let expected_guids: [port_bytes.Guid; 5] = [
+            IID_IRICHEDITOLE, IID_IRICHEDITOLECALLBACK,
+            IID_ITEXTSERVICES, IID_ITEXTHOST, IID_ITEXTHOST2,
+        ]
+        for i in 0u64..5u64 {
+            let .Ok(rn) = (try reg.resolve_name(DLL_MSFTEDIT, expected_names[i])) else { assert false; return }
+            let .Ok(ro) = (try reg.resolve_ordinal(DLL_MSFTEDIT, expected_ords[i])) else { assert false; return }
+            assert rn == ro
+            match rn {
+                .DataPtr(va) => assert guest_rd_guid(va) == .Some(expected_guids[i])
+                _ => assert false
+            }
+        }
+        // Verify forwards resolve through riched20.dll by both name and ordinal.
+        assert (try reg.resolve_ordinal(DLL_MSFTEDIT, 4u16)) == .Ok(.FnPtr(0x1111_0000u64))
+        assert (try reg.resolve_ordinal(DLL_MSFTEDIT, 8u16)) == .Ok(.FnPtr(0x1111_0010u64))
+        assert (try reg.resolve_ordinal(DLL_MSFTEDIT, 9u16)) == .Ok(.FnPtr(0x1111_0020u64))
+        assert (try reg.resolve_ordinal(DLL_MSFTEDIT, 10u16)) == .Ok(.FnPtr(0x1111_0030u64))
+        // Verify bcp47langs @1 and mlang @110..114, @120..123.
+        assert (try reg.resolve_ordinal(DLL_BCP47LANGS, 1u16)) == (try reg.resolve_name(DLL_BCP47LANGS, "GetUnIsoRegionCode"))
+        assert (try reg.resolve_ordinal(DLL_MLANG, 110u16)) == (try reg.resolve_name(DLL_MLANG, "IsConvertINetStringAvailable"))
+        assert (try reg.resolve_ordinal(DLL_MLANG, 114u16)) == (try reg.resolve_name(DLL_MLANG, "ConvertINetReset"))
+        assert (try reg.resolve_ordinal(DLL_MLANG, 123u16)) == (try reg.resolve_name(DLL_MLANG, "Rfc1766ToLcidW"))
+
+        // Preservation of concrete .FnPtr/.DataPtr + dual-ordinal VA inheritance + upgrading .WineStub/.Forward.
+        let r2 = win32_abi_core.DllRegistry.new()
+        r2.register_export(DLL_MLANG, .Name("ConvertINetReset"), .FnPtr(0x0000_0000_DEAD_0000u64))
+        r2.register_export(DLL_MSFTEDIT, .Name("IID_ITextHost"), .DataPtr(0x0000_0000_BEEF_0000u64))
+        r2.register_export(DLL_MLANG, .Name("DllRegisterServer"), .WineStub { module: DLL_MLANG, key: .Name("DllRegisterServer"), syscall: false })
+        r2.register_forward(DLL_MMCNDMGR, .Name("GetAllocCounters"), "other.dll", .Name("X"))
+        r2.register_export(DLL_MSFTEDIT, .Name("CreateTextServices"), .WineStub { module: DLL_MSFTEDIT, key: .Name("CreateTextServices"), syscall: false })
+        r2.register_forward(DLL_MSFTEDIT, .Name("IID_ITextHost2"), "riched20.dll", .Name("IID_ITextHost2"))
+        let s2 = register_exports_with_state(mut st, mut r2)
+        assert s2.skipped_existing == 2u64
+        assert (try r2.resolve_ordinal(DLL_MLANG, 114u16)) == .Ok(.FnPtr(0x0000_0000_DEAD_0000u64))
+        assert (try r2.resolve_ordinal(DLL_MSFTEDIT, 6u16)) == .Ok(.DataPtr(0x0000_0000_BEEF_0000u64))
+        let .Ok(up_fn) = (try r2.resolve_name(DLL_MLANG, "DllRegisterServer")) else { assert false; return }
+        match up_fn { .FnPtr(va) => assert is_export_va(va), _ => assert false }
+        let .Ok(up_fwd_fn) = (try r2.resolve_name(DLL_MMCNDMGR, "GetAllocCounters")) else { assert false; return }
+        match up_fwd_fn { .FnPtr(va) => assert is_export_va(va), _ => assert false }
+        let .Ok(up_data) = (try r2.resolve_name(DLL_MSFTEDIT, "IID_ITextHost2")) else { assert false; return }
+        match up_data { .DataPtr(va) => assert guest_rd_guid(va) == .Some(IID_ITEXTHOST2), _ => assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Lifecycle & fail-closed default `TextUi2Host.Unavailable`
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 lifecycle and fail closed default host" {
+    provide { port_guest_mem.GuestMemSys, TextUi2Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st = new()
+        assert !st.is_destroyed()
+        assert st.init_static()
+        assert st.vtable_va(CK_UIA_CLIENT) != 0u64
+
+        // fontsub fails ERR_MEM without host callback.
+        let src = buf; t_wr_cstr(src, "OTTO")
+        let p_dst = buf + 0x10u64; let p_dlen = buf + 0x18u64; let p_wr = buf + 0x1Cu64
+        let stk = buf + 0x100u64
+        let a_fs = t_astk(src, 4u64, p_dst, p_dlen, stk, [
+            p_wr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, MK_FN_ALLOC, 0u64, 0u64, 0u64,
+        ])
+        let id_cfp = export_id_by_name(DLL_FONTSUB, "CreateFontPackage") ?? 9999u32
+        assert low_u32((dispatch_by_id(mut st, id_cfp, a_fs) ?? DispatchResult.default()).rax) == FONTSUB_ERR_MEM
+
+        // bcp47langs empty HSTRING returns 0, non-empty fails closed.
+        let p_h = buf + 0x20u64
+        port_guest_mem.GuestMemSys.wr_u64(p_h, 0x99u64)
+        assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "GetApplicationLanguageOverride", t_a1(p_h)).rax) == win32_abi_core.S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(p_h) == 0u64
+        assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "SetApplicationLanguageOverride", t_a1(0x1234u64)).rax) == win32_abi_core.E_INVALIDARG
+        assert low_i32(t_exp(mut st, DLL_BCP47LANGS, "Bcp47Normalize", t_a2(0x1234u64, p_h)).rax) < 0i32
+
+        // uiautomationcore rejects HWND when user_is_window == false.
+        assert low_i32(t_exp(mut st, DLL_UIAUTOMATIONCORE, "UiaNodeFromHandle", t_a2(0x100u64, p_h)).rax) == win32_abi_core.E_INVALIDARG
+
+        // thumbcache fails honestly with WTS_E_FAILEDEXTRACTION when DIB creation unavailable.
+        let tc = t_co_create(mut st, DLL_THUMBCACHE, CLSID_LOCALTHUMBNAILCACHE, IID_ITHUMBNAILCACHE, buf + 0x300u64)
+        assert low_i32(t_com(mut st, tc, 3u64, t_astk(tc, 0u64, 64u64, 0u64, stk, [p_h, 0u64, 0u64])).rax) == win32_abi_core.E_INVALIDARG
+        let _ = t_com(mut st, tc, 2u64, t_a1(tc))
+
+        // msftedit RichEditWndProc fails closed without riched20 host.
+        assert t_exp(mut st, DLL_MSFTEDIT, "RichEditWndProc", t_a4(0x10u64, 0x0Fu64, 0u64, 0u64)).rax == 0u64
+
+        // mlang built-in 0x007F -> "iv" and UTF-8 -> UTF-16LE and UTF-8 BOM detect work without NLS/ICU;
+        // unbacked CP 932 fails honestly.
+        let rfc_buf = buf + 0x40u64
+        assert low_i32(t_ord(mut st, DLL_MLANG, 120u16, t_a3(0x007Fu64, rfc_buf, 16u64)).rax) == win32_abi_core.S_OK
+        assert t_rd_cstr(rfc_buf, 2u64) == "iv"
+        assert low_i32(t_ord(mut st, DLL_MLANG, 110u16, t_a2(65001u64, 28591u64)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_ord(mut st, DLL_MLANG, 110u16, t_a2(424u64, 65001u64)).rax) == win32_abi_core.S_FALSE
+        assert low_i32(t_ord(mut st, DLL_MLANG, 110u16, t_a2(1252u64, 932u64)).rax) == win32_abi_core.S_FALSE
+
+        // dispatch_context routes into RAX.
+        let ctx = win32_abi_core.Context.zeroed()
+        let reset_va = export_va_by_id(export_id_by_name(DLL_MLANG, "ConvertINetReset") ?? 0u32) ?? 0u64
+        assert dispatch_context(mut st, reset_va, mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == 0u64
+        assert !dispatch_context(mut st, DISPATCH_END, mut ctx)
+
+        // Idempotent destroy disables all dispatch.
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.live_face_count() == 0u64
+        assert dispatch_va(mut st, reset_va, t_a0()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. fontsub.dll, magnification.dll, mmcndmgr.dll, msftedit.dll
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 fontsub mag mmc msftedit" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64, riched_ret: .Some(77i64) })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi2Host(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = buf + 0x200u64
+
+            // fontsub: CreateFontPackage (17 args, allocproc at index 13 = [rsp+0x68]).
+            let src = buf; t_wr_cstr(src, "TTFDATA!")
+            let p_dst = buf + 0x10u64; let p_dlen = buf + 0x18u64; let p_wr = buf + 0x1Cu64
+            let a_cfp = t_astk(src, 8u64, p_dst, p_dlen, stk, [
+                p_wr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, MK_FN_ALLOC, 0u64, 0u64, 0u64,
+            ])
+            assert low_u32(t_exp(mut st, DLL_FONTSUB, "CreateFontPackage", a_cfp).rax) == FONTSUB_NO_ERROR
+            let out_p = port_guest_mem.GuestMemSys.rd_u64(p_dst)
+            assert port_guest_mem.GuestMemSys.rd_u32(p_dlen) == 8u32
+            assert port_guest_mem.GuestMemSys.rd_u32(p_wr) == 8u32
+            assert t_rd_cstr(out_p, 8u64) == "TTFDATA!"
+            // Bad format -> ERR_GENERIC.
+            let a_bad = t_astk(src, 8u64, p_dst, p_dlen, stk, [
+                p_wr, 0u64, 0u64, 99u64, 0u64, 0u64, 0u64, 0u64, 0u64, MK_FN_ALLOC, 0u64, 0u64, 0u64,
+            ])
+            assert low_u32(t_exp(mut st, DLL_FONTSUB, "CreateFontPackage", a_bad).rax) == FONTSUB_ERR_GENERIC
+            // MergeFontPackage (12 args, allocproc at index 8 = [rsp+0x40]).
+            let a_mfp = t_astk(0u64, 0u64, src, 8u64, stk, [p_dst, p_dlen, p_wr, 0u64, MK_FN_ALLOC, 0u64, 0u64, 0u64])
+            assert low_u32(t_exp(mut st, DLL_FONTSUB, "MergeFontPackage", a_mfp).rax) == FONTSUB_NO_ERROR
+            assert t_rd_cstr(port_guest_mem.GuestMemSys.rd_u64(p_dst), 8u64) == "TTFDATA!"
+
+            // magnification: init, unaligned rect/xform, XMM f32 fullscreen transform, desktop matrix, callback.
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagInitialize", t_a0()).rax) == win32_abi_core.TRUE
+            let hwnd = 0x5555u64
+            let u_rect = buf + 0x43u64 // intentionally unaligned (+3)
+            assert guest_wr_rect(u_rect, Rect { left: 1i32, top: 2i32, right: 300i32, bottom: 200i32 })
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagSetWindowSource", t_a2(hwnd, u_rect)).rax) == win32_abi_core.TRUE
+            let r_out = buf + 0x63u64
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagGetWindowSource", t_a2(hwnd, r_out)).rax) == win32_abi_core.TRUE
+            assert guest_rd_rect(r_out) == .Some(Rect { left: 1i32, top: 2i32, right: 300i32, bottom: 200i32 })
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagSetImageScalingCallback", t_a2(hwnd, 0xABCDu64)).rax) == win32_abi_core.TRUE
+            assert t_exp(mut st, DLL_MAGNIFICATION, "MagGetImageScalingCallback", t_a1(hwnd)).rax == 0xABCDu64
+            // Fullscreen transform (f32 in xmm0).
+            let a_ft = Win64Args.from_regs_xmm(0u64, 12u64, (-5i32).cast_unsigned().to_u64(), 0u64, 0u64, f32b(2.5f32), 0u64, 0u64, 0u64)
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagSetFullscreenTransform", a_ft).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagGetFullscreenTransform", t_a3(buf + 0x80u64, buf + 0x84u64, buf + 0x88u64)).rax) == win32_abi_core.TRUE
+            assert std.f32.abs(t_rd_f32(buf + 0x80u64) - 2.5f32) < 0.001f32
+            assert t_rd_i32(buf + 0x84u64) == 12i32
+            assert t_rd_i32(buf + 0x88u64) == -5i32
+            // Desktop color effect preserved across MagUninitialize.
+            let eff = mag_identity_5x5()
+            eff[0u64] = 0.5f32
+            mag_set_desktop_color(mut st, eff)
+            assert mag_desktop_color_matrix(st).is_some()
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagSetLensUseBitmapSmoothing", t_a2(hwnd, 1u64)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagSetFullscreenUseBitmapSmoothing", t_a1(1u64)).rax) == win32_abi_core.TRUE
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagShowSystemCursor", t_a1(0u64)).rax) == win32_abi_core.TRUE
+            // WM_NCDESTROY (0x0082) via registered callback clears window entry.
+            let wp = std.sync.Shared.with_mutex(mock) { s => s.mag_wndproc }
+            assert is_callback_va(wp)
+            assert dispatch_va_with_host(mut st, wp, t_a4(hwnd, 0x0082u64, 0u64, 0u64)).is_some()
+            assert t_exp(mut st, DLL_MAGNIFICATION, "MagGetImageScalingCallback", t_a1(hwnd)).rax == 0u64
+            assert low_i32(t_exp(mut st, DLL_MAGNIFICATION, "MagUninitialize", t_a0()).rax) == win32_abi_core.TRUE
+            assert mag_desktop_color_matrix(st).is_some()
+
+            // mmcndmgr: IMMCVersionInfo 3.0 & DllCanUnloadNow.
+            assert low_i32(t_exp(mut st, DLL_MMCNDMGR, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+            let ver = t_co_create(mut st, DLL_MMCNDMGR, CLSID_MMCVERSIONINFO, IID_IMMCVERSIONINFO, buf + 0x300u64)
+            assert low_i32(t_exp(mut st, DLL_MMCNDMGR, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_FALSE
+            assert low_i32(t_com(mut st, ver, 3u64, t_a3(ver, buf + 0x90u64, buf + 0x94u64)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x90u64) == 3u32
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x94u64) == 0u32
+            let _ = t_com(mut st, ver, 2u64, t_a1(ver))
+            assert low_i32(t_exp(mut st, DLL_MMCNDMGR, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+            assert t_exp(mut st, DLL_MMCNDMGR, "GetAllocCounters", t_a0()).rax == 0u64
+            port_guest_mem.GuestMemSys.wr_u64(buf + 0x98u64, 1u64)
+            assert low_i32(t_exp(mut st, DLL_MMCNDMGR, "CreateExecutivePlatform", t_a1(buf + 0x98u64)).rax) < 0i32
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 0x98u64) == 0u64
+
+            // msftedit: DllGetVersion 20/32/bad, SetCustomTextOutHandlerEx, WndProcs.
+            let dvi = buf + 0xA0u64
+            port_guest_mem.GuestMemSys.wr_u32(dvi, 12u32)
+            assert low_i32(t_ord(mut st, DLL_MSFTEDIT, 12u16, t_a1(dvi)).rax) == win32_abi_core.E_INVALIDARG
+            port_guest_mem.GuestMemSys.wr_u32(dvi, 32u32)
+            assert low_i32(t_exp(mut st, DLL_MSFTEDIT, "DllGetVersion", t_a1(dvi)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(dvi + 4u64) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(dvi + 8u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(dvi + 12u64) == 7600u32
+            assert low_i32(t_ord(mut st, DLL_MSFTEDIT, 11u16, t_a2(0x4242u64, 0u64)).rax) == win32_abi_core.S_OK
+            assert msftedit_custom_textout_handler(st) == 0x4242u64
+            assert t_exp(mut st, DLL_MSFTEDIT, "RichEditWndProc", t_a4(1u64, 5u64, 0u64, 0u64)).rax == 77u64
+            assert t_exp(mut st, DLL_MSFTEDIT, "RichListBoxWndProc", t_a4(1u64, 5u64, 0u64, 0u64)).rax == 0x1005u64
+            assert t_exp(mut st, DLL_MSFTEDIT, "RichComboBoxWndProc", t_a4(1u64, 6u64, 0u64, 0u64)).rax == 0x1006u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. uiribbon.dll and thumbcache.dll
+// ---------------------------------------------------------------------------
+
+test "text_ui_2 uiribbon and thumbcache" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi2Host(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let stk = buf + 0x200u64
+            let sc = buf + 0x300u64
+
+            // Mock IUIApplication (4 slots: QI, AddRef, Release, OnViewChanged).
+            let app_vt = buf + 0x400u64
+            port_guest_mem.GuestMemSys.wr_u64(app_vt + 0u64, MK_FN_RIB_APP_QI)
+            port_guest_mem.GuestMemSys.wr_u64(app_vt + 8u64, MK_FN_NOOP_OK)
+            port_guest_mem.GuestMemSys.wr_u64(app_vt + 16u64, MK_FN_NOOP_OK)
+            port_guest_mem.GuestMemSys.wr_u64(app_vt + 24u64, MK_FN_RIB_APP_ONVIEW)
+            let app_obj = buf + 0x430u64
+            port_guest_mem.GuestMemSys.wr_u64(app_obj, app_vt)
+
+            let fw = t_co_create(mut st, DLL_UIRIBBON, CLSID_UIRIBBON_FRAMEWORK, IID_IUI_FRAMEWORK, sc)
+            assert low_i32(t_com(mut st, fw, 3u64, t_a3(fw, 0x100u64, app_obj)).rax) == win32_abi_core.S_OK
+            t_wr_wstr(buf + 0x450u64, "APPLICATION_RIBBON")
+            assert low_i32(t_com(mut st, fw, 5u64, t_a3(fw, 0x1u64, buf + 0x450u64)).rax) == win32_abi_core.S_OK
+            t_wr_guid(sc, IID_IUI_RIBBON)
+            assert low_i32(t_com(mut st, fw, 6u64, t_a4(fw, 0u64, sc, buf + 0x480u64)).rax) == win32_abi_core.S_OK
+            let view = port_guest_mem.GuestMemSys.rd_u64(buf + 0x480u64)
+            assert low_i32(t_com(mut st, view, 3u64, t_a2(view, buf + 0x488u64)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x488u64) == 147u32
+            let _ = t_com(mut st, view, 2u64, t_a1(view))
+            assert low_i32(t_com(mut st, fw, 4u64, t_a1(fw)).rax) == win32_abi_core.S_OK
+            let _ = t_com(mut st, fw, 2u64, t_a1(fw))
+            assert low_i32(t_exp(mut st, DLL_UIRIBBON, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+
+            // Mock IShellItem (slot 5 = GetDisplayName).
+            let si_vt = buf + 0x500u64
+            port_guest_mem.GuestMemSys.wr_u64(si_vt + 0u64, MK_FN_SI_QI)
+            port_guest_mem.GuestMemSys.wr_u64(si_vt + 8u64, MK_FN_SI_ADDREF)
+            port_guest_mem.GuestMemSys.wr_u64(si_vt + 16u64, MK_FN_SI_RELEASE)
+            port_guest_mem.GuestMemSys.wr_u64(si_vt + 40u64, MK_FN_SI_GETNAME)
+            let si_obj = buf + 0x540u64
+            port_guest_mem.GuestMemSys.wr_u64(si_obj, si_vt)
+
+            let tc = t_co_create(mut st, DLL_THUMBCACHE, CLSID_LOCALTHUMBNAILCACHE, IID_ITHUMBNAILCACHE, sc)
+            // 3-face QI: IThumbnailSettings & IThumbnailCachePrimer.
+            t_wr_guid(sc, IID_ITHUMBNAILSETTINGS)
+            assert low_i32(t_com(mut st, tc, 0u64, t_a3(tc, sc, buf + 0x550u64)).rax) == win32_abi_core.S_OK
+            let tset = port_guest_mem.GuestMemSys.rd_u64(buf + 0x550u64)
+            assert low_i32(t_com(mut st, tset, 3u64, t_a2(tset, 1u64)).rax) == win32_abi_core.S_OK
+            let _ = t_com(mut st, tset, 2u64, t_a1(tset))
+            // Extract -> DIB created -> cache hit -> GetThumbnailByID.
+            let p_bmp = buf + 0x560u64; let p_fl = buf + 0x568u64; let p_tid = buf + 0x570u64
+            assert low_i32(t_com(mut st, tc, 3u64, t_astk(tc, si_obj, 32u64, 0u64, stk, [p_bmp, p_fl, p_tid])).rax) == win32_abi_core.S_OK
+            let bmp1 = port_guest_mem.GuestMemSys.rd_u64(p_bmp)
+            assert bmp1 != 0u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.dib_count } == 1u32
+            assert low_i32(t_com(mut st, bmp1, 4u64, t_a2(bmp1, buf + 0x580u64)).rax) == win32_abi_core.S_OK
+            assert t_rd_i32(buf + 0x580u64) == 32i32
+            assert t_rd_i32(buf + 0x584u64) == 32i32
+            assert low_i32(t_com(mut st, bmp1, 5u64, t_a2(bmp1, buf + 0x588u64)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x588u64) == 2u32
+            assert low_i32(t_com(mut st, tc, 3u64, t_astk(tc, si_obj, 32u64, 0u64, stk, [p_bmp, p_fl, 0u64])).rax) == win32_abi_core.S_OK
+            let bmp2 = port_guest_mem.GuestMemSys.rd_u64(p_bmp)
+            assert port_guest_mem.GuestMemSys.rd_u32(p_fl) == WTS_CACHED
+            assert std.sync.Shared.with_mutex(mock) { s => s.dib_count } == 1u32
+            assert low_i32(t_com(mut st, tc, 4u64, t_astk(tc, p_tid, 32u64, p_bmp, stk, [p_fl])).rax) == win32_abi_core.S_OK
+            let bmp3 = port_guest_mem.GuestMemSys.rd_u64(p_bmp)
+            let _ = t_com(mut st, bmp1, 2u64, t_a1(bmp1))
+            let _ = t_com(mut st, bmp2, 2u64, t_a1(bmp2))
+            let _ = t_com(mut st, bmp3, 2u64, t_a1(bmp3))
+            let _ = t_com(mut st, tc, 2u64, t_a1(tc))
+            assert low_i32(t_exp(mut st, DLL_THUMBCACHE, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+        }
+    }
+}

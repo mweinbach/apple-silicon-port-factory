@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msftedit.rs (ported from Wine 11.23
+// dlls/msftedit/).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Rich Edit 4.1 (`msftedit.dll`) local exports: `DllGetVersion` (`@12`),
+/// `SetCustomTextOutHandlerEx` (`@11`), `RichEditWndProc` (`@13`),
+/// `RichListBoxWndProc` (`@14`), and `RichComboBoxWndProc` (`@15`).
+///
+/// The 5 IID data exports (`@2/@3/@5/@6/@7`) live on `TextUi2State`'s sealed
+/// `PROT_READ` static page and are registered via `register_data_exports`.
+/// The 4 forwarded entry points (`@4 CreateTextServices`,
+/// `@8 REExtendedRegisterClass`, `@9 RichEdit10ANSIWndProc`,
+/// `@10 RichEditANSIWndProc`) are registered as `.Forward` to `riched20.dll`.
+namespace win32_t3_text_ui_2
+
+priv const DLLVER_PLATFORM_NT: u32 = 2u32
+priv const SIZEOF_DLLVERSIONINFO: u32 = 20u32
+priv const SIZEOF_DLLVERSIONINFO2: u32 = 32u32
+
+priv fn msftedit_set_custom_textout_handler_ex(mut st: TextUi2State, handler: u64) -> i32 {
+    st.msft_custom_textout_handler = handler
+    win32_abi_core.S_OK
+}
+
+/// Inspect the last handler registered via `SetCustomTextOutHandlerEx`.
+pub fn msftedit_custom_textout_handler(st: TextUi2State) -> u64 {
+    st.msft_custom_textout_handler
+}
+
+priv fn msftedit_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdvi == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(cb) = guest_rd_u32(pdvi) else { return win32_abi_core.E_INVALIDARG }
+    if cb != SIZEOF_DLLVERSIONINFO && cb != SIZEOF_DLLVERSIONINFO2 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_wr_u32(pdvi + 0u64, cb)
+        || !guest_wr_u32(pdvi + 4u64, 4u32)
+        || !guest_wr_u32(pdvi + 8u64, 1u32)
+        || !guest_wr_u32(pdvi + 12u64, 7600u32)
+        || !guest_wr_u32(pdvi + 16u64, DLLVER_PLATFORM_NT)
+    {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if cb == SIZEOF_DLLVERSIONINFO2 {
+        let ull = (4u64 << 48u64) | (1u64 << 32u64) | (7600u64 << 16u64)
+        let _ = guest_wr_u32(pdvi + 20u64, 0u32)
+        let _ = guest_wr_u64(pdvi + 24u64, ull)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn msftedit_rich_edit_wnd_proc(
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match TextUi2Host.riched20_wndproc_w(hwnd, msg, wparam, lparam) {
+        .Some(res) => res
+        .None => {
+            set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+            0i64
+        }
+    }
+}
+
+priv fn msftedit_def_wnd_proc(
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> i64 needs { TextUi2Host } {
+    TextUi2Host.user_def_window_proc_w(hwnd, msg, wparam, lparam)
+}

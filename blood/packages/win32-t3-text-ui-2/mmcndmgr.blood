@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mmcndmgr.rs (ported from Wine 11.23
+// dlls/mmcndmgr/ and include/mmc.idl).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Microsoft Management Console Node Manager (`mmcndmgr.dll`):
+/// `CLSID_MMCVersionInfo` exposing `IMMCVersionInfo` (MMC 3.0),
+/// `CreateExecutivePlatform`, `GetAllocCounters`, and COM server entry points.
+namespace win32_t3_text_ui_2
+
+@derive(Copy, Default, Eq)
+priv struct MmcSimpleObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+}
+
+priv fn mmc_create_version_info(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let face = com_alloc_face(mut st, CK_MMC_VER, id, 0u8)?
+    st.mmc_vers.insert(id, MmcSimpleObj { refs: 1u32, face_va: face })
+    st.mmc_active_objects = sat_add_u32(st.mmc_active_objects, 1u32)
+    .Some(face)
+}
+
+priv fn mmc_ver_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IMMCVERSIONINFO {
+        let _ = mmc_ver_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn mmc_ver_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_MMC_VER) else { return 0u32 }
+    let .Some(obj) = st.mmc_vers.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(obj.refs, 1u32)
+    st.mmc_vers.insert(fe.obj_id, MmcSimpleObj { refs: nr, face_va: obj.face_va })
+    nr
+}
+
+priv fn mmc_ver_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_MMC_VER) else { return 0u32 }
+    let .Some(obj) = st.mmc_vers.remove(fe.obj_id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        com_retire_face(mut st, obj.face_va)
+        st.mmc_active_objects = sat_sub_u32(st.mmc_active_objects, 1u32)
+        return 0u32
+    }
+    let nr = obj.refs - 1u32
+    st.mmc_vers.insert(fe.obj_id, MmcSimpleObj { refs: nr, face_va: obj.face_va })
+    nr
+}
+
+priv fn mmc_dispatch_ver(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => ret_hr(mmc_ver_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(mmc_ver_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(mmc_ver_release(mut st, a.rcx))
+        3u64 => {
+            if a.rdx != 0u64 { let _ = guest_wr_i32(a.rdx, 3i32) }
+            if a.r8 != 0u64 { let _ = guest_wr_i32(a.r8, 0i32) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn mmc_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let _ = mmc_cf_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn mmc_cf_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_MMC_CF) else { return 0u32 }
+    let .Some(obj) = st.mmc_cfs.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(obj.refs, 1u32)
+    st.mmc_cfs.insert(fe.obj_id, MmcSimpleObj { refs: nr, face_va: obj.face_va })
+    nr
+}
+
+priv fn mmc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_MMC_CF) else { return 0u32 }
+    let .Some(obj) = st.mmc_cfs.remove(fe.obj_id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        com_retire_face(mut st, obj.face_va)
+        st.mmc_active_objects = sat_sub_u32(st.mmc_active_objects, 1u32)
+        return 0u32
+    }
+    let nr = obj.refs - 1u32
+    st.mmc_cfs.insert(fe.obj_id, MmcSimpleObj { refs: nr, face_va: obj.face_va })
+    nr
+}
+
+priv fn mmc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => ret_hr(mmc_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(mmc_cf_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(mmc_cf_release(mut st, a.rcx))
+        3u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            if a.rdx != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(obj) = mmc_create_version_info(mut st) else {
+                return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+            }
+            let hr = mmc_ver_qi(mut st, obj, a.r8, a.r9)
+            let _ = mmc_ver_release(mut st, obj)
+            ret_hr(hr)
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                st.mmc_server_locks = sat_add_u32(st.mmc_server_locks, 1u32)
+            } else {
+                st.mmc_server_locks = sat_sub_u32(st.mmc_server_locks, 1u32)
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn mmc_create_executive_platform(pp_unk: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_unk == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(pp_unk, 0u64)
+    win32_abi_core.E_NOTIMPL
+}
+
+priv fn mmc_dll_can_unload_now(st: TextUi2State) -> i32 {
+    if st.mmc_active_objects == 0u32 && st.mmc_server_locks == 0u32 {
+        win32_abi_core.S_OK
+    } else {
+        win32_abi_core.S_FALSE
+    }
+}
+
+priv fn mmc_dll_get_class_object(
+    mut st: TextUi2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.E_INVALIDARG }
+    if clsid != CLSID_MMCVERSIONINFO { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
+    if riid_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let id = next_u32_id(mut st)
+    let .Some(fac) = com_alloc_face(mut st, CK_MMC_CF, id, 0u8) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.mmc_cfs.insert(id, MmcSimpleObj { refs: 1u32, face_va: fac })
+    st.mmc_active_objects = sat_add_u32(st.mmc_active_objects, 1u32)
+    let hr = mmc_cf_qi(mut st, fac, riid_va, ppv_va)
+    let _ = mmc_cf_release(mut st, fac)
+    hr
+}

@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{bcp47langs,fontsub,magnification,
+// mlang,mmcndmgr,msftedit,thumbcache,uianimation,uiautomationcore,uiribbon}.rs
+// (ported from Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Decoupled, fail-closed host service `TextUi2Host` (default `.Unavailable`)
+/// and host-boundary transfer structs for `win32_t3_text_ui_2`.
+namespace win32_t3_text_ui_2
+
+/// Win32 `RECT` (16 bytes, four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Win32 24-byte `VARIANT` wire layout (unaligned-safe).
+@derive(Copy, Default, Eq, Show)
+pub struct VariantRaw {
+    pub vt: u16 = 0u16
+    pub r1: u16 = 0u16
+    pub r2: u16 = 0u16
+    pub r3: u16 = 0u16
+    pub val1: u64 = 0u64
+    pub val2: u64 = 0u64
+}
+
+/// Resolved Windows NLS locale descriptor returned by `nls_resolve_lcid`.
+@derive(Default, Eq, Show)
+pub struct HostLocaleInfo {
+    pub lcid: u32 = 0u32
+    pub invariant: bool = false
+    pub bcp47: str = ""
+    pub icu_id: str = ""
+}
+
+/// One candidate encoding reported by `icu_detect_encoding`.
+@derive(Default, Eq, Show)
+pub struct HostDetectMatch {
+    pub charset_name: str = ""
+    pub language: str = ""
+    pub confidence: i32 = 0i32
+    pub coverage: i32 = 0i32
+}
+
+/// Optional host hooks connecting `win32_t3_text_ui_2` to `port-runner` (guest
+/// memory probes, integer and XMM guest COM callbacks, `CoTaskMem`/`BSTR`/
+/// `VARIANT`/`SAFEARRAY`/`HSTRING`, `user32`/`gdi32`/`riched20`/`oleacc`, QPC,
+/// Windows NLS, and ICU).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service TextUi2Host default TextUi2Host.Unavailable {
+    // Guest memory & callback execution
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_block_size(addr: u64) -> Option<u64>
+    fn is_unregistered_host_text(addr: u64) -> bool
+    fn is_validated_guest_callback(addr: u64) -> bool
+    fn has_guest_xmm_dispatcher() -> bool
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+    fn call_guest8_xmm(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+        x0: u64, x1: u64, x2: u64, x3: u64,
+    ) -> Option<u64>
+    // OLE32 / OLEAUT32 / OLEACC / WinRT HSTRING
+    fn cotaskmem_free(addr: u64)
+    fn sys_alloc_string(units: [u16]) -> u64
+    fn sys_free_string(bstr: u64)
+    fn variant_clear(var_va: u64) -> i32
+    fn safe_array_create(vt: u16, dims: u16, bounds: [u32]) -> u64
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> u64
+    fn safe_array_destroy(psa: u64) -> i32
+    fn safe_array_get_vartype(psa: u64) -> Option<u16>
+    fn safe_array_access_data(psa: u64) -> Option<u64>
+    fn safe_array_unaccess_data(psa: u64) -> i32
+    fn safe_array_put_element(psa: u64, indices: [i32], elem_va: u64) -> i32
+    fn get_error_info() -> Option<u64>
+    fn window_from_accessible_object(pacc: u64) -> Option<u64>
+    fn hstring_read(hstr: u64) -> Option<str>
+    fn hstring_create(text: str) -> Option<u64>
+    // User32 / GDI32 / RichEdit20
+    fn user_register_class_w(name: str, style: u32, wnd_extra: i32, wndproc_va: u64) -> bool
+    fn user_def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64
+    fn user_is_window(hwnd: u64) -> bool
+    fn user_get_window_text_w(hwnd: u64, max_units: u32) -> Option<str>
+    fn user_get_focus() -> u64
+    fn user_set_focus(hwnd: u64) -> u64
+    fn user_window_from_point(x: i32, y: i32) -> u64
+    fn riched20_wndproc_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> Option<i64>
+    fn gdi_create_dib_section_32(width: i32, height: i32) -> Option<(u64, u64)>
+    fn gdi_get_object_bytes(h: u64, buf_len: u32) -> Option<Vec<u8>>
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_get_current_object(hdc: u64, obj_type: u32) -> u64
+    fn gdi_create_compatible_dc(hdc: u64) -> u64
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn gdi_select_object(hdc: u64, h: u64) -> u64
+    fn gdi_delete_object(h: u64) -> bool
+    fn gdi_translate_charset_info(src: u32, flags: u32) -> Option<(u8, u32, u32)>
+    fn gdi_get_text_charset_info(hdc: u64) -> Option<(u32, u32)>
+    fn gdi_get_glyph_index(hdc: u64, ch: u16) -> Option<u16>
+    fn gdi_create_font_indirect_w(logfont: [u8]) -> u64
+    fn gdi_enum_font_families(hdc: u64, charset: u32) -> Option<Vec<(str, u8)>>
+    fn gdi_get_font_unicode_ranges(hdc: u64) -> Option<Vec<(u16, u16)>>
+    // Monotonic timer (QPC)
+    fn qpc_now() -> i64
+    fn qpc_freq() -> i64
+    // NLS / Locale / Code pages
+    fn nls_user_default_locale_name() -> Option<str>
+    fn nls_lcid_to_locale_name(lcid: u32) -> Option<str>
+    fn nls_locale_name_to_lcid(name: str) -> u32
+    fn nls_get_acp() -> u32
+    fn nls_resolve_cp(cp: u32) -> u32
+    fn nls_is_valid_code_page(cp: u32) -> bool
+    fn nls_is_dbcs_lead_byte_ex(cp: u32, b: u8) -> bool
+    fn nls_resolve_lcid(lcid: u32) -> Option<HostLocaleInfo>
+    fn nls_resolve_locale_tag(tag: str) -> Option<u32>
+    fn nls_convert_default_locale(lcid: u32) -> u32
+    fn nls_language_group_lcids() -> Vec<u32>
+    fn nls_mb_to_wide(cp: u32, flags: u32, input: [u8]) -> Option<Vec<u16>>
+    fn nls_wide_to_mb(cp: u32, flags: u32, input: [u16]) -> Option<(Vec<u8>, bool)>
+    // ICU (MIME converters, charset detection, locale display, line breaking)
+    fn icu_converter_supported(name: str) -> bool
+    fn icu_cnv_encode(name: str, input: [u16]) -> Option<Vec<u8>>
+    fn icu_cnv_decode(name: str, input: [u8]) -> Option<Vec<u16>>
+    fn icu_detect_encoding(data: [u8], html_filter: bool) -> Option<Vec<HostDetectMatch>>
+    fn icu_locale_display_name(icu_id: str, display_icu_id: str, lang_only: bool) -> Option<str>
+    fn icu_str_to_upper_first(ch_u16: u16, display_icu_id: str) -> Option<Vec<u16>>
+    fn icu_char_type(cp: u32) -> Option<i32>
+    fn icu_has_console_layout() -> bool
+    fn icu_break_console_line(icu_id: str, text: [u16], columns: u64) -> Option<(u64, u64)>
+}
+
+/// Default fail-closed `TextUi2Host` layer.
+pub layer TextUi2Host.Unavailable: TextUi2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn heap_block_size(_addr: u64) -> Option<u64> { .None }
+    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn is_validated_guest_callback(_addr: u64) -> bool { false }
+    fn has_guest_xmm_dispatcher() -> bool { false }
+    fn call_guest8(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn call_guest8_xmm(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+        _x0: u64, _x1: u64, _x2: u64, _x3: u64,
+    ) -> Option<u64> { .None }
+    fn cotaskmem_free(_addr: u64) {}
+    fn sys_alloc_string(_units: [u16]) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+    fn variant_clear(_var_va: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn safe_array_create(_vt: u16, _dims: u16, _bounds: [u32]) -> u64 { 0u64 }
+    fn safe_array_create_vector(_vt: u16, _lbound: i32, _count: u32) -> u64 { 0u64 }
+    fn safe_array_destroy(_psa: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn safe_array_get_vartype(_psa: u64) -> Option<u16> { .None }
+    fn safe_array_access_data(_psa: u64) -> Option<u64> { .None }
+    fn safe_array_unaccess_data(_psa: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn safe_array_put_element(_psa: u64, _indices: [i32], _elem_va: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn get_error_info() -> Option<u64> { .None }
+    fn window_from_accessible_object(_pacc: u64) -> Option<u64> { .None }
+    fn hstring_read(_hstr: u64) -> Option<str> { .None }
+    fn hstring_create(_text: str) -> Option<u64> { .None }
+    fn user_register_class_w(_name: str, _style: u32, _wnd_extra: i32, _wndproc_va: u64) -> bool { false }
+    fn user_def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn user_is_window(_hwnd: u64) -> bool { false }
+    fn user_get_window_text_w(_hwnd: u64, _max_units: u32) -> Option<str> { .None }
+    fn user_get_focus() -> u64 { 0u64 }
+    fn user_set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn user_window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn riched20_wndproc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> Option<i64> { .None }
+    fn gdi_create_dib_section_32(_width: i32, _height: i32) -> Option<(u64, u64)> { .None }
+    fn gdi_get_object_bytes(_h: u64, _buf_len: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_select_object(_hdc: u64, _h: u64) -> u64 { 0u64 }
+    fn gdi_delete_object(_h: u64) -> bool { false }
+    fn gdi_translate_charset_info(_src: u32, _flags: u32) -> Option<(u8, u32, u32)> { .None }
+    fn gdi_get_text_charset_info(_hdc: u64) -> Option<(u32, u32)> { .None }
+    fn gdi_get_glyph_index(_hdc: u64, _ch: u16) -> Option<u16> { .None }
+    fn gdi_create_font_indirect_w(_logfont: [u8]) -> u64 { 0u64 }
+    fn gdi_enum_font_families(_hdc: u64, _charset: u32) -> Option<Vec<(str, u8)>> { .None }
+    fn gdi_get_font_unicode_ranges(_hdc: u64) -> Option<Vec<(u16, u16)>> { .None }
+    fn qpc_now() -> i64 { 0i64 }
+    fn qpc_freq() -> i64 { 10_000_000i64 }
+    fn nls_user_default_locale_name() -> Option<str> { .None }
+    fn nls_lcid_to_locale_name(_lcid: u32) -> Option<str> { .None }
+    fn nls_locale_name_to_lcid(_name: str) -> u32 { 0u32 }
+    fn nls_get_acp() -> u32 { 1252u32 }
+    fn nls_resolve_cp(cp: u32) -> u32 { if cp == 0u32 { 1252u32 } else { cp } }
+    fn nls_is_valid_code_page(_cp: u32) -> bool { false }
+    fn nls_is_dbcs_lead_byte_ex(_cp: u32, _b: u8) -> bool { false }
+    fn nls_resolve_lcid(_lcid: u32) -> Option<HostLocaleInfo> { .None }
+    fn nls_resolve_locale_tag(_tag: str) -> Option<u32> { .None }
+    fn nls_convert_default_locale(lcid: u32) -> u32 { lcid }
+    fn nls_language_group_lcids() -> Vec<u32> { Vec.new() }
+    fn nls_mb_to_wide(_cp: u32, _flags: u32, _input: [u8]) -> Option<Vec<u16>> { .None }
+    fn nls_wide_to_mb(_cp: u32, _flags: u32, _input: [u16]) -> Option<(Vec<u8>, bool)> { .None }
+    fn icu_converter_supported(_name: str) -> bool { false }
+    fn icu_cnv_encode(_name: str, _input: [u16]) -> Option<Vec<u8>> { .None }
+    fn icu_cnv_decode(_name: str, _input: [u8]) -> Option<Vec<u16>> { .None }
+    fn icu_detect_encoding(_data: [u8], _html_filter: bool) -> Option<Vec<HostDetectMatch>> { .None }
+    fn icu_locale_display_name(_icu_id: str, _display_icu_id: str, _lang_only: bool) -> Option<str> { .None }
+    fn icu_str_to_upper_first(_ch_u16: u16, _display_icu_id: str) -> Option<Vec<u16>> { .None }
+    fn icu_char_type(_cp: u32) -> Option<i32> { .None }
+    fn icu_has_console_layout() -> bool { false }
+    fn icu_break_console_line(_icu_id: str, _text: [u16], _columns: u64) -> Option<(u64, u64)> { .None }
+}

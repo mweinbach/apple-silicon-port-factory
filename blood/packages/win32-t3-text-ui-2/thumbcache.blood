@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/thumbcache.rs (ported from Wine 11.23
+// dlls/thumbcache/).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Windows Shell Thumbnail Cache (`thumbcache.dll`):
+/// `CLSID_LocalThumbnailCache` (`IThumbnailCache`, `IThumbnailSettings`,
+/// `IThumbnailCachePrimer`) and `CLSID_SharedBitmap` (`ISharedBitmap`).
+namespace win32_t3_text_ui_2
+
+priv const WTS_INCACHEONLY: u32 = 0x0000_0001u32
+priv const WTS_EXTRACTDONOTCACHE: u32 = 0x0000_0020u32
+priv const WTS_DEFAULT: u32 = 0u32
+priv const WTS_CACHED: u32 = 2u32
+priv const WTSAT_UNKNOWN: u32 = 0u32
+priv const WTSAT_ARGB: u32 = 2u32
+priv const SIGDN_NORMALDISPLAY: u32 = 0u32
+priv const SIGDN_FILESYSPATH: u32 = 0x8005_8000u32
+
+priv const TC_CLASS_CACHE: u8 = 0u8
+priv const TC_CLASS_BITMAP: u8 = 1u8
+
+@derive(Copy, Default, Eq)
+priv struct TcCfObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    cls: u8 = 0u8
+}
+
+@derive(Copy, Default, Eq)
+priv struct TcBmpObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    hbm: u64 = 0u64
+    alpha: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct TcCacheEntry {
+    key: [u8; 16] = [0u8; 16]
+    bmp_va: u64 = 0u64
+}
+
+priv struct TcCacheObj {
+    refs: u32
+    face_cache: u64
+    face_settings: u64
+    face_primer: u64
+    context_flags: u32
+    entries: Vec<TcCacheEntry>
+}
+
+priv fn tc_key16_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn tc_rd16(addr: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = guest_rd_u8(addr + i)? }
+    .Some(out)
+}
+
+priv fn tc_wr16(addr: u64, v: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return }
+    for i in 0u64..16u64 { let _ = guest_wr_u8(addr + i, v[i]) }
+}
+
+priv fn compute_thumbnail_id(key: str, size: u32) -> [u8; 16] {
+    let h1 = 0xCBF2_9CE4_8422_2325u64
+    let h2 = 0x8422_2325_CBF2_9CE4u64
+    let prime = 0x0000_0100_0000_01B3u64
+    for i in 0u64..key.len() {
+        let b = key.byte(i).to_u64()
+        h1 = wrap_mul_u64(h1 ^ b, prime)
+        h2 = wrap_mul_u64(h2, prime) ^ rotl_u64(b, 3u64)
+    }
+    for s in 0u64..4u64 {
+        let b = ((size >> (s * 8u64).to_u32()) & 0xFFu32).to_u64()
+        h1 = wrap_mul_u64(h1 ^ b, prime)
+        h2 = wrap_mul_u64(h2 ^ (b << 1u64), prime)
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..8u64 {
+        out[i] = ((h1 >> (i * 8u64)) & 0xFFu64).to_u8()
+        out[8u64 + i] = ((h2 >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn tc_create_32bpp_dib(width: i32, height: i32, seed: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let w = clamp_i32(width, 1i32, 512i32)
+    let h = clamp_i32(height, 1i32, 512i32)
+    let .Some((hbm, bits_va)) = TextUi2Host.gdi_create_dib_section_32(w, h) else { return 0u64 }
+    if hbm != 0u64 && bits_va != 0u64 {
+        let total = w.to_u64() * h.to_u64()
+        let pixel: [u8; 4] = [seed[0u64], seed[1u64], seed[2u64], 0xFFu8]
+        for i in 0u64..total {
+            let _ = guest_wr_bytes(bits_va + i * 4u64, pixel)
+        }
+    }
+    hbm
+}
+
+// --- ISharedBitmap (8 slots) ---
+
+priv fn tc_create_bmp(mut st: TextUi2State, hbm: u64, alpha: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let f = com_alloc_face(mut st, CK_TC_BMP, id, 0u8)?
+    st.tc_bmps.insert(id, TcBmpObj { refs: 1u32, face_va: f, hbm, alpha })
+    st.tc_module_refs = sat_add_u32(st.tc_module_refs, 1u32)
+    .Some(f)
+}
+
+priv fn tc_bmp_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ISHAREDBITMAP {
+        let _ = tc_bmp_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn tc_bmp_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_TC_BMP) else { return 0u32 }
+    let .Some(o) = st.tc_bmps.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.tc_bmps.insert(fe.obj_id, TcBmpObj { refs: nr, face_va: o.face_va, hbm: o.hbm, alpha: o.alpha })
+    nr
+}
+
+priv fn tc_bmp_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_TC_BMP) else { return 0u32 }
+    let .Some(o) = st.tc_bmps.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_va)
+        if o.hbm != 0u64 { let _ = TextUi2Host.gdi_delete_object(o.hbm) }
+        st.tc_module_refs = sat_sub_u32(st.tc_module_refs, 1u32)
+        return 0u32
+    }
+    let nr = o.refs - 1u32
+    st.tc_bmps.insert(fe.obj_id, TcBmpObj { refs: nr, face_va: o.face_va, hbm: o.hbm, alpha: o.alpha })
+    nr
+}
+
+priv fn tc_dispatch_bmp(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => ret_hr(tc_bmp_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(tc_bmp_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(tc_bmp_release(mut st, a.rcx))
+        3u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_TC_BMP) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let hbm = match st.tc_bmps.get_cloned(fe.obj_id) { .Some(o) => o.hbm, .None => 0u64 }
+            if hbm == 0u64 { return ret_hr(win32_abi_core.E_FAIL) }
+            let _ = guest_wr_u64(a.rdx, hbm)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_i32(a.rdx, 0i32)
+            let _ = guest_wr_i32(a.rdx + 4u64, 0i32)
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_TC_BMP) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let hbm = match st.tc_bmps.get_cloned(fe.obj_id) { .Some(o) => o.hbm, .None => 0u64 }
+            if hbm == 0u64 { return ret_hr(win32_abi_core.E_FAIL) }
+            let .Some(hdr) = TextUi2Host.gdi_get_object_bytes(hbm, 32u32) else { return ret_hr(win32_abi_core.E_FAIL) }
+            if hdr.len() < 12u64 { return ret_hr(win32_abi_core.E_FAIL) }
+            let bw = std.bytes.load_u32_le(hdr.view_of(), 4u64).cast_signed()
+            let bh = std.bytes.load_u32_le(hdr.view_of(), 8u64).cast_signed()
+            let _ = guest_wr_i32(a.rdx, bw)
+            let _ = guest_wr_i32(a.rdx + 4u64, abs_i32_to_i32(bh))
+            ret_hr(win32_abi_core.S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_TC_BMP) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let alpha = match st.tc_bmps.get_cloned(fe.obj_id) { .Some(o) => o.alpha, .None => 0u32 }
+            let _ = guest_wr_u32(a.rdx, alpha)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        6u64 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_TC_BMP) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.tc_bmps.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let old = o.hbm
+            st.tc_bmps.insert(fe.obj_id, TcBmpObj { refs: o.refs, face_va: o.face_va, hbm: a.rdx, alpha: a.u32(2u64) })
+            if old != 0u64 && old != a.rdx { let _ = TextUi2Host.gdi_delete_object(old) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_TC_BMP) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.tc_bmps.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let hbm = o.hbm
+            st.tc_bmps.insert(fe.obj_id, TcBmpObj { refs: o.refs, face_va: o.face_va, hbm: 0u64, alpha: o.alpha })
+            if hbm == 0u64 { return ret_hr(win32_abi_core.E_FAIL) }
+            let _ = guest_wr_u64(a.rdx, hbm)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- LocalThumbnailCache (3 faces) ---
+
+priv fn tc_lookup_cache_id(st: TextUi2State, face_va: u64) -> Option<u32> {
+    let fe = com_lookup_face(st, face_va)?
+    if fe.kind == CK_TC_CACHE || fe.kind == CK_TC_SETTINGS || fe.kind == CK_TC_PRIMER {
+        .Some(fe.obj_id)
+    } else {
+        .None
+    }
+}
+
+priv fn tc_cache_qi(mut st: TextUi2State, obj_id: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    let .Some(o) = st.tc_caches.remove(obj_id) else { return win32_abi_core.E_INVALIDARG }
+    let target = if iid == IID_IUNKNOWN || iid == IID_ITHUMBNAILCACHE {
+        o.face_cache
+    } else if iid == IID_ITHUMBNAILSETTINGS {
+        o.face_settings
+    } else if iid == IID_ITHUMBNAILCACHEPRIMER {
+        o.face_primer
+    } else {
+        st.tc_caches.insert(obj_id, move o)
+        return win32_abi_core.E_NOINTERFACE
+    }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    st.tc_caches.insert(obj_id, move o)
+    let _ = guest_wr_u64(ppv_va, target)
+    win32_abi_core.S_OK
+}
+
+priv fn tc_cache_add_ref(mut st: TextUi2State, obj_id: u32) -> u32 {
+    let .Some(o) = st.tc_caches.remove(obj_id) else { return 0u32 }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    let nr = o.refs
+    st.tc_caches.insert(obj_id, move o)
+    nr
+}
+
+priv fn tc_cache_release(mut st: TextUi2State, obj_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(o) = st.tc_caches.remove(obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_cache)
+        com_retire_face(mut st, o.face_settings)
+        com_retire_face(mut st, o.face_primer)
+        for i in 0u64..o.entries.len() {
+            if o.entries[i].bmp_va != 0u64 { any_com_release(mut st, o.entries[i].bmp_va) }
+        }
+        st.tc_module_refs = sat_sub_u32(st.tc_module_refs, 1u32)
+        return 0u32
+    }
+    o.refs -= 1u32
+    let nr = o.refs
+    st.tc_caches.insert(obj_id, move o)
+    nr
+}
+
+priv fn tc_shell_item_key(mut st: TextUi2State, psi: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if psi == 0u64 { return .None }
+    let sc = heap_alloc(mut st, 8u64)?
+    let sigdns: [u32; 2] = [SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY]
+    for i in 0u64..2u64 {
+        let _ = guest_wr_u64(sc, 0u64)
+        let raw_opt = any_com_call(mut st, psi, 5u64, sigdns[i].to_u64(), sc, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let name_ptr = guest_rd_u64(sc) ?? 0u64
+        if raw_opt is .Some(raw) {
+            if low_i32(raw) >= 0i32 && name_ptr != 0u64 {
+                let s = guest_rd_wstr(name_ptr, 32768u64) ?? ""
+                TextUi2Host.cotaskmem_free(name_ptr)
+                if !s.is_empty() {
+                    heap_free(mut st, sc)
+                    return .Some(move s)
+                }
+            }
+        }
+    }
+    heap_free(mut st, sc)
+    .None
+}
+
+priv fn tc_cache_find(st: TextUi2State, obj_id: u32, key: [u8; 16]) -> Option<u64> {
+    let o = st.tc_caches.get_view(obj_id)?
+    for i in 0u64..o.entries.len() {
+        if tc_key16_eq(o.entries[i].key, key) { return .Some(o.entries[i].bmp_va) }
+    }
+    .None
+}
+
+priv fn tc_get_thumbnail(
+    mut st: TextUi2State,
+    obj_id: u32,
+    psi: u64,
+    cxy: u32,
+    flags: u32,
+    ppv_thumb: u64,
+    p_out_flags: u64,
+    p_thumb_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    guest_zero_out_ptr(ppv_thumb)
+    if p_out_flags != 0u64 { let _ = guest_wr_u32(p_out_flags, WTS_DEFAULT) }
+    if psi == 0u64 || cxy == 0u32 { return win32_abi_core.E_INVALIDARG }
+    let .Some(key_str) = tc_shell_item_key(mut st, psi) else { return HR_WTS_E_FAILEDEXTRACTION }
+    let tid = compute_thumbnail_id(key_str, cxy)
+    if tc_cache_find(st, obj_id, tid) is .Some(cached) {
+        if ppv_thumb != 0u64 {
+            let _ = any_com_add_ref(mut st, cached)
+            let _ = guest_wr_u64(ppv_thumb, cached)
+        }
+        if p_out_flags != 0u64 { let _ = guest_wr_u32(p_out_flags, WTS_CACHED) }
+        if p_thumb_id != 0u64 { tc_wr16(p_thumb_id, tid) }
+        return win32_abi_core.S_OK
+    }
+    if (flags & WTS_INCACHEONLY) != 0u32 { return HR_WTS_E_FAILEDEXTRACTION }
+    let dim = clamp_i32(cxy.to_i32(), 16i32, 256i32)
+    let hbm = tc_create_32bpp_dib(dim, dim, tid)
+    if hbm == 0u64 { return HR_WTS_E_FAILEDEXTRACTION }
+    let .Some(bmp) = tc_create_bmp(mut st, hbm, WTSAT_ARGB) else {
+        let _ = TextUi2Host.gdi_delete_object(hbm)
+        return HR_WTS_E_FAILEDEXTRACTION
+    }
+    if (flags & WTS_EXTRACTDONOTCACHE) == 0u32 {
+        let _ = any_com_add_ref(mut st, bmp)
+        let old_va = 0u64
+        if st.tc_caches.remove(obj_id) is .Some(o) {
+            let replaced = for i in 0u64..o.entries.len() {
+                if tc_key16_eq(o.entries[i].key, tid) {
+                    old_va = o.entries[i].bmp_va
+                    o.entries[i].bmp_va = bmp
+                    break true
+                }
+            } else { false }
+            if !replaced { o.entries.push(TcCacheEntry { key: tid, bmp_va: bmp }) }
+            st.tc_caches.insert(obj_id, move o)
+        } else {
+            old_va = bmp
+        }
+        if old_va != 0u64 { any_com_release(mut st, old_va) }
+    }
+    if ppv_thumb != 0u64 {
+        let _ = guest_wr_u64(ppv_thumb, bmp)
+    } else {
+        any_com_release(mut st, bmp)
+    }
+    if p_out_flags != 0u64 { let _ = guest_wr_u32(p_out_flags, WTS_DEFAULT) }
+    if p_thumb_id != 0u64 { tc_wr16(p_thumb_id, tid) }
+    win32_abi_core.S_OK
+}
+
+priv fn tc_dispatch_cache(mut st: TextUi2State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(oid) = tc_lookup_cache_id(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    if slot == 0u64 { return ret_hr(tc_cache_qi(mut st, oid, a.rdx, a.r8)) }
+    if slot == 1u64 { return ret_u32(tc_cache_add_ref(mut st, oid)) }
+    if slot == 2u64 { return ret_u32(tc_cache_release(mut st, oid)) }
+    if kind == CK_TC_CACHE {
+        if slot == 3u64 {
+            return ret_hr(tc_get_thumbnail(mut st, oid, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        }
+        if slot == 4u64 {
+            let ppv = a.arg(3u64)
+            let p_flags = a.arg(4u64)
+            guest_zero_out_ptr(ppv)
+            if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, WTS_DEFAULT) }
+            let .Some(tid) = tc_rd16(a.rdx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if tc_cache_find(st, oid, tid) is .Some(cached) {
+                if ppv != 0u64 {
+                    let _ = any_com_add_ref(mut st, cached)
+                    let _ = guest_wr_u64(ppv, cached)
+                }
+                if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, WTS_CACHED) }
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            return ret_hr(HR_WTS_E_FAILEDEXTRACTION)
+        }
+    } else if kind == CK_TC_SETTINGS && slot == 3u64 {
+        if st.tc_caches.remove(oid) is .Some(o) {
+            o.context_flags = a.u32(1u64)
+            st.tc_caches.insert(oid, move o)
+        }
+        return ret_hr(win32_abi_core.S_OK)
+    } else if kind == CK_TC_PRIMER && slot == 3u64 {
+        return ret_hr(tc_get_thumbnail(mut st, oid, a.rdx, a.u32(3u64), a.u32(2u64), 0u64, 0u64, 0u64))
+    }
+    ret_hr(win32_abi_core.E_NOTIMPL)
+}
+
+// --- IClassFactory & DLL Exports ---
+
+priv fn tc_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let _ = tc_cf_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn tc_cf_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_TC_CF) else { return 0u32 }
+    let .Some(o) = st.tc_cfs.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.tc_cfs.insert(fe.obj_id, TcCfObj { refs: nr, face_va: o.face_va, cls: o.cls })
+    nr
+}
+
+priv fn tc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_TC_CF) else { return 0u32 }
+    let .Some(o) = st.tc_cfs.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_va)
+        return 0u32
+    }
+    let nr = o.refs - 1u32
+    st.tc_cfs.insert(fe.obj_id, TcCfObj { refs: nr, face_va: o.face_va, cls: o.cls })
+    nr
+}
+
+priv fn tc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => ret_hr(tc_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(tc_cf_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(tc_cf_release(mut st, a.rcx))
+        3u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            if a.rdx != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_TC_CF) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let cls = match st.tc_cfs.get_cloned(fe.obj_id) { .Some(o) => o.cls, .None => return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if cls == TC_CLASS_CACHE {
+                let id = next_u32_id(mut st)
+                let .Some(fc) = com_alloc_face(mut st, CK_TC_CACHE, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                let .Some(fs) = com_alloc_face(mut st, CK_TC_SETTINGS, id, 1u8) else {
+                    com_retire_face(mut st, fc); return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+                }
+                let .Some(fp) = com_alloc_face(mut st, CK_TC_PRIMER, id, 2u8) else {
+                    com_retire_face(mut st, fc); com_retire_face(mut st, fs); return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+                }
+                st.tc_caches.insert(id, TcCacheObj {
+                    refs: 1u32, face_cache: fc, face_settings: fs, face_primer: fp, context_flags: 0u32, entries: Vec.new(),
+                })
+                st.tc_module_refs = sat_add_u32(st.tc_module_refs, 1u32)
+                let hr = tc_cache_qi(mut st, id, a.r8, a.r9)
+                let _ = tc_cache_release(mut st, id)
+                ret_hr(hr)
+            } else {
+                let .Some(bmp) = tc_create_bmp(mut st, 0u64, WTSAT_UNKNOWN) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                let hr = tc_bmp_qi(mut st, bmp, a.r8, a.r9)
+                let _ = tc_bmp_release(mut st, bmp)
+                ret_hr(hr)
+            }
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                st.tc_module_refs = sat_add_u32(st.tc_module_refs, 1u32)
+            } else {
+                st.tc_module_refs = sat_sub_u32(st.tc_module_refs, 1u32)
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn tc_dll_can_unload_now(st: TextUi2State) -> i32 {
+    if st.tc_module_refs == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}
+
+priv fn tc_dll_get_class_object(
+    mut st: TextUi2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.E_INVALIDARG }
+    if riid_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let cls = if clsid == CLSID_LOCALTHUMBNAILCACHE {
+        TC_CLASS_CACHE
+    } else if clsid == CLSID_SHAREDBITMAP {
+        TC_CLASS_BITMAP
+    } else {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    let id = next_u32_id(mut st)
+    let .Some(f) = com_alloc_face(mut st, CK_TC_CF, id, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.tc_cfs.insert(id, TcCfObj { refs: 1u32, face_va: f, cls })
+    let hr = tc_cf_qi(mut st, f, riid_va, ppv_va)
+    let _ = tc_cf_release(mut st, f)
+    hr
+}

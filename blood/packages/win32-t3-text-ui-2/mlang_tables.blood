@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mlang.rs (based on Wine 11.23 and
+// 12.0-rc2 dlls/mlang/mlang.c and libs/xml2/HTMLparser.c).
+// Copyright (C) the Wine project authors, 2002 Lionel Ulmer,
+// 2003-2004 Mike McCormack, 2004-2005 Dmitry Timoshkov,
+// 2009 Detlef Riekenberg, 1998-2012 Daniel Veillard, and
+// Port Factory contributors.
+
+/// MIME codepage/script database, HTML 4 named entities, and unaligned
+/// Win64 struct writers for `mlang.dll`.
+namespace win32_t3_text_ui_2
+
+priv const MAX_MIMECP_NAME: u64 = 64u64
+priv const MAX_MIMECSET_NAME: u64 = 50u64
+priv const MAX_MIMEFACE_NAME: u64 = 32u64
+priv const MAX_SCRIPT_NAME: u64 = 48u64
+priv const MAX_RFC1766_NAME: u64 = 6u64
+priv const MAX_LOCALE_NAME: u64 = 32u64
+
+priv const SIZEOF_MIMECPINFO: u64 = 572u64
+priv const SIZEOF_MIMECSETINFO: u64 = 108u64
+priv const SIZEOF_RFC1766INFO: u64 = 80u64
+priv const SIZEOF_SCRIPTINFO: u64 = 232u64
+priv const SIZEOF_SCRIPTFONTINFO: u64 = 72u64
+priv const SIZEOF_DETECTENCODINGINFO: u64 = 16u64
+
+priv const CP_UNICODE: u32 = 1200u32
+priv const CP_UTF16BE: u32 = 1201u32
+priv const CP_USASCII: u32 = 20127u32
+priv const CP_UTF7: u32 = 65000u32
+priv const CP_UTF8: u32 = 65001u32
+
+priv const MIMECONTF_VALID: u32 = 0x0002_0000u32
+priv const MIMECONTF_VALID_NLS: u32 = 0x0004_0000u32
+priv const MIMECONTF_MIME_LATEST: u32 = 0x2000_0000u32
+priv const SCRIPTCONTF_FIXED_FONT: u32 = 1u32
+priv const SCRIPTCONTF_PROPORTIONAL_FONT: u32 = 2u32
+priv const DEFAULT_CHARSET: u8 = 1u8
+
+priv const MLANG_SCRIPT_COUNT: u64 = 15u64
+priv const MLANG_CP_COUNT: u64 = 74u64
+priv const HTML_ENTITY_COUNT: u64 = 253u64
+
+priv const ML_SCR_DESC: [str; 15] = [
+    "Arabic",
+    "Baltic",
+    "Chinese Simplified",
+    "Chinese Traditional",
+    "Central European",
+    "Cyrillic",
+    "Greek",
+    "Hebrew",
+    "Japanese",
+    "Korean",
+    "Thai",
+    "Turkish",
+    "Vietnamese",
+    "Western European",
+    "Unicode",
+]
+priv const ML_SCR_FAMILY: [u32; 15] = [1256u32, 1257u32, 936u32, 950u32, 1250u32, 1251u32, 1253u32, 1255u32, 932u32, 949u32, 874u32, 1254u32, 1258u32, 1252u32, 1200u32]
+priv const ML_SCR_CHARSET: [u8; 15] = [178u8, 186u8, 134u8, 136u8, 238u8, 204u8, 161u8, 177u8, 128u8, 129u8, 222u8, 162u8, 163u8, 0u8, 1u8]
+priv const ML_SCR_FIXED: [str; 15] = [
+    "Simplified Arabic Fixed",
+    "Courier New",
+    "Simsun",
+    "MingLiu",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Miriam Fixed",
+    "MS Gothic",
+    "GulimChe",
+    "Tahoma",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+]
+priv const ML_SCR_PROP: [str; 15] = [
+    "Simplified Arabic",
+    "Arial",
+    "Simsun",
+    "New MingLiu",
+    "Arial",
+    "Arial",
+    "Arial",
+    "David",
+    "MS PGothic",
+    "Gulim",
+    "Tahoma",
+    "Arial",
+    "Arial",
+    "Arial",
+    "Arial",
+]
+priv const ML_SCR_SID: [u8; 15] = [9u8, 3u8, 26u8, 25u8, 3u8, 6u8, 5u8, 8u8, 24u8, 23u8, 19u8, 3u8, 3u8, 3u8, 0u8]
+priv const ML_SCR_START: [u64; 15] = [0u64, 4u64, 8u64, 14u64, 17u64, 21u64, 28u64, 34u64, 39u64, 47u64, 48u64, 49u64, 55u64, 56u64, 70u64]
+priv const ML_SCR_LEN: [u64; 15] = [4u64, 4u64, 6u64, 3u64, 4u64, 7u64, 6u64, 5u64, 8u64, 1u64, 1u64, 6u64, 1u64, 14u64, 4u64]
+
+priv const ML_CP_DESC: [str; 74] = [
+    "Arabic (864)",
+    "Arabic (1006)",
+    "Arabic (Windows)",
+    "Arabic (ISO)",
+    "Baltic (DOS)",
+    "Baltic (Windows)",
+    "Baltic (ISO)",
+    "Estonian (ISO)",
+    "Chinese Simplified (Auto-Select)",
+    "Chinese Simplified (GB2312)",
+    "Chinese Simplified (GB2312-80)",
+    "Chinese Simplified (HZ)",
+    "Chinese Simplified (GB18030)",
+    "Chinese Simplified (GBK)",
+    "Chinese Traditional (Auto-Select)",
+    "Chinese Traditional (Big5)",
+    "Chinese Traditional (CNS)",
+    "Central European (DOS)",
+    "Central European (Windows)",
+    "Central European (Mac)",
+    "Central European (ISO)",
+    "OEM Cyrillic",
+    "Cyrillic (DOS)",
+    "Cyrillic (Windows)",
+    "Cyrillic (Mac)",
+    "Cyrillic (KOI8-R)",
+    "Cyrillic (KOI8-U)",
+    "Cyrillic (ISO)",
+    "Greek (DOS)",
+    "Greek, Modern (DOS)",
+    "IBM EBCDIC (Greek Modern)",
+    "Greek (Windows)",
+    "Greek (Mac)",
+    "Greek (ISO)",
+    "Hebrew (424)",
+    "Hebrew (856)",
+    "Hebrew (DOS)",
+    "Hebrew (Windows)",
+    "Hebrew (ISO-Visual)",
+    "Japanese (Auto-Select)",
+    "Japanese (EUC)",
+    "Japanese (JIS)",
+    "Japanese (JIS 0208-1990 and 0212-1990)",
+    "Japanese (JIS-Allow 1 byte Kana)",
+    "Japanese (JIS-Allow 1 byte Kana - SO/SI)",
+    "Japanese (Mac)",
+    "Japanese (Shift-JIS)",
+    "Korean",
+    "Thai (Windows)",
+    "Turkish (DOS)",
+    "IBM EBCDIC (Turkish Latin-5)",
+    "Turkish (Windows)",
+    "Turkish (Mac)",
+    "Latin 3 (ISO)",
+    "Turkish (ISO)",
+    "Vietnamese (Windows)",
+    "IBM EBCDIC (US-Canada)",
+    "OEM United States",
+    "IBM EBCDIC (International)",
+    "Western European (DOS)",
+    "Portuguese (DOS)",
+    "Icelandic (DOS)",
+    "French Canadian (DOS)",
+    "Nordic (DOS)",
+    "Western European (Windows)",
+    "Western European (Mac)",
+    "Icelandic (Mac)",
+    "US-ASCII",
+    "Western European (ISO)",
+    "Latin 9 (ISO)",
+    "Unicode",
+    "Unicode (Big-Endian)",
+    "Unicode (UTF-7)",
+    "Unicode (UTF-8)",
+]
+priv const ML_CP_CODE: [u32; 74] = [864u32, 1006u32, 1256u32, 28596u32, 775u32, 1257u32, 28594u32, 28603u32, 50936u32, 936u32, 20936u32, 52936u32, 54936u32, 936u32, 50950u32, 950u32, 20000u32, 852u32, 1250u32, 10029u32, 28592u32, 855u32, 866u32, 1251u32, 10007u32, 20866u32, 21866u32, 28595u32, 737u32, 869u32, 875u32, 1253u32, 10006u32, 28597u32, 424u32, 856u32, 862u32, 1255u32, 28598u32, 50932u32, 51932u32, 50220u32, 20932u32, 50221u32, 50222u32, 10001u32, 932u32, 949u32, 874u32, 857u32, 1026u32, 1254u32, 10081u32, 28593u32, 28599u32, 1258u32, 37u32, 437u32, 500u32, 850u32, 860u32, 861u32, 863u32, 865u32, 1252u32, 10000u32, 10079u32, 20127u32, 28591u32, 28605u32, 1200u32, 1201u32, 65000u32, 65001u32]
+priv const ML_CP_FLAGS: [u32; 74] = [0x20040408u32, 0x20040408u32, 0x2006070Bu32, 0x3004070Fu32, 0x20060408u32, 0x2006070Fu32, 0x2006070Bu32, 0x20060408u32, 0x20060008u32, 0x3006070Fu32, 0x20060408u32, 0x3006070Bu32, 0x2006070Fu32, 0x3004070Fu32, 0x20060008u32, 0x3006070Fu32, 0x20060408u32, 0x3006060Au32, 0x2006070Bu32, 0x20060408u32, 0x3006070Fu32, 0x20060408u32, 0x3004060Au32, 0x2004070Bu32, 0x20040408u32, 0x3004070Fu32, 0x3004070Fu32, 0x3004070Fu32, 0x20040408u32, 0x20040408u32, 0x20040408u32, 0x2004070Bu32, 0x20040408u32, 0x3004070Fu32, 0x20040408u32, 0x20040408u32, 0x2004060Eu32, 0x2004070Bu32, 0x3004060Eu32, 0x3006000Fu32, 0x3006070Fu32, 0x30050509u32, 0x20070408u32, 0x20070701u32, 0x20070400u32, 0x20070408u32, 0x3006070Fu32, 0x2004070Fu32, 0x20000408u32, 0x20060408u32, 0x20060408u32, 0x2006070Fu32, 0x20060408u32, 0x30060509u32, 0x2006070Fu32, 0x3004070Bu32, 0x20060408u32, 0x20060408u32, 0x20060408u32, 0x20060408u32, 0x20060408u32, 0x20060408u32, 0x20060408u32, 0x20060408u32, 0x2006070Fu32, 0x20060408u32, 0x20060408u32, 0x20060509u32, 0x2006070Bu32, 0x20060709u32, 0x3006060Cu32, 0x20060408u32, 0x30060509u32, 0x3006070Bu32]
+priv const ML_CP_WEB: [str; 74] = [
+    "ibm864",
+    "ibm1006",
+    "windows-1256",
+    "iso-8859-6",
+    "ibm775",
+    "windows-1257",
+    "iso-8859-4",
+    "iso-8859-13",
+    "_autodetect_chs",
+    "gb2312",
+    "x-cp20936",
+    "hz-gb-2312",
+    "GB18030",
+    "gbk",
+    "_autodetect_cht",
+    "big5",
+    "x-Chinese-CNS",
+    "ibm852",
+    "windows-1250",
+    "x-mac-ce",
+    "iso-8859-2",
+    "ibm855",
+    "cp866",
+    "windows-1251",
+    "x-mac-cyrillic",
+    "koi8-r",
+    "koi8-u",
+    "iso-8859-5",
+    "ibm737",
+    "ibm869",
+    "cp875",
+    "windows-1253",
+    "x-mac-greek",
+    "iso-8859-7",
+    "ibm424",
+    "cp856",
+    "dos-862",
+    "windows-1255",
+    "iso-8859-8",
+    "_autodetect",
+    "euc-jp",
+    "iso-2022-jp",
+    "EUC-JP",
+    "csISO2022JP",
+    "iso-2022-jp",
+    "x-mac-japanese",
+    "shift_jis",
+    "ks_c_5601-1987",
+    "ibm-thai",
+    "ibm857",
+    "ibm1026",
+    "windows-1254",
+    "x-mac-turkish",
+    "iso-8859-3",
+    "iso-8859-9",
+    "windows-1258",
+    "ibm037",
+    "ibm437",
+    "ibm500",
+    "ibm850",
+    "ibm860",
+    "ibm861",
+    "ibm863",
+    "ibm865",
+    "windows-1252",
+    "macintosh",
+    "x-mac-icelandic",
+    "us-ascii",
+    "iso-8859-1",
+    "iso-8859-15",
+    "unicode",
+    "unicodeFFFE",
+    "utf-7",
+    "utf-8",
+]
+priv const ML_CP_HDR: [str; 74] = [
+    "ibm864",
+    "ibm1006",
+    "windows-1256",
+    "iso-8859-6",
+    "ibm775",
+    "windows-1257",
+    "iso-8859-4",
+    "iso-8859-13",
+    "_autodetect_chs",
+    "gb2312",
+    "x-cp20936",
+    "hz-gb-2312",
+    "GB18030",
+    "gbk",
+    "_autodetect_cht",
+    "big5",
+    "x-Chinese-CNS",
+    "ibm852",
+    "windows-1250",
+    "x-mac-ce",
+    "iso-8859-2",
+    "ibm855",
+    "cp866",
+    "windows-1251",
+    "x-mac-cyrillic",
+    "koi8-r",
+    "koi8-u",
+    "iso-8859-5",
+    "ibm737",
+    "ibm869",
+    "cp875",
+    "windows-1253",
+    "x-mac-greek",
+    "iso-8859-7",
+    "ibm424",
+    "cp856",
+    "dos-862",
+    "windows-1255",
+    "iso-8859-8",
+    "_autodetect",
+    "euc-jp",
+    "iso-2022-jp",
+    "EUC-JP",
+    "iso-2022-jp",
+    "iso-2022-jp",
+    "x-mac-japanese",
+    "iso-2022-jp",
+    "ks_c_5601-1987",
+    "ibm-thai",
+    "ibm857",
+    "ibm1026",
+    "windows-1254",
+    "x-mac-turkish",
+    "iso-8859-3",
+    "iso-8859-9",
+    "windows-1258",
+    "ibm037",
+    "ibm437",
+    "ibm500",
+    "ibm850",
+    "ibm860",
+    "ibm861",
+    "ibm863",
+    "ibm865",
+    "windows-1252",
+    "macintosh",
+    "x-mac-icelandic",
+    "us-ascii",
+    "iso-8859-1",
+    "iso-8859-15",
+    "unicode",
+    "unicodeFFFE",
+    "utf-7",
+    "utf-8",
+]
+priv const ML_CP_BODY: [str; 74] = [
+    "ibm864",
+    "ibm1006",
+    "windows-1256",
+    "iso-8859-6",
+    "ibm775",
+    "windows-1257",
+    "iso-8859-4",
+    "iso-8859-13",
+    "_autodetect_chs",
+    "gb2312",
+    "x-cp20936",
+    "hz-gb-2312",
+    "GB18030",
+    "gbk",
+    "_autodetect_cht",
+    "big5",
+    "x-Chinese-CNS",
+    "ibm852",
+    "windows-1250",
+    "x-mac-ce",
+    "iso-8859-2",
+    "ibm855",
+    "cp866",
+    "windows-1251",
+    "x-mac-cyrillic",
+    "koi8-r",
+    "koi8-u",
+    "iso-8859-5",
+    "ibm737",
+    "ibm869",
+    "cp875",
+    "windows-1253",
+    "x-mac-greek",
+    "iso-8859-7",
+    "ibm424",
+    "cp856",
+    "dos-862",
+    "windows-1255",
+    "iso-8859-8",
+    "_autodetect",
+    "euc-jp",
+    "iso-2022-jp",
+    "EUC-JP",
+    "iso-2022-jp",
+    "iso-2022-jp",
+    "x-mac-japanese",
+    "iso-2022-jp",
+    "ks_c_5601-1987",
+    "ibm-thai",
+    "ibm857",
+    "ibm1026",
+    "windows-1254",
+    "x-mac-turkish",
+    "iso-8859-3",
+    "iso-8859-9",
+    "windows-1258",
+    "ibm037",
+    "ibm437",
+    "ibm500",
+    "ibm850",
+    "ibm860",
+    "ibm861",
+    "ibm863",
+    "ibm865",
+    "iso-8859-1",
+    "macintosh",
+    "x-mac-icelandic",
+    "us-ascii",
+    "iso-8859-1",
+    "iso-8859-15",
+    "unicode",
+    "unicodeFFFE",
+    "utf-7",
+    "utf-8",
+]
+priv const ML_CP_ALIAS: [str; 74] = [
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "shift-jis",
+    "euc-kr",
+    "windows-874",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "ascii",
+    "iso8859-1",
+    "",
+    "utf-16",
+    "utf-16be",
+    "",
+    "utf8",
+]
+
+// HTML 4 entity names for MLCONVCHARF_NAME_ENTITIZE. Code/name pairs
+// adapted from html40EntitiesTable in Wine 12.0-rc2 libs/xml2/HTMLparser.c.
+// The libxml2 notice in libs/xml2/COPYING applies to this table:
+//
+// Except where otherwise noted in the source code (e.g. the files hash.c,
+// list.c and the trio files, which are covered by a similar licence but
+// with different Copyright notices) all the files are:
+//
+//  Copyright (C) 1998-2012 Daniel Veillard.  All Rights Reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is fur-
+// nished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FIT-
+// NESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+priv const HTML_ENT_CODE: [u16; 253] = [34u16, 38u16, 39u16, 60u16, 62u16, 160u16, 161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 168u16, 169u16, 170u16, 171u16, 172u16, 173u16, 174u16, 175u16, 176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16, 191u16, 192u16, 193u16, 194u16, 195u16, 196u16, 197u16, 198u16, 199u16, 200u16, 201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16, 208u16, 209u16, 210u16, 211u16, 212u16, 213u16, 214u16, 215u16, 216u16, 217u16, 218u16, 219u16, 220u16, 221u16, 222u16, 223u16, 224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 232u16, 233u16, 234u16, 235u16, 236u16, 237u16, 238u16, 239u16, 240u16, 241u16, 242u16, 243u16, 244u16, 245u16, 246u16, 247u16, 248u16, 249u16, 250u16, 251u16, 252u16, 253u16, 254u16, 255u16, 338u16, 339u16, 352u16, 353u16, 376u16, 402u16, 710u16, 732u16, 913u16, 914u16, 915u16, 916u16, 917u16, 918u16, 919u16, 920u16, 921u16, 922u16, 923u16, 924u16, 925u16, 926u16, 927u16, 928u16, 929u16, 931u16, 932u16, 933u16, 934u16, 935u16, 936u16, 937u16, 945u16, 946u16, 947u16, 948u16, 949u16, 950u16, 951u16, 952u16, 953u16, 954u16, 955u16, 956u16, 957u16, 958u16, 959u16, 960u16, 961u16, 962u16, 963u16, 964u16, 965u16, 966u16, 967u16, 968u16, 969u16, 977u16, 978u16, 982u16, 8194u16, 8195u16, 8201u16, 8204u16, 8205u16, 8206u16, 8207u16, 8211u16, 8212u16, 8216u16, 8217u16, 8218u16, 8220u16, 8221u16, 8222u16, 8224u16, 8225u16, 8226u16, 8230u16, 8240u16, 8242u16, 8243u16, 8249u16, 8250u16, 8254u16, 8260u16, 8364u16, 8465u16, 8472u16, 8476u16, 8482u16, 8501u16, 8592u16, 8593u16, 8594u16, 8595u16, 8596u16, 8629u16, 8656u16, 8657u16, 8658u16, 8659u16, 8660u16, 8704u16, 8706u16, 8707u16, 8709u16, 8711u16, 8712u16, 8713u16, 8715u16, 8719u16, 8721u16, 8722u16, 8727u16, 8730u16, 8733u16, 8734u16, 8736u16, 8743u16, 8744u16, 8745u16, 8746u16, 8747u16, 8756u16, 8764u16, 8773u16, 8776u16, 8800u16, 8801u16, 8804u16, 8805u16, 8834u16, 8835u16, 8836u16, 8838u16, 8839u16, 8853u16, 8855u16, 8869u16, 8901u16, 8968u16, 8969u16, 8970u16, 8971u16, 9001u16, 9002u16, 9674u16, 9824u16, 9827u16, 9829u16, 9830u16]
+priv const HTML_ENT_NAME: [str; 253] = ["quot", "amp", "apos", "lt", "gt", "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest", "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml", "OElig", "oelig", "Scaron", "scaron", "Yuml", "fnof", "circ", "tilde", "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa", "Lambda", "Mu", "Nu", "Xi", "Omicron", "Pi", "Rho", "Sigma", "Tau", "Upsilon", "Phi", "Chi", "Psi", "Omega", "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigmaf", "sigma", "tau", "upsilon", "phi", "chi", "psi", "omega", "thetasym", "upsih", "piv", "ensp", "emsp", "thinsp", "zwnj", "zwj", "lrm", "rlm", "ndash", "mdash", "lsquo", "rsquo", "sbquo", "ldquo", "rdquo", "bdquo", "dagger", "Dagger", "bull", "hellip", "permil", "prime", "Prime", "lsaquo", "rsaquo", "oline", "frasl", "euro", "image", "weierp", "real", "trade", "alefsym", "larr", "uarr", "rarr", "darr", "harr", "crarr", "lArr", "uArr", "rArr", "dArr", "hArr", "forall", "part", "exist", "empty", "nabla", "isin", "notin", "ni", "prod", "sum", "minus", "lowast", "radic", "prop", "infin", "ang", "and", "or", "cap", "cup", "int", "there4", "sim", "cong", "asymp", "ne", "equiv", "le", "ge", "sub", "sup", "nsub", "sube", "supe", "oplus", "otimes", "perp", "sdot", "lceil", "rceil", "lfloor", "rfloor", "lang", "rang", "loz", "spades", "clubs", "hearts", "diams"]
+
+priv fn html_entity_name(cp: u32) -> Option<str> {
+    if cp > 0xFFFFu32 { return .None }
+    let target = cp.to_u16()
+    let lo = 0u64
+    let hi = HTML_ENTITY_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = HTML_ENT_CODE[mid]
+        if v == target { return .Some(HTML_ENT_NAME[mid]) }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn mlang_script_for_cp_index(ci: u64) -> u64 {
+    for si in 0u64..MLANG_SCRIPT_COUNT {
+        let st = ML_SCR_START[si]
+        if ci >= st && ci < st + ML_SCR_LEN[si] { return si }
+    }
+    0u64
+}
+
+priv fn find_family_codepage(cp: u32) -> Option<u32> {
+    if cp == 50225u32 || cp == 51949u32 { return .Some(949u32) }
+    for si in 0u64..MLANG_SCRIPT_COUNT {
+        let s0 = ML_SCR_START[si]
+        let s1 = s0 + ML_SCR_LEN[si]
+        for ci in s0..s1 {
+            if ML_CP_CODE[ci] == cp { return .Some(ML_SCR_FAMILY[si]) }
+        }
+    }
+    .None
+}
+
+priv fn mlang_cp_has_flags(cp: u32, required: u32) -> bool {
+    for ci in 0u64..MLANG_CP_COUNT {
+        if ML_CP_CODE[ci] == cp && (ML_CP_FLAGS[ci] & required) == required { return true }
+    }
+    false
+}
+
+priv fn ml_wr_wbuf(dst_va: u64, cap_units: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    if cap_units == 0u64 { return }
+    let _ = guest_zero_bytes(dst_va, cap_units * 2u64)
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let n = min_u64(units.len(), cap_units - 1u64)
+    for i in 0u64..n {
+        let _ = guest_wr_u16(dst_va + i * 2u64, units[i])
+    }
+}
+
+priv fn ml_wr_wbuf_units(dst_va: u64, cap_units: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+    if cap_units == 0u64 { return }
+    let _ = guest_zero_bytes(dst_va, cap_units * 2u64)
+    let n = min_u64(units.len(), cap_units - 1u64)
+    for i in 0u64..n {
+        let _ = guest_wr_u16(dst_va + i * 2u64, units[i])
+    }
+}
+
+priv fn ml_wr_mimecpinfo(dst_va: u64, si: u64, ci: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero_bytes(dst_va, SIZEOF_MIMECPINFO)
+    let _ = guest_wr_u32(dst_va + 0u64, ML_CP_FLAGS[ci])
+    let _ = guest_wr_u32(dst_va + 4u64, ML_CP_CODE[ci])
+    let _ = guest_wr_u32(dst_va + 8u64, ML_SCR_FAMILY[si])
+    ml_wr_wbuf(dst_va + 12u64, MAX_MIMECP_NAME, ML_CP_DESC[ci])
+    ml_wr_wbuf(dst_va + 140u64, MAX_MIMECSET_NAME, ML_CP_WEB[ci])
+    ml_wr_wbuf(dst_va + 240u64, MAX_MIMECSET_NAME, ML_CP_HDR[ci])
+    ml_wr_wbuf(dst_va + 340u64, MAX_MIMECSET_NAME, ML_CP_BODY[ci])
+    ml_wr_wbuf(dst_va + 440u64, MAX_MIMEFACE_NAME, ML_SCR_FIXED[si])
+    ml_wr_wbuf(dst_va + 504u64, MAX_MIMEFACE_NAME, ML_SCR_PROP[si])
+    let _ = guest_wr_u8(dst_va + 568u64, ML_SCR_CHARSET[si])
+}
+
+priv fn ml_wr_mimecsetinfo(dst_va: u64, family_cp: u32, inet_cp: u32, charset: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero_bytes(dst_va, SIZEOF_MIMECSETINFO)
+    let _ = guest_wr_u32(dst_va + 0u64, family_cp)
+    let _ = guest_wr_u32(dst_va + 4u64, inet_cp)
+    ml_wr_wbuf(dst_va + 8u64, MAX_MIMECSET_NAME, charset)
+}
+
+priv fn ml_wr_scriptinfo(dst_va: u64, idx: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero_bytes(dst_va, SIZEOF_SCRIPTINFO)
+    let _ = guest_wr_u8(dst_va + 0u64, idx.to_u8())
+    let _ = guest_wr_u32(dst_va + 4u64, ML_SCR_FAMILY[idx])
+    ml_wr_wbuf(dst_va + 8u64, MAX_SCRIPT_NAME, ML_SCR_DESC[idx])
+    ml_wr_wbuf(dst_va + 104u64, MAX_MIMEFACE_NAME, ML_SCR_FIXED[idx])
+    ml_wr_wbuf(dst_va + 168u64, MAX_MIMEFACE_NAME, ML_SCR_PROP[idx])
+}
+
+priv fn ml_wr_scriptfontinfo(dst_va: u64, sid: u8, font: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero_bytes(dst_va, SIZEOF_SCRIPTFONTINFO)
+    let _ = guest_wr_u64(dst_va + 0u64, 1u64 << sid.to_u64())
+    ml_wr_wbuf(dst_va + 8u64, MAX_MIMEFACE_NAME, font)
+}
+
+priv fn ml_wr_detect_info(dst_va: u64, lang_id: u32, cp: u32, doc_pct: i32, conf: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(dst_va + 0u64, lang_id)
+    let _ = guest_wr_u32(dst_va + 4u64, cp)
+    let _ = guest_wr_i32(dst_va + 8u64, doc_pct)
+    let _ = guest_wr_i32(dst_va + 12u64, conf)
+}

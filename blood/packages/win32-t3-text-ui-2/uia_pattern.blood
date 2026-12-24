@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uiautomationcore/pattern.rs and
+// crates/win32-rt/src/misc/uiautomationcore/pattern/text.rs (pattern IDs and
+// provider vtable order from Wine 12.0-rc2
+// include/{uiautomationclient,uiautomationcore}.idl).
+// Copyright 2012 Jacek Caban for CodeWeavers.
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// In-process UI Automation pattern and text-range handles, provider dispatch,
+/// cached pattern wrapper, and `SAFEARRAY` vector adaptation.
+namespace win32_t3_text_ui_2
+
+priv const UIA_PAT_TEXT_RANGE: i32 = -1i32
+priv const UIA_PAT_TEXT: i32 = 10014i32
+
+@derive(Copy, Default, Eq)
+priv struct UiaPatObj {
+    refs: u32 = 1u32
+    kind: i32 = 0i32
+    target_pid: u32 = 0u32
+    root_pid: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct UiaCachedPatObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    pat_obj_id: u32 = 0u32
+}
+
+priv fn uia_zero_output(out_va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !guest_writable(out_va, len) { return false }
+    guest_zero_bytes(out_va, len)
+}
+
+priv fn uia_validate_unknown(st: TextUi2State, obj: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    any_com_slot_ok(st, obj, 0u64) && any_com_slot_ok(st, obj, 1u64) && any_com_slot_ok(st, obj, 2u64)
+}
+
+priv fn uia_qi_validated(mut st: TextUi2State, obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, obj, 0u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some(sc) = heap_alloc(mut st, 24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_wr_guid(sc, iid)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let raw_opt = any_com_call(mut st, obj, 0u64, sc, sc + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let res = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free(mut st, sc)
+    let .Some(raw) = raw_opt else { return .Err(win32_abi_core.E_FAIL) }
+    let hr = low_i32(raw)
+    if hr < 0i32 { return .Err(hr) }
+    if res == 0u64 { return .Err(win32_abi_core.E_NOINTERFACE) }
+    if !any_com_slot_ok(st, res, 2u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    if !uia_validate_unknown(st, res) {
+        any_com_release(mut st, res)
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    .Ok(res)
+}
+
+priv fn uia_take_interface(mut st: TextUi2State, raw: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if raw == 0u64 { return .Ok(0u64) }
+    if !any_com_slot_ok(st, raw, 2u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    if !uia_validate_unknown(st, raw) {
+        any_com_release(mut st, raw)
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    .Ok(raw)
+}
+
+priv fn uia_invoke4(mut st: TextUi2State, obj: u64, slot: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, obj, slot) { return win32_abi_core.E_INVALIDARG }
+    match any_com_call(mut st, obj, slot, a0, a1, a2, a3, 0u64, 0u64, 0u64) {
+        .Some(raw) => low_i32(raw)
+        .None => win32_abi_core.E_FAIL
+    }
+}
+
+priv fn uia_pat_new(mut st: TextUi2State, kind: i32, iface_owned: u64, source_pid: u32) -> u32 {
+    let tpid = uia_prov_owned(mut st, iface_owned)
+    let rpid = if source_pid != 0u32 { uia_prov_clone(mut st, source_pid) } else { uia_prov_clone(mut st, tpid) }
+    let oid = next_u32_id(mut st)
+    st.uia_pat_objs.insert(oid, UiaPatObj { refs: 1u32, kind, target_pid: tpid, root_pid: rpid })
+    oid
+}
+
+priv fn uia_pat_clone(mut st: TextUi2State, oid: u32) -> u32 {
+    let .Some(o) = st.uia_pat_objs.remove(oid) else { return 0u32 }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    st.uia_pat_objs.insert(oid, o)
+    oid
+}
+
+priv fn uia_pat_drop(mut st: TextUi2State, oid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if oid == 0u32 { return }
+    let .Some(o) = st.uia_pat_objs.remove(oid) else { return }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        st.uia_pat_objs.insert(oid, o)
+        return
+    }
+    uia_prov_drop(mut st, o.target_pid)
+    uia_prov_drop(mut st, o.root_pid)
+}
+
+priv fn uia_pat_available(st: TextUi2State, oid: u32) -> bool {
+    let .Some(o) = st.uia_pat_objs.get_cloned(oid) else { return false }
+    !uia_prov_disconnected(st, o.target_pid) && !uia_prov_disconnected(st, o.root_pid)
+}
+
+priv fn uia_pat_supports(actual: i32, wanted: i32) -> bool {
+    actual == wanted
+        || ((actual == 10024i32 || actual == 10032i32) && wanted == 10014i32)
+        || (actual == 10028i32 && wanted == 10016i32)
+}
+
+priv fn uia_pat_publish(mut st: TextUi2State, oid: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_pat_available(st, oid) {
+        uia_pat_drop(mut st, oid)
+        return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE)
+    }
+    let h = st.uia_next_node
+    st.uia_next_node += 1u64
+    st.uia_pat_handles.insert(h, oid)
+    .Ok(h)
+}
+
+priv fn uia_pat_lookup(mut st: TextUi2State, handle: u64) -> Result<u32, i32> {
+    let .Some(oid) = st.uia_pat_handles.get_cloned(handle) else { return .Err(win32_abi_core.E_INVALIDARG) }
+    if !uia_pat_available(st, oid) { return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE) }
+    .Ok(uia_pat_clone(mut st, oid))
+}
+
+priv fn uia_pat_get(mut st: TextUi2State, handle: u64, kind: i32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let oid = uia_pat_lookup(mut st, handle)?
+    let actual = match st.uia_pat_objs.get_cloned(oid) { .Some(o) => o.kind, .None => -99i32 }
+    if !uia_pat_supports(actual, kind) {
+        uia_pat_drop(mut st, oid)
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    .Ok(oid)
+}
+
+priv fn uia_pat_release_handle(mut st: TextUi2State, handle: u64, is_range: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(oid) = st.uia_pat_handles.get_cloned(handle) else { return win32_abi_core.FALSE }
+    let actual = match st.uia_pat_objs.get_cloned(oid) { .Some(o) => o.kind, .None => return win32_abi_core.FALSE }
+    if (actual == UIA_PAT_TEXT_RANGE) != is_range { return win32_abi_core.FALSE }
+    let _ = st.uia_pat_handles.remove(handle)
+    uia_pat_drop(mut st, oid)
+    win32_abi_core.TRUE
+}
+
+priv fn uia_pattern_iid(kind: i32) -> Option<port_bytes.Guid> {
+    for i in 0u64..UIA_PAT_IID_IDS.len() {
+        if UIA_PAT_IID_IDS[i] == kind { return .Some(UIA_PAT_IID_GUIDS[i]) }
+    }
+    .None
+}
+
+priv fn uia_acquire_pattern(mut st: TextUi2State, node: UiaNodeRec, kind: i32) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(iid) = uia_pattern_iid(kind) else { return .Err(win32_abi_core.E_INVALIDARG) }
+    if uia_node_unavailable(st, node) { return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE) }
+    if node.prov_id == 0u32 { return .Ok(.None) }
+    let piface = uia_prov_iface(st, node.prov_id)
+    let .Some(sc) = heap_alloc(mut st, 8u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(sc, 0u64)
+    let hr = uia_invoke4(mut st, piface, 4u64, kind.cast_unsigned().to_u64(), sc, 0u64, 0u64)
+    let raw = guest_rd_u64(sc) ?? 0u64
+    heap_free(mut st, sc)
+    if hr < 0i32 { return .Err(hr) }
+    let unk = uia_take_interface(mut st, raw)?
+    if unk == 0u64 { return .Ok(.None) }
+    let val = match uia_qi_validated(mut st, unk, iid) {
+        .Ok(v) => v
+        .Err(e) => { any_com_release(mut st, unk); return .Err(e) }
+    }
+    any_com_release(mut st, unk)
+    let oid = uia_pat_new(mut st, kind, val, node.prov_id)
+    if !uia_pat_available(st, oid) {
+        uia_pat_drop(mut st, oid)
+        return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE)
+    }
+    .Ok(.Some(oid))
+}
+
+priv fn uia_get_pattern_provider(mut st: TextUi2State, hnode: u64, kind: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let node = match uia_snapshot_node(mut st, hnode) { .Ok(n) => n, .Err(hr) => return hr }
+    let acq = uia_acquire_pattern(mut st, node, kind)
+    if node.prov_id != 0u32 { uia_prov_drop(mut st, node.prov_id) }
+    match acq {
+        .Ok(.Some(oid)) => match uia_pat_publish(mut st, oid) {
+            .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }
+            .Err(hr) => hr
+        }
+        .Ok(.None) => win32_abi_core.S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn uia_handle_from_variant(mut st: TextUi2State, var_va: u64, is_range: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) || !guest_readable(var_va, 24u64) { return win32_abi_core.E_INVALIDARG }
+    let .Some(v) = guest_rd_variant(var_va) else { return win32_abi_core.E_INVALIDARG }
+    if (v.vt == VT_I8 || v.vt == VT_UNKNOWN) && v.val1 == 0u64 { return win32_abi_core.S_OK }
+    if v.vt == VT_I8 {
+        let oid = match uia_pat_lookup(mut st, v.val1) { .Ok(id) => id, .Err(hr) => return hr }
+        let actual = match st.uia_pat_objs.get_cloned(oid) { .Some(o) => o.kind, .None => -99i32 }
+        if (actual == UIA_PAT_TEXT_RANGE) != is_range {
+            uia_pat_drop(mut st, oid)
+            return win32_abi_core.E_INVALIDARG
+        }
+        return match uia_pat_publish(mut st, oid) {
+            .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }
+            .Err(hr) => hr
+        }
+    }
+    if v.vt == VT_UNKNOWN {
+        if !uia_validate_unknown(st, v.val1) { return win32_abi_core.E_INVALIDARG }
+        if is_range {
+            let r = match uia_qi_validated(mut st, v.val1, UIA_RANGE_IID) { .Ok(x) => x, .Err(hr) => return hr }
+            let oid = uia_pat_new(mut st, UIA_PAT_TEXT_RANGE, r, 0u32)
+            return match uia_pat_publish(mut st, oid) {
+                .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }
+                .Err(hr) => hr
+            }
+        }
+        for i in 0u64..UIA_PAT_IID_IDS.len() {
+            match uia_qi_validated(mut st, v.val1, UIA_PAT_IID_GUIDS[i]) {
+                .Ok(val) => {
+                    let oid = uia_pat_new(mut st, UIA_PAT_IID_IDS[i], val, 0u32)
+                    return match uia_pat_publish(mut st, oid) {
+                        .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }
+                        .Err(hr) => hr
+                    }
+                }
+                .Err(hr) => { if hr != win32_abi_core.E_NOINTERFACE { return hr } }
+            }
+        }
+        return win32_abi_core.E_NOINTERFACE
+    }
+    win32_abi_core.E_INVALIDARG
+}
+
+priv fn uia_get_error_description(mut st: TextUi2State, desc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(desc_va, 8u64) { return win32_abi_core.FALSE }
+    let .Some(raw) = TextUi2Host.get_error_info() else { return win32_abi_core.FALSE }
+    let .Ok(info) = uia_take_interface(mut st, raw) else { return win32_abi_core.FALSE }
+    if info == 0u64 { return win32_abi_core.FALSE }
+    let .Some(sc) = heap_alloc(mut st, 8u64) else { any_com_release(mut st, info); return win32_abi_core.FALSE }
+    let _ = guest_wr_u64(sc, 0u64)
+    let hr = uia_invoke4(mut st, info, 5u64, sc, 0u64, 0u64, 0u64)
+    let text = guest_rd_u64(sc) ?? 0u64
+    heap_free(mut st, sc)
+    any_com_release(mut st, info)
+    if hr < 0i32 || text == 0u64 { return win32_abi_core.FALSE }
+    let _ = guest_wr_u64(desc_va, text)
+    win32_abi_core.TRUE
+}
+
+priv fn uia_set_focus(mut st: TextUi2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let node = match uia_snapshot_node(mut st, handle) { .Ok(n) => n, .Err(hr) => return hr }
+    if node.prov_id != 0u32 {
+        let iface = uia_prov_iface(st, node.prov_id)
+        match uia_qi_validated(mut st, iface, UIA_FRAGMENT) {
+            .Ok(frag) => {
+                let hr = uia_invoke4(mut st, frag, 7u64, 0u64, 0u64, 0u64, 0u64)
+                any_com_release(mut st, frag)
+                uia_prov_drop(mut st, node.prov_id)
+                return hr
+            }
+            .Err(hr) => {
+                if hr != win32_abi_core.E_NOINTERFACE {
+                    uia_prov_drop(mut st, node.prov_id)
+                    return hr
+                }
+            }
+        }
+        uia_prov_drop(mut st, node.prov_id)
+    }
+    if node.hwnd == 0u64 { return HR_UIA_E_NOTSUPPORTED }
+    if !TextUi2Host.user_is_window(node.hwnd) { return HR_UIA_E_ELEMENTNOTAVAILABLE }
+    let _ = TextUi2Host.user_set_focus(node.hwnd)
+    if TextUi2Host.user_get_focus() == node.hwnd { win32_abi_core.S_OK } else { win32_abi_core.E_FAIL }
+}
+
+priv fn uia_pat_call(mut st: TextUi2State, oid: u32, slot: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_pat_available(st, oid) { return HR_UIA_E_ELEMENTNOTAVAILABLE }
+    let .Some(o) = st.uia_pat_objs.get_cloned(oid) else { return win32_abi_core.E_INVALIDARG }
+    uia_invoke4(mut st, uia_prov_iface(st, o.target_pid), slot, a0, a1, a2, a3)
+}
+
+priv fn uia_pat_direct(mut st: TextUi2State, handle: u64, kind: i32, slot: u64, a0: u64, a1: u64, a2: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let oid = match uia_pat_get(mut st, handle, kind) { .Ok(id) => id, .Err(hr) => return hr }
+    let hr = uia_pat_call(mut st, oid, slot, a0, a1, a2, 0u64)
+    uia_pat_drop(mut st, oid)
+    hr
+}
+
+priv fn uia_pat_out_u64(mut st: TextUi2State, oid: u32, slot: u64, argc: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(sc) = heap_alloc(mut st, 8u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(sc, 0u64)
+    let hr = if argc == 0u64 {
+        uia_pat_call(mut st, oid, slot, sc, 0u64, 0u64, 0u64)
+    } else if argc == 1u64 {
+        uia_pat_call(mut st, oid, slot, a0, sc, 0u64, 0u64)
+    } else if argc == 2u64 {
+        uia_pat_call(mut st, oid, slot, a0, a1, sc, 0u64)
+    } else {
+        uia_pat_call(mut st, oid, slot, a0, a1, a2, sc)
+    }
+    let val = guest_rd_u64(sc) ?? 0u64
+    heap_free(mut st, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+}
+
+priv fn uia_pat_scalar_u32(mut st: TextUi2State, handle: u64, kind: i32, slot: u64, argc: u64, a0: u64, a1: u64, a2: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 4u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, kind) { .Ok(id) => id, .Err(hr) => return hr }
+    let res = uia_pat_out_u64(mut st, oid, slot, argc, a0, a1, a2)
+    uia_pat_drop(mut st, oid)
+    match res {
+        .Ok(v) => { let _ = guest_wr_u32(out_va, low_u32(v)); win32_abi_core.S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn uia_pat_scalar_u64(mut st: TextUi2State, handle: u64, kind: i32, slot: u64, argc: u64, a0: u64, a1: u64, a2: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, kind) { .Ok(id) => id, .Err(hr) => return hr }
+    let res = uia_pat_out_u64(mut st, oid, slot, argc, a0, a1, a2)
+    uia_pat_drop(mut st, oid)
+    match res {
+        .Ok(v) => { let _ = guest_wr_u64(out_va, v); win32_abi_core.S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn uia_pat_node_res(mut st: TextUi2State, oid: u32, slot: u64, argc: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let raw = uia_pat_out_u64(mut st, oid, slot, argc, a0, a1, a2)?
+    let iface = uia_take_interface(mut st, raw)?
+    if iface == 0u64 { return .Ok(0u64) }
+    if !uia_pat_available(st, oid) {
+        any_com_release(mut st, iface)
+        return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE)
+    }
+    let pid = uia_prov_owned(mut st, iface)
+    .Ok(uia_publish_node(mut st, UiaNodeRec { hwnd: 0u64, prov_id: pid, disconnected: false }))
+}
+
+priv fn uia_pat_range_res(mut st: TextUi2State, oid: u32, slot: u64, argc: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let raw = uia_pat_out_u64(mut st, oid, slot, argc, a0, a1, a2)?
+    let iface = uia_take_interface(mut st, raw)?
+    if iface == 0u64 { return .Ok(0u64) }
+    if !uia_pat_available(st, oid) {
+        any_com_release(mut st, iface)
+        return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE)
+    }
+    let rpid = match st.uia_pat_objs.get_cloned(oid) { .Some(o) => o.root_pid, .None => 0u32 }
+    let roid = uia_pat_new(mut st, UIA_PAT_TEXT_RANGE, iface, rpid)
+    uia_pat_publish(mut st, roid)
+}
+
+priv fn uia_pat_range_method(mut st: TextUi2State, handle: u64, kind: i32, slot: u64, argc: u64, a0: u64, a1: u64, a2: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, kind) { .Ok(id) => id, .Err(hr) => return hr }
+    let res = uia_pat_range_res(mut st, oid, slot, argc, a0, a1, a2)
+    uia_pat_drop(mut st, oid)
+    match res {
+        .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn uia_call_doubles(mut st: TextUi2State, obj: u64, slot: u64, first: f64, second: f64, fourth: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, obj, slot) { return win32_abi_core.E_INVALIDARG }
+    let xb = std.f64.to_bits(first)
+    let yb = std.f64.to_bits(second)
+    if com_lookup_face(st, obj) is .Some(fe) {
+        let a = Win64Args.from_regs_xmm(obj, xb, yb, fourth, 0u64, 0u64, xb, yb, 0u64)
+        return match com_dispatch_by_kind(mut st, fe.kind, slot, a) {
+            .Some(r) => low_i32(r.rax)
+            .None => win32_abi_core.E_NOTIMPL
+        }
+    }
+    let .Some(fn_va) = ext_com_slot(obj, slot) else { return win32_abi_core.E_INVALIDARG }
+    if !TextUi2Host.has_guest_xmm_dispatcher() && TextUi2Host.is_validated_guest_callback(fn_va) {
+        return win32_abi_core.E_NOTIMPL
+    }
+    match TextUi2Host.call_guest8_xmm(fn_va, obj, xb, yb, fourth, 0u64, 0u64, 0u64, 0u64, 0u64, xb, yb, 0u64) {
+        .Some(raw) => low_i32(raw)
+        .None => win32_abi_core.E_NOTIMPL
+    }
+}
+
+priv fn uia_pat_floating(mut st: TextUi2State, handle: u64, kind: i32, slot: u64, x: f64, y: f64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let oid = match uia_pat_get(mut st, handle, kind) { .Ok(id) => id, .Err(hr) => return hr }
+    let tiface = match st.uia_pat_objs.get_cloned(oid) { .Some(o) => uia_prov_iface(st, o.target_pid), .None => 0u64 }
+    let hr = uia_call_doubles(mut st, tiface, slot, x, y, 0u64)
+    uia_pat_drop(mut st, oid)
+    hr
+}
+
+priv fn uia_adapt_vector(st: TextUi2State, arr: u64, requested: u16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if arr == 0u64 { return .Ok(0u64) }
+    let desc = wrap_sub_u64(arr, 16u64)
+    if TextUi2Host.heap_block_size(desc) != .Some(48u64)
+        || !guest_writable(desc, 48u64)
+        || (guest_rd_u16(arr) ?? 0u16) != 1u16
+        || (guest_rd_u32(arr + 8u64) ?? 1u32) != 0u32
+    {
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    let .Some(vt) = TextUi2Host.safe_array_get_vartype(arr) else { return .Err(win32_abi_core.E_INVALIDARG) }
+    let sz = (guest_rd_u32(arr + 4u64) ?? 0u32).to_u64()
+    let data = guest_rd_u64(arr + 16u64) ?? 0u64
+    let count = (guest_rd_u32(arr + 24u64) ?? 0u32).to_u64()
+    let lower = guest_rd_i32(arr + 28u64) ?? 0i32
+    let flags = guest_rd_u16(arr + 2u64) ?? 0u16
+    let .Some(bytes) = checked_mul_u64(sz, count) else { return .Err(win32_abi_core.E_INVALIDARG) }
+    if (bytes == 0u64 && data != 0u64)
+        || (bytes != 0u64 && (TextUi2Host.heap_block_size(data) != .Some(bytes) || !guest_writable(data, bytes)))
+    {
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    let fmasked = flags & 0xDFEFu16
+    if vt == VT_R8 && sz == 8u64 && fmasked == 0x80u16 {
+        if requested == VT_R8 && (count % 4u64) == 0u64 { return .Ok(arr) }
+        let _ = TextUi2Host.safe_array_destroy(arr)
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    let valid_com = (vt == VT_VARIANT && sz == 24u64 && fmasked == 0x880u16)
+        || (vt == VT_UNKNOWN && sz == 8u64 && fmasked == 0x240u16)
+    if !valid_com {
+        if fmasked == 0x80u16 { let _ = TextUi2Host.safe_array_destroy(arr) }
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    for i in 0u64..count {
+        let cell = data + i * sz
+        if vt == VT_VARIANT && (guest_rd_u16(cell) ?? 0u16) != VT_UNKNOWN {
+            return .Err(win32_abi_core.E_INVALIDARG)
+        }
+        let ptr_off = if vt == VT_VARIANT { 8u64 } else { 0u64 }
+        let p = guest_rd_u64(cell + ptr_off) ?? 0u64
+        if p != 0u64 && !uia_validate_unknown(st, p) { return .Err(win32_abi_core.E_INVALIDARG) }
+    }
+    if vt == requested { return .Ok(arr) }
+    if requested == VT_R8 {
+        let _ = TextUi2Host.safe_array_destroy(arr)
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    let res = TextUi2Host.safe_array_create_vector(requested, lower, count.to_u32())
+    if res == 0u64 {
+        let _ = TextUi2Host.safe_array_destroy(arr)
+        return .Err(win32_abi_core.E_OUTOFMEMORY)
+    }
+    let dst = guest_rd_u64(res + 16u64) ?? 0u64
+    for i in 0u64..count {
+        let val = guest_rd_u64(data + i * sz + (if vt == VT_VARIANT { 8u64 } else { 0u64 })) ?? 0u64
+        if requested == VT_VARIANT {
+            let _ = guest_wr_variant(dst + i * 24u64, VariantRaw { vt: VT_UNKNOWN, val1: val })
+        } else {
+            let _ = guest_wr_u64(dst + i * 8u64, val)
+        }
+        let _ = guest_zero_bytes(data + i * sz, sz)
+    }
+    let _ = TextUi2Host.safe_array_destroy(arr)
+    .Ok(res)
+}
+
+priv fn uia_pat_vector(mut st: TextUi2State, handle: u64, kind: i32, slot: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, kind) { .Ok(id) => id, .Err(hr) => return hr }
+    let raw_res = uia_pat_out_u64(mut st, oid, slot, 0u64, 0u64, 0u64, 0u64)
+    uia_pat_drop(mut st, oid)
+    let arr = match raw_res { .Ok(a) => a, .Err(hr) => return hr }
+    match uia_adapt_vector(st, arr, vt) {
+        .Ok(r) => { let _ = guest_wr_u64(out_va, r); win32_abi_core.S_OK }
+        .Err(hr) => hr
+    }
+}
+
+// --- Pattern & TextRange export helpers ---
+
+priv fn uia_grid_get_item(mut st: TextUi2State, handle: u64, row: i32, col: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) || row < 0i32 || col < 0i32 { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, 10006i32) { .Ok(id) => id, .Err(hr) => return hr }
+    let res = uia_pat_node_res(mut st, oid, 3u64, 2u64, row.to_u64(), col.to_u64(), 0u64)
+    uia_pat_drop(mut st, oid)
+    match res { .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }, .Err(hr) => hr }
+}
+
+priv fn uia_item_container_find(mut st: TextUi2State, handle: u64, after: u64, prop: i32, val_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) || !guest_readable(val_va, 24u64) { return win32_abi_core.E_INVALIDARG }
+    let .Some(v) = guest_rd_variant(val_va) else { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, 10019i32) { .Ok(id) => id, .Err(hr) => return hr }
+    let start_pid = 0u32
+    let raw_start = 0u64
+    if after != 0u64 {
+        match uia_snapshot_node(mut st, after) {
+            .Ok(sn) => {
+                if sn.prov_id == 0u32 { uia_pat_drop(mut st, oid); return win32_abi_core.E_INVALIDARG }
+                start_pid = sn.prov_id
+                raw_start = uia_prov_iface(st, start_pid)
+            }
+            .Err(hr) => { uia_pat_drop(mut st, oid); return hr }
+        }
+    }
+    let .Some(sc) = heap_alloc(mut st, 32u64) else {
+        if start_pid != 0u32 { uia_prov_drop(mut st, start_pid) }
+        uia_pat_drop(mut st, oid)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_variant(sc, v)
+    let res = uia_pat_node_res(mut st, oid, 3u64, 3u64, raw_start, prop.cast_unsigned().to_u64(), sc)
+    heap_free(mut st, sc)
+    if start_pid != 0u32 { uia_prov_drop(mut st, start_pid) }
+    uia_pat_drop(mut st, oid)
+    match res { .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }, .Err(hr) => hr }
+}
+
+priv fn uia_legacy_get_iaccessible(mut st: TextUi2State, handle: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, 10018i32) { .Ok(id) => id, .Err(hr) => return hr }
+    let raw_res = uia_pat_out_u64(mut st, oid, 6u64, 0u64, 0u64, 0u64, 0u64)
+    uia_pat_drop(mut st, oid)
+    let raw = match raw_res { .Ok(r) => r, .Err(hr) => return hr }
+    match uia_take_interface(mut st, raw) {
+        .Ok(p) => { let _ = guest_wr_u64(out_va, p); win32_abi_core.S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn uia_text_range_from_child(mut st: TextUi2State, handle: u64, child: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, UIA_PAT_TEXT) { .Ok(id) => id, .Err(hr) => return hr }
+    let sn = match uia_snapshot_node(mut st, child) {
+        .Ok(n) => n
+        .Err(hr) => { uia_pat_drop(mut st, oid); return hr }
+    }
+    if sn.prov_id == 0u32 { uia_pat_drop(mut st, oid); return win32_abi_core.E_INVALIDARG }
+    let res = uia_pat_range_res(mut st, oid, 5u64, 1u64, uia_prov_iface(st, sn.prov_id), 0u64, 0u64)
+    uia_prov_drop(mut st, sn.prov_id)
+    uia_pat_drop(mut st, oid)
+    match res { .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }, .Err(hr) => hr }
+}
+
+priv fn uia_text_range_from_point(mut st: TextUi2State, handle: u64, pt_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) || !guest_readable(pt_va, 16u64) { return win32_abi_core.E_INVALIDARG }
+    let .Some(b) = guest_rd_bytes(pt_va, 16u64) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(sc) = heap_alloc(mut st, 16u64) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_bytes(sc, b.view_of())
+    let hr = uia_pat_range_method(mut st, handle, UIA_PAT_TEXT, 6u64, 1u64, sc, 0u64, 0u64, out_va)
+    heap_free(mut st, sc)
+    hr
+}
+
+priv fn uia_tr_compare(mut st: TextUi2State, handle: u64, other_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 4u64) { return win32_abi_core.E_INVALIDARG }
+    let o1 = match uia_pat_get(mut st, handle, UIA_PAT_TEXT_RANGE) { .Ok(id) => id, .Err(hr) => return hr }
+    let o2 = match uia_pat_get(mut st, other_h, UIA_PAT_TEXT_RANGE) {
+        .Ok(id) => id
+        .Err(hr) => { uia_pat_drop(mut st, o1); return hr }
+    }
+    let iface2 = match st.uia_pat_objs.get_cloned(o2) { .Some(o) => uia_prov_iface(st, o.target_pid), .None => 0u64 }
+    let res = uia_pat_out_u64(mut st, o1, 4u64, 1u64, iface2, 0u64, 0u64)
+    uia_pat_drop(mut st, o2)
+    uia_pat_drop(mut st, o1)
+    match res { .Ok(v) => { let _ = guest_wr_u32(out_va, low_u32(v)); win32_abi_core.S_OK }, .Err(hr) => hr }
+}
+
+priv fn uia_tr_compare_endpoints(mut st: TextUi2State, handle: u64, ep: i32, other_h: u64, oep: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 4u64) || (ep != 0i32 && ep != 1i32) || (oep != 0i32 && oep != 1i32) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let o1 = match uia_pat_get(mut st, handle, UIA_PAT_TEXT_RANGE) { .Ok(id) => id, .Err(hr) => return hr }
+    let o2 = match uia_pat_get(mut st, other_h, UIA_PAT_TEXT_RANGE) {
+        .Ok(id) => id
+        .Err(hr) => { uia_pat_drop(mut st, o1); return hr }
+    }
+    let iface2 = match st.uia_pat_objs.get_cloned(o2) { .Some(o) => uia_prov_iface(st, o.target_pid), .None => 0u64 }
+    let res = uia_pat_out_u64(mut st, o1, 5u64, 3u64, ep.to_u64(), iface2, oep.to_u64())
+    uia_pat_drop(mut st, o2)
+    uia_pat_drop(mut st, o1)
+    match res { .Ok(v) => { let _ = guest_wr_u32(out_va, low_u32(v)); win32_abi_core.S_OK }, .Err(hr) => hr }
+}
+
+priv fn uia_tr_find_attr(mut st: TextUi2State, handle: u64, attr: i32, val_va: u64, back: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) || !guest_readable(val_va, 24u64) { return win32_abi_core.E_INVALIDARG }
+    let .Some(v) = guest_rd_variant(val_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(sc) = heap_alloc(mut st, 32u64) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_variant(sc, v)
+    let hr = uia_pat_range_method(mut st, handle, UIA_PAT_TEXT_RANGE, 7u64, 3u64, attr.cast_unsigned().to_u64(), sc, back.cast_unsigned().to_u64(), out_va)
+    heap_free(mut st, sc)
+    hr
+}
+
+priv fn uia_tr_get_attr(mut st: TextUi2State, handle: u64, attr: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 24u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, UIA_PAT_TEXT_RANGE) { .Ok(id) => id, .Err(hr) => return hr }
+    let .Some(sc) = heap_alloc(mut st, 24u64) else { uia_pat_drop(mut st, oid); return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_variant(sc, VariantRaw.default())
+    let hr = uia_pat_call(mut st, oid, 9u64, attr.cast_unsigned().to_u64(), sc, 0u64, 0u64)
+    let v = guest_rd_variant(sc) ?? VariantRaw.default()
+    heap_free(mut st, sc)
+    uia_pat_drop(mut st, oid)
+    if hr < 0i32 { return hr }
+    let _ = guest_wr_variant(out_va, v)
+    win32_abi_core.S_OK
+}
+
+priv fn uia_tr_get_enclosing(mut st: TextUi2State, handle: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
+    let oid = match uia_pat_get(mut st, handle, UIA_PAT_TEXT_RANGE) { .Ok(id) => id, .Err(hr) => return hr }
+    let res = uia_pat_node_res(mut st, oid, 11u64, 0u64, 0u64, 0u64, 0u64)
+    uia_pat_drop(mut st, oid)
+    match res { .Ok(h) => { let _ = guest_wr_u64(out_va, h); win32_abi_core.S_OK }, .Err(hr) => hr }
+}
+
+priv fn uia_tr_move_endpoint_by_range(mut st: TextUi2State, handle: u64, ep: i32, other_h: u64, oep: i32) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if (ep != 0i32 && ep != 1i32) || (oep != 0i32 && oep != 1i32) { return win32_abi_core.E_INVALIDARG }
+    let o2 = match uia_pat_get(mut st, other_h, UIA_PAT_TEXT_RANGE) { .Ok(id) => id, .Err(hr) => return hr }
+    let iface2 = match st.uia_pat_objs.get_cloned(o2) { .Some(o) => uia_prov_iface(st, o.target_pid), .None => 0u64 }
+    let hr = uia_pat_direct(mut st, handle, UIA_PAT_TEXT_RANGE, 15u64, ep.to_u64(), iface2, oep.to_u64())
+    uia_pat_drop(mut st, o2)
+    hr
+}
+
+// --- CachedPattern COM wrapper (3 slots) ---
+
+priv fn uia_make_cached_pattern(mut st: TextUi2State, pat_obj_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cid = next_u32_id(mut st)
+    let .Some(f) = com_alloc_face(mut st, CK_UIA_CACHED_PAT, cid, 0u8) else { return 0u64 }
+    st.uia_cached_pats.insert(cid, UiaCachedPatObj { refs: 1u32, face_va: f, pat_obj_id })
+    f
+}
+
+priv fn uia_dispatch_cached_pat(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => {
+            if !uia_zero_output(a.r8, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
+            if !guest_readable(a.rdx, 16u64) { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_UIA_CACHED_PAT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if iid == IID_IUNKNOWN {
+                if st.uia_cached_pats.remove(fe.obj_id) is .Some(c0) {
+                    let c = c0
+                    c.refs = sat_add_u32(c.refs, 1u32)
+                    st.uia_cached_pats.insert(fe.obj_id, c)
+                }
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            let .Some(c) = st.uia_cached_pats.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(po) = st.uia_pat_objs.get_cloned(c.pat_obj_id) else { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            if uia_pattern_iid(po.kind) != .Some(iid) { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            if !uia_pat_available(st, c.pat_obj_id) { return ret_hr(HR_UIA_E_ELEMENTNOTAVAILABLE) }
+            match uia_qi_validated(mut st, uia_prov_iface(st, po.target_pid), iid) {
+                .Ok(p) => { let _ = guest_wr_u64(a.r8, p); ret_hr(win32_abi_core.S_OK) }
+                .Err(hr) => ret_hr(hr)
+            }
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_UIA_CACHED_PAT) else { return ret_u32(0u32) }
+            let .Some(c) = st.uia_cached_pats.remove(fe.obj_id) else { return ret_u32(0u32) }
+            c.refs = sat_add_u32(c.refs, 1u32)
+            let nr = c.refs
+            st.uia_cached_pats.insert(fe.obj_id, c)
+            ret_u32(nr)
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_UIA_CACHED_PAT) else { return ret_u32(0u32) }
+            let .Some(c) = st.uia_cached_pats.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if c.refs <= 1u32 {
+                com_retire_face(mut st, c.face_va)
+                uia_pat_drop(mut st, c.pat_obj_id)
+                return ret_u32(0u32)
+            }
+            c.refs -= 1u32
+            let nr = c.refs
+            st.uia_cached_pats.insert(fe.obj_id, c)
+            ret_u32(nr)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}

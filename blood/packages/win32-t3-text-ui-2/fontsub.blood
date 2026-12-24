@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/fontsub.rs (ported from Wine 11.23
+// dlls/fontsub/ and include/fontsub.h).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// TrueType/OpenType font subsetting library (`fontsub.dll`):
+/// `CreateFontPackage` (17 Win64 parameters, 16 active) and `MergeFontPackage`
+/// (12 Win64 parameters, 9 active), allocating output via the caller's
+/// `CFP_ALLOCPROC` callback through `TextUi2Host.call_guest8`.
+namespace win32_t3_text_ui_2
+
+pub const FONTSUB_NO_ERROR: u32 = 0u32
+pub const FONTSUB_ERR_GENERIC: u32 = 1000u32
+pub const FONTSUB_ERR_MEM: u32 = 1005u32
+
+pub const TTFCFP_SUBSET: u16 = 0u16
+pub const TTFMFP_SUBSET: u16 = 0u16
+pub const TTFMFP_SUBSET1: u16 = 1u16
+
+priv fn fontsub_copy_via_alloc(
+    src_va: u64,
+    src_len: u32,
+    dest_va: u64,
+    dest_len_va: u64,
+    written_va: u64,
+    allocproc: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let n = src_len.to_u64()
+    if n > 0u64 && !guest_readable(src_va, n) {
+        return FONTSUB_ERR_GENERIC
+    }
+    if !guest_writable(dest_va, 8u64)
+        || !guest_writable(dest_len_va, 4u64)
+        || !guest_writable(written_va, 4u64)
+    {
+        return FONTSUB_ERR_GENERIC
+    }
+    let src_bytes: Vec<u8> = if n > 0u64 {
+        let .Some(b) = guest_rd_bytes(src_va, n) else { return FONTSUB_ERR_GENERIC }
+        move b
+    } else {
+        Vec.new()
+    }
+    let out_buf = TextUi2Host.call_guest8(allocproc, n, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    if out_buf == 0u64 {
+        return FONTSUB_ERR_MEM
+    }
+    if n > 0u64 {
+        if !guest_writable(out_buf, n) || !guest_wr_bytes(out_buf, src_bytes.view_of()) {
+            return FONTSUB_ERR_MEM
+        }
+    }
+    let _ = guest_wr_u64(dest_va, out_buf)
+    let _ = guest_wr_u32(dest_len_va, src_len)
+    let _ = guest_wr_u32(written_va, src_len)
+    FONTSUB_NO_ERROR
+}
+
+priv fn fontsub_create_font_package(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let src = a.arg(0u64)
+    let src_len = a.u32(1u64)
+    let dest = a.arg(2u64)
+    let dest_len = a.arg(3u64)
+    let written = a.arg(4u64)
+    // args 5 (_flags), 6 (_face_index), 8..12 (_lang, _platform, _encoding, _keep_list, _keep_len)
+    let format = a.u16(7u64)
+    let allocproc = a.arg(13u64)
+    if dest == 0u64 || dest_len == 0u64 || written == 0u64 || allocproc == 0u64 {
+        return FONTSUB_ERR_GENERIC
+    }
+    if src_len > 0u32 && src == 0u64 {
+        return FONTSUB_ERR_GENERIC
+    }
+    if format != TTFCFP_SUBSET {
+        return FONTSUB_ERR_GENERIC
+    }
+    fontsub_copy_via_alloc(src, src_len, dest, dest_len, written, allocproc)
+}
+
+priv fn fontsub_merge_font_package(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let merge_buf = a.arg(0u64)
+    let merge_size = a.u32(1u64)
+    let pkg_buf = a.arg(2u64)
+    let pkg_size = a.u32(3u64)
+    let dest = a.arg(4u64)
+    let dest_len = a.arg(5u64)
+    let written = a.arg(6u64)
+    let mode = a.u16(7u64)
+    let allocproc = a.arg(8u64)
+    if dest == 0u64 || dest_len == 0u64 || written == 0u64 || allocproc == 0u64 {
+        return FONTSUB_ERR_GENERIC
+    }
+    let valid_mode = mode == TTFMFP_SUBSET || mode == TTFMFP_SUBSET1
+    if !valid_mode {
+        return FONTSUB_ERR_GENERIC
+    }
+    if merge_size == 0u32 && pkg_buf != 0u64 {
+        return fontsub_copy_via_alloc(pkg_buf, pkg_size, dest, dest_len, written, allocproc)
+    }
+    if pkg_size == 0u32 && merge_buf != 0u64 {
+        return fontsub_copy_via_alloc(merge_buf, merge_size, dest, dest_len, written, allocproc)
+    }
+    FONTSUB_ERR_GENERIC
+}

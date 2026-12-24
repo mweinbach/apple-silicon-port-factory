@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{bcp47langs,fontsub,magnification,
+// mlang,mmcndmgr,msftedit,thumbcache,uianimation,uiautomationcore,uiribbon}.rs
+// (ported from Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Caller-owned `TextUi2State`, idempotent `.destroy()`, sealed `PROT_READ`
+/// static page (36 COM vtables / 371 slots + 5 `msftedit.dll` 16-byte IIDs +
+/// 2 UIA reserved sentinel COM objects), COM face header arena with retired-VA
+/// quarantine, internal `GuestHeap`, unaligned-safe `port_guest_mem` helpers,
+/// and validated local/external COM call helpers for `win32_t3_text_ui_2`.
+namespace win32_t3_text_ui_2
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+@derive(Copy, Default, Eq)
+priv struct ArenaChunk {
+    base: u64 = 0u64
+    len: u64 = 0u64
+    used: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct FaceEntry {
+    face_va: u64
+    kind: u32
+    obj_id: u32
+    face_idx: u8
+}
+
+@derive(Copy)
+priv struct FaceSlot {
+    generation: u32
+    entry: Option<FaceEntry>
+}
+
+/// Caller-owned runtime state for all 10 DLLs in `win32_t3_text_ui_2`.
+/// Call `.destroy()` to release the internal `GuestHeap`, sealed static page,
+/// and COM header arena pages (idempotent).
+pub struct TextUi2State {
+    priv destroyed: bool
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv next_id32: u32
+    priv call_depth: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv static_chunk: ArenaChunk
+    priv vtables: Vec<u64>
+    priv msftedit_iids_va: u64
+    priv uia_reserved_ns_va: u64
+    priv uia_reserved_mixed_va: u64
+    priv face_arenas: Vec<ArenaChunk>
+    priv retired_queue: Vec<u64>
+    priv retired_head: u64
+    priv faces: Vec<FaceSlot>
+    priv free_faces: Vec<u32>
+    priv va_to_face: Map<u64, u32>
+    priv live_faces: u64
+    // bcp47langs
+    priv bcp_profile: LangProfileState
+    // magnification
+    priv mag_init_count: u32
+    priv mag_windows: Map<u64, MagWindowState>
+    priv mag_fullscreen_mag: f32
+    priv mag_fullscreen_x: i32
+    priv mag_fullscreen_y: i32
+    priv mag_fullscreen_color: [f32; 25]
+    priv mag_desktop_color: [f32; 25]
+    priv mag_fullscreen_smoothing: bool
+    priv mag_input_enabled: bool
+    priv mag_input_src: Rect
+    priv mag_input_dst: Rect
+    priv mag_show_cursor: bool
+    // mmcndmgr
+    priv mmc_active_objects: u32
+    priv mmc_server_locks: u32
+    priv mmc_vers: Map<u32, MmcSimpleObj>
+    priv mmc_cfs: Map<u32, MmcSimpleObj>
+    // msftedit
+    priv msft_custom_textout_handler: u64
+    // thumbcache
+    priv tc_module_refs: u32
+    priv tc_cfs: Map<u32, TcCfObj>
+    priv tc_bmps: Map<u32, TcBmpObj>
+    priv tc_caches: Map<u32, TcCacheObj>
+    // uiribbon
+    priv rib_live_objects: u32
+    priv rib_cfs: Map<u32, RibCfObj>
+    priv rib_fws: Map<u32, RibFwObj>
+    priv rib_views: Map<u32, RibViewObj>
+    priv rib_ifbs: Map<u32, RibIfbObj>
+    priv rib_imgs: Map<u32, RibImgObj>
+    // uianimation
+    priv anim_live_objects: u32
+    priv anim_next_keyframe: u64
+    priv anim_trs: Map<u32, AnimTrObj>
+    priv anim_vars: Map<u32, AnimVarState>
+    priv anim_sbs: Map<u32, AnimSbObj>
+    priv anim_mgrs: Map<u32, AnimMgrObj>
+    priv anim_tmrs: Map<u32, AnimTmrObj>
+    priv anim_simples: Map<u32, AnimSimpleObj>
+    // uiautomationcore
+    priv uia_next_token: i64
+    priv uia_next_event: u64
+    priv uia_next_node: u64
+    priv uia_provider_callback: u64
+    priv uia_flags: Map<u32, UiaProvFlag>
+    priv uia_flag_by_iface: Map<u64, u32>
+    priv uia_provs: Map<u32, UiaProvRef>
+    priv uia_nodes: Map<u64, UiaNodeRec>
+    priv uia_tokens: Map<i64, UiaTokRec>
+    priv uia_hwnd_provs: Map<u64, u32>
+    priv uia_events: Map<u64, Set<u64>>
+    priv uia_host_provs: Map<u32, UiaHostProvObj>
+    priv uia_clients: Map<u32, UiaClientObj>
+    priv uia_cfs: Map<u32, UiaCfObj>
+    priv uia_pat_objs: Map<u32, UiaPatObj>
+    priv uia_pat_handles: Map<u64, u32>
+    priv uia_cached_pats: Map<u32, UiaCachedPatObj>
+    // mlang
+    priv ml_module_locks: i32
+    priv ml_global_fl_id: u32
+    priv ml_rfc_loaded: bool
+    priv ml_rfc_cache: Vec<MlRfcEntry>
+    priv ml_cfs: Map<u32, MlCfObj>
+    priv ml_cores: Map<u32, MlCoreObj>
+    priv ml_ccs: Map<u32, MlCcObj>
+    priv ml_enum_cps: Map<u32, MlEnumCpObj>
+    priv ml_enum_rfcs: Map<u32, MlEnumRfcObj>
+    priv ml_enum_scripts: Map<u32, MlEnumScriptObj>
+    priv ml_linked_fonts: Vec<MlLinkedFont>
+}
+
+/// Construct a new `TextUi2State` anchored at `(base, stride)`.
+pub fn TextUi2State.new_at(base: u64, stride: u64) -> TextUi2State {
+    TextUi2State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        next_id32: 1u32
+        call_depth: 0u32
+        heap: .None
+        static_chunk: ArenaChunk.default()
+        vtables: Vec.new()
+        msftedit_iids_va: 0u64
+        uia_reserved_ns_va: 0u64
+        uia_reserved_mixed_va: 0u64
+        face_arenas: Vec.new()
+        retired_queue: Vec.new()
+        retired_head: 0u64
+        faces: Vec.new()
+        free_faces: Vec.new()
+        va_to_face: Map.new()
+        live_faces: 0u64
+        bcp_profile: lang_profile_default()
+        mag_init_count: 0u32
+        mag_windows: Map.new()
+        mag_fullscreen_mag: 1.0f32
+        mag_fullscreen_x: 0i32
+        mag_fullscreen_y: 0i32
+        mag_fullscreen_color: mag_identity_5x5()
+        mag_desktop_color: mag_identity_5x5()
+        mag_fullscreen_smoothing: false
+        mag_input_enabled: false
+        mag_input_src: Rect.default()
+        mag_input_dst: Rect.default()
+        mag_show_cursor: true
+        mmc_active_objects: 0u32
+        mmc_server_locks: 0u32
+        mmc_vers: Map.new()
+        mmc_cfs: Map.new()
+        msft_custom_textout_handler: 0u64
+        tc_module_refs: 0u32
+        tc_cfs: Map.new()
+        tc_bmps: Map.new()
+        tc_caches: Map.new()
+        rib_live_objects: 0u32
+        rib_cfs: Map.new()
+        rib_fws: Map.new()
+        rib_views: Map.new()
+        rib_ifbs: Map.new()
+        rib_imgs: Map.new()
+        anim_live_objects: 0u32
+        anim_next_keyframe: 1u64
+        anim_trs: Map.new()
+        anim_vars: Map.new()
+        anim_sbs: Map.new()
+        anim_mgrs: Map.new()
+        anim_tmrs: Map.new()
+        anim_simples: Map.new()
+        uia_next_token: 0x0002_0001i64
+        uia_next_event: 0x0003_0001u64
+        uia_next_node: 0x0004_0001u64
+        uia_provider_callback: 0u64
+        uia_flags: Map.new()
+        uia_flag_by_iface: Map.new()
+        uia_provs: Map.new()
+        uia_nodes: Map.new()
+        uia_tokens: Map.new()
+        uia_hwnd_provs: Map.new()
+        uia_events: Map.new()
+        uia_host_provs: Map.new()
+        uia_clients: Map.new()
+        uia_cfs: Map.new()
+        uia_pat_objs: Map.new()
+        uia_pat_handles: Map.new()
+        uia_cached_pats: Map.new()
+        ml_module_locks: 0i32
+        ml_global_fl_id: 0u32
+        ml_rfc_loaded: false
+        ml_rfc_cache: Vec.new()
+        ml_cfs: Map.new()
+        ml_cores: Map.new()
+        ml_ccs: Map.new()
+        ml_enum_cps: Map.new()
+        ml_enum_rfcs: Map.new()
+        ml_enum_scripts: Map.new()
+        ml_linked_fonts: Vec.new()
+    }
+}
+
+/// Construct a new `TextUi2State` anchored at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn TextUi2State.new() -> TextUi2State {
+    TextUi2State.new_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Package-level constructor alias for `TextUi2State.new()`.
+pub fn new() -> TextUi2State { TextUi2State.new() }
+
+pub fn TextUi2State.is_destroyed(st: TextUi2State) -> bool { st.destroyed }
+pub fn TextUi2State.live_face_count(st: TextUi2State) -> u64 { st.live_faces }
+pub fn TextUi2State.msftedit_iids_va(st: TextUi2State) -> u64 { st.msftedit_iids_va }
+
+/// Lazily allocate and seal the `PROT_READ` static page (vtables, `msftedit`
+/// IIDs, and UIA reserved sentinels). Idempotent.
+pub fn TextUi2State.init_static(mut st: TextUi2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    ensure_static_page(mut st)
+}
+
+pub fn TextUi2State.vtable_va(st: TextUi2State, kind: u32) -> u64 {
+    let k = kind.to_u64()
+    if k < st.vtables.len() { st.vtables[k] } else { 0u64 }
+}
+
+/// Unmap all guest memory owned by `st` and clear all tables. Idempotent.
+pub fn TextUi2State.destroy(mut st: TextUi2State) needs { port_guest_mem.GuestMemSys } {
+    st.destroyed = true
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    if st.static_chunk.base != 0u64 && st.static_chunk.len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_chunk.base, st.static_chunk.len)).is_ok()
+    }
+    st.static_chunk = ArenaChunk.default()
+    st.vtables.clear()
+    st.msftedit_iids_va = 0u64
+    st.uia_reserved_ns_va = 0u64
+    st.uia_reserved_mixed_va = 0u64
+    for i in 0u64..st.face_arenas.len() {
+        let c = st.face_arenas[i]
+        if c.base != 0u64 && c.len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(c.base, c.len)).is_ok()
+        }
+    }
+    st.face_arenas.clear()
+    st.retired_queue.clear()
+    st.retired_head = 0u64
+    st.faces.clear()
+    st.free_faces.clear()
+    st.va_to_face.clear()
+    st.live_faces = 0u64
+    st.call_depth = 0u32
+    st.bcp_profile = lang_profile_default()
+    st.mag_init_count = 0u32
+    st.mag_windows.clear()
+    st.mag_fullscreen_mag = 1.0f32
+    st.mag_fullscreen_x = 0i32
+    st.mag_fullscreen_y = 0i32
+    st.mag_fullscreen_color = mag_identity_5x5()
+    st.mag_desktop_color = mag_identity_5x5()
+    st.mag_fullscreen_smoothing = false
+    st.mag_input_enabled = false
+    st.mag_show_cursor = true
+    st.mmc_active_objects = 0u32
+    st.mmc_server_locks = 0u32
+    st.mmc_vers.clear()
+    st.mmc_cfs.clear()
+    st.msft_custom_textout_handler = 0u64
+    st.tc_module_refs = 0u32
+    st.tc_cfs.clear()
+    st.tc_bmps.clear()
+    st.tc_caches.clear()
+    st.rib_live_objects = 0u32
+    st.rib_cfs.clear()
+    st.rib_fws.clear()
+    st.rib_views.clear()
+    st.rib_ifbs.clear()
+    st.rib_imgs.clear()
+    st.anim_live_objects = 0u32
+    st.anim_next_keyframe = 1u64
+    st.anim_trs.clear()
+    st.anim_vars.clear()
+    st.anim_sbs.clear()
+    st.anim_mgrs.clear()
+    st.anim_tmrs.clear()
+    st.anim_simples.clear()
+    st.uia_provider_callback = 0u64
+    st.uia_flags.clear()
+    st.uia_flag_by_iface.clear()
+    st.uia_provs.clear()
+    st.uia_nodes.clear()
+    st.uia_tokens.clear()
+    st.uia_hwnd_provs.clear()
+    st.uia_events.clear()
+    st.uia_host_provs.clear()
+    st.uia_clients.clear()
+    st.uia_cfs.clear()
+    st.uia_pat_objs.clear()
+    st.uia_pat_handles.clear()
+    st.uia_cached_pats.clear()
+    st.ml_module_locks = 0i32
+    st.ml_global_fl_id = 0u32
+    st.ml_rfc_loaded = false
+    st.ml_rfc_cache.clear()
+    st.ml_cfs.clear()
+    st.ml_cores.clear()
+    st.ml_ccs.clear()
+    st.ml_enum_cps.clear()
+    st.ml_enum_rfcs.clear()
+    st.ml_enum_scripts.clear()
+    st.ml_linked_fonts.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Dense ID generator & GuestHeap
+// ---------------------------------------------------------------------------
+
+priv fn next_u32_id(mut st: TextUi2State) -> u32 {
+    let id = st.next_id32
+    st.next_id32 = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn heap_alloc(mut st: TextUi2State, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || len == 0u64 { return .None }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(existing) => move existing
+        .None => (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok()?
+    }
+    let res = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, len)).ok()
+    st.heap = .Some(move heap)
+    res
+}
+
+priv fn heap_free(mut st: TextUi2State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    let _ = (try heap.free(ptr)).is_ok()
+    st.heap = .Some(move heap)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers (`align 1`, never `Ptr.read`)
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn guest_span_ok(addr: u64, len: u64) -> bool {
+    addr != 0u64 && checked_add_u64(addr, len).is_some()
+}
+
+priv fn guest_readable(addr: u64, len: u64) -> bool needs { TextUi2Host } {
+    addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some() && TextUi2Host.is_accessible(addr, len, false)
+}
+
+priv fn guest_writable(addr: u64, len: u64) -> bool needs { TextUi2Host } {
+    addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some() && TextUi2Host.is_accessible(addr, len, true)
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u32(addr)?.cast_signed())
+}
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 1u64) && (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 2u64) && (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 4u64) && (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 8u64) && (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 4u64) && (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+priv fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 8u64) && (try port_guest_mem.wr_f64(addr, v)).is_ok()
+}
+
+priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u64(addr, 0u64) }
+}
+
+priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !guest_span_ok(addr, len) { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() { return .None }
+    .Some(move buf)
+}
+
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    guest_span_ok(addr, data.len()) && (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    guest_span_ok(addr, len) && (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let raw = guest_rd_bytes(addr, 16u64)?
+    (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
+}
+
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_bytes(addr, g.to_le_bytes())
+}
+
+priv fn guest_rd_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(Rect {
+        left: guest_rd_i32(addr)?
+        top: guest_rd_i32(addr + 4u64)?
+        right: guest_rd_i32(addr + 8u64)?
+        bottom: guest_rd_i32(addr + 12u64)?
+    })
+}
+
+priv fn guest_wr_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 16u64)
+        && guest_wr_i32(addr, r.left)
+        && guest_wr_i32(addr + 4u64, r.top)
+        && guest_wr_i32(addr + 8u64, r.right)
+        && guest_wr_i32(addr + 12u64, r.bottom)
+}
+
+priv fn guest_rd_variant(addr: u64) -> Option<VariantRaw> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(VariantRaw {
+        vt: guest_rd_u16(addr)?
+        r1: guest_rd_u16(addr + 2u64)?
+        r2: guest_rd_u16(addr + 4u64)?
+        r3: guest_rd_u16(addr + 6u64)?
+        val1: guest_rd_u64(addr + 8u64)?
+        val2: guest_rd_u64(addr + 16u64)?
+    })
+}
+
+priv fn guest_wr_variant(addr: u64, v: VariantRaw) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 24u64)
+        && guest_wr_u16(addr, v.vt)
+        && guest_wr_u16(addr + 2u64, v.r1)
+        && guest_wr_u16(addr + 4u64, v.r2)
+        && guest_wr_u16(addr + 6u64, v.r3)
+        && guest_wr_u64(addr + 8u64, v.val1)
+        && guest_wr_u64(addr + 16u64, v.val2)
+}
+
+priv fn guest_rd_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn guest_wr_wstr_units_z(addr: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let bytes = (units.len() + 1u64) * 2u64
+    if !guest_span_ok(addr, bytes) { return false }
+    for i in 0u64..units.len() {
+        if !guest_wr_u16(addr + i * 2u64, units[i]) { return false }
+    }
+    guest_wr_u16(addr + units.len() * 2u64, 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// Sealed PROT_READ static page & COM face arena
+// ---------------------------------------------------------------------------
+
+priv fn ensure_static_page(mut st: TextUi2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.static_chunk.base != 0u64 { return true }
+    if st.dispatch_base == 0u64 || st.dispatch_stride == 0u64 { return false }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX, st.dispatch_stride) else { return false }
+    if checked_add_u64(st.dispatch_base, span).is_none() { return false }
+
+    let vt_bytes = VTABLE_SLOT_COUNT * 8u64
+    let iids_off = (vt_bytes + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    let res_ns_off = iids_off + DATA_EXPORT_COUNT * 16u64
+    let res_mix_off = res_ns_off + 16u64
+    let needed = res_mix_off + 16u64
+    let page_sz = max_u64(port_guest_mem.page_size(), 4096u64)
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(needed, page_sz)) else { return false }
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let _ = (try port_guest_mem.zero(base, alloc_len)).is_ok()
+    for i in 0u64..VTABLE_SLOT_COUNT {
+        let tok = st.dispatch_base + (VTABLE_BASE_INDEX + i) * st.dispatch_stride
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, tok)).is_ok()
+    }
+    // 5 msftedit.dll 16-byte IID data exports (@2, @3, @5, @6, @7)
+    let iids_va = base + iids_off
+    let _ = guest_wr_guid(iids_va + 0u64, IID_IRICHEDITOLE)
+    let _ = guest_wr_guid(iids_va + 16u64, IID_IRICHEDITOLECALLBACK)
+    let _ = guest_wr_guid(iids_va + 32u64, IID_ITEXTSERVICES)
+    let _ = guest_wr_guid(iids_va + 48u64, IID_ITEXTHOST)
+    let _ = guest_wr_guid(iids_va + 64u64, IID_ITEXTHOST2)
+    // 2 UIA reserved sentinel COM singletons (immutable { lpVtbl, 0 })
+    let res_vtbl_va = base + VT_BASES[CK_UIA_RESERVED.to_u64()] * 8u64
+    let _ = guest_wr_u64(base + res_ns_off, res_vtbl_va)
+    let _ = guest_wr_u64(base + res_mix_off, res_vtbl_va)
+
+    let _ = (try port_guest_mem.vm_protect(base, alloc_len, port_guest_mem.PROT_READ)).is_ok()
+    let vt: Vec<u64> = Vec.with_capacity(COM_KIND_COUNT)
+    for k in 0u64..COM_KIND_COUNT { vt.push(base + VT_BASES[k] * 8u64) }
+    st.static_chunk = ArenaChunk { base, len: alloc_len, used: needed }
+    st.vtables = move vt
+    st.msftedit_iids_va = iids_va
+    st.uia_reserved_ns_va = base + res_ns_off
+    st.uia_reserved_mixed_va = base + res_mix_off
+    true
+}
+
+priv fn com_alloc_header(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let queued = sat_sub_u64(st.retired_queue.len(), st.retired_head)
+    if queued >= RETIRED_VA_QUARANTINE {
+        let va = st.retired_queue[st.retired_head]
+        st.retired_head += 1u64
+        if st.retired_head >= RETIRED_VA_QUARANTINE {
+            let rem = st.retired_queue.len() - st.retired_head
+            let next: Vec<u64> = Vec.with_capacity(rem)
+            for i in st.retired_head..st.retired_queue.len() { next.push(st.retired_queue[i]) }
+            st.retired_queue = move next
+            st.retired_head = 0u64
+        }
+        return .Some(va)
+    }
+    let n = st.face_arenas.len()
+    if n > 0u64 {
+        let last = st.face_arenas[n - 1u64]
+        if last.used + COM_HEADER_SIZE <= last.len {
+            let va = last.base + last.used
+            st.face_arenas[n - 1u64].used = last.used + COM_HEADER_SIZE
+            return .Some(va)
+        }
+    }
+    let page_sz = max_u64(port_guest_mem.page_size(), 4096u64)
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    let _ = (try port_guest_mem.zero(base, page_sz)).is_ok()
+    st.face_arenas.push(ArenaChunk { base, len: page_sz, used: COM_HEADER_SIZE })
+    .Some(base)
+}
+
+priv fn com_alloc_face(mut st: TextUi2State, kind: u32, obj_id: u32, face_idx: u8) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut st) { return .None }
+    let vtbl_va = st.vtable_va(kind)
+    if vtbl_va == 0u64 { return .None }
+    let face_va = com_alloc_header(mut st)?
+    let (idx, gen): (u32, u32) = match st.free_faces.try_pop() {
+        .Some(ri) => {
+            let g = st.faces[ri.to_u64()].generation
+            st.faces[ri.to_u64()].entry = .Some(FaceEntry { face_va, kind, obj_id, face_idx })
+            (ri, g)
+        }
+        .None => {
+            let len = st.faces.len()
+            if len >= std.u32.MAX.to_u64() { return .None }
+            let ni = len.to_u32()
+            st.faces.push(FaceSlot { generation: 1u32, entry: .Some(FaceEntry { face_va, kind, obj_id, face_idx }) })
+            (ni, 1u32)
+        }
+    }
+    let raw = (gen.to_u64() << 32u64) | idx.to_u64()
+    let _ = guest_wr_u64(face_va, vtbl_va)
+    let _ = guest_wr_u64(face_va + 8u64, raw)
+    st.va_to_face.insert(face_va, idx)
+    st.live_faces += 1u64
+    .Some(face_va)
+}
+
+priv fn com_lookup_face(st: TextUi2State, face_va: u64) -> Option<FaceEntry> {
+    if st.destroyed || face_va == 0u64 { return .None }
+    if face_va == st.uia_reserved_ns_va || face_va == st.uia_reserved_mixed_va {
+        return .Some(FaceEntry { face_va, kind: CK_UIA_RESERVED, obj_id: 0u32, face_idx: 0u8 })
+    }
+    let idx = st.va_to_face.get_cloned(face_va)?.to_u64()
+    if idx >= st.faces.len() { return .None }
+    st.faces[idx].entry
+}
+
+priv fn com_lookup_kind(st: TextUi2State, face_va: u64, kind: u32) -> Option<FaceEntry> {
+    let fe = com_lookup_face(st, face_va)?
+    if fe.kind == kind { .Some(fe) } else { .None }
+}
+
+priv fn com_retire_face(mut st: TextUi2State, face_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if face_va == 0u64 { return }
+    let .Some(idx) = st.va_to_face.remove(face_va) else { return }
+    let i = idx.to_u64()
+    if i < st.faces.len() {
+        st.faces[i].entry = .None
+        let g = st.faces[i].generation
+        if g > 0u32 && g < std.u32.MAX {
+            st.faces[i].generation = g + 1u32
+            st.free_faces.push(idx)
+        } else {
+            st.faces[i].generation = 0u32
+        }
+    }
+    let _ = guest_wr_u64(face_va, 0u64)
+    let _ = guest_wr_u64(face_va + 8u64, 0u64)
+    st.retired_queue.push(face_va)
+    if st.live_faces > 0u64 { st.live_faces -= 1u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Validated local + external COM invocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn ext_com_slot(obj: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if obj <= 0xFFFFu64 || !guest_readable(obj, 8u64) { return .None }
+    let vtbl = guest_rd_u64(obj)?
+    let bytes = checked_mul_u64(slot + 1u64, 8u64)?
+    if !guest_readable(vtbl, bytes) { return .None }
+    let entry = guest_rd_u64(vtbl + slot * 8u64)?
+    if entry <= 0xFFFFu64 || !guest_readable(entry, 1u64) || TextUi2Host.is_unregistered_host_text(entry) {
+        return .None
+    }
+    .Some(entry)
+}
+
+priv fn any_com_slot_ok(st: TextUi2State, obj: u64, slot: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if com_lookup_face(st, obj) is .Some(fe) {
+        return slot < VT_LENS[fe.kind.to_u64()]
+    }
+    ext_com_slot(obj, slot).is_some()
+}
+
+priv fn any_com_call(
+    mut st: TextUi2State,
+    obj: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if com_lookup_face(st, obj) is .Some(fe) {
+        if slot >= VT_LENS[fe.kind.to_u64()] { return .None }
+        let args = if a4 != 0u64 || a5 != 0u64 || a6 != 0u64 || a7 != 0u64 {
+            let .Some(sc) = heap_alloc(mut st, 0x48u64) else { return .None }
+            let _ = guest_wr_u64(sc + 0x20u64, a4)
+            let _ = guest_wr_u64(sc + 0x28u64, a5)
+            let _ = guest_wr_u64(sc + 0x30u64, a6)
+            let _ = guest_wr_u64(sc + 0x38u64, a7)
+            let r = com_dispatch_by_kind(mut st, fe.kind, slot, Win64Args.from_host_call(obj, a1, a2, a3, sc))
+            heap_free(mut st, sc)
+            return match r { .Some(dr) => .Some(dr.rax), .None => .None }
+        } else {
+            Win64Args.from_host_call(obj, a1, a2, a3, 0u64)
+        }
+        return match com_dispatch_by_kind(mut st, fe.kind, slot, args) {
+            .Some(dr) => .Some(dr.rax)
+            .None => .None
+        }
+    }
+    let fn_va = ext_com_slot(obj, slot)?
+    TextUi2Host.call_guest8(fn_va, obj, a1, a2, a3, a4, a5, a6, a7)
+}
+
+priv fn any_com_add_ref(mut st: TextUi2State, obj: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if obj <= 0xFFFFu64 { return false }
+    any_com_call(mut st, obj, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn any_com_release(mut st: TextUi2State, obj: u64) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if obj <= 0xFFFFu64 { return }
+    let _ = any_com_call(mut st, obj, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}

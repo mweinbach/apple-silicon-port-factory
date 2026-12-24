@@ -1,0 +1,1229 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uianimation.rs (ported from Wine 11.23
+// dlls/uianimation/ and include/uianimation.idl).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Windows Animation Manager (`uianimation.dll`): `IUIAnimationManager`,
+/// `IUIAnimationTimerUpdateHandler`, `IUIAnimationTimer`,
+/// `IUIAnimationVariable`, `IUIAnimationTransition`, `IUIAnimationStoryboard`,
+/// `IUIAnimationTransitionLibrary`, and `IUIAnimationTransitionFactory`.
+namespace win32_t3_text_ui_2
+
+priv const UIA_MGR_IDLE: u32 = 0u32
+priv const UIA_MGR_BUSY: u32 = 1u32
+priv const UIA_ROUND_NEAREST: u32 = 0u32
+priv const UIA_ROUND_FLOOR: u32 = 1u32
+priv const UIA_ROUND_CEILING: u32 = 2u32
+priv const UIA_SCHED_ALREADY: u32 = 2u32
+priv const UIA_SCHED_OK: u32 = 3u32
+priv const UIA_SB_BUILDING: u32 = 0u32
+priv const UIA_SB_SCHEDULED: u32 = 1u32
+priv const UIA_SB_CANCELLED: u32 = 2u32
+priv const UIA_SB_PLAYING: u32 = 3u32
+priv const UIA_SB_FINISHED: u32 = 5u32
+priv const UIA_UPD_NO_CHANGE: u32 = 0u32
+priv const UIA_UPD_CHANGED: u32 = 1u32
+
+priv const TR_INSTANT: u8 = 0u8
+priv const TR_CONST: u8 = 1u8
+priv const TR_DISCRETE: u8 = 2u8
+priv const TR_LINEAR: u8 = 3u8
+priv const TR_LINEAR_SPEED: u8 = 4u8
+priv const TR_ACCEL_DECEL: u8 = 5u8
+priv const TR_SIN_RANGE: u8 = 6u8
+priv const TR_CUBIC: u8 = 7u8
+priv const TR_SMOOTH_STOP: u8 = 8u8
+priv const TR_CUSTOM: u8 = 9u8
+
+priv const ANIM_CLS_MGR: u8 = 0u8
+priv const ANIM_CLS_TMR: u8 = 1u8
+priv const ANIM_CLS_LIB: u8 = 2u8
+priv const ANIM_CLS_FAC: u8 = 3u8
+
+@derive(Copy, Default)
+priv struct AnimTrData {
+    kind: u8 = 0u8
+    p0: f64 = 0.0f64
+    p1: f64 = 0.0f64
+    p2: f64 = 0.0f64
+    p3: f64 = 0.0f64
+    initial_value: f64 = 0.0f64
+    initial_velocity: f64 = 0.0f64
+    has_initial: bool = false
+}
+
+@derive(Copy, Default)
+priv struct AnimTrObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    data: AnimTrData = AnimTrData {}
+}
+
+@derive(Copy, Default)
+priv struct AnimVarState {
+    value: f64 = 0.0f64
+    previous_value: f64 = 0.0f64
+    final_value: f64 = 0.0f64
+    lower_bound: f64 = -1.0e308f64
+    upper_bound: f64 = 1.0e308f64
+    has_lower: bool = false
+    has_upper: bool = false
+    rounding_mode: u32 = 0u32
+    tag_obj: u64 = 0u64
+    tag_id: u32 = 0u32
+    change_handler: u64 = 0u64
+    int_change_handler: u64 = 0u64
+    has_active: bool = false
+    active_start_time: f64 = 0.0f64
+    active_start_value: f64 = 0.0f64
+    active_tr: AnimTrData = AnimTrData {}
+    com_refs: u32 = 1u32
+    mgr_refs: u32 = 0u32
+    sb_refs: u32 = 0u32
+    face_va: u64 = 0u64
+}
+
+@derive(Copy, Default)
+priv struct AnimSbEntry {
+    var_id: u32 = 0u32
+    tr: AnimTrData = AnimTrData {}
+}
+
+priv struct AnimSbObj {
+    com_refs: u32
+    mgr_refs: u32
+    face_va: u64
+    status: u32
+    start_time: f64
+    elapsed: f64
+    longest_delay: f64
+    tag_obj: u64
+    tag_id: u32
+    handler: u64
+    entries: Vec<AnimSbEntry>
+}
+
+priv struct AnimMgrObj {
+    refs: u32
+    face_mgr: u64
+    face_upd: u64
+    mode: u32
+    paused: bool
+    default_delay: f64
+    var_ids: Vec<u32>
+    sb_ids: Vec<u32>
+    event_handler: u64
+    timer_client_handler: u64
+}
+
+@derive(Copy, Default)
+priv struct AnimTmrObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    epoch_qpc: i64 = 0i64
+    enabled: bool = false
+    fps_threshold: u32 = 30u32
+    update_handler: u64 = 0u64
+    event_handler: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct AnimSimpleObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    cls: u8 = 0u8
+}
+
+// --- Transition math ---
+
+priv fn tr_duration(d: AnimTrData) -> f64 {
+    match d.kind {
+        TR_INSTANT => 0.0f64
+        TR_CONST | TR_LINEAR | TR_ACCEL_DECEL | TR_SIN_RANGE | TR_CUBIC | TR_SMOOTH_STOP | TR_CUSTOM => {
+            if d.p0 > 0.0f64 { d.p0 } else { 0.0f64 }
+        }
+        TR_DISCRETE => {
+            let s = d.p0 + d.p2
+            if s > 0.0f64 { s } else { 0.0f64 }
+        }
+        TR_LINEAR_SPEED => {
+            if std.f64.abs(d.p0) > std.f64.EPSILON && d.has_initial {
+                std.f64.abs(d.p1 - d.initial_value) / std.f64.abs(d.p0)
+            } else {
+                0.0f64
+            }
+        }
+        _ => 0.0f64
+    }
+}
+
+priv fn tr_final_value(d: AnimTrData, start: f64) -> f64 {
+    match d.kind {
+        TR_INSTANT => d.p0
+        TR_DISCRETE | TR_LINEAR | TR_LINEAR_SPEED | TR_ACCEL_DECEL | TR_CUBIC | TR_SMOOTH_STOP => d.p1
+        TR_CONST | TR_CUSTOM => start
+        TR_SIN_RANGE => 0.5f64 * (d.p1 + d.p2)
+        _ => start
+    }
+}
+
+priv fn tr_sample(d: AnimTrData, start: f64, elapsed: f64) -> f64 {
+    let dur = tr_duration(d)
+    if elapsed <= 0.0f64 {
+        return if d.kind == TR_INSTANT { d.p0 } else { start }
+    }
+    if dur <= 0.0f64 || elapsed >= dur {
+        return tr_final_value(d, start)
+    }
+    let t = std.f64.clamp(elapsed / dur, 0.0f64, 1.0f64)
+    match d.kind {
+        TR_INSTANT => d.p0
+        TR_CONST | TR_CUSTOM => start
+        TR_DISCRETE => if elapsed >= d.p0 { d.p1 } else { start }
+        TR_LINEAR | TR_LINEAR_SPEED => start + (d.p1 - start) * t
+        TR_ACCEL_DECEL | TR_CUBIC | TR_SMOOTH_STOP => {
+            let s = t * t * (3.0f64 - 2.0f64 * t)
+            start + (d.p1 - start) * s
+        }
+        TR_SIN_RANGE => {
+            let mid = 0.5f64 * (d.p1 + d.p2)
+            let amp = 0.5f64 * (d.p2 - d.p1)
+            let phase = if d.p3 > std.f64.EPSILON {
+                2.0f64 * std.f64.PI * elapsed / d.p3
+            } else {
+                0.0f64
+            }
+            mid + amp * std.f64.sin(phase)
+        }
+        _ => start
+    }
+}
+
+priv fn anim_new_tr(mut st: TextUi2State, data: AnimTrData) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let f = com_alloc_face(mut st, CK_ANIM_TR, id, 0u8)?
+    st.anim_trs.insert(id, AnimTrObj { refs: 1u32, face_va: f, data })
+    st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+    .Some(f)
+}
+
+priv fn anim_tr_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_ANIM_TR) else { return 0u32 }
+    let .Some(o) = st.anim_trs.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.anim_trs.insert(fe.obj_id, AnimTrObj { refs: nr, face_va: o.face_va, data: o.data })
+    nr
+}
+
+priv fn anim_dispatch_tr(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IUIANIMATION_TRANSITION {
+                let _ = anim_tr_add_ref(mut st, a.rcx)
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            ret_hr(win32_abi_core.E_NOINTERFACE)
+        }
+        1u64 => ret_u32(anim_tr_add_ref(mut st, a.rcx))
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TR) else { return ret_u32(0u32) }
+            let .Some(o) = st.anim_trs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if o.refs <= 1u32 {
+                com_retire_face(mut st, o.face_va)
+                st.anim_live_objects = sat_sub_u32(st.anim_live_objects, 1u32)
+                return ret_u32(0u32)
+            }
+            let nr = o.refs - 1u32
+            st.anim_trs.insert(fe.obj_id, AnimTrObj { refs: nr, face_va: o.face_va, data: o.data })
+            ret_u32(nr)
+        }
+        3u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.anim_trs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            o.data.initial_value = a.f64(1u64)
+            o.data.has_initial = true
+            st.anim_trs.insert(fe.obj_id, o)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.anim_trs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            o.data.initial_velocity = a.f64(1u64)
+            st.anim_trs.insert(fe.obj_id, o)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        5u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.anim_trs.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(if o.data.kind == TR_LINEAR_SPEED && !o.data.has_initial { win32_abi_core.S_FALSE } else { win32_abi_core.S_OK })
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.anim_trs.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_f64(a.rdx, tr_duration(o.data))
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIAnimationVariable (17 slots) ---
+
+priv fn anim_var_clamp(v: AnimVarState, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    let r = x
+    if v.has_lower && !std.f64.is_nan(v.lower_bound) && r < v.lower_bound { r = v.lower_bound }
+    if v.has_upper && !std.f64.is_nan(v.upper_bound) && r > v.upper_bound { r = v.upper_bound }
+    r
+}
+
+priv fn anim_var_round(v: AnimVarState, x: f64) -> i32 {
+    let r = if v.rounding_mode == UIA_ROUND_FLOOR {
+        std.f64.floor(x)
+    } else if v.rounding_mode == UIA_ROUND_CEILING {
+        std.f64.ceil(x)
+    } else {
+        std.f64.round(x)
+    }
+    std.f64.to_i32_sat(r)
+}
+
+priv fn anim_var_maybe_drop(mut st: TextUi2State, var_id: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(v) = st.anim_vars.get_cloned(var_id) else { return }
+    if v.com_refs == 0u32 && v.mgr_refs == 0u32 && v.sb_refs == 0u32 {
+        let _ = st.anim_vars.remove(var_id)
+        if v.tag_obj != 0u64 { any_com_release(mut st, v.tag_obj) }
+        if v.change_handler != 0u64 { any_com_release(mut st, v.change_handler) }
+        if v.int_change_handler != 0u64 { any_com_release(mut st, v.int_change_handler) }
+    }
+}
+
+priv fn anim_var_apply_tr(mut st: TextUi2State, var_id: u32, tr0: AnimTrData, now: f64) {
+    let .Some(v) = st.anim_vars.remove(var_id) else { return }
+    let tr = tr0
+    let start_val = v.value
+    tr.initial_value = start_val
+    tr.has_initial = true
+    v.final_value = anim_var_clamp(v, tr_final_value(tr, start_val))
+    v.has_active = true
+    v.active_start_time = now
+    v.active_start_value = start_val
+    v.active_tr = tr
+    st.anim_vars.insert(var_id, v)
+}
+
+priv fn anim_var_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_ANIM_VAR) else { return 0u32 }
+    let .Some(v) = st.anim_vars.remove(fe.obj_id) else { return 0u32 }
+    v.com_refs = sat_add_u32(v.com_refs, 1u32)
+    let nr = v.com_refs
+    st.anim_vars.insert(fe.obj_id, v)
+    nr
+}
+
+priv fn anim_var_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_ANIM_VAR) else { return 0u32 }
+    let .Some(v) = st.anim_vars.remove(fe.obj_id) else { return 0u32 }
+    if v.com_refs <= 1u32 {
+        let f = v.face_va
+        v.com_refs = 0u32
+        v.face_va = 0u64
+        let tag = v.tag_obj
+        let h1 = v.change_handler
+        let h2 = v.int_change_handler
+        v.tag_obj = 0u64
+        v.change_handler = 0u64
+        v.int_change_handler = 0u64
+        if v.mgr_refs > 0u32 || v.sb_refs > 0u32 { st.anim_vars.insert(fe.obj_id, v) }
+        if f != 0u64 { com_retire_face(mut st, f) }
+        if tag != 0u64 { any_com_release(mut st, tag) }
+        if h1 != 0u64 { any_com_release(mut st, h1) }
+        if h2 != 0u64 { any_com_release(mut st, h2) }
+        st.anim_live_objects = sat_sub_u32(st.anim_live_objects, 1u32)
+        return 0u32
+    }
+    v.com_refs -= 1u32
+    let nr = v.com_refs
+    st.anim_vars.insert(fe.obj_id, v)
+    nr
+}
+
+priv fn anim_dispatch_var(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IUIANIMATION_VARIABLE {
+                let _ = anim_var_add_ref(mut st, a.rcx)
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            ret_hr(win32_abi_core.E_NOINTERFACE)
+        }
+        1u64 => ret_u32(anim_var_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(anim_var_release(mut st, a.rcx))
+        3u64 | 4u64 | 5u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(v) = st.anim_vars.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let x = if slot == 3u64 { v.value } else if slot == 4u64 { v.final_value } else { v.previous_value }
+            let _ = guest_wr_f64(a.rdx, x)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        6u64 | 7u64 | 8u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(v) = st.anim_vars.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let x = if slot == 6u64 { v.value } else if slot == 7u64 { v.final_value } else { v.previous_value }
+            let _ = guest_wr_i32(a.rdx, anim_var_round(v, x))
+            ret_hr(win32_abi_core.S_OK)
+        }
+        9u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        10u64 | 11u64 => {
+            let b = a.f64(1u64)
+            if std.f64.is_nan(b) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(v) = st.anim_vars.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if slot == 10u64 { v.lower_bound = b; v.has_lower = true } else { v.upper_bound = b; v.has_upper = true }
+            v.value = anim_var_clamp(v, v.value)
+            v.final_value = anim_var_clamp(v, v.final_value)
+            st.anim_vars.insert(fe.obj_id, v)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        12u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(v) = st.anim_vars.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            v.rounding_mode = a.u32(1u64)
+            st.anim_vars.insert(fe.obj_id, v)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        13u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = any_com_add_ref(mut st, a.rdx) }
+            let .Some(v) = st.anim_vars.remove(fe.obj_id) else {
+                if a.rdx != 0u64 { any_com_release(mut st, a.rdx) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = v.tag_obj
+            v.tag_obj = a.rdx
+            v.tag_id = a.u32(2u64)
+            st.anim_vars.insert(fe.obj_id, v)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        14u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(v) = st.anim_vars.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if a.rdx != 0u64 {
+                if v.tag_obj != 0u64 { let _ = any_com_add_ref(mut st, v.tag_obj) }
+                let _ = guest_wr_u64(a.rdx, v.tag_obj)
+            }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, v.tag_id) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        15u64 | 16u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = any_com_add_ref(mut st, a.rdx) }
+            let .Some(v) = st.anim_vars.remove(fe.obj_id) else {
+                if a.rdx != 0u64 { any_com_release(mut st, a.rdx) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = if slot == 15u64 {
+                let p = v.change_handler; v.change_handler = a.rdx; p
+            } else {
+                let p = v.int_change_handler; v.int_change_handler = a.rdx; p
+            }
+            st.anim_vars.insert(fe.obj_id, v)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIAnimationStoryboard (20 slots) ---
+
+priv fn anim_sb_maybe_drop(mut st: TextUi2State, sb_id: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let should = match st.anim_sbs.get_view(sb_id) {
+        .Some(s) => s.com_refs == 0u32 && s.mgr_refs == 0u32
+        .None => false
+    }
+    if !should { return }
+    let .Some(s) = st.anim_sbs.remove(sb_id) else { return }
+    for i in 0u64..s.entries.len() {
+        let vid = s.entries[i].var_id
+        if st.anim_vars.remove(vid) is .Some(v0) {
+            let v = v0
+            v.sb_refs = sat_sub_u32(v.sb_refs, 1u32)
+            st.anim_vars.insert(vid, v)
+            anim_var_maybe_drop(mut st, vid)
+        }
+    }
+    if s.tag_obj != 0u64 { any_com_release(mut st, s.tag_obj) }
+    if s.handler != 0u64 { any_com_release(mut st, s.handler) }
+}
+
+priv fn anim_sb_add_transition(mut st: TextUi2State, sb_va: u64, var_va: u64, tr_va: u64) -> i32 {
+    if sb_va == 0u64 || var_va == 0u64 || tr_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(sfe) = com_lookup_kind(st, sb_va, CK_ANIM_SB) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(vfe) = com_lookup_kind(st, var_va, CK_ANIM_VAR) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(tfe) = com_lookup_kind(st, tr_va, CK_ANIM_TR) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(tr_obj) = st.anim_trs.get_cloned(tfe.obj_id) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(sb) = st.anim_sbs.remove(sfe.obj_id) else { return win32_abi_core.E_INVALIDARG }
+    if sb.status != UIA_SB_BUILDING {
+        st.anim_sbs.insert(sfe.obj_id, move sb)
+        return HR_UI_E_OBJECT_SEALED
+    }
+    sb.entries.push(AnimSbEntry { var_id: vfe.obj_id, tr: tr_obj.data })
+    st.anim_sbs.insert(sfe.obj_id, move sb)
+    if st.anim_vars.remove(vfe.obj_id) is .Some(v0) {
+        let v = v0
+        v.sb_refs = sat_add_u32(v.sb_refs, 1u32)
+        st.anim_vars.insert(vfe.obj_id, v)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn anim_sb_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_ANIM_SB) else { return 0u32 }
+    let .Some(s) = st.anim_sbs.remove(fe.obj_id) else { return 0u32 }
+    s.com_refs = sat_add_u32(s.com_refs, 1u32)
+    let nr = s.com_refs
+    st.anim_sbs.insert(fe.obj_id, move s)
+    nr
+}
+
+priv fn anim_dispatch_sb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IUIANIMATION_STORYBOARD {
+                let _ = anim_sb_add_ref(mut st, a.rcx)
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            ret_hr(win32_abi_core.E_NOINTERFACE)
+        }
+        1u64 => ret_u32(anim_sb_add_ref(mut st, a.rcx))
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_u32(0u32) }
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if s.com_refs <= 1u32 {
+                let f = s.face_va
+                s.com_refs = 0u32
+                s.face_va = 0u64
+                let tag = s.tag_obj
+                let h = s.handler
+                s.tag_obj = 0u64
+                s.handler = 0u64
+                st.anim_sbs.insert(fe.obj_id, move s)
+                if f != 0u64 { com_retire_face(mut st, f) }
+                if tag != 0u64 { any_com_release(mut st, tag) }
+                if h != 0u64 { any_com_release(mut st, h) }
+                anim_sb_maybe_drop(mut st, fe.obj_id)
+                st.anim_live_objects = sat_sub_u32(st.anim_live_objects, 1u32)
+                return ret_u32(0u32)
+            }
+            s.com_refs -= 1u32
+            let nr = s.com_refs
+            st.anim_sbs.insert(fe.obj_id, move s)
+            ret_u32(nr)
+        }
+        3u64 | 6u64 | 7u64 => ret_hr(anim_sb_add_transition(mut st, a.rcx, a.rdx, a.r8))
+        4u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let kf = st.anim_next_keyframe
+            st.anim_next_keyframe += 1u64
+            let _ = guest_wr_u64(a.r9, kf)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        5u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let kf = st.anim_next_keyframe
+            st.anim_next_keyframe += 1u64
+            let _ = guest_wr_u64(a.r8, kf)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        8u64 | 9u64 => ret_hr(win32_abi_core.S_OK)
+        10u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            s.longest_delay = a.f64(1u64)
+            st.anim_sbs.insert(fe.obj_id, move s)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        11u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let now = a.f64(1u64)
+            let res_va = a.r8
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if s.status != UIA_SB_BUILDING {
+                st.anim_sbs.insert(fe.obj_id, move s)
+                if res_va != 0u64 { let _ = guest_wr_u32(res_va, UIA_SCHED_ALREADY) }
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            s.status = UIA_SB_PLAYING
+            s.start_time = now
+            s.elapsed = 0.0f64
+            let snap: Vec<AnimSbEntry> = Vec.with_capacity(s.entries.len())
+            for i in 0u64..s.entries.len() { snap.push(s.entries[i]) }
+            st.anim_sbs.insert(fe.obj_id, move s)
+            for i in 0u64..snap.len() {
+                anim_var_apply_tr(mut st, snap[i].var_id, snap[i].tr, now)
+            }
+            if res_va != 0u64 { let _ = guest_wr_u32(res_va, UIA_SCHED_OK) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        12u64 | 13u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            s.status = UIA_SB_FINISHED
+            st.anim_sbs.insert(fe.obj_id, move s)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        14u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            s.status = UIA_SB_CANCELLED
+            st.anim_sbs.insert(fe.obj_id, move s)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        15u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = any_com_add_ref(mut st, a.rdx) }
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else {
+                if a.rdx != 0u64 { any_com_release(mut st, a.rdx) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = s.tag_obj
+            s.tag_obj = a.rdx
+            s.tag_id = a.u32(2u64)
+            st.anim_sbs.insert(fe.obj_id, move s)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        16u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let (tobj, tid) = match st.anim_sbs.get_view(fe.obj_id) {
+                .Some(s) => (s.tag_obj, s.tag_id)
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            if a.rdx != 0u64 {
+                if tobj != 0u64 { let _ = any_com_add_ref(mut st, tobj) }
+                let _ = guest_wr_u64(a.rdx, tobj)
+            }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, tid) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        17u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let status = match st.anim_sbs.get_view(fe.obj_id) { .Some(s) => s.status, .None => return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, status)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        18u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let el = match st.anim_sbs.get_view(fe.obj_id) { .Some(s) => s.elapsed, .None => return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_f64(a.rdx, el)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        19u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_SB) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = any_com_add_ref(mut st, a.rdx) }
+            let .Some(s) = st.anim_sbs.remove(fe.obj_id) else {
+                if a.rdx != 0u64 { any_com_release(mut st, a.rdx) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = s.handler
+            s.handler = a.rdx
+            st.anim_sbs.insert(fe.obj_id, move s)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIAnimationManager (22 slots) + IUIAnimationTimerUpdateHandler (6 slots) ---
+
+priv fn anim_mgr_qi(mut st: TextUi2State, oid: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    let .Some(m) = st.anim_mgrs.remove(oid) else { return win32_abi_core.E_INVALIDARG }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IUIANIMATION_MANAGER {
+        m.face_mgr
+    } else if iid == IID_IUIANIMATION_TIMER_UPDATE_HANDLER {
+        m.face_upd
+    } else {
+        st.anim_mgrs.insert(oid, move m)
+        return win32_abi_core.E_NOINTERFACE
+    }
+    m.refs = sat_add_u32(m.refs, 1u32)
+    st.anim_mgrs.insert(oid, move m)
+    let _ = guest_wr_u64(ppv_va, target)
+    win32_abi_core.S_OK
+}
+
+priv fn anim_mgr_release_children(mut st: TextUi2State, vars: Vec<u32>, sbs: Vec<u32>) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    for i in 0u64..vars.len() {
+        let vid = vars[i]
+        if st.anim_vars.remove(vid) is .Some(v0) {
+            let v = v0
+            v.mgr_refs = sat_sub_u32(v.mgr_refs, 1u32)
+            st.anim_vars.insert(vid, v)
+            anim_var_maybe_drop(mut st, vid)
+        }
+    }
+    for i in 0u64..sbs.len() {
+        let sid = sbs[i]
+        if st.anim_sbs.remove(sid) is .Some(s) {
+            s.mgr_refs = sat_sub_u32(s.mgr_refs, 1u32)
+            st.anim_sbs.insert(sid, move s)
+            anim_sb_maybe_drop(mut st, sid)
+        }
+    }
+}
+
+priv fn anim_mgr_release(mut st: TextUi2State, oid: u32) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(m) = st.anim_mgrs.remove(oid) else { return 0u32 }
+    if m.refs <= 1u32 {
+        com_retire_face(mut st, m.face_mgr)
+        com_retire_face(mut st, m.face_upd)
+        anim_mgr_release_children(mut st, m.var_ids, m.sb_ids)
+        if m.event_handler != 0u64 { any_com_release(mut st, m.event_handler) }
+        if m.timer_client_handler != 0u64 { any_com_release(mut st, m.timer_client_handler) }
+        st.anim_live_objects = sat_sub_u32(st.anim_live_objects, 1u32)
+        return 0u32
+    }
+    m.refs -= 1u32
+    let nr = m.refs
+    st.anim_mgrs.insert(oid, move m)
+    nr
+}
+
+priv fn anim_mgr_update(mut st: TextUi2State, oid: u32, now: f64, res_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let (paused, vars, sbs) = match st.anim_mgrs.get_view(oid) {
+        .Some(m) => {
+            let vs: Vec<u32> = Vec.with_capacity(m.var_ids.len())
+            for i in 0u64..m.var_ids.len() { vs.push(m.var_ids[i]) }
+            let ss: Vec<u32> = Vec.with_capacity(m.sb_ids.len())
+            for i in 0u64..m.sb_ids.len() { ss.push(m.sb_ids[i]) }
+            (m.paused, move vs, move ss)
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    let changed = false
+    if !paused {
+        for i in 0u64..vars.len() {
+            let vid = vars[i]
+            if st.anim_vars.remove(vid) is .Some(v0) {
+                let v = v0
+                if v.has_active {
+                    let el = std.f64.max(now - v.active_start_time, 0.0f64)
+                    let dur = tr_duration(v.active_tr)
+                    let next = anim_var_clamp(v, tr_sample(v.active_tr, v.active_start_value, el))
+                    if std.f64.abs(next - v.value) > std.f64.EPSILON { changed = true }
+                    v.previous_value = v.value
+                    v.value = next
+                    if el >= dur { v.has_active = false }
+                }
+                st.anim_vars.insert(vid, v)
+            }
+        }
+        for i in 0u64..sbs.len() {
+            let sid = sbs[i]
+            if st.anim_sbs.remove(sid) is .Some(s) {
+                if s.status == UIA_SB_PLAYING || s.status == UIA_SB_SCHEDULED {
+                    s.elapsed = std.f64.max(now - s.start_time, 0.0f64)
+                    let max_d = 0.0f64
+                    for j in 0u64..s.entries.len() {
+                        let d = tr_duration(s.entries[j].tr)
+                        if d > max_d { max_d = d }
+                    }
+                    if s.elapsed >= max_d { s.status = UIA_SB_FINISHED }
+                }
+                st.anim_sbs.insert(sid, move s)
+            }
+        }
+    }
+    if res_va != 0u64 {
+        let _ = guest_wr_u32(res_va, if changed { UIA_UPD_CHANGED } else { UIA_UPD_NO_CHANGE })
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn anim_dispatch_mgr(mut st: TextUi2State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(fe) = com_lookup_face(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    if fe.kind != CK_ANIM_MGR && fe.kind != CK_ANIM_UPD { return ret_hr(win32_abi_core.E_INVALIDARG) }
+    let oid = fe.obj_id
+    if slot == 0u64 { return ret_hr(anim_mgr_qi(mut st, oid, a.rdx, a.r8)) }
+    if slot == 1u64 {
+        let .Some(m) = st.anim_mgrs.remove(oid) else { return ret_u32(0u32) }
+        m.refs = sat_add_u32(m.refs, 1u32)
+        let nr = m.refs
+        st.anim_mgrs.insert(oid, move m)
+        return ret_u32(nr)
+    }
+    if slot == 2u64 { return ret_u32(anim_mgr_release(mut st, oid)) }
+    if kind == CK_ANIM_UPD {
+        if slot == 3u64 { return ret_hr(anim_mgr_update(mut st, oid, a.f64(1u64), a.r8)) }
+        if slot == 4u64 || slot == 5u64 {
+            let nh = if slot == 4u64 { a.rdx } else { 0u64 }
+            if nh != 0u64 { let _ = any_com_add_ref(mut st, nh) }
+            let .Some(m) = st.anim_mgrs.remove(oid) else {
+                if nh != 0u64 { any_com_release(mut st, nh) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = m.timer_client_handler
+            m.timer_client_handler = nh
+            st.anim_mgrs.insert(oid, move m)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            return ret_hr(win32_abi_core.S_OK)
+        }
+        return ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+    match slot {
+        3u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let init = a.f64(1u64)
+            let vid = next_u32_id(mut st)
+            let .Some(vf) = com_alloc_face(mut st, CK_ANIM_VAR, vid, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            let vs = AnimVarState {
+                value: init, previous_value: init, final_value: init,
+                lower_bound: std.f64.NEG_INFINITY, upper_bound: std.f64.INFINITY,
+                has_lower: false, has_upper: false, rounding_mode: UIA_ROUND_NEAREST,
+                com_refs: 1u32, mgr_refs: 1u32, sb_refs: 0u32, face_va: vf,
+            }
+            st.anim_vars.insert(vid, vs)
+            st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+            if st.anim_mgrs.remove(oid) is .Some(m) {
+                m.var_ids.push(vid)
+                st.anim_mgrs.insert(oid, move m)
+            }
+            let _ = guest_wr_u64(a.r8, vf)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(vfe) = com_lookup_kind(st, a.rdx, CK_ANIM_VAR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(tfe) = com_lookup_kind(st, a.r8, CK_ANIM_TR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(tr_obj) = st.anim_trs.get_cloned(tfe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            anim_var_apply_tr(mut st, vfe.obj_id, tr_obj.data, a.f64(3u64))
+            ret_hr(win32_abi_core.S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let sid = next_u32_id(mut st)
+            let .Some(sf) = com_alloc_face(mut st, CK_ANIM_SB, sid, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            st.anim_sbs.insert(sid, AnimSbObj {
+                com_refs: 1u32, mgr_refs: 1u32, face_va: sf, status: UIA_SB_BUILDING,
+                start_time: 0.0f64, elapsed: 0.0f64, longest_delay: 0.0f64,
+                tag_obj: 0u64, tag_id: 0u32, handler: 0u64, entries: Vec.new(),
+            })
+            st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+            if st.anim_mgrs.remove(oid) is .Some(m) {
+                m.sb_ids.push(sid)
+                st.anim_mgrs.insert(oid, move m)
+            }
+            let _ = guest_wr_u64(a.rdx, sf)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        6u64 | 7u64 => {
+            let finish = slot == 6u64
+            let (vars, sbs) = match st.anim_mgrs.get_view(oid) {
+                .Some(m) => {
+                    let vs: Vec<u32> = Vec.with_capacity(m.var_ids.len())
+                    for i in 0u64..m.var_ids.len() { vs.push(m.var_ids[i]) }
+                    let ss: Vec<u32> = Vec.with_capacity(m.sb_ids.len())
+                    for i in 0u64..m.sb_ids.len() { ss.push(m.sb_ids[i]) }
+                    (move vs, move ss)
+                }
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            for i in 0u64..vars.len() {
+                if st.anim_vars.remove(vars[i]) is .Some(v0) {
+                    let v = v0
+                    if finish { v.previous_value = v.value; v.value = v.final_value }
+                    v.has_active = false
+                    st.anim_vars.insert(vars[i], v)
+                }
+            }
+            for i in 0u64..sbs.len() {
+                if st.anim_sbs.remove(sbs[i]) is .Some(s) {
+                    s.status = if finish { UIA_SB_FINISHED } else { UIA_SB_CANCELLED }
+                    st.anim_sbs.insert(sbs[i], move s)
+                }
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        8u64 => ret_hr(anim_mgr_update(mut st, oid, a.f64(1u64), a.r8))
+        9u64 | 10u64 => {
+            if a.r9 != 0u64 { let _ = guest_wr_u64(a.r9, 0u64) }
+            ret_hr(win32_abi_core.E_FAIL)
+        }
+        11u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let busy = false
+            if st.anim_mgrs.get_view(oid) is .Some(m) {
+                for i in 0u64..m.var_ids.len() {
+                    if st.anim_vars.get_cloned(m.var_ids[i]) is .Some(v) {
+                        if v.has_active { busy = true; break }
+                    }
+                }
+            }
+            let _ = guest_wr_u32(a.rdx, if busy { UIA_MGR_BUSY } else { UIA_MGR_IDLE })
+            ret_hr(win32_abi_core.S_OK)
+        }
+        12u64 => {
+            if st.anim_mgrs.remove(oid) is .Some(m) { m.mode = a.u32(1u64); st.anim_mgrs.insert(oid, move m) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        13u64 | 14u64 => {
+            if st.anim_mgrs.remove(oid) is .Some(m) { m.paused = slot == 13u64; st.anim_mgrs.insert(oid, move m) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        15u64 => {
+            if a.rdx != 0u64 { let _ = any_com_add_ref(mut st, a.rdx) }
+            let .Some(m) = st.anim_mgrs.remove(oid) else {
+                if a.rdx != 0u64 { any_com_release(mut st, a.rdx) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = m.event_handler
+            m.event_handler = a.rdx
+            st.anim_mgrs.insert(oid, move m)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        16u64 | 17u64 | 18u64 | 19u64 => ret_hr(win32_abi_core.S_OK)
+        20u64 => {
+            if st.anim_mgrs.remove(oid) is .Some(m) { m.default_delay = a.f64(1u64); st.anim_mgrs.insert(oid, move m) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        21u64 => {
+            let .Some(m) = st.anim_mgrs.remove(oid) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let vs = std.mem.replace(mut m.var_ids, Vec.new())
+            let ss = std.mem.replace(mut m.sb_ids, Vec.new())
+            let h1 = m.event_handler
+            let h2 = m.timer_client_handler
+            m.event_handler = 0u64
+            m.timer_client_handler = 0u64
+            st.anim_mgrs.insert(oid, move m)
+            anim_mgr_release_children(mut st, vs, ss)
+            if h1 != 0u64 { any_com_release(mut st, h1) }
+            if h2 != 0u64 { any_com_release(mut st, h2) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIAnimationTimer (10 slots) ---
+
+priv fn anim_tmr_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_ANIM_TMR) else { return 0u32 }
+    let .Some(t) = st.anim_tmrs.remove(fe.obj_id) else { return 0u32 }
+    t.refs = sat_add_u32(t.refs, 1u32)
+    let nr = t.refs
+    st.anim_tmrs.insert(fe.obj_id, t)
+    nr
+}
+
+priv fn anim_dispatch_tmr(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IUIANIMATION_TIMER {
+                let _ = anim_tmr_add_ref(mut st, a.rcx)
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            ret_hr(win32_abi_core.E_NOINTERFACE)
+        }
+        1u64 => ret_u32(anim_tmr_add_ref(mut st, a.rcx))
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TMR) else { return ret_u32(0u32) }
+            let .Some(t) = st.anim_tmrs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if t.refs <= 1u32 {
+                com_retire_face(mut st, t.face_va)
+                if t.update_handler != 0u64 { any_com_release(mut st, t.update_handler) }
+                if t.event_handler != 0u64 { any_com_release(mut st, t.event_handler) }
+                st.anim_live_objects = sat_sub_u32(st.anim_live_objects, 1u32)
+                return ret_u32(0u32)
+            }
+            t.refs -= 1u32
+            let nr = t.refs
+            st.anim_tmrs.insert(fe.obj_id, t)
+            ret_u32(nr)
+        }
+        3u64 | 4u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TMR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = any_com_add_ref(mut st, a.rdx) }
+            let .Some(t) = st.anim_tmrs.remove(fe.obj_id) else {
+                if a.rdx != 0u64 { any_com_release(mut st, a.rdx) }
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let prev = if slot == 3u64 {
+                let p = t.update_handler; t.update_handler = a.rdx; p
+            } else {
+                let p = t.event_handler; t.event_handler = a.rdx; p
+            }
+            st.anim_tmrs.insert(fe.obj_id, t)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        5u64 | 6u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TMR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if st.anim_tmrs.remove(fe.obj_id) is .Some(t0) { let t = t0; t.enabled = slot == 5u64; st.anim_tmrs.insert(fe.obj_id, t) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        7u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TMR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let en = match st.anim_tmrs.get_cloned(fe.obj_id) { .Some(t) => t.enabled, .None => false }
+            ret_hr(if en { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE })
+        }
+        8u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TMR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(t) = st.anim_tmrs.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let now = TextUi2Host.qpc_now()
+            let freq = TextUi2Host.qpc_freq()
+            let delta = if now > t.epoch_qpc { (now - t.epoch_qpc).to_f64() } else { 0.0f64 }
+            let secs = if freq > 0i64 { delta / freq.to_f64() } else { 0.0f64 }
+            let _ = guest_wr_f64(a.rdx, secs)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        9u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_TMR) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if st.anim_tmrs.remove(fe.obj_id) is .Some(t0) { let t = t0; t.fps_threshold = a.u32(1u64); st.anim_tmrs.insert(fe.obj_id, t) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIAnimationTransitionLibrary (15), Factory (4), ClassFactory (5) ---
+
+priv fn anim_emit_tr(mut st: TextUi2State, out_va: u64, data: AnimTrData) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(f) = anim_new_tr(mut st, data) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, f)
+    win32_abi_core.S_OK
+}
+
+priv fn anim_simple_qi(mut st: TextUi2State, kind: u32, expected: port_bytes.Guid, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == expected {
+        let _ = anim_simple_add_ref(mut st, kind, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn anim_simple_add_ref(mut st: TextUi2State, kind: u32, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, kind) else { return 0u32 }
+    let .Some(o) = st.anim_simples.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.anim_simples.insert(fe.obj_id, AnimSimpleObj { refs: nr, face_va: o.face_va, cls: o.cls })
+    nr
+}
+
+priv fn anim_simple_release(mut st: TextUi2State, kind: u32, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, kind) else { return 0u32 }
+    let .Some(o) = st.anim_simples.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_va)
+        st.anim_live_objects = sat_sub_u32(st.anim_live_objects, 1u32)
+        return 0u32
+    }
+    let nr = o.refs - 1u32
+    st.anim_simples.insert(fe.obj_id, AnimSimpleObj { refs: nr, face_va: o.face_va, cls: o.cls })
+    nr
+}
+
+priv fn anim_dispatch_lib(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => ret_hr(anim_simple_qi(mut st, CK_ANIM_LIB, IID_IUIANIMATION_TRANSITION_LIBRARY, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(anim_simple_add_ref(mut st, CK_ANIM_LIB, a.rcx))
+        2u64 => ret_u32(anim_simple_release(mut st, CK_ANIM_LIB, a.rcx))
+        3u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(anim_emit_tr(mut st, a.r8, AnimTrData { kind: TR_INSTANT, p0: a.f64(1u64) }))
+        }
+        4u64 | 11u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let d = a.f64(1u64)
+            if d < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, a.r8, AnimTrData { kind: TR_CONST, p0: d }))
+        }
+        5u64 => {
+            let out = a.arg(4u64)
+            if out == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let delay = a.f64(1u64)
+            let hold = a.f64(3u64)
+            if delay < 0.0f64 || hold < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, out, AnimTrData { kind: TR_DISCRETE, p0: delay, p1: a.f64(2u64), p2: hold }))
+        }
+        6u64 | 13u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let d = a.f64(1u64)
+            if d < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let k = if slot == 6u64 { TR_LINEAR } else { TR_SMOOTH_STOP }
+            ret_hr(anim_emit_tr(mut st, a.r9, AnimTrData { kind: k, p0: d, p1: a.f64(2u64) }))
+        }
+        7u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let sp = a.f64(1u64)
+            if sp <= 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, a.r9, AnimTrData { kind: TR_LINEAR_SPEED, p0: sp, p1: a.f64(2u64) }))
+        }
+        8u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let d = a.f64(1u64)
+            if d < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, a.r9, AnimTrData { kind: TR_CONST, p0: d }))
+        }
+        9u64 => {
+            let out = a.arg(6u64)
+            if out == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let d = a.f64(1u64)
+            if d < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, out, AnimTrData { kind: TR_SIN_RANGE, p0: d, p1: a.f64(2u64), p2: a.f64(3u64), p3: a.f64(4u64) }))
+        }
+        10u64 => {
+            let out = a.arg(5u64)
+            if out == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let d = a.f64(1u64)
+            if d < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, out, AnimTrData { kind: TR_ACCEL_DECEL, p0: d, p1: a.f64(2u64) }))
+        }
+        12u64 => {
+            let out = a.arg(4u64)
+            if out == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let d = a.f64(1u64)
+            if d < 0.0f64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(anim_emit_tr(mut st, out, AnimTrData { kind: TR_CUBIC, p0: d, p1: a.f64(2u64) }))
+        }
+        14u64 => {
+            let out = a.arg(4u64)
+            if out == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(anim_emit_tr(mut st, out, AnimTrData { kind: TR_INSTANT, p0: a.f64(1u64) }))
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn anim_dispatch_fac(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => ret_hr(anim_simple_qi(mut st, CK_ANIM_FAC, IID_IUIANIMATION_TRANSITION_FACTORY, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(anim_simple_add_ref(mut st, CK_ANIM_FAC, a.rcx))
+        2u64 => ret_u32(anim_simple_release(mut st, CK_ANIM_FAC, a.rcx))
+        3u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(anim_emit_tr(mut st, a.r8, AnimTrData { kind: TR_CUSTOM, p0: 0.0f64 }))
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn anim_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => ret_hr(anim_simple_qi(mut st, CK_ANIM_CF, IID_ICLASS_FACTORY, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(anim_simple_add_ref(mut st, CK_ANIM_CF, a.rcx))
+        2u64 => ret_u32(anim_simple_release(mut st, CK_ANIM_CF, a.rcx))
+        3u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            if a.rdx != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_ANIM_CF) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(cf) = st.anim_simples.get_cloned(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if cf.cls == ANIM_CLS_MGR {
+                let id = next_u32_id(mut st)
+                let .Some(fm) = com_alloc_face(mut st, CK_ANIM_MGR, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                let .Some(fu) = com_alloc_face(mut st, CK_ANIM_UPD, id, 1u8) else {
+                    com_retire_face(mut st, fm); return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+                }
+                st.anim_mgrs.insert(id, AnimMgrObj {
+                    refs: 1u32, face_mgr: fm, face_upd: fu, mode: 1u32, paused: false, default_delay: 0.0f64,
+                    var_ids: Vec.new(), sb_ids: Vec.new(), event_handler: 0u64, timer_client_handler: 0u64,
+                })
+                st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+                let hr = anim_mgr_qi(mut st, id, a.r8, a.r9)
+                let _ = anim_mgr_release(mut st, id)
+                ret_hr(hr)
+            } else if cf.cls == ANIM_CLS_TMR {
+                let id = next_u32_id(mut st)
+                let .Some(ft) = com_alloc_face(mut st, CK_ANIM_TMR, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                let ep = TextUi2Host.qpc_now()
+                st.anim_tmrs.insert(id, AnimTmrObj { refs: 1u32, face_va: ft, epoch_qpc: ep, fps_threshold: 30u32 })
+                st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+                let hr = low_i32(anim_dispatch_tmr(mut st, 0u64, Win64Args.from_host_call(ft, a.r8, a.r9, 0u64, 0u64)).rax)
+                let _ = anim_dispatch_tmr(mut st, 2u64, Win64Args.from_host_call(ft, 0u64, 0u64, 0u64, 0u64))
+                ret_hr(hr)
+            } else {
+                let (ck, exp) = if cf.cls == ANIM_CLS_LIB {
+                    (CK_ANIM_LIB, IID_IUIANIMATION_TRANSITION_LIBRARY)
+                } else {
+                    (CK_ANIM_FAC, IID_IUIANIMATION_TRANSITION_FACTORY)
+                }
+                let id = next_u32_id(mut st)
+                let .Some(f) = com_alloc_face(mut st, ck, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                st.anim_simples.insert(id, AnimSimpleObj { refs: 1u32, face_va: f, cls: cf.cls })
+                st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+                let hr = anim_simple_qi(mut st, ck, exp, f, a.r8, a.r9)
+                let _ = anim_simple_release(mut st, ck, f)
+                ret_hr(hr)
+            }
+        }
+        4u64 => ret_hr(win32_abi_core.S_OK)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn anim_dll_get_class_object(mut st: TextUi2State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
+    let cls = if clsid == CLSID_UIANIMATION_MANAGER {
+        ANIM_CLS_MGR
+    } else if clsid == CLSID_UIANIMATION_TIMER {
+        ANIM_CLS_TMR
+    } else if clsid == CLSID_UIANIMATION_TRANSITION_LIBRARY {
+        ANIM_CLS_LIB
+    } else if clsid == CLSID_UIANIMATION_TRANSITION_FACTORY {
+        ANIM_CLS_FAC
+    } else {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    let id = next_u32_id(mut st)
+    let .Some(f) = com_alloc_face(mut st, CK_ANIM_CF, id, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.anim_simples.insert(id, AnimSimpleObj { refs: 1u32, face_va: f, cls })
+    st.anim_live_objects = sat_add_u32(st.anim_live_objects, 1u32)
+    let hr = anim_simple_qi(mut st, CK_ANIM_CF, IID_ICLASS_FACTORY, f, riid_va, ppv_va)
+    let _ = anim_simple_release(mut st, CK_ANIM_CF, f)
+    hr
+}
+
+priv fn anim_dll_can_unload_now(st: TextUi2State) -> i32 {
+    if st.anim_live_objects == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}

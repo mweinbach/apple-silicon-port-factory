@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uiribbon.rs (ported from Wine 11.23
+// dlls/uiribbon/).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Windows Ribbon Framework (`uiribbon.dll`): `CLSID_UIRibbonFramework`,
+/// `CLSID_UIRibbonImageFromBitmapFactory`, `IUIFramework`, `IUIRibbon`,
+/// `IUIImageFromBitmap`, and `IUIImage`.
+namespace win32_t3_text_ui_2
+
+priv const UI_OWNERSHIP_TRANSFER: u32 = 0u32
+priv const RIB_CLASS_FRAMEWORK: u8 = 0u8
+priv const RIB_CLASS_IMAGE_FACTORY: u8 = 1u8
+
+@derive(Copy, Default, Eq)
+priv struct RibPropEntry {
+    command_id: u32 = 0u32
+    key: [u8; 20] = [0u8; 20]
+    val: [u8; 24] = [0u8; 24]
+}
+
+@derive(Copy, Default, Eq)
+priv struct RibCfObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    cls: u8 = 0u8
+}
+
+@derive(Copy, Default, Eq)
+priv struct RibViewObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    height: u32 = 147u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct RibImgObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+    bitmap: u64 = 0u64
+    owns_bitmap: bool = false
+}
+
+@derive(Copy, Default, Eq)
+priv struct RibIfbObj {
+    refs: u32 = 1u32
+    face_va: u64 = 0u64
+}
+
+priv struct RibFwObj {
+    refs: u32
+    face_va: u64
+    initialized: bool
+    frame_hwnd: u64
+    application: u64
+    modes: i32
+    props: Vec<RibPropEntry>
+}
+
+priv fn rib_bytes20_eq(a: [u8; 20], b: [u8; 20]) -> bool {
+    for i in 0u64..20u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn rib_rd20(addr: u64) -> Option<[u8; 20]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 20u64) { return .None }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { out[i] = guest_rd_u8(addr + i)? }
+    .Some(out)
+}
+
+priv fn rib_rd24(addr: u64) -> Option<[u8; 24]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    let out: [u8; 24] = [0u8; 24]
+    for i in 0u64..24u64 { out[i] = guest_rd_u8(addr + i)? }
+    .Some(out)
+}
+
+priv fn rib_wr24(addr: u64, v: [u8; 24]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return false }
+    for i in 0u64..24u64 {
+        if !guest_wr_u8(addr + i, v[i]) { return false }
+    }
+    true
+}
+
+// --- IUIRibbon (6 slots) ---
+
+priv fn rib_view_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IUI_RIBBON {
+        let _ = rib_view_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn rib_view_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_VIEW) else { return 0u32 }
+    let .Some(o) = st.rib_views.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.rib_views.insert(fe.obj_id, RibViewObj { refs: nr, face_va: o.face_va, height: o.height })
+    nr
+}
+
+priv fn rib_view_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_VIEW) else { return 0u32 }
+    let .Some(o) = st.rib_views.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_va)
+        st.rib_live_objects = sat_sub_u32(st.rib_live_objects, 1u32)
+        return 0u32
+    }
+    let nr = o.refs - 1u32
+    st.rib_views.insert(fe.obj_id, RibViewObj { refs: nr, face_va: o.face_va, height: o.height })
+    nr
+}
+
+priv fn rib_dispatch_view(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => ret_hr(rib_view_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(rib_view_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(rib_view_release(mut st, a.rcx))
+        3u64 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_VIEW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let h = match st.rib_views.get_cloned(fe.obj_id) { .Some(v) => v.height, .None => 147u32 }
+            let _ = guest_wr_u32(a.rdx, h)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 | 5u64 => ret_hr(if a.rdx == 0u64 { win32_abi_core.E_POINTER } else { win32_abi_core.S_OK })
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIFramework (12 slots) ---
+
+priv fn rib_fw_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IUI_FRAMEWORK {
+        let _ = rib_fw_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn rib_fw_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_FW) else { return 0u32 }
+    let .Some(o) = st.rib_fws.remove(fe.obj_id) else { return 0u32 }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    let nr = o.refs
+    st.rib_fws.insert(fe.obj_id, move o)
+    nr
+}
+
+priv fn rib_fw_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_FW) else { return 0u32 }
+    let .Some(o) = st.rib_fws.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        let app = o.application
+        com_retire_face(mut st, o.face_va)
+        st.rib_live_objects = sat_sub_u32(st.rib_live_objects, 1u32)
+        if app != 0u64 { any_com_release(mut st, app) }
+        return 0u32
+    }
+    o.refs -= 1u32
+    let nr = o.refs
+    st.rib_fws.insert(fe.obj_id, move o)
+    nr
+}
+
+priv fn rib_dispatch_fw(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => ret_hr(rib_fw_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(rib_fw_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(rib_fw_release(mut st, a.rcx))
+        3u64 => {
+            if a.rcx == 0u64 || a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = any_com_add_ref(mut st, a.r8)
+            let .Some(o) = st.rib_fws.remove(fe.obj_id) else {
+                any_com_release(mut st, a.r8)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            if o.initialized {
+                st.rib_fws.insert(fe.obj_id, move o)
+                any_com_release(mut st, a.r8)
+                return ret_hr(win32_abi_core.E_UNEXPECTED)
+            }
+            let prev = o.application
+            o.initialized = true
+            o.frame_hwnd = a.rdx
+            o.application = a.r8
+            st.rib_fws.insert(fe.obj_id, move o)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.rib_fws.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let prev = o.application
+            o.initialized = false
+            o.frame_hwnd = 0u64
+            o.application = 0u64
+            o.props.clear()
+            st.rib_fws.insert(fe.obj_id, move o)
+            if prev != 0u64 { any_com_release(mut st, prev) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        5u64 => {
+            if a.rcx == 0u64 || a.r8 == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let init = match st.rib_fws.get_view(fe.obj_id) { .Some(o) => o.initialized, .None => false }
+            ret_hr(if init { win32_abi_core.S_OK } else { win32_abi_core.E_UNEXPECTED })
+        }
+        6u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let init = match st.rib_fws.get_view(fe.obj_id) { .Some(o) => o.initialized, .None => false }
+            if !init { return ret_hr(win32_abi_core.E_UNEXPECTED) }
+            if a.u32(1u64) != 0u32 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let vid = next_u32_id(mut st)
+            let .Some(vf) = com_alloc_face(mut st, CK_RIB_VIEW, vid, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            st.rib_views.insert(vid, RibViewObj { refs: 1u32, face_va: vf, height: 147u32 })
+            st.rib_live_objects = sat_add_u32(st.rib_live_objects, 1u32)
+            let hr = rib_view_qi(mut st, vf, a.r8, a.r9)
+            let _ = rib_view_release(mut st, vf)
+            ret_hr(hr)
+        }
+        7u64 => {
+            if a.rcx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(pk) = rib_rd20(a.r8) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let cmd = a.u32(1u64)
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if st.rib_fws.get_view(fe.obj_id) is .Some(o) {
+                for i in 0u64..o.props.len() {
+                    if o.props[i].command_id == cmd && rib_bytes20_eq(o.props[i].key, pk) {
+                        let _ = rib_wr24(a.r9, o.props[i].val)
+                        return ret_hr(win32_abi_core.S_OK)
+                    }
+                }
+            }
+            let _ = guest_zero_bytes(a.r9, 24u64)
+            ret_hr(win32_abi_core.E_FAIL)
+        }
+        8u64 => {
+            if a.rcx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(pk) = rib_rd20(a.r8) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(pv) = rib_rd24(a.r9) else { return ret_hr(win32_abi_core.E_POINTER) }
+            let cmd = a.u32(1u64)
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.rib_fws.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let found = for i in 0u64..o.props.len() {
+                if o.props[i].command_id == cmd && rib_bytes20_eq(o.props[i].key, pk) {
+                    o.props[i].val = pv
+                    break true
+                }
+            } else { false }
+            if !found { o.props.push(RibPropEntry { command_id: cmd, key: pk, val: pv }) }
+            st.rib_fws.insert(fe.obj_id, move o)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        9u64 | 10u64 => ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })
+        11u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_FW) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.rib_fws.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            o.modes = a.i32(1u64)
+            st.rib_fws.insert(fe.obj_id, move o)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IUIImage (4 slots) & IUIImageFromBitmap (4 slots) ---
+
+priv fn rib_img_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_IMG) else { return 0u32 }
+    let .Some(o) = st.rib_imgs.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.rib_imgs.insert(fe.obj_id, RibImgObj { refs: nr, face_va: o.face_va, bitmap: o.bitmap, owns_bitmap: o.owns_bitmap })
+    nr
+}
+
+priv fn rib_dispatch_img(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IUI_IMAGE {
+                let _ = rib_img_add_ref(mut st, a.rcx)
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            ret_hr(win32_abi_core.E_NOINTERFACE)
+        }
+        1u64 => ret_u32(rib_img_add_ref(mut st, a.rcx))
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_IMG) else { return ret_u32(0u32) }
+            let .Some(o) = st.rib_imgs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if o.refs <= 1u32 {
+                com_retire_face(mut st, o.face_va)
+                if o.owns_bitmap && o.bitmap != 0u64 { let _ = TextUi2Host.gdi_delete_object(o.bitmap) }
+                st.rib_live_objects = sat_sub_u32(st.rib_live_objects, 1u32)
+                return ret_u32(0u32)
+            }
+            let nr = o.refs - 1u32
+            st.rib_imgs.insert(fe.obj_id, RibImgObj { refs: nr, face_va: o.face_va, bitmap: o.bitmap, owns_bitmap: o.owns_bitmap })
+            ret_u32(nr)
+        }
+        3u64 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_IMG) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let bmp = match st.rib_imgs.get_cloned(fe.obj_id) { .Some(o) => o.bitmap, .None => 0u64 }
+            let _ = guest_wr_u64(a.rdx, bmp)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn rib_ifb_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IUI_IMAGE_FROM_BITMAP {
+        let _ = rib_ifb_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn rib_ifb_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_IFB) else { return 0u32 }
+    let .Some(o) = st.rib_ifbs.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.rib_ifbs.insert(fe.obj_id, RibIfbObj { refs: nr, face_va: o.face_va })
+    nr
+}
+
+priv fn rib_ifb_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_IFB) else { return 0u32 }
+    let .Some(o) = st.rib_ifbs.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_va)
+        st.rib_live_objects = sat_sub_u32(st.rib_live_objects, 1u32)
+        return 0u32
+    }
+    let nr = o.refs - 1u32
+    st.rib_ifbs.insert(fe.obj_id, RibIfbObj { refs: nr, face_va: o.face_va })
+    nr
+}
+
+priv fn rib_dispatch_ifb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => ret_hr(rib_ifb_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(rib_ifb_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(rib_ifb_release(mut st, a.rcx))
+        3u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let id = next_u32_id(mut st)
+            let .Some(f) = com_alloc_face(mut st, CK_RIB_IMG, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            st.rib_imgs.insert(id, RibImgObj {
+                refs: 1u32, face_va: f, bitmap: a.rdx, owns_bitmap: a.u32(2u64) == UI_OWNERSHIP_TRANSFER,
+            })
+            st.rib_live_objects = sat_add_u32(st.rib_live_objects, 1u32)
+            let _ = guest_wr_u64(a.r9, f)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// --- IClassFactory & DLL Exports ---
+
+priv fn rib_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let _ = rib_cf_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn rib_cf_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_CF) else { return 0u32 }
+    let .Some(o) = st.rib_cfs.remove(fe.obj_id) else { return 0u32 }
+    let nr = sat_add_u32(o.refs, 1u32)
+    st.rib_cfs.insert(fe.obj_id, RibCfObj { refs: nr, face_va: o.face_va, cls: o.cls })
+    nr
+}
+
+priv fn rib_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_CF) else { return 0u32 }
+    let .Some(o) = st.rib_cfs.remove(fe.obj_id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        com_retire_face(mut st, o.face_va)
+        st.rib_live_objects = sat_sub_u32(st.rib_live_objects, 1u32)
+        return 0u32
+    }
+    let nr = o.refs - 1u32
+    st.rib_cfs.insert(fe.obj_id, RibCfObj { refs: nr, face_va: o.face_va, cls: o.cls })
+    nr
+}
+
+priv fn rib_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match slot {
+        0u64 => ret_hr(rib_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(rib_cf_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(rib_cf_release(mut st, a.rcx))
+        3u64 => {
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            if a.rdx != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            let .Some(fe) = com_lookup_kind(st, a.rcx, CK_RIB_CF) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let cls = match st.rib_cfs.get_cloned(fe.obj_id) { .Some(o) => o.cls, .None => return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if cls == RIB_CLASS_FRAMEWORK {
+                let id = next_u32_id(mut st)
+                let .Some(f) = com_alloc_face(mut st, CK_RIB_FW, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                st.rib_fws.insert(id, RibFwObj {
+                    refs: 1u32, face_va: f, initialized: false, frame_hwnd: 0u64, application: 0u64, modes: 0i32, props: Vec.new(),
+                })
+                st.rib_live_objects = sat_add_u32(st.rib_live_objects, 1u32)
+                let hr = rib_fw_qi(mut st, f, a.r8, a.r9)
+                let _ = rib_fw_release(mut st, f)
+                ret_hr(hr)
+            } else {
+                let id = next_u32_id(mut st)
+                let .Some(f) = com_alloc_face(mut st, CK_RIB_IFB, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                st.rib_ifbs.insert(id, RibIfbObj { refs: 1u32, face_va: f })
+                st.rib_live_objects = sat_add_u32(st.rib_live_objects, 1u32)
+                let hr = rib_ifb_qi(mut st, f, a.r8, a.r9)
+                let _ = rib_ifb_release(mut st, f)
+                ret_hr(hr)
+            }
+        }
+        4u64 => ret_hr(win32_abi_core.S_OK)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn rib_dll_get_class_object(
+    mut st: TextUi2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
+    let cls = if clsid == CLSID_UIRIBBON_FRAMEWORK {
+        RIB_CLASS_FRAMEWORK
+    } else if clsid == CLSID_UIRIBBON_IMAGE_FROM_BITMAP_FACTORY {
+        RIB_CLASS_IMAGE_FACTORY
+    } else {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    let id = next_u32_id(mut st)
+    let .Some(f) = com_alloc_face(mut st, CK_RIB_CF, id, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.rib_cfs.insert(id, RibCfObj { refs: 1u32, face_va: f, cls })
+    st.rib_live_objects = sat_add_u32(st.rib_live_objects, 1u32)
+    let hr = rib_cf_qi(mut st, f, riid_va, ppv_va)
+    let _ = rib_cf_release(mut st, f)
+    hr
+}
+
+priv fn rib_dll_can_unload_now(st: TextUi2State) -> i32 {
+    if st.rib_live_objects == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}

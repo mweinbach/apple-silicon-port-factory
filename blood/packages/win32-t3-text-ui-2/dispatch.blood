@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{bcp47langs,
+// fontsub,magnification,mlang,mmcndmgr,msftedit,thumbcache,uianimation,
+// uiautomationcore,uiribbon}.rs (ported from Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Range-split Win64 positional ABI dispatcher (`<= 60` arms per `match`) for
+/// all `231` local `.FnPtr` exports, `1` `Magnifier` window-procedure callback
+/// thunk, and `36` COM vtable classes (`371` slots) in `win32_t3_text_ui_2`
+/// (slot `0xAF`).
+namespace win32_t3_text_ui_2
+
+// ---------------------------------------------------------------------------
+// `Win64Args` positional accessors
+// ---------------------------------------------------------------------------
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.f32(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f32.from_bits(low_u32(raw))
+}
+
+pub fn Win64Args.f64(a: Win64Args, index: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f64.from_bits(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Thin profile and UIA range-validation wrappers
+// ---------------------------------------------------------------------------
+
+priv fn bcp_get_opt_override(st: TextUi2State, is_app: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let val = if is_app {
+        match st.bcp_profile.app_override { .Some(s) => s.clone(), .None => "" }
+    } else {
+        match st.bcp_profile.user_display_override { .Some(s) => s.clone(), .None => "" }
+    }
+    bcp_write_hstr(val, out_va)
+}
+
+priv fn bcp_get_app_manifest_languages(st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let list = bcp_clone_str_vec(st.bcp_profile.app_manifest_languages)
+    bcp_write_hstr(bcp_join_langs(list, delim), out_va)
+}
+
+priv fn bcp_set_app_manifest_languages(mut st: TextUi2State, langs_h: u64, delim: u16) -> i32 needs { TextUi2Host } {
+    st.bcp_profile.app_manifest_languages = bcp_split_langs(bcp_read_hstr(langs_h) ?? "", delim)
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_get_opt_out(flag: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let v = if flag { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+    if !guest_wr_i32(out_va, v) { return win32_abi_core.E_POINTER }
+    win32_abi_core.S_OK
+}
+
+priv fn uia_valid_unit(u: i32) -> bool { u >= 0i32 && u <= 6i32 }
+priv fn uia_valid_ep(ep: i32) -> bool { ep == 0i32 || ep == 1i32 }
+priv fn uia_valid_scroll_pct(v: f64) -> bool { v == -1.0f64 || (v >= 0.0f64 && v <= 100.0f64) }
+
+priv fn uia_dock_set_pos(mut st: TextUi2State, h: u64, pos: i32) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if pos < 0i32 || pos > 5i32 { return win32_abi_core.E_INVALIDARG }
+    uia_pat_direct(mut st, h, 10011i32, 3u64, pos.cast_unsigned().to_u64(), 0u64, 0u64)
+}
+
+priv fn uia_pat_set_wstr(mut st: TextUi2State, h: u64, kind: i32, slot: u64, val: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !guest_readable(val, 2u64) { return win32_abi_core.E_INVALIDARG }
+    uia_pat_direct(mut st, h, kind, slot, val, 0u64, 0u64)
+}
+
+priv fn uia_scroll_pattern(mut st: TextUi2State, h: u64, horiz: i32, vert: i32) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if horiz < 0i32 || horiz > 4i32 || vert < 0i32 || vert > 4i32 { return win32_abi_core.E_INVALIDARG }
+    uia_pat_direct(mut st, h, 10004i32, 3u64, horiz.cast_unsigned().to_u64(), vert.cast_unsigned().to_u64(), 0u64)
+}
+
+priv fn uia_scroll_set_pct(mut st: TextUi2State, h: u64, x: f64, y: f64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_valid_scroll_pct(x) || !uia_valid_scroll_pct(y) { return win32_abi_core.E_INVALIDARG }
+    uia_pat_floating(mut st, h, 10004i32, 4u64, x, y)
+}
+
+priv fn uia_sync_input_start(mut st: TextUi2State, h: u64, ty: i32) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if ty != 1i32 && ty != 2i32 && ty != 4i32 && ty != 8i32 && ty != 16i32 && ty != 32i32 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    uia_pat_direct(mut st, h, 10021i32, 3u64, ty.cast_unsigned().to_u64(), 0u64, 0u64)
+}
+
+priv fn uia_win_set_visual_state(mut st: TextUi2State, h: u64, stv: i32) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if stv < 0i32 || stv > 2i32 { return win32_abi_core.E_INVALIDARG }
+    uia_pat_direct(mut st, h, 10009i32, 3u64, stv.cast_unsigned().to_u64(), 0u64, 0u64)
+}
+
+priv fn uia_tr_expand(mut st: TextUi2State, h: u64, unit: i32) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_valid_unit(unit) { return win32_abi_core.E_INVALIDARG }
+    uia_pat_direct(mut st, h, UIA_PAT_TEXT_RANGE, 6u64, unit.cast_unsigned().to_u64(), 0u64, 0u64)
+}
+
+priv fn uia_tr_find_text(mut st: TextUi2State, h: u64, txt: u64, back: i32, icase: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_va, 8u64) || !guest_readable(txt, 2u64) { return win32_abi_core.E_INVALIDARG }
+    uia_pat_range_method(mut st, h, UIA_PAT_TEXT_RANGE, 8u64, 3u64, txt, back.cast_unsigned().to_u64(), icase.cast_unsigned().to_u64(), out_va)
+}
+
+priv fn uia_tr_get_text(mut st: TextUi2State, h: u64, max_len: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if max_len < -1i32 {
+        let _ = uia_zero_output(out_va, 8u64)
+        return win32_abi_core.E_INVALIDARG
+    }
+    uia_pat_scalar_u64(mut st, h, UIA_PAT_TEXT_RANGE, 12u64, 1u64, max_len.cast_unsigned().to_u64(), 0u64, 0u64, out_va)
+}
+
+priv fn uia_tr_move(mut st: TextUi2State, h: u64, unit: i32, cnt: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_valid_unit(unit) {
+        let _ = uia_zero_output(out_va, 4u64)
+        return win32_abi_core.E_INVALIDARG
+    }
+    uia_pat_scalar_u32(mut st, h, UIA_PAT_TEXT_RANGE, 13u64, 2u64, unit.cast_unsigned().to_u64(), cnt.cast_unsigned().to_u64(), 0u64, out_va)
+}
+
+priv fn uia_tr_move_endpoint_by_unit(mut st: TextUi2State, h: u64, ep: i32, unit: i32, cnt: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_valid_unit(unit) || !uia_valid_ep(ep) {
+        let _ = uia_zero_output(out_va, 4u64)
+        return win32_abi_core.E_INVALIDARG
+    }
+    uia_pat_scalar_u32(mut st, h, UIA_PAT_TEXT_RANGE, 14u64, 3u64, ep.cast_unsigned().to_u64(), unit.cast_unsigned().to_u64(), cnt.cast_unsigned().to_u64(), out_va)
+}
+
+// ---------------------------------------------------------------------------
+// Local COM vtable dispatcher (36 classes, shared with `any_com_call`)
+// ---------------------------------------------------------------------------
+
+priv fn com_dispatch_by_kind(
+    mut st: TextUi2State,
+    kind: u32,
+    slot: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if st.call_depth >= MAX_CALL_DEPTH { return .Some(ret_hr(win32_abi_core.E_FAIL)) }
+    st.call_depth += 1u32
+    let res = match kind {
+        CK_MMC_CF => mmc_dispatch_cf(mut st, slot, a)
+        CK_MMC_VER => mmc_dispatch_ver(mut st, slot, a)
+        CK_RIB_CF => rib_dispatch_cf(mut st, slot, a)
+        CK_RIB_FW => rib_dispatch_fw(mut st, slot, a)
+        CK_RIB_VIEW => rib_dispatch_view(mut st, slot, a)
+        CK_RIB_IFB => rib_dispatch_ifb(mut st, slot, a)
+        CK_RIB_IMG => rib_dispatch_img(mut st, slot, a)
+        CK_TC_CF => tc_dispatch_cf(mut st, slot, a)
+        CK_TC_BMP => tc_dispatch_bmp(mut st, slot, a)
+        CK_TC_CACHE | CK_TC_SETTINGS | CK_TC_PRIMER => tc_dispatch_cache(mut st, kind, slot, a)
+        CK_ANIM_CF => anim_dispatch_cf(mut st, slot, a)
+        CK_ANIM_MGR | CK_ANIM_UPD => anim_dispatch_mgr(mut st, kind, slot, a)
+        CK_ANIM_TMR => anim_dispatch_tmr(mut st, slot, a)
+        CK_ANIM_VAR => anim_dispatch_var(mut st, slot, a)
+        CK_ANIM_TR => anim_dispatch_tr(mut st, slot, a)
+        CK_ANIM_SB => anim_dispatch_sb(mut st, slot, a)
+        CK_ANIM_LIB => anim_dispatch_lib(mut st, slot, a)
+        CK_ANIM_FAC => anim_dispatch_fac(mut st, slot, a)
+        CK_UIA_CF => uia_dispatch_cf(mut st, slot, a)
+        CK_UIA_CLIENT => uia_dispatch_client(mut st, slot, a)
+        CK_UIA_HOST_PROV => uia_dispatch_host_prov(mut st, slot, a)
+        CK_UIA_RESERVED => uia_dispatch_reserved(slot, a)
+        CK_UIA_CACHED_PAT => uia_dispatch_cached_pat(mut st, slot, a)
+        CK_ML_CF => ml_dispatch_cf(mut st, slot, a)
+        CK_ML_ML1 => ml_dispatch_ml(mut st, false, slot, a)
+        CK_ML_ML3 => ml_dispatch_ml(mut st, true, slot, a)
+        CK_ML_FL1 => ml_dispatch_fl(mut st, false, slot, a)
+        CK_ML_FL2 => ml_dispatch_fl(mut st, true, slot, a)
+        CK_ML_LB => ml_dispatch_lb(mut st, slot, a)
+        CK_ML_CC => ml_dispatch_cc(mut st, slot, a)
+        CK_ML_ENUM_CP => ml_dispatch_enum_cp(mut st, slot, a)
+        CK_ML_ENUM_RFC => ml_dispatch_enum_rfc(mut st, slot, a)
+        CK_ML_ENUM_SCRIPT => ml_dispatch_enum_script(mut st, slot, a)
+        _ => { st.call_depth -= 1u32; return .None }
+    }
+    st.call_depth -= 1u32
+    .Some(res)
+}
+
+// ---------------------------------------------------------------------------
+// Export dispatch bands (60 + 60 + 60 + 51 = 231 local `.FnPtr` exports)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_band_0(
+    mut st: TextUi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match id {
+        // bcp47langs.dll
+        0u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // AppendUserLanguageInputMethods
+        1u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // AppendUserLanguageInternal
+        2u32 => .Some(ret_hr(bcp_append_user_languages(mut st, a.rcx, a.u16(1u64)))) // AppendUserLanguages
+        3u32 => .Some(ret_hr(bcp_buffer_from_lcid(a.u32(0u64), a.rdx, a.u32(2u64), a.r9))) // Bcp47BufferFromLcid
+        4u32 => .Some(ret_hr(bcp_find_closest_language(a.rcx, a.rdx, a.u16(2u64), a.r9))) // Bcp47FindClosestLanguage
+        5u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // Bcp47FromCompactTagInternal
+        6u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // Bcp47FromHkl
+        7u32 => .Some(ret_hr(bcp_from_lcid(a.u32(0u64), a.rdx))) // Bcp47FromLcid
+        8u32 => .Some(ret_hr(bcp_get_abbrev(a.rcx, a.rdx))) // Bcp47GetAbbreviation
+        9u32 => .Some(ret_hr(bcp_get_directionality(a.rcx, a.rdx))) // Bcp47GetDirectionality
+        10u32 => .Some(ret_hr(bcp_get_distance(a.rcx, a.rdx, a.r8))) // Bcp47GetDistance
+        11u32 => .Some(ret_hr(bcp_get_ext_singletons(a.rcx, a.rdx))) // Bcp47GetExtensionSingletons
+        12u32 => .Some(ret_hr(bcp_get_ext_substring(a.rcx, a.u16(1u64), a.r8))) // Bcp47GetExtensionSubstring
+        13u32 => .Some(ret_hr(bcp_get_iso_lang(a.rcx, a.rdx))) // Bcp47GetIsoLanguageCode
+        14u32 => .Some(ret_hr(bcp_get_iso_script(a.rcx, a.rdx))) // Bcp47GetIsoScriptCode
+        15u32 => .Some(ret_hr(bcp_get_nls_form(a.rcx, a.rdx))) // Bcp47GetLanguageName
+        16u32 => .Some(ret_hr(bcp_get_nls_form(a.rcx, a.rdx))) // Bcp47GetMuiForm
+        17u32 => .Some(ret_hr(bcp_get_neutral_form(a.rcx, a.rdx))) // Bcp47GetNeutralForm
+        18u32 => .Some(ret_hr(bcp_get_nls_form(a.rcx, a.rdx))) // Bcp47GetNlsForm
+        19u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // Bcp47GetSubtagMapInternal
+        20u32 => .Some(ret_hr(bcp_get_region(a.rcx, a.rdx))) // Bcp47GetUnIsoRegionCode
+        21u32 => .Some(ret_hr(bcp_is_well_formed(a.rcx, a.rdx))) // Bcp47IsWellFormed
+        22u32 => .Some(ret_hr(bcp_normalize(a.rcx, a.rdx))) // Bcp47Normalize
+        23u32 => { st.bcp_profile.app_override = .None; .Some(ret_hr(win32_abi_core.S_OK)) } // ClearApplicationLanguageOverride
+        24u32 => { st.bcp_profile.app_manifest_languages.clear(); .Some(ret_hr(win32_abi_core.S_OK)) } // ClearApplicationManifestLanguages
+        25u32 => { st.bcp_profile.http_opt_out = false; .Some(ret_hr(win32_abi_core.S_OK)) } // ClearHttpAcceptLanguageOptOut
+        26u32 => { st.bcp_profile.user_display_override = .None; .Some(ret_hr(win32_abi_core.S_OK)) } // ClearUserDisplayLanguageOverride
+        27u32 => { st.bcp_profile.locale_opt_out = false; .Some(ret_hr(win32_abi_core.S_OK)) } // ClearUserLocaleFromLanguageProfileOptOut
+        28u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // CompactTagFromBcp47Internal
+        29u32 => { guest_zero_out_ptr(a.rdx); .Some(ret_hr(win32_abi_core.CLASS_E_CLASSNOTAVAILABLE)) } // DllGetActivationFactory
+        30u32 => { guest_zero_out_ptr(a.r8); .Some(ret_hr(win32_abi_core.CLASS_E_CLASSNOTAVAILABLE)) } // DllGetClassObject
+        31u32 => .Some(ret_hr(bcp_get_opt_override(st, true, a.rcx))) // GetApplicationLanguageOverride
+        32u32 => .Some(ret_hr(bcp_get_app_languages(mut st, a.u16(0u64), a.rdx))) // GetApplicationLanguages
+        33u32 => .Some(ret_hr(bcp_get_app_manifest_languages(st, a.u16(0u64), a.rdx))) // GetApplicationManifestLanguages
+        34u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetAppropriateUserLocaleForUserLanguages
+        35u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetAppropriateUserPreferredAndDisplayLanguagesForUser
+        36u32 => .Some(ret_hr(bcp_get_closest_user_language(mut st, a.rcx, a.rdx))) // GetClosestMatchingUserLanguage
+        37u32 => .Some(ret_hr(bcp_get_user_languages(mut st, a.u16(0u64), a.rdx))) // GetDisplayLanguagesForAllUsers
+        38u32 => .Some(ret_hr(bcp_get_distance_of_closest(a.rcx, a.rdx, a.u16(2u64), a.r9))) // GetDistanceOfClosestLanguageInList
+        39u32 => .Some(ret_hr(bcp_get_font_fallback_language_list(mut st, a.rcx, a.rdx, a.r8, a.r9))) // GetFontFallbackLanguageList
+        40u32 => .Some(ret_hr(bcp_get_opt_out(st.bcp_profile.http_opt_out, a.rcx))) // GetHttpAcceptLanguageOptOut
+        41u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetInputMethodOverrideForUser
+        42u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetPendingUserDisplayLanguage
+        43u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetRelevantLocalesFromLanguageTags
+        44u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetSerializedUserLanguageProfile
+        45u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetSerializedUserLanguagesForUser
+        46u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetStartingUserDisplayLanguage
+        47u32 => .Some(ret_hr(bcp_get_region(a.rcx, a.rdx))) // GetUnIsoRegionCode
+        48u32 => .Some(ret_hr(bcp_get_opt_override(st, false, a.rcx))) // GetUserDisplayLanguageOverride
+        49u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetUserLanguageInputMethods
+        50u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // GetUserLanguageInputMethodsForUser
+        51u32 => .Some(ret_hr(bcp_get_user_languages(mut st, a.u16(0u64), a.rdx))) // GetUserLanguages
+        52u32 => .Some(ret_hr(bcp_get_user_languages(mut st, a.u16(0u64), a.rdx))) // GetUserLanguagesForAllUsers
+        53u32 => .Some(ret_hr(bcp_get_user_languages(mut st, a.u16(1u64), a.r8))) // GetUserLanguagesForUser
+        54u32 => .Some(ret_hr(bcp_get_opt_out(st.bcp_profile.locale_opt_out, a.rcx))) // GetUserLocaleFromLanguageProfileOptOut
+        55u32 => .Some(ret_hr(bcp_is_transient_lcid(a.u32(0u64), a.rdx))) // IsTransientLcid
+        56u32 => .Some(ret_hr(bcp_list_as_mui(a.rcx, a.u16(1u64), a.r8))) // LanguageListAsMuiForm
+        57u32 => .Some(ret_hr(bcp_lcid_from_bcp47(a.rcx, a.rdx))) // LcidFromBcp47
+        58u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // RemoveInputsForAllLanguagesInternal
+        59u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // RemoveUserLanguageInputMethods
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: TextUi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match id {
+        // bcp47langs.dll
+        60u32 => .Some(ret_hr(bcp_resolve_languages(a.rcx, a.rdx, a.u16(2u64), a.r9))) // ResolveLanguages
+        61u32 => .Some(ret_hr(bcp_set_opt_override(a.rcx, true, mut st))) // SetApplicationLanguageOverride
+        62u32 => .Some(ret_hr(bcp_set_app_manifest_languages(mut st, a.rcx, a.u16(1u64)))) // SetApplicationManifestLanguages
+        63u32 => { st.bcp_profile.http_opt_out = a.i32(0u64) != 0i32; .Some(ret_hr(win32_abi_core.S_OK)) } // SetHttpAcceptLanguageOptOut
+        64u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // SetInputMethodOverride
+        65u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // SetPreviousUserDisplayLanguages
+        66u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // SetStartingUserDisplayLanguage
+        67u32 => .Some(ret_hr(bcp_set_opt_override(a.rcx, false, mut st))) // SetUserDisplayLanguageOverride
+        68u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // SetUserLanguageInputMethods
+        69u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // SetUserLanguagesInternal
+        70u32 => .Some(ret_hr(win32_abi_core.E_NOTIMPL)) // SetUserLanguagesInternalCore
+        71u32 => { st.bcp_profile.locale_opt_out = a.i32(0u64) != 0i32; .Some(ret_hr(win32_abi_core.S_OK)) } // SetUserLocaleFromLanguageProfileOptOut
+        // fontsub.dll
+        72u32 => .Some(ret_u32(fontsub_create_font_package(a))) // CreateFontPackage
+        73u32 => .Some(ret_u32(fontsub_merge_font_package(a))) // MergeFontPackage
+        // magnification.dll
+        74u32 => .Some(ret_i32(mag_get_color_effect(st, a.rcx, a.rdx))) // MagGetColorEffect
+        75u32 => .Some(ret_i32(mag_get_fullscreen_color_effect(st, a.rcx))) // MagGetFullscreenColorEffect
+        76u32 => .Some(ret_i32(mag_get_fullscreen_transform(st, a.rcx, a.rdx, a.r8))) // MagGetFullscreenTransform
+        77u32 => .Some(ret_u64(mag_get_scaling_callback(st, a.rcx))) // MagGetImageScalingCallback
+        78u32 => .Some(ret_i32(mag_get_input_transform(st, a.rcx, a.rdx, a.r8))) // MagGetInputTransform
+        79u32 => .Some(ret_i32(mag_get_window_filter_list(st, a.rcx, a.rdx, a.i32(2u64), a.r9))) // MagGetWindowFilterList
+        80u32 => .Some(ret_i32(mag_get_window_source(st, a.rcx, a.rdx))) // MagGetWindowSource
+        81u32 => .Some(ret_i32(mag_get_window_transform(st, a.rcx, a.rdx))) // MagGetWindowTransform
+        82u32 => .Some(ret_i32(mag_initialize(mut st))) // MagInitialize
+        83u32 => .Some(ret_i32(mag_set_color_effect(mut st, a.rcx, a.rdx))) // MagSetColorEffect
+        84u32 => .Some(ret_i32(mag_set_fullscreen_color_effect(mut st, a.rcx))) // MagSetFullscreenColorEffect
+        85u32 => .Some(ret_i32(mag_set_fullscreen_transform(mut st, a.f32(0u64), a.i32(1u64), a.i32(2u64)))) // MagSetFullscreenTransform
+        86u32 => { st.mag_fullscreen_smoothing = a.i32(0u64) != 0i32; .Some(ret_i32(win32_abi_core.TRUE)) } // MagSetFullscreenUseBitmapSmoothing
+        87u32 => .Some(ret_i32(mag_set_scaling_callback(mut st, a.rcx, a.rdx))) // MagSetImageScalingCallback
+        88u32 => .Some(ret_i32(mag_set_input_transform(mut st, a.i32(0u64), a.rdx, a.r8))) // MagSetInputTransform
+        89u32 => .Some(ret_i32(mag_set_lens_smoothing(mut st, a.rcx, a.i32(1u64)))) // MagSetLensUseBitmapSmoothing
+        90u32 => .Some(ret_i32(mag_set_window_filter_list(mut st, a.rcx, a.u32(1u64), a.i32(2u64), a.r9))) // MagSetWindowFilterList
+        91u32 => .Some(ret_i32(mag_set_window_source(mut st, a.rcx, a.rdx))) // MagSetWindowSource
+        92u32 => .Some(ret_i32(mag_set_window_transform(mut st, a.rcx, a.rdx))) // MagSetWindowTransform
+        93u32 => { st.mag_show_cursor = a.i32(0u64) != 0i32; .Some(ret_i32(win32_abi_core.TRUE)) } // MagShowSystemCursor
+        94u32 => .Some(ret_i32(mag_uninitialize(mut st))) // MagUninitialize
+        // mlang.dll
+        95u32 => .Some(ret_hr(ml_convert_mb_to_unicode(a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // ConvertINetMultiByteToUnicode
+        96u32 => .Some(ret_hr(win32_abi_core.S_OK)) // ConvertINetReset
+        97u32 => .Some(ret_hr(ml_convert_inet(mut st, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), MlEncodeOpts { flags: 0u32, fallback_va: 0u64 }))) // ConvertINetString
+        98u32 => .Some(ret_hr(ml_encode_inet(a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), MlEncodeOpts { flags: 0u32, fallback_va: 0u64 }))) // ConvertINetUnicodeToMultiByte
+        99u32 => .Some(ret_hr(ml_dll_can_unload_now(st))) // DllCanUnloadNow
+        100u32 => .Some(ret_hr(ml_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        101u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllRegisterServer
+        102u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllUnregisterServer
+        103u32 => .Some(ret_hr(ml_get_global_font_link(mut st, a.rcx))) // GetGlobalFontLinkObject
+        104u32 => .Some(ret_hr(ml_is_convert_available(a.u32(0u64), a.u32(1u64)))) // IsConvertINetStringAvailable
+        105u32 => .Some(ret_hr(ml_write_rfc1766(mut st, a.u32(0u64), a.rdx, a.i32(2u64), false))) // LcidToRfc1766A
+        106u32 => .Some(ret_hr(ml_write_rfc1766(mut st, a.u32(0u64), a.rdx, a.i32(2u64), true))) // LcidToRfc1766W
+        107u32 => .Some(ret_hr(ml_read_rfc1766(mut st, a.rcx, a.rdx, false))) // Rfc1766ToLcidA
+        108u32 => .Some(ret_hr(ml_read_rfc1766(mut st, a.rcx, a.rdx, true))) // Rfc1766ToLcidW
+        // mmcndmgr.dll
+        109u32 => .Some(ret_hr(mmc_create_executive_platform(a.rcx))) // CreateExecutivePlatform
+        110u32 => .Some(ret_hr(mmc_dll_can_unload_now(st))) // DllCanUnloadNow
+        111u32 => .Some(ret_hr(mmc_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        112u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllRegisterServer
+        113u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllUnregisterServer
+        114u32 => .Some(ret_u64(0u64)) // GetAllocCounters
+        // msftedit.dll
+        115u32 => .Some(ret_hr(msftedit_dll_get_version(a.rcx))) // DllGetVersion
+        116u32 => .Some(ret_i64(msftedit_def_wnd_proc(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed()))) // RichComboBoxWndProc
+        117u32 => .Some(ret_i64(msftedit_rich_edit_wnd_proc(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed()))) // RichEditWndProc
+        118u32 => .Some(ret_i64(msftedit_def_wnd_proc(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed()))) // RichListBoxWndProc
+        119u32 => .Some(ret_hr(msftedit_set_custom_textout_handler_ex(mut st, a.rcx))) // SetCustomTextOutHandlerEx
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: TextUi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match id {
+        // thumbcache.dll
+        120u32 => .Some(ret_hr(tc_dll_can_unload_now(st))) // DllCanUnloadNow
+        121u32 => .Some(ret_hr(tc_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        122u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllRegisterServer
+        123u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllUnregisterServer
+        // uianimation.dll
+        124u32 => .Some(ret_hr(anim_dll_can_unload_now(st))) // DllCanUnloadNow
+        125u32 => .Some(ret_hr(anim_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        126u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllRegisterServer
+        127u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllUnregisterServer
+        // uiautomationcore.dll
+        128u32 => .Some(ret_hr(win32_abi_core.S_FALSE)) // DllCanUnloadNow
+        129u32 => .Some(ret_hr(uia_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        130u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllRegisterServer
+        131u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllUnregisterServer
+        132u32 => .Some(ret_hr(uia_dock_set_pos(mut st, a.rcx, a.i32(1u64)))) // DockPattern_SetDockPosition
+        133u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10005i32, 4u64, 0u64, 0u64, 0u64))) // ExpandCollapsePattern_Collapse
+        134u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10005i32, 3u64, 0u64, 0u64, 0u64))) // ExpandCollapsePattern_Expand
+        135u32 => .Some(ret_hr(uia_grid_get_item(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9))) // GridPattern_GetItem
+        136u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10000i32, 3u64, 0u64, 0u64, 0u64))) // InvokePattern_Invoke
+        137u32 => .Some(ret_hr(uia_item_container_find(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.arg(4u64)))) // ItemContainerPattern_FindItemByProperty
+        138u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10018i32, 4u64, 0u64, 0u64, 0u64))) // LegacyIAccessiblePattern_DoDefaultAction
+        139u32 => .Some(ret_hr(uia_legacy_get_iaccessible(mut st, a.rcx, a.rdx))) // LegacyIAccessiblePattern_GetIAccessible
+        140u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10018i32, 3u64, a.u32(1u64).to_u64(), 0u64, 0u64))) // LegacyIAccessiblePattern_Select
+        141u32 => .Some(ret_hr(uia_pat_set_wstr(mut st, a.rcx, 10018i32, 5u64, a.rdx))) // LegacyIAccessiblePattern_SetValue
+        142u32 => .Some(ret_hr(uia_pat_scalar_u64(mut st, a.rcx, 10008i32, 3u64, 1u64, a.u32(1u64).to_u64(), 0u64, 0u64, a.r8))) // MultipleViewPattern_GetViewName
+        143u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10008i32, 4u64, a.u32(1u64).to_u64(), 0u64, 0u64))) // MultipleViewPattern_SetCurrentView
+        144u32 => .Some(ret_hr(uia_pat_floating(mut st, a.rcx, 10003i32, 3u64, a.f64(1u64), 0.0f64))) // RangeValuePattern_SetValue
+        145u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10017i32, 3u64, 0u64, 0u64, 0u64))) // ScrollItemPattern_ScrollIntoView
+        146u32 => .Some(ret_hr(uia_scroll_pattern(mut st, a.rcx, a.i32(1u64), a.i32(2u64)))) // ScrollPattern_Scroll
+        147u32 => .Some(ret_hr(uia_scroll_set_pct(mut st, a.rcx, a.f64(1u64), a.f64(2u64)))) // ScrollPattern_SetScrollPercent
+        148u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10010i32, 4u64, 0u64, 0u64, 0u64))) // SelectionItemPattern_AddToSelection
+        149u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10010i32, 5u64, 0u64, 0u64, 0u64))) // SelectionItemPattern_RemoveFromSelection
+        150u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10010i32, 3u64, 0u64, 0u64, 0u64))) // SelectionItemPattern_Select
+        151u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10021i32, 4u64, 0u64, 0u64, 0u64))) // SynchronizedInputPattern_Cancel
+        152u32 => .Some(ret_hr(uia_sync_input_start(mut st, a.rcx, a.i32(1u64)))) // SynchronizedInputPattern_StartListening
+        153u32 => .Some(ret_hr(uia_pat_vector(mut st, a.rcx, UIA_PAT_TEXT, 3u64, VT_VARIANT, a.rdx))) // TextPattern_GetSelection
+        154u32 => .Some(ret_hr(uia_pat_vector(mut st, a.rcx, UIA_PAT_TEXT, 4u64, VT_VARIANT, a.rdx))) // TextPattern_GetVisibleRanges
+        155u32 => .Some(ret_hr(uia_text_range_from_child(mut st, a.rcx, a.rdx, a.r8))) // TextPattern_RangeFromChild
+        156u32 => .Some(ret_hr(uia_text_range_from_point(mut st, a.rcx, a.rdx, a.r8))) // TextPattern_RangeFromPoint
+        157u32 => .Some(ret_hr(uia_pat_range_method(mut st, a.rcx, UIA_PAT_TEXT, 7u64, 0u64, 0u64, 0u64, 0u64, a.rdx))) // TextPattern_get_DocumentRange
+        158u32 => .Some(ret_hr(uia_pat_scalar_u32(mut st, a.rcx, UIA_PAT_TEXT, 8u64, 0u64, 0u64, 0u64, 0u64, a.rdx))) // TextPattern_get_SupportedTextSelection
+        159u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 17u64, 0u64, 0u64, 0u64))) // TextRange_AddToSelection
+        160u32 => .Some(ret_hr(uia_pat_range_method(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 3u64, 0u64, 0u64, 0u64, 0u64, a.rdx))) // TextRange_Clone
+        161u32 => .Some(ret_hr(uia_tr_compare(mut st, a.rcx, a.rdx, a.r8))) // TextRange_Compare
+        162u32 => .Some(ret_hr(uia_tr_compare_endpoints(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))) // TextRange_CompareEndpoints
+        163u32 => .Some(ret_hr(uia_tr_expand(mut st, a.rcx, a.i32(1u64)))) // TextRange_ExpandToEnclosingUnit
+        164u32 => .Some(ret_hr(uia_tr_find_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))) // TextRange_FindAttribute
+        165u32 => .Some(ret_hr(uia_tr_find_text(mut st, a.rcx, a.rdx, a.i32(2u64), a.i32(3u64), a.arg(4u64)))) // TextRange_FindText
+        166u32 => .Some(ret_hr(uia_tr_get_attr(mut st, a.rcx, a.i32(1u64), a.r8))) // TextRange_GetAttributeValue
+        167u32 => .Some(ret_hr(uia_pat_vector(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 10u64, VT_R8, a.rdx))) // TextRange_GetBoundingRectangles
+        168u32 => .Some(ret_hr(uia_pat_vector(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 20u64, VT_UNKNOWN, a.rdx))) // TextRange_GetChildren
+        169u32 => .Some(ret_hr(uia_tr_get_enclosing(mut st, a.rcx, a.rdx))) // TextRange_GetEnclosingElement
+        170u32 => .Some(ret_hr(uia_tr_get_text(mut st, a.rcx, a.i32(1u64), a.r8))) // TextRange_GetText
+        171u32 => .Some(ret_hr(uia_tr_move(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9))) // TextRange_Move
+        172u32 => .Some(ret_hr(uia_tr_move_endpoint_by_range(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64)))) // TextRange_MoveEndpointByRange
+        173u32 => .Some(ret_hr(uia_tr_move_endpoint_by_unit(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.i32(3u64), a.arg(4u64)))) // TextRange_MoveEndpointByUnit
+        174u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 18u64, 0u64, 0u64, 0u64))) // TextRange_RemoveFromSelection
+        175u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 19u64, a.u32(1u64).to_u64(), 0u64, 0u64))) // TextRange_ScrollIntoView
+        176u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, UIA_PAT_TEXT_RANGE, 16u64, 0u64, 0u64, 0u64))) // TextRange_Select
+        177u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10015i32, 3u64, 0u64, 0u64, 0u64))) // TogglePattern_Toggle
+        178u32 => .Some(ret_hr(uia_pat_floating(mut st, a.rcx, 10016i32, 3u64, a.f64(1u64), a.f64(2u64)))) // TransformPattern_Move
+        179u32 => .Some(ret_hr(uia_pat_floating(mut st, a.rcx, 10016i32, 4u64, a.f64(1u64), a.f64(2u64)))) // TransformPattern_Resize
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_3(
+    mut st: TextUi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    match id {
+        // uiautomationcore.dll
+        180u32 => .Some(ret_hr(uia_pat_floating(mut st, a.rcx, 10016i32, 5u64, a.f64(1u64), 0.0f64))) // TransformPattern_Rotate
+        181u32 => .Some(ret_hr(uia_add_event(mut st, a.arg(7u64)))) // UiaAddEvent
+        182u32 => .Some(ret_i32(if st.uia_events.is_empty() { win32_abi_core.FALSE } else { win32_abi_core.TRUE })) // UiaClientsAreListening
+        183u32 => .Some(ret_hr(uia_disconnect_all(mut st))) // UiaDisconnectAllProviders
+        184u32 => .Some(ret_hr(uia_disconnect_provider(mut st, a.rcx))) // UiaDisconnectProvider
+        185u32 => .Some(ret_hr(uia_event_mod_window(mut st, a.rcx, a.rdx, true))) // UiaEventAddWindow
+        186u32 => .Some(ret_hr(uia_event_mod_window(mut st, a.rcx, a.rdx, false))) // UiaEventRemoveWindow
+        187u32 => { guest_zero_out_ptr(a.r9); guest_zero_out_ptr(a.arg(4u64)); guest_zero_out_ptr(a.arg(5u64)); .Some(ret_hr(win32_abi_core.S_FALSE)) } // UiaFind
+        188u32 => .Some(ret_i32(uia_get_error_description(mut st, a.rcx))) // UiaGetErrorDescription
+        189u32 => .Some(ret_hr(uia_get_pattern_provider(mut st, a.rcx, a.i32(1u64), a.r8))) // UiaGetPatternProvider
+        190u32 => .Some(ret_hr(uia_get_property_value(mut st, a.rcx, a.i32(1u64), a.r8))) // UiaGetPropertyValue
+        191u32 => .Some(ret_hr(uia_get_reserved(mut st, true, a.rcx))) // UiaGetReservedMixedAttributeValue
+        192u32 => .Some(ret_hr(uia_get_reserved(mut st, false, a.rcx))) // UiaGetReservedNotSupportedValue
+        193u32 => .Some(ret_hr(uia_get_root_node(mut st, a.rcx))) // UiaGetRootNode
+        194u32 => .Some(ret_hr(uia_get_runtime_id(st, a.rcx, a.rdx))) // UiaGetRuntimeId
+        195u32 => .Some(ret_hr(uia_run_cache_req(mut st, a.rdx, a.i32(2u64), a.r9, a.arg(4u64), a.arg(5u64), 0u8, a.rcx, 0.0f64, 0.0f64))) // UiaGetUpdatedCache
+        196u32 => .Some(ret_hr(uia_handle_from_variant(mut st, a.rcx, false, a.rdx))) // UiaHPatternObjectFromVariant
+        197u32 => .Some(ret_hr(uia_handle_from_variant(mut st, a.rcx, true, a.rdx))) // UiaHTextRangeFromVariant
+        198u32 => .Some(ret_hr(uia_hnode_from_variant(mut st, a.rcx, a.rdx))) // UiaHUiaNodeFromVariant
+        199u32 => .Some(ret_i32(if a.rcx != 0u64 && st.uia_hwnd_provs.contains(a.rcx) { win32_abi_core.TRUE } else { win32_abi_core.FALSE })) // UiaHasServerSideProvider
+        200u32 => .Some(ret_hr(uia_host_provider_from_hwnd(mut st, a.rcx, a.rdx))) // UiaHostProviderFromHwnd
+        201u32 => .Some(ret_i32(uia_lookup_id(a.i32(0u64), a.rdx))) // UiaLookupId
+        202u32 => { guest_zero_out_ptr(a.arg(4u64)); guest_zero_out_ptr(a.arg(5u64)); .Some(ret_hr(win32_abi_core.S_FALSE)) } // UiaNavigate
+        203u32 => .Some(ret_hr(uia_run_cache_req(mut st, a.rcx, 1i32, 0u64, a.rdx, a.r8, 1u8, 0u64, 0.0f64, 0.0f64))) // UiaNodeFromFocus
+        204u32 => .Some(ret_hr(uia_node_from_handle(mut st, a.rcx, a.rdx))) // UiaNodeFromHandle
+        205u32 => .Some(ret_hr(uia_run_cache_req(mut st, a.r8, 1i32, 0u64, a.r9, a.arg(4u64), 2u8, 0u64, a.f64(0u64), a.f64(1u64)))) // UiaNodeFromPoint
+        206u32 => .Some(ret_hr(uia_node_from_provider(mut st, a.rcx, a.rdx))) // UiaNodeFromProvider
+        207u32 => .Some(ret_i32(uia_node_release(mut st, a.rcx))) // UiaNodeRelease
+        208u32 => .Some(ret_i32(uia_pat_release_handle(mut st, a.rcx, false))) // UiaPatternRelease
+        209u32 => .Some(ret_hr(uia_provider_from_iaccessible(mut st, a.rcx, a.r9))) // UiaProviderFromIAccessible
+        210u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseAsyncContentLoadedEvent
+        211u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseAutomationEvent
+        212u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseAutomationPropertyChangedEvent
+        213u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseChangesEvent
+        214u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseNotificationEvent
+        215u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseStructureChangedEvent
+        216u32 => .Some(ret_hr(if a.rcx == 0u64 { win32_abi_core.E_INVALIDARG } else { win32_abi_core.S_OK })) // UiaRaiseTextEditTextChangedEvent
+        217u32 => { st.uia_provider_callback = a.rcx; .Some(ret_void()) } // UiaRegisterProviderCallback
+        218u32 => { if a.rcx == 0u64 { .Some(ret_hr(win32_abi_core.E_INVALIDARG)) } else { let _ = st.uia_events.remove(a.rcx); .Some(ret_hr(win32_abi_core.S_OK)) } } // UiaRemoveEvent
+        219u32 => .Some(ret_i64(uia_return_raw_element_provider(mut st, a.rcx, a.rdx, a.r8.cast_signed(), a.r9))) // UiaReturnRawElementProvider
+        220u32 => .Some(ret_hr(uia_set_focus(mut st, a.rcx))) // UiaSetFocus
+        221u32 => .Some(ret_i32(uia_pat_release_handle(mut st, a.rcx, true))) // UiaTextRangeRelease
+        222u32 => .Some(ret_hr(uia_pat_set_wstr(mut st, a.rcx, 10002i32, 3u64, a.rdx))) // ValuePattern_SetValue
+        223u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10020i32, 3u64, 0u64, 0u64, 0u64))) // VirtualizedItemPattern_Realize
+        224u32 => .Some(ret_hr(uia_pat_direct(mut st, a.rcx, 10009i32, 4u64, 0u64, 0u64, 0u64))) // WindowPattern_Close
+        225u32 => .Some(ret_hr(uia_win_set_visual_state(mut st, a.rcx, a.i32(1u64)))) // WindowPattern_SetWindowVisualState
+        226u32 => .Some(ret_hr(uia_pat_scalar_u32(mut st, a.rcx, 10009i32, 5u64, 1u64, a.u32(1u64).to_u64(), 0u64, 0u64, a.r8))) // WindowPattern_WaitForInputIdle
+        // uiribbon.dll
+        227u32 => .Some(ret_hr(rib_dll_can_unload_now(st))) // DllCanUnloadNow
+        228u32 => .Some(ret_hr(rib_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        229u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllRegisterServer
+        230u32 => .Some(ret_hr(win32_abi_core.S_OK)) // DllUnregisterServer
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_by_id_with_host(
+    mut st: TextUi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if st.destroyed { return .None }
+    if id < 60u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 120u32 { return dispatch_band_1(mut st, id, a) }
+    if id < 180u32 { return dispatch_band_2(mut st, id, a) }
+    if id < 231u32 { return dispatch_band_3(mut st, id, a) }
+    .None
+}
+
+pub fn dispatch_by_id(
+    mut st: TextUi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { TextUi2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: TextUi2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if callback_id_from_va(base, stride, va) is .Some(cb_idx) {
+        return mag_dispatch_callback(mut st, cb_idx, a)
+    }
+    if vtable_target_from_va(base, stride, va) is .Some((kind, slot)) {
+        return com_dispatch_by_kind(mut st, kind, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: TextUi2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { TextUi2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: TextUi2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: TextUi2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { TextUi2Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: TextUi2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: TextUi2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+pub fn dispatch_context_with_host(
+    mut st: TextUi2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+pub fn dispatch_context(
+    mut st: TextUi2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { TextUi2Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

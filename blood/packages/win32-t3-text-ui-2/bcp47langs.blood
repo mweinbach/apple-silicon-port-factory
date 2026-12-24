@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/bcp47langs.rs (ported from Wine 11.23
+// dlls/bcp47langs/).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `bcp47langs.dll`: Windows BCP-47 language tag parser, normalizer, likely
+/// subtags resolver, NLS/MUI/neutral conversion, language-distance matching,
+/// font fallback list, and caller-owned language profile state (`72` exports:
+/// `48` implemented + `24` honest `E_NOTIMPL`).
+namespace win32_t3_text_ui_2
+
+priv const BCP_DIR_LTR: u32 = 0u32
+priv const BCP_DIR_RTL: u32 = 1u32
+
+priv struct Bcp47Ext {
+    singleton: u8
+    subtags: Vec<str>
+}
+
+priv struct Bcp47Tag {
+    language: str
+    extlang: Option<str>
+    script: Option<str>
+    rgn: Option<str>
+    variants: Vec<str>
+    extensions: Vec<Bcp47Ext>
+    private_use: Vec<str>
+}
+
+priv struct LangProfileState {
+    initialized: bool
+    user_languages: Vec<str>
+    app_override: Option<str>
+    app_manifest_languages: Vec<str>
+    user_display_override: Option<str>
+    http_opt_out: bool
+    locale_opt_out: bool
+}
+
+priv fn lang_profile_default() -> LangProfileState {
+    LangProfileState {
+        initialized: false
+        user_languages: Vec.new()
+        app_override: .None
+        app_manifest_languages: Vec.new()
+        user_display_override: .None
+        http_opt_out: false
+        locale_opt_out: false
+    }
+}
+
+priv fn bcp_ensure_profile(mut st: TextUi2State) needs { TextUi2Host } {
+    if st.bcp_profile.initialized { return }
+    st.bcp_profile.initialized = true
+    let list: Vec<str> = Vec.new()
+    if TextUi2Host.nls_user_default_locale_name() is .Some(loc) {
+        if parse_bcp47(loc) is .Some(tag) {
+            list.push(bcp_nls_form(tag))
+        }
+    }
+    if list.is_empty() { list.push("en-US") }
+    st.bcp_profile.user_languages = move list
+}
+
+priv fn bcp_clone_str_vec(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() { out.push(v[i].clone()) }
+    move out
+}
+
+priv fn bcp_is_alpha(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_alpha_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bcp_is_digit(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bcp_is_alnum(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_alnum_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bcp_titlecase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if i == 0u64 { ascii_upper_byte(b) } else { ascii_lower_byte(b) })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn bcp_canon_lang(lang: str) -> str {
+    match lang {
+        "iw" => "he"
+        "in" => "id"
+        "ji" => "yi"
+        "mo" => "ro"
+        "jw" => "jv"
+        _ => lang.clone()
+    }
+}
+
+priv fn bcp_canon_region(reg: str) -> str {
+    match reg {
+        "BU" => "MM"
+        "DD" => "DE"
+        "FX" => "FR"
+        "TP" => "TL"
+        "YD" => "YE"
+        "ZR" => "CD"
+        _ => reg.clone()
+    }
+}
+
+priv fn bcp_is_multi_script(lang: str) -> bool {
+    match lang {
+        "zh" | "sr" | "uz" | "az" | "bs" | "ha" | "iu" | "mn" | "tg" | "tzm" | "pa" | "sd" => true
+        _ => false
+    }
+}
+
+priv fn parse_bcp47(raw: str) -> Option<Bcp47Tag> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 256u64 { return .None }
+    let norm_sep = trimmed.replace("_", "-")
+    let lower_full = ascii_to_lower(norm_sep)
+    let rewritten = match lower_full {
+        "zh-chs" | "zh-guoyu" | "zh-cmn" | "zh-cmn-hans" => "zh-Hans"
+        "zh-cht" | "zh-cmn-hant" => "zh-Hant"
+        "i-default" | "x-default" => "en-US"
+        "no-bok" => "nb"
+        "no-nyn" => "nn"
+        "sr-sp-latn" => "sr-Latn-RS"
+        "sr-sp-cyrl" => "sr-Cyrl-RS"
+        _ => norm_sep.clone()
+    }
+    let parts = rewritten.split("-")
+    if parts.is_empty() { return .None }
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 8u64 || !bcp_is_alnum(p) { return .None }
+    }
+    if ascii_eq_ignore_case(parts[0u64], "x") {
+        if parts.len() < 2u64 { return .None }
+        let pu: Vec<str> = Vec.new()
+        for i in 1u64..parts.len() { pu.push(ascii_to_lower(parts[i])) }
+        return .Some(Bcp47Tag {
+            language: "und"
+            extlang: .None
+            script: .None
+            rgn: .None
+            variants: Vec.new()
+            extensions: Vec.new()
+            private_use: move pu
+        })
+    }
+    let primary = parts[0u64]
+    if !bcp_is_alpha(primary) || primary.len() < 2u64 || primary.len() > 3u64 { return .None }
+    let language = bcp_canon_lang(ascii_to_lower(primary))
+    let idx = 1u64
+
+    let extlang: Option<str> = .None
+    if idx < parts.len() && parts[idx].len() == 3u64 && bcp_is_alpha(parts[idx]) {
+        let ext_low = ascii_to_lower(parts[idx])
+        if language == "zh" && (ext_low == "cmn" || ext_low == "yue") {
+            if ext_low == "yue" { language = "yue" }
+        } else {
+            extlang = .Some(move ext_low)
+        }
+        idx += 1u64
+    }
+
+    let script: Option<str> = .None
+    if idx < parts.len() && parts[idx].len() == 4u64 && bcp_is_alpha(parts[idx]) {
+        script = .Some(bcp_titlecase(parts[idx]))
+        idx += 1u64
+    }
+
+    let rgn: Option<str> = .None
+    if idx < parts.len()
+        && ((parts[idx].len() == 2u64 && bcp_is_alpha(parts[idx]))
+            || (parts[idx].len() == 3u64 && bcp_is_digit(parts[idx])))
+    {
+        rgn = .Some(bcp_canon_region(ascii_to_upper(parts[idx])))
+        idx += 1u64
+    }
+
+    let variants: Vec<str> = Vec.new()
+    while idx < parts.len() {
+        let p = parts[idx]
+        let is_var = (p.len() >= 5u64 && p.len() <= 8u64)
+            || (p.len() == 4u64 && is_ascii_digit_byte(p.byte(0u64)))
+        if is_var {
+            variants.push(ascii_to_lower(p))
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+
+    let extensions: Vec<Bcp47Ext> = Vec.new()
+    let private_use: Vec<str> = Vec.new()
+    while idx < parts.len() {
+        let p = parts[idx]
+        if p.len() != 1u64 { return .None }
+        let singleton = ascii_lower_byte(p.byte(0u64))
+        idx += 1u64
+        if singleton == 0x78u8 { // 'x'
+            if idx >= parts.len() { return .None }
+            while idx < parts.len() {
+                private_use.push(ascii_to_lower(parts[idx]))
+                idx += 1u64
+            }
+            break
+        }
+        for ei in 0u64..extensions.len() {
+            if extensions[ei].singleton == singleton { return .None }
+        }
+        let subs: Vec<str> = Vec.new()
+        while idx < parts.len() && parts[idx].len() >= 2u64 {
+            subs.push(ascii_to_lower(parts[idx]))
+            idx += 1u64
+        }
+        if subs.is_empty() { return .None }
+        // Insert sorted by singleton ASCII byte.
+        let pos = 0u64
+        while pos < extensions.len() && extensions[pos].singleton < singleton { pos += 1u64 }
+        let next_exts: Vec<Bcp47Ext> = Vec.with_capacity(extensions.len() + 1u64)
+        for ei in 0u64..pos {
+            next_exts.push(Bcp47Ext {
+                singleton: extensions[ei].singleton
+                subtags: bcp_clone_str_vec(extensions[ei].subtags)
+            })
+        }
+        next_exts.push(Bcp47Ext { singleton, subtags: move subs })
+        for ei in pos..extensions.len() {
+            next_exts.push(Bcp47Ext {
+                singleton: extensions[ei].singleton
+                subtags: bcp_clone_str_vec(extensions[ei].subtags)
+            })
+        }
+        extensions = move next_exts
+    }
+
+    .Some(Bcp47Tag {
+        language
+        extlang
+        script
+        rgn
+        variants
+        extensions
+        private_use
+    })
+}
+
+priv fn bcp_normalized(t: Bcp47Tag) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(t.language.clone())
+    if t.extlang is .Some(e) { parts.push(e.clone()) }
+    if t.script is .Some(s) { parts.push(s.clone()) }
+    if t.rgn is .Some(r) { parts.push(r.clone()) }
+    for i in 0u64..t.variants.len() { parts.push(t.variants[i].clone()) }
+    for i in 0u64..t.extensions.len() {
+        let sb = std.bytes.Bytes.with_capacity(1u64)
+        sb.push_byte(t.extensions[i].singleton)
+        parts.push((try sb.to_str()).ok() ?? "")
+        for j in 0u64..t.extensions[i].subtags.len() {
+            parts.push(t.extensions[i].subtags[j].clone())
+        }
+    }
+    if !t.private_use.is_empty() {
+        parts.push("x")
+        for i in 0u64..t.private_use.len() { parts.push(t.private_use[i].clone()) }
+    }
+    std.text.join(parts, "-")
+}
+
+priv fn bcp_likely_script(lang: str, rgn: Option<str>) -> str {
+    if lang == "zh" {
+        if rgn is .Some(r) {
+            if r == "TW" || r == "HK" || r == "MO" { return "Hant" }
+        }
+        return "Hans"
+    }
+    match lang {
+        "sr" => {
+            if rgn is .Some(r) {
+                if r == "BA" || r == "ME" || r == "RS" { return "Cyrl" }
+                return "Latn"
+            }
+            "Cyrl"
+        }
+        "ru" | "uk" | "bg" | "be" | "mk" | "kk" | "ky" | "mn" | "tg" => "Cyrl"
+        "ar" | "fa" | "ur" | "ps" | "ug" | "ckb" => "Arab"
+        "he" | "yi" => "Hebr"
+        "ja" => "Jpan"
+        "ko" => "Kore"
+        "el" => "Grek"
+        "hi" | "mr" | "ne" | "sa" => "Deva"
+        "th" => "Thai"
+        "hy" => "Armn"
+        "ka" => "Geor"
+        "am" | "ti" => "Ethi"
+        "bn" => "Beng"
+        "ta" => "Taml"
+        "te" => "Telu"
+        "kn" => "Knda"
+        "ml" => "Mlym"
+        _ => "Latn"
+    }
+}
+
+priv fn bcp_likely_region(lang: str, script: Option<str>) -> Option<str> {
+    if lang == "zh" {
+        if script is .Some(sc) {
+            if sc == "Hant" { return .Some("TW") }
+        }
+        return .Some("CN")
+    }
+    match lang {
+        "en" => .Some("US")
+        "fr" => .Some("FR")
+        "de" => .Some("DE")
+        "es" => .Some("ES")
+        "it" => .Some("IT")
+        "pt" => .Some("BR")
+        "nl" => .Some("NL")
+        "pl" => .Some("PL")
+        "ru" => .Some("RU")
+        "uk" => .Some("UA")
+        "ja" => .Some("JP")
+        "ko" => .Some("KR")
+        "tr" => .Some("TR")
+        "sv" => .Some("SE")
+        "da" => .Some("DK")
+        "nb" | "nn" | "no" => .Some("NO")
+        "fi" => .Some("FI")
+        "cs" => .Some("CZ")
+        "hu" => .Some("HU")
+        "ro" => .Some("RO")
+        "el" => .Some("GR")
+        "he" => .Some("IL")
+        "ar" => .Some("SA")
+        "th" => .Some("TH")
+        "vi" => .Some("VN")
+        "id" => .Some("ID")
+        "hi" => .Some("IN")
+        _ => .None
+    }
+}
+
+priv fn bcp_nls_form(t: Bcp47Tag) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(t.language.clone())
+    let def_sc = bcp_likely_script(t.language, t.rgn)
+    if t.script is .Some(sc) {
+        if bcp_is_multi_script(t.language) || sc != def_sc {
+            parts.push(sc.clone())
+        }
+    }
+    if t.rgn is .Some(r) { parts.push(r.clone()) }
+    std.text.join(parts, "-")
+}
+
+priv fn bcp_neutral_form(t: Bcp47Tag) -> str {
+    if bcp_is_multi_script(t.language) {
+        let sc = match t.script {
+            .Some(s) => s.clone()
+            .None => bcp_likely_script(t.language, t.rgn)
+        }
+        return "${t.language}-$sc"
+    }
+    t.language.clone()
+}
+
+priv fn bcp_effective_script(t: Bcp47Tag) -> str {
+    if t.script is .Some(sc) { return sc.clone() }
+    bcp_likely_script(t.language, t.rgn)
+}
+
+priv fn bcp_effective_region(t: Bcp47Tag) -> Option<str> {
+    if t.rgn is .Some(r) { return .Some(r.clone()) }
+    bcp_likely_region(t.language, t.script)
+}
+
+priv fn bcp_is_rtl(t: Bcp47Tag) -> bool {
+    let sc = bcp_effective_script(t)
+    match sc {
+        "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" => return true
+        _ => {}
+    }
+    match t.language {
+        "ar" | "he" | "fa" | "ur" | "ps" | "sd" | "yi" | "dv" | "syr" | "ug" | "ckb" => true
+        _ => false
+    }
+}
+
+priv fn bcp_is_latam(r: str) -> bool {
+    match r {
+        "AR" | "BO" | "CL" | "CO" | "CR" | "CU" | "DO" | "EC" | "SV" | "GT"
+        | "HN" | "MX" | "NI" | "PA" | "PY" | "PE" | "PR" | "UY" | "VE" => true
+        _ => false
+    }
+}
+
+priv fn bcp_distance(a: Bcp47Tag, b: Bcp47Tag) -> f64 {
+    let la = if a.language == "no" { "nb" } else { a.language.clone() }
+    let lb = if b.language == "no" { "nb" } else { b.language.clone() }
+    if la != lb { return 0.0f64 }
+    let sca = bcp_effective_script(a)
+    let scb = bcp_effective_script(b)
+    if !ascii_eq_ignore_case(sca, scb) { return 0.25f64 }
+    match (a.rgn, b.rgn) {
+        (.Some(ra), .Some(rb)) => {
+            if ascii_eq_ignore_case(ra, rb) { return 1.0f64 }
+            if (ra == "419" && bcp_is_latam(rb)) || (rb == "419" && bcp_is_latam(ra)) { return 0.85f64 }
+            0.5f64
+        }
+        (.None, .None) => 1.0f64
+        (.Some(ra), .None) => {
+            if bcp_effective_region(b) is .Some(rb) {
+                if ascii_eq_ignore_case(ra, rb) { return 0.95f64 }
+            }
+            0.75f64
+        }
+        (.None, .Some(rb)) => {
+            if bcp_effective_region(a) is .Some(ra) {
+                if ascii_eq_ignore_case(ra, rb) { return 0.95f64 }
+            }
+            0.75f64
+        }
+    }
+}
+
+priv fn bcp_delim_str(delim: u16) -> str {
+    let b = std.bytes.Bytes.new()
+    let cp = if delim == 0u16 { 0x3Bu32 } else { delim.to_u32() }
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        b.push_byte(0x3Bu8)
+    } else {
+        push_utf8_scalar(mut b, cp)
+    }
+    (try b.to_str()).ok() ?? ";"
+}
+
+priv fn bcp_join_langs(langs: Vec<str>, delim: u16) -> str {
+    if delim == 0u16 {
+        let b = std.bytes.Bytes.new()
+        for i in 0u64..langs.len() {
+            if i > 0u64 { b.push_byte(0u8) }
+            b.push_str(langs[i])
+        }
+        return (try b.to_str()).ok() ?? ""
+    }
+    std.text.join(langs, bcp_delim_str(delim))
+}
+
+priv fn bcp_split_langs(list: str, delim: u16) -> Vec<str> {
+    let sep = if delim == 0u16 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0u8)
+        (try b.to_str()).ok() ?? ";"
+    } else {
+        bcp_delim_str(delim)
+    }
+    let parts = list.split(sep)
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    move out
+}
+
+priv fn bcp_read_hstr(h: u64) -> Option<str> needs { TextUi2Host } {
+    if h == 0u64 { return .Some("") }
+    TextUi2Host.hstring_read(h)
+}
+
+priv fn bcp_write_hstr(s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if s.is_empty() { return win32_abi_core.S_OK }
+    let .Some(h) = TextUi2Host.hstring_create(s) else { return win32_abi_core.E_NOTIMPL }
+    let _ = guest_wr_u64(out_va, h)
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_rd_multi_sz(addr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<str> = Vec.new()
+    if addr == 0u64 { return move out }
+    let i = 0u64
+    while i < 65536u64 {
+        let .Some(first) = guest_rd_u16(addr + i * 2u64) else { break }
+        if first == 0u16 { break }
+        let units: Vec<u16> = Vec.new()
+        while i < 65536u64 {
+            let .Some(u) = guest_rd_u16(addr + i * 2u64) else { break }
+            i += 1u64
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        out.push(utf16_units_to_lossy_str(units.view_of()))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Exported bcp47langs.dll handlers
+// ---------------------------------------------------------------------------
+
+priv fn bcp_get_user_languages(mut st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    bcp_ensure_profile(mut st)
+    let list = bcp_clone_str_vec(st.bcp_profile.user_languages)
+    if list.is_empty() { list.push("en-US") }
+    bcp_write_hstr(bcp_join_langs(list, delim), out_va)
+}
+
+priv fn bcp_get_font_fallback_language_list(
+    mut st: TextUi2State,
+    lang_va: u64,
+    buf_len: u64,
+    buf_va: u64,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if buf_len == 0u64 || buf_va == 0u64 || req_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let resolved = if guest_rd_wstr(lang_va, 4096u64) is .Some(raw) {
+        let .Some(parsed) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+        bcp_nls_form(parsed)
+    } else {
+        bcp_ensure_profile(mut st)
+        if st.bcp_profile.user_languages.is_empty() { "en-US" } else { st.bcp_profile.user_languages[0u64].clone() }
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(resolved)
+    let req = units.len() + 1u64
+    let _ = guest_wr_u64(req_va, req)
+    if buf_len < req { return HR_E_NOT_SUFFICIENT_BUFFER }
+    let _ = guest_wr_wstr_units_z(buf_va, units.view_of())
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_get_nls_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(bcp_nls_form(p), out_va)
+}
+
+priv fn bcp_get_distance_of_closest(
+    lang_va: u64,
+    list_va: u64,
+    delim: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_f64(out_va, 0.0f64)
+    let .Some(lang_s) = guest_rd_wstr(lang_va, 4096u64) else { return win32_abi_core.E_INVALIDARG }
+    if list_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(target) = parse_bcp47(lang_s) else { return win32_abi_core.E_INVALIDARG }
+    let cands = if delim == 0u16 {
+        bcp_rd_multi_sz(list_va)
+    } else {
+        let .Some(raw_list) = guest_rd_wstr(list_va, 65536u64) else { return win32_abi_core.E_INVALIDARG }
+        bcp_split_langs(raw_list, delim)
+    }
+    if cands.is_empty() { return win32_abi_core.E_INVALIDARG }
+    let best = 0.0f64
+    for i in 0u64..cands.len() {
+        if parse_bcp47(cands[i]) is .Some(parsed) {
+            let sc = bcp_distance(target, parsed)
+            if sc > best { best = sc }
+        }
+    }
+    let _ = guest_wr_f64(out_va, best)
+    if best > 0.0f64 { win32_abi_core.S_OK } else { HR_ERROR_NO_MATCH }
+}
+
+priv fn bcp_is_well_formed(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let ok = parse_bcp47(raw).is_some()
+    let _ = guest_wr_i32(out_va, if ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE })
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_normalize(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(bcp_normalized(p), out_va)
+}
+
+priv fn bcp_get_neutral_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(bcp_neutral_form(p), out_va)
+}
+
+priv fn bcp_get_iso_lang(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(p.language, out_va)
+}
+
+priv fn bcp_get_iso_script(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(bcp_effective_script(p), out_va)
+}
+
+priv fn bcp_get_region(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let raw = bcp_read_hstr(tag_h) ?? ""
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    let reg = match p.rgn { .Some(r) => r.clone(), .None => "" }
+    bcp_write_hstr(reg, out_va)
+}
+
+priv fn bcp_get_distance(t1_h: u64, t2_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_f64(out_va, 0.0f64)
+    let .Some(p1) = parse_bcp47(bcp_read_hstr(t1_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    let .Some(p2) = parse_bcp47(bcp_read_hstr(t2_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    let _ = guest_wr_f64(out_va, bcp_distance(p1, p2))
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_get_directionality(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, if bcp_is_rtl(p) { BCP_DIR_RTL } else { BCP_DIR_LTR })
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_get_abbrev(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(ascii_to_upper(p.language), out_va)
+}
+
+priv fn bcp_get_ext_singletons(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..p.extensions.len() { b.push_byte(p.extensions[i].singleton) }
+    if !p.private_use.is_empty() { b.push_byte(0x78u8) }
+    bcp_write_hstr((try b.to_str()).ok() ?? "", out_va)
+}
+
+priv fn bcp_get_ext_substring(tag_h: u64, singleton_u16: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    if singleton_u16 > 0x7Fu16 { return HR_ERROR_NO_MATCH }
+    let ch = ascii_lower_byte(singleton_u16.to_u8())
+    if ch == 0x78u8 {
+        if p.private_use.is_empty() { return HR_ERROR_NO_MATCH }
+        return bcp_write_hstr(std.text.join(p.private_use, "-"), out_va)
+    }
+    for i in 0u64..p.extensions.len() {
+        if p.extensions[i].singleton == ch {
+            return bcp_write_hstr(std.text.join(bcp_clone_str_vec(p.extensions[i].subtags), "-"), out_va)
+        }
+    }
+    HR_ERROR_NO_MATCH
+}
+
+priv fn bcp_from_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(s) = TextUi2Host.nls_lcid_to_locale_name(lcid) else { return win32_abi_core.E_INVALIDARG }
+    if s.is_empty() { return win32_abi_core.E_INVALIDARG }
+    bcp_write_hstr(s, out_va)
+}
+
+priv fn bcp_buffer_from_lcid(lcid: u32, buf_va: u64, cap: u32, written_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if buf_va == 0u64 || cap == 0u32 { return win32_abi_core.E_INVALIDARG }
+    let .Some(s) = TextUi2Host.nls_lcid_to_locale_name(lcid) else { return win32_abi_core.E_INVALIDARG }
+    if s.is_empty() { return win32_abi_core.E_INVALIDARG }
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let req = (units.len() + 1u64).to_u32()
+    if written_va != 0u64 { let _ = guest_wr_u32(written_va, req) }
+    if cap < req { return HR_E_NOT_SUFFICIENT_BUFFER }
+    let _ = guest_wr_wstr_units_z(buf_va, units.view_of())
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_lcid_from_bcp47(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    let lcid = TextUi2Host.nls_locale_name_to_lcid(bcp_nls_form(p))
+    if lcid == 0u32 { return win32_abi_core.E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, lcid)
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_is_transient_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let tr = lcid == 0x1000u32 || (lcid >= 0x2000u32 && lcid <= 0x4C00u32)
+    let _ = guest_wr_i32(out_va, if tr { win32_abi_core.TRUE } else { win32_abi_core.FALSE })
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_find_closest_in_list(target: Bcp47Tag, cands: Vec<str>) -> Option<str> {
+    let best_sc = 0.0f64
+    let best_tag: Option<str> = .None
+    for i in 0u64..cands.len() {
+        if parse_bcp47(cands[i]) is .Some(p) {
+            let sc = bcp_distance(target, p)
+            if sc > best_sc {
+                best_sc = sc
+                best_tag = .Some(bcp_nls_form(p))
+            }
+        }
+    }
+    move best_tag
+}
+
+priv fn bcp_find_closest_language(tag_h: u64, cands_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(target) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    let cands = bcp_split_langs(bcp_read_hstr(cands_h) ?? "", delim)
+    match bcp_find_closest_in_list(target, cands) {
+        .Some(best) => bcp_write_hstr(best, out_va)
+        .None => HR_ERROR_NO_MATCH
+    }
+}
+
+priv fn bcp_get_closest_user_language(mut st: TextUi2State, tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(target) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
+    bcp_ensure_profile(mut st)
+    let langs = bcp_clone_str_vec(st.bcp_profile.user_languages)
+    match bcp_find_closest_in_list(target, langs) {
+        .Some(best) => bcp_write_hstr(best, out_va)
+        .None => HR_ERROR_NO_MATCH
+    }
+}
+
+priv fn bcp_list_as_mui(in_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let list = bcp_split_langs(bcp_read_hstr(in_h) ?? "", delim)
+    let mapped: Vec<str> = Vec.new()
+    for i in 0u64..list.len() {
+        if parse_bcp47(list[i]) is .Some(p) { mapped.push(bcp_nls_form(p)) }
+    }
+    bcp_write_hstr(bcp_join_langs(mapped, delim), out_va)
+}
+
+priv fn bcp_resolve_languages(pref_h: u64, avail_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let pref = bcp_split_langs(bcp_read_hstr(pref_h) ?? "", delim)
+    let avail_raw = bcp_split_langs(bcp_read_hstr(avail_h) ?? "", delim)
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..pref.len() {
+        if parse_bcp47(pref[i]) is .Some(pt) {
+            let best_sc = 0.0f64
+            let best_s: Option<str> = .None
+            for j in 0u64..avail_raw.len() {
+                if parse_bcp47(avail_raw[j]) is .Some(at) {
+                    let d = bcp_distance(pt, at)
+                    if d > 0.0f64 && d > best_sc {
+                        best_sc = d
+                        best_s = .Some(bcp_nls_form(at))
+                    }
+                }
+            }
+            if best_s is .Some(matched) {
+                if !vec_contains_str(out, matched) { out.push(move matched) }
+            }
+        }
+    }
+    bcp_write_hstr(bcp_join_langs(out, delim), out_va)
+}
+
+priv fn bcp_set_opt_override(tag_h: u64, is_app: bool, mut st: TextUi2State) -> i32 needs { TextUi2Host } {
+    let .Some(raw) = bcp_read_hstr(tag_h) else { return win32_abi_core.E_INVALIDARG }
+    if raw.is_empty() {
+        if is_app { st.bcp_profile.app_override = .None } else { st.bcp_profile.user_display_override = .None }
+        return win32_abi_core.S_OK
+    }
+    let .Some(p) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
+    let nls = bcp_nls_form(p)
+    if is_app { st.bcp_profile.app_override = .Some(move nls) } else { st.bcp_profile.user_display_override = .Some(move nls) }
+    win32_abi_core.S_OK
+}
+
+priv fn bcp_get_app_languages(mut st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    bcp_ensure_profile(mut st)
+    let list: Vec<str> = match st.bcp_profile.app_override {
+        .Some(ov) => {
+            let v: Vec<str> = Vec.new()
+            v.push(ov.clone())
+            move v
+        }
+        .None => {
+            if !st.bcp_profile.app_manifest_languages.is_empty() {
+                bcp_clone_str_vec(st.bcp_profile.app_manifest_languages)
+            } else {
+                bcp_clone_str_vec(st.bcp_profile.user_languages)
+            }
+        }
+    }
+    bcp_write_hstr(bcp_join_langs(list, delim), out_va)
+}
+
+priv fn bcp_append_user_languages(mut st: TextUi2State, langs_h: u64, delim: u16) -> i32 needs { TextUi2Host } {
+    bcp_ensure_profile(mut st)
+    let added = bcp_split_langs(bcp_read_hstr(langs_h) ?? "", delim)
+    for i in 0u64..added.len() {
+        if parse_bcp47(added[i]) is .Some(p) {
+            let norm = bcp_nls_form(p)
+            if !vec_contains_str_ci(st.bcp_profile.user_languages, norm) {
+                st.bcp_profile.user_languages.push(move norm)
+            }
+        }
+    }
+    win32_abi_core.S_OK
+}

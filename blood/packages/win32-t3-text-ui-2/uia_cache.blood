@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uiautomationcore/cache.rs (adapted from
+// Wine 12.0-rc2 dlls/uiautomationcore/uia_client.c and
+// include/uiautomationcoreapi.h).
+// Copyright 2022 Connor McAdams for CodeWeavers.
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Element-scope UI Automation caches (`UiaGetUpdatedCache`, `UiaNodeFromFocus`,
+/// `UiaNodeFromPoint`) with flat arena-indexed condition ASTs.
+namespace win32_t3_text_ui_2
+
+priv const TREE_SCOPE_ELEMENT: i32 = 1i32
+priv const COND_CONST: u8 = 0u8
+priv const COND_PROP: u8 = 1u8
+priv const COND_AND: u8 = 2u8
+priv const COND_OR: u8 = 3u8
+priv const COND_NOT: u8 = 4u8
+
+priv struct UiaCondNode {
+    kind: u8
+    flag_val: bool
+    prop_id: i32
+    expected: VariantRaw
+    text: Vec<u16>
+    flags: u32
+    children: Vec<u64>
+}
+
+priv struct UiaCacheSpec {
+    properties: Vec<i32>
+    patterns: Vec<i32>
+    cond_nodes: Vec<UiaCondNode>
+    cond_root: u64
+    full: bool
+}
+
+priv fn uia_read_i32_list(ptr: u64, count: i32) -> Result<Vec<i32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if count == 0i32 { return .Ok(Vec.new()) }
+    if count < 1i32 || count > 4096i32 { return .Err(win32_abi_core.E_INVALIDARG) }
+    let n = count.to_u64()
+    if !guest_readable(ptr, n * 4u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(v) = guest_rd_i32(ptr + i * 4u64) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        out.push(v)
+    }
+    .Ok(move out)
+}
+
+priv fn uia_read_bstr_units(val: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if val == 0u64 { return .Ok(Vec.new()) }
+    let len_va = wrap_sub_u64(val, 4u64)
+    if !guest_readable(len_va, 4u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some(bytes32) = guest_rd_u32(len_va) else { return .Err(win32_abi_core.E_INVALIDARG) }
+    let bytes = bytes32.to_u64()
+    if (bytes % 2u64) != 0u64 || !guest_readable(val, bytes) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let n = bytes / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(u) = guest_rd_u16(val + i * 2u64) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        out.push(u)
+    }
+    .Ok(move out)
+}
+
+priv fn uia_is_numeric_vt(vt: u16) -> bool {
+    (vt >= 2u16 && vt <= 5u16) || vt == 11u16 || (vt >= 16u16 && vt <= 23u16)
+}
+
+priv fn uia_capture_cond(
+    p: u64,
+    mut budget: u32,
+    mut pool: Vec<UiaCondNode>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if budget == 0u32 { return .Err(win32_abi_core.E_INVALIDARG) }
+    budget -= 1u32
+    if !guest_readable(p, 4u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some(kind) = guest_rd_i32(p) else { return .Err(win32_abi_core.E_INVALIDARG) }
+    if kind == 0i32 || kind == 1i32 {
+        let idx = pool.len()
+        pool.push(UiaCondNode {
+            kind: COND_CONST, flag_val: kind == 0i32, prop_id: 0i32,
+            expected: VariantRaw.default(), text: Vec.new(), flags: 0u32, children: Vec.new(),
+        })
+        return .Ok(idx)
+    }
+    if kind == 2i32 {
+        if !guest_readable(p, 36u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+        let prop = guest_rd_i32(p + 4u64) ?? 0i32
+        let .Some(val) = guest_rd_variant(p + 8u64) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        let flags = guest_rd_u32(p + 32u64) ?? 0u32
+        let text: Vec<u16> = if val.vt == VT_BSTR && (flags & 0xFFFF_FFFCu32) == 0u32 {
+            uia_read_bstr_units(val.val1)?
+        } else if uia_is_numeric_vt(val.vt) && flags == 0u32 {
+            Vec.new()
+        } else {
+            return .Err(win32_abi_core.E_NOTIMPL)
+        }
+        let idx = pool.len()
+        pool.push(UiaCondNode {
+            kind: COND_PROP, flag_val: false, prop_id: prop,
+            expected: val, text: move text, flags, children: Vec.new(),
+        })
+        return .Ok(idx)
+    }
+    if kind == 3i32 || kind == 4i32 {
+        if !guest_readable(p, 20u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+        let children_ptr = guest_rd_u64(p + 8u64) ?? 0u64
+        let count = guest_rd_u32(p + 16u64) ?? 0u32
+        if count == 0u32 || count > budget { return .Err(win32_abi_core.E_INVALIDARG) }
+        let n = count.to_u64()
+        if !guest_readable(children_ptr, n * 8u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+        let cids: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let .Some(cp) = guest_rd_u64(children_ptr + i * 8u64) else { return .Err(win32_abi_core.E_INVALIDARG) }
+            let cid = uia_capture_cond(cp, mut budget, mut pool)?
+            cids.push(cid)
+        }
+        let idx = pool.len()
+        pool.push(UiaCondNode {
+            kind: if kind == 3i32 { COND_AND } else { COND_OR },
+            flag_val: false, prop_id: 0i32, expected: VariantRaw.default(),
+            text: Vec.new(), flags: 0u32, children: move cids,
+        })
+        return .Ok(idx)
+    }
+    if kind == 5i32 {
+        if !guest_readable(p, 16u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+        let child_ptr = guest_rd_u64(p + 8u64) ?? 0u64
+        let cid = uia_capture_cond(child_ptr, mut budget, mut pool)?
+        let cids: Vec<u64> = Vec.new()
+        cids.push(cid)
+        let idx = pool.len()
+        pool.push(UiaCondNode {
+            kind: COND_NOT, flag_val: false, prop_id: 0i32, expected: VariantRaw.default(),
+            text: Vec.new(), flags: 0u32, children: move cids,
+        })
+        return .Ok(idx)
+    }
+    .Err(win32_abi_core.E_INVALIDARG)
+}
+
+priv fn uia_norm_units(units: [u16], flags: u32) -> Vec<u16> {
+    if (flags & 1u32) == 0u32 {
+        let out: Vec<u16> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() { out.push(units[i]) }
+        return move out
+    }
+    let s = utf16_units_to_lossy_str(units)
+    win32_rt_base.utf8_to_utf16_units(ascii_to_lower(s))
+}
+
+priv fn uia_clear_temp_variant(mut st: TextUi2State, v: VariantRaw) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if v.vt == VT_EMPTY { return }
+    if heap_alloc(mut st, 24u64) is .Some(sc) {
+        let _ = guest_wr_variant(sc, v)
+        let _ = TextUi2Host.variant_clear(sc)
+        heap_free(mut st, sc)
+    }
+}
+
+priv fn uia_read_node_prop(mut st: TextUi2State, hnode: u64, prop_id: i32) -> Result<VariantRaw, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(sc) = heap_alloc(mut st, 24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_wr_variant(sc, VariantRaw.default())
+    let hr = uia_get_property_value(mut st, hnode, prop_id, sc)
+    let v = guest_rd_variant(sc) ?? VariantRaw.default()
+    heap_free(mut st, sc)
+    if hr < 0i32 && hr != win32_abi_core.E_NOTIMPL {
+        uia_clear_temp_variant(mut st, v)
+        return .Err(hr)
+    }
+    .Ok(v)
+}
+
+priv fn uia_eval_cond(
+    mut st: TextUi2State,
+    pool: Vec<UiaCondNode>,
+    idx: u64,
+    hnode: u64,
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let kind = pool[idx].kind
+    if kind == COND_CONST { return .Ok(pool[idx].flag_val) }
+    if kind == COND_NOT {
+        let r = uia_eval_cond(mut st, pool, pool[idx].children[0u64], hnode)?
+        return .Ok(!r)
+    }
+    if kind == COND_AND || kind == COND_OR {
+        let is_and = kind == COND_AND
+        for i in 0u64..pool[idx].children.len() {
+            let r = uia_eval_cond(mut st, pool, pool[idx].children[i], hnode)?
+            if r != is_and { return .Ok(!is_and) }
+        }
+        return .Ok(is_and)
+    }
+    let prop_id = pool[idx].prop_id
+    let exp = pool[idx].expected
+    let flags = pool[idx].flags
+    let actual = uia_read_node_prop(mut st, hnode, prop_id)?
+    if actual.vt != exp.vt {
+        uia_clear_temp_variant(mut st, actual)
+        return .Ok(false)
+    }
+    let a = actual.val1
+    let b = exp.val1
+    let matched: Result<bool, i32> = match exp.vt {
+        VT_I2 | VT_UI2 => .Ok(low_u16(a) == low_u16(b))
+        VT_I4 | VT_UI4 | VT_INT | VT_UINT => .Ok(low_u32(a) == low_u32(b))
+        VT_R4 => .Ok(std.f32.from_bits(low_u32(a)) == std.f32.from_bits(low_u32(b)))
+        VT_R8 => .Ok(std.f64.from_bits(a) == std.f64.from_bits(b))
+        VT_BOOL => .Ok((low_u16(a) != 0u16) == (low_u16(b) != 0u16))
+        VT_I1 | VT_UI1 => .Ok(low_u8(a) == low_u8(b))
+        VT_BSTR => {
+            match uia_read_bstr_units(a) {
+                .Ok(raw_u) => {
+                    let pn = uia_norm_units(raw_u.view_of(), flags)
+                    let wn = uia_norm_units(pool[idx].text.view_of(), flags)
+                    if (flags & 2u32) != 0u32 {
+                        .Ok(utf16_units_contains_sub(pn.view_of(), wn.view_of()))
+                    } else {
+                        .Ok(utf16_units_eq(pn.view_of(), wn.view_of()))
+                    }
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        _ => .Ok(a == b)
+    }
+    uia_clear_temp_variant(mut st, actual)
+    matched
+}
+
+priv fn uia_capture_cache(req_va: u64, norm: i32, custom_va: u64) -> Result<UiaCacheSpec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !guest_readable(req_va, 48u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let cond_va = guest_rd_u64(req_va + 0u64) ?? 0u64
+    let scope = guest_rd_i32(req_va + 8u64) ?? 0i32
+    let props_va = guest_rd_u64(req_va + 16u64) ?? 0u64
+    let prop_cnt = guest_rd_i32(req_va + 24u64) ?? 0i32
+    let pats_va = guest_rd_u64(req_va + 32u64) ?? 0u64
+    let pat_cnt = guest_rd_i32(req_va + 40u64) ?? 0i32
+    let mode = guest_rd_i32(req_va + 44u64) ?? 0i32
+    if scope != TREE_SCOPE_ELEMENT { return .Err(win32_abi_core.E_NOTIMPL) }
+    if mode != 0i32 && mode != 1i32 { return .Err(win32_abi_core.E_INVALIDARG) }
+    let cptr = if norm == 0i32 { 0u64 } else if norm == 1i32 { cond_va } else if norm == 2i32 { custom_va } else { return .Err(win32_abi_core.E_INVALIDARG) }
+    let pool: Vec<UiaCondNode> = Vec.new()
+    let root = if cptr == 0u64 {
+        pool.push(UiaCondNode {
+            kind: COND_CONST, flag_val: true, prop_id: 0i32,
+            expected: VariantRaw.default(), text: Vec.new(), flags: 0u32, children: Vec.new(),
+        })
+        0u64
+    } else {
+        let budget = 64u32
+        uia_capture_cond(cptr, mut budget, mut pool)?
+    }
+    let props = uia_read_i32_list(props_va, prop_cnt)?
+    for i in 0u64..props.len() {
+        if props[i] < 30000i32 || props[i] > 30174i32 { return .Err(win32_abi_core.E_INVALIDARG) }
+    }
+    let pats = uia_read_i32_list(pats_va, pat_cnt)?
+    for i in 0u64..pats.len() {
+        if uia_pattern_iid(pats[i]).is_none() { return .Err(win32_abi_core.E_INVALIDARG) }
+    }
+    .Ok(UiaCacheSpec { properties: move props, patterns: move pats, cond_nodes: move pool, cond_root: root, full: mode == 1i32 })
+}
+
+priv fn uia_sa_put(mut st: TextUi2State, sa: u64, col: i32, v: VariantRaw) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let .Some(sc) = heap_alloc(mut st, 24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_wr_variant(sc, v)
+    let idxs: [i32; 2] = [0i32, col]
+    let hr = TextUi2Host.safe_array_put_element(sa, idxs, sc)
+    heap_free(mut st, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+priv fn uia_fill_cache(mut st: TextUi2State, spec: UiaCacheSpec, node: UiaNodeRec, hnode: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let matched = uia_eval_cond(mut st, spec.cond_nodes, spec.cond_root, hnode)?
+    if !matched {
+        let is_const_false = spec.cond_nodes[spec.cond_root].kind == COND_CONST && !spec.cond_nodes[spec.cond_root].flag_val
+        if is_const_false { return .Ok((0u64, 0u64)) }
+        return .Err(win32_abi_core.E_NOTIMPL)
+    }
+    let cols = 1u64 + spec.properties.len() + spec.patterns.len()
+    let bounds: [u32; 4] = [1u32, 0u32, cols.to_u32(), 0u32]
+    let sa = TextUi2Host.safe_array_create(VT_VARIANT, 2u16, bounds)
+    if sa == 0u64 { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let ident = VariantRaw.default()
+    if spec.full {
+        if node.prov_id == 0u32 {
+            let _ = TextUi2Host.safe_array_destroy(sa)
+            return .Err(win32_abi_core.E_NOTIMPL)
+        }
+        ident.vt = VT_UNKNOWN
+        ident.val1 = uia_prov_iface(st, node.prov_id)
+    }
+    if uia_sa_put(mut st, sa, 0i32, ident) is .Err(hr) {
+        let _ = TextUi2Host.safe_array_destroy(sa)
+        return .Err(hr)
+    }
+    for i in 0u64..spec.properties.len() {
+        let v = match uia_read_node_prop(mut st, hnode, spec.properties[i]) {
+            .Ok(val) => val
+            .Err(hr) => { let _ = TextUi2Host.safe_array_destroy(sa); return .Err(hr) }
+        }
+        let put_res = uia_sa_put(mut st, sa, (i + 1u64).to_i32(), v)
+        uia_clear_temp_variant(mut st, v)
+        if put_res is .Err(hr) { let _ = TextUi2Host.safe_array_destroy(sa); return .Err(hr) }
+    }
+    for i in 0u64..spec.patterns.len() {
+        let pat_opt = match uia_acquire_pattern(mut st, node, spec.patterns[i]) {
+            .Ok(p) => p
+            .Err(hr) => { let _ = TextUi2Host.safe_array_destroy(sa); return .Err(hr) }
+        }
+        let v = VariantRaw.default()
+        let cached_va = 0u64
+        if pat_opt is .Some(obj_id) {
+            cached_va = uia_make_cached_pattern(mut st, obj_id)
+            v.vt = VT_UNKNOWN
+            v.val1 = cached_va
+        }
+        let put_res = uia_sa_put(mut st, sa, (1u64 + spec.properties.len() + i).to_i32(), v)
+        if cached_va != 0u64 { any_com_release(mut st, cached_va) }
+        if put_res is .Err(hr) { let _ = TextUi2Host.safe_array_destroy(sa); return .Err(hr) }
+    }
+    if uia_node_unavailable(st, node) {
+        let _ = TextUi2Host.safe_array_destroy(sa)
+        return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE)
+    }
+    let tree_units: [u16; 2] = [0x50u16, 0x29u16] // "P)"
+    let tree = TextUi2Host.sys_alloc_string(tree_units)
+    if tree == 0u64 {
+        let _ = TextUi2Host.safe_array_destroy(sa)
+        return .Err(win32_abi_core.E_OUTOFMEMORY)
+    }
+    .Ok((sa, tree))
+}
+
+priv fn uia_window_node(mut st: TextUi2State, hwnd: u64, has_pt: bool, px: f64, py: f64) -> Result<UiaNodeRec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if hwnd == 0u64 { return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE) }
+    if !TextUi2Host.user_is_window(hwnd) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let pid = match st.uia_hwnd_provs.get_cloned(hwnd) {
+        .Some(existing) => uia_prov_clone(mut st, existing)
+        .None => {
+            let .Some(raw) = uia_new_host_prov(mut st, hwnd) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+            uia_prov_owned(mut st, raw)
+        }
+    }
+    let node = UiaNodeRec { hwnd, prov_id: pid, disconnected: false }
+    let iface = uia_prov_iface(st, pid)
+    let root = match uia_qi_validated(mut st, iface, UIA_FRAGMENT_ROOT) {
+        .Ok(r) => r
+        .Err(hr) => {
+            if hr == win32_abi_core.E_NOINTERFACE { return .Ok(node) }
+            uia_prov_drop(mut st, pid)
+            return .Err(hr)
+        }
+    }
+    let .Some(sc) = heap_alloc(mut st, 8u64) else {
+        any_com_release(mut st, root)
+        uia_prov_drop(mut st, pid)
+        return .Err(win32_abi_core.E_OUTOFMEMORY)
+    }
+    let _ = guest_wr_u64(sc, 0u64)
+    let hr = if has_pt {
+        uia_call_doubles(mut st, root, 3u64, px, py, sc)
+    } else {
+        if !any_com_slot_ok(st, root, 4u64) {
+            win32_abi_core.E_INVALIDARG
+        } else {
+            match any_com_call(mut st, root, 4u64, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                .Some(raw) => low_i32(raw)
+                .None => win32_abi_core.E_FAIL
+            }
+        }
+    }
+    let found = guest_rd_u64(sc) ?? 0u64
+    heap_free(mut st, sc)
+    any_com_release(mut st, root)
+    if hr < 0i32 { uia_prov_drop(mut st, pid); return .Err(hr) }
+    if found == 0u64 { return .Ok(node) }
+    if !any_com_slot_ok(st, found, 2u64) { uia_prov_drop(mut st, pid); return .Err(win32_abi_core.E_INVALIDARG) }
+    let simple = match uia_qi_validated(mut st, found, IID_IRAW_ELEMENT_PROVIDER_SIMPLE) {
+        .Ok(s) => s
+        .Err(e) => { any_com_release(mut st, found); uia_prov_drop(mut st, pid); return .Err(e) }
+    }
+    any_com_release(mut st, found)
+    uia_prov_drop(mut st, pid)
+    .Ok(UiaNodeRec { hwnd, prov_id: uia_prov_owned(mut st, simple), disconnected: false })
+}
+
+priv fn uia_run_cache_req(
+    mut st: TextUi2State,
+    req_va: u64,
+    norm: i32,
+    cond_va: u64,
+    out_data: u64,
+    out_tree: u64,
+    src_kind: u8,
+    hnode: u64,
+    px: f64,
+    py: f64,
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !uia_zero_output(out_data, 8u64) || !uia_zero_output(out_tree, 8u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let spec = match uia_capture_cache(req_va, norm, cond_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let node = if src_kind == 0u8 {
+        match uia_snapshot_node(mut st, hnode) { .Ok(n) => n, .Err(hr) => return hr }
+    } else if src_kind == 1u8 {
+        match uia_window_node(mut st, TextUi2Host.user_get_focus(), false, 0.0f64, 0.0f64) { .Ok(n) => n, .Err(hr) => return hr }
+    } else {
+        if !std.f64.is_finite(px) || !std.f64.is_finite(py)
+            || px < -2147483648.0f64 || px > 2147483647.0f64
+            || py < -2147483648.0f64 || py > 2147483647.0f64
+        {
+            return win32_abi_core.E_INVALIDARG
+        }
+        let hwnd = TextUi2Host.user_window_from_point(std.f64.to_i32_sat(px), std.f64.to_i32_sat(py))
+        match uia_window_node(mut st, hwnd, true, px, py) { .Ok(n) => n, .Err(hr) => return hr }
+    }
+    let tmp_pid = uia_prov_clone(mut st, node.prov_id)
+    let tmp_h = uia_publish_node(mut st, UiaNodeRec { hwnd: node.hwnd, prov_id: tmp_pid, disconnected: false })
+    let res = uia_fill_cache(mut st, spec, node, tmp_h)
+    let _ = uia_node_release(mut st, tmp_h)
+    if node.prov_id != 0u32 { uia_prov_drop(mut st, node.prov_id) }
+    match res {
+        .Ok((sa, tree)) => {
+            let _ = guest_wr_u64(out_data, sa)
+            let _ = guest_wr_u64(out_tree, tree)
+            win32_abi_core.S_OK
+        }
+        .Err(hr) => hr
+    }
+}

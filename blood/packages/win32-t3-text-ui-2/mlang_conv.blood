@@ -1,0 +1,1156 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mlang.rs (based on Wine 11.23 and
+// 12.0-rc2 dlls/mlang/mlang.c).
+// Copyright 2000 Alexandre Julliard (nls/locale.nls via tools/make_unicode).
+// Copyright 2002 Lionel Ulmer, 2003-2004 Mike McCormack,
+// 2004-2005 Dmitry Timoshkov and 2009 Detlef Riekenberg.
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `mlang.dll` RFC 1766 <-> LCID resolution, JIS/UTF-8/UTF-16/US-ASCII/NLS/ICU
+/// conversion, HTML4/NCR entitization, charset detection, `IStream` transfer
+/// helpers, and flat exported functions (`ordinals 110..114, 120..123`).
+namespace win32_t3_text_ui_2
+
+priv const MLDETECTCP_7BIT: u32 = 1u32
+priv const MLDETECTCP_8BIT: u32 = 2u32
+priv const MLDETECTCP_DBCS: u32 = 4u32
+priv const MLDETECTCP_HTML: u32 = 8u32
+
+priv const MLCONVCHARF_AUTODETECT: u32 = 1u32
+priv const MLCONVCHARF_NCR_ENTITIZE: u32 = 2u32
+priv const MLCONVCHARF_NAME_ENTITIZE: u32 = 4u32
+priv const MLCONVCHARF_USEDEFCHAR: u32 = 8u32
+priv const MLCONVCHARF_NOBESTFITCHARS: u32 = 16u32
+priv const MLCONVCHARF_DETECTJPN: u32 = 32u32
+priv const WC_NO_BEST_FIT_CHARS: u32 = 0x0400u32
+
+priv const ML_STREAM_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Default, Eq)
+priv struct MlEncodeOpts {
+    flags: u32 = 0u32
+    fallback_va: u64 = 0u64
+}
+
+priv struct MlRfcEntry {
+    lcid: u32
+    locale: str
+    full_tag: str
+}
+
+priv struct MlRfcInfo {
+    lcid: u32
+    tag: str
+    locale_units: Vec<u16>
+}
+
+priv fn ml_rfc_build_entry(lcid: u32) -> Option<MlRfcEntry> needs { TextUi2Host } {
+    if lcid == 0x007Fu32 {
+        return .Some(MlRfcEntry { lcid: 0x007Fu32, locale: "", full_tag: "iv" })
+    }
+    let resolved = TextUi2Host.nls_resolve_lcid(lcid)?
+    if resolved.invariant {
+        return .Some(MlRfcEntry { lcid, locale: "", full_tag: "iv" })
+    }
+    let before_us = match resolved.bcp47.split("_") {
+        xs => if xs.is_empty() { "" } else { xs[0u64].clone() }
+    }
+    let parts = before_us.split("-")
+    if parts.is_empty() { return .None }
+    let lang = parts[0u64]
+    if lang.len() < 2u64 || lang.len() > 3u64 || !bcp_is_alpha(lang) { return .None }
+    let country: str = ""
+    for i in 1u64..parts.len() {
+        if parts[i].len() == 2u64 && bcp_is_alpha(parts[i]) {
+            country = parts[i].clone()
+            break
+        }
+    }
+    let ft = ascii_to_lower(lang)
+    if !country.is_empty() && lang.len() + 1u64 + country.len() < MAX_RFC1766_NAME {
+        ft = "$ft-${ascii_to_lower(country)}"
+    }
+    .Some(MlRfcEntry { lcid, locale: resolved.icu_id, full_tag: move ft })
+}
+
+priv fn ml_rfc_tag(e: MlRfcEntry, lcid: u32) -> str {
+    let sub = (lcid & 0xFFFFu32) >> 10u32
+    let prim = lcid & 0x3FFu32
+    if sub > 1u32 || (sub == 1u32 && (prim == 1u32 || prim == 4u32 || prim == 9u32)) {
+        e.full_tag.clone()
+    } else {
+        let parts = e.full_tag.split("-")
+        if parts.is_empty() { "" } else { parts[0u64].clone() }
+    }
+}
+
+priv fn ml_rfc_enumerated(lcid: u32) -> bool {
+    lcid == 1u32 || lcid == 4u32 || lcid == 9u32 || lcid == 0x007Fu32
+        || (lcid > 0x03FFu32 && lcid != 0x0460u32)
+}
+
+priv fn ml_rfc_table(mut st: TextUi2State) -> Vec<MlRfcEntry> needs { TextUi2Host } {
+    if !st.ml_rfc_loaded {
+        st.ml_rfc_loaded = true
+        let ids: Vec<u32> = Vec.new()
+        let group = TextUi2Host.nls_language_group_lcids()
+        for i in 0u64..group.len() {
+            if group[i] <= 0xFFFFu32 && !vec_contains_u32(ids.view_of(), group[i]) { ids.push(group[i]) }
+        }
+        let extra: [u32; 5] = [1u32, 4u32, 9u32, 0x007Fu32, 0x0460u32]
+        for i in 0u64..5u64 {
+            if !vec_contains_u32(ids.view_of(), extra[i]) { ids.push(extra[i]) }
+        }
+        for id in 1u32..0x0400u32 {
+            if TextUi2Host.nls_convert_default_locale(id) == 0x1000u32 && !vec_contains_u32(ids.view_of(), id) {
+                ids.push(id)
+            }
+        }
+        ids.sort()
+        let out: Vec<MlRfcEntry> = Vec.new()
+        for i in 0u64..ids.len() {
+            if ml_rfc_build_entry(ids[i]) is .Some(e) { out.push(move e) }
+        }
+        st.ml_rfc_cache = move out
+    }
+    let copy: Vec<MlRfcEntry> = Vec.with_capacity(st.ml_rfc_cache.len())
+    for i in 0u64..st.ml_rfc_cache.len() {
+        copy.push(MlRfcEntry {
+            lcid: st.ml_rfc_cache[i].lcid
+            locale: st.ml_rfc_cache[i].locale.clone()
+            full_tag: st.ml_rfc_cache[i].full_tag.clone()
+        })
+    }
+    move copy
+}
+
+priv fn ml_rfc_find(entries: Vec<MlRfcEntry>, id: u32) -> Option<MlRfcEntry> {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = entries[mid].lcid
+        if v == id {
+            return .Some(MlRfcEntry {
+                lcid: v, locale: entries[mid].locale.clone(), full_tag: entries[mid].full_tag.clone(),
+            })
+        }
+        if v < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn ml_rfc_from_lcid(mut st: TextUi2State, lcid: u32) -> Option<MlRfcEntry> needs { TextUi2Host } {
+    if lcid > 0xFFFFu32 {
+        let group = TextUi2Host.nls_language_group_lcids()
+        if !vec_contains_u32(group.view_of(), lcid) { return .None }
+    }
+    let base = lcid & 0xFFFFu32
+    let tbl = ml_rfc_table(mut st)
+    if ml_rfc_find(tbl, base) is .Some(e) { return .Some(move e) }
+    let spec = TextUi2Host.nls_convert_default_locale(base)
+    if spec != base { return ml_rfc_find(tbl, spec) }
+    .None
+}
+
+priv fn ml_rfc_language(mut st: TextUi2State, lang: u16) -> str needs { TextUi2Host } {
+    match ml_rfc_from_lcid(mut st, lang.to_u32()) {
+        .Some(e) => if e.locale.is_empty() { "en_US" } else { e.locale }
+        .None => "en_US"
+    }
+}
+
+priv fn ml_rfc_info(e: MlRfcEntry, lcid: u32, display_lang: str) -> Option<MlRfcInfo> needs { TextUi2Host } {
+    let tag = ml_rfc_tag(e, lcid)
+    if e.lcid == 0x007Fu32 {
+        return .Some(MlRfcInfo {
+            lcid, tag, locale_units: win32_rt_base.utf8_to_utf16_units("Invariant Language"),
+        })
+    }
+    let lang_only = ((lcid & 0xFFFFu32) >> 10u32) == 0u32
+    let raw = TextUi2Host.icu_locale_display_name(e.locale, display_lang, lang_only)?
+    if raw.is_empty() { return .None }
+    let units = win32_rt_base.utf8_to_utf16_units(raw)
+    if units.is_empty() || units.len() >= 128u64 { return .None }
+    let final_u: Vec<u16> = if units[0u64] >= 0x61u16 && units[0u64] <= 0x7Au16 {
+        if TextUi2Host.icu_str_to_upper_first(units[0u64], display_lang) is .Some(up) {
+            let v: Vec<u16> = Vec.with_capacity(up.len() + units.len())
+            for i in 0u64..up.len() { v.push(up[i]) }
+            for i in 1u64..units.len() { v.push(units[i]) }
+            move v
+        } else {
+            units[0u64] = units[0u64] - 32u16
+            move units
+        }
+    } else if TextUi2Host.icu_str_to_upper_first(units[0u64], display_lang) is .Some(up) {
+        if !up.is_empty() && up[0u64] != units[0u64] {
+            let v: Vec<u16> = Vec.with_capacity(up.len() + units.len())
+            for i in 0u64..up.len() { v.push(up[i]) }
+            for i in 1u64..units.len() { v.push(units[i]) }
+            move v
+        } else {
+            move units
+        }
+    } else {
+        move units
+    }
+    let count = min_u64(final_u.len(), MAX_LOCALE_NAME - 1u64)
+    if count > 0u64 && final_u[count - 1u64] >= 0xD800u16 && final_u[count - 1u64] <= 0xDBFFu16 {
+        count -= 1u64
+    }
+    let trimmed: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count { trimmed.push(final_u[i]) }
+    .Some(MlRfcInfo { lcid, tag, locale_units: move trimmed })
+}
+
+priv fn ml_wr_rfc1766info(dst_va: u64, info: MlRfcInfo) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero_bytes(dst_va, SIZEOF_RFC1766INFO)
+    let _ = guest_wr_u32(dst_va + 0u64, info.lcid)
+    ml_wr_wbuf(dst_va + 4u64, MAX_RFC1766_NAME, info.tag)
+    ml_wr_wbuf_units(dst_va + 16u64, MAX_LOCALE_NAME, info.locale_units.view_of())
+}
+
+priv fn ml_lcid_from_rfc1766_str(mut st: TextUi2State, tag: str) -> Option<u32> needs { TextUi2Host } {
+    let tbl = ml_rfc_table(mut st)
+    let exact_lcid: Option<u32> = .None
+    let exact_loc: str = ""
+    let neutral: Option<u32> = .None
+    for i in 0u64..tbl.len() {
+        let e_lcid = tbl[i].lcid
+        if !ml_rfc_enumerated(e_lcid) { continue }
+        let e_loc = tbl[i].locale.clone()
+        let e_ft = tbl[i].full_tag.clone()
+        let canonical = ml_rfc_tag(MlRfcEntry { lcid: e_lcid, locale: e_loc.clone(), full_tag: e_ft }, e_lcid)
+        if ascii_eq_ignore_case(canonical, tag) {
+            if tag.len() == 2u64 { return .Some(e_lcid) }
+            if exact_lcid is .Some(first_lcid) {
+                let parts = canonical.split("-")
+                let lang = if parts.is_empty() { return .None } else { parts[0u64] }
+                let def_lcid: Option<u32> = match TextUi2Host.nls_resolve_locale_tag(lang) {
+                    .Some(lid) => .Some(TextUi2Host.nls_convert_default_locale(lid))
+                    .None => .None
+                }
+                let f_nondef = if def_lcid == .Some(first_lcid) { 0i32 } else { 1i32 }
+                let n_nondef = if def_lcid == .Some(e_lcid) { 0i32 } else { 1i32 }
+                if f_nondef < n_nondef || (f_nondef == n_nondef && ascii_cmp_str(exact_loc, e_loc) <= 0i32) {
+                    continue
+                }
+            }
+            exact_lcid = .Some(e_lcid)
+            exact_loc = move e_loc
+        } else if tag.len() == 2u64 {
+            if canonical.contains("-") {
+                let parts = canonical.split("-")
+                if parts.len() >= 2u64 && ascii_eq_ignore_case(parts[0u64], tag) && neutral.is_none() {
+                    neutral = .Some(e_lcid & 0x3FFu32)
+                }
+            }
+        }
+    }
+    match exact_lcid { .Some(v) => .Some(v), .None => neutral }
+}
+
+priv fn ml_write_rfc1766(mut st: TextUi2State, lcid: u32, dst: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if dst == 0u64 || cap <= 0i32 { return win32_abi_core.E_INVALIDARG }
+    let .Some(entry) = ml_rfc_from_lcid(mut st, lcid) else { return win32_abi_core.E_FAIL }
+    let tag = ml_rfc_tag(entry, lcid)
+    let written = min_u64(tag.len() + 1u64, cap.to_u64())
+    let elem_sz = if wide { 2u64 } else { 1u64 }
+    let .Some(bytes) = checked_mul_u64(written, elem_sz) else { return win32_abi_core.E_INVALIDARG }
+    if !guest_writable(dst, bytes) { return win32_abi_core.E_INVALIDARG }
+    for i in 0u64..written {
+        let ch = if i < tag.len() { tag.byte(i) } else { 0u8 }
+        if wide { let _ = guest_wr_u16(dst + i * 2u64, ch.to_u16()) } else { let _ = guest_wr_u8(dst + i, ch) }
+    }
+    if written > tag.len() { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
+}
+
+priv fn ml_read_rfc1766(mut st: TextUi2State, out_va: u64, src: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if src == 0u64 || !guest_writable(out_va, 4u64) { return win32_abi_core.E_INVALIDARG }
+    let elem_sz = if wide { 2u64 } else { 1u64 }
+    let buf = std.bytes.Bytes.with_capacity(MAX_RFC1766_NAME)
+    for i in 0u64..MAX_RFC1766_NAME {
+        if !guest_readable(src, (i + 1u64) * elem_sz) { return win32_abi_core.E_INVALIDARG }
+        let unit = if wide { guest_rd_u16(src + i * 2u64) ?? 0u16 } else { (guest_rd_u8(src + i) ?? 0u8).to_u16() }
+        if unit == 0u16 {
+            let s = (try buf.to_str()).ok() ?? ""
+            let .Some(lcid) = ml_lcid_from_rfc1766_str(mut st, s) else { return win32_abi_core.E_FAIL }
+            let _ = guest_wr_u32(out_va, lcid)
+            return win32_abi_core.S_OK
+        }
+        if unit > 0x7Fu16 { return win32_abi_core.E_FAIL }
+        buf.push_byte(unit.to_u8())
+    }
+    win32_abi_core.E_FAIL
+}
+
+// --- JIS / Shift-JIS / UTF-8 / US-ASCII / MIME converters ---
+
+priv const JIS_HALF_TO_FULL: [u16; 63] = [
+    0x3002u16, 0x300Cu16, 0x300Du16, 0x3001u16, 0x30FBu16, 0x30F2u16, 0x30A1u16, 0x30A3u16,
+    0x30A5u16, 0x30A7u16, 0x30A9u16, 0x30E3u16, 0x30E5u16, 0x30E7u16, 0x30C3u16, 0x30FCu16,
+    0x30A2u16, 0x30A4u16, 0x30A6u16, 0x30A8u16, 0x30AAu16, 0x30ABu16, 0x30ADu16, 0x30AFu16,
+    0x30B1u16, 0x30B3u16, 0x30B5u16, 0x30B7u16, 0x30B9u16, 0x30BBu16, 0x30BDu16, 0x30BFu16,
+    0x30C1u16, 0x30C4u16, 0x30C6u16, 0x30C8u16, 0x30CAu16, 0x30CBu16, 0x30CCu16, 0x30CDu16,
+    0x30CEu16, 0x30CFu16, 0x30D2u16, 0x30D5u16, 0x30D8u16, 0x30DBu16, 0x30DEu16, 0x30DFu16,
+    0x30E0u16, 0x30E1u16, 0x30E2u16, 0x30E4u16, 0x30E6u16, 0x30E8u16, 0x30E9u16, 0x30EAu16,
+    0x30EBu16, 0x30ECu16, 0x30EDu16, 0x30EFu16, 0x30F3u16, 0x309Bu16, 0x309Cu16,
+]
+
+priv fn jis_fold_kana(input: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(input.len())
+    let r = 0u64
+    while r < input.len() {
+        let u = input[r]
+        r += 1u64
+        if u >= 0xFF61u16 && u <= 0xFF9Fu16 {
+            let full = JIS_HALF_TO_FULL[(u - 0xFF61u16).to_u64()]
+            let nxt = if r < input.len() { input[r] } else { 0u16 }
+            if u == 0xFF73u16 && nxt == 0xFF9Eu16 {
+                out.push(0x30F4u16); r += 1u64
+            } else if nxt == 0xFF9Eu16 && ((u >= 0xFF76u16 && u <= 0xFF84u16) || (u >= 0xFF8Au16 && u <= 0xFF8Eu16)) {
+                out.push(full + 1u16); r += 1u64
+            } else if nxt == 0xFF9Fu16 && u >= 0xFF8Au16 && u <= 0xFF8Eu16 {
+                out.push(full + 2u16); r += 1u64
+            } else {
+                out.push(full)
+            }
+        } else {
+            out.push(u)
+        }
+    }
+    move out
+}
+
+priv fn ml_wide_to_mb(cp: u32, flags: u32, units: [u16]) -> Option<(Vec<u8>, bool)> needs { TextUi2Host } {
+    if TextUi2Host.nls_wide_to_mb(cp, flags, units) is .Some(res) { return .Some(move res) }
+    if cp == CP_UTF8 {
+        let s = utf16_units_to_lossy_str(units)
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        b.push_str(s)
+        return .Some((std.bytes.Bytes.into_vec(move b), false))
+    }
+    if cp == CP_USASCII {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        let subst = false
+        for i in 0u64..units.len() {
+            if units[i] < 0x80u16 { out.push(units[i].to_u8()) } else { out.push(0x3Fu8); subst = true }
+        }
+        return .Some((move out, subst))
+    }
+    if cp == 28591u32 {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        let subst = false
+        for i in 0u64..units.len() {
+            if units[i] <= 0xFFu16 { out.push(units[i].to_u8()) } else { out.push(0x3Fu8); subst = true }
+        }
+        return .Some((move out, subst))
+    }
+    .None
+}
+
+priv fn ml_mb_to_wide(cp: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>> needs { TextUi2Host } {
+    if TextUi2Host.nls_mb_to_wide(cp, flags, bytes) is .Some(res) { return .Some(move res) }
+    if cp == CP_UTF8 {
+        let s = if (flags & 8u32) != 0u32 {
+            let v: Vec<u8> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() { v.push(bytes[i]) }
+            (try std.text.from_utf8(v)).ok()?
+        } else {
+            std.text.from_utf8_lossy(bytes)
+        }
+        return .Some(win32_rt_base.utf8_to_utf16_units(s))
+    }
+    if cp == CP_USASCII {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() {
+            if bytes[i] >= 0x80u8 && (flags & 8u32) != 0u32 { return .None }
+            out.push(if bytes[i] < 0x80u8 { bytes[i].to_u16() } else { 0xFFFDu16 })
+        }
+        return .Some(move out)
+    }
+    if cp == 28591u32 {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn jis_from_unicode(units: [u16], flags: u32) -> Option<Vec<u8>> needs { TextUi2Host } {
+    let folded = jis_fold_kana(units)
+    let (sjis, _) = ml_wide_to_mb(932u32, flags, folded.view_of())?
+    let out: Vec<u8> = Vec.with_capacity(sjis.len() + 8u64)
+    let i = 0u64
+    let shifted = false
+    while i < sjis.len() {
+        let first = sjis[i]
+        i += 1u64
+        let dbl = (first >= 0x81u8 && first <= 0x9Fu8) || (first >= 0xE0u8 && first <= 0xEFu8)
+        if shifted != dbl {
+            out.push(0x1Bu8)
+            out.push(if dbl { 0x24u8 } else { 0x28u8 })
+            out.push(0x42u8)
+            shifted = dbl
+        }
+        if dbl {
+            if i >= sjis.len() { return .None }
+            let second = sjis[i]
+            i += 1u64
+            if !((second >= 0x40u8 && second <= 0x7Eu8) || (second >= 0x80u8 && second <= 0xFCu8)) { return .None }
+            let base = if first <= 0x9Fu8 { 0x70u8 } else { 0xB0u8 }
+            let odd = second < 0x9Fu8
+            let row = 2u8 * (first - base) - (if odd { 1u8 } else { 0u8 })
+            let off = if odd { 31u8 + (if second > 0x7Fu8 { 1u8 } else { 0u8 }) } else { 126u8 }
+            out.push(row)
+            out.push(second - off)
+        } else if first < 0x80u8 {
+            out.push(first)
+        } else {
+            return .None
+        }
+    }
+    if shifted { out.push(0x1Bu8); out.push(0x28u8); out.push(0x42u8) }
+    .Some(move out)
+}
+
+priv fn jis_to_sjis(input: [u8], cp: u32) -> Option<Vec<u8>> {
+    let mode = 0u8 // 0=Roman, 1=Kana, 2=Kanji
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let i = 0u64
+    while i < input.len() {
+        let first = input[i]
+        i += 1u64
+        if first == 0x1Bu8 {
+            if i >= input.len() { return .None }
+            let c2 = input[i]; i += 1u64
+            if c2 == 0x4Bu8 { mode = 2u8 }
+            else if c2 == 0x48u8 { mode = 0u8 }
+            else if c2 == 0x24u8 {
+                if i >= input.len() { return .None }
+                let c3 = input[i]; i += 1u64
+                if c3 == 0x42u8 || c3 == 0x40u8 { mode = 2u8 } else { return .None }
+            } else if c2 == 0x28u8 {
+                if i >= input.len() { return .None }
+                let c3 = input[i]; i += 1u64
+                if c3 == 0x42u8 || c3 == 0x4Au8 { mode = 0u8 }
+                else if c3 == 0x49u8 && cp == 50221u32 { mode = 1u8 }
+                else { return .None }
+            } else { return .None }
+            continue
+        }
+        if cp == 50222u32 && (first == 0x0Eu8 || first == 0x0Fu8) {
+            mode = if first == 0x0Eu8 { 1u8 } else { 0u8 }
+            continue
+        }
+        if mode == 0u8 {
+            out.push(first)
+        } else if mode == 1u8 {
+            if first >= 0x21u8 && first <= 0x5Fu8 { out.push(first + 0x80u8) } else { return .None }
+        } else {
+            if i >= input.len() { return .None }
+            let second = input[i]; i += 1u64
+            if first < 0x21u8 || first > 0x7Eu8 || second < 0x21u8 || second > 0x7Eu8 { return .None }
+            let base = if first < 0x5Fu8 { 0x70u8 } else { 0xB0u8 }
+            let odd = (first % 2u8) != 0u8
+            let off = if odd { 31u8 + (if second > 0x5Fu8 { 1u8 } else { 0u8 }) } else { 126u8 }
+            out.push(base + ((first + 1u8) / 2u8))
+            out.push(second + off)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn detect_japanese_code(input: [u8]) -> u32 {
+    let code = 0u32
+    let i = 0u64
+    while (code == 0u32 || code == 51932u32) && i < input.len() {
+        let c1 = input[i]
+        if c1 == 0x1Bu8 {
+            i += 1u64
+            if i >= input.len() { return code }
+            let c2 = input[i]
+            if c2 == 0x24u8 {
+                i += 1u64
+                if i >= input.len() { return code }
+                let c3 = input[i]
+                if c3 == 0x42u8 || c3 == 0x40u8 { code = 50220u32 }
+            } else if c2 == 0x4Bu8 {
+                code = 50220u32
+            }
+        } else if c1 >= 129u8 {
+            i += 1u64
+            if i >= input.len() { return code }
+            let c2 = input[i]
+            if c1 <= 159u8 && c2 >= 64u8 && c2 <= 160u8 { code = 932u32 }
+            else if c1 >= 161u8 && c1 <= 254u8 && c2 >= 161u8 && c2 <= 254u8 { code = 51932u32 }
+            else if c1 == 142u8 && c2 >= 161u8 && c2 <= 223u8 { code = 51932u32 }
+        }
+        i += 1u64
+    }
+    code
+}
+
+priv fn mime_converter_name(cp: u32) -> Option<str> {
+    match cp {
+        424u32 => .Some("ibm-424")
+        856u32 => .Some("ibm-856")
+        1006u32 => .Some("ibm-1006")
+        20936u32 => .Some("GB2312")
+        50225u32 => .Some("ISO-2022-KR")
+        51949u32 => .Some("EUC-KR")
+        52936u32 => .Some("HZ-GB-2312")
+        54936u32 => .Some("windows-54936")
+        _ => .None
+    }
+}
+
+priv fn ml_detected_page(name: str) -> Option<u32> {
+    match name {
+        "UTF-16LE" => return .Some(CP_UNICODE)
+        "UTF-16BE" => return .Some(CP_UTF16BE)
+        "EUC-KR" => return .Some(51949u32)
+        "ISO-2022-KR" => return .Some(50225u32)
+        "ISO-8859-8-I" => return .Some(38598u32)
+        _ => {}
+    }
+    for ci in 0u64..MLANG_CP_COUNT {
+        if ascii_eq_ignore_case(ML_CP_WEB[ci], name) { return .Some(ML_CP_CODE[ci]) }
+        let al = ML_CP_ALIAS[ci]
+        if !al.is_empty() && ascii_eq_ignore_case(al, name) { return .Some(ML_CP_CODE[ci]) }
+    }
+    .None
+}
+
+priv fn ml_detected_family(cp: u32) -> u32 {
+    if cp == 20949u32 || cp == 50225u32 || cp == 51949u32 { return 949u32 }
+    if cp == 38598u32 { return 1255u32 }
+    find_family_codepage(cp) ?? cp
+}
+
+priv fn ml_cp_is_supported(cp: u32) -> bool needs { TextUi2Host } {
+    if cp == CP_UNICODE || cp == CP_UTF16BE || cp == CP_UTF8 || cp == CP_USASCII || cp == 28591u32
+        || (cp >= 50220u32 && cp <= 50222u32) || cp == 51932u32
+    {
+        return true
+    }
+    if mime_converter_name(cp) is .Some(name) { return TextUi2Host.icu_converter_supported(name) }
+    TextUi2Host.nls_is_valid_code_page(cp)
+}
+
+priv fn ml_is_convert_available(src: u32, dst: u32) -> i32 needs { TextUi2Host } {
+    let .Some(sf) = find_family_codepage(src) else { return win32_abi_core.S_FALSE }
+    let .Some(df) = find_family_codepage(dst) else { return win32_abi_core.S_FALSE }
+    if sf == df || sf == CP_UNICODE || df == CP_UNICODE {
+        if mime_converter_name(src) is .Some(sn) {
+            if !TextUi2Host.icu_converter_supported(sn) { return win32_abi_core.S_FALSE }
+        }
+        if mime_converter_name(dst) is .Some(dn) {
+            if !TextUi2Host.icu_converter_supported(dn) { return win32_abi_core.S_FALSE }
+        }
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.S_FALSE
+}
+
+priv fn ml_checked_text_len_u8(ptr: u64, req: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if req < -1i32 { return .None }
+    if req >= 0i32 {
+        let n = req.to_u64()
+        if n > 0u64 && !guest_readable(ptr, n) { return .None }
+        return .Some(n)
+    }
+    if ptr <= 0xFFFFu64 { return .None }
+    let i = 0u64
+    while i < ML_STREAM_LIMIT {
+        let cur = checked_add_u64(ptr, i)?
+        if !guest_readable(cur, 1u64) { return .None }
+        if guest_rd_u8(cur)? == 0u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_checked_text_len_u16(ptr: u64, req: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if req < -1i32 { return .None }
+    if req >= 0i32 {
+        let n = req.to_u64()
+        let bytes = checked_mul_u64(n, 2u64)?
+        if bytes > 0u64 && !guest_readable(ptr, bytes) { return .None }
+        return .Some(n)
+    }
+    if ptr <= 0xFFFFu64 { return .None }
+    let i = 0u64
+    while i < (ML_STREAM_LIMIT / 2u64) {
+        let off = checked_mul_u64(i, 2u64)?
+        let cur = checked_add_u64(ptr, off)?
+        if !guest_readable(cur, 2u64) { return .None }
+        if guest_rd_u16(cur)? == 0u16 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_rd_wide_units(ptr: u64, req: i32) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let n = ml_checked_text_len_u16(ptr, req)?
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(guest_rd_u16(ptr + i * 2u64)?) }
+    .Some(move out)
+}
+
+priv fn ml_rd_wstr_bounded(ptr: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if ptr <= 0xFFFFu64 { return "" }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_u {
+        let .Some(cur) = checked_add_u64(ptr, i * 2u64) else { return "" }
+        if !guest_readable(cur, 2u64) { return "" }
+        let u = guest_rd_u16(cur) ?? 0u16
+        if u == 0u16 { return utf16_units_to_lossy_str(out.view_of()) }
+        out.push(u)
+    }
+    ""
+}
+
+priv fn ml_copy_utf16_stream(src: u64, dst: u64, bytes: u64, swap: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf) = guest_rd_bytes(src, bytes) else { return false }
+    if swap {
+        let i = 0u64
+        while i + 1u64 < bytes {
+            let t = buf[i]
+            buf[i] = buf[i + 1u64]
+            buf[i + 1u64] = t
+            i += 2u64
+        }
+    }
+    guest_wr_bytes(dst, buf.view_of())
+}
+
+priv fn ml_counts_valid(pc_src: u64, pc_dst: u64) -> bool needs { TextUi2Host } {
+    (pc_src == 0u64 || guest_writable(pc_src, 4u64)) && (pc_dst == 0u64 || guest_writable(pc_dst, 4u64))
+}
+
+priv fn ml_mb_to_unicode_bytes(enc: u32, input: [u8]) -> Result<Vec<u16>, i32> needs { TextUi2Host } {
+    if enc == CP_UNICODE || enc == CP_UTF16BE {
+        if (input.len() % 2u64) != 0u64 { return .Err(win32_abi_core.E_FAIL) }
+        let n = input.len() / 2u64
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let lo = input[i * 2u64].to_u16()
+            let hi = input[i * 2u64 + 1u64].to_u16()
+            out.push(if enc == CP_UTF16BE { (lo << 8u16) | hi } else { lo | (hi << 8u16) })
+        }
+        return .Ok(move out)
+    }
+    let cp = enc
+    if cp == 50932u32 { cp = detect_japanese_code(input) }
+    if cp == 51932u32 { cp = 20932u32 }
+    if mime_converter_name(cp) is .Some(name) {
+        return match TextUi2Host.icu_cnv_decode(name, input) {
+            .Some(u) => .Ok(move u)
+            .None => .Err(win32_abi_core.E_FAIL)
+        }
+    }
+    if cp >= 50220u32 && cp <= 50222u32 {
+        let .Some(sjis) = jis_to_sjis(input, cp) else { return .Err(win32_abi_core.E_FAIL) }
+        return match ml_mb_to_wide(932u32, 0u32, sjis.view_of()) {
+            .Some(u) => .Ok(move u)
+            .None => .Err(win32_abi_core.E_FAIL)
+        }
+    }
+    match ml_mb_to_wide(cp, 0u32, input) {
+        .Some(u) => .Ok(move u)
+        .None => .Err(win32_abi_core.E_FAIL)
+    }
+}
+
+priv fn ml_convert_mb_to_unicode(
+    enc: u32,
+    p_src: u64,
+    pc_src: u64,
+    p_dst: u64,
+    pc_dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if pc_dst == 0u64 || !ml_counts_valid(pc_src, pc_dst) { return win32_abi_core.E_FAIL }
+    let req = if pc_src == 0u64 { -1i32 } else { guest_rd_i32(pc_src) ?? 0i32 }
+    let cap = if p_dst == 0u64 { 0i32 } else { guest_rd_i32(pc_dst) ?? 0i32 }
+    let _ = guest_wr_i32(pc_dst, 0i32)
+    if req == 0i32 { return win32_abi_core.S_OK }
+    if p_src == 0u64 || cap < 0i32 { return win32_abi_core.E_FAIL }
+    let cap_u = cap.to_u64()
+    if cap_u > 0u64 && !guest_writable(p_dst, cap_u * 2u64) { return win32_abi_core.E_FAIL }
+    let raw = enc == CP_UNICODE || enc == CP_UTF16BE
+    let len_opt: Option<u64> = if raw && req == -1i32 {
+        match ml_checked_text_len_u16(p_src, -1i32) { .Some(u) => checked_mul_u64(u, 2u64), .None => .None }
+    } else {
+        ml_checked_text_len_u8(p_src, req)
+    }
+    let .Some(len) = len_opt else { return win32_abi_core.E_FAIL }
+    if len > std.i32.MAX.to_u64() { return win32_abi_core.E_FAIL }
+    if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, len.to_i32()) }
+    if len == 0u64 { return win32_abi_core.E_FAIL }
+    if raw {
+        if (len % 2u64) != 0u64 { return win32_abi_core.E_FAIL }
+        let units = len / 2u64
+        if cap_u > 0u64 {
+            let bytes = min_u64(units, cap_u) * 2u64
+            if !ml_copy_utf16_stream(p_src, p_dst, bytes, enc == CP_UTF16BE) { return win32_abi_core.E_FAIL }
+            if units > cap_u { return win32_abi_core.E_FAIL }
+        }
+        let _ = guest_wr_i32(pc_dst, units.to_i32())
+        return if units == 0u64 { win32_abi_core.E_FAIL } else { win32_abi_core.S_OK }
+    }
+    let .Some(input) = guest_rd_bytes(p_src, len) else { return win32_abi_core.E_FAIL }
+    let decoded = match ml_mb_to_unicode_bytes(enc, input.view_of()) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    if cap_u > 0u64 {
+        if decoded.len() > cap_u { return win32_abi_core.E_FAIL }
+        for i in 0u64..decoded.len() { let _ = guest_wr_u16(p_dst + i * 2u64, decoded[i]) }
+    }
+    let _ = guest_wr_i32(pc_dst, decoded.len().to_i32())
+    if decoded.is_empty() { win32_abi_core.E_FAIL } else { win32_abi_core.S_OK }
+}
+
+priv fn ml_nls_flags(opts: MlEncodeOpts, cp: u32) -> u32 {
+    if cp != CP_UTF7 && cp != CP_UTF8 && cp != CP_UNICODE && cp != CP_UTF16BE
+        && (opts.flags & (MLCONVCHARF_NOBESTFITCHARS | MLCONVCHARF_NAME_ENTITIZE | MLCONVCHARF_NCR_ENTITIZE)) != 0u32
+    {
+        WC_NO_BEST_FIT_CHARS
+    } else {
+        0u32
+    }
+}
+
+priv fn ml_prepare_encode(cp: u32, units: [u16], opts: MlEncodeOpts) -> Result<Option<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    let custom = (opts.flags & MLCONVCHARF_USEDEFCHAR) != 0u32 && opts.fallback_va != 0u64
+    if cp == CP_UNICODE || cp == CP_UTF16BE || cp == CP_UTF7 || cp == CP_UTF8
+        || (!custom && (opts.flags & (MLCONVCHARF_NCR_ENTITIZE | MLCONVCHARF_NAME_ENTITIZE)) == 0u32)
+    {
+        return .Ok(.None)
+    }
+    let cnv_name = mime_converter_name(cp)
+    if cnv_name is .Some(nm) {
+        if !TextUi2Host.icu_converter_supported(nm) { return .Err(win32_abi_core.E_FAIL) }
+    }
+    let codepage = if cp >= 50220u32 && cp <= 50222u32 { 932u32 } else if cp == 51932u32 { 20932u32 } else { cp }
+    let fallback: Vec<u16> = if custom {
+        let .Some(fb) = ml_rd_wide_units(opts.fallback_va, -1i32) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        move fb
+    } else {
+        Vec.new()
+    }
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    let cache: Map<u32, bool> = Map.new()
+    let i = 0u64
+    while i < units.len() {
+        let u0 = units[i]
+        i += 1u64
+        let scalar: u32 = 0xFFFDu32
+        let pair_len = 1u64
+        let p0 = 0xFFFDu16
+        let p1 = 0u16
+        if u0 >= 0xD800u16 && u0 <= 0xDBFFu16 {
+            if i < units.len() && units[i] >= 0xDC00u16 && units[i] <= 0xDFFFu16 {
+                let u1 = units[i]; i += 1u64
+                scalar = 0x10000u32 + (((u0 - 0xD800u16).to_u32() << 10u32) | (u1 - 0xDC00u16).to_u32())
+                p0 = u0; p1 = u1; pair_len = 2u64
+            }
+        } else if u0 < 0xDC00u16 || u0 > 0xDFFFu16 {
+            scalar = u0.to_u32(); p0 = u0
+        }
+        let probe: Vec<u16> = Vec.with_capacity(pair_len)
+        probe.push(p0)
+        if pair_len == 2u64 { probe.push(p1) }
+        let maps = match cache.get_cloned(scalar) {
+            .Some(m) => m
+            .None => {
+                let m = if cnv_name is .Some(nm) {
+                    let .Some(enc_b) = TextUi2Host.icu_cnv_encode(nm, probe.view_of()) else { return .Err(win32_abi_core.E_FAIL) }
+                    let .Some(dec_u) = TextUi2Host.icu_cnv_decode(nm, enc_b.view_of()) else { return .Err(win32_abi_core.E_FAIL) }
+                    utf16_units_eq(dec_u.view_of(), probe.view_of())
+                } else {
+                    let .Some((bs, subst)) = ml_wide_to_mb(codepage, ml_nls_flags(opts, cp), probe.view_of()) else {
+                        return .Err(win32_abi_core.E_FAIL)
+                    }
+                    let vendor = cp >= 50220u32 && cp <= 50222u32 && bs.len() == 2u64 && bs[0u64] >= 0xF0u8
+                    !subst && !vendor
+                }
+                cache.insert(scalar, m)
+                m
+            }
+        }
+        if maps {
+            out.push(p0)
+            if pair_len == 2u64 { out.push(p1) }
+        } else if custom {
+            for k in 0u64..fallback.len() { out.push(fallback[k]) }
+        } else {
+            let named: Option<str> = if (opts.flags & MLCONVCHARF_NAME_ENTITIZE) != 0u32 { html_entity_name(scalar) } else { .None }
+            let ent = match named { .Some(nm) => "&$nm;", .None => "&#$scalar;" }
+            for k in 0u64..ent.len() { out.push(ent.byte(k).to_u16()) }
+        }
+        if out.len() > std.i32.MAX.to_u64() { return .Err(win32_abi_core.E_FAIL) }
+    }
+    .Ok(.Some(move out))
+}
+
+priv fn ml_encode_units(enc: u32, units: [u16], opts: MlEncodeOpts) -> Result<Vec<u8>, i32> needs { TextUi2Host } {
+    if units.is_empty() { return .Ok(Vec.new()) }
+    if enc == CP_UNICODE || enc == CP_UTF16BE {
+        let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+        for i in 0u64..units.len() {
+            let u = units[i]
+            if enc == CP_UTF16BE {
+                out.push((u >> 8u16).to_u8()); out.push((u & 0xFFu16).to_u8())
+            } else {
+                out.push((u & 0xFFu16).to_u8()); out.push((u >> 8u16).to_u8())
+            }
+        }
+        return .Ok(move out)
+    }
+    if mime_converter_name(enc) is .Some(nm) {
+        return match TextUi2Host.icu_cnv_encode(nm, units) {
+            .Some(b) => .Ok(move b)
+            .None => .Err(win32_abi_core.E_FAIL)
+        }
+    }
+    if enc >= 50220u32 && enc <= 50222u32 {
+        return match jis_from_unicode(units, ml_nls_flags(opts, enc)) {
+            .Some(b) => .Ok(move b)
+            .None => .Err(win32_abi_core.E_FAIL)
+        }
+    }
+    let cp = if enc == 51932u32 { 20932u32 } else { enc }
+    match ml_wide_to_mb(cp, ml_nls_flags(opts, cp), units) {
+        .Some((b, _)) => .Ok(move b)
+        .None => .Err(win32_abi_core.E_FAIL)
+    }
+}
+
+priv fn ml_encode_inet_fail(pc_src: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, 0i32) }
+    hr
+}
+
+priv fn ml_encode_inet(
+    enc: u32,
+    p_src: u64,
+    pc_src: u64,
+    p_dst: u64,
+    pc_dst: u64,
+    opts: MlEncodeOpts,
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if pc_dst == 0u64 { return win32_abi_core.S_OK }
+    if !ml_counts_valid(pc_src, pc_dst) { return win32_abi_core.E_FAIL }
+    let req = if pc_src == 0u64 { -1i32 } else { guest_rd_i32(pc_src) ?? 0i32 }
+    let cap = if p_dst == 0u64 { 0i32 } else { guest_rd_i32(pc_dst) ?? 0i32 }
+    let _ = guest_wr_i32(pc_dst, 0i32)
+    if p_src == 0u64 || req == 0i32 { return win32_abi_core.S_OK }
+    if cap < 0i32 || (cap > 0i32 && !guest_writable(p_dst, cap.to_u64())) {
+        return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL)
+    }
+    let .Some(orig_units) = ml_rd_wide_units(p_src, req) else {
+        return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL)
+    }
+    if orig_units.is_empty() { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+    let consumed = orig_units.len().to_i32()
+    let work_units: Vec<u16> = match ml_prepare_encode(enc, orig_units.view_of(), opts) {
+        .Ok(.Some(prep)) => move prep
+        .Ok(.None) => move orig_units
+        .Err(hr) => return ml_encode_inet_fail(pc_src, hr)
+    }
+    let cap_u = cap.to_u64()
+    if work_units.is_empty() {
+        if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, consumed) }
+        let _ = guest_wr_i32(pc_dst, 0i32)
+        return win32_abi_core.S_OK
+    }
+    if enc == CP_UNICODE || enc == CP_UTF16BE {
+        let bytes = work_units.len() * 2u64
+        if bytes > std.i32.MAX.to_u64() { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+        if cap_u > 0u64 {
+            let copied = min_u64(bytes, cap_u) & 0xFFFF_FFFF_FFFF_FFFEu64
+            let n_u = copied / 2u64
+            for i in 0u64..n_u {
+                let u = work_units[i]
+                if enc == CP_UTF16BE {
+                    let _ = guest_wr_u8(p_dst + i * 2u64, (u >> 8u16).to_u8())
+                    let _ = guest_wr_u8(p_dst + i * 2u64 + 1u64, (u & 0xFFu16).to_u8())
+                } else {
+                    let _ = guest_wr_u16(p_dst + i * 2u64, u)
+                }
+            }
+            if bytes > cap_u { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+        }
+        if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, consumed) }
+        let _ = guest_wr_i32(pc_dst, bytes.to_i32())
+        return win32_abi_core.S_OK
+    }
+    let encoded = match ml_encode_units(enc, work_units.view_of(), opts) {
+        .Ok(b) => move b
+        .Err(hr) => return ml_encode_inet_fail(pc_src, hr)
+    }
+    if encoded.len() > std.i32.MAX.to_u64() { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+    let is_jis = enc >= 50220u32 && enc <= 50222u32
+    if cap_u > 0u64 {
+        if is_jis {
+            if cap_u >= encoded.len() { let _ = guest_wr_bytes(p_dst, encoded.view_of()) }
+        } else {
+            if encoded.len() > cap_u { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+            let _ = guest_wr_bytes(p_dst, encoded.view_of())
+        }
+    }
+    if encoded.is_empty() && !work_units.is_empty() { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+    if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, consumed) }
+    let _ = guest_wr_i32(pc_dst, encoded.len().to_i32())
+    win32_abi_core.S_OK
+}
+
+priv fn ml_convert_inet(
+    mut st: TextUi2State,
+    src_enc: u32,
+    dst_enc: u32,
+    p_src: u64,
+    pc_src: u64,
+    p_dst: u64,
+    pc_dst: u64,
+    opts: MlEncodeOpts,
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !ml_counts_valid(pc_src, pc_dst) { return win32_abi_core.E_FAIL }
+    if src_enc == CP_UNICODE {
+        if pc_src == 0u64 || (guest_rd_i32(pc_src) ?? 0i32) == -1i32 {
+            return ml_encode_inet(dst_enc, p_src, pc_src, p_dst, pc_dst, opts)
+        }
+        let bytes = guest_rd_i32(pc_src) ?? 0i32
+        if bytes < 0i32 || (bytes % 2i32) != 0i32 {
+            if pc_dst != 0u64 { let _ = guest_wr_i32(pc_dst, 0i32) }
+            return win32_abi_core.E_FAIL
+        }
+        let .Some(sc) = heap_alloc(mut st, 4u64) else { return win32_abi_core.E_OUTOFMEMORY }
+        let _ = guest_wr_i32(sc, bytes / 2i32)
+        let hr = ml_encode_inet(dst_enc, p_src, sc, p_dst, pc_dst, opts)
+        heap_free(mut st, sc)
+        return hr
+    }
+    if dst_enc == CP_UNICODE {
+        if pc_dst == 0u64 { return win32_abi_core.E_FAIL }
+        let cap = if p_dst == 0u64 { 0i32 } else { guest_rd_i32(pc_dst) ?? 0i32 }
+        let _ = guest_wr_i32(pc_dst, 0i32)
+        if cap < 0i32 { return win32_abi_core.E_FAIL }
+        let .Some(sc) = heap_alloc(mut st, 4u64) else { return win32_abi_core.E_OUTOFMEMORY }
+        let _ = guest_wr_i32(sc, cap / 2i32)
+        let hr = ml_convert_mb_to_unicode(src_enc, p_src, pc_src, p_dst, sc)
+        let units = guest_rd_i32(sc) ?? 0i32
+        heap_free(mut st, sc)
+        if units < 0i32 || units.to_u64() * 2u64 > std.i32.MAX.to_u64() { return win32_abi_core.E_FAIL }
+        let bytes = units * 2i32
+        if cap > 0i32 && bytes > cap { return win32_abi_core.E_FAIL }
+        let _ = guest_wr_i32(pc_dst, bytes)
+        return hr
+    }
+    let .Some(wl_va) = heap_alloc(mut st, 4u64) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_i32(wl_va, 0i32)
+    let hr1 = ml_convert_mb_to_unicode(src_enc, p_src, pc_src, 0u64, wl_va)
+    let wlen = guest_rd_i32(wl_va) ?? 0i32
+    if hr1 != win32_abi_core.S_OK { heap_free(mut st, wl_va); return hr1 }
+    if wlen <= 0i32 {
+        heap_free(mut st, wl_va)
+        if pc_dst != 0u64 { let _ = guest_wr_i32(pc_dst, 0i32) }
+        return win32_abi_core.S_OK
+    }
+    let .Some(wbuf) = heap_alloc(mut st, wlen.to_u64() * 2u64) else {
+        heap_free(mut st, wl_va); return win32_abi_core.E_OUTOFMEMORY
+    }
+    let hr2 = ml_convert_mb_to_unicode(src_enc, p_src, pc_src, wbuf, wl_va)
+    if hr2 != win32_abi_core.S_OK {
+        heap_free(mut st, wbuf); heap_free(mut st, wl_va); return hr2
+    }
+    let hr3 = ml_encode_inet(dst_enc, wbuf, wl_va, p_dst, pc_dst, opts)
+    heap_free(mut st, wbuf)
+    heap_free(mut st, wl_va)
+    hr3
+}
+
+// --- IStream helpers ---
+
+priv fn ml_read_stream_bytes(mut st: TextUi2State, stream: u64, limit_opt: Option<u64>) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, stream, 3u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    if limit_opt is .Some(n) { if n > ML_STREAM_LIMIT { return .Err(win32_abi_core.E_INVALIDARG) } }
+    let .Some(chunk_va) = heap_alloc(mut st, 8196u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let act_va = chunk_va + 8192u64
+    let out: Vec<u8> = Vec.new()
+    let err_hr: Option<i32> = .None
+    loop {
+        let req = match limit_opt {
+            .Some(n) => min_u64(sat_sub_u64(n, out.len()), 8192u64)
+            .None => 8192u64
+        }
+        if req == 0u64 { break }
+        let _ = guest_wr_u32(act_va, 0u32)
+        let .Some(raw) = any_com_call(mut st, stream, 3u64, chunk_va, req, act_va, 0u64, 0u64, 0u64, 0u64) else {
+            err_hr = .Some(win32_abi_core.E_FAIL); break
+        }
+        let hr = low_i32(raw)
+        if hr < 0i32 { err_hr = .Some(hr); break }
+        let actual = (guest_rd_u32(act_va) ?? 0u32).to_u64()
+        if actual > req { err_hr = .Some(HR_STG_E_READFAULT); break }
+        if actual > ML_STREAM_LIMIT - out.len() { err_hr = .Some(win32_abi_core.E_INVALIDARG); break }
+        if actual > 0u64 {
+            let .Some(bs) = guest_rd_bytes(chunk_va, actual) else { err_hr = .Some(HR_STG_E_READFAULT); break }
+            for i in 0u64..actual { out.push(bs[i]) }
+        }
+        if actual == 0u64 || hr == win32_abi_core.S_FALSE { break }
+    }
+    heap_free(mut st, chunk_va)
+    match err_hr { .Some(hr) => .Err(hr), .None => .Ok(move out) }
+}
+
+priv fn ml_read_all_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, stream, 12u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some(stat_va) = heap_alloc(mut st, 80u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_zero_bytes(stat_va, 80u64)
+    let raw_opt = any_com_call(mut st, stream, 12u64, stat_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let cb_size = guest_rd_u64(stat_va + 16u64) ?? 0u64
+    heap_free(mut st, stat_va)
+    let .Some(raw) = raw_opt else { return .Err(win32_abi_core.E_FAIL) }
+    let hr = low_i32(raw)
+    if hr < 0i32 { return .Err(hr) }
+    ml_read_stream_bytes(mut st, stream, .Some(cb_size))
+}
+
+priv fn ml_probe_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, stream, 5u64) { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some(pos_va) = heap_alloc(mut st, 8u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(pos_va, 0u64)
+    let raw_opt = any_com_call(mut st, stream, 5u64, 0u64, 1u64, pos_va, 0u64, 0u64, 0u64, 0u64)
+    let pos = guest_rd_u64(pos_va) ?? 0u64
+    heap_free(mut st, pos_va)
+    let .Some(raw) = raw_opt else { return .Err(win32_abi_core.E_FAIL) }
+    let hr = low_i32(raw)
+    if hr < 0i32 { return .Err(hr) }
+    if pos > std.i64.MAX.to_u64() { return .Err(win32_abi_core.E_INVALIDARG) }
+    let res = ml_read_stream_bytes(mut st, stream, .None)
+    let sraw = any_com_call(mut st, stream, 5u64, pos, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    match res {
+        .Err(e) => .Err(e)
+        .Ok(b) => match sraw {
+            .Some(r) => if low_i32(r) < 0i32 { .Err(low_i32(r)) } else { .Ok(move b) }
+            .None => .Err(win32_abi_core.E_FAIL)
+        }
+    }
+}
+
+priv fn ml_write_all_istream(mut st: TextUi2State, stream: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !any_com_slot_ok(st, stream, 4u64) { return win32_abi_core.E_INVALIDARG }
+    let .Some(buf_va) = heap_alloc(mut st, 8196u64) else { return win32_abi_core.E_OUTOFMEMORY }
+    let act_va = buf_va + 8192u64
+    let off = 0u64
+    let res_hr = win32_abi_core.S_OK
+    while off < data.len() {
+        let n = min_u64(data.len() - off, 8192u64)
+        for i in 0u64..n { let _ = guest_wr_u8(buf_va + i, data[off + i]) }
+        let _ = guest_wr_u32(act_va, 0u32)
+        let .Some(raw) = any_com_call(mut st, stream, 4u64, buf_va, n, act_va, 0u64, 0u64, 0u64, 0u64) else {
+            res_hr = win32_abi_core.E_FAIL; break
+        }
+        let hr = low_i32(raw)
+        if hr < 0i32 { res_hr = hr; break }
+        let actual = (guest_rd_u32(act_va) ?? 0u32).to_u64()
+        if actual == 0u64 || actual > n { res_hr = HR_STG_E_WRITEFAULT; break }
+        off += actual
+    }
+    heap_free(mut st, buf_va)
+    res_hr
+}
+
+// --- Input encoding detection ---
+
+@derive(Copy, Default, Eq)
+priv struct MlDetectRec {
+    lang_id: u32 = 0u32
+    cp: u32 = 0u32
+    doc_pct: i32 = 0i32
+    conf: i32 = 0i32
+    hint_miss: bool = false
+}
+
+priv fn ml_detect_encoding_bytes(data: [u8], flags: u32, pref: u32, cap: u64) -> Result<Vec<MlDetectRec>, i32> needs { TextUi2Host } {
+    if data.is_empty() { return .Ok(Vec.new()) }
+    if data.len() >= 4u64 {
+        if (data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 && data[2u64] == 0u8 && data[3u64] == 0u8)
+            || (data[0u64] == 0u8 && data[1u64] == 0u8 && data[2u64] == 0xFEu8 && data[3u64] == 0xFFu8)
+        {
+            return .Ok(Vec.new())
+        }
+    }
+    let sig: Option<u32> = if data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        .Some(CP_UTF8)
+    } else if data.len() >= 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+        .Some(CP_UNICODE)
+    } else if data.len() >= 2u64 && data[0u64] == 0xFEu8 && data[1u64] == 0xFFu8 {
+        .Some(CP_UTF16BE)
+    } else {
+        let all_ascii = for i in 0u64..data.len() {
+            let b = data[i]
+            if b >= 0x80u8 || b == 0u8 || b == 0x1Bu8 { break false }
+        } else { true }
+        if all_ascii { .Some(CP_USASCII) } else { .None }
+    }
+    if sig is .Some(cp) {
+        let out: Vec<MlDetectRec> = Vec.new()
+        if pref == 0u32 || ml_detected_family(pref) == ml_detected_family(cp) {
+            out.push(MlDetectRec { lang_id: 0u32, cp, doc_pct: 0i32, conf: 100i32, hint_miss: false })
+        }
+        return .Ok(move out)
+    }
+    let .Some(matches) = TextUi2Host.icu_detect_encoding(data, (flags & MLDETECTCP_HTML) != 0u32) else {
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    let cands: Vec<MlDetectRec> = Vec.new()
+    for i in 0u64..matches.len() {
+        let .Some(cp) = ml_detected_page(matches[i].charset_name) else { continue }
+        if pref != 0u32 && ml_detected_family(pref) != ml_detected_family(cp) { continue }
+        let dup = for j in 0u64..cands.len() { if cands[j].cp == cp { break true } } else { false }
+        if dup { continue }
+        let kind = if (cp >= 50220u32 && cp <= 50222u32) || cp == 50225u32 || cp == CP_USASCII || cp == CP_UTF7 {
+            MLDETECTCP_7BIT
+        } else {
+            let fam = ml_detected_family(cp)
+            if fam == 932u32 || fam == 936u32 || fam == 949u32 || fam == 950u32 { MLDETECTCP_DBCS } else { MLDETECTCP_8BIT }
+        }
+        let lang_s = if matches[i].language.is_empty() {
+            if cp >= 50220u32 && cp <= 50222u32 { "ja" } else if cp == 50225u32 { "ko" } else { "" }
+        } else {
+            matches[i].language.clone()
+        }
+        let prim = if lang_s.is_empty() {
+            0u32
+        } else {
+            match TextUi2Host.nls_resolve_locale_tag(lang_s) { .Some(l) => l & 0x3FFu32, .None => 0u32 }
+        }
+        let cov = if prim == 0u32 { 0i32 } else { matches[i].coverage }
+        cands.push(MlDetectRec { lang_id: prim, cp, doc_pct: cov, conf: matches[i].confidence, hint_miss: (flags & kind) == 0u32 })
+    }
+    // Stable two-pass partition: matching hints first, then misses.
+    let out: Vec<MlDetectRec> = Vec.new()
+    for pass in 0u64..2u64 {
+        let want_miss = pass == 1u64
+        for i in 0u64..cands.len() {
+            if out.len() >= cap { break }
+            if cands[i].hint_miss == want_miss { out.push(cands[i]) }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn ml_publish_detection(res: [MlDetectRec], out_va: u64, cnt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+    if !guest_writable(cnt_va, 4u64) || (res.len() > 0u64 && !guest_writable(out_va, res.len() * SIZEOF_DETECTENCODINGINFO)) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    for i in 0u64..res.len() {
+        ml_wr_detect_info(out_va + i * SIZEOF_DETECTENCODINGINFO, res[i].lang_id, res[i].cp, res[i].doc_pct, res[i].conf)
+    }
+    let _ = guest_wr_i32(cnt_va, res.len().to_i32())
+    if res.is_empty() { win32_abi_core.S_FALSE } else { win32_abi_core.S_OK }
+}
