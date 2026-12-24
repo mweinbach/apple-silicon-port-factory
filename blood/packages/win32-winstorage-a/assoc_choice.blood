@@ -1,0 +1,1202 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/storage_choice.rs and
+// crates/win32-rt/src/misc/shlwapi/assoc/{handlers.rs,assoc.rs}.
+// Upstream Wine 12.0-rc2 dlls/shell32/assoc.c and include/shobjidl.idl:
+// Copyright 2002 Jon Griffiths, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `SHCoCreateInstanceWorker`, `GetUserChoiceForUrl@8`, `SHCreateAssocHandler`,
+/// `SHAssocEnumHandlers`, `SHAssocEnumHandlersForProtocolByApplication`, plus
+/// `IAssocHandler`, `IObjectWithProgID`, `IAssocHandlerInvoker`, and
+/// `IEnumAssocHandlers` COM objects.
+namespace win32_winstorage_a
+
+priv const MAX_CLSID_INPUT: u64 = 256u64
+priv const AHTYPE_USER_APPLICATION: u32 = 0x08u32
+priv const AHTYPE_APPLICATION: u32 = 0x10u32
+priv const AHTYPE_MACHINEDEFAULT: u32 = 0x80u32
+priv const AHTYPE_PROGID_APPLICATION: u32 = 0x100u32
+
+pub struct AssocHandlerData {
+    pub subject: str
+    pub protocol: bool
+    pub allow_progid: bool
+    pub progid: Option<str>
+    pub exe: str
+    pub label: str
+    pub icon_path: str
+    pub icon_index: i32
+    pub delegate: Option<port_bytes.Guid>
+    pub max_items: u64
+}
+
+pub struct AssocHandlerObj {
+    pub refs: u32
+    pub data: AssocHandlerData
+}
+
+pub struct AssocInvokerObj {
+    pub refs: u32
+    pub data: AssocHandlerData
+    pub selection: u64
+}
+
+pub struct AssocEnumObj {
+    pub refs: u32
+    pub entries: Vec<AssocHandlerData>
+    pub next_idx: u64
+}
+
+// ---------------------------------------------------------------------------
+// `SHCoCreateInstanceWorker`
+// ---------------------------------------------------------------------------
+
+pub fn sh_co_create_instance_worker(
+    st: WinstorageAState,
+    psz_clsid_va: u64,
+    pclsid_va: u64,
+    punk_outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let clsid = if psz_clsid_va != 0u64 {
+        let s = match read_wide_string_checked(psz_clsid_va, MAX_CLSID_INPUT) {
+            .Ok(v) => move v
+            .Err(hr) => return hr
+        }
+        match WinstorageAHost.clsid_from_string(s) {
+            .Ok(g) => g
+            .Err(hr) => return if hr == E_INVALIDARG { CO_E_CLASSSTRING } else { hr }
+        }
+    } else if pclsid_va == 0u64 {
+        return REGDB_E_CLASSNOTREG
+    } else {
+        let .Some(g) = read_guest_guid(pclsid_va) else { return E_POINTER }
+        g
+    }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if punk_outer != 0u64 {
+        for slot in 0u32..3u32 {
+            if validated_com_method(punk_outer, slot) is .Err(hr) { return hr }
+        }
+    }
+    let res = match WinstorageAHost.shell_create_instance(clsid, iid, punk_outer) {
+        .Some(r) => r
+        .None => WinstorageAHost.co_create_instance(clsid, punk_outer, CLSCTX_INPROC_SERVER, iid)
+    }
+    match res {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, ptr) }
+            hr
+        }
+        .Unavailable => REGDB_E_CLASSNOTREG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `GetUserChoiceForUrl` (@8)
+// ---------------------------------------------------------------------------
+
+priv fn adopt_checked(mut st: WinstorageAState, raw: u64, slots: [u32]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if raw == 0u64 { return .Err(E_NOINTERFACE) }
+    validated_com_method(raw, 2u32)?
+    for i in 0u64..slots.len() {
+        if validated_com_method(raw, slots[i]) is .Err(hr) {
+            com_release(mut st, raw)
+            return .Err(hr)
+        }
+    }
+    .Ok(raw)
+}
+
+priv fn acquire_app_uri_statics(mut st: WinstorageAState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let broker_raw = match WinstorageAHost.co_create_instance(CLSID_BROKER_PROVIDER, 0u64, CLSCTX_BROKER, IID_IBROKER_PROVIDER) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return .Err(hr) }
+            ptr
+        }
+        .Unavailable => return .Err(REGDB_E_CLASSNOTREG)
+    }
+    let broker = adopt_checked(mut st, broker_raw, [3u32])?
+    let .Some(buf) = scratch_alloc(mut st, 40u64) else {
+        com_release(mut st, broker)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = write_guid(buf, SID_APP_URI_HANDLER_STATICS)
+    let _ = write_guid(buf + 16u64, IID_IAPP_URI_HANDLER_STATICS)
+    let hr_res = com_call_hr_checked(mut st, broker, 3u32, [buf, buf + 16u64, buf + 32u64])
+    let statics_raw = guest_rd_u64(buf + 32u64) ?? 0u64
+    scratch_free(mut st, buf)
+    com_release(mut st, broker)
+    let hr = match hr_res {
+        .Ok(h) => h
+        .Err(h) => return .Err(h)
+    }
+    if hr < 0i32 { return .Err(hr) }
+    adopt_checked(mut st, statics_raw, [14u32])
+}
+
+pub fn get_user_choice_for_url(
+    mut st: WinstorageAState,
+    psz_url_va: u64,
+    psz_user_sid_va: u64,
+    ppsz_choice_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppsz_choice_va)
+    if phr < 0i32 { return phr }
+    let url_units = match read_wide_units_checked(psz_url_va, MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    if url_units.is_empty() { return E_INVALIDARG }
+    let sid_units_opt: Option<Vec<u16>> = if psz_user_sid_va == 0u64 {
+        .None
+    } else {
+        match read_wide_units_checked(psz_user_sid_va, MAX_WIDE_INPUT) {
+            .Ok(u) => .Some(move u)
+            .Err(hr) => return hr
+        }
+    }
+    let statics = match acquire_app_uri_statics(mut st) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    let h_url = match hstring_from_units(url_units.view_of()) {
+        .Ok(h) => h
+        .Err(hr) => {
+            com_release(mut st, statics)
+            return hr
+        }
+    }
+    let h_sid: u64 = match sid_units_opt {
+        .Some(u) => match hstring_from_units(u.view_of()) {
+            .Ok(h) => h
+            .Err(hr) => {
+                let _ = WinstorageAHost.hstring_delete(h_url)
+                com_release(mut st, statics)
+                return hr
+            }
+        }
+        .None => 0u64
+    }
+    let .Some(sc) = scratch_alloc(mut st, 24u64) else {
+        if h_sid != 0u64 { let _ = WinstorageAHost.hstring_delete(h_sid) }
+        let _ = WinstorageAHost.hstring_delete(h_url)
+        com_release(mut st, statics)
+        return E_OUTOFMEMORY
+    }
+    let hr_vec = match com_call_hr_checked(mut st, statics, 14u32, [h_url, h_sid, sc]) {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+    let vec_raw = guest_rd_u64(sc) ?? 0u64
+    if h_sid != 0u64 { let _ = WinstorageAHost.hstring_delete(h_sid) }
+    if hr_vec < 0i32 || vec_raw == 0u64 {
+        scratch_free(mut st, sc)
+        let _ = WinstorageAHost.hstring_delete(h_url)
+        com_release(mut st, statics)
+        return if hr_vec < 0i32 { hr_vec } else { HRESULT_ERROR_NO_ASSOCIATION }
+    }
+    let vec = match adopt_checked(mut st, vec_raw, [6u32, 7u32]) {
+        .Ok(v) => v
+        .Err(hr) => {
+            scratch_free(mut st, sc)
+            let _ = WinstorageAHost.hstring_delete(h_url)
+            com_release(mut st, statics)
+            return hr
+        }
+    }
+    let hr_cnt = match com_call_hr_checked(mut st, vec, 7u32, [sc]) {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+    let count = (guest_rd_u32(sc) ?? 0u32).to_u64()
+    if hr_cnt < 0i32 || count == 0u64 || count > MAX_CANDIDATES {
+        scratch_free(mut st, sc)
+        com_release(mut st, vec)
+        let _ = WinstorageAHost.hstring_delete(h_url)
+        com_release(mut st, statics)
+        if hr_cnt < 0i32 { return hr_cnt }
+        return if count == 0u64 { S_OK } else { E_OUTOFMEMORY }
+    }
+    let def_raw = match WinstorageAHost.co_create_instance(CLSID_APP_URL_DEFAULTS, 0u64, CLSCTX_INPROC_SERVER, IID_IAPP_URL_DEFAULTS) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 {
+                scratch_free(mut st, sc)
+                com_release(mut st, vec)
+                let _ = WinstorageAHost.hstring_delete(h_url)
+                com_release(mut st, statics)
+                return hr
+            }
+            ptr
+        }
+        .Unavailable => {
+            scratch_free(mut st, sc)
+            com_release(mut st, vec)
+            let _ = WinstorageAHost.hstring_delete(h_url)
+            com_release(mut st, statics)
+            return REGDB_E_CLASSNOTREG
+        }
+    }
+    let defaults = match adopt_checked(mut st, def_raw, [3u32]) {
+        .Ok(d) => d
+        .Err(hr) => {
+            scratch_free(mut st, sc)
+            com_release(mut st, vec)
+            let _ = WinstorageAHost.hstring_delete(h_url)
+            com_release(mut st, statics)
+            return hr
+        }
+    }
+    let enabled_count: u32 = 0u32
+    let default_count: u32 = 0u32
+    let has_undecided = false
+    let enabled_choice: Option<Vec<u16>> = .None
+    let default_choice: Option<Vec<u16>> = .None
+    let loop_err: i32 = S_OK
+
+    for i in 0u64..count {
+        if enabled_count > 1u32 { break }
+        let _ = guest_wr_u64(sc, 0u64)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        let h_at = match com_call_hr_checked(mut st, vec, 6u32, [i, sc]) {
+            .Ok(h) => h
+            .Err(h) => h
+        }
+        if h_at < 0i32 { loop_err = h_at; break }
+        let p0 = guest_rd_u64(sc) ?? 0u64
+        let p1 = guest_rd_u64(sc + 8u64) ?? 0u64
+        let first_u = if p0 == 0u64 {
+            Vec.new<u16>()
+        } else {
+            match WinstorageAHost.hstring_read_units(p0) {
+                .Ok(u) => move u
+                .Err(e) => { loop_err = e; break }
+                .Unavailable => { loop_err = E_POINTER; break }
+            }
+        }
+        let second_u = if p1 == 0u64 {
+            Vec.new<u16>()
+        } else {
+            match WinstorageAHost.hstring_read_units(p1) {
+                .Ok(u) => move u
+                .Err(e) => { loop_err = e; break }
+                .Unavailable => { loop_err = E_POINTER; break }
+            }
+        }
+        let .Some(s1_va) = scratch_units_z(mut st, second_u.view_of()) else { loop_err = E_OUTOFMEMORY; break }
+        let .Some(s0_va) = scratch_units_z(mut st, first_u.view_of()) else {
+            scratch_free(mut st, s1_va)
+            loop_err = E_OUTOFMEMORY
+            break
+        }
+        let _ = guest_wr_u32(sc + 16u64, 1u32)
+        let h_def = match com_call_hr_checked(mut st, defaults, 3u32, [s1_va, s0_va, sc + 16u64]) {
+            .Ok(h) => h
+            .Err(h) => h
+        }
+        let st_val = guest_rd_u32(sc + 16u64) ?? 1u32
+        scratch_free(mut st, s0_va)
+        scratch_free(mut st, s1_va)
+        if h_def < 0i32 { loop_err = h_def; break }
+        if st_val == 0u32 {
+            enabled_choice = .Some(second_u.slice(0u64, second_u.len()))
+            if enabled_count < std.u32.MAX { enabled_count += 1u32 }
+        } else if st_val == 2u32 {
+            has_undecided = true
+        }
+        let h_progid = match hstring_from_units(second_u.view_of()) {
+            .Ok(h) => h
+            .Err(e) => { loop_err = e; break }
+        }
+        let _ = guest_wr_u8(sc + 16u64, 0u8)
+        let h_isd = match com_call_hr_checked(mut st, statics, 15u32, [h_progid, h_url, sc + 16u64]) {
+            .Ok(h) => h
+            .Err(h) => h
+        }
+        let is_default = guest_rd_u8(sc + 16u64) ?? 0u8
+        if h_progid != 0u64 { let _ = WinstorageAHost.hstring_delete(h_progid) }
+        if h_isd < 0i32 { loop_err = h_isd; break }
+        if is_default != 0u8 {
+            default_choice = .Some(second_u.slice(0u64, second_u.len()))
+            if default_count < std.u32.MAX { default_count += 1u32 }
+        }
+    }
+    scratch_free(mut st, sc)
+    com_release(mut st, defaults)
+    com_release(mut st, vec)
+    let _ = WinstorageAHost.hstring_delete(h_url)
+    com_release(mut st, statics)
+    if loop_err < 0i32 { return loop_err }
+
+    let selected: Option<Vec<u16>> = if enabled_count == 1u32 && !has_undecided {
+        move enabled_choice
+    } else if default_count == 1u32 && has_undecided {
+        move default_choice
+    } else if has_undecided || enabled_count > 1u32 {
+        .Some(str_to_units("Undecided"))
+    } else {
+        .None
+    }
+    if selected is .Some(units) {
+        match alloc_cotask_wide_units(units.view_of()) {
+            .Ok((p, _)) => {
+                let _ = guest_wr_u64(ppsz_choice_va, p)
+            }
+            .Err(hr) => return hr
+        }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Shared association handler helpers & COM objects
+// ---------------------------------------------------------------------------
+
+priv fn find_local_file(name: str) -> Option<str> needs { WinstorageAHost } {
+    if name.is_empty() || is_unc_str(name) || name.contains("*") || name.contains("?") || name.contains("\"") {
+        return .None
+    }
+    let .Some(resolved) = WinstorageAHost.vfs_search_path(name) else { return .None }
+    if is_unc_str(resolved) { return .None }
+    match WinstorageAHost.vfs_metadata(resolved) {
+        .Ok(m) => if m.exists && !m.is_dir { .Some(move resolved) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn command_executable(command: str) -> Result<str, i32> needs { WinstorageAHost } {
+    let trimmed = command.trim()
+    if trimmed.starts_with("\"") {
+        let rest = trimmed[1u64..trimmed.len()].clone()
+        let .Ok(q) = (try rest.find("\"")) else { return .Err(HRESULT_ERROR_FILE_NOT_FOUND) }
+        let exe = rest[0u64..q].clone()
+        return match find_local_file(exe) {
+            .Some(p) => .Ok(move p)
+            .None => .Err(HRESULT_ERROR_FILE_NOT_FOUND)
+        }
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' {
+            let prefix = trimmed[0u64..i].clone()
+            if win32_rt_base.utf16_code_unit_len(prefix) >= MAX_PATH_CCH {
+                return .Err(HRESULT_ERROR_FILE_NOT_FOUND)
+            }
+            if find_local_file(prefix) is .Some(p) { return .Ok(move p) }
+        }
+    }
+    match find_local_file(trimmed) {
+        .Some(p) => .Ok(move p)
+        .None => .Err(HRESULT_ERROR_FILE_NOT_FOUND)
+    }
+}
+
+priv fn localized_text(value: str) -> Option<str> needs { WinstorageAHost } {
+    if !value.starts_with("@") { return .Some(value.clone()) }
+    WinstorageAHost.shlwapi_load_indirect_string(value)
+}
+
+priv fn parse_icon_location(value: str) -> Option<(str, i32)> needs { WinstorageAHost } {
+    let .Some(res) = WinstorageAHost.shlwapi_path_parse_icon_location(value) else { return .None }
+    if res.path.starts_with("%") { return .None }
+    let .Some(resolved) = find_local_file(res.path) else { return .None }
+    .Some((move resolved, res.index))
+}
+
+priv fn parse_delegate_clsid(value: str) -> Option<port_bytes.Guid> needs { WinstorageAHost } {
+    if value.len() != 38u64 || !value.starts_with("{") || !value.ends_with("}") { return .None }
+    let .Ok(g) = WinstorageAHost.clsid_from_string(value) else { return .None }
+    if g == GUID_ZERO { .None } else { .Some(g) }
+}
+
+priv fn selection_limit(model: Option<str>, delegated: bool) -> u64 {
+    match model {
+        .Some(s) => {
+            let lo = ascii_lower(s)
+            if lo == "single" { 1u64 }
+            else if lo == "document" { 15u64 }
+            else if lo == "player" { if delegated { std.u64.MAX } else { 100u64 } }
+            else { 1u64 }
+        }
+        .None => if delegated { std.u64.MAX } else { 15u64 }
+    }
+}
+
+priv fn open_default_verb(root_key: u64) -> Option<u64> needs { WinstorageAHost } {
+    let shell_key = match WinstorageAHost.reg_open_key(root_key, "shell", KEY_READ) {
+        .Handled { status, handle } => if status == ERROR_SUCCESS { handle } else { 0u64 }
+        .Unavailable => 0u64
+    }
+    if shell_key == 0u64 { return .None }
+    if reg_query_string_raw(shell_key, "") is .Some(verbs) {
+        let parts = verbs.split(",")
+        for i in 0u64..parts.len() {
+            let v = parts[i].trim()
+            if valid_component(v) {
+                if WinstorageAHost.reg_open_key(shell_key, v, KEY_READ) is .Handled { status, handle } {
+                    if status == ERROR_SUCCESS && handle != 0u64 {
+                        let _ = WinstorageAHost.reg_close_key(shell_key)
+                        return .Some(handle)
+                    }
+                }
+            }
+        }
+    }
+    if WinstorageAHost.reg_open_key(shell_key, "open", KEY_READ) is .Handled { status, handle } {
+        if status == ERROR_SUCCESS && handle != 0u64 {
+            let _ = WinstorageAHost.reg_close_key(shell_key)
+            return .Some(handle)
+        }
+    }
+    let first: Option<str> = match WinstorageAHost.reg_enum_subkeys(shell_key, 1u64) {
+        .Ok(names) => if names.len() > 0u64 { .Some(names[0u64].clone()) } else { .None }
+        _ => .None
+    }
+    if first is .Some(f) {
+        if WinstorageAHost.reg_open_key(shell_key, f, KEY_READ) is .Handled { status, handle } {
+            let _ = WinstorageAHost.reg_close_key(shell_key)
+            return if status == ERROR_SUCCESS && handle != 0u64 { .Some(handle) } else { .None }
+        }
+    }
+    let _ = WinstorageAHost.reg_close_key(shell_key)
+    .None
+}
+
+priv fn build_handler_data_from_root(
+    subject: str,
+    protocol: bool,
+    allow_progid: bool,
+    progid: Option<str>,
+    root_key: u64,
+    caps_key: u64,
+) -> Option<AssocHandlerData> needs { WinstorageAHost } {
+    let .Some(verb_key) = open_default_verb(root_key) else { return .None }
+    let cmd_opt = reg_string_at(verb_key, "command", "")
+    let del_opt = reg_string_at(verb_key, "command", "DelegateExecute")
+    let msm_opt = reg_query_string_raw(verb_key, "MultiSelectModel")
+    let _ = WinstorageAHost.reg_close_key(verb_key)
+    let .Some(command) = cmd_opt else { return .None }
+    let .Ok(exe) = command_executable(command) else { return .None }
+    let exe_leaf = last_path_segment_raw(exe)
+    let app_key_opt = reg_open_class_key("Applications\\$exe_leaf")
+
+    let raw_label: Option<str> = if caps_key != 0u64 { reg_query_string_raw(caps_key, "ApplicationName") } else { .None }
+    if raw_label.is_none() { raw_label = reg_string_at(root_key, "Application", "ApplicationName") }
+    if raw_label.is_none() {
+        if app_key_opt is .Some(ak) { raw_label = reg_query_string_raw(ak, "FriendlyAppName") }
+    }
+    let label_opt: Option<str> = if raw_label is .Some(rl) {
+        if localized_text(rl) is .Some(lt) {
+            if !lt.is_empty() { .Some(move lt) } else { .None }
+        } else { .None }
+    } else { .None }
+    if label_opt.is_none() { label_opt = WinstorageAHost.shell_version_string(exe, "FileDescription") }
+    let label = match label_opt {
+        .Some(l) => move l
+        .None => {
+            let dot = exe_leaf.len()
+            let i = exe_leaf.len()
+            while i > 0u64 {
+                i -= 1u64
+                if exe_leaf.byte(i) == '.' { dot = i; break }
+            }
+            exe_leaf[0u64..dot].clone()
+        }
+    }
+
+    let raw_icon: Option<str> = if caps_key != 0u64 { reg_query_string_raw(caps_key, "ApplicationIcon") } else { .None }
+    if raw_icon.is_none() {
+        if app_key_opt is .Some(ak) { raw_icon = reg_string_at(ak, "DefaultIcon", "") }
+    }
+    if raw_icon.is_none() { raw_icon = reg_string_at(root_key, "Application", "ApplicationIcon") }
+    if raw_icon.is_none() { raw_icon = reg_string_at(root_key, "DefaultIcon", "") }
+    if app_key_opt is .Some(ak) { let _ = WinstorageAHost.reg_close_key(ak) }
+
+    let (icon_path, icon_index) = match raw_icon {
+        .Some(ri) => match parse_icon_location(ri) {
+            .Some(pair) => move pair
+            .None => (exe.clone(), 0i32)
+        }
+        .None => (exe.clone(), 0i32)
+    }
+    let delegate: Option<port_bytes.Guid> = if del_opt is .Some(ds) { parse_delegate_clsid(ds) } else { .None }
+    let max_items = selection_limit(msm_opt, delegate.is_some())
+    .Some(AssocHandlerData {
+        subject: subject.clone()
+        protocol
+        allow_progid
+        progid: progid.clone()
+        exe: move exe
+        label: move label
+        icon_path: move icon_path
+        icon_index
+        delegate
+        max_items
+    })
+}
+
+priv fn register_user_application(exe_path: str, leaf: str) -> i32 needs { WinstorageAHost } {
+    let sub = "Software\\Classes\\Applications\\$leaf\\shell\\open\\command"
+    let hkey = match WinstorageAHost.reg_create_key(HKCU, sub, KEY_READ | KEY_SET_VALUE) {
+        .Handled { status, handle } => if status == ERROR_SUCCESS { handle } else { return hresult_from_win32(status) }
+        .Unavailable => return E_FAIL
+    }
+    let cmd = "\"$exe_path\" \"%1\""
+    let raw = win32_rt_base.utf8_to_utf16le_z(cmd)
+    let st_code = WinstorageAHost.reg_set_value(hkey, "", REG_SZ, raw.view_of())
+    let _ = WinstorageAHost.reg_close_key(hkey)
+    hresult_from_win32(st_code)
+}
+
+priv fn collect_assoc_catalog(
+    subject: str,
+    protocol: bool,
+    recommended_only: bool,
+) -> Result<Vec<AssocHandlerData>, i32> needs { WinstorageAHost } {
+    let seen: Set<str> = Set.new()
+    let rows: Vec<AssocHandlerData> = []
+    let candidates: Vec<(str, bool, u64)> = [] // (class_or_exe, is_app, caps_key)
+    // Default mapping
+    let def_progid: Option<str> = if protocol {
+        match query_user_choice_progid(subject, 1u32) {
+            .Some(v) => .Some(move v)
+            .None => .Some(subject.clone())
+        }
+    } else {
+        match query_user_choice_progid(subject, 0u32) {
+            .Some(v) => .Some(move v)
+            .None => reg_string_at(HKCR, subject, "")
+        }
+    }
+    if def_progid is .Some(dp) {
+        if !dp.is_empty() && valid_component(dp) {
+            candidates.push((move dp, false, 0u64))
+        }
+    }
+    if !protocol {
+        let ow_roots: Vec<(u64, str)> = [
+            (HKCU, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$subject"),
+            (HKCU, "Software\\Classes\\$subject"),
+            (HKCR, subject.clone()),
+            (HKLM, "Software\\Classes\\$subject"),
+        ]
+        for r_idx in 0u64..ow_roots.len() {
+            let root = ow_roots[r_idx].0
+            let base_p = ow_roots[r_idx].1.clone()
+            if WinstorageAHost.reg_open_key(root, "$base_p\\OpenWithProgids", KEY_READ) is .Handled { status, handle } {
+                if status == ERROR_SUCCESS && handle != 0u64 {
+                    if WinstorageAHost.reg_enum_values(handle, MAX_CANDIDATES) is .Ok(vnames) {
+                        for j in 0u64..vnames.len() {
+                            let vn = vnames[j].clone()
+                            if valid_component(vn) && !vn.starts_with(".") {
+                                candidates.push((move vn, false, 0u64))
+                            }
+                        }
+                    }
+                    let _ = WinstorageAHost.reg_close_key(handle)
+                }
+            }
+            if WinstorageAHost.reg_open_key(root, "$base_p\\OpenWithList", KEY_READ) is .Handled { status, handle } {
+                if status == ERROR_SUCCESS && handle != 0u64 {
+                    if WinstorageAHost.reg_enum_values(handle, MAX_CANDIDATES) is .Ok(vnames) {
+                        for j in 0u64..vnames.len() {
+                            let vn = vnames[j].clone()
+                            if vn.len() == 1u64 && is_ascii_alpha(vn.byte(0u64)) {
+                                if reg_query_string_raw(handle, vn) is .Some(exe) {
+                                    if valid_component(exe) && ascii_ends_with_ci(exe, ".exe") {
+                                        candidates.push((move exe, true, 0u64))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if WinstorageAHost.reg_enum_subkeys(handle, MAX_CANDIDATES) is .Ok(snames) {
+                        for j in 0u64..snames.len() {
+                            let sn = snames[j].clone()
+                            if valid_component(sn) && ascii_ends_with_ci(sn, ".exe") {
+                                candidates.push((move sn, true, 0u64))
+                            }
+                        }
+                    }
+                    let _ = WinstorageAHost.reg_close_key(handle)
+                }
+            }
+        }
+    }
+    // RegisteredApplications
+    let hives: [u64; 2] = [HKCU, HKLM]
+    let kind_sub = if protocol { "URLAssociations" } else { "FileAssociations" }
+    for hi in 0u64..2u64 {
+        let hive = hives[hi]
+        if WinstorageAHost.reg_open_key(hive, "Software\\RegisteredApplications", KEY_READ) is .Handled { status, handle } {
+            if status == ERROR_SUCCESS && handle != 0u64 {
+                if WinstorageAHost.reg_enum_values(handle, MAX_CANDIDATES) is .Ok(vnames) {
+                    for j in 0u64..vnames.len() {
+                        if reg_query_string_raw(handle, vnames[j].clone()) is .Some(caps_path) {
+                            if !caps_path.is_empty() {
+                                if WinstorageAHost.reg_open_key(hive, caps_path, KEY_READ) is .Handled { status: cs, handle: ch } {
+                                    if cs == ERROR_SUCCESS && ch != 0u64 {
+                                        if reg_string_at(ch, kind_sub, subject) is .Some(pid) {
+                                            if valid_component(pid) && !pid.starts_with(".") {
+                                                candidates.push((move pid, false, ch))
+                                                continue
+                                            }
+                                        }
+                                        let _ = WinstorageAHost.reg_close_key(ch)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = WinstorageAHost.reg_close_key(handle)
+            }
+        }
+    }
+    // Evaluate candidates
+    for i in 0u64..candidates.len() {
+        let nm = candidates[i].0.clone()
+        let is_app = candidates[i].1
+        let caps_key = candidates[i].2
+        let key_name = if is_app { "Applications\\$nm" } else { nm.clone() }
+        if reg_open_class_key(key_name) is .Some(rk) {
+            if !reg_has_value(rk, "NoOpenWith") {
+                let progid_opt: Option<str> = if is_app { .None } else { .Some(move nm) }
+                if build_handler_data_from_root(subject, protocol, true, progid_opt, rk, caps_key) is .Some(hd) {
+                    if seen.insert(ascii_lower(hd.exe)) {
+                        if rows.len() < MAX_CANDIDATES {
+                            rows.push(move hd)
+                        }
+                    }
+                }
+            }
+            let _ = WinstorageAHost.reg_close_key(rk)
+        }
+        if caps_key != 0u64 { let _ = WinstorageAHost.reg_close_key(caps_key) }
+    }
+    if !protocol {
+        let app_roots: Vec<(u64, str)> = [
+            (HKCU, "Software\\Classes\\Applications"),
+            (HKCR, "Applications"),
+            (HKLM, "Software\\Classes\\Applications"),
+        ]
+        for ai in 0u64..app_roots.len() {
+            if WinstorageAHost.reg_open_key(app_roots[ai].0, app_roots[ai].1.clone(), KEY_READ) is .Handled { status, handle } {
+                if status == ERROR_SUCCESS && handle != 0u64 {
+                    if WinstorageAHost.reg_enum_subkeys(handle, MAX_CANDIDATES) is .Ok(apps) {
+                        for j in 0u64..apps.len() {
+                            let app = apps[j].clone()
+                            if !valid_component(app) || !ascii_ends_with_ci(app, ".exe") { continue }
+                            if reg_open_class_key("Applications\\$app") is .Some(rk) {
+                                let ok_supp = match WinstorageAHost.reg_open_key(rk, "SupportedTypes", KEY_READ) {
+                                    .Handled { status: ss, handle: sh } => {
+                                        if ss == ERROR_SUCCESS && sh != 0u64 {
+                                            let hv = reg_has_value(sh, subject)
+                                            let _ = WinstorageAHost.reg_close_key(sh)
+                                            hv
+                                        } else {
+                                            !recommended_only
+                                        }
+                                    }
+                                    .Unavailable => !recommended_only
+                                }
+                                if ok_supp && !reg_has_value(rk, "NoOpenWith") {
+                                    if build_handler_data_from_root(subject, false, true, .None, rk, 0u64) is .Some(hd) {
+                                        if seen.insert(ascii_lower(hd.exe)) && rows.len() < MAX_CANDIDATES {
+                                            rows.push(move hd)
+                                        }
+                                    }
+                                }
+                                let _ = WinstorageAHost.reg_close_key(rk)
+                            }
+                        }
+                    }
+                    let _ = WinstorageAHost.reg_close_key(handle)
+                }
+            }
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn catalog_contains_exe(subject: str, protocol: bool, recommended_only: bool, exe: str) -> Result<bool, i32> needs { WinstorageAHost } {
+    let rows = collect_assoc_catalog(subject, protocol, recommended_only)?
+    for i in 0u64..rows.len() {
+        if ascii_eq_ci(rows[i].exe.clone(), exe) { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+priv fn alloc_assoc_handler(mut st: WinstorageAState, move data: AssocHandlerData) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let base_opt = if data.allow_progid {
+        alloc_com_header(mut st, KIND_ASSOC_HANDLER, id, [VT_ASSOC_HANDLER, VT_ASSOC_PROGID])
+    } else {
+        alloc_com_header(mut st, KIND_ASSOC_HANDLER, id, [VT_ASSOC_HANDLER])
+    }
+    let .Some(base) = base_opt else { return .None }
+    st.assoc_handlers.insert(id, AssocHandlerObj { refs: 1u32, data: move data })
+    .Some(base)
+}
+
+priv fn selection_from_data_object(mut st: WinstorageAState, pdo: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if pdo == 0u64 { return .Err(E_INVALIDARG) }
+    for slot in 0u32..4u32 {
+        validated_com_method(pdo, slot)?
+    }
+    com_add_ref(mut st, pdo)
+    let first_hr = match WinstorageAHost.shell_create_shell_item_array_from_data_object(pdo, IID_ISHELL_ITEM_ARRAY) {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 && ptr != 0u64 {
+                com_release(mut st, pdo)
+                return .Ok(ptr)
+            }
+            hr
+        }
+        .Unavailable => E_FAIL
+    }
+    let item = match WinstorageAHost.shell_get_item_from_data_object(pdo, DOGIF_ONLY_IF_ONE, IID_ISHELL_ITEM) {
+        .Handled { hr, ptr } => {
+            com_release(mut st, pdo)
+            if hr < 0i32 || ptr == 0u64 { return .Err(first_hr) }
+            ptr
+        }
+        .Unavailable => {
+            com_release(mut st, pdo)
+            return .Err(first_hr)
+        }
+    }
+    let arr_res = WinstorageAHost.shell_create_shell_item_array_from_shell_item(item, IID_ISHELL_ITEM_ARRAY)
+    com_release(mut st, item)
+    match arr_res {
+        .Handled { hr, ptr } => if hr < 0i32 || ptr == 0u64 { .Err(if hr < 0i32 { hr } else { E_FAIL }) } else { .Ok(ptr) }
+        .Unavailable => .Err(E_FAIL)
+    }
+}
+
+priv fn invocation_supports(mut st: WinstorageAState, data: AssocHandlerData, items: u64) -> bool needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if data.protocol { return false }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else { return false }
+    let hr = com_call_hr(mut st, items, 7u32, [sc])
+    let count = (guest_rd_u32(sc) ?? 0u32).to_u64()
+    if hr < 0i32 || count == 0u64 || count > data.max_items {
+        scratch_free(mut st, sc)
+        return false
+    }
+    let known: Set<str> = Set.new()
+    let _ = known.insert(ascii_lower(data.subject))
+    for idx in 0u64..count {
+        let _ = guest_wr_u64(sc, 0u64)
+        let h_it = com_call_hr(mut st, items, 8u32, [idx, sc])
+        let item = guest_rd_u64(sc) ?? 0u64
+        if h_it < 0i32 || item == 0u64 { scratch_free(mut st, sc); return false }
+        let _ = guest_wr_u64(sc, 0u64)
+        let h_dn = com_call_hr(mut st, item, 5u32, [SIGDN_FILESYSPATH.to_u64(), sc])
+        let path_va = guest_rd_u64(sc) ?? 0u64
+        com_release(mut st, item)
+        if h_dn < 0i32 || path_va == 0u64 { scratch_free(mut st, sc); return false }
+        let text_res = read_wide_string_checked(path_va, MAX_WIDE_INPUT)
+        let _ = WinstorageAHost.co_task_mem_free(path_va)
+        let .Ok(text) = text_res else { scratch_free(mut st, sc); return false }
+        let ext = ascii_lower(windows_file_type(text))
+        if ext.is_empty() { scratch_free(mut st, sc); return false }
+        if !known.contains(ext) {
+            let has = match catalog_contains_exe(ext, false, false, data.exe) {
+                .Ok(b) => b
+                .Err(_) => false
+            }
+            if !has { scratch_free(mut st, sc); return false }
+            let _ = known.insert(move ext)
+        }
+    }
+    scratch_free(mut st, sc)
+    true
+}
+
+priv fn invocation_execute(mut st: WinstorageAState, data: AssocHandlerData, selection: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if !invocation_supports(mut st, data, selection) { return HRESULT_ERROR_NO_ASSOCIATION }
+    let .Some(delegate) = data.delegate else { return HRESULT_ERROR_NOT_SUPPORTED }
+    let cmd_raw = match WinstorageAHost.shell_create_instance(delegate, IID_IEXECUTE_COMMAND, 0u64) ?? WinstorageAHost.co_create_instance(delegate, 0u64, CLSCTX_INPROC_SERVER, IID_IEXECUTE_COMMAND) {
+        .Handled { hr, ptr } => if hr < 0i32 { return hr } else { ptr }
+        .Unavailable => return REGDB_E_CLASSNOTREG
+    }
+    let cmd = match adopt_checked(mut st, cmd_raw, [0u32, 9u32]) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let sel_raw = match com_qi(mut st, cmd, IID_IOBJECT_WITH_SELECTION) {
+        .Ok(p) => p
+        .Err(hr) => { com_release(mut st, cmd); return hr }
+    }
+    let sel = match adopt_checked(mut st, sel_raw, [3u32]) {
+        .Ok(p) => p
+        .Err(hr) => { com_release(mut st, cmd); return hr }
+    }
+    let hr_set = match com_call_hr_checked(mut st, sel, 3u32, [selection]) { .Ok(h) => h, .Err(h) => h }
+    com_release(mut st, sel)
+    if hr_set != S_OK { com_release(mut st, cmd); return hr_set }
+    let hr_exec = match com_call_hr_checked(mut st, cmd, 9u32, []) { .Ok(h) => h, .Err(h) => h }
+    com_release(mut st, cmd)
+    hr_exec
+}
+
+priv fn handler_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let allow_pid = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.allow_progid, .None => return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IASSOC_HANDLER {
+        e.base
+    } else if iid == IID_IOBJECT_WITH_PROGID && allow_pid {
+        e.base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if st.assoc_handlers.remove(e.id) is .Some(h) {
+        h.refs += 1u32
+        st.assoc_handlers.insert(e.id, move h)
+    }
+    let _ = guest_wr_u64(ppv_va, target)
+    S_OK
+}
+
+priv fn handler_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
+    let .Some(h) = st.assoc_handlers.remove(id) else { return 0u32 }
+    h.refs = if h.refs == std.u32.MAX { h.refs } else { h.refs + 1u32 }
+    let r = h.refs
+    st.assoc_handlers.insert(id, move h)
+    r
+}
+
+priv fn handler_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.assoc_handlers.remove(e.id) else { return 0u32 }
+    if h.refs <= 1u32 {
+        free_com_header(mut st, e.base, e.num_views)
+        0u32
+    } else {
+        h.refs -= 1u32
+        let r = h.refs
+        st.assoc_handlers.insert(e.id, move h)
+        r
+    }
+}
+
+pub fn dispatch_assoc_handler_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_HANDLER) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(handler_qi(mut st, e, a.rdx, a.r8))
+        1u32 => handler_add_ref(mut st, e.id).to_u64()
+        2u32 => handler_release(mut st, e).to_u64()
+        3u32 => {
+            let exe = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.exe.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(copy_cotask_str_to_out(st, exe, a.rdx))
+        }
+        4u32 => {
+            let lbl = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.label.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(copy_cotask_str_to_out(st, lbl, a.rdx))
+        }
+        5u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { return i32_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 4u64) { return i32_to_rax(E_POINTER) }
+            let (ip, ii) = match st.assoc_handlers.get_view(e.id) { .Some(h) => (h.data.icon_path.clone(), h.data.icon_index), .None => return i32_to_rax(E_INVALIDARG) }
+            let hr = copy_cotask_str_to_out(st, ip, a.rdx)
+            let _ = guest_wr_u32(a.r8, (if hr < 0i32 { 0i32 } else { ii }).cast_unsigned())
+            i32_to_rax(hr)
+        }
+        6u32 => {
+            let (subj, proto, exe) = match st.assoc_handlers.get_view(e.id) { .Some(h) => (h.data.subject.clone(), h.data.protocol, h.data.exe.clone()), .None => return i32_to_rax(E_INVALIDARG) }
+            match catalog_contains_exe(subj, proto, true, exe) {
+                .Ok(true) => i32_to_rax(S_OK)
+                .Ok(false) => i32_to_rax(S_FALSE)
+                .Err(hr) => i32_to_rax(hr)
+            }
+        }
+        7u32 => {
+            match read_wide_string_checked(a.rdx, MAX_WIDE_INPUT) {
+                .Ok(s) => if s.is_empty() { i32_to_rax(E_INVALIDARG) } else { i32_to_rax(E_ACCESSDENIED) }
+                .Err(_) => i32_to_rax(E_INVALIDARG)
+            }
+        }
+        8u32 => {
+            let data = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            let sel = match selection_from_data_object(mut st, a.rdx) { .Ok(p) => p, .Err(hr) => return i32_to_rax(hr) }
+            let hr = invocation_execute(mut st, data, sel)
+            com_release(mut st, sel)
+            i32_to_rax(hr)
+        }
+        9u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let data = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            let sel = match selection_from_data_object(mut st, a.rdx) { .Ok(p) => p, .Err(hr) => return i32_to_rax(hr) }
+            let .Some(iid) = alloc_obj_id(mut st) else { com_release(mut st, sel); return i32_to_rax(E_OUTOFMEMORY) }
+            let .Some(base) = alloc_com_header(mut st, KIND_ASSOC_INVOKER, iid, [VT_ASSOC_INVOKER]) else { com_release(mut st, sel); return i32_to_rax(E_OUTOFMEMORY) }
+            st.assoc_invokers.insert(iid, AssocInvokerObj { refs: 1u32, data: move data, selection: sel })
+            let _ = guest_wr_u64(a.r8, base)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_assoc_progid_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_HANDLER) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(handler_qi(mut st, e, a.rdx, a.r8))
+        1u32 => handler_add_ref(mut st, e.id).to_u64()
+        2u32 => handler_release(mut st, e).to_u64()
+        3u32 => i32_to_rax(E_NOTIMPL)
+        4u32 => {
+            let phr = prepare_out_ptr(st, a.rdx)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let pid_opt = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.progid.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            match pid_opt {
+                .Some(p) => i32_to_rax(copy_cotask_str_to_out(st, p, a.rdx))
+                .None => i32_to_rax(E_FAIL)
+            }
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_assoc_invoker_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_INVOKER) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IASSOC_HANDLER_INVOKER {
+                if st.assoc_invokers.remove(e.id) is .Some(v) {
+                    v.refs += 1u32
+                    st.assoc_invokers.insert(e.id, move v)
+                }
+                let _ = guest_wr_u64(a.r8, e.base)
+                return i32_to_rax(S_OK)
+            }
+            i32_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(v) = st.assoc_invokers.remove(e.id) else { return 0u64 }
+            v.refs = if v.refs == std.u32.MAX { v.refs } else { v.refs + 1u32 }
+            let r = v.refs
+            st.assoc_invokers.insert(e.id, move v)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(v) = st.assoc_invokers.remove(e.id) else { return 0u64 }
+            if v.refs <= 1u32 {
+                let sel = v.selection
+                free_com_header(mut st, e.base, e.num_views)
+                com_release(mut st, sel)
+                0u64
+            } else {
+                v.refs -= 1u32
+                let r = v.refs
+                st.assoc_invokers.insert(e.id, move v)
+                r.to_u64()
+            }
+        }
+        3u32 => {
+            let (data, sel) = match st.assoc_invokers.get_view(e.id) { .Some(v) => (v.data.clone(), v.selection), .None => return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(if invocation_supports(mut st, data, sel) { S_OK } else { S_FALSE })
+        }
+        4u32 => {
+            let (data, sel) = match st.assoc_invokers.get_view(e.id) { .Some(v) => (v.data.clone(), v.selection), .None => return i32_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, sel)
+            let hr = invocation_execute(mut st, data, sel)
+            com_release(mut st, sel)
+            i32_to_rax(hr)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_assoc_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUM_ASSOC_HANDLERS {
+                if st.assoc_enums.remove(e.id) is .Some(en) {
+                    en.refs += 1u32
+                    st.assoc_enums.insert(e.id, move en)
+                }
+                let _ = guest_wr_u64(a.r8, e.base)
+                return i32_to_rax(S_OK)
+            }
+            i32_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(en) = st.assoc_enums.remove(e.id) else { return 0u64 }
+            en.refs = if en.refs == std.u32.MAX { en.refs } else { en.refs + 1u32 }
+            let r = en.refs
+            st.assoc_enums.insert(e.id, move en)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(en) = st.assoc_enums.remove(e.id) else { return 0u64 }
+            if en.refs <= 1u32 {
+                free_com_header(mut st, e.base, e.num_views)
+                0u64
+            } else {
+                en.refs -= 1u32
+                let r = en.refs
+                st.assoc_enums.insert(e.id, move en)
+                r.to_u64()
+            }
+        }
+        3u32 => {
+            let req = a.u32(1u64).to_u64()
+            let out_va = a.r8
+            let fetched_va = a.r9
+            if fetched_va != 0u64 {
+                if !writable_guest(st, fetched_va, 4u64) { return i32_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(fetched_va, 0u32)
+            } else if req != 1u64 {
+                return i32_to_rax(E_POINTER)
+            }
+            if req == 0u64 { return i32_to_rax(S_OK) }
+            if req > MAX_CANDIDATES * 2u64 { return i32_to_rax(E_OUTOFMEMORY) }
+            let .Some(bytes) = checked_mul64(req, 8u64) else { return i32_to_rax(E_POINTER) }
+            if out_va == 0u64 || !writable_guest(st, out_va, bytes) { return i32_to_rax(E_POINTER) }
+            let .Some(en) = st.assoc_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            let start = en.next_idx
+            let end = min64(sat_add64(start, req), en.entries.len())
+            let batch: Vec<AssocHandlerData> = []
+            for i in start..end { batch.push(en.entries[i].clone()) }
+            en.next_idx = end
+            st.assoc_enums.insert(e.id, move en)
+            let created: Vec<u64> = []
+            for i in 0u64..batch.len() {
+                match alloc_assoc_handler(mut st, batch[i].clone()) {
+                    .Some(p) => created.push(p)
+                    .None => {
+                        release_vec(mut st, created.view_of())
+                        return i32_to_rax(E_OUTOFMEMORY)
+                    }
+                }
+            }
+            for i in 0u64..created.len() {
+                let _ = guest_wr_u64(out_va + i * 8u64, created[i])
+            }
+            if fetched_va != 0u64 {
+                let _ = guest_wr_u32(fetched_va, created.len().to_u32())
+            }
+            i32_to_rax(if created.len() == req { S_OK } else { S_FALSE })
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SHCreateAssocHandler`, `SHAssocEnumHandlers`, `SHAssocEnumHandlersForProtocolByApplication`
+// ---------------------------------------------------------------------------
+
+pub fn sh_create_assoc_handler(
+    mut st: WinstorageAState,
+    flags: u32,
+    psz_ext_va: u64,
+    psz_app_va: u64,
+    ppah_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppah_va)
+    if phr < 0i32 { return phr }
+    let ext = match read_wide_string_checked(psz_ext_va, MAX_WIDE_INPUT) { .Ok(s) => move s, .Err(hr) => return hr }
+    let app = match read_wide_string_checked(psz_app_va, MAX_WIDE_INPUT) { .Ok(s) => move s, .Err(hr) => return hr }
+    if !valid_component(ext) || app.is_empty() { return E_INVALIDARG }
+    let is_ext = ext.starts_with(".")
+    if is_ext {
+        if ext.len() <= 1u64 || ext.contains("*") || ext.contains("?") || ext.contains(":") { return E_INVALIDARG }
+    } else if ext.contains(":") || !valid_scheme(ext) {
+        return E_INVALIDARG
+    }
+    let leaf = last_path_segment_raw(app)
+    let root_key: u64 = if flags == AHTYPE_USER_APPLICATION {
+        if !valid_component(leaf) { return E_FAIL }
+        let .Some(resolved) = find_local_file(app) else { return E_FAIL }
+        if register_user_application(resolved, leaf) < 0i32 { return E_FAIL }
+        let .Some(k) = reg_open_class_key("Applications\\$leaf") else { return E_FAIL }
+        k
+    } else if flags == AHTYPE_APPLICATION || flags == AHTYPE_MACHINEDEFAULT || flags == AHTYPE_PROGID_APPLICATION {
+        if !valid_component(leaf) { return E_FAIL }
+        let .Some(k) = reg_open_class_key("Applications\\$leaf") else { return E_FAIL }
+        if reg_has_value(k, "NoOpenWith") { let _ = WinstorageAHost.reg_close_key(k); return E_FAIL }
+        if flags == AHTYPE_MACHINEDEFAULT {
+            if WinstorageAHost.reg_open_key(k, "SupportedTypes", KEY_READ) is .Handled { status, handle } {
+                if status == ERROR_SUCCESS && handle != 0u64 {
+                    let hv = reg_has_value(handle, ext)
+                    let _ = WinstorageAHost.reg_close_key(handle)
+                    if !hv { let _ = WinstorageAHost.reg_close_key(k); return E_FAIL }
+                }
+            }
+        }
+        k
+    } else {
+        if !valid_component(app) { return E_FAIL }
+        let .Some(k) = reg_open_class_key(app) else { return E_FAIL }
+        if reg_has_value(k, "NoOpenWith") { let _ = WinstorageAHost.reg_close_key(k); return E_FAIL }
+        k
+    }
+    let data_opt = build_handler_data_from_root(ext, !is_ext, false, .None, root_key, 0u64)
+    let _ = WinstorageAHost.reg_close_key(root_key)
+    let .Some(data) = data_opt else { return E_FAIL }
+    let .Some(ptr) = alloc_assoc_handler(mut st, move data) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ppah_va, ptr)
+    S_OK
+}
+
+priv fn assoc_enumerate(
+    mut st: WinstorageAState,
+    subject_va: u64,
+    protocol: bool,
+    filter: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, out_va)
+    if phr < 0i32 { return phr }
+    let .Ok(subject) = read_text_win32(subject_va, true, MAX_WIDE_INPUT) else { return E_INVALIDARG }
+    if filter > 1u32 || !valid_component(subject) { return E_INVALIDARG }
+    if protocol {
+        if subject.contains(":") || !valid_scheme(subject) { return E_INVALIDARG }
+    } else if !subject.starts_with(".") || subject.len() <= 1u64 || subject.contains("*") || subject.contains("?") || subject.contains(":") {
+        return E_INVALIDARG
+    }
+    let entries = match collect_assoc_catalog(subject, protocol, filter == 1u32) {
+        .Ok(rows) => move rows
+        .Err(hr) => return hr
+    }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_ASSOC_ENUM, id, [VT_ASSOC_ENUM]) else { return E_OUTOFMEMORY }
+    st.assoc_enums.insert(id, AssocEnumObj { refs: 1u32, entries: move entries, next_idx: 0u64 })
+    let _ = guest_wr_u64(out_va, base)
+    S_OK
+}
+
+pub fn sh_assoc_enum_handlers(
+    mut st: WinstorageAState,
+    ext_va: u64,
+    filter: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    assoc_enumerate(mut st, ext_va, false, filter, out_va)
+}
+
+pub fn sh_assoc_enum_handlers_for_protocol(
+    mut st: WinstorageAState,
+    protocol_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, out_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    if iid != IID_IENUM_ASSOC_HANDLERS && iid != IID_IUNKNOWN { return E_NOINTERFACE }
+    assoc_enumerate(mut st, protocol_va, true, 0u32, out_va)
+}

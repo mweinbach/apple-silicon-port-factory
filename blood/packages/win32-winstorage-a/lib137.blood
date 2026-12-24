@@ -1,0 +1,973 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/lib137.rs.
+// Upstream Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec:
+// Copyright (C) 2022-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CopyDefaultLibrariesFromGroupPolicy` (Win11 `#150`, RVA `0x4bd8a0`) and
+/// `DetermineFolderDestinationParentAppID` (Win11 `#176`, RVA `0x2feea0`).
+namespace win32_winstorage_a
+
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400u32
+priv const MAX_ENUM_ENTRIES: u64 = 4096u64
+priv const MAX_APP_ID_CCH: u64 = 1024u64
+priv const MAX_PARENT_DEPTH: u64 = 64u64
+
+priv const LIBRARIES_REG_PREFIX: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Libraries"
+priv const USER_SHELL_FOLDERS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+priv const FOLDERID_LIBRARIES_STR: str = "{1B3EA5DC-B587-4786-B4EF-BD1DC332AEAE}"
+priv const POLICY_MODIFIED_VALUE: str = "PolicyFileModifiedTime"
+priv const DEFAULT_LIBRARY_FILTER: str = "*.library-ms"
+priv const EXPLORER_APP_ID: str = "Microsoft.Windows.Explorer"
+
+// ---------------------------------------------------------------------------
+// `CopyDefaultLibrariesFromGroupPolicy`
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_sid_string(sid: str) -> bool {
+    if !sid.starts_with("S-") { return false }
+    let sid_tail = sid[2u64..sid.len()].clone()
+    let parts = sid_tail.split("-")
+    if parts.len() < 2u64 { return false }
+    for i in 0u64..parts.len() {
+        let p = parts[i].clone()
+        if p.is_empty() { return false }
+        for j in 0u64..p.len() {
+            if !is_ascii_digit(p.byte(j)) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_xml_ws_and_comments(raw: str, allow_decl: bool) -> bool {
+    let pos: u64 = 0u64
+    let can_decl = allow_decl
+    while pos < raw.len() {
+        let b = raw.byte(pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            pos += 1u64
+            continue
+        }
+        let rest = raw[pos..raw.len()].clone()
+        if can_decl && rest.starts_with("<?xml") {
+            if rest.len() <= 5u64 { return false }
+            let nb = rest.byte(5u64)
+            if nb != ' ' && nb != '\t' && nb != '\r' && nb != '\n' { return false }
+            let .Ok(end) = (try rest.find_from("?>", 5u64)) else { return false }
+            pos += end + 2u64
+            can_decl = false
+        } else if rest.starts_with("<!--") {
+            let .Ok(end) = (try rest.find_from("-->", 4u64)) else { return false }
+            pos += end + 3u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate a genuine `.library-ms` XML document (`<libraryDescription>`) and
+/// replace or insert `<ownerSID>user_sid</ownerSID>`.
+pub fn update_library_xml_owner_sid(raw: [u8], user_sid: str) -> Result<Vec<u8>, i32> {
+    if raw.len() == 0u64 || raw.len() > MAX_XML_BYTES || !is_valid_sid_string(user_sid) {
+        return .Err(E_FAIL)
+    }
+    // 0 = UTF-8 no BOM, 1 = UTF-8 BOM, 2 = UTF-16LE BOM
+    let enc: u8 = 0u8
+    let text: str = if raw.len() >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        if (raw.len() & 1u64) != 0u64 { return .Err(E_FAIL) }
+        enc = 2u8
+        let units = le_bytes_to_units(raw[2u64..raw.len()])
+        let .Some(s) = units_to_utf8_strict(units.view_of()) else { return .Err(E_FAIL) }
+        move s
+    } else if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        enc = 1u8
+        let .Ok(s) = (try std.text.from_utf8_slice(raw[3u64..raw.len()])) else { return .Err(E_FAIL) }
+        move s
+    } else {
+        let .Ok(s) = (try std.text.from_utf8_slice(raw)) else { return .Err(E_FAIL) }
+        move s
+    }
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 { return .Err(E_FAIL) }
+    }
+    if text.contains("<!DOCTYPE") || text.contains("<!ENTITY") { return .Err(E_FAIL) }
+    let .Ok(open_pos) = (try text.find("<libraryDescription")) else { return .Err(E_FAIL) }
+    if !is_xml_ws_and_comments(text[0u64..open_pos].clone(), true) { return .Err(E_FAIL) }
+    let after_name = open_pos + 19u64
+    if after_name >= text.len() { return .Err(E_FAIL) }
+    let nb = text.byte(after_name)
+    if nb != ' ' && nb != '\t' && nb != '\r' && nb != '\n' && nb != '>' { return .Err(E_FAIL) }
+    let .Ok(open_end) = (try text.find_from(">", after_name)) else { return .Err(E_FAIL) }
+    let tag_head = text[open_pos..open_end].trim()
+    if tag_head.ends_with("/") { return .Err(E_FAIL) }
+    let close_tag = "</libraryDescription>"
+    let .Ok(close_pos) = (try text.find_from(close_tag, open_end + 1u64)) else { return .Err(E_FAIL) }
+    let after_close = close_pos + close_tag.len()
+    if !is_xml_ws_and_comments(text[after_close..text.len()].clone(), false) { return .Err(E_FAIL) }
+    let body = text[(open_end + 1u64)..close_pos].clone()
+    if body.contains("<libraryDescription") { return .Err(E_FAIL) }
+
+    let has_open_prefix = body.contains("<ownerSID")
+    let has_close = body.contains("</ownerSID>")
+    let updated: str = if has_open_prefix || has_close {
+        let .Ok(sid_open) = (try body.find("<ownerSID>")) else { return .Err(E_FAIL) }
+        let .Ok(sid_close) = (try body.find("</ownerSID>")) else { return .Err(E_FAIL) }
+        let val_rel = sid_open + 10u64
+        if val_rel > sid_close { return .Err(E_FAIL) }
+        let existing = body[val_rel..sid_close].clone()
+        if existing.contains("<") || existing.contains(">") { return .Err(E_FAIL) }
+        let tail = body[(sid_close + 11u64)..body.len()].clone()
+        if tail.contains("<ownerSID") || tail.contains("</ownerSID>") { return .Err(E_FAIL) }
+        let val_start = open_end + 1u64 + val_rel
+        let val_end = open_end + 1u64 + sid_close
+        let s = std.text.with_capacity(text.len() + user_sid.len())
+        s.push(text[0u64..val_start])
+        s.push(user_sid)
+        s.push(text[val_end..text.len()])
+        move s
+    } else {
+        let ins = "  <ownerSID>$user_sid</ownerSID>\r\n"
+        let s = std.text.with_capacity(text.len() + ins.len())
+        s.push(text[0u64..close_pos])
+        s.push(ins)
+        s.push(text[close_pos..text.len()])
+        move s
+    }
+    if enc == 0u8 {
+        .Ok(std.bytes.of_str(updated))
+    } else if enc == 1u8 {
+        let out: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+        let b = std.bytes.of_str(updated)
+        for i in 0u64..b.len() { out.push(b[i]) }
+        .Ok(move out)
+    } else {
+        let out: Vec<u8> = [0xFFu8, 0xFEu8]
+        let b = win32_rt_base.utf8_to_utf16le(updated)
+        for i in 0u64..b.len() { out.push(b[i]) }
+        .Ok(move out)
+    }
+}
+
+priv fn is_bad_device(name: str) -> bool needs { WinstorageAHost } {
+    is_reserved_dos_device(name) || WinstorageAHost.vfs_is_device_name(name)
+}
+
+pub fn validate_filter_name(units: [u16]) -> Result<str, i32> needs { WinstorageAHost } {
+    if units.len() >= MAX_PATH_CCH { return .Err(HRESULT_ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(s) = units_to_utf8_strict(units) else { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    if s.is_empty() || s == "." || s == ".." || s.ends_with(".") || s.ends_with(" ") {
+        return .Err(HRESULT_ERROR_INVALID_NAME)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == '\\' || b == '/' || b == ':' || b == '%' || b == '<' || b == '>' || b == '"' || b == '|' {
+            return .Err(HRESULT_ERROR_INVALID_NAME)
+        }
+    }
+    if is_bad_device(s) { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    .Ok(move s)
+}
+
+priv fn validate_leaf_name(units: [u16]) -> Result<str, i32> needs { WinstorageAHost } {
+    let s = validate_filter_name(units)?
+    if s.contains("*") || s.contains("?") { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    .Ok(move s)
+}
+
+pub fn validate_trusted_dir_path(units: [u16]) -> Result<str, i32> needs { WinstorageAHost } {
+    if units.len() >= MAX_PATH_CCH { return .Err(HRESULT_ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(s) = units_to_utf8_strict(units) else { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    if s.is_empty() || s.starts_with("\\\\") || s.starts_with("/") || WinstorageAHost.vfs_is_unc(s) || s.contains("/") || s.contains("%") {
+        return .Err(HRESULT_ERROR_INVALID_NAME)
+    }
+    if s.len() < 3u64 || !is_ascii_alpha(s.byte(0u64)) || s.byte(1u64) != ':' || s.byte(2u64) != '\\' {
+        return .Err(HRESULT_ERROR_INVALID_NAME)
+    }
+    if has_invalid_path_char(s, 2u64) { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    let norm = if s.len() > 3u64 && s.ends_with("\\") { s[0u64..(s.len() - 1u64)].clone() } else { move s }
+    if norm.len() > 3u64 && norm.ends_with("\\") { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    if is_bad_device(norm) { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    if norm.len() > 3u64 {
+        let norm_tail = norm[3u64..norm.len()].clone()
+        let segs = norm_tail.split("\\")
+        for i in 0u64..segs.len() {
+            let seg = segs[i].clone()
+            if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with(".") || seg.ends_with(" ") || is_bad_device(seg) {
+                return .Err(HRESULT_ERROR_INVALID_NAME)
+            }
+        }
+    }
+    .Ok(move norm)
+}
+
+priv fn join_dir_leaf_260(dir: str, leaf: str) -> Result<str, i32> {
+    let joined = if dir.ends_with("\\") { "$dir$leaf" } else { "$dir\\$leaf" }
+    if win32_rt_base.utf16_code_unit_len(joined) + 1u64 > MAX_PATH_CCH {
+        return .Err(HRESULT_ERROR_INSUFFICIENT_BUFFER)
+    }
+    .Ok(move joined)
+}
+
+priv fn resolve_libraries_dir() -> Result<Vec<u16>, i32> needs { WinstorageAHost } {
+    match WinstorageAHost.shell_get_known_folder_path(FOLDERID_LIBRARIES, KF_FLAG_NO_ALIAS, 0u64) {
+        .Ok(u) => {
+            if u.len() >= MAX_PATH_CCH { return .Err(HRESULT_ERROR_INSUFFICIENT_BUFFER) }
+            return .Ok(move u)
+        }
+        .Err(hr) => if hr != HRESULT_ERROR_FILE_NOT_FOUND { return .Err(hr) }
+        .Unavailable => {}
+    }
+    if reg_string_at(HKCU, USER_SHELL_FOLDERS_KEY, FOLDERID_LIBRARIES_STR) is .Some(redir) {
+        if !redir.is_empty() {
+            let u = str_to_units(redir)
+            if u.len() >= MAX_PATH_CCH { return .Err(HRESULT_ERROR_INSUFFICIENT_BUFFER) }
+            return .Ok(move u)
+        }
+    }
+    match WinstorageAHost.shell_get_known_folder_path(FOLDERID_ROAMING_APPDATA, KF_FLAG_NO_ALIAS, 0u64) {
+        .Ok(u) => {
+            let base = units_to_utf8_lossy(u.view_of())
+            let end = base.len()
+            while end > 0u64 && base.byte(end - 1u64) == '\\' { end -= 1u64 }
+            let full = "${base[0u64..end]}\\Microsoft\\Windows\\Libraries"
+            let fu = str_to_units(full)
+            if fu.len() >= MAX_PATH_CCH { return .Err(HRESULT_ERROR_INSUFFICIENT_BUFFER) }
+            .Ok(move fu)
+        }
+        .Err(hr) => .Err(hr)
+        .Unavailable => .Err(E_FAIL)
+    }
+}
+
+priv fn does_library_file_not_exist(libraries_dir: str, file_name: str) -> Result<bool, i32> needs { WinstorageAHost } {
+    let dst = join_dir_leaf_260(libraries_dir, file_name)?
+    match WinstorageAHost.vfs_stage_exists(dst) {
+        .Handled(c) => {
+            if c == ERROR_SUCCESS || c == ERROR_SHARING_VIOLATION { .Ok(false) }
+            else if c == ERROR_FILE_NOT_FOUND || c == ERROR_PATH_NOT_FOUND { .Ok(true) }
+            else { .Err(hresult_from_win32(c)) }
+        }
+        .Unavailable => .Err(HRESULT_ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn should_update_library_file(ft_policy: u64, libraries_dir: str, file_name: str) -> Result<bool, i32> needs { WinstorageAHost } {
+    let .Ok(subkey) = join_dir_leaf_260(LIBRARIES_REG_PREFIX, file_name) else { return .Ok(true) }
+    let hkey = match WinstorageAHost.reg_open_key(HKCU, subkey, KEY_QUERY_VALUE) {
+        .Handled { status, handle } => if status == ERROR_SUCCESS { handle } else { 0u64 }
+        .Unavailable => 0u64
+    }
+    if hkey == 0u64 { return .Ok(true) }
+    let need_update = true
+    if WinstorageAHost.reg_query_value(hkey, POLICY_MODIFIED_VALUE) is .Ok(val) {
+        if val.ty == REG_BINARY && val.bytes.len() == 8u64 {
+            let ft_reg = std.bytes.load_u64_le(val.bytes.view_of(), 0u64)
+            if ft_reg == ft_policy { need_update = false }
+        }
+    }
+    let _ = WinstorageAHost.reg_close_key(hkey)
+    if !need_update { does_library_file_not_exist(libraries_dir, file_name) } else { .Ok(true) }
+}
+
+priv fn clear_deleted_libraries_registry_entries(libraries_dir: str) needs { WinstorageAHost } {
+    let hkey = match WinstorageAHost.reg_open_key(HKCU, LIBRARIES_REG_PREFIX, KEY_ENUM_AND_DELETE) {
+        .Handled { status, handle } => if status == ERROR_SUCCESS { handle } else { 0u64 }
+        .Unavailable => 0u64
+    }
+    if hkey == 0u64 { return }
+    if WinstorageAHost.reg_enum_subkeys(hkey, MAX_ENUM_ENTRIES) is .Ok(names) {
+        for i in 0u64..names.len() {
+            let nm = names[i].clone()
+            let u = str_to_units(nm)
+            if validate_leaf_name(u.view_of()) is .Ok(leaf) {
+                if does_library_file_not_exist(libraries_dir, leaf) is .Ok(true) {
+                    let _ = WinstorageAHost.reg_delete_tree(hkey, nm)
+                }
+            }
+        }
+    }
+    let _ = WinstorageAHost.reg_close_key(hkey)
+}
+
+priv fn get_current_user_sid() -> Result<str, i32> needs { WinstorageAHost } {
+    let tok = open_effective_token(CURRENT_PROCESS, false)?
+    let res = WinstorageAHost.token_query_user_sid(tok)
+    close_if_owned_handle(tok)
+    match res {
+        .Ok(s) => if is_valid_sid_string(s) { .Ok(move s) } else { .Err(E_FAIL) }
+        .Err(hr) => .Err(hr)
+        .Unavailable => .Err(E_FAIL)
+    }
+}
+
+priv fn read_all_istream(mut st: WinstorageAState, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let hs = com_call_hr_checked(mut st, stream, 5u32, [0u64, STREAM_SEEK_SET.to_u64(), 0u64])?
+    if hs < 0i32 { return .Err(hs) }
+    let .Some(sc) = scratch_alloc(mut st, 4104u64) else { return .Err(E_OUTOFMEMORY) }
+    let out: Vec<u8> = []
+    loop {
+        let _ = guest_wr_u32(sc + 4096u64, 0u32)
+        let hr = match com_call_hr_checked(mut st, stream, 3u32, [sc, 4096u64, sc + 4096u64]) {
+            .Ok(h) => h
+            .Err(h) => { scratch_free(mut st, sc); return .Err(h) }
+        }
+        if hr < 0i32 { scratch_free(mut st, sc); return .Err(hr) }
+        let got = (guest_rd_u32(sc + 4096u64) ?? 0u32).to_u64()
+        if got == 0u64 { break }
+        if sat_add64(out.len(), got) > MAX_XML_BYTES { scratch_free(mut st, sc); return .Err(E_OUTOFMEMORY) }
+        let .Some(chunk) = guest_read_vec(sc, got) else { scratch_free(mut st, sc); return .Err(E_POINTER) }
+        for i in 0u64..chunk.len() { out.push(chunk[i]) }
+        if got < 4096u64 { break }
+    }
+    scratch_free(mut st, sc)
+    .Ok(move out)
+}
+
+priv fn tag_library_com(mut st: WinstorageAState, persist: u64, raw_xml: [u8], user_sid: str) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let stream = match WinstorageAHost.ole32_create_memory_stream(raw_xml) {
+        .Handled(p) => p
+        .Unavailable => 0u64
+    }
+    if stream == 0u64 || validated_com_method(stream, 2u32).is_err() { return .Err(E_OUTOFMEMORY) }
+    let hl = match com_call_hr_checked(mut st, persist, 5u32, [stream]) {
+        .Ok(h) => h
+        .Err(h) => { com_release(mut st, stream); return .Err(h) }
+    }
+    if hl < 0i32 { com_release(mut st, stream); return .Err(hl) }
+    let lib_desc = match com_qi(mut st, persist, IID_ILIBRARY_DESCRIPTION) {
+        .Ok(l) => l
+        .Err(h) => { com_release(mut st, stream); return .Err(h) }
+    }
+    if validated_com_method(lib_desc, 13u32).is_ok() && validated_com_method(lib_desc, 14u32).is_ok() {
+        if scratch_alloc(mut st, 8u64) is .Some(sc) {
+            if com_call_hr_checked(mut st, lib_desc, 13u32, [sc]) is .Ok(hc) {
+                if hc >= 0i32 {
+                    let cnt = min64((guest_rd_u32(sc) ?? 0u32).to_u64(), 256u64)
+                    for idx in 0u64..cnt {
+                        let _ = guest_wr_u64(sc, 0u64)
+                        if com_call_hr_checked(mut st, lib_desc, 14u32, [idx, sc]) is .Ok(hlc) {
+                            let loc = guest_rd_u64(sc) ?? 0u64
+                            if hlc >= 0i32 && loc != 0u64 && validated_com_method(loc, 2u32).is_ok() {
+                                if validated_com_method(loc, 27u32).is_ok() {
+                                    let _ = com_call_hr_checked(mut st, loc, 27u32, [])
+                                }
+                                com_release(mut st, loc)
+                            }
+                        }
+                    }
+                }
+            }
+            scratch_free(mut st, sc)
+        }
+    }
+    let .Some(buf) = scratch_alloc(mut st, 64u64) else {
+        com_release(mut st, lib_desc)
+        com_release(mut st, stream)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = write_guid(buf, IID_IPROPERTY_STORE)
+    let hp = match com_call_hr_checked(mut st, lib_desc, 12u32, [GPS_OPENSLOWITEM_HANDLERONLY.to_u64(), buf, buf + 16u64]) {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+    let ps = guest_rd_u64(buf + 16u64) ?? 0u64
+    if hp < 0i32 || ps == 0u64 || validated_com_method(ps, 2u32).is_err() {
+        scratch_free(mut st, buf)
+        com_release(mut st, lib_desc)
+        com_release(mut st, stream)
+        return .Err(if hp < 0i32 { hp } else { E_POINTER })
+    }
+    let .Some(sid_va) = scratch_wide_z(mut st, user_sid) else {
+        com_release(mut st, ps)
+        scratch_free(mut st, buf)
+        com_release(mut st, lib_desc)
+        com_release(mut st, stream)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = write_pkey(buf, FMTID_OWNER_SID, PID_OWNER_SID)
+    let _ = guest_wr_u16(buf + 24u64, VT_LPWSTR)
+    let _ = guest_wr_u64(buf + 32u64, sid_va)
+    let hset = match com_call_hr_checked(mut st, ps, 6u32, [buf, buf + 24u64]) { .Ok(h) => h, .Err(h) => h }
+    scratch_free(mut st, sid_va)
+    scratch_free(mut st, buf)
+    com_release(mut st, ps)
+    if hset < 0i32 {
+        com_release(mut st, lib_desc)
+        com_release(mut st, stream)
+        return .Err(hset)
+    }
+    let hcom = match com_call_hr_checked(mut st, lib_desc, 18u32, []) { .Ok(h) => h, .Err(h) => h }
+    com_release(mut st, lib_desc)
+    if hcom < 0i32 {
+        com_release(mut st, stream)
+        return .Err(hcom)
+    }
+    let out = read_all_istream(mut st, stream)
+    com_release(mut st, stream)
+    match out {
+        .Ok(b) => if b.is_empty() { .Err(E_FAIL) } else { .Ok(move b) }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn copy_and_tag_library_file(
+    mut st: WinstorageAState,
+    raw_xml: [u8],
+    ft_policy: u64,
+    libraries_dir: str,
+    file_name: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let reg_subkey = match join_dir_leaf_260(LIBRARIES_REG_PREFIX, file_name) { .Ok(v) => move v, .Err(hr) => return hr }
+    let dst_str = match join_dir_leaf_260(libraries_dir, file_name) { .Ok(v) => move v, .Err(hr) => return hr }
+    let user_sid = match get_current_user_sid() { .Ok(s) => move s, .Err(hr) => return hr }
+    let co_res = WinstorageAHost.shell_create_instance(CLSID_LIBRARY_DESCRIPTION, IID_IPERSIST_STREAM, 0u64) ?? WinstorageAHost.co_create_instance(CLSID_LIBRARY_DESCRIPTION, 0u64, CLSCTX_INPROC_SERVER, IID_IPERSIST_STREAM)
+    let tagged: Vec<u8> = match co_res {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 && ptr != 0u64 {
+                if validated_com_method(ptr, 2u32) is .Err(eh) { return eh }
+                let tres = tag_library_com(mut st, ptr, raw_xml, user_sid)
+                com_release(mut st, ptr)
+                match tres { .Ok(b) => move b, .Err(eh) => return eh }
+            } else if hr == REGDB_E_CLASSNOTREG || hr == CLASS_E_CLASSNOTAVAILABLE {
+                match update_library_xml_owner_sid(raw_xml, user_sid) { .Ok(b) => move b, .Err(eh) => return eh }
+            } else {
+                return if hr < 0i32 { hr } else { E_FAIL }
+            }
+        }
+        .Unavailable => match update_library_xml_owner_sid(raw_xml, user_sid) { .Ok(b) => move b, .Err(eh) => return eh }
+    }
+    match WinstorageAHost.vfs_ensure_trusted_dir_chain(libraries_dir) {
+        .Handled(c) => if c != ERROR_SUCCESS { return hresult_from_win32(c) }
+        .Unavailable => return E_ACCESSDENIED
+    }
+    let backup = match WinstorageAHost.vfs_stage_install(dst_str, tagged.view_of()) {
+        .Ok(bk) => move bk
+        .Err(c) => return hresult_from_win32(c)
+        .Unavailable => return HRESULT_ERROR_NOT_SUPPORTED
+    }
+    let hkey = match WinstorageAHost.reg_create_key(HKCU, reg_subkey, KEY_WRITE) {
+        .Handled { status, handle } => {
+            if status != ERROR_SUCCESS {
+                rollback_library_install(dst_str, move backup)
+                return hresult_from_win32(status)
+            }
+            handle
+        }
+        .Unavailable => {
+            rollback_library_install(dst_str, move backup)
+            return E_FAIL
+        }
+    }
+    let ft_bytes: [u8; 8] = [
+        (ft_policy & 0xFFu64).to_u8(),
+        ((ft_policy >> 8u64) & 0xFFu64).to_u8(),
+        ((ft_policy >> 16u64) & 0xFFu64).to_u8(),
+        ((ft_policy >> 24u64) & 0xFFu64).to_u8(),
+        ((ft_policy >> 32u64) & 0xFFu64).to_u8(),
+        ((ft_policy >> 40u64) & 0xFFu64).to_u8(),
+        ((ft_policy >> 48u64) & 0xFFu64).to_u8(),
+        ((ft_policy >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    let rc_set = WinstorageAHost.reg_set_value(hkey, POLICY_MODIFIED_VALUE, REG_BINARY, ft_bytes)
+    let _ = WinstorageAHost.reg_close_key(hkey)
+    let hr_reg = hresult_from_win32(rc_set)
+    if hr_reg < 0i32 { rollback_library_install(dst_str, move backup) }
+    hr_reg
+}
+
+priv fn rollback_library_install(dst_str: str, move backup: StagedInstallBackup) needs { WinstorageAHost } {
+    if !backup.existed {
+        let _ = WinstorageAHost.vfs_stage_remove(dst_str)
+    } else if !backup.backup.is_empty() {
+        let _ = WinstorageAHost.vfs_stage_install(dst_str, backup.backup.view_of())
+    }
+}
+
+pub fn copy_default_libraries_from_group_policy(
+    mut st: WinstorageAState,
+    filter_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let filter_str = if filter_va == 0u64 {
+        DEFAULT_LIBRARY_FILTER
+    } else {
+        let units = match checked_wide_units(filter_va, MAX_PATH_CCH + 1u64) {
+            .Ok(u) => move u
+            .Err(c) => return if c == ERROR_NOACCESS { E_POINTER } else { hresult_from_win32(c) }
+        }
+        match validate_filter_name(units.view_of()) { .Ok(s) => move s, .Err(hr) => return hr }
+    }
+    let policy_units = match WinstorageAHost.shcore_get_policy_string(POLID_DEFAULT_LIBRARIES_LOC) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+        .Unavailable => return E_FAIL
+    }
+    let lib_units = match resolve_libraries_dir() { .Ok(u) => move u, .Err(hr) => return hr }
+    if policy_units.is_empty() { return S_FALSE }
+    let policy_dir = match validate_trusted_dir_path(policy_units.view_of()) { .Ok(d) => move d, .Err(hr) => return hr }
+    let lib_dir = match validate_trusted_dir_path(lib_units.view_of()) { .Ok(d) => move d, .Err(hr) => return hr }
+    match WinstorageAHost.vfs_verify_no_dir_symlinks(policy_dir, false) {
+        .Handled(c) => if c != ERROR_SUCCESS { return hresult_from_win32(c) }
+        .Unavailable => return E_ACCESSDENIED
+    }
+    match WinstorageAHost.vfs_verify_no_dir_symlinks(lib_dir, true) {
+        .Handled(c) => if c != ERROR_SUCCESS { return hresult_from_win32(c) }
+        .Unavailable => return E_ACCESSDENIED
+    }
+    let pattern = match join_dir_leaf_260(policy_dir, filter_str) { .Ok(p) => move p, .Err(hr) => return hr }
+    let entries = match WinstorageAHost.vfs_find_files(pattern, MAX_ENUM_ENTRIES) {
+        .Ok(v) => move v
+        .Err(c) => {
+            clear_deleted_libraries_registry_entries(lib_dir)
+            return if c == 0u32 { E_FAIL } else { hresult_from_win32(c) }
+        }
+        .Unavailable => {
+            clear_deleted_libraries_registry_entries(lib_dir)
+            return HRESULT_ERROR_FILE_NOT_FOUND
+        }
+    }
+    let copied_any = false
+    for i in 0u64..entries.len() {
+        let attrs = entries[i].attrs
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 || entries[i].name_units.is_empty() { continue }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 { return E_ACCESSDENIED }
+        let leaf = match validate_leaf_name(entries[i].name_units.view_of()) { .Ok(l) => move l, .Err(hr) => return hr }
+        let src_str = match join_dir_leaf_260(policy_dir, leaf) { .Ok(p) => move p, .Err(hr) => return hr }
+        let staged = match WinstorageAHost.vfs_stage_read_and_mtime(src_str, MAX_XML_BYTES) {
+            .Ok(sd) => move sd
+            .Err(c) => return hresult_from_win32(c)
+            .Unavailable => return HRESULT_ERROR_NOT_SUPPORTED
+        }
+        match should_update_library_file(staged.write_filetime, lib_dir, leaf) {
+            .Ok(true) => {
+                let hr = copy_and_tag_library_file(mut st, staged.bytes.view_of(), staged.write_filetime, lib_dir, leaf)
+                if hr < 0i32 { return hr }
+                copied_any = true
+            }
+            .Ok(false) => {}
+            .Err(hr) => return hr
+        }
+    }
+    if copied_any { S_OK } else { S_FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// `DetermineFolderDestinationParentAppID`
+// ---------------------------------------------------------------------------
+
+priv fn pv_clear(mut st: WinstorageAState, pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if pv.len() < PROPVARIANT_SIZE { return }
+    let vt = std.bytes.load_u16_le(pv, 0u64)
+    if vt == VT_EMPTY || (vt & VT_BYREF) != 0u16 { return }
+    if vt == VT_LPWSTR || vt == VT_LPSTR || vt == VT_CLSID {
+        let p = std.bytes.load_u64_le(pv, 8u64)
+        if p != 0u64 { let _ = WinstorageAHost.co_task_mem_free(p) }
+    } else if vt == VT_BSTR {
+        let b = std.bytes.load_u64_le(pv, 8u64)
+        if b >= 4u64 && readable(b - 4u64, 4u64) { let _ = WinstorageAHost.bstr_free(b) }
+    } else if vt == VT_DISPATCH || vt == VT_UNKNOWN || vt == VT_STREAM || vt == VT_STORAGE || vt == VT_STREAMED_OBJECT || vt == VT_STORED_OBJECT {
+        let obj = std.bytes.load_u64_le(pv, 8u64)
+        com_release(mut st, obj)
+    } else if vt == VT_BLOB || vt == VT_BLOB_OBJECT || vt == VT_BSTR_BLOB {
+        let p = std.bytes.load_u64_le(pv, 16u64)
+        if p != 0u64 { let _ = WinstorageAHost.co_task_mem_free(p) }
+    }
+}
+
+priv fn extract_validated_app_id(pv: [u8]) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let vt = std.bytes.load_u16_le(pv, 0u64)
+    if vt == VT_LPWSTR {
+        let ptr = std.bytes.load_u64_le(pv, 8u64)
+        if ptr == 0u64 { return .Err(E_INVALIDARG) }
+        let units = match checked_wide_units(ptr, MAX_APP_ID_CCH + 1u64) {
+            .Ok(u) => move u
+            .Err(c) => return .Err(if c == ERROR_NOACCESS { E_POINTER } else { hresult_from_win32(c) })
+        }
+        if units.is_empty() || units.len() > MAX_APP_ID_CCH { return .Err(E_INVALIDARG) }
+        return alloc_cotask_wide_units(units.view_of())
+    }
+    if vt == VT_BSTR {
+        let ptr = std.bytes.load_u64_le(pv, 8u64)
+        if ptr == 0u64 || ptr < 4u64 { return .Err(E_INVALIDARG) }
+        if !readable(ptr - 4u64, 4u64) { return .Err(E_POINTER) }
+        let bstr_bytes = (guest_rd_u32(ptr - 4u64) ?? 0u32).to_u64()
+        if (bstr_bytes & 1u64) != 0u64 || bstr_bytes == 0u64 || (bstr_bytes / 2u64) > MAX_APP_ID_CCH {
+            return .Err(E_INVALIDARG)
+        }
+        let units = match checked_wide_units(ptr, MAX_APP_ID_CCH + 1u64) {
+            .Ok(u) => move u
+            .Err(c) => return .Err(if c == ERROR_NOACCESS { E_POINTER } else { hresult_from_win32(c) })
+        }
+        if units.is_empty() || units.len() > MAX_APP_ID_CCH { return .Err(E_INVALIDARG) }
+        return alloc_cotask_wide_units(units.view_of())
+    }
+    if vt == VT_LPSTR {
+        let ptr = std.bytes.load_u64_le(pv, 8u64)
+        if ptr == 0u64 { return .Err(E_INVALIDARG) }
+        let bytes = match checked_byte_units(ptr, MAX_APP_ID_CCH + 1u64) {
+            .Ok(b) => move b
+            .Err(c) => return .Err(if c == ERROR_NOACCESS { E_POINTER } else { hresult_from_win32(c) })
+        }
+        if bytes.is_empty() || bytes.len() > MAX_APP_ID_CCH { return .Err(E_INVALIDARG) }
+        let out_va = match WinstorageAHost.prop_variant_to_string_alloc(pv) {
+            .Handled { hr, ptr: p } => {
+                if hr < 0i32 || p == 0u64 { return .Err(if hr < 0i32 { hr } else { E_FAIL }) }
+                p
+            }
+            .Unavailable => {
+                // ASCII-safe fallback when host converter unavailable
+                let .Ok(s) = (try std.text.from_utf8_slice(bytes.view_of())) else { return .Err(E_FAIL) }
+                return alloc_cotask_wide(s)
+            }
+        }
+        let units = match checked_wide_units(out_va, MAX_APP_ID_CCH + 1u64) {
+            .Ok(u) => move u
+            .Err(c) => {
+                let _ = WinstorageAHost.co_task_mem_free(out_va)
+                return .Err(if c == ERROR_NOACCESS { E_POINTER } else { hresult_from_win32(c) })
+            }
+        }
+        if units.is_empty() || units.len() > MAX_APP_ID_CCH {
+            let _ = WinstorageAHost.co_task_mem_free(out_va)
+            return .Err(E_INVALIDARG)
+        }
+        return .Ok((out_va, (units.len() + 1u64) * 2u64))
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn get_app_id_root(mut st: WinstorageAState, folder: u64) -> Result<Option<(u64, u64, u64)>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(sc) = scratch_alloc(mut st, 48u64) else { return .Err(E_OUTOFMEMORY) }
+    let ha = match com_call_hr_checked(mut st, folder, 6u32, [SFGAO_FS_OR_STORAGE.to_u64(), sc]) {
+        .Ok(h) => h
+        .Err(h) => { scratch_free(mut st, sc); return .Err(h) }
+    }
+    let attrib = guest_rd_u32(sc) ?? 0u32
+    if ha < 0i32 || attrib != 0u32 {
+        scratch_free(mut st, sc)
+        return if ha < 0i32 { .Err(ha) } else { .Ok(.None) }
+    }
+    let cur = match com_qi(mut st, folder, IID_ISHELL_ITEM2) {
+        .Ok(i) => i
+        .Err(hr) => {
+            scratch_free(mut st, sc)
+            return if hr == E_NOINTERFACE { .Ok(.None) } else { .Err(hr) }
+        }
+    }
+    if validated_com_method(cur, 2u32) is .Err(eh) { scratch_free(mut st, sc); return .Err(eh) }
+    let seen: Vec<u64> = []
+    let _ = write_pkey(sc, FMTID_APP_USER_MODEL, PID_APP_USER_MODEL_ID)
+    for _ in 0u64..MAX_PARENT_DEPTH {
+        if seen.contains(cur) {
+            com_release(mut st, cur)
+            scratch_free(mut st, sc)
+            return .Ok(.None)
+        }
+        seen.push(cur)
+        let _ = (try port_guest_mem.zero(sc + 24u64, PROPVARIANT_SIZE)).is_ok()
+        let hp = match com_call_hr_checked(mut st, cur, 13u32, [sc, sc + 24u64]) {
+            .Ok(h) => h
+            .Err(h) => { com_release(mut st, cur); scratch_free(mut st, sc); return .Err(h) }
+        }
+        let .Some(pv_bytes) = guest_read_vec(sc + 24u64, PROPVARIANT_SIZE) else {
+            com_release(mut st, cur)
+            scratch_free(mut st, sc)
+            return .Err(E_POINTER)
+        }
+        let vt = std.bytes.load_u16_le(pv_bytes.view_of(), 0u64)
+        if hp >= 0i32 && vt != VT_EMPTY {
+            let ex = extract_validated_app_id(pv_bytes.view_of())
+            pv_clear(mut st, pv_bytes.view_of())
+            match ex {
+                .Ok((id_va, id_bytes)) => {
+                    scratch_free(mut st, sc)
+                    return .Ok(.Some((cur, id_va, id_bytes)))
+                }
+                .Err(eh) => {
+                    com_release(mut st, cur)
+                    scratch_free(mut st, sc)
+                    return .Err(eh)
+                }
+            }
+        }
+        pv_clear(mut st, pv_bytes.view_of())
+        let _ = guest_wr_u64(sc + 24u64, 0u64)
+        let hpar = match com_call_hr_checked(mut st, cur, 4u32, [sc + 24u64]) {
+            .Ok(h) => h
+            .Err(h) => { com_release(mut st, cur); scratch_free(mut st, sc); return .Err(h) }
+        }
+        let parent_raw = guest_rd_u64(sc + 24u64) ?? 0u64
+        com_release(mut st, cur)
+        if hpar < 0i32 || parent_raw == 0u64 {
+            scratch_free(mut st, sc)
+            return .Ok(.None)
+        }
+        if validated_com_method(parent_raw, 2u32) is .Err(eh) { scratch_free(mut st, sc); return .Err(eh) }
+        let next = match com_qi(mut st, parent_raw, IID_ISHELL_ITEM2) {
+            .Ok(n) => { com_release(mut st, parent_raw); n }
+            .Err(hr) => {
+                com_release(mut st, parent_raw)
+                scratch_free(mut st, sc)
+                return if hr == E_NOINTERFACE { .Ok(.None) } else { .Err(hr) }
+            }
+        }
+        if validated_com_method(next, 2u32) is .Err(eh) { scratch_free(mut st, sc); return .Err(eh) }
+        cur = next
+    }
+    com_release(mut st, cur)
+    scratch_free(mut st, sc)
+    .Ok(.None)
+}
+
+priv fn appid_outputs_alias(out_id: u64, out_item: u64, out_exp: u64) -> bool {
+    (out_item != 0u64 && spans_overlap(out_id, 8u64, out_item, 8u64))
+        || (out_exp != 0u64 && spans_overlap(out_id, 8u64, out_exp, 4u64))
+        || (out_item != 0u64 && out_exp != 0u64 && spans_overlap(out_item, 8u64, out_exp, 4u64))
+}
+
+priv fn appid_outputs_alias_span(out_id: u64, out_item: u64, out_exp: u64, base: u64, len: u64) -> bool {
+    spans_overlap(out_id, 8u64, base, len)
+        || (out_item != 0u64 && spans_overlap(out_item, 8u64, base, len))
+        || (out_exp != 0u64 && spans_overlap(out_exp, 4u64, base, len))
+}
+
+priv fn commit_parent_appid_outputs(
+    mut st: WinstorageAState,
+    out_id: u64,
+    out_item: u64,
+    out_exp: u64,
+    app_id_va: u64,
+    app_id_bytes: u64,
+    resolved_item: u64,
+    is_explorer: bool,
+    hr_final: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let ok_w = writable_guest(st, out_id, 8u64)
+        && (out_item == 0u64 || writable_guest(st, out_item, 8u64))
+        && (out_exp == 0u64 || writable_guest(st, out_exp, 4u64))
+    if !ok_w {
+        let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+        com_release(mut st, resolved_item)
+        return E_POINTER
+    }
+    if appid_outputs_alias(out_id, out_item, out_exp) || appid_outputs_alias_span(out_id, out_item, out_exp, app_id_va, app_id_bytes) {
+        let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+        com_release(mut st, resolved_item)
+        return E_INVALIDARG
+    }
+    if resolved_item != 0u64 {
+        if validated_com_method(resolved_item, 2u32) is .Err(eh) {
+            let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+            com_release(mut st, resolved_item)
+            return eh
+        }
+        let vt = guest_rd_u64(resolved_item) ?? 0u64
+        if appid_outputs_alias_span(out_id, out_item, out_exp, resolved_item, 8u64) || appid_outputs_alias_span(out_id, out_item, out_exp, vt, 24u64) {
+            let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+            com_release(mut st, resolved_item)
+            return E_INVALIDARG
+        }
+    }
+    let _ = guest_wr_u64(out_id, app_id_va)
+    if resolved_item != 0u64 { let _ = guest_wr_u64(out_item, resolved_item) }
+    if out_exp != 0u64 { let _ = guest_wr_u32(out_exp, (if is_explorer { WIN32_TRUE } else { WIN32_FALSE }).cast_unsigned()) }
+    hr_final
+}
+
+pub fn determine_folder_destination_parent_app_id(
+    mut st: WinstorageAState,
+    app_resolver: u64,
+    folder_item: u64,
+    out_app_item: u64,
+    out_app_id: u64,
+    out_is_explorer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_app_id == 0u64 || !writable_guest(st, out_app_id, 8u64) { return E_POINTER }
+    if appid_outputs_alias(out_app_id, out_app_item, out_is_explorer) { return E_INVALIDARG }
+    if (folder_item != 0u64 && appid_outputs_alias_span(out_app_id, out_app_item, out_is_explorer, folder_item, 8u64))
+        || (app_resolver != 0u64 && appid_outputs_alias_span(out_app_id, out_app_item, out_is_explorer, app_resolver, 8u64))
+    {
+        return E_INVALIDARG
+    }
+    write_null_out(out_app_id)
+    if out_app_item != 0u64 {
+        if !writable_guest(st, out_app_item, 8u64) { return E_POINTER }
+        write_null_out(out_app_item)
+    }
+    if out_is_explorer != 0u64 {
+        if !writable_guest(st, out_is_explorer, 4u64) { return E_POINTER }
+        let _ = guest_wr_u32(out_is_explorer, WIN32_FALSE.cast_unsigned())
+    }
+    if folder_item == 0u64 { return E_POINTER }
+    if validated_com_method(folder_item, 1u32) is .Err(eh) { return eh }
+    if validated_com_method(folder_item, 2u32) is .Err(eh) { return eh }
+    com_add_ref(mut st, folder_item)
+
+    let resolver: u64 = if out_app_item != 0u64 && app_resolver != 0u64 {
+        if validated_com_method(app_resolver, 1u32) is .Err(eh) { com_release(mut st, folder_item); return eh }
+        if validated_com_method(app_resolver, 2u32) is .Err(eh) { com_release(mut st, folder_item); return eh }
+        com_add_ref(mut st, app_resolver)
+        app_resolver
+    } else {
+        0u64
+    }
+    let item2 = match com_qi(mut st, folder_item, IID_ISHELL_ITEM2) {
+        .Ok(i) => i
+        .Err(hr) => {
+            com_release(mut st, resolver)
+            com_release(mut st, folder_item)
+            return hr
+        }
+    }
+    let .Some(sc) = scratch_alloc(mut st, 32u64) else {
+        com_release(mut st, item2)
+        com_release(mut st, resolver)
+        com_release(mut st, folder_item)
+        return E_OUTOFMEMORY
+    }
+    let ha = match com_call_hr_checked(mut st, folder_item, 6u32, [SFGAO_FS_OR_STORAGE.to_u64(), sc]) {
+        .Ok(h) => h
+        .Err(h) => {
+            scratch_free(mut st, sc)
+            com_release(mut st, item2)
+            com_release(mut st, resolver)
+            com_release(mut st, folder_item)
+            return h
+        }
+    }
+    let attrib = guest_rd_u32(sc) ?? 0u32
+    if ha < 0i32 {
+        scratch_free(mut st, sc)
+        com_release(mut st, item2)
+        com_release(mut st, resolver)
+        com_release(mut st, folder_item)
+        return ha
+    }
+    if attrib == 0u32 {
+        let _ = write_pkey(sc, FMTID_APP_USER_MODEL, PID_APP_USER_MODEL_ID)
+        let _ = guest_wr_u64(sc + 24u64, 0u64)
+        let hd = match com_call_hr_checked(mut st, item2, 17u32, [sc, sc + 24u64]) {
+            .Ok(h) => h
+            .Err(h) => {
+                scratch_free(mut st, sc)
+                com_release(mut st, item2)
+                com_release(mut st, resolver)
+                com_release(mut st, folder_item)
+                return h
+            }
+        }
+        let direct_id = guest_rd_u64(sc + 24u64) ?? 0u64
+        if hd >= 0i32 {
+            if direct_id != 0u64 { let _ = WinstorageAHost.co_task_mem_free(direct_id) }
+            scratch_free(mut st, sc)
+            com_release(mut st, item2)
+            com_release(mut st, resolver)
+            com_release(mut st, folder_item)
+            return DESTS_E_DIRECT_APPID
+        }
+        match get_app_id_root(mut st, folder_item) {
+            .Err(hr) => {
+                scratch_free(mut st, sc)
+                com_release(mut st, item2)
+                com_release(mut st, resolver)
+                com_release(mut st, folder_item)
+                return hr
+            }
+            .Ok(.Some((root_item2, app_id_va, app_id_bytes))) => {
+                let resolved_item: u64 = 0u64
+                let hr_final = S_OK
+                if out_app_item != 0u64 {
+                    if resolver == 0u64 {
+                        let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+                        com_release(mut st, root_item2)
+                        scratch_free(mut st, sc)
+                        com_release(mut st, item2)
+                        com_release(mut st, folder_item)
+                        return E_POINTER
+                    }
+                    let _ = guest_wr_u64(sc, 0u64)
+                    hr_final = match com_call_hr_checked(mut st, resolver, 14u32, [root_item2, sc]) {
+                        .Ok(h) => h
+                        .Err(h) => {
+                            let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+                            com_release(mut st, root_item2)
+                            scratch_free(mut st, sc)
+                            com_release(mut st, item2)
+                            com_release(mut st, resolver)
+                            com_release(mut st, folder_item)
+                            return h
+                        }
+                    }
+                    let raw = guest_rd_u64(sc) ?? 0u64
+                    if hr_final < 0i32 || raw == 0u64 || validated_com_method(raw, 2u32).is_err() {
+                        let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+                        com_release(mut st, root_item2)
+                        scratch_free(mut st, sc)
+                        com_release(mut st, item2)
+                        com_release(mut st, resolver)
+                        com_release(mut st, folder_item)
+                        return if hr_final < 0i32 { hr_final } else { E_POINTER }
+                    }
+                    resolved_item = raw
+                }
+                scratch_free(mut st, sc)
+                com_release(mut st, root_item2)
+                com_release(mut st, item2)
+                com_release(mut st, resolver)
+                com_release(mut st, folder_item)
+                return commit_parent_appid_outputs(mut st, out_app_id, out_app_item, out_is_explorer, app_id_va, app_id_bytes, resolved_item, false, hr_final)
+            }
+            .Ok(.None) => {}
+        }
+    }
+
+    let (exp_va, exp_bytes) = match alloc_cotask_wide(EXPLORER_APP_ID) {
+        .Ok(pair) => pair
+        .Err(_) => {
+            scratch_free(mut st, sc)
+            com_release(mut st, item2)
+            com_release(mut st, resolver)
+            com_release(mut st, folder_item)
+            return E_OUTOFMEMORY
+        }
+    }
+    let resolved_item: u64 = 0u64
+    let hr_final = S_OK
+    if out_app_item != 0u64 {
+        if resolver == 0u64 {
+            let _ = WinstorageAHost.co_task_mem_free(exp_va)
+            scratch_free(mut st, sc)
+            com_release(mut st, item2)
+            com_release(mut st, folder_item)
+            return E_POINTER
+        }
+        let _ = guest_wr_u64(sc, 0u64)
+        hr_final = match com_call_hr_checked(mut st, resolver, 8u32, [exp_va, sc]) {
+            .Ok(h) => h
+            .Err(h) => {
+                let _ = WinstorageAHost.co_task_mem_free(exp_va)
+                scratch_free(mut st, sc)
+                com_release(mut st, item2)
+                com_release(mut st, resolver)
+                com_release(mut st, folder_item)
+                return h
+            }
+        }
+        let raw = guest_rd_u64(sc) ?? 0u64
+        if hr_final < 0i32 || raw == 0u64 || validated_com_method(raw, 2u32).is_err() {
+            let _ = WinstorageAHost.co_task_mem_free(exp_va)
+            scratch_free(mut st, sc)
+            com_release(mut st, item2)
+            com_release(mut st, resolver)
+            com_release(mut st, folder_item)
+            return if hr_final < 0i32 { hr_final } else { E_POINTER }
+        }
+        resolved_item = raw
+    }
+    scratch_free(mut st, sc)
+    com_release(mut st, item2)
+    com_release(mut st, resolver)
+    com_release(mut st, folder_item)
+    commit_parent_appid_outputs(mut st, out_app_id, out_app_item, out_is_explorer, exp_va, exp_bytes, resolved_item, true, hr_final)
+}

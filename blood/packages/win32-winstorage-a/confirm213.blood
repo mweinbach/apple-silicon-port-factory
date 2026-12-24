@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/confirm213.rs and the
+// `format_message_two_args` / `format_single_string_spec` helpers in undo200.rs.
+// Upstream Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec:
+// Copyright (C) 2022-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `SHSysErrorMessageBox` (retail x64 `windows.storage.dll` RVA `0x568c40`).
+/// Zero invented fallback strings; zero headless auto-acceptance (returns `0`
+/// with `ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION` (`1459`) when no interactive
+/// modal dialog host/driver is present).
+namespace win32_winstorage_a
+
+priv const IDS_SYSERR_FALLBACK: u32 = 0x1084u32
+priv const IDS_SYSERR_WITH_PARAM: u32 = 0x1086u32
+priv const IDS_SYSERR_NO_PARAM: u32 = 0x1087u32
+
+priv const MAX_ERR_MSG_CCH: u64 = 0x208u64
+priv const MAX_LOAD_ERR_FMT_CCH: u64 = 0x100u64
+priv const MAX_TITLE_RES_CCH: u64 = 0x50u64
+priv const MAX_GUEST_STR_CCH: u64 = 4096u64
+priv const MAX_DIALOG_STR_CCH: u64 = 4095u64
+priv const MAX_PRINTF_PAD_WIDTH: u64 = 4096u64
+
+priv const MB_TYPEMASK: u32 = 0x0000_000Fu32
+priv const MB_ICONMASK: u32 = 0x0000_00F0u32
+priv const MB_USERICON: u32 = 0x0000_0080u32
+priv const MB_SYSTEMMODAL: u32 = 0x0000_1000u32
+priv const MB_TASKMODAL: u32 = 0x0000_2000u32
+priv const MB_HELP: u32 = 0x0000_4000u32
+priv const MB_DEFAULT_DESKTOP_ONLY: u32 = 0x0002_0000u32
+priv const MB_TOPMOST: u32 = 0x0004_0000u32
+priv const MB_RIGHT: u32 = 0x0008_0000u32
+priv const MB_RTLREADING: u32 = 0x0010_0000u32
+priv const MB_SERVICE_NOTIFICATION: u32 = 0x0020_0000u32
+
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const WS_VISIBLE: u32 = 0x1000_0000u32
+priv const WS_POPUP: u32 = 0x8000_0000u32
+priv const WS_CAPTION: u32 = 0x00C0_0000u32
+priv const WS_SYSMENU: u32 = 0x0008_0000u32
+priv const WS_TABSTOP: u32 = 0x0001_0000u32
+priv const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+priv const WS_EX_TOPMOST: u32 = 0x0000_0008u32
+priv const WS_EX_RTLREADING: u32 = 0x0000_2000u32
+priv const DS_MODALFRAME: u32 = 0x0000_0080u32
+priv const DS_CENTER: u32 = 0x0000_0800u32
+priv const SS_ICON: u32 = 0x0000_0003u32
+priv const SS_NOPREFIX: u32 = 0x0000_0080u32
+priv const SS_RIGHT: u32 = 0x0000_0002u32
+priv const BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+
+pub const IDOK: i32 = 1i32
+pub const IDCANCEL: i32 = 2i32
+pub const IDABORT: i32 = 3i32
+pub const IDRETRY: i32 = 4i32
+pub const IDIGNORE: i32 = 5i32
+pub const IDYES: i32 = 6i32
+pub const IDNO: i32 = 7i32
+pub const IDTRYAGAIN: i32 = 10i32
+pub const IDCONTINUE: i32 = 11i32
+
+priv const IDICON: i32 = 20i32
+priv const IDTEXT: i32 = 0xFFFFi32
+
+pub struct DialogTemplate {
+    pub bytes: Vec<u8>
+    pub default_button: i32
+    pub icon: u32
+}
+
+priv enum TitleSource {
+    Null
+    ResourceId(u16)
+    Explicit(Vec<u16>)
+}
+
+priv fn validate_style(fu_style: u32) -> u32 {
+    if (fu_style & MB_TYPEMASK) > 6u32 || (fu_style & (MB_SYSTEMMODAL | MB_TASKMODAL)) == (MB_SYSTEMMODAL | MB_TASKMODAL) {
+        return ERROR_INVALID_FLAGS
+    }
+    if (fu_style & (MB_HELP | MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION)) != 0u32 || (fu_style & MB_ICONMASK) == MB_USERICON {
+        return ERROR_NOT_SUPPORTED
+    }
+    ERROR_SUCCESS
+}
+
+priv fn box_buttons(style: u32) -> Vec<(str, i32)> {
+    match style & MB_TYPEMASK {
+        0u32 => [("OK", IDOK)]
+        1u32 => [("OK", IDOK), ("Cancel", IDCANCEL)]
+        2u32 => [("Abort", IDABORT), ("Retry", IDRETRY), ("Ignore", IDIGNORE)]
+        3u32 => [("Yes", IDYES), ("No", IDNO), ("Cancel", IDCANCEL)]
+        4u32 => [("Yes", IDYES), ("No", IDNO)]
+        5u32 => [("Retry", IDRETRY), ("Cancel", IDCANCEL)]
+        6u32 => [("Cancel", IDCANCEL), ("Try Again", IDTRYAGAIN), ("Continue", IDCONTINUE)]
+        _ => [("OK", IDOK)]
+    }
+}
+
+priv fn is_flag_u16(u: u16) -> bool {
+    u == 0x2Du16 || u == 0x2Bu16 || u == 0x20u16 || u == 0x23u16 || u == 0x30u16
+}
+
+priv fn is_digit_u16(u: u16) -> bool {
+    u >= 0x30u16 && u <= 0x39u16
+}
+
+priv fn format_u32_radix(value: u32, radix: u32, upper: bool) -> str {
+    if value == 0u32 { return "0" }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u32 {
+        let d = (v % radix).to_u8()
+        let ch = if d < 10u8 { 48u8 + d } else if upper { 55u8 + d } else { 87u8 + d }
+        digits.push(ch)
+        v = v / radix
+    }
+    let out = std.text.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_byte(mut out, digits[i] & 127u8)
+    }
+    out
+}
+
+priv fn format_single_int_spec(spec: [u16], value: u32) -> Option<Vec<u16>> {
+    let pos: u64 = 0u64
+    let left_align = false
+    let plus_sign = false
+    let space_sign = false
+    let alt_form = false
+    let zero_pad = false
+    while pos < spec.len() {
+        let ch = spec[pos]
+        if ch == 0x2Du16 { left_align = true }
+        else if ch == 0x2Bu16 { plus_sign = true }
+        else if ch == 0x20u16 { space_sign = true }
+        else if ch == 0x23u16 { alt_form = true }
+        else if ch == 0x30u16 { zero_pad = true }
+        else { break }
+        pos += 1u64
+    }
+    let width: u64 = 0u64
+    while pos < spec.len() && is_digit_u16(spec[pos]) {
+        width = min64(sat_add64(width * 10u64, (spec[pos] - 0x30u16).to_u64()), MAX_PRINTF_PAD_WIDTH)
+        pos += 1u64
+    }
+    let precision: Option<u64> = .None
+    if pos < spec.len() && spec[pos] == 0x2Eu16 {
+        pos += 1u64
+        let prec: u64 = 0u64
+        while pos < spec.len() && is_digit_u16(spec[pos]) {
+            prec = min64(sat_add64(prec * 10u64, (spec[pos] - 0x30u16).to_u64()), MAX_PRINTF_PAD_WIDTH)
+            pos += 1u64
+        }
+        precision = .Some(prec)
+    }
+    if pos + 2u64 < spec.len() && spec[pos] == 0x49u16 && ((spec[pos + 1u64] == 0x33u16 && spec[pos + 2u64] == 0x32u16) || (spec[pos + 1u64] == 0x36u16 && spec[pos + 2u64] == 0x34u16)) {
+        pos += 3u64
+    } else if pos + 1u64 < spec.len() && ((spec[pos] == 0x68u16 && spec[pos + 1u64] == 0x68u16) || (spec[pos] == 0x6Cu16 && spec[pos + 1u64] == 0x6Cu16)) {
+        pos += 2u64
+    } else if pos < spec.len() && (spec[pos] == 0x68u16 || spec[pos] == 0x6Cu16 || spec[pos] == 0x49u16 || spec[pos] == 0x7Au16 || spec[pos] == 0x77u16) {
+        pos += 1u64
+    }
+    if pos + 1u64 != spec.len() { return .None }
+    let conv = spec[pos]
+    let prec_zero = if precision is .Some(p) { p == 0u64 } else { false }
+    let prefix = ""
+    let digits = if conv == 0x64u16 || conv == 0x69u16 {
+        let signed = value.cast_signed()
+        let abs_u = if signed < 0i32 {
+            prefix.push("-")
+            if signed == -0x7FFF_FFFF - 1 { 0x8000_0000u32 } else { (0i32 - signed).cast_unsigned() }
+        } else {
+            if plus_sign { prefix.push("+") }
+            else if space_sign { prefix.push(" ") }
+            value
+        }
+        if prec_zero && value == 0u32 { "" } else { format_u32_radix(abs_u, 10u32, false) }
+    } else if conv == 0x75u16 {
+        if prec_zero && value == 0u32 { "" } else { format_u32_radix(value, 10u32, false) }
+    } else if conv == 0x78u16 {
+        if alt_form && value != 0u32 { prefix.push("0x") }
+        if prec_zero && value == 0u32 { "" } else { format_u32_radix(value, 16u32, false) }
+    } else if conv == 0x58u16 {
+        if alt_form && value != 0u32 { prefix.push("0X") }
+        if prec_zero && value == 0u32 { "" } else { format_u32_radix(value, 16u32, true) }
+    } else if conv == 0x6Fu16 {
+        let s = if prec_zero && value == 0u32 { "" } else { format_u32_radix(value, 8u32, false) }
+        if alt_form && !s.starts_with("0") { "0$s" } else { move s }
+    } else {
+        return .None
+    }
+    if precision is .Some(p) {
+        if digits.len() < p {
+            let zeros = p - digits.len()
+            let padded = std.text.with_capacity(p)
+            for _ in 0u64..zeros { std.text.push_byte(mut padded, '0') }
+            padded.push(digits)
+            digits = move padded
+        }
+    }
+    let total = prefix.len() + digits.len()
+    let pad = sat_sub64(width, total)
+    let rendered = std.text.with_capacity(total + pad)
+    if left_align {
+        rendered.push(prefix)
+        rendered.push(digits)
+        for _ in 0u64..pad { std.text.push_byte(mut rendered, ' ') }
+    } else if zero_pad && precision.is_none() {
+        rendered.push(prefix)
+        for _ in 0u64..pad { std.text.push_byte(mut rendered, '0') }
+        rendered.push(digits)
+    } else {
+        for _ in 0u64..pad { std.text.push_byte(mut rendered, ' ') }
+        rendered.push(prefix)
+        rendered.push(digits)
+    }
+    .Some(str_to_units(rendered))
+}
+
+pub fn format_err_printf(template: [u16], err_code: u32, max_chars: u64) -> Vec<u16> {
+    if max_chars == 0u64 { return [] }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    let arg_used = false
+    while i < template.len() && out.len() < max_chars {
+        let ch = template[i]
+        if ch != 0x25u16 {
+            out.push(ch)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= template.len() {
+            out.push(0x25u16)
+            break
+        }
+        if template[i + 1u64] == 0x25u16 {
+            out.push(0x25u16)
+            i += 2u64
+            continue
+        }
+        let j = i + 1u64
+        while j < template.len() && is_flag_u16(template[j]) { j += 1u64 }
+        while j < template.len() && is_digit_u16(template[j]) { j += 1u64 }
+        if j < template.len() && template[j] == 0x2Eu16 {
+            j += 1u64
+            while j < template.len() && is_digit_u16(template[j]) { j += 1u64 }
+        }
+        if j + 2u64 < template.len() && template[j] == 0x49u16 && ((template[j + 1u64] == 0x33u16 && template[j + 2u64] == 0x32u16) || (template[j + 1u64] == 0x36u16 && template[j + 2u64] == 0x34u16)) {
+            j += 3u64
+        } else if j + 1u64 < template.len() && ((template[j] == 0x68u16 && template[j + 1u64] == 0x68u16) || (template[j] == 0x6Cu16 && template[j + 1u64] == 0x6Cu16)) {
+            j += 2u64
+        } else if j < template.len() && (template[j] == 0x68u16 || template[j] == 0x6Cu16 || template[j] == 0x49u16 || template[j] == 0x7Au16 || template[j] == 0x77u16) {
+            j += 1u64
+        }
+        if j < template.len() && (template[j] == 0x64u16 || template[j] == 0x69u16 || template[j] == 0x75u16 || template[j] == 0x78u16 || template[j] == 0x58u16 || template[j] == 0x6Fu16) {
+            let spec: Vec<u16> = []
+            for k in (i + 1u64)..(j + 1u64) { spec.push(template[k]) }
+            let arg = if !arg_used {
+                arg_used = true
+                err_code
+            } else {
+                0u32
+            }
+            if format_single_int_spec(spec.view_of(), arg) is .Some(piece) {
+                let take = min64(piece.len(), sat_sub64(max_chars, out.len()))
+                for k in 0u64..take { out.push(piece[k]) }
+            }
+            i = j + 1u64
+        } else {
+            out.push(0x25u16)
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn format_single_string_spec(spec: [u16], value: [u16]) -> Option<Vec<u16>> {
+    let pos: u64 = 0u64
+    let left_align = false
+    while pos < spec.len() {
+        let ch = spec[pos]
+        if ch == 0x2Du16 { left_align = true }
+        else if !is_flag_u16(ch) { break }
+        pos += 1u64
+    }
+    let width: u64 = 0u64
+    while pos < spec.len() && is_digit_u16(spec[pos]) {
+        width = min64(sat_add64(width * 10u64, (spec[pos] - 0x30u16).to_u64()), MAX_PRINTF_PAD_WIDTH)
+        pos += 1u64
+    }
+    let precision: Option<u64> = .None
+    if pos < spec.len() && spec[pos] == 0x2Eu16 {
+        pos += 1u64
+        let prec: u64 = 0u64
+        while pos < spec.len() && is_digit_u16(spec[pos]) {
+            prec = min64(sat_add64(prec * 10u64, (spec[pos] - 0x30u16).to_u64()), MAX_PRINTF_PAD_WIDTH)
+            pos += 1u64
+        }
+        precision = .Some(prec)
+    }
+    if pos < spec.len() && (spec[pos] == 0x6Cu16 || spec[pos] == 0x77u16 || spec[pos] == 0x68u16) {
+        pos += 1u64
+    }
+    if pos + 1u64 != spec.len() || (spec[pos] != 0x73u16 && spec[pos] != 0x53u16) {
+        return .None
+    }
+    let take = match precision {
+        .Some(p) => min64(value.len(), p)
+        .None => value.len()
+    }
+    let pad = sat_sub64(width, take)
+    let out = Vec.with_capacity<u16>(take + pad)
+    if !left_align {
+        for _ in 0u64..pad { out.push(0x20u16) }
+    }
+    for k in 0u64..take { out.push(value[k]) }
+    if left_align {
+        for _ in 0u64..pad { out.push(0x20u16) }
+    }
+    .Some(move out)
+}
+
+pub fn format_message_two_args(template: [u16], arg1: [u16], arg2: [u16], cap: u64) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < template.len() {
+        let ch = template[i]
+        if ch != 0x25u16 {
+            if out.len() < cap { out.push(ch) }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= template.len() {
+            if out.len() < cap { out.push(0x25u16) }
+            break
+        }
+        let next = template[i]
+        if next == 0x30u16 {
+            break
+        } else if next >= 0x31u16 && next <= 0x39u16 {
+            let num = (next - 0x30u16).to_u32()
+            i += 1u64
+            if i < template.len() && is_digit_u16(template[i]) {
+                num = num * 10u32 + (template[i] - 0x30u16).to_u32()
+                i += 1u64
+            }
+            if num != 1u32 && num != 2u32 { return .None }
+            let val = if num == 1u32 { arg1 } else { arg2 }
+            let spec_opt: Option<Vec<u16>> = .None
+            if i < template.len() && template[i] == 0x21u16 {
+                let sp_start = i + 1u64
+                let found = false
+                let sp: Vec<u16> = []
+                let k = sp_start
+                while k < template.len() {
+                    if template[k] == 0x21u16 {
+                        found = true
+                        i = k + 1u64
+                        break
+                    }
+                    sp.push(template[k])
+                    k += 1u64
+                }
+                if !found { return .None }
+                spec_opt = .Some(move sp)
+            }
+            if spec_opt is .Some(sp) {
+                let .Some(formatted) = format_single_string_spec(sp.view_of(), val) else { return .None }
+                let take = min64(formatted.len(), sat_sub64(cap, out.len()))
+                for k in 0u64..take { out.push(formatted[k]) }
+            } else {
+                let take = min64(val.len(), sat_sub64(cap, out.len()))
+                for k in 0u64..take { out.push(val[k]) }
+            }
+        } else if next == 0x6Eu16 {
+            if out.len() < cap { out.push(0x0Du16) }
+            if out.len() < cap { out.push(0x0Au16) }
+            i += 1u64
+        } else if next == 0x72u16 {
+            if out.len() < cap { out.push(0x0Du16) }
+            i += 1u64
+        } else if next == 0x74u16 {
+            if out.len() < cap { out.push(0x09u16) }
+            i += 1u64
+        } else {
+            if out.len() < cap { out.push(next) }
+            i += 1u64
+        }
+    }
+    .Some(move out)
+}
+
+priv fn push_le_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_le_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_wide_z_sanitized(mut b: Vec<u8>, text: str, max_units: u64) {
+    let units = str_to_units(text)
+    let count: u64 = 0u64
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u == 0u16 { continue }
+        if count >= max_units { break }
+        push_le_u16(mut b, u)
+        count += 1u64
+    }
+    push_le_u16(mut b, 0u16)
+}
+
+priv fn append_dlg_item(
+    mut b: Vec<u8>,
+    class_atom: u16,
+    id: i32,
+    extra_style: u32,
+    x: u16,
+    y: u16,
+    cx: u16,
+    cy: u16,
+    title: str,
+) {
+    while (b.len() & 3u64) != 0u64 { b.push(0u8) }
+    push_le_u32(mut b, WS_VISIBLE | WS_CHILD | extra_style)
+    push_le_u32(mut b, 0u32)
+    push_le_u16(mut b, x)
+    push_le_u16(mut b, y)
+    push_le_u16(mut b, cx)
+    push_le_u16(mut b, cy)
+    push_le_u16(mut b, (id.cast_unsigned() & 0xFFFFu32).to_u16())
+    push_le_u16(mut b, 0xFFFFu16)
+    push_le_u16(mut b, class_atom)
+    let t_units = str_to_units(title)
+    if t_units.len() > 0u64 && t_units[0u64] == 0xFFFFu16 {
+        push_le_u16(mut b, 0x200Bu16)
+        push_wide_z_sanitized(mut b, title, MAX_DIALOG_STR_CCH - 1u64)
+    } else {
+        push_wide_z_sanitized(mut b, title, MAX_DIALOG_STR_CCH)
+    }
+    push_le_u16(mut b, 0u16)
+}
+
+pub fn build_error_dialog_template(text: str, caption: str, style: u32) -> DialogTemplate {
+    let buttons = box_buttons(style)
+    let def_idx = ((style >> 8u32) & 3u32).to_u64()
+    let default_button = if def_idx < buttons.len() { buttons[def_idx].1 } else { buttons[0u64].1 }
+    let icon = match style & MB_ICONMASK {
+        0x10u32 => 32513u32
+        0x20u32 => 32514u32
+        0x30u32 => 32515u32
+        0x40u32 => 32516u32
+        _ => 0u32
+    }
+    let columns: u64 = 0u64
+    let rows: u64 = 0u64
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let ulen = win32_rt_base.utf16_code_unit_len(lines[i].clone())
+        columns = max64(columns, min64(ulen, 72u64))
+        let eff = max64(ulen, 1u64)
+        rows += (eff + 71u64) / 72u64
+    }
+    let inset: u64 = if icon != 0u32 { 32u64 } else { 8u64 }
+    let width = max64(max64(columns * 4u64 + inset + 10u64, buttons.len() * 64u64 + 12u64), 140u64)
+    let clamped_rows = min64(max64(rows, 2u64), 24u64)
+    let height = max64(clamped_rows * 10u64 + 42u64, 68u64)
+    let dialog_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+    let ex_style = WS_EX_DLGMODALFRAME
+        | (if (style & (MB_TOPMOST | MB_SYSTEMMODAL)) != 0u32 { WS_EX_TOPMOST } else { 0u32 })
+        | (if (style & MB_RTLREADING) != 0u32 { WS_EX_RTLREADING } else { 0u32 })
+    let cdit = buttons.len() + 1u64 + (if icon != 0u32 { 1u64 } else { 0u64 })
+    let bytes: Vec<u8> = []
+    push_le_u32(mut bytes, dialog_style)
+    push_le_u32(mut bytes, ex_style)
+    push_le_u16(mut bytes, cdit.to_u16())
+    push_le_u16(mut bytes, 0u16)
+    push_le_u16(mut bytes, 0u16)
+    push_le_u16(mut bytes, width.to_u16())
+    push_le_u16(mut bytes, height.to_u16())
+    push_le_u16(mut bytes, 0u16)
+    push_le_u16(mut bytes, 0u16)
+    push_wide_z_sanitized(mut bytes, caption, MAX_DIALOG_STR_CCH)
+    if icon != 0u32 {
+        append_dlg_item(mut bytes, 0x0082u16, IDICON, SS_ICON, 8u16, 10u16, 20u16, 20u16, "")
+    }
+    let align = if (style & MB_RIGHT) != 0u32 { SS_RIGHT } else { 0u32 }
+    append_dlg_item(mut bytes, 0x0082u16, IDTEXT, SS_NOPREFIX | align, inset.to_u16(), 10u16, (width - inset - 8u64).to_u16(), (height - 38u64).to_u16(), text)
+    let left = (width - buttons.len() * 64u64) / 2u64
+    for i in 0u64..buttons.len() {
+        let lbl = buttons[i].0.clone()
+        let bid = buttons[i].1
+        let def_s = if bid == default_button { BS_DEFPUSHBUTTON } else { 0u32 }
+        append_dlg_item(mut bytes, 0x0080u16, bid, WS_TABSTOP | def_s, (left + 2u64).to_u16(), (height - 22u64).to_u16(), 60u16, 15u16, lbl)
+        left += 64u64
+    }
+    DialogTemplate { bytes: move bytes, default_button, icon }
+}
+
+pub fn present_modal_dialog(owner: u64, caption: str, body: str, style: u32) -> i32 needs { WinstorageAHost } {
+    let oc = WinstorageAHost.dialog_validate_owner(owner)
+    if oc != ERROR_SUCCESS {
+        WinstorageAHost.set_last_error(oc)
+        return 0i32
+    }
+    let tpl = build_error_dialog_template(body, caption, style)
+    match WinstorageAHost.dialog_present_modal(owner, caption, body, style, tpl.bytes.view_of(), tpl.default_button, tpl.icon) {
+        .Handled(res) => if res <= 0i32 { 0i32 } else { res }
+        .Unavailable => {
+            WinstorageAHost.set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            0i32
+        }
+    }
+}
+
+priv fn units_contains(hay: [u16], needle: [u16]) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len()
+    for i in 0u64..(limit + 1u64) {
+        let matched = for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn sh_sys_error_message_box(
+    hwnd: u64,
+    psz_title_va: u64,
+    id_template: u32,
+    err_code: u32,
+    psz_param_va: u64,
+    fu_style: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let oc = WinstorageAHost.dialog_validate_owner(hwnd)
+    if oc != ERROR_SUCCESS {
+        WinstorageAHost.set_last_error(oc)
+        return 0i32
+    }
+    let sc = validate_style(fu_style)
+    if sc != ERROR_SUCCESS {
+        WinstorageAHost.set_last_error(sc)
+        return 0i32
+    }
+    let param_units: Option<Vec<u16>> = if psz_param_va == 0u64 {
+        .None
+    } else {
+        match checked_wide_units(psz_param_va, MAX_GUEST_STR_CCH) {
+            .Ok(v) => .Some(move v)
+            .Err(_) => {
+                WinstorageAHost.set_last_error(ERROR_NOACCESS)
+                return 0i32
+            }
+        }
+    }
+    let title_src: TitleSource = if psz_title_va == 0u64 {
+        .Null
+    } else if psz_title_va <= 0xFFFFu64 {
+        .ResourceId(psz_title_va.to_u16())
+    } else {
+        match checked_wide_units(psz_title_va, MAX_GUEST_STR_CCH) {
+            .Ok(v) => .Explicit(move v)
+            .Err(_) => {
+                WinstorageAHost.set_last_error(ERROR_NOACCESS)
+                return 0i32
+            }
+        }
+    }
+
+    let err_units: Vec<u16> = match WinstorageAHost.dialog_format_system_error(err_code, param_units) {
+        .Some(u) => move u
+        .None => {
+            let .Some(fmt) = WinstorageAHost.dialog_load_shell32_string(IDS_SYSERR_FALLBACK, MAX_LOAD_ERR_FMT_CCH) else {
+                return IDCANCEL
+            }
+            format_err_printf(fmt.view_of(), err_code, MAX_ERR_MSG_CCH - 1u64)
+        }
+    }
+
+    // Compare full 32-bit `id_template` against `0x1086` before 16-bit truncation.
+    let resolved_tpl = id_template
+    if resolved_tpl == IDS_SYSERR_WITH_PARAM {
+        let replace = match param_units {
+            .None => true
+            .Some(needle) => units_contains(err_units.view_of(), needle.view_of())
+        }
+        if replace { resolved_tpl = IDS_SYSERR_NO_PARAM }
+    }
+    let template_id = resolved_tpl & 0xFFFFu32
+    let .Some(template_units) = WinstorageAHost.dialog_load_shell32_string(template_id, MAX_GUEST_STR_CCH) else {
+        WinstorageAHost.set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND)
+        return 0i32
+    }
+    let param_slice: Vec<u16> = match param_units {
+        .Some(v) => move v
+        .None => []
+    }
+    let .Some(body_units) = format_message_two_args(template_units.view_of(), err_units.view_of(), param_slice.view_of(), MAX_DIALOG_STR_CCH) else {
+        WinstorageAHost.set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let body = units_to_utf8_lossy(body_units.view_of())
+    let caption = match move title_src {
+        .Explicit(u) => units_to_utf8_lossy(u.view_of())
+        .ResourceId(rid) => match WinstorageAHost.dialog_load_shell32_string(rid.to_u32(), MAX_TITLE_RES_CCH) {
+            .Some(u) => units_to_utf8_lossy(u.view_of())
+            .None => WinstorageAHost.dialog_owner_title(hwnd, MAX_TITLE_RES_CCH)
+        }
+        .Null => WinstorageAHost.dialog_owner_title(hwnd, MAX_TITLE_RES_CCH)
+    }
+    present_modal_dialog(hwnd, caption, body, fu_style)
+}

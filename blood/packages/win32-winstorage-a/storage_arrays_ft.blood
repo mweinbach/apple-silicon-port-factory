@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/storage_arrays.rs.
+// Upstream Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec and
+// include/shobjidl.idl:
+// Copyright (C) 2022-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CFreeThreadedItemContainer`, `FullIdListEnumObj`, and exported entry points
+/// split from `storage_arrays.blood` to stay well under the 1,500-LOC cap.
+namespace win32_winstorage_a
+
+// ---------------------------------------------------------------------------
+// `CFreeThreadedItemContainer` (3 views + lazy `IMarshal`)
+// ---------------------------------------------------------------------------
+
+priv fn ftc_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
+    let .Some(f) = st.ft_containers.remove(id) else { return 0u32 }
+    f.refs = if f.refs == std.u32.MAX { f.refs } else { f.refs + 1u32 }
+    let r = f.refs
+    st.ft_containers.insert(id, move f)
+    r
+}
+
+priv fn ftc_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(f) = st.ft_containers.remove(e.id) else { return 0u32 }
+    if f.refs <= 1u32 {
+        let it = f.item
+        let m = f.marshaler
+        free_com_header(mut st, e.base, e.num_views)
+        com_release(mut st, it)
+        com_release(mut st, m)
+        0u32
+    } else {
+        f.refs -= 1u32
+        let r = f.refs
+        st.ft_containers.insert(e.id, move f)
+        r
+    }
+}
+
+priv fn ftc_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IFREE_THREADED_ITEM_CONTAINER {
+        let _ = ftc_add_ref(mut st, e.id)
+        let _ = guest_wr_u64(ppv_va, e.base)
+        return S_OK
+    }
+    if iid == IID_IINITIALIZE_WITH_ITEM {
+        let _ = ftc_add_ref(mut st, e.id)
+        let _ = guest_wr_u64(ppv_va, e.base + 8u64)
+        return S_OK
+    }
+    if iid == IID_IPERSIST || iid == IID_IPERSIST_ID_LIST {
+        let _ = ftc_add_ref(mut st, e.id)
+        let _ = guest_wr_u64(ppv_va, e.base + 16u64)
+        return S_OK
+    }
+    if iid == IID_IMARSHAL {
+        let marsh = match st.ft_containers.get_view(e.id) { .Some(f) => f.marshaler, .None => return E_INVALIDARG }
+        if marsh == 0u64 {
+            match WinstorageAHost.co_create_free_threaded_marshaler(e.base) {
+                .Handled { hr, ptr } => {
+                    if hr < 0i32 { return hr }
+                    if ptr == 0u64 { return E_NOINTERFACE }
+                    if st.ft_containers.remove(e.id) is .Some(f) {
+                        if f.marshaler == 0u64 {
+                            f.marshaler = ptr
+                            marsh = ptr
+                        } else {
+                            marsh = f.marshaler
+                            com_release(mut st, ptr)
+                        }
+                        st.ft_containers.insert(e.id, move f)
+                    } else {
+                        com_release(mut st, ptr)
+                        return E_INVALIDARG
+                    }
+                }
+                .Unavailable => return E_NOINTERFACE
+            }
+        }
+        return match com_qi(mut st, marsh, iid) {
+            .Ok(p) => { let _ = guest_wr_u64(ppv_va, p); S_OK }
+            .Err(hr) => hr
+        }
+    }
+    E_NOINTERFACE
+}
+
+priv fn ftc_get_shell_item_inner(mut st: WinstorageAState, id: u32, iid: port_bytes.Guid) -> Result<(u64, Option<Vec<u8>>), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let (item, pidl_opt) = match st.ft_containers.get_view(id) {
+        .Some(f) => (f.item, f.pidl.clone())
+        .None => return .Err(E_INVALIDARG)
+    }
+    if item == 0u64 && pidl_opt.is_none() { return .Err(E_INVALIDARG) }
+    let last_err = E_NOINTERFACE
+    if item != 0u64 {
+        com_add_ref(mut st, item)
+        let qres = com_qi(mut st, item, iid)
+        com_release(mut st, item)
+        match qres {
+            .Ok(p) => return .Ok((p, move pidl_opt))
+            .Err(hr) => { last_err = hr }
+        }
+    }
+    if pidl_opt is .Some(pb) {
+        let .Some(sc) = scratch_bytes(mut st, pb.view_of()) else { return .Err(E_OUTOFMEMORY) }
+        let res = WinstorageAHost.shell_create_item_from_id_list(sc, iid)
+        scratch_free(mut st, sc)
+        match res {
+            .Handled { hr, ptr } => {
+                if hr >= 0i32 && ptr != 0u64 { return .Ok((ptr, .Some(move pb))) }
+                last_err = if hr < 0i32 { hr } else { E_FAIL }
+            }
+            .Unavailable => { last_err = E_FAIL }
+        }
+    }
+    .Err(last_err)
+}
+
+pub fn dispatch_ftc_container_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_FTC) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(ftc_qi(mut st, e, a.rdx, a.r8))
+        1u32 => ftc_add_ref(mut st, e.id).to_u64()
+        2u32 => ftc_release(mut st, e).to_u64()
+        3u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            match ftc_get_shell_item_inner(mut st, e.id, iid) {
+                .Ok((p, _)) => { let _ = guest_wr_u64(a.r8, p); i32_to_rax(S_OK) }
+                .Err(hr) => i32_to_rax(hr)
+            }
+        }
+        4u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            let (item, pidl_opt) = match ftc_get_shell_item_inner(mut st, e.id, IID_ISHELL_ITEM) {
+                .Ok(pair) => move pair
+                .Err(hr) => return i32_to_rax(hr)
+            }
+            if readable_iface(item, 4u64) {
+                let .Some(buf) = scratch_alloc(mut st, 40u64) else { com_release(mut st, item); return i32_to_rax(E_OUTOFMEMORY) }
+                let _ = write_guid(buf, BHID_SF_OBJECT)
+                let _ = write_guid(buf + 16u64, IID_ISHELL_FOLDER)
+                let hb = com_call_hr(mut st, item, 3u32, [0u64, buf, buf + 16u64, buf + 32u64])
+                let psf = guest_rd_u64(buf + 32u64) ?? 0u64
+                scratch_free(mut st, buf)
+                if hb >= 0i32 && psf != 0u64 {
+                    com_release(mut st, item)
+                    let qres = com_qi(mut st, psf, iid)
+                    com_release(mut st, psf)
+                    return match qres {
+                        .Ok(p) => { let _ = guest_wr_u64(a.r8, p); i32_to_rax(S_OK) }
+                        .Err(hr) => i32_to_rax(hr)
+                    }
+                }
+                if hb != E_NOINTERFACE && hb != E_NOTIMPL {
+                    com_release(mut st, item)
+                    return i32_to_rax(hb)
+                }
+            }
+            com_release(mut st, item)
+            let .Some(pb) = pidl_opt else { return i32_to_rax(E_NOINTERFACE) }
+            let .Some(sc) = scratch_bytes(mut st, pb.view_of()) else { return i32_to_rax(E_OUTOFMEMORY) }
+            let res = WinstorageAHost.shell_bind_to_object(0u64, sc, 0u64, iid)
+            scratch_free(mut st, sc)
+            match res {
+                .Handled { hr, ptr } => {
+                    if hr >= 0i32 { let _ = guest_wr_u64(a.r8, ptr) }
+                    i32_to_rax(hr)
+                }
+                .Unavailable => i32_to_rax(E_NOINTERFACE)
+            }
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_ftc_init_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_FTC) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(ftc_qi(mut st, e, a.rdx, a.r8))
+        1u32 => ftc_add_ref(mut st, e.id).to_u64()
+        2u32 => ftc_release(mut st, e).to_u64()
+        3u32 => {
+            let psi = a.rdx
+            if psi == 0u64 || !readable_iface(psi, 3u64) { return i32_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, psi)
+            let raw_pidl = match WinstorageAHost.shell_get_id_list_from_object(psi) {
+                .Handled { hr, ptr } => {
+                    if hr < 0i32 || ptr == 0u64 {
+                        com_release(mut st, psi)
+                        return i32_to_rax(if hr < 0i32 { hr } else { E_FAIL })
+                    }
+                    ptr
+                }
+                .Unavailable => {
+                    com_release(mut st, psi)
+                    return i32_to_rax(E_FAIL)
+                }
+            }
+            let bytes_opt = read_pidl_bytes(raw_pidl)
+            WinstorageAHost.shell_il_free(raw_pidl)
+            let .Some(bytes) = bytes_opt else {
+                com_release(mut st, psi)
+                return i32_to_rax(E_FAIL)
+            }
+            let .Some(f) = st.ft_containers.remove(e.id) else {
+                com_release(mut st, psi)
+                return i32_to_rax(E_INVALIDARG)
+            }
+            let old_item = f.item
+            f.item = psi
+            f.pidl = .Some(move bytes)
+            st.ft_containers.insert(e.id, move f)
+            com_release(mut st, old_item)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_ftc_persist_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_FTC) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(ftc_qi(mut st, e, a.rdx, a.r8))
+        1u32 => ftc_add_ref(mut st, e.id).to_u64()
+        2u32 => ftc_release(mut st, e).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, GUID_SIZE) { return i32_to_rax(E_POINTER) }
+            let _ = write_guid(a.rdx, CLSID_FREE_THREADED_ITEM_CONTAINER)
+            i32_to_rax(S_OK)
+        }
+        4u32 => i32_to_rax(E_NOTIMPL)
+        5u32 => {
+            let phr = prepare_out_ptr(st, a.rdx)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let pidl_opt = match st.ft_containers.get_view(e.id) { .Some(f) => f.pidl.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            let .Some(pb) = pidl_opt else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(sc) = scratch_bytes(mut st, pb.view_of()) else { return i32_to_rax(E_OUTOFMEMORY) }
+            let cloned = match WinstorageAHost.shell_il_clone(sc) { .Handled(p) => p, .Unavailable => 0u64 }
+            scratch_free(mut st, sc)
+            if cloned == 0u64 { return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, cloned)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `FullIdListEnumObj` (`IEnumShellItems` + `IObjectWithSite`)
+// ---------------------------------------------------------------------------
+
+priv fn full_enum_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IENUM_SHELL_ITEMS {
+        e.base
+    } else if iid == IID_IOBJECT_WITH_SITE {
+        e.base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if st.full_enums.remove(e.id) is .Some(fe0) {
+        let fe = fe0
+        fe.refs += 1u32
+        st.full_enums.insert(e.id, fe)
+    }
+    let _ = guest_wr_u64(ppv_va, target)
+    S_OK
+}
+
+priv fn full_enum_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(fe) = st.full_enums.remove(e.id) else { return 0u32 }
+    if fe.refs <= 1u32 {
+        let inner = fe.inner_enum
+        let site = fe.site
+        free_com_header(mut st, e.base, e.num_views)
+        com_release(mut st, inner)
+        com_release(mut st, site)
+        0u32
+    } else {
+        fe.refs -= 1u32
+        let r = fe.refs
+        st.full_enums.insert(e.id, move fe)
+        r
+    }
+}
+
+pub fn dispatch_full_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_FULL_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(full_enum_qi(mut st, e, a.rdx, a.r8))
+        1u32 => {
+            let .Some(fe) = st.full_enums.remove(e.id) else { return 0u64 }
+            fe.refs = if fe.refs == std.u32.MAX { fe.refs } else { fe.refs + 1u32 }
+            let r = fe.refs
+            st.full_enums.insert(e.id, move fe)
+            r.to_u64()
+        }
+        2u32 => full_enum_release(mut st, e).to_u64()
+        3u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rgelt = a.r8
+            let fetched_va = a.r9
+            if fetched_va != 0u64 {
+                if !writable_guest(st, fetched_va, 4u64) { return i32_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(fetched_va, 0u32)
+            } else if celt != 1u64 {
+                return i32_to_rax(E_INVALIDARG)
+            }
+            if celt == 0u64 { return i32_to_rax(S_OK) }
+            if celt > MAX_ARRAY_ITEMS { return i32_to_rax(E_OUTOFMEMORY) }
+            let .Some(bytes) = checked_mul64(celt, 8u64) else { return i32_to_rax(E_POINTER) }
+            if rgelt == 0u64 || !writable_guest(st, rgelt, bytes) { return i32_to_rax(E_POINTER) }
+            for i in 0u64..celt { let _ = guest_wr_u64(rgelt + i * 8u64, 0u64) }
+            let inner = match st.full_enums.get_view(e.id) { .Some(fe) => fe.inner_enum, .None => return i32_to_rax(E_INVALIDARG) }
+            if !readable_iface(inner, 4u64) { return i32_to_rax(E_FAIL) }
+            com_add_ref(mut st, inner)
+            let .Some(sc) = scratch_alloc(mut st, 16u64) else { com_release(mut st, inner); return i32_to_rax(E_OUTOFMEMORY) }
+            let fetched: Vec<u64> = []
+            for _ in 0u64..celt {
+                let _ = guest_wr_u64(sc, 0u64)
+                let _ = guest_wr_u32(sc + 8u64, 0u32)
+                let hn = com_call_hr(mut st, inner, 3u32, [1u64, sc, sc + 8u64])
+                let pidl = guest_rd_u64(sc) ?? 0u64
+                let got = guest_rd_u32(sc + 8u64) ?? 0u32
+                if hn < 0i32 {
+                    scratch_free(mut st, sc)
+                    com_release(mut st, inner)
+                    release_vec(mut st, fetched.view_of())
+                    return i32_to_rax(hn)
+                }
+                if hn != S_OK || got == 0u32 || pidl == 0u64 {
+                    if pidl != 0u64 { WinstorageAHost.shell_il_free(pidl) }
+                    break
+                }
+                if !readable(pidl, 2u64) {
+                    scratch_free(mut st, sc)
+                    com_release(mut st, inner)
+                    release_vec(mut st, fetched.view_of())
+                    return i32_to_rax(E_INVALIDARG)
+                }
+                let ci = WinstorageAHost.shell_create_item_from_id_list(pidl, IID_ISHELL_ITEM)
+                WinstorageAHost.shell_il_free(pidl)
+                match ci {
+                    .Handled { hr, ptr } => {
+                        if hr < 0i32 || ptr == 0u64 {
+                            scratch_free(mut st, sc)
+                            com_release(mut st, inner)
+                            release_vec(mut st, fetched.view_of())
+                            return i32_to_rax(if hr < 0i32 { hr } else { E_FAIL })
+                        }
+                        fetched.push(ptr)
+                    }
+                    .Unavailable => {
+                        scratch_free(mut st, sc)
+                        com_release(mut st, inner)
+                        release_vec(mut st, fetched.view_of())
+                        return i32_to_rax(E_FAIL)
+                    }
+                }
+            }
+            scratch_free(mut st, sc)
+            com_release(mut st, inner)
+            for i in 0u64..fetched.len() { let _ = guest_wr_u64(rgelt + i * 8u64, fetched[i]) }
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, fetched.len().to_u32()) }
+            i32_to_rax(if fetched.len() == celt { S_OK } else { S_FALSE })
+        }
+        4u32 => {
+            let inner = match st.full_enums.get_view(e.id) { .Some(fe) => fe.inner_enum, .None => return i32_to_rax(E_INVALIDARG) }
+            if !readable_iface(inner, 5u64) { return i32_to_rax(E_FAIL) }
+            i32_to_rax(com_call_hr(mut st, inner, 4u32, [a.u32(1u64).to_u64()]))
+        }
+        5u32 => {
+            let inner = match st.full_enums.get_view(e.id) { .Some(fe) => fe.inner_enum, .None => return i32_to_rax(E_INVALIDARG) }
+            if !readable_iface(inner, 6u64) { return i32_to_rax(E_FAIL) }
+            i32_to_rax(com_call_hr(mut st, inner, 5u32, []))
+        }
+        6u32 => {
+            let phr = prepare_out_ptr(st, a.rdx)
+            i32_to_rax(if phr < 0i32 { phr } else { E_NOTIMPL })
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_full_enum_site_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_FULL_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+    if slot <= 2u32 { return dispatch_full_enum_slot(mut st, slot, a) }
+    if slot == 3u32 {
+        let site = a.rdx
+        if site != 0u64 && !readable_iface(site, 3u64) { return i32_to_rax(E_INVALIDARG) }
+        if site != 0u64 { com_add_ref(mut st, site) }
+        let .Some(fe) = st.full_enums.remove(e.id) else { com_release(mut st, site); return i32_to_rax(E_INVALIDARG) }
+        let old = fe.site
+        fe.site = site
+        st.full_enums.insert(e.id, move fe)
+        com_release(mut st, old)
+        return i32_to_rax(S_OK)
+    }
+    if slot == 4u32 {
+        let phr = prepare_out_ptr(st, a.r8)
+        if phr < 0i32 { return i32_to_rax(phr) }
+        let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+        let site = match st.full_enums.get_view(e.id) { .Some(fe) => fe.site, .None => return i32_to_rax(E_INVALIDARG) }
+        if site == 0u64 { return i32_to_rax(E_FAIL) }
+        return match com_qi(mut st, site, iid) {
+            .Ok(p) => { let _ = guest_wr_u64(a.r8, p); i32_to_rax(S_OK) }
+            .Err(hr) => i32_to_rax(hr)
+        }
+    }
+    i32_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// Exported functions (`storage_arrays.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn cshell_item_array_create(
+    mut st: WinstorageAState,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    alloc_shell_item_array(mut st, clsid, .Empty, iid, ppv_va)
+}
+
+priv fn resolve_child_id_item(mut st: WinstorageAState, psf: u64, child_id: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if !readable_iface(child_id, 4u64) { return .Err(E_INVALIDARG) }
+    let raw_pidl = com_call_raw(mut st, child_id, 3u32, []) ?? 0u64
+    if raw_pidl == 0u64 || !readable(raw_pidl, 2u64) { return .Err(E_INVALIDARG) }
+    match WinstorageAHost.shell_create_item_with_parent(0u64, psf, raw_pidl, IID_ISHELL_ITEM) {
+        .Handled { hr, ptr } => if hr < 0i32 || ptr == 0u64 { .Err(if hr < 0i32 { hr } else { E_FAIL }) } else { .Ok(ptr) }
+        .Unavailable => .Err(E_FAIL)
+    }
+}
+
+pub fn create_item_array_from_object_array(
+    mut st: WinstorageAState,
+    psf: u64,
+    poa: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if psf == 0u64 || poa == 0u64 || !readable_iface(psf, 3u64) || !readable_iface(poa, 5u64) { return E_INVALIDARG }
+    com_add_ref(mut st, psf)
+    com_add_ref(mut st, poa)
+    let .Some(buf) = scratch_alloc(mut st, 40u64) else {
+        com_release(mut st, poa)
+        com_release(mut st, psf)
+        return E_OUTOFMEMORY
+    }
+    let hc = com_call_hr(mut st, poa, 3u32, [buf])
+    let cnt = (guest_rd_u32(buf) ?? 0u32).to_u64()
+    if hc < 0i32 || cnt == 0u64 || cnt > MAX_ARRAY_ITEMS {
+        scratch_free(mut st, buf)
+        com_release(mut st, poa)
+        com_release(mut st, psf)
+        if hc < 0i32 { return hc }
+        return if cnt == 0u64 { E_FAIL } else { E_OUTOFMEMORY }
+    }
+    let items: Vec<u64> = []
+    for i in 0u64..cnt {
+        let _ = write_guid(buf, IID_ICHILD_ID)
+        let _ = guest_wr_u64(buf + 16u64, 0u64)
+        let h_ch = com_call_hr(mut st, poa, 4u32, [i, buf, buf + 16u64])
+        let child_id = if h_ch >= 0i32 { guest_rd_u64(buf + 16u64) ?? 0u64 } else { 0u64 }
+        if child_id == 0u64 {
+            let _ = write_guid(buf, IID_IITEM)
+            let _ = guest_wr_u64(buf + 16u64, 0u64)
+            let h_ii = com_call_hr(mut st, poa, 4u32, [i, buf, buf + 16u64])
+            let iitem = if h_ii >= 0i32 { guest_rd_u64(buf + 16u64) ?? 0u64 } else { 0u64 }
+            if iitem != 0u64 {
+                if !readable_iface(iitem, 10u64) {
+                    com_release(mut st, iitem)
+                    scratch_free(mut st, buf)
+                    release_vec(mut st, items.view_of())
+                    com_release(mut st, poa)
+                    com_release(mut st, psf)
+                    return E_INVALIDARG
+                }
+                let _ = write_guid(buf, BHID_CHILD_ID)
+                let _ = write_guid(buf + 16u64, IID_ICHILD_ID)
+                let _ = guest_wr_u64(buf + 32u64, 0u64)
+                let hb = com_call_hr(mut st, iitem, 9u32, [buf, buf + 16u64, buf + 32u64])
+                let bound = guest_rd_u64(buf + 32u64) ?? 0u64
+                com_release(mut st, iitem)
+                if hb < 0i32 {
+                    scratch_free(mut st, buf)
+                    release_vec(mut st, items.view_of())
+                    com_release(mut st, poa)
+                    com_release(mut st, psf)
+                    return hb
+                }
+                child_id = bound
+            }
+        }
+        if child_id != 0u64 {
+            let rres = resolve_child_id_item(mut st, psf, child_id)
+            com_release(mut st, child_id)
+            match rres {
+                .Ok(si) => { items.push(si); continue }
+                .Err(eh) => {
+                    scratch_free(mut st, buf)
+                    release_vec(mut st, items.view_of())
+                    com_release(mut st, poa)
+                    com_release(mut st, psf)
+                    return eh
+                }
+            }
+        }
+        let _ = write_guid(buf, IID_ISHELL_ITEM)
+        let _ = guest_wr_u64(buf + 16u64, 0u64)
+        let h_si = com_call_hr(mut st, poa, 4u32, [i, buf, buf + 16u64])
+        let si = if h_si >= 0i32 { guest_rd_u64(buf + 16u64) ?? 0u64 } else { 0u64 }
+        if si != 0u64 {
+            items.push(si)
+            continue
+        }
+        scratch_free(mut st, buf)
+        release_vec(mut st, items.view_of())
+        com_release(mut st, poa)
+        com_release(mut st, psf)
+        return if h_ch < 0i32 { h_ch } else { E_NOINTERFACE }
+    }
+    scratch_free(mut st, buf)
+    com_release(mut st, poa)
+    alloc_shell_item_array(mut st, GUID_ZERO, .CommonParent { folder: psf, items: move items }, iid, ppv_va)
+}
+
+pub fn create_item_array_from_item_store(
+    mut st: WinstorageAState,
+    _dw_flags: u32,
+    psf: u64,
+    pis: u64,
+    pika: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if psf == 0u64 || pis == 0u64 || pika == 0u64 || !readable_iface(psf, 3u64) || !readable_iface(pis, 9u64) || !readable_iface(pika, 5u64) {
+        return E_INVALIDARG
+    }
+    com_add_ref(mut st, psf)
+    com_add_ref(mut st, pis)
+    com_add_ref(mut st, pika)
+    let .Some(buf) = scratch_alloc(mut st, 32u64) else {
+        com_release(mut st, pika)
+        com_release(mut st, pis)
+        com_release(mut st, psf)
+        return E_OUTOFMEMORY
+    }
+    let hc = com_call_hr(mut st, pika, 3u32, [buf])
+    let cnt_i = (guest_rd_u32(buf) ?? 0u32).cast_signed()
+    if hc < 0i32 || cnt_i <= 0i32 || cnt_i.cast_unsigned().to_u64() > MAX_ARRAY_ITEMS {
+        scratch_free(mut st, buf)
+        com_release(mut st, pika)
+        com_release(mut st, pis)
+        com_release(mut st, psf)
+        if hc < 0i32 { return hc }
+        return if cnt_i <= 0i32 { E_FAIL } else { E_OUTOFMEMORY }
+    }
+    let cnt = cnt_i.cast_unsigned().to_u64()
+    let items: Vec<u64> = []
+    let _ = write_guid(buf + 8u64, IID_ICHILD_ID)
+    for i in 0u64..cnt {
+        let _ = guest_wr_u64(buf, 0u64)
+        let ha = com_call_hr(mut st, pika, 4u32, [i, buf])
+        if ha < 0i32 {
+            scratch_free(mut st, buf)
+            release_vec(mut st, items.view_of())
+            com_release(mut st, pika)
+            com_release(mut st, pis)
+            com_release(mut st, psf)
+            return ha
+        }
+        let _ = guest_wr_u64(buf + 24u64, 0u64)
+        let hg = com_call_hr(mut st, pis, 8u32, [buf, psf, 0u64, buf + 8u64, buf + 24u64])
+        let child_id = guest_rd_u64(buf + 24u64) ?? 0u64
+        if hg < 0i32 || child_id == 0u64 {
+            scratch_free(mut st, buf)
+            release_vec(mut st, items.view_of())
+            com_release(mut st, pika)
+            com_release(mut st, pis)
+            com_release(mut st, psf)
+            return if hg < 0i32 { hg } else { E_FAIL }
+        }
+        let rres = resolve_child_id_item(mut st, psf, child_id)
+        com_release(mut st, child_id)
+        match rres {
+            .Ok(si) => items.push(si)
+            .Err(eh) => {
+                scratch_free(mut st, buf)
+                release_vec(mut st, items.view_of())
+                com_release(mut st, pika)
+                com_release(mut st, pis)
+                com_release(mut st, psf)
+                return eh
+            }
+        }
+    }
+    scratch_free(mut st, buf)
+    com_release(mut st, pika)
+    com_release(mut st, pis)
+    alloc_shell_item_array(mut st, GUID_ZERO, .CommonParent { folder: psf, items: move items }, iid, ppv_va)
+}
+
+pub fn cfree_threaded_item_container_create_instance(
+    mut st: WinstorageAState,
+    _outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_FTC, id, [VT_FTC_CONTAINER, VT_FTC_INIT, VT_FTC_PERSIST]) else {
+        return E_OUTOFMEMORY
+    }
+    st.ft_containers.insert(id, FreeThreadedObj { refs: 1u32, item: 0u64, pidl: .None, marshaler: 0u64 })
+    let .Some(e) = lookup_com(st, base, KIND_FTC) else { return E_FAIL }
+    let hr = ftc_qi(mut st, e, riid_va, ppv_va)
+    let _ = ftc_release(mut st, e)
+    hr
+}
+
+pub fn enum_shell_items_from_enum_full_id_list(
+    mut st: WinstorageAState,
+    peidl: u64,
+    ppenum_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppenum_va)
+    if phr < 0i32 { return phr }
+    if peidl == 0u64 || !readable_iface(peidl, 6u64) { return E_INVALIDARG }
+    com_add_ref(mut st, peidl)
+    let .Some(id) = alloc_obj_id(mut st) else { com_release(mut st, peidl); return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_FULL_ENUM, id, [VT_FULL_ENUM, VT_FULL_ENUM_SITE]) else {
+        com_release(mut st, peidl)
+        return E_OUTOFMEMORY
+    }
+    st.full_enums.insert(id, FullIdListEnumObj { refs: 1u32, inner_enum: peidl, site: 0u64 })
+    let _ = guest_wr_u64(ppenum_va, base)
+    S_OK
+}
+
+pub fn get_selection_state_from_item_array(
+    mut st: WinstorageAState,
+    psia: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if psia == 0u64 || !readable_iface(psia, 8u64) { return SELECTION_STATE_NONE }
+    com_add_ref(mut st, psia)
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else { com_release(mut st, psia); return SELECTION_STATE_NONE }
+    let hr_cnt = match com_qi(mut st, psia, IID_IOBJECT_ARRAY_PRIV) {
+        .Ok(pa) => {
+            let h = if readable_iface(pa, 4u64) { com_call_hr(mut st, pa, 3u32, [sc]) } else { E_FAIL }
+            com_release(mut st, pa)
+            h
+        }
+        .Err(_) => com_call_hr(mut st, psia, 7u32, [sc])
+    }
+    let cnt = guest_rd_u32(sc) ?? 0u32
+    if hr_cnt < 0i32 || cnt == 0u32 {
+        scratch_free(mut st, sc)
+        com_release(mut st, psia)
+        return SELECTION_STATE_NONE
+    }
+    if cnt == 1u32 {
+        let _ = guest_wr_u32(sc, 0u32)
+        let ha = com_call_hr(mut st, psia, 6u32, [SIATTRIBFLAGS_AND.to_u64(), (SFGAO_FOLDER | SFGAO_STREAM).to_u64(), sc])
+        let attrs = guest_rd_u32(sc) ?? 0u32
+        scratch_free(mut st, sc)
+        com_release(mut st, psia)
+        if ha < 0i32 { return SELECTION_STATE_NONE }
+        return if attrs == SFGAO_FOLDER { SELECTION_STATE_SINGLE_FOLDER } else { SELECTION_STATE_SINGLE_ITEM }
+    }
+    scratch_free(mut st, sc)
+    com_release(mut st, psia)
+    SELECTION_STATE_MULTIPLE
+}
+
+pub fn cshell_item_create_instance(
+    st: WinstorageAState,
+    _outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    match WinstorageAHost.shell_create_instance(CLSID_SHELL_ITEM, iid, 0u64) {
+        .Some(.Handled { hr, ptr }) => {
+            if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, ptr) }
+            hr
+        }
+        _ => E_FAIL
+    }
+}

@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/{storage_policy,parser256}.rs,
+// crates/win32-rt/src/misc/windows_storage.rs (PathCleanupSpec, PathMakeUniqueName,
+// SHGetFolderPathEx, SHGetTemporaryPropertyForItem), and
+// crates/win32-rt/src/misc/shell32/wine_storage.rs.
+// Upstream Wine 12.0-rc2 dlls/shell32/shellpath.c:
+// Copyright 1997 Marcus Meissner, 1998-2002 Juergen Schmied, 2004 Juan Lang,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Storage policy exports (`StorageItemHelpers_IsSupportedRemovablePath@609`,
+/// `CFSFolder_IsCommonItem`, `NeverProvidedByJunction`,
+/// `RegistryVerbs_GetHandlerMultiSelectModel`), `#880` `CreateAutoListParser`,
+/// local Win32 shell/path exports (`PathCleanupSpec`, `PathMakeUniqueName`,
+/// `PathYetAnotherMakeUniqueName@75`, `SHGetFolderPathEx`,
+/// `SHCreateDefaultExtractIcon`, `SHGetTemporaryPropertyForItem`), and
+/// `shell32/wine_storage.rs` (`SHTestTokenMembership@245`,
+/// `ILLoadFromStreamEx@846`, `SHBindToFolderIDListParentEx`,
+/// `SHSetFolderPath{A,W}`, `SHSetKnownFolderPath`).
+namespace win32_winstorage_a
+
+priv const SHID_FS_COMMON_MASK: u8 = 0x78u8
+priv const SHID_FS_COMMON_VALUE: u8 = 0x38u8
+priv const MULTISELECT_MAX_BYTES: u64 = 0x30u64 // 48 bytes / 24 UTF-16 units
+priv const MSM_SINGLE: i32 = 0i32
+priv const MSM_DOCUMENT: i32 = 1i32
+priv const MSM_PLAYER: i32 = 2i32
+
+priv const PCS_REPLACEDCHAR: u32 = 1u32
+priv const PCS_PATHTOOLONG: u32 = 8u32
+priv const PCS_FATAL: u32 = 0x8000_0000u32
+
+priv const DONT_UNEXPAND: u32 = 0x2000u32
+
+// ---------------------------------------------------------------------------
+// `storage_policy.rs`
+// ---------------------------------------------------------------------------
+
+pub fn storage_item_helpers_is_supported_removable_path(
+    path_va: u64,
+    supported_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if supported_va == 0u64 || !writable(supported_va, 4u64) { return E_POINTER }
+    let units = match checked_wide_units(path_va, MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(_) => return E_POINTER
+    }
+    if units.len() == MAX_WIDE_INPUT { return E_INVALIDARG }
+    let raw = units_to_utf8_lossy(units.view_of())
+    let full = WinstorageAHost.vfs_normalize(raw) ?? normalize_win_slashes(raw)
+    let allowed = full.len() >= 3u64
+        && full.byte(0u64) >= 'C' && full.byte(0u64) <= 'Z'
+        && full.byte(1u64) == ':'
+        && full.byte(2u64) == '\\'
+        && WinstorageAHost.vfs_is_removable(full)
+        && !first_component_is_wpsystem(full)
+    let _ = guest_wr_u32(supported_va, (if allowed { WIN32_TRUE } else { WIN32_FALSE }).cast_unsigned())
+    S_OK
+}
+
+priv fn first_component_is_wpsystem(full: str) -> bool {
+    if full.len() <= 3u64 { return false }
+    let end = full.len()
+    for i in 3u64..full.len() {
+        if full.byte(i) == '\\' {
+            end = i
+            break
+        }
+    }
+    while end > 3u64 {
+        let b = full.byte(end - 1u64)
+        if b == ' ' || b == '.' { end -= 1u64 } else { break }
+    }
+    ascii_eq_ci(full[3u64..end].clone(), "WPSystem")
+}
+
+pub fn cfs_folder_is_common_item(pidl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if pidl_va == 0u64 || !readable(pidl_va, 2u64) { return WIN32_FALSE }
+    let .Some(cb) = guest_rd_u16(pidl_va) else { return WIN32_FALSE }
+    if cb < 3u16 || !readable(pidl_va, 3u64) { return WIN32_FALSE }
+    let .Some(flags) = guest_rd_u8(pidl_va + 2u64) else { return WIN32_FALSE }
+    if (flags & SHID_FS_COMMON_MASK) == SHID_FS_COMMON_VALUE { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn never_provided_by_junction(riid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if riid_va == 0u64 || !readable(riid_va, GUID_SIZE) { return WIN32_FALSE }
+    let .Some(target) = read_guid(riid_va) else { return WIN32_FALSE }
+    for i in 0u64..13u64 {
+        if NEVER_PROVIDED_BY_JUNCTION_IIDS[i] == target { return WIN32_TRUE }
+    }
+    WIN32_FALSE
+}
+
+pub fn registry_verbs_get_handler_multi_select_model(
+    hkey: u64,
+    default_type: i32,
+) -> i32 needs { WinstorageAHost } {
+    let fallback = if default_type == 1i32 { MSM_PLAYER } else { MSM_DOCUMENT }
+    if hkey == 0u64 { return fallback }
+    match WinstorageAHost.reg_query_value(hkey, "MultiSelectModel") {
+        .Ok(val) => {
+            if val.ty != REG_SZ || val.bytes.len() > MULTISELECT_MAX_BYTES { return fallback }
+            let units = le_bytes_to_units(val.bytes.view_of())
+            let len = units.len()
+            for i in 0u64..units.len() {
+                if units[i] == 0u16 { len = i; break }
+            }
+            let trimmed: Vec<u16> = []
+            for i in 0u64..len { trimmed.push(units[i]) }
+            let s = units_to_utf8_lossy(trimmed.view_of())
+            if ascii_eq_ci(s, "Single") { return MSM_SINGLE }
+            if ascii_eq_ci(s, "Player") { return MSM_PLAYER }
+            MSM_DOCUMENT
+        }
+        .Err(_) | .Unavailable => fallback
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `parser256.rs` (`#880` CreateAutoListParser)
+// ---------------------------------------------------------------------------
+
+pub fn create_auto_list_parser(
+    mut st: WinstorageAState,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    let .Some(requested) = read_guest_guid(iid_va) else {
+        write_null_out(out_va)
+        return E_POINTER
+    }
+    write_null_out(out_va)
+    let (hr, object) = match WinstorageAHost.co_create_instance(CLSID_DOM_DOCUMENT60, 0u64, CLSCTX_INPROC_SERVER, requested) {
+        .Handled { hr: ch, ptr } => (ch, ptr)
+        .Unavailable => (REGDB_E_CLASSNOTREG, 0u64)
+    }
+    if hr < 0i32 { return hr }
+    if object == 0u64 { return E_FAIL }
+    let .Ok(release_fn) = validated_com_method(object, 2u32) else { return E_POINTER }
+    if !writable_guest(st, out_va, 8u64) || abs_diff64(object, out_va) < 8u64 {
+        let _ = call_fn_raw(mut st, release_fn, [object])
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(out_va, object)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Local `windows_storage.rs` path & shell exports
+// ---------------------------------------------------------------------------
+
+pub fn sh_get_folder_path_ex(
+    rfid_va: u64,
+    dw_flags: u32,
+    h_token: u64,
+    psz_path_va: u64,
+    cch_path: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if psz_path_va == 0u64 || cch_path == 0u32 { return E_INVALIDARG }
+    let .Some(rfid) = read_guest_guid(rfid_va) else { return E_POINTER }
+    let units = match WinstorageAHost.shell_get_known_folder_path(rfid, dw_flags, h_token) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+        .Unavailable => return E_FAIL
+    }
+    if units.len() + 1u64 > cch_path.to_u64() {
+        return HRESULT_ERROR_INSUFFICIENT_BUFFER
+    }
+    if !writable(psz_path_va, (units.len() + 1u64) * 2u64) { return E_POINTER }
+    if !write_wide_units_z(psz_path_va, units.view_of()) { return E_POINTER }
+    S_OK
+}
+
+priv fn path_char_is_replaced(c: u16) -> bool {
+    if c >= 126u16 { return false }
+    let b = (c & 0xFFu16).to_u8()
+    b <= 31u8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '/'
+        || b == '*' || b == '?' || b == '\\' || b == ':'
+}
+
+pub fn path_cleanup_spec(dir_va: u64, spec_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if spec_va == 0u64 { return 0i32 }
+    let prefix: u64 = if dir_va == 0u64 {
+        0u64
+    } else {
+        match checked_wide_units(dir_va, MAX_WIDE_INPUT) {
+            .Ok(u) => u.len()
+            .Err(_) => return 0i32
+        }
+    }
+    let status: u32 = 0u32
+    let index: u64 = 0u64
+    loop {
+        let .Some(off) = checked_mul64(index, 2u64) else { break }
+        let .Some(ptr) = checked_add64(spec_va, off) else { break }
+        if !readable(ptr, 2u64) { break }
+        let .Some(c) = guest_rd_u16(ptr) else { break }
+        if c == 0u16 { break }
+        if path_char_is_replaced(c) {
+            if writable(ptr, 2u64) {
+                let _ = guest_wr_u16(ptr, 0x002Du16) // '-'
+            }
+            status = status | PCS_REPLACEDCHAR
+        }
+        index += 1u64
+        if sat_add64(prefix, index) >= MAX_PATH_CCH {
+            status = status | PCS_FATAL | PCS_PATHTOOLONG
+            break
+        }
+    }
+    if checked_mul64(index, 2u64) is .Some(off) {
+        if checked_add64(spec_va, off) is .Some(ptr) {
+            if writable(ptr, 2u64) { let _ = guest_wr_u16(ptr, 0u16) }
+        }
+    }
+    status.cast_signed()
+}
+
+priv fn find_extension_offset_units(units: [u16]) -> u64 {
+    let dot = units.len()
+    let i = units.len()
+    while i > 0u64 {
+        i -= 1u64
+        let u = units[i]
+        if u == 0x002Eu16 { // '.'
+            dot = i
+            break
+        }
+        if u == 0x005Cu16 || u == 0x002Fu16 || u == 0x0020u16 { // '\', '/', ' '
+            break
+        }
+    }
+    dot
+}
+
+priv fn simple_combine_units(dir: Option<Vec<u16>>, name: Vec<u16>) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    match dir {
+        .Some(d) => {
+            if d.is_empty() {
+                for i in 0u64..name.len() { out.push(name[i]) }
+            } else {
+                for i in 0u64..d.len() { out.push(d[i]) }
+                let last = d[d.len() - 1u64]
+                if last != 0x005Cu16 && last != 0x002Fu16 && (name.is_empty() || (name[0u64] != 0x005Cu16 && name[0u64] != 0x002Fu16)) {
+                    out.push(0x005Cu16)
+                }
+                for i in 0u64..name.len() { out.push(name[i]) }
+            }
+        }
+        .None => {
+            for i in 0u64..name.len() { out.push(name[i]) }
+        }
+    }
+    if out.len() >= MAX_PATH_CCH { return .None }
+    .Some(move out)
+}
+
+pub fn path_make_unique_name(
+    dst_va: u64,
+    cap: u32,
+    short_va: u64,
+    long_va: u64,
+    dir_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let name_va = if long_va == 0u64 { short_va } else { long_va }
+    if dst_va == 0u64 || cap == 0u32 || name_va == 0u64 || !readable(name_va, 2u64) {
+        return WIN32_FALSE
+    }
+    let name_units = match read_wide_units_checked(name_va, MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(_) => return WIN32_FALSE
+    }
+    if name_units.is_empty() { return WIN32_FALSE }
+    let dir_opt: Option<Vec<u16>> = if dir_va == 0u64 {
+        .None
+    } else {
+        match read_wide_units_checked(dir_va, MAX_WIDE_INPUT) {
+            .Ok(u) => .Some(move u)
+            .Err(_) => return WIN32_FALSE
+        }
+    }
+    let full = match WinstorageAHost.shell_path_combine(dir_opt, name_units) {
+        .Some(v) => move v
+        .None => {
+            let .Some(v) = simple_combine_units(dir_opt, name_units) else { return WIN32_FALSE }
+            move v
+        }
+    }
+    let ext = find_extension_offset_units(full.view_of())
+    let limit = min64(cap.to_u64(), MAX_PATH_CCH)
+    let cand = full.slice(0u64, full.len())
+    let next: u32 = 2u32
+    loop {
+        if cand.len() >= limit { return WIN32_FALSE }
+        if !WinstorageAHost.shell_path_file_exists(cand.view_of()) {
+            let bytes = (cand.len() + 1u64) * 2u64
+            if !writable(dst_va, bytes) { return WIN32_FALSE }
+            return if write_wide_units_z(dst_va, cand.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+        }
+        cand = full.slice(0u64, ext)
+        let suf = str_to_units(" ($next)")
+        for i in 0u64..suf.len() { cand.push(suf[i]) }
+        for i in ext..full.len() { cand.push(full[i]) }
+        if next == std.u32.MAX { return WIN32_FALSE }
+        next += 1u32
+    }
+}
+
+pub fn sh_create_default_extract_icon(iid_va: u64, out_va: u64) -> i32 needs { WinstorageAHost } {
+    match WinstorageAHost.shell_create_default_extract_icon(iid_va, out_va) {
+        .Handled(hr) => hr
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn sh_get_temporary_property_for_item(item: u64, key_va: u64, pv_va: u64) -> i32 needs { WinstorageAHost } {
+    match WinstorageAHost.shell_get_temporary_property_for_item(item, key_va, pv_va) {
+        .Handled(hr) => hr
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `shell32/wine_storage.rs` exports
+// ---------------------------------------------------------------------------
+
+pub fn sh_test_token_membership(token: u64, rid: u32) -> i32 needs { WinstorageAHost } {
+    // S-1-5-32-<RID>
+    let sid: [u8; 16] = [
+        1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8,
+        32u8, 0u8, 0u8, 0u8,
+        (rid & 0xFFu32).to_u8(),
+        ((rid >> 8u32) & 0xFFu32).to_u8(),
+        ((rid >> 16u32) & 0xFFu32).to_u8(),
+        ((rid >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    match WinstorageAHost.token_check_membership(token, sid) {
+        .Handled(member) => if member { WIN32_TRUE } else { WIN32_FALSE }
+        .Unavailable => WIN32_FALSE
+    }
+}
+
+pub fn il_load_from_stream_ex(
+    st: WinstorageAState,
+    stream_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_INVALIDARG }
+    write_null_out(out_va)
+    if !readable_iface(stream_va, 4u64) { return E_INVALIDARG }
+    match WinstorageAHost.shell_il_load_from_stream(stream_va) {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 { let _ = guest_wr_u64(out_va, ptr) }
+            hr
+        }
+        .Unavailable => E_FAIL
+    }
+}
+
+pub fn sh_bind_to_folder_id_list_parent_ex(
+    st: WinstorageAState,
+    root: u64,
+    pidl: u64,
+    pbc: u64,
+    iid_va: u64,
+    out_va: u64,
+    last_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_INVALIDARG }
+    if last_va != 0u64 {
+        if !writable_guest(st, last_va, 8u64) || abs_diff64(last_va, out_va) < 8u64 {
+            return E_INVALIDARG
+        }
+    }
+    write_null_out(out_va)
+    if last_va != 0u64 { write_null_out(last_va) }
+    let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    if (root != 0u64 && !readable_iface(root, 6u64)) || (pbc != 0u64 && !readable_iface(pbc, 3u64)) {
+        return E_POINTER
+    }
+    match WinstorageAHost.shell_bind_to_folder_id_list_parent_ex(root, pidl, pbc, iid, out_va, last_va) {
+        .Handled(hr) => hr
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn sh_set_folder_path(
+    id: i32,
+    token: u64,
+    flags: u32,
+    input_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let id_u = id.cast_unsigned()
+    let allowed = 0xFFu32 | DONT_UNEXPAND
+    if flags != 0u32 || (id_u & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || input_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let value = match read_text_win32(input_va, wide, MAX_PATH_CCH) {
+        .Ok(s) => move s
+        .Err(code) => return hresult_from_win32(code)
+    }
+    match WinstorageAHost.shell_set_user_location(.Some((id_u & 0xFFu32).to_u8()), .None, token, value, (id_u & DONT_UNEXPAND) != 0u32) {
+        .Handled(hr) => if hr >= 0i32 { S_OK } else { hr }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn sh_set_known_folder_path(
+    id_va: u64,
+    flags: u32,
+    token: u64,
+    input_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if (flags & (DONT_UNEXPAND ^ 0xFFFF_FFFFu32)) != 0u32 || input_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(g) = read_guest_guid(id_va) else { return E_INVALIDARG }
+    let value = match read_text_win32(input_va, true, MAX_PATH_CCH) {
+        .Ok(s) => move s
+        .Err(code) => return hresult_from_win32(code)
+    }
+    let guid_str = format_guid_braced_upper(g)
+    match WinstorageAHost.shell_set_user_location(.None, .Some(move guid_str), token, value, (flags & DONT_UNEXPAND) != 0u32) {
+        .Handled(hr) => if hr >= 0i32 { S_OK } else { hr }
+        .Unavailable => E_NOTIMPL
+    }
+}

@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/storage_arrays.rs.
+// Upstream Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec and
+// include/shobjidl.idl:
+// Copyright (C) 2022-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// All `10` `storage_arrays.rs` exports (`CShellItemArray_CreateInstance`,
+/// `CShellItemArrayWithCommonParent_CreateInstance`,
+/// `CShellItemArrayAsCollection_CreateInstance`,
+/// `CShellItemArrayAsVirtualizedObjectArray_CreateInstance`,
+/// `CreateItemArrayFromObjectArray`, `CreateItemArrayFromItemStore`,
+/// `CFreeThreadedItemContainer_CreateInstance`,
+/// `EnumShellItemsFromEnumFullIdList`, `GetSelectionStateFromItemArray`,
+/// `CShellItem_CreateInstance`) plus their COM object implementations.
+namespace win32_winstorage_a
+
+pub enum ArrayBacking {
+    Empty
+    Collection(Vec<u64>)
+    CommonParent { pub folder: u64, pub items: Vec<u64> }
+    Virtualized { pub folder: u64, pub array: u64 }
+}
+
+pub struct ShellItemArrayObj {
+    pub refs: u32
+    pub clsid: port_bytes.Guid
+    pub backing: ArrayBacking
+}
+
+pub enum ArrayEnumSource {
+    Snapshot(Vec<u64>)
+    Virtualized(u64)
+}
+
+pub struct ArrayEnumObj {
+    pub refs: u32
+    pub source: ArrayEnumSource
+    pub pos: u64
+}
+
+pub struct FreeThreadedObj {
+    pub refs: u32
+    pub item: u64
+    pub pidl: Option<Vec<u8>>
+    pub marshaler: u64
+}
+
+@derive(Copy)
+pub struct FullIdListEnumObj {
+    pub refs: u32
+    pub inner_enum: u64
+    pub site: u64
+}
+
+// ---------------------------------------------------------------------------
+// `CShellItemArray` (6 COM views)
+// ---------------------------------------------------------------------------
+
+priv fn sia_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
+    let .Some(a) = st.item_arrays.remove(id) else { return 0u32 }
+    a.refs = if a.refs == std.u32.MAX { a.refs } else { a.refs + 1u32 }
+    let r = a.refs
+    st.item_arrays.insert(id, move a)
+    r
+}
+
+priv fn release_array_backing(mut st: WinstorageAState, move b: ArrayBacking) needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    match move b {
+        .Empty => {}
+        .Collection(v) => release_vec(mut st, v.view_of())
+        .CommonParent { folder, items } => {
+            release_vec(mut st, items.view_of())
+            com_release(mut st, folder)
+        }
+        .Virtualized { folder, array } => {
+            com_release(mut st, array)
+            com_release(mut st, folder)
+        }
+    }
+}
+
+priv fn sia_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(a) = st.item_arrays.remove(e.id) else { return 0u32 }
+    if a.refs <= 1u32 {
+        let bk = move a.backing
+        free_com_header(mut st, e.base, e.num_views)
+        release_array_backing(mut st, move bk)
+        0u32
+    } else {
+        a.refs -= 1u32
+        let r = a.refs
+        st.item_arrays.insert(e.id, move a)
+        r
+    }
+}
+
+priv fn sia_qi_guid(mut st: WinstorageAState, e: ComEntry, iid: port_bytes.Guid) -> Result<u64, i32> {
+    let target = if iid == IID_IUNKNOWN || iid == IID_ISHELL_ITEM_ARRAY {
+        e.base
+    } else if iid == IID_IOBJECT_ARRAY || iid == IID_IOBJECT_COLLECTION {
+        e.base + 8u64
+    } else if iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM {
+        e.base + 16u64
+    } else if iid == IID_IOBJECT_ARRAY_PRIV {
+        e.base + 24u64
+    } else if iid == IID_ISHELL_ITEM_ARRAY_INIT {
+        e.base + 32u64
+    } else if iid == IID_IITEM_DEVIRTUALIZER_PRIV {
+        e.base + 40u64
+    } else {
+        return .Err(E_NOINTERFACE)
+    }
+    let _ = sia_add_ref(mut st, e.id)
+    .Ok(target)
+}
+
+priv fn sia_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    match sia_qi_guid(mut st, e, iid) {
+        .Ok(p) => {
+            let _ = guest_wr_u64(ppv_va, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn sia_count_inner(mut st: WinstorageAState, id: u32, estimated: bool) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let virt: u64 = match st.item_arrays.get_view(id) {
+        .Some(a) => match a.backing {
+            .Empty => return .Ok(0u32)
+            .Collection(v) => return .Ok(v.len().to_u32())
+            .CommonParent { items, .. } => return .Ok(items.len().to_u32())
+            .Virtualized { array, .. } => array
+        }
+        .None => return .Err(E_INVALIDARG)
+    }
+    com_add_ref(mut st, virt)
+    if estimated {
+        if com_qi(mut st, virt, IID_IOBJECT_ARRAY_PRIV) is .Ok(pa) {
+            if readable_iface(pa, 4u64) {
+                if scratch_alloc(mut st, 8u64) is .Some(sc) {
+                    let hr = com_call_hr(mut st, pa, 3u32, [sc])
+                    let est = guest_rd_u32(sc) ?? 0u32
+                    scratch_free(mut st, sc)
+                    if hr >= 0i32 {
+                        com_release(mut st, pa)
+                        com_release(mut st, virt)
+                        return .Ok(est)
+                    }
+                }
+            }
+            com_release(mut st, pa)
+        }
+    }
+    if !readable_iface(virt, 4u64) {
+        com_release(mut st, virt)
+        return .Err(E_FAIL)
+    }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else {
+        com_release(mut st, virt)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr = com_call_hr(mut st, virt, 3u32, [sc])
+    let cnt = guest_rd_u32(sc) ?? 0u32
+    scratch_free(mut st, sc)
+    com_release(mut st, virt)
+    if hr < 0i32 { .Err(hr) } else { .Ok(cnt) }
+}
+
+priv fn sia_get_at_inner(mut st: WinstorageAState, id: u32, index: u32, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let idx = index.to_u64()
+    let (direct_item, virt_arr) = match st.item_arrays.get_view(id) {
+        .Some(a) => match a.backing {
+            .Empty => return .Err(E_FAIL)
+            .Collection(v) => {
+                if idx >= v.len() { return .Err(E_FAIL) }
+                (v[idx], 0u64)
+            }
+            .CommonParent { items, .. } => {
+                if idx >= items.len() { return .Err(E_FAIL) }
+                (items[idx], 0u64)
+            }
+            .Virtualized { array, .. } => (0u64, array)
+        }
+        .None => return .Err(E_INVALIDARG)
+    }
+    if direct_item != 0u64 {
+        com_add_ref(mut st, direct_item)
+        let res = com_qi(mut st, direct_item, iid)
+        com_release(mut st, direct_item)
+        return res
+    }
+    com_add_ref(mut st, virt_arr)
+    if !readable_iface(virt_arr, 5u64) {
+        com_release(mut st, virt_arr)
+        return .Err(E_FAIL)
+    }
+    let .Some(buf) = scratch_alloc(mut st, 24u64) else {
+        com_release(mut st, virt_arr)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = write_guid(buf, iid)
+    let hr = com_call_hr(mut st, virt_arr, 4u32, [idx, buf, buf + 16u64])
+    let out = guest_rd_u64(buf + 16u64) ?? 0u64
+    scratch_free(mut st, buf)
+    com_release(mut st, virt_arr)
+    if hr < 0i32 { .Err(hr) }
+    else if out == 0u64 { .Err(E_FAIL) }
+    else { .Ok(out) }
+}
+
+priv fn sia_snapshot_items(mut st: WinstorageAState, id: u32) -> (bool, Vec<u64>, u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(a) = st.item_arrays.remove(id) else { return (false, [], 0u64) }
+    let res: (bool, Vec<u64>, u64) = match a.backing {
+        .Empty => (false, [], 0u64)
+        .Collection(v) => (false, v.slice(0u64, v.len()), 0u64)
+        .CommonParent { items, .. } => (false, items.slice(0u64, items.len()), 0u64)
+        .Virtualized { array, .. } => (true, [], array)
+    }
+    st.item_arrays.insert(id, move a)
+    if res.0 {
+        com_add_ref(mut st, res.2)
+    } else {
+        for i in 0u64..res.1.len() { com_add_ref(mut st, res.1[i]) }
+    }
+    move res
+}
+
+priv fn sia_add_object_inner(mut st: WinstorageAState, id: u32, punk: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if punk == 0u64 || !readable_iface(punk, 3u64) { return E_INVALIDARG }
+    let allowed = match st.item_arrays.get_view(id) {
+        .Some(a) => match a.backing {
+            .Empty | .Collection(_) => true
+            _ => false
+        }
+        .None => return E_INVALIDARG
+    }
+    if !allowed { return E_UNEXPECTED }
+    let item = match com_qi(mut st, punk, IID_ISHELL_ITEM) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let .Some(a) = st.item_arrays.remove(id) else {
+        com_release(mut st, item)
+        return E_INVALIDARG
+    }
+    let hr = match move a.backing {
+        .Empty => {
+            a.backing = .Collection([item])
+            S_OK
+        }
+        .Collection(v) => {
+            if v.len() >= MAX_ARRAY_ITEMS {
+                a.backing = .Collection(move v)
+                st.item_arrays.insert(id, move a)
+                com_release(mut st, item)
+                return E_OUTOFMEMORY
+            }
+            v.push(item)
+            a.backing = .Collection(move v)
+            S_OK
+        }
+        other => {
+            a.backing = move other
+            st.item_arrays.insert(id, move a)
+            com_release(mut st, item)
+            return E_UNEXPECTED
+        }
+    }
+    st.item_arrays.insert(id, move a)
+    hr
+}
+
+priv fn alloc_shell_item_array(
+    mut st: WinstorageAState,
+    clsid: port_bytes.Guid,
+    move backing: ArrayBacking,
+    riid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(id) = alloc_obj_id(mut st) else {
+        release_array_backing(mut st, move backing)
+        return E_OUTOFMEMORY
+    }
+    let .Some(base) = alloc_com_header(
+        mut st,
+        KIND_SHELL_ITEM_ARRAY,
+        id,
+        [VT_SIA_ARRAY, VT_SIA_COLLECTION, VT_SIA_PERSIST, VT_SIA_PRIV, VT_SIA_INIT, VT_SIA_DEVIRT],
+    ) else {
+        release_array_backing(mut st, move backing)
+        return E_OUTOFMEMORY
+    }
+    st.item_arrays.insert(id, ShellItemArrayObj { refs: 1u32, clsid, backing: move backing })
+    let .Some(e) = lookup_com(st, base, KIND_SHELL_ITEM_ARRAY) else { return E_FAIL }
+    let hr = match sia_qi_guid(mut st, e, riid) {
+        .Ok(p) => {
+            let _ = guest_wr_u64(ppv_va, p)
+            S_OK
+        }
+        .Err(eh) => eh
+    }
+    let _ = sia_release(mut st, e)
+    hr
+}
+
+priv fn sia_single_prop(mut st: WinstorageAState, id: u32, slot: u32, arg: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 { return phr }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let cnt = match sia_count_inner(mut st, id, false) { .Ok(c) => c, .Err(hr) => return hr }
+    if cnt != 1u32 { return E_NOTIMPL }
+    let item2 = match sia_get_at_inner(mut st, id, 0u32, IID_ISHELL_ITEM2) { .Ok(p) => p, .Err(hr) => return hr }
+    let .Some(buf) = scratch_alloc(mut st, 24u64) else { com_release(mut st, item2); return E_OUTOFMEMORY }
+    let _ = write_guid(buf, iid)
+    let hr = com_call_hr(mut st, item2, slot, [arg, buf, buf + 16u64])
+    let out = guest_rd_u64(buf + 16u64) ?? 0u64
+    scratch_free(mut st, buf)
+    com_release(mut st, item2)
+    if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, out) }
+    hr
+}
+
+priv fn new_array_enum(mut st: WinstorageAState, move source: ArrayEnumSource, pos: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_ARRAY_ENUM, id, [VT_ARRAY_ENUM]) else { return .None }
+    st.array_enums.insert(id, ArrayEnumObj { refs: 1u32, source: move source, pos })
+    .Some(base)
+}
+
+pub fn dispatch_sia_array_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sia_add_ref(mut st, e.id).to_u64()
+        2u32 => sia_release(mut st, e).to_u64()
+        3u32 => {
+            let ppv_va = a.arg(4u64)
+            let phr = prepare_out_ptr(st, ppv_va)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(bhid) = read_guest_guid(a.r8) else { return i32_to_rax(E_POINTER) }
+            let .Some(iid) = read_guest_guid(a.r9) else { return i32_to_rax(E_POINTER) }
+            let cnt = match sia_count_inner(mut st, e.id, false) { .Ok(c) => c, .Err(hr) => return i32_to_rax(hr) }
+            if cnt != 1u32 { return i32_to_rax(E_NOTIMPL) }
+            let item = match sia_get_at_inner(mut st, e.id, 0u32, IID_ISHELL_ITEM) { .Ok(p) => p, .Err(hr) => return i32_to_rax(hr) }
+            let .Some(buf) = scratch_alloc(mut st, 40u64) else { com_release(mut st, item); return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = write_guid(buf, bhid)
+            let _ = write_guid(buf + 16u64, iid)
+            let hr = com_call_hr(mut st, item, 3u32, [a.rdx, buf, buf + 16u64, buf + 32u64])
+            let out = guest_rd_u64(buf + 32u64) ?? 0u64
+            scratch_free(mut st, buf)
+            com_release(mut st, item)
+            if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, out) }
+            i32_to_rax(hr)
+        }
+        4u32 => i32_to_rax(sia_single_prop(mut st, e.id, 8u32, a.u32(1u64).to_u64(), a.r8, a.r9))
+        5u32 => {
+            let phr = prepare_out_ptr(st, a.r9)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            if a.rdx == 0u64 || !readable(a.rdx, PKEY_SIZE) { return i32_to_rax(E_POINTER) }
+            i32_to_rax(sia_single_prop(mut st, e.id, 11u32, a.rdx, a.r8, a.r9))
+        }
+        6u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 || !writable_guest(st, out_va, 4u64) { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(out_va, 0u32)
+            let mode = a.u32(1u64) & 3u32
+            let mask = a.u32(2u64)
+            if mode == 0u32 { return i32_to_rax(E_INVALIDARG) }
+            let (is_virt, items, virt) = sia_snapshot_items(mut st, e.id)
+            let .Some(sc) = scratch_alloc(mut st, 32u64) else {
+                if is_virt { com_release(mut st, virt) } else { release_vec(mut st, items.view_of()) }
+                return i32_to_rax(E_OUTOFMEMORY)
+            }
+            let combined: u32 = 0u32
+            let seen = false
+            let err_hr: i32 = S_OK
+            if !is_virt {
+                for i in 0u64..items.len() {
+                    let it = items[i]
+                    if !readable_iface(it, 7u64) { err_hr = E_FAIL; break }
+                    let _ = guest_wr_u32(sc, 0u32)
+                    let hr = com_call_hr(mut st, it, 6u32, [mask.to_u64(), sc])
+                    if hr < 0i32 { err_hr = hr; break }
+                    let attr = (guest_rd_u32(sc) ?? 0u32) & mask
+                    if !seen { combined = attr; seen = true }
+                    else if mode == 2u32 { combined = combined | attr }
+                    else { combined = combined & attr }
+                }
+                release_vec(mut st, items.view_of())
+            } else {
+                if !readable_iface(virt, 5u64) {
+                    err_hr = E_FAIL
+                } else {
+                    let hc = com_call_hr(mut st, virt, 3u32, [sc])
+                    let total = (guest_rd_u32(sc) ?? 0u32).to_u64()
+                    if hc < 0i32 {
+                        err_hr = hc
+                    } else {
+                        let limit = min64(total, MAX_ARRAY_ITEMS)
+                        let _ = write_guid(sc + 8u64, IID_ISHELL_ITEM)
+                        for i in 0u64..limit {
+                            let _ = guest_wr_u64(sc + 24u64, 0u64)
+                            let ha = com_call_hr(mut st, virt, 4u32, [i, sc + 8u64, sc + 24u64])
+                            let it = guest_rd_u64(sc + 24u64) ?? 0u64
+                            if ha < 0i32 || it == 0u64 { err_hr = if ha < 0i32 { ha } else { E_FAIL }; break }
+                            if !readable_iface(it, 7u64) { com_release(mut st, it); err_hr = E_FAIL; break }
+                            let _ = guest_wr_u32(sc, 0u32)
+                            let hgt = com_call_hr(mut st, it, 6u32, [mask.to_u64(), sc])
+                            com_release(mut st, it)
+                            if hgt < 0i32 { err_hr = hgt; break }
+                            let attr = (guest_rd_u32(sc) ?? 0u32) & mask
+                            if !seen { combined = attr; seen = true }
+                            else if mode == 2u32 { combined = combined | attr }
+                            else { combined = combined & attr }
+                        }
+                    }
+                }
+                com_release(mut st, virt)
+            }
+            scratch_free(mut st, sc)
+            if err_hr < 0i32 { return i32_to_rax(err_hr) }
+            let _ = guest_wr_u32(out_va, combined)
+            i32_to_rax(if combined == mask { S_OK } else { S_FALSE })
+        }
+        7u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            match sia_count_inner(mut st, e.id, false) {
+                .Ok(c) => { let _ = guest_wr_u32(a.rdx, c); i32_to_rax(S_OK) }
+                .Err(hr) => i32_to_rax(hr)
+            }
+        }
+        8u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            match sia_get_at_inner(mut st, e.id, a.u32(1u64), IID_ISHELL_ITEM) {
+                .Ok(p) => { let _ = guest_wr_u64(a.r8, p); i32_to_rax(S_OK) }
+                .Err(hr) => i32_to_rax(hr)
+            }
+        }
+        9u32 => {
+            let phr = prepare_out_ptr(st, a.rdx)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let (is_virt, items, virt) = sia_snapshot_items(mut st, e.id)
+            let src = if is_virt { ArrayEnumSource.Virtualized(virt) } else { ArrayEnumSource.Snapshot(move items) }
+            match new_array_enum(mut st, move src, 0u64) {
+                .Some(ep) => { let _ = guest_wr_u64(a.rdx, ep); i32_to_rax(S_OK) }
+                .None => i32_to_rax(E_OUTOFMEMORY)
+            }
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_sia_collection_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sia_add_ref(mut st, e.id).to_u64()
+        2u32 => sia_release(mut st, e).to_u64()
+        3u32 => dispatch_sia_array_slot(mut st, 7u32, a)
+        4u32 => {
+            let phr = prepare_out_ptr(st, a.r9)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(iid) = read_guest_guid(a.r8) else { return i32_to_rax(E_POINTER) }
+            match sia_get_at_inner(mut st, e.id, a.u32(1u64), iid) {
+                .Ok(p) => { let _ = guest_wr_u64(a.r9, p); i32_to_rax(S_OK) }
+                .Err(hr) => i32_to_rax(hr)
+            }
+        }
+        5u32 => i32_to_rax(sia_add_object_inner(mut st, e.id, a.rdx))
+        6u32 => {
+            let src = a.rdx
+            if src == 0u64 || !readable_iface(src, 5u64) { return i32_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, src)
+            let .Some(buf) = scratch_alloc(mut st, 24u64) else { com_release(mut st, src); return i32_to_rax(E_OUTOFMEMORY) }
+            let hc = com_call_hr(mut st, src, 3u32, [buf])
+            let cnt = (guest_rd_u32(buf) ?? 0u32).to_u64()
+            if hc < 0i32 || cnt > MAX_ARRAY_ITEMS {
+                scratch_free(mut st, buf)
+                com_release(mut st, src)
+                return i32_to_rax(if hc < 0i32 { hc } else { E_OUTOFMEMORY })
+            }
+            let _ = write_guid(buf, IID_ISHELL_ITEM)
+            for i in 0u64..cnt {
+                let _ = guest_wr_u64(buf + 16u64, 0u64)
+                let ha = com_call_hr(mut st, src, 4u32, [i, buf, buf + 16u64])
+                let it = guest_rd_u64(buf + 16u64) ?? 0u64
+                if ha < 0i32 || it == 0u64 {
+                    scratch_free(mut st, buf)
+                    com_release(mut st, src)
+                    return i32_to_rax(if ha < 0i32 { ha } else { E_FAIL })
+                }
+                let hadd = sia_add_object_inner(mut st, e.id, it)
+                com_release(mut st, it)
+                if hadd < 0i32 {
+                    scratch_free(mut st, buf)
+                    com_release(mut st, src)
+                    return i32_to_rax(hadd)
+                }
+            }
+            scratch_free(mut st, buf)
+            com_release(mut st, src)
+            i32_to_rax(S_OK)
+        }
+        7u32 | 8u32 => i32_to_rax(E_NOTIMPL)
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_sia_persist_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sia_add_ref(mut st, e.id).to_u64()
+        2u32 => sia_release(mut st, e).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, GUID_SIZE) { return i32_to_rax(E_POINTER) }
+            let clsid = match st.item_arrays.get_view(e.id) {
+                .Some(arr) => match arr.backing {
+                    .Empty => CLSID_SHELL_ITEM_ARRAY
+                    .CommonParent { .. } => if arr.clsid != GUID_ZERO { arr.clsid } else { CLSID_SHELL_ITEM_ARRAY_COMMON_PARENT }
+                    .Collection(_) | .Virtualized { .. } => if arr.clsid != GUID_ZERO { arr.clsid } else { CLSID_SHELL_ITEM_ARRAY_AS_COLLECTION }
+                }
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            let _ = write_guid(a.rdx, clsid)
+            i32_to_rax(S_OK)
+        }
+        4u32 => i32_to_rax(S_FALSE)
+        5u32 | 6u32 => i32_to_rax(E_NOTIMPL)
+        7u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            i32_to_rax(E_NOTIMPL)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_sia_priv_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sia_add_ref(mut st, e.id).to_u64()
+        2u32 => sia_release(mut st, e).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            match sia_count_inner(mut st, e.id, true) {
+                .Ok(c) => { let _ = guest_wr_u32(a.rdx, c); i32_to_rax(S_OK) }
+                .Err(hr) => i32_to_rax(hr)
+            }
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_sia_init_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sia_add_ref(mut st, e.id).to_u64()
+        2u32 => sia_release(mut st, e).to_u64()
+        3u32 => {
+            let psf = a.rdx
+            let poa = a.r8
+            if poa == 0u64 || !readable_iface(poa, 5u64) { return i32_to_rax(E_INVALIDARG) }
+            if psf != 0u64 && !readable_iface(psf, 3u64) { return i32_to_rax(E_INVALIDARG) }
+            let is_empty = match st.item_arrays.get_view(e.id) {
+                .Some(arr) => arr.backing is .Empty
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            if !is_empty { return i32_to_rax(E_UNEXPECTED) }
+            com_add_ref(mut st, poa)
+            if psf != 0u64 { com_add_ref(mut st, psf) }
+            let .Some(arr) = st.item_arrays.remove(e.id) else {
+                com_release(mut st, poa)
+                com_release(mut st, psf)
+                return i32_to_rax(E_INVALIDARG)
+            }
+            if arr.backing is .Empty {
+                arr.backing = .Virtualized { folder: psf, array: poa }
+                st.item_arrays.insert(e.id, move arr)
+                i32_to_rax(S_OK)
+            } else {
+                st.item_arrays.insert(e.id, move arr)
+                com_release(mut st, poa)
+                com_release(mut st, psf)
+                i32_to_rax(E_UNEXPECTED)
+            }
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_sia_devirt_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sia_add_ref(mut st, e.id).to_u64()
+        2u32 => sia_release(mut st, e).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            let virt = match st.item_arrays.get_view(e.id) {
+                .Some(arr) => match arr.backing {
+                    .Virtualized { array, .. } => array
+                    _ => return i32_to_rax(E_FAIL)
+                }
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            com_add_ref(mut st, virt)
+            let dv_res = com_qi(mut st, virt, IID_IITEM_DEVIRTUALIZER_PRIV)
+            com_release(mut st, virt)
+            let .Ok(dv) = dv_res else { return i32_to_rax(E_FAIL) }
+            if !readable_iface(dv, 4u64) { com_release(mut st, dv); return i32_to_rax(E_FAIL) }
+            let .Some(sc) = scratch_alloc(mut st, 8u64) else { com_release(mut st, dv); return i32_to_rax(E_OUTOFMEMORY) }
+            let hr = com_call_hr(mut st, dv, 3u32, [sc])
+            let ms = guest_rd_u32(sc) ?? 0u32
+            scratch_free(mut st, sc)
+            com_release(mut st, dv)
+            if hr >= 0i32 { let _ = guest_wr_u32(a.rdx, ms) }
+            i32_to_rax(hr)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ArrayEnumObj` (`IEnumShellItems`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_array_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ARRAY_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => {
+            let phr = prepare_out_ptr(st, a.r8)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUM_SHELL_ITEMS {
+                if st.array_enums.remove(e.id) is .Some(en) {
+                    en.refs += 1u32
+                    st.array_enums.insert(e.id, move en)
+                }
+                let _ = guest_wr_u64(a.r8, e.base)
+                return i32_to_rax(S_OK)
+            }
+            i32_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(en) = st.array_enums.remove(e.id) else { return 0u64 }
+            en.refs = if en.refs == std.u32.MAX { en.refs } else { en.refs + 1u32 }
+            let r = en.refs
+            st.array_enums.insert(e.id, move en)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(en) = st.array_enums.remove(e.id) else { return 0u64 }
+            if en.refs <= 1u32 {
+                let src = move en.source
+                free_com_header(mut st, e.base, e.num_views)
+                match move src {
+                    .Snapshot(v) => release_vec(mut st, v.view_of())
+                    .Virtualized(va) => com_release(mut st, va)
+                }
+                0u64
+            } else {
+                en.refs -= 1u32
+                let r = en.refs
+                st.array_enums.insert(e.id, move en)
+                r.to_u64()
+            }
+        }
+        3u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rgelt = a.r8
+            let fetched_va = a.r9
+            if fetched_va != 0u64 {
+                if !writable_guest(st, fetched_va, 4u64) { return i32_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(fetched_va, 0u32)
+            } else if celt != 1u64 {
+                return i32_to_rax(E_INVALIDARG)
+            }
+            if celt == 0u64 { return i32_to_rax(S_OK) }
+            if celt > MAX_ARRAY_ITEMS { return i32_to_rax(E_OUTOFMEMORY) }
+            let .Some(bytes) = checked_mul64(celt, 8u64) else { return i32_to_rax(E_POINTER) }
+            if rgelt == 0u64 || !writable_guest(st, rgelt, bytes) { return i32_to_rax(E_POINTER) }
+            for i in 0u64..celt { let _ = guest_wr_u64(rgelt + i * 8u64, 0u64) }
+            let .Some(en) = st.array_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            match move en.source {
+                .Snapshot(v) => {
+                    let start = en.pos
+                    let end = min64(sat_add64(start, celt), v.len())
+                    let batch = v.slice(start, end)
+                    en.pos = end
+                    en.source = .Snapshot(move v)
+                    st.array_enums.insert(e.id, move en)
+                    for i in 0u64..batch.len() {
+                        com_add_ref(mut st, batch[i])
+                        let _ = guest_wr_u64(rgelt + i * 8u64, batch[i])
+                    }
+                    if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, batch.len().to_u32()) }
+                    i32_to_rax(if batch.len() == celt { S_OK } else { S_FALSE })
+                }
+                .Virtualized(va) => {
+                    let start = en.pos
+                    en.source = .Virtualized(va)
+                    st.array_enums.insert(e.id, move en)
+                    if !readable_iface(va, 5u64) { return i32_to_rax(E_FAIL) }
+                    let .Some(buf) = scratch_alloc(mut st, 24u64) else { return i32_to_rax(E_OUTOFMEMORY) }
+                    let hc = com_call_hr(mut st, va, 3u32, [buf])
+                    let total = (guest_rd_u32(buf) ?? 0u32).to_u64()
+                    if hc < 0i32 { scratch_free(mut st, buf); return i32_to_rax(hc) }
+                    let avail = min64(sat_sub64(total, start), celt)
+                    let fetched: Vec<u64> = []
+                    let _ = write_guid(buf, IID_ISHELL_ITEM)
+                    for i in 0u64..avail {
+                        let _ = guest_wr_u64(buf + 16u64, 0u64)
+                        let ha = com_call_hr(mut st, va, 4u32, [start + i, buf, buf + 16u64])
+                        let it = guest_rd_u64(buf + 16u64) ?? 0u64
+                        if ha < 0i32 || it == 0u64 {
+                            scratch_free(mut st, buf)
+                            release_vec(mut st, fetched.view_of())
+                            return i32_to_rax(if ha < 0i32 { ha } else { E_FAIL })
+                        }
+                        fetched.push(it)
+                    }
+                    scratch_free(mut st, buf)
+                    if st.array_enums.remove(e.id) is .Some(en2) {
+                        en2.pos = sat_add64(start, fetched.len())
+                        st.array_enums.insert(e.id, move en2)
+                    }
+                    for i in 0u64..fetched.len() { let _ = guest_wr_u64(rgelt + i * 8u64, fetched[i]) }
+                    if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, fetched.len().to_u32()) }
+                    i32_to_rax(if fetched.len() == celt { S_OK } else { S_FALSE })
+                }
+            }
+        }
+        4u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let .Some(en) = st.array_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            match move en.source {
+                .Snapshot(v) => {
+                    let target = sat_add64(en.pos, celt)
+                    let ok = target <= v.len()
+                    en.pos = if ok { target } else { v.len() }
+                    en.source = .Snapshot(move v)
+                    st.array_enums.insert(e.id, move en)
+                    i32_to_rax(if ok { S_OK } else { S_FALSE })
+                }
+                .Virtualized(va) => {
+                    en.source = .Virtualized(va)
+                    st.array_enums.insert(e.id, move en)
+                    if !readable_iface(va, 4u64) { return i32_to_rax(E_FAIL) }
+                    let .Some(sc) = scratch_alloc(mut st, 8u64) else { return i32_to_rax(E_OUTOFMEMORY) }
+                    let hc = com_call_hr(mut st, va, 3u32, [sc])
+                    let total = (guest_rd_u32(sc) ?? 0u32).to_u64()
+                    scratch_free(mut st, sc)
+                    if hc < 0i32 { return i32_to_rax(hc) }
+                    let .Some(en2) = st.array_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+                    let target = sat_add64(en2.pos, celt)
+                    let ok = target <= total
+                    en2.pos = if ok { target } else { total }
+                    st.array_enums.insert(e.id, move en2)
+                    i32_to_rax(if ok { S_OK } else { S_FALSE })
+                }
+            }
+        }
+        5u32 => {
+            if st.array_enums.remove(e.id) is .Some(en) {
+                en.pos = 0u64
+                st.array_enums.insert(e.id, move en)
+            }
+            i32_to_rax(S_OK)
+        }
+        6u32 => {
+            let phr = prepare_out_ptr(st, a.rdx)
+            if phr < 0i32 { return i32_to_rax(phr) }
+            let (is_virt, snap, va, pos) = match st.array_enums.get_view(e.id) {
+                .Some(en) => match en.source {
+                    .Snapshot(v) => (false, v.slice(0u64, v.len()), 0u64, en.pos)
+                    .Virtualized(p) => (true, Vec.new<u64>(), p, en.pos)
+                }
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            if is_virt {
+                com_add_ref(mut st, va)
+            } else {
+                for i in 0u64..snap.len() { com_add_ref(mut st, snap[i]) }
+            }
+            let src = if is_virt { ArrayEnumSource.Virtualized(va) } else { ArrayEnumSource.Snapshot(move snap) }
+            match new_array_enum(mut st, move src, pos) {
+                .Some(cp) => { let _ = guest_wr_u64(a.rdx, cp); i32_to_rax(S_OK) }
+                .None => i32_to_rax(E_OUTOFMEMORY)
+            }
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+

@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage.rs (StorageFolder,
+// StorageFile, StorageItem, KnownFolders) and storage_items.rs (all 9 exports).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/windows.storage/main.c:
+// Copyright (C) 2025 Mohamad Al-Jaf, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WinRT `StorageFolder`, `StorageFile`, `IStorageItem`, `KnownFolders`,
+/// `IStorageItemInternalCrossProcess`, and all `9` `storage_items.rs` exports
+/// (`CreateStorageItemFromPath_FullTrustCaller@5`,
+/// `STORAGE_CreateStorageItemFromPath_FullTrustCaller`,
+/// `CreateStorageItemFromPath_PartialTrustCaller`,
+/// `STORAGE_CreateStorageItemFromPath_PartialTrustCaller`,
+/// `STORAGE_GetShellItemFromStorageItem`, `#923`,
+/// `STORAGE_SHGetDesktopFolderWorker`, `SHCreateItemWithParentAndChildId`,
+/// `SHCreateShellItemArrayWithFolderParent`).
+namespace win32_winstorage_a
+
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const TOKEN_QUERY: u32 = 0x0008u32
+priv const TOKEN_TYPE_CLASS: u32 = 8u32
+priv const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9u32
+priv const TOKEN_IS_APP_CONTAINER_CLASS: u32 = 29u32
+priv const TOKEN_IS_RESTRICTED_CLASS: u32 = 40u32
+priv const TOKEN_IMPERSONATION: u32 = 2u32
+priv const SECURITY_IMPERSONATION: u32 = 2u32
+priv const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000u32
+priv const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000u32
+priv const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000u32
+priv const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000u32
+priv const SECURITY_MANDATORY_PROTECTED_RID: u32 = 0x5000u32
+
+pub struct StorageItemObj {
+    pub refs: u32
+    pub win_path: str
+    pub is_file: bool
+    pub simple: bool
+    pub has_internal: bool
+}
+
+pub fn user_vfs_base() -> str needs { WinstorageAHost } {
+    let user = WinstorageAHost.user_name()
+    let u = if user.is_empty() { "player" } else { move user }
+    "C:\\users\\$u"
+}
+
+priv fn join_win_child(base: str, name: str) -> str {
+    let end = base.len()
+    while end > 0u64 {
+        let b = base.byte(end - 1u64)
+        if b == '\\' || b == '/' { end -= 1u64 } else { break }
+    }
+    let start: u64 = 0u64
+    while start < name.len() {
+        let b = name.byte(start)
+        if b == '\\' || b == '/' { start += 1u64 } else { break }
+    }
+    let lhs = base[0u64..end].clone()
+    let rhs = name[start..name.len()].clone()
+    "$lhs\\$rhs"
+}
+
+priv fn parent_win_dir(win_path: str) -> Option<str> {
+    let end = win_path.len()
+    while end > 0u64 {
+        let b = win_path.byte(end - 1u64)
+        if b == '\\' || b == '/' { end -= 1u64 } else { break }
+    }
+    let cut = end
+    while cut > 0u64 {
+        let b = win_path.byte(cut - 1u64)
+        if b == '\\' || b == '/' { break }
+        cut -= 1u64
+    }
+    if cut == 0u64 { return .None }
+    let p_end = if cut > 1u64 { cut - 1u64 } else { cut }
+    if p_end == 2u64 && win_path.byte(1u64) == ':' {
+        return .Some(win_path[0u64..3u64].clone())
+    }
+    .Some(win_path[0u64..p_end].clone())
+}
+
+pub fn windows_file_type(win_path: str) -> str {
+    let leaf = last_path_segment_raw(win_path)
+    let dot: u64 = leaf.len()
+    let i = leaf.len()
+    while i > 0u64 {
+        i -= 1u64
+        if leaf.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot > 0u64 && dot + 1u64 < leaf.len() {
+        leaf[dot..leaf.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn alloc_storage_object(
+    mut st: WinstorageAState,
+    win_path: str,
+    is_file: bool,
+    simple: bool,
+    has_internal: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let primary = if is_file { VT_STORAGE_FILE } else { VT_STORAGE_FOLDER }
+    let base_opt = if has_internal {
+        alloc_com_header(mut st, KIND_STORAGE_ITEM, id, [primary, VT_STORAGE_ITEM, VT_STORAGE_ITEM_INTERNAL])
+    } else {
+        alloc_com_header(mut st, KIND_STORAGE_ITEM, id, [primary, VT_STORAGE_ITEM])
+    }
+    let .Some(base) = base_opt else { return .None }
+    st.storage_items.insert(id, StorageItemObj { refs: 1u32, win_path: win_path.clone(), is_file, simple, has_internal })
+    .Some(base)
+}
+
+pub fn create_storage_folder(mut st: WinstorageAState, win_path: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let _ = WinstorageAHost.vfs_create_dir_all(win_path)
+    alloc_storage_object(mut st, win_path, false, false, false)
+}
+
+pub fn create_storage_file(mut st: WinstorageAState, win_path: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_storage_object(mut st, win_path, true, false, false)
+}
+
+priv fn sf_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
+    let .Some(s) = st.storage_items.remove(id) else { return 0u32 }
+    s.refs = if s.refs == std.u32.MAX { s.refs } else { s.refs + 1u32 }
+    let r = s.refs
+    st.storage_items.insert(id, move s)
+    r
+}
+
+priv fn sf_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = st.storage_items.remove(e.id) else { return 0u32 }
+    if s.refs <= 1u32 {
+        free_com_header(mut st, e.base, e.num_views)
+        0u32
+    } else {
+        s.refs -= 1u32
+        let r = s.refs
+        st.storage_items.insert(e.id, move s)
+        r
+    }
+}
+
+priv fn sf_qi_guid(mut st: WinstorageAState, e: ComEntry, iid: port_bytes.Guid) -> Result<u64, i32> {
+    let (is_file, has_internal) = match st.storage_items.get_view(e.id) {
+        .Some(s) => (s.is_file, s.has_internal)
+        .None => return .Err(E_INVALIDARG)
+    }
+    let primary_iid = if is_file { IID_ISTORAGE_FILE } else { IID_ISTORAGE_FOLDER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILE_OBJECT || iid == primary_iid {
+        e.base
+    } else if iid == IID_ISTORAGE_ITEM {
+        e.base + 8u64
+    } else if iid == IID_STORAGE_ITEM_INTERNAL_CROSS_PROCESS && has_internal {
+        e.base + 16u64
+    } else {
+        return .Err(E_NOINTERFACE)
+    }
+    let _ = sf_add_ref(mut st, e.id)
+    .Ok(target)
+}
+
+priv fn sf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    match sf_qi_guid(mut st, e, iid) {
+        .Ok(p) => {
+            let _ = guest_wr_u64(ppv_va, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn sf_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    match slot {
+        0u32 => i32_to_rax(sf_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sf_add_ref(mut st, e.id).to_u64()
+        2u32 => sf_release(mut st, e).to_u64()
+        3u32 => {
+            let is_file = match st.storage_items.get_view(e.id) { .Some(s) => s.is_file, .None => return i32_to_rax(E_INVALIDARG) }
+            let primary = if is_file { IID_ISTORAGE_FILE } else { IID_ISTORAGE_FOLDER }
+            i32_to_rax(alloc_cotask_iids([primary, IID_ISTORAGE_ITEM], a.rdx, a.r8))
+        }
+        4u32 => {
+            let is_file = match st.storage_items.get_view(e.id) { .Some(s) => s.is_file, .None => return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(write_rcn(if is_file { RC_STORAGE_FILE } else { RC_STORAGE_FOLDER }, a.rdx))
+        }
+        5u32 => i32_to_rax(write_trust_level(a.rdx))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn sf_create_file(mut st: WinstorageAState, e: ComEntry, name_h: u64, options: i32, op_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if op_out == 0u64 || !writable(op_out, 8u64) { return E_POINTER }
+    write_null_out(op_out)
+    let child_name = hstring_to_str_lossy(name_h)
+    if child_name.is_empty() { return E_INVALIDARG }
+    let base_path = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return E_INVALIDARG }
+    let child_win = join_win_child(base_path, child_name)
+    let meta = match WinstorageAHost.vfs_metadata(child_win) {
+        .Ok(m) => m
+        .Err(_) | .Unavailable => {
+            let .Some(op) = create_completed_async_op(mut st, IID_IASYNC_OP_STORAGE_FILE, false, E_FAIL, .ComPtr(0u64)) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(op_out, op)
+            return S_OK
+        }
+    }
+    if parent_win_dir(child_win) is .Some(pd) {
+        let _ = WinstorageAHost.vfs_create_dir_all(pd)
+    }
+    let hr = if meta.exists {
+        if options == COLLISION_FAIL_IF_EXISTS {
+            HRESULT_ERROR_ALREADY_EXISTS
+        } else if options == COLLISION_OPEN_IF_EXISTS {
+            S_OK
+        } else if options == COLLISION_REPLACE_EXISTING || options == COLLISION_GENERATE_UNIQUE {
+            match WinstorageAHost.vfs_create_file(child_win, true) {
+                .Handled(c) => if c == ERROR_SUCCESS { S_OK } else { E_FAIL }
+                .Unavailable => E_FAIL
+            }
+        } else {
+            E_INVALIDARG
+        }
+    } else {
+        match WinstorageAHost.vfs_create_file(child_win, true) {
+            .Handled(c) => if c == ERROR_SUCCESS { S_OK } else { E_FAIL }
+            .Unavailable => E_FAIL
+        }
+    }
+    let item_ptr = if hr >= 0i32 { create_storage_file(mut st, child_win) ?? 0u64 } else { 0u64 }
+    let .Some(op) = create_completed_async_op(mut st, IID_IASYNC_OP_STORAGE_FILE, false, hr, .ComPtr(item_ptr)) else {
+        com_release(mut st, item_ptr)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(op_out, op)
+    S_OK
+}
+
+priv fn sf_create_folder(mut st: WinstorageAState, e: ComEntry, name_h: u64, options: i32, op_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if op_out == 0u64 || !writable(op_out, 8u64) { return E_POINTER }
+    write_null_out(op_out)
+    let child_name = hstring_to_str_lossy(name_h)
+    if child_name.is_empty() { return E_INVALIDARG }
+    let base_path = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return E_INVALIDARG }
+    let child_win = join_win_child(base_path, child_name)
+    let meta = match WinstorageAHost.vfs_metadata(child_win) {
+        .Ok(m) => m
+        .Err(_) | .Unavailable => {
+            let .Some(op) = create_completed_async_op(mut st, IID_IASYNC_OP_STORAGE_FOLDER, false, E_FAIL, .ComPtr(0u64)) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(op_out, op)
+            return S_OK
+        }
+    }
+    let hr = if meta.exists {
+        if options == COLLISION_FAIL_IF_EXISTS {
+            HRESULT_ERROR_ALREADY_EXISTS
+        } else if options == COLLISION_OPEN_IF_EXISTS || options == COLLISION_REPLACE_EXISTING || options == COLLISION_GENERATE_UNIQUE {
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    } else {
+        match WinstorageAHost.vfs_create_dir_all(child_win) {
+            .Handled(c) => if c == ERROR_SUCCESS { S_OK } else { E_FAIL }
+            .Unavailable => E_FAIL
+        }
+    }
+    let folder_ptr = if hr >= 0i32 { create_storage_folder(mut st, child_win) ?? 0u64 } else { 0u64 }
+    let .Some(op) = create_completed_async_op(mut st, IID_IASYNC_OP_STORAGE_FOLDER, false, hr, .ComPtr(folder_ptr)) else {
+        com_release(mut st, folder_ptr)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(op_out, op)
+    S_OK
+}
+
+priv fn sf_get_child_async(mut st: WinstorageAState, e: ComEntry, name_h: u64, op_out: u64, mode: u32) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if op_out == 0u64 || !writable(op_out, 8u64) { return E_POINTER }
+    write_null_out(op_out)
+    let child_name = hstring_to_str_lossy(name_h)
+    let base_path = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return E_INVALIDARG }
+    let child_win = join_win_child(base_path, child_name)
+    let op_iid = if mode == 0u32 { IID_IASYNC_OP_STORAGE_FILE }
+        else if mode == 1u32 { IID_IASYNC_OP_STORAGE_FOLDER }
+        else { IID_IASYNC_OP_ISTORAGE_ITEM }
+    let hr = HRESULT_ERROR_FILE_NOT_FOUND
+    let ptr: u64 = 0u64
+    if WinstorageAHost.vfs_metadata(child_win) is .Ok(m) {
+        if mode == 0u32 && m.exists && m.is_file {
+            hr = S_OK
+            ptr = create_storage_file(mut st, child_win) ?? 0u64
+        } else if mode == 1u32 && m.exists && m.is_dir {
+            hr = S_OK
+            ptr = create_storage_folder(mut st, child_win) ?? 0u64
+        } else if mode == 2u32 && m.exists && m.is_dir {
+            hr = S_OK
+            let f = create_storage_folder(mut st, child_win) ?? 0u64
+            ptr = if f != 0u64 { f + 8u64 } else { 0u64 }
+        } else if mode == 2u32 && m.exists && m.is_file {
+            hr = S_OK
+            let f = create_storage_file(mut st, child_win) ?? 0u64
+            ptr = if f != 0u64 { f + 8u64 } else { 0u64 }
+        }
+    }
+    let .Some(op) = create_completed_async_op(mut st, op_iid, false, hr, .ComPtr(ptr)) else {
+        com_release(mut st, ptr)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(op_out, op)
+    S_OK
+}
+
+pub fn dispatch_storage_folder_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_STORAGE_ITEM) else { return i32_to_rax(E_INVALIDARG) }
+    if slot <= 5u32 { return sf_common_slot(mut st, e, slot, a) }
+    match slot {
+        6u32 => i32_to_rax(sf_create_file(mut st, e, a.rdx, COLLISION_FAIL_IF_EXISTS, a.r8))
+        7u32 => i32_to_rax(sf_create_file(mut st, e, a.rdx, a.i32(2u64), a.r9))
+        8u32 => i32_to_rax(sf_create_folder(mut st, e, a.rdx, COLLISION_FAIL_IF_EXISTS, a.r8))
+        9u32 => i32_to_rax(sf_create_folder(mut st, e, a.rdx, a.i32(2u64), a.r9))
+        10u32 => i32_to_rax(sf_get_child_async(mut st, e, a.rdx, a.r8, 0u32))
+        11u32 => i32_to_rax(sf_get_child_async(mut st, e, a.rdx, a.r8, 1u32))
+        12u32 => i32_to_rax(sf_get_child_async(mut st, e, a.rdx, a.r8, 2u32))
+        13u32 | 14u32 | 15u32 => {
+            write_null_out(a.rdx)
+            i32_to_rax(E_NOTIMPL)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_storage_file_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_STORAGE_ITEM) else { return i32_to_rax(E_INVALIDARG) }
+    if slot <= 5u32 { return sf_common_slot(mut st, e, slot, a) }
+    if slot == 6u32 {
+        let wp = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+        return i32_to_rax(write_rcn(windows_file_type(wp), a.rdx))
+    }
+    if slot == 7u32 {
+        return i32_to_rax(write_rcn("application/octet-stream", a.rdx))
+    }
+    i32_to_rax(E_NOTIMPL)
+}
+
+pub fn dispatch_storage_item_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_STORAGE_ITEM) else { return i32_to_rax(E_INVALIDARG) }
+    if slot <= 5u32 { return sf_common_slot(mut st, e, slot, a) }
+    match slot {
+        6u32 | 9u32 => { write_null_out(a.r8); i32_to_rax(E_NOTIMPL) }
+        7u32 => { write_null_out(a.r9); i32_to_rax(E_NOTIMPL) }
+        8u32 | 10u32 => { write_null_out(a.rdx); i32_to_rax(E_NOTIMPL) }
+        11u32 => {
+            let wp = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(write_rcn(last_path_segment(wp), a.rdx))
+        }
+        12u32 => {
+            let wp = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(write_rcn(wp, a.rdx))
+        }
+        13u32 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return i32_to_rax(E_POINTER) }
+            let is_file = match st.storage_items.get_view(e.id) { .Some(s) => s.is_file, .None => return i32_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, if is_file { FILE_ATTR_NORMAL_WINRT } else { FILE_ATTR_DIRECTORY_WINRT })
+            i32_to_rax(S_OK)
+        }
+        14u32 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 8u64) { return i32_to_rax(E_POINTER) }
+            let wp = match st.storage_items.get_view(e.id) { .Some(s) => s.win_path.clone(), .None => return i32_to_rax(E_INVALIDARG) }
+            match WinstorageAHost.vfs_metadata(wp) {
+                .Ok(m) => {
+                    if !m.exists { return i32_to_rax(E_FAIL) }
+                    let _ = guest_wr_u64(a.rdx, m.created_filetime.cast_unsigned())
+                    i32_to_rax(S_OK)
+                }
+                .Err(_) | .Unavailable => i32_to_rax(E_FAIL)
+            }
+        }
+        15u32 => {
+            if a.r8 == 0u64 || !writable(a.r8, 1u64) { return i32_to_rax(E_POINTER) }
+            let is_file = match st.storage_items.get_view(e.id) { .Some(s) => s.is_file, .None => return i32_to_rax(E_INVALIDARG) }
+            let expected = if is_file { STORAGE_ITEM_TYPE_FILE } else { STORAGE_ITEM_TYPE_FOLDER }
+            let _ = guest_wr_u8(a.r8, if a.i32(1u64) == expected { 1u8 } else { 0u8 })
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn create_shell_item_for_path(win_path: str, simple: bool, iid: port_bytes.Guid, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if simple {
+        let pidl = match WinstorageAHost.shell_simple_id_list_from_path(win_path) {
+            .Handled(p) => p
+            .Unavailable => 0u64
+        }
+        if pidl == 0u64 { return E_FAIL }
+        let res = WinstorageAHost.shell_create_item_from_id_list(pidl, iid)
+        WinstorageAHost.shell_il_free(pidl)
+        match res {
+            .Handled { hr, ptr } => {
+                if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, ptr) }
+                hr
+            }
+            .Unavailable => E_FAIL
+        }
+    } else {
+        match WinstorageAHost.shell_create_item_from_parsing_name(win_path, iid) {
+            .Handled { hr, ptr } => {
+                if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, ptr) }
+                hr
+            }
+            .Unavailable => E_FAIL
+        }
+    }
+}
+
+pub fn dispatch_storage_internal_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_STORAGE_ITEM) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(sf_qi(mut st, e, a.rdx, a.r8))
+        1u32 => sf_add_ref(mut st, e.id).to_u64()
+        2u32 => sf_release(mut st, e).to_u64()
+        3u32 => {
+            if a.r8 == 0u64 || !writable(a.r8, 8u64) { return i32_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            let (wp, simple) = match st.storage_items.get_view(e.id) {
+                .Some(s) => (s.win_path.clone(), s.simple)
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            i32_to_rax(create_shell_item_for_path(wp, simple, iid, a.r8))
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KnownFolders (IActivationFactory + IKnownFoldersStatics)
+// ---------------------------------------------------------------------------
+
+pub fn kff_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILE_OBJECT || iid == IID_IACTIVATION_FACTORY {
+        e.base
+    } else if iid == IID_IKNOWN_FOLDERS_STATICS {
+        e.base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = simple_add_ref(mut st, e.id)
+    let _ = guest_wr_u64(ppv_va, target)
+    S_OK
+}
+
+pub fn dispatch_kf_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_KF_FACTORY) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => i32_to_rax(kff_qi(mut st, e, a.rdx, a.r8))
+        1u32 => simple_add_ref(mut st, e.id).to_u64()
+        2u32 => simple_release(mut st, e).to_u64()
+        3u32 => i32_to_rax(alloc_cotask_iids([IID_IACTIVATION_FACTORY, IID_IKNOWN_FOLDERS_STATICS], a.rdx, a.r8))
+        4u32 => i32_to_rax(write_rcn(RC_KNOWN_FOLDERS, a.rdx))
+        5u32 => i32_to_rax(write_trust_level(a.rdx))
+        6u32 => { write_null_out(a.rdx); i32_to_rax(E_NOTIMPL) }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_kf_statics_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if slot <= 5u32 { return dispatch_kf_factory_slot(mut st, slot, a) }
+    if lookup_com(st, a.rcx, KIND_KF_FACTORY).is_none() { return i32_to_rax(E_INVALIDARG) }
+    if a.rdx == 0u64 || !writable(a.rdx, 8u64) { return i32_to_rax(E_POINTER) }
+    let base = user_vfs_base()
+    let path = match slot {
+        6u32 => "$base\\Music"
+        7u32 => "$base\\Pictures"
+        8u32 => "$base\\Videos"
+        9u32 => "$base\\Documents"
+        10u32 => move base
+        11u32 | 12u32 => "C:\\"
+        _ => return i32_to_rax(E_NOTIMPL)
+    }
+    let .Some(f) = create_storage_folder(mut st, path) else { return i32_to_rax(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(a.rdx, f)
+    i32_to_rax(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `storage_items.rs` exports
+// ---------------------------------------------------------------------------
+
+priv fn has_invalid_path_char(s: str, start: u64) -> bool {
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' || b == ':' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_local_storage_path(raw: str) -> Result<str, i32> needs { WinstorageAHost } {
+    if raw.is_empty() { return .Err(E_INVALIDARG) }
+    let stripped = if raw.starts_with("\\\\?\\") {
+        let rest = raw[4u64..raw.len()].clone()
+        if !is_drive_rooted(rest) { return .Err(E_INVALIDARG) }
+        move rest
+    } else if is_unc_str(raw) {
+        return .Err(E_INVALIDARG)
+    } else {
+        raw.clone()
+    }
+    if !is_drive_rooted(stripped) || has_invalid_path_char(stripped, 2u64) {
+        return .Err(E_INVALIDARG)
+    }
+    let norm = WinstorageAHost.vfs_normalize(stripped) ?? normalize_win_slashes(stripped)
+    let end = norm.len()
+    while end > 3u64 && norm.byte(end - 1u64) == '\\' { end -= 1u64 }
+    let res = norm[0u64..end].clone()
+    if !is_drive_rooted(res) { return .Err(E_INVALIDARG) }
+    .Ok(move res)
+}
+
+pub fn normalize_win_slashes(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let prev_sep = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '/' || b == '\\' {
+            if !prev_sep || i < 2u64 {
+                std.text.push_byte(mut out, '\\')
+            }
+            prev_sep = true
+            i += 1u64
+        } else if b < 128u8 {
+            let c = if i == 0u64 && raw.len() >= 2u64 && raw.byte(1u64) == ':' {
+                to_ascii_upper_byte(b) & 127u8
+            } else {
+                b & 127u8
+            }
+            std.text.push_byte(mut out, c)
+            prev_sep = false
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            std.text.push_scalar(mut out, dec.c)
+            prev_sep = false
+            i += dec.len
+        }
+    }
+    out
+}
+
+pub fn create_storage_item_from_path_full_trust(
+    mut st: WinstorageAState,
+    path_va: u64,
+    creation_flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if path_va == 0u64 || !readable(path_va, 2u64) { return E_INVALIDARG }
+    if (creation_flags & (SCF_USE_SIMPLE_PARSE ^ 0xFFFF_FFFFu32)) != 0u32 { return E_NOTIMPL }
+    let raw = match read_wide_string_checked(path_va, MAX_WIDE_INPUT) {
+        .Ok(s) => move s
+        .Err(_) => return E_INVALIDARG
+    }
+    let win_path = match parse_local_storage_path(raw) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let (is_file, simple) = match WinstorageAHost.vfs_metadata(win_path) {
+        .Ok(m) => {
+            if m.exists {
+                (!m.is_dir, false)
+            } else if (creation_flags & SCF_USE_SIMPLE_PARSE) != 0u32 {
+                (true, true)
+            } else {
+                let parent_missing = match parent_win_dir(win_path) {
+                    .Some(pd) => match WinstorageAHost.vfs_metadata(pd) {
+                        .Ok(pm) => !pm.exists
+                        _ => true
+                    }
+                    .None => false
+                }
+                return if parent_missing { HRESULT_ERROR_PATH_NOT_FOUND } else { HRESULT_ERROR_FILE_NOT_FOUND }
+            }
+        }
+        .Err(code) => {
+            if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                if (creation_flags & SCF_USE_SIMPLE_PARSE) != 0u32 { (true, true) }
+                else { return hresult_from_win32(code) }
+            } else {
+                return E_FAIL
+            }
+        }
+        .Unavailable => return HRESULT_ERROR_PATH_NOT_FOUND
+    }
+    let .Some(base) = alloc_storage_object(mut st, win_path, is_file, simple, true) else {
+        return E_OUTOFMEMORY
+    }
+    let .Some(e) = lookup_com(st, base, KIND_STORAGE_ITEM) else { return E_FAIL }
+    let hr = match sf_qi_guid(mut st, e, iid) {
+        .Ok(p) => { let _ = guest_wr_u64(ppv_va, p); S_OK }
+        .Err(err_hr) => err_hr
+    }
+    let _ = sf_release(mut st, e)
+    hr
+}
+
+priv fn close_if_owned_handle(h: u64) needs { WinstorageAHost } {
+    if h != 0u64 && h != CURRENT_PROCESS {
+        let _ = WinstorageAHost.handle_close(h)
+    }
+}
+
+priv fn open_effective_token(process: u64, open_as_self: bool) -> Result<u64, i32> needs { WinstorageAHost } {
+    match WinstorageAHost.token_open_thread(TOKEN_QUERY, open_as_self) {
+        .Handled { status, handle } => {
+            if status == ERROR_SUCCESS { return .Ok(handle) }
+            if status != ERROR_NO_TOKEN { return .Err(hresult_from_win32(status)) }
+        }
+        .Unavailable => return .Err(E_FAIL)
+    }
+    match WinstorageAHost.token_open_process(process, TOKEN_QUERY) {
+        .Handled { status, handle } => {
+            if status == ERROR_SUCCESS { .Ok(handle) } else { .Err(hresult_from_win32(status)) }
+        }
+        .Unavailable => .Err(E_FAIL)
+    }
+}
+
+priv fn verify_partial_trust_token(token: u64) -> i32 needs { WinstorageAHost } {
+    let .Handled(is_ac) = WinstorageAHost.token_query_u32(token, TOKEN_IS_APP_CONTAINER_CLASS) else { return E_FAIL }
+    if is_ac != 0u32 { return E_ACCESSDENIED }
+    let .Handled(tty) = WinstorageAHost.token_query_u32(token, TOKEN_TYPE_CLASS) else { return E_FAIL }
+    if tty == TOKEN_IMPERSONATION {
+        let .Handled(imp) = WinstorageAHost.token_query_u32(token, TOKEN_IMPERSONATION_LEVEL_CLASS) else { return E_FAIL }
+        if imp < SECURITY_IMPERSONATION { return HRESULT_BAD_IMPERSONATION_LEVEL }
+    }
+    let .Handled(rid) = WinstorageAHost.token_query_integrity_rid(token) else { return E_FAIL }
+    let bucket = if rid < SECURITY_MANDATORY_LOW_RID { 0u32 }
+        else if rid < SECURITY_MANDATORY_MEDIUM_RID { 1u32 }
+        else if rid < SECURITY_MANDATORY_HIGH_RID { 2u32 }
+        else if rid < SECURITY_MANDATORY_SYSTEM_RID { 3u32 }
+        else if rid < SECURITY_MANDATORY_PROTECTED_RID { 4u32 }
+        else { 5u32 }
+    if bucket < 2u32 { return E_ACCESSDENIED }
+    let .Handled(is_res) = WinstorageAHost.token_query_u32(token, TOKEN_IS_RESTRICTED_CLASS) else { return E_FAIL }
+    if is_res != 0u32 { return E_ACCESSDENIED }
+    S_OK
+}
+
+pub fn parse_canonical_local_c_path(raw: str) -> Result<str, i32> needs { WinstorageAHost } {
+    if raw.len() < 3u64 || !is_ascii_alpha(raw.byte(0u64)) || raw.byte(1u64) != ':' || raw.byte(2u64) != '\\' {
+        return .Err(E_INVALIDARG)
+    }
+    if raw.contains("/") || raw.contains("\\\\") || has_invalid_path_char(raw, 2u64) {
+        return .Err(E_INVALIDARG)
+    }
+    let trim_end = if raw.len() > 3u64 && raw.byte(raw.len() - 1u64) == '\\' { raw.len() - 1u64 } else { raw.len() }
+    let trimmed = raw[0u64..trim_end].clone()
+    if trimmed.len() > 3u64 {
+        let trim_tail = trimmed[3u64..trimmed.len()].clone()
+        let segs = trim_tail.split("\\")
+        for i in 0u64..segs.len() {
+            let seg = segs[i].clone()
+            if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with(" ") || seg.ends_with(".") || is_reserved_dos_device(seg) {
+                return .Err(E_INVALIDARG)
+            }
+        }
+    }
+    let canonical = std.text.with_capacity(trimmed.len())
+    std.text.push_byte(mut canonical, to_ascii_upper_byte(trimmed.byte(0u64)) & 127u8)
+    canonical.push(trimmed[1u64..trimmed.len()])
+    if canonical.byte(0u64) != 'C' || WinstorageAHost.vfs_is_removable(canonical) {
+        return match WinstorageAHost.vfs_metadata(canonical) {
+            .Unavailable => .Err(HRESULT_ERROR_PATH_NOT_FOUND)
+            _ => .Err(E_ACCESSDENIED)
+        }
+    }
+    .Ok(move canonical)
+}
+
+pub fn create_storage_item_from_path_partial_trust(
+    mut st: WinstorageAState,
+    path_va: u64,
+    creation_flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    let iid_opt = read_guest_guid(riid_va)
+    write_null_out(ppv_va)
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    let units = match read_wide_units_checked(path_va, MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(_) => return E_INVALIDARG
+    }
+    if units.is_empty() { return E_INVALIDARG }
+    let .Some(raw) = units_to_utf8_strict(units.view_of()) else { return E_INVALIDARG }
+    if (creation_flags & (SCF_USE_SIMPLE_PARSE ^ 0xFFFF_FFFFu32)) != 0u32 { return E_NOTIMPL }
+
+    let init_tok = match open_effective_token(CURRENT_PROCESS, true) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let vhr = verify_partial_trust_token(init_tok)
+    close_if_owned_handle(init_tok)
+    if vhr < 0i32 { return vhr }
+
+    let caller_proc = CURRENT_PROCESS
+    let invoked_cb = false
+    match WinstorageAHost.co_get_call_context(IID_ICALLING_PROCESS_INFO) {
+        .Handled { hr, ptr } => {
+            if hr == RPC_E_CALL_COMPLETE {
+                // Keep CURRENT_PROCESS.
+            } else if hr < 0i32 {
+                return hr
+            } else {
+                if validated_com_method(ptr, 2u32) is .Err(eh) { return eh }
+                let .Some(sc) = scratch_alloc(mut st, 8u64) else {
+                    com_release(mut st, ptr)
+                    return E_OUTOFMEMORY
+                }
+                let hr_open = match com_call_hr_checked(mut st, ptr, 3u32, [PROCESS_QUERY_LIMITED_INFORMATION.to_u64(), sc]) {
+                    .Ok(h) => h
+                    .Err(h) => h
+                }
+                let cp = guest_rd_u64(sc) ?? 0u64
+                scratch_free(mut st, sc)
+                let rel_res = validated_com_method(ptr, 2u32)
+                if rel_res is .Err(eh) { return eh }
+                let _ = com_call_raw(mut st, ptr, 2u32, [])
+                if hr_open < 0i32 { return hr_open }
+                if !WinstorageAHost.process_is_self(cp) { return E_HANDLE }
+                caller_proc = cp
+                invoked_cb = true
+            }
+        }
+        .Unavailable => {}
+    }
+
+    if caller_proc != CURRENT_PROCESS {
+        match WinstorageAHost.token_open_process(caller_proc, TOKEN_QUERY) {
+            .Handled { status, handle } => {
+                if status != ERROR_SUCCESS {
+                    close_if_owned_handle(caller_proc)
+                    return if status != 0u32 { hresult_from_win32(status) } else { E_HANDLE }
+                }
+                let phr = verify_partial_trust_token(handle)
+                close_if_owned_handle(handle)
+                if phr < 0i32 {
+                    close_if_owned_handle(caller_proc)
+                    return phr
+                }
+            }
+            .Unavailable => {
+                close_if_owned_handle(caller_proc)
+                return E_HANDLE
+            }
+        }
+    }
+    if invoked_cb {
+        match open_effective_token(caller_proc, true) {
+            .Ok(pt) => {
+                let phr = verify_partial_trust_token(pt)
+                close_if_owned_handle(pt)
+                if phr < 0i32 {
+                    close_if_owned_handle(caller_proc)
+                    return phr
+                }
+            }
+            .Err(hr) => {
+                close_if_owned_handle(caller_proc)
+                return hr
+            }
+        }
+    }
+    close_if_owned_handle(caller_proc)
+
+    let win_path = match parse_canonical_local_c_path(raw) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let (is_file, simple) = match WinstorageAHost.vfs_metadata(win_path) {
+        .Ok(m) => {
+            if m.exists {
+                let rhr = match WinstorageAHost.vfs_check_host_readable(win_path) {
+                    .Handled(h) => h
+                    .Unavailable => E_ACCESSDENIED
+                }
+                if rhr < 0i32 { return rhr }
+                (!m.is_dir, false)
+            } else {
+                if m.is_symlink { return HRESULT_ERROR_FILE_NOT_FOUND }
+                let .Some(pd) = parent_win_dir(win_path) else { return HRESULT_ERROR_PATH_NOT_FOUND }
+                match WinstorageAHost.vfs_metadata(pd) {
+                    .Ok(pm) => {
+                        if !pm.exists || !pm.is_dir { return HRESULT_ERROR_PATH_NOT_FOUND }
+                        let rhr = match WinstorageAHost.vfs_check_host_readable(pd) {
+                            .Handled(h) => h
+                            .Unavailable => E_ACCESSDENIED
+                        }
+                        if rhr < 0i32 { return rhr }
+                        if (creation_flags & SCF_USE_SIMPLE_PARSE) != 0u32 { (true, true) }
+                        else { return HRESULT_ERROR_FILE_NOT_FOUND }
+                    }
+                    .Err(c) => return if c == ERROR_ACCESS_DENIED { E_ACCESSDENIED } else { HRESULT_ERROR_PATH_NOT_FOUND }
+                    .Unavailable => return HRESULT_ERROR_PATH_NOT_FOUND
+                }
+            }
+        }
+        .Err(c) => return if c == ERROR_ACCESS_DENIED { E_ACCESSDENIED } else { E_FAIL }
+        .Unavailable => return E_ACCESSDENIED
+    }
+
+    let .Some(base) = alloc_storage_object(mut st, win_path, is_file, simple, true) else {
+        return E_OUTOFMEMORY
+    }
+    let .Some(e) = lookup_com(st, base, KIND_STORAGE_ITEM) else { return E_FAIL }
+    let local_out = match sf_qi_guid(mut st, e, iid) {
+        .Ok(p) => p
+        .Err(hr) => {
+            let _ = sf_release(mut st, e)
+            return hr
+        }
+    }
+    let _ = sf_release(mut st, e)
+    if !writable_guest(st, ppv_va, 8u64) {
+        com_release(mut st, local_out)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(ppv_va, local_out)
+    S_OK
+}
+
+pub fn storage_get_shell_item_from_storage_item(
+    mut st: WinstorageAState,
+    storage_item: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if storage_item == 0u64 || !readable_iface(storage_item, 3u64) { return E_INVALIDARG }
+
+    let hr_qi = match com_qi(mut st, storage_item, IID_STORAGE_ITEM_INTERNAL_CROSS_PROCESS) {
+        .Ok(internal) => {
+            let .Some(buf) = scratch_alloc(mut st, 24u64) else {
+                com_release(mut st, internal)
+                return E_OUTOFMEMORY
+            }
+            let _ = write_guid(buf, iid)
+            let hr = com_call_hr(mut st, internal, 3u32, [buf, buf + 16u64])
+            let local = guest_rd_u64(buf + 16u64) ?? 0u64
+            scratch_free(mut st, buf)
+            com_release(mut st, internal)
+            if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, local) }
+            return hr
+        }
+        .Err(h) => h
+    }
+
+    let item = match com_qi(mut st, storage_item, IID_ISTORAGE_ITEM) {
+        .Ok(i) => i
+        .Err(_) => return if hr_qi < 0i32 { hr_qi } else { E_NOINTERFACE }
+    }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else {
+        com_release(mut st, item)
+        return E_OUTOFMEMORY
+    }
+    let hr_path = com_call_hr(mut st, item, 12u32, [sc])
+    let hpath = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut st, sc)
+    com_release(mut st, item)
+    if hr_path < 0i32 { return hr_path }
+    let path_str = hstring_to_str_lossy(hpath)
+    if hpath != 0u64 { let _ = WinstorageAHost.hstring_delete(hpath) }
+    let win_path = match parse_local_storage_path(path_str) {
+        .Ok(p) => move p
+        .Err(_) => return E_FAIL
+    }
+    create_shell_item_for_path(win_path, false, iid, ppv_va)
+}
+
+pub fn storage_sh_get_desktop_folder_worker(st: WinstorageAState, ppshf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppshf_va == 0u64 || !writable_guest(st, ppshf_va, 8u64) { return E_INVALIDARG }
+    write_null_out(ppshf_va)
+    match WinstorageAHost.shell_get_desktop_folder() {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 { let _ = guest_wr_u64(ppshf_va, ptr) }
+            hr
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn sh_create_item_with_parent_and_child_id(
+    mut st: WinstorageAState,
+    psf_parent: u64,
+    p_child_id: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if psf_parent == 0u64 || !readable_iface(psf_parent, 3u64) { return E_INVALIDARG }
+    if p_child_id == 0u64 || !readable_iface(p_child_id, 4u64) { return E_INVALIDARG }
+    com_add_ref(mut st, p_child_id)
+    let raw_pidl = com_call_raw(mut st, p_child_id, 3u32, []) ?? 0u64
+    let hr = if raw_pidl == 0u64 || !readable(raw_pidl, 2u64) {
+        E_INVALIDARG
+    } else {
+        match WinstorageAHost.shell_create_item_with_parent(0u64, psf_parent, raw_pidl, iid) {
+            .Handled { hr: ch, ptr } => {
+                if ch >= 0i32 { let _ = guest_wr_u64(ppv_va, ptr) }
+                ch
+            }
+            .Unavailable => E_NOTIMPL
+        }
+    }
+    com_release(mut st, p_child_id)
+    hr
+}
+
+pub fn sh_create_shell_item_array_with_folder_parent(
+    st: WinstorageAState,
+    psf_parent: u64,
+    cidl: u32,
+    apidl: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if cidl == 0u32 || apidl == 0u64 { return E_INVALIDARG }
+    if psf_parent == 0u64 { return E_POINTER }
+    if !readable_iface(psf_parent, 3u64) { return E_INVALIDARG }
+    match WinstorageAHost.shell_create_shell_item_array(0u64, psf_parent, cidl, apidl) {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 { let _ = guest_wr_u64(out_va, ptr) }
+            hr
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}

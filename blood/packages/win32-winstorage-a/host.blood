@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage.rs and slice 0x72
+// submodules (confirm213, globals, lib137, parser256, storage_arrays,
+// storage_choice, storage_items, storage_policy), plus shell32/wine_storage.rs
+// and shlwapi/assoc/.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/windows.storage/:
+// Copyright 2022 Bernhard Kölbl, 2022 Rémi Bernon, 2025 Mohamad Al-Jaf,
+// 2026 Conor McCarthy for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed host service (`WinstorageAHost`, default `.Unavailable`)
+/// bridging `win32_winstorage_a` to guest memory/callback execution, allocators,
+/// `HSTRING`s, COM activation, `shell32`/`shlwapi`/`shcore`/`ole32`/`xmllite`
+/// helpers, guest registry, tokens, VFS/staging, and modal dialog hosting.
+namespace win32_winstorage_a
+
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult { Handled(u64), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32Result { Handled(i32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostU32Result { Handled(u32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult { Handled(bool), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult { Handled { pub hr: i32, pub ptr: u64 }, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostU32U64Result { Handled { pub status: u32, pub handle: u64 }, Unavailable }
+
+@derive(Eq, Show)
+pub enum HostStrResult { Ok(str), Err(i32), Unavailable }
+
+@derive(Eq, Show)
+pub enum HostUnitsResult { Ok(Vec<u16>), Err(i32), Unavailable }
+
+@derive(Eq, Show)
+pub enum HostBytesResult { Ok(Vec<u8>), Err(u32), Unavailable }
+
+@derive(Eq, Show)
+pub struct RegValueData {
+    pub ty: u32
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum HostRegValueResult { Ok(RegValueData), Err(u32), Unavailable }
+
+@derive(Eq, Show)
+pub enum HostRegNamesResult { Ok(Vec<str>), Err(u32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub struct VfsMeta {
+    pub exists: bool
+    pub is_dir: bool
+    pub is_file: bool
+    pub is_symlink: bool
+    pub created_filetime: i64
+    pub write_filetime: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostVfsMetaResult { Ok(VfsMeta), Err(u32), Unavailable }
+
+@derive(Eq, Show)
+pub struct VfsFindEntry {
+    pub name_units: Vec<u16>
+    pub attrs: u32
+}
+
+@derive(Eq, Show)
+pub enum HostFindResult { Ok(Vec<VfsFindEntry>), Err(u32), Unavailable }
+
+@derive(Eq, Show)
+pub struct StagedFileData {
+    pub bytes: Vec<u8>
+    pub write_filetime: u64
+}
+
+@derive(Eq, Show)
+pub enum HostStagedReadResult { Ok(StagedFileData), Err(u32), Unavailable }
+
+@derive(Eq, Show)
+pub struct StagedInstallBackup {
+    pub existed: bool
+    pub backup: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum HostStagedInstallResult { Ok(StagedInstallBackup), Err(u32), Unavailable }
+
+@derive(Eq, Show)
+pub struct IconLocationResult {
+    pub path: str
+    pub index: i32
+}
+
+/// Decoupled host hook for `win32_winstorage_a`. Default `.Unavailable` fails closed.
+pub service WinstorageAHost default WinstorageAHost.Unavailable {
+    // Guest memory, COM dispatch, TEB, and allocators
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn get_last_error() -> u32
+    fn set_last_error(code: u32)
+    fn current_thread_id() -> u32
+    fn user_name() -> str
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn bstr_alloc_units(units: [u16]) -> HostPtrResult
+    fn bstr_free(ptr: u64) -> bool
+    fn prop_variant_to_string_alloc(pv_bytes: [u8]) -> HostI32PtrResult
+    fn hstring_create_units(units: [u16]) -> HostI32PtrResult
+    fn hstring_delete(handle: u64) -> i32
+    fn hstring_read_units(handle: u64) -> HostUnitsResult
+
+    // COM activation & sibling `windows_storage.dll` (`0x76` mru115, `tlsThreadFlags`)
+    fn co_create_instance(clsid: port_bytes.Guid, outer: u64, ctx: u32, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn co_get_call_context(iid: port_bytes.Guid) -> HostI32PtrResult
+    fn co_create_free_threaded_marshaler(outer: u64) -> HostI32PtrResult
+    fn clsid_from_string(text: str) -> Result<port_bytes.Guid, i32>
+    fn mru_get_class_object(clsid_va: u64, iid_va: u64, ppv_va: u64) -> Option<i32>
+    fn globals_tls_thread_flags_va() -> HostPtrResult
+    fn globals_init_critical_section(cs_va: u64) -> bool
+
+    // `shell32` / `shlwapi` / `shcore` / `ole32` / `xmllite` helpers
+    fn shell_create_instance(clsid: port_bytes.Guid, iid: port_bytes.Guid, outer: u64) -> Option<HostI32PtrResult>
+    fn shell_create_item_from_parsing_name(path: str, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_create_item_from_id_list(pidl_va: u64, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_create_item_with_parent(pidl_parent: u64, psf_parent: u64, pidl: u64, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_create_shell_item_array(pidl_parent: u64, psf: u64, cidl: u32, apidl: u64) -> HostI32PtrResult
+    fn shell_create_shell_item_array_from_data_object(pdo: u64, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_create_shell_item_array_from_shell_item(psi: u64, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_get_item_from_data_object(pdo: u64, flags: u32, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_get_id_list_from_object(punk: u64) -> HostI32PtrResult
+    fn shell_bind_to_object(psf: u64, pidl_va: u64, pbc: u64, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_get_desktop_folder() -> HostI32PtrResult
+    fn shell_get_known_folder_path(rfid: port_bytes.Guid, flags: u32, token: u64) -> HostUnitsResult
+    fn shell_simple_id_list_from_path(path: str) -> HostPtrResult
+    fn shell_il_clone(pidl_va: u64) -> HostPtrResult
+    fn shell_il_free(pidl_va: u64)
+    fn shell_il_load_from_stream(stream_va: u64) -> HostI32PtrResult
+    fn shell_bind_to_folder_id_list_parent_ex(
+        root: u64,
+        pidl: u64,
+        pbc: u64,
+        iid: port_bytes.Guid,
+        out_va: u64,
+        last_va: u64,
+    ) -> HostI32Result
+    fn shell_deregister_window(hwnd: u64)
+    fn shell_change_notify_register_thread(status: i32)
+    fn shell_create_default_extract_icon(iid_va: u64, out_va: u64) -> HostI32Result
+    fn shell_get_temporary_property_for_item(item: u64, key_va: u64, pv_va: u64) -> HostI32Result
+    fn shell_set_user_location(csidl: Option<u8>, guid_str: Option<str>, token: u64, value: str, dont_unexpand: bool) -> HostI32Result
+    fn shell_child_ui_object(folder: u64, child_pidl_va: u64, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shell_str_ret_to_buf(strret_va: u64, pidl_va: u64) -> HostStrResult
+    fn shell_path_create_from_url(url: str) -> HostStrResult
+    fn shell_path_combine(dir: Option<Vec<u16>>, name: Vec<u16>) -> Option<Vec<u16>>
+    fn shell_path_file_exists(path_units: [u16]) -> bool
+    fn shell_version_string(exe_path: str, field: str) -> Option<str>
+    fn shlwapi_assoc_create(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> HostI32PtrResult
+    fn shlwapi_path_parse_icon_location(value: str) -> Option<IconLocationResult>
+    fn shlwapi_load_indirect_string(value: str) -> Option<str>
+    fn shlwapi_create_mem_stream(bytes: [u8]) -> HostPtrResult
+    fn shcore_get_policy_string(polid: port_bytes.Guid) -> HostUnitsResult
+    fn xmllite_create_reader(iid: port_bytes.Guid) -> HostI32PtrResult
+    fn ole32_create_memory_stream(bytes: [u8]) -> HostPtrResult
+
+    // Guest registry
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> HostU32U64Result
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> HostU32U64Result
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValueResult
+    fn reg_set_value(hkey: u64, name: str, ty: u32, bytes: [u8]) -> u32
+    fn reg_enum_subkeys(hkey: u64, limit: u64) -> HostRegNamesResult
+    fn reg_enum_values(hkey: u64, limit: u64) -> HostRegNamesResult
+    fn reg_delete_tree(hkey: u64, subkey: str) -> u32
+
+    // Guest tokens & handles
+    fn token_check_membership(token: u64, sid_bytes: [u8]) -> HostBoolResult
+    fn token_open_thread(access: u32, open_as_self: bool) -> HostU32U64Result
+    fn token_open_process(process: u64, access: u32) -> HostU32U64Result
+    fn token_query_u32(token: u64, class: u32) -> HostU32Result
+    fn token_query_integrity_rid(token: u64) -> HostU32Result
+    fn token_query_user_sid(token: u64) -> HostStrResult
+    fn handle_close(handle: u64) -> bool
+    fn process_is_self(handle: u64) -> bool
+
+    // Guest VFS, path & staging
+    fn vfs_normalize(path: str) -> Option<str>
+    fn vfs_is_removable(path: str) -> bool
+    fn vfs_is_unc(path: str) -> bool
+    fn vfs_is_device_name(name: str) -> bool
+    fn vfs_metadata(path: str) -> HostVfsMetaResult
+    fn vfs_create_file(path: str, truncate: bool) -> HostU32Result
+    fn vfs_create_dir_all(path: str) -> HostU32Result
+    fn vfs_read_file(path: str, max_bytes: u64) -> HostBytesResult
+    fn vfs_check_host_readable(path: str) -> HostI32Result
+    fn vfs_search_path(name: str) -> Option<str>
+    fn vfs_expand_env(value: Vec<u16>) -> Option<Vec<u16>>
+    fn vfs_verify_no_dir_symlinks(dir: str, writable_target: bool) -> HostU32Result
+    fn vfs_ensure_trusted_dir_chain(dir: str) -> HostU32Result
+    fn vfs_find_files(pattern: str, limit: u64) -> HostFindResult
+    fn vfs_stage_exists(path: str) -> HostU32Result
+    fn vfs_stage_read_and_mtime(path: str, max_bytes: u64) -> HostStagedReadResult
+    fn vfs_stage_install(path: str, bytes: [u8]) -> HostStagedInstallResult
+    fn vfs_stage_remove(path: str) -> u32
+
+    // Modal error dialog (`SHSysErrorMessageBox`)
+    fn dialog_validate_owner(hwnd: u64) -> u32
+    fn dialog_owner_title(hwnd: u64, max_cch: u64) -> str
+    fn dialog_format_system_error(err_code: u32, param_units: Option<Vec<u16>>) -> Option<Vec<u16>>
+    fn dialog_load_shell32_string(res_id: u32, max_cch: u64) -> Option<Vec<u16>>
+    fn dialog_present_modal(
+        owner: u64,
+        caption: str,
+        body: str,
+        style: u32,
+        template: [u8],
+        default_button: i32,
+        icon: u32,
+    ) -> HostI32Result
+}
+
+pub layer WinstorageAHost.Unavailable: WinstorageAHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn get_last_error() -> u32 { 0u32 }
+    fn set_last_error(_code: u32) {}
+    fn current_thread_id() -> u32 { 1u32 }
+    fn user_name() -> str { "player" }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn bstr_alloc_units(_units: [u16]) -> HostPtrResult { .Unavailable }
+    fn bstr_free(_ptr: u64) -> bool { false }
+    fn prop_variant_to_string_alloc(_pv_bytes: [u8]) -> HostI32PtrResult { .Unavailable }
+    fn hstring_create_units(_units: [u16]) -> HostI32PtrResult { .Unavailable }
+    fn hstring_delete(_handle: u64) -> i32 { E_NOTIMPL }
+    fn hstring_read_units(_handle: u64) -> HostUnitsResult { .Unavailable }
+
+    fn co_create_instance(_clsid: port_bytes.Guid, _outer: u64, _ctx: u32, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn co_get_call_context(_iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn co_create_free_threaded_marshaler(_outer: u64) -> HostI32PtrResult { .Unavailable }
+    fn clsid_from_string(_text: str) -> Result<port_bytes.Guid, i32> { .Err(E_NOTIMPL) }
+    fn mru_get_class_object(_clsid_va: u64, _iid_va: u64, _ppv_va: u64) -> Option<i32> { .None }
+    fn globals_tls_thread_flags_va() -> HostPtrResult { .Unavailable }
+    fn globals_init_critical_section(_cs_va: u64) -> bool { false }
+
+    fn shell_create_instance(_clsid: port_bytes.Guid, _iid: port_bytes.Guid, _outer: u64) -> Option<HostI32PtrResult> { .None }
+    fn shell_create_item_from_parsing_name(_path: str, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_create_item_from_id_list(_pidl_va: u64, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_create_item_with_parent(_pidl_parent: u64, _psf_parent: u64, _pidl: u64, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_create_shell_item_array(_pidl_parent: u64, _psf: u64, _cidl: u32, _apidl: u64) -> HostI32PtrResult { .Unavailable }
+    fn shell_create_shell_item_array_from_data_object(_pdo: u64, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_create_shell_item_array_from_shell_item(_psi: u64, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_get_item_from_data_object(_pdo: u64, _flags: u32, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_get_id_list_from_object(_punk: u64) -> HostI32PtrResult { .Unavailable }
+    fn shell_bind_to_object(_psf: u64, _pidl_va: u64, _pbc: u64, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_get_desktop_folder() -> HostI32PtrResult { .Unavailable }
+    fn shell_get_known_folder_path(_rfid: port_bytes.Guid, _flags: u32, _token: u64) -> HostUnitsResult { .Unavailable }
+    fn shell_simple_id_list_from_path(_path: str) -> HostPtrResult { .Unavailable }
+    fn shell_il_clone(_pidl_va: u64) -> HostPtrResult { .Unavailable }
+    fn shell_il_free(_pidl_va: u64) {}
+    fn shell_il_load_from_stream(_stream_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn shell_bind_to_folder_id_list_parent_ex(
+        _root: u64,
+        _pidl: u64,
+        _pbc: u64,
+        _iid: port_bytes.Guid,
+        _out_va: u64,
+        _last_va: u64,
+    ) -> HostI32Result { .Unavailable }
+    fn shell_deregister_window(_hwnd: u64) {}
+    fn shell_change_notify_register_thread(_status: i32) {}
+    fn shell_create_default_extract_icon(_iid_va: u64, _out_va: u64) -> HostI32Result { .Unavailable }
+    fn shell_get_temporary_property_for_item(_item: u64, _key_va: u64, _pv_va: u64) -> HostI32Result { .Unavailable }
+    fn shell_set_user_location(_csidl: Option<u8>, _guid_str: Option<str>, _token: u64, _value: str, _dont_unexpand: bool) -> HostI32Result { .Unavailable }
+    fn shell_child_ui_object(_folder: u64, _child_pidl_va: u64, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shell_str_ret_to_buf(_strret_va: u64, _pidl_va: u64) -> HostStrResult { .Unavailable }
+    fn shell_path_create_from_url(_url: str) -> HostStrResult { .Unavailable }
+    fn shell_path_combine(_dir: Option<Vec<u16>>, _name: Vec<u16>) -> Option<Vec<u16>> { .None }
+    fn shell_path_file_exists(_path_units: [u16]) -> bool { false }
+    fn shell_version_string(_exe_path: str, _field: str) -> Option<str> { .None }
+    fn shlwapi_assoc_create(_clsid: port_bytes.Guid, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn shlwapi_path_parse_icon_location(_value: str) -> Option<IconLocationResult> { .None }
+    fn shlwapi_load_indirect_string(_value: str) -> Option<str> { .None }
+    fn shlwapi_create_mem_stream(_bytes: [u8]) -> HostPtrResult { .Unavailable }
+    fn shcore_get_policy_string(_polid: port_bytes.Guid) -> HostUnitsResult { .Unavailable }
+    fn xmllite_create_reader(_iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn ole32_create_memory_stream(_bytes: [u8]) -> HostPtrResult { .Unavailable }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> HostU32U64Result { .Unavailable }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> HostU32U64Result { .Unavailable }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_query_value(_hkey: u64, _name: str) -> HostRegValueResult { .Unavailable }
+    fn reg_set_value(_hkey: u64, _name: str, _ty: u32, _bytes: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_subkeys(_hkey: u64, _limit: u64) -> HostRegNamesResult { .Unavailable }
+    fn reg_enum_values(_hkey: u64, _limit: u64) -> HostRegNamesResult { .Unavailable }
+    fn reg_delete_tree(_hkey: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn token_check_membership(_token: u64, _sid_bytes: [u8]) -> HostBoolResult { .Unavailable }
+    fn token_open_thread(_access: u32, _open_as_self: bool) -> HostU32U64Result { .Unavailable }
+    fn token_open_process(_process: u64, _access: u32) -> HostU32U64Result { .Unavailable }
+    fn token_query_u32(_token: u64, _class: u32) -> HostU32Result { .Unavailable }
+    fn token_query_integrity_rid(_token: u64) -> HostU32Result { .Unavailable }
+    fn token_query_user_sid(_token: u64) -> HostStrResult { .Unavailable }
+    fn handle_close(_handle: u64) -> bool { false }
+    fn process_is_self(_handle: u64) -> bool { false }
+
+    fn vfs_normalize(_path: str) -> Option<str> { .None }
+    fn vfs_is_removable(_path: str) -> bool { false }
+    fn vfs_is_unc(path: str) -> bool { path.starts_with("\\\\") || path.starts_with("//") }
+    fn vfs_is_device_name(_name: str) -> bool { false }
+    fn vfs_metadata(_path: str) -> HostVfsMetaResult { .Unavailable }
+    fn vfs_create_file(_path: str, _truncate: bool) -> HostU32Result { .Unavailable }
+    fn vfs_create_dir_all(_path: str) -> HostU32Result { .Unavailable }
+    fn vfs_read_file(_path: str, _max_bytes: u64) -> HostBytesResult { .Unavailable }
+    fn vfs_check_host_readable(_path: str) -> HostI32Result { .Unavailable }
+    fn vfs_search_path(_name: str) -> Option<str> { .None }
+    fn vfs_expand_env(_value: Vec<u16>) -> Option<Vec<u16>> { .None }
+    fn vfs_verify_no_dir_symlinks(_dir: str, _writable_target: bool) -> HostU32Result { .Unavailable }
+    fn vfs_ensure_trusted_dir_chain(_dir: str) -> HostU32Result { .Unavailable }
+    fn vfs_find_files(_pattern: str, _limit: u64) -> HostFindResult { .Unavailable }
+    fn vfs_stage_exists(_path: str) -> HostU32Result { .Unavailable }
+    fn vfs_stage_read_and_mtime(_path: str, _max_bytes: u64) -> HostStagedReadResult { .Unavailable }
+    fn vfs_stage_install(_path: str, _bytes: [u8]) -> HostStagedInstallResult { .Unavailable }
+    fn vfs_stage_remove(_path: str) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn dialog_validate_owner(hwnd: u64) -> u32 {
+        if hwnd == 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_WINDOW_HANDLE }
+    }
+    fn dialog_owner_title(_hwnd: u64, _max_cch: u64) -> str { "" }
+    fn dialog_format_system_error(_err_code: u32, _param_units: Option<Vec<u16>>) -> Option<Vec<u16>> { .None }
+    fn dialog_load_shell32_string(_res_id: u32, _max_cch: u64) -> Option<Vec<u16>> { .None }
+    fn dialog_present_modal(
+        _owner: u64,
+        _caption: str,
+        _body: str,
+        _style: u32,
+        _template: [u8],
+        _default_button: i32,
+        _icon: u32,
+    ) -> HostI32Result { .Unavailable }
+}

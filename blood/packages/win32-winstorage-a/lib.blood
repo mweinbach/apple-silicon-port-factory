@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage.rs and slice 0x72
+// submodules (confirm213, globals, lib137, parser256, storage_arrays,
+// storage_choice, storage_items, storage_policy).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/windows.storage/:
+// Copyright 2022 Bernhard Kölbl, 2022 Rémi Bernon, 2025 Mohamad Al-Jaf,
+// 2026 Conor McCarthy for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`WinstorageAState`), dispatch band constants (`0x72`),
+/// `Win64Args`, `PROT_RW` COM vtable page & header slab allocation (with
+/// retired-VA quarantine), and idempotent `.destroy()`.
+namespace win32_winstorage_a
+
+pub const ABI_VERSION: u32 = 1u32
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_7200_0000, 0xFFFF_4000_7300_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7200_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_7300_0000u64
+
+/// Number of named local `.FnPtr` exports (`0..82`).
+pub const NAMED_EXPORT_COUNT: u64 = 82u64
+/// Number of ordinal-only local `.FnPtr` exports (`82..85`: `#761`, `#880`, `#923`).
+pub const LOCAL_ORDINAL_ONLY_COUNT: u64 = 3u64
+/// Total number of local `.FnPtr` exports (`82 + 3 = 85`).
+pub const EXPORT_COUNT: u64 = 85u64
+/// Number of `.Forward` exports (`86` named + `1` ordinal-only `#77`).
+pub const FORWARD_COUNT: u64 = 87u64
+/// Total TSV `impl` exports owned by this package (`85 + 87 = 172`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Total fixed PE32+ ordinals registered (`9` local + `15` forward = `24`).
+pub const FIXED_ORDINAL_COUNT: u64 = 24u64
+/// Total ordinal-only (`-noname`) exports registered (`3` local + `1` forward = `4`).
+pub const ORDINAL_ONLY_COUNT: u64 = 4u64
+/// Number of PE `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+pub const COM_VTABLE_IFACE_COUNT: u32 = 38u32
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+// COM vtable interface indices (`0..38`)
+pub const VT_BUFFER: u32 = 0u32
+pub const VT_BUFFER_ACCESS: u32 = 1u32
+pub const VT_BUFFER_FACTORY: u32 = 2u32
+pub const VT_BUFFER_IFACTORY: u32 = 3u32
+pub const VT_ASYNC_OP: u32 = 4u32
+pub const VT_ASYNC_OP_PROG: u32 = 5u32
+pub const VT_ASYNC_INFO: u32 = 6u32
+pub const VT_STORAGE_FOLDER: u32 = 7u32
+pub const VT_STORAGE_FILE: u32 = 8u32
+pub const VT_STORAGE_ITEM: u32 = 9u32
+pub const VT_STORAGE_ITEM_INTERNAL: u32 = 10u32
+pub const VT_KF_FACTORY: u32 = 11u32
+pub const VT_KF_STATICS: u32 = 12u32
+pub const VT_MEM_RAS: u32 = 13u32
+pub const VT_MEM_IN: u32 = 14u32
+pub const VT_MEM_OUT: u32 = 15u32
+pub const VT_MEM_CLOSE: u32 = 16u32
+pub const VT_MEM_FACTORY: u32 = 17u32
+pub const VT_RASREF_FACTORY: u32 = 18u32
+pub const VT_RASREF_STATICS: u32 = 19u32
+pub const VT_SIA_ARRAY: u32 = 20u32
+pub const VT_SIA_COLLECTION: u32 = 21u32
+pub const VT_SIA_PERSIST: u32 = 22u32
+pub const VT_SIA_PRIV: u32 = 23u32
+pub const VT_SIA_INIT: u32 = 24u32
+pub const VT_SIA_DEVIRT: u32 = 25u32
+pub const VT_ARRAY_ENUM: u32 = 26u32
+pub const VT_FTC_CONTAINER: u32 = 27u32
+pub const VT_FTC_INIT: u32 = 28u32
+pub const VT_FTC_PERSIST: u32 = 29u32
+pub const VT_FULL_ENUM: u32 = 30u32
+pub const VT_FULL_ENUM_SITE: u32 = 31u32
+pub const VT_ASSOC_CHAIN: u32 = 32u32
+pub const VT_ASSOC_REG: u32 = 33u32
+pub const VT_ASSOC_HANDLER: u32 = 34u32
+pub const VT_ASSOC_INVOKER: u32 = 35u32
+pub const VT_ASSOC_ENUM: u32 = 36u32
+pub const VT_ASSOC_PROGID: u32 = 37u32
+
+pub const VTABLE_SLOT_COUNTS: [u32; 38] = [
+    9u32,  // 0: IBuffer
+    4u32,  // 1: IBufferByteAccess
+    7u32,  // 2: Buffer IActivationFactory
+    7u32,  // 3: IBufferFactory
+    9u32,  // 4: IAsyncOperation
+    11u32, // 5: IAsyncOperationWithProgress
+    11u32, // 6: IAsyncInfo
+    16u32, // 7: IStorageFolder
+    18u32, // 8: IStorageFile
+    16u32, // 9: IStorageItem
+    4u32,  // 10: IStorageItemInternalCrossProcess
+    7u32,  // 11: KnownFolders IActivationFactory
+    13u32, // 12: IKnownFoldersStatics
+    15u32, // 13: IRandomAccessStream
+    7u32,  // 14: IInputStream
+    8u32,  // 15: IOutputStream
+    7u32,  // 16: IClosable
+    7u32,  // 17: InMemoryRandomAccessStream IActivationFactory
+    7u32,  // 18: RandomAccessStreamReference IActivationFactory
+    9u32,  // 19: IRandomAccessStreamReferenceStatics
+    10u32, // 20: IShellItemArray
+    9u32,  // 21: IObjectArray / IObjectCollection
+    8u32,  // 22: IPersist / IPersistStream
+    4u32,  // 23: IObjectArrayPriv
+    4u32,  // 24: IShellItemArrayInitialize
+    4u32,  // 25: IItemDevirtualizerPriv
+    7u32,  // 26: Array IEnumShellItems
+    5u32,  // 27: IFreeThreadedItemContainer
+    4u32,  // 28: IInitializeWithItem
+    6u32,  // 29: IPersist / IPersistIDList
+    7u32,  // 30: FullIdList IEnumShellItems
+    5u32,  // 31: IObjectWithSite
+    8u32,  // 32: Chained IQueryAssociations
+    9u32,  // 33: IApplicationAssociationRegistration
+    10u32, // 34: IAssocHandler
+    5u32,  // 35: IAssocHandlerInvoker
+    4u32,  // 36: IEnumAssocHandlers
+    5u32,  // 37: IObjectWithProgID
+]
+
+// Dense `u32` COM object kind discriminants (zero top-byte tag constants)
+pub const KIND_BUFFER: u32 = 0u32
+pub const KIND_BUFFER_FACTORY: u32 = 1u32
+pub const KIND_ASYNC_OP: u32 = 2u32
+pub const KIND_STORAGE_ITEM: u32 = 3u32
+pub const KIND_KF_FACTORY: u32 = 4u32
+pub const KIND_MEM_STREAM: u32 = 5u32
+pub const KIND_MEM_FACTORY: u32 = 6u32
+pub const KIND_RASREF_FACTORY: u32 = 7u32
+pub const KIND_SHELL_ITEM_ARRAY: u32 = 8u32
+pub const KIND_ARRAY_ENUM: u32 = 9u32
+pub const KIND_FTC: u32 = 10u32
+pub const KIND_FULL_ENUM: u32 = 11u32
+pub const KIND_ASSOC_CHAIN: u32 = 12u32
+pub const KIND_ASSOC_REG: u32 = 13u32
+pub const KIND_ASSOC_HANDLER: u32 = 14u32
+pub const KIND_ASSOC_INVOKER: u32 = 15u32
+pub const KIND_ASSOC_ENUM: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// Public errors, stats, data-export descriptor, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WinstorageError {
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct WinstorageADataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub view: u32
+    pub id: u32
+    pub base: u64
+    pub size: u64
+    pub num_views: u32
+}
+
+/// Caller-owned runtime state for `win32_winstorage_a` (slot `0x72`).
+/// Zero process globals, zero new TLS slots; call `.destroy()` on teardown.
+pub struct WinstorageAState {
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub vtbl_page_va: u64
+    pub vtbl_page_len: u64
+    pub vtbl_addrs: Vec<u64>
+    pub globals_page_va: u64
+    pub globals_page_len: u64
+    pub cs_scn_init: bool
+    pub cs_icon_init: bool
+    pub next_id: u32
+    pub next_async_id: u32
+    pub com_map: Map<u64, ComEntry>
+    pub com_spans: Map<u64, u64>
+    pub retired_headers: Vec<u64>
+    pub buffers: Map<u32, BufferObj>
+    pub simple_refs: Map<u32, u32>
+    pub async_ops: Map<u32, AsyncOpObj>
+    pub storage_items: Map<u32, StorageItemObj>
+    pub mem_streams: Map<u32, MemStreamObj>
+    pub item_arrays: Map<u32, ShellItemArrayObj>
+    pub array_enums: Map<u32, ArrayEnumObj>
+    pub ft_containers: Map<u32, FreeThreadedObj>
+    pub full_enums: Map<u32, FullIdListEnumObj>
+    pub assoc_chains: Map<u32, AssocChainObj>
+    pub assoc_handlers: Map<u32, AssocHandlerObj>
+    pub assoc_invokers: Map<u32, AssocInvokerObj>
+    pub assoc_enums: Map<u32, AssocEnumObj>
+}
+
+pub fn WinstorageAState.new() -> WinstorageAState needs { port_guest_mem.GuestMemSys } fails { WinstorageError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    WinstorageAState {
+        destroyed: false
+        heap: move heap
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        globals_page_va: 0u64
+        globals_page_len: 0u64
+        cs_scn_init: false
+        cs_icon_init: false
+        next_id: 1u32
+        next_async_id: 1u32
+        com_map: Map.new()
+        com_spans: Map.new()
+        retired_headers: []
+        buffers: Map.new()
+        simple_refs: Map.new()
+        async_ops: Map.new()
+        storage_items: Map.new()
+        mem_streams: Map.new()
+        item_arrays: Map.new()
+        array_enums: Map.new()
+        ft_containers: Map.new()
+        full_enums: Map.new()
+        assoc_chains: Map.new()
+        assoc_handlers: Map.new()
+        assoc_invokers: Map.new()
+        assoc_enums: Map.new()
+    }
+}
+
+pub fn new() -> WinstorageAState needs { port_guest_mem.GuestMemSys } fails { WinstorageError } {
+    WinstorageAState.new()?
+}
+
+pub fn WinstorageAState.is_destroyed(st: WinstorageAState) -> bool {
+    st.destroyed
+}
+
+/// Release all owned `PROT_RW` pages (vtables, globals slab, buffer payloads)
+/// and `GuestHeap`, clearing all object tables. Safe to call repeatedly.
+pub fn WinstorageAState.destroy(mut st: WinstorageAState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let bkeys = st.buffers.keys_view()
+    let bids: Vec<u32> = []
+    for k in bkeys { bids.push(k) }
+    for id in bids {
+        if st.buffers.remove(id) is .Some(b) {
+            if b.data_va != 0u64 {
+                let _ = (try st.heap.free(b.data_va)).is_ok()
+            }
+        }
+    }
+    st.com_map.clear()
+    st.com_spans.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.simple_refs.clear()
+    st.async_ops.clear()
+    st.storage_items.clear()
+    st.mem_streams.clear()
+    st.item_arrays.clear()
+    st.array_enums.clear()
+    st.ft_containers.clear()
+    st.full_enums.clear()
+    st.assoc_chains.clear()
+    st.assoc_handlers.clear()
+    st.assoc_invokers.clear()
+    st.assoc_enums.clear()
+    if st.globals_page_va != 0u64 && st.globals_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.globals_page_va, st.globals_page_len)).is_ok()
+        st.globals_page_va = 0u64
+        st.globals_page_len = 0u64
+    }
+    st.cs_scn_init = false
+    st.cs_icon_init = false
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+pub fn WinstorageAState.destroy_with_host(mut st: WinstorageAState) needs { port_guest_mem.GuestMemSys } {
+    st.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable page & object header lifecycle helpers
+// ---------------------------------------------------------------------------
+
+pub fn alloc_obj_id(mut st: WinstorageAState) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+pub fn alloc_async_id(mut st: WinstorageAState) -> u32 {
+    let id = st.next_async_id
+    st.next_async_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+pub fn ensure_vtables(mut st: WinstorageAState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+pub fn alloc_com_header(
+    mut st: WinstorageAState,
+    kind: u32,
+    id: u32,
+    views: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || views.len() == 0u64 { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let n = views.len()
+    let raw_size = n * 8u64
+    let size = if raw_size < 16u64 { 16u64 } else { raw_size }
+    let .Ok(base) = (try st.heap.alloc(0u32, size)) else { return .None }
+    for i in 0u64..n {
+        let iface = views[i].to_u64()
+        let vptr = st.vtbl_addrs[iface]
+        if (try port_guest_mem.wr_u64(base + i * 8u64, vptr)).is_err() {
+            let _ = (try st.heap.free(base)).is_ok()
+            return .None
+        }
+    }
+    for i in 0u64..n {
+        st.com_map.insert(
+            base + i * 8u64,
+            ComEntry { kind, view: i.to_u32(), id, base, size, num_views: n.to_u32() },
+        )
+    }
+    st.com_spans.insert(base, size)
+    .Some(base)
+}
+
+pub fn free_com_header(mut st: WinstorageAState, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..num_views.to_u64() {
+        let _ = st.com_map.remove(base + i * 8u64)
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, 0u64)).is_ok()
+    }
+    let _ = st.com_spans.remove(base)
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        let _ = (try st.heap.free(base)).is_ok()
+    }
+}
+
+pub fn lookup_com(st: WinstorageAState, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}
+
+pub fn overlaps_own_com_header(st: WinstorageAState, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    if st.vtbl_page_va != 0u64 && spans_overlap(addr, len, st.vtbl_page_va, st.vtbl_page_len) {
+        return true
+    }
+    let keys = st.com_spans.keys_view()
+    for i in 0u64..keys.len() {
+        let base = keys[i]
+        if st.com_spans.lookup(base) is .Some(sz) {
+            if spans_overlap(addr, len, base, sz) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn simple_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
+    let cur = st.simple_refs.lookup(id) ?? 0u32
+    if cur == 0u32 { return 0u32 }
+    let next = if cur == std.u32.MAX { cur } else { cur + 1u32 }
+    st.simple_refs.insert(id, next)
+    next
+}
+
+pub fn simple_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let cur = st.simple_refs.lookup(e.id) ?? 0u32
+    if cur <= 1u32 {
+        let _ = st.simple_refs.remove(e.id)
+        free_com_header(mut st, e.base, e.num_views)
+        0u32
+    } else {
+        st.simple_refs.insert(e.id, cur - 1u32)
+        cur - 1u32
+    }
+}
