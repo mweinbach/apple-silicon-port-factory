@@ -317,3 +317,25 @@ pub fn ShaderSelection.contains(sel: ShaderSelection, recipe: Hash128) -> bool {
     }
     false
 }
+
+/// Parse a boolean environment flag using the exact convention of
+/// `dxil_metal::pso_manifest::sealed_statistics` (unset or empty -> `default_val`;
+/// `"0"`, `"false"`, `"no"`, `"off"` ASCII case-insensitive -> `false`; anything else -> `true`).
+pub fn parse_env_bool_flag(raw: Option<str>, default_val: bool) -> bool {
+    let .Some(v) = raw else { return default_val }
+    let lower = std.text.ascii_lower_str(v.trim())
+    if lower.is_empty() {
+        return default_val
+    }
+    !(lower == "0" || lower == "false" || lower == "no" || lower == "off")
+}
+
+/// Parse an optional `PORT_VULKAN_SEALED_STATS` value (default `false`).
+pub fn vulkan_sealed_statistics_from_env_value(raw: Option<str>) -> bool {
+    parse_env_bool_flag(raw, false)
+}
+
+/// Parse `PORT_VULKAN_SEALED_STATS` from a caller-supplied environment map.
+pub fn vulkan_sealed_statistics_from_env_map(env: Map<str, str>) -> bool {
+    vulkan_sealed_statistics_from_env_value(env.lookup(ENV_VULKAN_SEALED_STATS))
+}

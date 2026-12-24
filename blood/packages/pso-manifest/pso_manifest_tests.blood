@@ -594,3 +594,207 @@ test "json roundtrip for recipes manifest summary device summary and export repo
     }
     assert decode_export_report_json(encode_export_report_json(rep))? == rep
 }
+
+priv fn sample_vk_stage(id: u64, entry: str) -> VulkanStageRef {
+    VulkanStageRef {
+        spirv_hash: h(id),
+        entry: entry.clone(),
+        specialization: [shader_types.VulkanSpecEntry { spec_id: 0u32, bits: id.to_u32() }],
+        optimize: true,
+        flip_y: false,
+        point_size: false,
+    }
+}
+
+priv fn sample_vk_attachments() -> VulkanAttachmentState {
+    VulkanAttachmentState {
+        sample_count: 1u8,
+        color_formats: [80u32],
+        blend: [],
+        depth_format: 0u32,
+        stencil_format: 0u32,
+        alpha_to_coverage: false,
+        rasterizer_discard: false,
+    }
+}
+
+priv fn sample_vk_vi() -> VulkanVertexInputState {
+    VulkanVertexInputState { vertex_bindings: [], vertex_attrs: [] }
+}
+
+test "vulkan_statistics hashes, recipe derivation, and VKST wire roundtrip" {
+    assert ENV_VULKAN_SEALED_STATS == "PORT_VULKAN_SEALED_STATS"
+    assert !sealed_statistics_from_env_value(.None)
+    assert !sealed_statistics_from_env_value(.Some("off"))
+    assert sealed_statistics_from_env_value(.Some("1"))
+
+    let vs = sample_vk_stage(1, "vs_main")
+    let fs = sample_vk_stage(2, "fs_main")
+    let gs = sample_vk_stage(3, "gs_main")
+    let ms = sample_vk_stage(4, "ms_main")
+    let tcs = sample_vk_stage(5, "tcs_main")
+    let tes = sample_vk_stage(6, "tes_main")
+
+    let variants: Vec<VulkanStatistics> = [
+        .Fragment { stage: fs.clone() },
+        .Mesh { stage: ms.clone() },
+        .Vertex { stage: vs.clone() },
+        .Geometry { vertex: .Some(vs.clone()), geometry: gs.clone(), fragment: fs.clone() },
+        .Geometry { vertex: .None, geometry: gs.clone(), fragment: fs.clone() },
+    ]
+    for i in 0u64..variants.len() {
+        let v = variants[i]
+        let raw = encode_vulkan_statistics(v)
+        assert decode_vulkan_statistics(raw)? == v
+        let framed = encode_vulkan_statistics_framed(v)
+        assert decode_vulkan_statistics_framed(framed)? == v
+        // Flip a payload byte -> framed checksum fails.
+        let corrupt = framed.clone()
+        corrupt[4] = corrupt[4] ^ 0xFFu8
+        assert (try decode_vulkan_statistics_framed(corrupt)).is_err()
+        // Trailing byte -> raw decode fails.
+        let extra = raw.clone()
+        extra.push(0u8)
+        assert (try decode_vulkan_statistics(extra)).is_err()
+    }
+    // Bad magic, bad version, bad kind, truncated.
+    assert (try decode_vulkan_statistics(b"NOPE")).is_err()
+    assert (try decode_vulkan_statistics(b"VKST\x02\x01")).is_err()
+    assert (try decode_vulkan_statistics(b"VKST\x01\x09")).is_err()
+
+    // Vertex stats reuses `vulkan_tess_vs_request_hash`; Fragment uses `port-factory/vk-statistics/v1`.
+    let st_v = VulkanStatistics.Vertex { stage: vs.clone() }
+    assert st_v.kind() == .TessVertex
+    assert st_v.request_hash() == vulkan_tess_vs_request_hash(vs)
+    let st_f = VulkanStatistics.Fragment { stage: fs.clone() }
+    assert st_f.kind() == .FragmentStats
+    let ref_h = shader_types.KeyHasher.new("port-factory/vk-statistics/v1")
+    ref_h.u32(VULKAN_EM_FRAGMENT)
+    ref_h.u128(fs.spirv_hash)
+    ref_h.str("fs_main")
+    ref_h.u32(1u32)
+    ref_h.u32(0u32)
+    ref_h.u32(2u32)
+    assert st_f.request_hash() == ref_h.finish()
+    assert st_f.artifact_key("ns-test") == shader_types.vulkan_program_key("ns-test", .FragmentStats, st_f.request_hash())
+
+    // Recipe derivation across all recipe kinds.
+    let r_cs = VulkanRecipe.Compute { compute: vs.clone() }
+    assert r_cs.statistics().is_empty()
+    assert !r_cs.needs_program_replay(true)
+
+    let r_gfx = VulkanRecipe.Graphics {
+        vertex: vs.clone(), fragment: .Some(fs.clone()), topology_class: 3u8,
+        attachments: sample_vk_attachments(), vertex_input: sample_vk_vi(),
+    }
+    assert r_gfx.statistics().len() == 2u64
+    assert !r_gfx.needs_program_replay(false)
+    assert r_gfx.needs_program_replay(true)
+    assert r_gfx.artifact_keys_with_statistics("ns-test", true)?.len() == 4u64
+
+    let r_mesh = VulkanRecipe.Mesh { task: .None, mesh: ms.clone(), fragment: .Some(fs.clone()), attachments: sample_vk_attachments() }
+    assert r_mesh.statistics().len() == 2u64
+    let r_geom = VulkanRecipe.Geometry {
+        vertex: vs.clone(), geometry: gs.clone(), fragment: .Some(fs.clone()), topology_class: 3u8,
+        attachments: sample_vk_attachments(), vertex_input: sample_vk_vi(),
+    }
+    assert r_geom.statistics().len() == 1u64
+    let r_tg = VulkanRecipe.TessellationGeometry {
+        vertex: vs.clone(), control: tcs, evaluation: tes, geometry: gs, fragment: .Some(fs),
+        patch_control_points: 3u32, attachments: sample_vk_attachments(), vertex_input: sample_vk_vi(),
+    }
+    let tg_stats = r_tg.statistics()
+    assert tg_stats.len() == 1u64
+    assert tg_stats[0] is .Geometry { vertex: .None, .. }
+}
+
+test "dedup_and_merge, hydrate_warm_plan, and env batch resolvers" {
+    assert resolve_pso_reset_batch(.None, false) == 0u64
+    assert resolve_pso_reset_batch(.None, true) == 12u64
+    assert resolve_pso_reset_batch(.Some("256"), true) == 256u64
+    assert resolve_pso_reset_batch(.Some("0"), true) == 0u64
+    assert resolve_pso_reset_batch(.Some("bogus"), true) == 12u64
+    assert resolve_pso_hydrate_enabled(.None, false)
+    assert !resolve_pso_hydrate_enabled(.None, true)
+    assert !resolve_pso_hydrate_enabled(.Some("0"), false)
+    assert resolve_pso_hydrate_enabled(.Some("1"), true)
+
+    let r1 = PsoRecipe.Compute { rs_hash: h(10), cs_hash: h(1), pin_tg: false, immut_opt: true }
+    let r2 = PsoRecipe.Compute { rs_hash: h(10), cs_hash: h(2), pin_tg: true, immut_opt: true }
+    let r3 = PsoRecipe.OpenGl {
+        state: Box.new(.Graphics {
+            vertex: OpenGlStage { source_hash: h(30), optimize: true },
+            fragment: OpenGlStage { source_hash: h(31), optimize: false },
+        }),
+    }
+    let p1 = encode_recipe(r1)
+    let p2 = encode_recipe(r2)
+    let p3 = encode_recipe(r3)
+    let e1 = decode_recipe(p1)?
+    let e2 = decode_recipe(p2)?
+    let e3 = decode_recipe(p3)?
+
+    let s1 = std.bytes.Bytes.new()
+    s1.push_bytes(encode_framed_payload(p1))
+    s1.push_bytes(encode_framed_payload(p2))
+    let s2 = std.bytes.Bytes.new()
+    s2.push_bytes(encode_framed_payload(p2))
+    s2.push_bytes(encode_framed_payload(p3))
+    // Append a torn tail to s2.
+    s2.push_byte(0xAAu8)
+
+    let merged = PortablePsoManifest.dedup_and_merge_bytes("merged", [
+        std.bytes.Bytes.into_vec(move s1),
+        std.bytes.Bytes.into_vec(move s2),
+    ])
+    assert merged.report.sources_merged == 2u64
+    assert merged.report.total_input_records == 4u64
+    assert merged.report.unique_records == 3u64
+    assert merged.report.duplicates_removed == 1u64
+    assert merged.report.dirty_tails == 1u64
+    assert !merged.manifest.clean_tail
+    // First-seen order preserved: e1, e2, e3.
+    assert merged.manifest.entries[0].key == e1.key
+    assert merged.manifest.entries[1].key == e2.key
+    assert merged.manifest.entries[2].key == e3.key
+    // Encoded output is clean and reparses cleanly.
+    let reparsed = PortablePsoManifest.from_bytes("merged", merged.records_bytes.view_of())
+    assert reparsed.clean_tail
+    assert reparsed.entries.len() == 3u64
+    assert reparsed.content_digest() == merged.report.content_digest
+
+    // Warm plan: idx contains e2 (compute) only -> missing is [e1, e3] in manifest order.
+    let ix1 = ArchiveIndex {
+        keys: [.Compute { key: e2.key }],
+        has_unkeyed: .Some(false),
+    }
+    let plan = hydrate_warm_plan(reparsed, [ix1.clone()])
+    assert !plan.is_complete()
+    assert plan.stats.total_unique_entries == 3u64
+    assert plan.stats.covered_entries == 1u64
+    assert plan.stats.missing_entries == 2u64
+    assert plan.stats.unresolved_entries == 0u64
+    assert plan.stats.indexed_keys_available == 1u64
+    assert plan.missing[0].entry.key == e1.key
+    assert plan.missing[0].manifest_index == 0u64
+    assert plan.missing[1].entry.key == e3.key
+    assert plan.missing[1].manifest_index == 2u64
+    assert plan.missing[1].missing_keys == [.Render { key: e3.key }]
+
+    // Add e1 and e3 across a second archive index -> complete!
+    let ix2 = ArchiveIndex {
+        keys: [.Compute { key: e1.key }, .Render { key: e3.key }],
+        has_unkeyed: .Some(false),
+    }
+    let done_plan = hydrate_warm_plan_from_bytes(merged.records_bytes.view_of(), [ix1, ix2])
+    assert done_plan.is_complete()
+    assert done_plan.stats.covered_entries == 3u64
+
+    // Custom resolver: empty key list is conservatively kept as missing/unresolved.
+    let custom = hydrate_warm_plan_with_resolver(reparsed, []) { entry =>
+        if entry.key == e1.key { [] } else { [default_expected_cache_key(entry)] }
+    }
+    assert custom.stats.unresolved_entries == 1u64
+    assert custom.stats.missing_entries == 3u64
+    assert custom.missing[0].missing_keys.is_empty()
+}

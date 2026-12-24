@@ -193,6 +193,142 @@ pub fn KeyHasher.finish(k: KeyHasher) -> Hash128 {
     hash128(k.buf.view_of())
 }
 
+// ---- Canonical `KeyHasher` domain constants (matching `crates/dxil-metal/src/`) ----
+
+/// Vulkan pipeline-statistics instrumentation program request hash
+/// (`crates/dxil-metal/src/pso_manifest/vulkan.rs`).
+pub const KEY_DOMAIN_VK_STATISTICS: str = "port-factory/vk-statistics/v1"
+
+/// Mixed-mode linked geometry/tessellation emulation group hash
+/// (`crates/dxil-metal/src/cache/groups/linked.rs`).
+pub const KEY_DOMAIN_LINKED_EMULATION: str = "port-factory/linked-emulation/v1"
+
+/// Mixed-mode linked vertex/pixel graphics group hash
+/// (`crates/dxil-metal/src/cache/groups.rs`).
+pub const KEY_DOMAIN_LINKED_GRAPHICS: str = "port-factory/linked-graphics/v1"
+
+/// Mixed-mode linked amplification/mesh/pixel group hash
+/// (`crates/dxil-metal/src/cache/groups.rs`).
+pub const KEY_DOMAIN_LINKED_MESH: str = "port-factory/linked-mesh/v1"
+
+/// Linked DXR ray-dispatch library lookup key
+/// (`crates/dxil-metal/src/cache/groups/ray.rs`).
+pub const KEY_DOMAIN_RAY_DISPATCH: str = "port-factory/ray-dispatch/v4"
+
+/// Exact on-disk stage key inside a mixed lookup group
+/// (`crates/dxil-metal/src/cache/groups.rs`).
+pub const KEY_DOMAIN_RECIPE_STAGE: str = "port-factory/recipe-stage/v1"
+
+/// Offline compiled MSL entry-point lookup key
+/// (`crates/dxil-metal/src/formats/offline.rs`).
+pub const KEY_DOMAIN_MSL_ENTRY: str = "port-factory/msl-entry/v1"
+
+/// Precompiled shader bundle identifier / cache-root prefix
+/// (`crates/dxil-metal/src/precompiled.rs`; used as the `Library/Caches` subpath
+/// in Rust rather than a `KeyHasher::new` call, exported here for domain-table parity).
+pub const KEY_DOMAIN_PRECOMPILED: str = "port-factory/precompiled"
+
+/// One `(stage, reference_key, native_key)` tuple fed to `linked_emulation_group_key`.
+@derive(Copy, Eq, Hash, Show)
+pub struct LinkedStageKey {
+    pub stage: ShaderStage
+    pub reference_key: Hash128
+    pub native_key: Hash128
+}
+
+/// Mixed lookup group key for an ordinary vertex and optional pixel pair
+/// (bit-exact with `dxil_metal::cache::groups::graphics_group_key`).
+pub fn graphics_group_key(recipe: Hash128, vs_key: Hash128, ps_key: Option<Hash128>) -> Hash128 {
+    let group = KeyHasher.new(KEY_DOMAIN_LINKED_GRAPHICS)
+    group.u128(recipe)
+    group.u128(vs_key)
+    if ps_key is .Some(p) {
+        group.u128(p)
+    }
+    group.finish()
+}
+
+/// Mixed lookup group key for amplification/mesh/pixel stages
+/// (bit-exact with `dxil_metal::cache::groups::mesh_group_key`).
+pub fn mesh_group_key(
+    recipe: Hash128,
+    amplification_key: Option<Hash128>,
+    mesh_key: Hash128,
+    pixel_key: Option<Hash128>,
+) -> Hash128 {
+    let key = KeyHasher.new(KEY_DOMAIN_LINKED_MESH)
+    key.u128(recipe)
+    match amplification_key {
+        .Some(a) => {
+            key.u32(1u32)
+            key.u128(a)
+        }
+        .None => key.u32(0u32)
+    }
+    key.u32(1u32)
+    key.u128(mesh_key)
+    match pixel_key {
+        .Some(p) => {
+            key.u32(1u32)
+            key.u128(p)
+        }
+        .None => key.u32(0u32)
+    }
+    key.finish()
+}
+
+/// Exact on-disk stage key inside any mixed lookup group
+/// (bit-exact with `dxil_metal::cache::groups::group_stage_key`).
+pub fn group_stage_key(group: Hash128, request: Hash128) -> Hash128 {
+    let key = KeyHasher.new(KEY_DOMAIN_RECIPE_STAGE)
+    key.u128(group)
+    key.u128(request)
+    key.finish()
+}
+
+/// Mixed lookup group key for linked geometry or tessellation stages
+/// (bit-exact with `LinkedStages::<StageVariants>::mixed_key`).
+/// Callers must pass stages in canonical order: vertex, optional (hull, domain),
+/// optional geometry, optional pixel.
+pub fn linked_emulation_group_key(recipe: Hash128, stages: [LinkedStageKey]) -> Hash128 {
+    let key = KeyHasher.new(KEY_DOMAIN_LINKED_EMULATION)
+    key.u128(recipe)
+    for i in 0u64..stages.len() {
+        key.u32(stages[i].stage.to_raw())
+        key.u128(stages[i].reference_key)
+        key.u128(stages[i].native_key)
+    }
+    key.finish()
+}
+
+/// Offline compiled MSL entry-point lookup key
+/// (bit-exact with `dxil_metal::formats::offline` `MetalMslSource`).
+pub fn msl_entry_key(tools_source_key: Hash128, function_name: str, stage: ShaderStage) -> Hash128 {
+    let key = KeyHasher.new(KEY_DOMAIN_MSL_ENTRY)
+    key.u128(tools_source_key)
+    key.str(function_name)
+    key.u32(stage.to_raw())
+    key.finish()
+}
+
+/// Exact linked DXR dispatch lookup key for a native or mixed namespace
+/// (bit-exact with `dxil_metal::cache::groups::ray_dispatch_key`).
+pub fn ray_dispatch_key(
+    recipe: Hash128,
+    fingerprint: str,
+    entry: str,
+    dispatch_abi: str,
+    base: CompileOptions,
+) -> Hash128 {
+    let key = KeyHasher.new(KEY_DOMAIN_RAY_DISPATCH)
+    key.u128(recipe)
+    key.str(fingerprint)
+    key.str(entry)
+    key.str(dispatch_abi)
+    base.hash_into(mut key)
+    key.finish()
+}
+
 // ---- DXBC container checksum (modified MD5, `ComputeHashRetail` in DXC) ----
 
 priv const MD5_K: [u32; 64] = [

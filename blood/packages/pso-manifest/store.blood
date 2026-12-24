@@ -268,6 +268,238 @@ pub fn ManifestIndex.content_digest(idx: ManifestIndex) -> shader_types.Hash128 
     compute_entries_digest(idx.entries)
 }
 
+/// Summary of deduplicating and merging multiple `PortablePsoManifest` streams (56 B, `Copy`).
+@derive(Copy, Eq, Show, Default)
+pub struct DedupMergeReport {
+    pub sources_merged: u64 = 0
+    pub total_input_records: u64 = 0
+    pub unique_records: u64 = 0
+    pub duplicates_removed: u64 = 0
+    pub dirty_tails: u64 = 0
+    pub content_digest: shader_types.Hash128 = shader_types.Hash128 {}
+}
+
+/// Output of `PortablePsoManifest.dedup_and_merge`.
+@derive(Eq, Show)
+pub struct MergedManifest {
+    pub manifest: PortablePsoManifest
+    pub records_bytes: Vec<u8>
+    pub report: DedupMergeReport
+}
+
+/// Insert all entries from `other` that are not already present in `idx`.
+/// Returns the number of newly inserted unique entries.
+pub fn ManifestIndex.merge_from(mut idx: ManifestIndex, other: PortablePsoManifest) -> u64 {
+    let added: u64 = 0
+    for i in 0u64..other.entries.len() {
+        if idx.insert_entry(other.entries[i].clone()) {
+            added += 1
+        }
+    }
+    added
+}
+
+/// Merge and deduplicate `sources` in first-seen order without requiring blobs
+/// (reusable by `shader-merge` and `pso-prewarm`), returning the merged manifest
+/// plus canonical framed `records.p2m` bytes.
+pub fn PortablePsoManifest.dedup_and_merge(
+    dir: str,
+    sources: [PortablePsoManifest],
+) -> MergedManifest {
+    let index = ManifestIndex.new()
+    let records_buf = std.bytes.Bytes.new()
+    let total_in: u64 = 0
+    let dirty_tails: u64 = 0
+    for si in 0u64..sources.len() {
+        let src = sources[si]
+        if !src.clean_tail {
+            dirty_tails += 1
+        }
+        total_in += src.entries.len()
+        for ei in 0u64..src.entries.len() {
+            let entry = src.entries[ei]
+            if index.insert_entry(entry.clone()) {
+                let payload = encode_recipe(entry.recipe)
+                records_buf.push_bytes(encode_framed_payload(payload))
+            }
+        }
+    }
+    let unique = index.len()
+    let digest = index.content_digest()
+    let entries_view = index.entries_view()
+    let merged_entries: Vec<PsoManifestEntry> = Vec.with_capacity(entries_view.len())
+    for i in 0u64..entries_view.len() {
+        merged_entries.push(entries_view[i].clone())
+    }
+    let records_bytes = std.bytes.Bytes.into_vec(move records_buf)
+    let byte_len = records_bytes.len()
+    MergedManifest {
+        manifest: PortablePsoManifest {
+            dir: dir.clone(),
+            entries: merged_entries,
+            clean_tail: dirty_tails == 0,
+            records_file_bytes: byte_len,
+        },
+        records_bytes,
+        report: DedupMergeReport {
+            sources_merged: sources.len(),
+            total_input_records: total_in,
+            unique_records: unique,
+            duplicates_removed: std.u64.saturating_sub(total_in, unique),
+            dirty_tails,
+            content_digest: digest,
+        },
+    }
+}
+
+/// Parse, deduplicate, and merge raw framed `records.p2m` streams in first-seen order.
+pub fn PortablePsoManifest.dedup_and_merge_bytes(
+    dir: str,
+    streams: [Vec<u8>],
+) -> MergedManifest {
+    let parsed: Vec<PortablePsoManifest> = Vec.with_capacity(streams.len())
+    for i in 0u64..streams.len() {
+        parsed.push(PortablePsoManifest.from_bytes(dir, streams[i].view_of()))
+    }
+    PortablePsoManifest.dedup_and_merge(dir, parsed.view_of())
+}
+
+// ---- Warm-launch hydration planning (`records.p2m` vs `M4IX` `.idx` set) ----
+
+/// Default `ExpectedCacheKey` mapping a portable manifest entry directly to its
+/// compute or render `M4IX` namespace using `entry.key`.
+pub fn default_expected_cache_key(entry: PsoManifestEntry) -> ExpectedCacheKey {
+    let is_compute = match entry.recipe {
+        .Compute { .. } | .Raytracing { .. } => true
+        .Vulkan { state } => state.view().is_compute()
+        _ => false
+    }
+    if is_compute {
+        .Compute { key: entry.key }
+    } else {
+        .Render { key: entry.key }
+    }
+}
+
+/// Collect the union of all verified `ExpectedCacheKey` entries across `indexes`.
+pub fn collect_indexed_keys(indexes: [ArchiveIndex]) -> Set<ExpectedCacheKey> {
+    let out: Set<ExpectedCacheKey> = Set.new()
+    for i in 0u64..indexes.len() {
+        let ks = indexes[i].keys
+        for j in 0u64..ks.len() {
+            let _ = out.insert(ks[j])
+        }
+    }
+    out
+}
+
+/// One missing manifest entry in a `HydrateWarmPlan`, preserving first-seen manifest order.
+@derive(Eq, Show)
+pub struct WarmPlanItem {
+    pub manifest_index: u64
+    pub entry: PsoManifestEntry
+    pub missing_keys: Vec<ExpectedCacheKey>
+    pub total_expected_keys: u64
+}
+
+/// Counters summarizing a `HydrateWarmPlan` (48 B, `Copy`).
+@derive(Copy, Eq, Show, Default)
+pub struct WarmPlanStats {
+    pub total_unique_entries: u64 = 0
+    pub covered_entries: u64 = 0
+    pub missing_entries: u64 = 0
+    pub unresolved_entries: u64 = 0
+    pub indexed_keys_available: u64 = 0
+    pub indexed_archives: u64 = 0
+}
+
+/// Ordered list of missing PSOs emitted by `hydrate_warm_plan`.
+@derive(Eq, Show)
+pub struct HydrateWarmPlan {
+    pub missing: Vec<WarmPlanItem>
+    pub stats: WarmPlanStats
+}
+
+/// True when every unique manifest entry is already covered by the `M4IX` index set.
+pub fn HydrateWarmPlan.is_complete(p: HydrateWarmPlan) -> bool {
+    p.missing.is_empty()
+}
+
+/// Compare `manifest` against `indexes` using a caller-supplied resolver that maps
+/// each unique `PsoManifestEntry` to its expected device `ExpectedCacheKey`s.
+/// Entries whose resolver returns an empty list are conservatively kept in `missing`
+/// and counted under `stats.unresolved_entries` so no PSO is silently skipped.
+pub fn hydrate_warm_plan_with_resolver(
+    manifest: PortablePsoManifest,
+    indexes: [ArchiveIndex],
+    resolve_keys: (PsoManifestEntry) -> Vec<ExpectedCacheKey> from { resolve_keys },
+) -> HydrateWarmPlan {
+    let available = collect_indexed_keys(indexes)
+    let seen: Set<shader_types.Hash128> = Set.new()
+    let missing: Vec<WarmPlanItem> = []
+    let stats = WarmPlanStats {
+        indexed_keys_available: available.len(),
+        indexed_archives: indexes.len(),
+    }
+    for i in 0u64..manifest.entries.len() {
+        let entry = manifest.entries[i]
+        if !seen.insert(entry.key) {
+            continue
+        }
+        let unique_idx = stats.total_unique_entries
+        stats.total_unique_entries += 1
+        let expected = resolve_keys(entry)
+        if expected.is_empty() {
+            stats.unresolved_entries += 1
+            stats.missing_entries += 1
+            missing.push(WarmPlanItem {
+                manifest_index: unique_idx,
+                entry: entry.clone(),
+                missing_keys: [],
+                total_expected_keys: 0,
+            })
+            continue
+        }
+        let absent: Vec<ExpectedCacheKey> = []
+        for ki in 0u64..expected.len() {
+            if !available.contains(expected[ki]) {
+                absent.push(expected[ki])
+            }
+        }
+        if absent.is_empty() {
+            stats.covered_entries += 1
+        } else {
+            stats.missing_entries += 1
+            missing.push(WarmPlanItem {
+                manifest_index: unique_idx,
+                entry: entry.clone(),
+                missing_keys: absent,
+                total_expected_keys: expected.len(),
+            })
+        }
+    }
+    HydrateWarmPlan { missing, stats }
+}
+
+/// Compare `manifest` against an `M4IX` `.idx` set using `default_expected_cache_key`,
+/// emitting the ordered list of missing PSOs for background warm-launch hydration.
+pub fn hydrate_warm_plan(
+    manifest: PortablePsoManifest,
+    indexes: [ArchiveIndex],
+) -> HydrateWarmPlan {
+    hydrate_warm_plan_with_resolver(manifest, indexes) { entry =>
+        [default_expected_cache_key(entry)]
+    }
+}
+
+/// Parse raw `records.p2m` bytes and compute its `HydrateWarmPlan` against `indexes`.
+pub fn hydrate_warm_plan_from_bytes(
+    records_bytes: [u8],
+    indexes: [ArchiveIndex],
+) -> HydrateWarmPlan {
+    hydrate_warm_plan(PortablePsoManifest.from_bytes("", records_bytes), indexes)
+}
+
 /// Pure in-memory manifest + content-addressed blob map used for deduplicating merges/exports.
 pub struct MemManifest {
     pub manifest: PortablePsoManifest

@@ -1,0 +1,535 @@
+/// Unit and live-GPU tests for `metal_core.pipeline` W19 hardening:
+/// - `PendingFlush`, `check_archive_file`, `verify_published_archive`, `publish_pending_flush`
+/// - Lossless compaction (`compact_archives_in_dir`, `compact_archives`, `maybe_compact`,
+///   `compact_with_reharvest`) and `compaction_state.txt`
+/// - `pso_reset_batch` automatic `MTL4Compiler` reset & `flush_and_reset_compiler`
+/// - `export_dir` mirroring, `export_pipeline_script`, and `apply_immutable_pipeline_options`
+/// - `.pso_cache.lock` advisory locking, `cleanup_stale_tmp_files`
+/// - `background_flush_step` and `hydrate_from_manifest` / `warm_archive_entries_from_manifest`
+namespace metal_core.pipeline
+
+priv fn ptest_device() -> metal_core.device.Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let .Some(d) = metal_core.device() else {
+        fail .Unavailable { message: "no Metal 4 GPU device available on host" }
+    }
+    d
+}
+
+priv fn make_fake_fat_archive(payload_len: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(28u64 + payload_len.to_u64())
+    port_bytes.append_u32_be(mut b, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut b, 1u32)
+    port_bytes.append_u32_be(mut b, 0u32)
+    port_bytes.append_u32_be(mut b, 0u32)
+    port_bytes.append_u32_be(mut b, 28u32)
+    port_bytes.append_u32_be(mut b, payload_len)
+    port_bytes.append_u32_be(mut b, 0u32)
+    for i in 0u32..payload_len {
+        b.push_byte((i & 0xFFu32).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn write_synthetic_archive(
+    dir: str,
+    name: str,
+    payload_len: u32,
+    keys: [pso_manifest.ExpectedCacheKey],
+    has_unkeyed: Option<bool>,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let apath = std.path.join(dir, name)
+    let bytes = make_fake_fat_archive(payload_len)
+    let alen = bytes.len()
+    std.sys.Fs.write(apath, bytes)?
+    if has_unkeyed is .Some(hu) {
+        let idx_bytes = pso_manifest.encode_archive_index(alen, keys, hu)
+        std.sys.Fs.write(pso_manifest.idx_path(apath), idx_bytes)?
+    }
+    apath
+}
+
+test "immutable pipeline options, env resolvers, and advisory lockfile" {
+    let opts = ImmutablePipelineOptions {
+        shader_validation_enabled: false,
+        shader_reflection_enabled: true,
+    }
+    apply_immutable_pipeline_options(true, mut opts)
+    assert opts.shader_validation_enabled
+    assert !opts.shader_reflection_enabled
+    check_immutable_pipeline_options(true, opts)?
+
+    apply_immutable_pipeline_options(false, mut opts)
+    assert !opts.shader_validation_enabled
+    assert !opts.shader_reflection_enabled
+    check_immutable_pipeline_options(false, opts)?
+    assert (try check_immutable_pipeline_options(true, opts)).is_err()
+
+    let built = immutable_pipeline_options_for(true)
+    assert built.shader_validation_enabled && !built.shader_reflection_enabled
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset(pso_manifest.ENV_PSO_RESET_BATCH)
+        assert pso_reset_batch_from_env(false) == 0u64
+        assert pso_reset_batch_from_env(true) == 12u64
+        assert default_pso_reset_batch() == 0u64
+        std.sys.Env.Test.set(pso_manifest.ENV_PSO_RESET_BATCH, "256")
+        assert default_pso_reset_batch() == 256u64
+
+        std.sys.Env.Test.unset(pso_manifest.ENV_METAL_PIPELINE_EXPORT)
+        assert export_dir_from_env().is_none()
+        std.sys.Env.Test.set(pso_manifest.ENV_METAL_PIPELINE_EXPORT, "0")
+        assert export_dir_from_env().is_none()
+        std.sys.Env.Test.set(pso_manifest.ENV_METAL_PIPELINE_EXPORT, "/tmp/pf-export")
+        assert export_dir_from_env() == .Some("/tmp/pf-export")
+
+        std.sys.Env.Test.unset(pso_manifest.ENV_PSO_HYDRATE)
+        assert pso_hydrate_enabled_from_env(false)
+        assert !pso_hydrate_enabled_from_env(true)
+        std.sys.Env.Test.set(pso_manifest.ENV_PSO_HYDRATE, "false")
+        assert !pso_hydrate_enabled_from_env(false)
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_lock_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let v = with_cache_dir_lock(dir, true) {
+            // Non-blocking exclusive lock while held must return `.None` (`WouldBlock`).
+            let nested = try_with_cache_dir_lock_exclusive(dir) { 1u64 }?
+            assert nested.is_none()
+            42u64
+        }?
+        assert v == 42u64
+        assert std.sys.Fs.exists(cache_lock_path(dir))?
+        // Once released, non-blocking exclusive lock succeeds.
+        let after = try_with_cache_dir_lock_exclusive(dir) { 7u64 }?
+        assert after == .Some(7u64)
+    }
+}
+
+test "verify_published_archive and publish_pending_flush reject corrupt archives and clean up partials" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_verify_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let k1 = shader_types.Hash128.from_parts(0x10u64, 0x20u64)
+        let k2 = shader_types.Hash128.from_parts(0x30u64, 0x40u64)
+        let ek1 = pso_manifest.ExpectedCacheKey.Compute { key: k1 }
+        let ek2 = pso_manifest.ExpectedCacheKey.Render { key: k2 }
+
+        // 1. Corrupt `.mtl4a` staged in `PendingFlush` is rejected AND removed before rename.
+        let bad_tmp = std.path.join(dir, "tmp-p1-bad.mtl4a")
+        let bad_dst = std.path.join(dir, "bad.mtl4a")
+        std.sys.Fs.write(bad_tmp, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+        let pf_bad = PendingFlush {
+            tmp_archive: bad_tmp.clone()
+            dst_archive: bad_dst.clone()
+            base_name: "bad.mtl4a"
+            keys: [ek1]
+            has_unkeyed: false
+            archive_renamed: false
+        }
+        assert (try publish_pending_flush(port_metal4.Device.null(), dir, mut pf_bad, false, .None)).is_err()
+        assert !std.sys.Fs.exists(bad_tmp)?
+        assert !std.sys.Fs.exists(bad_dst)?
+        assert !std.sys.Fs.exists(pso_manifest.idx_path(bad_dst))?
+
+        // 2. Truncated fat-archive slice is rejected and cleaned up.
+        let trunc_tmp = std.path.join(dir, "tmp-p1-trunc.mtl4a")
+        let trunc_bytes = make_fake_fat_archive(64u32)
+        let short = trunc_bytes.slice(0u64, 40u64)
+        std.sys.Fs.write(trunc_tmp, short)?
+        let pf_trunc = PendingFlush {
+            tmp_archive: trunc_tmp.clone()
+            dst_archive: bad_dst.clone()
+            base_name: "bad.mtl4a"
+            keys: [ek1]
+            has_unkeyed: false
+            archive_renamed: false
+        }
+        assert (try publish_pending_flush(port_metal4.Device.null(), dir, mut pf_trunc, false, .None)).is_err()
+        assert !std.sys.Fs.exists(trunc_tmp)?
+
+        // 3. Valid fat archive published with `verify_metal: false` succeeds and passes `verify_published_archive`.
+        let ok_tmp = std.path.join(dir, "tmp-p1-ok.mtl4a")
+        let ok_dst = std.path.join(dir, "ok.mtl4a")
+        std.sys.Fs.write(ok_tmp, make_fake_fat_archive(32u32))?
+        let pf_ok = PendingFlush {
+            tmp_archive: ok_tmp.clone()
+            dst_archive: ok_dst.clone()
+            base_name: "ok.mtl4a"
+            keys: [ek1]
+            has_unkeyed: false
+            archive_renamed: false
+        }
+        let (pub_path, parsed_idx) = publish_pending_flush(port_metal4.Device.null(), dir, mut pf_ok, false, .None)?
+        assert pub_path == ok_dst
+        assert parsed_idx.keys == [ek1]
+        assert !std.sys.Fs.exists(ok_tmp)?
+        assert std.sys.Fs.exists(ok_dst)?
+        let no_mtl = VerifyArchiveOptions { has_unkeyed: false, verify_metal: false }
+        let verified = verify_published_archive(port_metal4.Device.null(), ok_dst, [ek1], no_mtl)?
+        assert verified.contains(ek1)
+
+        // 4. Mismatched expected keys or `has_unkeyed` rejected.
+        assert (try verify_published_archive(port_metal4.Device.null(), ok_dst, [ek1, ek2], no_mtl)).is_err()
+        let with_unkeyed = VerifyArchiveOptions { has_unkeyed: true, verify_metal: false }
+        assert (try verify_published_archive(port_metal4.Device.null(), ok_dst, [ek1], with_unkeyed)).is_err()
+
+        // 5. Corrupt `.idx` checksum rejected.
+        let ipath = pso_manifest.idx_path(ok_dst)
+        let raw_idx = std.sys.Fs.read(ipath)?
+        let last_i = raw_idx.len() - 1u64
+        raw_idx[last_i] = raw_idx[last_i] ^ 0x01u8
+        std.sys.Fs.write(ipath, raw_idx)?
+        assert (try verify_published_archive(port_metal4.Device.null(), ok_dst, [ek1], no_mtl)).is_err()
+
+        // 6. Retry of `PendingFlush` with `archive_renamed == true` rewrites clean `.idx` and succeeds.
+        let pf_retry = PendingFlush {
+            tmp_archive: ""
+            dst_archive: ok_dst.clone()
+            base_name: "ok.mtl4a"
+            keys: [ek1]
+            has_unkeyed: false
+            archive_renamed: true
+        }
+        let _ = publish_pending_flush(port_metal4.Device.null(), dir, mut pf_retry, false, .None)?
+        assert (try verify_published_archive(port_metal4.Device.null(), ok_dst, [ek1], no_mtl)).is_ok()
+
+        // 7. Synthetic fat header fails real Metal `Archive.open` (`verify_metal: true`) and cleans up temp.
+        let dev = ptest_device()?
+        let fake_tmp = std.path.join(dir, "tmp-p1-fake-mtl.mtl4a")
+        let fake_dst = std.path.join(dir, "fake-mtl.mtl4a")
+        std.sys.Fs.write(fake_tmp, make_fake_fat_archive(32u32))?
+        let pf_fake = PendingFlush {
+            tmp_archive: fake_tmp.clone()
+            dst_archive: fake_dst.clone()
+            base_name: "fake-mtl.mtl4a"
+            keys: [ek1]
+            has_unkeyed: false
+            archive_renamed: false
+        }
+        assert (try publish_pending_flush(dev.dev, dir, mut pf_fake, true, .None)).is_err()
+        assert !std.sys.Fs.exists(fake_tmp)?
+        assert !std.sys.Fs.exists(fake_dst)?
+
+        // 8. `cleanup_stale_tmp_files` removes current-PID `tmp-*` and orphan `.idx`, keeps live & active.
+        let pid = std.os.current_pid()
+        let stale = std.path.join(dir, "tmp-p$pid-99-old.mtl4a")
+        let active = std.path.join(dir, "tmp-p$pid-100-active.mtl4a")
+        let orphan_idx = std.path.join(dir, "ghost.idx")
+        std.sys.Fs.write(stale, [1u8])?
+        std.sys.Fs.write(active, [2u8])?
+        std.sys.Fs.write(orphan_idx, [3u8])?
+        let removed = cleanup_stale_tmp_files(dir, [active.clone()])?
+        assert removed == 2u64
+        assert !std.sys.Fs.exists(stale)?
+        assert !std.sys.Fs.exists(orphan_idx)?
+        assert std.sys.Fs.exists(active)?
+        assert std.sys.Fs.exists(ok_dst)?
+    }
+}
+
+test "compact_archives_in_dir prunes only fully superseded archives and preserves unique and unindexed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_compact_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        let k1 = pso_manifest.ExpectedCacheKey.Compute { key: shader_types.Hash128.from_u64(1u64) }
+        let k2 = pso_manifest.ExpectedCacheKey.Compute { key: shader_types.Hash128.from_u64(2u64) }
+        let k3 = pso_manifest.ExpectedCacheKey.Render { key: shader_types.Hash128.from_u64(3u64) }
+
+        // Ascending (oldest -> newest):
+        // 01: {k1} -> fully superseded by 04 ({k1, k2}) -> MUST PRUNE.
+        // 02: {k1, k3} -> k3 is unique -> MUST KEEP.
+        // 03: unindexed (no .idx) -> MUST KEEP.
+        // 04: {k1, k2} with has_unkeyed=false -> newest covering k1, k2 -> MUST KEEP.
+        // 05: {k2} with has_unkeyed=true -> has unkeyed PSOs -> MUST KEEP.
+        let a1 = write_synthetic_archive(dir, "cache-0001.mtl4a", 32u32, [k1], .Some(false))?
+        let a2 = write_synthetic_archive(dir, "cache-0002.mtl4a", 32u32, [k1, k3], .Some(false))?
+        let a3 = write_synthetic_archive(dir, "cache-0003.mtl4a", 32u32, [], .None)?
+        let a4 = write_synthetic_archive(dir, "cache-0004.mtl4a", 32u32, [k1, k2], .Some(false))?
+        let a5 = write_synthetic_archive(dir, "cache-0005.mtl4a", 32u32, [k2], .Some(true))?
+
+        // Under budget (`max_archives = 10`, `force = false`) -> no-op.
+        let skip = compact_archives_in_dir(dir, 10u64, false)?
+        assert !skip.triggered()
+        assert std.sys.Fs.exists(a1)?
+
+        // Over budget (`max_archives = 2`) -> prunes ONLY `a1`!
+        let st = compact_archives_in_dir(dir, 2u64, false)?
+        assert st.triggered()
+        assert st.archives_scanned == 5u64
+        assert st.archives_pruned == 1u64
+        assert st.archives_kept == 4u64
+        assert st.archives_unindexed_kept == 2u64
+        assert st.unique_keys_preserved == 3u64
+        assert st.bytes_reclaimed > 60u64
+        assert st.archives_deferred == 2u64
+        assert !std.sys.Fs.exists(a1)?
+        assert !std.sys.Fs.exists(pso_manifest.idx_path(a1))?
+        assert std.sys.Fs.exists(a2)?
+        assert std.sys.Fs.exists(a3)?
+        assert std.sys.Fs.exists(a4)?
+        assert std.sys.Fs.exists(a5)?
+        // `compaction_state.txt` records the 2 uncovered complete shards (`cache-0002`, `cache-0004`).
+        let cs_text = std.sys.Fs.read_text(std.path.join(dir, pso_manifest.COMPACTION_STATE_FILE))?
+        let cs_names = pso_manifest.parse_compaction_state(cs_text)
+        assert cs_names == ["cache-0002.mtl4a", "cache-0004.mtl4a"]
+
+        // Now add `cache-0006` covering {k1, k2, k3} -> prunes `a2` AND `a4`, keeps `a3`, `a5`, `a6`.
+        let a6 = write_synthetic_archive(dir, "cache-0006.mtl4a", 32u32, [k1, k2, k3], .Some(false))?
+        let st2 = compact_archives_in_dir(dir, 10u64, true)?
+        assert st2.archives_pruned == 2u64
+        assert st2.archives_kept == 3u64
+        assert st2.unique_keys_preserved == 3u64
+        assert st2.archives_deferred == 0u64
+        assert !std.sys.Fs.exists(a2)?
+        assert !std.sys.Fs.exists(a4)?
+        assert std.sys.Fs.exists(a3)?
+        assert std.sys.Fs.exists(a5)?
+        assert std.sys.Fs.exists(a6)?
+        // Under budget again -> `compaction_state.txt` cleared.
+        assert !std.sys.Fs.exists(std.path.join(dir, pso_manifest.COMPACTION_STATE_FILE))?
+    }
+}
+
+test "live GPU pso_reset_batch, export_dir, background_flush_step, compact_with_reharvest, and hydrate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_w19_gpu_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = ptest_device()?
+        let cache_root = std.path.join(tmp.path(), "cache")
+        let exp_dir = std.path.join(tmp.path(), "export")
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(cache_root.clone())
+            max_archives: 8u64
+            flush_on_drop: false
+        }
+        let cache = PipelineCache.open(dev.dev, cfg)?
+        cache.set_pso_reset_batch(2u64)
+        assert cache.pso_reset_batch() == 2u64
+        cache.set_export_dir(.Some(exp_dir.clone()))?
+        assert cache.export_dir() == .Some(exp_dir.clone())
+
+        // Idle background flush step before any compile.
+        let idle = cache.background_flush_step()?
+        assert idle.outcome == .Idle && idle.written_path.is_none()
+
+        let msl_a = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w19_a(device uint *o [[buffer(0)]]) { o[0] = 11u; }\n"
+        let msl_b = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w19_b(device uint *o [[buffer(0)]]) { o[0] = 22u; }\n"
+        let msl_c = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w19_c(device uint *o [[buffer(0)]]) { o[0] = 33u; }\n"
+        let la = cache.library_from_source("w19_a", msl_a)?
+        let lb = cache.library_from_source("w19_b", msl_b)?
+        let lc = cache.library_from_source("w19_c", msl_c)?
+        defer port_metal4.release(la.handle())
+        defer port_metal4.release(lb.handle())
+        defer port_metal4.release(lc.handle())
+
+        let r_a = pso_manifest.PsoRecipe.Compute {
+            rs_hash: shader_types.Hash128.from_u64(1u64),
+            cs_hash: shader_types.Hash128.from_u64(101u64),
+            pin_tg: false,
+            immut_opt: true,
+        }
+        let r_b = pso_manifest.PsoRecipe.Compute {
+            rs_hash: shader_types.Hash128.from_u64(1u64),
+            cs_hash: shader_types.Hash128.from_u64(102u64),
+            pin_tg: false,
+            immut_opt: true,
+        }
+        let r_c = pso_manifest.PsoRecipe.Compute {
+            rs_hash: shader_types.Hash128.from_u64(1u64),
+            cs_hash: shader_types.Hash128.from_u64(103u64),
+            pin_tg: false,
+            immut_opt: true,
+        }
+        let e_a = pso_manifest.decode_recipe(pso_manifest.encode_recipe(r_a))?
+        let e_b = pso_manifest.decode_recipe(pso_manifest.encode_recipe(r_b))?
+        let e_c = pso_manifest.decode_recipe(pso_manifest.encode_recipe(r_c))?
+        let ka = e_a.key
+        let kb = e_b.key
+        let kc = e_c.key
+
+        let da = ComputePipelineDesc { compute: function_descriptor(la, "w19_a"), label: "w19_a" }
+        let db = ComputePipelineDesc { compute: function_descriptor(lb, "w19_b"), label: "w19_b" }
+        let dc = ComputePipelineDesc { compute: function_descriptor(lc, "w19_c"), label: "w19_c" }
+
+        let comp_before = cache.compiler().handle().raw
+        let pa = cache.compute_pipeline(.Some(ka), da)?
+        port_metal4.release(pa.handle())
+        assert cache.compiler_reset_count() == 0u64
+
+        // 2nd cold compile hits `pso_reset_batch == 2` and swaps `MTL4Compiler` immediately.
+        let pb = cache.compute_pipeline(.Some(kb), db)?
+        port_metal4.release(pb.handle())
+        assert cache.compiler_reset_count() == 1u64
+        assert cache.compiler().handle().raw != comp_before
+        assert cache.has_pending_flush_work()
+
+        // Background flush step publishes the queued batch AND mirrors `.mtl4a` + `.idx` to `export_dir`.
+        let step1 = cache.background_flush_step()?
+        assert step1.outcome == .Flushed
+        let .Some(flushed_path) = step1.written_path else {
+            assert false
+            cache.close()
+            return
+        }
+        assert std.sys.Fs.exists(flushed_path)?
+        assert std.sys.Fs.exists(pso_manifest.idx_path(flushed_path))?
+        let slash = std.text.rfind(flushed_path, "/")?
+        let base_only = flushed_path[slash + 1..].clone()
+        let mirrored_arc = std.path.join(exp_dir, base_only)
+        assert std.sys.Fs.exists(mirrored_arc)?
+        assert std.sys.Fs.exists(pso_manifest.idx_path(mirrored_arc))?
+        // Verified via `verify_published_archive` with live Metal `Archive.open`!
+        let _ = verify_published_archive(
+            dev.dev,
+            mirrored_arc,
+            [.Compute { key: ka }, .Compute { key: kb }],
+            VerifyArchiveOptions { has_unkeyed: false, verify_metal: true },
+        )?
+
+        // Explicit `flush_and_reset_compiler` when clean still resets compiler.
+        let comp_mid = cache.compiler().handle().raw
+        assert cache.flush_and_reset_compiler()?.is_none()
+        assert cache.compiler_reset_count() == 2u64
+        assert cache.compiler().handle().raw != comp_mid
+
+        // Compile `kc` and flush to a 2nd disjoint archive.
+        cache.set_pso_reset_batch(0u64)
+        let pc = cache.compute_pipeline(.Some(kc), dc)?
+        port_metal4.release(pc.handle())
+        assert cache.flush_incremental()?.is_some()
+        assert cache.primary_archive_count() == 2u64
+        cache.close()
+
+        // Reopen with `max_archives = 1` -> enters compacting mode.
+        let cfg_compact = pso_manifest.PipelineCacheConfig {
+            dir: .Some(cache_root.clone())
+            max_archives: 1u64
+            flush_on_drop: false
+        }
+        let cache2 = PipelineCache.open(dev.dev, cfg_compact)?
+        assert cache2.is_compacting()
+        assert cache2.primary_archive_count() == 2u64
+        // In compacting mode, `should_hydrate()` is false so archives flow through the serializer.
+        assert !cache2.should_hydrate()
+        // `maybe_compact` with disjoint shards prunes 0 (lossless!) and clears compacting.
+        let mc = cache2.maybe_compact()?
+        assert mc is .Some(cs) && cs.archives_pruned == 0u64 && cs.archives_kept == 2u64 && cs.unique_keys_preserved == 3u64
+        // `compact_with_reharvest` replays all 3 PSOs, publishes merged archive, and prunes the 2 old shards!
+        let re_stats = cache2.compact_with_reharvest() { c =>
+            let p1 = c.compute_pipeline(.Some(ka), ComputePipelineDesc { compute: function_descriptor(la, "w19_a"), label: "w19_a" })?
+            let p2 = c.compute_pipeline(.Some(kb), ComputePipelineDesc { compute: function_descriptor(lb, "w19_b"), label: "w19_b" })?
+            let p3 = c.compute_pipeline(.Some(kc), ComputePipelineDesc { compute: function_descriptor(lc, "w19_c"), label: "w19_c" })?
+            port_metal4.release(p1.handle())
+            port_metal4.release(p2.handle())
+            port_metal4.release(p3.handle())
+        }?
+        assert re_stats.archives_pruned == 2u64
+        assert re_stats.archives_kept == 1u64
+        assert re_stats.unique_keys_preserved == 3u64
+        assert cache2.primary_archive_count() == 1u64
+        cache2.close()
+
+        // Reopen and verify all 3 PSOs hit the single merged archive + `hydrate_from_manifest` skips covered entries.
+        let cache3 = PipelineCache.open(dev.dev, cfg)?
+        assert cache3.primary_archive_count() == 1u64
+        assert cache3.should_hydrate()
+        let manifest = pso_manifest.PortablePsoManifest {
+            dir: "mem"
+            entries: [e_a.clone(), e_b, e_c]
+            clean_tail: true
+            records_file_bytes: 0u64
+        }
+        let replayed: Vec<shader_types.Hash128> = []
+        let h_done = cache3.hydrate_from_manifest(manifest.clone(), false) { _c, entry =>
+            replayed.push(entry.key)
+            .Ok(true)
+        }
+        assert h_done.already_covered == 3u64
+        assert h_done.missing_planned == 0u64
+        assert replayed.is_empty()
+
+        // Manifest with 1 uncached entry triggers replay ONLY for that entry; `archive_only` skips `ArchiveMiss`.
+        let r_d = pso_manifest.PsoRecipe.Compute {
+            rs_hash: shader_types.Hash128.from_u64(1u64),
+            cs_hash: shader_types.Hash128.from_u64(104u64),
+            pin_tg: false,
+            immut_opt: true,
+        }
+        let e_d = pso_manifest.decode_recipe(pso_manifest.encode_recipe(r_d))?
+        let kd = e_d.key
+        let manifest_plus = pso_manifest.PortablePsoManifest {
+            dir: "mem"
+            entries: [e_a.clone(), e_d.clone()]
+            clean_tail: true
+            records_file_bytes: 0u64
+        }
+        let h_miss = cache3.hydrate_from_manifest(manifest_plus, true) { _c, entry =>
+            assert is_archive_only_mode()
+            replayed.push(entry.key)
+            .Err(.ArchiveMiss { message: "not archived" })
+        }
+        assert h_miss.already_covered == 1u64
+        assert h_miss.missing_planned == 1u64
+        assert h_miss.skipped == 1u64
+        assert h_miss.failed == 0u64
+        assert replayed == [kd]
+
+        // `warm_archive_entries_from_manifest` warms all 3 into memory under `run_archive_only`.
+        let warmed = cache3.warm_archive_entries_from_manifest(manifest.clone()) { c, entry =>
+            assert is_archive_only_mode()
+            try {
+                let (p, _) = if entry.key == ka {
+                    c.compute_pipeline_with_meta(.Some(ka), ComputePipelineDesc { compute: function_descriptor(la, "w19_a"), label: "w19_a" })?
+                } else if entry.key == kb {
+                    c.compute_pipeline_with_meta(.Some(kb), ComputePipelineDesc { compute: function_descriptor(lb, "w19_b"), label: "w19_b" })?
+                } else {
+                    c.compute_pipeline_with_meta(.Some(kc), ComputePipelineDesc { compute: function_descriptor(lc, "w19_c"), label: "w19_c" })?
+                }
+                port_metal4.release(p.handle())
+                true
+            }
+        }
+        assert warmed.plan_total == 3u64
+        assert warmed.hydrated == 3u64
+        assert warmed.failed == 0u64
+        // Subsequent call must hit memory!
+        let (pm, meta_m) = cache3.compute_pipeline_with_meta(.Some(ka), ComputePipelineDesc { compute: function_descriptor(la, "w19_a"), label: "w19_a" })?
+        port_metal4.release(pm.handle())
+        assert meta_m.outcome == .MemoryHit
+        cache3.close()
+
+        // Descriptor script export helper smoke test.
+        let script_dir = std.path.join(tmp.path(), "scripts")
+        let dser = port_metal4.PipelineSerializer.new(dev.dev, port_metal4.SERIALIZER_CAPTURE_DESCRIPTORS)?
+        defer port_metal4.release(dser.handle())
+        let dcomp = port_metal4.Compiler.new_with_serializer(dev.dev, dser, "script-exp")?
+        defer port_metal4.release(dcomp.handle())
+        let dp = port_metal4.ComputePipeline.new_v2(
+            dcomp, port_metal4.Archive.null(), dser, la, "w19_a",
+            port_metal4.ComputePipelineOpts.defaults(), "w19_a",
+        )?
+        port_metal4.release(dp.handle())
+        let script_path = export_pipeline_script(dser, script_dir)?
+        assert std.sys.Fs.exists(script_path)?
+
+        // Memory-only cache respects `pso_reset_batch` and `flush_and_reset_compiler`.
+        let mem_cfg = pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false }
+        let mcache = PipelineCache.open(dev.dev, mem_cfg)?
+        mcache.set_pso_reset_batch(1u64)
+        let mp = mcache.compute_pipeline(.Some(ka), ComputePipelineDesc { compute: function_descriptor(la, "w19_a"), label: "w19_a" })?
+        port_metal4.release(mp.handle())
+        assert mcache.compiler_reset_count() == 1u64
+        assert mcache.flush_and_reset_compiler()?.is_none()
+        assert mcache.compiler_reset_count() == 2u64
+        let dev_opts = ImmutablePipelineOptions { shader_validation_enabled: false, shader_reflection_enabled: true }
+        apply_immutable_pipeline_options_for_device(dev.dev, mut dev_opts)
+        assert !dev_opts.shader_reflection_enabled
+        mcache.close()
+    }
+}

@@ -17,10 +17,141 @@ namespace metal_core.pipeline
 
 priv const MAX_SIDECAR_BYTES: u64 = 64u64 << 20
 priv const MAX_LEDGER_BYTES: u64 = 16u64 << 20
+priv const MAX_ARCHIVE_HEADER_BYTES: u64 = 8u64 + 20u64 * 64u64
 
 /// Default periodic/mid-frame flush threshold for managed PSO caches (0 disables
 /// automatic threshold signaling on `PipelineCache.open` unless enabled via `set_flush_threshold`).
 pub const DEFAULT_PSO_FLUSH_THRESHOLD: u64 = 32u64
+
+/// Standard immutable-pipeline compile options (2 B, `Copy`; mirrors
+/// `metal_core::pipeline::apply_immutable_pipeline_options`).
+/// `port-metal4`'s ObjC bridge (`aspf_apply_pipeline_options`) applies these exact
+/// settings directly to every `MTL4PipelineDescriptor` when constructing pipelines.
+@derive(Copy, Eq, Show, Default)
+pub struct ImmutablePipelineOptions {
+    pub shader_validation_enabled: bool = false
+    pub shader_reflection_enabled: bool = false
+}
+
+/// Build the canonical `ImmutablePipelineOptions` for `shader_validation`.
+pub fn immutable_pipeline_options_for(shader_validation: bool) -> ImmutablePipelineOptions {
+    ImmutablePipelineOptions {
+        shader_validation_enabled: shader_validation,
+        shader_reflection_enabled: false,
+    }
+}
+
+/// Apply standard immutable-pipeline compile options (respecting active shader
+/// validation and keeping `shader_reflection_enabled == false`).
+pub fn apply_immutable_pipeline_options(shader_validation: bool, mut opts: ImmutablePipelineOptions) {
+    opts.shader_validation_enabled = shader_validation
+    opts.shader_reflection_enabled = false
+}
+
+/// Apply standard immutable-pipeline compile options for `dev`.
+pub fn apply_immutable_pipeline_options_for_device(
+    dev: port_metal4.Device,
+    mut opts: ImmutablePipelineOptions,
+) needs { port_metal4.Metal4Ffi } {
+    let sv = !dev.is_null() && dev.is_shader_validation_active()
+    apply_immutable_pipeline_options(sv, mut opts)
+}
+
+/// Reject a contradictory descriptor override when shader validation is active
+/// (mirrors `pso_cache::PipelineCache::check_validation_options`).
+pub fn check_immutable_pipeline_options(
+    validate_shaders: bool,
+    opts: ImmutablePipelineOptions,
+) fails { metal_core.CoreError } {
+    if validate_shaders && !opts.shader_validation_enabled {
+        fail .InvalidArgument { message: "shader validation requested but disabled by descriptor" }
+    }
+}
+
+/// Resolve the automatic `MTL4Compiler` reset batch size from `PORT_IOS_PSO_RESET_BATCH`
+/// (default `12` on iOS, `0` = disabled on macOS; mirrors `pso_cache::pso_reset_batch`).
+pub fn pso_reset_batch_from_env(is_ios: bool) -> u64 needs { std.sys.Env } {
+    pso_manifest.resolve_pso_reset_batch(std.sys.Env.var(pso_manifest.ENV_PSO_RESET_BATCH), is_ios)
+}
+
+/// Resolve the host default `PORT_IOS_PSO_RESET_BATCH` (default `0` on desktop macOS).
+pub fn default_pso_reset_batch() -> u64 needs { std.sys.Env } {
+    pso_reset_batch_from_env(false)
+}
+
+/// Resolve the optional pipeline export directory from `PORT_METAL_PIPELINE_EXPORT`
+/// (`.None` when unset, empty, `"0"`, or `"off"`).
+pub fn export_dir_from_env() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(pso_manifest.ENV_METAL_PIPELINE_EXPORT) else { return .None }
+    let t = raw.trim()
+    if t.is_empty() || t == "0" || t == "off" { .None } else { .Some(t) }
+}
+
+/// Resolve whether warm-launch archive hydration is enabled from `PORT_PSO_HYDRATE`.
+pub fn pso_hydrate_enabled_from_env(is_ios: bool) -> bool needs { std.sys.Env } {
+    pso_manifest.resolve_pso_hydrate_enabled(std.sys.Env.var(pso_manifest.ENV_PSO_HYDRATE), is_ios)
+}
+
+/// Staged archive whose Metal serialization succeeded and whose durable publication
+/// (header/Metal/index verification, atomic rename, `.idx` publish, optional export mirror)
+/// is in progress or queued for retry (mirrors `pso_cache::PendingFlush`).
+@derive(Eq, Show)
+pub struct PendingFlush {
+    pub tmp_archive: str
+    pub dst_archive: str
+    pub base_name: str
+    pub keys: Vec<pso_manifest.ExpectedCacheKey>
+    pub has_unkeyed: bool
+    pub archive_renamed: bool
+}
+
+/// Summary of a lossless `.mtl4a` compaction pass (56 B, `Copy`).
+@derive(Copy, Eq, Show, Default)
+pub struct CompactionStats {
+    pub archives_scanned: u64 = 0
+    pub archives_kept: u64 = 0
+    pub archives_pruned: u64 = 0
+    pub archives_unindexed_kept: u64 = 0
+    pub archives_deferred: u64 = 0
+    pub bytes_reclaimed: u64 = 0
+    pub unique_keys_preserved: u64 = 0
+}
+
+/// True when compaction scanned at least one archive.
+pub fn CompactionStats.triggered(s: CompactionStats) -> bool {
+    s.archives_scanned > 0u64
+}
+
+/// Outcome of one non-blocking `PipelineCache.background_flush_step` tick.
+@derive(Copy, Eq, Show)
+pub enum FlushStepOutcome {
+    /// No dirty compiles, queued compiler-reset serializers, or pending staged flush.
+    Idle
+    /// Another worker currently holds the cache flush lock.
+    Busy
+    /// Deferred because the cache is in compacting mode (final `flush()` publishes and compacts).
+    DeferredCompacting
+    /// Durably published and verified at least one archive.
+    Flushed
+}
+
+/// Result of `PipelineCache.background_flush_step`.
+@derive(Eq, Show)
+pub struct BackgroundFlushResult {
+    pub outcome: FlushStepOutcome
+    pub written_path: Option<str>
+}
+
+/// Counters reported by `hydrate_from_manifest` / `warm_archive_entries_from_manifest` (48 B, `Copy`).
+@derive(Copy, Eq, Show, Default)
+pub struct HydrateStats {
+    pub plan_total: u64 = 0
+    pub already_covered: u64 = 0
+    pub missing_planned: u64 = 0
+    pub hydrated: u64 = 0
+    pub skipped: u64 = 0
+    pub failed: u64 = 0
+}
 
 /// Reference to a named function inside an `MTLLibrary` (Blood equivalent of
 /// `MTL4LibraryFunctionDescriptor`).
@@ -157,6 +288,13 @@ priv struct LoadedArchive {
     path: str
     file_name: str
     index: Option<pso_manifest.ArchiveIndex>
+    is_primary: bool
+}
+
+priv struct DeferredSerializer {
+    serializer: port_metal4.PipelineSerializer
+    keys: Vec<pso_manifest.ExpectedCacheKey>
+    has_unkeyed: bool
 }
 
 struct PipelineCacheMeta {
@@ -169,9 +307,13 @@ struct PipelineCacheMeta {
     render_mem: Map<shader_types.Hash128, port_metal4.RenderPipeline>
     serializer_keys: Set<pso_manifest.ExpectedCacheKey>
     serializer_has_unkeyed: bool
+    deferred_serializers: Vec<DeferredSerializer>
+    pending_flush: Option<PendingFlush>
+    export_dir: Option<str>
     prewarmed: Set<shader_types.Hash128>
     dirty: bool
     compiles_since_flush: u64
+    compiles_since_reset: u64
     flush_threshold: u64
     stats: shader_types.PipelineCacheStats
     post_batch_slot: port_metal4.AtomicSlot
@@ -184,7 +326,10 @@ struct PipelineCacheCore {
     device_dir: Option<str>
     fallback_dir: Option<str>
     device_id: str
-    max_archives: u64
+    max_archives: Atomic<u64>
+    compacting: Atomic<u64>
+    pso_reset_batch: Atomic<u64>
+    compiler_resets: Atomic<u64>
     meta: Shared<Mutex<PipelineCacheMeta>>
     compile_lock: metal_core.RwLock
     flush_lock: std.sync.Semaphore
@@ -210,23 +355,283 @@ pub fn PipelineCache.is_null(c: PipelineCache) -> bool {
     c.state_box == 0u64
 }
 
+/// Return the `.pso_cache.lock` advisory lockfile path inside `device_dir`.
+pub fn cache_lock_path(device_dir: str) -> str {
+    std.path.join(device_dir, pso_manifest.DIR_LOCK_FILE)
+}
+
+priv fn unlock_and_close_lock_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.lock(fd, .Unlock)).ok()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Run `f` while holding an advisory `flock` on `<device_dir>/.pso_cache.lock`.
+pub fn with_cache_dir_lock<R>(
+    device_dir: str,
+    exclusive: bool,
+    f: () -> R from { f } fails E,
+) -> R needs { std.sys.Fs } fails { metal_core.CoreError, E } {
+    let mode: std.os.FlockMode = if exclusive { .Exclusive } else { .Shared }
+    let fd = try { std.sys.Fs.open(cache_lock_path(device_dir), .ReadWriteCreate)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    defer unlock_and_close_lock_fd(move fd)
+    try { std.sys.Fs.lock(fd, mode)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    f()?
+}
+
+/// Try to run `f` while holding a non-blocking exclusive `flock` on
+/// `<device_dir>/.pso_cache.lock`, returning `.None` if another holder owns it.
+pub fn try_with_cache_dir_lock_exclusive<R>(
+    device_dir: str,
+    f: () -> R from { f } fails E,
+) -> Option<R> needs { std.sys.Fs } fails { metal_core.CoreError, E } {
+    let fd = try { std.sys.Fs.open(cache_lock_path(device_dir), .ReadWriteCreate)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    defer unlock_and_close_lock_fd(move fd)
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        if e.kind == .WouldBlock {
+            return .None
+        }
+        fail metal_core.err_from_io(e)
+    }
+    .Some(f()?)
+}
+
+priv fn sync_file_ordered(file_path: str) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let fd = try { std.sys.Fs.open(file_path, .ReadNonBlockNoFollow)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.sync(fd, .Ordered)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+}
+
+priv fn sync_dir_best_effort(dir_path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.open(dir_path, .Read)) is .Ok(fd) {
+        let _ = (try std.sys.Fs.sync(fd, .Ordered)).ok()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Verify that `archive_path` is a non-empty regular file (without following a trailing
+/// symlink) carrying a valid big-endian universal Metal archive header (`0xCBFEBABE`)
+/// and in-bounds slice table. Returns its verified byte length.
+pub fn check_archive_file(archive_path: str) -> u64 needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let fd = try { std.sys.Fs.open(archive_path, .ReadNonBlockNoFollow)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    if !(st.kind is .File) || st.len == 0u64 {
+        fail .Manifest { message: "not an MTL4 archive (empty or non-regular file)" }
+    }
+    let to_read = if st.len < MAX_ARCHIVE_HEADER_BYTES { st.len } else { MAX_ARCHIVE_HEADER_BYTES }
+    let hdr = try { std.sys.Fs.read_exact_at(fd, 0u64, to_read)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    try { pso_manifest.validate_mtlb_archive_header(hdr.view_of(), st.len)? } catch {
+        e => fail metal_core.err_from_manifest(e)
+    }
+    st.len
+}
+
+priv fn read_sidecar_index_from_path(
+    idx_file: str,
+    archive_len: u64,
+) -> pso_manifest.ArchiveIndex needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(idx_file, MAX_SIDECAR_BYTES)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    try { pso_manifest.decode_archive_index(raw.view_of(), archive_len)? } catch {
+        e => fail metal_core.err_from_manifest(e)
+    }
+}
+
 priv fn read_sidecar_index(archive_path: str) -> Option<pso_manifest.ArchiveIndex> needs { std.sys.Fs } {
     let archive_stat = match (try std.sys.Fs.lstat(archive_path)) {
         .Ok(st) => st
         .Err(_) => return .None
     }
-    if !(archive_stat.kind is .File) || archive_stat.len == 0 {
+    if !(archive_stat.kind is .File) || archive_stat.len == 0u64 {
         return .None
     }
-    let idx = pso_manifest.idx_path(archive_path)
-    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(idx, MAX_SIDECAR_BYTES)) {
+    (try read_sidecar_index_from_path(pso_manifest.idx_path(archive_path), archive_stat.len)).ok()
+}
+
+priv fn verify_index_file(
+    idx_file: str,
+    archive_len: u64,
+    expected_keys: [pso_manifest.ExpectedCacheKey],
+    has_unkeyed: bool,
+) -> Set<pso_manifest.ExpectedCacheKey> needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let index = read_sidecar_index_from_path(idx_file, archive_len)?
+    if index.has_unkeyed != .Some(has_unkeyed) {
+        fail .Manifest { message: "pso cache: index coverage mismatch for $idx_file" }
+    }
+    let expected_set: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+    for i in 0u64..expected_keys.len() {
+        let _ = expected_set.insert(expected_keys[i])
+    }
+    let disk_set: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+    for i in 0u64..index.keys.len() {
+        let _ = disk_set.insert(index.keys[i])
+    }
+    if disk_set.len() != expected_set.len() {
+        fail .Manifest { message: "pso cache: index key count mismatch for $idx_file" }
+    }
+    let exp_items = expected_set.items_view()
+    for i in 0u64..exp_items.len() {
+        if !disk_set.contains(exp_items[i]) {
+            fail .Manifest { message: "pso cache: index key mismatch for $idx_file" }
+        }
+    }
+    disk_set
+}
+
+/// Options controlling `verify_published_archive` (2 B, `Copy`).
+@derive(Copy, Eq, Show, Default)
+pub struct VerifyArchiveOptions {
+    /// Expected `has_unkeyed` flag recorded in the `M4IX` v2 sidecar index.
+    pub has_unkeyed: bool = false
+    /// When `true`, also confirms Metal 4 opens the archive via `Archive.open`.
+    pub verify_metal: bool = true
+}
+
+/// Strictly verify a published `.mtl4a` archive header, its `M4IX` `.idx` sidecar
+/// checksum/coverage/keys, and (when `opts.verify_metal` is `true`) that Metal 4 opens it
+/// cleanly via `Archive.open` (mirrors `pso_cache::verify_published_archive`).
+pub fn verify_published_archive(
+    dev: port_metal4.Device,
+    archive_path: str,
+    expected_keys: [pso_manifest.ExpectedCacheKey],
+    opts: VerifyArchiveOptions,
+) -> Set<pso_manifest.ExpectedCacheKey> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let archive_len = check_archive_file(archive_path)?
+    let verified = verify_index_file(pso_manifest.idx_path(archive_path), archive_len, expected_keys, opts.has_unkeyed)?
+    if opts.verify_metal {
+        if dev.is_null() {
+            fail .Unavailable { message: "pso cache: Metal device required to verify $archive_path" }
+        }
+        let arc = try { port_metal4.Archive.open(dev, archive_path)? } catch {
+            e => fail metal_core.err_from_metal(e)
+        }
+        port_metal4.release(arc.handle())
+    }
+    verified
+}
+
+priv fn read_compaction_state_set(device_dir: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let fpath = std.path.join(device_dir, pso_manifest.COMPACTION_STATE_FILE)
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(fpath, MAX_LEDGER_BYTES)) {
         .Ok(b) => b
-        .Err(_) => return .None
+        .Err(_) => return out
     }
-    match (try pso_manifest.decode_archive_index(raw.view_of(), archive_stat.len)) {
-        .Ok(parsed) => .Some(parsed)
-        .Err(_) => .None
+    let text = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => s
+        .Err(_) => return out
     }
+    let names = pso_manifest.parse_compaction_state(text)
+    for i in 0u64..names.len() {
+        let _ = out.insert(names[i].clone())
+    }
+    out
+}
+
+priv fn write_compaction_state_locked(
+    device_dir: str,
+    add_deferred: [str],
+    remove_deleted: Set<str>,
+    clear_existing: bool,
+) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let merged: Set<str> = if clear_existing { Set.new() } else { read_compaction_state_set(device_dir) }
+    let del_items = remove_deleted.items_view()
+    for i in 0u64..del_items.len() {
+        let _ = merged.remove(del_items[i])
+    }
+    for i in 0u64..add_deferred.len() {
+        let _ = merged.insert(add_deferred[i].clone())
+    }
+    let kept: Vec<str> = []
+    let items = merged.items_view()
+    for i in 0u64..items.len() {
+        if metal_core.is_regular_file(std.path.join(device_dir, items[i])) {
+            kept.push(items[i].clone())
+        }
+    }
+    let dst = std.path.join(device_dir, pso_manifest.COMPACTION_STATE_FILE)
+    if kept.is_empty() {
+        if metal_core.is_regular_file(dst) {
+            remove_tmp_best_effort(dst)
+            sync_dir_best_effort(device_dir)
+        }
+        return
+    }
+    let encoded = pso_manifest.encode_compaction_state(kept.view_of())
+    let raw: [u8] = encoded
+    try { std.sys.Fs.write_durable(dst, raw, .Ordered)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+}
+
+/// Remove stale `tmp-*` staging files owned by the current PID (or unattributed)
+/// and orphan `.idx` files lacking a matching `.mtl4a` inside `device_dir`.
+/// Acquires a non-blocking exclusive `.pso_cache.lock` and returns `0` if busy.
+pub fn cleanup_stale_tmp_files(
+    device_dir: str,
+    active_paths: [str],
+) -> u64 needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if !metal_core.is_directory(device_dir) {
+        return 0u64
+    }
+    let res = try_with_cache_dir_lock_exclusive(device_dir) {
+        let entries = try { std.sys.Fs.list(device_dir)? } catch {
+            e => fail metal_core.err_from_io(e)
+        }
+        let my_pid = std.os.current_pid()
+        let live: Set<str> = Set.new()
+        let idxs: Vec<str> = []
+        let removed: u64 = 0u64
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            if !(entries[i].kind is .File) { continue }
+            if name.starts_with(pso_manifest.TMP_PREFIX) {
+                let fpath = std.path.join(device_dir, name)
+                if metal_core.vec_contains_str(active_paths, fpath) { continue }
+                let safe = match pso_manifest.parse_tmp_pid(name) {
+                    .Some(pid) => pid == my_pid
+                    .None => true
+                }
+                if safe && (try std.sys.Fs.remove(fpath)).is_ok() {
+                    removed += 1u64
+                }
+            } else if name.ends_with(".${pso_manifest.ARCHIVE_EXT}") {
+                let _ = live.insert(std.path.join(device_dir, name))
+            } else if name.ends_with(".${pso_manifest.IDX_EXT}") {
+                idxs.push(name.clone())
+            }
+        }
+        for i in 0u64..idxs.len() {
+            let iname = idxs[i]
+            let stem: str = iname[0..iname.len() - pso_manifest.IDX_EXT.len() - 1]
+            let arc_path = std.path.join(device_dir, "$stem.${pso_manifest.ARCHIVE_EXT}")
+            if !live.contains(arc_path) {
+                let ipath = std.path.join(device_dir, iname)
+                if (try std.sys.Fs.remove(ipath)).is_ok() {
+                    removed += 1u64
+                }
+            }
+        }
+        removed
+    }?
+    res ?? 0u64
 }
 
 priv fn read_prewarmed_set(device_dir: str) -> Set<shader_types.Hash128> needs { std.sys.Fs } {
@@ -285,6 +690,9 @@ priv fn release_cache_meta_handles(m: PipelineCacheMeta) needs { port_metal4.Met
     for i in 0u64..m.archives.len() {
         port_metal4.release(m.archives[i].archive.handle())
     }
+    for i in 0u64..m.deferred_serializers.len() {
+        port_metal4.release(m.deferred_serializers[i].serializer.handle())
+    }
     port_metal4.release(m.compiler.handle())
     port_metal4.release(m.serializer.handle())
 }
@@ -325,7 +733,37 @@ priv fn core_mark_prewarmed(core: PipelineCacheCore, digest: shader_types.Hash12
 }
 
 priv fn core_has_dirty_compiles(core: PipelineCacheCore, min_compiles: u64) -> bool {
-    Shared.with_mutex(core.meta) { mut m => m.dirty && m.compiles_since_flush >= min_compiles }
+    Shared.with_mutex(core.meta) { mut m =>
+        (m.dirty && m.compiles_since_flush >= min_compiles)
+            || !m.deferred_serializers.is_empty()
+            || m.pending_flush.is_some()
+    }
+}
+
+priv fn rebuild_archive_indexes(mut m: PipelineCacheMeta) {
+    let key_map: Map<pso_manifest.ExpectedCacheKey, u64> = Map.new()
+    let unindexed_asc: Vec<u64> = []
+    for slot in 0u64..m.archives.len() {
+        match m.archives[slot].index {
+            .Some(ref_idx) => {
+                for j in 0u64..ref_idx.keys.len() {
+                    key_map.insert(ref_idx.keys[j], slot)
+                }
+                if ref_idx.has_unkeyed == .Some(true) || ref_idx.has_unkeyed.is_none() {
+                    unindexed_asc.push(slot)
+                }
+            }
+            .None => unindexed_asc.push(slot)
+        }
+    }
+    let unindexed_desc: Vec<u64> = Vec.with_capacity(unindexed_asc.len())
+    let ui = unindexed_asc.len()
+    while ui > 0u64 {
+        ui -= 1u64
+        unindexed_desc.push(unindexed_asc[ui])
+    }
+    m.key_to_archive = key_map
+    m.unindexed_archives = unindexed_desc
 }
 
 priv fn globals_set_stage_dirs(core: PipelineGlobalsCore, rw_dir: Option<str>, fallback_dir: Option<str>) {
@@ -391,6 +829,7 @@ priv fn release_cache_core(move core: PipelineCacheCore) needs { port_metal4.Met
 priv fn load_archives_from_dir(
     dev: port_metal4.Device,
     dir: str,
+    is_primary: bool,
     mut archives: Vec<LoadedArchive>,
     mut key_to_archive: Map<pso_manifest.ExpectedCacheKey, u64>,
     mut unindexed_asc: Vec<u64>,
@@ -412,6 +851,11 @@ priv fn load_archives_from_dir(
         for i in 0u64..names.len() {
             let fname = names[i]
             let fpath = std.path.join(dir, fname)
+            // Validate the universal fat archive header before handing the file to Metal.
+            if (try check_archive_file(fpath)).is_err() {
+                stats.archives_rejected += 1
+                continue
+            }
             match (try port_metal4.Archive.open(dev, fpath)) {
                 .Ok(arc) => {
                     let idx_opt = read_sidecar_index(fpath)
@@ -433,6 +877,7 @@ priv fn load_archives_from_dir(
                         path: fpath
                         file_name: fname.clone()
                         index: idx_opt
+                        is_primary
                     })
                     stats.archives_loaded += 1
                 }
@@ -461,6 +906,7 @@ priv fn open_internal(
     let key_to_archive: Map<pso_manifest.ExpectedCacheKey, u64> = Map.new()
     let unindexed_asc: Vec<u64> = []
     let prewarmed: Set<shader_types.Hash128> = Set.new()
+    let deferred_shards: Set<str> = Set.new()
     let stats = shader_types.PipelineCacheStats.zero()
     let fallback_dir: Option<str> = .None
 
@@ -468,10 +914,10 @@ priv fn open_internal(
     if fallback_root is .Some(fb_root) && !fb_root.is_empty() && fb_root != "0" {
         let fb_ddir = std.path.join(fb_root, sub_name)
         if metal_core.is_directory(fb_ddir) {
-            load_archives_from_dir(dev, fb_ddir, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
+            load_archives_from_dir(dev, fb_ddir, false, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
             fallback_dir = .Some(fb_ddir)
         } else if metal_core.is_directory(fb_root) {
-            load_archives_from_dir(dev, fb_root, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
+            load_archives_from_dir(dev, fb_root, false, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
             fallback_dir = .Some(fb_root.clone())
         }
     }
@@ -482,8 +928,18 @@ priv fn open_internal(
         try { std.sys.Fs.make_dir_all(ddir)? } catch {
             e => fail metal_core.err_from_io(e)
         }
-        load_archives_from_dir(dev, ddir, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
-        prewarmed = read_prewarmed_set(ddir)
+        let lock_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.with_lock(cache_lock_path(ddir), .Shared) {
+                load_archives_from_dir(dev, ddir, true, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
+                prewarmed = read_prewarmed_set(ddir)
+                deferred_shards = read_compaction_state_set(ddir)
+            }?
+        }
+        if lock_res is .Err(_) {
+            load_archives_from_dir(dev, ddir, true, mut archives, mut key_to_archive, mut unindexed_asc, mut stats)
+            prewarmed = read_prewarmed_set(ddir)
+            deferred_shards = read_compaction_state_set(ddir)
+        }
         device_dir = .Some(ddir)
     }
 
@@ -493,6 +949,23 @@ priv fn open_internal(
     while ui > 0u64 {
         ui -= 1u64
         unindexed_desc.push(unindexed_asc[ui])
+    }
+
+    let non_deferred_eligible: u64 = 0u64
+    for i in 0u64..archives.len() {
+        if archives[i].is_primary && !deferred_shards.contains(archives[i].file_name) {
+            if archives[i].index is .Some(ref_ix) && ref_ix.complete_keys().is_some() {
+                non_deferred_eligible += 1u64
+            }
+        }
+    }
+    let start_compacting: u64 = if device_dir.is_some()
+        && config.max_archives > 0u64
+        && non_deferred_eligible > config.max_archives
+    {
+        1u64
+    } else {
+        0u64
     }
 
     let (compiler, serializer) = make_compiler_pair(dev, device_dir.is_some())?
@@ -507,9 +980,13 @@ priv fn open_internal(
         render_mem: Map.new()
         serializer_keys: Set.new()
         serializer_has_unkeyed: false
+        deferred_serializers: []
+        pending_flush: .None
+        export_dir: .None
         prewarmed
         dirty: false
         compiles_since_flush: 0
+        compiles_since_reset: 0
         flush_threshold
         stats
         post_batch_slot: port_metal4.AtomicSlot.null()
@@ -521,7 +998,10 @@ priv fn open_internal(
         device_dir
         fallback_dir
         device_id: dev_id
-        max_archives: config.max_archives
+        max_archives: Atomic.new(config.max_archives)
+        compacting: Atomic.new(start_compacting)
+        pso_reset_batch: Atomic.new(0u64)
+        compiler_resets: Atomic.new(0u64)
         meta: Shared.new_mutex(move meta)
         compile_lock: metal_core.RwLock.new()
         flush_lock: std.sync.Semaphore.new(1)
@@ -577,7 +1057,15 @@ pub fn PipelineCache.from_env(
         }
         .None => .None
     }
-    open_internal(dev, cfg, fb, lim, DEFAULT_PSO_FLUSH_THRESHOLD)?
+    let cache = open_internal(dev, cfg, fb, lim, DEFAULT_PSO_FLUSH_THRESHOLD)?
+    cache.set_pso_reset_batch(default_pso_reset_batch())
+    if export_dir_from_env() is .Some(edir) {
+        if (try cache.set_export_dir(.Some(edir))) is .Err(e) {
+            cache.close()
+            fail e
+        }
+    }
+    cache
 }
 
 /// Release an owned `PipelineCache` (do not call on the singleton returned by `pso_cache()`).
@@ -625,13 +1113,143 @@ pub fn PipelineCache.set_flush_threshold(c: PipelineCache, threshold: u64) {
     Shared.with(s) { core => core_set_flush_threshold(core, threshold) }
 }
 
-/// True when `c` has unsaved compiles meeting its configured `flush_threshold`.
+/// True when `c` has unsaved compiles meeting its configured `flush_threshold`
+/// (or queued compiler-reset serializers / a pending staged flush awaiting publication).
 pub fn PipelineCache.needs_flush(c: PipelineCache) -> bool {
     let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
     defer drop_cache_core(move s)
     Shared.with(s) { core =>
         Shared.with_mutex(core.meta) { mut m =>
-            m.dirty && m.flush_threshold > 0u64 && m.compiles_since_flush >= m.flush_threshold
+            m.flush_threshold > 0u64
+                && ((m.dirty && m.compiles_since_flush >= m.flush_threshold)
+                    || !m.deferred_serializers.is_empty()
+                    || m.pending_flush.is_some())
+        }
+    }
+}
+
+/// True when `c` has any unsaved compile, queued reset serializer, or staged `PendingFlush`.
+pub fn PipelineCache.has_pending_flush_work(c: PipelineCache) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m =>
+            m.dirty || !m.deferred_serializers.is_empty() || m.pending_flush.is_some()
+        }
+    }
+}
+
+/// True when `c` holds an unpublished staged `PendingFlush` awaiting retry.
+pub fn PipelineCache.has_pending_flush(c: PipelineCache) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => Shared.with_mutex(core.meta) { mut m => m.pending_flush.is_some() } }
+}
+
+/// Discard any staged `PendingFlush` (removing an unrenamed temp archive on disk).
+pub fn PipelineCache.discard_pending_flush(c: PipelineCache) needs { std.sys.Fs } {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return }
+    defer drop_cache_core(move s)
+    let taken: Option<PendingFlush> = Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m => std.mem.take(mut m.pending_flush) }
+    }
+    if taken is .Some(pf) && !pf.archive_renamed {
+        remove_tmp_best_effort(pf.tmp_archive)
+        remove_tmp_best_effort(pso_manifest.idx_path(pf.tmp_archive))
+    }
+}
+
+/// Configured archive-count compaction budget (`0` = automatic compaction disabled).
+pub fn PipelineCache.max_archives(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return 0u64 }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.max_archives.load(.Acquire) }
+}
+
+/// Update the archive-count compaction budget (`0` = disabled).
+pub fn PipelineCache.set_max_archives(c: PipelineCache, n: u64) {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.max_archives.store(n, .Release) }
+}
+
+/// True while `c` is in compacting mode (archive hits are re-harvested into the
+/// serializer for lossless consolidation on final `flush()`).
+pub fn PipelineCache.is_compacting(c: PipelineCache) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.compacting.load(.Acquire) != 0u64 }
+}
+
+/// Configure the automatic `MTL4Compiler` reset cadence (`0` = disabled).
+/// Every `batch` cold compiles (outside compacting mode), the cache swaps in a
+/// fresh `MTL4Compiler` + serializer (queueing the prior dirty serializer for the
+/// next flush so zero compiled PSOs are lost) to bound compiler scratch memory.
+pub fn PipelineCache.set_pso_reset_batch(c: PipelineCache, batch: u64) {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.pso_reset_batch.store(batch, .Release) }
+}
+
+/// Current configured automatic `MTL4Compiler` reset cadence (`0` = disabled).
+pub fn PipelineCache.pso_reset_batch(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return 0u64 }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.pso_reset_batch.load(.Acquire) }
+}
+
+/// Total number of `MTL4Compiler` resets triggered by `pso_reset_batch` or `flush_and_reset_compiler`.
+pub fn PipelineCache.compiler_reset_count(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return 0u64 }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.compiler_resets.load(.Acquire) }
+}
+
+priv fn core_set_export_dir(core: PipelineCacheCore, dir: Option<str>) {
+    Shared.with_mutex(core.meta) { mut m => m.export_dir = dir.clone() }
+}
+
+/// Configure an optional export directory where every flushed `.mtl4a` + `.idx` pair
+/// is atomically mirrored (rejects `.Some(_)` when shader validation is active).
+pub fn PipelineCache.set_export_dir(
+    c: PipelineCache,
+    dir: Option<str>,
+) fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core(move s)
+    let normalized: Option<str> = match dir {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() || t == "0" || t == "off" { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+    let bad = Shared.with(s) { core => core.validate_shaders && normalized.is_some() }
+    if bad {
+        fail .InvalidArgument { message: "Metal pipeline export requires uninstrumented production pipelines" }
+    }
+    Shared.with(s) { core => core_set_export_dir(core, normalized) }
+}
+
+/// Return the configured optional export directory, if any.
+pub fn PipelineCache.export_dir(c: PipelineCache) -> Option<str> {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return .None }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => Shared.with_mutex(core.meta) { mut m => m.export_dir.clone() } }
+}
+
+/// Number of loaded archives residing in the writable primary device directory
+/// (excluding read-only fallback archives).
+pub fn PipelineCache.primary_archive_count(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return 0u64 }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m =>
+            let n: u64 = 0u64
+            for i in 0u64..m.archives.len() {
+                if m.archives[i].is_primary { n += 1u64 }
+            }
+            n
         }
     }
 }
@@ -810,6 +1428,7 @@ priv fn try_compile_library_once(
 priv fn try_compile_compute_v2_once(
     core: PipelineCacheCore,
     key: Option<shader_types.Hash128>,
+    lookup_archive: port_metal4.Archive,
     lib: port_metal4.Library,
     entry: str,
     opts: port_metal4.ComputePipelineOpts,
@@ -825,7 +1444,7 @@ priv fn try_compile_compute_v2_once(
     defer port_metal4.release(compiler.handle())
     defer if !serializer.is_null() { port_metal4.release(serializer.handle()) }
     let p_res = try port_metal4.ComputePipeline.new_v2(
-        compiler, port_metal4.Archive.null(), serializer,
+        compiler, lookup_archive, serializer,
         lib, entry, opts, label,
     )
     let p = match p_res {
@@ -836,6 +1455,7 @@ priv fn try_compile_compute_v2_once(
         m.stats.compiles += 1
         m.dirty = true
         m.compiles_since_flush += 1
+        m.compiles_since_reset += 1
         match key {
             .Some(k) => {
                 if !m.compute_mem.contains(k) {
@@ -852,6 +1472,7 @@ priv fn try_compile_compute_v2_once(
 priv fn try_compile_render_v2_once(
     core: PipelineCacheCore,
     key: Option<shader_types.Hash128>,
+    lookup_archive: port_metal4.Archive,
     vs_lib: port_metal4.Library,
     vs_name: str,
     fs_lib: port_metal4.Library,
@@ -872,7 +1493,7 @@ priv fn try_compile_render_v2_once(
     defer port_metal4.release(compiler.handle())
     defer if !serializer.is_null() { port_metal4.release(serializer.handle()) }
     let p_res = try port_metal4.RenderPipeline.new_v2(
-        compiler, port_metal4.Archive.null(), serializer,
+        compiler, lookup_archive, serializer,
         vs_lib, vs_name, fs_lib, fs_name,
         attrs, layouts, colors, opts, label,
     )
@@ -884,6 +1505,7 @@ priv fn try_compile_render_v2_once(
         m.stats.compiles += 1
         m.dirty = true
         m.compiles_since_flush += 1
+        m.compiles_since_reset += 1
         match key {
             .Some(k) => {
                 if !m.render_mem.contains(k) {
@@ -895,6 +1517,83 @@ priv fn try_compile_render_v2_once(
         }
     }
     .Ok(p)
+}
+
+priv fn reset_compiler_only_core(core: PipelineCacheCore, only_if_batch: u64) -> bool needs { port_metal4.Metal4Ffi } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    if only_if_batch > 0u64 {
+        let ready = Shared.with_mutex(core.meta) { mut m => m.compiles_since_reset >= only_if_batch }
+        if !ready { return false }
+    }
+    let with_ser = core.device_dir.is_some()
+    let (new_comp, new_ser) = match (try make_compiler_pair(core.dev, with_ser)) {
+        .Ok(pair) => pair
+        .Err(_) => return false
+    }
+    let swapped: Option<(port_metal4.Compiler, port_metal4.PipelineSerializer)> = {
+        core.compile_lock.write_lock()
+        defer core.compile_lock.write_unlock()
+        Shared.with_mutex(core.meta) { mut m =>
+            if only_if_batch > 0u64 && m.compiles_since_reset < only_if_batch {
+                .None
+            } else {
+                let old_comp = m.compiler
+                let old_ser = m.serializer
+                m.compiler = new_comp
+                m.serializer = new_ser
+                m.compiles_since_reset = 0u64
+                m.compiles_since_flush = 0u64
+                let release_ser = port_metal4.PipelineSerializer.null()
+                if !old_ser.is_null() {
+                    if m.dirty {
+                        let kv = m.serializer_keys.items_view()
+                        let keys: Vec<pso_manifest.ExpectedCacheKey> = Vec.with_capacity(kv.len())
+                        for i in 0u64..kv.len() {
+                            keys.push(kv[i])
+                        }
+                        m.deferred_serializers.push(DeferredSerializer {
+                            serializer: old_ser
+                            keys
+                            has_unkeyed: m.serializer_has_unkeyed
+                        })
+                        let empty_keys: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+                        m.serializer_keys = empty_keys
+                        m.serializer_has_unkeyed = false
+                        m.dirty = false
+                    } else {
+                        release_ser = old_ser
+                    }
+                }
+                .Some((old_comp, release_ser))
+            }
+        }
+    }
+    match swapped {
+        .Some((old_comp, release_ser)) => {
+            port_metal4.release(old_comp.handle())
+            if !release_ser.is_null() {
+                port_metal4.release(release_ser.handle())
+            }
+            let _ = core.compiler_resets.fetch_add(1u64, .AcqRel)
+            true
+        }
+        .None => {
+            port_metal4.release(new_comp.handle())
+            if !new_ser.is_null() {
+                port_metal4.release(new_ser.handle())
+            }
+            false
+        }
+    }
+}
+
+priv fn maybe_auto_reset_compiler(core: PipelineCacheCore) needs { port_metal4.Metal4Ffi } {
+    let batch = core.pso_reset_batch.load(.Acquire)
+    if batch == 0u64 || core.compacting.load(.Acquire) != 0u64 {
+        return
+    }
+    let _ = reset_compiler_only_core(core, batch)
 }
 
 /// Compile MSL source into an `MTLLibrary` using this cache's `MTL4Compiler`
@@ -1006,13 +1705,17 @@ priv fn build_compute_v2_core(
     label: str,
     archive_only: bool,
 ) -> (port_metal4.ComputePipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let is_compacting = !archive_only && core.compacting.load(.Acquire) != 0u64
     // 1. Fast memory lookup + single-flight dedup (never hold meta across wait).
+    // In compacting mode, skip the memory hit until the key is captured in the active serializer
+    // so re-harvesting populates the merged archive.
     let waited_ns: u64 = 0u64
     let waited_in_flight = false
     if key is .Some(k) {
         loop {
             let hit: Option<port_metal4.ComputePipeline> = Shared.with_mutex(core.meta) { mut m =>
-                if m.compute_mem.lookup(k) is .Some(cached) {
+                let captured = !is_compacting || m.serializer_keys.contains(.Compute { key: k })
+                if captured && m.compute_mem.lookup(k) is .Some(cached) {
                     m.stats.memory_hits += 1
                     .Some(cached.retain())
                 } else {
@@ -1027,7 +1730,8 @@ priv fn build_compute_v2_core(
                 .Leader => {
                     // Re-check memo once after claiming leadership so a racing inserter isn't missed.
                     let re_hit: Option<port_metal4.ComputePipeline> = Shared.with_mutex(core.meta) { mut m =>
-                        if m.compute_mem.lookup(k) is .Some(cached) {
+                        let captured = !is_compacting || m.serializer_keys.contains(.Compute { key: k })
+                        if captured && m.compute_mem.lookup(k) is .Some(cached) {
                             m.stats.memory_hits += 1
                             .Some(cached.retain())
                         } else {
@@ -1060,7 +1764,7 @@ priv fn build_compute_v2_core(
     let cands = Shared.with_mutex(core.meta) { mut m => snapshot_candidates(m, expected) }
     defer release_candidates(cands.view_of())
     let t_lookup = std.sync.wait_clock_ns()
-    let found_pso: Option<(port_metal4.ComputePipeline, u64)> = .None
+    let found_pso: Option<(port_metal4.ComputePipeline, u64, port_metal4.Archive)> = .None
     for i in 0u64..cands.len() {
         let _ = core.archive_probes.fetch_add(1u64, .Relaxed)
         let probe = try port_metal4.ComputePipeline.new_v2(
@@ -1073,12 +1777,24 @@ priv fn build_compute_v2_core(
             label,
         )
         if probe is .Ok(pso) {
-            found_pso = .Some((pso, cands[i].slot))
+            found_pso = .Some((pso, cands[i].slot, cands[i].archive))
             break
         }
     }
     let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
-    if found_pso is .Some((pso, slot)) {
+    if found_pso is .Some((pso, slot, matched_arc)) {
+        if is_compacting {
+            let t_re = std.sync.wait_clock_ns()
+            if try_compile_compute_v2_once(core, key, matched_arc, lib, entry, opts, label) is .Ok(re_pso) {
+                port_metal4.release(pso.handle())
+                let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
+                Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.lookup_nanos += lookup_ns
+                    m.stats.compile_nanos += compile_ns
+                }
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+            }
+        }
         Shared.with_mutex(core.meta) { mut m =>
             m.stats.archive_hits += 1
             m.stats.lookup_nanos += lookup_ns
@@ -1103,7 +1819,7 @@ priv fn build_compute_v2_core(
     let t_compile_start = std.sync.wait_clock_ns()
     let built_res = retry_on_xpc_interrupt(
         core.xpc_gate,
-        { => try_compile_compute_v2_once(core, key, lib, entry, opts, label) },
+        { => try_compile_compute_v2_once(core, key, port_metal4.Archive.null(), lib, entry, opts, label) },
         { e => e.message() },
     )
     core.compile_limiter.release()
@@ -1139,7 +1855,11 @@ pub fn PipelineCache.probe_or_compile_compute_v2(
     defer drop_cache_core(move s)
     let archive_only = is_archive_only_mode()
     let res: Result<(port_metal4.ComputePipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with(s) { core =>
-        try build_compute_v2_core(core, key, lib, entry, opts, label, archive_only)
+        let built = try build_compute_v2_core(core, key, lib, entry, opts, label, archive_only)
+        if built is .Ok((_, meta)) && meta.outcome == .Compiled {
+            maybe_auto_reset_compiler(core)
+        }
+        built
     }
     res?
 }
@@ -1182,12 +1902,14 @@ priv fn build_render_v2_core(
     label: str,
     archive_only: bool,
 ) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let is_compacting = !archive_only && core.compacting.load(.Acquire) != 0u64
     let waited_ns: u64 = 0u64
     let waited_in_flight = false
     if key is .Some(k) {
         loop {
             let hit: Option<port_metal4.RenderPipeline> = Shared.with_mutex(core.meta) { mut m =>
-                if m.render_mem.lookup(k) is .Some(cached) {
+                let captured = !is_compacting || m.serializer_keys.contains(.Render { key: k })
+                if captured && m.render_mem.lookup(k) is .Some(cached) {
                     m.stats.memory_hits += 1
                     .Some(cached.retain())
                 } else {
@@ -1201,7 +1923,8 @@ priv fn build_render_v2_core(
             match core.in_flight_render.try_begin(k) {
                 .Leader => {
                     let re_hit: Option<port_metal4.RenderPipeline> = Shared.with_mutex(core.meta) { mut m =>
-                        if m.render_mem.lookup(k) is .Some(cached) {
+                        let captured = !is_compacting || m.serializer_keys.contains(.Render { key: k })
+                        if captured && m.render_mem.lookup(k) is .Some(cached) {
                             m.stats.memory_hits += 1
                             .Some(cached.retain())
                         } else {
@@ -1233,7 +1956,7 @@ priv fn build_render_v2_core(
     let cands = Shared.with_mutex(core.meta) { mut m => snapshot_candidates(m, expected) }
     defer release_candidates(cands.view_of())
     let t_lookup = std.sync.wait_clock_ns()
-    let found_pso: Option<(port_metal4.RenderPipeline, u64)> = .None
+    let found_pso: Option<(port_metal4.RenderPipeline, u64, port_metal4.Archive)> = .None
     for i in 0u64..cands.len() {
         let _ = core.archive_probes.fetch_add(1u64, .Relaxed)
         let probe = try port_metal4.RenderPipeline.new_v2(
@@ -1244,12 +1967,27 @@ priv fn build_render_v2_core(
             attrs, layouts, colors, opts, label,
         )
         if probe is .Ok(pso) {
-            found_pso = .Some((pso, cands[i].slot))
+            found_pso = .Some((pso, cands[i].slot, cands[i].archive))
             break
         }
     }
     let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
-    if found_pso is .Some((pso, slot)) {
+    if found_pso is .Some((pso, slot, matched_arc)) {
+        if is_compacting {
+            let t_re = std.sync.wait_clock_ns()
+            if try_compile_render_v2_once(
+                core, key, matched_arc, vs_lib, vs_name, fs_lib, fs_name,
+                attrs, layouts, colors, opts, label,
+            ) is .Ok(re_pso) {
+                port_metal4.release(pso.handle())
+                let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
+                Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.lookup_nanos += lookup_ns
+                    m.stats.compile_nanos += compile_ns
+                }
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+            }
+        }
         Shared.with_mutex(core.meta) { mut m =>
             m.stats.archive_hits += 1
             m.stats.lookup_nanos += lookup_ns
@@ -1273,7 +2011,7 @@ priv fn build_render_v2_core(
     let t_compile_start = std.sync.wait_clock_ns()
     let built_res = retry_on_xpc_interrupt(
         core.xpc_gate,
-        { => try_compile_render_v2_once(core, key, vs_lib, vs_name, fs_lib, fs_name, attrs, layouts, colors, opts, label) },
+        { => try_compile_render_v2_once(core, key, port_metal4.Archive.null(), vs_lib, vs_name, fs_lib, fs_name, attrs, layouts, colors, opts, label) },
         { e => e.message() },
     )
     core.compile_limiter.release()
@@ -1314,10 +2052,14 @@ pub fn PipelineCache.probe_or_compile_render_v2(
     defer drop_cache_core(move s)
     let archive_only = is_archive_only_mode()
     let res: Result<(port_metal4.RenderPipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with(s) { core =>
-        try build_render_v2_core(
+        let built = try build_render_v2_core(
             core, key, vs_lib, vs_name, fs_lib, fs_name,
             attrs, layouts, colors, opts, label, archive_only,
         )
+        if built is .Ok((_, meta)) && meta.outcome == .Compiled {
+            maybe_auto_reset_compiler(core)
+        }
+        built
     }
     res?
 }
@@ -1362,30 +2104,321 @@ pub fn PipelineCache.render_pipeline(
 }
 
 // ---------------------------------------------------------------------------
-// Incremental flush (never holds `meta` or `compile_lock` across disk I/O)
+// Verified atomic publication, export mirror, compaction & hydration
 // ---------------------------------------------------------------------------
-
-priv struct PublishPaths {
-    lock_path: str
-    tmp_path: str
-    dst_path: str
-    idx_dst: str
-}
-
-priv fn publish_archive_locked(
-    paths: PublishPaths,
-    idx_bytes: [u8],
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.with_lock(paths.lock_path, .Exclusive) {
-        std.sys.Fs.rename(paths.tmp_path, paths.dst_path)?
-        std.sys.Fs.write_durable(paths.idx_dst, idx_bytes, .Ordered)?
-    }?
-}
 
 priv fn remove_tmp_best_effort(fpath: str) needs { std.sys.Fs } {
     if (try std.sys.Fs.remove(fpath)) is .Err(e) {
         let _ = e.kind
     }
+}
+
+priv fn make_archive_names(device_dir: str, is_compacting: bool) -> (str, str, str) {
+    let pid = std.os.current_pid()
+    let seq_hex = std.text.fmt_hex_u64(std.sync.next_unique_id(), 16)
+    let base_name = if is_compacting {
+        "cache-$seq_hex-compact-p$pid.${pso_manifest.ARCHIVE_EXT}"
+    } else {
+        "cache-$seq_hex-p$pid.${pso_manifest.ARCHIVE_EXT}"
+    }
+    let tmp_name = "${pso_manifest.TMP_PREFIX}p$pid-$seq_hex-$base_name"
+    (base_name, std.path.join(device_dir, tmp_name), std.path.join(device_dir, base_name))
+}
+
+priv fn copy_file_atomic(src: str, dst: str) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let pid = std.os.current_pid()
+    let seq_hex = std.text.fmt_hex_u64(std.sync.next_unique_id(), 16)
+    let parent = try { std.path.parent(dst)? } catch { NotFound => "." }
+    let file_only = match (try std.text.rfind(dst, "/")) {
+        .Ok(pos) => dst[pos + 1..].clone()
+        .Err(_) => dst.clone()
+    }
+    let tmp = std.path.join(parent, "${pso_manifest.TMP_PREFIX}p$pid-$seq_hex-$file_only")
+    if (try std.sys.Fs.copy_file(src, tmp)) is .Err(e) {
+        remove_tmp_best_effort(tmp)
+        fail metal_core.err_from_io(e)
+    }
+    if (try sync_file_ordered(tmp)) is .Err(e) {
+        remove_tmp_best_effort(tmp)
+        fail e
+    }
+    if (try std.sys.Fs.rename(tmp, dst)) is .Err(e) {
+        remove_tmp_best_effort(tmp)
+        fail metal_core.err_from_io(e)
+    }
+}
+
+priv struct ExportMirrorSpec {
+    src_archive: str
+    src_idx: str
+    base_name: str
+    export_dir: str
+}
+
+priv fn mirror_archive_to_export_dir(
+    spec: ExportMirrorSpec,
+) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    try { std.sys.Fs.make_dir_all(spec.export_dir)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let exp_arc = std.path.join(spec.export_dir, spec.base_name)
+    let exp_idx = pso_manifest.idx_path(exp_arc)
+    copy_file_atomic(spec.src_archive, exp_arc)?
+    if (try copy_file_atomic(spec.src_idx, exp_idx)) is .Err(e) {
+        remove_tmp_best_effort(exp_arc)
+        fail e
+    }
+    sync_dir_best_effort(spec.export_dir)
+}
+
+/// Serialize a descriptor-capturing `PipelineSerializer` to `<export_dir>/pipelines.mtl4-json`
+/// atomically (mirrors `pso_cache::FlushCore::flush_inner` descriptor-export path).
+pub fn export_pipeline_script(
+    ser: port_metal4.PipelineSerializer,
+    export_dir: str,
+) -> str needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    if ser.is_null() {
+        fail .Metal { message: "no descriptor serializer" }
+    }
+    let script = try { ser.serialize_script()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    try { std.sys.Fs.make_dir_all(export_dir)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let dst = std.path.join(export_dir, pso_manifest.PIPELINES_SCRIPT_FILE)
+    try { std.sys.Fs.write_durable(dst, script.view_of(), .Ordered)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    sync_dir_best_effort(export_dir)
+    dst
+}
+
+/// Write `shader.metallib` atomically to `<export_dir>/<key:032x>.metallib` and open
+/// it via `Library.from_path` (`newLibraryWithURL:`) so `metal-tt` resolves stable file URLs
+/// (mirrors `pso_cache::export_library`).
+pub fn export_library_to_dir(
+    dev: port_metal4.Device,
+    shader: shader_types.CompiledShader,
+    export_dir: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    try { std.sys.Fs.make_dir_all(export_dir)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let fpath = std.path.join(export_dir, "${shader.key.to_hex()}.metallib")
+    try { std.sys.Fs.write_durable(fpath, shader.metallib.view_of(), .Ordered)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let resolved = try { std.sys.Fs.resolve(fpath)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    try { port_metal4.Library.from_path(dev, resolved)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Verify and atomically publish a staged `PendingFlush` (`.mtl4a` + `M4IX` v2 `.idx`)
+/// under `<device_dir>/.pso_cache.lock`, optionally mirroring into `export_dir`.
+///
+/// Before renaming `pf.tmp_archive`, verifies the universal archive header, fsyncs it,
+/// confirms `Archive.open` succeeds (when `verify_metal` is `true`), writes and checksum-
+/// verifies the staged `.idx` sidecar. Any corrupt staged file is removed immediately
+/// before failing so corrupt partials are never promoted or left behind.
+pub fn publish_pending_flush(
+    dev: port_metal4.Device,
+    device_dir: str,
+    mut pf: PendingFlush,
+    verify_metal: bool,
+    export_dir: Option<str>,
+) -> (str, pso_manifest.ArchiveIndex) needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let idx_dst = pso_manifest.idx_path(pf.dst_archive)
+    let tmp_idx = pso_manifest.idx_path(pf.tmp_archive)
+    let archive_len: u64 = 0u64
+
+    if !pf.archive_renamed {
+        archive_len = match (try check_archive_file(pf.tmp_archive)) {
+            .Ok(n) => n
+            .Err(e) => {
+                remove_tmp_best_effort(pf.tmp_archive)
+                remove_tmp_best_effort(tmp_idx)
+                fail e
+            }
+        }
+        if (try sync_file_ordered(pf.tmp_archive)) is .Err(e) {
+            remove_tmp_best_effort(pf.tmp_archive)
+            remove_tmp_best_effort(tmp_idx)
+            fail e
+        }
+        if verify_metal {
+            if dev.is_null() {
+                remove_tmp_best_effort(pf.tmp_archive)
+                remove_tmp_best_effort(tmp_idx)
+                fail .Unavailable { message: "pso cache: Metal device required to verify staged archive" }
+            }
+            match (try port_metal4.Archive.open(dev, pf.tmp_archive)) {
+                .Ok(arc) => port_metal4.release(arc.handle())
+                .Err(e) => {
+                    remove_tmp_best_effort(pf.tmp_archive)
+                    remove_tmp_best_effort(tmp_idx)
+                    fail metal_core.err_from_metal(e)
+                }
+            }
+        }
+        let idx_bytes = pso_manifest.encode_archive_index(archive_len, pf.keys.view_of(), pf.has_unkeyed)
+        if (try std.sys.Fs.write_durable(tmp_idx, idx_bytes.view_of(), .Ordered)) is .Err(e) {
+            remove_tmp_best_effort(pf.tmp_archive)
+            remove_tmp_best_effort(tmp_idx)
+            fail metal_core.err_from_io(e)
+        }
+        if (try verify_index_file(tmp_idx, archive_len, pf.keys.view_of(), pf.has_unkeyed)) is .Err(e) {
+            remove_tmp_best_effort(pf.tmp_archive)
+            remove_tmp_best_effort(tmp_idx)
+            fail e
+        }
+        with_cache_dir_lock(device_dir, true) {
+            try { std.sys.Fs.rename(pf.tmp_archive, pf.dst_archive)? } catch {
+                e => {
+                    remove_tmp_best_effort(tmp_idx)
+                    fail metal_core.err_from_io(e)
+                }
+            }
+            pf.archive_renamed = true
+            if (try std.sys.Fs.rename(tmp_idx, idx_dst)).is_err() {
+                remove_tmp_best_effort(tmp_idx)
+                try { std.sys.Fs.write_durable(idx_dst, idx_bytes.view_of(), .Ordered)? } catch {
+                    e => fail metal_core.err_from_io(e)
+                }
+            }
+            sync_dir_best_effort(device_dir)
+        }?
+    } else {
+        archive_len = match (try check_archive_file(pf.dst_archive)) {
+            .Ok(n) => n
+            .Err(e) => {
+                remove_tmp_best_effort(pf.dst_archive)
+                remove_tmp_best_effort(idx_dst)
+                fail e
+            }
+        }
+        let idx_bytes = pso_manifest.encode_archive_index(archive_len, pf.keys.view_of(), pf.has_unkeyed)
+        with_cache_dir_lock(device_dir, true) {
+            try { std.sys.Fs.write_durable(idx_dst, idx_bytes.view_of(), .Ordered)? } catch {
+                e => fail metal_core.err_from_io(e)
+            }
+            sync_dir_best_effort(device_dir)
+        }?
+    }
+
+    let vopts = VerifyArchiveOptions { has_unkeyed: pf.has_unkeyed, verify_metal }
+    if (try verify_published_archive(dev, pf.dst_archive, pf.keys.view_of(), vopts)) is .Err(e) {
+        remove_tmp_best_effort(pf.dst_archive)
+        remove_tmp_best_effort(idx_dst)
+        fail e
+    }
+    let parsed_idx = read_sidecar_index_from_path(idx_dst, archive_len)?
+    if export_dir is .Some(edir) && !edir.is_empty() && edir != "0" && edir != device_dir {
+        mirror_archive_to_export_dir(ExportMirrorSpec {
+            src_archive: pf.dst_archive.clone()
+            src_idx: idx_dst
+            base_name: pf.base_name.clone()
+            export_dir: edir.clone()
+        })?
+    }
+    (pf.dst_archive.clone(), parsed_idx)
+}
+
+priv fn register_published_archive(
+    core: PipelineCacheCore,
+    dst_path: str,
+    base_name: str,
+    parsed_idx: pso_manifest.ArchiveIndex,
+) -> Option<port_metal4.AtomicSlot> needs { port_metal4.Metal4Ffi } {
+    let reopened = (try port_metal4.Archive.open(core.dev, dst_path)).ok()
+    Shared.with_mutex(core.meta) { mut m =>
+        m.stats.archives_written += 1
+        if reopened is .Some(arc) {
+            let slot = m.archives.len()
+            for j in 0u64..parsed_idx.keys.len() {
+                m.key_to_archive.insert(parsed_idx.keys[j], slot)
+            }
+            if parsed_idx.has_unkeyed == .Some(true) || parsed_idx.has_unkeyed.is_none() {
+                let next_u: Vec<u64> = Vec.with_capacity(m.unindexed_archives.len() + 1)
+                next_u.push(slot)
+                for j in 0u64..m.unindexed_archives.len() {
+                    next_u.push(m.unindexed_archives[j])
+                }
+                m.unindexed_archives = move next_u
+            }
+            m.archives.push(LoadedArchive {
+                archive: arc
+                path: dst_path.clone()
+                file_name: base_name.clone()
+                index: .Some(parsed_idx.clone())
+                is_primary: true
+            })
+            m.stats.archives_loaded += 1
+        }
+        if !m.post_batch_slot.is_null() { .Some(m.post_batch_slot) } else { .None }
+    }
+}
+
+priv fn publish_and_record(
+    core: PipelineCacheCore,
+    ddir: str,
+    move pf: PendingFlush,
+    export_dir: Option<str>,
+) -> str needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let base_name = pf.base_name.clone()
+    match (try publish_pending_flush(core.dev, ddir, mut pf, true, export_dir)) {
+        .Ok((dst_path, parsed_idx)) => {
+            let slot_opt = register_published_archive(core, dst_path, base_name, parsed_idx)
+            if slot_opt is .Some(slot) {
+                let _ = slot.fetch_add(1)
+            }
+            dst_path
+        }
+        .Err(e) => {
+            let keep = (!pf.archive_renamed && metal_core.is_regular_file(pf.tmp_archive))
+                || (pf.archive_renamed && metal_core.is_regular_file(pf.dst_archive))
+            if keep {
+                Shared.with_mutex(core.meta) { mut m => m.pending_flush = .Some(move pf) }
+            }
+            fail e
+        }
+    }
+}
+
+priv fn serialize_and_stage(
+    ddir: str,
+    ser: port_metal4.PipelineSerializer,
+    keys: Vec<pso_manifest.ExpectedCacheKey>,
+    has_unkeyed: bool,
+    is_compacting: bool,
+) -> Option<PendingFlush> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let (base_name, tmp_path, dst_path) = make_archive_names(ddir, is_compacting)
+    if (try ser.write_to_path(tmp_path)) is .Err(e) {
+        remove_tmp_best_effort(tmp_path)
+        fail metal_core.err_from_metal(e)
+    }
+    let archive_len = match (try std.sys.Fs.stat(tmp_path)) {
+        .Ok(st) => st.len
+        .Err(e) => {
+            remove_tmp_best_effort(tmp_path)
+            fail metal_core.err_from_io(e)
+        }
+    }
+    if archive_len == 0u64 {
+        remove_tmp_best_effort(tmp_path)
+        return .None
+    }
+    .Some(PendingFlush {
+        tmp_archive: tmp_path
+        dst_archive: dst_path
+        base_name
+        keys: keys.clone()
+        has_unkeyed
+        archive_renamed: false
+    })
 }
 
 priv struct FlushSnapshot {
@@ -1395,18 +2428,71 @@ priv struct FlushSnapshot {
     has_unkeyed: bool
 }
 
-priv fn flush_incremental_core(
+priv fn flush_incremental_locked(
     core: PipelineCacheCore,
+    ddir: str,
+    allow_compaction: bool,
+    force_reset_compiler: bool,
 ) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
-    let .Some(ddir) = core.device_dir.clone() else { return .None }
-    core.flush_lock.acquire(1)
-    defer core.flush_lock.release(1)
-
-    let maybe_dirty = Shared.with_mutex(core.meta) { mut m => m.dirty && !m.serializer.is_null() }
-    if !maybe_dirty {
+    let is_compacting = core.compacting.load(.Acquire) != 0u64
+    if is_compacting && !allow_compaction {
         return .None
     }
-    // Pre-create replacement compiler/serializer pair outside `compile_lock` and `meta`.
+    let export_dir = Shared.with_mutex(core.meta) { mut m => m.export_dir.clone() }
+    let last_written: Option<str> = .None
+
+    // Phase A: retry any previously staged `PendingFlush` before draining newer work.
+    let pending_opt: Option<PendingFlush> = Shared.with_mutex(core.meta) { mut m =>
+        std.mem.take(mut m.pending_flush)
+    }
+    if pending_opt is .Some(pf) {
+        let written = publish_and_record(core, ddir, move pf, export_dir)?
+        last_written = .Some(written)
+    }
+
+    // Phase A2: serialize and publish any dirty serializers queued by `pso_reset_batch`.
+    let deferred: Vec<DeferredSerializer> = Shared.with_mutex(core.meta) { mut m =>
+        std.mem.take(mut m.deferred_serializers)
+    }
+    for i in 0u64..deferred.len() {
+        let ds = deferred[i]
+        defer port_metal4.release(ds.serializer.handle())
+        match (try serialize_and_stage(ddir, ds.serializer, ds.keys.clone(), ds.has_unkeyed, is_compacting)) {
+            .Ok(.Some(pf)) => {
+                match (try publish_and_record(core, ddir, move pf, export_dir)) {
+                    .Ok(written) => last_written = .Some(written)
+                    .Err(e) => {
+                        Shared.with_mutex(core.meta) { mut m =>
+                            for rem in (i + 1u64)..deferred.len() {
+                                m.deferred_serializers.push(deferred[rem].clone())
+                            }
+                        }
+                        fail e
+                    }
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                Shared.with_mutex(core.meta) { mut m =>
+                    for rem in (i + 1u64)..deferred.len() {
+                        m.deferred_serializers.push(deferred[rem].clone())
+                    }
+                }
+                fail e
+            }
+        }
+    }
+
+    // Phase B: swap and serialize the active serializer if dirty (or reset if requested).
+    let maybe_dirty = Shared.with_mutex(core.meta) { mut m => m.dirty && !m.serializer.is_null() }
+    if !maybe_dirty {
+        if force_reset_compiler && !is_compacting {
+            let _ = reset_compiler_only_core(core, 0u64)
+        }
+        return last_written
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
     let (new_comp, new_ser) = make_compiler_pair(core.dev, true)?
     let snap_opt: Option<FlushSnapshot> = {
         core.compile_lock.write_lock()
@@ -1430,6 +2516,7 @@ priv fn flush_incremental_core(
                 m.serializer_has_unkeyed = false
                 m.dirty = false
                 m.compiles_since_flush = 0
+                m.compiles_since_reset = 0
                 .Some(FlushSnapshot { old_comp, old_ser, keys, has_unkeyed })
             }
         }
@@ -1437,105 +2524,109 @@ priv fn flush_incremental_core(
     let .Some(snap) = snap_opt else {
         port_metal4.release(new_comp.handle())
         port_metal4.release(new_ser.handle())
-        return .None
+        if force_reset_compiler && !is_compacting {
+            let _ = reset_compiler_only_core(core, 0u64)
+        }
+        return last_written
     }
     defer port_metal4.release(snap.old_comp.handle())
     defer port_metal4.release(snap.old_ser.handle())
+    if force_reset_compiler {
+        let _ = core.compiler_resets.fetch_add(1u64, .AcqRel)
+    }
 
-    let pid = std.os.current_pid()
-    let seq = std.sync.next_unique_id()
-    let base_name = "cache-p$pid-$seq.${pso_manifest.ARCHIVE_EXT}"
-    let tmp_name = "${pso_manifest.TMP_PREFIX}p$pid-$seq-$base_name"
-    let tmp_path = std.path.join(ddir, tmp_name)
-    let dst_path = std.path.join(ddir, base_name)
-
-    if (try snap.old_ser.write_to_path(tmp_path)) is .Err(e) {
-        remove_tmp_best_effort(tmp_path)
-        fail metal_core.err_from_metal(e)
+    if serialize_and_stage(ddir, snap.old_ser, snap.keys, snap.has_unkeyed, is_compacting)? is .Some(pf) {
+        let written = publish_and_record(core, ddir, move pf, export_dir)?
+        last_written = .Some(written)
     }
-    let archive_len = match (try std.sys.Fs.stat(tmp_path)) {
-        .Ok(st) => st.len
-        .Err(e) => {
-            remove_tmp_best_effort(tmp_path)
-            fail metal_core.err_from_io(e)
-        }
-    }
-    if archive_len == 0 {
-        remove_tmp_best_effort(tmp_path)
-        return .None
-    }
-    let idx_bytes = pso_manifest.encode_archive_index(archive_len, snap.keys.view_of(), snap.has_unkeyed)
-    let paths = PublishPaths {
-        lock_path: std.path.join(ddir, pso_manifest.DIR_LOCK_FILE)
-        tmp_path: tmp_path.clone()
-        dst_path: dst_path.clone()
-        idx_dst: pso_manifest.idx_path(dst_path)
-    }
-    if (try publish_archive_locked(paths, idx_bytes)) is .Err(e) {
-        remove_tmp_best_effort(tmp_path)
-        fail metal_core.err_from_io(e)
-    }
-    let reopened = (try port_metal4.Archive.open(core.dev, dst_path)).ok()
-    let parsed_idx: Option<pso_manifest.ArchiveIndex> = (try pso_manifest.decode_archive_index(idx_bytes, archive_len)).ok()
-    let slot_opt: Option<port_metal4.AtomicSlot> = Shared.with_mutex(core.meta) { mut m =>
-        m.stats.archives_written += 1
-        if reopened is .Some(arc) {
-            let slot = m.archives.len()
-            match parsed_idx {
-                .Some(ref_ix) => {
-                    for j in 0u64..ref_ix.keys.len() {
-                        m.key_to_archive.insert(ref_ix.keys[j], slot)
-                    }
-                    if ref_ix.has_unkeyed == .Some(true) || ref_ix.has_unkeyed.is_none() {
-                        let next_u: Vec<u64> = Vec.with_capacity(m.unindexed_archives.len() + 1)
-                        next_u.push(slot)
-                        for j in 0u64..m.unindexed_archives.len() {
-                            next_u.push(m.unindexed_archives[j])
-                        }
-                        m.unindexed_archives = move next_u
-                    }
-                }
-                .None => {
-                    let next_u: Vec<u64> = Vec.with_capacity(m.unindexed_archives.len() + 1)
-                    next_u.push(slot)
-                    for j in 0u64..m.unindexed_archives.len() {
-                        next_u.push(m.unindexed_archives[j])
-                    }
-                    m.unindexed_archives = move next_u
-                }
-            }
-            m.archives.push(LoadedArchive {
-                archive: arc
-                path: dst_path.clone()
-                file_name: base_name.clone()
-                index: parsed_idx.clone()
-            })
-            m.stats.archives_loaded += 1
-        }
-        if !m.post_batch_slot.is_null() { .Some(m.post_batch_slot) } else { .None }
-    }
-    if slot_opt is .Some(slot) {
-        let _ = slot.fetch_add(1)
-    }
-    .Some(dst_path)
+    last_written
 }
 
-/// Flush newly compiled pipelines to a new `.mtl4a` archive plus `M4IX` v2 `.idx`
+priv fn flush_incremental_core(
+    core: PipelineCacheCore,
+    allow_compaction: bool,
+    force_reset_compiler: bool,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(ddir) = core.device_dir.clone() else {
+        if force_reset_compiler {
+            let _ = reset_compiler_only_core(core, 0u64)
+        }
+        return .None
+    }
+    core.flush_lock.acquire(1)
+    defer core.flush_lock.release(1)
+    flush_incremental_locked(core, ddir, allow_compaction, force_reset_compiler)?
+}
+
+/// Flush newly compiled pipelines to a new verified `.mtl4a` archive plus `M4IX` v2 `.idx`
 /// sidecar under `.pso_cache.lock`, and swap in a fresh compiler/serializer pair.
 /// Concurrent compiles are never blocked during archive serialization or rename.
+/// Returns `.None` during compacting mode so mid-session flushes never split or retire shards.
 pub fn PipelineCache.flush_incremental(
     c: PipelineCache,
 ) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
     let s = lock_cache(c)?
     defer drop_cache_core(move s)
     let res: Result<Option<str>, metal_core.CoreError> = Shared.with(s) { core =>
-        try flush_incremental_core(core)
+        try flush_incremental_core(core, false, false)
+    }
+    res?
+}
+
+/// Flush newly compiled pipelines and unconditionally recreate `MTL4Compiler` inside an
+/// autorelease pool (also works for memory-only caches) to return LLVM/AGX scratch arenas.
+pub fn PipelineCache.flush_and_reset_compiler(
+    c: PipelineCache,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core(move s)
+    let res: Result<Option<str>, metal_core.CoreError> = Shared.with(s) { core =>
+        try flush_incremental_core(core, false, true)
+    }
+    res?
+}
+
+priv fn background_flush_step_core(
+    core: PipelineCacheCore,
+) -> BackgroundFlushResult needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(ddir) = core.device_dir.clone() else {
+        return BackgroundFlushResult { outcome: .Idle, written_path: .None }
+    }
+    let has_work = Shared.with_mutex(core.meta) { mut m =>
+        m.dirty || !m.deferred_serializers.is_empty() || m.pending_flush.is_some()
+    }
+    if !has_work {
+        return BackgroundFlushResult { outcome: .Idle, written_path: .None }
+    }
+    if core.compacting.load(.Acquire) != 0u64 {
+        return BackgroundFlushResult { outcome: .DeferredCompacting, written_path: .None }
+    }
+    if !core.flush_lock.try_acquire_one() {
+        return BackgroundFlushResult { outcome: .Busy, written_path: .None }
+    }
+    defer core.flush_lock.release(1)
+    match flush_incremental_locked(core, ddir, false, false)? {
+        .Some(p) => BackgroundFlushResult { outcome: .Flushed, written_path: .Some(p) }
+        .None => BackgroundFlushResult { outcome: .Idle, written_path: .None }
+    }
+}
+
+/// Execute one non-blocking incremental flush step suitable for a background worker
+/// thread (never holds `meta` across serialization or disk I/O, and returns `.Busy`
+/// immediately if another flush is already in flight).
+pub fn PipelineCache.background_flush_step(
+    c: PipelineCache,
+) -> BackgroundFlushResult needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core(move s)
+    let res: Result<BackgroundFlushResult, metal_core.CoreError> = Shared.with(s) { core =>
+        try background_flush_step_core(core)
     }
     res?
 }
 
 /// Flush newly compiled pipelines only when at least `min_compiles` cold compiles
-/// have accumulated since the last flush.
+/// have accumulated since the last flush (or queued reset serializers exist).
 pub fn PipelineCache.flush_if_dirty_compiles(
     c: PipelineCache,
     min_compiles: u64,
@@ -1547,11 +2638,432 @@ pub fn PipelineCache.flush_if_dirty_compiles(
     c.flush_incremental()?
 }
 
-/// Final flush at process exit.
+priv struct DiskArchiveInfo {
+    file_name: str
+    path: str
+    len: u64
+    header_ok: bool
+    index: Option<pso_manifest.ArchiveIndex>
+}
+
+priv fn compact_archives_dir_locked(
+    device_dir: str,
+    max_archives: u64,
+    force: bool,
+) -> (CompactionStats, Set<str>) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let stats = CompactionStats {}
+    let deleted_names: Set<str> = Set.new()
+    if !metal_core.is_directory(device_dir) {
+        return (stats, deleted_names)
+    }
+    let entries = try { std.sys.Fs.list(device_dir)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(pso_manifest.TMP_PREFIX)
+            && !name.starts_with(".")
+            && name.ends_with(".${pso_manifest.ARCHIVE_EXT}")
+            && entries[i].kind is .File
+        {
+            names.push(name.clone())
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    if !force && (max_archives == 0u64 || names.len() <= max_archives) {
+        return (stats, deleted_names)
+    }
+
+    let infos: Vec<DiskArchiveInfo> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        let fname = names[i]
+        let fpath = std.path.join(device_dir, fname)
+        match (try check_archive_file(fpath)) {
+            .Ok(alen) => {
+                let ix = (try read_sidecar_index_from_path(pso_manifest.idx_path(fpath), alen)).ok()
+                infos.push(DiskArchiveInfo { file_name: fname.clone(), path: fpath, len: alen, header_ok: true, index: ix })
+            }
+            .Err(_) => {
+                let raw_len: u64 = match (try std.sys.Fs.lstat(fpath)) {
+                    .Ok(st) => st.len
+                    .Err(_) => 0u64
+                }
+                infos.push(DiskArchiveInfo { file_name: fname.clone(), path: fpath, len: raw_len, header_ok: false, index: .None })
+            }
+        }
+    }
+
+    // Walk newest -> oldest so newer archives always supersede older duplicates.
+    // Never prune an unindexed archive, a v1/incomplete archive, or any archive
+    // holding at least one key absent from all kept newer valid archives.
+    let covered: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+    let deferred_names: Vec<str> = []
+    let cursor = infos.len()
+    while cursor > 0u64 {
+        cursor -= 1u64
+        let info = infos[cursor]
+        stats.archives_scanned += 1u64
+        if !info.header_ok {
+            stats.archives_kept += 1u64
+            stats.archives_unindexed_kept += 1u64
+            continue
+        }
+        match info.index {
+            .None => {
+                stats.archives_kept += 1u64
+                stats.archives_unindexed_kept += 1u64
+            }
+            .Some(ref_ix) => {
+                match ref_ix.complete_keys() {
+                    .Some(ckeys) => {
+                        let all_covered = for ki in 0u64..ckeys.len() {
+                            if !covered.contains(ckeys[ki]) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_covered {
+                            if (try std.sys.Fs.remove(info.path)).is_ok() {
+                                let ipath = pso_manifest.idx_path(info.path)
+                                let ilen: u64 = match (try std.sys.Fs.lstat(ipath)) {
+                                    .Ok(st) if st.kind is .File => st.len
+                                    _ => 0u64
+                                }
+                                remove_tmp_best_effort(ipath)
+                                stats.archives_pruned += 1u64
+                                stats.bytes_reclaimed += info.len + ilen
+                                let _ = deleted_names.insert(info.file_name.clone())
+                            } else {
+                                stats.archives_kept += 1u64
+                                for ki in 0u64..ckeys.len() {
+                                    let _ = covered.insert(ckeys[ki])
+                                }
+                                deferred_names.push(info.file_name.clone())
+                            }
+                        } else {
+                            stats.archives_kept += 1u64
+                            for ki in 0u64..ckeys.len() {
+                                let _ = covered.insert(ckeys[ki])
+                            }
+                            deferred_names.push(info.file_name.clone())
+                        }
+                    }
+                    .None => {
+                        stats.archives_kept += 1u64
+                        stats.archives_unindexed_kept += 1u64
+                        for ki in 0u64..ref_ix.keys.len() {
+                            let _ = covered.insert(ref_ix.keys[ki])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats.unique_keys_preserved = covered.len()
+    let over_budget = max_archives > 0u64 && stats.archives_kept > max_archives
+    if over_budget {
+        stats.archives_deferred = deferred_names.len()
+        write_compaction_state_locked(device_dir, deferred_names.view_of(), deleted_names, true)?
+    } else {
+        write_compaction_state_locked(device_dir, [], deleted_names, true)?
+    }
+    if stats.archives_pruned > 0u64 {
+        sync_dir_best_effort(device_dir)
+    }
+    (stats, deleted_names)
+}
+
+/// Perform lossless compaction on a device archive directory under `.pso_cache.lock`:
+/// inspects `M4IX` sidecars newest-to-oldest and prunes ONLY fully-superseded complete
+/// archives whose keys are 100% present in kept newer valid archives.
+/// When `force` is `false`, returns immediately if archive count is within `max_archives`
+/// (or if `max_archives == 0`).
+pub fn compact_archives_in_dir(
+    device_dir: str,
+    max_archives: u64,
+    force: bool,
+) -> CompactionStats needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if !metal_core.is_directory(device_dir) {
+        return CompactionStats {}
+    }
+    with_cache_dir_lock(device_dir, true) {
+        let (stats, _) = compact_archives_dir_locked(device_dir, max_archives, force)?
+        stats
+    }?
+}
+
+priv fn compact_cache_locked(
+    core: PipelineCacheCore,
+    ddir: str,
+    force: bool,
+) -> CompactionStats needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let max_arch = core.max_archives.load(.Acquire)
+    let (stats, deleted_names) = with_cache_dir_lock(ddir, true) {
+        compact_archives_dir_locked(ddir, max_arch, force)?
+    }?
+    if !deleted_names.is_empty() {
+        let to_release: Vec<port_metal4.Archive> = Shared.with_mutex(core.meta) { mut m =>
+            let kept: Vec<LoadedArchive> = Vec.with_capacity(m.archives.len())
+            let dropped: Vec<port_metal4.Archive> = []
+            for i in 0u64..m.archives.len() {
+                let item = m.archives[i]
+                if item.is_primary && deleted_names.contains(item.file_name) {
+                    dropped.push(item.archive)
+                } else {
+                    kept.push(LoadedArchive {
+                        archive: item.archive
+                        path: item.path.clone()
+                        file_name: item.file_name.clone()
+                        index: item.index.clone()
+                        is_primary: item.is_primary
+                    })
+                }
+            }
+            m.archives = kept
+            rebuild_archive_indexes(mut m)
+            dropped
+        }
+        for i in 0u64..to_release.len() {
+            port_metal4.release(to_release[i].handle())
+        }
+    }
+    if stats.triggered() {
+        core.compacting.store(0u64, .Release)
+    }
+    stats
+}
+
+priv fn compact_archives_core(
+    core: PipelineCacheCore,
+) -> CompactionStats needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(ddir) = core.device_dir.clone() else { return CompactionStats {} }
+    core.flush_lock.acquire(1)
+    defer core.flush_lock.release(1)
+    compact_cache_locked(core, ddir, true)?
+}
+
+/// Losslessly compact `c`'s primary archive directory, pruning only fully-superseded
+/// archives and keeping all unique and unindexed archives (plus read-only fallback
+/// archives) intact.
+pub fn PipelineCache.compact_archives(
+    c: PipelineCache,
+) -> CompactionStats needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core(move s)
+    let res: Result<CompactionStats, metal_core.CoreError> = Shared.with(s) { core =>
+        try compact_archives_core(core)
+    }
+    res?
+}
+
+/// Run `compact_archives` only when `c`'s primary archive count exceeds `max_archives`
+/// (and `max_archives > 0`).
+pub fn PipelineCache.maybe_compact(
+    c: PipelineCache,
+) -> Option<CompactionStats> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let max_arch = c.max_archives()
+    if max_arch == 0u64 || c.primary_archive_count() <= max_arch {
+        return .None
+    }
+    .Some(c.compact_archives()?)
+}
+
+priv fn finish_reharvest_core(
+    core: PipelineCacheCore,
+    prev: u64,
+) -> CompactionStats needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(ddir) = core.device_dir.clone() else {
+        core.compacting.store(0u64, .Release)
+        return CompactionStats {}
+    }
+    core.flush_lock.acquire(1)
+    defer core.flush_lock.release(1)
+    if (try flush_incremental_locked(core, ddir, true, false)) is .Err(e) {
+        core.compacting.store(prev, .Release)
+        fail e
+    }
+    let stats = compact_cache_locked(core, ddir, true)?
+    core.compacting.store(0u64, .Release)
+    stats
+}
+
+priv fn restore_compacting_if(c: PipelineCache, should_restore: bool, prev: u64) {
+    if !should_restore { return }
+    if metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) is .Some(s) {
+        Shared.with(s) { core => core.compacting.store(prev, .Release) }
+        drop_cache_core(move s)
+    }
+}
+
+/// Consolidate disjoint archives losslessly by temporarily entering compacting mode
+/// while `reharvest` replays active pipelines through `c` (capturing them via
+/// `MTL4CompilerTaskOptions.lookupArchives` into the serializer), publishing the verified
+/// merged archive, and pruning every older shard 100% covered by the kept newer archives.
+pub fn PipelineCache.compact_with_reharvest(
+    c: PipelineCache,
+    reharvest: (PipelineCache) -> () from { reharvest } fails E,
+) -> CompactionStats needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError, E } {
+    let s = lock_cache(c)?
+    defer drop_cache_core(move s)
+    let prev = Shared.with(s) { core => core.compacting.swap(1u64, .AcqRel) }
+    let completed = false
+    defer restore_compacting_if(c, !completed, prev)
+    reharvest(c)?
+    completed = true
+    let flush_res: Result<CompactionStats, metal_core.CoreError> = Shared.with(s) { core =>
+        try finish_reharvest_core(core, prev)
+    }
+    flush_res?
+}
+
+priv fn flush_final_core(
+    core: PipelineCacheCore,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(ddir) = core.device_dir.clone() else { return .None }
+    core.flush_lock.acquire(1)
+    defer core.flush_lock.release(1)
+    let was_compacting = core.compacting.load(.Acquire) != 0u64
+    let written = flush_incremental_locked(core, ddir, true, false)?
+    let max_arch = core.max_archives.load(.Acquire)
+    let primary_count: u64 = Shared.with_mutex(core.meta) { mut m =>
+        let n: u64 = 0u64
+        for i in 0u64..m.archives.len() {
+            if m.archives[i].is_primary { n += 1u64 }
+        }
+        n
+    }
+    if was_compacting || (max_arch > 0u64 && primary_count > max_arch) {
+        let _ = compact_cache_locked(core, ddir, was_compacting)?
+    }
+    written
+}
+
+/// Final flush at process exit: publishes pending/deferred/dirty pipelines and runs
+/// lossless compaction when compacting or over `max_archives`.
 pub fn PipelineCache.flush(
     c: PipelineCache,
 ) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
-    c.flush_incremental()?
+    let s = lock_cache(c)?
+    defer drop_cache_core(move s)
+    let res: Result<Option<str>, metal_core.CoreError> = Shared.with(s) { core =>
+        try flush_final_core(core)
+    }
+    res?
+}
+
+/// True when `c` is safe and useful to warm via background archive-only hydration
+/// (non-empty loaded archives and not in compacting mode; mirrors `should_hydrate_cache`).
+pub fn PipelineCache.should_hydrate(c: PipelineCache) -> bool {
+    !c.is_cold_device() && c.loaded_archive_count() > 0u64 && !c.is_compacting()
+}
+
+/// Clone all loaded `M4IX` sidecar indexes out of `c` without holding `meta` afterward.
+pub fn PipelineCache.snapshot_archive_indexes(c: PipelineCache) -> Vec<pso_manifest.ArchiveIndex> {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return [] }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m =>
+            let out: Vec<pso_manifest.ArchiveIndex> = []
+            for i in 0u64..m.archives.len() {
+                if m.archives[i].index is .Some(ref_ix) {
+                    out.push(ref_ix.clone())
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Compute a `HydrateWarmPlan` comparing `manifest` against `c`'s loaded `M4IX` indexes.
+pub fn PipelineCache.warm_plan_for_manifest(
+    c: PipelineCache,
+    manifest: pso_manifest.PortablePsoManifest,
+) -> pso_manifest.HydrateWarmPlan {
+    let idxs = c.snapshot_archive_indexes()
+    pso_manifest.hydrate_warm_plan(manifest, idxs.view_of())
+}
+
+/// Compute a `HydrateWarmPlan` using a caller-supplied recipe-to-`ExpectedCacheKey` resolver.
+pub fn PipelineCache.warm_plan_for_manifest_with_resolver(
+    c: PipelineCache,
+    manifest: pso_manifest.PortablePsoManifest,
+    resolve_keys: (pso_manifest.PsoManifestEntry) -> Vec<pso_manifest.ExpectedCacheKey> from { resolve_keys },
+) -> pso_manifest.HydrateWarmPlan {
+    let idxs = c.snapshot_archive_indexes()
+    pso_manifest.hydrate_warm_plan_with_resolver(manifest, idxs.view_of(), resolve_keys)
+}
+
+/// Replay every missing entry in `plan` sequentially without holding `meta`.
+/// When `archive_only` is `true`, each callback runs inside `run_archive_only` and
+/// `CoreError.ArchiveMiss` is counted under `skipped`.
+pub fn PipelineCache.hydrate_from_manifest_plan(
+    c: PipelineCache,
+    plan: pso_manifest.HydrateWarmPlan,
+    archive_only: bool,
+    replay: (PipelineCache, pso_manifest.PsoManifestEntry) -> Result<bool, metal_core.CoreError> from { replay },
+) -> HydrateStats needs { port_guest_mem.GuestMemSys } {
+    let stats = HydrateStats {
+        plan_total: plan.stats.total_unique_entries,
+        already_covered: plan.stats.covered_entries,
+        missing_planned: plan.stats.missing_entries,
+    }
+    for i in 0u64..plan.missing.len() {
+        let entry = plan.missing[i].entry
+        let step_res: Result<bool, metal_core.CoreError> = if archive_only {
+            run_archive_only() { replay(c, entry) }
+        } else {
+            replay(c, entry)
+        }
+        match step_res {
+            .Ok(true) => stats.hydrated += 1u64
+            .Ok(false) => stats.skipped += 1u64
+            .Err(.ArchiveMiss { .. }) if archive_only => stats.skipped += 1u64
+            .Err(_) => stats.failed += 1u64
+        }
+    }
+    stats
+}
+
+/// Compare `manifest` against `c`'s loaded `M4IX` indexes and replay each missing entry
+/// without holding `meta` across `replay`.
+pub fn PipelineCache.hydrate_from_manifest(
+    c: PipelineCache,
+    manifest: pso_manifest.PortablePsoManifest,
+    archive_only: bool,
+    replay: (PipelineCache, pso_manifest.PsoManifestEntry) -> Result<bool, metal_core.CoreError> from { replay },
+) -> HydrateStats needs { port_guest_mem.GuestMemSys } {
+    let plan = c.warm_plan_for_manifest(manifest)
+    c.hydrate_from_manifest_plan(plan, archive_only, replay)
+}
+
+/// Warm-launch background helper: when `c.should_hydrate()` is `true`, replays every
+/// unique entry in `manifest` strictly inside `run_archive_only` (without holding `meta`)
+/// so archived PSOs populate `c`'s in-memory dedup maps without invoking `MTL4Compiler`.
+pub fn PipelineCache.warm_archive_entries_from_manifest(
+    c: PipelineCache,
+    manifest: pso_manifest.PortablePsoManifest,
+    replay: (PipelineCache, pso_manifest.PsoManifestEntry) -> Result<bool, metal_core.CoreError> from { replay },
+) -> HydrateStats needs { port_guest_mem.GuestMemSys } {
+    let stats = HydrateStats {}
+    if !c.should_hydrate() {
+        return stats
+    }
+    let seen: Set<shader_types.Hash128> = Set.new()
+    for i in 0u64..manifest.entries.len() {
+        let entry = manifest.entries[i]
+        if !seen.insert(entry.key) { continue }
+        stats.plan_total += 1u64
+        let step_res: Result<bool, metal_core.CoreError> = run_archive_only() { replay(c, entry) }
+        match step_res {
+            .Ok(true) => stats.hydrated += 1u64
+            .Ok(false) => stats.skipped += 1u64
+            .Err(.ArchiveMiss { .. }) => stats.skipped += 1u64
+            .Err(_) => stats.failed += 1u64
+        }
+    }
+    stats
 }
 
 /// Offline inspection of a device's Tier-2 `MTL4Archive` directory (no compiler

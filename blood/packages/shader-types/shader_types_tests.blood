@@ -1145,3 +1145,198 @@ test "aw2shc04 v4 structured binding codecs roundtrip and match Rust wire bytes"
     }
     assert decode_aw2s(encode_aw2s(prog_shader))? == prog_shader
 }
+
+test "key_hasher 8 added rust domains, helpers, and sealed stats flag" {
+    assert KEY_DOMAIN_VK_STATISTICS == "port-factory/vk-statistics/v1"
+    assert KEY_DOMAIN_LINKED_EMULATION == "port-factory/linked-emulation/v1"
+    assert KEY_DOMAIN_LINKED_GRAPHICS == "port-factory/linked-graphics/v1"
+    assert KEY_DOMAIN_LINKED_MESH == "port-factory/linked-mesh/v1"
+    assert KEY_DOMAIN_RAY_DISPATCH == "port-factory/ray-dispatch/v4"
+    assert KEY_DOMAIN_RECIPE_STAGE == "port-factory/recipe-stage/v1"
+    assert KEY_DOMAIN_MSL_ENTRY == "port-factory/msl-entry/v1"
+    assert KEY_DOMAIN_PRECOMPILED == "port-factory/precompiled"
+    assert RAY_DISPATCH_ENTRY == "pf_dispatch_rays"
+    assert ENV_VULKAN_SEALED_STATS == "PORT_VULKAN_SEALED_STATS"
+
+    // All 8 domain strings hash distinctly.
+    let domains: [str; 8] = [
+        KEY_DOMAIN_VK_STATISTICS,
+        KEY_DOMAIN_LINKED_EMULATION,
+        KEY_DOMAIN_LINKED_GRAPHICS,
+        KEY_DOMAIN_LINKED_MESH,
+        KEY_DOMAIN_RAY_DISPATCH,
+        KEY_DOMAIN_RECIPE_STAGE,
+        KEY_DOMAIN_MSL_ENTRY,
+        KEY_DOMAIN_PRECOMPILED,
+    ]
+    let seen: Set<Hash128> = Set.new()
+    for i in 0u64..8u64 {
+        let kh = KeyHasher.new(domains[i])
+        assert seen.insert(kh.finish())
+    }
+
+    let recipe = Hash128.from_parts(0x1111u64, 0x2222u64)
+    let k_vs = Hash128.from_u64(1u64)
+    let k_ps = Hash128.from_u64(2u64)
+    let k_as = Hash128.from_u64(3u64)
+    let k_ms = Hash128.from_u64(4u64)
+
+    let ref_gfx = KeyHasher.new("port-factory/linked-graphics/v1")
+    ref_gfx.u128(recipe)
+    ref_gfx.u128(k_vs)
+    assert graphics_group_key(recipe, k_vs, .None) == ref_gfx.finish()
+    ref_gfx.u128(k_ps)
+    assert graphics_group_key(recipe, k_vs, .Some(k_ps)) == ref_gfx.finish()
+
+    let ref_mesh = KeyHasher.new("port-factory/linked-mesh/v1")
+    ref_mesh.u128(recipe)
+    ref_mesh.u32(1u32)
+    ref_mesh.u128(k_as)
+    ref_mesh.u32(1u32)
+    ref_mesh.u128(k_ms)
+    ref_mesh.u32(0u32)
+    assert mesh_group_key(recipe, .Some(k_as), k_ms, .None) == ref_mesh.finish()
+    assert mesh_group_key(recipe, .None, k_ms, .None) != ref_mesh.finish()
+
+    let grp = graphics_group_key(recipe, k_vs, .Some(k_ps))
+    let ref_stage = KeyHasher.new("port-factory/recipe-stage/v1")
+    ref_stage.u128(grp)
+    ref_stage.u128(k_vs)
+    assert group_stage_key(grp, k_vs) == ref_stage.finish()
+
+    let emu_stages: [LinkedStageKey; 2] = [
+        LinkedStageKey { stage: .Vertex, reference_key: k_vs, native_key: k_as },
+        LinkedStageKey { stage: .Geometry, reference_key: k_ms, native_key: k_ps },
+    ]
+    let ref_emu = KeyHasher.new("port-factory/linked-emulation/v1")
+    ref_emu.u128(recipe)
+    ref_emu.u32(ShaderStage.Vertex.to_raw())
+    ref_emu.u128(k_vs)
+    ref_emu.u128(k_as)
+    ref_emu.u32(ShaderStage.Geometry.to_raw())
+    ref_emu.u128(k_ms)
+    ref_emu.u128(k_ps)
+    assert linked_emulation_group_key(recipe, emu_stages) == ref_emu.finish()
+
+    let ref_msl = KeyHasher.new("port-factory/msl-entry/v1")
+    ref_msl.u128(k_ms)
+    ref_msl.str("cs_main")
+    ref_msl.u32(ShaderStage.Compute.to_raw())
+    assert msl_entry_key(k_ms, "cs_main", .Compute) == ref_msl.finish()
+
+    let opts = CompileOptions.default()
+    let ref_ray = KeyHasher.new("port-factory/ray-dispatch/v4")
+    ref_ray.u128(recipe)
+    ref_ray.str("fp-v1")
+    ref_ray.str(RAY_DISPATCH_ENTRY)
+    ref_ray.str("// abi")
+    opts.hash_into(mut ref_ray)
+    assert ray_dispatch_key(recipe, "fp-v1", RAY_DISPATCH_ENTRY, "// abi", opts) == ref_ray.finish()
+
+    assert !vulkan_sealed_statistics_from_env_value(.None)
+    assert !vulkan_sealed_statistics_from_env_value(.Some(""))
+    assert !vulkan_sealed_statistics_from_env_value(.Some("0"))
+    assert !vulkan_sealed_statistics_from_env_value(.Some("FALSE"))
+    assert !vulkan_sealed_statistics_from_env_value(.Some(" no "))
+    assert !vulkan_sealed_statistics_from_env_value(.Some("Off"))
+    assert vulkan_sealed_statistics_from_env_value(.Some("1"))
+    assert vulkan_sealed_statistics_from_env_value(.Some("true"))
+    let env_map: Map<str, str> = Map.new()
+    assert !vulkan_sealed_statistics_from_env_map(env_map)
+    env_map.insert(ENV_VULKAN_SEALED_STATS.clone(), "1")
+    assert vulkan_sealed_statistics_from_env_map(env_map)
+
+    assert VulkanProgramKind.FragmentStats.is_statistics()
+    assert VulkanProgramKind.GeometryStats.is_statistics()
+    assert VulkanProgramKind.MeshStats.is_statistics()
+    assert !VulkanProgramKind.Geometry.is_statistics()
+    assert !VulkanProgramKind.TessVertex.is_statistics()
+}
+
+test "dxil_resource_kind Texture2dMs and Texture2dMsArray tags and AW2SHC04 roundtrip" {
+    assert DXIL_KIND_TAG_TEXTURE_2D_MS == 3u8
+    assert DXIL_KIND_TAG_TEXTURE_2D_MS_ARRAY == 8u8
+
+    let ms = DxilResourceKind.Texture2dMs { component: 9u32 }
+    let ms_arr = DxilResourceKind.Texture2dMsArray { component: 5u32 }
+    assert ms.wire_tag() == 3u8
+    assert ms_arr.wire_tag() == 8u8
+    assert ms.is_multisampled()
+    assert ms_arr.is_multisampled()
+    assert !DxilResourceKind.Texture2d { component: 9u32 }.is_multisampled()
+    assert ms.texture_component() == .Some(9u32)
+    assert ms_arr.texture_component() == .Some(5u32)
+    assert !ms.supports_depth()
+    assert !ms_arr.supports_depth()
+
+    let rows: Vec<DxilBinding> = [
+        DxilBinding {
+            class: .Srv
+            space: 0u32
+            register: 0u32
+            kind: ms
+            binding: .Table { offset: 0u32, index: 0u32 }
+            read: true
+            texel_load: true
+        },
+        DxilBinding {
+            class: .Srv
+            space: std.u32.MAX
+            register: std.u32.MAX
+            kind: ms_arr
+            binding: .Heap { index: 4u32 }
+            flags: RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+            read: true
+            texel_load: true
+        },
+    ]
+    let encoded = encode_native_bindings(.Fragment, .Dxil(rows.clone()))
+    assert encoded[0] == BINDING_TAG_DXIL_V3
+    assert encoded[9 + 12] == 3u8
+    assert decode_native_bindings(encoded, .NativeDxil, .Fragment)? == .Dxil(rows)
+
+    // Reject UAV, sampled, comparison, and invalid component MS bindings.
+    let bad_uav = DxilBinding {
+        class: .Uav
+        space: 0u32
+        register: 0u32
+        kind: ms
+        binding: .Table { offset: 0u32, index: 0u32 }
+        read: true
+        write: true
+    }
+    assert (try decode_native_bindings(encode_native_bindings(.Compute, .Dxil([bad_uav])), .NativeDxil, .Compute)).is_err()
+
+    let bad_sampled = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: ms
+        binding: .Table { offset: 0u32, index: 0u32 }
+        read: true
+        sampled: true
+    }
+    assert (try decode_native_bindings(encode_native_bindings(.Fragment, .Dxil([bad_sampled])), .NativeDxil, .Fragment)).is_err()
+
+    let bad_comp = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: .Texture2dMsArray { component: 99u32 }
+        binding: .Table { offset: 0u32, index: 0u32 }
+        read: true
+        texel_load: true
+    }
+    assert (try decode_native_bindings(encode_native_bindings(.Fragment, .Dxil([bad_comp])), .NativeDxil, .Fragment)).is_err()
+
+    let bad_load_no_read = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: ms
+        binding: .Table { offset: 0u32, index: 0u32 }
+        read: false
+        texel_load: true
+    }
+    assert (try decode_native_bindings(encode_native_bindings(.Fragment, .Dxil([bad_load_no_read])), .NativeDxil, .Fragment)).is_err()
+}

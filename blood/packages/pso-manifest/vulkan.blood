@@ -14,6 +14,25 @@ pub const VULKAN_EM_CLOSEST_HIT: u32 = 5316
 pub const VULKAN_EM_MISS: u32 = 5317
 pub const VULKAN_EM_CALLABLE: u32 = 5318
 
+/// Environment variable controlling sealed Vulkan pipeline-statistics instrumentation
+/// programs (`PORT_VULKAN_SEALED_STATS`).
+pub const ENV_VULKAN_SEALED_STATS: str = shader_types.ENV_VULKAN_SEALED_STATS
+
+/// Standalone wire magic for encoded `VulkanStatistics` records (`records.p2m` v1 itself
+/// keeps strictly the 11 Rust record kinds `1..=11`).
+pub const VULKAN_STATS_RECORD_MAGIC: [u8; 4] = b"VKST"
+pub const VULKAN_STATS_RECORD_VERSION: u8 = 1u8
+
+/// Parse an optional `PORT_VULKAN_SEALED_STATS` value (matches `pso_manifest::sealed_statistics`).
+pub fn sealed_statistics_from_env_value(raw: Option<str>) -> bool {
+    shader_types.vulkan_sealed_statistics_from_env_value(raw)
+}
+
+/// Parse `PORT_VULKAN_SEALED_STATS` from a caller-supplied environment map.
+pub fn sealed_statistics_from_env_map(env: Map<str, str>) -> bool {
+    shader_types.vulkan_sealed_statistics_from_env_map(env)
+}
+
 @derive(Eq, Hash, Show)
 pub struct VulkanStageRef {
     pub spirv_hash: shader_types.Hash128
@@ -210,6 +229,7 @@ priv fn vk_model_to_stage(model: u32) -> shader_types.ShaderStage {
         2 => .Domain
         3 => .Geometry
         4 => .Fragment
+        5365 => .Mesh
         5313 => .RayGeneration
         5314 => .Intersection
         5315 => .AnyHit
@@ -560,6 +580,244 @@ pub fn VulkanRecipe.artifact_keys(r: VulkanRecipe, namespace_str: str) -> Vec<sh
         }
     }
     out
+}
+
+/// Instrumented program that counts Vulkan pipeline statistics Metal lacks a native
+/// counter for (mirrors `dxil_metal::pso_manifest::VulkanStatistics`).
+/// Not a 12th `records.p2m` v1 record kind; derived from `VulkanRecipe.statistics()`
+/// and persisted separately via `encode_vulkan_statistics` / `decode_vulkan_statistics`.
+@derive(Eq, Hash, Show)
+pub enum VulkanStatistics {
+    Fragment { stage: VulkanStageRef }
+    Mesh { stage: VulkanStageRef }
+    /// The vertex stage compiled as a compute kernel for clipping statistics.
+    Vertex { stage: VulkanStageRef }
+    Geometry {
+        vertex: Option<VulkanStageRef>
+        geometry: VulkanStageRef
+        fragment: VulkanStageRef
+    }
+}
+
+/// Program kind emitted for `s` (matches `VulkanStatistics::kind`).
+pub fn VulkanStatistics.kind(s: VulkanStatistics) -> shader_types.VulkanProgramKind {
+    match s {
+        .Fragment { .. } => .FragmentStats
+        .Mesh { .. } => .MeshStats
+        .Vertex { .. } => .TessVertex
+        .Geometry { .. } => .GeometryStats
+    }
+}
+
+/// Ordered `(execution_model, stage)` inputs consumed when compiling `s`.
+pub fn VulkanStatistics.stages(s: VulkanStatistics) -> Vec<VulkanRayStageEntry> {
+    let out: Vec<VulkanRayStageEntry> = []
+    match s {
+        .Fragment { stage } => out.push(VulkanRayStageEntry { execution_model: VULKAN_EM_FRAGMENT, stage: stage.clone() })
+        .Mesh { stage } => out.push(VulkanRayStageEntry { execution_model: VULKAN_EM_MESH, stage: stage.clone() })
+        .Vertex { stage } => out.push(VulkanRayStageEntry { execution_model: VULKAN_EM_VERTEX, stage: stage.clone() })
+        .Geometry { vertex, geometry, fragment } => {
+            if vertex is .Some(v) {
+                out.push(VulkanRayStageEntry { execution_model: VULKAN_EM_VERTEX, stage: v.clone() })
+            }
+            out.push(VulkanRayStageEntry { execution_model: VULKAN_EM_GEOMETRY, stage: geometry.clone() })
+            out.push(VulkanRayStageEntry { execution_model: VULKAN_EM_FRAGMENT, stage: fragment.clone() })
+        }
+    }
+    out
+}
+
+/// All SPIR-V blob hashes referenced by `s`.
+pub fn VulkanStatistics.blob_hashes(s: VulkanStatistics) -> Vec<shader_types.Hash128> {
+    let st = s.stages()
+    let out: Vec<shader_types.Hash128> = Vec.with_capacity(st.len())
+    for i in 0u64..st.len() {
+        out.push(st[i].stage.spirv_hash)
+    }
+    out
+}
+
+/// Deterministic request hash for `s` (bit-exact with `VulkanStatistics::request_hash`).
+/// `.Vertex` reuses `port-factory/vk-tess-vs/v2`; all other variants use `port-factory/vk-statistics/v1`.
+pub fn VulkanStatistics.request_hash(s: VulkanStatistics) -> shader_types.Hash128 {
+    if s is .Vertex { stage } {
+        return vulkan_tess_vs_request_hash(stage)
+    }
+    let h = shader_types.KeyHasher.new(shader_types.KEY_DOMAIN_VK_STATISTICS)
+    let st = s.stages()
+    for i in 0u64..st.len() {
+        vk_hash_stage_ref(mut h, st[i].execution_model, st[i].stage)
+    }
+    h.finish()
+}
+
+/// Tier-1 artifact cache key for `s` under `namespace_str`.
+pub fn VulkanStatistics.artifact_key(s: VulkanStatistics, namespace_str: str) -> shader_types.Hash128 {
+    shader_types.vulkan_program_key(namespace_str, s.kind(), s.request_hash())
+}
+
+/// Verify that a compiled shader artifact matches `s`'s program kind and request hash.
+pub fn VulkanStatistics.validate(
+    s: VulkanStatistics,
+    shader: shader_types.CompiledShader,
+) fails { ManifestError } {
+    let m = try { shader.validate_vulkan_program_artifact()? } catch {
+        e => fail val_err(e.message())
+    }
+    if m.kind != s.kind() || m.request_hash != s.request_hash() {
+        fail val_err("Vulkan statistics artifact mismatch")
+    }
+}
+
+/// True when a sealed bundle needs more than `r`'s separate stages: a linked program,
+/// or its statistics programs when `statistics` is enabled.
+pub fn VulkanRecipe.needs_program_replay(r: VulkanRecipe, statistics: bool) -> bool {
+    r.is_linked_program() || (statistics && !r.statistics().is_empty())
+}
+
+/// Every statistics program a draw with `r` can need (mirrors `VulkanRecipe::statistics`).
+pub fn VulkanRecipe.statistics(r: VulkanRecipe) -> Vec<VulkanStatistics> {
+    let out: Vec<VulkanStatistics> = []
+    match r {
+        .Compute { .. } | .RayTracing { .. } => {}
+        .Graphics { vertex, fragment, .. } => {
+            out.push(.Vertex { stage: vertex.clone() })
+            if fragment is .Some(f) {
+                out.push(.Fragment { stage: f.clone() })
+            }
+        }
+        .Mesh { mesh, fragment, .. } => {
+            out.push(.Mesh { stage: mesh.clone() })
+            if fragment is .Some(f) {
+                out.push(.Fragment { stage: f.clone() })
+            }
+        }
+        .Tessellation { fragment, .. } => {
+            if fragment is .Some(f) {
+                out.push(.Fragment { stage: f.clone() })
+            }
+        }
+        .Geometry { vertex, geometry, fragment, .. } => {
+            if fragment is .Some(f) {
+                out.push(.Geometry {
+                    vertex: .Some(vertex.clone()),
+                    geometry: geometry.clone(),
+                    fragment: f.clone(),
+                })
+            }
+        }
+        .TessellationGeometry { geometry, fragment, .. } => {
+            if fragment is .Some(f) {
+                out.push(.Geometry {
+                    vertex: .None,
+                    geometry: geometry.clone(),
+                    fragment: f.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Collect `r.artifact_keys(namespace_str)` plus statistics program keys when `include_statistics` is true.
+pub fn VulkanRecipe.artifact_keys_with_statistics(
+    r: VulkanRecipe,
+    namespace_str: str,
+    include_statistics: bool,
+) -> Vec<shader_types.Hash128> fails { ManifestError } {
+    let out = r.artifact_keys(namespace_str)?
+    if include_statistics {
+        let stats = r.statistics()
+        for i in 0u64..stats.len() {
+            out.push(stats[i].artifact_key(namespace_str))
+        }
+    }
+    out
+}
+
+/// Encode `s` into its standalone canonical `VKST` v1 payload (reusing `VulkanStageRef` wire layout).
+/// Does not alter `records.p2m` v1 (`KIND_COMPUTE..=KIND_VULKAN`).
+pub fn encode_vulkan_statistics(s: VulkanStatistics) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(VULKAN_STATS_RECORD_MAGIC)
+    w.push_byte(VULKAN_STATS_RECORD_VERSION)
+    match s {
+        .Fragment { stage } => {
+            w.push_byte(1u8)
+            bw_vk_stage(mut w, stage)
+        }
+        .Mesh { stage } => {
+            w.push_byte(2u8)
+            bw_vk_stage(mut w, stage)
+        }
+        .Vertex { stage } => {
+            w.push_byte(3u8)
+            bw_vk_stage(mut w, stage)
+        }
+        .Geometry { vertex, geometry, fragment } => {
+            w.push_byte(4u8)
+            bw_vk_opt_stage(mut w, vertex)
+            bw_vk_stage(mut w, geometry)
+            bw_vk_stage(mut w, fragment)
+        }
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode and validate a standalone `VKST` v1 `VulkanStatistics` payload.
+pub fn decode_vulkan_statistics(bytes: [u8]) -> VulkanStatistics fails { ManifestError } {
+    if bytes.len() < 6 {
+        fail fmt_err("vulkan statistics: truncated header")
+    }
+    if !shader_types.slice_eq(bytes[0..4], VULKAN_STATS_RECORD_MAGIC) {
+        fail fmt_err("vulkan statistics: bad magic")
+    }
+    let r = port_bytes.Reader.new(bytes[4..])
+    let ver = br_u8(mut r)?
+    if ver != VULKAN_STATS_RECORD_VERSION {
+        fail ver_err("vulkan statistics: unsupported version $ver")
+    }
+    let out: VulkanStatistics = match br_u8(mut r)? {
+        1 => .Fragment { stage: br_vk_stage(mut r)? }
+        2 => .Mesh { stage: br_vk_stage(mut r)? }
+        3 => .Vertex { stage: br_vk_stage(mut r)? }
+        4 => {
+            let vertex = br_vk_opt_stage(mut r)?
+            let geometry = br_vk_stage(mut r)?
+            let fragment = br_vk_stage(mut r)?
+            .Geometry { vertex, geometry, fragment }
+        }
+        tag => fail fmt_err("vulkan statistics: unknown kind $tag")
+    }
+    if !r.is_empty() {
+        fail fmt_err("vulkan statistics: trailing bytes")
+    }
+    out
+}
+
+/// Encode `s` with `records.p2m`-style length + `xxh64(0)` framing (`u32 len | payload | u64 sum`).
+pub fn encode_vulkan_statistics_framed(s: VulkanStatistics) -> Vec<u8> {
+    encode_framed_payload(encode_vulkan_statistics(s))
+}
+
+/// Decode and checksum-verify a framed `VulkanStatistics` record.
+pub fn decode_vulkan_statistics_framed(bytes: [u8]) -> VulkanStatistics fails { ManifestError } {
+    if bytes.len() < 12 {
+        fail fmt_err("vulkan statistics: truncated frame")
+    }
+    let len = std.bytes.load_u32_le(bytes, 0).to_u64()
+    let total = try { port_bytes.checked_add_u64(len, 12)? } catch {
+        _ => fail fmt_err("vulkan statistics: frame overflow")
+    }
+    if bytes.len() != total {
+        fail fmt_err("vulkan statistics: unexpected frame size")
+    }
+    let payload = bytes[4..4 + len]
+    let sum = std.bytes.load_u64_le(bytes, 4 + len)
+    if shader_types.xxh64(payload, 0) != sum {
+        fail .ChecksumMismatch { message: "vulkan statistics: checksum mismatch" }
+    }
+    decode_vulkan_statistics(payload)?
 }
 
 // ---- Wire encode/decode for `KIND_VULKAN` (ABI version 1) ----

@@ -16,11 +16,17 @@ pub const ARCHIVE_KIND_RENDER: u8 = 2
 pub const PREWARMED_MANIFESTS_FILE: str = "prewarmed_manifests.txt"
 pub const COMPACTION_STATE_FILE: str = "compaction_state.txt"
 pub const DIR_LOCK_FILE: str = ".pso_cache.lock"
+pub const PIPELINES_SCRIPT_FILE: str = "pipelines.mtl4-json"
+pub const DEFAULT_PSO_RESET_BATCH_MACOS: u64 = 0
+pub const DEFAULT_PSO_RESET_BATCH_IOS: u64 = 12
 
 pub const ENV_PSO_CACHE: str = "PORT_PSO_CACHE"
 pub const ENV_PSO_CACHE_LEGACY: str = "AW2_PSO_CACHE"
 pub const ENV_PSO_MAX_ARCHIVES: str = "PORT_PSO_MAX_ARCHIVES"
 pub const ENV_PSO_MAX_ARCHIVES_LEGACY: str = "AW2_PSO_MAX_ARCHIVES"
+pub const ENV_PSO_RESET_BATCH: str = "PORT_IOS_PSO_RESET_BATCH"
+pub const ENV_METAL_PIPELINE_EXPORT: str = "PORT_METAL_PIPELINE_EXPORT"
+pub const ENV_PSO_HYDRATE: str = "PORT_PSO_HYDRATE"
 pub const ENV_PSO_MANIFEST: str = "PORT_PSO_MANIFEST"
 pub const ENV_PSO_MANIFEST_LEGACY: str = "AW2_PSO_MANIFEST"
 pub const ENV_PSO_MANIFEST_FALLBACK: str = "PORT_PSO_MANIFEST_FALLBACK"
@@ -94,6 +100,25 @@ pub fn PipelineCacheConfig.from_env_map(env: Map<str, str>, is_ios: bool) -> Pip
         env.lookup(ENV_PSO_MAX_ARCHIVES_LEGACY),
         is_ios,
     )
+}
+
+/// Resolve the automatic `MTL4Compiler` reset batch size from `PORT_IOS_PSO_RESET_BATCH`
+/// (matches `pso_cache::pso_reset_batch`: default `12` on iOS, `0` = disabled on macOS).
+pub fn resolve_pso_reset_batch(raw: Option<str>, is_ios: bool) -> u64 {
+    let default_batch = if is_ios { DEFAULT_PSO_RESET_BATCH_IOS } else { DEFAULT_PSO_RESET_BATCH_MACOS }
+    let .Some(v) = raw else { return default_batch }
+    let t = v.trim()
+    if t.is_empty() { return default_batch }
+    try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => default_batch
+        std.Overflow { .. } => default_batch
+    }
+}
+
+/// Resolve whether warm-launch archive hydration is enabled from `PORT_PSO_HYDRATE`
+/// (matches `pso_hydrate_enabled`: default `true` on macOS, `false` on iOS).
+pub fn resolve_pso_hydrate_enabled(raw: Option<str>, is_ios: bool) -> bool {
+    shader_types.parse_env_bool_flag(raw, !is_ios)
 }
 
 /// Key namespace and value for one expected device pipeline (`metal-core::recipes::ExpectedCacheKey`).

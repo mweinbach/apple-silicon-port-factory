@@ -92,15 +92,22 @@ pub fn BindingRangeType.to_raw(c: BindingRangeType) -> u32 {
 
 // ---- DXIL binding types ----
 
+/// Canonical DXIL wire tag for `Texture2dMs` (matches DXIL `ResourceKind::Texture2DMS`).
+pub const DXIL_KIND_TAG_TEXTURE_2D_MS: u8 = 3u8
+/// Canonical DXIL wire tag for `Texture2dMsArray` (matches DXIL `ResourceKind::Texture2DMSArray`).
+pub const DXIL_KIND_TAG_TEXTURE_2D_MS_ARRAY: u8 = 8u8
+
 /// DXIL resource shape and component/stride/size detail in `AW2SHC04`.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum DxilResourceKind {
     Texture1d { component: u32 }
     Texture2d { component: u32 }
+    Texture2dMs { component: u32 }
     Texture3d { component: u32 }
     TextureCube { component: u32 }
     Texture1dArray { component: u32 }
     Texture2dArray { component: u32 }
+    Texture2dMsArray { component: u32 }
     TextureCubeArray { component: u32 }
     TypedBuffer { component: u32 }
     Raw
@@ -114,10 +121,12 @@ pub fn DxilResourceKind.texture_component(k: DxilResourceKind) -> Option<u32> {
     match k {
         .Texture1d { component }
         | .Texture2d { component }
+        | .Texture2dMs { component }
         | .Texture3d { component }
         | .TextureCube { component }
         | .Texture1dArray { component }
         | .Texture2dArray { component }
+        | .Texture2dMsArray { component }
         | .TextureCubeArray { component } => .Some(component)
         _ => .None
     }
@@ -130,6 +139,32 @@ pub fn DxilResourceKind.supports_depth(k: DxilResourceKind) -> bool {
         | .Texture2d { component: 9 }
         | .Texture2dArray { component: 9 } => true
         _ => false
+    }
+}
+
+/// True iff `k` is a multisampled 2D texture (`Texture2dMs` or `Texture2dMsArray`).
+pub fn DxilResourceKind.is_multisampled(k: DxilResourceKind) -> bool {
+    k is .Texture2dMs { .. } | .Texture2dMsArray { .. }
+}
+
+/// Canonical `AW2SHC04` / DXIL numeric resource-kind tag for `k`.
+pub fn DxilResourceKind.wire_tag(k: DxilResourceKind) -> u8 {
+    match k {
+        .Texture1d { .. } => 1u8
+        .Texture2d { .. } => 2u8
+        .Texture2dMs { .. } => DXIL_KIND_TAG_TEXTURE_2D_MS
+        .Texture3d { .. } => 4u8
+        .TextureCube { .. } => 5u8
+        .Texture1dArray { .. } => 6u8
+        .Texture2dArray { .. } => 7u8
+        .Texture2dMsArray { .. } => DXIL_KIND_TAG_TEXTURE_2D_MS_ARRAY
+        .TextureCubeArray { .. } => 9u8
+        .TypedBuffer { .. } => 10u8
+        .Raw => 11u8
+        .Structured { .. } => 12u8
+        .ConstantBuffer { .. } => 13u8
+        .Sampler => 14u8
+        .AccelerationStructure => 16u8
     }
 }
 
@@ -704,7 +739,7 @@ priv fn dxil_indexed_candidate(a: DxilBinding) -> bool {
 }
 
 priv fn dxil_indexed_ordinary(a: DxilBinding) -> bool {
-    !(a.kind is .AccelerationStructure | .TypedBuffer { .. })
+    !(a.kind is .AccelerationStructure | .TypedBuffer { .. } | .Texture2dMs { .. } | .Texture2dMsArray { .. })
         && !a.counter
         && !a.globally_coherent
         && !a.raster_ordered
@@ -1253,7 +1288,9 @@ priv fn dxil_ordered_member_ty(r: DxilBinding, stage: [DxilBinding]) -> str fail
             }
             let shape: str = match k {
                 .Texture1d { .. } | .Texture2d { .. } => "texture2d"
+                .Texture2dMs { .. } => "texture2d_ms"
                 .Texture1dArray { .. } | .Texture2dArray { .. } => "texture2d_array"
+                .Texture2dMsArray { .. } => "texture2d_ms_array"
                 .Texture3d { .. } => "texture3d"
                 .TextureCube { .. } => "texturecube"
                 .TextureCubeArray { .. } => "texturecube_array"
@@ -1712,10 +1749,12 @@ priv fn put_dxil_bindings(mut w: std.bytes.Bytes, stage: ShaderStage, entries: [
             match e.kind {
                 .Texture1d { component } => (1u8, component)
                 .Texture2d { component } => (2u8, component)
+                .Texture2dMs { component } => (DXIL_KIND_TAG_TEXTURE_2D_MS, component)
                 .Texture3d { component } => (4u8, component)
                 .TextureCube { component } => (5u8, component)
                 .Texture1dArray { component } => (6u8, component)
                 .Texture2dArray { component } => (7u8, component)
+                .Texture2dMsArray { component } => (DXIL_KIND_TAG_TEXTURE_2D_MS_ARRAY, component)
                 .TextureCubeArray { component } => (9u8, component)
                 .TypedBuffer { component } => (10u8, component)
                 .Raw => (11u8, if e.guarded_raw { 1u32 } else { 0u32 })
@@ -1964,10 +2003,12 @@ priv fn get_dxil_row(
         match (kind_tag, param) {
             (1, component) if version >= BINDING_TAG_DXIL_V3 => .Texture1d { component }
             (2, component) => .Texture2d { component }
+            (3, component) if version >= BINDING_TAG_DXIL_V3 => .Texture2dMs { component }
             (4, component) => .Texture3d { component }
             (5, component) => .TextureCube { component }
             (6, component) if version >= BINDING_TAG_DXIL_V3 => .Texture1dArray { component }
             (7, component) => .Texture2dArray { component }
+            (8, component) if version >= BINDING_TAG_DXIL_V3 => .Texture2dMsArray { component }
             (9, component) => .TextureCubeArray { component }
             (10, component) => .TypedBuffer { component }
             (11, 0) => .Raw
@@ -2191,6 +2232,23 @@ priv fn get_dxil_row(
                 || (comparison && !record.sampled)
             {
                 fail wire_bad("DXIL 1D texture contract")
+            }
+        }
+        .Texture2dMs { component } | .Texture2dMsArray { component } => {
+            let comp_ok = component == 4u32 || component == 5u32 || component == 9u32 || component == 13u32 || component == 14u32
+            if !comp_ok
+                || class != .Srv
+                || !(binding is .Table { .. } | .Heap { .. })
+                || record.write
+                || record.sampled
+                || comparison
+                || atomic
+                || record.counter
+                || record.globally_coherent
+                || record.raster_ordered
+                || (record.texel_load && !record.read)
+            {
+                fail wire_bad("DXIL multisampled texture contract")
             }
         }
         _ => {}
