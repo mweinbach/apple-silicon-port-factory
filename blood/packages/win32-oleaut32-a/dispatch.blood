@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs (ORDINALS / dispatch) and
+// Wine 12.0-rc2 dlls/oleaut32/oleaut32.spec.
+// Copyright 1997 Marcus Meissner, 1999 Corel Corporation, 2005 Jacek Caban,
+// and the Wine project authors.
+
+/// `DllRegistry` registration (17 `oleaut32.dll` exports with exact fixed
+/// Windows PE ordinals) and Win64 ABI dispatch for both exported functions
+/// (`DISPATCH_BASE..DISPATCH_END`) and owned COM vtable methods
+/// (`DISPATCH_COM_BASE..DISPATCH_COM_END`).
+///
+/// # Sibling boundary (`win32-oleaut32-a` vs `win32-com-shell` vs `win32-oleaut32-b`)
+/// Owns all 16 `typelib` exports plus `CreateStdDispatch` (#32) — 17 exports
+/// total, zero overlap with `win32-com-shell` (32) or `win32-oleaut32-b` (365).
+namespace win32_oleaut32_a
+
+pub const EXP_CREATE_DISP_TYPE_INFO: u32 = 0u32
+pub const EXP_CREATE_STD_DISPATCH: u32 = 1u32
+pub const EXP_OA_CREATE_TYPE_LIB2: u32 = 2u32
+pub const EXP_CREATE_TYPE_LIB: u32 = 3u32
+pub const EXP_LOAD_TYPE_LIB: u32 = 4u32
+pub const EXP_LOAD_REG_TYPE_LIB: u32 = 5u32
+pub const EXP_REGISTER_TYPE_LIB: u32 = 6u32
+pub const EXP_QUERY_PATH_OF_REG_TYPE_LIB: u32 = 7u32
+pub const EXP_LHASH_VAL_OF_NAME_SYS: u32 = 8u32
+pub const EXP_LHASH_VAL_OF_NAME_SYS_A: u32 = 9u32
+pub const EXP_CREATE_TYPE_LIB2: u32 = 10u32
+pub const EXP_LOAD_TYPE_LIB_EX: u32 = 11u32
+pub const EXP_UNREGISTER_TYPE_LIB: u32 = 12u32
+pub const EXP_GET_RECORD_INFO_FROM_GUIDS: u32 = 13u32
+pub const EXP_GET_RECORD_INFO_FROM_TYPE_INFO: u32 = 14u32
+pub const EXP_REGISTER_TYPE_LIB_FOR_USER: u32 = 15u32
+pub const EXP_UNREGISTER_TYPE_LIB_FOR_USER: u32 = 16u32
+
+/// Exact `oleaut32.dll` export names owned by `win32_oleaut32_a`, ordered by ordinal.
+pub const EXPORT_NAMES: [str; 17] = [
+    "CreateDispTypeInfo"
+    "CreateStdDispatch"
+    "OACreateTypeLib2"
+    "CreateTypeLib"
+    "LoadTypeLib"
+    "LoadRegTypeLib"
+    "RegisterTypeLib"
+    "QueryPathOfRegTypeLib"
+    "LHashValOfNameSys"
+    "LHashValOfNameSysA"
+    "CreateTypeLib2"
+    "LoadTypeLibEx"
+    "UnRegisterTypeLib"
+    "GetRecordInfoFromGuids"
+    "GetRecordInfoFromTypeInfo"
+    "RegisterTypeLibForUser"
+    "UnRegisterTypeLibForUser"
+]
+
+/// Exact fixed Windows PE ordinals from `db/win32_apis.tsv` / `oleaut32.spec`.
+pub const EXPORT_ORDINALS: [u16; 17] = [
+    31u16
+    32u16
+    144u16
+    160u16
+    161u16
+    162u16
+    163u16
+    164u16
+    165u16
+    166u16
+    180u16
+    183u16
+    186u16
+    322u16
+    323u16
+    442u16
+    443u16
+]
+
+/// Return the export symbol name for dense zero-based `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < EXPORT_COUNT { .Some(EXPORT_NAMES[i].clone()) } else { .None }
+}
+
+/// Return the dense zero-based export ID for exact case-sensitive `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+/// Return the fixed Windows PE ordinal for dense zero-based `id`.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let i = id.to_u64()
+    if i < EXPORT_COUNT { .Some(EXPORT_ORDINALS[i]) } else { .None }
+}
+
+/// Return the dense zero-based export ID for fixed Windows PE ordinal `ord`.
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_ORDINALS[i] == ord { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+/// Map a dispatch token VA at `(base, stride)` back to its dense export ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < EXPORT_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+/// Map an internal COM vtable token VA back to its global slot (`0..COM_METHOD_COUNT`).
+pub fn com_slot_from_va(va: u64) -> Option<u64> {
+    if va < DISPATCH_COM_BASE || va >= DISPATCH_COM_END { return .None }
+    let delta = va - DISPATCH_COM_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some(delta / DISPATCH_STRIDE)
+}
+
+/// True iff `va` is a default public export token or owned COM vtable method token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || com_slot_from_va(va).is_some()
+}
+
+/// Register all 17 `oleaut32.dll` exports (both names and fixed ordinals) at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 17 `oleaut32.dll` exports (both names and fixed ordinals) at
+/// `(base, stride)`, validating address bounds first.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = mul_u64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if add_u64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(OLEAUT32_DLL, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+        reg.register_export(OLEAUT32_DLL, .Ordinal(EXPORT_ORDINALS[i]), .FnPtr(va))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export dispatch
+// ---------------------------------------------------------------------------
+
+/// Dispatch export `id` under the currently active `Oleaut32AHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Oleaut32AState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if state.destroyed { return .None }
+    match id {
+        EXP_CREATE_DISP_TYPE_INFO => {
+            .Some(hr_to_rax(create_disp_type_info(mut state, a.rcx, a.u32(1u64), a.r8)))
+        }
+        EXP_CREATE_STD_DISPATCH => {
+            .Some(hr_to_rax(create_std_dispatch(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        }
+        EXP_OA_CREATE_TYPE_LIB2 => {
+            .Some(hr_to_rax(create_typelib2(mut state, a.u32(0u64), a.rdx, a.r8)))
+        }
+        EXP_CREATE_TYPE_LIB => {
+            .Some(hr_to_rax(create_typelib(mut state, a.u32(0u64), a.rdx, a.r8)))
+        }
+        EXP_LOAD_TYPE_LIB => {
+            .Some(hr_to_rax(load_typelib(mut state, a.rcx, a.rdx)))
+        }
+        EXP_LOAD_REG_TYPE_LIB => {
+            .Some(hr_to_rax(load_reg_typelib(
+                mut state, a.rcx, a.u16(1u64), a.u16(2u64), a.u32(3u64), a.arg(4u64),
+            )))
+        }
+        EXP_REGISTER_TYPE_LIB => {
+            .Some(hr_to_rax(register_typelib(mut state, false, a.rcx, a.rdx, a.r8)))
+        }
+        EXP_QUERY_PATH_OF_REG_TYPE_LIB => {
+            .Some(hr_to_rax(query_path_of_reg_typelib(
+                mut state, a.rcx, a.u16(1u64), a.u16(2u64), a.u32(3u64), a.arg(4u64),
+            )))
+        }
+        EXP_LHASH_VAL_OF_NAME_SYS => {
+            .Some(lhash_val_of_name_sys(a.u32(0u64), a.u32(1u64), a.r8).to_u64())
+        }
+        EXP_LHASH_VAL_OF_NAME_SYS_A => {
+            .Some(lhash_val_of_name_sys_a(a.u32(0u64), a.u32(1u64), a.r8).to_u64())
+        }
+        EXP_CREATE_TYPE_LIB2 => {
+            .Some(hr_to_rax(create_typelib2(mut state, a.u32(0u64), a.rdx, a.r8)))
+        }
+        EXP_LOAD_TYPE_LIB_EX => {
+            .Some(hr_to_rax(load_typelib_ex(mut state, a.rcx, a.u32(1u64), a.r8)))
+        }
+        EXP_UNREGISTER_TYPE_LIB => {
+            .Some(hr_to_rax(unregister_typelib(
+                false, a.rcx, a.u16(1u64), a.u16(2u64), a.u32(3u64), a.u32(4u64),
+            )))
+        }
+        EXP_GET_RECORD_INFO_FROM_GUIDS => {
+            .Some(hr_to_rax(get_record_info_from_guids(
+                mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64),
+            )))
+        }
+        EXP_GET_RECORD_INFO_FROM_TYPE_INFO => {
+            .Some(hr_to_rax(get_record_info_from_type_info(mut state, a.rcx, a.rdx)))
+        }
+        EXP_REGISTER_TYPE_LIB_FOR_USER => {
+            .Some(hr_to_rax(register_typelib(mut state, true, a.rcx, a.rdx, a.r8)))
+        }
+        EXP_UNREGISTER_TYPE_LIB_FOR_USER => {
+            .Some(hr_to_rax(unregister_typelib(
+                true, a.rcx, a.u16(1u64), a.u16(2u64), a.u32(3u64), a.u32(4u64),
+            )))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch export `id` using the fail-closed `Oleaut32AHost.Unavailable` layer.
+pub fn dispatch_by_id(
+    mut state: Oleaut32AState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Oleaut32AHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned COM vtable dispatch (`0..146`)
+// ---------------------------------------------------------------------------
+
+/// Shared `ITypeInfo`/`ITypeInfo2` method dispatcher for slots `3..37`
+/// (excluding `0..2`, `4`, `18`, `19..21` when called from `LiveInfo`).
+pub fn dispatch_info_body(
+    mut state: Oleaut32AState,
+    lib_id: u64,
+    index: u64,
+    dual: bool,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let hr = match slot {
+        3u64 => info_get_attr(mut state, lib_id, index, dual, a.rdx)
+        4u64 => info_get_comp(mut state, lib_id, index, dual, a.rcx, a.rdx)
+        5u64 => info_get_func(mut state, lib_id, index, dual, a.u32(1u64), a.r8)
+        6u64 => info_get_var(mut state, lib_id, index, a.u32(1u64), a.r8)
+        7u64 => info_get_names(mut state, lib_id, index, dual, a.i32(1u64), a.r8, a.u32(3u64), a.arg(4u64))
+        8u64 => info_get_ref(state, lib_id, index, dual, a.u32(1u64), a.r8)
+        9u64 => info_get_impl_flags(state, lib_id, index, dual, a.u32(1u64), a.r8)
+        10u64 => info_get_ids(mut state, lib_id, index, a.rdx, a.u32(2u64), a.r9)
+        11u64 => info_invoke(
+            mut state, lib_id, index, a.rdx, a.i32(2u64), a.u16(3u64),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        )
+        12u64 => info_get_doc(mut state, lib_id, index, a.i32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64))
+        13u64 => info_get_dll_entry(
+            mut state, lib_id, index, dual, a.i32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        )
+        14u64 => info_get_ref_info(mut state, lib_id, index, dual, a.u32(1u64), a.r8)
+        15u64 => info_address_of_member(mut state, lib_id, index, dual, a.i32(1u64), a.u32(2u64), a.r9)
+        16u64 => info_create_instance(mut state, lib_id, index, dual, a.rdx, a.r8, a.r9)
+        17u64 => info_get_mops(mut state, lib_id, index, a.i32(1u64), a.r8)
+        18u64 => info_get_parent(mut state, lib_id, index, a.rdx, a.r8)
+        19u64 | 20u64 | 21u64 => {
+            desc_release(mut state, a.rdx)
+            return .Some(0u64)
+        }
+        22u64 => info_get_type_kind(state, lib_id, index, dual, a.rdx)
+        23u64 => info_get_type_flags(state, lib_id, index, a.rdx)
+        24u64 => info_get_func_index(mut state, lib_id, index, dual, a.i32(1u64), a.u32(2u64), a.r9)
+        25u64 => info_get_var_index(state, lib_id, index, a.i32(1u64), a.r8)
+        26u64 => info_get_cust(mut state, lib_id, index, a.rdx, a.r8)
+        27u64 => info_get_func_cust(mut state, lib_id, index, dual, a.u32(1u64), a.r8, a.r9)
+        28u64 => info_get_param_cust(mut state, lib_id, index, dual, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64))
+        29u64 => info_get_var_cust(mut state, lib_id, index, a.u32(1u64), a.r8, a.r9)
+        30u64 => info_get_impl_cust(mut state, lib_id, index, a.u32(1u64), a.r8, a.r9)
+        31u64 => info_get_doc2(mut state, lib_id, index, a.i32(1u64), a.r9, a.arg(4u64), a.arg(5u64))
+        32u64 => info_get_all_cust(mut state, lib_id, index, a.rdx)
+        33u64 => info_get_all_func_cust(mut state, lib_id, index, dual, a.u32(1u64), a.r8)
+        34u64 => info_get_all_param_cust(mut state, lib_id, index, dual, a.u32(1u64), a.u32(2u64), a.r9)
+        35u64 => info_get_all_var_cust(mut state, lib_id, index, a.u32(1u64), a.r8)
+        36u64 => info_get_all_impl_cust(mut state, lib_id, index, a.u32(1u64), a.r8)
+        _ => return .None
+    }
+    .Some(hr_to_rax(hr))
+}
+
+priv fn dispatch_lib_slot(
+    mut state: Oleaut32AState,
+    lib_id: u64,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    match slot {
+        0u64 => .Some(hr_to_rax(lib_query(mut state, lib_id, a.rcx, a.rdx, a.r8)))
+        1u64 => .Some(lib_add_ref_id(mut state, lib_id).to_u64())
+        2u64 => .Some(lib_release_id(mut state, lib_id).to_u64())
+        3u64 => .Some(lib_count(state, lib_id).to_u64())
+        4u64 => .Some(hr_to_rax(lib_get_info(mut state, lib_id, a.u32(1u64), a.r8)))
+        5u64 => .Some(hr_to_rax(lib_get_kind(state, lib_id, a.u32(1u64), a.r8)))
+        6u64 => .Some(hr_to_rax(lib_get_guid(mut state, lib_id, a.rdx, a.r8)))
+        7u64 => .Some(hr_to_rax(lib_get_attr(mut state, lib_id, a.rdx)))
+        8u64 => .Some(hr_to_rax(lib_get_comp(mut state, lib_id, a.rdx)))
+        9u64 => .Some(hr_to_rax(lib_get_doc(
+            mut state, lib_id, a.i32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        10u64 => .Some(hr_to_rax(lib_is_name(state, lib_id, a.rdx, a.r9)))
+        11u64 => .Some(hr_to_rax(lib_find_name_inner(
+            mut state, lib_id, 0u64, a.rdx, a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        12u64 => {
+            desc_release(mut state, a.rdx)
+            .Some(0u64)
+        }
+        13u64 => .Some(hr_to_rax(lib_get_cust_data(mut state, lib_id, a.rdx, a.r8)))
+        14u64 => .Some(hr_to_rax(lib_get_statistics(state, lib_id, a.rdx, a.r8)))
+        15u64 => .Some(hr_to_rax(lib_get_doc2(
+            mut state, lib_id, a.i32(1u64), a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        16u64 => .Some(hr_to_rax(lib_get_all_cust_data(mut state, lib_id, a.rdx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_comp_slot(
+    mut state: Oleaut32AState,
+    comp_id: u64,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    match slot {
+        0u64 => .Some(hr_to_rax(comp_query(mut state, comp_id, a.rdx, a.r8)))
+        1u64 => .Some(comp_add_ref(mut state, comp_id).to_u64())
+        2u64 => .Some(comp_release(mut state, comp_id).to_u64())
+        3u64 => .Some(hr_to_rax(comp_bind(
+            mut state, comp_id, a.rdx, a.u16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        4u64 => .Some(hr_to_rax(comp_bind_type(mut state, comp_id, a.rdx, a.r9, a.arg(4u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_record_slot(
+    mut state: Oleaut32AState,
+    rec_id: u64,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    match slot {
+        0u64 => .Some(hr_to_rax(record_query(mut state, rec_id, a.rcx, a.rdx, a.r8)))
+        1u64 => .Some(record_add_ref(mut state, rec_id).to_u64())
+        2u64 => .Some(record_release(mut state, rec_id).to_u64())
+        3u64 => .Some(hr_to_rax(record_init(state, rec_id, a.rdx)))
+        4u64 => .Some(hr_to_rax(record_clear(mut state, rec_id, a.rdx)))
+        5u64 => .Some(hr_to_rax(record_copy(mut state, rec_id, a.rdx, a.r8)))
+        6u64 => .Some(hr_to_rax(record_get_guid(state, rec_id, a.rdx)))
+        7u64 => .Some(hr_to_rax(record_get_name(mut state, rec_id, a.rdx)))
+        8u64 => .Some(hr_to_rax(record_get_size(state, rec_id, a.rdx)))
+        9u64 => .Some(hr_to_rax(record_get_type_info(mut state, rec_id, a.rdx)))
+        10u64 => .Some(hr_to_rax(record_get_field(mut state, rec_id, a.rdx, a.r8, a.r9)))
+        11u64 => .Some(hr_to_rax(record_get_field_no_copy(state, rec_id, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        12u64 => .Some(hr_to_rax(record_put_field(
+            mut state, rec_id, a.u32(1u64), a.r8, a.r9, a.arg(4u64), false,
+        )))
+        13u64 => .Some(hr_to_rax(record_put_field(
+            mut state, rec_id, a.u32(1u64), a.r8, a.r9, a.arg(4u64), true,
+        )))
+        14u64 => .Some(hr_to_rax(record_get_field_names(mut state, rec_id, a.rdx, a.r8)))
+        15u64 => .Some(hr_to_rax(record_is_matching(mut state, rec_id, a.rdx)))
+        16u64 => .Some(record_create(state, rec_id))
+        17u64 => .Some(hr_to_rax(record_create_copy(mut state, rec_id, a.rdx, a.r8)))
+        18u64 => .Some(hr_to_rax(record_destroy(mut state, rec_id, a.rdx)))
+        _ => .None
+    }
+}
+
+/// Dispatch an owned COM vtable global slot (`0..COM_METHOD_COUNT`).
+pub fn dispatch_com_slot(
+    mut state: Oleaut32AState,
+    gslot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if state.destroyed || gslot >= COM_METHOD_COUNT { return .None }
+    let .Some(target) = is_owned_com_valid(state, a.rcx) else {
+        // ReleaseTLibAttr / ReleaseTypeAttr / ReleaseFuncDesc / ReleaseVarDesc allow null `this`.
+        if gslot == VT_LIB_OFF + 12u64
+            || gslot == VT_INFO_OFF + 19u64
+            || gslot == VT_INFO_OFF + 20u64
+            || gslot == VT_INFO_OFF + 21u64
+        {
+            desc_release(mut state, a.rdx)
+            return .Some(0u64)
+        }
+        return .Some(hr_to_rax(E_POINTER))
+    }
+    let base = expected_vtbl_off(target)
+    if gslot < base || gslot >= base + com_slot_limit(target) {
+        return .Some(hr_to_rax(E_POINTER))
+    }
+    let slot = gslot - base
+    match target {
+        .Lib { id } => dispatch_lib_slot(mut state, id, slot, a)
+        .LiveLib { builder_id } => live_lib_dispatch(mut state, builder_id, slot, a)
+        .Info { lib_id, index, dual } => match slot {
+            0u64 => .Some(hr_to_rax(info_query(mut state, lib_id, index, dual, a.rcx, a.rdx, a.r8)))
+            1u64 => .Some(info_add_ref(mut state, lib_id, index, dual).to_u64())
+            2u64 => .Some(info_release(mut state, lib_id, index, dual).to_u64())
+            _ => dispatch_info_body(mut state, lib_id, index, dual, slot, a)
+        }
+        .LiveInfo { builder_id, href } => live_info_dispatch(mut state, builder_id, href, slot, a)
+        .Comp { id } => dispatch_comp_slot(mut state, id, slot, a)
+        .Record { id } => dispatch_record_slot(mut state, id, slot, a)
+        .CreateLib { builder_id } => create_lib_dispatch(mut state, builder_id, slot, a)
+        .CreateInfo { builder_id, href } => create_info_dispatch(mut state, builder_id, href, slot, a)
+        .StdDispInner { id } => match slot {
+            0u64 => .Some(hr_to_rax(std_disp_inner_qi(mut state, id, a.rdx, a.r8)))
+            1u64 => .Some(std_disp_inner_add(mut state, id).to_u64())
+            2u64 => .Some(std_disp_inner_release(mut state, id).to_u64())
+            _ => .None
+        }
+        .StdDispDispatch { id } => match slot {
+            0u64 => .Some(hr_to_rax(std_disp_qi(mut state, id, a.rdx, a.r8)))
+            1u64 => .Some(std_disp_add(mut state, id).to_u64())
+            2u64 => .Some(std_disp_release(mut state, id).to_u64())
+            3u64 => .Some(hr_to_rax(std_disp_type_count(a.rdx)))
+            4u64 => .Some(hr_to_rax(std_disp_type_info(mut state, id, a.u32(1u64), a.r9)))
+            5u64 => .Some(hr_to_rax(std_disp_ids(mut state, id, a.rdx, a.r8, a.u32(3u64), a.arg(5u64))))
+            6u64 => .Some(hr_to_rax(std_disp_invoke(
+                mut state, id, a.i32(1u64), a.r8, a.u16(4u64),
+                a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+            )))
+            _ => .None
+        }
+    }
+}
+
+/// Dispatch an export registered at `(base, stride)` or an owned COM vtable
+/// token in `[DISPATCH_COM_BASE, DISPATCH_COM_END)` under the active host.
+pub fn dispatch_va_with_host(
+    mut state: Oleaut32AState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if com_slot_from_va(va) is .Some(gslot) {
+        return dispatch_com_slot(mut state, gslot, a)
+    }
+    .None
+}
+
+/// Dispatch an export registered at `(base, stride)` or an owned COM vtable
+/// token using `Oleaut32AHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Oleaut32AState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Oleaut32AHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a token from the default `(DISPATCH_BASE, DISPATCH_STRIDE)` table
+/// (or an owned COM vtable method token) under the active `Oleaut32AHost`.
+pub fn dispatch_token_with_host(
+    mut state: Oleaut32AState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a token from the default `(DISPATCH_BASE, DISPATCH_STRIDE)` table
+/// (or an owned COM vtable method token) using `Oleaut32AHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Oleaut32AState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}

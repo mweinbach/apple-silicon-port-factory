@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/dispinfo.rs and
+// crates/win32-rt/src/misc/oleaut32.rs (CreateStdDispatch).
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/typelib.c (CreateDispTypeInfo,
+// CreateStdDispatch) and include/oleauto.h.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2003 Jon Griffiths,
+// 2004 Alastair Bridgewater, 2005 Robert Shearman and 2013 Andrew Eikum
+// for CodeWeavers.
+
+/// `CreateDispTypeInfo` (#31) and `CreateStdDispatch` (#32).
+namespace win32_oleaut32_a
+
+priv const METHODDATA_SIZE: u64 = 40u64
+priv const PARAMDATA_SIZE: u64 = 16u64
+
+priv fn copy_disp_name(name_va: u64, mut remaining: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if name_va == 0u64 { return .Ok(.None) }
+    let bytes: Vec<u8> = []
+    let units: u64 = 0u64
+    let checked: u64 = 0u64
+    while units < 0xFFFFu64 {
+        let .Some(pos) = add_u64(name_va, units * 2u64) else { return .Err(E_INVALIDARG) }
+        if !checked_va_span(pos, 2u64) { return .Err(E_INVALIDARG) }
+        if checked < 2u64 {
+            let rem = 4096u64 - (pos & 4095u64)
+            let span = if rem < 2u64 { 2u64 } else { rem }
+            let probe = if checked_va_span(pos, span) { span } else { 2u64 }
+            if Oleaut32AHost.is_inaccessible(pos, probe, false) { return .Err(E_INVALIDARG) }
+            checked = probe
+        }
+        let u = rd_u16(pos)
+        if u == 0u16 {
+            return match try win32_rt_base.utf16le_to_utf8_lossy(bytes) {
+                .Ok(s) => .Ok(.Some(move s))
+                .Err(_) => .Err(E_INVALIDARG)
+            }
+        }
+        checked -= 2u64
+        let .Some(nr) = sub_u64(remaining, 1u64) else { return .Err(E_OUTOFMEMORY) }
+        remaining = nr
+        push_u16_le(mut bytes, u)
+        units += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn build_disp_library(data_va: u64, lcid: u32) -> Result<Library, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if !readable(data_va, 12u64, 1u64) { return .Err(E_INVALIDARG) }
+    let methods_va = rd_u64(data_va)
+    let count = rd_u32(data_va + 8u64).to_u64()
+    if count > 0xFFFFu64 || (count != 0u64 && !readable(methods_va, METHODDATA_SIZE, count)) {
+        return .Err(E_INVALIDARG)
+    }
+    let members: Vec<Member> = Vec.with_capacity(count)
+    let params_left: u64 = 1u64 << 20u64
+    let units_left: u64 = 1u64 << 24u64
+    for i in 0u64..count {
+        let mva = methods_va + i * METHODDATA_SIZE
+        let mname_va = rd_u64(mva)
+        let pdata_va = rd_u64(mva + 8u64)
+        let mid = rd_i32(mva + 16u64)
+        let slot = rd_u32(mva + 20u64)
+        let conv = rd_u32(mva + 24u64)
+        let argc = rd_u32(mva + 28u64).to_u64()
+        let mflags = rd_u16(mva + 32u64)
+        let res_vt = rd_u16(mva + 34u64)
+        if argc > 0x7FFFu64 || (argc > 0u64 && !readable(pdata_va, PARAMDATA_SIZE, argc)) {
+            return .Err(E_INVALIDARG)
+        }
+        let .Some(off32) = mul_u32(slot, 8u32) else { return .Err(E_INVALIDARG) }
+        if off32 > 0xFFFFu32 { return .Err(E_INVALIDARG) }
+        let .Some(npl) = sub_u64(params_left, argc) else { return .Err(E_OUTOFMEMORY) }
+        params_left = npl
+        let params: Vec<Parameter> = Vec.with_capacity(argc)
+        for j in 0u64..argc {
+            let pva = pdata_va + j * PARAMDATA_SIZE
+            let pn_va = rd_u64(pva)
+            let pvt = rd_u16(pva + 8u64)
+            let pname = match copy_disp_name(pn_va, mut units_left) {
+                .Ok(n) => move n
+                .Err(hr) => return .Err(hr)
+            }
+            params.push(Parameter {
+                name: move pname
+                ty: 0x8000_0000u32 | pvt.to_u32()
+                flags: 0u16
+                default_code: .None
+            })
+        }
+        let mname = match copy_disp_name(mname_va, mut units_left) {
+            .Ok(n) => move n
+            .Err(hr) => return .Err(hr)
+        }
+        members.push(Member {
+            id: mid
+            doc: Documentation { name: move mname, description: .None, context: 0u32 }
+            ty: 0x8000_0000u32 | res_vt.to_u32()
+            flags: 0u16
+            detail: .Function {
+                kind: 0u32
+                invoke: mflags.to_u32()
+                convention: conv
+                vtable_offset: off32.to_u16()
+                optional: 0i16
+                params: move params
+                entry: .None
+                ordinal: 0u16
+            }
+        })
+    }
+    let iface = TypeInfo {
+        attr: TypeAttr {
+            lcid
+            constructor: -1i32
+            destructor: -1i32
+            alignment: 2u16
+            instance_size: NIL_U32
+            vtable_size: 0xFFFFu16
+            kind: TKIND_INTERFACE
+            funcs: low_u16(count)
+        }
+        doc: Documentation { name: .None, description: .None, context: NIL_U32 }
+        href: 0u32
+        data: 0u32
+        dll: .None
+        implemented: []
+        members: move members
+    }
+    let class = TypeInfo {
+        attr: TypeAttr {
+            lcid
+            constructor: -1i32
+            destructor: -1i32
+            alignment: 2u16
+            instance_size: NIL_U32
+            vtable_size: 0xFFFFu16
+            kind: TKIND_COCLASS
+            impl_types: 1u16
+        }
+        doc: Documentation { name: .None, description: .None, context: NIL_U32 }
+        href: low_u32(MSFT_INFO_SIZE)
+        data: 0u32
+        dll: .None
+        implemented: [(0u32, 0i32)]
+        members: []
+    }
+    let lattr = LibAttr { guid: GUID_ZERO, lcid, syskind: SYS_WIN64, major: 0u16, minor: 0u16, flags: 0u16 }
+    .Ok(library_new(lattr, empty_doc(), [move iface, move class]))
+}
+
+/// `oleaut32!CreateDispTypeInfo` (ordinal 31).
+pub fn create_disp_type_info(
+    mut state: Oleaut32AState,
+    data_va: u64,
+    lcid: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
+    wr_u64(out_va, 0u64)
+    let lib = match build_disp_library(data_va, lcid) {
+        .Ok(l) => move l
+        .Err(hr) => return hr
+    }
+    let (lib_id, _) = match create_lib_obj(mut state, move lib) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let info_va = info_at(mut state, lib_id, 1u64, false)
+    let _ = lib_release_id(mut state, lib_id)
+    wr_u64(out_va, info_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `CreateStdDispatch` (ordinal 32)
+// ---------------------------------------------------------------------------
+
+/// `oleaut32!CreateStdDispatch` (ordinal 32).
+pub fn create_std_dispatch(
+    mut state: Oleaut32AState,
+    outer_va: u64,
+    instance_va: u64,
+    info_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if instance_va == 0u64 || !writable(out_va, 8u64, 1u64) || info_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(vt_unk) = vtbl_va(mut state, VT_STD_UNK_OFF) else { return E_OUTOFMEMORY }
+    let .Some(vt_disp) = vtbl_va(mut state, VT_STD_DISP_OFF) else { return E_OUTOFMEMORY }
+    let .Some(va) = heap_alloc(mut state, 16u64, true) else { return E_OUTOFMEMORY }
+    wr_u64(va, vt_unk)
+    wr_u64(va + 8u64, vt_disp)
+    com_add_ref_raw(mut state, info_va)
+    let id = alloc_id(mut state)
+    let ctrl = if outer_va == 0u64 { va } else { outer_va }
+    state.std_disps.insert(id, StdDispObj {
+        va, refs: 1u32, outer_va: ctrl, instance_va, info_va
+    })
+    state.objects.insert(va, .StdDispInner { id })
+    state.objects.insert(va + 8u64, .StdDispDispatch { id })
+    wr_u64(out_va, va)
+    S_OK
+}
+
+pub fn std_disp_inner_qi(mut state: Oleaut32AState, id: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if !writable(out_va, 8u64, 1u64) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if !readable(iid_va, 16u64, 1u64) { return E_POINTER }
+    let iid = rd_guid(iid_va)
+    let .Some(obj) = state.std_disps.lookup(id) else { return E_NOINTERFACE }
+    let iface = if iid == IID_IUNKNOWN {
+        obj.va
+    } else if iid == IID_IDISPATCH {
+        obj.va + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    com_add_ref_raw(mut state, iface)
+    wr_u64(out_va, iface)
+    S_OK
+}
+
+pub fn std_disp_inner_add(mut state: Oleaut32AState, id: u64) -> u32 {
+    let .Some(obj) = state.std_disps.remove(id) else { return 0u32 }
+    obj.refs += 1u32
+    let r = obj.refs
+    state.std_disps.insert(id, obj)
+    r
+}
+
+pub fn std_disp_inner_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(obj) = state.std_disps.remove(id) else { return 0u32 }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        state.std_disps.insert(id, obj)
+        return r
+    }
+    let _ = state.objects.remove(obj.va)
+    let _ = state.objects.remove(obj.va + 8u64)
+    heap_free(mut state, obj.va)
+    com_release_raw(mut state, obj.info_va)
+    0u32
+}
+
+pub fn std_disp_qi(mut state: Oleaut32AState, id: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(obj) = state.std_disps.lookup(id) else { return E_NOINTERFACE }
+    match call_com_raw(mut state, obj.outer_va, 0u64, [iid_va, out_va]) {
+        .Ok(v) => low_i32(v)
+        .Err(hr) => hr
+    }
+}
+
+pub fn std_disp_add(mut state: Oleaut32AState, id: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(obj) = state.std_disps.lookup(id) else { return 0u32 }
+    match call_com_raw(mut state, obj.outer_va, 1u64, []) {
+        .Ok(v) => low_u32(v)
+        .Err(_) => 0u32
+    }
+}
+
+pub fn std_disp_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(obj) = state.std_disps.lookup(id) else { return 0u32 }
+    match call_com_raw(mut state, obj.outer_va, 2u64, []) {
+        .Ok(v) => low_u32(v)
+        .Err(_) => 0u32
+    }
+}
+
+pub fn std_disp_type_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !writable(count_va, 4u64, 1u64) { return E_POINTER }
+    wr_u32(count_va, 1u32)
+    S_OK
+}
+
+pub fn std_disp_type_info(mut state: Oleaut32AState, id: u64, index: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if !writable(out_va, 8u64, 1u64) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if index != 0u32 { return DISP_E_BADINDEX }
+    let .Some(obj) = state.std_disps.lookup(id) else { return E_INVALIDARG }
+    com_add_ref_raw(mut state, obj.info_va)
+    wr_u64(out_va, obj.info_va)
+    S_OK
+}
+
+pub fn std_disp_ids(
+    mut state: Oleaut32AState,
+    id: u64,
+    iid_va: u64,
+    names_va: u64,
+    count: u32,
+    ids_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(iid_va, 16u64, 1u64) || rd_guid(iid_va) != GUID_ZERO { return E_INVALIDARG }
+    let .Some(obj) = state.std_disps.lookup(id) else { return E_INVALIDARG }
+    match call_com_raw(mut state, obj.info_va, 10u64, [names_va, count.to_u64(), ids_va]) {
+        .Ok(v) => low_i32(v)
+        .Err(hr) => hr
+    }
+}
+
+pub fn std_disp_invoke(
+    mut state: Oleaut32AState,
+    id: u64,
+    dispid: i32,
+    iid_va: u64,
+    flags: u16,
+    params_va: u64,
+    result_va: u64,
+    exception_va: u64,
+    arg_error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(iid_va, 16u64, 1u64) || rd_guid(iid_va) != GUID_ZERO { return E_INVALIDARG }
+    let .Some(obj) = state.std_disps.lookup(id) else { return E_INVALIDARG }
+    match call_com_raw(mut state, obj.info_va, 11u64, [
+        obj.instance_va,
+        dispid.cast_unsigned().to_u64(),
+        flags.to_u64(),
+        params_va,
+        result_va,
+        exception_va,
+        arg_error_va,
+    ]) {
+        .Ok(v) => low_i32(v)
+        .Err(hr) => hr
+    }
+}

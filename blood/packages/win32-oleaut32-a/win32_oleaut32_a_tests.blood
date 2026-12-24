@@ -1,0 +1,1393 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/tests.rs,
+// typelib/sltg/tests.rs, and kernel32/lz.rs. Includes test vectors adapted from
+// Wine 12.0-rc2 dlls/oleaut32/tests/{hash.c,typelib.c,vartype.c},
+// tools/widl/write_sltg.c, and dlls/lz32/tests/lzexpand_main.c.
+// Copyright 1997 Marcus Meissner, 2005 Jacek Caban, 2015-2016 Dmitry Timoshkov,
+// and the Wine project authors.
+
+/// Comprehensive unit and integration tests for `win32_oleaut32_a`.
+namespace win32_oleaut32_a
+
+priv const T_MOCK_ERR_FN: u64 = 0x7000_0100u64
+priv const T_MOCK_DISP_FN: u64 = 0x7000_0200u64
+
+priv struct MockEnv {
+    pub heaps: Vec<win32_rt_base.GuestHeap>
+    pub files: Map<str, Vec<u8>>
+    pub search_hits: Map<str, str>
+    pub reg_user: Map<str, Map<str, str>>
+    pub reg_default: Map<str, Map<str, str>>
+    pub modules: Map<u64, Map<str, u64>>
+    pub next_mod: u64
+    pub disp_count: u64
+    pub disp_last_vft: u64
+    pub disp_last_cc: i32
+    pub disp_last_vt_ret: u16
+    pub disp_last_cargs: u32
+    pub disp_arg_i4: Vec<i32>
+    pub disp_arg_vt: Vec<u16>
+    pub disp_ret_hr: i32
+    pub disp_ret_i4: i32
+    pub disp_err_va: u64
+    pub disp_err_desc: Option<str>
+    pub active_obj_va: u64
+    pub created_obj_va: u64
+    pub outer_obj_va: u64
+    pub outer_refs: u32
+    pub guest_disp_calls: u64
+    pub guest_disp_ret: i32
+    pub res_lang_order: Option<Vec<u16>>
+}
+
+priv fn mk_guid(
+    d1: u32, d2: u16, d3: u16,
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8,
+) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+priv fn t_libid() -> port_bytes.Guid {
+    mk_guid(0xF325_FA21u32, 0x138Au16, 0x4164u16, 0x95u8, 0x53u8, 0x64u8, 0xA6u8, 0x18u8, 0x72u8, 0x39u8, 0x11u8)
+}
+
+priv fn t_iface_id() -> port_bytes.Guid {
+    mk_guid(0xA979_A187u32, 0x58F9u16, 0x45FBu16, 0x81u8, 0xF3u8, 0xB7u8, 0x26u8, 0x76u8, 0x8Cu8, 0x2Cu8, 0x65u8)
+}
+
+priv fn t_coclass_id() -> port_bytes.Guid {
+    mk_guid(0x1122_3344u32, 0x5566u16, 0x7788u16, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8)
+}
+
+priv fn t_rec_id() -> port_bytes.Guid {
+    mk_guid(0x2233_4455u32, 0x6677u16, 0x8899u16, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8)
+}
+
+priv fn t_inner_rec_id() -> port_bytes.Guid {
+    mk_guid(0x3344_5566u32, 0x7788u16, 0x99AAu16, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x81u8)
+}
+
+priv fn t_cust_id(n: u32) -> port_bytes.Guid {
+    mk_guid(0xCAFE_0000u32 + n, 0x1111u16, 0x2222u16, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8)
+}
+
+priv fn mock_env_new() -> std.sync.Shared<std.sync.Mutex<MockEnv>> {
+    std.sync.Shared.new_mutex(MockEnv {
+        heaps: []
+        files: Map.new()
+        search_hits: Map.new()
+        reg_user: Map.new()
+        reg_default: Map.new()
+        modules: Map.new()
+        next_mod: 1u64
+        disp_count: 0u64
+        disp_last_vft: 0u64
+        disp_last_cc: 0i32
+        disp_last_vt_ret: 0u16
+        disp_last_cargs: 0u32
+        disp_arg_i4: []
+        disp_arg_vt: []
+        disp_ret_hr: S_OK
+        disp_ret_i4: 0i32
+        disp_err_va: 0u64
+        disp_err_desc: .None
+        active_obj_va: 0u64
+        created_obj_va: 0u64
+        outer_obj_va: 0u64
+        outer_refs: 1u32
+        guest_disp_calls: 0u64
+        guest_disp_ret: S_OK
+        res_lang_order: .None
+    })
+}
+
+priv fn release_mock_env(move env: std.sync.Shared<std.sync.Mutex<MockEnv>>) {
+    std.sync.Shared.release_mutex(move env)
+}
+
+priv fn close_mock_env(env: std.sync.Shared<std.sync.Mutex<MockEnv>>) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    std.sync.Shared.with_mutex(env) { mut e =>
+        while e.heaps.try_pop() is .Some(h) {
+            let _ = (try h.destroy()).is_ok()
+        }
+    }
+}
+
+priv fn me_alloc(mut e: MockEnv, sz: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if e.heaps.is_empty() {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 256u64 * 1024u64, 0u64)) else {
+            return 0u64
+        }
+        e.heaps.push(move h)
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let eff = if sz == 0u64 { 8u64 } else { sz }
+    (try e.heaps[0].alloc(flags, eff)).ok() ?? 0u64
+}
+
+priv fn me_free(mut e: MockEnv, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || e.heaps.is_empty() { return }
+    let _ = (try e.heaps[0].free(va)).is_ok()
+}
+
+priv fn me_bstr_bytes(mut e: MockEnv, src: u64, len_b: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let n = len_b.to_u64()
+    let base = me_alloc(mut e, 4u64 + n + 2u64, true)
+    if base == 0u64 { return 0u64 }
+    wr_u32(base, len_b)
+    if src != 0u64 && n > 0u64 {
+        guest_copy(base + 4u64, src, n)
+    }
+    base + 4u64
+}
+
+priv fn me_bstr_str(mut e: MockEnv, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le(s)
+    let tmp = me_alloc(mut e, raw.len() + 2u64, true)
+    guest_write_bytes(tmp, raw)
+    let b = me_bstr_bytes(mut e, tmp, low_u32(raw.len()))
+    me_free(mut e, tmp)
+    b
+}
+
+priv fn me_bstr_free(mut e: MockEnv, bstr: u64) needs { port_guest_mem.GuestMemSys } {
+    if bstr >= 4u64 { me_free(mut e, bstr - 4u64) }
+}
+
+priv fn me_sa_destroy(mut e: MockEnv, psa: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psa == 0u64 { return S_OK }
+    if rd_u32(psa + 8u64) != 0u32 { return -0x7FFD_FFF3 }
+    let data = rd_u64(psa + 16u64)
+    if data != 0u64 { me_free(mut e, data) }
+    me_free(mut e, psa - 16u64)
+    S_OK
+}
+
+priv fn me_sa_elem_size(vt: u16) -> u32 {
+    match vt {
+        VT_I1 | VT_UI1 => 1u32
+        VT_I2 | VT_UI2 | VT_BOOL => 2u32
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4u32
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_DISPATCH | VT_UNKNOWN => 8u32
+        VT_DECIMAL => 16u32
+        VT_VARIANT => 24u32
+        _ => 0u32
+    }
+}
+
+priv fn me_var_clear(mut e: MockEnv, va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return E_INVALIDARG }
+    let vt = rd_u16(va)
+    if vt == VT_BSTR {
+        me_bstr_free(mut e, rd_u64(va + 8u64))
+    } else if (vt & VT_ARRAY) != 0u16 && (vt & VT_BYREF) == 0u16 {
+        let hr = me_sa_destroy(mut e, rd_u64(va + 8u64))
+        if hr < 0i32 { return hr }
+    }
+    wr_zero(va, VARIANT_SIZE)
+    S_OK
+}
+
+priv fn me_var_copy(mut e: MockEnv, dst: u64, src: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
+    if dst == src { return S_OK }
+    let vt = rd_u16(src)
+    let hr = me_var_clear(mut e, dst)
+    if hr < 0i32 { return hr }
+    if vt == VT_BSTR {
+        let b = rd_u64(src + 8u64)
+        let nb = if b == 0u64 {
+            0u64
+        } else {
+            let len = rd_u32(b - 4u64)
+            me_bstr_bytes(mut e, b, len)
+        }
+        wr_var24(dst, [VT_BSTR.to_u64(), nb, 0u64])
+        return S_OK
+    }
+    guest_copy(dst, src, VARIANT_SIZE)
+    S_OK
+}
+
+priv fn me_var_copy_ind(mut e: MockEnv, dst: u64, src: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let vt = rd_u16(src)
+    if (vt & VT_BYREF) == 0u16 { return me_var_copy(mut e, dst, src) }
+    let base = vt & (0xFFFFu16 ^ VT_BYREF)
+    let ptr = rd_u64(src + 8u64)
+    if ptr == 0u64 { return E_INVALIDARG }
+    if base == VT_VARIANT { return me_var_copy_ind(mut e, dst, ptr) }
+    let hr = me_var_clear(mut e, dst)
+    if hr < 0i32 { return hr }
+    wr_u16(dst, base)
+    if base == VT_BSTR {
+        let b = rd_u64(ptr)
+        let nb = if b == 0u64 { 0u64 } else { me_bstr_bytes(mut e, b, rd_u32(b - 4u64)) }
+        wr_u64(dst + 8u64, nb)
+    } else if base == VT_DECIMAL {
+        guest_copy(dst, ptr, 16u64)
+        wr_u16(dst, VT_DECIMAL)
+    } else {
+        let sz = me_sa_elem_size(base).to_u64()
+        guest_copy(dst + 8u64, ptr, sz)
+    }
+    S_OK
+}
+
+priv fn me_reg_ensure_ancestors(mut tbl: Map<str, Map<str, str>>, key: str) {
+    let raw: [u8] = key
+    for i in 0u64..raw.len() {
+        if raw[i] == '\\' {
+            let pref = key[0u64..i].clone()
+            if !tbl.contains(pref) {
+                tbl.insert(move pref, Map.new())
+            }
+        }
+    }
+}
+
+priv fn me_reg_set(
+    mut tbl: Map<str, Map<str, str>>,
+    subkey: str,
+    val_name: str,
+    val: str,
+    only_if_created: bool,
+) -> bool {
+    let k = ascii_lower(subkey)
+    let vn = ascii_lower(val_name)
+    let existed = tbl.contains(k)
+    me_reg_ensure_ancestors(mut tbl, k)
+    let inner = match tbl.remove(k) {
+        .Some(m) => move m
+        .None => Map.new()
+    }
+    if !only_if_created || !existed {
+        inner.insert(move vn, val.clone())
+    }
+    tbl.insert(move k, move inner)
+    true
+}
+
+priv fn me_reg_get(tbl: Map<str, Map<str, str>>, subkey: str, val_name: str) -> HostRegGet {
+    let k = ascii_lower(subkey)
+    let .Some(inner) = tbl.get_view(k) else { return .NotFound }
+    let vn = ascii_lower(val_name)
+    match inner.lookup(vn) {
+        .Some(v) => .Found(move v)
+        .None => .NotFound
+    }
+}
+
+priv fn me_reg_enum(tbl: Map<str, Map<str, str>>, subkey: str) -> HostRegEnum {
+    let k = ascii_lower(subkey)
+    if !tbl.contains(k) { return .NotFound }
+    let pref = k.clone()
+    pref.push("\\")
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let ks = tbl.keys_view()
+    for i in 0u64..ks.len() {
+        let entry = ks[i]
+        if entry.starts_with(pref) {
+            let rest = entry[pref.len()..entry.len()].clone()
+            let child = match split_once_str(rest, "\\") {
+                .Some((c, _)) => move c
+                .None => rest
+            }
+            if !child.is_empty() && seen.insert(child.clone()) {
+                out.push(move child)
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn me_reg_del(mut tbl: Map<str, Map<str, str>>, subkey: str) -> bool {
+    let k = ascii_lower(subkey)
+    if !tbl.contains(k) { return false }
+    let pref = k.clone()
+    pref.push("\\")
+    let has_child = false
+    let ks = tbl.keys_view()
+    for i in 0u64..ks.len() {
+        if ks[i].starts_with(pref) {
+            has_child = true
+            break
+        }
+    }
+    if has_child { return false }
+    let _ = tbl.remove(k)
+    true
+}
+
+priv layer MockHost(move env: std.sync.Shared<std.sync.Mutex<MockEnv>>): Oleaut32AHost needs {
+    port_guest_mem.GuestMemSys,
+} {
+    defer release_mock_env(move env)
+
+    fn is_inaccessible(_addr: u64, _len: u64, _write: bool) -> bool { false }
+    fn co_task_mem_alloc(size: u64) -> u64 {
+        std.sync.Shared.with_mutex(env) { mut e => me_alloc(mut e, size, false) }
+    }
+    fn co_task_mem_free(ptr: u64) {
+        std.sync.Shared.with_mutex(env) { mut e => me_free(mut e, ptr) }
+    }
+    fn sys_alloc_string_len(src_va: u64, len_u16: u32) -> u64 {
+        std.sync.Shared.with_mutex(env) { mut e => me_bstr_bytes(mut e, src_va, len_u16 * 2u32) }
+    }
+    fn sys_alloc_string_byte_len(src_va: u64, len_bytes: u32) -> u64 {
+        std.sync.Shared.with_mutex(env) { mut e => me_bstr_bytes(mut e, src_va, len_bytes) }
+    }
+    fn sys_free_string(bstr_va: u64) {
+        std.sync.Shared.with_mutex(env) { mut e => me_bstr_free(mut e, bstr_va) }
+    }
+    fn variant_clear(var_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e => me_var_clear(mut e, var_va) }
+    }
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e => me_var_copy(mut e, dst_va, src_va) }
+    }
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e => me_var_copy_ind(mut e, dst_va, src_va) }
+    }
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, _lcid: u32, _flags: u16, vt: u16) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            let svt = rd_u16(src_va)
+            if svt == VT_I2 && vt == VT_I4 {
+                let v = u16_to_i16(rd_u16(src_va + 8u64)).to_i32()
+                let _ = me_var_clear(mut e, dst_va)
+                wr_u16(dst_va, VT_I4)
+                wr_i32(dst_va + 8u64, v)
+                return S_OK
+            }
+            if svt == VT_I4 && vt == VT_I8 {
+                let v = rd_i32(src_va + 8u64).to_i64()
+                let _ = me_var_clear(mut e, dst_va)
+                wr_u16(dst_va, VT_I8)
+                wr_u64(dst_va + 8u64, v.cast_unsigned())
+                return S_OK
+            }
+            DISP_E_TYPEMISMATCH
+        }
+    }
+    fn safe_array_create_ex(vt: u16, dims: u32, bounds_va: u64, extra_va: u64) -> u64 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            let d = dims.to_u64()
+            let esz = me_sa_elem_size(vt)
+            if d == 0u64 || esz == 0u32 { return 0u64 }
+            let count: u64 = 1u64
+            for i in 0u64..d {
+                count *= rd_u32(bounds_va + i * 8u64).to_u64()
+            }
+            let raw = me_alloc(mut e, 16u64 + 24u64 + d * 8u64, true)
+            if raw == 0u64 { return 0u64 }
+            let data = me_alloc(mut e, count * esz.to_u64(), true)
+            if data == 0u64 {
+                me_free(mut e, raw)
+                return 0u64
+            }
+            wr_u64(raw, extra_va)
+            wr_u32(raw + 12u64, vt.to_u32())
+            let psa = raw + 16u64
+            wr_u16(psa, low_u16(d))
+            wr_u32(psa + 4u64, esz)
+            wr_u64(psa + 16u64, data)
+            guest_copy(psa + 24u64, bounds_va, d * 8u64)
+            psa
+        }
+    }
+    fn safe_array_destroy(psa_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e => me_sa_destroy(mut e, psa_va) }
+    }
+    fn safe_array_get_dim(psa_va: u64) -> u32 { rd_u16(psa_va).to_u32() }
+    fn safe_array_get_elemsize(psa_va: u64) -> u32 { rd_u32(psa_va + 4u64) }
+    fn safe_array_get_vartype(psa_va: u64, pvt_va: u64) -> i32 {
+        wr_u16(pvt_va, low_u16(rd_u32(psa_va - 4u64).to_u64()))
+        S_OK
+    }
+    fn safe_array_get_lbound(psa_va: u64, dim: u32, out_va: u64) -> i32 {
+        wr_i32(out_va, rd_i32(psa_va + 24u64 + (dim - 1u32).to_u64() * 8u64 + 4u64))
+        S_OK
+    }
+    fn safe_array_get_ubound(psa_va: u64, dim: u32, out_va: u64) -> i32 {
+        let off = psa_va + 24u64 + (dim - 1u32).to_u64() * 8u64
+        let n = rd_u32(off).cast_signed()
+        let lb = rd_i32(off + 4u64)
+        wr_i32(out_va, lb + n - 1i32)
+        S_OK
+    }
+    fn safe_array_access_data(psa_va: u64, out_va: u64) -> i32 {
+        wr_u32(psa_va + 8u64, rd_u32(psa_va + 8u64) + 1u32)
+        wr_u64(out_va, rd_u64(psa_va + 16u64))
+        S_OK
+    }
+    fn safe_array_unaccess_data(psa_va: u64) -> i32 {
+        let cur = rd_u32(psa_va + 8u64)
+        if cur > 0u32 { wr_u32(psa_va + 8u64, cur - 1u32) }
+        S_OK
+    }
+    fn safe_array_get_record_info(psa_va: u64, out_va: u64) -> i32 {
+        wr_u64(out_va, rd_u64(psa_va - 16u64))
+        S_OK
+    }
+    fn disp_call_func(
+        _pv_instance: u64,
+        o_vft: u64,
+        cc: i32,
+        vt_return: u16,
+        c_args: u32,
+        prgvt_va: u64,
+        prgpvarg_va: u64,
+        pvarg_result_va: u64,
+    ) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            e.disp_count += 1u64
+            e.disp_last_vft = o_vft
+            e.disp_last_cc = cc
+            e.disp_last_vt_ret = vt_return
+            e.disp_last_cargs = c_args
+            e.disp_arg_i4.clear()
+            e.disp_arg_vt.clear()
+            for i in 0u64..c_args.to_u64() {
+                let vt = rd_u16(prgvt_va + i * 2u64)
+                let pvar = rd_u64(prgpvarg_va + i * 8u64)
+                e.disp_arg_vt.push(vt)
+                e.disp_arg_i4.push(if pvar != 0u64 { rd_i32(pvar + 8u64) } else { 0i32 })
+            }
+            if pvarg_result_va != 0u64 {
+                if vt_return == VT_ERROR || vt_return == VT_HRESULT {
+                    wr_u16(pvarg_result_va, VT_ERROR)
+                    wr_i32(pvarg_result_va + 8u64, e.disp_ret_hr)
+                } else if vt_return == VT_I4 {
+                    wr_u16(pvarg_result_va, VT_I4)
+                    wr_i32(pvarg_result_va + 8u64, e.disp_ret_i4)
+                }
+            }
+            S_OK
+        }
+    }
+    fn get_error_info(_reserved: u32, out_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            if e.disp_err_va != 0u64 && e.disp_err_desc.is_some() {
+                wr_u64(out_va, e.disp_err_va)
+                return S_OK
+            }
+            wr_u64(out_va, 0u64)
+            S_FALSE
+        }
+    }
+    fn get_active_object(_clsid_va: u64, _reserved: u64, out_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            if e.active_obj_va != 0u64 {
+                wr_u64(out_va, e.active_obj_va)
+                return S_OK
+            }
+            E_FAIL
+        }
+    }
+    fn co_create_instance(_clsid: u64, _outer: u64, _ctx: u32, _iid: u64, out_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            if e.created_obj_va != 0u64 {
+                wr_u64(out_va, e.created_obj_va)
+                return S_OK
+            }
+            E_FAIL
+        }
+    }
+    fn validate_com_method(obj_va: u64, slot: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(env) { e =>
+            if obj_va != 0u64 && obj_va == e.disp_err_va && slot < 8u64 {
+                return .Some(T_MOCK_ERR_FN + slot * 16u64)
+            }
+            if obj_va != 0u64 && obj_va == e.outer_obj_va && slot < 8u64 {
+                return .Some(T_MOCK_DISP_FN + slot * 16u64)
+            }
+            .None
+        }
+    }
+    fn call_guest9(target_va: u64, args: [u64; 9]) -> Option<u64> {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            if target_va >= T_MOCK_ERR_FN && target_va < T_MOCK_ERR_FN + 128u64 {
+                let slot = (target_va - T_MOCK_ERR_FN) / 16u64
+                if slot == 5u64 && e.disp_err_desc is .Some(d) {
+                    wr_u64(args[1], me_bstr_str(mut e, d))
+                }
+                return .Some(0u64)
+            }
+            if target_va >= T_MOCK_DISP_FN && target_va < T_MOCK_DISP_FN + 128u64 {
+                let slot = (target_va - T_MOCK_DISP_FN) / 16u64
+                if slot == 0u64 {
+                    let g = rd_guid(args[1])
+                    if g == IID_IUNKNOWN || g == IID_IDISPATCH {
+                        e.outer_refs += 1u32
+                        wr_u64(args[2], args[0])
+                        return .Some(0u64)
+                    }
+                    return .Some(hr_to_rax(E_NOINTERFACE))
+                }
+                if slot == 1u64 {
+                    e.outer_refs += 1u32
+                    return .Some(e.outer_refs.to_u64())
+                }
+                if slot == 2u64 {
+                    if e.outer_refs > 0u32 { e.outer_refs -= 1u32 }
+                    return .Some(e.outer_refs.to_u64())
+                }
+                if slot == 6u64 {
+                    e.guest_disp_calls += 1u64
+                    if args[6] != 0u64 {
+                        wr_u16(args[6], VT_I4)
+                        wr_i32(args[6] + 8u64, 99i32)
+                    }
+                    return .Some(hr_to_rax(e.guest_disp_ret))
+                }
+                return .Some(0u64)
+            }
+            .None
+        }
+    }
+    fn load_library(name: str) -> u64 {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            let h = e.next_mod
+            e.next_mod += 1u64
+            let syms: Map<str, u64> = Map.new()
+            if win32_rt_base.ascii_eq_ignore_case(name, "demo.dll") {
+                syms.insert("AddOne", 0x5555_0001u64)
+            }
+            e.modules.insert(h, move syms)
+            h
+        }
+    }
+    fn free_library(handle: u64) {
+        std.sync.Shared.with_mutex(env) { mut e => let _ = e.modules.remove(handle) }
+    }
+    fn get_proc_address(handle: u64, name: Option<str>, ordinal: u16) -> u64 {
+        std.sync.Shared.with_mutex(env) { e =>
+            if name is .Some(n) {
+                match e.modules.get_view(handle) {
+                    .Some(m) => m.lookup(n) ?? 0u64
+                    .None => 0u64
+                }
+            } else if ordinal == 7u16 {
+                0x5555_0007u64
+            } else {
+                0u64
+            }
+        }
+    }
+    fn search_path(filename: str) -> Option<str> {
+        std.sync.Shared.with_mutex(env) { e =>
+            let k = ascii_lower(filename)
+            if e.search_hits.lookup(k) is .Some(hit) { return .Some(move hit) }
+            if e.files.contains(k) { return .Some(filename.clone()) }
+            .None
+        }
+    }
+    fn read_file(path: str, _max_bytes: u64) -> HostReadResult {
+        std.sync.Shared.with_mutex(env) { e =>
+            match e.files.get_view(ascii_lower(path)) {
+                .Some(v) => {
+                    let out: Vec<u8> = Vec.with_capacity(v.len())
+                    for i in 0u64..v.len() { out.push(v[i]) }
+                    .Ok(move out)
+                }
+                .None => .CantLoad
+            }
+        }
+    }
+    fn write_file(path: str, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            e.files.insert(ascii_lower(path), clone_u8_vec(data))
+            true
+        }
+    }
+    fn reg_get_string(user_scope: bool, subkey: str, value_name: str) -> HostRegGet {
+        std.sync.Shared.with_mutex(env) { e =>
+            if user_scope {
+                me_reg_get(e.reg_user, subkey, value_name)
+            } else {
+                me_reg_get(e.reg_default, subkey, value_name)
+            }
+        }
+    }
+    fn reg_set_string(user_scope: bool, subkey: str, value_name: str, value: str, only_if_created: bool) -> bool {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            if user_scope {
+                me_reg_set(mut e.reg_user, subkey, value_name, value, only_if_created)
+            } else {
+                me_reg_set(mut e.reg_default, subkey, value_name, value, only_if_created)
+            }
+        }
+    }
+    fn reg_enum_subkeys(user_scope: bool, subkey: str) -> HostRegEnum {
+        std.sync.Shared.with_mutex(env) { e =>
+            if user_scope { me_reg_enum(e.reg_user, subkey) } else { me_reg_enum(e.reg_default, subkey) }
+        }
+    }
+    fn reg_delete_key(user_scope: bool, subkey: str) -> bool {
+        std.sync.Shared.with_mutex(env) { mut e =>
+            if user_scope { me_reg_del(mut e.reg_user, subkey) } else { me_reg_del(mut e.reg_default, subkey) }
+        }
+    }
+    fn convert_default_locale(_lcid: u32) -> Option<u32> { .None }
+    fn resource_language_order() -> Option<Vec<u16>> {
+        std.sync.Shared.with_mutex(env) { e =>
+            match e.res_lang_order {
+                .Some(v) => {
+                    let out: Vec<u16> = Vec.with_capacity(v.len())
+                    for i in 0u64..v.len() { out.push(v[i]) }
+                    .Some(move out)
+                }
+                .None => .None
+            }
+        }
+    }
+    fn acp_mb_to_utf8(_bytes: [u8]) -> Option<str> { .None }
+    fn acp_units_to_mb(_units: [u16]) -> HostAcpEncode { .UseDefault }
+}
+
+priv fn t_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let .Some(va) = heap_alloc(mut st, raw.len(), false) else {
+        assert false
+        return 0u64
+    }
+    guest_write_bytes(va, raw)
+    va
+}
+
+priv fn t_bstr_read_free(bstr: u64) -> str needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if bstr == 0u64 { return "" }
+    let s = match guest_text(bstr) {
+        .Ok(v) => move v
+        .Err(_) => ""
+    }
+    Oleaut32AHost.sys_free_string(bstr)
+    s
+}
+
+priv fn t_com(mut st: Oleaut32AState, obj: u64, slot: u64, args: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let vtbl = rd_u64(obj)
+    let tok = rd_u64(vtbl + slot * 8u64)
+    assert is_dispatch_va(tok)
+    let sva: u64 = 0u64
+    if args.len() > 3u64 {
+        let extra = args.len() - 3u64
+        let .Some(p) = heap_alloc(mut st, extra * 8u64, false) else {
+            assert false
+            return 0u64
+        }
+        for i in 0u64..extra { wr_u64(p + i * 8u64, args[3u64 + i]) }
+        sva = p
+    }
+    let wa = Win64Args {
+        rcx: obj
+        rdx: if args.len() > 0u64 { args[0] } else { 0u64 }
+        r8: if args.len() > 1u64 { args[1] } else { 0u64 }
+        r9: if args.len() > 2u64 { args[2] } else { 0u64 }
+        stack_args_va: sva
+    }
+    let res = dispatch_token_with_host(mut st, tok, wa)
+    if sva != 0u64 { heap_free(mut st, sva) }
+    let .Some(v) = res else {
+        assert false
+        return 0u64
+    }
+    v
+}
+
+priv fn t_com_hr(mut st: Oleaut32AState, obj: u64, slot: u64, args: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    low_i32(t_com(mut st, obj, slot, args))
+}
+
+priv fn t_exp(mut st: Oleaut32AState, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let tok = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    let .Some(v) = dispatch_token_with_host(mut st, tok, a) else {
+        assert false
+        return 0u64
+    }
+    v
+}
+
+priv fn add_simple_var(
+    mut st: Oleaut32AState,
+    cti: u64,
+    idx: u32,
+    id: i32,
+    kind: u32,
+    ty: TypeDesc,
+    val: u64,
+    name: str,
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let .Some(vd) = heap_alloc(mut st, VARDESC_SIZE, true) else { assert false; return }
+    wr_var_desc(vd, VarDesc {
+        id, schema_va: 0u64, value: val,
+        element: ElemDesc { ty, default_va: 0u64, flags: 0u16 },
+        flags: 0u16, kind,
+    })
+    assert t_com_hr(mut st, cti, 14u64, [idx.to_u64(), vd]) == S_OK
+    heap_free(mut st, vd)
+    let nw = t_wstr(mut st, name)
+    assert t_com_hr(mut st, cti, 16u64, [idx.to_u64(), nw]) == S_OK
+    heap_free(mut st, nw)
+}
+
+test "CreateTypeLib2 MSFT round-trip, delete compaction, cache, and metadata" {
+    provide { port_guest_mem.GuestMemSys } {
+        let env = mock_env_new()
+        defer release_mock_env(move env)
+        defer close_mock_env(env)
+        let st = Oleaut32AState.new()
+        defer st.destroy()
+        let eref = std.sync.Shared.share(env)
+        provide { MockHost(move eref) } {
+            let .Some(out) = heap_alloc(mut st, 128u64, true) else { assert false; return }
+            let path_va = t_wstr(mut st, "C:\\out\\sample.tlb")
+            // Also verify OACreateTypeLib2 (#144) alias works identically.
+            assert low_i32(t_exp(mut st, EXP_OA_CREATE_TYPE_LIB2,
+                Win64Args.from_regs(SYS_WIN64.to_u64(), path_va, out, 0u64, 0u64))) == S_OK
+            let ctl = rd_u64(out)
+            let nm = t_wstr(mut st, "SampleLib")
+            let doc = t_wstr(mut st, "Sample docs")
+            let hf = t_wstr(mut st, "sample.chm")
+            let hdll = t_wstr(mut st, "help.dll")
+            assert t_com_hr(mut st, ctl, 4u64, [nm]) == S_OK
+            assert t_com_hr(mut st, ctl, 5u64, [2u64, 5u64]) == S_OK
+            wr_guid(out + 16u64, t_libid())
+            assert t_com_hr(mut st, ctl, 6u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 7u64, [doc]) == S_OK
+            assert t_com_hr(mut st, ctl, 8u64, [hf]) == S_OK
+            assert t_com_hr(mut st, ctl, 9u64, [42u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 10u64, [0x409u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 11u64, [4u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 15u64, [99u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 16u64, [hdll]) == S_OK
+            // Inline + out-of-line + BSTR custom data
+            let .Some(var_va) = heap_alloc(mut st, 32u64, true) else { assert false; return }
+            wr_guid(out + 32u64, t_cust_id(1u32))
+            wr_var24(var_va, [VT_I4.to_u64(), 7u64, 0u64])
+            assert t_com_hr(mut st, ctl, 14u64, [out + 32u64, var_va]) == S_OK
+            wr_guid(out + 32u64, t_cust_id(2u32))
+            wr_var24(var_va, [VT_I4.to_u64(), 0x1000_0005u64, 0u64])
+            assert t_com_hr(mut st, ctl, 14u64, [out + 32u64, var_va]) == S_OK
+            wr_guid(out + 32u64, t_cust_id(3u32))
+            let .Ok(cbstr) = alloc_bstr_text(mut st, "hello-cust") else { assert false; return }
+            wr_var24(var_va, [VT_BSTR.to_u64(), cbstr, 0u64])
+            assert t_com_hr(mut st, ctl, 14u64, [out + 32u64, var_va]) == S_OK
+            Oleaut32AHost.sys_free_string(cbstr)
+
+            // Add throwaway type, verify DeleteTypeInfo rejects while live, then succeeds after release.
+            let tmp_nm = t_wstr(mut st, "Throwaway")
+            assert t_com_hr(mut st, ctl, 3u64, [tmp_nm, TKIND_RECORD.to_u64(), out]) == S_OK
+            let ctmp = rd_u64(out)
+            assert t_com_hr(mut st, ctl, 13u64, [tmp_nm]) == TYPE_E_INVALIDSTATE
+            let _ = t_com(mut st, ctmp, 2u64, [])
+            assert t_com_hr(mut st, ctl, 13u64, [tmp_nm]) == S_OK
+
+            // Add Enum with VAR_CONST = 123
+            let en_nm = t_wstr(mut st, "Color")
+            assert t_com_hr(mut st, ctl, 3u64, [en_nm, TKIND_ENUM.to_u64(), out]) == S_OK
+            let cen = rd_u64(out)
+            wr_var24(var_va, [VT_I4.to_u64(), 123u64, 0u64])
+            add_simple_var(mut st, cen, 0u32, 10i32, 2u32, TypeDesc { value: 0u64, vt: VT_I4 }, var_va, "Red")
+            let _ = t_com(mut st, cen, 2u64, [])
+
+            // Add Record with i32 + i64 (alignment 8 -> size 16)
+            let rn = t_wstr(mut st, "Pair")
+            assert t_com_hr(mut st, ctl, 3u64, [rn, TKIND_RECORD.to_u64(), out]) == S_OK
+            let crec = rd_u64(out)
+            wr_guid(out + 16u64, t_rec_id())
+            assert t_com_hr(mut st, crec, 3u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, crec, 12u64, [8u64]) == S_OK
+            add_simple_var(mut st, crec, 0u32, -1i32, 0u32, TypeDesc { value: 0u64, vt: VT_I4 }, 0u64, "A")
+            add_simple_var(mut st, crec, 1u32, -1i32, 0u32, TypeDesc { value: 0u64, vt: VT_I8 }, 0u64, "B")
+            // Add Alias to Pair via QI(ITypeInfo) + AddRefTypeInfo
+            wr_guid(out + 16u64, IID_TYPE_INFO)
+            assert t_com_hr(mut st, crec, 0u64, [out + 16u64, out + 48u64]) == S_OK
+            let rec_ti = rd_u64(out + 48u64)
+            let an = t_wstr(mut st, "PairAlias")
+            assert t_com_hr(mut st, ctl, 3u64, [an, TKIND_ALIAS.to_u64(), out]) == S_OK
+            let cal = rd_u64(out)
+            assert t_com_hr(mut st, cal, 8u64, [rec_ti, out + 56u64]) == S_OK
+            let rec_href = rd_u32(out + 56u64)
+            let .Some(td_va) = heap_alloc(mut st, TYPEDESC_SIZE, true) else { assert false; return }
+            wr_type_desc(td_va, TypeDesc { value: rec_href.to_u64(), vt: VT_USERDEFINED })
+            assert t_com_hr(mut st, cal, 17u64, [td_va]) == S_OK
+            let _ = t_com(mut st, rec_ti, 2u64, [])
+            let _ = t_com(mut st, cal, 2u64, [])
+            let _ = t_com(mut st, crec, 2u64, [])
+
+            // Add Module with named & ordinal DLL entry points
+            let mn = t_wstr(mut st, "DemoMod")
+            assert t_com_hr(mut st, ctl, 3u64, [mn, TKIND_MODULE.to_u64(), out]) == S_OK
+            let cmod = rd_u64(out)
+            let .Some(fd_va) = heap_alloc(mut st, FUNCDESC_SIZE, true) else { assert false; return }
+            wr_func_desc(fd_va, FuncDesc {
+                id: 1i32, kind: 3u32, invoke: 1u32, convention: 4u32,
+                count: 0i16, optional: 0i16, offset: 0u16, code_count: 0i16,
+                result: ElemDesc { ty: TypeDesc { value: 0u64, vt: VT_I4 }, default_va: 0u64, flags: 0u16 },
+                flags: 0u16,
+            })
+            assert t_com_hr(mut st, cmod, 9u64, [0u64, fd_va]) == S_OK
+            let dll_w = t_wstr(mut st, "demo.dll")
+            let proc_w = t_wstr(mut st, "AddOne")
+            assert t_com_hr(mut st, cmod, 18u64, [0u64, dll_w, proc_w]) == S_OK
+            let _ = t_com(mut st, cmod, 2u64, [])
+
+            // Add local IUnknown (3 funcs) so IPing qualifies for inspect_rpc_type_info
+            assert t_com_hr(mut st, ctl, 3u64, [t_wstr(mut st, "IUnknown"), TKIND_INTERFACE.to_u64(), out]) == S_OK
+            let cunk = rd_u64(out)
+            wr_guid(out + 16u64, IID_IUNKNOWN)
+            assert t_com_hr(mut st, cunk, 3u64, [out + 16u64]) == S_OK
+            for ui in 0u64..3u64 {
+                wr_func_desc(fd_va, FuncDesc {
+                    id: low_i32(ui), kind: 1u32, invoke: 1u32, convention: 4u32,
+                    count: 0i16, optional: 0i16, offset: low_u16(ui * 8u64), code_count: 0i16,
+                    result: ElemDesc { ty: TypeDesc { value: 0u64, vt: VT_HRESULT }, default_va: 0u64, flags: 0u16 },
+                    flags: 0u16,
+                })
+                assert t_com_hr(mut st, cunk, 9u64, [ui, fd_va]) == S_OK
+            }
+            wr_guid(out + 16u64, IID_TYPE_INFO)
+            assert t_com_hr(mut st, cunk, 0u64, [out + 16u64, out + 48u64]) == S_OK
+            let unk_ti = rd_u64(out + 48u64)
+
+            // Add Interface (OLEAUTOMATION) with method Ping([in] x, [out,retval] *r)
+            let iname = t_wstr(mut st, "IPing")
+            assert t_com_hr(mut st, ctl, 3u64, [iname, TKIND_INTERFACE.to_u64(), out]) == S_OK
+            let cif = rd_u64(out)
+            wr_guid(out + 16u64, t_iface_id())
+            assert t_com_hr(mut st, cif, 3u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, cif, 4u64, [TYPEFLAG_FOLEAUTOMATION.to_u64()]) == S_OK
+            assert t_com_hr(mut st, cif, 8u64, [unk_ti, out + 56u64]) == S_OK
+            assert t_com_hr(mut st, cif, 10u64, [0u64, rd_u32(out + 56u64).to_u64()]) == S_OK
+            let _ = t_com(mut st, unk_ti, 2u64, [])
+            let _ = t_com(mut st, cunk, 2u64, [])
+            let .Some(elems) = heap_alloc(mut st, ELEMDESC_SIZE * 2u64, true) else { assert false; return }
+            wr_type_desc(td_va, TypeDesc { value: 0u64, vt: VT_I4 })
+            wr_elem_desc(elems, ElemDesc { ty: TypeDesc { value: 0u64, vt: VT_I4 }, default_va: 0u64, flags: 1u16 })
+            wr_elem_desc(elems + ELEMDESC_SIZE, ElemDesc { ty: TypeDesc { value: td_va, vt: VT_PTR }, default_va: 0u64, flags: 10u16 })
+            wr_func_desc(fd_va, FuncDesc {
+                id: 50i32, params_va: elems, kind: 1u32, invoke: 1u32, convention: 4u32,
+                count: 2i16, optional: 0i16, offset: 0u16, code_count: 0i16,
+                result: ElemDesc { ty: TypeDesc { value: 0u64, vt: VT_HRESULT }, default_va: 0u64, flags: 0u16 },
+                flags: 0u16,
+            })
+            assert t_com_hr(mut st, cif, 9u64, [0u64, fd_va]) == S_OK
+            let .Some(narr) = heap_alloc(mut st, 24u64, true) else { assert false; return }
+            wr_u64(narr, t_wstr(mut st, "Ping"))
+            wr_u64(narr + 8u64, t_wstr(mut st, "x"))
+            wr_u64(narr + 16u64, t_wstr(mut st, "res"))
+            assert t_com_hr(mut st, cif, 15u64, [0u64, narr, 3u64]) == S_OK
+            assert t_com_hr(mut st, cif, 25u64, []) == S_OK
+
+            // SaveAllChanges refuses unpersistable MOPS; after clearing, save succeeds.
+            let .Ok(mbstr) = alloc_bstr_bytes(mut st, [1u8, 0u8, 2u8]) else { assert false; return }
+            assert t_com_hr(mut st, cif, 23u64, [0u64, mbstr]) == S_OK
+            Oleaut32AHost.sys_free_string(mbstr)
+            assert t_com_hr(mut st, ctl, 12u64, []) == E_NOTIMPL
+            assert t_com_hr(mut st, cif, 23u64, [0u64, 0u64]) == S_OK
+            let _ = t_com(mut st, cif, 2u64, [])
+
+            // Add CoClass implementing IPing (FDEFAULT) + FAPPOBJECT
+            wr_guid(out + 16u64, IID_TYPE_LIB)
+            assert t_com_hr(mut st, ctl, 0u64, [out + 16u64, out + 64u64]) == S_OK
+            let live_lib = rd_u64(out + 64u64)
+            wr_guid(out + 16u64, t_iface_id())
+            assert t_com_hr(mut st, live_lib, 6u64, [out + 16u64, out + 72u64]) == S_OK
+            let live_if = rd_u64(out + 72u64)
+            let ccn = t_wstr(mut st, "PingObj")
+            assert t_com_hr(mut st, ctl, 3u64, [ccn, TKIND_COCLASS.to_u64(), out]) == S_OK
+            let ccc = rd_u64(out)
+            wr_guid(out + 16u64, t_coclass_id())
+            assert t_com_hr(mut st, ccc, 3u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, ccc, 4u64, [TYPEFLAG_FAPPOBJECT.to_u64()]) == S_OK
+            assert t_com_hr(mut st, ccc, 8u64, [live_if, out + 56u64]) == S_OK
+            let if_href = rd_u32(out + 56u64)
+            assert t_com_hr(mut st, ccc, 10u64, [0u64, if_href.to_u64()]) == S_OK
+            assert t_com_hr(mut st, ccc, 11u64, [0u64, IMPLTYPEFLAG_FDEFAULT.cast_unsigned().to_u64()]) == S_OK
+            let _ = t_com(mut st, live_if, 2u64, [])
+            let _ = t_com(mut st, live_lib, 2u64, [])
+            let _ = t_com(mut st, ccc, 2u64, [])
+
+            assert t_com_hr(mut st, ctl, 12u64, []) == S_OK
+            assert t_com(mut st, ctl, 2u64, []) == 0u64
+
+            // LoadTypeLibEx(REGKIND_NONE) and verify round-trip
+            assert load_typelib_ex(mut st, path_va, 2u32, out) == S_OK
+            let tl = rd_u64(out)
+            assert load_typelib_ex(mut st, path_va, 2u32, out + 8u64) == S_OK
+            assert rd_u64(out + 8u64) == tl
+            assert low_u32(t_com(mut st, tl, 3u64, [])) == 7u32
+            assert t_com_hr(mut st, tl, 7u64, [out + 16u64]) == S_OK
+            let la_ptr = rd_u64(out + 16u64)
+            let la = rd_lib_attr(la_ptr)
+            assert la.guid == t_libid() && la.major == 2u16 && la.minor == 5u16 && la.syskind == SYS_WIN64
+            let _ = t_com(mut st, tl, 12u64, [la_ptr])
+            // ITypeLib2::GetDocumentation2 & GetCustData
+            assert t_com_hr(mut st, tl, 15u64, [NIL_U32.to_u64(), 0x409u64, out + 24u64, out + 32u64, out + 40u64]) == S_OK
+            assert t_bstr_read_free(rd_u64(out + 24u64)) == "Sample docs"
+            assert rd_u32(out + 32u64) == 99u32
+            assert t_bstr_read_free(rd_u64(out + 40u64)) == "help.dll"
+            wr_guid(out + 80u64, t_cust_id(3u32))
+            wr_zero(var_va, VARIANT_SIZE)
+            assert t_com_hr(mut st, tl, 13u64, [out + 80u64, var_va]) == S_OK
+            assert rd_u16(var_va) == VT_BSTR
+            assert t_bstr_read_free(rd_u64(var_va + 8u64)) == "hello-cust"
+            // PairAlias resolved compacted HREFTYPE (size 16)
+            assert t_com_hr(mut st, tl, 4u64, [2u64, out + 24u64]) == S_OK
+            let al_ti = rd_u64(out + 24u64)
+            assert t_com_hr(mut st, al_ti, 3u64, [out + 32u64]) == S_OK
+            let al_ta = rd_type_attr(rd_u64(out + 32u64))
+            assert al_ta.kind == TKIND_ALIAS && al_ta.instance_size == 16u32
+            let _ = t_com(mut st, al_ti, 19u64, [rd_u64(out + 32u64)])
+            let _ = t_com(mut st, al_ti, 2u64, [])
+            // Module AddressOfMember
+            assert t_com_hr(mut st, tl, 4u64, [3u64, out + 24u64]) == S_OK
+            let mod_ti = rd_u64(out + 24u64)
+            assert t_com_hr(mut st, mod_ti, 15u64, [1u64, 1u64, out + 32u64]) == S_OK
+            assert rd_u64(out + 32u64) == 0x5555_0001u64
+            let _ = t_com(mut st, mod_ti, 2u64, [])
+            // ITypeComp::Bind enum constant Red
+            assert t_com_hr(mut st, tl, 8u64, [out + 24u64]) == S_OK
+            let tc = rd_u64(out + 24u64)
+            let red_w = t_wstr(mut st, "Red")
+            assert t_com_hr(mut st, tc, 3u64, [red_w, 0u64, 0u64, out + 32u64, out + 40u64, out + 48u64]) == S_OK
+            assert rd_u32(out + 40u64) == 2u32
+            let own_en = rd_u64(out + 32u64)
+            let _ = t_com(mut st, own_en, 21u64, [rd_u64(out + 48u64)])
+            let _ = t_com(mut st, own_en, 2u64, [])
+            let _ = t_com(mut st, tc, 2u64, [])
+            // inspect_rpc_type_info on IPing
+            wr_guid(out + 80u64, t_iface_id())
+            assert t_com_hr(mut st, tl, 6u64, [out + 80u64, out + 24u64]) == S_OK
+            let if_ti = rd_u64(out + 24u64)
+            match inspect_rpc_type_info(mut st, if_ti) {
+                .Some(.Ok((ta, _, _, fds))) => {
+                    assert ta.guid == t_iface_id() && fds.len() == 1u64
+                    desc_release(mut st, fds[0])
+                }
+                _ => assert false
+            }
+            let _ = t_com(mut st, if_ti, 2u64, [])
+            // Release both refs -> cache eviction; reload returns a fresh VA or works cleanly
+            assert t_com(mut st, tl, 2u64, []) == 1u64
+            assert t_com(mut st, tl, 2u64, []) == 0u64
+            assert st.cache.len() == 0u64
+        }
+    }
+}
+
+test "CreateTypeLib SLTG round-trip and registry lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let env = mock_env_new()
+        defer release_mock_env(move env)
+        defer close_mock_env(env)
+        let st = Oleaut32AState.new()
+        defer st.destroy()
+        let eref = std.sync.Shared.share(env)
+        provide { MockHost(move eref) } {
+            let .Some(out) = heap_alloc(mut st, 128u64, true) else { assert false; return }
+            let path_va = t_wstr(mut st, "C:\\legacy\\old.tlb")
+            // Win64 rejected on SLTG
+            assert create_typelib(mut st, SYS_WIN64, path_va, out) == E_NOTIMPL
+            assert create_typelib(mut st, SYS_WIN32, path_va, out) == S_OK
+            let ctl = rd_u64(out)
+            // ICreateTypeLib2 rejected with E_NOINTERFACE on SLTG
+            wr_guid(out + 16u64, IID_CREATE_LIB2)
+            assert t_com_hr(mut st, ctl, 0u64, [out + 16u64, out + 32u64]) == E_NOINTERFACE
+            assert t_com_hr(mut st, ctl, 4u64, [t_wstr(mut st, "OldLib")]) == S_OK
+            assert t_com_hr(mut st, ctl, 5u64, [1u64, 2u64]) == S_OK
+            wr_guid(out + 16u64, t_libid())
+            assert t_com_hr(mut st, ctl, 6u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 10u64, [0x409u64]) == S_OK
+            assert t_com_hr(mut st, ctl, 7u64, [t_wstr(mut st, "Legacy library doc")]) == S_OK
+            assert t_com_hr(mut st, ctl, 3u64, [t_wstr(mut st, "Rec"), TKIND_RECORD.to_u64(), out]) == S_OK
+            let crec = rd_u64(out)
+            wr_guid(out + 16u64, IID_CREATE_INFO2)
+            assert t_com_hr(mut st, crec, 0u64, [out + 16u64, out + 32u64]) == E_NOINTERFACE
+            assert t_com_hr(mut st, crec, 5u64, [t_wstr(mut st, "Huffman compressed record help!")]) == S_OK
+            add_simple_var(mut st, crec, 0u32, 7i32, 0u32, TypeDesc { value: 0u64, vt: VT_I4 }, 0u64, "Val")
+            let _ = t_com(mut st, crec, 2u64, [])
+            assert t_com_hr(mut st, ctl, 12u64, []) == S_OK
+            assert t_com(mut st, ctl, 2u64, []) == 0u64
+
+            // Reload SLTG & verify Huffman doc string + member
+            assert load_typelib_ex(mut st, path_va, 2u32, out) == S_OK
+            let tl = rd_u64(out)
+            assert t_com_hr(mut st, tl, 9u64, [0u64, out + 16u64, out + 24u64, out + 32u64, 0u64]) == S_OK
+            assert t_bstr_read_free(rd_u64(out + 16u64)) == "Rec"
+            assert t_bstr_read_free(rd_u64(out + 24u64)) == "Huffman compressed record help!"
+
+            // Register under HKCR and HKCU (with \2 selector stripped from HELPDIR)
+            let reg_path = t_wstr(mut st, "C:\\legacy\\old.tlb\\2")
+            assert register_typelib(mut st, false, tl, reg_path, 0u64) == S_OK
+            assert register_typelib(mut st, true, tl, path_va, 0u64) == S_OK
+            assert t_com(mut st, tl, 2u64, []) == 0u64
+            wr_guid(out + 16u64, t_libid())
+            // HKCU shadows HKCR; wildcard 0xFFFF.0xFFFF resolves 1.2
+            assert query_path_of_reg_typelib(mut st, out + 16u64, 0xFFFFu16, 0xFFFFu16, 0x409u32, out) == S_OK
+            assert t_bstr_read_free(rd_u64(out)) == "C:\\legacy\\old.tlb"
+            assert load_reg_typelib(mut st, out + 16u64, 1u16, 0u16, 0x409u32, out) == S_OK
+            let _ = t_com(mut st, rd_u64(out), 2u64, [])
+            assert load_reg_typelib(mut st, out + 16u64, 2u16, 0u16, 0x409u32, out) == TYPE_E_LIBNOTREGISTERED
+            // Verify HELPDIR stripped "\2" on HKCR
+            let help_chk = Oleaut32AHost.reg_get_string(false, "TypeLib\\{F325FA21-138A-4164-9553-64A618723911}\\1.2\\HELPDIR", "")
+            assert help_chk == .Found("C:\\legacy")
+            // Unregister HKCU then fall back to HKCR
+            assert unregister_typelib(true, out + 16u64, 1u16, 2u16, 0x409u32, SYS_WIN32) == S_OK
+            assert query_path_of_reg_typelib(mut st, out + 16u64, 1u16, 2u16, 0x409u32, out) == S_OK
+            assert t_bstr_read_free(rd_u64(out)) == "C:\\legacy\\old.tlb\\2"
+        }
+    }
+}
+
+test "CreateDispTypeInfo, CreateStdDispatch, imports, and IRecordInfo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let env = mock_env_new()
+        defer release_mock_env(move env)
+        defer close_mock_env(env)
+        let st = Oleaut32AState.new()
+        defer st.destroy()
+        let eref = std.sync.Shared.share(env)
+        provide { MockHost(move eref) } {
+            let .Some(out) = heap_alloc(mut st, 256u64, true) else { assert false; return }
+            // Unaligned INTERFACEDATA for Sub(a: VT_I4, b: VT_I4) -> VT_I4 at vtbl slot 0
+            let .Some(buf) = heap_alloc(mut st, 256u64, true) else { assert false; return }
+            let pname_a = buf + 160u64
+            let pname_b = buf + 180u64
+            let mname = buf + 200u64
+            guest_write_bytes(pname_a, win32_rt_base.utf8_to_utf16le_z("a"))
+            guest_write_bytes(pname_b, win32_rt_base.utf8_to_utf16le_z("b"))
+            guest_write_bytes(mname, win32_rt_base.utf8_to_utf16le_z("Sub"))
+            let pdata = buf + 1u64 // odd aligned!
+            wr_u64(pdata, pname_a)
+            wr_u16(pdata + 8u64, VT_I4)
+            wr_u64(pdata + 16u64, pname_b)
+            wr_u16(pdata + 24u64, VT_I4)
+            let mdata = buf + 41u64 // odd aligned!
+            wr_u64(mdata, mname)
+            wr_u64(mdata + 8u64, pdata)
+            wr_i32(mdata + 16u64, 7i32)
+            wr_u32(mdata + 20u64, 2u32) // iMeth
+            wr_u32(mdata + 24u64, 4u32) // CC_STDCALL
+            wr_u32(mdata + 28u64, 2u32) // cArgs
+            wr_u16(mdata + 32u64, 1u16) // DISPATCH_METHOD
+            wr_u16(mdata + 34u64, VT_I4)
+            let idata = buf + 97u64 // odd aligned!
+            wr_u64(idata, mdata)
+            wr_u32(idata + 8u64, 1u32)
+            assert create_disp_type_info(mut st, idata, 0x409u32, out) == S_OK
+            let dti = rd_u64(out)
+            // Mutate caller name buffer to verify deep copy
+            wr_u16(mname, 0x58u16)
+            // CreateStdDispatch (non-aggregated) and call GetIDsOfNames + Invoke via IDispatch
+            let .Some(inst) = heap_alloc(mut st, 16u64, true) else { assert false; return }
+            assert create_std_dispatch(mut st, 0u64, inst, dti, out + 8u64) == S_OK
+            let unk = rd_u64(out + 8u64)
+            wr_guid(out + 16u64, IID_IDISPATCH)
+            assert t_com_hr(mut st, unk, 0u64, [out + 16u64, out + 32u64]) == S_OK
+            let disp = rd_u64(out + 32u64)
+            assert t_com_hr(mut st, disp, 3u64, [out + 40u64]) == S_OK
+            assert rd_u32(out + 40u64) == 1u32
+            wr_guid(out + 16u64, GUID_ZERO)
+            wr_u64(out + 48u64, t_wstr(mut st, "Sub"))
+            wr_u64(out + 56u64, t_wstr(mut st, "b"))
+            assert t_com_hr(mut st, disp, 5u64, [out + 16u64, out + 48u64, 2u64, 0x409u64, out + 64u64]) == S_OK
+            assert rd_i32(out + 64u64) == 7i32
+            assert rd_i32(out + 68u64) == 1i32
+            // Invoke(Sub, a=10, b=3) -> DISPPARAMS stores reversed [b=3, a=10]
+            std.sync.Shared.with_mutex(env) { mut e => e.disp_ret_i4 = 7i32 }
+            let .Some(dp) = heap_alloc(mut st, 128u64, true) else { assert false; return }
+            let args_va = dp + 32u64
+            wr_var24(args_va, [VT_I4.to_u64(), 3u64, 0u64])
+            wr_var24(args_va + 24u64, [VT_I4.to_u64(), 10u64, 0u64])
+            wr_u64(dp, args_va)
+            wr_u32(dp + 16u64, 2u32)
+            let res_va = dp + 96u64
+            assert t_com_hr(mut st, disp, 6u64, [7u64, out + 16u64, 0x409u64, 1u64, dp, res_va, 0u64, 0u64]) == S_OK
+            assert rd_u16(res_va) == VT_I4 && rd_i32(res_va + 8u64) == 7i32
+            std.sync.Shared.with_mutex(env) { e =>
+                assert e.disp_count == 1u64 && e.disp_last_vft == 16u64
+                assert e.disp_arg_i4.len() == 2u64 && e.disp_arg_i4[0] == 10i32 && e.disp_arg_i4[1] == 3i32
+            }
+            let _ = t_com(mut st, disp, 2u64, [])
+            let _ = t_com(mut st, unk, 2u64, [])
+            // Aggregated CreateStdDispatch delegates IDispatch::AddRef/Release to outer
+            std.sync.Shared.with_mutex(env) { mut e => e.outer_obj_va = inst; e.outer_refs = 1u32 }
+            assert create_std_dispatch(mut st, inst, inst, dti, out + 8u64) == S_OK
+            let aunk = rd_u64(out + 8u64)
+            wr_guid(out + 16u64, IID_IDISPATCH)
+            assert t_com_hr(mut st, aunk, 0u64, [out + 16u64, out + 32u64]) == S_OK
+            let adisp = rd_u64(out + 32u64)
+            std.sync.Shared.with_mutex(env) { e => assert e.outer_refs == 2u32 }
+            let _ = t_com(mut st, adisp, 2u64, [])
+            std.sync.Shared.with_mutex(env) { e => assert e.outer_refs == 1u32 }
+            assert t_com(mut st, aunk, 2u64, []) == 0u64
+            assert t_com(mut st, dti, 2u64, []) == 0u64
+
+            // Dispatch recursion guard (`dispatch_depth >= 16` -> TYPE_E_CIRCULARTYPE)
+            st.dispatch_depth = 16u32
+            assert delegate_dispatch(mut st, inst, 1i32, 1u16, dp, 0u64, 0u64, 0u64) == TYPE_E_CIRCULARTYPE
+            st.dispatch_depth = 0u32
+
+            // Build MSFT library with Inner + Outer (incl. BSTR, VARIANT, DECIMAL, nested Inner, i32[3])
+            let rpath = t_wstr(mut st, "C:\\rec\\recs.tlb")
+            assert create_typelib2(mut st, SYS_WIN64, rpath, out) == S_OK
+            let rctl = rd_u64(out)
+            wr_guid(out + 16u64, t_libid())
+            assert t_com_hr(mut st, rctl, 6u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, rctl, 3u64, [t_wstr(mut st, "Inner"), TKIND_RECORD.to_u64(), out]) == S_OK
+            let cin = rd_u64(out)
+            wr_guid(out + 16u64, t_inner_rec_id())
+            assert t_com_hr(mut st, cin, 3u64, [out + 16u64]) == S_OK
+            add_simple_var(mut st, cin, 0u32, -1i32, 0u32, TypeDesc { value: 0u64, vt: VT_I4 }, 0u64, "x")
+            add_simple_var(mut st, cin, 1u32, -1i32, 0u32, TypeDesc { value: 0u64, vt: VT_BSTR }, 0u64, "tag")
+            wr_guid(out + 16u64, IID_TYPE_INFO)
+            assert t_com_hr(mut st, cin, 0u64, [out + 16u64, out + 80u64]) == S_OK
+            let in_ti = rd_u64(out + 80u64)
+
+            assert t_com_hr(mut st, rctl, 3u64, [t_wstr(mut st, "Outer"), TKIND_RECORD.to_u64(), out]) == S_OK
+            let cout = rd_u64(out)
+            wr_guid(out + 16u64, t_rec_id())
+            assert t_com_hr(mut st, cout, 3u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, cout, 8u64, [in_ti, out + 88u64]) == S_OK
+            let in_href = rd_u32(out + 88u64)
+            add_simple_var(mut st, cout, 0u32, 1i32, 0u32, TypeDesc { value: 0u64, vt: VT_I4 }, 0u64, "a")
+            add_simple_var(mut st, cout, 1u32, 2i32, 0u32, TypeDesc { value: 0u64, vt: VT_BSTR }, 0u64, "s")
+            add_simple_var(mut st, cout, 2u32, 3i32, 0u32, TypeDesc { value: 0u64, vt: VT_VARIANT }, 0u64, "v")
+            add_simple_var(mut st, cout, 3u32, 4i32, 0u32, TypeDesc { value: in_href.to_u64(), vt: VT_USERDEFINED }, 0u64, "inner")
+            let .Some(adesc) = heap_alloc(mut st, 32u64, true) else { assert false; return }
+            wr_type_desc(adesc, TypeDesc { value: 0u64, vt: VT_I4 })
+            wr_u16(adesc + 16u64, 1u16)
+            wr_u32(adesc + 20u64, 3u32)
+            wr_u32(adesc + 24u64, 0u32)
+            add_simple_var(mut st, cout, 4u32, 5i32, 0u32, TypeDesc { value: adesc, vt: VT_CARRAY }, 0u64, "arr")
+            assert t_com_hr(mut st, cout, 25u64, []) == S_OK
+            wr_guid(out + 16u64, IID_TYPE_INFO)
+            assert t_com_hr(mut st, cout, 0u64, [out + 16u64, out + 96u64]) == S_OK
+            let out_ti = rd_u64(out + 96u64)
+
+            assert get_record_info_from_type_info(mut st, out_ti, out + 104u64) == S_OK
+            let ri = rd_u64(out + 104u64)
+            assert t_com_hr(mut st, ri, 7u64, [out + 112u64]) == S_OK
+            assert t_bstr_read_free(rd_u64(out + 112u64)) == "Outer"
+            assert low_i32(t_com(mut st, ri, 15u64, [ri])) == 1i32
+            let rec_mem = t_com(mut st, ri, 16u64, [])
+            assert rec_mem != 0u64
+            let .Some(vv) = heap_alloc(mut st, 48u64, true) else { assert false; return }
+            // PutField + GetField for i32, BSTR, and inline VT_CARRAY (i32[3])
+            wr_var24(vv, [VT_I4.to_u64(), 77u64, 0u64])
+            assert t_com_hr(mut st, ri, 12u64, [4u64, rec_mem, t_wstr(mut st, "a"), vv]) == S_OK
+            let .Ok(sb) = alloc_bstr_text(mut st, "hi") else { assert false; return }
+            wr_var24(vv, [VT_BSTR.to_u64(), sb, 0u64])
+            assert t_com_hr(mut st, ri, 12u64, [4u64, rec_mem, t_wstr(mut st, "s"), vv]) == S_OK
+            assert t_com_hr(mut st, ri, 13u64, [4u64, rec_mem, t_wstr(mut st, "s"), vv]) == E_NOTIMPL
+            Oleaut32AHost.sys_free_string(sb)
+            // Scalar PutFieldNoCopy & GetFieldNoCopy
+            wr_var24(vv, [VT_I4.to_u64(), 88u64, 0u64])
+            assert t_com_hr(mut st, ri, 13u64, [4u64, rec_mem, t_wstr(mut st, "a"), vv]) == S_OK
+            wr_zero(vv + 24u64, VARIANT_SIZE)
+            assert t_com_hr(mut st, ri, 11u64, [rec_mem, t_wstr(mut st, "a"), vv + 24u64, 0u64]) == S_OK
+            assert rd_u16(vv + 24u64) == (VT_I4 | VT_BYREF)
+            assert rd_i32(rd_u64(vv + 32u64)) == 88i32
+            // Inline VT_CARRAY PutField & GetField round-trip
+            wr_u32(vv + 40u64, 3u32)
+            wr_u32(vv + 44u64, 0u32)
+            let psa = Oleaut32AHost.safe_array_create_ex(VT_I4, 1u32, vv + 40u64, 0u64)
+            assert psa != 0u64
+            assert Oleaut32AHost.safe_array_access_data(psa, out + 120u64) == S_OK
+            let pdata_sa = rd_u64(out + 120u64)
+            wr_i32(pdata_sa, 11i32)
+            wr_i32(pdata_sa + 4u64, 22i32)
+            wr_i32(pdata_sa + 8u64, 33i32)
+            let _ = Oleaut32AHost.safe_array_unaccess_data(psa)
+            wr_var24(vv, [(VT_ARRAY | VT_I4).to_u64(), psa, 0u64])
+            assert t_com_hr(mut st, ri, 12u64, [4u64, rec_mem, t_wstr(mut st, "arr"), vv]) == S_OK
+            let _ = Oleaut32AHost.safe_array_destroy(psa)
+            wr_zero(vv + 24u64, VARIANT_SIZE)
+            assert t_com_hr(mut st, ri, 10u64, [rec_mem, t_wstr(mut st, "arr"), vv + 24u64]) == S_OK
+            let psa2 = rd_u64(vv + 32u64)
+            assert rd_u16(vv + 24u64) == (VT_ARRAY | VT_I4) && psa2 != 0u64
+            let _ = Oleaut32AHost.safe_array_access_data(psa2, out + 120u64)
+            assert rd_i32(rd_u64(out + 120u64) + 8u64) == 33i32
+            let _ = Oleaut32AHost.safe_array_unaccess_data(psa2)
+            let _ = Oleaut32AHost.safe_array_destroy(psa2)
+            // GetFieldNoCopy / PutFieldNoCopy reject inline C arrays with E_NOTIMPL
+            assert t_com_hr(mut st, ri, 11u64, [rec_mem, t_wstr(mut st, "arr"), vv + 24u64, out + 120u64]) == E_NOTIMPL
+            // Overlap copy rejected; self copy OK; RecordCreateCopy + RecordDestroy
+            assert t_com_hr(mut st, ri, 5u64, [rec_mem, rec_mem + 4u64]) == E_INVALIDARG
+            assert t_com_hr(mut st, ri, 5u64, [rec_mem, rec_mem]) == S_OK
+            assert t_com_hr(mut st, ri, 17u64, [rec_mem, out + 128u64]) == S_OK
+            let copy_mem = rd_u64(out + 128u64)
+            wr_zero(vv + 24u64, VARIANT_SIZE)
+            assert t_com_hr(mut st, ri, 10u64, [copy_mem, t_wstr(mut st, "s"), vv + 24u64]) == S_OK
+            assert t_bstr_read_free(rd_u64(vv + 32u64)) == "hi"
+            // ITypeInfo::Invoke on VAR_PERINSTANCE "a" (id = 1)
+            wr_zero(dp, 32u64)
+            wr_zero(vv + 24u64, VARIANT_SIZE)
+            assert t_com_hr(mut st, out_ti, 11u64, [rec_mem, 1u64, 2u64, dp, vv + 24u64, 0u64, 0u64]) == S_OK
+            assert rd_u16(vv + 24u64) == VT_I4 && rd_i32(vv + 32u64) == 88i32
+            wr_var24(args_va, [VT_I4.to_u64(), 555u64, 0u64])
+            wr_i32(dp + 80u64, DISPID_PROPERTYPUT)
+            wr_u64(dp, args_va)
+            wr_u64(dp + 8u64, dp + 80u64)
+            wr_u32(dp + 16u64, 1u32)
+            wr_u32(dp + 20u64, 1u32)
+            assert t_com_hr(mut st, out_ti, 11u64, [rec_mem, 1u64, 4u64, dp, 0u64, 0u64, 0u64]) == S_OK
+            assert rd_i32(rec_mem) == 555i32
+            assert t_com_hr(mut st, ri, 18u64, [copy_mem]) == S_OK
+            assert t_com_hr(mut st, ri, 18u64, [rec_mem]) == S_OK
+            assert t_com(mut st, ri, 2u64, []) == 0u64
+
+            // Overlapping-field record rejected by GetRecordInfoFromTypeInfo
+            let bad_lib = library_new(
+                LibAttr { guid: GUID_ZERO, syskind: SYS_WIN64 },
+                empty_doc(),
+                [TypeInfo {
+                    attr: TypeAttr { kind: TKIND_RECORD, instance_size: 8u32, alignment: 4u16, vars: 2u16 }
+                    doc: Documentation { name: .Some("Bad"), description: .None, context: 0u32 }
+                    href: 0u32, data: NIL_U32, dll: .None, implemented: []
+                    members: [
+                        Member { id: 1i32, doc: Documentation { name: .Some("x"), description: .None, context: 0u32 },
+                            ty: 0x8003_0003u32, flags: 0u16, detail: .Variable { kind: 0u32, value: 0u32 } }
+                        Member { id: 2i32, doc: Documentation { name: .Some("y"), description: .None, context: 0u32 },
+                            ty: 0x8003_0003u32, flags: 0u16, detail: .Variable { kind: 0u32, value: 2u32 } }
+                    ]
+                }],
+            )
+            let .Ok((bid, _)) = create_lib_obj(mut st, move bad_lib) else { assert false; return }
+            let bti = info_at(mut st, bid, 0u64, false)
+            assert get_record_info_from_type_info(mut st, bti, out + 136u64) == TYPE_E_INVDATAREAD
+            let _ = t_com(mut st, bti, 2u64, [])
+            let _ = lib_release_id(mut st, bid)
+
+            let _ = t_com(mut st, out_ti, 2u64, [])
+            let _ = t_com(mut st, in_ti, 2u64, [])
+            let _ = t_com(mut st, cout, 2u64, [])
+            let _ = t_com(mut st, cin, 2u64, [])
+            assert t_com(mut st, rctl, 2u64, []) == 0u64
+        }
+    }
+}
+
+test "cross-library AddRefTypeInfo, circularity, GetRecordInfoFromGuids, and DISP_E_EXCEPTION" {
+    provide { port_guest_mem.GuestMemSys } {
+        let env = mock_env_new()
+        defer release_mock_env(move env)
+        defer close_mock_env(env)
+        let st = Oleaut32AState.new()
+        defer st.destroy()
+        let eref = std.sync.Shared.share(env)
+        provide { MockHost(move eref) } {
+            let .Some(out) = heap_alloc(mut st, 128u64, true) else { assert false; return }
+            let .Some(fd_va) = heap_alloc(mut st, FUNCDESC_SIZE, true) else { assert false; return }
+            // Base library with IBase::BaseFn (dispid 101)
+            let bpath = t_wstr(mut st, "C:\\imp\\base.tlb")
+            assert create_typelib2(mut st, SYS_WIN64, bpath, out) == S_OK
+            let bctl = rd_u64(out)
+            let base_libid = mk_guid(0xAAAA_0001u32, 1u16, 2u16, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8)
+            wr_guid(out + 16u64, base_libid)
+            assert t_com_hr(mut st, bctl, 6u64, [out + 16u64]) == S_OK
+            assert t_com_hr(mut st, bctl, 4u64, [t_wstr(mut st, "BaseLib")]) == S_OK
+            assert t_com_hr(mut st, bctl, 3u64, [t_wstr(mut st, "IBase"), TKIND_INTERFACE.to_u64(), out]) == S_OK
+            let cbif = rd_u64(out)
+            let base_iid = mk_guid(0xAAAA_0002u32, 1u16, 2u16, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 11u8)
+            wr_guid(out + 16u64, base_iid)
+            assert t_com_hr(mut st, cbif, 3u64, [out + 16u64]) == S_OK
+            wr_func_desc(fd_va, FuncDesc {
+                id: 101i32, kind: 1u32, invoke: 1u32, convention: 4u32,
+                count: 0i16, optional: 0i16, offset: 0u16, code_count: 0i16,
+                result: ElemDesc { ty: TypeDesc { value: 0u64, vt: VT_HRESULT }, default_va: 0u64, flags: 0u16 },
+                flags: 0u16,
+            })
+            assert t_com_hr(mut st, cbif, 9u64, [0u64, fd_va]) == S_OK
+            wr_u64(out + 32u64, t_wstr(mut st, "BaseFn"))
+            assert t_com_hr(mut st, cbif, 15u64, [0u64, out + 32u64, 1u64]) == S_OK
+            let _ = t_com(mut st, cbif, 2u64, [])
+            // Also include a record RegRec for GetRecordInfoFromGuids
+            assert t_com_hr(mut st, bctl, 3u64, [t_wstr(mut st, "RegRec"), TKIND_RECORD.to_u64(), out]) == S_OK
+            let cr = rd_u64(out)
+            wr_guid(out + 16u64, t_inner_rec_id())
+            assert t_com_hr(mut st, cr, 3u64, [out + 16u64]) == S_OK
+            add_simple_var(mut st, cr, 0u32, 1i32, 0u32, TypeDesc { value: 0u64, vt: VT_I4 }, 0u64, "k")
+            let _ = t_com(mut st, cr, 2u64, [])
+            assert t_com_hr(mut st, bctl, 12u64, []) == S_OK
+            assert t_com(mut st, bctl, 2u64, []) == 0u64
+
+            assert load_typelib_ex(mut st, bpath, 2u32, out) == S_OK
+            let base_tl = rd_u64(out)
+            assert register_typelib(mut st, true, base_tl, bpath, 0u64) == S_OK
+            assert t_com_hr(mut st, base_tl, 4u64, [0u64, out + 8u64]) == S_OK
+            let base_ti = rd_u64(out + 8u64)
+
+            // GetRecordInfoFromGuids
+            wr_guid(out + 16u64, base_libid)
+            wr_guid(out + 48u64, t_inner_rec_id())
+            assert get_record_info_from_guids(mut st, out + 16u64, 0u32, 0u32, 0u32, out + 48u64, out + 64u64) == S_OK
+            let rri = rd_u64(out + 64u64)
+            assert t_com_hr(mut st, rri, 8u64, [out + 72u64]) == S_OK && rd_u32(out + 72u64) == 4u32
+            assert t_com(mut st, rri, 2u64, []) == 0u64
+
+            // Derived library inherits IBase and rejects self-inheritance (TYPE_E_CIRCULARTYPE)
+            let dpath = t_wstr(mut st, "C:\\imp\\derived.tlb")
+            assert create_typelib2(mut st, SYS_WIN64, dpath, out) == S_OK
+            let dctl = rd_u64(out)
+            assert t_com_hr(mut st, dctl, 3u64, [t_wstr(mut st, "IDerived"), TKIND_INTERFACE.to_u64(), out]) == S_OK
+            let cdif = rd_u64(out)
+            assert t_com_hr(mut st, cdif, 8u64, [base_ti, out + 72u64]) == S_OK
+            let href = rd_u32(out + 72u64)
+            assert t_com_hr(mut st, cdif, 10u64, [0u64, href.to_u64()]) == S_OK
+            // Self-inheritance on a second interface fails with TYPE_E_CIRCULARTYPE
+            assert t_com_hr(mut st, dctl, 3u64, [t_wstr(mut st, "ILoop"), TKIND_INTERFACE.to_u64(), out]) == S_OK
+            let cloop = rd_u64(out)
+            wr_guid(out + 16u64, IID_TYPE_INFO)
+            assert t_com_hr(mut st, cloop, 0u64, [out + 16u64, out + 80u64]) == S_OK
+            let loop_ti = rd_u64(out + 80u64)
+            assert t_com_hr(mut st, cloop, 8u64, [loop_ti, out + 88u64]) == S_OK
+            assert t_com_hr(mut st, cloop, 10u64, [0u64, rd_u32(out + 88u64).to_u64()]) == TYPE_E_CIRCULARTYPE
+            let _ = t_com(mut st, loop_ti, 2u64, [])
+            let _ = t_com(mut st, cloop, 2u64, [])
+            // Query IDerived for inherited BaseFn dispid
+            assert t_com_hr(mut st, cdif, 0u64, [out + 16u64, out + 80u64]) == S_OK
+            let dif_ti = rd_u64(out + 80u64)
+            wr_u64(out + 32u64, t_wstr(mut st, "BaseFn"))
+            assert t_com_hr(mut st, dif_ti, 10u64, [out + 32u64, 1u64, out + 96u64]) == S_OK
+            assert rd_i32(out + 96u64) == 101i32
+            // HRESULT failure -> DISP_E_EXCEPTION with IErrorInfo description on IBase::BaseFn
+            let .Some(err_obj) = heap_alloc(mut st, 16u64, true) else { assert false; return }
+            let .Some(excep) = heap_alloc(mut st, EXCEPINFO_SIZE, true) else { assert false; return }
+            let .Some(dp) = heap_alloc(mut st, 32u64, true) else { assert false; return }
+            std.sync.Shared.with_mutex(env) { mut e =>
+                e.disp_ret_hr = E_FAIL
+                e.disp_err_va = err_obj
+                e.disp_err_desc = .Some("boom!")
+            }
+            assert t_com_hr(mut st, base_ti, 11u64, [err_obj, 101u64, 1u64, dp, 0u64, excep, 0u64]) == DISP_E_EXCEPTION
+            assert rd_i32(excep + 56u64) == E_FAIL
+            assert t_bstr_read_free(rd_u64(excep + 16u64)) == "boom!"
+
+            let _ = t_com(mut st, dif_ti, 2u64, [])
+            let _ = t_com(mut st, cdif, 2u64, [])
+            let _ = t_com(mut st, dctl, 2u64, [])
+            let _ = t_com(mut st, base_ti, 2u64, [])
+            let _ = t_com(mut st, base_tl, 2u64, [])
+        }
+    }
+}

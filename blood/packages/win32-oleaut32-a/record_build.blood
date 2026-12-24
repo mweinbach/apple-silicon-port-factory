@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/record.rs and
+// typelib/record/fixed.rs. Adapted from Wine 12.0-rc2 dlls/oleaut32/recinfo.c,
+// dlls/oleaut32/typelib.c, tests/vartype.c, and include/oaidl.idl.
+// Copyright 2005 Jacek Caban and the Wine project authors.
+
+/// Automation record descriptors (`GetRecordInfoFromTypeInfo`,
+/// `GetRecordInfoFromGuids`, `IRecordInfo` 19-slot vtable, inline `ARRAYDESC`
+/// fixed-array fields, and `ITypeInfo::Invoke` variable dispatch).
+namespace win32_oleaut32_a
+
+priv const REC_MAX_SIZE: u64 = 256u64 * 1024u64 * 1024u64
+
+@derive(Copy)
+priv struct RecBuild {
+    pub fields_left: u64
+    pub descriptors_left: u64
+    pub names_left: u64
+}
+
+priv fn rec_drop_owned(
+    mut state: Oleaut32AState,
+    info_va: u64,
+    field_nested: Vec<u64>,
+    fixed_nested: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    for i in 0u64..field_nested.len() {
+        if field_nested[i] != 0u64 {
+            com_release_raw(mut state, field_nested[i])
+        }
+    }
+    for i in 0u64..fixed_nested.len() {
+        if fixed_nested[i] != 0u64 {
+            com_release_raw(mut state, fixed_nested[i])
+        }
+    }
+    if info_va != 0u64 {
+        com_release_raw(mut state, info_va)
+    }
+}
+
+pub fn rec_collect_and_drop(mut state: Oleaut32AState, move rec: Record) needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let fns: Vec<u64> = []
+    for i in 0u64..rec.fields.len() {
+        if rec.fields[i].layout.nested_va != 0u64 {
+            fns.push(rec.fields[i].layout.nested_va)
+        }
+    }
+    let xns: Vec<u64> = []
+    for i in 0u64..rec.fixed_arrays.len() {
+        if rec.fixed_arrays[i].element.nested_va != 0u64 {
+            xns.push(rec.fixed_arrays[i].element.nested_va)
+        }
+    }
+    rec_drop_owned(mut state, rec.info_va, fns, xns)
+}
+
+priv fn rec_install(mut state: Oleaut32AState, move rec: Record) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(va) = alloc_com_slot(mut state, VT_RECORD_OFF) else {
+        rec_collect_and_drop(mut state, move rec)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let id = alloc_id(mut state)
+    state.records.insert(id, RecordObj { va, refs: 1u32, record: move rec })
+    state.objects.insert(va, .Record { id })
+    .Ok(va)
+}
+
+priv fn rec_referenced(mut state: Oleaut32AState, info_va: u64, href: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let hr = call_com_hr(mut state, info_va, 14u64, [href.to_u64(), slot])
+    let target = rd_u64(slot)
+    heap_free(mut state, slot)
+    if hr is .Err(e) { return .Err(e) }
+    metadata_ptr(mut state, target, false)
+}
+
+priv fn rec_read_name(
+    mut state: Oleaut32AState,
+    mut build: RecBuild,
+    info_va: u64,
+    id: i32,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let hr = call_com_hr(
+        mut state,
+        info_va,
+        12u64,
+        [id.cast_unsigned().to_u64(), slot, 0u64, 0u64, 0u64],
+    )
+    let bstr = rd_u64(slot)
+    heap_free(mut state, slot)
+    let text_res: Result<Option<str>, i32> = if bstr != 0u64 {
+        match guest_text(bstr) {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Ok(.None)
+    }
+    if bstr != 0u64 {
+        Oleaut32AHost.sys_free_string(bstr)
+    }
+    if hr is .Err(e) { return .Err(e) }
+    let name_opt = match text_res {
+        .Ok(o) => move o
+        .Err(e) => return .Err(e)
+    }
+    let .Some(name) = name_opt else { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    let .Some(rem) = sub_u64(build.names_left, name.len()) else { return .Err(E_OUTOFMEMORY) }
+    build.names_left = rem
+    .Ok(move name)
+}
+
+priv fn rec_get_type_kind_and_alias(
+    mut state: Oleaut32AState,
+    info_va: u64,
+) -> Result<TypeAttr, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let hr = call_com_hr(mut state, info_va, 3u64, [slot])
+    let ptr = rd_u64(slot)
+    heap_free(mut state, slot)
+    if hr is .Err(e) { return .Err(e) }
+    if ptr == 0u64 { return .Err(E_FAIL) }
+    let ok = readable(ptr, TYPEATTR_SIZE, 1u64)
+    let attr = if ok { rd_type_attr(ptr) } else { TypeAttr {} }
+    let rel = call_com_raw(mut state, info_va, 19u64, [ptr])
+    if rel is .Err(e) { return .Err(e) }
+    if ok { .Ok(attr) } else { .Err(E_INVALIDARG) }
+}
+
+priv fn rec_abort_fixed_from(mut state: Oleaut32AState, mut fixed: Vec<FixedArray>, from: u64) needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    while fixed.len() > from {
+        let .Some(fx) = fixed.try_pop() else { break }
+        if fx.element.nested_va != 0u64 {
+            com_release_raw(mut state, fx.element.nested_va)
+        }
+    }
+}
+
+priv fn rec_build_fixed(
+    mut state: Oleaut32AState,
+    mut build: RecBuild,
+    mut fixed_arrays: Vec<FixedArray>,
+    info_va: u64,
+    ptr: u64,
+    depth: u64,
+) -> Result<RecordLayout, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if ptr == 0u64 || !check_access(ptr, 20u64, false) {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let dims = rd_u16(ptr + 16u64).to_u64()
+    if dims == 0u64 {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    if dims > 64u64 {
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    let .Some(total_hdr) = add_u64(20u64, dims * 8u64) else { return .Err(TYPE_E_INVDATAREAD) }
+    if !check_access(ptr, total_hdr, false) {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let child = rd_type_desc(ptr)
+    let saved_fixed = fixed_arrays.len()
+    let element = match rec_build_layout(mut state, mut build, mut fixed_arrays, info_va, child, depth + 1u64) {
+        .Ok(l) => l
+        .Err(e) => {
+            rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+            return .Err(e)
+        }
+    }
+    if element.vt == VT_CARRAY || (element.vt & VT_ARRAY) != 0u16 {
+        if element.nested_va != 0u64 {
+            com_release_raw(mut state, element.nested_va)
+        }
+        rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    let count: u64 = 1u64
+    let bounds: Vec<(u32, u32)> = Vec.with_capacity(dims)
+    for i in 0u64..dims {
+        let n = rd_u32(ptr + 20u64 + 8u64 * i)
+        let base_u = rd_u32(ptr + 24u64 + 8u64 * i)
+        let upper = base_u.cast_signed().to_i64() + n.to_i64() - 1i64
+        if n == 0u32 || upper < -2_147_483_648i64 || upper > 2_147_483_647i64 {
+            if element.nested_va != 0u64 {
+                com_release_raw(mut state, element.nested_va)
+            }
+            rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        let .Some(next_c) = mul_u64(count, n.to_u64()) else {
+            if element.nested_va != 0u64 {
+                com_release_raw(mut state, element.nested_va)
+            }
+            rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        count = next_c
+        bounds.push((n, base_u))
+    }
+    let .Some(size) = mul_u64(count, element.size) else {
+        if element.nested_va != 0u64 {
+            com_release_raw(mut state, element.nested_va)
+        }
+        rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    if size > REC_MAX_SIZE {
+        if element.nested_va != 0u64 {
+            com_release_raw(mut state, element.nested_va)
+        }
+        rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let idx = fixed_arrays.len()
+    fixed_arrays.push(FixedArray { element, count, bounds: move bounds })
+    .Ok(RecordLayout { vt: VT_CARRAY, size, nested_va: 0u64, fixed_idx: .Some(idx) })
+}
+
+pub fn rec_layout_variant_type(vt: u16) -> u16 {
+    match vt {
+        VT_HRESULT => VT_ERROR
+        VT_INT_PTR => VT_I8
+        VT_UINT_PTR => VT_UI8
+        _ => vt
+    }
+}
+
+priv fn rec_build_layout(
+    mut state: Oleaut32AState,
+    mut build: RecBuild,
+    mut fixed_arrays: Vec<FixedArray>,
+    info_va: u64,
+    ty: TypeDesc,
+    depth: u64,
+) -> Result<RecordLayout, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if depth > 32u64 {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let .Some(rem) = sub_u64(build.descriptors_left, 1u64) else { return .Err(E_OUTOFMEMORY) }
+    build.descriptors_left = rem
+    let vt = ty.vt
+    let size: u64 = match vt {
+        VT_I1 | VT_UI1 => 1u64
+        VT_I2 | VT_UI2 | VT_BOOL => 2u64
+        VT_I4 | VT_UI4 | VT_R4 | VT_INT | VT_UINT | VT_ERROR | VT_HRESULT => 4u64
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_INT_PTR | VT_UINT_PTR
+        | VT_BSTR | VT_DISPATCH | VT_UNKNOWN => 8u64
+        VT_DECIMAL => 16u64
+        VT_VARIANT => 24u64
+        VT_CARRAY => return rec_build_fixed(mut state, mut build, mut fixed_arrays, info_va, ty.value, depth)
+        VT_SAFEARRAY | VT_PTR => {
+            if ty.value == 0u64 || !check_access(ty.value, TYPEDESC_SIZE, false) {
+                return .Err(TYPE_E_INVDATAREAD)
+            }
+            let item = rd_type_desc(ty.value)
+            if vt == VT_SAFEARRAY {
+                let saved_fixed = fixed_arrays.len()
+                let sub = match rec_build_layout(mut state, mut build, mut fixed_arrays, info_va, item, depth + 1u64) {
+                    .Ok(l) => l
+                    .Err(e) => {
+                        rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+                        return .Err(e)
+                    }
+                }
+                let base = rec_layout_variant_type(sub.vt)
+                if sub.nested_va != 0u64 {
+                    com_release_raw(mut state, sub.nested_va)
+                }
+                rec_abort_fixed_from(mut state, mut fixed_arrays, saved_fixed)
+                if (base & VT_ARRAY) != 0u16 || base == VT_CARRAY {
+                    return .Err(TYPE_E_INVDATAREAD)
+                }
+                vt = VT_ARRAY | base
+            } else if item.vt == VT_USERDEFINED {
+                let target_va = match rec_referenced(mut state, info_va, low_u32(item.value)) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let tattr_res = rec_get_type_kind_and_alias(mut state, target_va)
+                com_release_raw(mut state, target_va)
+                let tattr = match tattr_res {
+                    .Ok(a) => a
+                    .Err(e) => return .Err(e)
+                }
+                vt = match tattr.kind {
+                    TKIND_DISPATCH => VT_DISPATCH
+                    TKIND_INTERFACE => VT_UNKNOWN
+                    _ => return .Err(TYPE_E_UNSUPFORMAT)
+                }
+            } else {
+                return .Err(TYPE_E_UNSUPFORMAT)
+            }
+            8u64
+        }
+        VT_USERDEFINED => {
+            let target_va = match rec_referenced(mut state, info_va, low_u32(ty.value)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let .Some(slot) = heap_alloc(mut state, 8u64, true) else {
+                com_release_raw(mut state, target_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+            let ghr = call_com_hr(mut state, target_va, 3u64, [slot])
+            let desc_ptr = rd_u64(slot)
+            heap_free(mut state, slot)
+            if ghr is .Err(e) {
+                com_release_raw(mut state, target_va)
+                return .Err(e)
+            }
+            if desc_ptr == 0u64 {
+                com_release_raw(mut state, target_va)
+                return .Err(E_FAIL)
+            }
+            let res: Result<RecordLayout, i32> = if check_access(desc_ptr, TYPEATTR_SIZE, false) {
+                let desc = rd_type_attr(desc_ptr)
+                match desc.kind {
+                    TKIND_ENUM => .Ok(RecordLayout { vt: VT_I4, size: 4u64, nested_va: 0u64, fixed_idx: .None })
+                    TKIND_ALIAS => {
+                        rec_build_layout(mut state, mut build, mut fixed_arrays, target_va, desc.alias, depth + 1u64)
+                    }
+                    TKIND_RECORD => {
+                        match rec_build_record(mut state, mut build, target_va, .None, depth + 1u64) {
+                            .Ok(nested_rec) => {
+                                let nsize = nested_rec.size
+                                match rec_install(mut state, move nested_rec) {
+                                    .Ok(nva) => .Ok(RecordLayout {
+                                        vt: VT_RECORD, size: nsize, nested_va: nva, fixed_idx: .None
+                                    })
+                                    .Err(e) => .Err(e)
+                                }
+                            }
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                    _ => .Err(TYPE_E_UNSUPFORMAT)
+                }
+            } else {
+                .Err(E_INVALIDARG)
+            }
+            let rel = call_com_raw(mut state, target_va, 19u64, [desc_ptr])
+            com_release_raw(mut state, target_va)
+            if rel is .Err(e) {
+                if res is .Ok(l) && l.nested_va != 0u64 {
+                    com_release_raw(mut state, l.nested_va)
+                }
+                return .Err(e)
+            }
+            return res
+        }
+        _ => return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    .Ok(RecordLayout { vt, size, nested_va: 0u64, fixed_idx: .None })
+}
+
+priv fn rec_sort_intervals(mut intervals: Vec<(u64, u64)>) {
+    let n = intervals.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = intervals[i]
+        let j = i
+        while j > 0u64 {
+            let prev = intervals[j - 1u64]
+            if prev.0 < key.0 || (prev.0 == key.0 && prev.1 <= key.1) { break }
+            intervals[j] = prev
+            j -= 1u64
+        }
+        intervals[j] = key
+        i += 1u64
+    }
+}
+
+priv fn rec_abort_fields(
+    mut state: Oleaut32AState,
+    fields: [RecordField],
+    mut fixed_arrays: Vec<FixedArray>,
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    for i in 0u64..fields.len() {
+        if fields[i].layout.nested_va != 0u64 {
+            com_release_raw(mut state, fields[i].layout.nested_va)
+        }
+    }
+    rec_abort_fixed_from(mut state, mut fixed_arrays, 0u64)
+}
+
+priv fn rec_build_record_inner(
+    mut state: Oleaut32AState,
+    mut build: RecBuild,
+    info_va: u64,
+    alias: Option<port_bytes.Guid>,
+    depth: u64,
+    desc_ptr: u64,
+) -> Result<Record, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let desc = rd_type_attr(desc_ptr)
+    let guid = alias ?? desc.guid
+    if desc.kind == TKIND_ALIAS {
+        if desc.alias.vt != VT_USERDEFINED {
+            return .Err(E_INVALIDARG)
+        }
+        let actual_va = match rec_referenced(mut state, info_va, low_u32(desc.alias.value)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let res = rec_build_record(mut state, mut build, actual_va, .Some(guid), depth + 1u64)
+        com_release_raw(mut state, actual_va)
+        return res
+    }
+    if desc.kind != TKIND_RECORD {
+        return .Err(E_INVALIDARG)
+    }
+    let count = desc.vars.to_u64()
+    let size = desc.instance_size.to_u64()
+    let lcid = desc.lcid
+    if size == 0u64 || size > REC_MAX_SIZE {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let .Some(frem) = sub_u64(build.fields_left, count) else { return .Err(E_OUTOFMEMORY) }
+    build.fields_left = frem
+    let name = match rec_read_name(mut state, mut build, info_va, -1i32) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let fields: Vec<RecordField> = Vec.with_capacity(count)
+    let fixed_arrays: Vec<FixedArray> = []
+    let intervals: Vec<(u64, u64)> = Vec.with_capacity(count)
+    for idx in 0u64..count {
+        let .Some(vslot) = heap_alloc(mut state, 8u64, true) else {
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let vhr = call_com_hr(mut state, info_va, 6u64, [idx, vslot])
+        let vptr = rd_u64(vslot)
+        heap_free(mut state, vslot)
+        if vhr is .Err(e) {
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(e)
+        }
+        if vptr == 0u64 {
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(E_FAIL)
+        }
+        let fres: Result<RecordField, i32> = if check_access(vptr, VARDESC_SIZE, false) {
+            let vd = rd_var_desc(vptr)
+            if vd.kind != 0u32 {
+                .Err(TYPE_E_INVDATAREAD)
+            } else {
+                let fn_res = rec_read_name(mut state, mut build, info_va, vd.id)
+                match fn_res {
+                    .Err(e) => .Err(e)
+                    .Ok(fname) => {
+                        let offset = low_u32(vd.value).to_u64()
+                        match rec_build_layout(mut state, mut build, mut fixed_arrays, info_va, vd.element.ty, depth + 1u64) {
+                            .Ok(layout) => .Ok(RecordField { name: move fname, offset, layout })
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                }
+            }
+        } else {
+            .Err(E_INVALIDARG)
+        }
+        let vrel = call_com_raw(mut state, info_va, 21u64, [vptr])
+        let field = match fres {
+            .Ok(f) => move f
+            .Err(e) => {
+                rec_abort_fields(mut state, fields, mut fixed_arrays)
+                return match vrel {
+                    .Err(re) => .Err(re)
+                    .Ok(_) => .Err(e)
+                }
+            }
+        }
+        if vrel is .Err(re) {
+            if field.layout.nested_va != 0u64 {
+                com_release_raw(mut state, field.layout.nested_va)
+            }
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(re)
+        }
+        let .Some(end) = add_u64(field.offset, field.layout.size) else {
+            if field.layout.nested_va != 0u64 {
+                com_release_raw(mut state, field.layout.nested_va)
+            }
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        if end > size {
+            if field.layout.nested_va != 0u64 {
+                com_release_raw(mut state, field.layout.nested_va)
+            }
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        intervals.push((field.offset, end))
+        fields.push(move field)
+    }
+    rec_sort_intervals(mut intervals)
+    let k: u64 = 1u64
+    while k < intervals.len() {
+        if intervals[k - 1u64].1 > intervals[k].0 {
+            rec_abort_fields(mut state, fields, mut fixed_arrays)
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        k += 1u64
+    }
+    com_add_ref_raw(mut state, info_va)
+    .Ok(Record {
+        info_va
+        guid
+        name: move name
+        size
+        lcid
+        fields: move fields
+        fixed_arrays: move fixed_arrays
+    })
+}
+
+priv fn rec_build_record(
+    mut state: Oleaut32AState,
+    mut build: RecBuild,
+    info_va: u64,
+    alias: Option<port_bytes.Guid>,
+    depth: u64,
+) -> Result<Record, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if depth > 32u64 {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let .Some(rem) = sub_u64(build.descriptors_left, 1u64) else { return .Err(E_OUTOFMEMORY) }
+    build.descriptors_left = rem
+    let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let hr = call_com_hr(mut state, info_va, 3u64, [slot])
+    let desc_ptr = rd_u64(slot)
+    heap_free(mut state, slot)
+    if hr is .Err(e) { return .Err(e) }
+    if desc_ptr == 0u64 { return .Err(E_FAIL) }
+    let res: Result<Record, i32> = if check_access(desc_ptr, TYPEATTR_SIZE, false) {
+        rec_build_record_inner(mut state, mut build, info_va, alias, depth, desc_ptr)
+    } else {
+        .Err(E_INVALIDARG)
+    }
+    let rel = call_com_raw(mut state, info_va, 19u64, [desc_ptr])
+    if rel is .Err(re) {
+        if res is .Ok(rec) {
+            rec_collect_and_drop(mut state, move rec)
+        }
+        return .Err(re)
+    }
+    res
+}
+
+/// `oleaut32!GetRecordInfoFromTypeInfo` (ordinal 323).
+pub fn get_record_info_from_type_info(
+    mut state: Oleaut32AState,
+    info_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !writable(out_va, 8u64, 1u64) || !readable(info_va, 8u64, 1u64) {
+        return E_INVALIDARG
+    }
+    wr_u64(out_va, 0u64)
+    let .Ok(source_va) = metadata_ptr(mut state, info_va, true) else {
+        return E_INVALIDARG
+    }
+    let build = RecBuild {
+        fields_left: 1u64 << 18u64
+        descriptors_left: 1u64 << 19u64
+        names_left: 1u64 << 24u64
+    }
+    let res = rec_build_record(mut state, mut build, source_va, .None, 0u64)
+    com_release_raw(mut state, source_va)
+    match res {
+        .Ok(rec) => match rec_install(mut state, move rec) {
+            .Ok(va) => {
+                wr_u64(out_va, va)
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `oleaut32!GetRecordInfoFromGuids` (ordinal 322).
+pub fn get_record_info_from_guids(
+    mut state: Oleaut32AState,
+    library_va: u64,
+    major: u32,
+    minor: u32,
+    lcid: u32,
+    record_guid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(library_va, 16u64, 1u64) || !readable(record_guid_va, 16u64, 1u64) || !writable(out_va, 8u64, 1u64) {
+        return E_INVALIDARG
+    }
+    wr_u64(out_va, 0u64)
+    let .Some(slots) = heap_alloc(mut state, 16u64, true) else { return E_OUTOFMEMORY }
+    let lhr = load_reg_typelib(
+        mut state,
+        library_va,
+        low_u16(major.to_u64()),
+        low_u16(minor.to_u64()),
+        lcid,
+        slots,
+    )
+    let lib_va = rd_u64(slots)
+    if lhr < 0i32 {
+        heap_free(mut state, slots)
+        return lhr
+    }
+    if lib_va == 0u64 {
+        heap_free(mut state, slots)
+        return E_FAIL
+    }
+    let ihr = call_com_hr(mut state, lib_va, 6u64, [record_guid_va, slots + 8u64])
+    let info_va = rd_u64(slots + 8u64)
+    heap_free(mut state, slots)
+    com_release_raw(mut state, lib_va)
+    if ihr is .Err(e) { return e }
+    if info_va == 0u64 { return E_FAIL }
+    let rhr = get_record_info_from_type_info(mut state, info_va, out_va)
+    com_release_raw(mut state, info_va)
+    rhr
+}
+

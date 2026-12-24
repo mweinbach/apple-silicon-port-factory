@@ -1,0 +1,830 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/sltg.rs and
+// typelib/sltg/read.rs, adapted from Wine 12.0-rc2 dlls/oleaut32/typelib.{c,h}
+// and tools/widl/write_sltg.c.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman and 2013 Andrew Eikum for CodeWeavers,
+// 2015, 2016 Dmitry Timoshkov.
+
+/// Legacy SLTG type-library reader (blocks, name table, Huffman help
+/// dictionary, packed type descriptions, members, and references).
+namespace win32_oleaut32_a
+
+pub const SLTG_PREFIX: [u8; 13] = [
+    0x01u8, 0x43u8, 0x6Fu8, 0x6Du8, 0x70u8, 0x4Fu8, 0x62u8, 0x6Au8,
+    0x00u8, 0x64u8, 0x69u8, 0x72u8, 0x00u8,
+]
+pub const SLTG_TYPE_HEADER: u64 = 0x22u64
+pub const SLTG_MEMBER_HEADER: u64 = 9u64
+pub const SLTG_TYPE_TAIL: u64 = 0x36u64
+pub const SLTG_NAME_HEADER: u64 = 0x210u64
+pub const SLTG_NONE: u16 = 0xFFFFu16
+
+@derive(Copy, Default, Eq, Show)
+priv struct Span {
+    pub off: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SltgExtKey {
+    pub lib_off: u16
+    pub index: u32
+}
+
+priv struct SltgBlock {
+    pub name: Span
+    pub data: Span
+}
+
+priv struct SltgTypeBlock {
+    pub data: Span
+    pub name: u16
+    pub help: Span
+    pub context: u32
+    pub id: port_bytes.Guid
+    pub kind: u16
+}
+
+priv struct SltgReader {
+    pub lib: Library
+    pub count: u64
+    pub names: Span
+    pub cache: Map<u16, str>
+    pub external: Map<SltgExtKey, u32>
+    pub dict: Span
+    pub max_help: u64
+    pub budget: u64
+    pub work: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SltgElem {
+    pub code: u32
+    pub vt: u16
+    pub flags: u16
+    pub next: u64
+}
+
+priv fn span_take(mut cur: Span, n: u64) -> Option<Span> {
+    if n > cur.len { return .None }
+    let head = Span { off: cur.off, len: n }
+    cur.off += n
+    cur.len -= n
+    .Some(head)
+}
+
+priv fn span_u16(buf: [u8], mut cur: Span) -> Option<u16> {
+    let .Some(h) = span_take(mut cur, 2u64) else { return .None }
+    slice_u16(buf, h.off)
+}
+
+priv fn span_u32(buf: [u8], mut cur: Span) -> Option<u32> {
+    let .Some(h) = span_take(mut cur, 4u64) else { return .None }
+    slice_u32(buf, h.off)
+}
+
+priv fn span_guid(buf: [u8], mut cur: Span) -> Option<port_bytes.Guid> {
+    let .Some(h) = span_take(mut cur, 16u64) else { return .None }
+    (try port_bytes.Guid.from_le_slice(buf[h.off..(h.off + 16u64)])).ok()
+}
+
+priv fn span_sized(buf: [u8], mut cur: Span) -> Option<Option<Span>> {
+    let .Some(len) = span_u16(buf, mut cur) else { return .None }
+    if len == SLTG_NONE { return .Some(.None) }
+    match span_take(mut cur, len.to_u64()) {
+        .Some(s) => .Some(.Some(s))
+        .None => .None
+    }
+}
+
+priv fn sltg_text(buf: [u8], s: Span) -> Option<str> needs { Oleaut32AHost } {
+    if s.len == 0u64 { return .Some("") }
+    let raw = buf[s.off..(s.off + s.len)]
+    let decoded = acp_decode(raw)
+    .Some(move decoded)
+}
+
+priv fn span_label(buf: [u8], mut cur: Span) -> Option<Option<str>> needs { Oleaut32AHost } {
+    match span_sized(buf, mut cur) {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(s)) => match sltg_text(buf, s) {
+            .Some(t) => .Some(.Some(move t))
+            .None => .None
+        }
+    }
+}
+
+priv fn sltg_blocks(bytes: [u8]) -> Option<Vec<SltgBlock>> {
+    let cur = Span { off: 0u64, len: bytes.len() }
+    let .Some(magic) = span_take(mut cur, 4u64) else { return .None }
+    if !slice_eq(bytes[magic.off..(magic.off + 4u64)], "SLTG") { return .None }
+    let .Some(raw_count) = span_u16(bytes, mut cur) else { return .None }
+    if raw_count == 0u16 { return .None }
+    let count = (raw_count - 1u16).to_u64()
+    let .Some(pad_w) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(index_w) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(link_w) = span_u16(bytes, mut cur) else { return .None }
+    let pad = pad_w.to_u64()
+    let index = index_w.to_u64()
+    if count == 0u64 || pad != 9u64 || index != SLTG_PREFIX.len() + (count - 1u64) * 11u64 {
+        return .None
+    }
+    let .Some(sig) = span_guid(bytes, mut cur) else { return .None }
+    if sig != IID_SLTG_SIGNATURE { return .None }
+    if span_take(mut cur, 8u64).is_none() { return .None }
+    let .Some(entries) = span_take(mut cur, count * 8u64) else { return .None }
+    let .Some(names) = span_take(mut cur, index) else { return .None }
+    if !slice_starts_with(bytes[names.off..(names.off + names.len)], SLTG_PREFIX) { return .None }
+    if span_take(mut cur, pad).is_none() { return .None }
+    let used: Vec<bool> = []
+    for _ in 0u64..count { used.push(false) }
+    let result: Vec<SltgBlock> = Vec.with_capacity(count)
+    let link = link_w
+    while link != 0u16 {
+        let slot = (link - 1u16).to_u64()
+        if slot >= count || used[slot] { return .None }
+        used[slot] = true
+        let eabs = entries.off + slot * 8u64
+        let .Some(dlen) = slice_u32(bytes, eabs) else { return .None }
+        let .Some(nstart_w) = slice_u16(bytes, eabs + 4u64) else { return .None }
+        let .Some(next_link) = slice_u16(bytes, eabs + 6u64) else { return .None }
+        let nstart = nstart_w.to_u64()
+        if nstart >= names.len { return .None }
+        let avail = min_u64(names.len - nstart, 11u64)
+        let nend: Option<u64> = .None
+        for k in 0u64..avail {
+            if bytes[names.off + nstart + k] == 0u8 { nend = .Some(k); break }
+        }
+        let .Some(nlen) = nend else { return .None }
+        let .Some(data) = span_take(mut cur, dlen.to_u64()) else { return .None }
+        link = next_link
+        result.push(SltgBlock { name: Span { off: names.off + nstart, len: nlen }, data })
+    }
+    if result.len() == count { .Some(move result) } else { .None }
+}
+
+priv fn sltg_charge(mut r: SltgReader, n: u64) -> bool {
+    let .Some(rem) = sub_u64(r.budget, n) else { return false }
+    r.budget = rem
+    true
+}
+
+priv fn sltg_name(bytes: [u8], mut r: SltgReader, off: u16) -> Option<Option<str>> needs {
+    Oleaut32AHost,
+} {
+    if off == SLTG_NONE { return .Some(.None) }
+    if r.cache.lookup(off) is .Some(s) { return .Some(.Some(move s)) }
+    let rel = off.to_u64() + 8u64
+    if rel >= r.names.len { return .None }
+    let avail = min_u64(r.names.len - rel, 0xFFFFu64)
+    let found: Option<u64> = .None
+    for k in 0u64..avail {
+        if bytes[r.names.off + rel + k] == 0u8 { found = .Some(k); break }
+    }
+    let .Some(nlen) = found else { return .None }
+    if !sltg_charge(mut r, nlen * 3u64 + 16u64) { return .None }
+    let .Some(val) = sltg_text(bytes, Span { off: r.names.off + rel, len: nlen }) else { return .None }
+    r.cache.insert(off, val.clone())
+    .Some(.Some(move val))
+}
+
+priv fn sltg_help(bytes: [u8], mut r: SltgReader, stream: Span) -> Option<Option<str>> needs {
+    Oleaut32AHost,
+} {
+    if stream.len == 0u64 { return .Some(.None) }
+    if r.dict.len == 0u64 || bytes[r.dict.off] != 0x80u8 { return .None }
+    let value: Vec<u8> = []
+    let node: u64 = 0u64
+    for si in 0u64..stream.len {
+        let byte = bytes[stream.off + si]
+        let b: u64 = 8u64
+        while b > 0u64 {
+            b -= 1u64
+            let .Some(nw) = sub_u64(r.work, 1u64) else { return .None }
+            r.work = nw
+            if node + 3u64 > r.dict.len { return .None }
+            if (byte & (1u8 << low_u8(b))) != 0u8 {
+                node = node + 3u64
+            } else {
+                let .Some(jmp) = slice_u16_be(bytes, r.dict.off + node + 1u64) else { return .None }
+                node = jmp.to_u64()
+            }
+            if node >= r.dict.len { return .None }
+            if bytes[r.dict.off + node] == 0x80u8 { continue }
+            let rest_off = node + 1u64
+            let avail = min_u64(r.dict.len - rest_off, r.max_help + 1u64)
+            let found: Option<u64> = .None
+            for k in 0u64..avail {
+                if bytes[r.dict.off + rest_off + k] == 0u8 { found = .Some(k); break }
+            }
+            let .Some(wlen) = found else { return .None }
+            if wlen == 0u64 {
+                let .Some(t) = sltg_text_vec(value) else { return .None }
+                return .Some(.Some(move t))
+            }
+            if !value.is_empty() { value.push(0x20u8) }
+            if value.len() + wlen > r.max_help { return .None }
+            if !sltg_charge(mut r, wlen * 3u64 + 1u64) { return .None }
+            push_bytes(mut value, bytes[(r.dict.off + rest_off)..(r.dict.off + rest_off + wlen)])
+            node = 0u64
+        }
+    }
+    if node == 0u64 {
+        let .Some(t) = sltg_text_vec(value) else { return .None }
+        .Some(.Some(move t))
+    } else {
+        .None
+    }
+}
+
+priv fn sltg_text_vec(v: [u8]) -> Option<str> needs { Oleaut32AHost } {
+    if v.is_empty() { return .Some("") }
+    .Some(acp_decode(v))
+}
+
+priv fn sltg_member_ctx(raw: u16) -> u32 {
+    if raw >= 0xFFFEu16 { 0u32 } else { raw.to_u32() }
+}
+
+priv fn sltg_reference(bytes: [u8], mut r: SltgReader, label_span: Span) -> Option<u32> needs {
+    Oleaut32AHost,
+} {
+    let .Ok(label) = (try std.text.from_utf8_slice(bytes[label_span.off..(label_span.off + label_span.len)])) else {
+        return .None
+    }
+    if !label.starts_with("*\\R") { return .None }
+    let body = label[3u64..label.len()].clone()
+    let .Some((lib_s, idx_s)) = split_once_str(body, "*#") else { return .None }
+    let .Some(lib_off) = parse_hex_u16(lib_s) else { return .None }
+    let .Some(index) = parse_hex_u32(idx_s) else { return .None }
+    if lib_off == SLTG_NONE {
+        if index.to_u64() >= r.count { return .None }
+        return .Some(index * low_u32(MSFT_INFO_SIZE))
+    }
+    let key = SltgExtKey { lib_off, index }
+    if r.external.lookup(key) is .Some(h) { return .Some(h) }
+    let .Some(name_opt) = sltg_name(bytes, mut r, lib_off) else { return .None }
+    let .Some(name) = name_opt else { return .None }
+    if !name.starts_with("*\\G{") { return .None }
+    let after_g = name[4u64..name.len()].clone()
+    let .Some((id_s, rest)) = split_once_str(after_g, "}#") else { return .None }
+    if id_s.len() != 36u64 { return .None }
+    let id_raw: [u8] = id_s
+    for i in 0u64..36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if id_raw[i] != '-' { return .None }
+        } else if !std.text.is_ascii_hexdigit(id_raw[i]) {
+            return .None
+        }
+    }
+    let .Ok(gid) = (try port_bytes.Guid.parse(id_s)) else { return .None }
+    let .Some((ver_s, rest2)) = split_once_str(rest, "#") else { return .None }
+    let .Some((maj_s, min_s)) = split_once_str(ver_s, ".") else { return .None }
+    let .Some((lcid_s, fn_raw)) = split_once_str(rest2, "#") else { return .None }
+    if !fn_raw.ends_with("#") { return .None }
+    let filename = fn_raw[0u64..(fn_raw.len() - 1u64)].clone()
+    let .Some(major) = parse_dec_u16(maj_s) else { return .None }
+    let .Some(minor) = parse_dec_u16(min_s) else { return .None }
+    let .Some(lcid) = parse_hex_u32(lcid_s) else { return .None }
+    if !sltg_charge(mut r, 256u64 + filename.len()) { return .None }
+    let href = low_u32(r.lib.imports.len() * 12u64) | 1u32
+    if gid == IID_STDOLE && index == 4u32 {
+        r.lib.dispatch_ref = href
+    }
+    let file_idx = r.lib.import_files.len()
+    r.lib.import_files.push(ImportFileSpec {
+        id: gid, lcid, major, minor, name: move filename, preloaded_lib_va: 0u64
+    })
+    r.lib.imports.push(ImportSpec { file_idx, target: .Index(index.to_u64()) })
+    r.external.insert(key, href)
+    .Some(href)
+}
+
+priv fn sltg_references(bytes: [u8], mut r: SltgReader, area: Span) -> Option<Vec<u32>> needs {
+    Oleaut32AHost,
+} {
+    if area.len == 0u64 || bytes[area.off] != 0xDFu8 { return .None }
+    if area.len < 0x48u64 { return .None }
+    let .Some(sz_u32) = slice_u32(bytes, area.off + 0x44u64) else { return .None }
+    let sz = sz_u32.to_u64()
+    if (sz % 8u64) != 0u64 || sz / 8u64 > 0xFFFFu64 { return .None }
+    if 0x4Fu64 + sz > area.len { return .None }
+    let cur = Span { off: area.off + 0x4Fu64 + sz, len: area.len - (0x4Fu64 + sz) }
+    let count = sz / 8u64
+    let refs: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let .Some(s_opt) = span_sized(bytes, mut cur) else { return .None }
+        let .Some(s) = s_opt else { return .None }
+        let .Some(h) = sltg_reference(bytes, mut r, s) else { return .None }
+        refs.push(h)
+    }
+    let .Some(end_tok) = span_take(mut cur, 1u64) else { return .None }
+    if bytes[end_tok.off] != 0xDFu8 { return .None }
+    .Some(move refs)
+}
+
+priv fn sltg_descriptor(mut r: SltgReader, vt: u16, payload: u32) -> Option<u32> {
+    if !sltg_charge(mut r, 8u64) { return .None }
+    let pos = low_u32(r.lib.descriptors.len())
+    push_u32_le(mut r.lib.descriptors, vt.to_u32())
+    push_u32_le(mut r.lib.descriptors, payload)
+    .Some(pos)
+}
+
+priv fn sltg_valid_base_vt(vt: u16) -> bool {
+    vt <= 14u16 || (vt >= 16u16 && vt <= 25u16) || vt == 30u16 || vt == 31u16 || (vt >= 36u16 && vt <= 38u16)
+}
+
+priv fn sltg_element(bytes: [u8], mut r: SltgReader, items: Span, refs: [u32], off: u64, depth: u8) -> Option<SltgElem> {
+    if depth > 32u8 || off + 2u64 > items.len { return .None }
+    let .Some(value) = slice_u16(bytes, items.off + off) else { return .None }
+    let flags: u16 = match value >> 14u16 {
+        0u16 => 1u16
+        1u16 => 2u16
+        2u16 => 3u16
+        _ => 0u16
+    }
+    if (value & 0x2000u16) != 0u16 { flags |= 4u16 }
+    if (value & 0x80u16) != 0u16 { flags |= 8u16 }
+    let vt = value & 0x3Fu16
+    let next = off + 2u64
+    let code: u32 = if vt == 26u16 || vt == 27u16 {
+        let child_off = next + if vt == 27u16 { 2u64 } else { 0u64 }
+        let .Some(child) = sltg_element(bytes, mut r, items, refs, child_off, depth + 1u8) else { return .None }
+        next = child.next
+        let .Some(c) = sltg_descriptor(mut r, vt, child.code) else { return .None }
+        c
+    } else if vt == 28u16 {
+        if next + 2u64 > items.len { return .None }
+        let .Some(sa_w) = slice_u16(bytes, items.off + next) else { return .None }
+        let sa = sa_w.to_u64()
+        if sa + 16u64 > items.len { return .None }
+        let .Some(dims_w) = slice_u16(bytes, items.off + sa) else { return .None }
+        let dims = dims_w.to_u64()
+        if dims == 0u64 || dims > 8191u64 { return .None }
+        let blen = dims * 8u64
+        if sa + 16u64 + blen > items.len { return .None }
+        let .Some(child) = sltg_element(bytes, mut r, items, refs, next + 2u64, depth + 1u8) else { return .None }
+        next = child.next
+        if !sltg_charge(mut r, 8u64 + blen) { return .None }
+        let aoff = low_u32(r.lib.arrays.len())
+        push_u32_le(mut r.lib.arrays, child.code)
+        push_u16_le(mut r.lib.arrays, dims_w)
+        push_u16_le(mut r.lib.arrays, low_u16(blen))
+        push_bytes(mut r.lib.arrays, bytes[(items.off + sa + 16u64)..(items.off + sa + 16u64 + blen)])
+        let .Some(c) = sltg_descriptor(mut r, vt, aoff) else { return .None }
+        c
+    } else if vt == 29u16 {
+        if next + 2u64 > items.len { return .None }
+        let .Some(id_w) = slice_u16(bytes, items.off + next) else { return .None }
+        let id = id_w.to_u64()
+        if (id % 4u64) != 0u64 || id / 4u64 >= refs.len() { return .None }
+        next += 2u64
+        let .Some(c) = sltg_descriptor(mut r, vt, refs[id / 4u64]) else { return .None }
+        c
+    } else if sltg_valid_base_vt(vt) {
+        0x8000_0000u32 | vt.to_u32()
+    } else {
+        return .None
+    }
+    if (value & 0x0E00u16) == 0x0E00u16 {
+        vt = 26u16
+        let .Some(c) = sltg_descriptor(mut r, vt, code) else { return .None }
+        code = c
+    }
+    .Some(SltgElem { code, vt, flags, next })
+}
+
+priv fn sltg_description(bytes: [u8], mut r: SltgReader, items: Span, off: u16) -> Option<Option<str>> needs {
+    Oleaut32AHost,
+} {
+    if off == SLTG_NONE { return .Some(.None) }
+    if r.dict.len == 0u64 { return sltg_name(bytes, mut r, off) }
+    let rel = off.to_u64()
+    if rel > items.len { return .None }
+    sltg_help(bytes, mut r, Span { off: items.off + rel, len: items.len - rel })
+}
+
+priv fn sltg_constant(bytes: [u8], mut r: SltgReader, items: Span, ty: u16, off: u16, imm: bool) -> Option<u32> {
+    if imm { return .Some(0x8000_0000u32 | (22u32 << 26u32) | off.to_u32()) }
+    let rel = off.to_u64()
+    if rel > items.len { return .None }
+    let code = low_u32(r.lib.values.len())
+    if ty == 2u16 || ty == 3u16 || ty == 18u16 || ty == 19u16 || ty == 22u16 || ty == 23u16 {
+        if rel + 4u64 > items.len { return .None }
+        if !sltg_charge(mut r, 6u64) { return .None }
+        push_u16_le(mut r.lib.values, 22u16)
+        push_bytes(mut r.lib.values, bytes[(items.off + rel)..(items.off + rel + 4u64)])
+    } else if ty == 8u16 || ty == 30u16 || ty == 31u16 {
+        let cur = Span { off: items.off + rel, len: items.len - rel }
+        let .Some(s_opt) = span_sized(bytes, mut cur) else { return .None }
+        match s_opt {
+            .None => {
+                if !sltg_charge(mut r, 6u64) { return .None }
+                push_u16_le(mut r.lib.values, 8u16)
+                push_u32_le(mut r.lib.values, NIL_U32)
+            }
+            .Some(s) => {
+                if !sltg_charge(mut r, 6u64 + s.len) { return .None }
+                push_u16_le(mut r.lib.values, 8u16)
+                push_u32_le(mut r.lib.values, low_u32(s.len))
+                push_bytes(mut r.lib.values, bytes[s.off..(s.off + s.len)])
+            }
+        }
+    } else {
+        return .None
+    }
+    .Some(code)
+}
+
+priv fn sltg_variable(
+    bytes: [u8],
+    mut r: SltgReader,
+    items: Span,
+    refs: [u32],
+    off: u64,
+    prev: Option<str>,
+) -> Option<Member> needs { Oleaut32AHost } {
+    if off + 18u64 > items.len { return .None }
+    let rabs = items.off + off
+    let tag = bytes[rabs]
+    let flags: u16 = if tag == 0x0Au8 {
+        0u16
+    } else if tag == 0x2Au8 {
+        if off + 20u64 > items.len { return .None }
+        let .Some(w) = slice_u16(bytes, rabs + 18u64) else { return .None }
+        w
+    } else {
+        return .None
+    }
+    let attr = bytes[rabs + 1u64]
+    if (attr & 0x80u8) != 0u8 { flags |= 1u16 }
+    let .Some(nw) = slice_u16(bytes, rabs + 4u64) else { return .None }
+    let name = if nw == 0xFFFEu16 {
+        clone_opt_str(prev)
+    } else {
+        let .Some(n) = sltg_name(bytes, mut r, nw) else { return .None }
+        move n
+    }
+    let .Some(pos) = slice_u16(bytes, rabs + 6u64) else { return .None }
+    let .Some(ty_w) = slice_u16(bytes, rabs + 8u64) else { return .None }
+    let ty_off = if (attr & 2u8) != 0u8 { off + 8u64 } else { ty_w.to_u64() }
+    let .Some(elem) = sltg_element(bytes, mut r, items, refs, ty_off, 0u8) else { return .None }
+    let vkind: u32 = 0u32
+    let vval: u32 = pos.to_u32()
+    if (attr & 0x40u8) != 0u8 {
+        vkind = 3u32
+        vval = 0u32
+    } else if (attr & 0x10u8) != 0u8 {
+        vkind = 2u32
+        let .Some(cv) = sltg_constant(bytes, mut r, items, elem.vt, pos, (attr & 8u8) != 0u8) else { return .None }
+        vval = cv
+    }
+    let .Some(id_u32) = slice_u32(bytes, rabs + 10u64) else { return .None }
+    let .Some(ctx_w) = slice_u16(bytes, rabs + 14u64) else { return .None }
+    let .Some(doff) = slice_u16(bytes, rabs + 16u64) else { return .None }
+    let .Some(desc) = sltg_description(bytes, mut r, items, doff) else { return .None }
+    .Some(Member {
+        id: id_u32.cast_signed()
+        doc: Documentation { name: move name, context: sltg_member_ctx(ctx_w), description: move desc }
+        flags
+        ty: elem.code
+        detail: .Variable { kind: vkind, value: vval }
+    })
+}
+
+priv fn sltg_function(bytes: [u8], mut r: SltgReader, items: Span, refs: [u32], off: u64) -> Option<Member> needs {
+    Oleaut32AHost,
+} {
+    if off + 22u64 > items.len { return .None }
+    let rabs = items.off + off
+    let b0 = bytes[rabs]
+    let kind: u32 = match b0 & 0xDFu8 {
+        0x4Cu8 => 1u32
+        0x8Bu8 => 3u32
+        0xCBu8 => 4u32
+        _ => return .None
+    }
+    let flags: u16 = if (b0 & 0x20u8) != 0u8 {
+        if off + 24u64 > items.len { return .None }
+        let .Some(w) = slice_u16(bytes, rabs + 22u64) else { return .None }
+        w
+    } else {
+        0u16
+    }
+    let .Some(nw) = slice_u16(bytes, rabs + 4u64) else { return .None }
+    let .Some(name) = sltg_name(bytes, mut r, nw) else { return .None }
+    let n = (bytes[rabs + 16u64] >> 3u8).to_u64()
+    let opt = ((bytes[rabs + 17u64] & 0x7Eu8) >> 1u8).to_u64()
+    if opt > n { return .None }
+    let .Some(ret_w) = slice_u16(bytes, rabs + 18u64) else { return .None }
+    let ret_off = if (bytes[rabs + 17u64] & 0x80u8) != 0u8 { off + 18u64 } else { ret_w.to_u64() }
+    let .Some(ret_elem) = sltg_element(bytes, mut r, items, refs, ret_off, 0u8) else { return .None }
+    let vtbl_off: u16 = if kind == 4u32 {
+        0u16
+    } else {
+        let .Some(vw) = slice_u16(bytes, rabs + 20u64) else { return .None }
+        let v = vw & 0xFFFEu16
+        if r.lib.attr.syskind == SYS_WIN64 { v } else {
+            let .Some(d) = mul_u16(v, 2u16) else { return .None }
+            d
+        }
+    }
+    if !sltg_charge(mut r, n * 48u64) { return .None }
+    let params: Vec<Parameter> = Vec.with_capacity(n)
+    let .Some(pos_w) = slice_u16(bytes, rabs + 14u64) else { return .None }
+    let pos = pos_w.to_u64()
+    for i in 0u64..n {
+        if pos + 2u64 > items.len { return .None }
+        let .Some(label) = slice_u16(bytes, items.off + pos) else { return .None }
+        pos += 2u64
+        let pname = if (label & 0xFFFEu16) == 0xFFFEu16 {
+            clone_opt_str(name)
+        } else {
+            let .Some(pn) = sltg_name(bytes, mut r, label & 0xFFFEu16) else { return .None }
+            move pn
+        }
+        let pelem = if (label & 1u16) == 0u16 {
+            if pos + 2u64 > items.len { return .None }
+            let .Some(at_w) = slice_u16(bytes, items.off + pos) else { return .None }
+            pos += 2u64
+            let .Some(e) = sltg_element(bytes, mut r, items, refs, at_w.to_u64(), 0u8) else { return .None }
+            e
+        } else {
+            let .Some(e) = sltg_element(bytes, mut r, items, refs, pos, 0u8) else { return .None }
+            pos = e.next
+            e
+        }
+        let pflags = pelem.flags | if n - i <= opt { 0x10u16 } else { 0u16 }
+        params.push(Parameter { name: move pname, flags: pflags, ty: pelem.code, default_code: .None })
+    }
+    let .Some(id_u32) = slice_u32(bytes, rabs + 6u64) else { return .None }
+    let .Some(ctx_w) = slice_u16(bytes, rabs + 10u64) else { return .None }
+    let .Some(doff) = slice_u16(bytes, rabs + 12u64) else { return .None }
+    let .Some(desc) = sltg_description(bytes, mut r, items, doff) else { return .None }
+    .Some(Member {
+        id: id_u32.cast_signed()
+        doc: Documentation { name: move name, context: sltg_member_ctx(ctx_w), description: move desc }
+        flags
+        ty: ret_elem.code
+        detail: .Function {
+            kind
+            invoke: (bytes[rabs + 1u64] >> 4u8).to_u32()
+            convention: (bytes[rabs + 16u64] & 7u8).to_u32()
+            vtable_offset: vtbl_off
+            optional: u16_to_i16(low_u16(opt))
+            params: move params
+            entry: .None
+            ordinal: 0u16
+        }
+    })
+}
+
+priv fn sltg_impls(bytes: [u8], items: Span, refs: [u32], start: u16, count: u16) -> Option<Vec<(u32, i32)>> {
+    if count == 0u16 { return .Some([]) }
+    let s = start.to_u64()
+    if s > items.len { return .None }
+    let list_len = items.len - s
+    if count.to_u64() > list_len / 22u64 { return .None }
+    let result: Vec<(u32, i32)> = Vec.with_capacity(count.to_u64())
+    let next: u64 = 0u64
+    let seen: Set<u64> = Set.new()
+    for _ in 0u64..count.to_u64() {
+        if next + 22u64 > list_len || !seen.insert(next) { return .None }
+        let iabs = items.off + s + next
+        let .Some(magic) = slice_u16(bytes, iabs) else { return .None }
+        if magic != 0x4Au16 { return .None }
+        let .Some(rw) = slice_u16(bytes, iabs + 10u64) else { return .None }
+        let ri = rw.to_u64()
+        if ri >= refs.len() { return .None }
+        let fl = bytes[iabs + 6u64].to_u32().cast_signed()
+        result.push((refs[ri], fl))
+        let .Some(nw) = slice_u16(bytes, iabs + 2u64) else { return .None }
+        next = nw.to_u64()
+    }
+    if next != SLTG_NONE.to_u64() { return .None }
+    .Some(move result)
+}
+
+priv fn sltg_read_info(bytes: [u8], mut r: SltgReader, blk: SltgTypeBlock) -> Option<TypeInfo> needs {
+    Oleaut32AHost,
+} {
+    if blk.data.len < SLTG_TYPE_HEADER { return .None }
+    let habs = blk.data.off
+    let kind = bytes[habs + 0x1Du64].to_u32()
+    let .Some(h0) = slice_u16(bytes, habs) else { return .None }
+    if h0 != 0x0501u16 || kind > 7u32 || kind != blk.kind.to_u32() { return .None }
+    let .Some(raw_flags) = slice_u16(bytes, habs + 0x1Au64) else { return .None }
+    let flags = raw_flags >> 3u16
+    let .Some(start_u32) = slice_u32(bytes, habs + 10u64) else { return .None }
+    let start = start_u32.to_u64()
+    if start < SLTG_TYPE_HEADER || start + SLTG_MEMBER_HEADER > blk.data.len { return .None }
+    let .Some(extra_u32) = slice_u32(bytes, habs + start + 5u64) else { return .None }
+    let extra = extra_u32.to_u64()
+    let .Some(tail_rel) = add_u64(start + SLTG_MEMBER_HEADER, extra) else { return .None }
+    let .Some(end_rel) = add_u64(tail_rel, SLTG_TYPE_TAIL) else { return .None }
+    if end_rel > blk.data.len { return .None }
+    let items = Span { off: habs + start + SLTG_MEMBER_HEADER, len: extra }
+    let tail_abs = habs + tail_rel
+    let .Some(ref_off) = slice_u32(bytes, habs + 2u64) else { return .None }
+    let refs: Vec<u32> = if ref_off == NIL_U32 {
+        []
+    } else if ref_off.to_u64() >= SLTG_TYPE_HEADER && ref_off.to_u64() <= start {
+        let ro = ref_off.to_u64()
+        let .Some(rv) = sltg_references(bytes, mut r, Span { off: habs + ro, len: start - ro }) else { return .None }
+        move rv
+    } else {
+        return .None
+    }
+    let .Some(maj) = slice_u16(bytes, habs + 18u64) else { return .None }
+    let .Some(min) = slice_u16(bytes, habs + 20u64) else { return .None }
+    let .Some(funcs) = slice_u16(bytes, tail_abs) else { return .None }
+    let .Some(vars) = slice_u16(bytes, tail_abs + 2u64) else { return .None }
+    let .Some(impls) = slice_u16(bytes, tail_abs + 4u64) else { return .None }
+    let .Some(isz) = slice_u16(bytes, tail_abs + 0x20u64) else { return .None }
+    let .Some(aln) = slice_u16(bytes, tail_abs + 0x22u64) else { return .None }
+    let .Some(vsz) = slice_u16(bytes, tail_abs + 0x28u64) else { return .None }
+    let attr = TypeAttr {
+        guid: blk.id
+        lcid: r.lib.attr.lcid
+        flags
+        major: maj
+        minor: min
+        kind: if (flags & TYPEFLAG_FDUAL) != 0u16 { TKIND_DISPATCH } else { kind }
+        funcs
+        vars
+        impl_types: impls
+        instance_size: isz.to_u32()
+        alignment: aln
+        vtable_size: vsz
+    }
+    if r.lib.attr.syskind != SYS_WIN64
+        && (kind == TKIND_INTERFACE || kind == TKIND_DISPATCH || kind == TKIND_COCLASS)
+    {
+        attr.instance_size = 8u32
+        attr.alignment = 8u16
+    }
+    if kind == TKIND_DISPATCH {
+        let ptr: u16 = if r.lib.attr.syskind == SYS_WIN64 { 8u16 } else { 4u16 }
+        let .Some(dv) = mul_u16(attr.funcs, ptr) else { return .None }
+        attr.vtable_size = dv
+    }
+    let min_size = funcs.to_u64() * 22u64 + vars.to_u64() * 18u64 + impls.to_u64() * 22u64
+    if min_size > items.len { return .None }
+    let .Some(imp_start) = slice_u16(bytes, tail_abs + 12u64) else { return .None }
+    let .Some(implemented) = sltg_impls(bytes, items, refs, imp_start, impls) else { return .None }
+    let payload: u32 = if kind == TKIND_ALIAS {
+        let .Some(code) = slice_u16(bytes, tail_abs + 0x14u64) else { return .None }
+        let .Some(is_inline) = slice_u16(bytes, tail_abs + 0x1Cu64) else { return .None }
+        if is_inline != 0u16 {
+            if !sltg_valid_base_vt(code) { return .None }
+            0x8000_0000u32 | code.to_u32()
+        } else {
+            let .Some(e) = sltg_element(bytes, mut r, items, refs, code.to_u64(), 0u8) else { return .None }
+            e.code
+        }
+    } else if implemented.is_empty() {
+        NIL_U32
+    } else {
+        implemented[0].0
+    }
+    let count = funcs.to_u64() + vars.to_u64()
+    if !sltg_charge(mut r, count * 64u64) { return .None }
+    let members: Vec<Member> = Vec.with_capacity(count)
+    let seen: Set<u16> = Set.new()
+    let .Some(f_start) = slice_u16(bytes, tail_abs + 8u64) else { return .None }
+    let .Some(v_start) = slice_u16(bytes, tail_abs + 10u64) else { return .None }
+    for g in 0u64..2u64 {
+        let is_func = g == 0u64
+        let n = if is_func { funcs.to_u64() } else { vars.to_u64() }
+        let moff = if is_func { f_start } else { v_start }
+        let prev: Option<str> = .None
+        for _ in 0u64..n {
+            if moff == SLTG_NONE || !seen.insert(moff) { return .None }
+            let member = if is_func {
+                let .Some(m) = sltg_function(bytes, mut r, items, refs, moff.to_u64()) else { return .None }
+                move m
+            } else {
+                let .Some(m) = sltg_variable(bytes, mut r, items, refs, moff.to_u64(), clone_opt_str(prev)) else { return .None }
+                move m
+            }
+            prev = clone_opt_str(member.doc.name)
+            members.push(move member)
+            if moff.to_u64() + 4u64 > items.len { return .None }
+            let .Some(nw) = slice_u16(bytes, items.off + moff.to_u64() + 2u64) else { return .None }
+            moff = nw
+        }
+        if n > 0u64 && moff != SLTG_NONE { return .None }
+    }
+    let .Some(tname) = sltg_name(bytes, mut r, blk.name) else { return .None }
+    let .Some(tdesc) = sltg_help(bytes, mut r, blk.help) else { return .None }
+    .Some(TypeInfo {
+        attr
+        href: low_u32(r.lib.types.len() * MSFT_INFO_SIZE)
+        doc: Documentation { name: move tname, description: move tdesc, context: blk.context }
+        data: payload
+        dll: .None
+        implemented: move implemented
+        members: move members
+    })
+}
+
+/// Parse an SLTG type-library byte buffer into a `Library`.
+pub fn parse_sltg(bytes: [u8]) -> Option<Library> needs { Oleaut32AHost } {
+    let .Some(entries) = sltg_blocks(bytes) else { return .None }
+    let .Some(dir_blk) = entries.try_pop() else { return .None }
+    if !slice_eq(bytes[dir_blk.name.off..(dir_blk.name.off + dir_blk.name.len)], "dir") {
+        return .None
+    }
+    let cur = dir_blk.data
+    let .Some(magic) = span_u16(bytes, mut cur) else { return .None }
+    if magic != 0x51CCu16 { return .None }
+    if span_take(mut cur, 2u64).is_none() { return .None }
+    let .Some(name_off) = span_u16(bytes, mut cur) else { return .None }
+    if span_sized(bytes, mut cur).is_none() { return .None }
+    let .Some(desc) = span_label(bytes, mut cur) else { return .None }
+    let .Some(help_file) = span_label(bytes, mut cur) else { return .None }
+    let .Some(context) = span_u32(bytes, mut cur) else { return .None }
+    let .Some(sys_w) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(lcid_w) = span_u16(bytes, mut cur) else { return .None }
+    let syskind = sys_w.to_u32()
+    if syskind != SYS_WIN16 && syskind != SYS_WIN32 && syskind != SYS_WIN64 { return .None }
+    if span_take(mut cur, 4u64).is_none() { return .None }
+    let .Some(flags_w) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(maj) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(min) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(gid) = span_guid(bytes, mut cur) else { return .None }
+    let attr = LibAttr {
+        syskind, lcid: lcid_w.to_u32(), flags: flags_w | 8u16, major: maj, minor: min, guid: gid
+    }
+    if span_take(mut cur, 0x40u64).is_none() { return .None }
+    let .Some(count_w) = span_u16(bytes, mut cur) else { return .None }
+    let count = count_w.to_u64()
+    if count != entries.len() { return .None }
+    let tblks: Vec<SltgTypeBlock> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(sn_opt) = span_sized(bytes, mut cur) else { return .None }
+        let .Some(sn) = sn_opt else { return .None }
+        let en = entries[i].name
+        if !slice_eq(bytes[sn.off..(sn.off + sn.len)], bytes[en.off..(en.off + en.len)]) {
+            return .None
+        }
+        if span_sized(bytes, mut cur).is_none() { return .None }
+        if span_take(mut cur, 2u64).is_none() { return .None }
+        let .Some(tn) = span_u16(bytes, mut cur) else { return .None }
+        let .Some(hlen) = span_u16(bytes, mut cur) else { return .None }
+        let .Some(hspan) = span_take(mut cur, hlen.to_u64()) else { return .None }
+        if span_take(mut cur, 2u64).is_none() { return .None }
+        let .Some(tctx) = span_u32(bytes, mut cur) else { return .None }
+        if span_take(mut cur, 2u64).is_none() { return .None }
+        let .Some(tid) = span_guid(bytes, mut cur) else { return .None }
+        let .Some(tkind) = span_u16(bytes, mut cur) else { return .None }
+        tblks.push(SltgTypeBlock { data: entries[i].data, name: tn, help: hspan, context: tctx, id: tid, kind: tkind })
+    }
+    let .Some(table_u32) = span_u32(bytes, mut cur) else { return .None }
+    let .Some(max_help_w) = span_u16(bytes, mut cur) else { return .None }
+    let .Some(dlen_u32) = span_u32(bytes, mut cur) else { return .None }
+    let .Some(dict) = span_take(mut cur, dlen_u32.to_u64()) else { return .None }
+    let table = table_u32.to_u64()
+    if dir_blk.data.len - cur.len > table { return .None }
+    if table + 2u64 > dir_blk.data.len { return .None }
+    let .Some(tmark) = slice_u16(bytes, dir_blk.data.off + table) else { return .None }
+    let base = if tmark == SLTG_NONE {
+        table
+    } else if tmark == 0x0200u16 {
+        table + 0x20u64
+    } else {
+        return .None
+    }
+    if base + SLTG_NAME_HEADER > dir_blk.data.len { return .None }
+    let .Some(nsize_u32) = slice_u32(bytes, dir_blk.data.off + base + SLTG_NAME_HEADER - 4u64) else {
+        return .None
+    }
+    let nsize = nsize_u32.to_u64()
+    let .Some(nend) = add_u64(base + SLTG_NAME_HEADER, nsize) else { return .None }
+    if nend > dir_blk.data.len { return .None }
+    let names = Span { off: dir_blk.data.off + base + SLTG_NAME_HEADER, len: nsize }
+    let doc = Documentation { name: .None, description: move desc, context }
+    let r = SltgReader {
+        lib: library_new(attr, move doc, Vec.with_capacity(count))
+        count
+        names
+        cache: Map.new()
+        external: Map.new()
+        dict
+        max_help: max_help_w.to_u64()
+        budget: 64u64 * 1024u64 * 1024u64
+        work: 64u64 * 1024u64 * 1024u64
+    }
+    r.lib.help_file = move help_file
+    let .Some(lname) = sltg_name(bytes, mut r, name_off) else { return .None }
+    r.lib.doc.name = move lname
+    for i in 0u64..count {
+        let .Some(info) = sltg_read_info(bytes, mut r, tblks[i]) else { return .None }
+        r.lib.types.push(move info)
+    }
+    .Some(move r.lib)
+}

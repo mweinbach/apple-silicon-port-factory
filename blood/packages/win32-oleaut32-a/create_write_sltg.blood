@@ -1,0 +1,957 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/create/legacy.rs.
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/typelib.{c,h} and
+// tools/widl/write_sltg.c.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman and 2013 Andrew Eikum for CodeWeavers,
+// 2015, 2016 Dmitry Timoshkov.
+
+/// Legacy SLTG type-library serializer (`CreateTypeLib::SaveAllChanges`).
+namespace win32_oleaut32_a
+
+priv fn sltg_off(value: u64) -> Result<u16, i32> {
+    if value >= SLTG_NONE.to_u64() { return .Err(TYPE_E_SIZETOOBIG) }
+    .Ok(low_u16(value))
+}
+
+priv fn sltg_words(mut buf: Vec<u8>, ws: [u16]) {
+    for i in 0u64..ws.len() {
+        push_u16_le(mut buf, ws[i])
+    }
+}
+
+priv fn sltg_sized_bytes(mut buf: Vec<u8>, data: [u8]) -> Result<(), i32> {
+    let len = match sltg_off(data.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    push_u16_le(mut buf, len)
+    push_bytes(mut buf, data)
+    .Ok(())
+}
+
+priv fn sltg_label(mut buf: Vec<u8>, value: Option<str>) -> Result<(), i32> needs {
+    Oleaut32AHost,
+} {
+    let .Some(s) = value else {
+        push_u16_le(mut buf, SLTG_NONE)
+        return .Ok(())
+    }
+    let data = match acp_encode_str_strict(s) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    sltg_sized_bytes(mut buf, data)
+}
+
+priv struct SltgDict {
+    pub table: Vec<u8>
+    pub max_len: u16
+    pub codes: Map<str, Vec<u8>>
+}
+
+priv fn sltg_dict_tree(
+    mut table: Vec<u8>,
+    leaves: [Vec<u8>],
+    lo: u64,
+    hi: u64,
+    mut paths: Vec<(u32, u32)>,
+    prefix: u32,
+    width: u32,
+) -> Result<(), i32> {
+    if hi - lo == 1u64 {
+        table.push(0u8)
+        push_bytes(mut table, leaves[lo])
+        table.push(0u8)
+        paths.push((prefix, width))
+        return .Ok(())
+    }
+    let at = table.len()
+    table.push(0x80u8)
+    table.push(0u8)
+    table.push(0u8)
+    let mid = lo + (hi - lo) / 2u64
+    if sltg_dict_tree(mut table, leaves, lo, mid, mut paths, prefix * 2u32 + 1u32, width + 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    let target = match sltg_off(table.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    table[at + 1u64] = low_u8((target >> 8u16).to_u64())
+    table[at + 2u64] = low_u8(target.to_u64())
+    sltg_dict_tree(mut table, leaves, mid, hi, mut paths, prefix * 2u32, width + 1u32)
+}
+
+priv fn sltg_dict_collect_doc(
+    doc: Documentation,
+    mut seen: Set<str>,
+    mut labels: Vec<str>,
+    mut leaves: Vec<Vec<u8>>,
+    mut length: u64,
+    mut max_len: u16,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let .Some(name) = doc.description else { return .Ok(()) }
+    if seen.contains(name) { return .Ok(()) }
+    if name.is_empty() || str_contains_nul(name) { return .Err(TYPE_E_UNSUPFORMAT) }
+    let data = match acp_encode_str_strict(name) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    length += data.len() + 5u64
+    if length + 2u64 >= SLTG_NONE.to_u64() { return .Err(TYPE_E_SIZETOOBIG) }
+    let dl = match sltg_off(data.len() + 1u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    max_len = max_u16(max_len, dl)
+    let _ = seen.insert(name.clone())
+    labels.push(name.clone())
+    leaves.push(move data)
+    .Ok(())
+}
+
+priv fn sltg_dict_new(lib: Library) -> Result<SltgDict, i32> needs { Oleaut32AHost } {
+    let dict = SltgDict { table: [], max_len: 0u16, codes: Map.new() }
+    let seen: Set<str> = Set.new()
+    let labels: Vec<str> = []
+    let leaves: Vec<Vec<u8>> = []
+    let length: u64 = 0u64
+    let max_len: u16 = 0u16
+    for i in 0u64..lib.types.len() {
+        let ty = lib.types[i]
+        if sltg_dict_collect_doc(ty.doc, mut seen, mut labels, mut leaves, mut length, mut max_len) is .Err(e) {
+            return .Err(e)
+        }
+        for j in 0u64..ty.members.len() {
+            if sltg_dict_collect_doc(ty.members[j].doc, mut seen, mut labels, mut leaves, mut length, mut max_len) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+    dict.max_len = max_len
+    if leaves.is_empty() { return .Ok(move dict) }
+    leaves.push([])
+    let paths: Vec<(u32, u32)> = []
+    if sltg_dict_tree(mut dict.table, leaves, 0u64, leaves.len(), mut paths, 0u32, 0u32) is .Err(e) {
+        return .Err(e)
+    }
+    let .Some((end_bits, end_w)) = paths.try_pop() else { return .Err(TYPE_E_INVDATAREAD) }
+    for i in 0u64..labels.len() {
+        let (bits, size) = paths[i]
+        let count = size + end_w
+        if count > 32u32 { return .Err(TYPE_E_SIZETOOBIG) }
+        let code = ((bits << end_w) | end_bits) << (32u32 - count)
+        let nbytes = ((count + 7u32) / 8u32).to_u64()
+        let encoded: Vec<u8> = Vec.with_capacity(nbytes)
+        for bi in 0u64..nbytes {
+            let shift = 24u32 - low_u32(bi * 8u64)
+            encoded.push(low_u8(((code >> shift) & 0xFFu32).to_u64()))
+        }
+        dict.codes.insert(labels[i].clone(), move encoded)
+    }
+    .Ok(move dict)
+}
+
+priv fn sltg_dict_code(dict: SltgDict, doc: Documentation) -> Result<Vec<u8>, i32> {
+    let .Some(text) = doc.description else { return .Ok([]) }
+    match dict.codes.get_view(text) {
+        .Some(v) => {
+            let out: Vec<u8> = Vec.with_capacity(v.len())
+            for i in 0u64..v.len() { out.push(v[i]) }
+            .Ok(move out)
+        }
+        .None => .Err(TYPE_E_INVDATAREAD)
+    }
+}
+
+priv struct SltgWriter {
+    pub names: Vec<u8>
+    pub offsets: Map<str, u16>
+    pub help: SltgDict
+}
+
+priv fn sw_name(mut w: SltgWriter, label: Option<str>) -> Result<u16, i32> needs {
+    Oleaut32AHost,
+} {
+    let .Some(s) = label else { return .Ok(SLTG_NONE) }
+    if w.offsets.lookup(s) is .Some(at) { return .Ok(at) }
+    let at = match sltg_off(w.names.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let value = match acp_encode_str_strict(s) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if value.is_empty() { return .Err(TYPE_E_INVALIDSTATE) }
+    for i in 0u64..value.len() {
+        if value[i] == 0u8 { return .Err(TYPE_E_INVALIDSTATE) }
+    }
+    let end = w.names.len() + 8u64 + value.len() + 1u64
+    let boundary = align_up_u64(end, 32u64)
+    let size = if boundary - end < 4u64 { boundary } else { align_up_u64(end, 2u64) }
+    if sltg_off(size) is .Err(e) { return .Err(e) }
+    push_fill(mut w.names, 0xFFu8, 8u64)
+    push_bytes(mut w.names, value)
+    w.names.resize_u8(size, 0u8)
+    w.offsets.insert(s.clone(), at)
+    .Ok(at)
+}
+
+priv fn sw_library(mut w: SltgWriter, lib: Library) -> Result<Vec<u8>, i32> needs {
+    Oleaut32AHost,
+} {
+    let dir: Vec<u8> = []
+    let attr = lib.attr
+    let name = match sw_name(mut w, clone_opt_str(lib.doc.name)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    sltg_words(mut dir, [0x51CCu16, 3u16, name, SLTG_NONE])
+    if sltg_label(mut dir, clone_opt_str(lib.doc.description)) is .Err(e) { return .Err(e) }
+    if sltg_label(mut dir, clone_opt_str(lib.help_file)) is .Err(e) { return .Err(e) }
+    push_u32_le(mut dir, lib.doc.context)
+    if attr.lcid > 0xFFFFu32 { return .Err(TYPE_E_SIZETOOBIG) }
+    sltg_words(mut dir, [
+        low_u16(attr.syskind.to_u64()),
+        low_u16(attr.lcid.to_u64()),
+        0u16,
+        0u16,
+        attr.flags & (0xFFFFu16 ^ 8u16),
+        attr.major,
+        attr.minor,
+    ])
+    push_bytes(mut dir, attr.guid.to_le_bytes())
+    push_fill(mut dir, 0xFFu8, 0x40u64)
+    let tc = match sltg_off(lib.types.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    push_u16_le(mut dir, tc)
+    .Ok(move dir)
+}
+
+priv fn sw_type_entry(
+    mut w: SltgWriter,
+    mut dir: Vec<u8>,
+    ty: TypeInfo,
+    index: [u8; 10],
+    other: [u8; 10],
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    if sltg_sized_bytes(mut dir, index) is .Err(e) { return .Err(e) }
+    if sltg_sized_bytes(mut dir, other) is .Err(e) { return .Err(e) }
+    let name = match sw_name(mut w, clone_opt_str(ty.doc.name)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let help = match sltg_dict_code(w.help, ty.doc) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let hlen = match sltg_off(help.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    sltg_words(mut dir, [SLTG_NONE, name, hlen])
+    push_bytes(mut dir, help)
+    push_u16_le(mut dir, SLTG_NONE)
+    push_u32_le(mut dir, ty.doc.context)
+    push_u16_le(mut dir, SLTG_NONE)
+    push_bytes(mut dir, ty.attr.guid.to_le_bytes())
+    push_u16_le(mut dir, low_u16(ty.attr.kind.to_u64()))
+    .Ok(())
+}
+
+priv fn sw_finish(w: SltgWriter, mut dir: Vec<u8>) -> Result<(), i32> {
+    let start = dir.len() + 10u64 + w.help.table.len()
+    push_u32_le(mut dir, low_u32(start))
+    push_u16_le(mut dir, w.help.max_len)
+    push_u32_le(mut dir, low_u32(w.help.table.len()))
+    push_bytes(mut dir, w.help.table)
+    sltg_words(mut dir, [SLTG_NONE, 1u16, 2u16, 0xFF00u16, SLTG_NONE, SLTG_NONE])
+    dir.resize_u8(start + SLTG_NAME_HEADER - 4u64, 0xFFu8)
+    push_u32_le(mut dir, low_u32(w.names.len()))
+    push_bytes(mut dir, w.names)
+    sltg_words(mut dir, [0xFF01u16, 0x01FFu16, 0u16, 0u16])
+    .Ok(())
+}
+
+priv fn sw_reference(
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    href: u32,
+) -> Result<str, i32> needs { Oleaut32AHost } {
+    if lib_local_ref(lib, href) is .Some(idx) {
+        let s: str = "*\\Rffff*#"
+        s.push(fmt_hex_u32(low_u32(idx)))
+        return .Ok(move s)
+    }
+    let at = (href & 0xFFFF_FFFCu32).to_u64()
+    if (href & 1u32) == 0u32 || (at % 12u64) != 0u64 || at / 12u64 >= external.len() {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let item = external[at / 12u64]
+    let attr = item.attr
+    let label: str = "*\\G"
+    label.push(format_win_guid(attr.guid))
+    label.push("#")
+    std.text.push_u64(mut label, attr.major.to_u64())
+    label.push(".")
+    std.text.push_u64(mut label, attr.minor.to_u64())
+    label.push("#")
+    label.push(fmt_hex_u32(attr.lcid))
+    label.push("#")
+    label.push(item.name)
+    label.push("#")
+    let name = match sw_name(mut w, .Some(move label)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let out: str = "*\\R"
+    out.push(fmt_hex_u16(name))
+    out.push("*#")
+    out.push(fmt_hex_u32(item.index))
+    .Ok(move out)
+}
+
+priv struct SltgMembers {
+    pub bytes: Vec<u8>
+    pub refs: Vec<str>
+    pub mapping: Map<u32, u16>
+}
+
+priv fn sm_reference(
+    mut m: SltgMembers,
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    href: u32,
+) -> Result<u16, i32> needs { Oleaut32AHost } {
+    if m.mapping.lookup(href) is .Some(id) { return .Ok(id) }
+    let id = match sltg_off(m.refs.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let label = match sw_reference(mut w, lib, external, href) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    m.refs.push(move label)
+    m.mapping.insert(href, id)
+    .Ok(id)
+}
+
+priv fn sm_references(m: SltgMembers) -> Result<Vec<u8>, i32> {
+    if m.refs.is_empty() { return .Ok([]) }
+    let out: Vec<u8> = [0xDFu8, 0u8]
+    out.resize_u8(0x44u64, 0xFFu8)
+    push_u32_le(mut out, low_u32(m.refs.len() * 8u64))
+    out.resize_u8(0x48u64 + m.refs.len() * 8u64, 0xFFu8)
+    push_bytes(mut out, [0xFFu8, 0xFFu8, 1u8, 0u8, 0u8, 0u8, 0u8])
+    for i in 0u64..m.refs.len() {
+        let raw: [u8] = m.refs[i]
+        if sltg_sized_bytes(mut out, raw) is .Err(e) { return .Err(e) }
+    }
+    out.push(0xDFu8)
+    .Ok(move out)
+}
+
+priv fn sm_implementations(
+    mut m: SltgMembers,
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    ty: TypeInfo,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let n = ty.implemented.len()
+    for i in 0u64..n {
+        let (href, flags) = ty.implemented[i]
+        let id = match sm_reference(mut m, mut w, lib, external, href) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let next = if i + 1u64 == n {
+            SLTG_NONE
+        } else {
+            match sltg_off(m.bytes.len() + 22u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        if flags < 0i32 || flags > 255i32 { return .Err(TYPE_E_TYPEMISMATCH) }
+        let ioff = match sltg_off(i * 4u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        sltg_words(mut m.bytes, [
+            0x4Au16,
+            next,
+            SLTG_NONE,
+            0x8000u16 | low_u16(flags.cast_unsigned().to_u64()),
+            0x12u16,
+            id,
+            0x4001u16,
+            0xFFFEu16,
+            SLTG_NONE,
+            0x1Du16,
+            ioff,
+        ])
+    }
+    .Ok(())
+}
+
+priv fn sm_help(mut m: SltgMembers, w: SltgWriter, doc: Documentation, pos: u64) -> Result<(), i32> {
+    let ctx: u16 = if doc.context == 0u32 {
+        0xFFFEu16
+    } else if doc.context < 0xFFFEu32 {
+        low_u16(doc.context.to_u64())
+    } else {
+        return .Err(TYPE_E_SIZETOOBIG)
+    }
+    put_u16_le(mut m.bytes, pos, ctx)
+    let help = match sltg_dict_code(w.help, doc) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let at: u16 = if help.is_empty() {
+        SLTG_NONE
+    } else {
+        match sltg_off(m.bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    put_u16_le(mut m.bytes, pos + 2u64, at)
+    push_bytes(mut m.bytes, help)
+    .Ok(())
+}
+
+priv fn sm_type_code(lib: Library, code: u32) -> Result<(u16, u32), i32> {
+    if (code & 0x8000_0000u32) != 0u32 {
+        return .Ok((low_u16(code.to_u64()), 0u32))
+    }
+    let off = code.to_u64()
+    let .Some(vt) = slice_u16(lib.descriptors, off) else { return .Err(TYPE_E_INVDATAREAD) }
+    let .Some(data) = slice_u32(lib.descriptors, off + 4u64) else { return .Err(TYPE_E_INVDATAREAD) }
+    .Ok((vt, data))
+}
+
+priv fn sm_element_width(lib: Library, external: [ExternalImport], code: u32) -> Result<u32, i32> {
+    let (vt, payload) = match sm_type_code(lib, code) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    match vt {
+        16u16 | 17u16 => .Ok(1u32)
+        2u16 | 11u16 | 18u16 => .Ok(2u32)
+        3u16 | 4u16 | 8u16 | 9u16 | 10u16 | 13u16 | 19u16 | 22u16 | 23u16 | 25u16
+        | 26u16 | 30u16 | 31u16 | 37u16 | 38u16 => .Ok(4u32)
+        5u16 | 6u16 | 7u16 | 20u16 | 21u16 => .Ok(8u32)
+        12u16 | 14u16 => .Ok(16u32)
+        29u16 => {
+            if lib_local_ref(lib, payload) is .Some(i) {
+                return .Ok(lib.types[i].attr.instance_size)
+            }
+            let pos = (payload & 0xFFFF_FFFCu32).to_u64() / 12u64
+            if pos >= external.len() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+            .Ok(external[pos].ty.instance_size)
+        }
+        _ => .Err(TYPE_E_UNSUPFORMAT)
+    }
+}
+
+priv fn is_sltg_simple_vt(vt: u16) -> bool {
+    vt <= 14u16 || (vt >= 16u16 && vt <= 25u16) || vt == 30u16 || vt == 31u16
+        || (vt >= 36u16 && vt <= 38u16)
+}
+
+priv fn sm_encode_desc(
+    mut m: SltgMembers,
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    code: u32,
+    flags: u16,
+    depth: u32,
+    mut out: Vec<u8>,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    if depth > 32u32 { return .Err(TYPE_E_CIRCULARTYPE) }
+    let (vt, data) = match sm_type_code(lib, code) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if vt == 26u16 {
+        let (child, _) = match sm_type_code(lib, data) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        if child == 26u16 || child == 28u16 {
+            push_u16_le(mut out, vt | flags | 0x0400u16)
+            return sm_encode_desc(mut m, mut w, lib, external, data, 0u16, depth + 1u32, mut out)
+        }
+        return sm_encode_desc(mut m, mut w, lib, external, data, flags | 0x0E00u16, depth + 1u32, mut out)
+    }
+    if vt == 28u16 {
+        let aoff = data.to_u64()
+        let .Some(child) = slice_u32(lib.arrays, aoff) else { return .Err(TYPE_E_INVDATAREAD) }
+        let .Some(dims) = slice_u16(lib.arrays, aoff + 4u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        let blen = dims.to_u64() * 8u64
+        if !has_range(lib.arrays, aoff + 8u64, blen) { return .Err(TYPE_E_INVDATAREAD) }
+        let width = match sm_element_width(lib, external, child) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let pos = match sltg_off(m.bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        sltg_words(mut m.bytes, [dims, 4u16])
+        push_u32_le(mut m.bytes, width)
+        push_fill(mut m.bytes, 0u8, 8u64)
+        push_bytes(mut m.bytes, lib.arrays[(aoff + 8u64)..(aoff + 8u64 + blen)])
+        sltg_words(mut out, [vt | flags, pos])
+        return sm_encode_desc(mut m, mut w, lib, external, child, 0u16, depth + 1u32, mut out)
+    }
+    if vt == 29u16 {
+        let rid = match sm_reference(mut m, mut w, lib, external, data) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let .Some(id) = mul_u16(rid, 4u16) else { return .Err(TYPE_E_SIZETOOBIG) }
+        sltg_words(mut out, [vt | flags, id])
+        return .Ok(())
+    }
+    if is_sltg_simple_vt(vt) {
+        push_u16_le(mut out, vt | flags)
+        return .Ok(())
+    }
+    .Err(TYPE_E_UNSUPFORMAT)
+}
+
+priv fn sm_descriptor(
+    mut m: SltgMembers,
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    code: u32,
+    flags: u16,
+) -> Result<(u16, bool), i32> needs { Oleaut32AHost } {
+    let desc: Vec<u8> = []
+    if sm_encode_desc(mut m, mut w, lib, external, code, flags, 0u32, mut desc) is .Err(e) {
+        return .Err(e)
+    }
+    if desc.len() == 2u64 {
+        let .Some(val) = slice_u16(desc, 0u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        return .Ok((val, true))
+    }
+    let pos = match sltg_off(m.bytes.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    push_bytes(mut m.bytes, desc)
+    .Ok((pos, false))
+}
+
+priv fn is_sltg_int_vt(vt: u16) -> bool {
+    vt == 2u16 || vt == 3u16 || vt == 18u16 || vt == 19u16 || vt == 22u16 || vt == 23u16
+}
+
+priv fn sm_constant(mut m: SltgMembers, lib: Library, code: u32, ty: u32) -> Result<u16, i32> {
+    let pos = match sltg_off(m.bytes.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (vt, _) = match sm_type_code(lib, ty) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let (tag, bits, extra_off, has_extra) = if (code & 0x8000_0000u32) != 0u32 {
+        (low_u16(((code >> 26u32) & 31u32).to_u64()), code & 0x03FF_FFFFu32, 0u64, false)
+    } else {
+        let off = code.to_u64()
+        let .Some(t) = slice_u16(lib.values, off) else { return .Err(TYPE_E_INVDATAREAD) }
+        let .Some(b) = slice_u32(lib.values, off + 2u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        (t, b, off + 6u64, true)
+    }
+    if is_sltg_int_vt(vt) && is_sltg_int_vt(tag) {
+        let value = if tag == 2u16 {
+            u16_to_i16(low_u16(bits.to_u64())).to_i32().cast_unsigned()
+        } else {
+            bits
+        }
+        push_u32_le(mut m.bytes, value)
+        return .Ok(pos)
+    }
+    if (vt == 8u16 || vt == 30u16 || vt == 31u16) && tag == 8u16 {
+        if bits == NIL_U32 {
+            push_u16_le(mut m.bytes, SLTG_NONE)
+            return .Ok(pos)
+        }
+        if !has_extra || !has_range(lib.values, extra_off, bits.to_u64()) {
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        if sltg_sized_bytes(mut m.bytes, lib.values[extra_off..(extra_off + bits.to_u64())]) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(pos)
+    }
+    .Err(TYPE_E_UNSUPFORMAT)
+}
+
+priv fn sm_variable(
+    mut m: SltgMembers,
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    member: Member,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let .Variable { kind, value } = member.detail else { return .Err(TYPE_E_INVDATAREAD) }
+    let at = m.bytes.len()
+    m.bytes.resize_u8(at + 20u64, 0u8)
+    let name = match sw_name(mut w, clone_opt_str(member.doc.name)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (ty, is_inline) = match sm_descriptor(mut m, mut w, lib, external, member.ty, 0u16) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let (var_bits, val16) = if kind == 0u32 {
+        match sltg_off(value.to_u64()) {
+            .Ok(v) => (0u8, v)
+            .Err(e) => return .Err(e)
+        }
+    } else if kind == 2u32 {
+        match sm_constant(mut m, lib, value, member.ty) {
+            .Ok(v) => (0x10u8, v)
+            .Err(e) => return .Err(e)
+        }
+    } else if kind == 3u32 {
+        (0x40u8, 0u16)
+    } else {
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    m.bytes[at] = 0x2Au8
+    m.bytes[at + 1u64] = var_bits | if is_inline { 2u8 } else { 0u8 }
+    put_u16_le(mut m.bytes, at + 4u64, name)
+    put_u16_le(mut m.bytes, at + 6u64, val16)
+    put_u16_le(mut m.bytes, at + 8u64, ty)
+    put_u32_le(mut m.bytes, at + 10u64, member.id.cast_unsigned())
+    put_u16_le(mut m.bytes, at + 18u64, member.flags)
+    sm_help(mut m, w, member.doc, at + 14u64)
+}
+
+priv fn sm_function(
+    mut m: SltgMembers,
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    member: Member,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let .Function { kind, invoke, convention, vtable_offset, optional, params, entry, ordinal } = member.detail else {
+        return .Err(TYPE_E_INVDATAREAD)
+    }
+    let magic: u8 = match kind {
+        1u32 => 0x6Cu8
+        3u32 => 0xABu8
+        4u32 => 0xEBu8
+        _ => return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    if entry.is_some() || ordinal != SLTG_NONE { return .Err(TYPE_E_UNSUPFORMAT) }
+    if optional < 0i16 || convention > 7u32 || params.len() > 31u64 {
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    let at = m.bytes.len()
+    m.bytes.resize_u8(at + 24u64, 0u8)
+    let name = match sw_name(mut w, clone_opt_str(member.doc.name)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (ret, is_inline) = match sm_descriptor(mut m, mut w, lib, external, member.ty, 0u16) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let args = m.bytes.len()
+    let args_off = if params.is_empty() {
+        SLTG_NONE
+    } else {
+        match sltg_off(args) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    m.bytes[at] = magic
+    m.bytes[at + 1u64] = (low_u8(invoke.to_u64()) << 4u8) | 2u8
+    put_u16_le(mut m.bytes, at + 4u64, name)
+    put_u32_le(mut m.bytes, at + 6u64, member.id.cast_unsigned())
+    put_u16_le(mut m.bytes, at + 14u64, args_off)
+    m.bytes[at + 16u64] = (low_u8(params.len()) << 3u8) | low_u8(convention.to_u64())
+    let opt_u8 = low_u8(i16_to_u16(optional).to_u64())
+    m.bytes[at + 17u64] = (opt_u8 << 1u8) | if is_inline { 0x80u8 } else { 0u8 }
+    put_u16_le(mut m.bytes, at + 18u64, ret)
+    put_u16_le(mut m.bytes, at + 20u64, vtable_offset)
+    put_u16_le(mut m.bytes, at + 22u64, member.flags)
+    m.bytes.resize_u8(args + params.len() * 4u64, 0u8)
+    let opt_u64 = i16_to_u16(optional).to_u64()
+    for i in 0u64..params.len() {
+        let p = params[i]
+        if p.default_code.is_some()
+            || (p.flags & 0xFFE0u16) != 0u16
+            || ((p.flags & 0x10u16) != 0u16 && params.len() - i > opt_u64)
+        {
+            return .Err(TYPE_E_UNSUPFORMAT)
+        }
+        let pflags: u16 = match p.flags & 3u16 {
+            1u16 => 0u16
+            2u16 => 0x4000u16
+            3u16 => 0x8000u16
+            _ => 0xC000u16
+        }
+        if (p.flags & 4u16) != 0u16 { pflags |= 0x2000u16 }
+        if (p.flags & 8u16) != 0u16 { pflags |= 0x80u16 }
+        let raw_pn = match sw_name(mut w, clone_opt_str(p.name)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let pname = raw_pn & 0xFFFEu16
+        let (pty, pinline) = match sm_descriptor(mut m, mut w, lib, external, p.ty, pflags) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut m.bytes, args + i * 4u64, pname | if pinline { 1u16 } else { 0u16 })
+        put_u16_le(mut m.bytes, args + i * 4u64 + 2u64, pty)
+    }
+    sm_help(mut m, w, member.doc, at + 10u64)
+}
+
+priv fn sm_type_block(
+    mut w: SltgWriter,
+    lib: Library,
+    external: [ExternalImport],
+    ty: TypeInfo,
+) -> Result<Vec<u8>, i32> needs { Oleaut32AHost } {
+    let attr = ty.attr
+    if attr.flags > 0x1FFFu16 || ty.dll.is_some() { return .Err(TYPE_E_UNSUPFORMAT) }
+    if attr.funcs.to_u64() + attr.vars.to_u64() != ty.members.len()
+        || attr.impl_types.to_u64() != ty.implemented.len()
+    {
+        return .Err(TYPE_E_INVALIDSTATE)
+    }
+    let m = SltgMembers { bytes: [], refs: [], mapping: Map.new() }
+    let tail: Vec<u8> = []
+    tail.resize_u8(SLTG_TYPE_TAIL, 0xFFu8)
+    put_u16_le(mut tail, 0u64, attr.funcs)
+    put_u16_le(mut tail, 2u64, attr.vars)
+    put_u16_le(mut tail, 4u64, attr.impl_types)
+    put_u16_le(mut tail, 6u64, 0u16)
+    for k in 0x18u64..0x20u64 {
+        tail[k] = 0u8
+    }
+    if attr.impl_types > 0u16 {
+        if sm_implementations(mut m, mut w, lib, external, ty) is .Err(e) { return .Err(e) }
+        put_u16_le(mut tail, 12u64, 0u16)
+        let ilen = match sltg_off(m.bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut tail, 18u64, ilen)
+    }
+    if attr.kind == TKIND_ALIAS {
+        if ty.data == NIL_U32 { return .Err(TYPE_E_INVALIDSTATE) }
+        let (val, is_inline) = match sm_descriptor(mut m, mut w, lib, external, ty.data, 0u16) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut tail, 0x14u64, val)
+        put_u16_le(mut tail, 0x1Cu64, if is_inline { 1u16 } else { 0u16 })
+    }
+    let fc = attr.funcs.to_u64()
+    if fc > 0u64 {
+        let start = m.bytes.len()
+        let soff = match sltg_off(start) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut tail, 8u64, soff)
+        for i in 0u64..fc {
+            let at = m.bytes.len()
+            if sm_function(mut m, mut w, lib, external, ty.members[i]) is .Err(e) { return .Err(e) }
+            let next = if i + 1u64 == fc {
+                SLTG_NONE
+            } else {
+                match sltg_off(m.bytes.len()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            put_u16_le(mut m.bytes, at + 2u64, next)
+        }
+        let glen = match sltg_off(m.bytes.len() - start) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut tail, 14u64, glen)
+    }
+    let vc = attr.vars.to_u64()
+    if vc > 0u64 {
+        let start = m.bytes.len()
+        let soff = match sltg_off(start) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut tail, 10u64, soff)
+        for i in 0u64..vc {
+            let at = m.bytes.len()
+            if sm_variable(mut m, mut w, lib, external, ty.members[fc + i]) is .Err(e) {
+                return .Err(e)
+            }
+            let next = if i + 1u64 == vc {
+                SLTG_NONE
+            } else {
+                match sltg_off(m.bytes.len()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            put_u16_le(mut m.bytes, at + 2u64, next)
+        }
+        let glen = match sltg_off(m.bytes.len() - start) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        put_u16_le(mut tail, 16u64, glen)
+    }
+    if attr.instance_size > 0xFFFFu32 { return .Err(TYPE_E_SIZETOOBIG) }
+    put_u16_le(mut tail, 0x20u64, low_u16(attr.instance_size.to_u64()))
+    put_u16_le(mut tail, 0x22u64, attr.alignment)
+    if attr.kind == TKIND_INTERFACE || attr.kind == TKIND_DISPATCH {
+        put_u32_le(mut tail, 0x24u64, 0u32)
+    }
+    put_u16_le(mut tail, 0x28u64, attr.vtable_size)
+    put_u16_le(mut tail, 0x32u64, 0u16)
+    let mlen = match sltg_off(m.bytes.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    put_u16_le(mut tail, 0x34u64, mlen)
+    let refs = match sm_references(m) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let block: Vec<u8> = []
+    block.resize_u8(SLTG_TYPE_HEADER, 0xFFu8)
+    put_u16_le(mut block, 0u64, 0x0501u16)
+    if !refs.is_empty() {
+        put_u32_le(mut block, 2u64, low_u32(SLTG_TYPE_HEADER))
+    }
+    put_u32_le(mut block, 10u64, low_u32(SLTG_TYPE_HEADER + refs.len()))
+    put_u16_le(mut block, 18u64, attr.major)
+    put_u16_le(mut block, 20u64, attr.minor)
+    put_u32_le(mut block, 22u64, 0xFFFE_0000u32)
+    put_u16_le(mut block, 26u64, (attr.flags << 3u16) | 2u16)
+    block[28] = 2u8
+    block[29] = low_u8(attr.kind.to_u64())
+    put_u32_le(mut block, 30u64, 0u32)
+    push_bytes(mut block, refs)
+    push_bytes(mut block, [1u8, 0u8, 0xFFu8, 0xFFu8, 1u8])
+    push_u32_le(mut block, low_u32(m.bytes.len()))
+    push_bytes(mut block, m.bytes)
+    push_bytes(mut block, tail)
+    .Ok(move block)
+}
+
+priv fn sltg_index_name(seed: u64) -> [u8; 10] {
+    let name: [u8; 10] = [0x41u8; 10]
+    let n = seed
+    for i in 0u64..10u64 {
+        name[i] = 0x41u8 + low_u8(n % 26u64)
+        n /= 26u64
+    }
+    name
+}
+
+/// Serialize a Win32 `lib` (with already-compacted local `href`s) to SLTG format.
+pub fn serialize_sltg(lib: Library, external: [ExternalImport]) -> Result<Vec<u8>, i32> needs {
+    Oleaut32AHost,
+} {
+    if lib.attr.syskind != SYS_WIN32 { return .Err(TYPE_E_UNSUPFORMAT) }
+    if lib.metadata.help_context.len() > 0u64
+        || lib.metadata.custom.len() > 0u64
+        || lib.metadata.help_dll.is_some()
+    {
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    let count = lib.types.len()
+    let index_size = match sltg_off(SLTG_PREFIX.len() + 11u64 * count) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let help = match sltg_dict_new(lib) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let w = SltgWriter { names: [], offsets: Map.new(), help: move help }
+    let directory = match sw_library(mut w, lib) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let nblocks = match sltg_off(count + 2u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let file: Vec<u8> = [0x53u8, 0x4Cu8, 0x54u8, 0x47u8]
+    sltg_words(mut file, [nblocks, 9u16, index_size, 1u16])
+    push_bytes(mut file, IID_SLTG_SIGNATURE.to_le_bytes())
+    sltg_words(mut file, [0x44u16, 0u16, 0u16, SLTG_NONE])
+    let table = file.len()
+    file.resize_u8(table + (count + 1u64) * 8u64, 0u8)
+    push_bytes(mut file, SLTG_PREFIX)
+    for i in 0u64..count {
+        push_bytes(mut file, sltg_index_name(1u64 + i * 2u64))
+        file.push(0u8)
+    }
+    push_fill(mut file, 0u8, 9u64)
+    for i in 0u64..count {
+        let ty = lib.types[i]
+        let idx_nm = sltg_index_name(1u64 + i * 2u64)
+        let oth_nm = sltg_index_name(2u64 + i * 2u64)
+        if sw_type_entry(mut w, mut directory, ty, idx_nm, oth_nm) is .Err(e) {
+            return .Err(e)
+        }
+        let data = match sm_type_block(mut w, lib, external, ty) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let entry = table + i * 8u64
+        let noff = match sltg_off(SLTG_PREFIX.len() + i * 11u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let next_idx = match sltg_off(i + 2u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        put_u32_le(mut file, entry, low_u32(data.len()))
+        put_u16_le(mut file, entry + 4u64, noff)
+        put_u16_le(mut file, entry + 6u64, next_idx)
+        if writer_append(mut file, data) is .Err(e) { return .Err(e) }
+    }
+    if sw_finish(w, mut directory) is .Err(e) { return .Err(e) }
+    let last = table + count * 8u64
+    put_u32_le(mut file, last, low_u32(directory.len()))
+    put_u16_le(mut file, last + 4u64, 9u16)
+    if writer_append(mut file, directory) is .Err(e) { return .Err(e) }
+    let footer: Vec<u8> = []
+    sltg_words(mut footer, [1u16, 0xFFFEu16, 0x0A03u16, 0u16, SLTG_NONE, SLTG_NONE])
+    push_bytes(mut footer, IID_SLTG_SIGNATURE.to_le_bytes())
+    push_u32_le(mut footer, 8u32)
+    push_bytes(mut footer, [0x54u8, 0x59u8, 0x50u8, 0x45u8, 0x4Cu8, 0x49u8, 0x42u8, 0u8])
+    sltg_words(mut footer, [SLTG_NONE, SLTG_NONE, 0x0200u16, 0u16, 0u16, 0u16])
+    push_u32_le(mut footer, 0x71B2_39F4u32)
+    push_fill(mut footer, 0u8, 12u64)
+    if writer_append(mut file, footer) is .Err(e) { return .Err(e) }
+    .Ok(move file)
+}

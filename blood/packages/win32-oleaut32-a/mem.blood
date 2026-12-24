@@ -1,0 +1,858 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib.rs,
+// crates/win32-rt/src/misc/oleaut32.rs (variant_validate_type),
+// crates/win32-rt/src/path.rs (device_name), and
+// crates/win32-rt/src/kernel32/string/locale_data.rs (specific_lcid).
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/{typelib.c,vartype.c} and
+// dlls/kernelbase/{locale.c,kernelbase.rgs}.
+// Copyright 1997 Marcus Meissner, 2000, 2020 Alexandre Julliard,
+// 2003 Jon Griffiths, and the Wine project authors.
+
+/// Checked arithmetic, unaligned-safe (`align 1`) guest memory accessors,
+/// UTF-16LE / UTF-8 / `CP_ACP` text helpers, GUID serialization, `BSTR`
+/// allocation helpers, and locale/device-name helpers.
+namespace win32_oleaut32_a
+
+// ---------------------------------------------------------------------------
+// Checked integer and narrowing helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn u16_to_i16(v: u16) -> i16 {
+    if v >= 0x8000u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+pub fn i16_to_u16(v: i16) -> u16 {
+    if v < 0i16 { (v.to_i32() + 65536i32).to_u16() } else { v.to_u16() }
+}
+pub fn hr_to_rax(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+
+pub fn add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a { .None } else { .Some(a + b) }
+}
+
+pub fn sub_u64(a: u64, b: u64) -> Option<u64> {
+    if b > a { .None } else { .Some(a - b) }
+}
+
+pub fn mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn add_u32(a: u32, b: u32) -> Option<u32> {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xFFFF_FFFFu64 { .None } else { .Some(s.to_u32()) }
+}
+
+pub fn sub_u32(a: u32, b: u32) -> Option<u32> {
+    if b > a { .None } else { .Some(a - b) }
+}
+
+pub fn mul_u32(a: u32, b: u32) -> Option<u32> {
+    let p = a.to_u64() * b.to_u64()
+    if p > 0xFFFF_FFFFu64 { .None } else { .Some(p.to_u32()) }
+}
+
+pub fn add_u16(a: u16, b: u16) -> Option<u16> {
+    let s = a.to_u32() + b.to_u32()
+    if s > 0xFFFFu32 { .None } else { .Some(s.to_u16()) }
+}
+
+pub fn mul_u16(a: u16, b: u16) -> Option<u16> {
+    let p = a.to_u32() * b.to_u32()
+    if p > 0xFFFFu32 { .None } else { .Some(p.to_u16()) }
+}
+
+pub fn align_up_u64(v: u64, a: u64) -> u64 {
+    if a <= 1u64 { return v }
+    let r = v % a
+    if r == 0u64 { v } else { v + (a - r) }
+}
+
+pub fn checked_next_mult_u32(v: u32, a: u32) -> Option<u32> {
+    if a == 0u32 { return .None }
+    let r = v % a
+    if r == 0u32 { .Some(v) } else { add_u32(v, a - r) }
+}
+
+pub fn count_ones_u16(x: u16) -> u32 {
+    let c: u32 = 0u32
+    let v = x
+    while v != 0u16 {
+        c += (v & 1u16).to_u32()
+        v >>= 1u16
+    }
+    c
+}
+
+pub fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn pair_u32(lo: u16, hi: u16) -> u32 {
+    lo.to_u32() | (hi.to_u32() << 16u32)
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn min_u16(a: u16, b: u16) -> u16 { if a < b { a } else { b } }
+pub fn max_u16(a: u16, b: u16) -> u16 { if a > b { a } else { b } }
+pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+// ---------------------------------------------------------------------------
+// Unaligned little-endian byte-slice helpers
+// ---------------------------------------------------------------------------
+
+pub fn has_range(bytes: [u8], off: u64, len: u64) -> bool {
+    let .Some(end) = add_u64(off, len) else { return false }
+    end <= bytes.len()
+}
+
+pub fn slice_u8(bytes: [u8], off: u64) -> Option<u8> {
+    if off >= bytes.len() { .None } else { .Some(bytes[off]) }
+}
+
+pub fn slice_u16(bytes: [u8], off: u64) -> Option<u16> {
+    if !has_range(bytes, off, 2u64) { return .None }
+    .Some(std.bytes.load_u16_le(bytes, off))
+}
+
+pub fn slice_u16_be(bytes: [u8], off: u64) -> Option<u16> {
+    if !has_range(bytes, off, 2u64) { return .None }
+    .Some((bytes[off].to_u16() << 8u16) | bytes[off + 1u64].to_u16())
+}
+
+pub fn slice_u32(bytes: [u8], off: u64) -> Option<u32> {
+    if !has_range(bytes, off, 4u64) { return .None }
+    .Some(std.bytes.load_u32_le(bytes, off))
+}
+
+pub fn slice_u64(bytes: [u8], off: u64) -> Option<u64> {
+    if !has_range(bytes, off, 8u64) { return .None }
+    .Some(std.bytes.load_u64_le(bytes, off))
+}
+
+pub fn slice_starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if bytes[i] != prefix[i] { return false }
+    }
+    true
+}
+
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn slice_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push(low_u8(v.to_u64()))
+    out.push(low_u8((v >> 8u16).to_u64()))
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push(low_u8(v.to_u64()))
+    out.push(low_u8((v >> 8u32).to_u64()))
+    out.push(low_u8((v >> 16u32).to_u64()))
+    out.push(low_u8((v >> 24u32).to_u64()))
+}
+
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, low_u32(v))
+    push_u32_le(mut out, low_u32(v >> 32u64))
+}
+
+pub fn push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+pub fn push_fill(mut out: Vec<u8>, byte: u8, count: u64) {
+    for _ in 0u64..count {
+        out.push(byte)
+    }
+}
+
+pub fn put_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = low_u8(v.to_u64())
+    buf[off + 1u64] = low_u8((v >> 8u16).to_u64())
+}
+
+pub fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = low_u8(v.to_u64())
+    buf[off + 1u64] = low_u8((v >> 8u32).to_u64())
+    buf[off + 2u64] = low_u8((v >> 16u32).to_u64())
+    buf[off + 3u64] = low_u8((v >> 24u32).to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory accessors
+// ---------------------------------------------------------------------------
+
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    add_u64(base, len - 1u64).is_some()
+}
+
+pub fn check_access(addr: u64, bytes: u64, write: bool) -> bool needs { Oleaut32AHost } {
+    if !checked_va_span(addr, bytes) { return false }
+    if bytes == 0u64 { return addr != 0u64 }
+    !Oleaut32AHost.is_inaccessible(addr, bytes, write)
+}
+
+pub fn readable(addr: u64, elem_size: u64, count: u64) -> bool needs { Oleaut32AHost } {
+    if addr == 0u64 { return false }
+    let .Some(bytes) = mul_u64(elem_size, count) else { return false }
+    if bytes == 0u64 { return true }
+    if !checked_va_span(addr, bytes) { return false }
+    !Oleaut32AHost.is_inaccessible(addr, bytes, false)
+}
+
+pub fn writable(addr: u64, elem_size: u64, count: u64) -> bool needs { Oleaut32AHost } {
+    if addr == 0u64 { return false }
+    let .Some(bytes) = mul_u64(elem_size, count) else { return false }
+    if bytes == 0u64 { return true }
+    if !checked_va_span(addr, bytes) { return false }
+    !Oleaut32AHost.is_inaccessible(addr, bytes, true)
+}
+
+pub fn optional_writable(addr: u64, size: u64) -> bool needs { Oleaut32AHost } {
+    addr == 0u64 || writable(addr, size, 1u64)
+}
+
+pub fn rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(va)
+}
+pub fn rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(va)
+}
+pub fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va)
+}
+pub fn rd_i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+}
+pub fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va)
+}
+
+pub fn wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(va, v)
+}
+pub fn wr_u16(va: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(va, v)
+}
+pub fn wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+}
+pub fn wr_i32(va: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v.cast_unsigned())
+}
+pub fn wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v)
+}
+
+pub fn wr_zero(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.zero(va, len)
+    }
+}
+
+pub fn guest_copy(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.copy(dst, src, len)
+    }
+}
+
+pub fn guest_read_bytes(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    if len == 0u64 { return out }
+    out.resize_u8(len, 0u8)
+    port_guest_mem.GuestMemSys.read_into(va, mut out, len)
+    out
+}
+
+pub fn guest_write_bytes(va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if src.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, src, src.len())
+    }
+}
+
+pub fn rd_guid(va: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(va, mut b, 16u64)
+    port_bytes.Guid.from_le_bytes(b)
+}
+
+pub fn wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let b = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(va, b, 16u64)
+}
+
+pub fn rd_var24(va: u64) -> [u64; 3] needs { port_guest_mem.GuestMemSys } {
+    [rd_u64(va), rd_u64(va + 8u64), rd_u64(va + 16u64)]
+}
+
+pub fn wr_var24(va: u64, v: [u64; 3]) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(va, v[0])
+    wr_u64(va + 8u64, v[1])
+    wr_u64(va + 16u64, v[2])
+}
+
+/// Clear a valid `QueryInterface` output slot and read an unaligned `Guid`.
+pub fn query_iid(iid_va: u64, out_va: u64) -> Result<port_bytes.Guid, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if !writable(out_va, 8u64, 1u64) { return .Err(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if !readable(iid_va, 16u64, 1u64) { return .Err(E_POINTER) }
+    .Ok(rd_guid(iid_va))
+}
+
+// ---------------------------------------------------------------------------
+// Text, UTF-16LE, CP_ACP, GUID formatting, and BSTR helpers
+// ---------------------------------------------------------------------------
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 0x61u8 && b <= 0x7Au8 { b - 0x20u8 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(ascii_lower_byte(raw[i]))
+    }
+    (try std.text.from_utf8(out)).ok() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(ascii_upper_byte(raw[i]))
+    }
+    (try std.text.from_utf8(out)).ok() ?? s.clone()
+}
+
+pub fn matches_name(name: Option<str>, text: str) -> bool {
+    let .Some(s) = name else { return false }
+    if win32_rt_base.ascii_eq_ignore_case(s, text) { return true }
+    // Fallback Unicode simple lowercase comparison for non-ASCII BMP/SMP letters.
+    let rs: [u8] = s
+    let is_ascii = true
+    for i in 0u64..rs.len() {
+        if rs[i] >= 0x80u8 {
+            is_ascii = false
+            break
+        }
+    }
+    if is_ascii { return false }
+    simple_unicode_lower(s) == simple_unicode_lower(text)
+}
+
+priv fn simple_unicode_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let raw: [u8] = s
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        let b0 = raw[pos].to_u32()
+        let cp: u32 = if b0 < 0x80u32 {
+            pos += 1u64
+            b0
+        } else if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < n {
+            let v = ((b0 & 0x1Fu32) << 6u32) | (raw[pos + 1u64].to_u32() & 0x3Fu32)
+            pos += 2u64
+            v
+        } else if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < n {
+            let v = ((b0 & 0x0Fu32) << 12u32)
+                | ((raw[pos + 1u64].to_u32() & 0x3Fu32) << 6u32)
+                | (raw[pos + 2u64].to_u32() & 0x3Fu32)
+            pos += 3u64
+            v
+        } else if (b0 & 0xF8u32) == 0xF0u32 && pos + 3u64 < n {
+            let v = ((b0 & 0x07u32) << 18u32)
+                | ((raw[pos + 1u64].to_u32() & 0x3Fu32) << 12u32)
+                | ((raw[pos + 2u64].to_u32() & 0x3Fu32) << 6u32)
+                | (raw[pos + 3u64].to_u32() & 0x3Fu32)
+            pos += 4u64
+            v
+        } else {
+            pos += 1u64
+            b0
+        }
+        let lc: u32 = if cp >= 0x41u32 && cp <= 0x5Au32 {
+            cp + 0x20u32
+        } else if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
+            cp + 0x20u32
+        } else if cp >= 0x0391u32 && cp <= 0x03A1u32 {
+            cp + 0x20u32
+        } else if cp >= 0x03A3u32 && cp <= 0x03ABu32 {
+            cp + 0x20u32
+        } else if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+            cp + 0x20u32
+        } else {
+            cp
+        }
+        push_utf8_char(mut b, lc)
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn push_utf8_char(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(low_u8(cp.to_u64()))
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Format a GUID matching Windows `GUID` Debug: `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_win_guid(g: port_bytes.Guid) -> str {
+    let s: str = "{"
+    s.push(ascii_upper(g.to_string()))
+    s.push("}")
+    s
+}
+
+/// Format an unsigned integer as lowercase hexadecimal with no leading zeros.
+pub fn fmt_hex_u32(v: u32) -> str {
+    if v == 0u32 { return "0" }
+    let full = std.text.fmt_hex_u64(v.to_u64(), 8u64)
+    let raw: [u8] = full
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() && raw[i] == '0' {
+        i += 1u64
+    }
+    full[i..raw.len()].clone()
+}
+
+pub fn fmt_hex_u16(v: u16) -> str {
+    fmt_hex_u32(v.to_u32())
+}
+
+pub fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64_radix(s, 16u8)
+    let .Some(v) = parsed else { return .None }
+    if v > 0xFFFFu64 { .None } else { .Some(v.to_u16()) }
+}
+
+pub fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64_radix(s, 16u8)
+    let .Some(v) = parsed else { return .None }
+    if v > 0xFFFF_FFFFu64 { .None } else { .Some(v.to_u32()) }
+}
+
+pub fn parse_dec_u16(s: str) -> Option<u16> {
+    if s.is_empty() { return .None }
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(v) = parsed else { return .None }
+    if v > 0xFFFFu64 { .None } else { .Some(v.to_u16()) }
+}
+
+/// Split `s` at the last occurrence of byte `sep`.
+pub fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let raw: [u8] = s
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == sep {
+            return .Some((s[0u64..i].clone(), s[(i + 1u64)..raw.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Split `s` at the first occurrence of ASCII substring `pat`.
+pub fn split_once_str(s: str, pat: str) -> Option<(str, str)> {
+    let .Ok(pos) = (try s.find(pat)) else { return .None }
+    .Some((s[0u64..pos].clone(), s[(pos + pat.len())..s.len()].clone()))
+}
+
+pub fn str_contains_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 { return true }
+    }
+    false
+}
+
+/// Read a NUL-terminated UTF-16LE string from unaligned guest memory, bounded
+/// by `MAX_GUEST_WCHARS` code units (excluding NUL).
+pub fn guest_text(va: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if va == 0u64 { return .Err(E_INVALIDARG) }
+    let bytes: Vec<u8> = []
+    let checked: u64 = 0u64
+    let units: u64 = 0u64
+    while units < MAX_GUEST_WCHARS {
+        let .Some(pos) = add_u64(va, units * 2u64) else { return .Err(E_INVALIDARG) }
+        if !checked_va_span(pos, 2u64) { return .Err(E_INVALIDARG) }
+        if checked < 2u64 {
+            let rem = 4096u64 - (pos & 4095u64)
+            let span = if rem < 2u64 { 2u64 } else { rem }
+            let probe = if checked_va_span(pos, span) { span } else { 2u64 }
+            if Oleaut32AHost.is_inaccessible(pos, probe, false) { return .Err(E_INVALIDARG) }
+            checked = probe
+        }
+        let u = rd_u16(pos)
+        if u == 0u16 {
+            return match try win32_rt_base.utf16le_to_utf8_lossy(bytes) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err(E_INVALIDARG)
+            }
+        }
+        push_u16_le(mut bytes, u)
+        checked -= 2u64
+        units += 1u64
+    }
+    .Err(TYPE_E_SIZETOOBIG)
+}
+
+/// Read raw NUL-terminated UTF-16LE code units (bounded by `max_units`).
+pub fn guest_wide_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if va == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(pos) = add_u64(va, i * 2u64) else { return .None }
+        if !readable(pos, 2u64, 1u64) { return .None }
+        let u = rd_u16(pos)
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+        i += 1u64
+    }
+    .None
+}
+
+/// Read a NUL-terminated 8-bit string (bounded by `max_bytes`).
+pub fn guest_cstr_bytes(va: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if va == 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < max_bytes {
+        let .Some(pos) = add_u64(va, i) else { return .None }
+        if !readable(pos, 1u64, 1u64) { return .None }
+        let b = rd_u8(pos)
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+        i += 1u64
+    }
+    .None
+}
+
+pub fn utf8_lossy(raw: [u8]) -> str {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n && (raw[i + 1u64] & 0xC0u8) == 0x80u8 {
+            out.push_bytes(raw[i..(i + 2u64)])
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n
+            && (raw[i + 1u64] & 0xC0u8) == 0x80u8 && (raw[i + 2u64] & 0xC0u8) == 0x80u8
+        {
+            out.push_bytes(raw[i..(i + 3u64)])
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n
+            && (raw[i + 1u64] & 0xC0u8) == 0x80u8
+            && (raw[i + 2u64] & 0xC0u8) == 0x80u8
+            && (raw[i + 3u64] & 0xC0u8) == 0x80u8
+        {
+            out.push_bytes(raw[i..(i + 4u64)])
+            i += 4u64
+        } else {
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Decode `CP_ACP` bytes to UTF-8 (defaults to UTF-8 matching `win32-rt` ACP).
+pub fn acp_decode(raw: [u8]) -> str needs { Oleaut32AHost } {
+    if raw.is_empty() { return "" }
+    if Oleaut32AHost.acp_mb_to_utf8(raw) is .Some(s) {
+        return s
+    }
+    utf8_lossy(raw)
+}
+
+/// Encode UTF-16 code units to `CP_ACP` losslessly (defaults to UTF-8 matching `win32-rt`).
+pub fn acp_encode_units(units: [u16]) -> Result<(Vec<u8>, bool), i32> needs { Oleaut32AHost } {
+    if units.is_empty() { return .Ok(([], false)) }
+    match Oleaut32AHost.acp_units_to_mb(units) {
+        .Ok(v) => return .Ok((move v, false))
+        .Invalid => return .Err(TYPE_E_TYPEMISMATCH)
+        .UseDefault => {}
+    }
+    let out: Vec<u8> = []
+    let replaced = false
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i].to_u32()
+        i += 1u64
+        let cp = if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i < n && units[i] >= 0xDC00u16 && units[i] <= 0xDFFFu16 {
+                let lo = units[i].to_u32()
+                i += 1u64
+                0x1_0000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            } else {
+                replaced = true
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            replaced = true
+            0xFFFDu32
+        } else {
+            u
+        }
+        let tmp = std.bytes.Bytes.new()
+        push_utf8_char(mut tmp, cp)
+        let tv = std.bytes.Bytes.into_vec(move tmp)
+        push_bytes(mut out, tv)
+    }
+    .Ok((move out, replaced))
+}
+
+pub fn acp_encode_str_strict(s: str) -> Result<Vec<u8>, i32> needs { Oleaut32AHost } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    match acp_encode_units(units) {
+        .Ok((bytes, replaced)) => if replaced { .Err(TYPE_E_TYPEMISMATCH) } else { .Ok(move bytes) }
+        .Err(hr) => .Err(hr)
+    }
+}
+
+/// Allocate a `BSTR` via `Oleaut32AHost.sys_alloc_string_len` from a UTF-8 `str`.
+pub fn alloc_bstr_text(mut state: Oleaut32AState, text: str) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let bytes = win32_rt_base.utf8_to_utf16le(text)
+    let len_u16 = bytes.len() / 2u64
+    if len_u16 > 0xFFFF_FFFFu64 { return .Err(E_OUTOFMEMORY) }
+    if len_u16 == 0u64 {
+        let .Some(tmp) = heap_alloc(mut state, 2u64, true) else { return .Err(E_OUTOFMEMORY) }
+        let bstr = Oleaut32AHost.sys_alloc_string_len(tmp, 0u32)
+        heap_free(mut state, tmp)
+        return if bstr == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(bstr) }
+    }
+    let .Some(tmp) = heap_alloc(mut state, bytes.len(), false) else { return .Err(E_OUTOFMEMORY) }
+    guest_write_bytes(tmp, bytes)
+    let bstr = Oleaut32AHost.sys_alloc_string_len(tmp, len_u16.to_u32())
+    heap_free(mut state, tmp)
+    if bstr == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(bstr) }
+}
+
+/// Allocate a `BSTR` from raw byte slice via `Oleaut32AHost.sys_alloc_string_byte_len`.
+pub fn alloc_bstr_bytes(mut state: Oleaut32AState, data: [u8]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if data.len() > 0xFFFF_FFFFu64 { return .Err(E_OUTOFMEMORY) }
+    if data.is_empty() {
+        let bstr = Oleaut32AHost.sys_alloc_string_byte_len(0u64, 0u32)
+        return if bstr == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(bstr) }
+    }
+    let .Some(tmp) = heap_alloc(mut state, data.len(), false) else { return .Err(E_OUTOFMEMORY) }
+    guest_write_bytes(tmp, data)
+    let bstr = Oleaut32AHost.sys_alloc_string_byte_len(tmp, data.len().to_u32())
+    heap_free(mut state, tmp)
+    if bstr == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(bstr) }
+}
+
+/// Atomically allocate and write optional `BSTR` outputs, freeing all on failure.
+pub fn write_texts(mut state: Oleaut32AState, pairs: [(u64, Option<str>)]) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    for i in 0u64..pairs.len() {
+        let out = pairs[i].0
+        if out != 0u64 && !writable(out, 8u64, 1u64) { return E_INVALIDARG }
+    }
+    let pending: Vec<(u64, u64)> = []
+    for i in 0u64..pairs.len() {
+        let out = pairs[i].0
+        if out == 0u64 { continue }
+        let bstr = match pairs[i].1 {
+            .None => 0u64
+            .Some(s) => match alloc_bstr_text(mut state, s) {
+                .Ok(b) => b
+                .Err(hr) => {
+                    for j in 0u64..pending.len() {
+                        Oleaut32AHost.sys_free_string(pending[j].1)
+                    }
+                    return hr
+                }
+            }
+        }
+        pending.push((out, bstr))
+    }
+    for i in 0u64..pending.len() {
+        wr_u64(pending[i].0, pending[i].1)
+    }
+    S_OK
+}
+
+/// Check reserved DOS/Win32 console device names (mirrors `win32-rt/src/path.rs`).
+pub fn is_device_name(win: str) -> bool {
+    if win.starts_with("\\\\") && !win.starts_with("\\\\?\\") { return false }
+    if win.starts_with("\\\\?\\Volume{") || win.starts_with("\\\\.\\Volume{") { return false }
+    let base = win.clone()
+    let raw: [u8] = win
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == '\\' || raw[i] == '/' { start = i + 1u64 }
+    }
+    base = ascii_upper(win[start..raw.len()].clone())
+    if split_once_str(base, ".") is .Some((head, _)) {
+        base = move head
+    }
+    base == "NUL" || base == "CONOUT$" || base == "CONIN$" || base == "CON"
+}
+
+/// `ConvertDefaultLocale` fallback matching Wine 12.0-rc2 `locale_data.rs`.
+pub fn convert_default_locale(lcid: u32) -> u32 needs { Oleaut32AHost } {
+    if Oleaut32AHost.convert_default_locale(lcid) is .Some(v) { return v }
+    match lcid {
+        0u32 | 0x0400u32 | 0x0C00u32 | 0x1000u32 | 0x0800u32 | 0x1400u32 => 0x0409u32
+        _ => specific_lcid(lcid)
+    }
+}
+
+priv fn specific_lcid(id: u32) -> u32 {
+    if (id >= 0x0001u32 && id <= 0x0003u32)
+        || (id >= 0x0005u32 && id <= 0x0009u32)
+        || (id >= 0x000Bu32 && id <= 0x003Bu32)
+        || (id >= 0x003Eu32 && id <= 0x0044u32)
+        || (id >= 0x0046u32 && id <= 0x0058u32)
+        || id == 0x005Bu32 || id == 0x005Cu32 || id == 0x005Eu32
+        || (id >= 0x0061u32 && id <= 0x0066u32)
+        || id == 0x0068u32
+        || (id >= 0x006Au32 && id <= 0x0072u32)
+        || (id >= 0x0074u32 && id <= 0x0078u32)
+        || id == 0x007Au32 || id == 0x007Cu32 || id == 0x007Eu32
+        || (id >= 0x0080u32 && id <= 0x0083u32)
+        || (id >= 0x0085u32 && id <= 0x0088u32)
+        || id == 0x008Cu32 || id == 0x0091u32 || id == 0x0092u32
+    {
+        return id + 0x0400u32
+    }
+    match id {
+        0x0004u32 | 0x7804u32 => 0x0804u32
+        0x000Au32 => 0x0C0Au32
+        0x003Cu32 => 0x083Cu32
+        0x003Du32 | 0x005Au32 | 0x0060u32 | 0x0079u32 | 0x0084u32 | 0x0460u32 => 0x1000u32
+        0x0045u32 => 0x0845u32
+        0x0059u32 | 0x7C59u32 => 0x0859u32
+        0x005Du32 | 0x7C5Du32 => 0x085Du32
+        0x005Fu32 | 0x7C5Fu32 => 0x085Fu32
+        0x0067u32 | 0x7C67u32 => 0x0867u32
+        0x0073u32 => 0x0873u32
+        0x641Au32 => 0x201Au32
+        0x681Au32 | 0x781Au32 => 0x141Au32
+        0x6C1Au32 => 0x281Au32
+        0x701Au32 | 0x7C1Au32 => 0x241Au32
+        0x703Bu32 => 0x243Bu32
+        0x742Cu32 => 0x082Cu32
+        0x743Bu32 => 0x203Bu32
+        0x7814u32 => 0x0814u32
+        0x782Cu32 => 0x042Cu32
+        0x783Bu32 => 0x1C3Bu32
+        0x7843u32 => 0x0843u32
+        0x7850u32 => 0x0450u32
+        0x785Du32 => 0x045Du32
+        0x7C04u32 => 0x0C04u32
+        0x7C14u32 => 0x0414u32
+        0x7C28u32 => 0x0428u32
+        0x7C2Eu32 => 0x082Eu32
+        0x7C3Bu32 => 0x143Bu32
+        _ => id
+    }
+}
+
+/// Validate a standalone/modifier `VARTYPE` (mirrors `oleaut32.rs`).
+pub fn variant_validate_type(vt: u16) -> i32 {
+    let extra = vt & (0xFFFFu16 ^ VT_TYPEMASK)
+    let base = vt & VT_TYPEMASK
+    if (extra & (VT_VECTOR | VT_RESERVED)) == 0u16
+        && (base < VT_VOID || base == VT_RECORD || base == VT_CLSID)
+    {
+        if (extra & (VT_BYREF | VT_ARRAY)) != 0u16 && base <= VT_NULL {
+            return DISP_E_BADVARTYPE
+        }
+        if base != 15u16 {
+            return S_OK
+        }
+    }
+    DISP_E_BADVARTYPE
+}
+
+pub fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+pub fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}

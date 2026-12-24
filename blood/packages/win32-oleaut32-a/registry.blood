@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib.rs
+// (QueryPathOfRegTypeLib, RegisterTypeLib, RegisterTypeLibForUser,
+// LoadTypeLib, LoadTypeLibEx, LoadRegTypeLib, UnRegisterTypeLib,
+// UnRegisterTypeLibForUser) and Wine 12.0-rc2 dlls/oleaut32/typelib.c.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman for CodeWeavers, 2013 Andrew Eikum for CodeWeavers,
+// and the Wine project authors.
+
+/// Type-library registration, lookup, loading, and unregistration exports.
+namespace win32_oleaut32_a
+
+pub fn platform_name(syskind: u32) -> Option<str> {
+    match syskind {
+        0u32 => .Some("win16")
+        1u32 => .Some("win32")
+        3u32 => .Some("win64")
+        _ => .None
+    }
+}
+
+pub fn version_key(id: port_bytes.Guid, major: u16, minor: u16) -> str {
+    let s: str = "TypeLib\\"
+    s.push(format_win_guid(id))
+    s.push("\\")
+    s.push(fmt_hex_u16(major))
+    s.push(".")
+    s.push(fmt_hex_u16(minor))
+    s
+}
+
+priv fn reg_set_default(user_scope: bool, key: str, text: str) -> Result<(), i32> needs { Oleaut32AHost } {
+    if Oleaut32AHost.reg_set_string(user_scope, key, "", text, false) {
+        .Ok(())
+    } else {
+        .Err(E_FAIL)
+    }
+}
+
+/// Resolve a registered type-library path across `HKCU\Software\Classes` then `HKCR`.
+pub fn find_reg_path(id: port_bytes.Guid, major: u16, minor: u16, lcid: u32) -> Result<str, i32> needs {
+    Oleaut32AHost,
+} {
+    let gstr = format_win_guid(id)
+    let base_key: str = "TypeLib\\"
+    base_key.push(gstr)
+    let has_ver = false
+    let best_maj: u16 = 0u16
+    let best_min: u16 = 0u16
+    let any_ver = major == 0xFFFFu16 && minor == 0xFFFFu16
+    for ri in 0u64..2u64 {
+        let user_scope = ri == 0u64
+        let subkeys = match Oleaut32AHost.reg_enum_subkeys(user_scope, base_key) {
+            .Ok(v) => move v
+            .NotFound => continue
+            .AccessError => return .Err(TYPE_E_REGISTRYACCESS)
+        }
+        for i in 0u64..subkeys.len() {
+            let .Some((hi_s, lo_s)) = split_once_str(subkeys[i].clone(), ".") else { continue }
+            let .Some(hi) = parse_hex_u16(hi_s) else { continue }
+            let .Some(lo) = parse_hex_u16(lo_s) else { continue }
+            if !any_ver && (hi != major || lo < minor) { continue }
+            let is_exact = hi == major && lo == minor
+            let best_exact = has_ver && best_maj == major && best_min == minor
+            let higher = !has_ver || hi > best_maj || (hi == best_maj && lo > best_min)
+            if !best_exact && (is_exact || higher) {
+                has_ver = true
+                best_maj = hi
+                best_min = lo
+            }
+        }
+    }
+    if !has_ver { return .Err(TYPE_E_LIBNOTREGISTERED) }
+    let vkey = version_key(id, best_maj, best_min)
+    let langs: [u32; 3] = [lcid, (lcid & 0xFFFFu32) >> 10u32, 0u32]
+    for ai in 0u64..2u64 {
+        let arch = if ai == 0u64 { "win64" } else { "win32" }
+        for li in 0u64..3u64 {
+            let lang = langs[li]
+            let sub = vkey.clone()
+            sub.push("\\")
+            sub.push(fmt_hex_u32(lang))
+            sub.push("\\")
+            sub.push(arch)
+            for ri in 0u64..2u64 {
+                let user_scope = ri == 0u64
+                match Oleaut32AHost.reg_get_string(user_scope, sub, "") {
+                    .Found(p) => return .Ok(move p)
+                    .NotFound => {}
+                    .AccessError => return .Err(TYPE_E_REGISTRYACCESS)
+                }
+            }
+            if lang == 0u32 { break }
+        }
+    }
+    .Err(TYPE_E_LIBNOTREGISTERED)
+}
+
+/// `oleaut32!QueryPathOfRegTypeLib` (ordinal 164).
+pub fn query_path_of_reg_typelib(
+    mut state: Oleaut32AState,
+    id_va: u64,
+    major: u16,
+    minor: u16,
+    lcid: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(id_va, 16u64, 1u64) || !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
+    let id = rd_guid(id_va)
+    let path = match find_reg_path(id, major, minor, lcid) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    match alloc_bstr_text(mut state, path) {
+        .Ok(bstr) => { wr_u64(out_va, bstr); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv struct RegInterface {
+    pub id: port_bytes.Guid
+    pub name: Option<str>
+    pub proxy: str
+}
+
+priv struct Registration {
+    pub attr: LibAttr
+    pub title: Option<str>
+    pub interfaces: Vec<RegInterface>
+}
+
+priv fn read_registration(mut state: Oleaut32AState, obj_va: u64) -> Result<Registration, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let attr = match read_com_lib_attr(mut state, obj_va) {
+        .Ok(a) => a
+        .Err(_) => return .Err(E_FAIL)
+    }
+    if platform_name(attr.syskind).is_none() { return .Err(E_FAIL) }
+    let title = match com_lib_documentation(mut state, obj_va, -1i32) {
+        .Ok(t) => move t
+        .Err(_) => return .Err(E_FAIL)
+    }
+    let count_raw = match call_com_raw(mut state, obj_va, 3u64, []) {
+        .Ok(v) => v
+        .Err(_) => return .Err(E_FAIL)
+    }
+    let count = low_u32(count_raw)
+    if count > 0xFFFFu32 { return .Err(E_FAIL) }
+    let interfaces: Vec<RegInterface> = []
+    let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_FAIL) }
+    for idx in 0u64..count.to_u64() {
+        wr_u64(slot, 0u64)
+        if call_com_hr(mut state, obj_va, 5u64, [idx, slot]) is .Err(_) {
+            heap_free(mut state, slot)
+            return .Err(E_FAIL)
+        }
+        let kind = rd_u32(slot)
+        if kind != TKIND_INTERFACE && kind != TKIND_DISPATCH { continue }
+        wr_u64(slot, 0u64)
+        if call_com_hr(mut state, obj_va, 4u64, [idx, slot]) is .Err(_) {
+            heap_free(mut state, slot)
+            return .Err(E_FAIL)
+        }
+        let info_raw = rd_u64(slot)
+        let info_va = match metadata_ptr(mut state, info_raw, false) {
+            .Ok(v) => v
+            .Err(_) => { heap_free(mut state, slot); return .Err(E_FAIL) }
+        }
+        let desc_res = read_com_type_attr(mut state, info_va)
+        com_release_raw(mut state, info_va)
+        let desc = match desc_res {
+            .Ok(d) => d
+            .Err(_) => { heap_free(mut state, slot); return .Err(E_FAIL) }
+        }
+        if is_automation_interface(kind, desc.flags) {
+            let iname = match com_lib_documentation(mut state, obj_va, low_i32(idx)) {
+                .Ok(n) => move n
+                .Err(_) => { heap_free(mut state, slot); return .Err(E_FAIL) }
+            }
+            let proxy = if desc.kind == TKIND_INTERFACE || (desc.flags & TYPEFLAG_FDUAL) != 0u16 {
+                "{00020424-0000-0000-C000-000000000046}"
+            } else {
+                "{00020420-0000-0000-C000-000000000046}"
+            }
+            interfaces.push(RegInterface { id: desc.guid, name: move iname, proxy })
+        }
+    }
+    heap_free(mut state, slot)
+    .Ok(Registration { attr, title: move title, interfaces: move interfaces })
+}
+
+priv fn write_registration(
+    reg: Registration,
+    user_scope: bool,
+    path: str,
+    help: Option<str>,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let attr = reg.attr
+    let .Some(plat) = platform_name(attr.syskind) else { return .Err(E_FAIL) }
+    let key = version_key(attr.guid, attr.major, attr.minor)
+    if reg.title is .Some(t) {
+        if reg_set_default(user_scope, key, t) is .Err(hr) { return .Err(hr) }
+    }
+    let pkey = key.clone()
+    pkey.push("\\")
+    pkey.push(fmt_hex_u32(attr.lcid))
+    pkey.push("\\")
+    pkey.push(plat)
+    if reg_set_default(user_scope, pkey, path) is .Err(hr) { return .Err(hr) }
+    let fkey = key.clone()
+    fkey.push("\\FLAGS")
+    let fval: str = ""
+    std.text.push_u64(mut fval, attr.flags.to_u64())
+    if reg_set_default(user_scope, fkey, fval) is .Err(hr) { return .Err(hr) }
+    let hkey = key.clone()
+    hkey.push("\\HELPDIR")
+    let hdir = match help {
+        .Some(d) => {
+            if !Oleaut32AHost.reg_set_string(user_scope, hkey, "", d, false) {
+                return .Err(E_FAIL)
+            }
+            true
+        }
+        .None => {
+            let (file, _) = split_resource(path)
+            let dir = match rsplit_once_byte(file, '\\') {
+                .Some((d, _)) => move d
+                .None => move file
+            }
+            if !Oleaut32AHost.reg_set_string(user_scope, hkey, "", dir, true) {
+                return .Err(E_FAIL)
+            }
+            true
+        }
+    }
+    let _ = hdir
+    let lib_guid_str = format_win_guid(attr.guid)
+    let ver_str = fmt_hex_u16(attr.major)
+    ver_str.push(".")
+    ver_str.push(fmt_hex_u16(attr.minor))
+    for i in 0u64..reg.interfaces.len() {
+        let iface = reg.interfaces[i]
+        let ikey: str = "Interface\\"
+        ikey.push(format_win_guid(iface.id))
+        if iface.name is .Some(n) {
+            if reg_set_default(user_scope, ikey, n) is .Err(hr) { return .Err(hr) }
+        }
+        let ps = ikey.clone()
+        ps.push("\\ProxyStubClsid")
+        if reg_set_default(user_scope, ps, iface.proxy) is .Err(hr) { return .Err(hr) }
+        let ps32 = ikey.clone()
+        ps32.push("\\ProxyStubClsid32")
+        if reg_set_default(user_scope, ps32, iface.proxy) is .Err(hr) { return .Err(hr) }
+        let tl = move ikey
+        tl.push("\\TypeLib")
+        if !Oleaut32AHost.reg_set_string(user_scope, tl, "", lib_guid_str, false) {
+            return .Err(E_FAIL)
+        }
+        if !Oleaut32AHost.reg_set_string(user_scope, tl, "Version", ver_str, false) {
+            return .Err(E_FAIL)
+        }
+    }
+    .Ok(())
+}
+
+pub fn register_typelib_str(
+    mut state: Oleaut32AState,
+    user_scope: bool,
+    obj_va: u64,
+    path: str,
+    help: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let reg = match read_registration(mut state, obj_va) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    match write_registration(reg, user_scope, path, help) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+/// `oleaut32!RegisterTypeLib` (#163) and `RegisterTypeLibForUser` (#442).
+pub fn register_typelib(
+    mut state: Oleaut32AState,
+    user_scope: bool,
+    obj_va: u64,
+    path_va: u64,
+    help_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(obj_va, 8u64, 1u64) || path_va == 0u64 { return E_INVALIDARG }
+    let path = match guest_text(path_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let help: Option<str> = if help_va == 0u64 {
+        .None
+    } else {
+        match guest_text(help_va) {
+            .Ok(s) => .Some(move s)
+            .Err(hr) => return hr
+        }
+    }
+    register_typelib_str(mut state, user_scope, obj_va, path, help)
+}
+
+pub fn default_registration(path: str) -> bool {
+    if path.starts_with("\\\\") { return false }
+    let raw: [u8] = path
+    raw.len() < 2u64 || raw[1] != ':'
+}
+
+priv fn load_typelib_inner(
+    mut state: Oleaut32AState,
+    path: str,
+    do_reg: bool,
+    expect_ver: Option<(u16, u16)>,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let (full_path, lib_id, lib_va) = match acquire_library(mut state, path) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    if expect_ver is .Some((maj, min)) {
+        let attr = match state.libs.get_view(lib_id) {
+            .Some(lo) => lo.lib.attr
+            .None => LibAttr {}
+        }
+        if (maj != 0xFFFFu16 || min != 0xFFFFu16) && (attr.major != maj || attr.minor < min) {
+            let _ = lib_release_id(mut state, lib_id)
+            return TYPE_E_LIBNOTREGISTERED
+        }
+    }
+    if do_reg {
+        let hr = register_typelib_str(mut state, false, lib_va, full_path, .None)
+        if hr < 0i32 {
+            let _ = lib_release_id(mut state, lib_id)
+            return hr
+        }
+    }
+    wr_u64(out_va, lib_va)
+    S_OK
+}
+
+/// `oleaut32!LoadTypeLibEx` (ordinal 183).
+pub fn load_typelib_ex(
+    mut state: Oleaut32AState,
+    path_va: u64,
+    kind: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if path_va == 0u64 || !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
+    wr_u64(out_va, 0u64)
+    let path = match guest_text(path_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let do_reg = match kind {
+        0u32 => default_registration(path)
+        1u32 => true
+        2u32 => false
+        _ => return E_INVALIDARG
+    }
+    load_typelib_inner(mut state, path, do_reg, .None, out_va)
+}
+
+/// `oleaut32!LoadTypeLib` (ordinal 161).
+pub fn load_typelib(mut state: Oleaut32AState, path_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    load_typelib_ex(mut state, path_va, 0u32, out_va)
+}
+
+/// `oleaut32!LoadRegTypeLib` (ordinal 162).
+pub fn load_reg_typelib(
+    mut state: Oleaut32AState,
+    id_va: u64,
+    major: u16,
+    minor: u16,
+    lcid: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !writable(out_va, 8u64, 1u64) || !readable(id_va, 16u64, 1u64) { return E_INVALIDARG }
+    wr_u64(out_va, 0u64)
+    let id = rd_guid(id_va)
+    match find_reg_path(id, major, minor, lcid) {
+        .Ok(path) => {
+            let do_reg = default_registration(path)
+            load_typelib_inner(mut state, path, do_reg, .Some((major, minor)), out_va)
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `oleaut32!UnRegisterTypeLib` (#186) and `UnRegisterTypeLibForUser` (#443).
+pub fn unregister_typelib(
+    user_scope: bool,
+    id_va: u64,
+    major: u16,
+    minor: u16,
+    lcid: u32,
+    syskind: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(id_va, 16u64, 1u64) { return E_INVALIDARG }
+    let id = rd_guid(id_va)
+    let .Some(plat) = platform_name(syskind) else { return E_INVALIDARG }
+    let key = version_key(id, major, minor)
+    let lang = key.clone()
+    lang.push("\\")
+    lang.push(fmt_hex_u32(lcid))
+    let reg_path = lang.clone()
+    reg_path.push("\\")
+    reg_path.push(plat)
+    let path = match Oleaut32AHost.reg_get_string(user_scope, reg_path, "") {
+        .Found(p) => move p
+        .NotFound => return E_INVALIDARG
+        .AccessError => return TYPE_E_REGISTRYACCESS
+    }
+    let .Ok((_, lib)) = read_library_from_path(path) else { return TYPE_E_INVALIDSTATE }
+    if lib.attr.guid != id
+        || lib.attr.major != major
+        || lib.attr.minor != minor
+        || lib.attr.lcid != lcid
+        || lib.attr.syskind != syskind
+    {
+        return TYPE_E_INVALIDSTATE
+    }
+    if !Oleaut32AHost.reg_delete_key(user_scope, reg_path) { return TYPE_E_REGISTRYACCESS }
+    let _ = Oleaut32AHost.reg_delete_key(user_scope, lang)
+    let children = match Oleaut32AHost.reg_enum_subkeys(user_scope, key) {
+        .Ok(v) => move v
+        .NotFound => return TYPE_E_LIBNOTREGISTERED
+        .AccessError => return TYPE_E_REGISTRYACCESS
+    }
+    for i in 0u64..children.len() {
+        if !win32_rt_base.ascii_eq_ignore_case(children[i], "FLAGS")
+            && !win32_rt_base.ascii_eq_ignore_case(children[i], "HELPDIR")
+        {
+            return S_OK
+        }
+    }
+    let label = format_win_guid(id)
+    let version = fmt_hex_u16(major)
+    version.push(".")
+    version.push(fmt_hex_u16(minor))
+    for i in 0u64..lib.types.len() {
+        let attr = lib.types[i].attr
+        if !is_automation_interface(attr.kind, attr.flags) { continue }
+        let iface: str = "Interface\\"
+        iface.push(format_win_guid(attr.guid))
+        let link = iface.clone()
+        link.push("\\TypeLib")
+        let match_id = match Oleaut32AHost.reg_get_string(user_scope, link, "") {
+            .Found(s) => win32_rt_base.ascii_eq_ignore_case(s, label)
+            _ => false
+        }
+        let match_ver = match Oleaut32AHost.reg_get_string(user_scope, link, "Version") {
+            .Found(s) => win32_rt_base.ascii_eq_ignore_case(s, version)
+            _ => false
+        }
+        if match_id && match_ver {
+            let ps = iface.clone()
+            ps.push("\\ProxyStubClsid")
+            let ps32 = iface.clone()
+            ps32.push("\\ProxyStubClsid32")
+            let _ = Oleaut32AHost.reg_delete_key(user_scope, ps)
+            let _ = Oleaut32AHost.reg_delete_key(user_scope, ps32)
+            let _ = Oleaut32AHost.reg_delete_key(user_scope, link)
+            let _ = Oleaut32AHost.reg_delete_key(user_scope, iface)
+        }
+    }
+    let fk = key.clone()
+    fk.push("\\FLAGS")
+    let hk = key.clone()
+    hk.push("\\HELPDIR")
+    let _ = Oleaut32AHost.reg_delete_key(user_scope, fk)
+    let _ = Oleaut32AHost.reg_delete_key(user_scope, hk)
+    if !Oleaut32AHost.reg_delete_key(user_scope, key) { return TYPE_E_REGISTRYACCESS }
+    let root_key: str = "TypeLib\\"
+    root_key.push(label)
+    let _ = Oleaut32AHost.reg_delete_key(user_scope, root_key)
+    S_OK
+}

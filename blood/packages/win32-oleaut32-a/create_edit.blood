@@ -1,0 +1,1308 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/create/edit.rs.
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/typelib.{c,h} and include/oaidl.idl.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman and 2013 Andrew Eikum for CodeWeavers.
+
+/// `ICreateTypeLib2` and `ICreateTypeInfo2` edit operations, reference
+/// compaction, and `AddRefTypeInfo` resolution.
+namespace win32_oleaut32_a
+
+pub fn builder_identifier(va: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let name = match guest_text(va) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    if name.is_empty() { return .Err(E_INVALIDARG) }
+    if name.len() > 255u64 { return .Err(TYPE_E_SIZETOOBIG) }
+    .Ok(move name)
+}
+
+priv fn owner_subject(owner: u64) -> Subject {
+    if owner == BUILDER_LIB_OWNER { .Library } else { .Type { ti: owner } }
+}
+
+priv fn lib_check_subject(lib: Library, subj: Subject) -> Result<(), i32> {
+    let valid = match subj {
+        .Library => true
+        .Type { ti } => ti < lib.types.len()
+        .Function { ti, fi } => ti < lib.types.len() && fi < lib.types[ti].attr.funcs.to_u64()
+        .Variable { ti, vi } => ti < lib.types.len() && vi < lib.types[ti].attr.vars.to_u64()
+        .Implemented { ti, ii } => ti < lib.types.len() && ii < lib.types[ti].implemented.len()
+        .Parameter { ti, fi, pi } => {
+            if ti < lib.types.len() && fi < lib.types[ti].members.len() {
+                match lib.types[ti].members[fi].detail {
+                    .Function { params, .. } => pi < params.len()
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+    }
+    if valid { .Ok(()) } else { .Err(TYPE_E_ELEMENTNOTFOUND) }
+}
+
+priv fn lib_set_doc_field(
+    mut lib: Library,
+    subj: Subject,
+    move set_name: Option<str>,
+    move set_desc: Option<str>,
+    set_ctx: Option<u32>,
+) -> Result<(), i32> {
+    if lib_check_subject(lib, subj) is .Err(e) { return .Err(e) }
+    match subj {
+        .Library => {
+            if set_name.is_some() { lib.doc.name = move set_name }
+            if set_desc.is_some() { lib.doc.description = move set_desc }
+            if set_ctx is .Some(c) { lib.doc.context = c }
+        }
+        .Type { ti } => {
+            if set_name.is_some() { lib.types[ti].doc.name = move set_name }
+            if set_desc.is_some() { lib.types[ti].doc.description = move set_desc }
+            if set_ctx is .Some(c) { lib.types[ti].doc.context = c }
+        }
+        .Function { ti, fi } => {
+            if set_name.is_some() { lib.types[ti].members[fi].doc.name = move set_name }
+            if set_desc.is_some() { lib.types[ti].members[fi].doc.description = move set_desc }
+            if set_ctx is .Some(c) { lib.types[ti].members[fi].doc.context = c }
+        }
+        .Variable { ti, vi } => {
+            let pos = lib.types[ti].attr.funcs.to_u64() + vi
+            if set_name.is_some() { lib.types[ti].members[pos].doc.name = move set_name }
+            if set_desc.is_some() { lib.types[ti].members[pos].doc.description = move set_desc }
+            if set_ctx is .Some(c) { lib.types[ti].members[pos].doc.context = c }
+        }
+        _ => return .Err(E_INVALIDARG)
+    }
+    .Ok(())
+}
+
+priv fn take_attached_or_default(mut m: Metadata, subj: Subject) -> Attached {
+    match m.attached.remove(subj) {
+        .Some(a) => move a
+        .None => empty_attached()
+    }
+}
+
+priv fn vec_insert_member(mut v: Vec<Member>, idx: u64, move item: Member) {
+    v.push(move item)
+    let i = v.len() - 1u64
+    while i > idx {
+        v.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+priv fn vec_remove_member(mut v: Vec<Member>, idx: u64) {
+    let n = v.len()
+    let i = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    let _ = v.try_pop()
+}
+
+priv fn vec_remove_type_info(mut v: Vec<TypeInfo>, idx: u64) -> Option<TypeInfo> {
+    let n = v.len()
+    if idx >= n { return .None }
+    let i = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    v.try_pop()
+}
+
+priv fn vec_remove_u16(mut v: Vec<u16>, idx: u64) {
+    let n = v.len()
+    let i = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    let _ = v.try_pop()
+}
+
+priv fn vec_remove_impl(mut v: Vec<(u32, i32)>, idx: u64) {
+    let n = v.len()
+    let i = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    let _ = v.try_pop()
+}
+
+priv fn vec_remove_tview(mut v: Vec<TypeViewPair>, idx: u64) -> Option<TypeViewPair> {
+    let n = v.len()
+    if idx >= n { return .None }
+    let i = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    v.try_pop()
+}
+
+// ---------------------------------------------------------------------------
+// Reference analysis & compaction
+// ---------------------------------------------------------------------------
+
+priv fn descriptor_uses(lib: Library, start_code: u32, href: u32) -> Result<bool, i32> {
+    let code = start_code
+    for _ in 0u64..33u64 {
+        if (code & 0x8000_0000u32) != 0u32 { return .Ok(false) }
+        let .Some(vt) = slice_u16(lib.descriptors, code.to_u64()) else { return .Err(TYPE_E_INVDATAREAD) }
+        let .Some(data) = slice_u32(lib.descriptors, code.to_u64() + 4u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        if vt == 26u16 || vt == 27u16 {
+            code = data
+        } else if vt == 28u16 {
+            let .Some(next) = slice_u32(lib.arrays, data.to_u64()) else { return .Err(TYPE_E_INVDATAREAD) }
+            code = next
+        } else if vt == 29u16 {
+            return .Ok((data & 1u32) == 0u32 && (data & 0xFFFF_FFFCu32) == href)
+        } else {
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+    }
+    .Err(TYPE_E_CIRCULARTYPE)
+}
+
+priv fn referenced_elsewhere(lib: Library, index: u64) -> Result<bool, i32> {
+    let href = lib.types[index].href
+    for i in 0u64..lib.types.len() {
+        if i == index { continue }
+        let ty = lib.types[i]
+        for j in 0u64..ty.implemented.len() {
+            let other = ty.implemented[j].0
+            if (other & 1u32) == 0u32 && (other & 0xFFFF_FFFCu32) == href {
+                return .Ok(true)
+            }
+        }
+        if ty.attr.kind == TKIND_ALIAS {
+            match descriptor_uses(lib, ty.data, href) {
+                .Ok(true) => return .Ok(true)
+                .Ok(false) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        for j in 0u64..ty.members.len() {
+            match descriptor_uses(lib, ty.members[j].ty, href) {
+                .Ok(true) => return .Ok(true)
+                .Ok(false) => {}
+                .Err(e) => return .Err(e)
+            }
+            if ty.members[j].detail is .Function { params, .. } {
+                for k in 0u64..params.len() {
+                    match descriptor_uses(lib, params[k].ty, href) {
+                        .Ok(true) => return .Ok(true)
+                        .Ok(false) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(false)
+}
+
+pub fn compact_references(mut lib: Library) {
+    let all_compact = true
+    for i in 0u64..lib.types.len() {
+        if lib.types[i].href != low_u32(i * MSFT_INFO_SIZE) {
+            all_compact = false
+            break
+        }
+    }
+    if all_compact { return }
+    let offsets: Map<u32, u32> = Map.new()
+    for i in 0u64..lib.types.len() {
+        let old = lib.types[i].href
+        let nh = low_u32(i * MSFT_INFO_SIZE)
+        lib.types[i].href = nh
+        offsets.insert(old, nh)
+    }
+    lib.dispatch_ref = translate_href(offsets, lib.dispatch_ref)
+    for i in 0u64..lib.types.len() {
+        for j in 0u64..lib.types[i].implemented.len() {
+            let (h, fl) = lib.types[i].implemented[j]
+            lib.types[i].implemented[j] = (translate_href(offsets, h), fl)
+        }
+    }
+    let pos: u64 = 0u64
+    while pos + 8u64 <= lib.descriptors.len() {
+        if slice_u16(lib.descriptors, pos) is .Some(29u16) {
+            let target = slice_u32(lib.descriptors, pos + 4u64) ?? NIL_U32
+            put_u32_le(mut lib.descriptors, pos + 4u64, translate_href(offsets, target))
+        }
+        pos += 8u64
+    }
+}
+
+priv fn translate_href(offsets: Map<u32, u32>, href: u32) -> u32 {
+    if (href & 1u32) != 0u32 { return href }
+    match offsets.lookup(href & 0xFFFF_FFFCu32) {
+        .Some(v) => v | (href & 3u32)
+        .None => NIL_U32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edit helpers & delete
+// ---------------------------------------------------------------------------
+
+priv fn lib_delete_member(mut lib: Library, owner: u64, group: ReindexGroup, index: u64) -> Result<(), i32> {
+    if group == .Function {
+        if index >= lib.types[owner].attr.funcs.to_u64() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+        vec_remove_member(mut lib.types[owner].members, index)
+        lib.types[owner].attr.funcs -= 1u16
+    } else if group == .Variable {
+        if index >= lib.types[owner].attr.vars.to_u64() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+        let fc = lib.types[owner].attr.funcs.to_u64()
+        vec_remove_member(mut lib.types[owner].members, fc + index)
+        lib.types[owner].attr.vars -= 1u16
+    } else if group == .Implemented {
+        if index >= lib.types[owner].implemented.len() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+        vec_remove_impl(mut lib.types[owner].implemented, index)
+        lib.types[owner].attr.impl_types -= 1u16
+    } else {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    meta_reindex(mut lib.metadata, owner, group, index, false)
+    .Ok(())
+}
+
+priv fn builder_set_custom_subj(
+    mut b: BuilderObj,
+    subj: Subject,
+    id: port_bytes.Guid,
+    variant_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if lib_check_subject(b.draft.image, subj) is .Err(e) { return .Err(e) }
+    if subj is .Implemented { ti, .. } {
+        if b.draft.image.types[ti].attr.kind != TKIND_COCLASS {
+            return .Err(TYPE_E_BADMODULEKIND)
+        }
+    }
+    let code = match encode_variant_checked(mut b.draft.image, variant_va) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let entries: Vec<(port_bytes.Guid, u32)> = match b.draft.image.metadata.custom.remove(subj) {
+        .Some(v) => move v
+        .None => []
+    }
+    let updated = false
+    for i in 0u64..entries.len() {
+        if entries[i].0 == id {
+            entries[i] = (id, code)
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        entries.push((id, code))
+    }
+    b.draft.image.metadata.custom.insert(subj, move entries)
+    .Ok(())
+}
+
+priv fn finish_builder_edit(
+    mut state: Oleaut32AState,
+    builder_id: u64,
+    move b: BuilderObj,
+    res: Result<(), i32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let old_rev = b.revision_lib_va
+    b.revision_lib_va = 0u64
+    state.builders.insert(builder_id, move b)
+    if old_rev != 0u64 {
+        com_release_raw(mut state, old_rev)
+    }
+    match res {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `AddRefTypeInfo` & `SetTypeFlags` (may call external COM / `LoadTypeLibEx`)
+// ---------------------------------------------------------------------------
+
+priv fn parent_library(mut state: Oleaut32AState, info_va: u64) -> Result<(u64, u32), i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(buf) = heap_alloc(mut state, 16u64, true) else { return .Err(E_OUTOFMEMORY) }
+    wr_u32(buf + 8u64, NIL_U32)
+    let hr = call_com_hr(mut state, info_va, 18u64, [buf, buf + 8u64])
+    let container_raw = rd_u64(buf)
+    let idx = rd_u32(buf + 8u64)
+    heap_free(mut state, buf)
+    if hr is .Err(e) { return .Err(e) }
+    let container_va = match metadata_ptr(mut state, container_raw, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok((container_va, idx))
+}
+
+priv fn basename_of(file: str) -> str {
+    let raw: [u8] = file
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == '\\' || raw[i] == '/' {
+            start = i + 1u64
+        }
+    }
+    file[start..raw.len()].clone()
+}
+
+priv fn read_external_import(
+    mut state: Oleaut32AState,
+    info_va: u64,
+    container_va: u64,
+    index: u32,
+) -> Result<(ExternalImport, u64), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let attr = match read_com_lib_attr(mut state, container_va) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let ty = match read_com_type_attr(mut state, info_va) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let origin = published_origin(state, info_va, container_va, index)
+    let loaded_va: u64 = if origin.is_some() {
+        com_add_ref_raw(mut state, container_va)
+        container_va
+    } else {
+        0u64
+    }
+    let path = match origin {
+        .Some(p) => move p
+        .None => match find_reg_path(attr.guid, attr.major, attr.minor, attr.lcid) {
+            .Ok(p) => move p
+            .Err(e) => {
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(e)
+            }
+        }
+    }
+    let (file, selector) = split_resource(path)
+    let name = basename_of(file)
+    if selector is .Some(sidx) {
+        name.push("\\")
+        std.text.push_u64(mut name, sidx.to_u64())
+    }
+    let levels: u16 = 0u16
+    if ty.kind == TKIND_INTERFACE || ty.kind == TKIND_DISPATCH {
+        let parent_va = match metadata_ptr(mut state, info_va, true) {
+            .Ok(v) => v
+            .Err(e) => {
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(e)
+            }
+        }
+        loop {
+            let .Some(buf) = heap_alloc(mut state, 16u64, true) else {
+                com_release_raw(mut state, parent_va)
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(E_OUTOFMEMORY)
+            }
+            let rhr = call_com_hr(mut state, parent_va, 8u64, [0u64, buf])
+            let href = rd_u32(buf)
+            if rhr is .Err(e) {
+                heap_free(mut state, buf)
+                if e == TYPE_E_ELEMENTNOTFOUND { break }
+                com_release_raw(mut state, parent_va)
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(e)
+            }
+            if href == NIL_U32 {
+                heap_free(mut state, buf)
+                break
+            }
+            let nhr = call_com_hr(mut state, parent_va, 14u64, [href.to_u64(), buf + 8u64])
+            let next_raw = rd_u64(buf + 8u64)
+            heap_free(mut state, buf)
+            com_release_raw(mut state, parent_va)
+            if nhr is .Err(e) {
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(e)
+            }
+            parent_va = match metadata_ptr(mut state, next_raw, false) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                    return .Err(e)
+                }
+            }
+            levels += 1u16
+            if levels >= 64u16 {
+                com_release_raw(mut state, parent_va)
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(TYPE_E_CIRCULARTYPE)
+            }
+        }
+        com_release_raw(mut state, parent_va)
+    } else {
+        // Still validate metadata_ptr parity (AddRef + Release) with Rust `external`.
+        let pva = match metadata_ptr(mut state, info_va, true) {
+            .Ok(v) => v
+            .Err(e) => {
+                if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+                return .Err(e)
+            }
+        }
+        com_release_raw(mut state, pva)
+    }
+    .Ok((ExternalImport { attr, ty, levels, index, name: move name }, loaded_va))
+}
+
+priv fn builder_add_reference(
+    mut state: Oleaut32AState,
+    builder_id: u64,
+    href: u32,
+    info_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if !readable(info_va, 8u64, 1u64) || !writable(out_va, 4u64, 1u64) {
+        return E_INVALIDARG
+    }
+    let (container_va, index) = match parent_library(mut state, info_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let self_read_va = match state.builders.get_view(builder_id) {
+        .Some(b) => b.lib_read_va
+        .None => {
+            com_release_raw(mut state, container_va)
+            return E_INVALIDARG
+        }
+    }
+    if container_va == self_read_va {
+        let res: Result<u32, i32> = match state.builders.get_view(builder_id) {
+            .Some(b) => {
+                let pos = index.to_u64()
+                for i in 0u64..b.type_views.len() {
+                    if b.type_views[i].read_va == info_va {
+                        pos = i
+                        break
+                    }
+                }
+                if pos < b.draft.image.types.len() {
+                    .Ok(b.draft.image.types[pos].href)
+                } else {
+                    .Err(TYPE_E_ELEMENTNOTFOUND)
+                }
+            }
+            .None => .Err(E_INVALIDARG)
+        }
+        com_release_raw(mut state, container_va)
+        return match res {
+            .Ok(h) => {
+                wr_u32(out_va, h)
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+    }
+    let ext_res = read_external_import(mut state, info_va, container_va, index)
+    com_release_raw(mut state, container_va)
+    let (reference, loaded_va) = match ext_res {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let .Some(b) = state.builders.remove(builder_id) else {
+        if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+        return E_INVALIDARG
+    }
+    if builder_position(b.draft.image, .Some(href)) is .Err(hr) {
+        state.builders.insert(builder_id, move b)
+        if loaded_va != 0u64 { com_release_raw(mut state, loaded_va) }
+        return hr
+    }
+    let known: Option<u64> = .None
+    for i in 0u64..b.draft.external.len() {
+        let p = b.draft.external[i]
+        if p.attr.guid == reference.attr.guid
+            && p.attr.major == reference.attr.major
+            && p.attr.minor == reference.attr.minor
+            && p.attr.lcid == reference.attr.lcid
+            && p.index == reference.index
+        {
+            known = .Some(i)
+            break
+        }
+    }
+    let unused_loaded = loaded_va
+    let eidx: u64 = match known {
+        .Some(i) => i
+        .None => {
+            if b.draft.image.imports.len() >= (1u64 << 19u64) {
+                let r = finish_builder_edit(mut state, builder_id, move b, .Err(TYPE_E_SIZETOOBIG))
+                if unused_loaded != 0u64 { com_release_raw(mut state, unused_loaded) }
+                return r
+            }
+            let idx = b.draft.image.imports.len()
+            let fidx = b.draft.image.import_files.len()
+            b.draft.image.import_files.push(ImportFileSpec {
+                id: reference.attr.guid
+                lcid: reference.attr.lcid
+                major: reference.attr.major
+                minor: reference.attr.minor
+                name: reference.name.clone()
+                preloaded_lib_va: unused_loaded
+            })
+            unused_loaded = 0u64
+            let target: ImportTarget = if reference.ty.guid == GUID_ZERO {
+                .Index(reference.index.to_u64())
+            } else {
+                .Guid(reference.ty.guid)
+            }
+            b.draft.image.imports.push(ImportSpec { file_idx: fidx, target })
+            b.draft.external.push(move reference)
+            idx
+        }
+    }
+    let out_href = low_u32(eidx * 12u64) | 1u32
+    if b.draft.external[eidx].ty.guid == IID_IDISPATCH {
+        b.draft.image.dispatch_ref = out_href
+    }
+    wr_u32(out_va, out_href)
+    let r = finish_builder_edit(mut state, builder_id, move b, .Ok(()))
+    if unused_loaded != 0u64 {
+        com_release_raw(mut state, unused_loaded)
+    }
+    r
+}
+
+priv fn builder_set_type_flags(
+    mut state: Oleaut32AState,
+    builder_id: u64,
+    href: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if (flags & TYPEFLAG_FDUAL.to_u32()) != 0u32 {
+        let need_disp = match state.builders.get_view(builder_id) {
+            .Some(b) => b.draft.image.dispatch_ref == NIL_U32
+            .None => return E_INVALIDARG
+        }
+        if need_disp {
+            let wbytes = win32_rt_base.utf8_to_utf16le_z("stdole2.tlb")
+            let .Some(buf) = heap_alloc(mut state, 64u64, true) else { return E_OUTOFMEMORY }
+            let path_va = buf + 32u64
+            guest_write_bytes(path_va, wbytes)
+            wr_guid(buf + 16u64, IID_IDISPATCH)
+            let lhr = load_typelib_ex(mut state, path_va, 2u32, buf)
+            let lib_va = rd_u64(buf)
+            if lhr < 0i32 {
+                heap_free(mut state, buf)
+                return lhr
+            }
+            if lib_va == 0u64 {
+                heap_free(mut state, buf)
+                return E_FAIL
+            }
+            let dhr = call_com_hr(mut state, lib_va, 6u64, [buf + 16u64, buf + 8u64])
+            let disp_va = rd_u64(buf + 8u64)
+            com_release_raw(mut state, lib_va)
+            if dhr is .Err(e) {
+                heap_free(mut state, buf)
+                return e
+            }
+            if disp_va == 0u64 {
+                heap_free(mut state, buf)
+                return E_FAIL
+            }
+            let ahr = builder_add_reference(mut state, builder_id, href, disp_va, buf)
+            com_release_raw(mut state, disp_va)
+            heap_free(mut state, buf)
+            if ahr < 0i32 { return ahr }
+        }
+    }
+    let .Some(b) = state.builders.remove(builder_id) else { return E_INVALIDARG }
+    let pos = match builder_position(b.draft.image, .Some(href)) {
+        .Ok(i) => i
+        .Err(hr) => {
+            state.builders.insert(builder_id, move b)
+            return hr
+        }
+    }
+    b.draft.image.types[pos].attr.flags = low_u16(flags.to_u64())
+    finish_builder_edit(mut state, builder_id, move b, .Ok(()))
+}
+
+priv fn builder_delete_type(
+    mut state: Oleaut32AState,
+    builder_id: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let name = match builder_identifier(name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let .Some(b) = state.builders.remove(builder_id) else { return E_INVALIDARG }
+    let found: Option<u64> = .None
+    for i in 0u64..b.draft.image.types.len() {
+        if matches_name(clone_opt_str(b.draft.image.types[i].doc.name), name) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        state.builders.insert(builder_id, move b)
+        return TYPE_E_ELEMENTNOTFOUND
+    }
+    if b.type_views[idx].create_refs != 0u32 || b.type_views[idx].read_refs != 0u32 {
+        state.builders.insert(builder_id, move b)
+        return TYPE_E_INVALIDSTATE
+    }
+    match referenced_elsewhere(b.draft.image, idx) {
+        .Ok(true) => {
+            state.builders.insert(builder_id, move b)
+            return TYPE_E_INVALIDSTATE
+        }
+        .Err(hr) => {
+            state.builders.insert(builder_id, move b)
+            return hr
+        }
+        .Ok(false) => {}
+    }
+    if vec_remove_type_info(mut b.draft.image.types, idx) is .Some(rem) {
+        if rem.href == b.draft.image.dispatch_ref {
+            b.draft.image.dispatch_ref = NIL_U32
+        }
+    }
+    vec_remove_u16(mut b.draft.packing, idx)
+    meta_reindex(mut b.draft.image.metadata, 0u64, .Type, idx, false)
+    let dead_tv = vec_remove_tview(mut b.type_views, idx)
+    let hr = finish_builder_edit(mut state, builder_id, move b, .Ok(()))
+    if dead_tv is .Some(tv) {
+        let _ = state.objects.remove(tv.create_va)
+        let _ = state.objects.remove(tv.read_va)
+        heap_free(mut state, tv.create_va)
+        heap_free(mut state, tv.read_va)
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// `ICreateTypeLib2` (17 slots) and `ICreateTypeInfo2` (41 slots) dispatch
+// ---------------------------------------------------------------------------
+
+pub fn create_lib_dispatch(
+    mut state: Oleaut32AState,
+    builder_id: u64,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if slot == 0u64 {
+        return .Some(hr_to_rax(builder_query(mut state, builder_id, .None, a.rdx, a.r8)))
+    }
+    if slot == 1u64 {
+        return .Some(builder_retain(mut state, builder_id, .None, true).to_u64())
+    }
+    if slot == 2u64 {
+        return .Some(builder_release(mut state, builder_id, .None, true).to_u64())
+    }
+    if slot == 3u64 {
+        return .Some(hr_to_rax(builder_add_type(mut state, builder_id, a.rdx, a.u32(2u64), a.r9)))
+    }
+    if slot == 12u64 {
+        return .Some(hr_to_rax(builder_save(state, builder_id)))
+    }
+    if slot == 13u64 {
+        return .Some(hr_to_rax(builder_delete_type(mut state, builder_id, a.rdx)))
+    }
+    let .Some(b) = state.builders.remove(builder_id) else {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    let res: Result<(), i32> = match slot {
+        4u64 => match builder_identifier(a.rdx) {
+            .Ok(n) => lib_set_doc_field(mut b.draft.image, .Library, .Some(move n), .None, .None)
+            .Err(e) => .Err(e)
+        }
+        5u64 => {
+            b.draft.image.attr.major = a.u16(1u64)
+            b.draft.image.attr.minor = a.u16(2u64)
+            .Ok(())
+        }
+        6u64 => {
+            if !readable(a.rdx, 16u64, 1u64) {
+                state.builders.insert(builder_id, move b)
+                return .Some(hr_to_rax(E_INVALIDARG))
+            }
+            b.draft.image.attr.guid = rd_guid(a.rdx)
+            .Ok(())
+        }
+        7u64 => match guest_text(a.rdx) {
+            .Ok(d) => lib_set_doc_field(mut b.draft.image, .Library, .None, .Some(move d), .None)
+            .Err(e) => .Err(e)
+        }
+        8u64 => match guest_text(a.rdx) {
+            .Ok(f) => {
+                b.draft.image.help_file = .Some(move f)
+                .Ok(())
+            }
+            .Err(e) => .Err(e)
+        }
+        9u64 => lib_set_doc_field(mut b.draft.image, .Library, .None, .None, .Some(a.u32(1u64)))
+        10u64 => {
+            let lcid = a.u32(1u64)
+            b.draft.image.attr.lcid = lcid
+            for i in 0u64..b.draft.image.types.len() {
+                b.draft.image.types[i].attr.lcid = lcid
+            }
+            .Ok(())
+        }
+        11u64 => {
+            b.draft.image.attr.flags = a.u16(1u64)
+            .Ok(())
+        }
+        14u64 => {
+            if !readable(a.rdx, 16u64, 1u64) {
+                state.builders.insert(builder_id, move b)
+                return .Some(hr_to_rax(E_INVALIDARG))
+            }
+            builder_set_custom_subj(mut b, .Library, rd_guid(a.rdx), a.r8)
+        }
+        15u64 => {
+            meta_set_context(mut b.draft.image.metadata, .Library, a.u32(1u64))
+            .Ok(())
+        }
+        16u64 => match guest_text(a.rdx) {
+            .Ok(f) => {
+                b.draft.image.metadata.help_dll = .Some(move f)
+                .Ok(())
+            }
+            .Err(e) => .Err(e)
+        }
+        _ => {
+            state.builders.insert(builder_id, move b)
+            return .None
+        }
+    }
+    .Some(hr_to_rax(finish_builder_edit(mut state, builder_id, move b, res)))
+}
+
+priv fn cinfo_edit_set_name(mut lib: Library, i: u64, name_va: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let name = match builder_identifier(name_va) {
+        .Ok(n) => move n
+        .Err(e) => return .Err(e)
+    }
+    for j in 0u64..lib.types.len() {
+        if j != i && matches_name(clone_opt_str(lib.types[j].doc.name), name) {
+            return .Err(TYPE_E_NAMECONFLICT)
+        }
+    }
+    lib_set_doc_field(mut lib, .Type { ti: i }, .Some(move name), .None, .None)
+}
+
+priv fn cinfo_edit_set_guid(mut lib: Library, i: u64, id: port_bytes.Guid) -> Result<(), i32> {
+    if id != GUID_ZERO {
+        for j in 0u64..lib.types.len() {
+            if j != i && lib.types[j].attr.guid == id {
+                return .Err(TYPE_E_DUPLICATEID)
+            }
+        }
+    }
+    let thref = lib.types[i].href
+    if id == IID_IDISPATCH {
+        lib.dispatch_ref = thref
+    } else if thref == lib.dispatch_ref {
+        lib.dispatch_ref = NIL_U32
+    }
+    lib.types[i].attr.guid = id
+    .Ok(())
+}
+
+priv fn cinfo_edit_add_func(mut lib: Library, i: u64, index: u32, fn_va: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let attr = lib.types[i].attr
+    if index > attr.funcs.to_u32() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    let .Some(count) = add_u16(attr.funcs, 1u16) else { return .Err(TYPE_E_SIZETOOBIG) }
+    let (member, att) = match encode_function_checked(mut lib, attr.kind, fn_va) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let idx = index.to_u64()
+    vec_insert_member(mut lib.types[i].members, idx, move member)
+    lib.types[i].attr.funcs = count
+    meta_reindex(mut lib.metadata, i, .Function, idx, true)
+    if !attached_is_empty(att) {
+        lib.metadata.attached.insert(.Function { ti: i, fi: idx }, move att)
+    }
+    .Ok(())
+}
+
+priv fn cinfo_edit_add_var(mut lib: Library, i: u64, index: u32, var_va: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let attr = lib.types[i].attr
+    if index > attr.vars.to_u32() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    let .Some(count) = add_u16(attr.vars, 1u16) else { return .Err(TYPE_E_SIZETOOBIG) }
+    let (member, att) = match encode_variable_checked(mut lib, attr.kind, var_va) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let idx = index.to_u64()
+    vec_insert_member(mut lib.types[i].members, attr.funcs.to_u64() + idx, move member)
+    lib.types[i].attr.vars = count
+    meta_reindex(mut lib.metadata, i, .Variable, idx, true)
+    if !attached_is_empty(att) {
+        lib.metadata.attached.insert(.Variable { ti: i, vi: idx }, move att)
+    }
+    .Ok(())
+}
+
+priv fn cinfo_edit_add_impl(mut draft: Draft, i: u64, index: u32, href: u32) -> Result<(), i32> {
+    if !lib_known_reference(draft.image, href) { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    if lib_local_ref(draft.image, href) is .Some(li) && li == i {
+        return .Err(TYPE_E_CIRCULARTYPE)
+    }
+    let kind = draft.image.types[i].attr.kind
+    if (kind == TKIND_INTERFACE || kind == TKIND_DISPATCH) && index != 0u32 {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    if kind != TKIND_INTERFACE && kind != TKIND_DISPATCH && kind != TKIND_COCLASS {
+        return .Err(TYPE_E_BADMODULEKIND)
+    }
+    if index != draft.image.types[i].attr.impl_types.to_u32() {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let orig_flags = draft.image.types[i].attr.flags
+    let .Some(ni) = add_u16(draft.image.types[i].attr.impl_types, 1u16) else {
+        return .Err(TYPE_E_SIZETOOBIG)
+    }
+    draft.image.types[i].attr.impl_types = ni
+    draft.image.types[i].implemented.push((href, 0i32))
+    if (href & 0xFFFF_FFFCu32) == (draft.image.dispatch_ref & 0xFFFF_FFFCu32) {
+        draft.image.types[i].attr.flags |= TYPEFLAG_FDISPATCHABLE
+    }
+    if draft_build_revision(draft) is .Err(hr) {
+        let _ = draft.image.types[i].implemented.try_pop()
+        draft.image.types[i].attr.impl_types -= 1u16
+        draft.image.types[i].attr.flags = orig_flags
+        return .Err(hr)
+    }
+    .Ok(())
+}
+
+priv fn cinfo_edit_set_func_names(
+    mut lib: Library,
+    i: u64,
+    index: u32,
+    names_va: u64,
+    count: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let idx = index.to_u64()
+    if idx >= lib.types[i].attr.funcs.to_u64() || count == 0u32 {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let (invoke, plen) = match lib.types[i].members[idx].detail {
+        .Function { invoke: iv, params, .. } => (iv, params.len())
+        _ => return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let limit = plen + if (invoke & 12u32) == 0u32 { 1u64 } else { 0u64 }
+    let cnt = count.to_u64()
+    if cnt > limit { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    if encode_check(names_va, 8u64, cnt) is .Err(e) { return .Err(e) }
+    let name = match builder_identifier(rd_u64(names_va)) {
+        .Ok(n) => move n
+        .Err(e) => return .Err(e)
+    }
+    let fc = lib.types[i].attr.funcs.to_u64()
+    for j in 0u64..fc {
+        if j != idx && matches_name(clone_opt_str(lib.types[i].members[j].doc.name), name) {
+            let allow_prop = match lib.types[i].members[j].detail {
+                .Function { invoke: other, .. } => {
+                    (other & 14u32) != 0u32 && (invoke & 14u32) != 0u32 && other != invoke
+                }
+                _ => false
+            }
+            if !allow_prop { return .Err(TYPE_E_AMBIGUOUSNAME) }
+        }
+    }
+    let args: Vec<str> = []
+    for n in 1u64..cnt {
+        match builder_identifier(rd_u64(names_va + n * 8u64)) {
+            .Ok(s) => args.push(move s)
+            .Err(e) => return .Err(e)
+        }
+    }
+    lib.types[i].members[idx].doc.name = .Some(move name)
+    match lib.types[i].members[idx].detail {
+        .Function { kind, invoke: iv, convention, vtable_offset, optional, params, entry, ordinal } => {
+            let new_ps: Vec<Parameter> = Vec.with_capacity(params.len())
+            for k in 0u64..params.len() {
+                let p = clone_param(params[k])
+                if k < args.len() {
+                    p.name = .Some(args[k].clone())
+                }
+                new_ps.push(move p)
+            }
+            lib.types[i].members[idx].detail = .Function {
+                kind, invoke: iv, convention, vtable_offset, optional,
+                params: move new_ps, entry: clone_opt_str(entry), ordinal
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn cinfo_edit_set_entry(
+    mut lib: Library,
+    i: u64,
+    index: u32,
+    dll_va: u64,
+    proc_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if lib.types[i].attr.kind != TKIND_MODULE { return .Err(TYPE_E_BADMODULEKIND) }
+    let dll = match guest_text(dll_va) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if dll.is_empty() || proc_va == 0u64 { return .Err(E_INVALIDARG) }
+    if lib.types[i].dll is .Some(cur) && !win32_rt_base.ascii_eq_ignore_case(cur, dll) {
+        return .Err(TYPE_E_NAMECONFLICT)
+    }
+    let idx = index.to_u64()
+    if idx >= lib.types[i].members.len() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    let (new_entry, new_ord): (Option<str>, u16) = if proc_va <= 0xFFFFu64 {
+        (.None, low_u16(proc_va))
+    } else {
+        match guest_text(proc_va) {
+            .Ok(s) => (.Some(move s), 0xFFFFu16)
+            .Err(e) => return .Err(e)
+        }
+    }
+    match lib.types[i].members[idx].detail {
+        .Function { kind, invoke, convention, vtable_offset, optional, params, .. } => {
+            lib.types[i].members[idx].detail = .Function {
+                kind, invoke, convention, vtable_offset, optional,
+                params: clone_params(params), entry: move new_entry, ordinal: new_ord
+            }
+        }
+        _ => return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    lib.types[i].dll = .Some(move dll)
+    .Ok(())
+}
+
+priv fn cinfo_edit_set_mops(
+    mut lib: Library,
+    i: u64,
+    index: u32,
+    value_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let subj: Subject = .Function { ti: i, fi: index.to_u64() }
+    if lib_check_subject(lib, subj) is .Err(e) { return .Err(e) }
+    let mops: Option<Vec<u8>> = if value_va == 0u64 {
+        .None
+    } else {
+        if value_va < 4u64 { return .Err(E_INVALIDARG) }
+        if encode_check(value_va - 4u64, 4u64, 1u64) is .Err(e) { return .Err(e) }
+        let len = rd_u32(value_va - 4u64).to_u64()
+        if len > 16u64 * 1024u64 * 1024u64 { return .Err(TYPE_E_SIZETOOBIG) }
+        if encode_check(value_va, 1u64, len) is .Err(e) { return .Err(e) }
+        .Some(guest_read_bytes(value_va, len))
+    }
+    let att = take_attached_or_default(mut lib.metadata, subj)
+    att.mops = move mops
+    lib.metadata.attached.insert(subj, move att)
+    .Ok(())
+}
+
+priv fn cinfo_edit_body(
+    mut b: BuilderObj,
+    i: u64,
+    slot: u64,
+    a: Win64Args,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    match slot {
+        3u64 => cinfo_edit_set_guid(mut b.draft.image, i, rd_guid(a.rdx))
+        5u64 => match guest_text(a.rdx) {
+            .Ok(d) => lib_set_doc_field(mut b.draft.image, .Type { ti: i }, .None, .Some(move d), .None)
+            .Err(e) => .Err(e)
+        }
+        6u64 => lib_set_doc_field(mut b.draft.image, .Type { ti: i }, .None, .None, .Some(a.u32(1u64)))
+        7u64 => {
+            b.draft.image.types[i].attr.major = a.u16(1u64)
+            b.draft.image.types[i].attr.minor = a.u16(2u64)
+            .Ok(())
+        }
+        9u64 => cinfo_edit_add_func(mut b.draft.image, i, a.u32(1u64), a.r8)
+        10u64 => cinfo_edit_add_impl(mut b.draft, i, a.u32(1u64), a.u32(2u64))
+        11u64 => {
+            if b.draft.image.types[i].attr.kind != TKIND_COCLASS {
+                return .Err(TYPE_E_BADMODULEKIND)
+            }
+            let ii = a.u32(1u64).to_u64()
+            if ii >= b.draft.image.types[i].implemented.len() {
+                return .Err(TYPE_E_ELEMENTNOTFOUND)
+            }
+            let h = b.draft.image.types[i].implemented[ii].0
+            b.draft.image.types[i].implemented[ii] = (h, a.i32(2u64))
+            .Ok(())
+        }
+        12u64 => {
+            let al = a.u16(1u64)
+            b.draft.packing[i] = al
+            b.draft.image.types[i].attr.alignment = al
+            .Ok(())
+        }
+        13u64 => match guest_text(a.rdx) {
+            .Ok(s) => {
+                let subj: Subject = .Type { ti: i }
+                let att = take_attached_or_default(mut b.draft.image.metadata, subj)
+                att.schema = if s.is_empty() { .None } else { .Some(move s) }
+                b.draft.image.metadata.attached.insert(subj, move att)
+                .Ok(())
+            }
+            .Err(e) => .Err(e)
+        }
+        14u64 => cinfo_edit_add_var(mut b.draft.image, i, a.u32(1u64), a.r8)
+        15u64 => cinfo_edit_set_func_names(mut b.draft.image, i, a.u32(1u64), a.r8, a.u32(3u64))
+        16u64 => match builder_identifier(a.r8) {
+            .Ok(n) => lib_set_doc_field(
+                mut b.draft.image,
+                .Variable { ti: i, vi: a.u32(1u64).to_u64() },
+                .Some(move n),
+                .None,
+                .None,
+            )
+            .Err(e) => .Err(e)
+        }
+        17u64 => {
+            if encode_check(a.rdx, TYPEDESC_SIZE, 1u64) is .Err(e) { return .Err(e) }
+            if b.draft.image.types[i].attr.kind != TKIND_ALIAS {
+                return .Err(TYPE_E_BADMODULEKIND)
+            }
+            match encode_descriptor_checked(mut b.draft.image, rd_type_desc(a.rdx)) {
+                .Ok(code) => {
+                    b.draft.image.types[i].data = code
+                    .Ok(())
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        18u64 => cinfo_edit_set_entry(mut b.draft.image, i, a.u32(1u64), a.r8, a.r9)
+        19u64 => match guest_text(a.r8) {
+            .Ok(d) => lib_set_doc_field(
+                mut b.draft.image,
+                .Function { ti: i, fi: a.u32(1u64).to_u64() },
+                .None,
+                .Some(move d),
+                .None,
+            )
+            .Err(e) => .Err(e)
+        }
+        20u64 => match guest_text(a.r8) {
+            .Ok(d) => lib_set_doc_field(
+                mut b.draft.image,
+                .Variable { ti: i, vi: a.u32(1u64).to_u64() },
+                .None,
+                .Some(move d),
+                .None,
+            )
+            .Err(e) => .Err(e)
+        }
+        21u64 => lib_set_doc_field(
+            mut b.draft.image,
+            .Function { ti: i, fi: a.u32(1u64).to_u64() },
+            .None,
+            .None,
+            .Some(a.u32(2u64)),
+        )
+        22u64 => lib_set_doc_field(
+            mut b.draft.image,
+            .Variable { ti: i, vi: a.u32(1u64).to_u64() },
+            .None,
+            .None,
+            .Some(a.u32(2u64)),
+        )
+        23u64 => cinfo_edit_set_mops(mut b.draft.image, i, a.u32(1u64), a.r8)
+        24u64 => {
+            b.draft.image.types[i].attr.idl = rd_type_desc(a.rdx)
+            .Ok(())
+        }
+        26u64 => lib_delete_member(mut b.draft.image, i, .Function, a.u32(1u64).to_u64())
+        27u64 => {
+            let model = match draft_build_revision(b.draft) {
+                .Ok(m) => move m
+                .Err(e) => return .Err(e)
+            }
+            let mid = a.i32(1u64)
+            let flags = a.u32(2u64)
+            let found: Option<u64> = .None
+            for j in 0u64..model.types[i].members.len() {
+                if model.types[i].members[j].id == mid {
+                    if model.types[i].members[j].detail is .Function { invoke, .. } && (invoke & flags) != 0u32 {
+                        found = .Some(j)
+                        break
+                    }
+                }
+            }
+            let .Some(fi) = found else { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+            lib_delete_member(mut b.draft.image, i, .Function, fi)
+        }
+        28u64 => lib_delete_member(mut b.draft.image, i, .Variable, a.u32(1u64).to_u64())
+        29u64 => {
+            let model = match draft_build_revision(b.draft) {
+                .Ok(m) => move m
+                .Err(e) => return .Err(e)
+            }
+            let mid = a.i32(1u64)
+            let fc = model.types[i].attr.funcs.to_u64()
+            let found: Option<u64> = .None
+            for j in fc..model.types[i].members.len() {
+                if model.types[i].members[j].id == mid {
+                    found = .Some(j - fc)
+                    break
+                }
+            }
+            let .Some(vi) = found else { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+            lib_delete_member(mut b.draft.image, i, .Variable, vi)
+        }
+        30u64 => lib_delete_member(mut b.draft.image, i, .Implemented, a.u32(1u64).to_u64())
+        31u64 => builder_set_custom_subj(mut b, .Type { ti: i }, rd_guid(a.rdx), a.r8)
+        32u64 => builder_set_custom_subj(
+            mut b,
+            .Function { ti: i, fi: a.u32(1u64).to_u64() },
+            rd_guid(a.r8),
+            a.r9,
+        )
+        33u64 => builder_set_custom_subj(
+            mut b,
+            .Parameter { ti: i, fi: a.u32(1u64).to_u64(), pi: a.u32(2u64).to_u64() },
+            rd_guid(a.r9),
+            a.arg(4u64),
+        )
+        34u64 => builder_set_custom_subj(
+            mut b,
+            .Variable { ti: i, vi: a.u32(1u64).to_u64() },
+            rd_guid(a.r8),
+            a.r9,
+        )
+        35u64 => builder_set_custom_subj(
+            mut b,
+            .Implemented { ti: i, ii: a.u32(1u64).to_u64() },
+            rd_guid(a.r8),
+            a.r9,
+        )
+        36u64 => {
+            meta_set_context(mut b.draft.image.metadata, .Type { ti: i }, a.u32(1u64))
+            .Ok(())
+        }
+        37u64 => {
+            let subj: Subject = .Function { ti: i, fi: a.u32(1u64).to_u64() }
+            if lib_check_subject(b.draft.image, subj) is .Err(e) { return .Err(e) }
+            meta_set_context(mut b.draft.image.metadata, subj, a.u32(2u64))
+            .Ok(())
+        }
+        38u64 => {
+            let subj: Subject = .Variable { ti: i, vi: a.u32(1u64).to_u64() }
+            if lib_check_subject(b.draft.image, subj) is .Err(e) { return .Err(e) }
+            meta_set_context(mut b.draft.image.metadata, subj, a.u32(2u64))
+            .Ok(())
+        }
+        40u64 => cinfo_edit_set_name(mut b.draft.image, i, a.rdx)
+        _ => .Err(E_NOTIMPL)
+    }
+}
+
+pub fn create_info_dispatch(
+    mut state: Oleaut32AState,
+    builder_id: u64,
+    href: u32,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if slot >= VT_CINFO_COUNT { return .None }
+    if slot == 0u64 {
+        return .Some(hr_to_rax(builder_query(mut state, builder_id, .Some(href), a.rdx, a.r8)))
+    }
+    if slot == 1u64 {
+        return .Some(builder_retain(mut state, builder_id, .Some(href), true).to_u64())
+    }
+    if slot == 2u64 {
+        return .Some(builder_release(mut state, builder_id, .Some(href), true).to_u64())
+    }
+    if slot == 4u64 {
+        return .Some(hr_to_rax(builder_set_type_flags(mut state, builder_id, href, a.u32(1u64))))
+    }
+    if slot == 8u64 {
+        return .Some(hr_to_rax(builder_add_reference(mut state, builder_id, href, a.rdx, a.r8)))
+    }
+    if slot == 25u64 {
+        return match builder_ensure_revision(mut state, builder_id) {
+            .Ok((rev_id, _)) => {
+                let _ = lib_release_id(mut state, rev_id)
+                .Some(hr_to_rax(S_OK))
+            }
+            .Err(hr) => .Some(hr_to_rax(hr))
+        }
+    }
+    if slot == 39u64 {
+        builder_invalidate_revision(mut state, builder_id)
+        return .Some(hr_to_rax(S_OK))
+    }
+    // Pre-checks that happen outside `modify` (before invalidating `revision`).
+    if slot == 3u64 && !readable(a.rdx, 16u64, 1u64) {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    if slot == 12u64 {
+        let al = a.u16(1u64)
+        if al != 1u16 && al != 2u16 && al != 4u16 && al != 8u16 && al != 16u16 {
+            return .Some(hr_to_rax(E_INVALIDARG))
+        }
+    }
+    if slot == 15u64 && a.r8 == 0u64 {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    if slot == 24u64 {
+        if encode_check(a.rdx, TYPEDESC_SIZE, 1u64).is_err() {
+            return .Some(hr_to_rax(E_INVALIDARG))
+        }
+        let idl = rd_type_desc(a.rdx)
+        if idl.value != 0u64 || (idl.vt & 0xFFF0u16) != 0u16 {
+            return .Some(hr_to_rax(E_INVALIDARG))
+        }
+    }
+    if slot == 31u64 && !readable(a.rdx, 16u64, 1u64) {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    if (slot == 32u64 || slot == 34u64 || slot == 35u64) && !readable(a.r8, 16u64, 1u64) {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    if slot == 33u64 && !readable(a.r9, 16u64, 1u64) {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(b) = state.builders.remove(builder_id) else {
+        return .Some(hr_to_rax(E_INVALIDARG))
+    }
+    let pos = match builder_position(b.draft.image, .Some(href)) {
+        .Ok(i) => i
+        .Err(hr) => {
+            state.builders.insert(builder_id, move b)
+            return .Some(hr_to_rax(hr))
+        }
+    }
+    let res = cinfo_edit_body(mut b, pos, slot, a)
+    .Some(hr_to_rax(finish_builder_edit(mut state, builder_id, move b, res)))
+}

@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/image.rs and
+// crates/win32-rt/src/kernel32/lz.rs (SZDD type A decompression).
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/{hash.c,typelib.c,typelib.h},
+// dlls/ntdll/resource.c, dlls/kernel32/lzexpand.c, and
+// include/{oaidl.idl,oleauto.h,winnt.h,wine/winbase16.h}.
+// Copyright 1995 Thomas Sandford, 1996 Martin von Loewis,
+// 1996-1997 Marcus Meissner, 1999 Corel Corporation, 1999 Rein Klazes,
+// 2000 Francois Jacques, 2001 Huw D M Davies for CodeWeavers,
+// 2001-2003 Jon Griffiths, 2003 Alexandre Julliard,
+// 2004 Alastair Bridgewater, 2005 Robert Shearman for CodeWeavers,
+// 2013 Andrew Eikum for CodeWeavers, and the Wine project authors.
+
+/// Type-library file resolution, SZDD type-A decompression, PE/NE `TYPELIB`
+/// resource extraction, and weak-referenced `ITypeLib` identity caching.
+namespace win32_oleaut32_a
+
+priv const SZDD_MAGIC: [u8; 8] = [0x53u8, 0x5Au8, 0x44u8, 0x44u8, 0x88u8, 0xF0u8, 0x27u8, 0x33u8]
+priv const TYPELIB_ASCII: [u8; 7] = [0x54u8, 0x59u8, 0x50u8, 0x45u8, 0x4Cu8, 0x49u8, 0x42u8]
+
+/// Split an optional trailing `\number` `TYPELIB` resource selector.
+pub fn split_resource(path: str) -> (str, Option<u16>) {
+    if rsplit_once_byte(path, '\\') is .Some((file, tail)) {
+        if parse_dec_u16(tail) is .Some(index) {
+            return (move file, .Some(index))
+        }
+    }
+    (path.clone(), .None)
+}
+
+pub fn selected_path(filename: str, resource: Option<u16>) -> str {
+    match resource {
+        .Some(idx) => {
+            let s = filename.clone()
+            s.push("\\")
+            std.text.push_u64(mut s, idx.to_u64())
+            s
+        }
+        .None => filename.clone()
+    }
+}
+
+/// Decompress an SZDD type-A compressed stream (14-byte header + 4 KiB LZSS).
+pub fn szdd_decompress(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 14u64 || !slice_starts_with(raw, SZDD_MAGIC) { return .None }
+    if raw[8] != 0x41u8 { return .None } // 'A'
+    let .Some(len_u32) = slice_u32(raw, 10u64) else { return .None }
+    let out_len = len_u32.to_u64()
+    if out_len > MAX_IMAGE_BYTES { return .None }
+    let window: [u8; 4096] = [0x20u8; 4096]
+    let out: Vec<u8> = Vec.with_capacity(min_u64(out_len, raw.len() * 16u64))
+    let pos: u64 = 14u64
+    let flags: u8 = 0u8
+    let bits: u8 = 0u8
+    let run: u64 = 0u64
+    let left: u8 = 0u8
+    let decoded: u64 = 0u64
+    while decoded < out_len {
+        let b: u8 = if left == 0u8 {
+            if bits == 0u8 {
+                if pos >= raw.len() { break }
+                flags = raw[pos]
+                pos += 1u64
+                bits = 8u8
+            }
+            if pos >= raw.len() { break }
+            let first = raw[pos]
+            pos += 1u64
+            let lit = (flags & 1u8) != 0u8
+            bits -= 1u8
+            flags >>= 1u8
+            if lit {
+                first
+            } else {
+                if pos >= raw.len() { break }
+                let second = raw[pos]
+                pos += 1u64
+                run = first.to_u64() | (((second & 0xF0u8).to_u64()) << 4u64)
+                left = (second & 0x0Fu8) + 3u8
+                let rb = window[run]
+                run = (run + 1u64) & 0xFFFu64
+                left -= 1u8
+                rb
+            }
+        } else {
+            let rb = window[run]
+            run = (run + 1u64) & 0xFFFu64
+            left -= 1u8
+            rb
+        }
+        window[(0xFF0u64 + decoded) & 0xFFFu64] = b
+        decoded += 1u64
+        out.push(b)
+    }
+    .Some(move out)
+}
+
+priv fn pe_rva_span(bytes: [u8], sec_off: u64, sec_count: u64, rva: u32, size: u32) -> Option<(u64, u64)> {
+    for i in 0u64..sec_count {
+        let s = sec_off + i * 40u64
+        let .Some(va) = slice_u32(bytes, s + 12u64) else { return .None }
+        let .Some(raw_sz) = slice_u32(bytes, s + 16u64) else { return .None }
+        let .Some(raw_ptr) = slice_u32(bytes, s + 20u64) else { return .None }
+        let .Some(delta) = sub_u32(rva, va) else { continue }
+        let .Some(end) = add_u32(delta, size) else { return .None }
+        if end <= raw_sz {
+            let .Some(off) = add_u32(raw_ptr, delta) else { return .None }
+            let o64 = off.to_u64()
+            let s64 = size.to_u64()
+            if has_range(bytes, o64, s64) { return .Some((o64, s64)) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Extract `(offset, len)` of the `TYPELIB` PE resource matching `resource` and `order`.
+pub fn pe_typelib_span(bytes: [u8], resource: u16, order: [u16]) -> Option<(u64, u64)> {
+    let .Some(pe_u32) = slice_u32(bytes, 0x3Cu64) else { return .None }
+    let pe = pe_u32.to_u64()
+    let .Some(sig) = slice_u32(bytes, pe) else { return .None }
+    if sig != 0x4550u32 { return .None }
+    let .Some(count_w) = slice_u16(bytes, pe + 6u64) else { return .None }
+    let .Some(opt_w) = slice_u16(bytes, pe + 20u64) else { return .None }
+    let count = count_w.to_u64()
+    let opt_sz = opt_w.to_u64()
+    let opt = pe + 24u64
+    if !has_range(bytes, opt, opt_sz) { return .None }
+    let .Some(magic) = slice_u16(bytes, opt) else { return .None }
+    let dirs: u64 = if magic == 0x10Bu16 { 96u64 } else if magic == 0x20Bu16 { 112u64 } else { return .None }
+    if dirs + 24u64 > opt_sz { return .None }
+    let .Some(rva_cnt) = slice_u32(bytes, opt + dirs - 4u64) else { return .None }
+    if rva_cnt < 3u32 { return .None }
+    let sec_off = opt + opt_sz
+    if !has_range(bytes, sec_off, count * 40u64) { return .None }
+    let .Some(res_rva) = slice_u32(bytes, opt + dirs + 16u64) else { return .None }
+    let .Some(res_sz) = slice_u32(bytes, opt + dirs + 20u64) else { return .None }
+    let .Some((root_off, root_len)) = pe_rva_span(bytes, sec_off, count, res_rva, res_sz) else { return .None }
+
+    let .Some(rn0) = pe_dir_entries(bytes, root_off, root_len, 0u64) else { return .None }
+    let type_dir: Option<u64> = .None
+    for i in 0u64..rn0.1 {
+        let e = rn0.0 + i * 8u64
+        let .Some(nw) = slice_u32(bytes, e) else { return .None }
+        let .Some(dw) = slice_u32(bytes, e + 4u64) else { return .None }
+        if (nw & 0x8000_0000u32) == 0u32 || (dw & 0x8000_0000u32) == 0u32 { continue }
+        let nrel = (nw & 0x7FFF_FFFFu32).to_u64()
+        if nrel + 2u64 + 14u64 > root_len { continue }
+        let .Some(nlen) = slice_u16(bytes, root_off + nrel) else { continue }
+        if nlen != 7u16 { continue }
+        let ok = true
+        for k in 0u64..7u64 {
+            let .Some(c) = slice_u16(bytes, root_off + nrel + 2u64 + k * 2u64) else { ok = false; break }
+            if c > 127u16 || ascii_lower_byte(c.to_u8()) != ascii_lower_byte(TYPELIB_ASCII[k]) {
+                ok = false; break
+            }
+        }
+        if ok { type_dir = .Some((dw & 0x7FFF_FFFFu32).to_u64()); break }
+    }
+    let .Some(tdir) = type_dir else { return .None }
+    let .Some(rn1) = pe_dir_entries(bytes, root_off, root_len, tdir) else { return .None }
+    let lang_dir: Option<u64> = .None
+    for i in 0u64..rn1.1 {
+        let e = rn1.0 + i * 8u64
+        let .Some(id) = slice_u32(bytes, e) else { return .None }
+        let .Some(dw) = slice_u32(bytes, e + 4u64) else { return .None }
+        if id == resource.to_u32() && (dw & 0x8000_0000u32) != 0u32 {
+            lang_dir = .Some((dw & 0x7FFF_FFFFu32).to_u64())
+            break
+        }
+    }
+    let .Some(ldir) = lang_dir else { return .None }
+    let .Some(rn2) = pe_dir_entries(bytes, root_off, root_len, ldir) else { return .None }
+    if rn2.1 == 0u64 { return .None }
+    let chosen: u64 = rn2.0
+    let matched = false
+    for oi in 0u64..order.len() {
+        let want = order[oi].to_u32()
+        for i in 0u64..rn2.1 {
+            let e = rn2.0 + i * 8u64
+            if slice_u32(bytes, e) is .Some(id) && id == want {
+                chosen = e
+                matched = true
+                break
+            }
+        }
+        if matched { break }
+    }
+    let .Some(leaf_u32) = slice_u32(bytes, chosen + 4u64) else { return .None }
+    let leaf = leaf_u32.to_u64()
+    if leaf + 16u64 > root_len { return .None }
+    let .Some(drva) = slice_u32(bytes, root_off + leaf) else { return .None }
+    let .Some(dsz) = slice_u32(bytes, root_off + leaf + 4u64) else { return .None }
+    pe_rva_span(bytes, sec_off, count, drva, dsz)
+}
+
+priv fn pe_dir_entries(bytes: [u8], root_off: u64, root_len: u64, rel: u64) -> Option<(u64, u64)> {
+    if rel + 16u64 > root_len { return .None }
+    let .Some(named) = slice_u16(bytes, root_off + rel + 12u64) else { return .None }
+    let .Some(ids) = slice_u16(bytes, root_off + rel + 14u64) else { return .None }
+    let n = named.to_u64() + ids.to_u64()
+    if rel + 16u64 + n * 8u64 > root_len { return .None }
+    .Some((root_off + rel + 16u64, n))
+}
+
+/// Extract `(offset, len)` of a `TYPELIB` NE (16-bit) resource.
+pub fn ne_typelib_span(bytes: [u8], resource: u16) -> Option<(u64, u64)> {
+    if !slice_starts_with(bytes, "MZ") || resource > 0x7FFFu16 { return .None }
+    let .Some(ne_u32) = slice_u32(bytes, 0x3Cu64) else { return .None }
+    let ne = ne_u32.to_u64()
+    if ne < 64u64 || !has_range(bytes, ne, 64u64) { return .None }
+    if !slice_eq(bytes[ne..(ne + 2u64)], "NE") { return .None }
+    let .Some(first_w) = slice_u16(bytes, ne + 0x24u64) else { return .None }
+    let .Some(end_w) = slice_u16(bytes, ne + 0x26u64) else { return .None }
+    let first = first_w.to_u64()
+    let end = end_w.to_u64()
+    if first < 64u64 || end < first { return .None }
+    let tbl_off = ne + first
+    let tbl_len = end - first
+    if !has_range(bytes, tbl_off, tbl_len) || tbl_len < 2u64 { return .None }
+    let .Some(shift_w) = slice_u16(bytes, tbl_off) else { return .None }
+    if shift_w >= 32u16 { return .None }
+    let scale = 1u64 << shift_w.to_u64()
+    let cursor: u64 = 2u64
+    let found: Option<(u64, u64)> = .None
+    while true {
+        if cursor + 2u64 > tbl_len { return .None }
+        let .Some(type_id) = slice_u16(bytes, tbl_off + cursor) else { return .None }
+        if type_id == 0u16 { return found }
+        if cursor + 8u64 > tbl_len { return .None }
+        let .Some(cnt_w) = slice_u16(bytes, tbl_off + cursor + 2u64) else { return .None }
+        let cnt = cnt_w.to_u64()
+        let ent_rel = cursor + 8u64
+        let ent_len = cnt * 12u64
+        if ent_rel + ent_len > tbl_len { return .None }
+        cursor = ent_rel + ent_len
+        if (type_id & 0x8000u16) != 0u16 || found.is_some() { continue }
+        let noff = type_id.to_u64()
+        if noff >= tbl_len { return .None }
+        let nlen = bytes[tbl_off + noff].to_u64()
+        if noff + 1u64 + nlen > tbl_len { return .None }
+        if !slice_eq_ascii_ci(bytes[(tbl_off + noff + 1u64)..(tbl_off + noff + 1u64 + nlen)], TYPELIB_ASCII) {
+            continue
+        }
+        let want = resource | 0x8000u16
+        for i in 0u64..cnt {
+            let e = tbl_off + ent_rel + i * 12u64
+            let .Some(rid) = slice_u16(bytes, e + 6u64) else { return .None }
+            if rid == want {
+                let .Some(ow) = slice_u16(bytes, e) else { return .None }
+                let .Some(sw) = slice_u16(bytes, e + 2u64) else { return .None }
+                let .Some(offset) = mul_u64(scale, ow.to_u64()) else { return .None }
+                let .Some(size) = mul_u64(scale, sw.to_u64()) else { return .None }
+                if offset > 0xFFFF_FFFFu64 || size > 0xFFFF_FFFFu64 { return .None }
+                if offset < ne + end || size < 4u64 || !has_range(bytes, offset, size) { return .None }
+                found = .Some((offset, size))
+                break
+            }
+        }
+    }
+    found
+}
+
+pub fn decode_bytes(raw: [u8], resource: Option<u16>) -> Result<Library, i32> needs { Oleaut32AHost } {
+    if raw.len() < 4u64 || raw.len() > MAX_IMAGE_BYTES { return .Err(TYPE_E_CANTLOADLIBRARY) }
+    let compressed = raw.len() >= 14u64 && slice_starts_with(raw, SZDD_MAGIC)
+    let buf: Vec<u8> = if compressed {
+        let .Some(ul) = slice_u32(raw, 10u64) else { return .Err(TYPE_E_CANTLOADLIBRARY) }
+        if raw[8] != 0x41u8 || ul.to_u64() < 64u64 || ul.to_u64() > MAX_IMAGE_BYTES {
+            return .Err(TYPE_E_CANTLOADLIBRARY)
+        }
+        let .Some(dec) = szdd_decompress(raw) else { return .Err(TYPE_E_CANTLOADLIBRARY) }
+        if dec.len() != ul.to_u64() { return .Err(TYPE_E_CANTLOADLIBRARY) }
+        move dec
+    } else {
+        clone_u8_vec(raw)
+    }
+    let idx = resource ?? 1u16
+    let span: (u64, u64) = if compressed {
+        let .Some(s) = ne_typelib_span(buf, idx) else { return .Err(TYPE_E_CANTLOADLIBRARY) }
+        s
+    } else if slice_starts_with(buf, "MZ") {
+        let order: Vec<u16> = Oleaut32AHost.resource_language_order() ?? []
+        if pe_typelib_span(buf, idx, order) is .Some(s) {
+            s
+        } else {
+            let .Some(s) = ne_typelib_span(buf, idx) else { return .Err(TYPE_E_CANTLOADLIBRARY) }
+            s
+        }
+    } else {
+        (0u64, buf.len())
+    }
+    let sub = buf[span.0..(span.0 + span.1)]
+    let parsed = if slice_starts_with(sub, "SLTG") {
+        parse_sltg(sub)
+    } else {
+        parse_msft(sub)
+    }
+    match parsed {
+        .Some(lib) => .Ok(move lib)
+        .None => .Err(TYPE_E_CANTLOADLIBRARY)
+    }
+}
+
+pub fn resolve_typelib_path(path: str) -> Result<(str, Option<u16>), i32> needs { Oleaut32AHost } {
+    let (filename, resource) = split_resource(path)
+    if filename.is_empty() || is_device_name(filename) { return .Err(TYPE_E_CANTLOADLIBRARY) }
+    let .Some(found) = Oleaut32AHost.search_path(filename) else { return .Err(TYPE_E_CANTLOADLIBRARY) }
+    if found.is_empty() || found.len() >= 32_768u64 { return .Err(TYPE_E_CANTLOADLIBRARY) }
+    .Ok((move found, resource))
+}
+
+pub fn read_library_from_path(path: str) -> Result<(str, Library), i32> needs { Oleaut32AHost } {
+    let (filename, resource) = match resolve_typelib_path(path) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let full = selected_path(filename, resource)
+    let raw = match Oleaut32AHost.read_file(filename, MAX_IMAGE_BYTES) {
+        .Ok(b) => move b
+        .OutOfMemory => return .Err(E_OUTOFMEMORY)
+        .CantLoad => return .Err(TYPE_E_CANTLOADLIBRARY)
+    }
+    let lib = match decode_bytes(raw, resource) {
+        .Ok(l) => move l
+        .Err(hr) => return .Err(hr)
+    }
+    lib.origin = .Some(full.clone())
+    .Ok((move full, move lib))
+}
+
+/// Allocate and register a live `LibObj` (refcount = 1), returning `(lib_id, lib_va)`.
+pub fn create_lib_obj(mut state: Oleaut32AState, move lib: Library) -> Result<(u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(va) = alloc_com_slot(mut state, VT_LIB_OFF) else { return .Err(E_OUTOFMEMORY) }
+    let id = alloc_id(mut state)
+    let if_ids: Vec<u64> = Vec.with_capacity(lib.import_files.len())
+    for i in 0u64..lib.import_files.len() {
+        let fid = alloc_id(mut state)
+        let pre = lib.import_files[i].preloaded_lib_va
+        let loaded_id: u64 = 0u64
+        if pre != 0u64 {
+            com_add_ref_raw(mut state, pre)
+            if state.objects.lookup(pre) is .Some(.Lib { id: lid }) {
+                loaded_id = lid
+            }
+        }
+        state.import_files.insert(fid, ImportFile {
+            id: lib.import_files[i].id
+            lcid: lib.import_files[i].lcid
+            major: lib.import_files[i].major
+            minor: lib.import_files[i].minor
+            name: lib.import_files[i].name.clone()
+            loaded_lib_id: loaded_id
+            loaded_lib_va: pre
+        })
+        if_ids.push(fid)
+    }
+    state.libs.insert(id, LibObj {
+        va
+        refs: 1u32
+        lib: move lib
+        views: []
+        modules: Map.new()
+        import_file_ids: move if_ids
+    })
+    state.objects.insert(va, .Lib { id })
+    .Ok((id, va))
+}
+
+pub fn lib_add_ref_id(mut state: Oleaut32AState, id: u64) -> u32 {
+    let .Some(obj) = state.libs.remove(id) else { return 0u32 }
+    obj.refs += 1u32
+    let r = obj.refs
+    state.libs.insert(id, move obj)
+    r
+}
+
+pub fn lib_release_id(mut state: Oleaut32AState, id: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(obj) = state.libs.remove(id) else { return 0u32 }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        state.libs.insert(id, move obj)
+        return r
+    }
+    if obj.lib.cache_key is .Some(ck) {
+        if state.cache.lookup(CacheKey { path: ck.path.clone(), resource: ck.resource }) is .Some(cur) {
+            if cur == obj.va {
+                let _ = state.cache.remove(CacheKey { path: ck.path.clone(), resource: ck.resource })
+            }
+        }
+    }
+    for i in 0u64..obj.views.len() {
+        let vp = obj.views[i]
+        if vp.normal_va != 0u64 {
+            let _ = state.published.remove(vp.normal_va)
+            let _ = state.objects.remove(vp.normal_va)
+            heap_free(mut state, vp.normal_va)
+        }
+        if vp.dual_va != 0u64 {
+            let _ = state.published.remove(vp.dual_va)
+            let _ = state.objects.remove(vp.dual_va)
+            heap_free(mut state, vp.dual_va)
+        }
+    }
+    let _ = state.objects.remove(obj.va)
+    heap_free(mut state, obj.va)
+    let to_release: Vec<u64> = []
+    for i in 0u64..obj.import_file_ids.len() {
+        if state.import_files.remove(obj.import_file_ids[i]) is .Some(imf) {
+            if imf.loaded_lib_va != 0u64 { to_release.push(imf.loaded_lib_va) }
+        }
+    }
+    let mods = obj.modules.keys()
+    for i in 0u64..mods.len() {
+        if obj.modules.remove(mods[i]) is .Some(h) {
+            Oleaut32AHost.free_library(h)
+        }
+    }
+    for i in 0u64..to_release.len() {
+        com_release_raw(mut state, to_release[i])
+    }
+    0u32
+}
+
+/// Acquire a cached `ITypeLib` by path, returning `(full_path, lib_id, lib_va)`.
+pub fn acquire_library(mut state: Oleaut32AState, path: str) -> Result<(str, u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let (filename, resource) = match resolve_typelib_path(path) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let key = CacheKey { path: ascii_lower(filename), resource: resource ?? 1u16 }
+    let full = selected_path(filename, resource)
+    if state.cache.lookup(CacheKey { path: key.path.clone(), resource: key.resource }) is .Some(va) {
+        if state.objects.lookup(va) is .Some(.Lib { id }) {
+            let _ = lib_add_ref_id(mut state, id)
+            return .Ok((move full, id, va))
+        }
+    }
+    let raw = match Oleaut32AHost.read_file(filename, MAX_IMAGE_BYTES) {
+        .Ok(b) => move b
+        .OutOfMemory => return .Err(E_OUTOFMEMORY)
+        .CantLoad => return .Err(TYPE_E_CANTLOADLIBRARY)
+    }
+    let lib = match decode_bytes(raw, resource) {
+        .Ok(l) => move l
+        .Err(hr) => return .Err(hr)
+    }
+    lib.origin = .Some(full.clone())
+    lib.cache_key = .Some(CacheKey { path: key.path.clone(), resource: key.resource })
+    let (id, va) = match create_lib_obj(mut state, move lib) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    state.cache.insert(move key, va)
+    .Ok((move full, id, va))
+}

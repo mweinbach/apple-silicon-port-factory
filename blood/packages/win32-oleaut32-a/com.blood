@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib.rs (call_metadata,
+// metadata_ptr, read_attributes, lib_documentation) and Wine 12.0-rc2
+// dlls/oleaut32/typelib.c.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman for CodeWeavers, 2013 Andrew Eikum for CodeWeavers,
+// and the Wine project authors.
+
+/// Unified COM invocation helpers routing owned `win32_oleaut32_a` objects
+/// directly and foreign guest COM objects through `Oleaut32AHost`.
+namespace win32_oleaut32_a
+
+pub fn is_owned_com_valid(state: Oleaut32AState, obj_va: u64) -> Option<ComTarget> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(target) = state.objects.lookup(obj_va) else { return .None }
+    if state.vtbl_base_va == 0u64 { return .None }
+    if !readable(obj_va, 8u64, 1u64) { return .None }
+    let expect = state.vtbl_base_va + expected_vtbl_off(target) * 8u64
+    if rd_u64(obj_va) == expect { .Some(target) } else { .None }
+}
+
+pub fn com_slot_limit(target: ComTarget) -> u64 {
+    match target {
+        .Lib { .. } | .LiveLib { .. } => VT_LIB_COUNT
+        .Info { .. } | .LiveInfo { .. } => VT_INFO_COUNT
+        .Comp { .. } => VT_COMP_COUNT
+        .Record { .. } => VT_RECORD_COUNT
+        .CreateLib { .. } => VT_CLIB_COUNT
+        .CreateInfo { .. } => VT_CINFO_COUNT
+        .StdDispInner { .. } => VT_STD_UNK_COUNT
+        .StdDispDispatch { .. } => VT_STD_DISP_COUNT
+    }
+}
+
+/// Call a COM interface method slot with up to 8 post-`this` arguments.
+pub fn call_com_raw(
+    mut state: Oleaut32AState,
+    obj_va: u64,
+    slot: u64,
+    args: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if obj_va == 0u64 || args.len() > 8u64 { return .Err(E_INVALIDARG) }
+    if is_owned_com_valid(state, obj_va) is .Some(target) {
+        if slot >= com_slot_limit(target) { return .Err(E_POINTER) }
+        let gslot = expected_vtbl_off(target) + slot
+        let stack_va: u64 = 0u64
+        if args.len() > 3u64 {
+            let extra = args.len() - 3u64
+            let .Some(sva) = heap_alloc(mut state, extra * 8u64, false) else { return .Err(E_OUTOFMEMORY) }
+            for i in 0u64..extra {
+                wr_u64(sva + i * 8u64, args[3u64 + i])
+            }
+            stack_va = sva
+        }
+        let wa = Win64Args {
+            rcx: obj_va
+            rdx: if args.len() > 0u64 { args[0] } else { 0u64 }
+            r8: if args.len() > 1u64 { args[1] } else { 0u64 }
+            r9: if args.len() > 2u64 { args[2] } else { 0u64 }
+            stack_args_va: stack_va
+        }
+        let res = dispatch_com_slot(mut state, gslot, wa)
+        if stack_va != 0u64 { heap_free(mut state, stack_va) }
+        return match res {
+            .Some(v) => .Ok(v)
+            .None => .Err(E_NOTIMPL)
+        }
+    }
+    let .Some(target_va) = Oleaut32AHost.validate_com_method(obj_va, slot) else {
+        return .Err(E_NOTIMPL)
+    }
+    let slots: [u64; 9] = [0u64; 9]
+    slots[0] = obj_va
+    for i in 0u64..args.len() {
+        slots[1u64 + i] = args[i]
+    }
+    match Oleaut32AHost.call_guest9(target_va, slots) {
+        .Some(v) => .Ok(v)
+        .None => .Err(E_NOTIMPL)
+    }
+}
+
+pub fn call_com_hr(
+    mut state: Oleaut32AState,
+    obj_va: u64,
+    slot: u64,
+    args: [u64],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let raw = match call_com_raw(mut state, obj_va, slot, args) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = low_i32(raw)
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+pub fn validate_com_slot_ok(state: Oleaut32AState, obj_va: u64, slot: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if obj_va == 0u64 { return false }
+    if is_owned_com_valid(state, obj_va) is .Some(target) {
+        return slot < com_slot_limit(target)
+    }
+    Oleaut32AHost.validate_com_method(obj_va, slot).is_some()
+}
+
+pub fn com_add_ref_raw(mut state: Oleaut32AState, obj_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if obj_va == 0u64 { return }
+    let _ = call_com_raw(mut state, obj_va, 1u64, [])
+}
+
+pub fn com_release_raw(mut state: Oleaut32AState, obj_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if obj_va == 0u64 { return }
+    let _ = call_com_raw(mut state, obj_va, 2u64, [])
+}
+
+/// Validate `Release` and `AddRef` on an incoming/returned COM pointer.
+pub fn metadata_ptr(mut state: Oleaut32AState, obj_va: u64, retain: bool) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if obj_va == 0u64 { return .Err(E_FAIL) }
+    if !validate_com_slot_ok(state, obj_va, 2u64) { return .Err(E_POINTER) }
+    if retain {
+        if call_com_raw(mut state, obj_va, 1u64, []) is .Err(hr) { return .Err(hr) }
+    } else if !validate_com_slot_ok(state, obj_va, 1u64) {
+        com_release_raw(mut state, obj_va)
+        return .Err(E_POINTER)
+    }
+    .Ok(obj_va)
+}
+
+/// Call `GetLibAttr` (slot 7), snapshot `LibAttr`, and always call `ReleaseTLibAttr` (slot 12).
+pub fn read_com_lib_attr(mut state: Oleaut32AState, obj_va: u64) -> Result<LibAttr, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(slot_va) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let hr = call_com_hr(mut state, obj_va, 7u64, [slot_va])
+    let ptr = rd_u64(slot_va)
+    heap_free(mut state, slot_va)
+    if hr is .Err(e) { return .Err(e) }
+    if ptr == 0u64 { return .Err(E_FAIL) }
+    let ok = readable(ptr, LIBATTR_SIZE, 1u64)
+    let val = if ok { rd_lib_attr(ptr) } else { LibAttr {} }
+    let rel = call_com_raw(mut state, obj_va, 12u64, [ptr])
+    if rel is .Err(e) { return .Err(e) }
+    if ok { .Ok(val) } else { .Err(E_FAIL) }
+}
+
+/// Call `GetTypeAttr` (slot 3), snapshot `TypeAttr`, and always call `ReleaseTypeAttr` (slot 19).
+pub fn read_com_type_attr(mut state: Oleaut32AState, obj_va: u64) -> Result<TypeAttr, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(slot_va) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let hr = call_com_hr(mut state, obj_va, 3u64, [slot_va])
+    let ptr = rd_u64(slot_va)
+    heap_free(mut state, slot_va)
+    if hr is .Err(e) { return .Err(e) }
+    if ptr == 0u64 { return .Err(E_FAIL) }
+    let ok = readable(ptr, TYPEATTR_SIZE, 1u64)
+    let val = if ok { rd_type_attr(ptr) } else { TypeAttr {} }
+    let rel = call_com_raw(mut state, obj_va, 19u64, [ptr])
+    if rel is .Err(e) { return .Err(e) }
+    if ok { .Ok(val) } else { .Err(E_FAIL) }
+}
+
+/// Call `ITypeLib::GetDocumentation` (slot 9), preferring doc string when `index < 0`.
+pub fn com_lib_documentation(
+    mut state: Oleaut32AState,
+    obj_va: u64,
+    index: i32,
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let .Some(buf) = heap_alloc(mut state, 16u64, true) else { return .Err(E_OUTOFMEMORY) }
+    let name_out = buf
+    let doc_out = if index < 0i32 { buf + 8u64 } else { 0u64 }
+    let res = call_com_hr(
+        mut state,
+        obj_va,
+        9u64,
+        [index.cast_unsigned().to_u64(), name_out, doc_out, 0u64, 0u64],
+    )
+    let name_bstr = rd_u64(name_out)
+    let doc_bstr = if index < 0i32 { rd_u64(buf + 8u64) } else { 0u64 }
+    heap_free(mut state, buf)
+    let selected = if doc_bstr != 0u64 { doc_bstr } else { name_bstr }
+    let title: Result<Option<str>, i32> = if selected != 0u64 {
+        match guest_text(selected) {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(hr) => .Err(hr)
+        }
+    } else {
+        .Ok(.None)
+    }
+    if doc_bstr != 0u64 { Oleaut32AHost.sys_free_string(doc_bstr) }
+    if name_bstr != 0u64 { Oleaut32AHost.sys_free_string(name_bstr) }
+    if res is .Err(hr) { return .Err(hr) }
+    title
+}

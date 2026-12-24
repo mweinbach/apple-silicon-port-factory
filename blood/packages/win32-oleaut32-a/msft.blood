@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/msft.rs and
+// Wine 12.0-rc2 dlls/oleaut32/{hash.c,typelib.c,typelib.h} and
+// include/{oaidl.idl,oleauto.h}.
+// Copyright 1999 Corel Corporation, 2001-2003 Jon Griffiths,
+// 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman for CodeWeavers, 2013 Andrew Eikum for CodeWeavers,
+// and the Wine project authors.
+
+/// Checked MSFT (`0x5446534D`) type-library reader.
+namespace win32_oleaut32_a
+
+@derive(Copy, Default, Eq, Show)
+priv struct SegSpan {
+    pub off: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+priv struct MsftState {
+    pub segs: [SegSpan; 15]
+    pub names: Map<u32, str>
+    pub strings: Map<u32, str>
+    pub remaining_members: u64
+    pub remaining_params: u64
+    pub remaining_impls: u64
+    pub remaining_custom: u64
+    pub metadata: Metadata
+}
+
+priv fn msft_get_text(tbl: Map<u32, str>, off: u32) -> Option<Option<str>> {
+    if off == NIL_U32 { return .Some(.None) }
+    match tbl.lookup(off) {
+        .Some(s) => .Some(.Some(move s))
+        .None => .None
+    }
+}
+
+priv fn msft_string_table(file: [u8], span: SegSpan, names: bool) -> Option<Map<u32, str>> needs {
+    Oleaut32AHost,
+} {
+    let result: Map<u32, str> = Map.new()
+    let offset: u64 = 0u64
+    while offset < span.len {
+        if result.len() >= (1u64 << 20u64) { return .None }
+        let hdr: u64 = if names { 12u64 } else { 2u64 }
+        let count: u64 = if names {
+            let .Some(b) = slice_u8(file, span.off + offset + 8u64) else { return .None }
+            if offset + 8u64 >= span.len { return .None }
+            b.to_u64()
+        } else {
+            if offset + 2u64 > span.len { return .None }
+            let .Some(w) = slice_u16(file, span.off + offset) else { return .None }
+            w.to_u64()
+        }
+        let .Some(end_rel) = add_u64(offset + hdr, count) else { return .None }
+        if end_rel > span.len { return .None }
+        let abs_start = span.off + offset + hdr
+        let text = acp_decode(file[abs_start..(abs_start + count)])
+        result.insert(low_u32(offset), move text)
+        let step = align_up_u64(hdr + count, 4u64)
+        offset += if step < 8u64 { 8u64 } else { step }
+    }
+    .Some(move result)
+}
+
+priv fn msft_guid(file: [u8], seg5: SegSpan, off: u32) -> Option<port_bytes.Guid> {
+    if off == NIL_U32 { return .Some(GUID_ZERO) }
+    if (off % 24u32) != 0u32 { return .None }
+    let rel = off.to_u64()
+    if rel + 16u64 > seg5.len { return .None }
+    let abs = seg5.off + rel
+    (try port_bytes.Guid.from_le_slice(file[abs..(abs + 16u64)])).ok()
+}
+
+priv fn msft_custom(file: [u8], mut st: MsftState, owner: Subject, start_off: u32) -> bool {
+    let seg12 = st.segs[12]
+    if start_off == NIL_U32 || (start_off == 0u32 && seg12.len == 0u64) { return true }
+    let entries: Vec<(port_bytes.Guid, u32)> = []
+    let seen: Set<u32> = Set.new()
+    let off = start_off
+    while off != NIL_U32 {
+        let .Some(rem) = sub_u64(st.remaining_custom, 1u64) else { return false }
+        st.remaining_custom = rem
+        if (off % 12u32) != 0u32 || !seen.insert(off) { return false }
+        let rel = off.to_u64()
+        if rel + 12u64 > seg12.len { return false }
+        let abs = seg12.off + rel
+        let .Some(goff) = slice_u32(file, abs) else { return false }
+        let .Some(val) = slice_u32(file, abs + 4u64) else { return false }
+        let .Some(next) = slice_u32(file, abs + 8u64) else { return false }
+        let .Some(id) = msft_guid(file, st.segs[5], goff) else { return false }
+        entries.push((id, val))
+        off = next
+    }
+    entries.reverse()
+    st.metadata.custom.insert(owner, move entries)
+    true
+}
+
+priv fn msft_read_members(
+    file: [u8],
+    mut st: MsftState,
+    index: u64,
+    offset: u64,
+    attr: TypeAttr,
+    lib_attr: LibAttr,
+) -> Option<Vec<Member>> {
+    let funcs = attr.funcs.to_u64()
+    let vars = attr.vars.to_u64()
+    let count = funcs + vars
+    if count == 0u64 { return .Some([]) }
+    let .Some(rem) = sub_u64(st.remaining_members, count) else { return .None }
+    st.remaining_members = rem
+    let .Some(length_u32) = slice_u32(file, offset) else { return .None }
+    let length = length_u32.to_u64()
+    let .Some(rec_start) = add_u64(offset, 4u64) else { return .None }
+    let .Some(meta_start) = add_u64(rec_start, length) else { return .None }
+    if !has_range(file, meta_start, count * 12u64) { return .None }
+    let members: Vec<Member> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(id_u32) = slice_u32(file, meta_start + i * 4u64) else { return .None }
+        let id = id_u32.cast_signed()
+        let .Some(name_off) = slice_u32(file, meta_start + (count + i) * 4u64) else { return .None }
+        let .Some(name_opt) = msft_get_text(st.names, name_off) else { return .None }
+        let name = move name_opt
+        let .Some(off_u32) = slice_u32(file, meta_start + (2u64 * count + i) * 4u64) else { return .None }
+        let off = off_u32.to_u64()
+        let is_func = i < funcs
+        if off >= length { return .None }
+        let rec_len: u64 = if is_func {
+            if off + 2u64 > length { return .None }
+            let .Some(w) = slice_u16(file, rec_start + off) else { return .None }
+            w.to_u64()
+        } else {
+            let .Some(b) = slice_u8(file, rec_start + off) else { return .None }
+            b.to_u64()
+        }
+        let .Some(rec_end) = add_u64(off, rec_len) else { return .None }
+        if rec_end > length { return .None }
+        let rabs = rec_start + off
+        let .Some(mty) = slice_u32(file, rabs + 4u64) else { return .None }
+        let .Some(mflags) = slice_u16(file, rabs + 8u64) else { return .None }
+        if rec_len < 20u64 { return .None }
+        if is_func {
+            if rec_len < 24u64 { return .None }
+            let .Some(bits) = slice_u32(file, rabs + 16u64) else { return .None }
+            let invoke = (bits >> 3u32) & 15u32
+            let kind = bits & 7u32
+            let .Some(n_u16) = slice_u16(file, rabs + 20u64) else { return .None }
+            let n = n_u16.to_u64()
+            let .Some(prem) = sub_u64(st.remaining_params, n) else { return .None }
+            st.remaining_params = prem
+            let .Some(args_off) = sub_u64(rec_len, 12u64 * n) else { return .None }
+            let hdr_len = if (bits & 0x1000u32) != 0u32 {
+                let .Some(h) = sub_u64(args_off, 4u64 * n) else { return .None }
+                h
+            } else {
+                args_off
+            }
+            if hdr_len < 24u64 || n > 0x7FFFu64 { return .None }
+            if name.is_none() && (invoke == 2u32 || invoke == 4u32 || invoke == 8u32) && !members.is_empty() {
+                let prev_idx = members.len() - 1u64
+                if members[prev_idx].detail is .Function { invoke: pinv, .. } {
+                    if pinv == 2u32 || pinv == 4u32 || pinv == 8u32 {
+                        name = clone_opt_str(members[prev_idx].doc.name)
+                    }
+                }
+            }
+            let entry: Option<str> = .None
+            let ordinal: u16 = 0xFFFFu16
+            if hdr_len >= 36u64 {
+                if (bits & 0x2000u32) != 0u32 {
+                    let .Some(ow) = slice_u16(file, rabs + 32u64) else { return .None }
+                    ordinal = ow
+                } else {
+                    let .Some(eo) = slice_u32(file, rabs + 32u64) else { return .None }
+                    let .Some(es) = msft_get_text(st.strings, eo) else { return .None }
+                    entry = move es
+                }
+            }
+            let subj = Subject.Function { ti: index, fi: i }
+            if hdr_len >= 48u64 {
+                let .Some(hc) = slice_u32(file, rabs + 44u64) else { return .None }
+                meta_set_context(mut st.metadata, subj, hc)
+            }
+            if hdr_len >= 52u64 && (bits & 0x80u32) != 0u32 {
+                let .Some(co) = slice_u32(file, rabs + 48u64) else { return .None }
+                if !msft_custom(file, mut st, subj, co) { return .None }
+            }
+            let params: Vec<Parameter> = Vec.with_capacity(n)
+            for j in 0u64..n {
+                if (bits & 0x80u32) != 0u32 && hdr_len >= 56u64 + 4u64 * j {
+                    let .Some(pco) = slice_u32(file, rabs + 52u64 + 4u64 * j) else { return .None }
+                    if !msft_custom(file, mut st, .Parameter { ti: index, fi: i, pi: j }, pco) { return .None }
+                }
+                let pos = rabs + args_off + 12u64 * j
+                let .Some(pty) = slice_u32(file, pos) else { return .None }
+                let .Some(pno) = slice_u32(file, pos + 4u64) else { return .None }
+                let .Some(pflags) = slice_u16(file, pos + 8u64) else { return .None }
+                let .Some(pname) = msft_get_text(st.names, pno) else { return .None }
+                let pdef: Option<u32> = if (pflags & 0x20u16) != 0u16 && (bits & 0x1000u32) != 0u32 {
+                    let .Some(dv) = slice_u32(file, rabs + hdr_len + 4u64 * j) else { return .None }
+                    .Some(dv)
+                } else {
+                    .None
+                }
+                params.push(Parameter { name: move pname, ty: pty, flags: pflags, default_code: pdef })
+            }
+            let .Some(raw_off_w) = slice_u16(file, rabs + 12u64) else { return .None }
+            let raw_off = raw_off_w & 0xFFFEu16
+            let vtbl_off = if kind == 4u32 {
+                0u16
+            } else if lib_attr.syskind == SYS_WIN64 {
+                raw_off
+            } else {
+                let .Some(d) = mul_u16(raw_off, 2u16) else { return .None }
+                d
+            }
+            let .Some(opt_w) = slice_u16(file, rabs + 22u64) else { return .None }
+            let extra_len = hdr_len - 24u64
+            let dctx = if extra_len >= 4u64 { slice_u32(file, rabs + 24u64) ?? 0u32 } else { 0u32 }
+            let doff = if extra_len >= 8u64 { slice_u32(file, rabs + 28u64) ?? NIL_U32 } else { NIL_U32 }
+            let .Some(desc) = msft_get_text(st.strings, doff) else { return .None }
+            members.push(Member {
+                id
+                doc: Documentation { name: move name, description: move desc, context: dctx }
+                ty: mty
+                flags: mflags
+                detail: .Function {
+                    kind
+                    invoke
+                    convention: (bits >> 8u32) & 15u32
+                    vtable_offset: vtbl_off
+                    optional: u16_to_i16(opt_w)
+                    params: move params
+                    entry: move entry
+                    ordinal
+                }
+            })
+        } else {
+            let vi = i - funcs
+            let subj = Subject.Variable { ti: index, vi }
+            if rec_len >= 36u64 {
+                let .Some(co) = slice_u32(file, rabs + 32u64) else { return .None }
+                if !msft_custom(file, mut st, subj, co) { return .None }
+            }
+            if rec_len >= 40u64 {
+                let .Some(hc) = slice_u32(file, rabs + 36u64) else { return .None }
+                meta_set_context(mut st.metadata, subj, hc)
+            }
+            let .Some(vk) = slice_u16(file, rabs + 12u64) else { return .None }
+            let .Some(vv) = slice_u32(file, rabs + 16u64) else { return .None }
+            let extra_len = rec_len - 20u64
+            let dctx = if extra_len >= 4u64 { slice_u32(file, rabs + 20u64) ?? 0u32 } else { 0u32 }
+            let doff = if extra_len >= 8u64 { slice_u32(file, rabs + 24u64) ?? NIL_U32 } else { NIL_U32 }
+            let .Some(desc) = msft_get_text(st.strings, doff) else { return .None }
+            members.push(Member {
+                id
+                doc: Documentation { name: move name, description: move desc, context: dctx }
+                ty: mty
+                flags: mflags
+                detail: .Variable { kind: vk.to_u32(), value: vv }
+            })
+        }
+    }
+    .Some(move members)
+}
+
+priv fn msft_read_info(file: [u8], mut st: MsftState, index: u64, lib_attr: LibAttr) -> Option<TypeInfo> {
+    let seg0 = st.segs[0]
+    let iabs = seg0.off + index * MSFT_INFO_SIZE
+    let .Some(w0) = slice_u32(file, iabs) else { return .None }
+    let kind = w0 & 0xFu32
+    if kind > 7u32 { return .None }
+    let .Some(goff) = slice_u32(file, iabs + 0x2Cu64) else { return .None }
+    let .Some(gid) = msft_guid(file, st.segs[5], goff) else { return .None }
+    let .Some(inst_sz) = slice_u32(file, iabs + 0x50u64) else { return .None }
+    let .Some(funcs) = slice_u16(file, iabs + 0x18u64) else { return .None }
+    let .Some(vars) = slice_u16(file, iabs + 0x1Au64) else { return .None }
+    let .Some(impls) = slice_u16(file, iabs + 0x4Cu64) else { return .None }
+    let .Some(vsz) = slice_u16(file, iabs + 0x4Eu64) else { return .None }
+    let .Some(lo0) = slice_u16(file, iabs) else { return .None }
+    let .Some(tflags) = slice_u16(file, iabs + 0x30u64) else { return .None }
+    let .Some(maj) = slice_u16(file, iabs + 0x38u64) else { return .None }
+    let .Some(min) = slice_u16(file, iabs + 0x3Au64) else { return .None }
+    let attr = TypeAttr {
+        kind
+        guid: gid
+        lcid: lib_attr.lcid
+        instance_size: inst_sz
+        funcs
+        vars
+        impl_types: impls
+        vtable_size: vsz
+        alignment: (lo0 >> 11u16) & 0x1Fu16
+        flags: tflags
+        major: maj
+        minor: min
+    }
+    if lib_attr.syskind != SYS_WIN64
+        && (kind == TKIND_INTERFACE || kind == TKIND_DISPATCH || kind == TKIND_COCLASS)
+    {
+        attr.instance_size = 8u32
+        attr.alignment = 8u16
+    }
+    let .Some(hc) = slice_u32(file, iabs + 0x40u64) else { return .None }
+    meta_set_context(mut st.metadata, .Type { ti: index }, hc)
+    let .Some(co) = slice_u32(file, iabs + 0x48u64) else { return .None }
+    if !msft_custom(file, mut st, .Type { ti: index }, co) { return .None }
+    let .Some(name_off) = slice_u32(file, iabs + 0x34u64) else { return .None }
+    let .Some(data) = slice_u32(file, iabs + 0x54u64) else { return .None }
+    let icount = attr.impl_types.to_u64()
+    let .Some(irem) = sub_u64(st.remaining_impls, icount) else { return .None }
+    st.remaining_impls = irem
+    let implemented: Vec<(u32, i32)> = Vec.with_capacity(icount)
+    if kind == TKIND_COCLASS {
+        let seg3 = st.segs[3]
+        let next = data
+        for i in 0u64..icount {
+            let rel = next.to_u64()
+            if rel + 16u64 > seg3.len { return .None }
+            let rabs = seg3.off + rel
+            let .Some(href) = slice_u32(file, rabs) else { return .None }
+            let .Some(ifl) = slice_u32(file, rabs + 4u64) else { return .None }
+            let .Some(ico) = slice_u32(file, rabs + 8u64) else { return .None }
+            let .Some(inext) = slice_u32(file, rabs + 12u64) else { return .None }
+            if !msft_custom(file, mut st, .Implemented { ti: index, ii: i }, ico) { return .None }
+            implemented.push((href, ifl.cast_signed()))
+            next = inext
+        }
+    } else if icount == 1u64 {
+        if kind != TKIND_DISPATCH || data != NIL_U32 {
+            implemented.push((data, 0i32))
+        }
+    } else if icount != 0u64 {
+        return .None
+    }
+    let .Some(moff) = slice_u32(file, iabs + 4u64) else { return .None }
+    let .Some(members) = msft_read_members(file, mut st, index, moff.to_u64(), attr, lib_attr) else {
+        return .None
+    }
+    let .Some(tname) = msft_get_text(st.names, name_off) else { return .None }
+    let .Some(doff) = slice_u32(file, iabs + 0x3Cu64) else { return .None }
+    let .Some(tdesc) = msft_get_text(st.strings, doff) else { return .None }
+    let .Some(tctx) = slice_u32(file, iabs + 0x44u64) else { return .None }
+    let seg7 = st.segs[7]
+    if name_off.to_u64() + 4u64 > seg7.len { return .None }
+    let .Some(href) = slice_u32(file, seg7.off + name_off.to_u64()) else { return .None }
+    let dll: Option<str> = if kind == TKIND_MODULE {
+        let .Some(ds) = msft_get_text(st.strings, data) else { return .None }
+        move ds
+    } else {
+        .None
+    }
+    .Some(TypeInfo {
+        attr
+        doc: Documentation { name: move tname, description: move tdesc, context: tctx }
+        href
+        data
+        dll: move dll
+        implemented: move implemented
+        members: move members
+    })
+}
+
+/// Parse an MSFT type-library byte buffer into a `Library`.
+pub fn parse_msft(bytes: [u8]) -> Option<Library> needs { Oleaut32AHost } {
+    if !slice_starts_with(bytes, "MSFT") { return .None }
+    let .Some(ver) = slice_u32(bytes, 4u64) else { return .None }
+    if ver != 0x0001_0002u32 { return .None }
+    let .Some(flags) = slice_u32(bytes, 0x14u64) else { return .None }
+    let .Some(count_u32) = slice_u32(bytes, 0x20u64) else { return .None }
+    let count = count_u32.to_u64()
+    let syskind = flags & 0xFu32
+    if syskind > SYS_WIN64 || count > 0xFFFFu64 { return .None }
+    let directory = 0x54u64 + count * 4u64 + if (flags & 0x100u32) != 0u32 { 4u64 } else { 0u64 }
+    let data_start = directory + 15u64 * 16u64
+    if !has_range(bytes, directory, 15u64 * 16u64) { return .None }
+    let segs: [SegSpan; 15] = [SegSpan {}; 15]
+    let populated: u64 = 0u64
+    for i in 0u64..15u64 {
+        let item = directory + i * 16u64
+        let .Some(res12) = slice_u32(bytes, item + 12u64) else { return .None }
+        if i < 2u64 && res12 != 0xFu32 { return .None }
+        let .Some(start_u32) = slice_u32(bytes, item) else { return .None }
+        let .Some(len_u32) = slice_u32(bytes, item + 4u64) else { return .None }
+        let start = start_u32.to_u64()
+        let len = len_u32.to_u64()
+        if len != 0u64 {
+            let .Some(np) = add_u64(populated, len) else { return .None }
+            populated = np
+            if start < data_start || populated > bytes.len() - data_start { return .None }
+            if !has_range(bytes, start, len) { return .None }
+            segs[i] = SegSpan { off: start, len }
+        }
+    }
+    if segs[0].len < count * MSFT_INFO_SIZE { return .None }
+    let .Some(names) = msft_string_table(bytes, segs[7], true) else { return .None }
+    let .Some(strings) = msft_string_table(bytes, segs[8], false) else { return .None }
+    let st = MsftState {
+        segs
+        names: move names
+        strings: move strings
+        remaining_members: min_u64(bytes.len() / 20u64, 1u64 << 19u64)
+        remaining_params: min_u64(bytes.len() / 12u64, 1u64 << 20u64)
+        remaining_impls: min_u64(bytes.len() / 16u64, 1u64 << 19u64)
+        remaining_custom: min_u64(bytes.len() / 12u64, 1u64 << 19u64)
+        metadata: empty_metadata()
+    }
+    let uniq: Set<str> = Set.new()
+    let nk = st.names.keys_view()
+    let char_sum: u64 = 0u64
+    for i in 0u64..nk.len() {
+        if st.names.lookup(nk[i]) is .Some(s) {
+            if uniq.insert(s.clone()) {
+                char_sum += win32_rt_base.utf16_code_unit_len(s)
+            }
+        }
+    }
+    st.metadata.has_statistics = true
+    st.metadata.stat_names = low_u32(uniq.len())
+    st.metadata.stat_chars = low_u32(char_sum)
+    if (flags & 0x100u32) != 0u32 {
+        let .Some(ho) = slice_u32(bytes, 0x54u64) else { return .None }
+        let .Some(hs) = msft_get_text(st.strings, ho) else { return .None }
+        st.metadata.help_dll = move hs
+    }
+    let .Some(lhc) = slice_u32(bytes, 0x28u64) else { return .None }
+    meta_set_context(mut st.metadata, .Library, lhc)
+    let .Some(lco) = slice_u32(bytes, 0x40u64) else { return .None }
+    if !msft_custom(bytes, mut st, .Library, lco) { return .None }
+    let .Some(lgo) = slice_u32(bytes, 8u64) else { return .None }
+    let .Some(lgid) = msft_guid(bytes, st.segs[5], lgo) else { return .None }
+    let .Some(llcid) = slice_u32(bytes, 0x10u64) else { return .None }
+    let .Some(lmaj) = slice_u16(bytes, 0x18u64) else { return .None }
+    let .Some(lmin) = slice_u16(bytes, 0x1Au64) else { return .None }
+    let .Some(lflags) = slice_u16(bytes, 0x1Cu64) else { return .None }
+    let attr = LibAttr {
+        guid: lgid, lcid: llcid, syskind, major: lmaj, minor: lmin,
+        flags: lflags | 8u16
+    }
+    let types: Vec<TypeInfo> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(ti) = msft_read_info(bytes, mut st, i, attr) else { return .None }
+        types.push(move ti)
+    }
+    let .Some(lno) = slice_u32(bytes, 0x38u64) else { return .None }
+    let .Some(ldo) = slice_u32(bytes, 0x24u64) else { return .None }
+    let .Some(lfctx) = slice_u32(bytes, 0x2Cu64) else { return .None }
+    let .Some(lname) = msft_get_text(st.names, lno) else { return .None }
+    let .Some(ldesc) = msft_get_text(st.strings, ldo) else { return .None }
+    let doc = Documentation {
+        name: move lname
+        description: move ldesc
+        context: if lfctx == 0u32 { lhc } else { lfctx }
+    }
+    let .Some(hfo) = slice_u32(bytes, 0x3Cu64) else { return .None }
+    let .Some(hf) = msft_get_text(st.strings, hfo) else { return .None }
+    let .Some(dref) = slice_u32(bytes, 0x4Cu64) else { return .None }
+    let s1 = st.segs[1]
+    let s2 = st.segs[2]
+    let s5 = st.segs[5]
+    let .Some((imp_files, imps)) = parse_msft_imports(
+        bytes[s1.off..(s1.off + s1.len)],
+        bytes[s2.off..(s2.off + s2.len)],
+        bytes[s5.off..(s5.off + s5.len)],
+    ) else {
+        return .None
+    }
+    let lib = library_new(attr, move doc, move types)
+    lib.help_file = move hf
+    lib.dispatch_ref = dref
+    lib.import_files = move imp_files
+    lib.imports = move imps
+    lib.metadata = move st.metadata
+    let s9 = st.segs[9]
+    let s10 = st.segs[10]
+    let s11 = st.segs[11]
+    lib.descriptors = clone_u8_vec(bytes[s9.off..(s9.off + s9.len)])
+    lib.arrays = clone_u8_vec(bytes[s10.off..(s10.off + s10.len)])
+    lib.values = clone_u8_vec(bytes[s11.off..(s11.off + s11.len)])
+    .Some(move lib)
+}

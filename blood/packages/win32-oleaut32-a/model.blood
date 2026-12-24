@@ -1,0 +1,1145 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib.rs,
+// typelib/{metadata,imports,record,create}.rs and
+// Wine 12.0-rc2 dlls/oleaut32/{typelib.c,typelib.h,recinfo.c} and
+// include/oaidl.idl.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Jacek Caban, 2005 Robert Shearman for CodeWeavers,
+// 2013 Andrew Eikum for CodeWeavers, and the Wine project authors.
+
+/// In-memory TypeLib, TypeInfo, Metadata, Import, Builder, and RecordInfo
+/// data models plus Win64 descriptor-building helpers (`LibAttr`, `TypeAttr`,
+/// `FuncDesc`, `VarDesc`).
+namespace win32_oleaut32_a
+
+@derive(Copy, Default, Eq, Show)
+pub struct LibAttr {
+    pub guid: port_bytes.Guid = GUID_ZERO
+    pub lcid: u32 = 0u32
+    pub syskind: u32 = 0u32
+    pub major: u16 = 0u16
+    pub minor: u16 = 0u16
+    pub flags: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TypeDesc {
+    pub value: u64 = 0u64
+    pub vt: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TypeAttr {
+    pub guid: port_bytes.Guid = GUID_ZERO
+    pub lcid: u32 = 0u32
+    pub reserved: u32 = 0u32
+    pub constructor: i32 = 0i32
+    pub destructor: i32 = 0i32
+    pub schema: u64 = 0u64
+    pub instance_size: u32 = 0u32
+    pub kind: u32 = 0u32
+    pub funcs: u16 = 0u16
+    pub vars: u16 = 0u16
+    pub impl_types: u16 = 0u16
+    pub vtable_size: u16 = 0u16
+    pub alignment: u16 = 0u16
+    pub flags: u16 = 0u16
+    pub major: u16 = 0u16
+    pub minor: u16 = 0u16
+    pub alias: TypeDesc = TypeDesc {}
+    pub idl: TypeDesc = TypeDesc {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ElemDesc {
+    pub ty: TypeDesc = TypeDesc {}
+    pub default_va: u64 = 0u64
+    pub flags: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct FuncDesc {
+    pub id: i32 = 0i32
+    pub scodes_va: u64 = 0u64
+    pub params_va: u64 = 0u64
+    pub kind: u32 = 0u32
+    pub invoke: u32 = 0u32
+    pub convention: u32 = 0u32
+    pub count: i16 = 0i16
+    pub optional: i16 = 0i16
+    pub offset: u16 = 0u16
+    pub code_count: i16 = 0i16
+    pub result: ElemDesc = ElemDesc {}
+    pub flags: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct VarDesc {
+    pub id: i32 = 0i32
+    pub schema_va: u64 = 0u64
+    pub value: u64 = 0u64
+    pub element: ElemDesc = ElemDesc {}
+    pub flags: u16 = 0u16
+    pub kind: u32 = 0u32
+}
+
+pub struct Documentation {
+    pub name: Option<str>
+    pub description: Option<str>
+    pub context: u32
+}
+
+pub fn empty_doc() -> Documentation {
+    Documentation { name: .None, description: .None, context: 0u32 }
+}
+
+pub fn clone_doc(d: Documentation) -> Documentation {
+    Documentation {
+        name: clone_opt_str(d.name)
+        description: clone_opt_str(d.description)
+        context: d.context
+    }
+}
+
+/// Subject key for `ITypeLib2` / `ITypeInfo2` metadata maps.
+@derive(Copy, Eq, Hash, Show)
+pub enum Subject {
+    Library
+    Type { pub ti: u64 }
+    Function { pub ti: u64, pub fi: u64 }
+    Parameter { pub ti: u64, pub fi: u64, pub pi: u64 }
+    Variable { pub ti: u64, pub vi: u64 }
+    Implemented { pub ti: u64, pub ii: u64 }
+}
+
+pub struct Attached {
+    pub schema: Option<str>
+    pub mops: Option<Vec<u8>>
+    pub scodes: Vec<i32>
+    pub idl: u16
+}
+
+pub fn empty_attached() -> Attached {
+    Attached { schema: .None, mops: .None, scodes: [], idl: 0u16 }
+}
+
+pub fn attached_is_empty(a: Attached) -> bool {
+    a.schema.is_none() && a.mops.is_none() && a.scodes.is_empty() && a.idl == 0u16
+}
+
+pub fn clone_attached(a: Attached) -> Attached {
+    let mops: Option<Vec<u8>> = match a.mops {
+        .Some(v) => .Some(clone_u8_vec(v))
+        .None => .None
+    }
+    let sc: Vec<i32> = Vec.with_capacity(a.scodes.len())
+    for i in 0u64..a.scodes.len() { sc.push(a.scodes[i]) }
+    Attached {
+        schema: clone_opt_str(a.schema)
+        mops: move mops
+        scodes: move sc
+        idl: a.idl
+    }
+}
+
+pub struct Metadata {
+    pub attached: Map<Subject, Attached>
+    pub help_dll: Option<str>
+    pub help_context: Map<Subject, u32>
+    pub custom: Map<Subject, Vec<(port_bytes.Guid, u32)>>
+    pub has_statistics: bool
+    pub stat_names: u32
+    pub stat_chars: u32
+}
+
+pub fn empty_metadata() -> Metadata {
+    Metadata {
+        attached: Map.new()
+        help_dll: .None
+        help_context: Map.new()
+        custom: Map.new()
+        has_statistics: false
+        stat_names: 0u32
+        stat_chars: 0u32
+    }
+}
+
+pub fn meta_set_context(mut m: Metadata, subj: Subject, ctx: u32) {
+    if ctx == 0u32 {
+        let _ = m.help_context.remove(subj)
+    } else {
+        m.help_context.insert(subj, ctx)
+    }
+}
+
+pub fn clone_metadata(m: Metadata) -> Metadata {
+    let out = empty_metadata()
+    out.help_dll = clone_opt_str(m.help_dll)
+    out.has_statistics = m.has_statistics
+    out.stat_names = m.stat_names
+    out.stat_chars = m.stat_chars
+    let ak = m.attached.keys_view()
+    for i in 0u64..ak.len() {
+        let k = ak[i]
+        if m.attached.get_view(k) is .Some(v) {
+            out.attached.insert(k, clone_attached(v))
+        }
+    }
+    let hk = m.help_context.keys_view()
+    for i in 0u64..hk.len() {
+        let k = hk[i]
+        if m.help_context.lookup(k) is .Some(v) {
+            out.help_context.insert(k, v)
+        }
+    }
+    let ck = m.custom.keys_view()
+    for i in 0u64..ck.len() {
+        let k = ck[i]
+        if m.custom.get_view(k) is .Some(v) {
+            let cv: Vec<(port_bytes.Guid, u32)> = Vec.with_capacity(v.len())
+            for j in 0u64..v.len() { cv.push(v[j]) }
+            out.custom.insert(k, move cv)
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReindexGroup {
+    Type
+    Function
+    Variable
+    Implemented
+}
+
+priv fn shift_idx(i: u64, at: u64, insert: bool) -> Option<u64> {
+    if i < at { .Some(i) }
+    else if insert { .Some(i + 1u64) }
+    else if i == at { .None }
+    else { .Some(i - 1u64) }
+}
+
+priv fn remap_subject(s: Subject, owner: u64, group: ReindexGroup, at: u64, insert: bool) -> Option<Subject> {
+    if group == .Type {
+        return match s {
+            .Library => .Some(.Library)
+            .Type { ti } => match shift_idx(ti, at, insert) { .Some(n) => .Some(.Type { ti: n }), .None => .None }
+            .Function { ti, fi } => match shift_idx(ti, at, insert) { .Some(n) => .Some(.Function { ti: n, fi }), .None => .None }
+            .Parameter { ti, fi, pi } => match shift_idx(ti, at, insert) { .Some(n) => .Some(.Parameter { ti: n, fi, pi }), .None => .None }
+            .Implemented { ti, ii } => match shift_idx(ti, at, insert) { .Some(n) => .Some(.Implemented { ti: n, ii }), .None => .None }
+            .Variable { ti, vi } => match shift_idx(ti, at, insert) { .Some(n) => .Some(.Variable { ti: n, vi }), .None => .None }
+        }
+    }
+    match s {
+        .Function { ti, fi } if ti == owner && group == .Function => {
+            match shift_idx(fi, at, insert) { .Some(n) => .Some(.Function { ti, fi: n }), .None => .None }
+        }
+        .Parameter { ti, fi, pi } if ti == owner && group == .Function => {
+            match shift_idx(fi, at, insert) { .Some(n) => .Some(.Parameter { ti, fi: n, pi }), .None => .None }
+        }
+        .Variable { ti, vi } if ti == owner && group == .Variable => {
+            match shift_idx(vi, at, insert) { .Some(n) => .Some(.Variable { ti, vi: n }), .None => .None }
+        }
+        .Implemented { ti, ii } if ti == owner && group == .Implemented => {
+            match shift_idx(ii, at, insert) { .Some(n) => .Some(.Implemented { ti, ii: n }), .None => .None }
+        }
+        _ => .Some(s)
+    }
+}
+
+pub fn meta_reindex(mut m: Metadata, owner: u64, group: ReindexGroup, at: u64, insert: bool) {
+    let ak = m.attached.keys()
+    let na: Map<Subject, Attached> = Map.new()
+    for i in 0u64..ak.len() {
+        let k = ak[i]
+        if m.attached.remove(k) is .Some(v) {
+            if remap_subject(k, owner, group, at, insert) is .Some(nk) {
+                na.insert(nk, move v)
+            }
+        }
+    }
+    m.attached = move na
+
+    let ck = m.custom.keys()
+    let nc: Map<Subject, Vec<(port_bytes.Guid, u32)>> = Map.new()
+    for i in 0u64..ck.len() {
+        let k = ck[i]
+        if m.custom.remove(k) is .Some(v) {
+            if remap_subject(k, owner, group, at, insert) is .Some(nk) {
+                nc.insert(nk, move v)
+            }
+        }
+    }
+    m.custom = move nc
+
+    let hk = m.help_context.keys()
+    let nh: Map<Subject, u32> = Map.new()
+    for i in 0u64..hk.len() {
+        let k = hk[i]
+        if m.help_context.remove(k) is .Some(v) {
+            if remap_subject(k, owner, group, at, insert) is .Some(nk) {
+                nh.insert(nk, v)
+            }
+        }
+    }
+    m.help_context = move nh
+}
+
+pub struct Parameter {
+    pub name: Option<str>
+    pub ty: u32
+    pub flags: u16
+    pub default_code: Option<u32>
+}
+
+pub fn clone_param(p: Parameter) -> Parameter {
+    Parameter { name: clone_opt_str(p.name), ty: p.ty, flags: p.flags, default_code: p.default_code }
+}
+
+pub enum Detail {
+    Function {
+        pub kind: u32
+        pub invoke: u32
+        pub convention: u32
+        pub vtable_offset: u16
+        pub optional: i16
+        pub params: Vec<Parameter>
+        pub entry: Option<str>
+        pub ordinal: u16
+    }
+    Variable {
+        pub kind: u32
+        pub value: u32
+    }
+}
+
+pub fn clone_detail(d: Detail) -> Detail {
+    match d {
+        .Function { kind, invoke, convention, vtable_offset, optional, params, entry, ordinal } => {
+            let ps: Vec<Parameter> = Vec.with_capacity(params.len())
+            for i in 0u64..params.len() { ps.push(clone_param(params[i])) }
+            .Function {
+                kind, invoke, convention, vtable_offset, optional,
+                params: move ps, entry: clone_opt_str(entry), ordinal
+            }
+        }
+        .Variable { kind, value } => .Variable { kind, value }
+    }
+}
+
+pub struct Member {
+    pub id: i32
+    pub doc: Documentation
+    pub ty: u32
+    pub flags: u16
+    pub detail: Detail
+}
+
+pub fn clone_member(m: Member) -> Member {
+    Member {
+        id: m.id
+        doc: clone_doc(m.doc)
+        ty: m.ty
+        flags: m.flags
+        detail: clone_detail(m.detail)
+    }
+}
+
+pub struct TypeInfo {
+    pub attr: TypeAttr
+    pub doc: Documentation
+    pub href: u32
+    pub data: u32
+    pub dll: Option<str>
+    pub implemented: Vec<(u32, i32)>
+    pub members: Vec<Member>
+}
+
+pub fn clone_type_info(t: TypeInfo) -> TypeInfo {
+    let imp: Vec<(u32, i32)> = Vec.with_capacity(t.implemented.len())
+    for i in 0u64..t.implemented.len() { imp.push(t.implemented[i]) }
+    let mem: Vec<Member> = Vec.with_capacity(t.members.len())
+    for i in 0u64..t.members.len() { mem.push(clone_member(t.members[i])) }
+    TypeInfo {
+        attr: t.attr
+        doc: clone_doc(t.doc)
+        href: t.href
+        data: t.data
+        dll: clone_opt_str(t.dll)
+        implemented: move imp
+        members: move mem
+    }
+}
+
+pub fn default_interface_href(ty: TypeInfo) -> Option<u32> {
+    let best: Option<u32> = .None
+    for i in 0u64..ty.implemented.len() {
+        let (href, flags) = ty.implemented[i]
+        if (flags & IMPLTYPEFLAG_FSOURCE) != 0i32 { continue }
+        if (flags & IMPLTYPEFLAG_FDEFAULT) != 0i32 { return .Some(href) }
+        if best.is_none() { best = .Some(href) }
+    }
+    best
+}
+
+pub fn type_find_member(ty: TypeInfo, name: str) -> Option<i32> {
+    if ty.doc.name is .Some(n) && n == name { return .Some(-1i32) }
+    for i in 0u64..ty.members.len() {
+        let matched = match ty.members[i].detail {
+            .Variable { .. } => matches_name(clone_opt_str(ty.members[i].doc.name), name)
+            .Function { .. } => match ty.members[i].doc.name {
+                .Some(n) => n == name
+                .None => false
+            }
+        }
+        if matched { return .Some(ty.members[i].id) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImportTarget {
+    Index(u64)
+    Guid(port_bytes.Guid)
+}
+
+/// Pure parsed import-file descriptor (loaded cache lives in `Oleaut32AState.import_files`).
+pub struct ImportFileSpec {
+    pub id: port_bytes.Guid
+    pub lcid: u32
+    pub major: u16
+    pub minor: u16
+    pub name: str
+    /// Optional already-owned `LibObj` `va` (retained by caller when authoring).
+    pub preloaded_lib_va: u64
+}
+
+pub fn clone_import_file_spec(f: ImportFileSpec) -> ImportFileSpec {
+    ImportFileSpec {
+        id: f.id, lcid: f.lcid, major: f.major, minor: f.minor,
+        name: f.name.clone(), preloaded_lib_va: f.preloaded_lib_va
+    }
+}
+
+/// Live import-file cache entry in `Oleaut32AState.import_files`.
+pub struct ImportFile {
+    pub id: port_bytes.Guid
+    pub lcid: u32
+    pub major: u16
+    pub minor: u16
+    pub name: str
+    /// Cached `LibObj` id once loaded (`0` = not yet loaded).
+    pub loaded_lib_id: u64
+    /// Cached `LibObj` guest VA (`0` = not yet loaded).
+    pub loaded_lib_va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImportSpec {
+    pub file_idx: u64
+    pub target: ImportTarget
+}
+
+@derive(Copy, Eq, Show)
+pub struct LibIdentity {
+    pub guid: port_bytes.Guid
+    pub major: u16
+    pub minor: u16
+}
+
+pub struct Library {
+    pub attr: LibAttr
+    pub doc: Documentation
+    pub help_file: Option<str>
+    pub metadata: Metadata
+    pub origin: Option<str>
+    pub cache_key: Option<CacheKey>
+    pub ancestors: Vec<LibIdentity>
+    pub import_files: Vec<ImportFileSpec>
+    pub imports: Vec<ImportSpec>
+    pub dispatch_ref: u32
+    pub method_pointer_size: u16
+    pub types: Vec<TypeInfo>
+    pub descriptors: Vec<u8>
+    pub arrays: Vec<u8>
+    pub values: Vec<u8>
+}
+
+pub fn library_new(attr: LibAttr, move doc: Documentation, move types: Vec<TypeInfo>) -> Library {
+    Library {
+        attr
+        doc: move doc
+        help_file: .None
+        metadata: empty_metadata()
+        origin: .None
+        cache_key: .None
+        ancestors: []
+        import_files: []
+        imports: []
+        dispatch_ref: NIL_U32
+        method_pointer_size: 8u16
+        types: move types
+        descriptors: []
+        arrays: []
+        values: []
+    }
+}
+
+pub fn clone_library(lib: Library) -> Library {
+    let anc: Vec<LibIdentity> = Vec.with_capacity(lib.ancestors.len())
+    for i in 0u64..lib.ancestors.len() { anc.push(lib.ancestors[i]) }
+    let ifs: Vec<ImportFileSpec> = Vec.with_capacity(lib.import_files.len())
+    for i in 0u64..lib.import_files.len() { ifs.push(clone_import_file_spec(lib.import_files[i])) }
+    let imps: Vec<ImportSpec> = Vec.with_capacity(lib.imports.len())
+    for i in 0u64..lib.imports.len() { imps.push(lib.imports[i]) }
+    let tys: Vec<TypeInfo> = Vec.with_capacity(lib.types.len())
+    for i in 0u64..lib.types.len() { tys.push(clone_type_info(lib.types[i])) }
+    let ck: Option<CacheKey> = match lib.cache_key {
+        .Some(k) => .Some(CacheKey { path: k.path.clone(), resource: k.resource })
+        .None => .None
+    }
+    Library {
+        attr: lib.attr
+        doc: clone_doc(lib.doc)
+        help_file: clone_opt_str(lib.help_file)
+        metadata: clone_metadata(lib.metadata)
+        origin: clone_opt_str(lib.origin)
+        cache_key: move ck
+        ancestors: move anc
+        import_files: move ifs
+        imports: move imps
+        dispatch_ref: lib.dispatch_ref
+        method_pointer_size: lib.method_pointer_size
+        types: move tys
+        descriptors: clone_u8_vec(lib.descriptors)
+        arrays: clone_u8_vec(lib.arrays)
+        values: clone_u8_vec(lib.values)
+    }
+}
+
+pub fn lib_local_ref(lib: Library, href: u32) -> Option<u64> {
+    if (href & 1u32) != 0u32 { return .None }
+    let masked = href & 0xFFFF_FFFCu32
+    let idx = masked.to_u64() / MSFT_INFO_SIZE
+    if idx < lib.types.len() && lib.types[idx].href == masked {
+        return .Some(idx)
+    }
+    for i in 0u64..lib.types.len() {
+        if lib.types[i].href == masked { return .Some(i) }
+    }
+    .None
+}
+
+pub fn lib_known_reference(lib: Library, href: u32) -> bool {
+    if (href & 1u32) == 0u32 { return lib_local_ref(lib, href).is_some() }
+    let off = (href & 0xFFFF_FFFCu32).to_u64()
+    (off % 12u64) == 0u64 && (off / 12u64) < lib.imports.len()
+}
+
+pub fn is_automation_interface(kind: u32, flags: u16) -> bool {
+    kind == TKIND_DISPATCH || (kind == TKIND_INTERFACE && (flags & TYPEFLAG_FOLEAUTOMATION) != 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// Builder types (`CreateTypeLib` / `CreateTypeLib2`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BuilderFormat {
+    Msft
+    Sltg
+}
+
+@derive(Copy, Eq, Show)
+pub struct TypeViewPair {
+    pub href: u32
+    pub create_va: u64
+    pub read_va: u64
+    pub create_refs: u32
+    pub read_refs: u32
+}
+
+pub struct ExternalImport {
+    pub attr: LibAttr
+    pub ty: TypeAttr
+    pub levels: u16
+    pub index: u32
+    pub name: str
+}
+
+pub fn clone_external(e: ExternalImport) -> ExternalImport {
+    ExternalImport { attr: e.attr, ty: e.ty, levels: e.levels, index: e.index, name: e.name.clone() }
+}
+
+pub struct Draft {
+    pub image: Library
+    pub file: str
+    pub packing: Vec<u16>
+    pub next_href: u32
+    pub external: Vec<ExternalImport>
+}
+
+pub struct BuilderObj {
+    pub id: u64
+    pub format: BuilderFormat
+    pub refs: u32
+    pub lib_create_va: u64
+    pub lib_read_va: u64
+    pub type_views: Vec<TypeViewPair>
+    pub revision_lib_va: u64
+    pub draft: Draft
+}
+
+// ---------------------------------------------------------------------------
+// RecordInfo types (`IRecordInfo`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RecordLayout {
+    pub vt: u16
+    pub size: u64
+    /// Owned nested `IRecordInfo` guest VA (`0` if none; always built by us).
+    pub nested_va: u64
+    /// Index into `Record.fixed_arrays` if `vt == VT_CARRAY`.
+    pub fixed_idx: Option<u64>
+}
+
+pub struct FixedArray {
+    pub element: RecordLayout
+    pub count: u64
+    pub bounds: Vec<(u32, u32)>
+}
+
+pub struct RecordField {
+    pub name: str
+    pub offset: u64
+    pub layout: RecordLayout
+}
+
+pub struct Record {
+    pub info_va: u64
+    pub guid: port_bytes.Guid
+    pub name: str
+    pub size: u64
+    pub lcid: u32
+    pub fields: Vec<RecordField>
+    pub fixed_arrays: Vec<FixedArray>
+}
+
+// ---------------------------------------------------------------------------
+// Win64 descriptor serialization & `DescriptorBuilder`
+// ---------------------------------------------------------------------------
+
+pub fn wr_lib_attr(va: u64, a: LibAttr) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(va, LIBATTR_SIZE)
+    wr_guid(va, a.guid)
+    wr_u32(va + 16u64, a.lcid)
+    wr_u32(va + 20u64, a.syskind)
+    wr_u16(va + 24u64, a.major)
+    wr_u16(va + 26u64, a.minor)
+    wr_u16(va + 28u64, a.flags)
+}
+
+pub fn rd_lib_attr(va: u64) -> LibAttr needs { port_guest_mem.GuestMemSys } {
+    LibAttr {
+        guid: rd_guid(va)
+        lcid: rd_u32(va + 16u64)
+        syskind: rd_u32(va + 20u64)
+        major: rd_u16(va + 24u64)
+        minor: rd_u16(va + 26u64)
+        flags: rd_u16(va + 28u64)
+    }
+}
+
+pub fn wr_type_desc(va: u64, d: TypeDesc) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(va, d.value)
+    wr_u16(va + 8u64, d.vt)
+    wr_zero(va + 10u64, 6u64)
+}
+
+pub fn rd_type_desc(va: u64) -> TypeDesc needs { port_guest_mem.GuestMemSys } {
+    TypeDesc { value: rd_u64(va), vt: rd_u16(va + 8u64) }
+}
+
+pub fn wr_elem_desc(va: u64, e: ElemDesc) needs { port_guest_mem.GuestMemSys } {
+    wr_type_desc(va, e.ty)
+    wr_u64(va + 16u64, e.default_va)
+    wr_u16(va + 24u64, e.flags)
+    wr_zero(va + 26u64, 6u64)
+}
+
+pub fn rd_elem_desc(va: u64) -> ElemDesc needs { port_guest_mem.GuestMemSys } {
+    ElemDesc { ty: rd_type_desc(va), default_va: rd_u64(va + 16u64), flags: rd_u16(va + 24u64) }
+}
+
+pub fn wr_type_attr(va: u64, a: TypeAttr) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(va, TYPEATTR_SIZE)
+    wr_guid(va, a.guid)
+    wr_u32(va + 16u64, a.lcid)
+    wr_u32(va + 20u64, a.reserved)
+    wr_i32(va + 24u64, a.constructor)
+    wr_i32(va + 28u64, a.destructor)
+    wr_u64(va + 32u64, a.schema)
+    wr_u32(va + 40u64, a.instance_size)
+    wr_u32(va + 44u64, a.kind)
+    wr_u16(va + 48u64, a.funcs)
+    wr_u16(va + 50u64, a.vars)
+    wr_u16(va + 52u64, a.impl_types)
+    wr_u16(va + 54u64, a.vtable_size)
+    wr_u16(va + 56u64, a.alignment)
+    wr_u16(va + 58u64, a.flags)
+    wr_u16(va + 60u64, a.major)
+    wr_u16(va + 62u64, a.minor)
+    wr_type_desc(va + 64u64, a.alias)
+    wr_type_desc(va + 80u64, a.idl)
+}
+
+pub fn rd_type_attr(va: u64) -> TypeAttr needs { port_guest_mem.GuestMemSys } {
+    TypeAttr {
+        guid: rd_guid(va)
+        lcid: rd_u32(va + 16u64)
+        reserved: rd_u32(va + 20u64)
+        constructor: rd_i32(va + 24u64)
+        destructor: rd_i32(va + 28u64)
+        schema: rd_u64(va + 32u64)
+        instance_size: rd_u32(va + 40u64)
+        kind: rd_u32(va + 44u64)
+        funcs: rd_u16(va + 48u64)
+        vars: rd_u16(va + 50u64)
+        impl_types: rd_u16(va + 52u64)
+        vtable_size: rd_u16(va + 54u64)
+        alignment: rd_u16(va + 56u64)
+        flags: rd_u16(va + 58u64)
+        major: rd_u16(va + 60u64)
+        minor: rd_u16(va + 62u64)
+        alias: rd_type_desc(va + 64u64)
+        idl: rd_type_desc(va + 80u64)
+    }
+}
+
+pub fn wr_func_desc(va: u64, f: FuncDesc) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(va, FUNCDESC_SIZE)
+    wr_i32(va, f.id)
+    wr_u64(va + 8u64, f.scodes_va)
+    wr_u64(va + 16u64, f.params_va)
+    wr_u32(va + 24u64, f.kind)
+    wr_u32(va + 28u64, f.invoke)
+    wr_u32(va + 32u64, f.convention)
+    wr_u16(va + 36u64, i16_to_u16(f.count))
+    wr_u16(va + 38u64, i16_to_u16(f.optional))
+    wr_u16(va + 40u64, f.offset)
+    wr_u16(va + 42u64, i16_to_u16(f.code_count))
+    wr_elem_desc(va + 48u64, f.result)
+    wr_u16(va + 80u64, f.flags)
+}
+
+pub fn rd_func_desc(va: u64) -> FuncDesc needs { port_guest_mem.GuestMemSys } {
+    FuncDesc {
+        id: rd_i32(va)
+        scodes_va: rd_u64(va + 8u64)
+        params_va: rd_u64(va + 16u64)
+        kind: rd_u32(va + 24u64)
+        invoke: rd_u32(va + 28u64)
+        convention: rd_u32(va + 32u64)
+        count: u16_to_i16(rd_u16(va + 36u64))
+        optional: u16_to_i16(rd_u16(va + 38u64))
+        offset: rd_u16(va + 40u64)
+        code_count: u16_to_i16(rd_u16(va + 42u64))
+        result: rd_elem_desc(va + 48u64)
+        flags: rd_u16(va + 80u64)
+    }
+}
+
+pub fn wr_var_desc(va: u64, v: VarDesc) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(va, VARDESC_SIZE)
+    wr_i32(va, v.id)
+    wr_u64(va + 8u64, v.schema_va)
+    wr_u64(va + 16u64, v.value)
+    wr_elem_desc(va + 24u64, v.element)
+    wr_u16(va + 56u64, v.flags)
+    wr_u32(va + 60u64, v.kind)
+}
+
+pub fn rd_var_desc(va: u64) -> VarDesc needs { port_guest_mem.GuestMemSys } {
+    VarDesc {
+        id: rd_i32(va)
+        schema_va: rd_u64(va + 8u64)
+        value: rd_u64(va + 16u64)
+        element: rd_elem_desc(va + 24u64)
+        flags: rd_u16(va + 56u64)
+        kind: rd_u32(va + 60u64)
+    }
+}
+
+pub fn is_variant_pointer_desc(d: TypeDesc) -> bool needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    d.vt == VT_PTR && readable(d.value, TYPEDESC_SIZE, 1u64) && rd_u16(d.value + 8u64) == VT_VARIANT
+}
+
+/// Temporary builder tracking guest heap blocks and BSTRs for a single `*DESC`.
+pub struct DescBuilder {
+    pub href_offset: u32
+    pub blocks: Vec<u64>
+    pub bstrs: Vec<u64>
+    pub allocated: u64
+}
+
+pub fn desc_builder_new(href_offset: u32) -> DescBuilder {
+    DescBuilder { href_offset, blocks: [], bstrs: [], allocated: 0u64 }
+}
+
+pub fn desc_builder_abort(mut state: Oleaut32AState, move db: DescBuilder) needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    for i in 0u64..db.bstrs.len() {
+        Oleaut32AHost.sys_free_string(db.bstrs[i])
+    }
+    for i in 0u64..db.blocks.len() {
+        heap_free(mut state, db.blocks[i])
+    }
+    db.bstrs.clear()
+    db.blocks.clear()
+}
+
+pub fn desc_builder_charge(mut db: DescBuilder, len: u64) -> Result<(), i32> {
+    let .Some(next) = add_u64(db.allocated, len) else { return .Err(E_OUTOFMEMORY) }
+    if next > 16u64 * 1024u64 * 1024u64 { return .Err(E_OUTOFMEMORY) }
+    db.allocated = next
+    .Ok(())
+}
+
+pub fn desc_builder_block(mut state: Oleaut32AState, mut db: DescBuilder, len: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if desc_builder_charge(mut db, len) is .Err(hr) { return .Err(hr) }
+    let alloc_len = if len == 0u64 { 8u64 } else { align_up_u64(len, 8u64) }
+    let .Some(va) = heap_alloc(mut state, alloc_len, true) else { return .Err(E_OUTOFMEMORY) }
+    db.blocks.push(va)
+    .Ok(va)
+}
+
+pub fn desc_builder_schema(
+    mut state: Oleaut32AState,
+    mut db: DescBuilder,
+    val: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = val else { return .Ok(0u64) }
+    let bytes = win32_rt_base.utf8_to_utf16le_z(s)
+    match desc_builder_block(mut state, mut db, bytes.len()) {
+        .Ok(va) => { guest_write_bytes(va, bytes); .Ok(va) }
+        .Err(hr) => .Err(hr)
+    }
+}
+
+pub fn desc_builder_type(
+    mut state: Oleaut32AState,
+    mut db: DescBuilder,
+    descs: [u8],
+    arrays: [u8],
+    code: u32,
+    depth: u8,
+) -> Result<TypeDesc, i32> needs { port_guest_mem.GuestMemSys } {
+    if depth > 32u8 { return .Err(TYPE_E_INVDATAREAD) }
+    if (code & 0x8000_0000u32) != 0u32 {
+        let vt = if (code >> 16u32) == 0x8000u32 {
+            (code & 0xFFFFu32).to_u16()
+        } else {
+            (code & 0x0FFFu32).to_u16()
+        }
+        return .Ok(TypeDesc { value: 0u64, vt })
+    }
+    if (code % 8u32) != 0u32 { return .Err(TYPE_E_INVDATAREAD) }
+    let off = code.to_u64()
+    if !has_range(descs, off, 8u64) { return .Err(TYPE_E_INVDATAREAD) }
+    let .Some(raw_vt) = slice_u16(descs, off) else { return .Err(TYPE_E_INVDATAREAD) }
+    let vt = raw_vt & 0x0FFFu16
+    let .Some(payload) = slice_u32(descs, off + 4u64) else { return .Err(TYPE_E_INVDATAREAD) }
+    let value: u64 = 0u64
+    if vt == VT_PTR || vt == VT_SAFEARRAY {
+        let nested = match desc_builder_type(mut state, mut db, descs, arrays, payload, depth + 1u8) {
+            .Ok(t) => t
+            .Err(hr) => return .Err(hr)
+        }
+        let ptr = match desc_builder_block(mut state, mut db, TYPEDESC_SIZE) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        wr_type_desc(ptr, nested)
+        value = ptr
+    } else if vt == VT_CARRAY {
+        let aoff = payload.to_u64()
+        let .Some(elem_code) = slice_u32(arrays, aoff) else { return .Err(TYPE_E_INVDATAREAD) }
+        let .Some(dims) = slice_u16(arrays, aoff + 4u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        if dims == 0u16 { return .Err(TYPE_E_INVDATAREAD) }
+        let blen = dims.to_u64() * 8u64
+        if !has_range(arrays, aoff + 8u64, blen) { return .Err(TYPE_E_INVDATAREAD) }
+        let elem = match desc_builder_type(mut state, mut db, descs, arrays, elem_code, depth + 1u8) {
+            .Ok(t) => t
+            .Err(hr) => return .Err(hr)
+        }
+        let ptr = match desc_builder_block(mut state, mut db, 20u64 + blen) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        wr_type_desc(ptr, elem)
+        wr_u16(ptr + 16u64, dims)
+        guest_write_bytes(ptr + 20u64, arrays[(aoff + 8u64)..(aoff + 8u64 + blen)])
+        value = ptr
+    } else if vt == VT_USERDEFINED {
+        let .Some(h) = add_u32(payload, db.href_offset) else { return .Err(TYPE_E_INVDATAREAD) }
+        value = h.to_u64()
+    }
+    .Ok(TypeDesc { value, vt })
+}
+
+pub fn desc_builder_constant(
+    mut state: Oleaut32AState,
+    mut db: DescBuilder,
+    values: [u8],
+    code: u32,
+) -> Result<[u64; 3], i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if (code & 0x8000_0000u32) != 0u32 {
+        let vt = ((code >> 26u32) & 31u32).to_u16()
+        let payload = code & 0x03FF_FFFFu32
+        let scalar = vt <= 4u16 || vt == 10u16 || vt == 11u16
+            || (vt >= 16u16 && vt <= 19u16)
+            || (vt >= 22u16 && vt <= 25u16)
+        if !scalar && !((vt == 9u16 || vt == 13u16) && payload == 0u32) {
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        return .Ok([vt.to_u64(), payload.to_u64(), 0u64])
+    }
+    let off = code.to_u64()
+    let .Some(vt) = slice_u16(values, off) else { return .Err(TYPE_E_INVDATAREAD) }
+    let bits: u64 = 0u64
+    if vt <= 4u16 || vt == 10u16 || vt == 11u16
+        || (vt >= 16u16 && vt <= 19u16)
+        || (vt >= 22u16 && vt <= 25u16)
+    {
+        let .Some(w) = slice_u32(values, off + 2u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        bits = w.to_u64()
+    } else if (vt >= 5u16 && vt <= 7u16) || vt == 20u16 || vt == 21u16 || vt == 64u16 {
+        let .Some(q) = slice_u64(values, off + 2u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        bits = q
+    } else if vt == VT_BSTR {
+        let .Some(len) = slice_u32(values, off + 2u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        if len != NIL_U32 {
+            let n = len.to_u64()
+            if !has_range(values, off + 6u64, n) { return .Err(TYPE_E_INVDATAREAD) }
+            if desc_builder_charge(mut db, n * 2u64) is .Err(hr) { return .Err(hr) }
+            let text = acp_decode(values[(off + 6u64)..(off + 6u64 + n)])
+            let bstr = match alloc_bstr_text(mut state, text) {
+                .Ok(b) => b
+                .Err(hr) => return .Err(hr)
+            }
+            db.bstrs.push(bstr)
+            bits = bstr
+        }
+    } else if (vt == 9u16 || vt == 13u16) && slice_u32(values, off + 2u64) is .Some(0u32) {
+        bits = 0u64
+    } else {
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    .Ok([vt.to_u64(), bits, 0u64])
+}
+
+pub fn desc_commit(mut state: Oleaut32AState, root_va: u64, move db: DescBuilder) {
+    state.descs.insert(root_va, ReturnedDesc { blocks: move db.blocks, bstrs: move db.bstrs })
+}
+
+pub fn desc_release(mut state: Oleaut32AState, root_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if root_va == 0u64 { return }
+    let .Some(d) = state.descs.remove(root_va) else { return }
+    for i in 0u64..d.bstrs.len() {
+        Oleaut32AHost.sys_free_string(d.bstrs[i])
+    }
+    for i in 0u64..d.blocks.len() {
+        heap_free(mut state, d.blocks[i])
+    }
+    heap_free(mut state, root_va)
+}
+
+/// Count visible parameters (hiding trailing `[retval]` and `[lcid]` for dispatch views).
+pub fn visible_param_count(params: [Parameter], dispatch: bool) -> u64 {
+    let n = params.len()
+    if dispatch {
+        if n > 0u64 && (params[n - 1u64].flags & 8u16) != 0u16 { n -= 1u64 }
+        if n > 0u64 && (params[n - 1u64].flags & 4u16) != 0u16 { n -= 1u64 }
+    }
+    n
+}
+
+pub fn build_func_desc(
+    mut state: Oleaut32AState,
+    lib_descs: [u8],
+    lib_arrays: [u8],
+    lib_values: [u8],
+    member: Member,
+    attached: Option<Attached>,
+    dispatch: bool,
+    href_offset: u32,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let .Function { kind, invoke, convention, vtable_offset, optional, params, .. } = member.detail else {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let db = desc_builder_new(href_offset)
+    let res_ty = match desc_builder_type(mut state, mut db, lib_descs, lib_arrays, member.ty, 0u8) {
+        .Ok(t) => t
+        .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+    }
+    let project = dispatch && kind != 4u32
+    if project {
+        if !params.is_empty() && (params[params.len() - 1u64].flags & 8u16) != 0u16 {
+            let last_ty = match desc_builder_type(mut state, mut db, lib_descs, lib_arrays, params[params.len() - 1u64].ty, 0u8) {
+                .Ok(t) => t
+                .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+            }
+            if last_ty.vt != VT_PTR || last_ty.value == 0u64 {
+                desc_builder_abort(mut state, move db)
+                return .Err(TYPE_E_INVDATAREAD)
+            }
+            res_ty = rd_type_desc(last_ty.value)
+        } else if res_ty.vt == VT_HRESULT {
+            res_ty.vt = VT_VOID
+        }
+    }
+    let vis_n = visible_param_count(params, project)
+    let elems: Vec<ElemDesc> = Vec.with_capacity(vis_n)
+    for i in 0u64..vis_n {
+        let pty = match desc_builder_type(mut state, mut db, lib_descs, lib_arrays, params[i].ty, 0u8) {
+            .Ok(t) => t
+            .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+        }
+        let def_va: u64 = 0u64
+        if params[i].default_code is .Some(code) {
+            let val = if code == MSFT_NULL_VARIANT_PTR && is_variant_pointer_desc(pty) {
+                [12u64, 0u64, 0u64]
+            } else {
+                match desc_builder_constant(mut state, mut db, lib_values, code) {
+                    .Ok(v) => v
+                    .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+                }
+            }
+            let ptr = match desc_builder_block(mut state, mut db, 32u64) {
+                .Ok(p) => p
+                .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+            }
+            wr_u32(ptr, 32u32)
+            wr_var24(ptr + 8u64, val)
+            def_va = ptr
+        } else if (params[i].flags & PARAMFLAG_FHASDEFAULT) != 0u16 {
+            desc_builder_abort(mut state, move db)
+            return .Err(TYPE_E_INVDATAREAD)
+        }
+        elems.push(ElemDesc { ty: pty, default_va: def_va, flags: params[i].flags })
+    }
+    let params_va: u64 = 0u64
+    if vis_n > 0u64 {
+        let pva = match desc_builder_block(mut state, mut db, vis_n * ELEMDESC_SIZE) {
+            .Ok(p) => p
+            .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+        }
+        for i in 0u64..vis_n {
+            wr_elem_desc(pva + i * ELEMDESC_SIZE, elems[i])
+        }
+        params_va = pva
+    }
+    let scodes_va: u64 = 0u64
+    let code_count: i16 = 0i16
+    let res_flags: u16 = 0u16
+    if attached is .Some(att) {
+        res_flags = att.idl
+        if !att.scodes.is_empty() {
+            let sbytes = att.scodes.len() * 4u64
+            let sva = match desc_builder_block(mut state, mut db, sbytes) {
+                .Ok(p) => p
+                .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+            }
+            for i in 0u64..att.scodes.len() {
+                wr_i32(sva + i * 4u64, att.scodes[i])
+            }
+            scodes_va = sva
+            code_count = u16_to_i16(low_u16(att.scodes.len()))
+        }
+    }
+    let .Some(root_va) = heap_alloc(mut state, FUNCDESC_SIZE, true) else {
+        desc_builder_abort(mut state, move db)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let fd = FuncDesc {
+        id: member.id
+        scodes_va
+        params_va
+        kind: if dispatch { 4u32 } else { kind }
+        invoke
+        convention
+        count: u16_to_i16(low_u16(vis_n))
+        optional
+        offset: vtable_offset & 0xFFFCu16
+        code_count
+        result: ElemDesc { ty: res_ty, default_va: 0u64, flags: res_flags }
+        flags: member.flags
+    }
+    wr_func_desc(root_va, fd)
+    desc_commit(mut state, root_va, move db)
+    .Ok((root_va, vis_n))
+}
+
+pub fn build_var_desc(
+    mut state: Oleaut32AState,
+    lib_descs: [u8],
+    lib_arrays: [u8],
+    lib_values: [u8],
+    member: Member,
+    attached: Option<Attached>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let .Variable { kind, value } = member.detail else {
+        return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let db = desc_builder_new(0u32)
+    let ety = match desc_builder_type(mut state, mut db, lib_descs, lib_arrays, member.ty, 0u8) {
+        .Ok(t) => t
+        .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+    }
+    let out_val: u64 = value.to_u64()
+    if kind == 2u32 {
+        let cval = match desc_builder_constant(mut state, mut db, lib_values, value) {
+            .Ok(v) => v
+            .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+        }
+        let ptr = match desc_builder_block(mut state, mut db, VARIANT_SIZE) {
+            .Ok(p) => p
+            .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+        }
+        wr_var24(ptr, cval)
+        out_val = ptr
+    }
+    let schema_va: u64 = 0u64
+    let eflags: u16 = 0u16
+    if attached is .Some(att) {
+        eflags = att.idl
+        match desc_builder_schema(mut state, mut db, clone_opt_str(att.schema)) {
+            .Ok(p) => schema_va = p
+            .Err(hr) => { desc_builder_abort(mut state, move db); return .Err(hr) }
+        }
+    }
+    let .Some(root_va) = heap_alloc(mut state, VARDESC_SIZE, true) else {
+        desc_builder_abort(mut state, move db)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vd = VarDesc {
+        id: member.id
+        schema_va
+        value: out_val
+        element: ElemDesc { ty: ety, default_va: 0u64, flags: eflags }
+        flags: member.flags
+        kind
+    }
+    wr_var_desc(root_va, vd)
+    desc_commit(mut state, root_va, move db)
+    .Ok(root_va)
+}

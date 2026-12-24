@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/create/encode.rs.
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/typelib.{c,h} and include/oaidl.idl.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman and 2013 Andrew Eikum for CodeWeavers.
+
+/// Capture mutable COM `TYPEDESC`, `VARIANT`, `FUNCDESC`, and `VARDESC`
+/// descriptors into a `Library`'s MSFT byte tables with rollback on failure.
+namespace win32_oleaut32_a
+
+@derive(Copy, Eq, Show)
+pub struct EncodeCheckpoint {
+    pub descriptors: u64
+    pub arrays: u64
+    pub values: u64
+}
+
+pub fn encode_checkpoint(lib: Library) -> EncodeCheckpoint {
+    EncodeCheckpoint {
+        descriptors: lib.descriptors.len()
+        arrays: lib.arrays.len()
+        values: lib.values.len()
+    }
+}
+
+pub fn encode_rollback(mut lib: Library, cp: EncodeCheckpoint) {
+    while lib.descriptors.len() > cp.descriptors {
+        let _ = lib.descriptors.try_pop()
+    }
+    while lib.arrays.len() > cp.arrays {
+        let _ = lib.arrays.try_pop()
+    }
+    while lib.values.len() > cp.values {
+        let _ = lib.values.try_pop()
+    }
+}
+
+pub fn encode_check(addr: u64, elem_size: u64, count: u64) -> Result<(), i32> needs {
+    Oleaut32AHost,
+} {
+    let .Some(bytes) = mul_u64(elem_size, count) else { return .Err(E_INVALIDARG) }
+    if addr == 0u64 || !check_access(addr, bytes, false) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(())
+}
+
+pub fn encode_acp_units(units: [u16]) -> Result<Vec<u8>, i32> needs { Oleaut32AHost } {
+    match acp_encode_units(units) {
+        .Ok((bytes, replaced)) => if replaced { .Err(TYPE_E_TYPEMISMATCH) } else { .Ok(move bytes) }
+        .Err(_) => .Err(TYPE_E_TYPEMISMATCH)
+    }
+}
+
+priv fn encode_reserve(data: Vec<u8>, n: u64) -> Result<u32, i32> {
+    let start = data.len()
+    let .Some(end) = add_u64(start, n) else { return .Err(TYPE_E_SIZETOOBIG) }
+    if end > MAX_IMAGE_BYTES { return .Err(TYPE_E_SIZETOOBIG) }
+    .Ok(low_u32(start))
+}
+
+priv fn is_simple_typedesc_vt(vt: u32) -> bool {
+    vt <= 14u32 || (vt >= 16u32 && vt <= 25u32) || vt == 30u32 || vt == 31u32
+        || vt == 37u32 || vt == 38u32 || (vt >= 64u32 && vt <= 73u32)
+}
+
+priv fn encode_descriptor_inner(
+    mut lib: Library,
+    desc: TypeDesc,
+    depth: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if depth > 32u32 { return .Err(TYPE_E_CIRCULARTYPE) }
+    let vt = desc.vt.to_u32()
+    if vt == 26u32 || vt == 27u32 {
+        if encode_check(desc.value, TYPEDESC_SIZE, 1u64) is .Err(e) { return .Err(e) }
+        let nested = rd_type_desc(desc.value)
+        let elem = match encode_descriptor_inner(mut lib, nested, depth + 1u32) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let mix = if (elem & 0x8000_0000u32) != 0u32 {
+            (elem >> 16u32) & 0x7FFFu32
+        } else if slice_u16(lib.descriptors, elem.to_u64()) is .Some(28u16) {
+            0x7FFEu32
+        } else {
+            0x7FFFu32
+        }
+        let off = match encode_reserve(lib.descriptors, 8u64) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        push_u32_le(mut lib.descriptors, vt | ((mix | 0x4000u32) << 16u32))
+        push_u32_le(mut lib.descriptors, elem)
+        return .Ok(off)
+    }
+    if vt == 28u32 {
+        if encode_check(desc.value, 1u64, 20u64) is .Err(e) { return .Err(e) }
+        let dims = rd_u16(desc.value + 16u64).to_u64()
+        if dims < 1u64 || dims > 8191u64 { return .Err(E_INVALIDARG) }
+        let len = dims * 8u64
+        if encode_check(desc.value, 1u64, 20u64 + len) is .Err(e) { return .Err(e) }
+        let child = rd_type_desc(desc.value)
+        let elem = match encode_descriptor_inner(mut lib, child, depth + 1u32) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let pos = match encode_reserve(lib.arrays, len + 8u64) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        push_u32_le(mut lib.arrays, elem)
+        push_u32_le(mut lib.arrays, low_u32(dims) | (low_u32(len) << 16u32))
+        let bbytes = guest_read_bytes(desc.value + 20u64, len)
+        push_bytes(mut lib.arrays, bbytes)
+        let off = match encode_reserve(lib.descriptors, 8u64) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        push_u32_le(mut lib.descriptors, vt | (0x7FFEu32 << 16u32))
+        push_u32_le(mut lib.descriptors, pos)
+        return .Ok(off)
+    }
+    if vt == 29u32 {
+        let href = low_u32(desc.value)
+        if !lib_known_reference(lib, href) { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+        let off = match encode_reserve(lib.descriptors, 8u64) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        push_u32_le(mut lib.descriptors, vt | (0x7FFFu32 << 16u32))
+        push_u32_le(mut lib.descriptors, href)
+        return .Ok(off)
+    }
+    if is_simple_typedesc_vt(vt) {
+        let subtype = match vt {
+            22u32 => 3u32
+            23u32 => 19u32
+            24u32 => 0u32
+            _ => vt
+        }
+        return .Ok(0x8000_0000u32 | (subtype << 16u32) | vt)
+    }
+    .Err(TYPE_E_TYPEMISMATCH)
+}
+
+pub fn encode_descriptor_checked(mut lib: Library, desc: TypeDesc) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let cp = encode_checkpoint(lib)
+    let res = encode_descriptor_inner(mut lib, desc, 0u32)
+    if res.is_err() {
+        encode_rollback(mut lib, cp)
+    }
+    res
+}
+
+priv fn is_inline_int_vt(vt: u16) -> bool {
+    vt <= 4u16 || vt == 10u16 || vt == 11u16
+        || (vt >= 16u16 && vt <= 19u16)
+        || (vt >= 22u16 && vt <= 25u16)
+}
+
+priv fn encode_variant_inner(mut lib: Library, value_va: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    if encode_check(value_va, 1u64, VARIANT_SIZE) is .Err(e) { return .Err(e) }
+    let vt = rd_u16(value_va)
+    let payload_va = value_va + 8u64
+    let data: Vec<u8> = []
+    push_u16_le(mut data, vt)
+    if is_inline_int_vt(vt) {
+        let bits: u32 = if vt == 0u16 || vt == 1u16 {
+            0u32
+        } else if vt == 16u16 || vt == 17u16 {
+            rd_u8(payload_va).to_u32()
+        } else if vt == 2u16 || vt == 11u16 || vt == 18u16 {
+            rd_u16(payload_va).to_u32()
+        } else {
+            rd_u32(payload_va)
+        }
+        if bits < (1u32 << 26u32) {
+            return .Ok(0x8000_0000u32 | (vt.to_u32() << 26u32) | bits)
+        }
+        push_u32_le(mut data, bits)
+    } else if (vt == 9u16 || vt == 13u16) && rd_u64(payload_va) == 0u64 {
+        return .Ok(0x8000_0000u32 | (vt.to_u32() << 26u32))
+    } else if (vt >= 5u16 && vt <= 7u16) || vt == 20u16 || vt == 21u16 || vt == 64u16 {
+        push_u64_le(mut data, rd_u64(payload_va))
+    } else if vt == 8u16 {
+        let bstr = rd_u64(payload_va)
+        if bstr == 0u64 {
+            push_u32_le(mut data, NIL_U32)
+        } else {
+            if bstr < 4u64 { return .Err(E_INVALIDARG) }
+            let prefix = bstr - 4u64
+            if encode_check(prefix, 4u64, 1u64) is .Err(e) { return .Err(e) }
+            let len = rd_u32(prefix).to_u64()
+            if len > 16u64 * 1024u64 * 1024u64 || (len & 1u64) != 0u64 {
+                return .Err(E_INVALIDARG)
+            }
+            let ucount = len / 2u64
+            if encode_check(bstr, 2u64, ucount) is .Err(e) { return .Err(e) }
+            let units: Vec<u16> = Vec.with_capacity(ucount)
+            for i in 0u64..ucount {
+                units.push(rd_u16(bstr + i * 2u64))
+            }
+            let encoded = match encode_acp_units(units) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            push_u32_le(mut data, low_u32(encoded.len()))
+            push_bytes(mut data, encoded)
+        }
+    } else {
+        return .Err(TYPE_E_UNSUPFORMAT)
+    }
+    let padded = align_up_u64(data.len(), 4u64)
+    push_fill(mut data, 0x57u8, padded - data.len())
+    let off = match encode_reserve(lib.values, data.len()) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    push_bytes(mut lib.values, data)
+    .Ok(off)
+}
+
+pub fn encode_variant_checked(mut lib: Library, value_va: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let cp = encode_checkpoint(lib)
+    let res = encode_variant_inner(mut lib, value_va)
+    if res.is_err() {
+        encode_rollback(mut lib, cp)
+    }
+    res
+}
+
+priv fn encode_function_inner(
+    mut lib: Library,
+    kind: u32,
+    source_va: u64,
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if encode_check(source_va, FUNCDESC_SIZE, 1u64) is .Err(e) { return .Err(e) }
+    let desc = rd_func_desc(source_va)
+    let width: u16 = if lib.attr.syskind == SYS_WIN64 { 8u16 } else { 4u16 }
+    if (desc.offset % width) != 0u16
+        || desc.count < 0i16
+        || desc.optional < -1i16
+        || desc.optional > desc.count
+    {
+        return .Err(E_INVALIDARG)
+    }
+    let expected: u32 = match kind {
+        TKIND_MODULE => 3u32
+        TKIND_DISPATCH => 4u32
+        TKIND_INTERFACE => 1u32
+        _ => return .Err(TYPE_E_BADMODULEKIND)
+    }
+    if desc.kind != expected { return .Err(TYPE_E_BADMODULEKIND) }
+    if (desc.invoke != 1u32 && desc.invoke != 2u32 && desc.invoke != 4u32 && desc.invoke != 8u32)
+        || desc.convention > 9u32
+    {
+        return .Err(E_INVALIDARG)
+    }
+    if (desc.invoke & 12u32) != 0u32 && desc.count == 0i16 {
+        return .Err(TYPE_E_INCONSISTENTPROPFUNCS)
+    }
+    if desc.code_count < 0i16
+        || (desc.result.flags & 0xFFF0u16) != 0u16
+        || desc.result.default_va != 0u64
+    {
+        return .Err(E_INVALIDARG)
+    }
+    let attached = empty_attached()
+    attached.idl = desc.result.flags
+    if desc.code_count > 0i16 && desc.scodes_va != 0u64 {
+        let n = i16_to_u16(desc.code_count).to_u64()
+        if encode_check(desc.scodes_va, 4u64, n) is .Err(e) { return .Err(e) }
+        for i in 0u64..n {
+            attached.scodes.push(rd_i32(desc.scodes_va + i * 4u64))
+        }
+    }
+    let ty = match encode_descriptor_inner(mut lib, desc.result.ty, 0u32) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let count = i16_to_u16(desc.count).to_u64()
+    if count > 0u64 {
+        if encode_check(desc.params_va, ELEMDESC_SIZE, count) is .Err(e) { return .Err(e) }
+    }
+    let params: Vec<Parameter> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let elem = rd_elem_desc(desc.params_va + i * ELEMDESC_SIZE)
+        let default_code: Option<u32> = if (elem.flags & PARAMFLAG_FHASDEFAULT) != 0u16 {
+            let extra = elem.default_va
+            if encode_check(extra, 1u64, 32u64) is .Err(e) { return .Err(e) }
+            if rd_u32(extra) < 32u32 { return .Err(E_INVALIDARG) }
+            let val_va = extra + 8u64
+            let raw = rd_var24(val_va)
+            if raw[0] == 12u64 && raw[1] == 0u64 && raw[2] == 0u64 && is_variant_pointer_desc(elem.ty) {
+                .Some(MSFT_NULL_VARIANT_PTR)
+            } else {
+                match encode_variant_inner(mut lib, val_va) {
+                    .Ok(c) => .Some(c)
+                    .Err(e) => return .Err(e)
+                }
+            }
+        } else {
+            .None
+        }
+        let pty = match encode_descriptor_inner(mut lib, elem.ty, 0u32) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        params.push(Parameter { name: .None, ty: pty, flags: elem.flags, default_code })
+    }
+    .Ok((
+        Member {
+            id: desc.id
+            doc: empty_doc()
+            ty
+            flags: desc.flags
+            detail: .Function {
+                kind: desc.kind
+                invoke: desc.invoke
+                convention: desc.convention
+                vtable_offset: desc.offset
+                optional: desc.optional
+                params: move params
+                entry: .None
+                ordinal: 0xFFFFu16
+            }
+        },
+        move attached,
+    ))
+}
+
+pub fn encode_function_checked(
+    mut lib: Library,
+    kind: u32,
+    source_va: u64,
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let cp = encode_checkpoint(lib)
+    let res = encode_function_inner(mut lib, kind, source_va)
+    if res.is_err() {
+        encode_rollback(mut lib, cp)
+    }
+    res
+}
+
+priv fn encode_variable_inner(
+    mut lib: Library,
+    kind: u32,
+    source_va: u64,
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if encode_check(source_va, VARDESC_SIZE, 1u64) is .Err(e) { return .Err(e) }
+    let desc = rd_var_desc(source_va)
+    let value: u32 = if ((kind == TKIND_RECORD || kind == TKIND_UNION) && desc.kind == 0u32)
+        || (kind == TKIND_DISPATCH && desc.kind == 3u32)
+    {
+        0u32
+    } else if (kind == TKIND_MODULE || kind == TKIND_ENUM) && desc.kind == 2u32 {
+        match encode_variant_inner(mut lib, desc.value) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        return .Err(TYPE_E_BADMODULEKIND)
+    }
+    if (desc.element.flags & 0xFFF0u16) != 0u16 || desc.element.default_va != 0u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let attached = empty_attached()
+    attached.idl = desc.element.flags
+    if desc.schema_va != 0u64 {
+        match guest_text(desc.schema_va) {
+            .Ok(s) => attached.schema = .Some(move s)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let ty = match encode_descriptor_inner(mut lib, desc.element.ty, 0u32) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok((
+        Member {
+            id: desc.id
+            doc: empty_doc()
+            ty
+            flags: desc.flags
+            detail: .Variable { kind: desc.kind, value }
+        },
+        move attached,
+    ))
+}
+
+pub fn encode_variable_checked(
+    mut lib: Library,
+    kind: u32,
+    source_va: u64,
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let cp = encode_checkpoint(lib)
+    let res = encode_variable_inner(mut lib, kind, source_va)
+    if res.is_err() {
+        encode_rollback(mut lib, cp)
+    }
+    res
+}

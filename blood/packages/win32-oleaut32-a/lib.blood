@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/{typelib.rs,typeinfo.rs} and
+// Wine 12.0-rc2 dlls/oleaut32/{hash.c,typelib.c,typelib.h,recinfo.c} and
+// include/{oaidl.idl,oleauto.h}.
+// Copyright 1997 Marcus Meissner, 1999 Corel Corporation, 1999 Rein Klazes,
+// 2000 Francois Jacques, 2001 Huw D M Davies for CodeWeavers,
+// 2001-2003 Jon Griffiths, 2004 Alastair Bridgewater, 2005 Jacek Caban,
+// 2005 Robert Shearman for CodeWeavers, 2013 Andrew Eikum for CodeWeavers,
+// and the Wine project authors.
+
+/// Core state (`Oleaut32AState`), dispatch-band constants, Win64 argument
+/// envelope, decoupled `Oleaut32AHost` service (with fail-closed
+/// `.Unavailable` default), COM object tables, and constants for
+/// `win32_oleaut32_a`.
+namespace win32_oleaut32_a
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const OLEAUT32_DLL: str = "oleaut32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_0A00_0000..+0x100_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0A00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of `oleaut32.dll` function exports registered by `win32_oleaut32_a`.
+pub const EXPORT_COUNT: u64 = 17u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of global data exports (`0` for `win32_oleaut32_a`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Base synthetic token VA for owned COM vtable methods (inside the 16 MiB band).
+pub const DISPATCH_COM_BASE: u64 = DISPATCH_BASE + 0x1000u64
+
+// Vtable slot offsets and counts inside `[DISPATCH_COM_BASE, DISPATCH_COM_END)`.
+pub const VT_LIB_OFF: u64 = 0u64
+pub const VT_LIB_COUNT: u64 = 17u64
+pub const VT_INFO_OFF: u64 = 17u64
+pub const VT_INFO_COUNT: u64 = 37u64
+pub const VT_COMP_OFF: u64 = 54u64
+pub const VT_COMP_COUNT: u64 = 5u64
+pub const VT_RECORD_OFF: u64 = 59u64
+pub const VT_RECORD_COUNT: u64 = 19u64
+pub const VT_CLIB_OFF: u64 = 78u64
+pub const VT_CLIB_COUNT: u64 = 17u64
+pub const VT_CINFO_OFF: u64 = 95u64
+pub const VT_CINFO_COUNT: u64 = 41u64
+pub const VT_STD_UNK_OFF: u64 = 136u64
+pub const VT_STD_UNK_COUNT: u64 = 3u64
+pub const VT_STD_DISP_OFF: u64 = 139u64
+pub const VT_STD_DISP_COUNT: u64 = 7u64
+
+/// Total owned COM vtable dispatch tokens (`146`).
+pub const COM_METHOD_COUNT: u64 = 146u64
+/// Exclusive upper bound of owned COM vtable dispatch tokens.
+pub const DISPATCH_COM_END: u64 = DISPATCH_COM_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `RSP` to the 5th Win64 argument in `x86_interp.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Byte offset from `RSP` to the 5th Win64 argument on raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Standard HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+
+pub const DISP_E_UNKNOWNINTERFACE: i32 = -0x7FFD_FFFF // 0x8002_0001
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFD // 0x8002_0003
+pub const DISP_E_PARAMNOTFOUND: i32 = -0x7FFD_FFFC // 0x8002_0004
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFB // 0x8002_0005
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFA // 0x8002_0006
+pub const DISP_E_NONAMEDARGS: i32 = -0x7FFD_FFF9 // 0x8002_0007
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8 // 0x8002_0008
+pub const DISP_E_EXCEPTION: i32 = -0x7FFD_FFF7 // 0x8002_0009
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5 // 0x8002_000B
+pub const DISP_E_BADPARAMCOUNT: i32 = -0x7FFD_FFF2 // 0x8002_000E
+
+pub const TYPE_E_FIELDNOTFOUND: i32 = -0x7FFD_7FE9 // 0x8002_8017
+pub const TYPE_E_INVDATAREAD: i32 = -0x7FFD_7FE8 // 0x8002_8018
+pub const TYPE_E_UNSUPFORMAT: i32 = -0x7FFD_7FE7 // 0x8002_8019
+pub const TYPE_E_REGISTRYACCESS: i32 = -0x7FFD_7FE4 // 0x8002_801C
+pub const TYPE_E_LIBNOTREGISTERED: i32 = -0x7FFD_7FE3 // 0x8002_801D
+pub const TYPE_E_INVALIDSTATE: i32 = -0x7FFD_7FD7 // 0x8002_8029
+pub const TYPE_E_ELEMENTNOTFOUND: i32 = -0x7FFD_7FD5 // 0x8002_802B
+pub const TYPE_E_AMBIGUOUSNAME: i32 = -0x7FFD_7FD4 // 0x8002_802C
+pub const TYPE_E_NAMECONFLICT: i32 = -0x7FFD_7FD3 // 0x8002_802D
+pub const TYPE_E_DLLFUNCTIONNOTFOUND: i32 = -0x7FFD_7FD1 // 0x8002_802F
+pub const TYPE_E_BADMODULEKIND: i32 = -0x7FFD_7743 // 0x8002_88BD
+pub const TYPE_E_SIZETOOBIG: i32 = -0x7FFD_773B // 0x8002_88C5
+pub const TYPE_E_DUPLICATEID: i32 = -0x7FFD_773A // 0x8002_88C6
+pub const TYPE_E_INCONSISTENTPROPFUNCS: i32 = -0x7FFD_637D // 0x8002_9C83
+pub const TYPE_E_CIRCULARTYPE: i32 = -0x7FFD_637C // 0x8002_9C84
+pub const TYPE_E_CANTLOADLIBRARY: i32 = -0x7FFD_63B6 // 0x8002_9C4A
+pub const TYPE_E_TYPEMISMATCH: i32 = -0x7FFD_7360 // 0x8002_8CA0
+pub const TYPE_E_IOERROR: i32 = -0x7FFD_735E // 0x8002_8CA2
+pub const STG_E_FILENOTFOUND: i32 = -0x7FFC_FFFE // 0x8003_0002
+
+// ---------------------------------------------------------------------------
+// OLE Automation constants (`oaidl.idl` / `wtypes.h`)
+// ---------------------------------------------------------------------------
+
+pub const SYS_WIN16: u32 = 0u32
+pub const SYS_WIN32: u32 = 1u32
+pub const SYS_MAC: u32 = 2u32
+pub const SYS_WIN64: u32 = 3u32
+
+pub const TKIND_ENUM: u32 = 0u32
+pub const TKIND_RECORD: u32 = 1u32
+pub const TKIND_MODULE: u32 = 2u32
+pub const TKIND_INTERFACE: u32 = 3u32
+pub const TKIND_DISPATCH: u32 = 4u32
+pub const TKIND_COCLASS: u32 = 5u32
+pub const TKIND_ALIAS: u32 = 6u32
+pub const TKIND_UNION: u32 = 7u32
+
+pub const TYPEFLAG_FAPPOBJECT: u16 = 0x0001u16
+pub const TYPEFLAG_FDUAL: u16 = 0x0040u16
+pub const TYPEFLAG_FOLEAUTOMATION: u16 = 0x0100u16
+pub const TYPEFLAG_FRESTRICTED: u16 = 0x0200u16
+pub const TYPEFLAG_FDISPATCHABLE: u16 = 0x1000u16
+
+pub const IMPLTYPEFLAG_FDEFAULT: i32 = 1i32
+pub const IMPLTYPEFLAG_FSOURCE: i32 = 2i32
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_CY: u16 = 6u16
+pub const VT_DATE: u16 = 7u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_ERROR: u16 = 10u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_DECIMAL: u16 = 14u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_VOID: u16 = 24u16
+pub const VT_HRESULT: u16 = 25u16
+pub const VT_PTR: u16 = 26u16
+pub const VT_SAFEARRAY: u16 = 27u16
+pub const VT_CARRAY: u16 = 28u16
+pub const VT_USERDEFINED: u16 = 29u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_RECORD: u16 = 36u16
+pub const VT_INT_PTR: u16 = 37u16
+pub const VT_UINT_PTR: u16 = 38u16
+pub const VT_CLSID: u16 = 72u16
+
+pub const VT_VECTOR: u16 = 0x1000u16
+pub const VT_ARRAY: u16 = 0x2000u16
+pub const VT_BYREF: u16 = 0x4000u16
+pub const VT_RESERVED: u16 = 0x8000u16
+pub const VT_TYPEMASK: u16 = 0x0FFFu16
+
+pub const PARAMFLAG_FIN: u16 = 0x0001u16
+pub const PARAMFLAG_FOUT: u16 = 0x0002u16
+pub const PARAMFLAG_FLCID: u16 = 0x0004u16
+pub const PARAMFLAG_FRETVAL: u16 = 0x0008u16
+pub const PARAMFLAG_FOPT: u16 = 0x0010u16
+pub const PARAMFLAG_FHASDEFAULT: u16 = 0x0020u16
+
+pub const DISPID_PROPERTYPUT: i32 = -3i32
+pub const LOCALE_USER_DEFAULT: u32 = 0x0400u32
+pub const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800u32
+pub const LOCALE_CUSTOM_DEFAULT: u32 = 0x0C00u32
+
+pub const MSFT_INFO_SIZE: u64 = 100u64
+pub const MSFT_NULL_VARIANT_PTR: u32 = 0xB000_0000u32
+pub const NIL_U32: u32 = 0xFFFF_FFFFu32
+pub const MAX_IMAGE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_GUEST_WCHARS: u64 = 65_536u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 1_048_576u64
+
+pub const LIBATTR_SIZE: u64 = 32u64
+pub const TYPEDESC_SIZE: u64 = 16u64
+pub const ELEMDESC_SIZE: u64 = 32u64
+pub const TYPEATTR_SIZE: u64 = 96u64
+pub const FUNCDESC_SIZE: u64 = 88u64
+pub const VARDESC_SIZE: u64 = 64u64
+pub const VARIANT_SIZE: u64 = 24u64
+pub const EXCEPINFO_SIZE: u64 = 64u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Standard COM IIDs
+// ---------------------------------------------------------------------------
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8]
+}
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0400u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_TYPE_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0401u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_TYPE_LIB: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0402u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_TYPE_COMP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0403u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_CREATE_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0405u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_CREATE_LIB: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0406u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_CREATE_INFO2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_040Eu32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_CREATE_LIB2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_040Fu32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_TYPE_LIB2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0411u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_TYPE_INFO2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0412u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_STDOLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0430u32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_SLTG_SIGNATURE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_04FFu32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+pub const IID_RECORD_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_002Fu32, data2: 0u16, data3: 0u16,
+    data4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+}
+
+// ---------------------------------------------------------------------------
+// Win64 arguments, errors, and host service contract
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument reader for a single inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of the 5th argument (`index == 4`, first slot past shadow space).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp` `HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { add_u64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { add_u64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` with an explicit pointer to the 5th+ stack argument slots.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if out of range / wrapping).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = mul_u64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = add_u64(a.stack_args_va, off) else { return 0u64 }
+            if !checked_va_span(va, 8u64) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as a signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Result returned by `Oleaut32AHost.read_file`.
+pub enum HostReadResult {
+    Ok(Vec<u8>)
+    OutOfMemory
+    CantLoad
+}
+
+/// Result returned by `Oleaut32AHost.reg_enum_subkeys`.
+pub enum HostRegEnum {
+    Ok(Vec<str>)
+    NotFound
+    AccessError
+}
+
+/// Result returned by `Oleaut32AHost.reg_get_string`.
+@derive(Eq, Show)
+pub enum HostRegGet {
+    Found(str)
+    NotFound
+    AccessError
+}
+
+/// Result of converting UTF-16 code units to `CP_ACP` via `Oleaut32AHost`.
+pub enum HostAcpEncode {
+    UseDefault
+    Ok(Vec<u8>)
+    Invalid
+}
+
+/// Decoupled host service supplying COM, BSTR/`CoTaskMem`, `VARIANT`,
+/// `SAFEARRAY`, `DispCallFunc`, filesystem, registry, module, NLS, memory
+/// probe, and guest-callback operations for `win32_oleaut32_a`.
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Oleaut32AHost default Oleaut32AHost.Unavailable {
+    // Optional page-level accessibility check (null/overflow already checked).
+    fn is_inaccessible(addr: u64, len: u64, write: bool) -> bool
+
+    // CoTaskMem and BSTR allocators (must match ole32/oleaut32 runtime heap).
+    fn co_task_mem_alloc(size: u64) -> u64
+    fn co_task_mem_free(ptr: u64)
+    fn sys_alloc_string_len(src_va: u64, len_u16: u32) -> u64
+    fn sys_alloc_string_byte_len(src_va: u64, len_bytes: u32) -> u64
+    fn sys_free_string(bstr_va: u64)
+
+    // VARIANT / SAFEARRAY / DispCallFunc / IErrorInfo helpers.
+    fn variant_clear(var_va: u64) -> i32
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, lcid: u32, flags: u16, vt: u16) -> i32
+    fn safe_array_create_ex(vt: u16, dims: u32, bounds_va: u64, extra_va: u64) -> u64
+    fn safe_array_destroy(psa_va: u64) -> i32
+    fn safe_array_get_dim(psa_va: u64) -> u32
+    fn safe_array_get_elemsize(psa_va: u64) -> u32
+    fn safe_array_get_vartype(psa_va: u64, pvt_va: u64) -> i32
+    fn safe_array_get_lbound(psa_va: u64, dim: u32, out_va: u64) -> i32
+    fn safe_array_get_ubound(psa_va: u64, dim: u32, out_va: u64) -> i32
+    fn safe_array_access_data(psa_va: u64, out_va: u64) -> i32
+    fn safe_array_unaccess_data(psa_va: u64) -> i32
+    fn safe_array_get_record_info(psa_va: u64, out_va: u64) -> i32
+    fn disp_call_func(
+        pv_instance: u64,
+        o_vft: u64,
+        cc: i32,
+        vt_return: u16,
+        c_args: u32,
+        prgvt_va: u64,
+        prgpvarg_va: u64,
+        pvarg_result_va: u64,
+    ) -> i32
+    fn get_error_info(reserved: u32, out_va: u64) -> i32
+
+    // COM activation and foreign guest COM method execution.
+    fn get_active_object(clsid_va: u64, reserved: u64, out_va: u64) -> i32
+    fn co_create_instance(clsid_va: u64, outer_va: u64, cls_context: u32, iid_va: u64, out_va: u64) -> i32
+    fn validate_com_method(obj_va: u64, slot: u64) -> Option<u64>
+    fn call_guest9(target_va: u64, args: [u64; 9]) -> Option<u64>
+
+    // Module loader for ITypeInfo::AddressOfMember.
+    fn load_library(name: str) -> u64
+    fn free_library(handle: u64)
+    fn get_proc_address(handle: u64, name: Option<str>, ordinal: u16) -> u64
+
+    // Win32 VFS for type library reading and saving.
+    fn search_path(filename: str) -> Option<str>
+    fn read_file(path: str, max_bytes: u64) -> HostReadResult
+    fn write_file(path: str, data: [u8]) -> bool
+
+    // Registry (`user_scope = true` -> HKCU\Software\Classes, `false` -> HKCR).
+    fn reg_get_string(user_scope: bool, subkey: str, value_name: str) -> HostRegGet
+    fn reg_set_string(user_scope: bool, subkey: str, value_name: str, value: str, only_if_created: bool) -> bool
+    fn reg_enum_subkeys(user_scope: bool, subkey: str) -> HostRegEnum
+    fn reg_delete_key(user_scope: bool, subkey: str) -> bool
+
+    // NLS / UI language overrides (`.None` / `.UseDefault` uses runtime defaults).
+    fn convert_default_locale(lcid: u32) -> Option<u32>
+    fn resource_language_order() -> Option<Vec<u16>>
+    fn acp_mb_to_utf8(bytes: [u8]) -> Option<str>
+    fn acp_units_to_mb(units: [u16]) -> HostAcpEncode
+}
+
+/// Honest fail-closed default `Oleaut32AHost` when no host runtime is wired.
+pub layer Oleaut32AHost.Unavailable: Oleaut32AHost {
+    fn is_inaccessible(_addr: u64, _len: u64, _write: bool) -> bool { false }
+
+    fn co_task_mem_alloc(_size: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn sys_alloc_string_len(_src_va: u64, _len_u16: u32) -> u64 { 0u64 }
+    fn sys_alloc_string_byte_len(_src_va: u64, _len_bytes: u32) -> u64 { 0u64 }
+    fn sys_free_string(_bstr_va: u64) {}
+
+    fn variant_clear(_var_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_copy(_dst_va: u64, _src_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_copy_ind(_dst_va: u64, _src_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_change_type_ex(_dst: u64, _src: u64, _lcid: u32, _flags: u16, _vt: u16) -> i32 { E_NOTIMPL }
+    fn safe_array_create_ex(_vt: u16, _dims: u32, _bounds_va: u64, _extra_va: u64) -> u64 { 0u64 }
+    fn safe_array_destroy(_psa_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_get_dim(_psa_va: u64) -> u32 { 0u32 }
+    fn safe_array_get_elemsize(_psa_va: u64) -> u32 { 0u32 }
+    fn safe_array_get_vartype(_psa_va: u64, _pvt_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_get_lbound(_psa_va: u64, _dim: u32, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_get_ubound(_psa_va: u64, _dim: u32, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_access_data(_psa_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_unaccess_data(_psa_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_get_record_info(_psa_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn disp_call_func(_i: u64, _v: u64, _cc: i32, _vt: u16, _c: u32, _pvt: u64, _pa: u64, _pr: u64) -> i32 {
+        E_NOTIMPL
+    }
+    fn get_error_info(_reserved: u32, _out_va: u64) -> i32 { E_NOTIMPL }
+
+    fn get_active_object(_clsid_va: u64, _reserved: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn co_create_instance(_clsid: u64, _outer: u64, _ctx: u32, _iid: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn validate_com_method(_obj_va: u64, _slot: u64) -> Option<u64> { .None }
+    fn call_guest9(_target_va: u64, _args: [u64; 9]) -> Option<u64> { .None }
+
+    fn load_library(_name: str) -> u64 { 0u64 }
+    fn free_library(_handle: u64) {}
+    fn get_proc_address(_handle: u64, _name: Option<str>, _ordinal: u16) -> u64 { 0u64 }
+
+    fn search_path(_filename: str) -> Option<str> { .None }
+    fn read_file(_path: str, _max_bytes: u64) -> HostReadResult { .CantLoad }
+    fn write_file(_path: str, _data: [u8]) -> bool { false }
+
+    fn reg_get_string(_user_scope: bool, _subkey: str, _value_name: str) -> HostRegGet { .AccessError }
+    fn reg_set_string(_user_scope: bool, _subkey: str, _value_name: str, _value: str, _only_if_created: bool) -> bool {
+        false
+    }
+    fn reg_enum_subkeys(_user_scope: bool, _subkey: str) -> HostRegEnum { .AccessError }
+    fn reg_delete_key(_user_scope: bool, _subkey: str) -> bool { false }
+
+    fn convert_default_locale(_lcid: u32) -> Option<u32> { .None }
+    fn resource_language_order() -> Option<Vec<u16>> { .None }
+    fn acp_mb_to_utf8(_bytes: [u8]) -> Option<str> { .None }
+    fn acp_units_to_mb(_units: [u16]) -> HostAcpEncode { .UseDefault }
+}
+
+// ---------------------------------------------------------------------------
+// Owned COM object handles & runtime state
+// ---------------------------------------------------------------------------
+
+/// Owned COM interface pointer identity mapped from guest VA.
+@derive(Copy, Eq, Show)
+pub enum ComTarget {
+    Lib { pub id: u64 }
+    Info { pub lib_id: u64, pub index: u64, pub dual: bool }
+    Comp { pub id: u64 }
+    Record { pub id: u64 }
+    CreateLib { pub builder_id: u64 }
+    LiveLib { pub builder_id: u64 }
+    CreateInfo { pub builder_id: u64, pub href: u32 }
+    LiveInfo { pub builder_id: u64, pub href: u32 }
+    StdDispInner { pub id: u64 }
+    StdDispDispatch { pub id: u64 }
+}
+
+/// Published `ITypeInfo` identity record (mirrors `typelib/rpc.rs`).
+@derive(Copy, Eq, Show)
+pub struct PublishedInfo {
+    pub lib_id: u64
+    pub lib_va: u64
+    pub index: u64
+    pub dual: bool
+}
+
+/// Non-owning type-library cache key `(lowercase_path, resource_id)`.
+@derive(Eq, Hash, Show)
+pub struct CacheKey {
+    pub path: str
+    pub resource: u16
+}
+
+/// Cache entry for `LibObj`'s stable `ITypeInfo` view pair (normal and dual).
+@derive(Copy, Eq, Show)
+pub struct InfoViewPair {
+    pub normal_va: u64
+    pub normal_refs: u32
+    pub dual_va: u64
+    pub dual_refs: u32
+}
+
+/// Loaded/immutable `ITypeLib`/`ITypeLib2` COM object stored in `Oleaut32AState`.
+pub struct LibObj {
+    pub va: u64
+    pub refs: u32
+    pub lib: Library
+    pub views: Vec<InfoViewPair>
+    pub modules: Map<str, u64>
+    pub import_file_ids: Vec<u64>
+}
+
+/// `ITypeComp` backing target.
+@derive(Copy, Eq, Show)
+pub enum CompKind {
+    Library { pub lib_id: u64 }
+    Info { pub info_va: u64 }
+    LiveLib { pub builder_id: u64 }
+    LiveInfo { pub builder_id: u64, pub href: u32 }
+}
+
+/// `ITypeComp` COM object.
+@derive(Copy, Eq, Show)
+pub struct CompObj {
+    pub va: u64
+    pub refs: u32
+    pub kind: CompKind
+}
+
+/// `IRecordInfo` COM object.
+pub struct RecordObj {
+    pub va: u64
+    pub refs: u32
+    pub record: Record
+}
+
+/// `CreateStdDispatch` dual-vtable COM object (`inner` at `va`, `dispatch` at `va + 8`).
+@derive(Copy, Eq, Show)
+pub struct StdDispObj {
+    pub va: u64
+    pub refs: u32
+    pub outer_va: u64
+    pub instance_va: u64
+    pub info_va: u64
+}
+
+/// Owned guest allocations attached to a returned `*ATTR` / `*DESC`.
+pub struct ReturnedDesc {
+    pub blocks: Vec<u64>
+    pub bstrs: Vec<u64>
+}
+
+/// Global-free owned runtime state for `win32_oleaut32_a`.
+pub struct Oleaut32AState {
+    pub destroyed: bool
+    pub heaps: Vec<win32_rt_base.GuestHeap>
+    pub vtbl_base_va: u64
+    pub next_id: u64
+    pub objects: Map<u64, ComTarget>
+    pub libs: Map<u64, LibObj>
+    pub comps: Map<u64, CompObj>
+    pub records: Map<u64, RecordObj>
+    pub builders: Map<u64, BuilderObj>
+    pub std_disps: Map<u64, StdDispObj>
+    pub import_files: Map<u64, ImportFile>
+    pub descs: Map<u64, ReturnedDesc>
+    pub cache: Map<CacheKey, u64>
+    pub published: Map<u64, PublishedInfo>
+    pub dispatch_depth: u32
+}
+
+/// Construct a fresh, global-free `Oleaut32AState` (no heap allocated until first use).
+pub fn Oleaut32AState.new() -> Oleaut32AState {
+    Oleaut32AState {
+        destroyed: false
+        heaps: []
+        vtbl_base_va: 0u64
+        next_id: 1u64
+        objects: Map.new()
+        libs: Map.new()
+        comps: Map.new()
+        records: Map.new()
+        builders: Map.new()
+        std_disps: Map.new()
+        import_files: Map.new()
+        descs: Map.new()
+        cache: Map.new()
+        published: Map.new()
+        dispatch_depth: 0u32
+    }
+}
+
+/// Release the internal `GuestHeap` and clear every tracked COM object, cache
+/// entry, and descriptor record. Idempotent.
+pub fn Oleaut32AState.destroy(mut state: Oleaut32AState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.vtbl_base_va = 0u64
+    state.objects.clear()
+    state.libs.clear()
+    state.comps.clear()
+    state.records.clear()
+    state.builders.clear()
+    state.std_disps.clear()
+    state.import_files.clear()
+    state.descs.clear()
+    state.cache.clear()
+    state.published.clear()
+    state.dispatch_depth = 0u32
+    while state.heaps.try_pop() is .Some(heap) {
+        let _ = (try heap.destroy()).is_ok()
+    }
+}
+
+pub fn alloc_id(mut state: Oleaut32AState) -> u64 {
+    let id = state.next_id
+    state.next_id += 1u64
+    id
+}
+
+pub fn heap_alloc(mut state: Oleaut32AState, size: u64, zero: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    if state.heaps.is_empty() {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)) else {
+            return .None
+        }
+        state.heaps.push(move h)
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try state.heaps[0].alloc(flags, size)).ok()
+}
+
+pub fn heap_free(mut state: Oleaut32AState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || state.heaps.is_empty() { return }
+    let _ = (try state.heaps[0].free(ptr)).is_ok()
+}
+
+pub fn ensure_vtables(mut state: Oleaut32AState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.vtbl_base_va != 0u64 { return .Some(state.vtbl_base_va) }
+    let .Some(base) = heap_alloc(mut state, COM_METHOD_COUNT * 8u64, true) else { return .None }
+    for i in 0u64..COM_METHOD_COUNT {
+        let tok = DISPATCH_COM_BASE + i * DISPATCH_STRIDE
+        port_guest_mem.GuestMemSys.wr_u64(base + i * 8u64, tok)
+    }
+    state.vtbl_base_va = base
+    .Some(base)
+}
+
+pub fn vtbl_va(mut state: Oleaut32AState, slot_off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(base) = ensure_vtables(mut state) else { return .None }
+    .Some(base + slot_off * 8u64)
+}
+
+pub fn alloc_com_slot(mut state: Oleaut32AState, slot_off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(vtbl) = vtbl_va(mut state, slot_off) else { return .None }
+    let .Some(va) = heap_alloc(mut state, 16u64, true) else { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(va, vtbl)
+    .Some(va)
+}
+
+pub fn expected_vtbl_off(target: ComTarget) -> u64 {
+    match target {
+        .Lib { .. } | .LiveLib { .. } => VT_LIB_OFF
+        .Info { .. } | .LiveInfo { .. } => VT_INFO_OFF
+        .Comp { .. } => VT_COMP_OFF
+        .Record { .. } => VT_RECORD_OFF
+        .CreateLib { .. } => VT_CLIB_OFF
+        .CreateInfo { .. } => VT_CINFO_OFF
+        .StdDispInner { .. } => VT_STD_UNK_OFF
+        .StdDispDispatch { .. } => VT_STD_DISP_OFF
+    }
+}

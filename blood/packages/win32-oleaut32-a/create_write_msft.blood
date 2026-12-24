@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/create/write.rs.
+// Adapted from Wine 12.0-rc2 dlls/oleaut32/typelib.{c,h}, include/oaidl.idl,
+// and tools/widl/write_msft.c (2004 Alastair Bridgewater, 2004-05 Huw Davies).
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman and 2013 Andrew Eikum for CodeWeavers.
+
+/// MSFT type-library serializer (`CreateTypeLib2::SaveAllChanges`).
+namespace win32_oleaut32_a
+
+priv const MSFT_W_HEADER_SIZE: u64 = 0x54u64
+priv const MSFT_W_DIR_SIZE: u64 = 15u64 * 16u64
+priv const MSFT_W_ORDER: [u64; 15] = [
+    0u64, 4u64, 5u64, 3u64, 1u64, 2u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64,
+]
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MsftImpFileKey {
+    pub guid: port_bytes.Guid
+    pub major: u16
+    pub minor: u16
+    pub lcid: u32
+}
+
+priv struct MsftWriter {
+    pub segments: Vec<Vec<u8>>
+    pub auxiliary: Vec<u8>
+    pub names: Map<str, u32>
+    pub strings: Map<str, u32>
+    pub guids: Map<port_bytes.Guid, u32>
+    pub name_size: u32
+}
+
+pub fn writer_append(mut buf: Vec<u8>, bytes: [u8]) -> Result<u32, i32> {
+    let .Some(end) = add_u64(buf.len(), bytes.len()) else { return .Err(TYPE_E_SIZETOOBIG) }
+    if end > MAX_IMAGE_BYTES { return .Err(TYPE_E_SIZETOOBIG) }
+    let off = low_u32(buf.len())
+    push_bytes(mut buf, bytes)
+    .Ok(off)
+}
+
+priv fn writer_words(mut buf: Vec<u8>, values: [u32]) -> Result<u32, i32> {
+    let off = low_u32(buf.len())
+    for i in 0u64..values.len() {
+        let .Some(end) = add_u64(buf.len(), 4u64) else { return .Err(TYPE_E_SIZETOOBIG) }
+        if end > MAX_IMAGE_BYTES { return .Err(TYPE_E_SIZETOOBIG) }
+        push_u32_le(mut buf, values[i])
+    }
+    .Ok(off)
+}
+
+priv fn msft_hash_acp_bytes(syskind: u32, lcid: u32, raw: [u8]) -> u32 {
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    hash_name_bytes(syskind, lcid, raw[0u64..end])
+}
+
+priv fn mw_name(
+    mut w: MsftWriter,
+    lib: Library,
+    name_opt: Option<str>,
+    href: u32,
+    flags: u32,
+) -> Result<u32, i32> needs { Oleaut32AHost } {
+    let .Some(name) = name_opt else { return .Ok(NIL_U32) }
+    if w.names.lookup(name) is .Some(off) { return .Ok(off) }
+    let bytes = match acp_encode_str_strict(name) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if bytes.is_empty() || bytes.len() > 255u64 { return .Err(TYPE_E_SIZETOOBIG) }
+    let len = low_u32(bytes.len())
+    let .Some(ns) = add_u32(w.name_size, len) else { return .Err(TYPE_E_SIZETOOBIG) }
+    w.name_size = ns
+    let hash = msft_hash_acp_bytes(lib.attr.syskind, lib.attr.lcid, bytes)
+    let padded = align_up_u64(bytes.len(), 4u64)
+    push_fill(mut bytes, 0x57u8, padded - bytes.len())
+    let bucket = (hash & 127u32).to_u64() * 4u64
+    let .Some(next) = slice_u32(w.segments[6], bucket) else { return .Err(TYPE_E_INVDATAREAD) }
+    let offset = match writer_words(mut w.segments[7], [href, next, len | flags | (hash << 16u32)]) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if writer_append(mut w.segments[7], bytes) is .Err(e) { return .Err(e) }
+    put_u32_le(mut w.segments[6], bucket, offset)
+    w.names.insert(name.clone(), offset)
+    .Ok(offset)
+}
+
+priv fn mw_string(mut w: MsftWriter, text_opt: Option<str>) -> Result<u32, i32> needs {
+    Oleaut32AHost,
+} {
+    let .Some(text) = text_opt else { return .Ok(NIL_U32) }
+    if w.strings.lookup(text) is .Some(off) { return .Ok(off) }
+    let bytes = match acp_encode_str_strict(text) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if bytes.len() > 0xFFFFu64 { return .Err(TYPE_E_SIZETOOBIG) }
+    let size = low_u16(bytes.len())
+    let target = max_u64(align_up_u64(bytes.len() + 2u64, 4u64), 8u64) - 2u64
+    push_fill(mut bytes, 0x57u8, target - bytes.len())
+    let sz_buf: [u8; 2] = [low_u8(size.to_u64()), low_u8((size >> 8u16).to_u64())]
+    let offset = match writer_append(mut w.segments[8], sz_buf) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if writer_append(mut w.segments[8], bytes) is .Err(e) { return .Err(e) }
+    w.strings.insert(text.clone(), offset)
+    .Ok(offset)
+}
+
+priv fn mw_guid(mut w: MsftWriter, guid: port_bytes.Guid, href: u32) -> Result<u32, i32> {
+    if w.guids.lookup(guid) is .Some(off) { return .Ok(off) }
+    let bytes = guid.to_le_bytes()
+    let hash: u16 = 0u16
+    for i in 0u64..8u64 {
+        let word = bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16)
+        hash ^= word
+    }
+    let bucket = (hash & 31u16).to_u64() * 4u64
+    let .Some(next) = slice_u32(w.segments[4], bucket) else { return .Err(TYPE_E_INVDATAREAD) }
+    let offset = match writer_append(mut w.segments[5], bytes) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if writer_words(mut w.segments[5], [href, next]) is .Err(e) { return .Err(e) }
+    put_u32_le(mut w.segments[4], bucket, offset)
+    w.guids.insert(guid, offset)
+    .Ok(offset)
+}
+
+priv fn mw_context(lib: Library, owner: Subject) -> u32 {
+    lib.metadata.help_context.lookup(owner) ?? 0u32
+}
+
+priv fn mw_custom(mut w: MsftWriter, lib: Library, owner: Subject) -> Result<u32, i32> {
+    let head = NIL_U32
+    let .Some(values) = lib.metadata.custom.get_view(owner) else { return .Ok(head) }
+    for i in 0u64..values.len() {
+        let (id, code) = values[i]
+        let goff = match mw_guid(mut w, id, NIL_U32) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        head = match writer_words(mut w.segments[12], [goff, code, head]) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(head)
+}
+
+priv fn mw_imported(mut w: MsftWriter, external: [ExternalImport]) -> Result<(), i32> needs {
+    Oleaut32AHost,
+} {
+    let files: Map<MsftImpFileKey, u32> = Map.new()
+    for i in 0u64..external.len() {
+        let imp = external[i]
+        let attr = imp.attr
+        let key = MsftImpFileKey { guid: attr.guid, major: attr.major, minor: attr.minor, lcid: attr.lcid }
+        let offset = match files.lookup(key) {
+            .Some(prior) => prior
+            .None => {
+                let bytes = match acp_encode_str_strict(imp.name) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                if bytes.len() > 0x3FFFu64 { return .Err(TYPE_E_SIZETOOBIG) }
+                let len = (low_u16(bytes.len()) << 2u16) | 1u16
+                let target = align_up_u64(bytes.len() + 2u64, 4u64) - 2u64
+                push_fill(mut bytes, 0x57u8, target - bytes.len())
+                let off = low_u32(w.segments[2].len())
+                let goff = match mw_guid(mut w, attr.guid, off | 2u32) {
+                    .Ok(o) => o
+                    .Err(e) => return .Err(e)
+                }
+                if writer_words(mut w.segments[2], [goff, attr.lcid, pair_u32(attr.major, attr.minor)]) is .Err(e) {
+                    return .Err(e)
+                }
+                let lbuf: [u8; 2] = [low_u8(len.to_u64()), low_u8((len >> 8u16).to_u64())]
+                if writer_append(mut w.segments[2], lbuf) is .Err(e) { return .Err(e) }
+                if writer_append(mut w.segments[2], bytes) is .Err(e) { return .Err(e) }
+                files.insert(key, off)
+                off
+            }
+        }
+        if i > 0xFFFFu64 { return .Err(TYPE_E_SIZETOOBIG) }
+        let flags = low_u32(i) | (imp.ty.kind << 24u32)
+        let target: u32 = if imp.ty.guid == GUID_ZERO {
+            imp.index
+        } else {
+            flags |= 0x10000u32
+            match mw_guid(mut w, imp.ty.guid, low_u32(i * 12u64) | 1u32) {
+                .Ok(o) => o
+                .Err(e) => return .Err(e)
+            }
+        }
+        if writer_words(mut w.segments[1], [flags, offset, target]) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn mw_implemented(mut w: MsftWriter, lib: Library, index: u64) -> Result<u32, i32> {
+    let ty = lib.types[index]
+    if ty.implemented.is_empty() { return .Ok(NIL_U32) }
+    let offset = low_u32(w.segments[3].len())
+    let n = ty.implemented.len()
+    for j in 0u64..n {
+        let (href, flags) = ty.implemented[j]
+        let custom = match mw_custom(mut w, lib, .Implemented { ti: index, ii: j }) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let next = if j + 1u64 < n {
+            offset + low_u32((j + 1u64) * 16u64)
+        } else {
+            NIL_U32
+        }
+        if writer_words(mut w.segments[3], [href, flags.cast_unsigned(), custom, next]) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(offset)
+}
+
+priv fn mw_descriptor_size(lib: Library, start_code: u32) -> Result<u64, i32> {
+    let size: u64 = 0u64
+    let code = start_code
+    while (code & 0x8000_0000u32) == 0u32 {
+        let .Some(vt) = slice_u16(lib.descriptors, code.to_u64()) else { return .Err(TYPE_E_INVDATAREAD) }
+        if vt == 26u16 || vt == 27u16 {
+            size += 8u64
+            if size > 32u64 * 8u64 { return .Err(TYPE_E_INVDATAREAD) }
+            let .Some(next) = slice_u32(lib.descriptors, code.to_u64() + 4u64) else {
+                return .Err(TYPE_E_INVDATAREAD)
+            }
+            code = next
+        } else {
+            break
+        }
+    }
+    .Ok(size)
+}
+
+priv fn mw_member(
+    mut w: MsftWriter,
+    lib: Library,
+    owner: Subject,
+    member: Member,
+    mut data: Vec<u8>,
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let help = match mw_string(mut w, clone_opt_str(member.doc.description)) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let context = mw_context(lib, owner)
+    let custom = match mw_custom(mut w, lib, owner) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let start = data.len()
+    if writer_words(mut data, [0u32, member.ty, member.flags.to_u32()]) is .Err(e) { return .Err(e) }
+    let index: u64 = match owner {
+        .Function { ti, fi } => {
+            let .Function { kind, invoke, convention, vtable_offset, optional, params, entry, ordinal } = member.detail else {
+                return .Err(TYPE_E_INVDATAREAD)
+            }
+            let count = params.len()
+            let defaults: u64 = 0u64
+            let hidden: u32 = 0u32
+            for p in 0u64..count {
+                if params[p].default_code.is_some() { defaults += 1u64 }
+                hidden += count_ones_u16(params[p].flags & 0x0Cu16)
+            }
+            let dsz = match mw_descriptor_size(lib, member.ty) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let descriptor = FUNCDESC_SIZE + ELEMDESC_SIZE * count + 32u64 * defaults + dsz
+            for p in 0u64..count {
+                let psz = match mw_descriptor_size(lib, params[p].ty) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                descriptor += psz
+            }
+            if descriptor > 0xFFFFu64 { return .Err(TYPE_E_SIZETOOBIG) }
+            let bits = kind | (invoke << 3u32) | (convention << 8u32)
+            if hidden == 1u32 || hidden == 2u32 {
+                bits |= hidden << 14u32
+            }
+            let entry_val: u32 = if ordinal != 0xFFFFu16 {
+                bits |= 0x2000u32
+                ordinal.to_u32()
+            } else {
+                match mw_string(mut w, clone_opt_str(entry)) {
+                    .Ok(o) => o
+                    .Err(e) => return .Err(e)
+                }
+            }
+            let param_custom = false
+            for p in 0u64..count {
+                if lib.metadata.custom.contains(.Parameter { ti, fi, pi: p }) {
+                    param_custom = true
+                    break
+                }
+            }
+            if param_custom || custom != NIL_U32 { bits |= 0x80u32 }
+            if defaults != 0u64 { bits |= 0x1000u32 }
+            if writer_words(mut data, [
+                pair_u32(vtable_offset, low_u16(descriptor)),
+                bits,
+                pair_u32(low_u16(count), i16_to_u16(optional)),
+            ]) is .Err(e) {
+                return .Err(e)
+            }
+            if (bits & 0x80u32) != 0u32
+                || context != 0u32
+                || entry_val != NIL_U32
+                || help != NIL_U32
+                || member.doc.context != 0u32
+            {
+                if writer_words(mut data, [
+                    member.doc.context, help, entry_val, NIL_U32, NIL_U32, context,
+                ]) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            if (bits & 0x80u32) != 0u32 {
+                if writer_words(mut data, [custom]) is .Err(e) { return .Err(e) }
+                if param_custom {
+                    for p in 0u64..count {
+                        let pv = match mw_custom(mut w, lib, .Parameter { ti, fi, pi: p }) {
+                            .Ok(o) => o
+                            .Err(e) => return .Err(e)
+                        }
+                        if writer_words(mut data, [pv]) is .Err(e) { return .Err(e) }
+                    }
+                }
+            }
+            if defaults != 0u64 {
+                for p in 0u64..count {
+                    if writer_words(mut data, [params[p].default_code ?? NIL_U32]) is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+            }
+            for p in 0u64..count {
+                let pname = match mw_name(mut w, lib, clone_opt_str(params[p].name), NIL_U32, 0u32) {
+                    .Ok(o) => o
+                    .Err(e) => return .Err(e)
+                }
+                if writer_words(mut data, [params[p].ty, pname, params[p].flags.to_u32()]) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            fi
+        }
+        .Variable { vi, .. } => {
+            let .Variable { kind, value } = member.detail else { return .Err(TYPE_E_INVDATAREAD) }
+            let dsz = match mw_descriptor_size(lib, member.ty) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let sz = VARDESC_SIZE + dsz + if kind == 2u32 { VARIANT_SIZE } else { 0u64 }
+            if sz > 0xFFFFu64 { return .Err(TYPE_E_SIZETOOBIG) }
+            if writer_words(mut data, [pair_u32(low_u16(kind.to_u64()), low_u16(sz)), value]) is .Err(e) {
+                return .Err(e)
+            }
+            if context != 0u32 || custom != NIL_U32 || help != NIL_U32 || member.doc.context != 0u32 {
+                if writer_words(mut data, [
+                    member.doc.context, help, NIL_U32, custom, context,
+                ]) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            vi
+        }
+        _ => return .Err(TYPE_E_INVDATAREAD)
+    }
+    let rec_len = data.len() - start
+    if rec_len > 0xFFFFu64 { return .Err(TYPE_E_SIZETOOBIG) }
+    put_u32_le(mut data, start, pair_u32(low_u16(rec_len), low_u16(index)))
+    .Ok(())
+}
+
+priv fn mw_members(mut w: MsftWriter, lib: Library, index: u64) -> Result<u32, i32> needs {
+    Oleaut32AHost,
+} {
+    let ty = lib.types[index]
+    let mlen = ty.members.len()
+    if mlen == 0u64 { return .Ok(NIL_U32) }
+    let records: Vec<u8> = []
+    let names: Vec<u32> = Vec.with_capacity(mlen)
+    let offsets: Vec<u32> = Vec.with_capacity(mlen)
+    let funcs = ty.attr.funcs.to_u64()
+    let first: Map<i32, u64> = Map.new()
+    for j in 0u64..mlen {
+        let member = ty.members[j]
+        let owner: Subject = if j < funcs {
+            .Function { ti: index, fi: j }
+        } else {
+            .Variable { ti: index, vi: j - funcs }
+        }
+        let flags: u32 = if j < funcs {
+            0u32
+        } else if ty.attr.kind == TKIND_ENUM {
+            0x2000u32
+        } else {
+            0x1000u32
+        }
+        let noff = match mw_name(mut w, lib, clone_opt_str(member.doc.name), ty.href, flags) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        names.push(noff)
+        let at = records.len()
+        offsets.push(low_u32(at))
+        if mw_member(mut w, lib, owner, member, mut records) is .Err(e) { return .Err(e) }
+        if j < funcs {
+            let head = match first.lookup(member.id) {
+                .Some(h) => h
+                .None => {
+                    first.insert(member.id, at)
+                    at
+                }
+            }
+            let next: u16 = if head == at {
+                low_u16(j)
+            } else {
+                let .Some(nv) = slice_u16(records, head + 18u64) else { return .Err(TYPE_E_INVDATAREAD) }
+                nv
+            }
+            put_u16_le(mut records, head + 18u64, low_u16(j))
+            put_u16_le(mut records, at + 18u64, next)
+        }
+    }
+    let offset = match writer_words(mut w.auxiliary, [low_u32(records.len())]) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if writer_append(mut w.auxiliary, records) is .Err(e) { return .Err(e) }
+    for j in 0u64..mlen {
+        if writer_words(mut w.auxiliary, [ty.members[j].id.cast_unsigned()]) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if writer_words(mut w.auxiliary, names) is .Err(e) { return .Err(e) }
+    if writer_words(mut w.auxiliary, offsets) is .Err(e) { return .Err(e) }
+    .Ok(offset)
+}
+
+priv fn mw_inherited(lib: Library, ty: TypeInfo, external: [ExternalImport]) -> Result<u32, i32> {
+    if ty.attr.kind != TKIND_INTERFACE && ty.attr.kind != TKIND_DISPATCH {
+        return .Ok(0u32)
+    }
+    let next: Option<u32> = if ty.implemented.is_empty() { .None } else { .Some(ty.implemented[0].0) }
+    let levels: u16 = 0u16
+    let slots: u16 = 0u16
+    while next is .Some(href) {
+        if levels >= 64u16 { return .Err(TYPE_E_CIRCULARTYPE) }
+        levels += 1u16
+        if lib_local_ref(lib, href) is .Some(idx) {
+            let parent = lib.types[idx]
+            let .Some(ns) = add_u16(slots, parent.attr.funcs) else { return .Err(TYPE_E_SIZETOOBIG) }
+            slots = ns
+            next = if parent.implemented.is_empty() { .None } else { .Some(parent.implemented[0].0) }
+        } else {
+            let pos = (href & 0xFFFF_FFFCu32).to_u64()
+            if (href & 1u32) == 0u32 || (pos % 12u64) != 0u64 || pos / 12u64 >= external.len() {
+                return .Err(TYPE_E_ELEMENTNOTFOUND)
+            }
+            let parent = external[pos / 12u64]
+            let .Some(nl) = add_u16(levels, parent.levels) else { return .Err(TYPE_E_SIZETOOBIG) }
+            levels = nl
+            let width: u16 = if parent.attr.syskind == SYS_WIN64 { 8u16 } else { 4u16 }
+            let .Some(ns) = add_u16(slots, parent.ty.vtable_size / width) else {
+                return .Err(TYPE_E_SIZETOOBIG)
+            }
+            slots = ns
+            break
+        }
+    }
+    .Ok(pair_u32(levels, slots))
+}
+
+priv fn mw_typeinfo(
+    mut w: MsftWriter,
+    lib: Library,
+    index: u64,
+    external: [ExternalImport],
+) -> Result<(), i32> needs { Oleaut32AHost } {
+    let ty = lib.types[index]
+    let attr = ty.attr
+    let kind = if (attr.flags & TYPEFLAG_FDUAL) != 0u16 { TKIND_DISPATCH } else { attr.kind }
+    let alignment = attr.alignment.to_u32()
+    let base: [u32; 25] = [0u32; 25]
+    base[0] = kind | (alignment << 6u32) | (alignment << 11u32) | (low_u32(index) << 16u32)
+    base[1] = match mw_members(mut w, lib, index) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    base[4] = 3u32
+    base[6] = pair_u32(attr.funcs, attr.vars)
+    base[11] = if attr.guid == GUID_ZERO {
+        NIL_U32
+    } else {
+        match mw_guid(mut w, attr.guid, ty.href) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+    }
+    base[12] = attr.flags.to_u32()
+    base[13] = match mw_name(mut w, lib, clone_opt_str(ty.doc.name), ty.href, 0x3800u32) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    base[14] = pair_u32(attr.major, attr.minor)
+    base[15] = match mw_string(mut w, clone_opt_str(ty.doc.description)) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    base[16] = mw_context(lib, .Type { ti: index })
+    base[17] = ty.doc.context
+    base[18] = match mw_custom(mut w, lib, .Type { ti: index }) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    base[19] = pair_u32(attr.impl_types, attr.vtable_size)
+    base[20] = attr.instance_size
+    base[21] = if attr.kind == TKIND_COCLASS {
+        match mw_implemented(mut w, lib, index) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+    } else if attr.kind == TKIND_ALIAS {
+        if ty.data == NIL_U32 { return .Err(TYPE_E_INVALIDSTATE) }
+        ty.data
+    } else if attr.kind == TKIND_MODULE {
+        match mw_string(mut w, clone_opt_str(ty.dll)) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+    } else if ty.implemented.is_empty() {
+        NIL_U32
+    } else {
+        ty.implemented[0].0
+    }
+    base[22] = match mw_inherited(lib, ty, external) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    base[24] = NIL_U32
+    if writer_words(mut w.segments[0], base) is .Err(e) { return .Err(e) }
+    .Ok(())
+}
+
+/// Serialize `lib` (with already-compacted local `href`s) to the MSFT binary format.
+pub fn serialize_msft(lib: Library, external: [ExternalImport]) -> Result<Vec<u8>, i32> needs {
+    Oleaut32AHost,
+} {
+    let segs: Vec<Vec<u8>> = []
+    for _ in 0u64..15u64 {
+        segs.push([])
+    }
+    segs[4].resize_u8(0x80u64, 0xFFu8)
+    segs[6].resize_u8(0x200u64, 0xFFu8)
+    segs[9] = clone_u8_vec(lib.descriptors)
+    segs[10] = clone_u8_vec(lib.arrays)
+    segs[11] = clone_u8_vec(lib.values)
+    let w = MsftWriter {
+        segments: move segs
+        auxiliary: []
+        names: Map.new()
+        strings: Map.new()
+        guids: Map.new()
+        name_size: 0u32
+    }
+    let attr = lib.attr
+    let header: [u32; 21] = [0u32; 21]
+    header[0] = 0x5446_534Du32
+    header[1] = 0x0001_0002u32
+    header[2] = if attr.guid == GUID_ZERO {
+        NIL_U32
+    } else {
+        match mw_guid(mut w, attr.guid, NIL_U32 - 1u32) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+    }
+    header[3] = if attr.lcid == 0u32 { 0x409u32 } else { attr.lcid }
+    header[4] = attr.lcid
+    header[5] = 0x40u32 | attr.syskind
+    if lib.help_file.is_some() { header[5] |= 0x10u32 }
+    let help_dll = match mw_string(mut w, clone_opt_str(lib.metadata.help_dll)) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if help_dll != NIL_U32 { header[5] |= 0x100u32 }
+    header[6] = pair_u32(attr.major, attr.minor)
+    header[7] = attr.flags.to_u32()
+    header[8] = low_u32(lib.types.len())
+    header[9] = match mw_string(mut w, clone_opt_str(lib.doc.description)) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    header[10] = mw_context(lib, .Library)
+    header[11] = lib.doc.context
+    for i in 0u64..lib.types.len() {
+        let ty = lib.types[i]
+        if mw_name(mut w, lib, clone_opt_str(ty.doc.name), ty.href, 0x3800u32) is .Err(e) {
+            return .Err(e)
+        }
+        if ty.attr.guid != GUID_ZERO {
+            if mw_guid(mut w, ty.attr.guid, ty.href) is .Err(e) { return .Err(e) }
+        }
+    }
+    header[14] = match mw_name(mut w, lib, clone_opt_str(lib.doc.name), NIL_U32, 0u32) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    header[15] = match mw_string(mut w, clone_opt_str(lib.help_file)) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    header[16] = match mw_custom(mut w, lib, .Library) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    header[17] = 0x20u32
+    header[18] = 0x80u32
+    header[19] = lib.dispatch_ref
+    header[20] = low_u32(external.len())
+    if mw_imported(mut w, external) is .Err(e) { return .Err(e) }
+    for i in 0u64..lib.types.len() {
+        if mw_typeinfo(mut w, lib, i, external) is .Err(e) { return .Err(e) }
+    }
+    header[12] = low_u32(w.names.len())
+    header[13] = w.name_size
+
+    let types_len = lib.types.len()
+    let extra_hdr = if help_dll != NIL_U32 { 1u64 } else { 0u64 }
+    let directory = MSFT_W_HEADER_SIZE + 4u64 * (types_len + extra_hdr)
+    let start = directory + MSFT_W_DIR_SIZE
+    let output: Vec<u8> = Vec.with_capacity(start)
+    if writer_words(mut output, header) is .Err(e) { return .Err(e) }
+    if help_dll != NIL_U32 {
+        if writer_words(mut output, [help_dll]) is .Err(e) { return .Err(e) }
+    }
+    for i in 0u64..types_len {
+        if writer_words(mut output, [lib.types[i].href]) is .Err(e) { return .Err(e) }
+    }
+    output.resize_u8(start, 0u8)
+    let position = start
+    for oi in 0u64..15u64 {
+        let idx = MSFT_W_ORDER[oi]
+        let len = w.segments[idx].len()
+        let off = if len == 0u64 { NIL_U32 } else { low_u32(position) }
+        let item = directory + 16u64 * idx
+        put_u32_le(mut output, item, off)
+        put_u32_le(mut output, item + 4u64, low_u32(len))
+        put_u32_le(mut output, item + 8u64, NIL_U32)
+        put_u32_le(mut output, item + 12u64, 0xFu32)
+        let .Some(np) = add_u64(position, len) else { return .Err(TYPE_E_SIZETOOBIG) }
+        if np > MAX_IMAGE_BYTES { return .Err(TYPE_E_SIZETOOBIG) }
+        position = np
+    }
+    let bpos: u64 = 0u64
+    while bpos + MSFT_INFO_SIZE <= w.segments[0].len() {
+        let .Some(off) = slice_u32(w.segments[0], bpos + 4u64) else { return .Err(TYPE_E_INVDATAREAD) }
+        if off != NIL_U32 {
+            put_u32_le(mut w.segments[0], bpos + 4u64, low_u32(position) + off)
+        }
+        bpos += MSFT_INFO_SIZE
+    }
+    for oi in 0u64..15u64 {
+        let idx = MSFT_W_ORDER[oi]
+        if writer_append(mut output, w.segments[idx]) is .Err(e) { return .Err(e) }
+    }
+    if writer_append(mut output, w.auxiliary) is .Err(e) { return .Err(e) }
+    .Ok(move output)
+}

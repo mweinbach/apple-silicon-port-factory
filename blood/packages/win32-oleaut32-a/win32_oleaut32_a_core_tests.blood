@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/tests.rs,
+// typelib/sltg/tests.rs, and kernel32/lz.rs. Includes test vectors adapted from
+// Wine 12.0-rc2 dlls/oleaut32/tests/{hash.c,typelib.c,vartype.c},
+// tools/widl/write_sltg.c, and dlls/lz32/tests/lzexpand_main.c.
+// Copyright 1997 Marcus Meissner, 2005 Jacek Caban, 2015-2016 Dmitry Timoshkov,
+// and the Wine project authors.
+
+/// Registration, ordinal, hash, SZDD, SLTG, and PE/NE extraction tests for
+/// `win32_oleaut32_a`.
+namespace win32_oleaut32_a
+
+priv fn p_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let .Some(va) = heap_alloc(mut st, raw.len(), false) else {
+        assert false
+        return 0u64
+    }
+    guest_write_bytes(va, raw)
+    va
+}
+
+priv fn p_libid() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xF325_FA21u32, data2: 0x138Au16, data3: 0x4164u16,
+        data4: [0x95u8, 0x53u8, 0x64u8, 0xA6u8, 0x18u8, 0x72u8, 0x39u8, 0x11u8],
+    }
+}
+
+test "registration, fixed ordinals, band bounds, destroy, and unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert EXPORT_COUNT == 17u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert DISPATCH_BASE == 0xFFFF_4000_0A00_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_END == DISPATCH_BASE + 17u64 * 16u64
+        assert COM_METHOD_COUNT == 146u64
+        assert DISPATCH_COM_END == DISPATCH_COM_BASE + 146u64 * 16u64
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err()
+        register_exports(mut reg)
+
+        let expected: [(u32, u16, str); 17] = [
+            (0u32, 31u16, "CreateDispTypeInfo")
+            (1u32, 32u16, "CreateStdDispatch")
+            (2u32, 144u16, "OACreateTypeLib2")
+            (3u32, 160u16, "CreateTypeLib")
+            (4u32, 161u16, "LoadTypeLib")
+            (5u32, 162u16, "LoadRegTypeLib")
+            (6u32, 163u16, "RegisterTypeLib")
+            (7u32, 164u16, "QueryPathOfRegTypeLib")
+            (8u32, 165u16, "LHashValOfNameSys")
+            (9u32, 166u16, "LHashValOfNameSysA")
+            (10u32, 180u16, "CreateTypeLib2")
+            (11u32, 183u16, "LoadTypeLibEx")
+            (12u32, 186u16, "UnRegisterTypeLib")
+            (13u32, 322u16, "GetRecordInfoFromGuids")
+            (14u32, 323u16, "GetRecordInfoFromTypeInfo")
+            (15u32, 442u16, "RegisterTypeLibForUser")
+            (16u32, 443u16, "UnRegisterTypeLibForUser")
+        ]
+        for i in 0u64..17u64 {
+            let id = expected[i].0
+            let ord = expected[i].1
+            assert export_name_by_id(id) is .Some(gn) && gn == expected[i].2
+            assert export_id_by_name(expected[i].2) == .Some(id)
+            assert ordinal_for_id(id) == .Some(ord)
+            assert export_id_by_ordinal(ord) == .Some(id)
+            let va = DISPATCH_BASE + id.to_u64() * 16u64
+            assert is_dispatch_va(va)
+            assert !is_dispatch_va(va + 1u64)
+            let .Ok(by_name) = (try reg.resolve_name("oleaut32.dll", expected[i].2)) else { assert false; return }
+            let .Ok(by_ord) = (try reg.resolve_ordinal("oleaut32.dll", ord)) else { assert false; return }
+            assert by_name == .FnPtr(va)
+            assert by_ord == .FnPtr(va)
+        }
+        assert export_name_by_id(17u32).is_none()
+        assert ordinal_for_id(17u32).is_none()
+        assert export_id_by_name("ClearCustData").is_none()
+        assert export_id_by_ordinal(171u16).is_none()
+        assert !is_dispatch_va(DISPATCH_END)
+        assert is_dispatch_va(DISPATCH_COM_BASE)
+        assert !is_dispatch_va(DISPATCH_COM_END)
+
+        let st = Oleaut32AState.new()
+        let p_va = p_wstr(mut st, "C:\\missing.tlb")
+        let .Some(out_va) = heap_alloc(mut st, 32u64, true) else { assert false; return }
+        wr_guid(out_va + 8u64, p_libid())
+        let stack: [u64; 2] = [out_va, 0u64]
+        let .Some(sva) = heap_alloc(mut st, 16u64, false) else { assert false; return }
+        wr_u64(sva, stack[0])
+        wr_u64(sva + 8u64, stack[1])
+        // Fail-closed under default Oleaut32AHost.Unavailable
+        let lhr = dispatch_token(mut st, DISPATCH_BASE + EXP_LOAD_TYPE_LIB_EX.to_u64() * 16u64,
+            Win64Args.from_regs(p_va, 2u64, out_va, 0u64, 0u64))
+        assert lhr == .Some(hr_to_rax(TYPE_E_CANTLOADLIBRARY))
+        let qhr = dispatch_token(mut st, DISPATCH_BASE + EXP_QUERY_PATH_OF_REG_TYPE_LIB.to_u64() * 16u64,
+            Win64Args.from_regs(out_va + 8u64, 1u64, 0u64, 0u64, sva))
+        assert qhr == .Some(hr_to_rax(TYPE_E_REGISTRYACCESS))
+        // CreateTypeLib2 works in-memory without host, SaveAllChanges fails closed with TYPE_E_IOERROR
+        let chr = dispatch_token(mut st, DISPATCH_BASE + EXP_CREATE_TYPE_LIB2.to_u64() * 16u64,
+            Win64Args.from_regs(SYS_WIN64.to_u64(), p_va, out_va, 0u64, 0u64))
+        assert chr == .Some(0u64)
+        let ctl = rd_u64(out_va)
+        assert ctl != 0u64
+        let save_tok = rd_u64(rd_u64(ctl) + 12u64 * 8u64)
+        assert dispatch_token(mut st, save_tok, Win64Args.from_regs(ctl, 0u64, 0u64, 0u64, 0u64))
+            == .Some(hr_to_rax(TYPE_E_IOERROR))
+        let rel_tok = rd_u64(rd_u64(ctl) + 2u64 * 8u64)
+        assert dispatch_token(mut st, rel_tok, Win64Args.from_regs(ctl, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        // LHashValOfNameSysA works without host
+        let .Some(addref_va) = heap_alloc(mut st, 16u64, true) else { assert false; return }
+        guest_write_bytes(addref_va, std.bytes.of_str("AddRef"))
+        assert dispatch_token(mut st, DISPATCH_BASE + EXP_LHASH_VAL_OF_NAME_SYS_A.to_u64() * 16u64,
+            Win64Args.from_regs(SYS_WIN64.to_u64(), 0x409u64, addref_va, 0u64, 0u64))
+            == .Some(0x10B8B5u64)
+        // Idempotent destroy
+        st.destroy()
+        st.destroy()
+        assert dispatch_token(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "LHashValOfNameSys Wine vectors and odd-aligned wide strings" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Oleaut32AState.new()
+        defer st.destroy()
+        let .Some(buf) = heap_alloc(mut st, 64u64, true) else { assert false; return }
+        provide { Oleaut32AHost.Unavailable } {
+            assert lhash_val_of_name_sys_a(1u32, 0u32, 0u64) == 0u32
+            assert lhash_val_of_name_sys(1u32, 0u32, 0u64) == 0u32
+            assert lhash_val_of_name_sys_a(1u32, 0u32, buf) == 0x107015u32
+            guest_write_bytes(buf, std.bytes.of_str("AddRef"))
+            assert lhash_val_of_name_sys_a(3u32, 0x409u32, buf) == 0x10B8B5u32
+            wr_zero(buf, 16u64)
+            guest_write_bytes(buf, std.bytes.of_str("aDdReF"))
+            assert lhash_val_of_name_sys_a(0u32, 0x400u32, buf) == 0x10B8B5u32
+            // Odd-aligned UTF-16LE "GuId"
+            let gw = win32_rt_base.utf8_to_utf16le_z("GuId")
+            guest_write_bytes(buf + 1u64, gw)
+            assert lhash_val_of_name_sys(3u32, 0x409u32, buf + 1u64) == 0x10F57Fu32
+            // "café" UTF-16 == UTF-8 ACP
+            let cw = win32_rt_base.utf8_to_utf16le_z("café")
+            guest_write_bytes(buf + 16u64, cw)
+            let ca: [u8; 6] = [0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8, 0u8]
+            guest_write_bytes(buf + 40u64, ca)
+            assert lhash_val_of_name_sys(1u32, 0x409u32, buf + 16u64)
+                == lhash_val_of_name_sys_a(1u32, 0x409u32, buf + 40u64)
+            // All 14 Wine hash.c vectors for "Wylie\xff"
+            let wylie: [u8; 7] = [0x57u8, 0x79u8, 0x6Cu8, 0x69u8, 0x65u8, 0xFFu8, 0u8]
+            guest_write_bytes(buf, wylie)
+            let vecs: [(u32, u32, u32); 14] = [
+                (0x0409u32, 0x1042E8u32, 0x114312u32)
+                (0x040Au32, 0x20A1FEu32, 0x21A1FEu32)
+                (0x040Du32, 0x30A158u32, 0x31A19Eu32)
+                (0x0411u32, 0x407236u32, 0x417236u32)
+                (0x0412u32, 0x5042E8u32, 0x5142E8u32)
+                (0x0804u32, 0x7042E8u32, 0x7142E8u32)
+                (0x0408u32, 0x80A0FFu32, 0x81A13Eu32)
+                (0x040Fu32, 0x90A158u32, 0x91A158u32)
+                (0x041Fu32, 0xA0A158u32, 0xA1A158u32)
+                (0x0814u32, 0xB0A158u32, 0xB1A0FFu32)
+                (0x7814u32, 0xB0A158u32, 0xB1A0FFu32)
+                (0x7C14u32, 0x1042E8u32, 0x114312u32)
+                (0x0429u32, 0xD0A1FEu32, 0xD1A1FEu32)
+                (0x0419u32, 0xE0A1FEu32, 0xE1A1FEu32)
+            ]
+            for i in 0u64..14u64 {
+                let (lcid, win_h, mac_h) = vecs[i]
+                assert lhash_val_of_name_sys_a(SYS_WIN64, lcid, buf) == win_h
+                assert lhash_val_of_name_sys_a(SYS_MAC, lcid, buf) == mac_h
+            }
+        }
+    }
+}
+
+priv fn sltg_sample_bytes() -> Vec<u8> {
+    let file: Vec<u8> = []
+    file.resize_u8(85u64 + 117u64, 0u8)
+    file[0] = 0x53u8
+    file[1] = 0x4Cu8
+    file[2] = 0x54u8
+    file[3] = 0x47u8
+    put_u16_le(mut file, 4u64, 3u16)
+    put_u16_le(mut file, 6u64, 9u16)
+    put_u16_le(mut file, 8u64, 24u16)
+    put_u16_le(mut file, 10u64, 1u16)
+    let sig = IID_SLTG_SIGNATURE.to_le_bytes()
+    for i in 0u64..16u64 { file[12u64 + i] = sig[i] }
+    put_u32_le(mut file, 28u64, 0x44u32)
+    put_u32_le(mut file, 32u64, 0xFFFF_0000u32)
+    put_u32_le(mut file, 36u64, 117u32)
+    put_u16_le(mut file, 40u64, 13u16)
+    put_u16_le(mut file, 42u64, 2u16)
+    put_u16_le(mut file, 48u64, 9u16)
+    let idx_str: [u8; 24] = [
+        0x01u8, 0x43u8, 0x6Fu8, 0x6Du8, 0x70u8, 0x4Fu8, 0x62u8, 0x6Au8,
+        0x00u8, 0x64u8, 0x69u8, 0x72u8, 0x00u8,
+        0x42u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x00u8,
+    ]
+    for i in 0u64..24u64 { file[52u64 + i] = idx_str[i] }
+    let t: u64 = 85u64
+    put_u16_le(mut file, t, 0x0501u16)
+    for i in 2u64..10u64 { file[t + i] = 0xFFu8 }
+    put_u32_le(mut file, t + 10u64, 34u32)
+    for i in 14u64..18u64 { file[t + i] = 0xFFu8 }
+    put_u32_le(mut file, t + 22u64, 0xFFFE_0000u32)
+    put_u32_le(mut file, t + 26u64, 0x0102_0002u32)
+    file[t + 34u64] = 1u8
+    file[t + 36u64] = 0xFFu8
+    file[t + 37u64] = 0xFFu8
+    file[t + 38u64] = 1u8
+    put_u32_le(mut file, t + 39u64, 20u32)
+    let v = t + 43u64
+    put_u16_le(mut file, v, 0x022Au16)
+    put_u16_le(mut file, v + 2u64, 0xFFFFu16)
+    put_u16_le(mut file, v + 4u64, 34u16)
+    put_u16_le(mut file, v + 8u64, 3u16)
+    put_u32_le(mut file, v + 10u64, 0x4000_0000u32)
+    put_u16_le(mut file, v + 14u64, 0xFFFEu16)
+    put_u16_le(mut file, v + 16u64, 0xFFFFu16)
+    let tl = t + 63u64
+    put_u16_le(mut file, tl + 2u64, 1u16)
+    for i in 8u64..10u64 { file[tl + i] = 0xFFu8 }
+    for i in 12u64..16u64 { file[tl + i] = 0xFFu8 }
+    for i in 18u64..24u64 { file[tl + i] = 0xFFu8 }
+    put_u16_le(mut file, tl + 0x20u64, 4u16)
+    put_u16_le(mut file, tl + 0x22u64, 4u16)
+    put_u16_le(mut file, tl + 0x34u64, 20u16)
+    let dir: Vec<u8> = []
+    dir.resize_u8(46u64 + 64u64 + 2u64 + 56u64 + 10u64 + 0x210u64 + 48u64, 0u8)
+    put_u16_le(mut dir, 0u64, 0x51CCu16)
+    put_u16_le(mut dir, 2u64, 3u16)
+    for i in 6u64..12u64 { dir[i] = 0xFFu8 }
+    put_u16_le(mut dir, 16u64, 1u16)
+    put_u16_le(mut dir, 18u64, 0x409u16)
+    put_u16_le(mut dir, 26u64, 3u16)
+    put_u16_le(mut dir, 28u64, 7u16)
+    for i in 46u64..110u64 { dir[i] = 0xFFu8 }
+    put_u16_le(mut dir, 110u64, 1u16)
+    let e: u64 = 112u64
+    put_u16_le(mut dir, e, 10u16)
+    let ba = std.bytes.of_str("BAAAAAAAAA")
+    for i in 0u64..10u64 { dir[e + 2u64 + i] = ba[i] }
+    put_u16_le(mut dir, e + 12u64, 10u16)
+    let ca = std.bytes.of_str("CAAAAAAAAA")
+    for i in 0u64..10u64 { dir[e + 14u64 + i] = ca[i] }
+    put_u16_le(mut dir, e + 24u64, 0xFFFFu16)
+    put_u16_le(mut dir, e + 26u64, 16u16)
+    put_u16_le(mut dir, e + 30u64, 0xFFFFu16)
+    put_u16_le(mut dir, e + 36u64, 0xFFFFu16)
+    put_u16_le(mut dir, e + 54u64, 1u16)
+    put_u32_le(mut dir, 168u64, 178u32)
+    for i in 178u64..(178u64 + 0x20Cu64) { dir[i] = 0xFFu8 }
+    put_u32_le(mut dir, 178u64 + 0x20Cu64, 48u32)
+    let nm = 178u64 + 0x210u64
+    let ex = std.bytes.of_str("Example")
+    for i in 0u64..ex.len() { dir[nm + 8u64 + i] = ex[i] }
+    let se = std.bytes.of_str("Settings")
+    for i in 0u64..se.len() { dir[nm + 24u64 + i] = se[i] }
+    let co = std.bytes.of_str("Count")
+    for i in 0u64..co.len() { dir[nm + 42u64 + i] = co[i] }
+    put_u32_le(mut file, 44u64, low_u32(dir.len()))
+    push_bytes(mut file, dir)
+    file
+}
+
+test "SZDD decompression and independent SLTG fixture" {
+    let szdd: [u8; 32] = [
+        0x53u8, 0x5Au8, 0x44u8, 0x44u8, 0x88u8, 0xF0u8, 0x27u8, 0x33u8,
+        0x41u8, 0x74u8, 0x75u8, 0x14u8, 0x00u8, 0x00u8, 0xDFu8, 0x54u8,
+        0x68u8, 0x69u8, 0x73u8, 0x20u8, 0xF2u8, 0xF0u8, 0x61u8, 0x20u8,
+        0xFFu8, 0x74u8, 0x65u8, 0x73u8, 0x74u8, 0x20u8, 0x66u8, 0x69u8,
+    ]
+    let full_szdd = clone_u8_vec(szdd)
+    push_bytes(mut full_szdd, [0x6Cu8, 0x03u8, 0x65u8, 0x2Eu8])
+    let .Some(dec) = szdd_decompress(full_szdd) else { assert false; return }
+    assert slice_eq(dec, std.bytes.of_str("This is a test file."))
+    assert szdd_decompress(full_szdd[0u64..10u64]).is_none()
+
+    provide { Oleaut32AHost.Unavailable } {
+        let bytes = sltg_sample_bytes()
+        let .Some(lib) = parse_sltg(bytes) else { assert false; return }
+        assert lib.doc.name == .Some("Example")
+        assert lib.attr.major == 3u16 && lib.attr.minor == 7u16
+        assert lib.types.len() == 1u64
+        assert lib.types[0].doc.name == .Some("Settings")
+        assert lib.types[0].attr.kind == TKIND_RECORD
+        assert lib.types[0].attr.instance_size == 4u32
+        assert lib.types[0].attr.alignment == 4u16
+        assert lib.types[0].members[0].doc.name == .Some("Count")
+        assert lib.types[0].members[0].id == 0x4000_0000i32
+        assert low_u16(lib.types[0].members[0].ty.to_u64()) == 3u16
+        for n in 0u64..bytes.len() {
+            assert parse_sltg(bytes[0u64..n]).is_none()
+        }
+        let corrupts: [(u64, u16); 14] = [
+            (4u64, 0xFFFFu16), (8u64, 0u16), (10u64, 3u16), (40u64, 0u16),
+            (42u64, 1u16), (50u64, 2u16), (95u64, 0xFFFFu16), (124u64, 0xFFFFu16),
+            (130u64, 0u16), (132u64, 400u16), (150u64, 0xFFFFu16), (312u64, 2u16),
+            (370u64, 0xFFFFu16), (380u64 + 0x20Cu64, 0u16),
+        ]
+        for i in 0u64..14u64 {
+            let (at, val) = corrupts[i]
+            let bad = clone_u8_vec(bytes)
+            put_u16_le(mut bad, at, val)
+            assert parse_sltg(bad).is_none()
+        }
+    }
+}
+
+
+test "NE and PE embedded TYPELIB resource extraction with language order" {
+    let payload = sltg_sample_bytes()
+    // NE container
+    let ne: Vec<u8> = []
+    ne.resize_u8(0x100u64, 0u8)
+    ne[0] = 0x4Du8
+    ne[1] = 0x5Au8
+    put_u32_le(mut ne, 0x3Cu64, 0x40u32)
+    ne[0x40] = 0x4Eu8
+    ne[0x41] = 0x45u8
+    put_u16_le(mut ne, 0x40u64 + 0x24u64, 0x40u16)
+    put_u16_le(mut ne, 0x40u64 + 0x26u64, 0x80u16)
+    put_u16_le(mut ne, 0x80u64, 4u16)
+    put_u16_le(mut ne, 0x82u64, 0x20u16)
+    put_u16_le(mut ne, 0x84u64, 1u16)
+    put_u16_le(mut ne, 0x8Au64, 0x10u16)
+    let units = low_u16((payload.len() + 15u64) / 16u64)
+    put_u16_le(mut ne, 0x8Cu64, units)
+    put_u16_le(mut ne, 0x90u64, 0x8001u16)
+    put_u16_le(mut ne, 0x96u64, 0u16)
+    ne[0xA0] = 7u8
+    let ttag = std.bytes.of_str("TYPELIB")
+    for i in 0u64..7u64 { ne[0xA1u64 + i] = ttag[i] }
+    push_bytes(mut ne, payload)
+    ne.resize_u8(0x100u64 + units.to_u64() * 16u64, 0u8)
+    let .Some((noff, nlen)) = ne_typelib_span(ne, 1u16) else { assert false; return }
+    assert noff == 0x100u64 && nlen == units.to_u64() * 16u64
+    provide { Oleaut32AHost.Unavailable } {
+        let .Ok(nlib) = decode_bytes(ne, .Some(1u16)) else { assert false; return }
+        assert nlib.doc.name == .Some("Example")
+    }
+    // Minimal PE32+ with .rsrc at RVA 0x1000 (raw 0x200), two languages (0x0407 and 0x0409) for TYPELIB #1
+    let pe: Vec<u8> = []
+    pe.resize_u8(0x400u64, 0u8)
+    pe[0] = 0x4Du8
+    pe[1] = 0x5Au8
+    put_u32_le(mut pe, 0x3Cu64, 0x40u32)
+    pe[0x40] = 0x50u8
+    pe[0x41] = 0x45u8
+    put_u16_le(mut pe, 0x46u64, 1u16) // NumberOfSections
+    put_u16_le(mut pe, 0x54u64, 0xF0u16) // SizeOfOptionalHeader (PE32+)
+    put_u16_le(mut pe, 0x58u64, 0x020Bu16) // PE32+ magic
+    put_u32_le(mut pe, 0x58u64 + 0x6Cu64, 16u32) // NumberOfRvaAndSizes
+    put_u32_le(mut pe, 0x58u64 + 0x80u64, 0x1000u32) // Resource dir RVA
+    put_u32_le(mut pe, 0x58u64 + 0x84u64, 0x200u32) // Resource dir size
+    let sh: u64 = 0x58u64 + 0xF0u64
+    let rnm = std.bytes.of_str(".rsrc")
+    for i in 0u64..rnm.len() { pe[sh + i] = rnm[i] }
+    put_u32_le(mut pe, sh + 8u64, 0x200u32) // VirtualSize
+    put_u32_le(mut pe, sh + 12u64, 0x1000u32) // VirtualAddress
+    put_u32_le(mut pe, sh + 16u64, 0x200u32) // SizeOfRawData
+    put_u32_le(mut pe, sh + 20u64, 0x200u32) // PointerToRawData
+    let r: u64 = 0x200u64
+    // Root dir @ +0x00: 1 named entry -> "TYPELIB" @ +0x100, subdir @ +0x20
+    put_u16_le(mut pe, r + 12u64, 1u16)
+    put_u32_le(mut pe, r + 16u64, 0x8000_0100u32)
+    put_u32_le(mut pe, r + 20u64, 0x8000_0020u32)
+    // Name dir @ +0x20: 1 id entry (1) -> subdir @ +0x40
+    put_u16_le(mut pe, r + 0x20u64 + 14u64, 1u16)
+    put_u32_le(mut pe, r + 0x20u64 + 16u64, 1u32)
+    put_u32_le(mut pe, r + 0x20u64 + 20u64, 0x8000_0040u32)
+    // Lang dir @ +0x40: 2 id entries (0x0407 -> data @ +0x80, 0x0409 -> data @ +0x90)
+    put_u16_le(mut pe, r + 0x40u64 + 14u64, 2u16)
+    put_u32_le(mut pe, r + 0x40u64 + 16u64, 0x0407u32)
+    put_u32_le(mut pe, r + 0x40u64 + 20u64, 0x80u32)
+    put_u32_le(mut pe, r + 0x40u64 + 24u64, 0x0409u32)
+    put_u32_le(mut pe, r + 0x40u64 + 28u64, 0x90u32)
+    // Data entries
+    put_u32_le(mut pe, r + 0x80u64, 0x1140u32)
+    put_u32_le(mut pe, r + 0x84u64, 4u32)
+    put_u32_le(mut pe, r + 0x90u64, 0x1150u32)
+    put_u32_le(mut pe, r + 0x94u64, 8u32)
+    // UTF-16LE name "TYPELIB" @ +0x100
+    put_u16_le(mut pe, r + 0x100u64, 7u16)
+    let wtl = win32_rt_base.utf8_to_utf16le("TYPELIB")
+    for i in 0u64..wtl.len() { pe[r + 0x102u64 + i] = wtl[i] }
+    let .Some((p0, l0)) = pe_typelib_span(pe, 1u16, [0x0409u16]) else { assert false; return }
+    assert p0 == 0x350u64 && l0 == 8u64
+    let .Some((p1, l1)) = pe_typelib_span(pe, 1u16, [0x0407u16]) else { assert false; return }
+    assert p1 == 0x340u64 && l1 == 4u64
+}

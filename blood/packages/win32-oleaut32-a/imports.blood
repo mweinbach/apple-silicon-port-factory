@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/typelib/imports.rs and
+// Wine 12.0-rc2 dlls/oleaut32/typelib.{c,h}.
+// Copyright 1997 Marcus Meissner, 1999 Rein Klazes, 2000 Francois Jacques,
+// 2001 Huw D M Davies for CodeWeavers, 2004 Alastair Bridgewater,
+// 2005 Robert Shearman and 2013 Andrew Eikum for CodeWeavers.
+
+/// MSFT referenced type libraries, lazy import loading with cycle detection,
+/// hierarchy traversal, and Win32-on-Win64 alias layout adjustment.
+namespace win32_oleaut32_a
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TypeEntry {
+    pub lib_id: u64
+    pub index: u64
+}
+
+priv fn imp_guid(seg5: [u8], off: u32) -> Option<port_bytes.Guid> {
+    if off == NIL_U32 { return .Some(GUID_ZERO) }
+    if (off % 24u32) != 0u32 { return .None }
+    let o = off.to_u64()
+    if !has_range(seg5, o, 16u64) { return .None }
+    (try port_bytes.Guid.from_le_slice(seg5[o..(o + 16u64)])).ok()
+}
+
+/// Parse MSFT segments 1 (ImpInfo) and 2 (ImpFiles) using segment 5 (Guids).
+pub fn parse_msft_imports(
+    info: [u8],
+    files: [u8],
+    seg5: [u8],
+) -> Option<(Vec<ImportFileSpec>, Vec<ImportSpec>)> needs { Oleaut32AHost } {
+    if (info.len() % 12u64) != 0u64 || info.len() / 12u64 > (1u64 << 19u64) { return .None }
+    let file_specs: Vec<ImportFileSpec> = []
+    let off_to_idx: Map<u32, u64> = Map.new()
+    let off: u64 = 0u64
+    while off < files.len() {
+        if file_specs.len() >= (1u64 << 15u64) { return .None }
+        if !has_range(files, off, 14u64) { return .None }
+        let .Some(cw) = slice_u16(files, off + 12u64) else { return .None }
+        let count = (cw >> 2u16).to_u64()
+        if !has_range(files, off + 14u64, count) { return .None }
+        let name = acp_decode(files[(off + 14u64)..(off + 14u64 + count)])
+        if str_contains_nul(name) { return .None }
+        let .Some(goff) = slice_u32(files, off) else { return .None }
+        let .Some(id) = imp_guid(seg5, goff) else { return .None }
+        let .Some(lcid) = slice_u32(files, off + 4u64) else { return .None }
+        let .Some(major) = slice_u16(files, off + 8u64) else { return .None }
+        let .Some(minor) = slice_u16(files, off + 10u64) else { return .None }
+        let idx = file_specs.len()
+        file_specs.push(ImportFileSpec {
+            id, lcid, major, minor, name: move name, preloaded_lib_va: 0u64
+        })
+        off_to_idx.insert(low_u32(off), idx)
+        off = align_up_u64(off + 14u64 + count, 4u64)
+    }
+    let icount = info.len() / 12u64
+    let imps: Vec<ImportSpec> = Vec.with_capacity(icount)
+    for i in 0u64..icount {
+        let r = i * 12u64
+        let .Some(flags) = slice_u32(info, r) else { return .None }
+        let .Some(foff) = slice_u32(info, r + 4u64) else { return .None }
+        let .Some(tval) = slice_u32(info, r + 8u64) else { return .None }
+        let .Some(file_idx) = off_to_idx.lookup(foff) else { return .None }
+        let target: ImportTarget = if (flags & 0x10000u32) != 0u32 {
+            let .Some(g) = imp_guid(seg5, tval) else { return .None }
+            .Guid(g)
+        } else {
+            .Index(tval.to_u64())
+        }
+        imps.push(ImportSpec { file_idx, target })
+    }
+    .Some((move file_specs, move imps))
+}
+
+priv fn has_ancestor(anc: [LibIdentity], id: LibIdentity) -> bool {
+    for i in 0u64..anc.len() {
+        if anc[i] == id { return true }
+    }
+    false
+}
+
+priv fn import_file_load(mut state: Oleaut32AState, source_lib_id: u64, file_id: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let (imp_id, imp_major, imp_minor, imp_lcid, imp_name, cached_id) = match state.import_files.get_view(file_id) {
+        .Some(f) => (f.id, f.major, f.minor, f.lcid, f.name.clone(), f.loaded_lib_id)
+        .None => return .Err(TYPE_E_CANTLOADLIBRARY)
+    }
+    if cached_id != 0u64 { return .Ok(cached_id) }
+    let (src_id, src_anc, src_origin) = match state.libs.get_view(source_lib_id) {
+        .Some(lo) => {
+            let anc: Vec<LibIdentity> = Vec.with_capacity(lo.lib.ancestors.len())
+            for i in 0u64..lo.lib.ancestors.len() { anc.push(lo.lib.ancestors[i]) }
+            (
+                LibIdentity { guid: lo.lib.attr.guid, major: lo.lib.attr.major, minor: lo.lib.attr.minor },
+                move anc,
+                clone_opt_str(lo.lib.origin),
+            )
+        }
+        .None => return .Err(TYPE_E_CANTLOADLIBRARY)
+    }
+    let want = LibIdentity { guid: imp_id, major: imp_major, minor: imp_minor }
+    if src_anc.len() >= 32u64 || has_ancestor(src_anc, want) {
+        return .Err(TYPE_E_CIRCULARTYPE)
+    }
+    let candidates: Vec<str> = []
+    if find_reg_path(imp_id, imp_major, imp_minor, imp_lcid) is .Ok(rp) {
+        candidates.push(move rp)
+    }
+    if src_origin is .Some(orig) {
+        let has_sep = imp_name.contains("\\") || imp_name.contains("/") || imp_name.contains(":")
+        if !has_sep && !imp_name.is_empty() {
+            let (base_file, _) = split_resource(orig)
+            if rsplit_once_byte(base_file, '\\') is .Some((dir, _)) {
+                let adj = move dir
+                adj.push("\\")
+                adj.push(imp_name)
+                candidates.push(move adj)
+            }
+        }
+    }
+    candidates.push(move imp_name)
+    for ci in 0u64..candidates.len() {
+        let .Ok((_, loaded_lib)) = read_library_from_path(candidates[ci].clone()) else { continue }
+        let attr = loaded_lib.attr
+        if attr.guid != imp_id || attr.major != imp_major || attr.minor < imp_minor { continue }
+        let res_id = LibIdentity { guid: attr.guid, major: attr.major, minor: attr.minor }
+        if src_id == res_id || has_ancestor(src_anc, res_id) {
+            return .Err(TYPE_E_CIRCULARTYPE)
+        }
+        let next_anc: Vec<LibIdentity> = Vec.with_capacity(src_anc.len() + 1u64)
+        for i in 0u64..src_anc.len() { next_anc.push(src_anc[i]) }
+        next_anc.push(src_id)
+        loaded_lib.ancestors = move next_anc
+        let (new_id, new_va) = match create_lib_obj(mut state, move loaded_lib) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        if state.import_files.remove(file_id) is .Some(f) {
+            f.loaded_lib_id = new_id
+            f.loaded_lib_va = new_va
+            state.import_files.insert(file_id, move f)
+        }
+        return .Ok(new_id)
+    }
+    .Err(TYPE_E_CANTLOADLIBRARY)
+}
+
+/// Resolve a local or imported `HREFTYPE` relative to `entry`.
+pub fn resolve_href(mut state: Oleaut32AState, entry: TypeEntry, href: u32) -> Result<TypeEntry, i32> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let (local, imp_opt): (Option<u64>, Option<(u64, ImportTarget)>) = match state.libs.get_view(entry.lib_id) {
+        .Some(lo) => {
+            if lib_local_ref(lo.lib, href) is .Some(idx) {
+                (.Some(idx), .None)
+            } else if (href & 1u32) == 0u32 {
+                (.None, .None)
+            } else {
+                let off = (href & 0xFFFF_FFFCu32).to_u64()
+                if (off % 12u64) == 0u64 && off / 12u64 < lo.lib.imports.len() {
+                    let sp = lo.lib.imports[off / 12u64]
+                    let fid = if sp.file_idx < lo.import_file_ids.len() {
+                        lo.import_file_ids[sp.file_idx]
+                    } else { 0u64 }
+                    (.None, .Some((fid, sp.target)))
+                } else {
+                    (.None, .None)
+                }
+            }
+        }
+        .None => return .Err(TYPE_E_ELEMENTNOTFOUND)
+    }
+    if local is .Some(idx) {
+        return .Ok(TypeEntry { lib_id: entry.lib_id, index: idx })
+    }
+    let .Some((fid, target)) = imp_opt else { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    if fid == 0u64 { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    let target_lib_id = match import_file_load(mut state, entry.lib_id, fid) {
+        .Ok(id) => id
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(lo) = state.libs.get_view(target_lib_id) else { return .Err(TYPE_E_ELEMENTNOTFOUND) }
+    match target {
+        .Guid(g) => {
+            for i in 0u64..lo.lib.types.len() {
+                if lo.lib.types[i].attr.guid == g {
+                    return .Ok(TypeEntry { lib_id: target_lib_id, index: i })
+                }
+            }
+            .Err(TYPE_E_ELEMENTNOTFOUND)
+        }
+        .Index(idx) => {
+            if idx < lo.lib.types.len() {
+                .Ok(TypeEntry { lib_id: target_lib_id, index: idx })
+            } else {
+                .Err(TYPE_E_ELEMENTNOTFOUND)
+            }
+        }
+    }
+}
+
+pub fn entry_base_href(state: Oleaut32AState, entry: TypeEntry) -> Option<u32> {
+    let .Some(lo) = state.libs.get_view(entry.lib_id) else { return .None }
+    if entry.index >= lo.lib.types.len() { return .None }
+    let ty = lo.lib.types[entry.index]
+    match ty.attr.kind {
+        5u32 => default_interface_href(ty)
+        3u32 | 4u32 => if ty.implemented.is_empty() { .None } else { .Some(ty.implemented[0].0) }
+        _ => .None
+    }
+}
+
+pub fn entry_next_base(mut state: Oleaut32AState, entry: TypeEntry) -> Option<TypeEntry> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let .Some(href) = entry_base_href(state, entry) else { return .None }
+    (resolve_href(mut state, entry, href)).ok()
+}
+
+pub fn collect_hierarchy(mut state: Oleaut32AState, start: TypeEntry) -> Vec<TypeEntry> needs {
+    port_guest_mem.GuestMemSys,
+    Oleaut32AHost,
+} {
+    let out: Vec<TypeEntry> = []
+    let cur: Option<TypeEntry> = .Some(start)
+    while out.len() < 256u64 {
+        let .Some(e) = cur else { break }
+        let dup = false
+        for i in 0u64..out.len() {
+            if out[i] == e { dup = true; break }
+        }
+        if dup { break }
+        out.push(e)
+        cur = entry_next_base(mut state, e)
+    }
+    out
+}
+
+/// Adjust pointer-sized aliases when loading a Win32 type library on Win64.
+pub fn alias_layout(
+    mut state: Oleaut32AState,
+    mut db: DescBuilder,
+    entry: TypeEntry,
+    desc: TypeDesc,
+    depth: u8,
+) -> Result<Option<(u32, u16)>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if depth > 32u8 { return .Err(TYPE_E_CIRCULARTYPE) }
+    let vt = desc.vt
+    if vt == 16u16 || vt == 17u16 { return .Ok(.Some((1u32, 1u16))) }
+    if vt == 2u16 || vt == 11u16 || vt == 18u16 { return .Ok(.Some((2u32, 2u16))) }
+    if vt == 3u16 || vt == 4u16 || vt == 10u16 || vt == 19u16 || vt == 22u16 || vt == 23u16 || vt == 25u16 {
+        return .Ok(.Some((4u32, 4u16)))
+    }
+    if (vt >= 5u16 && vt <= 9u16) || vt == 13u16 || vt == 20u16 || vt == 21u16
+        || vt == 26u16 || vt == 27u16 || vt == 30u16 || vt == 31u16
+        || vt == 37u16 || vt == 38u16 || vt == 64u16
+    {
+        return .Ok(.Some((8u32, 8u16)))
+    }
+    if vt == 12u16 { return .Ok(.Some((24u32, 8u16))) }
+    if vt == 14u16 { return .Ok(.Some((16u32, 8u16))) }
+    if vt == 24u16 { return .Ok(.Some((0u32, 0u16))) }
+    if vt == VT_CARRAY {
+        if desc.value == 0u64 { return .Err(TYPE_E_INVDATAREAD) }
+        let elem = rd_type_desc(desc.value)
+        let dims = rd_u16(desc.value + 16u64)
+        let .Some((bytes_init, align)) = match alias_layout(mut state, mut db, entry, elem, depth + 1u8) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        } else {
+            return .Ok(.None)
+        }
+        let bytes = bytes_init
+        for i in 0u64..dims.to_u64() {
+            let cnt = rd_u32(desc.value + 20u64 + i * 8u64)
+            let .Some(nb) = mul_u32(bytes, cnt) else { return .Err(TYPE_E_SIZETOOBIG) }
+            bytes = nb
+        }
+        let out_align = if elem.vt == VT_USERDEFINED { align } else { min_u16(align, 4u16) }
+        return .Ok(.Some((bytes, out_align)))
+    }
+    if vt == VT_USERDEFINED {
+        let target = match resolve_href(mut state, entry, low_u32(desc.value)) {
+            .Ok(t) => t
+            .Err(hr) if hr == TYPE_E_CANTLOADLIBRARY || hr == TYPE_E_LIBNOTREGISTERED => return .Ok(.None)
+            .Err(hr) => return .Err(hr)
+        }
+        let info_snap = match state.libs.get_view(target.lib_id) {
+            .Some(lo) => {
+                let ty = lo.lib.types[target.index]
+                (
+                    ty.attr.kind, ty.attr.instance_size, ty.attr.alignment,
+                    ty.data, lo.lib.attr.syskind,
+                    clone_u8_vec(lo.lib.descriptors), clone_u8_vec(lo.lib.arrays),
+                )
+            }
+            .None => return .Ok(.None)
+        }
+        if info_snap.0 == TKIND_ALIAS && info_snap.4 != SYS_WIN64 {
+            let alias = match desc_builder_type(mut state, mut db, info_snap.5, info_snap.6, info_snap.3, 0u8) {
+                .Ok(d) => d
+                .Err(hr) => return .Err(hr)
+            }
+            return alias_layout(mut state, mut db, target, alias, depth + 1u8)
+        }
+        return .Ok(.Some((info_snap.1, info_snap.2)))
+    }
+    .Ok(.None)
+}
