@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfwmaaec.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/mfwmaaec/{mfwmaaec,mfwmaaecdmo}.{c,idl,spec}:
+// Copyright 2026 Paul Gofman for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `mfwmaaec.dll`: Microsoft Voice Capture / Acoustic Echo Cancellation DSP
+/// (`CLSID_CWMAudioAEC`), aggregatable 4-view COM object (inner non-delegating
+/// `IUnknown`, `IMFTransform`, `IMediaObject`, `IPropertyStore`), all 9
+/// `MFPKEY_WMAAECMA_*` properties, mono PCM negotiation, and VAD LSB tagging.
+namespace win32_t3_mf_codecs_2
+
+pub const MFPKEY_WMAAECMA_SYSTEM_MODE: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 2u32 }
+pub const MFPKEY_WMAAECMA_DMO_SOURCE_MODE: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 3u32 }
+pub const MFPKEY_WMAAECMA_DEVICE_INDEXES: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 4u32 }
+pub const MFPKEY_WMAAECMA_FEATURE_MODE: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 5u32 }
+pub const MFPKEY_WMAAECMA_FEATR_FRAME_SIZE: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 6u32 }
+pub const MFPKEY_WMAAECMA_FEATR_NS: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 8u32 }
+pub const MFPKEY_WMAAECMA_FEATR_AGC: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 9u32 }
+pub const MFPKEY_WMAAECMA_FEATR_VAD: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 11u32 }
+pub const MFPKEY_WMAAECMA_FEATR_CENTER_CLIP: PropertyKey = PropertyKey { fmtid: WMAAECMA_FMTID, pid: 12u32 }
+
+priv const AEC_VAD_NORMAL: u32 = 1u32
+priv const AEC_VAD_FOR_AGC: u32 = 2u32
+priv const AEC_VAD_FOR_SILENCE_SUPPRESSION: u32 = 3u32
+priv const MAX_FRAME_SIZE_MS: u64 = 40u64
+
+priv fn aec_prop_key(idx: u32) -> Option<PropertyKey> {
+    match idx {
+        0u32 => .Some(MFPKEY_WMAAECMA_SYSTEM_MODE)
+        1u32 => .Some(MFPKEY_WMAAECMA_DMO_SOURCE_MODE)
+        2u32 => .Some(MFPKEY_WMAAECMA_DEVICE_INDEXES)
+        3u32 => .Some(MFPKEY_WMAAECMA_FEATURE_MODE)
+        4u32 => .Some(MFPKEY_WMAAECMA_FEATR_FRAME_SIZE)
+        5u32 => .Some(MFPKEY_WMAAECMA_FEATR_NS)
+        6u32 => .Some(MFPKEY_WMAAECMA_FEATR_AGC)
+        7u32 => .Some(MFPKEY_WMAAECMA_FEATR_VAD)
+        8u32 => .Some(MFPKEY_WMAAECMA_FEATR_CENTER_CLIP)
+        _ => .None
+    }
+}
+
+priv fn aec_default_frame_len_for_rate(rate: u32) -> Option<u32> {
+    match rate {
+        8000u32 => .Some(80u32)
+        11025u32 => .Some(128u32)
+        16000u32 => .Some(160u32)
+        22050u32 => .Some(256u32)
+        _ => .None
+    }
+}
+
+priv fn aec_is_supported_frame_len(n: u32) -> bool {
+    n == 80u32 || n == 128u32 || n == 160u32 || n == 240u32 || n == 256u32 || n == 320u32
+}
+
+@derive(Copy, Eq)
+pub struct AecAudioFmt {
+    pub channels: u16
+    pub sample_rate: u32
+    pub bits_per_sample: u16
+    pub block_align: u16
+    pub avg_bytes_per_sec: u32
+}
+
+priv fn aec_default_fmt() -> AecAudioFmt {
+    AecAudioFmt { channels: 1u16, sample_rate: 8000u32, bits_per_sample: 16u16, block_align: 2u16, avg_bytes_per_sec: 16000u32 }
+}
+
+priv fn aec_compute_output_cb_size(fmt: AecAudioFmt) -> u32 {
+    let bytes = sat_mul64(sat_mul64(MAX_FRAME_SIZE_MS, fmt.sample_rate.to_u64()), fmt.bits_per_sample.to_u64()) / 8000u64
+    if bytes > std.u32.MAX.to_u64() { std.u32.MAX } else { bytes.to_u32() }
+}
+
+pub struct AecObj {
+    pub base: u64
+    pub outer_va: u64
+    pub refs: u32
+    pub source_mode: bool
+    pub feature_mode: bool
+    pub feat_agc: bool
+    pub feat_center_clip: bool
+    pub device_indexes: u32
+    pub system_mode: u32
+    pub feat_ns: u32
+    pub feat_frame_size: u32
+    pub feat_vad: u32
+    pub input_fmt: Option<AecAudioFmt>
+    pub output_fmt: Option<AecAudioFmt>
+    pub output_cb_size: u32
+    pub output_cb_align: u32
+    pub streaming: bool
+    pub frame_length: u32
+    pub queued_pcm: Vec<u8>
+    pub last_ts: Option<i64>
+    pub last_dur: Option<i64>
+    pub last_flags: u32
+}
+
+priv fn AecObj.start_streaming(mut o: AecObj) -> i32 {
+    if o.streaming { return S_OK }
+    let .Some(fmt) = o.output_fmt else { return DMO_E_TYPE_NOT_SET }
+    if o.feature_mode && o.feat_frame_size != 0u32 {
+        if !aec_is_supported_frame_len(o.feat_frame_size) { return E_FAIL }
+        o.frame_length = o.feat_frame_size
+    } else if aec_default_frame_len_for_rate(fmt.sample_rate) is .Some(fl) {
+        o.frame_length = fl
+    } else {
+        return E_FAIL
+    }
+    o.streaming = true
+    S_OK
+}
+
+priv fn AecObj.stop_streaming(mut o: AecObj) {
+    o.streaming = false
+    o.queued_pcm.clear()
+}
+
+priv fn aec_apply_vad(feature_mode: bool, feat_vad: u32, mut pcm: Vec<u8>) {
+    if !feature_mode || feat_vad == 0u32 || feat_vad > AEC_VAD_FOR_SILENCE_SUPPRESSION { return }
+    if pcm.len() < 4u64 { return }
+    let vad_res: u16 = if feat_vad == AEC_VAD_NORMAL { 3u16 }
+        else if feat_vad == AEC_VAD_FOR_SILENCE_SUPPRESSION || feat_vad == AEC_VAD_FOR_AGC { 1u16 }
+        else { 0u16 }
+    let s0 = std.bytes.load_u16_le(pcm.view_of(), 0u64)
+    let s1 = std.bytes.load_u16_le(pcm.view_of(), 2u64)
+    let o0 = (s0 & 0xFFFEu16) | (vad_res & 1u16)
+    let o1 = (s1 & 0xFFFEu16) | ((vad_res >> 1u16) & 1u16)
+    pcm[0u64] = (o0 & 0xFFu16).to_u8()
+    pcm[1u64] = (o0 >> 8u16).to_u8()
+    pcm[2u64] = (o1 & 0xFFu16).to_u8()
+    pcm[3u64] = (o1 >> 8u16).to_u8()
+}
+
+// --- Inner & outer (aggregating) IUnknown ---
+
+priv fn aec_inner_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let target: u64 = if iid == IID_IUNKNOWN { e.base }
+        else if iid == IID_IMFTRANSFORM { e.base + 8u64 }
+        else if iid == IID_IMEDIAOBJECT { e.base + 16u64 }
+        else if iid == IID_IPROPERTYSTORE { e.base + 24u64 }
+        else { return E_NOINTERFACE }
+    if iid == IID_IUNKNOWN {
+        let .Some(o) = st.aecs.remove(e.id) else { return E_POINTER }
+        o.refs += 1u32
+        st.aecs.insert(e.id, move o)
+    } else {
+        let outer = if st.aecs.get_view(e.id) is .Some(o) { o.outer_va } else { return E_POINTER }
+        com_add_ref(mut st, outer)
+    }
+    let _ = guest_wr_u64(ppv, target)
+    S_OK
+}
+
+priv fn aec_inner_add_ref(mut st: MfCodecs2State, id: u32) -> u64 {
+    let .Some(o) = st.aecs.remove(id) else { return 0u64 }
+    o.refs += 1u32; let r = o.refs; st.aecs.insert(id, move o); r.to_u64()
+}
+
+priv fn aec_inner_release(mut st: MfCodecs2State, id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.aecs.remove(id) else { return 0u64 }
+    if o.refs > 1u32 { o.refs -= 1u32; let r = o.refs; st.aecs.insert(id, move o); return r.to_u64() }
+    free_com_header(mut st, o.base, 4u32)
+    if st.aec_active_objects > 0u32 { st.aec_active_objects -= 1u32 }
+    0u64
+}
+
+priv fn aec_outer_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let outer = if st.aecs.get_view(e.id) is .Some(o) { o.outer_va } else { return E_POINTER }
+    if outer == e.base { return aec_inner_qi(mut st, e, riid, ppv) }
+    match com_qi(mut st, outer, iid) {
+        .Ok(p) => { let _ = guest_wr_u64(ppv, p); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn aec_outer_add_ref(mut st: MfCodecs2State, e: ComEntry) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let outer = if st.aecs.get_view(e.id) is .Some(o) { o.outer_va } else { return 0u64 }
+    if outer == e.base { return aec_inner_add_ref(mut st, e.id) }
+    com_add_ref_ret(mut st, outer).to_u64()
+}
+
+priv fn aec_outer_release(mut st: MfCodecs2State, e: ComEntry) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let outer = if st.aecs.get_view(e.id) is .Some(o) { o.outer_va } else { return 0u64 }
+    if outer == e.base { return aec_inner_release(mut st, e.id) }
+    com_release_ret(mut st, outer).to_u64()
+}
+
+pub fn dispatch_aec_unk_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(aec_inner_qi(mut st, e, a.rdx, a.r8))
+        1u32 => aec_inner_add_ref(mut st, e.id)
+        2u32 => aec_inner_release(mut st, e.id)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// --- PCM media type helpers ---
+
+priv fn aec_validate_dmo_pcm(pmt: u64) -> Result<AecAudioFmt, i32> needs { port_guest_mem.GuestMemSys } {
+    if pmt == 0u64 { return .Err(E_POINTER) }
+    let maj = read_guid(pmt) ?? GUID_ZERO
+    let sub = read_guid(pmt + 16u64) ?? GUID_ZERO
+    let ft = read_guid(pmt + 44u64) ?? GUID_ZERO
+    let cb = guest_rd_u32(pmt + 72u64) ?? 0u32
+    let pb = guest_rd_u64(pmt + 80u64) ?? 0u64
+    if maj != MF_MEDIA_TYPE_AUDIO || ft != FORMAT_WAVE_FORMAT_EX || sub != MF_AUDIO_FORMAT_PCM
+        || pb == 0u64 || cb.to_u64() < WAVEFORMATEX_SIZE {
+        return .Err(DMO_E_TYPE_NOT_ACCEPTED)
+    }
+    let w_fmt = guest_rd_u16(pb) ?? 0u16
+    let ch = guest_rd_u16(pb + 2u64) ?? 0u16
+    let sr = guest_rd_u32(pb + 4u64) ?? 0u32
+    let avg = guest_rd_u32(pb + 8u64) ?? 0u32
+    let ba = guest_rd_u16(pb + 12u64) ?? 0u16
+    let bits = guest_rd_u16(pb + 14u64) ?? 0u16
+    if bits == 0u16 || avg == 0u32 || ba == 0u16 { return .Err(DMO_E_INVALIDTYPE) }
+    if ch != 1u16 || w_fmt != WAVE_FMT_PCM || bits > 32u16 { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    if aec_default_frame_len_for_rate(sr).is_none() { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    .Ok(AecAudioFmt { channels: ch, sample_rate: sr, bits_per_sample: bits, block_align: ba, avg_bytes_per_sec: avg })
+}
+
+priv fn aec_write_dmo_pcm(pmt: u64, fmt: AecAudioFmt) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if pmt == 0u64 { return E_POINTER }
+    let buf = match MfCodecs2Host.co_task_mem_alloc(WAVEFORMATEX_SIZE) {
+        .Handled(p) => if p == 0u64 { return E_OUTOFMEMORY } else { p }
+        .Unavailable => return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u16(buf, WAVE_FMT_PCM)
+    let _ = guest_wr_u16(buf + 2u64, fmt.channels)
+    let _ = guest_wr_u32(buf + 4u64, fmt.sample_rate)
+    let _ = guest_wr_u32(buf + 8u64, fmt.avg_bytes_per_sec)
+    let _ = guest_wr_u16(buf + 12u64, fmt.block_align)
+    let _ = guest_wr_u16(buf + 14u64, fmt.bits_per_sample)
+    let _ = guest_wr_u16(buf + 16u64, 0u16)
+    let _ = guest_zero(pmt, DMO_MEDIA_TYPE_SIZE)
+    let _ = write_guid(pmt, MF_MEDIA_TYPE_AUDIO)
+    let _ = write_guid(pmt + 16u64, MF_AUDIO_FORMAT_PCM)
+    let _ = guest_wr_i32(pmt + 32u64, WIN32_TRUE)
+    let _ = guest_wr_u32(pmt + 40u64, fmt.block_align.to_u32())
+    let _ = write_guid(pmt + 44u64, FORMAT_WAVE_FORMAT_EX)
+    let _ = guest_wr_u32(pmt + 72u64, WAVEFORMATEX_SIZE.to_u32())
+    let _ = guest_wr_u64(pmt + 80u64, buf)
+    S_OK
+}
+
+priv fn aec_create_mf_pcm(mut st: MfCodecs2State, fmt: AecAudioFmt) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let _ = com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO)
+    let _ = com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_AUDIO_FORMAT_PCM)
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_AUDIO_NUM_CHANNELS, fmt.channels.to_u32())
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_AUDIO_SAMPLES_PER_SECOND, fmt.sample_rate)
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, fmt.avg_bytes_per_sec)
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_AUDIO_BITS_PER_SAMPLE, fmt.bits_per_sample.to_u32())
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_AUDIO_BLOCK_ALIGNMENT, fmt.block_align.to_u32())
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32)
+    let _ = com_attr_set_u32(mut st, mt, MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1u32)
+    .Ok(mt)
+}
+
+priv fn aec_parse_mf_pcm(mut st: MfCodecs2State, mt: u64) -> Result<AecAudioFmt, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if mt == 0u64 { return .Err(E_POINTER) }
+    let .Some(maj) = com_attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(sub) = com_attr_get_guid(mut st, mt, MF_MT_SUBTYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if maj != MF_MEDIA_TYPE_AUDIO || sub != MF_AUDIO_FORMAT_PCM { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(ch) = com_attr_get_u32(mut st, mt, MF_MT_AUDIO_NUM_CHANNELS) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(sr) = com_attr_get_u32(mut st, mt, MF_MT_AUDIO_SAMPLES_PER_SECOND) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let bits = com_attr_get_u32(mut st, mt, MF_MT_AUDIO_BITS_PER_SAMPLE) ?? 16u32
+    if ch != 1u32 || aec_default_frame_len_for_rate(sr).is_none() || bits == 0u32 || bits > 32u32 {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let ba_def = sat_mul32(ch, bits / 8u32)
+    let ba_u32 = com_attr_get_u32(mut st, mt, MF_MT_AUDIO_BLOCK_ALIGNMENT) ?? (if ba_def == 0u32 { 1u32 } else { ba_def })
+    if ba_u32 == 0u32 || ba_u32 > std.u16.MAX.to_u32() { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let ba = ba_u32.to_u16()
+    let avg = com_attr_get_u32(mut st, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) ?? sat_mul32(sr, ba.to_u32())
+    if avg == 0u32 { return .Err(MF_E_INVALIDMEDIATYPE) }
+    .Ok(AecAudioFmt { channels: ch.to_u16(), sample_rate: sr, bits_per_sample: bits.to_u16(), block_align: ba, avg_bytes_per_sec: avg })
+}
+
+// --- IMFTransform (26 slots) ---
+
+pub fn dispatch_aec_mft_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if slot == 8u32 { write_null_out(a.rdx); return hr_to_rax(E_NOTIMPL) }
+    if slot == 9u32 || slot == 10u32 { write_null_out(a.r8); return hr_to_rax(E_NOTIMPL) }
+    if slot == 5u32 || slot == 11u32 || slot == 12u32 || slot == 21u32 || slot == 22u32 { return hr_to_rax(E_NOTIMPL) }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(if slot == 0u32 { E_POINTER } else { E_INVALIDARG })
+    }
+    match slot {
+        0u32 => hr_to_rax(aec_outer_qi(mut st, e, a.rdx, a.r8))
+        1u32 => aec_outer_add_ref(mut st, e)
+        2u32 => aec_outer_release(mut st, e)
+        3u32 => {
+            let p4 = a.arg(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || p4 == 0u64 { return hr_to_rax(E_POINTER) }
+            let ic: u32 = if st.aecs.get_view(e.id) is .Some(o) { if o.source_mode { 0u32 } else { 1u32 } } else { 0u32 }
+            let _ = guest_wr_u32(a.rdx, ic); let _ = guest_wr_u32(a.r8, ic)
+            let _ = guest_wr_u32(a.r9, 1u32); let _ = guest_wr_u32(p4, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let ic: u32 = if st.aecs.get_view(e.id) is .Some(o) { if o.source_mode { 0u32 } else { 1u32 } } else { 0u32 }
+            let _ = guest_wr_u32(a.rdx, ic); let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_i64(a.r8, 0i64)
+            let _ = guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAM_WHOLE_SAMPLES)
+            let _ = guest_wr_u32(a.r8 + 12u64, ov.output_cb_size)
+            let _ = guest_wr_u32(a.r8 + 16u64, 0u32)
+            let _ = guest_wr_u32(a.r8 + 20u64, ov.output_cb_align)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_WHOLE_SAMPLES)
+            let _ = guest_wr_u32(a.r8 + 4u64, ov.output_cb_size)
+            let _ = guest_wr_u32(a.r8 + 8u64, ov.output_cb_align)
+            hr_to_rax(if ov.output_fmt.is_none() { MF_E_TRANSFORM_TYPE_NOT_SET } else { S_OK })
+        }
+        13u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if st.aecs.get_view(e.id) is .Some(ov) { if ov.source_mode { return hr_to_rax(E_NOTIMPL) } }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.u32(2u64) > 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            match aec_create_mf_pcm(mut st, aec_default_fmt()) {
+                .Ok(mt) => { let _ = guest_wr_u64(a.r9, mt); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        14u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.u32(2u64) > 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            match aec_create_mf_pcm(mut st, aec_default_fmt()) {
+                .Ok(mt) => { let _ = guest_wr_u64(a.r9, mt); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        15u32 => {
+            if st.aecs.get_view(e.id) is .Some(ov) { if ov.source_mode { return hr_to_rax(E_NOTIMPL) } }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let fl = a.u32(3u64)
+            if a.r8 == 0u64 {
+                if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                    o.input_fmt = .None; st.aecs.insert(e.id, move o)
+                }
+                return hr_to_rax(S_OK)
+            }
+            let fmt = match aec_parse_mf_pcm(mut st, a.r8) { .Ok(f) => f, .Err(hr) => return hr_to_rax(hr) }
+            if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.input_fmt = .Some(fmt); st.aecs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        16u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let fl = a.u32(3u64)
+            if a.r8 == 0u64 {
+                if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                    o.output_fmt = .None; o.stop_streaming(); st.aecs.insert(e.id, move o)
+                }
+                return hr_to_rax(S_OK)
+            }
+            let fmt = match aec_parse_mf_pcm(mut st, a.r8) { .Ok(f) => f, .Err(hr) => return hr_to_rax(hr) }
+            if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.output_fmt = .Some(fmt)
+                o.output_cb_size = aec_compute_output_cb_size(fmt)
+                o.output_cb_align = fmt.block_align.to_u32()
+                st.aecs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        17u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(fmt) = ov.input_fmt else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            match aec_create_mf_pcm(mut st, fmt) { .Ok(mt) => { let _ = guest_wr_u64(a.r8, mt); hr_to_rax(S_OK) }, .Err(hr) => hr_to_rax(hr) }
+        }
+        18u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let of: Option<AecAudioFmt> = if st.aecs.get_view(e.id) is .Some(o) { o.output_fmt } else { .None }
+            let .Some(fmt) = of else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            match aec_create_mf_pcm(mut st, fmt) { .Ok(mt) => { let _ = guest_wr_u64(a.r8, mt); hr_to_rax(S_OK) }, .Err(hr) => hr_to_rax(hr) }
+        }
+        19u32 => {
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, if ov.queued_pcm.is_empty() { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            let _ = guest_wr_u32(a.rdx, if !ov.queued_pcm.is_empty() { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let msg = a.u32(1u64)
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if msg == MFT_MESSAGE_NOTIFY_BEGIN_STREAMING { o.start_streaming() }
+                else if msg == MFT_MESSAGE_NOTIFY_END_STREAMING { o.stop_streaming(); S_OK }
+                else if msg == MFT_MESSAGE_COMMAND_FLUSH { o.queued_pcm.clear(); S_OK }
+                else { S_OK }
+            st.aecs.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        24u32 => {
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if ov.input_fmt.is_none() || ov.output_fmt.is_none() { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if !ov.queued_pcm.is_empty() { return hr_to_rax(MF_E_NOTACCEPTING) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(sd) = read_mf_sample(mut st, a.r8) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            vec_u8_push_slice(mut o.queued_pcm, sd.bytes.view_of())
+            o.last_ts = sd.timestamp; o.last_dur = sd.duration; o.last_flags = DMO_INPUT_DATA_BUFFERF_SYNCPOINT
+            st.aecs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        25u32 => {
+            let p_status = a.arg(4u64)
+            if p_status != 0u64 { let _ = guest_wr_u32(p_status, 0u32) }
+            if a.u32(2u64) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let p_sample_in = guest_rd_u64(a.r9 + 8u64) ?? 0u64
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let shr = o.start_streaming()
+            if shr != S_OK {
+                st.aecs.insert(e.id, move o)
+                return hr_to_rax(if shr == DMO_E_TYPE_NOT_SET { MF_E_TRANSFORM_TYPE_NOT_SET } else { shr })
+            }
+            if o.queued_pcm.is_empty() || p_sample_in == 0u64 {
+                st.aecs.insert(e.id, move o)
+                return hr_to_rax(MF_E_TRANSFORM_NEED_MORE_INPUT)
+            }
+            let data = move o.queued_pcm
+            o.queued_pcm = []
+            aec_apply_vad(o.feature_mode, o.feat_vad, mut data)
+            let ts = o.last_ts; let dur = o.last_dur
+            st.aecs.insert(e.id, move o)
+            let (whr, p_sample_out) = write_mf_sample(mut st, p_sample_in, data.view_of(), ts, dur)
+            if whr != S_OK { return hr_to_rax(whr) }
+            let _ = com_attr_set_u32(mut st, p_sample_out, MFSAMPLE_EXTENSION_CLEAN_POINT, 1u32)
+            let _ = guest_wr_u64(a.r9 + 8u64, p_sample_out)
+            let _ = guest_wr_u32(a.r9 + 16u64, 0u32)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// --- IMediaObject (24 slots) ---
+
+pub fn dispatch_aec_dmo_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if slot == 12u32 || slot == 14u32 || slot == 15u32 || slot == 23u32 { return hr_to_rax(E_NOTIMPL) }
+    if slot == 17u32 { return hr_to_rax(S_OK) }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(if slot == 0u32 { E_POINTER } else { E_INVALIDARG })
+    }
+    match slot {
+        0u32 => hr_to_rax(aec_outer_qi(mut st, e, a.rdx, a.r8))
+        1u32 => aec_outer_add_ref(mut st, e)
+        2u32 => aec_outer_release(mut st, e)
+        3u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let ic: u32 = if st.aecs.get_view(e.id) is .Some(o) { if o.source_mode { 0u32 } else { 1u32 } } else { 0u32 }
+            let _ = guest_wr_u32(a.rdx, ic); let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if st.aecs.get_view(e.id) is .Some(o) { if o.source_mode { return hr_to_rax(E_NOTIMPL) } }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, DMO_INPUT_STREAMF_WHOLE_SAMPLES)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if st.aecs.get_view(e.id) is .Some(o) { if o.source_mode { return hr_to_rax(E_NOTIMPL) } }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.u32(2u64) > 0u32 { return hr_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hr_to_rax(S_OK) }
+            hr_to_rax(aec_write_dmo_pcm(a.r9, aec_default_fmt()))
+        }
+        7u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.u32(2u64) > 0u32 { return hr_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hr_to_rax(S_OK) }
+            hr_to_rax(aec_write_dmo_pcm(a.r9, aec_default_fmt()))
+        }
+        8u32 => {
+            if st.aecs.get_view(e.id) is .Some(o) { if o.source_mode { return hr_to_rax(E_NOTIMPL) } }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let fl = a.u32(3u64)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 || a.r8 == 0u64 {
+                let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.input_fmt = .None; st.aecs.insert(e.id, move o)
+                return hr_to_rax(S_OK)
+            }
+            let fmt = match aec_validate_dmo_pcm(a.r8) {
+                .Ok(f) => f
+                .Err(hr) => return hr_to_rax(if (fl & DMO_SET_TYPEF_TEST_ONLY) != 0u32 { S_FALSE } else { hr })
+            }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.input_fmt = .Some(fmt); st.aecs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let fl = a.u32(3u64)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 || a.r8 == 0u64 {
+                let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.output_fmt = .None; o.stop_streaming(); st.aecs.insert(e.id, move o)
+                return hr_to_rax(S_OK)
+            }
+            let fmt = match aec_validate_dmo_pcm(a.r8) {
+                .Ok(f) => f
+                .Err(hr) => return hr_to_rax(if (fl & DMO_SET_TYPEF_TEST_ONLY) != 0u32 { S_FALSE } else { hr })
+            }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.output_fmt = .Some(fmt)
+                o.output_cb_size = aec_compute_output_cb_size(fmt)
+                o.output_cb_align = fmt.block_align.to_u32()
+                st.aecs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(fmt) = ov.input_fmt else { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            hr_to_rax(aec_write_dmo_pcm(a.r8, fmt))
+        }
+        11u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let of: Option<AecAudioFmt> = if st.aecs.get_view(e.id) is .Some(o) { o.output_fmt } else { .None }
+            let .Some(fmt) = of else { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            hr_to_rax(aec_write_dmo_pcm(a.r8, fmt))
+        }
+        13u32 => {
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.output_fmt.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.r8, ov.output_cb_size)
+            let _ = guest_wr_u32(a.r9, ov.output_cb_align)
+            hr_to_rax(S_OK)
+        }
+        16u32 => {
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.queued_pcm.clear(); st.aecs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = o.start_streaming(); st.aecs.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        19u32 => {
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stop_streaming(); st.aecs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, if ov.queued_pcm.is_empty() { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.source_mode { return hr_to_rax(E_NOTIMPL) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if ov.input_fmt.is_none() || ov.output_fmt.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            if !ov.queued_pcm.is_empty() { return hr_to_rax(DMO_E_NOTACCEPTING) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(bytes) = read_dmo_buffer(mut st, a.r8) else { return hr_to_rax(E_INVALIDARG) }
+            let fl = a.u32(3u64)
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            vec_u8_push_slice(mut o.queued_pcm, bytes.view_of())
+            o.last_flags = fl
+            o.last_ts = if (fl & DMO_INPUT_DATA_BUFFERF_TIME) != 0u32 { .Some(a.arg(4u64).cast_signed()) } else { .None }
+            o.last_dur = if (fl & DMO_INPUT_DATA_BUFFERF_TIMELENGTH) != 0u32 { .Some(a.arg(5u64).cast_signed()) } else { .None }
+            st.aecs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            let p_status = a.arg(4u64)
+            if p_status != 0u64 { let _ = guest_wr_u32(p_status, 0u32) }
+            let flags = a.u32(1u64)
+            if a.u32(2u64) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let p_buf = guest_rd_u64(a.r9) ?? 0u64
+            let _ = guest_wr_u32(a.r9 + 8u64, 0u32)
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let shr = o.start_streaming()
+            if shr != S_OK { st.aecs.insert(e.id, move o); return hr_to_rax(shr) }
+            if o.queued_pcm.is_empty() { st.aecs.insert(e.id, move o); return hr_to_rax(S_FALSE) }
+            if p_buf == 0u64 {
+                if (flags & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER) != 0u32 {
+                    o.queued_pcm.clear(); st.aecs.insert(e.id, move o); return hr_to_rax(S_OK)
+                }
+                st.aecs.insert(e.id, move o); return hr_to_rax(S_FALSE)
+            }
+            let data = move o.queued_pcm
+            o.queued_pcm = []
+            aec_apply_vad(o.feature_mode, o.feat_vad, mut data)
+            let ts = o.last_ts; let dur = o.last_dur
+            st.aecs.insert(e.id, move o)
+            let whr = write_dmo_buffer(mut st, p_buf, data.view_of())
+            if whr != S_OK {
+                if st.aecs.remove(e.id) is .Some(o2) {
+                    let om = o2
+                    let restored = move data
+                    vec_u8_push_slice(mut restored, om.queued_pcm.view_of())
+                    om.queued_pcm = move restored
+                    st.aecs.insert(e.id, move om)
+                }
+                return hr_to_rax(whr)
+            }
+            let status = DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT
+            if ts is .Some(t) { let _ = guest_wr_i64(a.r9 + 16u64, t); status = status | DMO_OUTPUT_DATA_BUFFERF_TIME }
+            if dur is .Some(d) { let _ = guest_wr_i64(a.r9 + 24u64, d); status = status | DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH }
+            let _ = guest_wr_u32(a.r9 + 8u64, status)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// --- IPropertyStore (8 slots) ---
+
+priv fn aec_parse_bool(pv: PropVariantRaw) -> Result<bool, i32> {
+    if pv.vt != VT_BOOL { return .Err(MF_E_TRANSFORM_PROPERTY_VARIANT_TYPE_WRONG) }
+    let b = (pv.val1 & 0xFFFFu64).to_u16()
+    if b == VARIANT_TRUE_U16 { .Ok(true) }
+    else if b == VARIANT_FALSE_U16 { .Ok(false) }
+    else { .Err(MF_E_TRANSFORM_PROPERTY_VALUE_OUT_OF_RANGE) }
+}
+
+priv fn aec_parse_i4(pv: PropVariantRaw) -> Result<u32, i32> {
+    if pv.vt != VT_I4 { return .Err(MF_E_TRANSFORM_PROPERTY_VARIANT_TYPE_WRONG) }
+    .Ok((pv.val1 & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn dispatch_aec_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if slot == 7u32 { return hr_to_rax(E_NOTIMPL) }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(if slot == 0u32 { E_POINTER } else { E_INVALIDARG })
+    }
+    match slot {
+        0u32 => hr_to_rax(aec_outer_qi(mut st, e, a.rdx, a.r8))
+        1u32 => aec_outer_add_ref(mut st, e)
+        2u32 => aec_outer_release(mut st, e)
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 9u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(k) = aec_prop_key(a.u32(1u64)) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_property_key(a.r8, k)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let .Some(key) = read_property_key(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ov) = st.aecs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let out = PropVariantRaw {}
+            let matched = true
+            if key == MFPKEY_WMAAECMA_DMO_SOURCE_MODE { out.vt = VT_BOOL; out.val1 = (if ov.source_mode { VARIANT_TRUE_U16 } else { VARIANT_FALSE_U16 }).to_u64() }
+            else if key == MFPKEY_WMAAECMA_DEVICE_INDEXES { out.vt = VT_I4; out.val1 = ov.device_indexes.to_u64() }
+            else if key == MFPKEY_WMAAECMA_SYSTEM_MODE { out.vt = VT_I4; out.val1 = ov.system_mode.to_u64() }
+            else if key == MFPKEY_WMAAECMA_FEATURE_MODE { out.vt = VT_BOOL; out.val1 = (if ov.feature_mode { VARIANT_TRUE_U16 } else { VARIANT_FALSE_U16 }).to_u64() }
+            else if key == MFPKEY_WMAAECMA_FEATR_FRAME_SIZE { out.vt = VT_I4; out.val1 = ov.feat_frame_size.to_u64() }
+            else if key == MFPKEY_WMAAECMA_FEATR_NS { out.vt = VT_I4; out.val1 = ov.feat_ns.to_u64() }
+            else if key == MFPKEY_WMAAECMA_FEATR_AGC { out.vt = VT_BOOL; out.val1 = (if ov.feat_agc { VARIANT_TRUE_U16 } else { VARIANT_FALSE_U16 }).to_u64() }
+            else if key == MFPKEY_WMAAECMA_FEATR_VAD { out.vt = VT_I4; out.val1 = ov.feat_vad.to_u64() }
+            else if key == MFPKEY_WMAAECMA_FEATR_CENTER_CLIP { out.vt = VT_BOOL; out.val1 = (if ov.feat_center_clip { VARIANT_TRUE_U16 } else { VARIANT_FALSE_U16 }).to_u64() }
+            else { matched = false }
+            let _ = write_prop_variant(a.r8, out)
+            hr_to_rax(if matched { S_OK } else { MF_E_TRANSFORM_PROPERTY_PID_NOT_RECOGNIZED })
+        }
+        6u32 => {
+            let .Some(key) = read_property_key(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(val) = read_prop_variant(a.r8) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.aecs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if key == MFPKEY_WMAAECMA_DMO_SOURCE_MODE { match aec_parse_bool(val) { .Ok(b) => { o.source_mode = b; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_DEVICE_INDEXES { match aec_parse_i4(val) { .Ok(n) => { o.device_indexes = n; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_SYSTEM_MODE { match aec_parse_i4(val) { .Ok(n) => { o.system_mode = n; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_FEATURE_MODE { match aec_parse_bool(val) { .Ok(b) => { o.feature_mode = b; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_FEATR_FRAME_SIZE { match aec_parse_i4(val) { .Ok(n) => { o.feat_frame_size = n; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_FEATR_NS { match aec_parse_i4(val) { .Ok(n) => { o.feat_ns = n; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_FEATR_AGC { match aec_parse_bool(val) { .Ok(b) => { o.feat_agc = b; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_FEATR_VAD { match aec_parse_i4(val) { .Ok(n) => { o.feat_vad = n; S_OK }, .Err(h) => h } }
+                else if key == MFPKEY_WMAAECMA_FEATR_CENTER_CLIP { match aec_parse_bool(val) { .Ok(b) => { o.feat_center_clip = b; S_OK }, .Err(h) => h } }
+                else { st.aecs.insert(e.id, move o); return hr_to_rax(MF_E_TRANSFORM_PROPERTY_PID_NOT_RECOGNIZED) }
+            if hr == S_OK { o.stop_streaming() }
+            st.aecs.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_aec_cf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if slot == 3u32 && a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_AEC_CF) else {
+        if slot == 3u32 { write_null_out(a.r9) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(cf) = st.aec_cfs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            cf.refs += 1u32; st.aec_cfs.insert(e.id, cf)
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(cf) = st.aec_cfs.remove(e.id) else { return 0u64 }
+            cf.refs += 1u32; let r = cf.refs; st.aec_cfs.insert(e.id, cf); r.to_u64()
+        }
+        2u32 => {
+            let .Some(cf) = st.aec_cfs.remove(e.id) else { return 0u64 }
+            if cf.refs > 1u32 { cf.refs -= 1u32; let r = cf.refs; st.aec_cfs.insert(e.id, cf); r.to_u64() }
+            else {
+                free_com_header(mut st, cf.base, 1u32)
+                if st.aec_active_objects > 0u32 { st.aec_active_objects -= 1u32 }
+                0u64
+            }
+        }
+        3u32 => {
+            write_null_out(a.r9)
+            let .Some(iid) = read_guid(a.r8) else { return hr_to_rax(E_POINTER) }
+            if a.rdx != 0u64 && iid != IID_IUNKNOWN { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(id) = alloc_obj_id(mut st) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(base) = alloc_com_header(
+                mut st, KIND_AEC, id,
+                [VT_AEC_UNK, VT_AEC_MFT, VT_AEC_DMO, VT_AEC_PROPS],
+            ) else { return hr_to_rax(E_OUTOFMEMORY) }
+            st.aec_active_objects += 1u32
+            st.aecs.insert(id, AecObj {
+                base, outer_va: if a.rdx != 0u64 { a.rdx } else { base }, refs: 1u32,
+                source_mode: true, feature_mode: false, feat_agc: false, feat_center_clip: true,
+                device_indexes: 0xFFFF_FFFFu32, system_mode: 0u32, feat_ns: 1u32,
+                feat_frame_size: 0u32, feat_vad: 0u32,
+                input_fmt: .None, output_fmt: .None, output_cb_size: 0u32, output_cb_align: 2u32,
+                streaming: false, frame_length: 80u32, queued_pcm: [],
+                last_ts: .None, last_dur: .None, last_flags: 0u32,
+            })
+            let .Some(oe) = lookup_com(st, base, KIND_AEC) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let hr = aec_inner_qi(mut st, oe, a.r8, a.r9)
+            let _ = aec_inner_release(mut st, id)
+            hr_to_rax(hr)
+        }
+        4u32 => {
+            if a.i32(1u64) != 0i32 { st.aec_server_locks += 1u32 }
+            else if st.aec_server_locks > 0u32 { st.aec_server_locks -= 1u32 }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn aec_dll_can_unload_now(st: MfCodecs2State) -> i32 {
+    if st.aec_active_objects == 0u32 && st.aec_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+pub fn aec_dll_get_class_object(
+    mut st: MfCodecs2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_POINTER }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    if clsid != CLSID_CWMAUDIOAEC { return CLASS_E_CLASSNOTAVAILABLE }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_AEC_CF, id, [VT_AEC_CF]) else { return E_OUTOFMEMORY }
+    st.aec_active_objects += 1u32
+    st.aec_cfs.insert(id, SimpleCfObj { base, refs: 1u32 })
+    let _ = guest_wr_u64(ppv, base)
+    S_OK
+}

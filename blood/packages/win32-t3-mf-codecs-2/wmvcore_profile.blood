@@ -1,0 +1,1084 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmvcore.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/wmvcore/:
+// Copyright 2012 Austin English
+// Copyright 2015 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `wmvcore.dll` profile & media-property COM objects:
+/// `IWMOutputMediaProps` / `IWMInputMediaProps` (8 slots),
+/// `IWMStreamConfig` (14 slots) + secondary `IWMMediaProps` (6 slots),
+/// `IWMMutualExclusion` (8 slots), `IWMProfile3` (34 slots), and
+/// `IWMProfileManager2` (11 slots).
+namespace win32_t3_mf_codecs_2
+
+// ---------------------------------------------------------------------------
+// IWMOutputMediaProps / IWMInputMediaProps (8 slots)
+// ---------------------------------------------------------------------------
+
+pub struct MediaPropsObj {
+    pub base: u64
+    pub refs: u32
+    pub is_output: bool
+    pub media_type: OwnedWmMediaType
+    pub group_name: str
+    pub conn_name: str
+}
+
+pub fn create_media_props(
+    mut st: MfCodecs2State,
+    is_output: bool,
+    move media_type: OwnedWmMediaType,
+    conn_name: str,
+    group_name: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_MEDIA_PROPS, id, [VT_WM_MEDIA_PROPS]) else { return .None }
+    st.wm_media_props.insert(id, MediaPropsObj {
+        base, refs: 1u32, is_output, media_type: move media_type, group_name: group_name.clone(), conn_name: conn_name.clone(),
+    })
+    .Some(base)
+}
+
+pub fn dispatch_wm_mprops_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => { // QueryInterface
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_media_props.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let extra = if o.is_output { IID_IWMOUTPUTMEDIAPROPS } else { IID_IWMINPUTMEDIAPROPS }
+            let hr = if iid == IID_IUNKNOWN || iid == IID_IWMMEDIAPROPS || iid == extra {
+                o.refs += 1u32
+                let _ = guest_wr_u64(a.r8, o.base)
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+            st.wm_media_props.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return 0u64 }
+            let .Some(o) = st.wm_media_props.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_media_props.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return 0u64 }
+            let .Some(o) = st.wm_media_props.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_media_props.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => { // GetType
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_media_props.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.media_type.majortype)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetMediaType
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_media_props.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(o.media_type.write_to_guest(a.rdx, a.r8))
+        }
+        5u32 => { // SetMediaType
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(mt) = OwnedWmMediaType.read_from_guest(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_media_props.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.media_type = move mt
+            st.wm_media_props.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // Output: GetStreamGroupName; Input: GetConnectionName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_media_props.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u16(if o.is_output { o.group_name } else { o.conn_name }, a.rdx, a.r8))
+        }
+        7u32 => { // Output: GetConnectionName; Input: GetGroupName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MEDIA_PROPS) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_media_props.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u16(if o.is_output { o.conn_name } else { o.group_name }, a.rdx, a.r8))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWMStreamConfig (14 slots) + secondary IWMMediaProps (6 slots)
+// ---------------------------------------------------------------------------
+
+pub struct StreamConfigObj {
+    pub base: u64
+    pub refs: u32
+    pub stream_type: port_bytes.Guid
+    pub stream_num: u16
+    pub stream_name: str
+    pub conn_name: str
+    pub bitrate: u32
+    pub buffer_window: u32
+    pub media_type: OwnedWmMediaType
+}
+
+priv fn create_stream_config(
+    mut st: MfCodecs2State,
+    stream_type: port_bytes.Guid,
+    stream_num: u16,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_STREAM_CFG, id, [VT_WM_STREAM_CFG, VT_WM_STREAM_PROPS]) else {
+        return .None
+    }
+    let mt = OwnedWmMediaType {
+        majortype: stream_type
+        subtype: if stream_type == WMMEDIATYPE_AUDIO { WMMEDIASUBTYPE_PCM } else { WMMEDIASUBTYPE_WMV3 }
+        fixed_size_samples: WIN32_TRUE
+        temporal_compression: WIN32_FALSE
+        sample_size: 0u32
+        formattype: GUID_ZERO
+        format_data: []
+    }
+    st.wm_stream_cfgs.insert(id, StreamConfigObj {
+        base
+        refs: 1u32
+        stream_type
+        stream_num
+        stream_name: "Stream ${stream_num}"
+        conn_name: "Conn ${stream_num}"
+        bitrate: 128000u32
+        buffer_window: 3000u32
+        media_type: move mt
+    })
+    .Some(base)
+}
+
+priv fn sc_qi_common(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    expected_view: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_STREAM_CFG) else { return E_INVALIDARG }
+    if e.view != expected_view { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return E_INVALIDARG }
+    let hr = if iid == IID_IUNKNOWN || iid == IID_IWMSTREAMCONFIG {
+        o.refs += 1u32
+        let _ = guest_wr_u64(ppv, o.base)
+        S_OK
+    } else if iid == IID_IWMMEDIAPROPS {
+        o.refs += 1u32
+        let _ = guest_wr_u64(ppv, o.base + 8u64)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+    st.wm_stream_cfgs.insert(e.id, move o)
+    hr
+}
+
+priv fn sc_add_ref_common(mut st: MfCodecs2State, this_va: u64, expected_view: u32) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_STREAM_CFG) else { return 0u32 }
+    if e.view != expected_view { return 0u32 }
+    let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return 0u32 }
+    o.refs += 1u32
+    let r = o.refs
+    st.wm_stream_cfgs.insert(e.id, move o)
+    r
+}
+
+priv fn sc_release_common(mut st: MfCodecs2State, this_va: u64, expected_view: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_STREAM_CFG) else { return 0u32 }
+    if e.view != expected_view { return 0u32 }
+    let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        free_com_header(mut st, o.base, 2u32)
+        return 0u32
+    }
+    o.refs -= 1u32
+    let r = o.refs
+    st.wm_stream_cfgs.insert(e.id, move o)
+    r
+}
+
+pub fn dispatch_wm_sc_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => hr_to_rax(sc_qi_common(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => sc_add_ref_common(mut st, a.rcx, 0u32).to_u64()
+        2u32 => sc_release_common(mut st, a.rcx, 0u32).to_u64()
+        3u32 => { // GetStreamType
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.stream_type)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetStreamNumber
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u16(a.rdx, o.stream_num)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // SetStreamNumber
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let num = a.u16(1u64)
+            if num == 0u16 || num > 127u16 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stream_num = num
+            st.wm_stream_cfgs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetStreamName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u16(o.stream_name, a.rdx, a.r8))
+        }
+        7u32 => { // SetStreamName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stream_name = name
+            st.wm_stream_cfgs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetConnectionName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u16(o.conn_name, a.rdx, a.r8))
+        }
+        9u32 => { // SetConnectionName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.conn_name = name
+            st.wm_stream_cfgs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // GetBitrate
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.bitrate)
+            hr_to_rax(S_OK)
+        }
+        11u32 => { // SetBitrate
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.bitrate = a.u32(1u64)
+            st.wm_stream_cfgs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // GetBufferWindow
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.buffer_window)
+            hr_to_rax(S_OK)
+        }
+        13u32 => { // SetBufferWindow
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.buffer_window = a.u32(1u64)
+            st.wm_stream_cfgs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_wm_sc_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => hr_to_rax(sc_qi_common(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => sc_add_ref_common(mut st, a.rcx, 1u32).to_u64()
+        2u32 => sc_release_common(mut st, a.rcx, 1u32).to_u64()
+        3u32 => { // GetType
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.stream_type)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetMediaType
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_stream_cfgs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(o.media_type.write_to_guest(a.rdx, a.r8))
+        }
+        5u32 => { // SetMediaType
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(mt) = OwnedWmMediaType.read_from_guest(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_stream_cfgs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stream_type = mt.majortype
+            o.media_type = move mt
+            st.wm_stream_cfgs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWMMutualExclusion (8 slots, inherits IWMStreamList)
+// ---------------------------------------------------------------------------
+
+pub struct MutExObj {
+    pub base: u64
+    pub refs: u32
+    pub kind_guid: port_bytes.Guid
+    pub streams: Vec<u16>
+}
+
+pub fn dispatch_wm_mutex_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMSTREAMLIST || iid == IID_IWMMUTUALEXCLUSION {
+                let .Some(o) = st.wm_mutexes.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_mutexes.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return 0u64 }
+            let .Some(o) = st.wm_mutexes.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_mutexes.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return 0u64 }
+            let .Some(o) = st.wm_mutexes.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_mutexes.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => { // GetStreams
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_mutexes.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let needed64 = if o.streams.len() > std.u16.MAX.to_u64() { std.u16.MAX.to_u64() } else { o.streams.len() }
+            let needed = needed64.to_u16()
+            let avail = guest_rd_u16(a.r8) ?? 0u16
+            let _ = guest_wr_u16(a.r8, needed)
+            if a.rdx != 0u64 {
+                if avail < needed { return hr_to_rax(NS_E_SDK_BUFFERTOOSMALL) }
+                for i in 0u64..needed64 {
+                    let _ = guest_wr_u16(a.rdx + i * 2u64, o.streams[i])
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // AddStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let num = a.u16(1u64)
+            let .Some(o) = st.wm_mutexes.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if !o.streams.contains(num) { o.streams.push(num) }
+            st.wm_mutexes.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // RemoveStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let num = a.u16(1u64)
+            let .Some(o) = st.wm_mutexes.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let kept: Vec<u16> = []
+            for i in 0u64..o.streams.len() {
+                if o.streams[i] != num { kept.push(o.streams[i]) }
+            }
+            o.streams = move kept
+            st.wm_mutexes.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetType
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_mutexes.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.kind_guid)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // SetType
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_mutexes.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.kind_guid = g
+            st.wm_mutexes.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWMProfile / IWMProfile2 / IWMProfile3 (34 slots)
+// ---------------------------------------------------------------------------
+
+pub struct ProfileObj {
+    pub base: u64
+    pub refs: u32
+    pub version: u32
+    pub profile_id: port_bytes.Guid
+    pub name: str
+    pub description: str
+    pub storage_format: u32
+    pub streams: Vec<u64>
+    pub mut_ex: Vec<u64>
+    pub bw_sharing: Vec<u64>
+    pub prioritization: u64
+}
+
+pub fn create_profile(
+    mut st: MfCodecs2State,
+    version: u32,
+    name: str,
+    desc: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_PROFILE, id, [VT_WM_PROFILE]) else { return .None }
+    let gid = next_profile_guid(mut st)
+    st.wm_profiles.insert(id, ProfileObj {
+        base
+        refs: 1u32
+        version
+        profile_id: gid
+        name: name.clone()
+        description: desc.clone()
+        storage_format: WMT_STORAGE_FORMAT_V1
+        streams: []
+        mut_ex: []
+        bw_sharing: []
+        prioritization: 0u64
+    })
+    .Some(base)
+}
+
+priv fn stream_config_number(mut st: MfCodecs2State, cfg_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(sc) = scratch_alloc(mut st, 4u64) else { return 0u16 }
+    let _ = com_call_hr(mut st, cfg_va, 4u32, [sc])
+    let num = guest_rd_u16(sc) ?? 0u16
+    scratch_free(mut st, sc)
+    num
+}
+
+priv fn clone_u64_vec(v: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(v.len())
+    for i in 0u64..v.len() { out.push(v[i]) }
+    move out
+}
+
+priv fn prof_remove_stream_inner(
+    mut st: MfCodecs2State,
+    id: u32,
+    cfg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if cfg_va == 0u64 { return E_INVALIDARG }
+    let .Some(o) = st.wm_profiles.remove(id) else { return E_INVALIDARG }
+    let removed = 0u64
+    for i in 0u64..o.streams.len() {
+        if o.streams[i] == cfg_va {
+            removed = cfg_va
+            let _ = wm_vec_remove_at(mut o.streams, i)
+            break
+        }
+    }
+    st.wm_profiles.insert(id, move o)
+    if removed != 0u64 {
+        com_release(mut st, removed)
+        S_OK
+    } else {
+        NS_E_NO_STREAM
+    }
+}
+
+priv fn prof_remove_stream_by_num_inner(
+    mut st: MfCodecs2State,
+    id: u32,
+    stream_num: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(ov) = st.wm_profiles.get_view(id) else { return E_INVALIDARG }
+    let cands = clone_u64_vec(ov.streams.view_of())
+    for i in 0u64..cands.len() {
+        let p = cands[i]
+        com_add_ref(mut st, p)
+        let n = stream_config_number(mut st, p)
+        com_release(mut st, p)
+        if n == stream_num {
+            return prof_remove_stream_inner(mut st, id, p)
+        }
+    }
+    NS_E_NO_STREAM
+}
+
+priv fn prof_add_stream_inner(
+    mut st: MfCodecs2State,
+    id: u32,
+    cfg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if cfg_va == 0u64 { return E_INVALIDARG }
+    com_add_ref(mut st, cfg_va)
+    let .Some(o) = st.wm_profiles.remove(id) else {
+        com_release(mut st, cfg_va)
+        return E_INVALIDARG
+    }
+    o.streams.push(cfg_va)
+    st.wm_profiles.insert(id, move o)
+    S_OK
+}
+
+priv fn prof_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_PROFILE) else { return 0u32 }
+    let .Some(o) = st.wm_profiles.remove(e.id) else { return 0u32 }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        st.wm_profiles.insert(e.id, move o)
+        return r
+    }
+    let streams = move o.streams
+    let mut_ex = move o.mut_ex
+    let bw = move o.bw_sharing
+    let prio = o.prioritization
+    free_com_header(mut st, o.base, 1u32)
+    for i in 0u64..streams.len() { com_release(mut st, streams[i]) }
+    for i in 0u64..mut_ex.len() { com_release(mut st, mut_ex[i]) }
+    for i in 0u64..bw.len() { com_release(mut st, bw[i]) }
+    if prio != 0u64 { com_release(mut st, prio) }
+    0u32
+}
+
+pub fn dispatch_wm_profile_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMPROFILE || iid == IID_IWMPROFILE2 || iid == IID_IWMPROFILE3 {
+                let .Some(o) = st.wm_profiles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_profiles.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return 0u64 }
+            let .Some(o) = st.wm_profiles.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_profiles.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => prof_release(mut st, a.rcx).to_u64()
+        3u32 => { // GetVersion
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.version)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u32(o.name, a.rdx, a.r8))
+        }
+        5u32 => { // SetName
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let .Some(o) = st.wm_profiles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.name = name
+            st.wm_profiles.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetDescription
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u32(o.description, a.rdx, a.r8))
+        }
+        7u32 => { // SetDescription
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let desc = read_wide(a.rdx)
+            let .Some(o) = st.wm_profiles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.description = desc
+            st.wm_profiles.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetStreamCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.streams.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // GetStream
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.streams.len() { return hr_to_rax(E_INVALIDARG) }
+            let ptr = o.streams[idx]
+            com_add_ref(mut st, ptr)
+            let _ = guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // GetStreamByNumber
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let target = a.u16(1u64)
+            let cands = clone_u64_vec(o.streams.view_of())
+            for i in 0u64..cands.len() {
+                let p = cands[i]
+                com_add_ref(mut st, p)
+                let n = stream_config_number(mut st, p)
+                if n == target {
+                    let _ = guest_wr_u64(a.r8, p)
+                    return hr_to_rax(S_OK)
+                }
+                com_release(mut st, p)
+            }
+            hr_to_rax(NS_E_NO_STREAM)
+        }
+        11u32 => { // RemoveStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(prof_remove_stream_inner(mut st, e.id, a.rdx))
+        }
+        12u32 => { // RemoveStreamByNumber
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(prof_remove_stream_by_num_inner(mut st, e.id, a.u16(1u64)))
+        }
+        13u32 => { // AddStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(prof_add_stream_inner(mut st, e.id, a.rdx))
+        }
+        14u32 => { // ReconfigStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let num = stream_config_number(mut st, a.rdx)
+            let _ = prof_remove_stream_by_num_inner(mut st, e.id, num)
+            hr_to_rax(prof_add_stream_inner(mut st, e.id, a.rdx))
+        }
+        15u32 => { // CreateNewStream
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let raw_num = o.streams.len() + 1u64
+            let next_num = if raw_num > 127u64 { 127u16 } else { raw_num.to_u16() }
+            let .Some(cfg) = create_stream_config(mut st, g, next_num) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, cfg)
+            hr_to_rax(S_OK)
+        }
+        16u32 => { // GetMutualExclusionCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.mut_ex.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        17u32 => { // GetMutualExclusion
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.mut_ex.len() { return hr_to_rax(E_INVALIDARG) }
+            let ptr = o.mut_ex[idx]
+            com_add_ref(mut st, ptr)
+            let _ = guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        18u32 => { // RemoveMutualExclusion
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let removed = 0u64
+            for i in 0u64..o.mut_ex.len() {
+                if o.mut_ex[i] == a.rdx {
+                    removed = a.rdx
+                    let _ = wm_vec_remove_at(mut o.mut_ex, i)
+                    break
+                }
+            }
+            st.wm_profiles.insert(e.id, move o)
+            if removed != 0u64 { com_release(mut st, removed); hr_to_rax(S_OK) } else { hr_to_rax(E_INVALIDARG) }
+        }
+        19u32 => { // AddMutualExclusion
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, a.rdx)
+            let .Some(o) = st.wm_profiles.remove(e.id) else { com_release(mut st, a.rdx); return hr_to_rax(E_INVALIDARG) }
+            o.mut_ex.push(a.rdx)
+            st.wm_profiles.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        20u32 => { // CreateNewMutualExclusion
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            if lookup_com(st, a.rcx, KIND_WM_PROFILE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let .Some(mid) = alloc_obj_id(mut st) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(base) = alloc_com_header(mut st, KIND_WM_MUTEX, mid, [VT_WM_MUTEX]) else { return hr_to_rax(E_OUTOFMEMORY) }
+            st.wm_mutexes.insert(mid, MutExObj { base, refs: 1u32, kind_guid: GUID_ZERO, streams: [] })
+            let _ = guest_wr_u64(a.rdx, base)
+            hr_to_rax(S_OK)
+        }
+        21u32 => { // GetProfileID
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.profile_id)
+            hr_to_rax(S_OK)
+        }
+        22u32 => { // GetStorageFormat
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.storage_format)
+            hr_to_rax(S_OK)
+        }
+        23u32 => { // SetStorageFormat
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let fmt = a.u32(1u64)
+            if fmt != WMT_STORAGE_FORMAT_MP3 && fmt != WMT_STORAGE_FORMAT_V1 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.storage_format = fmt
+            st.wm_profiles.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        24u32 => { // GetBandwidthSharingCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.bw_sharing.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        25u32 => { // GetBandwidthSharing
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.bw_sharing.len() { return hr_to_rax(E_INVALIDARG) }
+            let ptr = o.bw_sharing[idx]
+            com_add_ref(mut st, ptr)
+            let _ = guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        26u32 => { // RemoveBandwidthSharing
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let removed = 0u64
+            for i in 0u64..o.bw_sharing.len() {
+                if o.bw_sharing[i] == a.rdx {
+                    removed = a.rdx
+                    let _ = wm_vec_remove_at(mut o.bw_sharing, i)
+                    break
+                }
+            }
+            st.wm_profiles.insert(e.id, move o)
+            if removed != 0u64 { com_release(mut st, removed); hr_to_rax(S_OK) } else { hr_to_rax(E_INVALIDARG) }
+        }
+        27u32 => { // AddBandwidthSharing
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, a.rdx)
+            let .Some(o) = st.wm_profiles.remove(e.id) else { com_release(mut st, a.rdx); return hr_to_rax(E_INVALIDARG) }
+            o.bw_sharing.push(a.rdx)
+            st.wm_profiles.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        28u32 | 32u32 => { // CreateNewBandwidthSharing / CreateNewStreamPrioritization
+            write_null_out(a.rdx)
+            hr_to_rax(if lookup_com(st, a.rcx, KIND_WM_PROFILE).is_none() { E_INVALIDARG } else { E_NOTIMPL })
+        }
+        29u32 => { // GetStreamPrioritization
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_profiles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.prioritization == 0u64 { return hr_to_rax(ASF_E_NOTFOUND) }
+            let ptr = o.prioritization
+            com_add_ref(mut st, ptr)
+            let _ = guest_wr_u64(a.rdx, ptr)
+            hr_to_rax(S_OK)
+        }
+        30u32 | 31u32 => { // SetStreamPrioritization / RemoveStreamPrioritization
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let new_p = if slot == 30u32 { a.rdx } else { 0u64 }
+            if new_p != 0u64 { com_add_ref(mut st, new_p) }
+            let .Some(o) = st.wm_profiles.remove(e.id) else {
+                if new_p != 0u64 { com_release(mut st, new_p) }
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old = o.prioritization
+            o.prioritization = new_p
+            st.wm_profiles.insert(e.id, move o)
+            if old != 0u64 { com_release(mut st, old) }
+            hr_to_rax(S_OK)
+        }
+        33u32 => { // GetExpectedPacketCount
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_WM_PROFILE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let secs = a.rdx / 10000000u64
+            let est = sat_mul64(secs, 5u64)
+            let _ = guest_wr_u64(a.r8, if est < 1u64 { 1u64 } else { est })
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWMProfileManager / IWMProfileManager2 (11 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ProfileManagerObj {
+    pub base: u64
+    pub refs: u32
+    pub sys_version: u32
+}
+
+priv fn is_valid_wmt_version(v: u32) -> bool {
+    v == WMT_VER_4_0 || v == WMT_VER_7_0 || v == WMT_VER_8_0 || v == WMT_VER_9_0
+}
+
+priv fn extract_xml_attr(xml: str, attr: str) -> Option<str> {
+    let pat = "${attr}=\""
+    let .Ok(pos) = try xml.find(pat) else { return .None }
+    let start = pos + pat.len()
+    if start > xml.len() { return .None }
+    let rest = xml[start..xml.len()]
+    let .Ok(end) = try rest.find("\"") else { return .None }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn read_profile_str_slot(
+    mut st: MfCodecs2State,
+    prof_va: u64,
+    slot: u32,
+) -> str needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(sc) = scratch_alloc(mut st, 4u64) else { return "" }
+    let _ = com_call_hr(mut st, prof_va, slot, [0u64, sc])
+    let n = guest_rd_u32(sc) ?? 0u32
+    let out: str = ""
+    if n > 0u32 && n < 4096u32 {
+        if scratch_alloc(mut st, n.to_u64() * 2u64) is .Some(buf) {
+            let hr = com_call_hr(mut st, prof_va, slot, [buf, sc])
+            if hr == S_OK { out = read_wide(buf) }
+            scratch_free(mut st, buf)
+        }
+    }
+    scratch_free(mut st, sc)
+    out
+}
+
+pub fn dispatch_wm_pm_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMPROFILEMANAGER || iid == IID_IWMPROFILEMANAGER2 {
+                let .Some(o) = st.wm_prof_mgrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_prof_mgrs.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return 0u64 }
+            let .Some(o) = st.wm_prof_mgrs.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_prof_mgrs.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return 0u64 }
+            let .Some(o) = st.wm_prof_mgrs.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_prof_mgrs.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => { // CreateEmptyProfile
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if lookup_com(st, a.rcx, KIND_WM_PROF_MGR).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let ver = a.u32(1u64)
+            if !is_valid_wmt_version(ver) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = create_profile(mut st, ver, "", "") else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, p)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // LoadProfileByID
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_prof_mgrs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let ver = o.sys_version
+            let label = g.to_string()
+            let .Some(p) = create_profile(mut st, ver, "Profile ${label}", "") else { return hr_to_rax(E_OUTOFMEMORY) }
+            if lookup_com(st, p, KIND_WM_PROFILE) is .Some(pe) {
+                if st.wm_profiles.remove(pe.id) is .Some(po) {
+                    let updated = move po
+                    updated.profile_id = g
+                    st.wm_profiles.insert(pe.id, move updated)
+                }
+            }
+            let _ = guest_wr_u64(a.r8, p)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // LoadProfileByData
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if lookup_com(st, a.rcx, KIND_WM_PROF_MGR).is_none() || a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let xml = read_wide(a.rdx)
+            if !xml.contains("<profile") { return hr_to_rax(NS_E_INVALIDPROFILE) }
+            let ver: u32 = match extract_xml_attr(xml, "version") {
+                .Some("262144") => WMT_VER_4_0
+                .Some("458752") => WMT_VER_7_0
+                .Some("524288") => WMT_VER_8_0
+                .Some("589824") => WMT_VER_9_0
+                _ => WMT_VER_9_0
+            }
+            let name = extract_xml_attr(xml, "name") ?? ""
+            let desc = extract_xml_attr(xml, "description") ?? ""
+            let .Some(p) = create_profile(mut st, ver, name, desc) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, p)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // SaveProfile
+            if lookup_com(st, a.rcx, KIND_WM_PROF_MGR).is_none() || a.rdx == 0u64 || a.r9 == 0u64 {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let ver = WMT_VER_9_0
+            if scratch_alloc(mut st, 4u64) is .Some(sc) {
+                let _ = guest_wr_u32(sc, ver)
+                let _ = com_call_hr(mut st, a.rdx, 3u32, [sc])
+                ver = guest_rd_u32(sc) ?? WMT_VER_9_0
+                scratch_free(mut st, sc)
+            }
+            let name = read_profile_str_slot(mut st, a.rdx, 4u32)
+            let desc = read_profile_str_slot(mut st, a.rdx, 6u32)
+            let xml = "<profile version=\"${ver}\" storageformat=\"1\" name=\"${name}\" description=\"${desc}\"></profile>"
+            hr_to_rax(write_wide_out_u32(xml, a.r8, a.r9))
+        }
+        7u32 => { // GetSystemProfileCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_WM_PROF_MGR).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, 2u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // LoadSystemProfile
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64)
+            let name: str = if idx == 0u32 {
+                "Windows Media Audio 9.2 (128 kbps)"
+            } else if idx == 1u32 {
+                "Windows Media Video 9 (1 Mbps)"
+            } else {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let desc: str = if idx == 0u32 { "Stereo audio profile" } else { "Audio + Video profile" }
+            let has_video = idx == 1u32
+            let .Some(o) = st.wm_prof_mgrs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let ver = o.sys_version
+            let .Some(prof) = create_profile(mut st, ver, name, desc) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(pe) = lookup_com(st, prof, KIND_WM_PROFILE) else { return hr_to_rax(E_OUTOFMEMORY) }
+            if create_stream_config(mut st, WMMEDIATYPE_AUDIO, 1u16) is .Some(sc) {
+                let _ = prof_add_stream_inner(mut st, pe.id, sc)
+                com_release(mut st, sc)
+            }
+            if has_video {
+                if create_stream_config(mut st, WMMEDIATYPE_VIDEO, 2u16) is .Some(sc) {
+                    let _ = prof_add_stream_inner(mut st, pe.id, sc)
+                    com_release(mut st, sc)
+                }
+            }
+            let _ = guest_wr_u64(a.r8, prof)
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // GetSystemProfileVersion
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_prof_mgrs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.sys_version)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // SetSystemProfileVersion
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PROF_MGR) else { return hr_to_rax(E_INVALIDARG) }
+            let ver = a.u32(1u64)
+            if !is_valid_wmt_version(ver) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_prof_mgrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.sys_version = ver
+            st.wm_prof_mgrs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wm_create_profile_manager(mut st: MfCodecs2State, pp_pm: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_pm == 0u64 { return E_POINTER }
+    write_null_out(pp_pm)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_PROF_MGR, id, [VT_WM_PROF_MGR]) else { return E_OUTOFMEMORY }
+    st.wm_prof_mgrs.insert(id, ProfileManagerObj { base, refs: 1u32, sys_version: WMT_VER_9_0 })
+    let _ = guest_wr_u64(pp_pm, base)
+    S_OK
+}

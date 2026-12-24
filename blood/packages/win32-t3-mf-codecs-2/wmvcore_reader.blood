@@ -1,0 +1,1069 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmvcore/reader.rs and
+// wmvcore/reader/aggregate.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/wmvcore/async_reader.c and
+// dlls/winegstreamer/wm_reader.c:
+// Copyright 2012 Austin English
+// Copyright 2015 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IWMReader` (14 slots) + `IWMReaderAdvanced6` (51 slots), `IWMSyncReader2`
+/// (30 slots) + optional non-delegating aggregate `IUnknown` (3 slots), and
+/// `create_wine_sync_reader` for sibling `winegstreamer` (slot `0x95`) wiring.
+namespace win32_t3_mf_codecs_2
+
+pub struct OutputTrack {
+    pub stream_num: u16
+    pub media_type: OwnedWmMediaType
+    pub selection: u32
+    pub read_compressed: bool
+    pub allocate_for_output: bool
+    pub allocate_for_stream: bool
+    pub max_sample_size: u32
+}
+
+priv fn load_asf_from_path(
+    mut st: MfCodecs2State,
+    win_path: str,
+    sid: u32,
+) -> Result<Vec<OutputTrack>, i32> needs { MfCodecs2Host } {
+    let bytes = match MfCodecs2Host.fs_read_file(win_path) {
+        .Ok(b) => move b
+        .Err(_) | .Unavailable => return .Err(NS_E_FILE_NOT_FOUND)
+    }
+    let info = match parse_asf_header(bytes.view_of()) {
+        .Ok(i) => move i
+        .Err(hr) => return .Err(hr)
+    }
+    hdr_store_populate_from_asf(mut st, sid, info)
+    let tracks: Vec<OutputTrack> = []
+    let max_sz = if info.max_packet_size > 4096u32 { info.max_packet_size } else { 4096u32 }
+    for i in 0u64..info.streams.len() {
+        let s = info.streams[i]
+        let is_audio = s.stream_type == ASF_AUDIO_MEDIA
+        let mt = OwnedWmMediaType {
+            majortype: if is_audio { WMMEDIATYPE_AUDIO } else { WMMEDIATYPE_VIDEO }
+            subtype: if is_audio { WMMEDIASUBTYPE_PCM } else { WMMEDIASUBTYPE_WMV3 }
+            fixed_size_samples: WIN32_TRUE
+            temporal_compression: if is_audio { WIN32_FALSE } else { WIN32_TRUE }
+            sample_size: 4096u32
+            formattype: GUID_ZERO
+            format_data: vec_u8_clone(s.type_specific_data.view_of())
+        }
+        tracks.push(OutputTrack {
+            stream_num: s.stream_number
+            media_type: move mt
+            selection: WMT_ON
+            read_compressed: false
+            allocate_for_output: false
+            allocate_for_stream: false
+            max_sample_size: max_sz
+        })
+    }
+    .Ok(move tracks)
+}
+
+pub fn fire_status_callback(
+    mut st: MfCodecs2State,
+    cb_va: u64,
+    status: u32,
+    hr: i32,
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if cb_va == 0u64 { return }
+    let .Some(zero_va) = scratch_alloc(mut st, 4u64) else { return }
+    let _ = com_call_hr(mut st, cb_va, 3u32, [
+        status.to_u64(),
+        hr_to_rax(hr),
+        WMT_TYPE_DWORD.to_u64(),
+        zero_va,
+        ctx_va,
+    ])
+    scratch_free(mut st, zero_va)
+}
+
+priv fn tracks_find_stream(tracks: [OutputTrack], snum: u16) -> Option<u64> {
+    for i in 0u64..tracks.len() {
+        if tracks[i].stream_num == snum { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// IWMReader (14 slots) + IWMReaderAdvanced6 (51 slots)
+// ---------------------------------------------------------------------------
+
+pub struct AsyncReaderObj {
+    pub base: u64
+    pub refs: u32
+    pub store_id: u32
+    pub opened: bool
+    pub started: bool
+    pub paused: bool
+    pub url: str
+    pub callback: u64
+    pub context: u64
+    pub user_clock: bool
+    pub user_time: u64
+    pub manual_stream_sel: bool
+    pub recv_sel_callbacks: bool
+    pub play_mode: u32
+    pub log_client_id: bool
+    pub tracks: Vec<OutputTrack>
+    pub output_settings: Vec<WmKvSetting>
+}
+
+priv fn ar_lookup(st: MfCodecs2State, this_va: u64, expected_view: u32) -> Option<ComEntry> {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_READER) else { return .None }
+    if e.view != expected_view { return .None }
+    .Some(e)
+}
+
+priv fn ar_qi_common(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    expected_view: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(e) = ar_lookup(st, this_va, expected_view) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IWMREADER {
+        let .Some(o) = st.wm_readers.remove(e.id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let base = o.base
+        st.wm_readers.insert(e.id, move o)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    if iid == IID_IWMREADERADVANCED || iid == IID_IWMREADERADVANCED2 || iid == IID_IWMREADERADVANCED3
+        || iid == IID_IWMREADERADVANCED4 || iid == IID_IWMREADERADVANCED5 || iid == IID_IWMREADERADVANCED6
+    {
+        let .Some(o) = st.wm_readers.remove(e.id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let adv = o.base + 8u64
+        st.wm_readers.insert(e.id, move o)
+        let _ = guest_wr_u64(ppv, adv)
+        return S_OK
+    }
+    if iid == IID_IWMHEADERINFO || iid == IID_IWMHEADERINFO2 || iid == IID_IWMHEADERINFO3 {
+        let .Some(o) = st.wm_readers.get_view(e.id) else { return E_INVALIDARG }
+        let sid = o.store_id
+        let .Some(hi) = create_header_info_tearoff(mut st, sid) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ppv, hi)
+        return S_OK
+    }
+    if iid == IID_IWMPROFILE || iid == IID_IWMPROFILE2 || iid == IID_IWMPROFILE3 {
+        let .Some(prof) = create_profile(mut st, WMT_VER_9_0, "ReaderProfile", "") else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ppv, prof)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ar_add_ref_common(mut st: MfCodecs2State, this_va: u64, expected_view: u32) -> u32 {
+    let .Some(e) = ar_lookup(st, this_va, expected_view) else { return 0u32 }
+    let .Some(o) = st.wm_readers.remove(e.id) else { return 0u32 }
+    o.refs += 1u32
+    let r = o.refs
+    st.wm_readers.insert(e.id, move o)
+    r
+}
+
+priv fn ar_release_common(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    expected_view: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(e) = ar_lookup(st, this_va, expected_view) else { return 0u32 }
+    let .Some(o) = st.wm_readers.remove(e.id) else { return 0u32 }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        st.wm_readers.insert(e.id, move o)
+        return r
+    }
+    let cb = o.callback
+    let sid = o.store_id
+    free_com_header(mut st, o.base, 2u32)
+    if cb != 0u64 { com_release(mut st, cb) }
+    hdr_store_release(mut st, sid)
+    0u32
+}
+
+priv fn ar_get_output_props_inner(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    out_num: u32,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_out == 0u64 { return E_POINTER }
+    write_null_out(pp_out)
+    let .Some(e) = ar_lookup(st, this_va, 0u32) else { return E_INVALIDARG }
+    let .Some(o) = st.wm_readers.get_view(e.id) else { return E_INVALIDARG }
+    if out_num.to_u64() >= o.tracks.len() { return E_INVALIDARG }
+    let mt = o.tracks[out_num.to_u64()].media_type.clone_mt()
+    let .Some(props) = create_media_props(mut st, true, move mt, "Output ${out_num}", "") else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_out, props)
+    S_OK
+}
+
+pub fn dispatch_wm_ar_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => hr_to_rax(ar_qi_common(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => ar_add_ref_common(mut st, a.rcx, 0u32).to_u64()
+        2u32 => ar_release_common(mut st, a.rcx, 0u32).to_u64()
+        3u32 => { // Open
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let url = read_wide(a.rdx)
+            let .Some(ov) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let sid = ov.store_id
+            let tracks = match load_asf_from_path(mut st, url, sid) {
+                .Ok(t) => move t
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            com_add_ref(mut st, a.r8)
+            let .Some(o) = st.wm_readers.remove(e.id) else {
+                com_release(mut st, a.r8)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old_cb = o.callback
+            o.opened = true
+            o.started = false
+            o.paused = false
+            o.url = url
+            o.context = a.r9
+            o.tracks = move tracks
+            o.callback = a.r8
+            st.wm_readers.insert(e.id, move o)
+            if old_cb != 0u64 { com_release(mut st, old_cb) }
+            fire_status_callback(mut st, a.r8, WMT_OPENED, S_OK, a.r9)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // Close
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if !o.opened {
+                st.wm_readers.insert(e.id, move o)
+                return hr_to_rax(S_OK)
+            }
+            o.opened = false
+            o.started = false
+            o.paused = false
+            o.tracks.clear()
+            let cb = o.callback
+            let ctx = o.context
+            o.callback = 0u64
+            st.wm_readers.insert(e.id, move o)
+            if cb != 0u64 {
+                fire_status_callback(mut st, cb, WMT_CLOSED, S_OK, ctx)
+                com_release(mut st, cb)
+            }
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // GetOutputCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.tracks.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        6u32 => hr_to_rax(ar_get_output_props_inner(mut st, a.rcx, a.u32(1u64), a.r8))
+        7u32 => { // SetOutputProps
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if a.u32(1u64).to_u64() >= o.tracks.len() { E_INVALIDARG } else { S_OK })
+        }
+        8u32 => { // GetOutputFormatCount
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64).to_u64() >= o.tracks.len() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // GetOutputFormat
+            if a.u32(2u64) != 0u32 {
+                write_null_out(a.r9)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(ar_get_output_props_inner(mut st, a.rcx, a.u32(1u64), a.r9))
+        }
+        10u32 => { // Start (fRate in XMM3 ignored; pvContext at arg 4)
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let ctx = a.arg(4u64)
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if !o.opened {
+                st.wm_readers.insert(e.id, move o)
+                return hr_to_rax(NS_E_INVALID_REQUEST)
+            }
+            o.started = true
+            o.paused = false
+            o.context = ctx
+            let cb = o.callback
+            st.wm_readers.insert(e.id, move o)
+            if cb != 0u64 {
+                com_add_ref(mut st, cb)
+                fire_status_callback(mut st, cb, WMT_STARTED, S_OK, ctx)
+                fire_status_callback(mut st, cb, WMT_END_OF_STREAMING, S_OK, ctx)
+                fire_status_callback(mut st, cb, WMT_EOF, S_OK, ctx)
+                com_release(mut st, cb)
+            }
+            hr_to_rax(S_OK)
+        }
+        11u32 => { // Stop
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if !o.opened {
+                st.wm_readers.insert(e.id, move o)
+                return hr_to_rax(NS_E_INVALID_REQUEST)
+            }
+            o.started = false
+            o.paused = false
+            let cb = o.callback
+            let ctx = o.context
+            st.wm_readers.insert(e.id, move o)
+            if cb != 0u64 {
+                com_add_ref(mut st, cb)
+                fire_status_callback(mut st, cb, WMT_STOPPED, S_OK, ctx)
+                com_release(mut st, cb)
+            }
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // Pause
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if !o.started { NS_E_INVALID_REQUEST } else { o.paused = true; S_OK }
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        13u32 => { // Resume
+            let .Some(e) = ar_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if !o.paused { NS_E_INVALID_REQUEST } else { o.paused = false; S_OK }
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn ar_adv_write_bool(pf: u64, v: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pf == 0u64 { return E_POINTER }
+    let _ = guest_wr_i32(pf, if v { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn ar_adv_set_streams_sel(
+    mut tracks: Vec<OutputTrack>,
+    count: u16,
+    nums_va: u64,
+    sels_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count > 0u16 && (nums_va == 0u64 || sels_va == 0u64) { return E_INVALIDARG }
+    for i in 0u64..count.to_u64() {
+        let sn = guest_rd_u16(nums_va + i * 2u64) ?? 0u16
+        let sel = guest_rd_u32(sels_va + i * 4u64) ?? 0u32
+        if tracks_find_stream(tracks.view_of(), sn) is .Some(pos) {
+            tracks[pos].selection = sel
+        }
+    }
+    S_OK
+}
+
+pub fn dispatch_wm_ar_adv_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => hr_to_rax(ar_qi_common(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => ar_add_ref_common(mut st, a.rcx, 1u32).to_u64()
+        2u32 => ar_release_common(mut st, a.rcx, 1u32).to_u64()
+        3u32 => { // SetUserProvidedClock
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.user_clock = a.i32(1u64) != 0
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetUserProvidedClock
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(ar_adv_write_bool(a.rdx, o.user_clock))
+        }
+        5u32 => { // DeliverTime
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if !o.user_clock { NS_E_INVALID_REQUEST } else { o.user_time = a.rdx; S_OK }
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        6u32 => { // SetManualStreamSelection
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.manual_stream_sel = a.i32(1u64) != 0
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // GetManualStreamSelection
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(ar_adv_write_bool(a.rdx, o.manual_stream_sel))
+        }
+        8u32 => { // SetStreamsSelected
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = ar_adv_set_streams_sel(mut o.tracks, a.u16(1u64), a.r8, a.r9)
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        9u32 => { // GetStreamSelected
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            let _ = guest_wr_u32(a.r8, o.tracks[pos].selection)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // SetReceiveSelectionCallbacks
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.recv_sel_callbacks = a.i32(1u64) != 0
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        11u32 => { // GetReceiveSelectionCallbacks
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(ar_adv_write_bool(a.rdx, o.recv_sel_callbacks))
+        }
+        12u32 => { // SetReceiveStreamSamples
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) is .Some(pos) {
+                o.tracks[pos].read_compressed = a.i32(2u64) != 0
+                S_OK
+            } else {
+                NS_E_INVALID_STREAM
+            }
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        13u32 => { // GetReceiveStreamSamples
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            hr_to_rax(ar_adv_write_bool(a.r8, o.tracks[pos].read_compressed))
+        }
+        14u32 => { // SetAllocateForOutput
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if idx >= o.tracks.len() {
+                E_INVALIDARG
+            } else {
+                o.tracks[idx].allocate_for_output = a.i32(2u64) != 0
+                S_OK
+            }
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        15u32 => { // GetAllocateForOutput
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.tracks.len() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(ar_adv_write_bool(a.r8, o.tracks[idx].allocate_for_output))
+        }
+        16u32 => { // SetAllocateForStream
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) is .Some(pos) {
+                o.tracks[pos].allocate_for_stream = a.i32(2u64) != 0
+                S_OK
+            } else {
+                NS_E_INVALID_STREAM
+            }
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        17u32 => { // GetAllocateForStream
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            hr_to_rax(ar_adv_write_bool(a.r8, o.tracks[pos].allocate_for_stream))
+        }
+        20u32 => { // GetMaxOutputSampleSize
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.tracks.len() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, o.tracks[idx].max_sample_size)
+            hr_to_rax(S_OK)
+        }
+        21u32 => { // GetMaxStreamSampleSize
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            let _ = guest_wr_u32(a.r8, o.tracks[pos].max_sample_size)
+            hr_to_rax(S_OK)
+        }
+        23u32 => { // SetPlayMode
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.play_mode = a.u32(1u64)
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        24u32 => { // GetPlayMode
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.play_mode)
+            hr_to_rax(S_OK)
+        }
+        31u32 => { // GetOutputSetting
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wm_kv_get(o.output_settings.view_of(), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        }
+        32u32 => { // SetOutputSetting
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = wm_kv_set(mut o.output_settings, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u16(5u64))
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        34u32 => { // SetLogClientID
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.log_client_id = a.i32(1u64) != 0
+            st.wm_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        35u32 => { // GetLogClientID
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(ar_adv_write_bool(a.rdx, o.log_client_id))
+        }
+        37u32 => { // OpenStream
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, a.r8)
+            let .Some(o) = st.wm_readers.remove(e.id) else {
+                com_release(mut st, a.r8)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old_cb = o.callback
+            o.opened = true
+            o.started = false
+            o.paused = false
+            o.url = ""
+            o.context = a.r9
+            o.callback = a.r8
+            st.wm_readers.insert(e.id, move o)
+            if old_cb != 0u64 { com_release(mut st, old_cb) }
+            fire_status_callback(mut st, a.r8, WMT_OPENED, S_OK, a.r9)
+            hr_to_rax(S_OK)
+        }
+        48u32 => { // GetURL
+            let .Some(e) = ar_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_wide_out_u32(o.url, a.rdx, a.r8))
+        }
+        // SetClientInfo, NotifyLateDelivery, Preroll (fRate in XMM3), StopBuffering,
+        // StopNetStreaming, AddLogParam, SendLogParams, CancelSaveFileAs
+        19u32 | 22u32 | 33u32 | 36u32 | 38u32 | 44u32 | 45u32 | 47u32 => {
+            hr_to_rax(if ar_lookup(st, a.rcx, 1u32).is_none() { E_INVALIDARG } else { S_OK })
+        }
+        // GetStatistics, GetBufferProgress, GetDownloadProgress, GetSaveAsProgress,
+        // SaveFileAs, GetProtocolName, StartAtMarker (fRate in XMM3), StartAtPosition
+        // (fRate at stack arg 5), GetLanguageCount, GetLanguage, GetMaxSpeedFactor,
+        // IsUsingFastCache, CanSaveFileAs, SetPlayerHook, SetProtectStreamSamples
+        18u32 | 25u32 | 26u32 | 27u32 | 28u32 | 29u32 | 30u32 | 39u32 | 40u32
+        | 41u32 | 42u32 | 43u32 | 46u32 | 49u32 | 50u32 => {
+            hr_to_rax(if ar_lookup(st, a.rcx, 1u32).is_none() { E_INVALIDARG } else { E_NOTIMPL })
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wm_create_async_reader(
+    mut st: MfCodecs2State,
+    _p_unk_cert: u64,
+    _dw_rights: u32,
+    pp_reader: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_reader == 0u64 { return E_POINTER }
+    write_null_out(pp_reader)
+    let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { hdr_store_release(mut st, sid); return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_READER, id, [VT_WM_READER, VT_WM_READER_ADV]) else {
+        hdr_store_release(mut st, sid)
+        return E_OUTOFMEMORY
+    }
+    st.wm_readers.insert(id, AsyncReaderObj {
+        base, refs: 1u32, store_id: sid, opened: false, started: false, paused: false,
+        url: "", callback: 0u64, context: 0u64, user_clock: false, user_time: 0u64,
+        manual_stream_sel: false, recv_sel_callbacks: false, play_mode: 0u32,
+        log_client_id: false, tracks: [], output_settings: [],
+    })
+    let _ = guest_wr_u64(pp_reader, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWMSyncReader / IWMSyncReader2 (30 slots) + optional aggregate inner IUnknown
+// ---------------------------------------------------------------------------
+
+pub struct SyncReaderObj {
+    pub base: u64
+    pub num_views: u32
+    pub outer_va: u64
+    pub refs: u32
+    pub store_id: u32
+    pub opened: bool
+    pub range_start: u64
+    pub range_duration: i64
+    pub tracks: Vec<OutputTrack>
+    pub output_settings: Vec<WmKvSetting>
+    pub output_allocators: Map<u32, u64>
+    pub stream_allocators: Map<u32, u64>
+}
+
+priv fn sr_qi_nondelegating(
+    mut st: MfCodecs2State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IWMSYNCREADER || iid == IID_IWMSYNCREADER2 {
+        let .Some(o) = st.wm_sync_readers.remove(id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let base = o.base
+        st.wm_sync_readers.insert(id, move o)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    if iid == IID_IWMHEADERINFO || iid == IID_IWMHEADERINFO2 || iid == IID_IWMHEADERINFO3 {
+        let .Some(o) = st.wm_sync_readers.get_view(id) else { return E_INVALIDARG }
+        let sid = o.store_id
+        let .Some(hi) = create_header_info_tearoff(mut st, sid) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ppv, hi)
+        return S_OK
+    }
+    if iid == IID_IWMPROFILE || iid == IID_IWMPROFILE2 || iid == IID_IWMPROFILE3 {
+        let .Some(prof) = create_profile(mut st, WMT_VER_9_0, "SyncReaderProfile", "") else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ppv, prof)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn drain_u64_map(mut m: Map<u32, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        if m.lookup(keys[i]) is .Some(v) { out.push(v) }
+    }
+    m.clear()
+    move out
+}
+
+priv fn sr_add_ref_inner(mut st: MfCodecs2State, id: u32) -> u32 {
+    let .Some(o) = st.wm_sync_readers.remove(id) else { return 0u32 }
+    o.refs += 1u32
+    let r = o.refs
+    st.wm_sync_readers.insert(id, move o)
+    r
+}
+
+priv fn sr_release_inner(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(o) = st.wm_sync_readers.remove(id) else { return 0u32 }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        st.wm_sync_readers.insert(id, move o)
+        return r
+    }
+    let sid = o.store_id
+    let oa = drain_u64_map(mut o.output_allocators)
+    let sa = drain_u64_map(mut o.stream_allocators)
+    free_com_header(mut st, o.base, o.num_views)
+    for i in 0u64..oa.len() { com_release(mut st, oa[i]) }
+    for i in 0u64..sa.len() { com_release(mut st, sa[i]) }
+    hdr_store_release(mut st, sid)
+    0u32
+}
+
+priv fn sr_get_output_props_inner(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    out_num: u32,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_out == 0u64 { return E_POINTER }
+    write_null_out(pp_out)
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_SYNC_READER) else { return E_INVALIDARG }
+    if e.view != 0u32 { return E_INVALIDARG }
+    let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return E_INVALIDARG }
+    if out_num.to_u64() >= o.tracks.len() { return E_INVALIDARG }
+    let mt = o.tracks[out_num.to_u64()].media_type.clone_mt()
+    let .Some(props) = create_media_props(mut st, true, move mt, "Output ${out_num}", "") else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_out, props)
+    S_OK
+}
+
+pub fn dispatch_wm_sr_inner_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return 0u64
+    }
+    if e.view != 1u32 {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return 0u64
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN {
+                let _ = sr_add_ref_inner(mut st, e.id)
+                let _ = guest_wr_u64(a.r8, e.base + 8u64)
+                return hr_to_rax(S_OK)
+            }
+            if iid == IID_IWMSYNCREADER || iid == IID_IWMSYNCREADER2 {
+                let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                let outer = o.outer_va
+                let base = o.base
+                com_add_ref(mut st, outer)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(sr_qi_nondelegating(mut st, e.id, a.rdx, a.r8))
+        }
+        1u32 => sr_add_ref_inner(mut st, e.id).to_u64()
+        2u32 => sr_release_inner(mut st, e.id).to_u64()
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_wm_sr_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else {
+                write_null_out(a.r8)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if e.view != 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.outer_va != 0u64 {
+                let outer = o.outer_va
+                return hr_to_rax(com_call_hr(mut st, outer, 0u32, [a.rdx, a.r8]))
+            }
+            hr_to_rax(sr_qi_nondelegating(mut st, e.id, a.rdx, a.r8))
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return 0u64 }
+            if e.view != 0u32 { return 0u64 }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return 0u64 }
+            if o.outer_va != 0u64 {
+                let outer = o.outer_va
+                return com_add_ref_ret(mut st, outer).to_u64()
+            }
+            sr_add_ref_inner(mut st, e.id).to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return 0u64 }
+            if e.view != 0u32 { return 0u64 }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return 0u64 }
+            if o.outer_va != 0u64 {
+                let outer = o.outer_va
+                return com_release_ret(mut st, outer).to_u64()
+            }
+            sr_release_inner(mut st, e.id).to_u64()
+        }
+        3u32 => { // Open
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let win_path = read_wide(a.rdx)
+            let .Some(ov) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let sid = ov.store_id
+            let tracks = match load_asf_from_path(mut st, win_path, sid) {
+                .Ok(t) => move t
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.opened = true
+            o.tracks = move tracks
+            st.wm_sync_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // Close
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.opened = false
+            o.tracks.clear()
+            let oa = drain_u64_map(mut o.output_allocators)
+            let sa = drain_u64_map(mut o.stream_allocators)
+            st.wm_sync_readers.insert(e.id, move o)
+            for i in 0u64..oa.len() { com_release(mut st, oa[i]) }
+            for i in 0u64..sa.len() { com_release(mut st, sa[i]) }
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // SetRange
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.range_start = a.rdx
+            o.range_duration = a.r8.cast_signed()
+            st.wm_sync_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => hr_to_rax(if lookup_com(st, a.rcx, KIND_WM_SYNC_READER).is_none() { E_INVALIDARG } else { S_OK })
+        7u32 => { // GetNextSample
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if o.opened { NS_E_NO_MORE_SAMPLES } else { NS_E_INVALID_REQUEST })
+        }
+        8u32 => { // SetStreamsSelected
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = ar_adv_set_streams_sel(mut o.tracks, a.u16(1u64), a.r8, a.r9)
+            st.wm_sync_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        9u32 => { // GetStreamSelected
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            let _ = guest_wr_u32(a.r8, o.tracks[pos].selection)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // SetReadStreamSamples
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) is .Some(pos) {
+                o.tracks[pos].read_compressed = a.i32(2u64) != 0
+                S_OK
+            } else {
+                NS_E_INVALID_STREAM
+            }
+            st.wm_sync_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        11u32 => { // GetReadStreamSamples
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            hr_to_rax(ar_adv_write_bool(a.r8, o.tracks[pos].read_compressed))
+        }
+        12u32 => { // GetOutputSetting
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wm_kv_get(o.output_settings.view_of(), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        }
+        13u32 => { // SetOutputSetting
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = wm_kv_set(mut o.output_settings, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u16(5u64))
+            st.wm_sync_readers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        14u32 => { // GetOutputCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.tracks.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        15u32 => hr_to_rax(sr_get_output_props_inner(mut st, a.rcx, a.u32(1u64), a.r8))
+        16u32 => { // SetOutputProps
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if a.u32(1u64).to_u64() >= o.tracks.len() { E_INVALIDARG } else { S_OK })
+        }
+        17u32 => { // GetOutputFormatCount
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64).to_u64() >= o.tracks.len() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        18u32 => { // GetOutputFormat
+            if a.u32(2u64) != 0u32 {
+                write_null_out(a.r9)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(sr_get_output_props_inner(mut st, a.rcx, a.u32(1u64), a.r9))
+        }
+        19u32 => { // GetOutputNumberForStream
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            let _ = guest_wr_u32(a.r8, pos.to_u32())
+            hr_to_rax(S_OK)
+        }
+        20u32 => { // GetStreamNumberForOutput
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.tracks.len() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u16(a.r8, o.tracks[idx].stream_num)
+            hr_to_rax(S_OK)
+        }
+        21u32 => { // GetMaxOutputSampleSize
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.tracks.len() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, o.tracks[idx].max_sample_size)
+            hr_to_rax(S_OK)
+        }
+        22u32 => { // GetMaxStreamSampleSize
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pos) = tracks_find_stream(o.tracks.view_of(), a.u16(1u64)) else { return hr_to_rax(NS_E_INVALID_STREAM) }
+            let _ = guest_wr_u32(a.r8, o.tracks[pos].max_sample_size)
+            hr_to_rax(S_OK)
+        }
+        23u32 => { // OpenStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.opened = true
+            st.wm_sync_readers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        24u32 => hr_to_rax(if lookup_com(st, a.rcx, KIND_WM_SYNC_READER).is_none() { E_INVALIDARG } else { E_NOTIMPL })
+        25u32 => { // SetRangeByFrameEx
+            if lookup_com(st, a.rcx, KIND_WM_SYNC_READER).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let p_start = a.arg(4u64)
+            if p_start != 0u64 { let _ = guest_wr_u64(p_start, 0u64) }
+            hr_to_rax(S_OK)
+        }
+        26u32 | 28u32 => { // SetAllocateForOutput / SetAllocateForStream
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let key = a.u32(1u64)
+            let p_alloc = a.r8
+            if p_alloc != 0u64 { com_add_ref(mut st, p_alloc) }
+            let .Some(o) = st.wm_sync_readers.remove(e.id) else {
+                if p_alloc != 0u64 { com_release(mut st, p_alloc) }
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old: u64 = if slot == 26u32 {
+                let prev = o.output_allocators.remove(key) ?? 0u64
+                if p_alloc != 0u64 { o.output_allocators.insert(key, p_alloc) }
+                prev
+            } else {
+                let prev = o.stream_allocators.remove(key) ?? 0u64
+                if p_alloc != 0u64 { o.stream_allocators.insert(key, p_alloc) }
+                prev
+            }
+            st.wm_sync_readers.insert(e.id, move o)
+            if old != 0u64 { com_release(mut st, old) }
+            hr_to_rax(S_OK)
+        }
+        27u32 | 29u32 => { // GetAllocateForOutput / GetAllocateForStream
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else { return hr_to_rax(E_INVALIDARG) }
+            let key = a.u32(1u64)
+            let .Some(o) = st.wm_sync_readers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let found = if slot == 27u32 {
+                o.output_allocators.lookup(key) ?? 0u64
+            } else {
+                o.stream_allocators.lookup(key) ?? 0u64
+            }
+            if found != 0u64 {
+                com_add_ref(mut st, found)
+                let _ = guest_wr_u64(a.r8, found)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn create_sync_reader_internal(
+    mut st: MfCodecs2State,
+    outer_va: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_out == 0u64 { return E_POINTER }
+    write_null_out(pp_out)
+    let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { hdr_store_release(mut st, sid); return E_OUTOFMEMORY }
+    let num_views: u32 = if outer_va != 0u64 { 2u32 } else { 1u32 }
+    let base_opt = if outer_va != 0u64 {
+        alloc_com_header(mut st, KIND_WM_SYNC_READER, id, [VT_WM_SYNC_READER, VT_WM_SYNC_INNER])
+    } else {
+        alloc_com_header(mut st, KIND_WM_SYNC_READER, id, [VT_WM_SYNC_READER])
+    }
+    let .Some(base) = base_opt else {
+        hdr_store_release(mut st, sid)
+        return E_OUTOFMEMORY
+    }
+    st.wm_sync_readers.insert(id, SyncReaderObj {
+        base, num_views, outer_va, refs: 1u32, store_id: sid, opened: false,
+        range_start: 0u64, range_duration: 0i64, tracks: [], output_settings: [],
+        output_allocators: Map.new(), stream_allocators: Map.new(),
+    })
+    let out_va = if outer_va != 0u64 { base + 8u64 } else { base }
+    let _ = guest_wr_u64(pp_out, out_va)
+    S_OK
+}
+
+priv fn wm_create_sync_reader(
+    mut st: MfCodecs2State,
+    _p_unk_cert: u64,
+    _dw_rights: u32,
+    pp_sync_reader: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_sync_reader_internal(mut st, 0u64, pp_sync_reader)
+}
+
+/// Wine's private sync-reader factory used by `winegstreamer` (slice `0x95`).
+/// When `controller != 0`, returns the non-delegating inner `IUnknown` whose
+/// `IWMSyncReader`/`IWMSyncReader2` view delegates `IUnknown` to `controller`.
+pub fn create_wine_sync_reader(
+    mut st: MfCodecs2State,
+    controller: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_sync_reader_internal(mut st, controller, pp_out)
+}

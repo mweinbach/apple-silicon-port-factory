@@ -1,0 +1,1185 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmvcore.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/wmvcore/:
+// Copyright 2012 Austin English
+// Copyright 2015 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `wmvcore.dll` core COM objects (`INSSBuffer3`, shared ref-counted
+/// `HeaderInfoStore`, `IWMHeaderInfo3` tear-off, `IWMMetadataEditor`,
+/// `IWMIndexer2`), shared output/input setting key-value helpers, URL/scheme
+/// validation, and top-level `WM*` DLL entry points.
+namespace win32_t3_mf_codecs_2
+
+// ---------------------------------------------------------------------------
+// Shared `(index, name) -> (attr_type, bytes)` setting helper (avoids tuple Map keys)
+// ---------------------------------------------------------------------------
+
+pub struct WmKvSetting {
+    pub idx: u32
+    pub name: str
+    pub attr_type: u32
+    pub value: Vec<u8>
+}
+
+pub fn wm_kv_get(
+    list: [WmKvSetting],
+    idx: u32,
+    name_va: u64,
+    ptype_va: u64,
+    val_va: u64,
+    plen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || ptype_va == 0u64 || plen_va == 0u64 { return E_POINTER }
+    let key = read_wide(name_va)
+    for i in 0u64..list.len() {
+        let e = list[i]
+        if e.idx == idx && e.name == key {
+            let _ = guest_wr_u32(ptype_va, e.attr_type)
+            let needed64 = if e.value.len() > std.u16.MAX.to_u64() { std.u16.MAX.to_u64() } else { e.value.len() }
+            let needed = needed64.to_u16()
+            let avail = guest_rd_u16(plen_va) ?? 0u16
+            let _ = guest_wr_u16(plen_va, needed)
+            if val_va != 0u64 {
+                if avail < needed { return NS_E_SDK_BUFFERTOOSMALL }
+                if needed64 > 0u64 {
+                    if !guest_write_slice(val_va, e.value.view_of()[0u64..needed64]) { return E_POINTER }
+                }
+            }
+            return S_OK
+        }
+    }
+    ASF_E_NOTFOUND
+}
+
+pub fn wm_kv_set(
+    mut list: Vec<WmKvSetting>,
+    idx: u32,
+    name_va: u64,
+    attr_type: u32,
+    val_va: u64,
+    len: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || (len > 0u16 && val_va == 0u64) { return E_INVALIDARG }
+    let key = read_wide(name_va)
+    let data: Vec<u8> = if len > 0u16 {
+        let .Some(v) = guest_read_vec(val_va, len.to_u64()) else { return E_INVALIDARG }
+        move v
+    } else {
+        []
+    }
+    for i in 0u64..list.len() {
+        if list[i].idx == idx && list[i].name == key {
+            list[i].attr_type = attr_type
+            list[i].value = move data
+            return S_OK
+        }
+    }
+    list.push(WmKvSetting { idx, name: key, attr_type, value: move data })
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Generic ordered-removal helper for `Vec<T>` without relying on std method names
+// ---------------------------------------------------------------------------
+
+pub fn wm_vec_remove_at<T>(mut v: Vec<T>, idx: u64) -> bool {
+    if idx >= v.len() { return false }
+    let tail: Vec<T> = []
+    let count = v.len() - idx - 1u64
+    for _ in 0u64..count {
+        if (try v.pop()).ok() is .Some(x) { tail.push(move x) }
+    }
+    let _ = (try v.pop()).is_ok()
+    while !tail.is_empty() {
+        if (try tail.pop()).ok() is .Some(x) { v.push(move x) }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// INSSBuffer / INSSBuffer2 / INSSBuffer3 (12 slots)
+// Backing bytes live in `st.heap` so `GetBuffer` returns a stable guest VA.
+// ---------------------------------------------------------------------------
+
+pub struct NssPropEntry {
+    pub id: port_bytes.Guid
+    pub data: Vec<u8>
+}
+
+pub struct NssBufferObj {
+    pub base: u64
+    pub refs: u32
+    pub buf_va: u64
+    pub cap: u32
+    pub len: u32
+    pub sample_props: Vec<u8>
+    pub props: Vec<NssPropEntry>
+}
+
+pub fn create_nss_buffer(mut st: MfCodecs2State, max_len: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let alloc_sz: u64 = if max_len == 0u32 { 8u64 } else { max_len.to_u64() }
+    let .Some(buf_va) = scratch_alloc(mut st, alloc_sz) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_NSS_BUF, id, [VT_WM_NSS_BUF]) else {
+        scratch_free(mut st, buf_va)
+        return .None
+    }
+    st.wm_nss_bufs.insert(id, NssBufferObj {
+        base, refs: 1u32, buf_va, cap: max_len, len: 0u32, sample_props: [], props: [],
+    })
+    .Some(base)
+}
+
+priv fn nss_qi(mut st: MfCodecs2State, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_NSS_BUF) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_INSSBUFFER || iid == IID_INSSBUFFER2 || iid == IID_INSSBUFFER3 {
+        let .Some(o) = st.wm_nss_bufs.remove(e.id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let base = o.base
+        st.wm_nss_bufs.insert(e.id, move o)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn nss_add_ref(mut st: MfCodecs2State, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_NSS_BUF) else { return 0u32 }
+    let .Some(o) = st.wm_nss_bufs.remove(e.id) else { return 0u32 }
+    o.refs += 1u32
+    let r = o.refs
+    st.wm_nss_bufs.insert(e.id, move o)
+    r
+}
+
+priv fn nss_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_NSS_BUF) else { return 0u32 }
+    let .Some(o) = st.wm_nss_bufs.remove(e.id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        scratch_free(mut st, o.buf_va)
+        free_com_header(mut st, o.base, 1u32)
+        return 0u32
+    }
+    o.refs -= 1u32
+    let r = o.refs
+    st.wm_nss_bufs.insert(e.id, move o)
+    r
+}
+
+pub fn dispatch_wm_nss_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => hr_to_rax(nss_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => nss_add_ref(mut st, a.rcx).to_u64()
+        2u32 => nss_release(mut st, a.rcx).to_u64()
+        3u32 => { // GetLength
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_nss_bufs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.len)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // SetLength
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_nss_bufs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let req = a.u32(1u64)
+            let hr = if req > o.cap { E_INVALIDARG } else { o.len = req; S_OK }
+            st.wm_nss_bufs.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        5u32 => { // GetMaxLength
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_nss_bufs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.cap)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetBuffer
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_nss_bufs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, o.buf_va)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // GetBufferAndLength
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_nss_bufs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, o.buf_va)
+            let _ = guest_wr_u32(a.r8, o.len)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetSampleProperties
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_nss_bufs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let sz = a.u32(1u64).to_u64()
+            let n = if sz < o.sample_props.len() { sz } else { o.sample_props.len() }
+            if n > 0u64 {
+                if !guest_write_slice(a.r8, o.sample_props.view_of()[0u64..n]) { return hr_to_rax(E_POINTER) }
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // SetSampleProperties
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let sz = a.u32(1u64).to_u64()
+            if sz > 0u64 && a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let data: Vec<u8> = if sz > 0u64 {
+                let .Some(v) = guest_read_vec(a.r8, sz) else { return hr_to_rax(E_INVALIDARG) }
+                move v
+            } else {
+                []
+            }
+            let .Some(o) = st.wm_nss_bufs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.sample_props = move data
+            st.wm_nss_bufs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // SetProperty
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let sz = a.u32(3u64).to_u64()
+            if sz > 0u64 && a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let data: Vec<u8> = if sz > 0u64 {
+                let .Some(v) = guest_read_vec(a.r8, sz) else { return hr_to_rax(E_INVALIDARG) }
+                move v
+            } else {
+                []
+            }
+            let .Some(o) = st.wm_nss_bufs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let found = for i in 0u64..o.props.len() {
+                if o.props[i].id == g {
+                    o.props[i].data = vec_u8_clone(data.view_of())
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                o.props.push(NssPropEntry { id: g, data: move data })
+            }
+            st.wm_nss_bufs.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        11u32 => { // GetProperty
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NSS_BUF) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_nss_bufs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            for i in 0u64..o.props.len() {
+                if o.props[i].id == g {
+                    let dlen = o.props[i].data.len()
+                    let avail = (guest_rd_u32(a.r9) ?? 0u32).to_u64()
+                    let _ = guest_wr_u32(a.r9, dlen.to_u32())
+                    if a.r8 == 0u64 { return hr_to_rax(S_OK) }
+                    if avail < dlen { return hr_to_rax(NS_E_SDK_BUFFERTOOSMALL) }
+                    if dlen > 0u64 {
+                        if !guest_write_slice(a.r8, o.props[i].data.view_of()) { return hr_to_rax(E_POINTER) }
+                    }
+                    return hr_to_rax(S_OK)
+                }
+            }
+            hr_to_rax(ASF_E_NOTFOUND)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared ref-counted `HeaderInfoStore` + `IWMHeaderInfo3` tear-off (24 slots)
+// ---------------------------------------------------------------------------
+
+pub struct WmAttrEntry {
+    pub stream_num: u16
+    pub name: str
+    pub attr_type: u32
+    pub lang_index: u16
+    pub value: Vec<u8>
+}
+
+pub struct WmMarker {
+    pub name: str
+    pub time_100ns: u64
+}
+
+pub struct WmScript {
+    pub script_type: str
+    pub command: str
+    pub time_100ns: u64
+}
+
+pub struct WmCodecEntry {
+    pub name: str
+    pub description: str
+    pub codec_type: u32
+    pub codec_info: Vec<u8>
+}
+
+pub struct HeaderInfoStore {
+    pub refs: u32
+    pub attrs: Vec<WmAttrEntry>
+    pub markers: Vec<WmMarker>
+    pub scripts: Vec<WmScript>
+    pub codecs: Vec<WmCodecEntry>
+}
+
+@derive(Copy)
+pub struct HeaderInfoObj {
+    pub base: u64
+    pub refs: u32
+    pub store_id: u32
+}
+
+pub fn hdr_store_new(mut st: MfCodecs2State) -> Option<u32> {
+    let .Some(sid) = alloc_obj_id(mut st) else { return .None }
+    st.wm_hdr_stores.insert(sid, HeaderInfoStore {
+        refs: 1u32, attrs: [], markers: [], scripts: [], codecs: [],
+    })
+    .Some(sid)
+}
+
+pub fn hdr_store_add_ref(mut st: MfCodecs2State, sid: u32) {
+    let .Some(s) = st.wm_hdr_stores.remove(sid) else { return }
+    s.refs += 1u32
+    st.wm_hdr_stores.insert(sid, move s)
+}
+
+pub fn hdr_store_release(mut st: MfCodecs2State, sid: u32) {
+    let .Some(s) = st.wm_hdr_stores.remove(sid) else { return }
+    if s.refs <= 1u32 { return }
+    s.refs -= 1u32
+    st.wm_hdr_stores.insert(sid, move s)
+}
+
+priv fn hdr_store_set_raw(
+    mut s: HeaderInfoStore,
+    stream_num: u16,
+    name: str,
+    attr_type: u32,
+    lang_index: u16,
+    move value: Vec<u8>,
+) {
+    for i in 0u64..s.attrs.len() {
+        if s.attrs[i].stream_num == stream_num && std.text.eq_ignore_ascii_case(s.attrs[i].name, name) {
+            s.attrs[i].attr_type = attr_type
+            s.attrs[i].lang_index = lang_index
+            s.attrs[i].value = move value
+            return
+        }
+    }
+    s.attrs.push(WmAttrEntry { stream_num, name: name.clone(), attr_type, lang_index, value: move value })
+}
+
+priv fn hdr_store_set_u32(mut s: HeaderInfoStore, stream: u16, name: str, attr_type: u32, v: u32) {
+    let b: Vec<u8> = []
+    vec_u8_push_u32_le(mut b, v)
+    hdr_store_set_raw(mut s, stream, name, attr_type, 0u16, move b)
+}
+
+priv fn hdr_store_set_u64(mut s: HeaderInfoStore, stream: u16, name: str, v: u64) {
+    let b: Vec<u8> = []
+    vec_u8_push_u64_le(mut b, v)
+    hdr_store_set_raw(mut s, stream, name, WMT_TYPE_QWORD, 0u16, move b)
+}
+
+priv fn hdr_store_set_str(mut s: HeaderInfoStore, stream: u16, name: str, val: str) {
+    let b = win32_rt_base.utf8_to_utf16le_z(val)
+    hdr_store_set_raw(mut s, stream, name, WMT_TYPE_STRING, 0u16, move b)
+}
+
+pub fn hdr_store_populate_from_asf(mut st: MfCodecs2State, sid: u32, info: AsfHeaderInfo) {
+    let .Some(s) = st.wm_hdr_stores.remove(sid) else { return }
+    s.attrs.clear()
+    hdr_store_set_u64(mut s, 0u16, "Duration", info.play_duration_100ns)
+    hdr_store_set_u32(mut s, 0u16, "Bitrate", WMT_TYPE_DWORD, info.max_bitrate)
+    hdr_store_set_u32(mut s, 0u16, "Seekable", WMT_TYPE_BOOL, if (info.flags & 0x02u32) != 0u32 { 1u32 } else { 0u32 })
+    hdr_store_set_u32(mut s, 0u16, "Is_Protected", WMT_TYPE_BOOL, if info.is_protected { 1u32 } else { 0u32 })
+    let has_audio = false
+    let has_video = false
+    for i in 0u64..info.streams.len() {
+        let stype = info.streams[i].stream_type
+        if stype == ASF_AUDIO_MEDIA { has_audio = true }
+        if stype == ASF_VIDEO_MEDIA { has_video = true }
+    }
+    hdr_store_set_u32(mut s, 0u16, "HasAudio", WMT_TYPE_BOOL, if has_audio { 1u32 } else { 0u32 })
+    hdr_store_set_u32(mut s, 0u16, "HasVideo", WMT_TYPE_BOOL, if has_video { 1u32 } else { 0u32 })
+    if !info.title.is_empty() { hdr_store_set_str(mut s, 0u16, "Title", info.title) }
+    if !info.author.is_empty() { hdr_store_set_str(mut s, 0u16, "Author", info.author) }
+    if !info.copyright.is_empty() { hdr_store_set_str(mut s, 0u16, "Copyright", info.copyright) }
+    if !info.description.is_empty() { hdr_store_set_str(mut s, 0u16, "Description", info.description) }
+    st.wm_hdr_stores.insert(sid, move s)
+}
+
+pub fn create_header_info_tearoff(mut st: MfCodecs2State, sid: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_HDR_INFO, id, [VT_WM_HDR_INFO]) else { return .None }
+    hdr_store_add_ref(mut st, sid)
+    st.wm_hdr_infos.insert(id, HeaderInfoObj { base, refs: 1u32, store_id: sid })
+    .Some(base)
+}
+
+priv fn hi_store_id(st: MfCodecs2State, this_va: u64) -> Option<u32> {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_HDR_INFO) else { return .None }
+    let .Some(o) = st.wm_hdr_infos.get_view(e.id) else { return .None }
+    .Some(o.store_id)
+}
+
+priv fn hi_find_nth_attr(s: HeaderInfoStore, stream_num: u16, wildcard: bool, target: u64) -> Option<u64> {
+    let seen: u64 = 0u64
+    for i in 0u64..s.attrs.len() {
+        if (wildcard && stream_num == 0xFFFFu16) || s.attrs[i].stream_num == stream_num {
+            if seen == target { return .Some(i) }
+            seen += 1u64
+        }
+    }
+    .None
+}
+
+priv fn hi_qi(mut st: MfCodecs2State, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_HDR_INFO) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IWMHEADERINFO || iid == IID_IWMHEADERINFO2 || iid == IID_IWMHEADERINFO3 {
+        let .Some(o) = st.wm_hdr_infos.remove(e.id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let base = o.base
+        st.wm_hdr_infos.insert(e.id, move o)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn hi_add_ref(mut st: MfCodecs2State, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_HDR_INFO) else { return 0u32 }
+    let .Some(o) = st.wm_hdr_infos.remove(e.id) else { return 0u32 }
+    o.refs += 1u32
+    let r = o.refs
+    st.wm_hdr_infos.insert(e.id, move o)
+    r
+}
+
+priv fn hi_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_HDR_INFO) else { return 0u32 }
+    let .Some(o) = st.wm_hdr_infos.remove(e.id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        let sid = o.store_id
+        free_com_header(mut st, o.base, 1u32)
+        hdr_store_release(mut st, sid)
+        return 0u32
+    }
+    o.refs -= 1u32
+    let r = o.refs
+    st.wm_hdr_infos.insert(e.id, move o)
+    r
+}
+
+priv fn hi_get_attr_count(st: MfCodecs2State, this_va: u64, stream_num: u16, p_count: u64, wildcard: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_count == 0u64 { return E_POINTER }
+    let .Some(sid) = hi_store_id(st, this_va) else { return E_INVALIDARG }
+    let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
+    let n: u64 = if wildcard && stream_num == 0xFFFFu16 {
+        s.attrs.len()
+    } else {
+        let c: u64 = 0u64
+        for i in 0u64..s.attrs.len() {
+            if s.attrs[i].stream_num == stream_num { c += 1u64 }
+        }
+        c
+    }
+    let out = if n > std.u16.MAX.to_u64() { std.u16.MAX } else { n.to_u16() }
+    let _ = guest_wr_u16(p_count, out)
+    S_OK
+}
+
+priv fn hi_get_attr_by_index(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
+    let p_stream = a.r8
+    let name_va = a.r9
+    let p_name_len = a.arg(4u64)
+    let p_type = a.arg(5u64)
+    let val_va = a.arg(6u64)
+    let p_len = a.arg(7u64)
+    if p_stream == 0u64 || p_name_len == 0u64 || p_type == 0u64 || p_len == 0u64 { return E_POINTER }
+    let stream = guest_rd_u16(p_stream) ?? 0u16
+    let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
+    let .Some(pos) = hi_find_nth_attr(s, stream, false, a.u16(1u64).to_u64()) else { return ASF_E_NOTFOUND }
+    let entry = s.attrs[pos]
+    let _ = guest_wr_u32(p_type, entry.attr_type)
+    let hr_name = write_wide_out_u16(entry.name, name_va, p_name_len)
+    let needed64 = if entry.value.len() > std.u16.MAX.to_u64() { std.u16.MAX.to_u64() } else { entry.value.len() }
+    let needed = needed64.to_u16()
+    let avail = guest_rd_u16(p_len) ?? 0u16
+    let _ = guest_wr_u16(p_len, needed)
+    if hr_name < 0 { return hr_name }
+    if val_va != 0u64 {
+        if avail < needed { return NS_E_SDK_BUFFERTOOSMALL }
+        if needed64 > 0u64 {
+            if !guest_write_slice(val_va, entry.value.view_of()[0u64..needed64]) { return E_POINTER }
+        }
+    }
+    S_OK
+}
+
+priv fn hi_get_attr_by_name(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
+    let p_stream = a.rdx
+    let name_va = a.r8
+    let p_type = a.r9
+    let val_va = a.arg(4u64)
+    let p_len = a.arg(5u64)
+    if p_stream == 0u64 || name_va == 0u64 || p_type == 0u64 || p_len == 0u64 { return E_POINTER }
+    let stream = guest_rd_u16(p_stream) ?? 0u16
+    let key = read_wide(name_va)
+    let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
+    for i in 0u64..s.attrs.len() {
+        let entry = s.attrs[i]
+        if (stream == 0xFFFFu16 || entry.stream_num == stream) && std.text.eq_ignore_ascii_case(entry.name, key) {
+            let _ = guest_wr_u16(p_stream, entry.stream_num)
+            let _ = guest_wr_u32(p_type, entry.attr_type)
+            let needed64 = if entry.value.len() > std.u16.MAX.to_u64() { std.u16.MAX.to_u64() } else { entry.value.len() }
+            let needed = needed64.to_u16()
+            let avail = guest_rd_u16(p_len) ?? 0u16
+            let _ = guest_wr_u16(p_len, needed)
+            if val_va != 0u64 {
+                if avail < needed { return NS_E_SDK_BUFFERTOOSMALL }
+                if needed64 > 0u64 {
+                    if !guest_write_slice(val_va, entry.value.view_of()[0u64..needed64]) { return E_POINTER }
+                }
+            }
+            return S_OK
+        }
+    }
+    ASF_E_NOTFOUND
+}
+
+priv fn hi_get_codec_info(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
+    let index = a.u32(1u64).to_u64()
+    let p_name_len = a.r8
+    let name_va = a.r9
+    let p_desc_len = a.arg(4u64)
+    let desc_va = a.arg(5u64)
+    let p_codec_type = a.arg(6u64)
+    let p_info_cnt = a.arg(7u64)
+    let codec_info_va = a.arg(8u64)
+    if p_name_len == 0u64 || p_desc_len == 0u64 || p_codec_type == 0u64 || p_info_cnt == 0u64 { return E_POINTER }
+    let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
+    if index >= s.codecs.len() { return NS_E_INVALID_INDEX }
+    let c = s.codecs[index]
+    let _ = guest_wr_u32(p_codec_type, c.codec_type)
+    let hr1 = write_wide_out_u16(c.name, name_va, p_name_len)
+    let hr2 = write_wide_out_u16(c.description, desc_va, p_desc_len)
+    let needed64 = if c.codec_info.len() > std.u16.MAX.to_u64() { std.u16.MAX.to_u64() } else { c.codec_info.len() }
+    let needed = needed64.to_u16()
+    let avail = guest_rd_u16(p_info_cnt) ?? 0u16
+    let _ = guest_wr_u16(p_info_cnt, needed)
+    if hr1 < 0 { return hr1 }
+    if hr2 < 0 { return hr2 }
+    if codec_info_va != 0u64 {
+        if avail < needed { return NS_E_SDK_BUFFERTOOSMALL }
+        if needed64 > 0u64 {
+            if !guest_write_slice(codec_info_va, c.codec_info.view_of()[0u64..needed64]) { return E_POINTER }
+        }
+    }
+    S_OK
+}
+
+priv fn hi_get_attr_indices(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
+    let stream_num = a.u16(1u64)
+    let name_va = a.r8
+    let p_lang = a.r9
+    let indices_va = a.arg(4u64)
+    let p_count = a.arg(5u64)
+    if p_count == 0u64 { return E_POINTER }
+    let has_name = name_va != 0u64
+    let filter_name = if has_name { read_wide(name_va) } else { "" }
+    let has_lang = p_lang != 0u64
+    let filter_lang = if has_lang { guest_rd_u16(p_lang) ?? 0u16 } else { 0u16 }
+    let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
+    let matched: Vec<u16> = []
+    let seen: u64 = 0u64
+    for i in 0u64..s.attrs.len() {
+        let entry = s.attrs[i]
+        if stream_num != 0xFFFFu16 && entry.stream_num != stream_num { continue }
+        let idx = seen
+        seen += 1u64
+        if has_name && !std.text.eq_ignore_ascii_case(entry.name, filter_name) { continue }
+        if has_lang && entry.lang_index != filter_lang { continue }
+        matched.push(idx.to_u16())
+    }
+    let needed64 = if matched.len() > std.u16.MAX.to_u64() { std.u16.MAX.to_u64() } else { matched.len() }
+    let needed = needed64.to_u16()
+    let avail = guest_rd_u16(p_count) ?? 0u16
+    let _ = guest_wr_u16(p_count, needed)
+    if indices_va != 0u64 {
+        if avail < needed { return NS_E_SDK_BUFFERTOOSMALL }
+        for i in 0u64..needed64 {
+            let _ = guest_wr_u16(indices_va + i * 2u64, matched[i])
+        }
+    }
+    S_OK
+}
+
+priv fn hi_get_attr_by_index_ex(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
+    let stream_num = a.u16(1u64)
+    let index = a.u16(2u64).to_u64()
+    let name_va = a.r9
+    let p_name_len = a.arg(4u64)
+    let p_type = a.arg(5u64)
+    let p_lang = a.arg(6u64)
+    let val_va = a.arg(7u64)
+    let p_data_len = a.arg(8u64)
+    if p_name_len == 0u64 || p_type == 0u64 || p_lang == 0u64 || p_data_len == 0u64 { return E_POINTER }
+    let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
+    let .Some(pos) = hi_find_nth_attr(s, stream_num, true, index) else { return ASF_E_NOTFOUND }
+    let entry = s.attrs[pos]
+    let _ = guest_wr_u32(p_type, entry.attr_type)
+    let _ = guest_wr_u16(p_lang, entry.lang_index)
+    let hr_name = write_wide_out_u16(entry.name, name_va, p_name_len)
+    let needed = entry.value.len().to_u32()
+    let avail = guest_rd_u32(p_data_len) ?? 0u32
+    let _ = guest_wr_u32(p_data_len, needed)
+    if hr_name < 0 { return hr_name }
+    if val_va != 0u64 {
+        if avail < needed { return NS_E_SDK_BUFFERTOOSMALL }
+        if needed > 0u32 {
+            if !guest_write_slice(val_va, entry.value.view_of()) { return E_POINTER }
+        }
+    }
+    S_OK
+}
+
+pub fn dispatch_wm_hi_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => hr_to_rax(hi_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => hi_add_ref(mut st, a.rcx).to_u64()
+        2u32 => hi_release(mut st, a.rcx).to_u64()
+        3u32 => hr_to_rax(hi_get_attr_count(st, a.rcx, a.u16(1u64), a.r8, false))
+        4u32 => hr_to_rax(hi_get_attr_by_index(st, a))
+        5u32 => hr_to_rax(hi_get_attr_by_name(st, a))
+        6u32 => { // SetAttribute
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let name_va = a.r8
+            let val_va = a.arg(4u64)
+            let len = a.u16(5u64).to_u64()
+            if name_va == 0u64 || (len > 0u64 && val_va == 0u64) { return hr_to_rax(E_INVALIDARG) }
+            let key = read_wide(name_va)
+            let data: Vec<u8> = if len > 0u64 {
+                let .Some(v) = guest_read_vec(val_va, len) else { return hr_to_rax(E_INVALIDARG) }
+                move v
+            } else {
+                []
+            }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            hdr_store_set_raw(mut s, a.u16(1u64), key, a.u32(3u64), 0u16, move data)
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // GetMarkerCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let n = if s.markers.len() > std.u16.MAX.to_u64() { std.u16.MAX } else { s.markers.len().to_u16() }
+            let _ = guest_wr_u16(a.rdx, n)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetMarker
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let p_name_len = a.r9
+            let p_time = a.arg(4u64)
+            if p_name_len == 0u64 || p_time == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u16(1u64).to_u64()
+            if idx >= s.markers.len() { return hr_to_rax(NS_E_INVALID_INDEX) }
+            let _ = guest_wr_u64(p_time, s.markers[idx].time_100ns)
+            hr_to_rax(write_wide_out_u16(s.markers[idx].name, a.r8, p_name_len))
+        }
+        9u32 => { // AddMarker
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            s.markers.push(WmMarker { name, time_100ns: a.r8 })
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // RemoveMarker
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let ok = wm_vec_remove_at(mut s.markers, a.u16(1u64).to_u64())
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(if ok { S_OK } else { NS_E_INVALID_INDEX })
+        }
+        11u32 => { // GetScriptCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let n = if s.scripts.len() > std.u16.MAX.to_u64() { std.u16.MAX } else { s.scripts.len().to_u16() }
+            let _ = guest_wr_u16(a.rdx, n)
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // GetScript
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let p_type_len = a.r9
+            let cmd_va = a.arg(4u64)
+            let p_cmd_len = a.arg(5u64)
+            let p_time = a.arg(6u64)
+            if p_type_len == 0u64 || p_cmd_len == 0u64 || p_time == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u16(1u64).to_u64()
+            if idx >= s.scripts.len() { return hr_to_rax(NS_E_INVALID_INDEX) }
+            let _ = guest_wr_u64(p_time, s.scripts[idx].time_100ns)
+            let hr1 = write_wide_out_u16(s.scripts[idx].script_type, a.r8, p_type_len)
+            let hr2 = write_wide_out_u16(s.scripts[idx].command, cmd_va, p_cmd_len)
+            hr_to_rax(if hr1 < 0 { hr1 } else { hr2 })
+        }
+        13u32 => { // AddScript
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let stype = read_wide(a.rdx)
+            let cmd = read_wide(a.r8)
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            s.scripts.push(WmScript { script_type: stype, command: cmd, time_100ns: a.r9 })
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(S_OK)
+        }
+        14u32 => { // RemoveScript
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let ok = wm_vec_remove_at(mut s.scripts, a.u16(1u64).to_u64())
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(if ok { S_OK } else { NS_E_INVALID_INDEX })
+        }
+        15u32 => { // GetCodecInfoCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, s.codecs.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        16u32 => hr_to_rax(hi_get_codec_info(st, a))
+        17u32 => hr_to_rax(hi_get_attr_count(st, a.rcx, a.u16(1u64), a.r8, true))
+        18u32 => hr_to_rax(hi_get_attr_indices(st, a))
+        19u32 => hr_to_rax(hi_get_attr_by_index_ex(st, a))
+        20u32 => { // ModifyAttribute
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let val_va = a.arg(5u64)
+            let len = a.u32(6u64).to_u64()
+            if len > 0u64 && val_va == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let data: Vec<u8> = if len > 0u64 {
+                let .Some(v) = guest_read_vec(val_va, len) else { return hr_to_rax(E_INVALIDARG) }
+                move v
+            } else {
+                []
+            }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if hi_find_nth_attr(s, a.u16(1u64), true, a.u16(2u64).to_u64()) is .Some(pos) {
+                s.attrs[pos].attr_type = a.u32(3u64)
+                s.attrs[pos].lang_index = a.u16(4u64)
+                s.attrs[pos].value = move data
+                S_OK
+            } else {
+                ASF_E_NOTFOUND
+            }
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(hr)
+        }
+        21u32 => { // AddAttribute
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let stream_num = a.u16(1u64)
+            let name_va = a.r8
+            let p_index = a.r9
+            let attr_type = a.u32(4u64)
+            let lang_index = a.u16(5u64)
+            let val_va = a.arg(6u64)
+            let len = a.u32(7u64).to_u64()
+            if name_va == 0u64 || (len > 0u64 && val_va == 0u64) { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(name_va)
+            let data: Vec<u8> = if len > 0u64 {
+                let .Some(v) = guest_read_vec(val_va, len) else { return hr_to_rax(E_INVALIDARG) }
+                move v
+            } else {
+                []
+            }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let idx: u64 = 0u64
+            for i in 0u64..s.attrs.len() {
+                if s.attrs[i].stream_num == stream_num { idx += 1u64 }
+            }
+            s.attrs.push(WmAttrEntry { stream_num, name, attr_type, lang_index, value: move data })
+            st.wm_hdr_stores.insert(sid, move s)
+            if p_index != 0u64 {
+                let out = if idx > std.u16.MAX.to_u64() { std.u16.MAX } else { idx.to_u16() }
+                let _ = guest_wr_u16(p_index, out)
+            }
+            hr_to_rax(S_OK)
+        }
+        22u32 => { // DeleteAttribute
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if hi_find_nth_attr(s, a.u16(1u64), true, a.u16(2u64).to_u64()) is .Some(pos) {
+                let _ = wm_vec_remove_at(mut s.attrs, pos)
+                S_OK
+            } else {
+                ASF_E_NOTFOUND
+            }
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(hr)
+        }
+        23u32 => { // AddCodecInfo
+            let .Some(sid) = hi_store_id(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let desc = read_wide(a.r8)
+            let info_cnt = a.u16(4u64).to_u64()
+            let info_va = a.arg(5u64)
+            let info_bytes: Vec<u8> = if info_cnt > 0u64 && info_va != 0u64 {
+                guest_read_vec(info_va, info_cnt) ?? vec_u8_zeroed(info_cnt)
+            } else {
+                vec_u8_zeroed(info_cnt)
+            }
+            let .Some(s) = st.wm_hdr_stores.remove(sid) else { return hr_to_rax(E_INVALIDARG) }
+            s.codecs.push(WmCodecEntry { name, description: desc, codec_type: a.u32(3u64), codec_info: move info_bytes })
+            st.wm_hdr_stores.insert(sid, move s)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWMMetadataEditor (6 slots) + IWMHeaderInfo3 tear-off
+// ---------------------------------------------------------------------------
+
+pub struct EditorObj {
+    pub base: u64
+    pub refs: u32
+    pub opened: bool
+    pub opened_path: str
+    pub store_id: u32
+}
+
+pub fn dispatch_wm_editor_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => { // QueryInterface
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_EDITOR) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMMETADATAEDITOR {
+                let .Some(o) = st.wm_editors.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_editors.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            if iid == IID_IWMHEADERINFO || iid == IID_IWMHEADERINFO2 || iid == IID_IWMHEADERINFO3 {
+                let .Some(o) = st.wm_editors.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                let sid = o.store_id
+                let .Some(hi) = create_header_info_tearoff(mut st, sid) else { return hr_to_rax(E_OUTOFMEMORY) }
+                let _ = guest_wr_u64(a.r8, hi)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_EDITOR) else { return 0u64 }
+            let .Some(o) = st.wm_editors.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_editors.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_EDITOR) else { return 0u64 }
+            let .Some(o) = st.wm_editors.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                let sid = o.store_id
+                free_com_header(mut st, o.base, 1u32)
+                hdr_store_release(mut st, sid)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_editors.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => { // Open
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_EDITOR) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let win_path = read_wide(a.rdx)
+            let bytes = match MfCodecs2Host.fs_read_file(win_path) {
+                .Ok(b) => move b
+                .Err(_) | .Unavailable => return hr_to_rax(NS_E_FILE_NOT_FOUND)
+            }
+            let .Some(o) = st.wm_editors.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let sid = o.store_id
+            if parse_asf_header(bytes.view_of()) is .Ok(info) {
+                hdr_store_populate_from_asf(mut st, sid, info)
+            }
+            let .Some(om) = st.wm_editors.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            om.opened = true
+            om.opened_path = win_path
+            st.wm_editors.insert(e.id, move om)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // Close
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_EDITOR) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_editors.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.opened = false
+            o.opened_path = ""
+            st.wm_editors.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // Flush
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_EDITOR) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_editors.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if o.opened { S_OK } else { NS_E_INVALID_REQUEST })
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWMIndexer / IWMIndexer2 (6 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct IndexerObj {
+    pub base: u64
+    pub refs: u32
+    pub stream_num: u16
+    pub interval: u32
+    pub indexer_type: u32
+}
+
+pub fn dispatch_wm_indexer_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => { // QueryInterface
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_INDEXER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMINDEXER || iid == IID_IWMINDEXER2 {
+                let .Some(o) = st.wm_indexers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_indexers.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_INDEXER) else { return 0u64 }
+            let .Some(o) = st.wm_indexers.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_indexers.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_INDEXER) else { return 0u64 }
+            let .Some(o) = st.wm_indexers.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_indexers.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => { // StartIndexing
+            if lookup_com(st, a.rcx, KIND_WM_INDEXER).is_none() || a.rdx == 0u64 || a.r8 == 0u64 {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            fire_status_callback(mut st, a.r8, WMT_CLOSED, S_OK, a.r9)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // Cancel
+            if lookup_com(st, a.rcx, KIND_WM_INDEXER).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // Configure
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_INDEXER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_indexers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stream_num = a.u16(1u64)
+            o.interval = a.u32(2u64)
+            o.indexer_type = a.u32(3u64)
+            st.wm_indexers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL extension / scheme tables & top-level `wmvcore.dll` exports
+// ---------------------------------------------------------------------------
+
+priv const KNOWN_WM_EXTENSIONS: [str; 32] = [
+    "asf", "wma", "wmv", "wm", "asx", "wax", "wvx", "wmx", "wpl", "mp3", "wav", "avi", "mpeg",
+    "mpg", "mpe", "m1v", "mp2", "mpv2", "mp2v", "mpa", "mid", "midi", "rmi", "aif", "aifc",
+    "aiff", "au", "snd", "cda", "ivf", "dvr-ms", "wtv",
+]
+
+priv const KNOWN_WM_SCHEMES: [str; 11] = [
+    "http", "https", "mms", "mmsu", "mmst", "rtsp", "rtspu", "rtspt", "file", "httpd", "mmsd",
+]
+
+priv fn wm_check_url_extension(pwsz_url: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pwsz_url == 0u64 { return E_INVALIDARG }
+    let url = read_wide(pwsz_url)
+    let end = url.len()
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b == 63u8 || b == 35u8 { // '?' or '#'
+            end = i
+            break
+        }
+    }
+    let dot: u64 = end
+    let found_dot = false
+    for i in 0u64..end {
+        if url.byte(i) == 46u8 { // '.'
+            dot = i
+            found_dot = true
+        }
+    }
+    if !found_dot { return NS_E_INVALID_NAME }
+    let ext = url[dot + 1u64..end]
+    for i in 0u64..32u64 {
+        if std.text.eq_ignore_ascii_case(ext, KNOWN_WM_EXTENSIONS[i]) { return S_OK }
+    }
+    NS_E_INVALID_NAME
+}
+
+priv fn wm_check_url_scheme(pwsz_scheme: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pwsz_scheme == 0u64 { return E_INVALIDARG }
+    let raw = read_wide(pwsz_scheme)
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 58u8 { // ':'
+            end = i
+            break
+        }
+    }
+    let scheme = raw[0u64..end].trim()
+    for i in 0u64..11u64 {
+        if std.text.eq_ignore_ascii_case(scheme, KNOWN_WM_SCHEMES[i]) { return S_OK }
+    }
+    NS_E_INVALID_NAME
+}
+
+priv fn wm_create_backup_restorer(p_callback: u64, pp_backup: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_backup == 0u64 { return E_POINTER }
+    write_null_out(pp_backup)
+    if p_callback == 0u64 { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+priv fn wm_create_editor(mut st: MfCodecs2State, pp_editor: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_editor == 0u64 { return E_POINTER }
+    write_null_out(pp_editor)
+    let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { hdr_store_release(mut st, sid); return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_EDITOR, id, [VT_WM_EDITOR]) else {
+        hdr_store_release(mut st, sid)
+        return E_OUTOFMEMORY
+    }
+    st.wm_editors.insert(id, EditorObj { base, refs: 1u32, opened: false, opened_path: "", store_id: sid })
+    let _ = guest_wr_u64(pp_editor, base)
+    S_OK
+}
+
+priv fn wm_create_indexer(mut st: MfCodecs2State, pp_indexer: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_indexer == 0u64 { return E_POINTER }
+    write_null_out(pp_indexer)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_INDEXER, id, [VT_WM_INDEXER]) else { return E_OUTOFMEMORY }
+    st.wm_indexers.insert(id, IndexerObj { base, refs: 1u32, stream_num: 0u16, interval: 1000u32, indexer_type: 0u32 })
+    let _ = guest_wr_u64(pp_indexer, base)
+    S_OK
+}
+
+priv fn wm_is_available_offline(
+    pwsz_url: u64,
+    _pwsz_language: u64,
+    pf_is_available: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if pwsz_url == 0u64 || pf_is_available == 0u64 { return E_INVALIDARG }
+    let url = read_wide(pwsz_url)
+    let available = if ascii_starts_with_ci(url, "http://")
+        || ascii_starts_with_ci(url, "https://")
+        || ascii_starts_with_ci(url, "mms://")
+        || ascii_starts_with_ci(url, "rtsp://")
+    {
+        false
+    } else {
+        let stripped: str = if url.starts_with("file:///") {
+            url[8u64..url.len()].clone()
+        } else if url.starts_with("file://") {
+            url[7u64..url.len()].clone()
+        } else {
+            url.clone()
+        }
+        match MfCodecs2Host.fs_is_file(stripped) {
+            .Handled(v) => v
+            .Unavailable => false
+        }
+    }
+    let _ = guest_wr_i32(pf_is_available, if available { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn wm_is_content_protected(
+    pwsz_file_name: u64,
+    pf_is_protected: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if pwsz_file_name == 0u64 || pf_is_protected == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_i32(pf_is_protected, WIN32_FALSE)
+    let win_path = read_wide(pwsz_file_name)
+    let bytes = match MfCodecs2Host.fs_read_file(win_path) {
+        .Ok(b) => move b
+        .Err(_) | .Unavailable => return S_FALSE
+    }
+    match parse_asf_header(bytes.view_of()) {
+        .Ok(info) => {
+            let _ = guest_wr_i32(pf_is_protected, if info.is_protected { WIN32_TRUE } else { WIN32_FALSE })
+            S_OK
+        }
+        .Err(_) => S_FALSE
+    }
+}
+
+priv fn wm_validate_data(pb_data: u64, pdw_data_size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_data_size == 0u64 { return E_INVALIDARG }
+    if pb_data == 0u64 {
+        let _ = guest_wr_u32(pdw_data_size, ASF_MIN_HEADER_SIZE.to_u32())
+        return S_OK
+    }
+    let sz = (guest_rd_u32(pdw_data_size) ?? 0u32).to_u64()
+    if sz < ASF_MIN_HEADER_SIZE { return NS_E_INVALID_DATA }
+    let .Some(hdr) = guest_read_vec(pb_data, ASF_MIN_HEADER_SIZE) else { return NS_E_INVALID_DATA }
+    match parse_asf_header_size(hdr.view_of()) {
+        .Ok(_) => S_OK
+        .Err(_) => NS_E_INVALID_DATA
+    }
+}

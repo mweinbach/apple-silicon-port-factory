@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{mferror,
+// mfh264enc,mfsrcsnk,mfwmaaec,msauddecmft,vidreszr,wmvcore}.rs.
+// Upstream Wine 12.0-rc2 dlls/{mfh264enc,mfsrcsnk,mfwmaaec,msauddecmft,
+// vidreszr,wmvcore}/*.spec: Copyright 2012-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 ABI dispatcher for all `43` local `.FnPtr` exports across the 7 DLLs
+/// and all `42` internal COM vtable interfaces inside
+/// `[0xFFFF_4000_9400_0000, 0xFFFF_4000_9500_0000)`.
+namespace win32_t3_mf_codecs_2
+
+priv fn dispatch_export_id(
+    mut st: MfCodecs2State,
+    id: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match id {
+        // mferror.dll (0..2)
+        0u32 => mferror_dll_can_unload_now()
+        1u32 => mferror_dll_get_class_object(a.rcx, a.rdx, a.r8)
+        // mfh264enc.dll (2..6)
+        2u32 => h264_dll_can_unload_now(st)
+        3u32 => h264_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)
+        4u32 => S_OK // DllRegisterServer
+        5u32 => S_OK // DllUnregisterServer
+        // mfsrcsnk.dll (6..11)
+        6u32 => srcsnk_dll_can_unload_now(st)
+        7u32 => srcsnk_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)
+        8u32 => S_OK // DllRegisterServer
+        9u32 => S_OK // DllUnregisterServer
+        10u32 => mf_create_wave_media_sink(mut st, a.rcx, a.rdx, a.r8)
+        // mfwmaaec.dll (11..15)
+        11u32 => aec_dll_can_unload_now(st)
+        12u32 => aec_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)
+        13u32 => S_OK // DllRegisterServer
+        14u32 => S_OK // DllUnregisterServer
+        // msauddecmft.dll (15..19)
+        15u32 => aac_dll_can_unload_now(st)
+        16u32 => aac_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)
+        17u32 => S_OK // DllRegisterServer
+        18u32 => S_OK // DllUnregisterServer
+        // vidreszr.dll (19..23)
+        19u32 => S_FALSE // DllCanUnloadNow
+        20u32 => resizer_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)
+        21u32 => S_OK // DllRegisterServer
+        22u32 => S_OK // DllUnregisterServer
+        // wmvcore.dll (23..43)
+        23u32 => S_OK // DllRegisterServer
+        24u32 => wm_check_url_extension(a.rcx)
+        25u32 => wm_check_url_scheme(a.rcx)
+        26u32 => wm_create_backup_restorer(a.rcx, a.rdx)
+        27u32 => wm_create_backup_restorer(a.rcx, a.rdx) // WMCreateBackupRestorerPrivate
+        28u32 => wm_create_editor(mut st, a.rcx)
+        29u32 => wm_create_indexer(mut st, a.rcx)
+        30u32 => wm_create_profile_manager(mut st, a.rcx)
+        31u32 => wm_create_async_reader(mut st, a.rcx, a.u32(1u64), a.r8)
+        32u32 => wm_create_async_reader(mut st, 0u64, 0u32, a.rcx) // WMCreateReaderPriv
+        33u32 => wm_create_sync_reader(mut st, a.rcx, a.u32(1u64), a.r8)
+        34u32 => wm_create_sync_reader(mut st, 0u64, 0u32, a.rcx) // WMCreateSyncReaderPriv
+        35u32 => wm_create_writer(mut st, a.rcx, a.rdx)
+        36u32 => wm_create_file_sink(mut st, a.rcx)
+        37u32 => wm_create_network_sink(mut st, a.rcx)
+        38u32 => wm_create_writer(mut st, 0u64, a.rcx) // WMCreateWriterPriv
+        39u32 => wm_create_push_sink(mut st, a.rcx)
+        40u32 => wm_is_available_offline(a.rcx, a.rdx, a.r8)
+        41u32 => wm_is_content_protected(a.rcx, a.rdx)
+        42u32 => wm_validate_data(a.rcx, a.rdx)
+        _ => E_NOTIMPL
+    }
+}
+
+/// Dispatch an internal COM vtable `(iface, slot)` call (`0..42`).
+pub fn dispatch_com_vtable(
+    mut st: MfCodecs2State,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if st.destroyed { return hr_to_rax(E_INVALIDARG) }
+    match iface {
+        // mfh264enc
+        0u32 => dispatch_h264_cf_slot(mut st, slot, a)
+        1u32 => dispatch_h264_mft_slot(mut st, slot, a)
+        // msauddecmft
+        2u32 => dispatch_aac_cf_slot(mut st, slot, a)
+        3u32 => dispatch_aac_mft_slot(mut st, slot, a)
+        // mfsrcsnk
+        4u32 => dispatch_srcsnk_cf_slot(mut st, slot, a)
+        5u32 => dispatch_srcsnk_scf_slot(mut st, slot, a)
+        6u32 => dispatch_wave_sink_slot(mut st, slot, a)
+        7u32 => dispatch_wave_events_slot(mut st, slot, a)
+        8u32 => dispatch_wave_clock_slot(mut st, slot, a)
+        9u32 => dispatch_wave_th_slot(mut st, slot, a)
+        10u32 => dispatch_wave_stream_slot(mut st, slot, a)
+        11u32 => dispatch_owned_async_result_slot(mut st, slot, a)
+        12u32 => dispatch_srcsnk_handler_slot(mut st, slot, a)
+        // vidreszr
+        13u32 => dispatch_resizer_cf_slot(mut st, slot, a)
+        14u32 => dispatch_resizer_dmo_slot(mut st, slot, a)
+        15u32 => dispatch_resizer_mft_slot(mut st, slot, a)
+        16u32 => dispatch_resizer_props_slot(mut st, slot, a)
+        17u32 => dispatch_resizer_bag_slot(mut st, slot, a)
+        // mfwmaaec
+        18u32 => dispatch_aec_cf_slot(mut st, slot, a)
+        19u32 => dispatch_aec_unk_slot(mut st, slot, a)
+        20u32 => dispatch_aec_mft_slot(mut st, slot, a)
+        21u32 => dispatch_aec_dmo_slot(mut st, slot, a)
+        22u32 => dispatch_aec_props_slot(mut st, slot, a)
+        // wmvcore
+        23u32 => dispatch_wm_nss_slot(mut st, slot, a)
+        24u32 => dispatch_wm_hi_slot(mut st, slot, a)
+        25u32 => dispatch_wm_mprops_slot(mut st, slot, a)
+        26u32 => dispatch_wm_sc_slot(mut st, slot, a)
+        27u32 => dispatch_wm_sc_props_slot(mut st, slot, a)
+        28u32 => dispatch_wm_mutex_slot(mut st, slot, a)
+        29u32 => dispatch_wm_profile_slot(mut st, slot, a)
+        30u32 => dispatch_wm_pm_slot(mut st, slot, a)
+        31u32 => dispatch_wm_editor_slot(mut st, slot, a)
+        32u32 => dispatch_wm_indexer_slot(mut st, slot, a)
+        33u32 => dispatch_wm_ar_slot(mut st, slot, a)
+        34u32 => dispatch_wm_ar_adv_slot(mut st, slot, a)
+        35u32 => dispatch_wm_sr_slot(mut st, slot, a)
+        36u32 => dispatch_wm_sr_inner_slot(mut st, slot, a)
+        37u32 => dispatch_wm_writer_slot(mut st, slot, a)
+        38u32 => dispatch_wm_writer_adv_slot(mut st, slot, a)
+        39u32 => dispatch_wm_file_sink_slot(mut st, slot, a)
+        40u32 => dispatch_wm_net_sink_slot(mut st, slot, a)
+        41u32 => dispatch_wm_push_sink_slot(mut st, slot, a)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch a primary local export by dense ID (`0..EXPORT_COUNT`) with active host.
+pub fn dispatch_by_id_with_host(
+    mut st: MfCodecs2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(hr_to_rax(dispatch_export_id(mut st, id, a)))
+}
+
+/// Dispatch a primary local export by dense ID with `MfCodecs2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: MfCodecs2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a primary export VA (relative to `base`/`stride`) or COM vtable token
+/// with active `MfCodecs2Host`. Returns `.None` when destroyed or out of band.
+pub fn dispatch_va_at_with_host(
+    mut st: MfCodecs2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return .Some(hr_to_rax(dispatch_export_id(mut st, id, a)))
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+/// Dispatch relative to `(base, stride)` with `MfCodecs2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: MfCodecs2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic export VA or COM vtable token at default `(DISPATCH_BASE,
+/// DISPATCH_STRIDE)` with active `MfCodecs2Host`.
+pub fn dispatch_va_with_host(
+    mut st: MfCodecs2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic export VA or COM vtable token with `MfCodecs2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: MfCodecs2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs2Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias matching sibling Wave W2–W5 packages.
+pub fn dispatch_token(
+    mut st: MfCodecs2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Alias matching sibling Wave W2–W5 packages.
+pub fn dispatch_token_with_host(
+    mut st: MfCodecs2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Dispatch a local export by `(dll, name)` with `MfCodecs2Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: MfCodecs2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch directly from a `win32_abi_core.Context` snapshot (incl. `xmm0..xmm3`).
+pub fn dispatch_context_with_host(
+    mut st: MfCodecs2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch from a `win32_abi_core.Context` snapshot with `MfCodecs2Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: MfCodecs2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_context(ctx))
+}

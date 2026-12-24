@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfh264enc.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/mfh264enc/mfh264enc.{c,idl,spec}:
+// Copyright 2024 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `mfh264enc.dll`: Microsoft H.264 Video Encoder MFT (`CLSID_MSH264EncoderMFT`)
+/// with pure-Blood H.264 Baseline Annex-B `SPS` + `PPS` + `IDR` `I_PCM` encoder
+/// and 26-slot `IMFTransform` + 5-slot `IClassFactory`.
+namespace win32_t3_mf_codecs_2
+
+priv fn h264_input_format(idx: u32) -> Option<VideoPixelFormat> {
+    match idx {
+        0u32 => .Some(.Iyuv)
+        1u32 => .Some(.Yv12)
+        2u32 => .Some(.Nv12)
+        3u32 => .Some(.Yuy2)
+        _ => .None
+    }
+}
+
+priv fn h264_accepts_format(f: VideoPixelFormat) -> bool {
+    match f {
+        .Iyuv | .Yv12 | .Nv12 | .Yuy2 => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H.264 Baseline Annex-B I_PCM Bitstream Encoder
+// ---------------------------------------------------------------------------
+
+priv struct BitBuf {
+    bytes: Vec<u8>
+    cur: u8
+    nbits: u8
+}
+
+priv fn BitBuf.new() -> BitBuf {
+    BitBuf { bytes: [], cur: 0u8, nbits: 0u8 }
+}
+
+priv fn BitBuf.write_bits(mut bb: BitBuf, val: u32, count: u8) {
+    let i = count
+    while i > 0u8 {
+        i -= 1u8
+        let bit = ((val >> i.to_u32()) & 1u32).to_u8()
+        bb.cur = (bb.cur << 1u8) | bit
+        bb.nbits += 1u8
+        if bb.nbits == 8u8 {
+            bb.bytes.push(bb.cur)
+            bb.cur = 0u8
+            bb.nbits = 0u8
+        }
+    }
+}
+
+priv fn BitBuf.write_ue(mut bb: BitBuf, val: u32) {
+    let code_num = val.to_u64() + 1u64
+    let bits = (64u64 - std.u64.leading_zeros(code_num)).to_u8()
+    let lz = bits - 1u8
+    bb.write_bits(0u32, lz)
+    bb.write_bits((code_num & 0xFFFF_FFFFu64).to_u32(), bits)
+}
+
+priv fn BitBuf.write_se(mut bb: BitBuf, val: i32) {
+    let mapped: u32 = if val <= 0i32 {
+        sat_mul32((-val).cast_unsigned(), 2u32)
+    } else {
+        let p = sat_mul32(val.cast_unsigned(), 2u32)
+        if p == 0u32 { 0u32 } else { p - 1u32 }
+    }
+    bb.write_ue(mapped)
+}
+
+priv fn BitBuf.align_zero(mut bb: BitBuf) {
+    if bb.nbits != 0u8 {
+        let rem = 8u8 - bb.nbits
+        bb.write_bits(0u32, rem)
+    }
+}
+
+priv fn BitBuf.write_rbsp_trailing_bits(mut bb: BitBuf) {
+    bb.write_bits(1u32, 1u8)
+    bb.align_zero()
+}
+
+priv fn BitBuf.push_aligned_byte(mut bb: BitBuf, b: u8) {
+    bb.bytes.push(b)
+}
+
+priv fn BitBuf.into_annex_b_nalu(bb: BitBuf, nal_header: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bb.bytes.len() + 16u64)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x01u8)
+    out.push(nal_header)
+    let zero_run: u32 = 0u32
+    for i in 0u64..bb.bytes.len() {
+        let b = bb.bytes[i]
+        if zero_run >= 2u32 && b <= 0x03u8 {
+            out.push(0x03u8)
+            zero_run = 0u32
+        }
+        out.push(b)
+        if b == 0u8 {
+            zero_run += 1u32
+        } else {
+            zero_run = 0u32
+        }
+    }
+    move out
+}
+
+pub fn build_h264_sps(width: u64, height: u64) -> Vec<u8> {
+    let mb_w = (width + 15u64) / 16u64
+    let mb_h = (height + 15u64) / 16u64
+    let crop_right = (mb_w * 16u64 - width) / 2u64
+    let crop_bottom = (mb_h * 16u64 - height) / 2u64
+    let has_crop = crop_right > 0u64 || crop_bottom > 0u64
+    let bb = BitBuf.new()
+    bb.write_bits(66u32, 8u8) // profile_idc = Baseline
+    bb.write_bits(0xC0u32, 8u8) // constraint_set0 | constraint_set1
+    bb.write_bits(31u32, 8u8) // level_idc = 3.1
+    bb.write_ue(0u32) // seq_parameter_set_id
+    bb.write_ue(0u32) // log2_max_frame_num_minus4
+    bb.write_ue(2u32) // pic_order_cnt_type = 2
+    bb.write_ue(0u32) // max_num_ref_frames
+    bb.write_bits(0u32, 1u8) // gaps_in_frame_num_value_allowed_flag
+    bb.write_ue((if mb_w > 0u64 { mb_w - 1u64 } else { 0u64 }).to_u32())
+    bb.write_ue((if mb_h > 0u64 { mb_h - 1u64 } else { 0u64 }).to_u32())
+    bb.write_bits(1u32, 1u8) // frame_mbs_only_flag
+    bb.write_bits(0u32, 1u8) // direct_8x8_inference_flag
+    bb.write_bits(if has_crop { 1u32 } else { 0u32 }, 1u8)
+    if has_crop {
+        bb.write_ue(0u32)
+        bb.write_ue(crop_right.to_u32())
+        bb.write_ue(0u32)
+        bb.write_ue(crop_bottom.to_u32())
+    }
+    bb.write_bits(0u32, 1u8) // vui_parameters_present_flag
+    bb.write_rbsp_trailing_bits()
+    bb.into_annex_b_nalu(0x67u8)
+}
+
+pub fn build_h264_pps() -> Vec<u8> {
+    let bb = BitBuf.new()
+    bb.write_ue(0u32) // pic_parameter_set_id
+    bb.write_ue(0u32) // seq_parameter_set_id
+    bb.write_bits(0u32, 1u8) // CAVLC
+    bb.write_bits(0u32, 1u8) // bottom_field_pic_order_in_frame_present_flag
+    bb.write_ue(0u32) // num_slice_groups_minus1
+    bb.write_ue(0u32) // num_ref_idx_l0_default_active_minus1
+    bb.write_ue(0u32) // num_ref_idx_l1_default_active_minus1
+    bb.write_bits(0u32, 1u8) // weighted_pred_flag
+    bb.write_bits(0u32, 2u8) // weighted_bipred_idc
+    bb.write_se(0i32) // pic_init_qp_minus26
+    bb.write_se(0i32) // pic_init_qs_minus26
+    bb.write_se(0i32) // chroma_qp_index_offset
+    bb.write_bits(0u32, 1u8) // deblocking_filter_control_present_flag
+    bb.write_bits(0u32, 1u8) // constrained_intra_pred_flag
+    bb.write_bits(0u32, 1u8) // redundant_pic_cnt_present_flag
+    bb.write_rbsp_trailing_bits()
+    bb.into_annex_b_nalu(0x68u8)
+}
+
+/// Encode an IYUV (YUV420p) frame as a valid Annex-B H.264 access unit.
+pub fn encode_yuv420p_to_h264_annex_b(
+    width: u64,
+    height: u64,
+    iyuv: [u8],
+    idr_pic_id: u32,
+) -> Option<Vec<u8>> {
+    if width == 0u64 || height == 0u64 { return .None }
+    let .Some(y_size) = checked_mul64(width, height) else { return .None }
+    let cw = (width + 1u64) / 2u64
+    let ch = (height + 1u64) / 2u64
+    let .Some(c_size) = checked_mul64(cw, ch) else { return .None }
+    let .Some(c2) = checked_mul64(c_size, 2u64) else { return .None }
+    let .Some(total) = checked_add64(y_size, c2) else { return .None }
+    if iyuv.len() < total { return .None }
+    let u_base = y_size
+    let v_base = y_size + c_size
+
+    let out = build_h264_sps(width, height)
+    let pps = build_h264_pps()
+    vec_u8_push_slice(mut out, pps.view_of())
+
+    let mb_w = (width + 15u64) / 16u64
+    let mb_h = (height + 15u64) / 16u64
+    let bb = BitBuf.new()
+    bb.write_ue(0u32) // first_mb_in_slice
+    bb.write_ue(7u32) // slice_type = I
+    bb.write_ue(0u32) // pic_parameter_set_id
+    bb.write_bits(0u32, 4u8) // frame_num = 0
+    bb.write_ue(idr_pic_id & 0xFFFFu32) // idr_pic_id
+    bb.write_bits(0u32, 1u8) // no_output_of_prior_pics_flag
+    bb.write_bits(0u32, 1u8) // long_term_reference_flag
+    bb.write_se(0i32) // slice_qp_delta
+
+    for mby in 0u64..mb_h {
+        for mbx in 0u64..mb_w {
+            bb.write_ue(25u32) // mb_type = I_PCM
+            bb.align_zero()
+            for dy in 0u64..16u64 {
+                let sy_raw = mby * 16u64 + dy
+                let sy = if sy_raw >= height { height - 1u64 } else { sy_raw }
+                for dx in 0u64..16u64 {
+                    let sx_raw = mbx * 16u64 + dx
+                    let sx = if sx_raw >= width { width - 1u64 } else { sx_raw }
+                    bb.push_aligned_byte(iyuv[sy * width + sx])
+                }
+            }
+            for dy in 0u64..8u64 {
+                let sy_raw = mby * 8u64 + dy
+                let sy = if sy_raw >= ch { ch - 1u64 } else { sy_raw }
+                for dx in 0u64..8u64 {
+                    let sx_raw = mbx * 8u64 + dx
+                    let sx = if sx_raw >= cw { cw - 1u64 } else { sx_raw }
+                    bb.push_aligned_byte(iyuv[u_base + sy * cw + sx])
+                }
+            }
+            for dy in 0u64..8u64 {
+                let sy_raw = mby * 8u64 + dy
+                let sy = if sy_raw >= ch { ch - 1u64 } else { sy_raw }
+                for dx in 0u64..8u64 {
+                    let sx_raw = mbx * 8u64 + dx
+                    let sx = if sx_raw >= cw { cw - 1u64 } else { sx_raw }
+                    bb.push_aligned_byte(iyuv[v_base + sy * cw + sx])
+                }
+            }
+        }
+    }
+    bb.write_rbsp_trailing_bits()
+    let idr = bb.into_annex_b_nalu(0x65u8)
+    vec_u8_push_slice(mut out, idr.view_of())
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// H.264 Encoder MFT & ClassFactory Objects
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct H264OutputSpec {
+    pub width: u64
+    pub height: u64
+    pub frame_rate: u64
+    pub pixel_aspect: u64
+    pub bitrate: u32
+}
+
+pub struct EncodedAccessUnit {
+    pub data: Vec<u8>
+    pub timestamp: Option<i64>
+    pub duration: Option<i64>
+}
+
+pub struct H264EncObj {
+    pub base: u64
+    pub refs: u32
+    pub input: Option<VideoStreamSpec>
+    pub output: Option<H264OutputSpec>
+    pub attrs_va: u64
+    pub pending_out: Vec<EncodedAccessUnit>
+    pub idr_counter: u32
+}
+
+priv fn create_h264_encoder(
+    mut st: MfCodecs2State,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM { return E_NOINTERFACE }
+    let attrs_va = match unwrap_host_ptr(MfCodecs2Host.mf_create_attributes(2u32)) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, attrs_va)
+        return E_OUTOFMEMORY
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_H264_MFT, id, [VT_H264_MFT]) else {
+        com_release(mut st, attrs_va)
+        return E_OUTOFMEMORY
+    }
+    st.h264_active_objects += 1u32
+    st.h264_mfts.insert(id, H264EncObj {
+        base, refs: 1u32, input: .None, output: .None,
+        attrs_va, pending_out: [], idr_counter: 0u32,
+    })
+    let _ = guest_wr_u64(ppv, base)
+    S_OK
+}
+
+priv fn h264_mft_release(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(o) = st.h264_mfts.remove(id) else { return 0u32 }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let rem = o.refs
+        st.h264_mfts.insert(id, move o)
+        return rem
+    }
+    let base = o.base
+    let attrs_va = o.attrs_va
+    free_com_header(mut st, base, 1u32)
+    if st.h264_active_objects > 0u32 { st.h264_active_objects -= 1u32 }
+    if attrs_va != 0u64 { com_release(mut st, attrs_va) }
+    0u32
+}
+
+pub fn dispatch_h264_mft_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_H264_MFT) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => { // QueryInterface
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM { return hr_to_rax(E_NOINTERFACE) }
+            if st.h264_mfts.remove(e.id) is .Some(o) {
+                o.refs += 1u32
+                st.h264_mfts.insert(e.id, move o)
+            }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => { // AddRef
+            if st.h264_mfts.remove(e.id) is .Some(o) {
+                o.refs += 1u32
+                let r = o.refs
+                st.h264_mfts.insert(e.id, move o)
+                r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => h264_mft_release(mut st, e.id).to_u64()
+        3u32 => { // GetStreamLimits
+            let p4 = a.arg(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || p4 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            let _ = guest_wr_u32(a.r9, 1u32)
+            let _ = guest_wr_u32(p4, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetStreamCount
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 => hr_to_rax(E_NOTIMPL) // GetStreamIDs
+        6u32 => { // GetInputStreamInfo
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let cb: u32 = if st.h264_mfts.get_view(e.id) is .Some(o) {
+                match o.input { .Some(inp) => inp.frame_byte_size().to_u32(), .None => 0u32 }
+            } else { 0u32 }
+            let _ = guest_wr_i64(a.r8, 0i64)
+            let _ = guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE)
+            let _ = guest_wr_u32(a.r8 + 12u64, cb)
+            let _ = guest_wr_u32(a.r8 + 16u64, 0u32)
+            let _ = guest_wr_u32(a.r8 + 20u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // GetOutputStreamInfo
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let cb: u32 = if st.h264_mfts.get_view(e.id) is .Some(o) {
+                match o.output {
+                    .Some(os) => {
+                        let mb_w = (os.width + 15u64) / 16u64
+                        let mb_h = (os.height + 15u64) / 16u64
+                        (mb_w * mb_h * 400u64 + 256u64).to_u32()
+                    }
+                    .None => 65536u32
+                }
+            } else { 65536u32 }
+            let _ = guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+            let _ = guest_wr_u32(a.r8 + 4u64, cb)
+            let _ = guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetAttributes
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let av = if st.h264_mfts.get_view(e.id) is .Some(o) { o.attrs_va } else { 0u64 }
+            if av == 0u64 { return hr_to_rax(E_NOTIMPL) }
+            com_add_ref(mut st, av)
+            let _ = guest_wr_u64(a.rdx, av)
+            hr_to_rax(S_OK)
+        }
+        9u32 | 10u32 => { write_null_out(a.r8); hr_to_rax(E_NOTIMPL) }
+        11u32 | 12u32 | 21u32 | 22u32 => hr_to_rax(E_NOTIMPL)
+        13u32 => { // GetInputAvailableType
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(fmt) = h264_input_format(a.u32(2u64)) else { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) {
+                .Ok(p) => p
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, fmt.mf_subtype())
+            let _ = com_attr_set_u32(mut st, mt, MF_MT_INTERLACE_MODE, 2u32)
+            let _ = guest_wr_u64(a.r9, mt)
+            hr_to_rax(S_OK)
+        }
+        14u32 => { // GetOutputAvailableType
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.u32(2u64) > 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let inp: Option<VideoStreamSpec> = if st.h264_mfts.get_view(e.id) is .Some(o) { o.input } else { .None }
+            let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) {
+                .Ok(p) => p
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_VIDEO_FORMAT_H264)
+            let _ = com_attr_set_u32(mut st, mt, MF_MT_INTERLACE_MODE, 2u32)
+            if inp is .Some(sp) {
+                let _ = com_attr_set_u64(mut st, mt, MF_MT_FRAME_SIZE, (sp.width << 32u64) | sp.height)
+                let _ = com_attr_set_u64(mut st, mt, MF_MT_FRAME_RATE, sp.frame_rate)
+                let _ = com_attr_set_u64(mut st, mt, MF_MT_PIXEL_ASPECT_RATIO, sp.pixel_aspect)
+            }
+            let _ = guest_wr_u64(a.r9, mt)
+            hr_to_rax(S_OK)
+        }
+        15u32 => { // SetInputType
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let flags = a.u32(3u64)
+            if a.r8 == 0u64 {
+                if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    if st.h264_mfts.remove(e.id) is .Some(o) {
+                        o.input = .None
+                        o.pending_out.clear()
+                        st.h264_mfts.insert(e.id, move o)
+                    }
+                }
+                return hr_to_rax(S_OK)
+            }
+            let spec = match parse_video_mf_media_type(mut st, a.r8) {
+                .Ok(s) => s
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if !h264_accepts_format(spec.format) { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                if st.h264_mfts.remove(e.id) is .Some(o) {
+                    o.input = .Some(spec)
+                    st.h264_mfts.insert(e.id, move o)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        16u32 => { // SetOutputType
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let flags = a.u32(3u64)
+            if a.r8 == 0u64 {
+                if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    if st.h264_mfts.remove(e.id) is .Some(o) {
+                        o.output = .None
+                        o.pending_out.clear()
+                        st.h264_mfts.insert(e.id, move o)
+                    }
+                }
+                return hr_to_rax(S_OK)
+            }
+            let .Some(major) = com_attr_get_guid(mut st, a.r8, MF_MT_MAJOR_TYPE) else { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            if major != MF_MEDIA_TYPE_VIDEO { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            let .Some(sub) = com_attr_get_guid(mut st, a.r8, MF_MT_SUBTYPE) else { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            if sub != MF_VIDEO_FORMAT_H264 { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            let .Some(fs) = com_attr_get_u64(mut st, a.r8, MF_MT_FRAME_SIZE) else { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            let w = fs >> 32u64
+            let h = fs & 0xFFFF_FFFFu64
+            if w == 0u64 || h == 0u64 || w > 8192u64 || h > 8192u64 { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            let fr = com_attr_get_u64(mut st, a.r8, MF_MT_FRAME_RATE) ?? ((30u64 << 32u64) | 1u64)
+            let par = com_attr_get_u64(mut st, a.r8, MF_MT_PIXEL_ASPECT_RATIO) ?? ((1u64 << 32u64) | 1u64)
+            let br = com_attr_get_u32(mut st, a.r8, MF_MT_AVG_BITRATE) ?? 2_000_000u32
+            if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                if st.h264_mfts.remove(e.id) is .Some(o) {
+                    o.output = .Some(H264OutputSpec { width: w, height: h, frame_rate: fr, pixel_aspect: par, bitrate: br })
+                    st.h264_mfts.insert(e.id, move o)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        17u32 => { // GetInputCurrentType
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let inp: Option<VideoStreamSpec> = if st.h264_mfts.get_view(e.id) is .Some(o) { o.input } else { .None }
+            let .Some(sp) = inp else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let fmt = sp.format
+            match create_video_mf_media_type(mut st, .Some(move sp), fmt) {
+                .Ok(mt) => { let _ = guest_wr_u64(a.r8, mt); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        18u32 => { // GetOutputCurrentType
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let out_s: Option<H264OutputSpec> = if st.h264_mfts.get_view(e.id) is .Some(o) { o.output } else { .None }
+            let .Some(sp) = out_s else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) {
+                .Ok(p) => p
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_VIDEO_FORMAT_H264)
+            let _ = com_attr_set_u64(mut st, mt, MF_MT_FRAME_SIZE, (sp.width << 32u64) | sp.height)
+            let _ = com_attr_set_u64(mut st, mt, MF_MT_FRAME_RATE, sp.frame_rate)
+            let _ = com_attr_set_u64(mut st, mt, MF_MT_PIXEL_ASPECT_RATIO, sp.pixel_aspect)
+            let _ = com_attr_set_u32(mut st, mt, MF_MT_AVG_BITRATE, sp.bitrate)
+            let _ = com_attr_set_u32(mut st, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32)
+            let _ = guest_wr_u64(a.r8, mt)
+            hr_to_rax(S_OK)
+        }
+        19u32 => { // GetInputStatus
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if st.h264_mfts.get_view(e.id) is .Some(o) {
+                if o.input.is_none() || o.output.is_none() { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                let fl = if o.pending_out.len() < 4u64 { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 }
+                let _ = guest_wr_u32(a.r8, fl)
+            }
+            hr_to_rax(S_OK)
+        }
+        20u32 => { // GetOutputStatus
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if st.h264_mfts.get_view(e.id) is .Some(o) {
+                if o.input.is_none() || o.output.is_none() { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                let fl = if !o.pending_out.is_empty() { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 }
+                let _ = guest_wr_u32(a.rdx, fl)
+            }
+            hr_to_rax(S_OK)
+        }
+        23u32 => { // ProcessMessage
+            let msg = a.u32(1u64)
+            if msg == MFT_MESSAGE_COMMAND_FLUSH {
+                if st.h264_mfts.remove(e.id) is .Some(o) {
+                    o.pending_out.clear()
+                    o.idr_counter = 0u32
+                    st.h264_mfts.insert(e.id, move o)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        24u32 => { // ProcessInput
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ov) = st.h264_mfts.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(in_spec) = ov.input else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if ov.output.is_none() { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if ov.pending_out.len() >= 4u64 { return hr_to_rax(MF_E_NOTACCEPTING) }
+            let idr_id = ov.idr_counter
+            let .Some(sample_data) = read_mf_sample(mut st, a.r8) else { return hr_to_rax(E_INVALIDARG) }
+            let iyuv_stride = VideoPixelFormat.Iyuv.default_stride(in_spec.width)
+            let iyuv_spec = VideoStreamSpec {
+                format: .Iyuv, subtype: MF_VIDEO_FORMAT_IYUV,
+                width: in_spec.width, height: in_spec.height, stride: iyuv_stride, top_down: true,
+                rc_src_0: 0i32, rc_src_1: 0i32, rc_src_2: 0i32, rc_src_3: 0i32,
+                rc_dst_0: 0i32, rc_dst_1: 0i32, rc_dst_2: 0i32, rc_dst_3: 0i32,
+                frame_rate: in_spec.frame_rate, pixel_aspect: in_spec.pixel_aspect,
+                avg_time_per_frame: in_spec.avg_time_per_frame,
+            }
+            let iyuv_bytes: Vec<u8> = if in_spec.format == .Iyuv && in_spec.stride == iyuv_stride && in_spec.top_down {
+                move sample_data.bytes
+            } else {
+                let .Some(rgba) = decode_frame_to_rgba(in_spec, sample_data.bytes.view_of()) else { return hr_to_rax(E_INVALIDARG) }
+                let dst = vec_u8_zeroed(iyuv_spec.frame_byte_size())
+                if !encode_rgba_to_frame(iyuv_spec, rgba.view_of(), mut dst) { return hr_to_rax(E_INVALIDARG) }
+                move dst
+            }
+            let .Some(annex_b) = encode_yuv420p_to_h264_annex_b(in_spec.width, in_spec.height, iyuv_bytes.view_of(), idr_id) else {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if st.h264_mfts.remove(e.id) is .Some(o) {
+                o.idr_counter = wrapping_add32(o.idr_counter, 1u32)
+                o.pending_out.push(EncodedAccessUnit { data: move annex_b, timestamp: sample_data.timestamp, duration: sample_data.duration })
+                st.h264_mfts.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        25u32 => { // ProcessOutput
+            let p_status = a.arg(4u64)
+            if p_status != 0u64 { let _ = guest_wr_u32(p_status, 0u32) }
+            if a.u32(2u64) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.h264_mfts.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.input.is_none() || o.output.is_none() {
+                st.h264_mfts.insert(e.id, move o)
+                return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET)
+            }
+            let popped = try o.pending_out.remove(0u64)
+            st.h264_mfts.insert(e.id, move o)
+            let .Ok(au) = move popped else { return hr_to_rax(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+            let p_sample_in = guest_rd_u64(a.r9 + 8u64) ?? 0u64
+            let (whr, p_sample_out) = write_mf_sample(mut st, p_sample_in, au.data.view_of(), au.timestamp, au.duration)
+            if whr != S_OK { return hr_to_rax(whr) }
+            if p_sample_out != 0u64 {
+                let _ = com_attr_set_u32(mut st, p_sample_out, MFSAMPLE_EXTENSION_CLEAN_POINT, 1u32)
+            }
+            let _ = guest_wr_u64(a.r9 + 8u64, p_sample_out)
+            let _ = guest_wr_u32(a.r9 + 16u64, 0u32)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_h264_cf_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if slot == 3u32 && a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_H264_CF) else {
+        if slot == 3u32 { write_null_out(a.r9) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return hr_to_rax(E_NOINTERFACE) }
+            if st.h264_cfs.remove(e.id) is .Some(cf) { let c = cf; c.refs += 1u32; st.h264_cfs.insert(e.id, c) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.h264_cfs.remove(e.id) is .Some(cf) { let c = cf; c.refs += 1u32; let r = c.refs; st.h264_cfs.insert(e.id, c); r.to_u64() } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(cf) = st.h264_cfs.remove(e.id) else { return 0u64 }
+            if cf.refs > 1u32 { cf.refs -= 1u32; let r = cf.refs; st.h264_cfs.insert(e.id, cf); r.to_u64() }
+            else {
+                free_com_header(mut st, cf.base, 1u32)
+                if st.h264_active_objects > 0u32 { st.h264_active_objects -= 1u32 }
+                0u64
+            }
+        }
+        3u32 => {
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(iid) = read_guid(a.r8) else { return hr_to_rax(E_POINTER) }
+            hr_to_rax(create_h264_encoder(mut st, iid, a.r9))
+        }
+        4u32 => {
+            if a.i32(1u64) != 0i32 { st.h264_server_locks += 1u32 }
+            else if st.h264_server_locks > 0u32 { st.h264_server_locks -= 1u32 }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn h264_dll_can_unload_now(st: MfCodecs2State) -> i32 {
+    if st.h264_active_objects == 0u32 && st.h264_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+pub fn h264_dll_get_class_object(
+    mut st: MfCodecs2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_POINTER }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    if clsid != CLSID_MSH264ENCODERMFT { return CLASS_E_CLASSNOTAVAILABLE }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_H264_CF, id, [VT_H264_CF]) else { return E_OUTOFMEMORY }
+    st.h264_active_objects += 1u32
+    st.h264_cfs.insert(id, SimpleCfObj { base, refs: 1u32 })
+    let _ = guest_wr_u64(ppv, base)
+    S_OK
+}

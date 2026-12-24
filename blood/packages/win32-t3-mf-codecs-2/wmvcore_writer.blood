@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmvcore/writer.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/wmvcore/writer.c:
+// Copyright 2015 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IWMWriter` (16 slots) + `IWMWriterAdvanced3` (18 slots),
+/// `IWMWriterFileSink3` (24 slots), `IWMWriterNetworkSink` (16 slots), and
+/// `IWMWriterPushSink` (11 slots) COM implementations for `wmvcore.dll`.
+namespace win32_t3_mf_codecs_2
+
+// ---------------------------------------------------------------------------
+// IWMWriter (16 slots) + IWMWriterAdvanced3 (18 slots)
+// ---------------------------------------------------------------------------
+
+pub struct WriterObj {
+    pub base: u64
+    pub refs: u32
+    pub store_id: u32
+    pub profile: u64
+    pub output_filename: str
+    pub writing: bool
+    pub live_source: bool
+    pub non_blocking: bool
+    pub sync_tolerance_ms: u32
+    pub writer_time_100ns: u64
+    pub sample_count: u64
+    pub byte_count: u64
+    pub inputs: Vec<OwnedWmMediaType>
+    pub sinks: Vec<u64>
+    pub input_settings: Vec<WmKvSetting>
+}
+
+priv fn default_pcm_mt() -> OwnedWmMediaType {
+    OwnedWmMediaType {
+        majortype: WMMEDIATYPE_AUDIO
+        subtype: WMMEDIASUBTYPE_PCM
+        fixed_size_samples: WIN32_TRUE
+        temporal_compression: WIN32_FALSE
+        sample_size: 0u32
+        formattype: GUID_ZERO
+        format_data: []
+    }
+}
+
+priv fn writer_lookup(st: MfCodecs2State, this_va: u64, expected_view: u32) -> Option<ComEntry> {
+    let .Some(e) = lookup_com(st, this_va, KIND_WM_WRITER) else { return .None }
+    if e.view != expected_view { return .None }
+    .Some(e)
+}
+
+priv fn writer_qi_common(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    expected_view: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(e) = writer_lookup(st, this_va, expected_view) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IWMWRITER {
+        let .Some(o) = st.wm_writers.remove(e.id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let base = o.base
+        st.wm_writers.insert(e.id, move o)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    if iid == IID_IWMWRITERADVANCED || iid == IID_IWMWRITERADVANCED2 || iid == IID_IWMWRITERADVANCED3 {
+        let .Some(o) = st.wm_writers.remove(e.id) else { return E_INVALIDARG }
+        o.refs += 1u32
+        let adv = o.base + 8u64
+        st.wm_writers.insert(e.id, move o)
+        let _ = guest_wr_u64(ppv, adv)
+        return S_OK
+    }
+    if iid == IID_IWMHEADERINFO || iid == IID_IWMHEADERINFO2 || iid == IID_IWMHEADERINFO3 {
+        let .Some(o) = st.wm_writers.get_view(e.id) else { return E_INVALIDARG }
+        let sid = o.store_id
+        let .Some(hi) = create_header_info_tearoff(mut st, sid) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ppv, hi)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn writer_add_ref_common(mut st: MfCodecs2State, this_va: u64, expected_view: u32) -> u32 {
+    let .Some(e) = writer_lookup(st, this_va, expected_view) else { return 0u32 }
+    let .Some(o) = st.wm_writers.remove(e.id) else { return 0u32 }
+    o.refs += 1u32
+    let r = o.refs
+    st.wm_writers.insert(e.id, move o)
+    r
+}
+
+priv fn writer_release_common(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    expected_view: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(e) = writer_lookup(st, this_va, expected_view) else { return 0u32 }
+    let .Some(o) = st.wm_writers.remove(e.id) else { return 0u32 }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        st.wm_writers.insert(e.id, move o)
+        return r
+    }
+    let prof = o.profile
+    let sinks = move o.sinks
+    let sid = o.store_id
+    free_com_header(mut st, o.base, 2u32)
+    if prof != 0u64 { com_release(mut st, prof) }
+    for i in 0u64..sinks.len() { com_release(mut st, sinks[i]) }
+    hdr_store_release(mut st, sid)
+    0u32
+}
+
+priv fn query_nss_length(mut st: MfCodecs2State, sample_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(sc) = scratch_alloc(mut st, 4u64) else { return 0u32 }
+    let _ = com_call_hr(mut st, sample_va, 3u32, [sc])
+    let len = guest_rd_u32(sc) ?? 0u32
+    scratch_free(mut st, sc)
+    len
+}
+
+priv fn w_get_input_props_inner(
+    mut st: MfCodecs2State,
+    this_va: u64,
+    input_num: u32,
+    pp_in: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_in == 0u64 { return E_POINTER }
+    write_null_out(pp_in)
+    let .Some(e) = writer_lookup(st, this_va, 0u32) else { return E_INVALIDARG }
+    let .Some(o) = st.wm_writers.get_view(e.id) else { return E_INVALIDARG }
+    if input_num.to_u64() >= o.inputs.len() { return E_INVALIDARG }
+    let mt = o.inputs[input_num.to_u64()].clone_mt()
+    let .Some(props) = create_media_props(mut st, false, move mt, "Input ${input_num}", "") else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_in, props)
+    S_OK
+}
+
+priv fn w_write_sample_inner(
+    mut st: MfCodecs2State,
+    id: u32,
+    input_num: u32,
+    sample_time: u64,
+    p_sample: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    if p_sample == 0u64 { return E_INVALIDARG }
+    let len = query_nss_length(mut st, p_sample)
+    let .Some(o) = st.wm_writers.remove(id) else { return E_INVALIDARG }
+    if !o.writing {
+        st.wm_writers.insert(id, move o)
+        return NS_E_INVALID_REQUEST
+    }
+    if input_num.to_u64() >= o.inputs.len() {
+        st.wm_writers.insert(id, move o)
+        return E_INVALIDARG
+    }
+    o.sample_count = sat_add64(o.sample_count, 1u64)
+    o.byte_count = sat_add64(o.byte_count, len.to_u64())
+    if sample_time > o.writer_time_100ns { o.writer_time_100ns = sample_time }
+    let sinks = clone_u64_vec(o.sinks.view_of())
+    st.wm_writers.insert(id, move o)
+    for i in 0u64..sinks.len() {
+        com_add_ref(mut st, sinks[i])
+        let _ = com_call_hr(mut st, sinks[i], 6u32, [p_sample])
+        com_release(mut st, sinks[i])
+    }
+    S_OK
+}
+
+pub fn dispatch_wm_writer_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => hr_to_rax(writer_qi_common(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => writer_add_ref_common(mut st, a.rcx, 0u32).to_u64()
+        2u32 => writer_release_common(mut st, a.rcx, 0u32).to_u64()
+        3u32 => { // SetProfileByID
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            if read_guid(a.rdx).is_none() { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.inputs.is_empty() { o.inputs.push(default_pcm_mt()) }
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // SetProfile
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let scount: u32 = 0u32
+            if scratch_alloc(mut st, 4u64) is .Some(sc) {
+                let _ = com_call_hr(mut st, a.rdx, 8u32, [sc])
+                scount = guest_rd_u32(sc) ?? 0u32
+                scratch_free(mut st, sc)
+            }
+            let capped = if scount > 65536u32 { 65536u32 } else { scount }
+            let inputs: Vec<OwnedWmMediaType> = []
+            for _ in 0u32..capped { inputs.push(default_pcm_mt()) }
+            com_add_ref(mut st, a.rdx)
+            let .Some(o) = st.wm_writers.remove(e.id) else {
+                com_release(mut st, a.rdx)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old = o.profile
+            o.inputs = move inputs
+            o.profile = a.rdx
+            st.wm_writers.insert(e.id, move o)
+            if old != 0u64 { com_release(mut st, old) }
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // SetOutputFilename
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.output_filename = name
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetInputCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.inputs.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        7u32 => hr_to_rax(w_get_input_props_inner(mut st, a.rcx, a.u32(1u64), a.r8))
+        8u32 => { // SetInputProps
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if a.u32(1u64).to_u64() >= o.inputs.len() { E_INVALIDARG } else { S_OK })
+        }
+        9u32 => { // GetInputFormatCount
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64).to_u64() >= o.inputs.len() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // GetInputFormat
+            if a.u32(2u64) != 0u32 {
+                write_null_out(a.r9)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(w_get_input_props_inner(mut st, a.rcx, a.u32(1u64), a.r9))
+        }
+        11u32 => { // BeginWriting
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if o.inputs.is_empty() && o.profile == 0u64 {
+                NS_E_NOT_CONFIGURED
+            } else {
+                o.writing = true
+                S_OK
+            }
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        12u32 => { // EndWriting
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if !o.writing {
+                st.wm_writers.insert(e.id, move o)
+                return hr_to_rax(NS_E_INVALID_REQUEST)
+            }
+            o.writing = false
+            let sinks = clone_u64_vec(o.sinks.view_of())
+            st.wm_writers.insert(e.id, move o)
+            for i in 0u64..sinks.len() {
+                com_add_ref(mut st, sinks[i])
+                let _ = com_call_hr(mut st, sinks[i], 7u32, [])
+                com_release(mut st, sinks[i])
+            }
+            hr_to_rax(S_OK)
+        }
+        13u32 => { // AllocateSample
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if writer_lookup(st, a.rcx, 0u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let .Some(buf) = create_nss_buffer(mut st, a.u32(1u64)) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, buf)
+            hr_to_rax(S_OK)
+        }
+        14u32 => { // WriteSample
+            let .Some(e) = writer_lookup(st, a.rcx, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(w_write_sample_inner(mut st, e.id, a.u32(1u64), a.r8, a.arg(4u64)))
+        }
+        15u32 => hr_to_rax(if writer_lookup(st, a.rcx, 0u32).is_none() { E_INVALIDARG } else { S_OK })
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_wm_writer_adv_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => hr_to_rax(writer_qi_common(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => writer_add_ref_common(mut st, a.rcx, 1u32).to_u64()
+        2u32 => writer_release_common(mut st, a.rcx, 1u32).to_u64()
+        3u32 => { // GetSinkCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.sinks.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetSink
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= o.sinks.len() { return hr_to_rax(E_INVALIDARG) }
+            let ptr = o.sinks[idx]
+            com_add_ref(mut st, ptr)
+            let _ = guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // AddSink
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, a.rdx)
+            let .Some(o) = st.wm_writers.remove(e.id) else { com_release(mut st, a.rdx); return hr_to_rax(E_INVALIDARG) }
+            o.sinks.push(a.rdx)
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // RemoveSink
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let removed = 0u64
+            for i in 0u64..o.sinks.len() {
+                if o.sinks[i] == a.rdx {
+                    removed = a.rdx
+                    let _ = wm_vec_remove_at(mut o.sinks, i)
+                    break
+                }
+            }
+            st.wm_writers.insert(e.id, move o)
+            if removed != 0u64 { com_release(mut st, removed); hr_to_rax(S_OK) } else { hr_to_rax(E_INVALIDARG) }
+        }
+        7u32 => { // WriteStreamSample
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(w_write_sample_inner(mut st, e.id, 0u32, a.r8, a.arg(6u64)))
+        }
+        8u32 => { // SetLiveSource
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.live_source = a.i32(1u64) != 0
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // IsRealTime
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, if o.live_source { WIN32_TRUE } else { WIN32_FALSE })
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // GetWriterTime
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, o.writer_time_100ns)
+            hr_to_rax(S_OK)
+        }
+        11u32 => { // GetStatistics
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_zero(a.r8, WM_WRITER_STATS_SIZE)
+            let _ = guest_wr_u64(a.r8, o.sample_count)
+            let _ = guest_wr_u64(a.r8 + 8u64, o.byte_count)
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // SetSyncTolerance
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.sync_tolerance_ms = a.u32(1u64)
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        13u32 => { // GetSyncTolerance
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.sync_tolerance_ms)
+            hr_to_rax(S_OK)
+        }
+        14u32 => { // GetInputSetting
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wm_kv_get(o.input_settings.view_of(), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        }
+        15u32 => { // SetInputSetting
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = wm_kv_set(mut o.input_settings, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u16(5u64))
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        16u32 => { // GetStatisticsEx
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if writer_lookup(st, a.rcx, 1u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_zero(a.r8, 28u64)
+            hr_to_rax(S_OK)
+        }
+        17u32 => { // SetNonBlocking
+            let .Some(e) = writer_lookup(st, a.rcx, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_writers.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.non_blocking = true
+            st.wm_writers.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wm_create_writer(
+    mut st: MfCodecs2State,
+    _p_unk_reserved: u64,
+    pp_writer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_writer == 0u64 { return E_POINTER }
+    write_null_out(pp_writer)
+    let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { hdr_store_release(mut st, sid); return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_WRITER, id, [VT_WM_WRITER, VT_WM_WRITER_ADV]) else {
+        hdr_store_release(mut st, sid)
+        return E_OUTOFMEMORY
+    }
+    st.wm_writers.insert(id, WriterObj {
+        base, refs: 1u32, store_id: sid, profile: 0u64, output_filename: "",
+        writing: false, live_source: false, non_blocking: false, sync_tolerance_ms: 3000u32,
+        writer_time_100ns: 0u64, sample_count: 0u64, byte_count: 0u64,
+        inputs: [], sinks: [], input_settings: [],
+    })
+    let _ = guest_wr_u64(pp_writer, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWMWriterFileSink3 (24 slots)
+// ---------------------------------------------------------------------------
+
+pub struct FileSinkObj {
+    pub base: u64
+    pub refs: u32
+    pub filename: str
+    pub bytes_written: u64
+    pub stopped: bool
+    pub auto_index: bool
+    pub mode: u32
+    pub unbuffered_io: bool
+}
+
+pub fn dispatch_wm_file_sink_slot(
+    mut st: MfCodecs2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMWRITERSINK || iid == IID_IWMWRITERFILESINK
+                || iid == IID_IWMWRITERFILESINK2 || iid == IID_IWMWRITERFILESINK3
+            {
+                let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_file_sinks.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return 0u64 }
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_file_sinks.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return 0u64 }
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_file_sinks.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 | 18u32 | 23u32 => hr_to_rax(if lookup_com(st, a.rcx, KIND_WM_FILE_SINK).is_none() { E_INVALIDARG } else { S_OK })
+        4u32 => { // IsRealTime
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_WM_FILE_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, WIN32_FALSE)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // AllocateDataUnit
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if lookup_com(st, a.rcx, KIND_WM_FILE_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let .Some(buf) = create_nss_buffer(mut st, a.u32(1u64)) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, buf)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // OnDataUnit
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let len = query_nss_length(mut st, a.rdx)
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.bytes_written = sat_add64(o.bytes_written, len.to_u64())
+            st.wm_file_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        7u32 | 10u32 | 14u32 => { // OnEndWriting / Stop / Close
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stopped = true
+            st.wm_file_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // Open
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let name = read_wide(a.rdx)
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.filename = name
+            o.stopped = false
+            st.wm_file_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // Start
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stopped = false
+            st.wm_file_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        11u32 | 15u32 => { // IsStopped / IsClosed
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, if o.stopped { WIN32_TRUE } else { WIN32_FALSE })
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // GetFileDuration
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_WM_FILE_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            hr_to_rax(S_OK)
+        }
+        13u32 => { // GetFileSize
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, o.bytes_written)
+            hr_to_rax(S_OK)
+        }
+        16u32 => { // SetAutoIndexing
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.auto_index = a.i32(1u64) != 0
+            st.wm_file_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        17u32 => { // GetAutoIndexing
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, if o.auto_index { WIN32_TRUE } else { WIN32_FALSE })
+            hr_to_rax(S_OK)
+        }
+        19u32 => { // GetMode
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.mode)
+            hr_to_rax(S_OK)
+        }
+        20u32 => { // OnDataUnitEx
+            if lookup_com(st, a.rcx, KIND_WM_FILE_SINK).is_none() || a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(S_OK)
+        }
+        21u32 => { // SetUnbufferedIO
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.unbuffered_io = a.i32(1u64) != 0
+            st.wm_file_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        22u32 => { // GetUnbufferedIO
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_FILE_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_file_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, if o.unbuffered_io { WIN32_TRUE } else { WIN32_FALSE })
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wm_create_file_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sink == 0u64 { return E_POINTER }
+    write_null_out(pp_sink)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_FILE_SINK, id, [VT_WM_FILE_SINK]) else { return E_OUTOFMEMORY }
+    st.wm_file_sinks.insert(id, FileSinkObj {
+        base, refs: 1u32, filename: "", bytes_written: 0u64, stopped: true,
+        auto_index: true, mode: 0u32, unbuffered_io: false,
+    })
+    let _ = guest_wr_u64(pp_sink, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWMWriterNetworkSink (16 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NetSinkObj {
+    pub base: u64
+    pub refs: u32
+    pub max_clients: u32
+    pub protocol: u32
+    pub port: u32
+}
+
+pub fn dispatch_wm_net_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMWRITERSINK || iid == IID_IWMWRITERNETWORKSINK {
+                let .Some(o) = st.wm_net_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_net_sinks.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return 0u64 }
+            let .Some(o) = st.wm_net_sinks.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_net_sinks.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return 0u64 }
+            let .Some(o) = st.wm_net_sinks.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_net_sinks.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 | 6u32 | 7u32 | 14u32 | 15u32 => {
+            hr_to_rax(if lookup_com(st, a.rcx, KIND_WM_NET_SINK).is_none() { E_INVALIDARG } else { S_OK })
+        }
+        4u32 => { // IsRealTime
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_WM_NET_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, WIN32_TRUE)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // AllocateDataUnit
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if lookup_com(st, a.rcx, KIND_WM_NET_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let .Some(buf) = create_nss_buffer(mut st, a.u32(1u64)) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, buf)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // SetMaximumClients
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_net_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.max_clients = a.u32(1u64)
+            st.wm_net_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // GetMaximumClients
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_net_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.max_clients)
+            hr_to_rax(S_OK)
+        }
+        10u32 => { // SetNetworkProtocol
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_net_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.protocol = a.u32(1u64)
+            st.wm_net_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        11u32 => { // GetNetworkProtocol
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_net_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.protocol)
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // GetHostURL
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_net_sinks.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let port = o.port
+            hr_to_rax(write_wide_out_u32("http://localhost:${port}/", a.rdx, a.r8))
+        }
+        13u32 => { // Open
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_NET_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let port = guest_rd_u32(a.rdx) ?? 0u32
+            if port == 0u32 {
+                port = 8080u32
+                let _ = guest_wr_u32(a.rdx, port)
+            }
+            let .Some(o) = st.wm_net_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.port = port
+            st.wm_net_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wm_create_network_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sink == 0u64 { return E_POINTER }
+    write_null_out(pp_sink)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_NET_SINK, id, [VT_WM_NET_SINK]) else { return E_OUTOFMEMORY }
+    st.wm_net_sinks.insert(id, NetSinkObj { base, refs: 1u32, max_clients: 5u32, protocol: 0u32, port: 8080u32 })
+    let _ = guest_wr_u64(pp_sink, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWMWriterPushSink (11 slots)
+// ---------------------------------------------------------------------------
+
+pub struct PushSinkObj {
+    pub base: u64
+    pub refs: u32
+    pub connected_url: str
+}
+
+pub fn dispatch_wm_push_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PUSH_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IWMWRITERSINK || iid == IID_IWMWRITERPUSHSINK {
+                let .Some(o) = st.wm_push_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                o.refs += 1u32
+                let base = o.base
+                st.wm_push_sinks.insert(e.id, move o)
+                let _ = guest_wr_u64(a.r8, base)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PUSH_SINK) else { return 0u64 }
+            let .Some(o) = st.wm_push_sinks.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.wm_push_sinks.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PUSH_SINK) else { return 0u64 }
+            let .Some(o) = st.wm_push_sinks.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.wm_push_sinks.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 | 6u32 | 7u32 => hr_to_rax(if lookup_com(st, a.rcx, KIND_WM_PUSH_SINK).is_none() { E_INVALIDARG } else { S_OK })
+        4u32 => { // IsRealTime
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_WM_PUSH_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, WIN32_TRUE)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // AllocateDataUnit
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if lookup_com(st, a.rcx, KIND_WM_PUSH_SINK).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let .Some(buf) = create_nss_buffer(mut st, a.u32(1u64)) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, buf)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // Connect
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PUSH_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let url = read_wide(a.rdx)
+            let .Some(o) = st.wm_push_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.connected_url = url
+            st.wm_push_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        9u32 | 10u32 => { // Disconnect / EndSession
+            let .Some(e) = lookup_com(st, a.rcx, KIND_WM_PUSH_SINK) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.wm_push_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.connected_url = ""
+            st.wm_push_sinks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wm_create_push_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sink == 0u64 { return E_POINTER }
+    write_null_out(pp_sink)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_WM_PUSH_SINK, id, [VT_WM_PUSH_SINK]) else { return E_OUTOFMEMORY }
+    st.wm_push_sinks.insert(id, PushSinkObj { base, refs: 1u32, connected_url: "" })
+    let _ = guest_wr_u64(pp_sink, base)
+    S_OK
+}

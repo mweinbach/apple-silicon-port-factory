@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfh264enc,mfsrcsnk,mfwmaaec,
+// msauddecmft,vidreszr,wmvcore}.rs, mfsrcsnk/{avi,wave}.rs, and wmvcore/reader.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{mfh264enc,mfsrcsnk,mfwmaaec,msauddecmft,
+// vidreszr,wmvcore}/: Copyright 2012-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed host service (`MfCodecs2Host`, default `.Unavailable`)
+/// bridging `win32_t3_mf_codecs_2` to guest memory/callback execution,
+/// `CoTaskMemAlloc`/`CoTaskMemFree`, `mfplat` factories, cross-DLL `mfasfsrcsnk`
+/// / `mfmp4srcsnk` / `mf` / `avifil32` helpers, VFS file reads for `wmvcore`,
+/// and OS GUID generation.
+namespace win32_t3_mf_codecs_2
+
+/// Byte-stream handler family instantiated via `mfsrcsnk.dll!DllGetClassObject`.
+@derive(Copy, Eq, Show)
+pub enum HandlerKind {
+    Avi
+    Wav
+    Mp3
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI32Result {
+    Handled(i32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult {
+    Handled { pub hr: i32, pub ptr: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    Err(i32)
+    Unavailable
+}
+
+/// One indexed AVI frame coordinate returned by `MfCodecs2Host.inspect_avi`.
+@derive(Copy, Eq, Show)
+pub struct HostAviFrame {
+    pub offset: u64
+    pub length: u64
+    pub key: bool
+}
+
+/// Owned AVI track metadata returned by `MfCodecs2Host.inspect_avi`.
+@derive(Eq, Show)
+pub struct HostAviTrack {
+    pub fcc_type: u32
+    pub fcc_handler: u32
+    pub rate: u32
+    pub scale: u32
+    pub start: u32
+    pub length: u32
+    pub sample_size: u32
+    pub format: Vec<u8>
+    pub frames: Vec<HostAviFrame>
+}
+
+pub enum HostAviResult {
+    Ok(Vec<HostAviTrack>)
+    Err(i32)
+    Unavailable
+}
+
+/// One indexed media sample passed to `MfCodecs2Host.open_indexed_stream`.
+@derive(Copy, Eq, Show)
+pub struct HostIndexedSample {
+    pub offset: u64
+    pub size: u32
+    pub pts: i64
+    pub dts: i64
+    pub duration: i64
+    pub clean: bool
+}
+
+/// One indexed media stream passed to `MfCodecs2Host.open_indexed_stream`.
+pub struct HostIndexedStream {
+    pub id: u32
+    pub media_type_va: u64
+    pub samples: Vec<HostIndexedSample>
+}
+
+/// Decoupled host hook for `win32_t3_mf_codecs_2`. Default layer `.Unavailable`
+/// fails closed on every cross-DLL, callback, allocator, and filesystem op.
+pub service MfCodecs2Host default MfCodecs2Host.Unavailable {
+    // Guest memory accessibility, Win64 callback dispatch, and COM task allocator
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+
+    // `mfplat.dll` object & media-type helpers
+    fn mf_create_attributes(initial_size: u32) -> HostI32PtrResult
+    fn mf_create_media_type() -> HostI32PtrResult
+    fn mf_create_memory_buffer(max_len: u32) -> HostI32PtrResult
+    fn mf_create_sample() -> HostI32PtrResult
+    fn mf_create_event_queue() -> HostI32PtrResult
+    /// Equivalent to `MFCreateWaveFormatExFromMFMediaType` + `CoTaskMemFree`.
+    fn mf_create_wfx_from_media_type(mt_va: u64, flags: u32) -> HostBytesResult
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> HostI32Result
+    fn mf_init_media_type_from_vih(mt_va: u64, vih: [u8]) -> HostI32Result
+    /// Equivalent to `MFPutWorkItemEx(queue_id, async_result_va)`.
+    /// On success (`hr >= 0`), ownership of 1 COM reference on the
+    /// `win32_t3_mf_codecs_2`-owned `async_result_va` is transferred to the
+    /// host so it need not re-enter `dispatch_va_with_host` for `AddRef` while
+    /// `mut MfCodecs2State` is borrowed; the host must `Release` it once done.
+    /// On failure or `.Unavailable`, this package releases that reference itself.
+    fn mf_put_work_item_ex(queue_id: u32, async_result_va: u64) -> HostI32Result
+
+    // Cross-DLL `mfsrcsnk` delegation (`mfasfsrcsnk`, `mfmp4srcsnk`, `mf`, `avifil32`)
+    fn mfasfsrcsnk_get_class_object(clsid: port_bytes.Guid, riid: port_bytes.Guid) -> HostI32PtrResult
+    fn mfmp4srcsnk_get_class_object(clsid: port_bytes.Guid, riid: port_bytes.Guid) -> HostI32PtrResult
+    fn create_byte_stream_handler(kind: HandlerKind, riid: port_bytes.Guid) -> HostI32PtrResult
+    fn open_audio_stream(stream_va: u64, is_mp3: bool) -> HostI32PtrResult
+    fn inspect_avi(data: [u8]) -> HostAviResult
+    fn open_indexed_stream(
+        stream_va: u64,
+        mime: str,
+        length: u64,
+        streams: [HostIndexedStream],
+    ) -> HostI32PtrResult
+
+    // `wmvcore.dll` VFS & GUID hooks (keeps `caps: []` and zero crypto deps)
+    fn fs_is_file(win_path: str) -> HostBoolResult
+    fn fs_read_file(win_path: str) -> HostBytesResult
+    fn new_guid() -> Option<port_bytes.Guid>
+}
+
+pub layer MfCodecs2Host.Unavailable: MfCodecs2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+
+    fn mf_create_attributes(_initial_size: u32) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_media_type() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_memory_buffer(_max_len: u32) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_sample() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_event_queue() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_wfx_from_media_type(_mt_va: u64, _flags: u32) -> HostBytesResult { .Unavailable }
+    fn mf_init_media_type_from_wfx(_mt_va: u64, _wfx: [u8]) -> HostI32Result { .Unavailable }
+    fn mf_init_media_type_from_vih(_mt_va: u64, _vih: [u8]) -> HostI32Result { .Unavailable }
+    fn mf_put_work_item_ex(_queue_id: u32, _async_result_va: u64) -> HostI32Result { .Unavailable }
+
+    fn mfasfsrcsnk_get_class_object(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn mfmp4srcsnk_get_class_object(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn create_byte_stream_handler(_kind: HandlerKind, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn open_audio_stream(_stream_va: u64, _is_mp3: bool) -> HostI32PtrResult { .Unavailable }
+    fn inspect_avi(_data: [u8]) -> HostAviResult { .Unavailable }
+    fn open_indexed_stream(
+        _stream_va: u64,
+        _mime: str,
+        _length: u64,
+        _streams: [HostIndexedStream],
+    ) -> HostI32PtrResult { .Unavailable }
+
+    fn fs_is_file(_win_path: str) -> HostBoolResult { .Unavailable }
+    fn fs_read_file(_win_path: str) -> HostBytesResult { .Unavailable }
+    fn new_guid() -> Option<port_bytes.Guid> { .None }
+}

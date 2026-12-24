@@ -1,0 +1,999 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Original unit test suite for win32_t3_mf_codecs_2 (Wave W5 slot 0x94).
+
+/// Comprehensive unit tests for `win32_t3_mf_codecs_2` (slot `0x94`,
+/// `0xFFFF_4000_9400_0000`, 16 MiB band) across all 7 DLLs, registration
+/// invariants, idempotent teardown, unaligned guest memory, COM aggregation,
+/// XMM rate validation, and fail-closed default host behavior.
+namespace win32_t3_mf_codecs_2
+
+// ---------------------------------------------------------------------------
+// Guest-memory-backed test harness (zero globals, zero captured mut borrows)
+// ---------------------------------------------------------------------------
+
+priv const M_FN_BASE: u64 = 0x1000_0000u64
+priv const M_FN_STRIDE: u64 = 0x0400u64
+priv const M_FN_END: u64 = 0x1001_0000u64
+
+priv const MK_OUTER: u64 = 1u64
+priv const MK_CB: u64 = 2u64
+priv const MK_STREAM: u64 = 3u64
+priv const MK_ATTRS: u64 = 4u64
+priv const MK_BUF: u64 = 5u64
+priv const MK_SAMPLE: u64 = 6u64
+priv const MK_EVQ: u64 = 7u64
+priv const MK_CLOCK: u64 = 8u64
+priv const MK_ASYNC_CB: u64 = 9u64
+
+priv const MC_POOL_CUR: u64 = 0x00u64
+priv const MC_POOL_END: u64 = 0x08u64
+priv const MC_FILE_PTR: u64 = 0x10u64
+priv const MC_FILE_LEN: u64 = 0x18u64
+priv const MC_FILE_EXISTS: u64 = 0x20u64
+priv const MC_STATUS_CNT: u64 = 0x28u64
+priv const MC_STATUS_LOG: u64 = 0x30u64 // 8 * u64 = 64 bytes (0x30..0x70)
+priv const MC_WORK_CNT: u64 = 0x70u64
+priv const MC_WORK_AR: u64 = 0x78u64
+priv const MC_CLOCK_SRC: u64 = 0x80u64
+priv const MC_CLOCK_ADDS: u64 = 0x88u64
+priv const MC_CLOCK_REMS: u64 = 0x90u64
+priv const MC_LAST_CTX: u64 = 0x98u64
+priv const MC_SIZE: u64 = 0x100u64
+
+priv fn mc_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(ctrl + off) ?? 0u64
+}
+
+priv fn mc_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(ctrl + off, v)
+}
+
+priv fn mc_bump(ctrl: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let need = if bytes == 0u64 { 8u64 } else { (bytes + 7u64) & (std.u64.MAX ^ 7u64) }
+    let cur = mc_rd(ctrl, MC_POOL_CUR)
+    let end = mc_rd(ctrl, MC_POOL_END)
+    if cur == 0u64 || cur + need > end { return 0u64 }
+    let _ = (try port_guest_mem.zero(cur, need)).is_ok()
+    mc_wr(ctrl, MC_POOL_CUR, cur + need)
+    cur
+}
+
+priv fn t_state() -> MfCodecs2State needs { port_guest_mem.GuestMemSys } fails { MfCodecs2Error } {
+    new()?
+}
+
+priv fn t_alloc(mut st: MfCodecs2State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = scratch_alloc(mut st, bytes) else { assert false; return 0u64 }
+    p
+}
+
+priv fn t_guid(mut st: MfCodecs2State, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = scratch_guid(mut st, g) else { assert false; return 0u64 }
+    p
+}
+
+priv fn t_wide(mut st: MfCodecs2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = t_alloc(mut st, raw.len())
+    assert guest_write_slice(p, raw.view_of())
+    p
+}
+
+priv fn t_bytes(mut st: MfCodecs2State, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, if data.is_empty() { 8u64 } else { data.len() })
+    assert guest_write_slice(p, data)
+    p
+}
+
+priv fn mc_make_obj(ctrl: u64, kind: u64, slots: u64, extra: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = mc_bump(ctrl, slots * 8u64)
+    for i in 0u64..slots {
+        let _ = guest_wr_u64(vtbl + i * 8u64, M_FN_BASE + kind * M_FN_STRIDE + i * 8u64)
+    }
+    let obj = mc_bump(ctrl, 8u64 + extra)
+    let _ = guest_wr_u64(obj, vtbl)
+    obj
+}
+
+priv fn t_make_ctrl(mut st: MfCodecs2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ctrl = t_alloc(mut st, MC_SIZE)
+    let pool = t_alloc(mut st, 131072u64)
+    mc_wr(ctrl, MC_POOL_CUR, pool)
+    mc_wr(ctrl, MC_POOL_END, pool + 131072u64)
+    let src = mc_make_obj(ctrl, MK_OUTER, 4u64, 32u64)
+    mc_wr(ctrl, MC_CLOCK_SRC, src)
+    ctrl
+}
+
+priv fn call_com_hr(
+    mut st: MfCodecs2State,
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    com_call_hr(mut st, obj, slot, args)
+}
+
+priv fn call_com_u32(
+    mut st: MfCodecs2State,
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(r) = com_call_raw(mut st, obj, slot, args) else { return 0xDEAD_BEEFu32 }
+    (r & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn call_exp_hr(
+    mut st: MfCodecs2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { assert false; return E_FAIL }
+    let .Some(rax) = dispatch_by_id_with_host(mut st, id, a) else { assert false; return E_FAIL }
+    (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+// `MK_ATTRS`: +8 = count, +16 + i*40 = [guid(16), kind(8: 1=u32,2=u64,3=guid), val(16)]
+priv fn mock_attr_find(obj: u64, key_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(k) = read_guid(key_va) else { return .None }
+    let n = guest_rd_u64(obj + 8u64) ?? 0u64
+    for i in 0u64..n {
+        let base = obj + 16u64 + i * 40u64
+        if read_guid(base) == .Some(k) { return .Some(base) }
+    }
+    .None
+}
+
+priv fn mock_attr_upsert(obj: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if mock_attr_find(obj, key_va) is .Some(b) { return b }
+    let n = guest_rd_u64(obj + 8u64) ?? 0u64
+    let b = obj + 16u64 + n * 40u64
+    if read_guid(key_va) is .Some(k) { let _ = write_guid(b, k) }
+    let _ = guest_wr_u64(obj + 8u64, n + 1u64)
+    b
+}
+
+priv fn mock_attrs_call(obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => { let _ = guest_wr_u64(args[2u64], obj); S_OK }
+        1u32 | 2u32 => 1i32
+        7u32 => {
+            let .Some(b) = mock_attr_find(obj, args[1u64]) else { return MF_E_ATTRIBUTENOTFOUND }
+            if (guest_rd_u64(b + 16u64) ?? 0u64) != 1u64 { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u32(args[2u64], (guest_rd_u64(b + 24u64) ?? 0u64).to_u32())
+            S_OK
+        }
+        8u32 => {
+            let .Some(b) = mock_attr_find(obj, args[1u64]) else { return MF_E_ATTRIBUTENOTFOUND }
+            if (guest_rd_u64(b + 16u64) ?? 0u64) != 2u64 { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u64(args[2u64], guest_rd_u64(b + 24u64) ?? 0u64)
+            S_OK
+        }
+        10u32 => {
+            let .Some(b) = mock_attr_find(obj, args[1u64]) else { return MF_E_ATTRIBUTENOTFOUND }
+            if (guest_rd_u64(b + 16u64) ?? 0u64) != 3u64 { return MF_E_INVALIDTYPE }
+            let .Some(g) = read_guid(b + 24u64) else { return E_FAIL }
+            let _ = write_guid(args[2u64], g)
+            S_OK
+        }
+        21u32 => {
+            let b = mock_attr_upsert(obj, args[1u64])
+            let _ = guest_wr_u64(b + 16u64, 1u64)
+            let _ = guest_wr_u64(b + 24u64, args[2u64] & 0xFFFF_FFFFu64)
+            S_OK
+        }
+        22u32 => {
+            let b = mock_attr_upsert(obj, args[1u64])
+            let _ = guest_wr_u64(b + 16u64, 2u64)
+            let _ = guest_wr_u64(b + 24u64, args[2u64])
+            S_OK
+        }
+        24u32 => {
+            let b = mock_attr_upsert(obj, args[1u64])
+            let _ = guest_wr_u64(b + 16u64, 3u64)
+            if read_guid(args[2u64]) is .Some(g) { let _ = write_guid(b + 24u64, g) }
+            S_OK
+        }
+        32u32 => { // CopyAllItems
+            let dst = args[1u64]
+            let n = guest_rd_u64(obj + 8u64) ?? 0u64
+            let _ = guest_wr_u64(dst + 8u64, n)
+            for i in 0u64..(n * 40u64) {
+                let _ = guest_wr_u8(dst + 16u64 + i, guest_rd_u8(obj + 16u64 + i) ?? 0u8)
+            }
+            S_OK
+        }
+        33u32 => { // GetMajorType
+            let .Some(g) = read_guid(obj + 16u64) else { return MF_E_ATTRIBUTENOTFOUND }
+            if g == MF_MT_MAJOR_TYPE {
+                if read_guid(obj + 40u64) is .Some(v) { let _ = write_guid(args[1u64], v); return S_OK }
+            }
+            MF_E_ATTRIBUTENOTFOUND
+        }
+        _ => S_OK
+    }
+}
+
+priv fn mock_stream_call(obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys } {
+    // +8 = caps, +16 = len, +24 = pos, +32 = buf, +40 = closed
+    let caps = (guest_rd_u64(obj + 8u64) ?? 0u64).to_u32()
+    let len = guest_rd_u64(obj + 16u64) ?? 0u64
+    let pos = guest_rd_u64(obj + 24u64) ?? 0u64
+    let buf = guest_rd_u64(obj + 32u64) ?? 0u64
+    match slot {
+        0u32 => { let _ = guest_wr_u64(args[2u64], obj); S_OK }
+        1u32 | 2u32 => 1i32
+        3u32 => { let _ = guest_wr_u32(args[1u64], caps); S_OK }
+        4u32 => { let _ = guest_wr_u64(args[1u64], len); S_OK }
+        5u32 => { let _ = guest_wr_u64(obj + 16u64, args[1u64]); S_OK }
+        6u32 => { let _ = guest_wr_u64(args[1u64], pos); S_OK }
+        7u32 => { let _ = guest_wr_u64(obj + 24u64, args[1u64]); S_OK }
+        8u32 => { let _ = guest_wr_u32(args[1u64], if pos >= len { 1u32 } else { 0u32 }); S_OK }
+        9u32 => { // Read
+            let dst = args[1u64]
+            let cb = args[2u64]
+            let avail = if pos >= len { 0u64 } else if cb < len - pos { cb } else { len - pos }
+            for i in 0u64..avail { let _ = guest_wr_u8(dst + i, guest_rd_u8(buf + pos + i) ?? 0u8) }
+            let _ = guest_wr_u64(obj + 24u64, pos + avail)
+            if args[3u64] != 0u64 { let _ = guest_wr_u32(args[3u64], avail.to_u32()) }
+            S_OK
+        }
+        12u32 => { // Write
+            let src = args[1u64]
+            let cb = args[2u64]
+            for i in 0u64..cb { let _ = guest_wr_u8(buf + pos + i, guest_rd_u8(src + i) ?? 0u8) }
+            let np = pos + cb
+            let _ = guest_wr_u64(obj + 24u64, np)
+            if np > len { let _ = guest_wr_u64(obj + 16u64, np) }
+            if args[3u64] != 0u64 { let _ = guest_wr_u32(args[3u64], cb.to_u32()) }
+            S_OK
+        }
+        15u32 => { // Seek(origin, offset, flags, pCur)
+            let origin = args[1u64] & 0xFFFF_FFFFu64
+            let off = args[2u64]
+            let np = if origin == 0u64 { off } else { pos + off }
+            let _ = guest_wr_u64(obj + 24u64, np)
+            if args[4u64] != 0u64 { let _ = guest_wr_u64(args[4u64], np) }
+            S_OK
+        }
+        16u32 => S_OK
+        17u32 => { let _ = guest_wr_u64(obj + 40u64, 1u64); S_OK }
+        _ => E_NOTIMPL
+    }
+}
+
+// `MK_BUF`: +8 = ptr, +16 = max, +24 = cur
+priv fn mock_buf_call(obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ptr = guest_rd_u64(obj + 8u64) ?? 0u64
+    let max = (guest_rd_u64(obj + 16u64) ?? 0u64).to_u32()
+    let cur = (guest_rd_u64(obj + 24u64) ?? 0u64).to_u32()
+    match slot {
+        0u32 => { let _ = guest_wr_u64(args[2u64], obj); S_OK }
+        1u32 | 2u32 => 1i32
+        3u32 => { // Lock (IMFMediaBuffer) / SetLength (IMediaBuffer)
+            if args.len() >= 4u64 {
+                let _ = guest_wr_u64(args[1u64], ptr)
+                if args[2u64] != 0u64 { let _ = guest_wr_u32(args[2u64], max) }
+                if args[3u64] != 0u64 { let _ = guest_wr_u32(args[3u64], cur) }
+            } else {
+                let _ = guest_wr_u64(obj + 24u64, args[1u64] & 0xFFFF_FFFFu64)
+            }
+            S_OK
+        }
+        4u32 => { // Unlock / GetMaxLength
+            if args.len() >= 2u64 && args[1u64] != 0u64 { let _ = guest_wr_u32(args[1u64], max) }
+            S_OK
+        }
+        5u32 => { // GetCurrentLength / GetBufferAndLength
+            if args.len() >= 3u64 {
+                if args[1u64] != 0u64 { let _ = guest_wr_u64(args[1u64], ptr) }
+                if args[2u64] != 0u64 { let _ = guest_wr_u32(args[2u64], cur) }
+            } else if args.len() >= 2u64 {
+                let _ = guest_wr_u32(args[1u64], cur)
+            }
+            S_OK
+        }
+        6u32 => { let _ = guest_wr_u64(obj + 24u64, args[1u64] & 0xFFFF_FFFFu64); S_OK }
+        7u32 => { let _ = guest_wr_u32(args[1u64], max); S_OK }
+        _ => S_OK
+    }
+}
+
+priv layer MockMf2Host(ctrl: u64): MfCodecs2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool { fn_va >= M_FN_BASE && fn_va < M_FN_END }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va < M_FN_BASE || fn_va >= M_FN_END || args.is_empty() { return .None }
+        let rel = fn_va - M_FN_BASE
+        let kind = rel / M_FN_STRIDE
+        let slot = ((rel % M_FN_STRIDE) / 8u64).to_u32()
+        let obj = args[0u64]
+        let hr: i32 = match kind {
+            MK_OUTER => match slot {
+                0u32 => { // +8 = qi_cnt, +16 = add_cnt, +24 = rel_cnt
+                    let _ = guest_wr_u64(obj + 8u64, (guest_rd_u64(obj + 8u64) ?? 0u64) + 1u64)
+                    if args[2u64] != 0u64 { let _ = guest_wr_u64(args[2u64], obj) }
+                    S_OK
+                }
+                1u32 => {
+                    let n = (guest_rd_u64(obj + 16u64) ?? 0u64) + 1u64
+                    let _ = guest_wr_u64(obj + 16u64, n)
+                    n.to_u32().cast_signed()
+                }
+                2u32 => {
+                    let n = (guest_rd_u64(obj + 24u64) ?? 0u64) + 1u64
+                    let _ = guest_wr_u64(obj + 24u64, n)
+                    n.to_u32().cast_signed()
+                }
+                _ => S_OK
+            }
+            MK_CB => match slot {
+                1u32 | 2u32 => 1i32
+                3u32 => {
+                    let c = mc_rd(ctrl, MC_STATUS_CNT)
+                    if c < 8u64 { mc_wr(ctrl, MC_STATUS_LOG + c * 8u64, args[1u64]) }
+                    mc_wr(ctrl, MC_STATUS_CNT, c + 1u64)
+                    mc_wr(ctrl, MC_LAST_CTX, args[5u64])
+                    S_OK
+                }
+                _ => S_OK
+            }
+            MK_STREAM => mock_stream_call(obj, slot, args)
+            MK_ATTRS => mock_attrs_call(obj, slot, args)
+            MK_BUF => mock_buf_call(obj, slot, args)
+            MK_SAMPLE => match slot {
+                0u32 => { let _ = guest_wr_u64(args[2u64], obj); S_OK }
+                1u32 | 2u32 => 1i32
+                35u32 | 37u32 => MF_E_NO_SAMPLE_TIMESTAMP
+                41u32 => {
+                    let b = guest_rd_u64(obj + 8u64) ?? 0u64
+                    let _ = guest_wr_u64(args[1u64], b)
+                    if b == 0u64 { E_FAIL } else { S_OK }
+                }
+                42u32 => { let _ = guest_wr_u64(obj + 8u64, args[1u64]); S_OK }
+                _ => S_OK
+            }
+            MK_EVQ => if slot == 1u32 || slot == 2u32 { 1i32 } else { S_OK }
+            MK_CLOCK => match slot {
+                1u32 | 2u32 => 1i32
+                9u32 => { let _ = guest_wr_u64(args[1u64], mc_rd(ctrl, MC_CLOCK_SRC)); S_OK }
+                11u32 => { mc_wr(ctrl, MC_CLOCK_ADDS, mc_rd(ctrl, MC_CLOCK_ADDS) + 1u64); S_OK }
+                12u32 => { mc_wr(ctrl, MC_CLOCK_REMS, mc_rd(ctrl, MC_CLOCK_REMS) + 1u64); S_OK }
+                _ => S_OK
+            }
+            MK_ASYNC_CB => if slot == 1u32 || slot == 2u32 { 1i32 } else { S_OK }
+            _ => E_NOTIMPL
+        }
+        .Some(hr_to_rax(hr))
+    }
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult {
+        let p = mc_bump(ctrl, bytes)
+        if p == 0u64 { .Unavailable } else { .Handled(p) }
+    }
+    fn co_task_mem_free(_ptr: u64) -> bool { true }
+    fn mf_create_attributes(_initial_size: u32) -> HostI32PtrResult {
+        .Handled { hr: S_OK, ptr: mc_make_obj(ctrl, MK_ATTRS, 36u64, 512u64) }
+    }
+    fn mf_create_media_type() -> HostI32PtrResult {
+        .Handled { hr: S_OK, ptr: mc_make_obj(ctrl, MK_ATTRS, 36u64, 512u64) }
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> HostI32PtrResult {
+        let b = mc_make_obj(ctrl, MK_BUF, 8u64, 32u64)
+        let data = mc_bump(ctrl, if max_len == 0u32 { 8u64 } else { max_len.to_u64() })
+        let _ = guest_wr_u64(b + 8u64, data)
+        let _ = guest_wr_u64(b + 16u64, max_len.to_u64())
+        let _ = guest_wr_u64(b + 24u64, 0u64)
+        .Handled { hr: S_OK, ptr: b }
+    }
+    fn mf_create_sample() -> HostI32PtrResult {
+        .Handled { hr: S_OK, ptr: mc_make_obj(ctrl, MK_SAMPLE, 48u64, 32u64) }
+    }
+    fn mf_create_event_queue() -> HostI32PtrResult {
+        .Handled { hr: S_OK, ptr: mc_make_obj(ctrl, MK_EVQ, 12u64, 16u64) }
+    }
+    fn mf_create_wfx_from_media_type(_mt_va: u64, _flags: u32) -> HostBytesResult {
+        // PCM 16-bit 48000 Hz stereo (18 bytes)
+        let w: Vec<u8> = []
+        vec_u8_push_u16_le(mut w, WAVE_FMT_PCM)
+        vec_u8_push_u16_le(mut w, 2u16)
+        vec_u8_push_u32_le(mut w, 48000u32)
+        vec_u8_push_u32_le(mut w, 192000u32)
+        vec_u8_push_u16_le(mut w, 4u16)
+        vec_u8_push_u16_le(mut w, 16u16)
+        vec_u8_push_u16_le(mut w, 0u16)
+        .Ok(move w)
+    }
+    fn mf_init_media_type_from_wfx(_mt_va: u64, _wfx: [u8]) -> HostI32Result { .Handled(S_OK) }
+    fn mf_init_media_type_from_vih(_mt_va: u64, _vih: [u8]) -> HostI32Result { .Handled(S_OK) }
+    fn mf_put_work_item_ex(_queue_id: u32, async_result_va: u64) -> HostI32Result {
+        mc_wr(ctrl, MC_WORK_CNT, mc_rd(ctrl, MC_WORK_CNT) + 1u64)
+        mc_wr(ctrl, MC_WORK_AR, async_result_va)
+        .Handled(S_OK)
+    }
+    fn mfasfsrcsnk_get_class_object(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn mfmp4srcsnk_get_class_object(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn create_byte_stream_handler(_kind: HandlerKind, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn open_audio_stream(_stream_va: u64, _is_mp3: bool) -> HostI32PtrResult { .Unavailable }
+    fn inspect_avi(_data: [u8]) -> HostAviResult { .Unavailable }
+    fn open_indexed_stream(_stream_va: u64, _mime: str, _length: u64, _streams: [HostIndexedStream]) -> HostI32PtrResult {
+        .Unavailable
+    }
+    fn fs_is_file(_win_path: str) -> HostBoolResult {
+        .Handled(mc_rd(ctrl, MC_FILE_EXISTS) != 0u64)
+    }
+    fn fs_read_file(_win_path: str) -> HostBytesResult {
+        let p = mc_rd(ctrl, MC_FILE_PTR)
+        let n = mc_rd(ctrl, MC_FILE_LEN)
+        if p == 0u64 { return .Err(NS_E_FILE_NOT_FOUND) }
+        let .Some(v) = guest_read_vec(p, n) else { return .Err(NS_E_FILE_NOT_FOUND) }
+        .Ok(move v)
+    }
+    fn new_guid() -> Option<port_bytes.Guid> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: registration, band geometry, teardown, unaligned guest mem
+// ---------------------------------------------------------------------------
+
+test "registration counts preserve concrete and upgrade stubs and forwards" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_9400_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_BAND_END == 0xFFFF_4000_9500_0000u64
+        assert EXPORT_COUNT == 43u64
+        assert FORWARD_COUNT == 12u64
+        assert TOTAL_EXPORT_COUNT == 55u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert ORDINAL_COUNT == 0u64
+        assert NEW_BUILTIN_DLL_NAMES.len() == 7u64
+        assert COM_VTABLE_END < DISPATCH_BAND_END
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let sentinel_fn: u64 = 0xFFFF_4000_0100_0010u64
+        let sentinel_data: u64 = 0xFFFF_4000_0100_0020u64
+        reg.register_export("wmvcore.dll", .Name("DllRegisterServer"), .FnPtr(sentinel_fn))
+        reg.register_export("mferror.dll", .Name("DllCanUnloadNow"), .DataPtr(sentinel_data))
+        reg.register_export("mfsrcsnk.dll", .Name("MFCreateWAVEMediaSink"), .WineStub {
+            module: "mfsrcsnk", key: .Name("MFCreateWAVEMediaSink"), syscall: false,
+        })
+        reg.register_forward("mfsrcsnk.dll", .Name("MFCreateASFProfile"), "old.dll", .Name("Old"))
+
+        let .Ok(stats) = try register_exports_detailed(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) else {
+            assert false
+            return
+        }
+        assert stats.skipped_existing == 2u64
+        assert stats.fn_added == 41u64
+        assert stats.fwd_added == 12u64
+
+        // Concrete preserved
+        let .Ok(r_fn) = try reg.resolve_detailed("wmvcore.dll", .Name("DllRegisterServer")) else { assert false; return }
+        assert r_fn.target == .FnPtr(sentinel_fn)
+        let .Ok(r_data) = try reg.resolve_detailed("mferror.dll", .Name("DllCanUnloadNow")) else { assert false; return }
+        assert r_data.target == .DataPtr(sentinel_data)
+        // WineStub upgraded
+        let .Ok(r_up) = try reg.resolve_detailed("mfsrcsnk.dll", .Name("MFCreateWAVEMediaSink")) else { assert false; return }
+        assert r_up.target == .FnPtr(export_token(10u32) ?? 0u64)
+        // Forward upgraded & resolves once target exists
+        reg.register_export("mfasfsrcsnk.dll", .Name("MFCreateASFProfile"), .FnPtr(0xFFFF_4000_9300_0000u64))
+        let .Ok(r_fwd) = try reg.resolve_detailed("mfsrcsnk.dll", .Name("MFCreateASFProfile")) else { assert false; return }
+        assert r_fwd.hops == 1u64
+        assert r_fwd.target == .FnPtr(0xFFFF_4000_9300_0000u64)
+
+        // Fresh registry returns exact 55
+        let fresh = win32_abi_core.DllRegistry.new()
+        assert register_exports(mut fresh) == 55u64
+        assert (try register_exports_at(mut fresh, 0u64, 16u64)).is_err()
+        assert (try register_exports_at(mut fresh, DISPATCH_BASE, 0u64)).is_err()
+
+        for i in 0u32..43u32 {
+            assert ordinal_for_id(i).is_none()
+            assert !export_uses_xmm(i)
+            let .Some(tok) = export_token(i) else { assert false; return }
+            assert is_dispatch_va(tok)
+            assert !is_dispatch_va(tok + 1u64)
+        }
+        let st = t_state()?
+        assert data_exports(st).is_empty()
+        assert dispatch_va(mut st, DISPATCH_BASE - 16u64, Win64Args {}).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy() // idempotent
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "unaligned guest memory reads and writes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let buf = t_alloc(mut st, 32u64)
+        let odd = buf + 3u64
+        assert guest_wr_u64(odd, 0x1122_3344_5566_7788u64)
+        assert guest_rd_u64(odd) == .Some(0x1122_3344_5566_7788u64)
+        assert write_guid(odd, IID_IMFBYTESTREAM)
+        assert read_guid(odd) == .Some(IID_IMFBYTESTREAM)
+        let .Some(rv) = guest_read_vec(odd, 4u64) else { assert false; st.destroy(); return }
+        assert rv.len() == 4u64
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: mferror, mfh264enc, msauddecmft, mfsrcsnk, vidreszr, mfwmaaec
+// ---------------------------------------------------------------------------
+
+test "mferror exports and lookup table" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MfCodecs2Host.Unavailable } {
+            let st = t_state()?
+            assert call_exp_hr(mut st, "mferror.dll", "DllCanUnloadNow", Win64Args {}) == S_OK
+            let out = t_alloc(mut st, 8u64)
+            let g = t_guid(mut st, IID_IUNKNOWN)
+            assert call_exp_hr(mut st, "mferror.dll", "DllGetClassObject", Win64Args.from_regs(g, g, out, 0u64, 0u64))
+                == CLASS_E_CLASSNOTAVAILABLE
+            assert mferror_lookup_message(MF_E_SHUTDOWN).is_some()
+            assert mferror_lookup_message(0x1234i32).is_none()
+            st.destroy()
+        }
+    }
+}
+
+test "mfh264enc annex-b encoder and factory unload tracking" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let clsid = t_guid(mut st, CLSID_MSH264ENCODERMFT)
+        let iid_cf = t_guid(mut st, IID_ICLASSFACTORY)
+        let iid_mft = t_guid(mut st, IID_IMFTRANSFORM)
+        let out = t_alloc(mut st, 8u64)
+        let cf: u64 = 0u64
+        provide { MfCodecs2Host.Unavailable } {
+            assert call_exp_hr(mut st, "mfh264enc.dll", "DllCanUnloadNow", Win64Args {}) == S_OK
+            assert call_exp_hr(mut st, "mfh264enc.dll", "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, out, 0u64, 0u64)) == S_OK
+            cf = guest_rd_u64(out) ?? 0u64
+            assert cf != 0u64
+            assert call_exp_hr(mut st, "mfh264enc.dll", "DllCanUnloadNow", Win64Args {}) == S_FALSE
+            // Fail closed when mf_create_attributes host hook is unavailable
+            assert call_com_hr(mut st, cf, 3u32, [0u64, iid_mft, out]) == E_NOTIMPL
+        }
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            // LockServer
+            assert call_com_hr(mut st, cf, 4u32, [1u64]) == S_OK
+            assert call_com_hr(mut st, cf, 4u32, [0u64]) == S_OK
+            // Reject aggregation
+            assert call_com_hr(mut st, cf, 3u32, [cf, iid_mft, out]) == CLASS_E_NOAGGREGATION
+            assert call_com_hr(mut st, cf, 3u32, [0u64, iid_mft, out]) == S_OK
+            let mft = guest_rd_u64(out) ?? 0u64
+            assert mft != 0u64
+            // GetStreamCount -> (1, 1)
+            let cnts = t_alloc(mut st, 8u64)
+            assert call_com_hr(mut st, mft, 4u32, [cnts, cnts + 4u64]) == S_OK
+            assert guest_rd_u32(cnts) == .Some(1u32)
+            assert guest_rd_u32(cnts + 4u64) == .Some(1u32)
+            assert call_com_u32(mut st, mft, 2u32, []) == 0u32
+            assert call_com_u32(mut st, cf, 2u32, []) == 0u32
+            assert call_exp_hr(mut st, "mfh264enc.dll", "DllCanUnloadNow", Win64Args {}) == S_OK
+        }
+
+        // Encode 16x16 IYUV with 0x00 bytes (exercises emulation prevention & Annex-B start codes)
+        let iyuv = vec_u8_zeroed(16u64 * 16u64 + 8u64 * 8u64 * 2u64)
+        let .Some(au) = encode_yuv420p_to_h264_annex_b(16u64, 16u64, iyuv.view_of(), 0u32) else {
+            assert false
+            st.destroy()
+            return
+        }
+        assert au.len() > 20u64
+        assert au[0u64] == 0u8 && au[1u64] == 0u8 && au[2u64] == 0u8 && au[3u64] == 1u8 && au[4u64] == 0x67u8
+        st.destroy()
+    }
+}
+
+test "msauddecmft factory and stream limits" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            let clsid = t_guid(mut st, CLSID_MSAACDECMFT)
+            let iid_cf = t_guid(mut st, IID_ICLASSFACTORY)
+            let iid_mft = t_guid(mut st, IID_IMFTRANSFORM)
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "msauddecmft.dll", "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, out, 0u64, 0u64)) == S_OK
+            let cf = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, cf, 3u32, [0u64, iid_mft, out]) == S_OK
+            let mft = guest_rd_u64(out) ?? 0u64
+            // GetInputCurrentType before SetInputType -> MF_E_TRANSFORM_TYPE_NOT_SET
+            assert call_com_hr(mut st, mft, 17u32, [0u64, out]) == MF_E_TRANSFORM_TYPE_NOT_SET
+            // LockServer
+            assert call_com_hr(mut st, cf, 4u32, [1u64]) == S_OK
+            assert call_exp_hr(mut st, "msauddecmft.dll", "DllCanUnloadNow", Win64Args {}) == S_FALSE
+            assert call_com_hr(mut st, cf, 4u32, [0u64]) == S_OK
+            assert call_exp_hr(mut st, "msauddecmft.dll", "DllCanUnloadNow", Win64Args {}) == S_OK
+            assert call_com_u32(mut st, mft, 2u32, []) == 0u32
+            assert call_com_u32(mut st, cf, 2u32, []) == 0u32
+        }
+        st.destroy()
+    }
+}
+
+test "mfsrcsnk wave sink clock rate xmm2 and finalize" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            let bs = mc_make_obj(ctrl, MK_STREAM, 18u64, 48u64)
+            let backing = mc_bump(ctrl, 4096u64)
+            let _ = guest_wr_u64(bs + 8u64, (MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE).to_u64())
+            let _ = guest_wr_u64(bs + 32u64, backing)
+            // Build PCM media type
+            let .Handled { hr: _, ptr: mt } = MfCodecs2Host.mf_create_media_type() else { assert false; return }
+            assert com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO) == S_OK
+            assert com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_AUDIO_FORMAT_PCM) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_NUM_CHANNELS, 2u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_BITS_PER_SAMPLE, 16u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_BLOCK_ALIGNMENT, 4u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000u32) == S_OK
+
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "mfsrcsnk.dll", "MFCreateWAVEMediaSink", Win64Args.from_regs(bs, mt, out, 0u64, 0u64)) == S_OK
+            let sink = guest_rd_u64(out) ?? 0u64
+            assert sink != 0u64
+
+            // Attach clock
+            let clk = mc_make_obj(ctrl, MK_CLOCK, 16u64, 16u64)
+            assert call_com_hr(mut st, sink, 9u32, [clk]) == S_OK
+            assert mc_rd(ctrl, MC_CLOCK_ADDS) == 1u64
+
+            // QI IMFClockStateSink and test OnClockSetRate (XMM2)
+            let iid_clk = t_guid(mut st, IID_IMFCLOCKSTATESINK)
+            assert call_com_hr(mut st, sink, 0u32, [iid_clk, out]) == S_OK
+            let css = guest_rd_u64(out) ?? 0u64
+            let a_nan = Win64Args { rcx: css, rdx: 0u64, xmm2: 0x7FC0_0000u64 } // NaN
+            let .Some(r_nan) = dispatch_va_with_host(mut st, vtable_slot_va(VT_WAVE_CLOCK, 7u32) ?? 0u64, a_nan) else {
+                assert false
+                return
+            }
+            assert r_nan == hr_to_rax(E_INVALIDARG)
+            let a_inf = Win64Args { rcx: css, rdx: 0u64, xmm2: 0x7F80_0000u64 } // +Inf
+            let .Some(r_inf) = dispatch_va_with_host(mut st, vtable_slot_va(VT_WAVE_CLOCK, 7u32) ?? 0u64, a_inf) else {
+                assert false
+                return
+            }
+            assert r_inf == hr_to_rax(E_INVALIDARG)
+            let a_one = Win64Args { rcx: css, rdx: 0u64, xmm2: 0x3F80_0000u64 } // 1.0f
+            let .Some(r_one) = dispatch_va_with_host(mut st, vtable_slot_va(VT_WAVE_CLOCK, 7u32) ?? 0u64, a_one) else {
+                assert false
+                return
+            }
+            assert r_one == hr_to_rax(S_OK)
+
+            // BeginFinalize queues work item (transfers 1 ref on async result to host)
+            let acb = mc_make_obj(ctrl, MK_ASYNC_CB, 6u64, 8u64)
+            assert call_com_hr(mut st, sink, 12u32, [acb, 0u64]) == S_OK
+            assert mc_rd(ctrl, MC_WORK_CNT) == 1u64
+            let ar = mc_rd(ctrl, MC_WORK_AR)
+            assert ar != 0u64
+            assert call_com_hr(mut st, sink, 13u32, [ar]) == S_OK
+            assert call_com_u32(mut st, ar, 2u32, []) == 0u32 // host releases transferred ref
+            assert call_com_u32(mut st, css, 2u32, []) == 1u32
+            assert call_com_u32(mut st, sink, 2u32, []) == 0u32
+        }
+        st.destroy()
+    }
+}
+
+test "vidreszr bilinear resize crop 12 pixel formats and properties" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MfCodecs2Host.Unavailable } {
+            // 2x2 solid red/green/blue/white -> 1x1 average or crop
+            let src: Vec<u8> = [
+                200u8, 100u8, 50u8, 255u8, 200u8, 100u8, 50u8, 255u8,
+                10u8, 20u8, 30u8, 255u8, 10u8, 20u8, 30u8, 255u8,
+            ]
+            let .Some(cropped) = bilinear_resize_rgba(src.view_of(), 2u64, 2u64, 0i32, 0i32, 2i32, 1i32, 1u64, 1u64) else {
+                assert false
+                return
+            }
+            assert cropped[0u64] == 200u8 && cropped[1u64] == 100u8 && cropped[2u64] == 50u8
+
+            // All 12 supported video pixel formats encode + decode cleanly on 4x4
+            let rgba = vec_u8_zeroed(4u64 * 4u64 * 4u64)
+            for i in 0u64..16u64 {
+                rgba[i * 4u64] = 128u8
+                rgba[i * 4u64 + 1u64] = 128u8
+                rgba[i * 4u64 + 2u64] = 128u8
+                rgba[i * 4u64 + 3u64] = 255u8
+            }
+            for i in 0u32..12u32 {
+                let .Some(fmt) = supported_video_format(i) else { assert false; return }
+                let stride = fmt.default_stride(4u64)
+                let .Some(sz) = fmt.frame_size_checked(4u64, stride) else { assert false; return }
+                let spec = VideoStreamSpec {
+                    format: fmt, subtype: fmt.mf_subtype(), width: 4u64, height: 4u64, stride,
+                    top_down: true, rc_src_0: 0i32, rc_src_1: 0i32, rc_src_2: 0i32, rc_src_3: 0i32,
+                    rc_dst_0: 0i32, rc_dst_1: 0i32, rc_dst_2: 0i32, rc_dst_3: 0i32,
+                    frame_rate: 0u64, pixel_aspect: 0u64, avg_time_per_frame: 0i64,
+                }
+                let enc = vec_u8_zeroed(sz)
+                assert encode_rgba_to_frame(spec, rgba.view_of(), mut enc)
+                let .Some(dec) = decode_frame_to_rgba(spec, enc.view_of()) else { assert false; return }
+                assert dec.len() == rgba.len()
+            }
+
+            // COM factory + IPropertyStore + IPropertyBag
+            let st = t_state()?
+            let clsid = t_guid(mut st, CLSID_CRESIZERDMO)
+            let iid_cf = t_guid(mut st, IID_ICLASSFACTORY)
+            let iid_dmo = t_guid(mut st, IID_IMEDIAOBJECT)
+            let iid_ps = t_guid(mut st, IID_IPROPERTYSTORE)
+            let iid_pb = t_guid(mut st, IID_IPROPERTYBAG)
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "vidreszr.dll", "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, out, 0u64, 0u64)) == S_OK
+            let cf = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, cf, 3u32, [0u64, iid_dmo, out]) == S_OK
+            let dmo = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, dmo, 0u32, [iid_ps, out]) == S_OK
+            let ps = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, dmo, 0u32, [iid_pb, out]) == S_OK
+            let pb = guest_rd_u64(out) ?? 0u64
+            let pk = t_alloc(mut st, PROPERTYKEY_SIZE)
+            assert write_property_key(pk, PropertyKey { fmtid: CLSID_CRESIZERDMO, pid: 1u32 })
+            let pv = t_alloc(mut st, PROPVARIANT_SIZE)
+            assert write_prop_variant(pv, PropVariantRaw { vt: VT_I4, val1: 42u64 })
+            assert call_com_hr(mut st, ps, 6u32, [pk, pv]) == S_OK
+            let pv_out = t_alloc(mut st, PROPVARIANT_SIZE)
+            assert call_com_hr(mut st, ps, 5u32, [pk, pv_out]) == S_OK
+            assert (read_prop_variant(pv_out) ?? PropVariantRaw {}).val1 == 42u64
+            let pname = t_wide(mut st, "Quality")
+            assert call_com_hr(mut st, pb, 4u32, [pname, pv]) == S_OK
+            assert call_com_hr(mut st, pb, 3u32, [pname, pv_out]) == S_OK
+            assert (read_prop_variant(pv_out) ?? PropVariantRaw {}).val1 == 42u64
+            assert call_com_u32(mut st, pb, 2u32, []) == 2u32
+            assert call_com_u32(mut st, ps, 2u32, []) == 1u32
+            assert call_com_u32(mut st, dmo, 2u32, []) == 0u32
+            assert call_com_u32(mut st, cf, 2u32, []) == 0u32
+            st.destroy()
+        }
+    }
+}
+
+test "mfwmaaec aggregation and 9 property store keys" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            let outer = mc_make_obj(ctrl, MK_OUTER, 4u64, 32u64)
+            let clsid = t_guid(mut st, CLSID_CWMAUDIOAEC)
+            let iid_cf = t_guid(mut st, IID_ICLASSFACTORY)
+            let iid_unk = t_guid(mut st, IID_IUNKNOWN)
+            let iid_ps = t_guid(mut st, IID_IPROPERTYSTORE)
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "mfwmaaec.dll", "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, out, 0u64, 0u64)) == S_OK
+            let cf = guest_rd_u64(out) ?? 0u64
+            // Aggregated creation rejects non-IUnknown
+            assert call_com_hr(mut st, cf, 3u32, [outer, iid_ps, out]) == E_NOINTERFACE
+            assert call_com_hr(mut st, cf, 3u32, [outer, iid_unk, out]) == S_OK
+            let inner = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, inner, 0u32, [iid_ps, out]) == S_OK
+            let ps = guest_rd_u64(out) ?? 0u64
+            let cnt = t_alloc(mut st, 4u64)
+            assert call_com_hr(mut st, ps, 3u32, [cnt]) == S_OK
+            assert guest_rd_u32(cnt) == .Some(9u32)
+            // Toggle FEATURE_MODE and DMO_SOURCE_MODE
+            let pk = t_alloc(mut st, PROPERTYKEY_SIZE)
+            let pv = t_alloc(mut st, PROPVARIANT_SIZE)
+            assert write_property_key(pk, MFPKEY_WMAAECMA_FEATURE_MODE)
+            assert write_prop_variant(pv, PropVariantRaw { vt: VT_BOOL, val1: VARIANT_TRUE_U16.to_u64() })
+            assert call_com_hr(mut st, ps, 6u32, [pk, pv]) == S_OK
+            assert call_com_hr(mut st, ps, 5u32, [pk, pv]) == S_OK
+            assert (read_prop_variant(pv) ?? PropVariantRaw {}).val1 == VARIANT_TRUE_U16.to_u64()
+            // Delegating AddRef on ps forwards to outer
+            let before_add = guest_rd_u64(outer + 16u64) ?? 0u64
+            let _ = call_com_u32(mut st, ps, 1u32, [])
+            assert (guest_rd_u64(outer + 16u64) ?? 0u64) == before_add + 1u64
+            assert call_com_u32(mut st, inner, 2u32, []) == 0u32
+            assert call_com_u32(mut st, cf, 2u32, []) == 0u32
+            assert call_exp_hr(mut st, "mfwmaaec.dll", "DllCanUnloadNow", Win64Args {}) == S_OK
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: wmvcore (URL/scheme/ASF/NSS/HeaderInfo3/Profile/Readers/Writer/Sinks)
+// ---------------------------------------------------------------------------
+
+test "wmvcore url scheme validate offline protected and asf roundtrip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCheckURLExtension", Win64Args {}) == E_INVALIDARG
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCheckURLExtension", Win64Args { rcx: t_wide(mut st, "http://x/a.WMV?q=1") }) == S_OK
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCheckURLExtension", Win64Args { rcx: t_wide(mut st, "note.txt") }) == NS_E_INVALID_NAME
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCheckURLScheme", Win64Args { rcx: t_wide(mut st, "mms://live") }) == S_OK
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCheckURLScheme", Win64Args { rcx: t_wide(mut st, "gopher") }) == NS_E_INVALID_NAME
+
+            let sz = t_alloc(mut st, 4u64)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMValidateData", Win64Args { rdx: sz }) == S_OK
+            assert guest_rd_u32(sz) == .Some(30u32)
+
+            let hdr = build_asf_header_bytes(
+                IID_IWMREADER, 20000000u64, 3200u32, 3200u32, 128000u32,
+                [AsfStreamInfo { stream_number: 1u16, stream_type: ASF_AUDIO_MEDIA, type_specific_data: [] }],
+            )
+            let hdr_va = t_bytes(mut st, hdr.view_of())
+            let _ = guest_wr_u32(sz, hdr.len().to_u32())
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMValidateData", Win64Args { rcx: hdr_va, rdx: sz }) == S_OK
+            let junk = t_alloc(mut st, 64u64)
+            let _ = guest_wr_u32(sz, 64u32)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMValidateData", Win64Args { rcx: junk, rdx: sz }) == NS_E_INVALID_DATA
+
+            // Offline & protected checks via mock VFS
+            let pf = t_alloc(mut st, 4u64)
+            mc_wr(ctrl, MC_FILE_EXISTS, 1u64)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMIsAvailableOffline", Win64Args { rcx: t_wide(mut st, "file:///C:/a.wmv"), r8: pf }) == S_OK
+            assert guest_rd_i32(pf) == .Some(WIN32_TRUE)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMIsAvailableOffline", Win64Args { rcx: t_wide(mut st, "https://x/a.wmv"), r8: pf }) == S_OK
+            assert guest_rd_i32(pf) == .Some(WIN32_FALSE)
+
+            mc_wr(ctrl, MC_FILE_PTR, hdr_va)
+            mc_wr(ctrl, MC_FILE_LEN, hdr.len())
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMIsContentProtected", Win64Args { rcx: t_wide(mut st, "C:/a.wmv"), rdx: pf }) == S_OK
+            assert guest_rd_i32(pf) == .Some(WIN32_FALSE)
+        }
+        st.destroy()
+    }
+}
+
+test "wmvcore profile manager writer sinks and headerinfo3 tearoff" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateProfileManager", Win64Args { rcx: out }) == S_OK
+            let pm = guest_rd_u64(out) ?? 0u64
+            let cnt = t_alloc(mut st, 4u64)
+            assert call_com_hr(mut st, pm, 7u32, [cnt]) == S_OK
+            assert guest_rd_u32(cnt) == .Some(2u32)
+            assert call_com_hr(mut st, pm, 8u32, [1u64, out]) == S_OK // Audio + Video
+            let prof = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, prof, 8u32, [cnt]) == S_OK
+            assert guest_rd_u32(cnt) == .Some(2u32)
+            // SaveProfile roundtrip
+            let cch = t_alloc(mut st, 4u64)
+            assert call_com_hr(mut st, pm, 6u32, [prof, 0u64, cch]) == S_OK
+            let n = guest_rd_u32(cch) ?? 0u32
+            let xml_buf = t_alloc(mut st, n.to_u64() * 2u64)
+            assert call_com_hr(mut st, pm, 6u32, [prof, xml_buf, cch]) == S_OK
+            assert read_wide(xml_buf).contains("Windows Media Video 9")
+
+            // Writer + FileSink + NSSBuffer + stats
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateWriter", Win64Args { rdx: out }) == S_OK
+            let wr = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, wr, 4u32, [prof]) == S_OK
+            assert call_com_hr(mut st, wr, 6u32, [cnt]) == S_OK
+            assert guest_rd_u32(cnt) == .Some(2u32)
+
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateWriterFileSink", Win64Args { rcx: out }) == S_OK
+            let fs = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, wr, 0u32, [t_guid(mut st, IID_IWMWRITERADVANCED3), out]) == S_OK
+            let wadv = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, wadv, 5u32, [fs]) == S_OK
+            assert call_com_hr(mut st, wr, 11u32, []) == S_OK // BeginWriting
+            assert call_com_hr(mut st, wr, 13u32, [64u64, out]) == S_OK // AllocateSample
+            let nss = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, nss, 6u32, [out]) == S_OK // GetBuffer
+            let bva = guest_rd_u64(out) ?? 0u64
+            assert bva != 0u64 && guest_wr_u32(bva, 0xCAFE_BABEu32)
+            assert call_com_hr(mut st, nss, 4u32, [16u64]) == S_OK // SetLength(16)
+            assert call_com_hr(mut st, wr, 14u32, [0u64, 5000u64, 0u64, nss]) == S_OK // WriteSample
+            assert call_com_hr(mut st, wr, 12u32, []) == S_OK // EndWriting
+            let fsz = t_alloc(mut st, 8u64)
+            assert call_com_hr(mut st, fs, 13u32, [fsz]) == S_OK
+            assert guest_rd_u64(fsz) == .Some(16u64)
+
+            // NetworkSink default port & PushSink connect
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateWriterNetworkSink", Win64Args { rcx: out }) == S_OK
+            let ns = guest_rd_u64(out) ?? 0u64
+            let port = t_alloc(mut st, 4u64)
+            let _ = guest_wr_u32(port, 0u32)
+            assert call_com_hr(mut st, ns, 13u32, [port]) == S_OK
+            assert guest_rd_u32(port) == .Some(8080u32)
+            assert call_com_u32(mut st, ns, 2u32, []) == 0u32
+
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateWriterPushSink", Win64Args { rcx: out }) == S_OK
+            let ps = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, ps, 8u32, [t_wide(mut st, "http://pub/s"), 0u64, 0u64]) == S_OK
+            assert call_com_u32(mut st, ps, 2u32, []) == 0u32
+
+            // Editor + IWMHeaderInfo3 tear-off (incl. 9-arg AddCodecInfo/GetCodecInfo)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateEditor", Win64Args { rcx: out }) == S_OK
+            let ed = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, ed, 5u32, []) == NS_E_INVALID_REQUEST
+            assert call_com_hr(mut st, ed, 0u32, [t_guid(mut st, IID_IWMHEADERINFO3), out]) == S_OK
+            let hi = guest_rd_u64(out) ?? 0u64
+            let cdata = t_bytes(mut st, [1u8, 2u8, 3u8])
+            assert call_com_hr(mut st, hi, 23u32, [t_wide(mut st, "WMA"), t_wide(mut st, "Audio"), 2u64, 3u64, cdata]) == S_OK
+            let nlen = t_alloc(mut st, 2u64)
+            let dlen = t_alloc(mut st, 2u64)
+            let ctype = t_alloc(mut st, 4u64)
+            let ilen = t_alloc(mut st, 2u64)
+            assert call_com_hr(mut st, hi, 16u32, [0u64, nlen, 0u64, dlen, 0u64, ctype, ilen, 0u64]) == S_OK
+            assert guest_rd_u32(ctype) == .Some(2u32)
+            assert guest_rd_u16(ilen) == .Some(3u16)
+            assert call_com_u32(mut st, hi, 2u32, []) == 0u32
+            assert call_com_u32(mut st, ed, 2u32, []) == 0u32
+
+            // BackupRestorer & Indexer
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateBackupRestorer", Win64Args { rcx: 1u64, rdx: out }) == E_NOTIMPL
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateIndexer", Win64Args { rcx: out }) == S_OK
+            let idxr = guest_rd_u64(out) ?? 0u64
+            let icb = mc_make_obj(ctrl, MK_CB, 4u64, 8u64)
+            assert call_com_hr(mut st, idxr, 3u32, [t_wide(mut st, "C:/a.wma"), icb, 0x55u64]) == S_OK
+            assert mc_rd(ctrl, MC_STATUS_CNT) == 1u64
+            assert mc_rd(ctrl, MC_STATUS_LOG) == WMT_CLOSED.to_u64()
+            assert call_com_u32(mut st, idxr, 2u32, []) == 0u32
+
+            assert call_com_u32(mut st, nss, 2u32, []) == 0u32
+            assert call_com_u32(mut st, fs, 2u32, []) == 1u32 // still held by writer
+            assert call_com_u32(mut st, wadv, 2u32, []) == 1u32
+            assert call_com_u32(mut st, wr, 2u32, []) == 0u32
+            assert call_com_u32(mut st, prof, 2u32, []) == 0u32
+            assert call_com_u32(mut st, pm, 2u32, []) == 0u32
+        }
+        st.destroy()
+    }
+}
+
+test "wmvcore async reader and aggregated wine sync reader" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockMf2Host(ctrl) } {
+            let hdr = build_asf_header_bytes(
+                IID_IWMREADER, 10000000u64, 3200u32, 3200u32, 64000u32,
+                [AsfStreamInfo { stream_number: 1u16, stream_type: ASF_AUDIO_MEDIA, type_specific_data: [] }],
+            )
+            let hdr_va = t_bytes(mut st, hdr.view_of())
+            mc_wr(ctrl, MC_FILE_PTR, hdr_va)
+            mc_wr(ctrl, MC_FILE_LEN, hdr.len())
+
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "wmvcore.dll", "WMCreateReader", Win64Args { r8: out }) == S_OK
+            let ar = guest_rd_u64(out) ?? 0u64
+            let cb = mc_make_obj(ctrl, MK_CB, 4u64, 8u64)
+            assert call_com_hr(mut st, ar, 3u32, [t_wide(mut st, "C:/a.wma"), cb, 0x99u64]) == S_OK
+            assert mc_rd(ctrl, MC_STATUS_CNT) == 1u64
+            assert mc_rd(ctrl, MC_STATUS_LOG) == WMT_OPENED.to_u64()
+            assert mc_rd(ctrl, MC_LAST_CTX) == 0x99u64
+            let cnt = t_alloc(mut st, 4u64)
+            assert call_com_hr(mut st, ar, 5u32, [cnt]) == S_OK
+            assert guest_rd_u32(cnt) == .Some(1u32)
+            assert call_com_hr(mut st, ar, 10u32, [0u64, 0u64, 0u64, 0x77u64]) == S_OK // Start
+            assert mc_rd(ctrl, MC_STATUS_CNT) == 4u64
+            assert call_com_hr(mut st, ar, 4u32, []) == S_OK // Close
+            assert call_com_u32(mut st, ar, 2u32, []) == 0u32
+
+            // Aggregated sync reader (create_wine_sync_reader for slice 0x95)
+            let outer = mc_make_obj(ctrl, MK_OUTER, 4u64, 32u64)
+            assert create_wine_sync_reader(mut st, outer, out) == S_OK
+            let inner = guest_rd_u64(out) ?? 0u64
+            assert call_com_hr(mut st, inner, 0u32, [t_guid(mut st, IID_IWMSYNCREADER2), out]) == S_OK
+            let sr = guest_rd_u64(out) ?? 0u64
+            assert sr != inner
+            assert (guest_rd_u64(outer + 16u64) ?? 0u64) == 1u64 // AddRef'd outer
+            // Open & GetNextSample -> NS_E_NO_MORE_SAMPLES
+            assert call_com_hr(mut st, sr, 3u32, [t_wide(mut st, "C:/a.wma")]) == S_OK
+            assert call_com_hr(mut st, sr, 7u32, [0u64, out, 0u64, 0u64, 0u64, 0u64, 0u64]) == NS_E_NO_MORE_SAMPLES
+            // Delegating Release on sr goes to outer
+            let _ = call_com_u32(mut st, sr, 2u32, [])
+            assert (guest_rd_u64(outer + 24u64) ?? 0u64) == 1u64
+            assert call_com_u32(mut st, inner, 2u32, []) == 0u32
+        }
+        st.destroy()
+    }
+}
