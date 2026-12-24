@@ -1,0 +1,919 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/mime115.rs (COM HTML document classes).
+// Interface IIDs and vtable slots adapted from Wine 12 include/mshtml.idl and
+// include/mimeole.idl. Copyright 2006-2007 Robert Shearman and 2007 Huw Davies
+// for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// COM HTML document object hierarchy returned by `MimeEditDocumentFromStream`:
+/// `IHTMLDocument2` (116 slots) + `IPersistStreamInit` (9 slots),
+/// `IHTMLElement` (94 slots) + `IHTMLBodyElement` (9 slots),
+/// `IHTMLStyle` (27 slots), and `IHTMLElementCollection` (13 slots).
+namespace win32_inetcomm_ext
+
+priv const VARIANT_TRUE_U16: u16 = 0xFFFFu16
+priv const VARIANT_FALSE_U16: u16 = 0x0000u16
+priv const MAX_WRITE_ELEMENTS: u64 = 4096u64
+
+priv fn add_ref_html_state(mut st: InetcommExtState, html_id: u32) {
+    if st.html_states.remove(html_id) is .Some(hs) {
+        hs.refs = sat_add_u32(hs.refs, 1u32)
+        st.html_states.insert(html_id, move hs)
+    }
+}
+
+priv fn release_html_state(mut st: InetcommExtState, html_id: u32) {
+    if st.html_states.remove(html_id) is .Some(hs) {
+        if hs.refs > 1u32 {
+            hs.refs -= 1u32
+            st.html_states.insert(html_id, move hs)
+        }
+    }
+}
+
+priv fn new_mime_style(mut st: InetcommExtState, html_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_HTML_STYLE, IFACE_HTML_STYLE, id)
+    if base == 0u64 { return 0u64 }
+    add_ref_html_state(mut st, html_id)
+    st.html_styles.insert(id, HtmlStyleObj { refs: 1u32, base, html_id })
+    base
+}
+
+priv fn new_mime_element(
+    mut st: InetcommExtState,
+    tag_name: str,
+    is_body: bool,
+    move src_attr: str,
+    html_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_2(mut st, KIND_HTML_ELEM, IFACE_HTML_ELEM, IFACE_HTML_BODY, id)
+    if base == 0u64 { return 0u64 }
+    add_ref_html_state(mut st, html_id)
+    st.html_elems.insert(id, HtmlElemObj {
+        refs: 1u32
+        base
+        html_id
+        tag_name: to_ascii_upper(tag_name)
+        is_body
+        src_attr: move src_attr
+    })
+    base
+}
+
+priv fn new_mime_collection(
+    mut st: InetcommExtState,
+    tag_name: str,
+    move items: Vec<str>,
+    html_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_HTML_COLL, IFACE_HTML_COLL, id)
+    if base == 0u64 { return 0u64 }
+    add_ref_html_state(mut st, html_id)
+    st.html_colls.insert(id, HtmlCollObj {
+        refs: 1u32
+        base
+        html_id
+        tag_name: tag_name.clone()
+        items: move items
+    })
+    base
+}
+
+priv fn new_mime_html_doc(mut st: InetcommExtState, move state: MimeHtmlState) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let html_id = alloc_next_id(mut st)
+    let doc_id = alloc_next_id(mut st)
+    let base = alloc_com_header_2(mut st, KIND_HTML_DOC, IFACE_HTML_DOC, IFACE_HTML_DOC_PERSIST, doc_id)
+    if base == 0u64 { return 0u64 }
+    state.refs = 1u32
+    st.html_states.insert(html_id, move state)
+    st.html_docs.insert(doc_id, HtmlDocObj { refs: 1u32, base, html_id })
+    base
+}
+
+priv fn is_live_own_doc(st: InetcommExtState, va: u64) -> bool {
+    match st.com_map.lookup(va) {
+        .Some(e) => e.kind == KIND_HTML_DOC && e.iface == IFACE_HTML_DOC
+        .None => false
+    }
+}
+
+priv fn lookup_own_doc_html_id(st: InetcommExtState, va: u64) -> Option<u32> {
+    let .Some(e) = st.com_map.lookup(va) else { return .None }
+    if e.kind != KIND_HTML_DOC || e.iface != IFACE_HTML_DOC { return .None }
+    let .Some(d) = st.html_docs.get_view(e.id) else { return .None }
+    .Some(d.html_id)
+}
+
+// ---------------------------------------------------------------------------
+// `IHTMLStyle` (27 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_html_style_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if e.kind != KIND_HTML_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_IHTML_STYLE {
+                let .Some(obj) = st.html_styles.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.html_styles.insert(e.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.html_styles.remove(e.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.html_styles.insert(e.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.html_styles.remove(e.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                release_html_state(mut st, obj.html_id)
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.html_styles.insert(e.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            if st.com_map.lookup(this) is .None { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        25u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.html_styles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hid = obj.html_id
+            let s = match read_bstr_arg(a.rdx) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if st.html_states.remove(hid) is .Some(hs) {
+                hs.body_style_bg_image = move s
+                hs.dirty = true
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        26u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.html_styles.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(hs) = st.html_states.get_view(obj.html_id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, hs.body_style_bg_image.clone()))
+        }
+        _ => {
+            if st.com_map.lookup(this) is .None { hr_to_rax(E_INVALIDARG) } else { hr_to_rax(E_NOTIMPL) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IHTMLElement` (94 slots) + `IHTMLBodyElement` (9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn elem_qi(mut st: InetcommExtState, this: u64, require_body: bool, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = guest_rd_guid(riid) else { return E_INVALIDARG }
+    let .Some(e) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if e.kind != KIND_HTML_ELEM { return E_INVALIDARG }
+    let .Some(obj) = st.html_elems.remove(e.id) else { return E_INVALIDARG }
+    if require_body && !obj.is_body {
+        st.html_elems.insert(e.id, move obj)
+        return E_INVALIDARG
+    }
+    if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_IHTML_ELEMENT {
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        let base = obj.base
+        st.html_elems.insert(e.id, move obj)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    if obj.is_body && iid == IID_IHTML_BODY_ELEMENT {
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        let sec = obj.base + 8u64
+        st.html_elems.insert(e.id, move obj)
+        let _ = guest_wr_u64(ppv, sec)
+        return S_OK
+    }
+    st.html_elems.insert(e.id, move obj)
+    E_NOINTERFACE
+}
+
+priv fn elem_add_ref(mut st: InetcommExtState, this: u64, require_body: bool) -> u32 {
+    let .Some(e) = st.com_map.lookup(this) else { return 0u32 }
+    if e.kind != KIND_HTML_ELEM { return 0u32 }
+    let .Some(obj) = st.html_elems.remove(e.id) else { return 0u32 }
+    if require_body && !obj.is_body {
+        st.html_elems.insert(e.id, move obj)
+        return 0u32
+    }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.html_elems.insert(e.id, move obj)
+    r
+}
+
+priv fn elem_release(mut st: InetcommExtState, this: u64, require_body: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(e) = st.com_map.lookup(this) else { return 0u32 }
+    if e.kind != KIND_HTML_ELEM { return 0u32 }
+    let .Some(obj) = st.html_elems.remove(e.id) else { return 0u32 }
+    if require_body && !obj.is_body {
+        st.html_elems.insert(e.id, move obj)
+        return 0u32
+    }
+    if obj.refs <= 1u32 {
+        release_html_state(mut st, obj.html_id)
+        free_com_header(mut st, obj.base)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.html_elems.insert(e.id, move obj)
+    r
+}
+
+priv fn dispatch_html_elem_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    if slot == 0u32 { return hr_to_rax(elem_qi(mut st, this, false, a.rdx, a.r8)) }
+    if slot == 1u32 { return elem_add_ref(mut st, this, false).to_u64() }
+    if slot == 2u32 { return elem_release(mut st, this, false).to_u64() }
+    let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+    if e.kind != KIND_HTML_ELEM || e.iface != IFACE_HTML_ELEM { return hr_to_rax(E_INVALIDARG) }
+    let .Some(obj) = st.html_elems.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    let is_body = obj.is_body
+    let tag_name = obj.tag_name.clone()
+    let src_attr = obj.src_attr.clone()
+    let hid = obj.html_id
+    match slot {
+        3u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(key_raw) = read_bstr_checked(a.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            let key = to_ascii_lower(key_raw)
+            let text: str = ""
+            if a.r8 != 0u64 {
+                if !accessible(a.r8, 24u64, false) { return hr_to_rax(E_INVALIDARG) }
+                let vt = guest_rd_u16(a.r8) ?? 0u16
+                if vt == VT_BSTR {
+                    let p = guest_rd_u64(a.r8 + 8u64) ?? 0u64
+                    text = match read_bstr_arg(p) {
+                        .Ok(s) => move s
+                        .Err(hr) => return hr_to_rax(hr)
+                    }
+                }
+            }
+            if is_body {
+                if st.html_states.remove(hid) is .Some(hs) {
+                    if key == "background" { hs.body_background = text.clone() }
+                    if hs.body_attrs.len() < MAX_TAG_ATTRS || hs.body_attrs.contains_str(key) {
+                        hs.body_attrs.insert(move key, move text)
+                    }
+                    hs.dirty = true
+                    st.html_states.insert(hid, move hs)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.r9 == 0u64 || !valid_out_bytes(st, a.r9, 24u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_zero(a.r9, 24u64)
+            let key = match read_bstr_arg(a.rdx) {
+                .Ok(s) => to_ascii_lower(s)
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let val_opt: Option<str> = if is_body {
+                match st.html_states.get_view(hid) {
+                    .Some(hs) => if key == "background" && !hs.body_background.is_empty() {
+                        .Some(hs.body_background.clone())
+                    } else {
+                        hs.body_attrs.get_cloned_str(key)
+                    }
+                    .None => .None
+                }
+            } else if key == "src" && !src_attr.is_empty() {
+                .Some(move src_attr)
+            } else {
+                .None
+            }
+            if val_opt is .Some(s) {
+                let b = bstr_alloc(mut st, s)
+                if b == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+                let _ = guest_wr_u16(a.r9, VT_BSTR)
+                let _ = guest_wr_u64(a.r9 + 8u64, b)
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.r9 != 0u64 && !valid_out_bytes(st, a.r9, 2u64) { return hr_to_rax(E_POINTER) }
+            let key = match read_bstr_arg(a.rdx) {
+                .Ok(s) => to_ascii_lower(s)
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let removed = false
+            if is_body {
+                if st.html_states.remove(hid) is .Some(hs) {
+                    if key == "background" && !hs.body_background.is_empty() {
+                        hs.body_background = ""
+                        removed = true
+                    }
+                    if hs.body_attrs.remove(key).is_some() { removed = true }
+                    if removed { hs.dirty = true }
+                    st.html_states.insert(hid, move hs)
+                }
+            }
+            if a.r9 != 0u64 {
+                let _ = guest_wr_u16(a.r9, if removed { VARIANT_TRUE_U16 } else { VARIANT_FALSE_U16 })
+            }
+            hr_to_rax(S_OK)
+        }
+        14u32 => hr_to_rax(write_bstr_out(mut st, a.rdx, tag_name))
+        16u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let p = if is_body { new_mime_style(mut st, hid) } else { 0u64 }
+            let _ = guest_wr_u64(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        57u32 | 61u32 => {
+            let s = match read_bstr_arg(a.rdx) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if is_body {
+                if st.html_states.remove(hid) is .Some(hs) {
+                    hs.body_inner_text = strip_html_to_text(s)
+                    hs.body_inner_html = move s
+                    hs.raw_html = ""
+                    hs.dirty = true
+                    st.html_states.insert(hid, move hs)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        58u32 => {
+            let s: str = if is_body {
+                match st.html_states.get_view(hid) {
+                    .Some(hs) => hs.body_inner_html.clone()
+                    .None => ""
+                }
+            } else { "" }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        59u32 | 63u32 => {
+            let s = match read_bstr_arg(a.rdx) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if is_body {
+                if st.html_states.remove(hid) is .Some(hs) {
+                    hs.body_inner_text = s.clone()
+                    hs.body_inner_html = move s
+                    hs.raw_html = ""
+                    hs.dirty = true
+                    st.html_states.insert(hid, move hs)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        60u32 | 64u32 => {
+            let s: str = if is_body {
+                match st.html_states.get_view(hid) {
+                    .Some(hs) => hs.body_inner_text.clone()
+                    .None => ""
+                }
+            } else { "" }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        62u32 => {
+            let out: str = if is_body {
+                match st.html_states.get_view(hid) {
+                    .Some(hs) => {
+                        let s: str = "<BODY"
+                        if !hs.body_background.is_empty() {
+                            s.push(" background=\"")
+                            s.push(hs.body_background)
+                            s.push("\"")
+                        }
+                        s.push(">")
+                        s.push(hs.body_inner_html)
+                        s.push("</BODY>")
+                        move s
+                    }
+                    .None => "<BODY></BODY>"
+                }
+            } else if !src_attr.is_empty() {
+                let s: str = "<"
+                s.push(tag_name)
+                s.push(" src=\"")
+                s.push(src_attr)
+                s.push("\">")
+                move s
+            } else {
+                let s: str = "<"
+                s.push(tag_name)
+                s.push("></")
+                s.push(tag_name)
+                s.push(">")
+                move s
+            }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, out))
+        }
+        73u32 => hr_to_rax(write_bstr_out(mut st, a.rdx, "[object HTMLElement]"))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_html_body_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    if slot == 0u32 { return hr_to_rax(elem_qi(mut st, this, true, a.rdx, a.r8)) }
+    if slot == 1u32 { return elem_add_ref(mut st, this, true).to_u64() }
+    if slot == 2u32 { return elem_release(mut st, this, true).to_u64() }
+    let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+    if e.kind != KIND_HTML_ELEM || e.iface != IFACE_HTML_BODY { return hr_to_rax(E_INVALIDARG) }
+    let .Some(obj) = st.html_elems.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    if !obj.is_body { return hr_to_rax(E_INVALIDARG) }
+    let hid = obj.html_id
+    match slot {
+        3u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            let s = match read_bstr_arg(a.rdx) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if st.html_states.remove(hid) is .Some(hs) {
+                hs.body_background = s.clone()
+                if hs.body_attrs.len() < MAX_TAG_ATTRS || hs.body_attrs.contains_str("background") {
+                    hs.body_attrs.insert("background", move s)
+                }
+                hs.dirty = true
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let bg: str = match st.html_states.get_view(hid) {
+                .Some(hs) => hs.body_background.clone()
+                .None => ""
+            }
+            if bg.is_empty() {
+                let _ = guest_wr_u64(a.rdx, 0u64)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, bg))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IHTMLElementCollection` (13 slots)
+// ---------------------------------------------------------------------------
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn dispatch_html_coll_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if e.kind != KIND_HTML_COLL { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_IHTML_ELEMENT_COLLECTION {
+                let .Some(obj) = st.html_colls.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.html_colls.insert(e.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.html_colls.remove(e.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.html_colls.insert(e.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.html_colls.remove(e.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                release_html_state(mut st, obj.html_id)
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.html_colls.insert(e.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            if st.com_map.lookup(this) is .None { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if st.com_map.lookup(this) is .None { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, "[object HTMLCollection]"))
+        }
+        9u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.html_colls.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, obj.items.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 || !valid_out_bytes(st, a.r9, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            let has_idx = false
+            let idx = 0i32
+            if a.rdx != 0u64 && accessible(a.rdx, 24u64, false) {
+                if (guest_rd_u16(a.rdx) ?? 0u16) == VT_I4 {
+                    idx = (guest_rd_u32(a.rdx + 8u64) ?? 0u32).cast_signed()
+                    has_idx = true
+                }
+            }
+            if !has_idx && a.r8 != 0u64 && accessible(a.r8, 24u64, false) {
+                if (guest_rd_u16(a.r8) ?? 0u16) == VT_I4 {
+                    idx = (guest_rd_u32(a.r8 + 8u64) ?? 0u32).cast_signed()
+                    has_idx = true
+                }
+            }
+            if has_idx && idx >= 0i32 {
+                let ui = idx.to_u64()
+                if st.html_colls.get_view(e.id) is .Some(obj) {
+                    if ui < obj.items.len() {
+                        let tn = obj.tag_name.clone()
+                        let src = obj.items[ui].clone()
+                        let hid = obj.html_id
+                        let elem = new_mime_element(mut st, tn, false, move src, hid)
+                        let _ = guest_wr_u64(a.r9, elem)
+                    }
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => {
+            if st.com_map.lookup(this) is .None { hr_to_rax(E_INVALIDARG) } else { hr_to_rax(E_NOTIMPL) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IHTMLDocument2` (116 slots) + `IPersistStreamInit` (9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn doc_qi(mut st: InetcommExtState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = guest_rd_guid(riid) else { return E_INVALIDARG }
+    let .Some(e) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if e.kind != KIND_HTML_DOC { return E_INVALIDARG }
+    let .Some(obj) = st.html_docs.remove(e.id) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_IHTML_DOCUMENT || iid == IID_IHTML_DOCUMENT2 {
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        let base = obj.base
+        st.html_docs.insert(e.id, move obj)
+        let _ = guest_wr_u64(ppv, base)
+        return S_OK
+    }
+    if iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM_INIT {
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        let sec = obj.base + 8u64
+        st.html_docs.insert(e.id, move obj)
+        let _ = guest_wr_u64(ppv, sec)
+        return S_OK
+    }
+    st.html_docs.insert(e.id, move obj)
+    E_NOINTERFACE
+}
+
+priv fn doc_add_ref(mut st: InetcommExtState, this: u64) -> u32 {
+    let .Some(e) = st.com_map.lookup(this) else { return 0u32 }
+    if e.kind != KIND_HTML_DOC { return 0u32 }
+    let .Some(obj) = st.html_docs.remove(e.id) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.html_docs.insert(e.id, move obj)
+    r
+}
+
+priv fn doc_release(mut st: InetcommExtState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.com_map.lookup(this) else { return 0u32 }
+    if e.kind != KIND_HTML_DOC { return 0u32 }
+    let .Some(obj) = st.html_docs.remove(e.id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        release_html_state(mut st, obj.html_id)
+        free_com_header(mut st, obj.base)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.html_docs.insert(e.id, move obj)
+    r
+}
+
+priv fn doc_write_impl(mut st: InetcommExtState, hid: u32, psa: u64, newline: bool) -> i32 needs {
+    InetcommExtHost,
+} {
+    let appended = std.bytes.Bytes.new()
+    if psa != 0u64 {
+        if !accessible(psa, 24u64, false) { return E_INVALIDARG }
+        if InetcommExtHost.read_safearray_1d(psa, MAX_WRITE_ELEMENTS) is .Some(items) {
+            for i in 0u64..items.len() {
+                if items[i].is_bstr {
+                    if sat_add_u64(appended.len(), items[i].text.len()) > MAX_HTML_STREAM_BYTES {
+                        return E_OUTOFMEMORY
+                    }
+                    appended.push_str(items[i].text)
+                } else if items[i].is_i4 {
+                    appended.push_i64(items[i].int_val.to_i64())
+                }
+            }
+        }
+    }
+    if newline { appended.push_byte('\n') }
+    let app_str = (try appended.to_str()).ok() ?? ""
+    let .Some(hs) = st.html_states.remove(hid) else { return E_INVALIDARG }
+    let base_html = if hs.dirty { html_state_serialize(hs) } else { hs.raw_html.clone() }
+    if sat_add_u64(base_html.len(), app_str.len()) > MAX_HTML_STREAM_BYTES {
+        st.html_states.insert(hid, move hs)
+        return E_OUTOFMEMORY
+    }
+    let combined = base_html
+    combined.push(app_str)
+    html_state_parse(mut hs, combined)
+    hs.dirty = true
+    st.html_states.insert(hid, move hs)
+    S_OK
+}
+
+priv fn dispatch_html_doc_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    if slot == 0u32 { return hr_to_rax(doc_qi(mut st, this, a.rdx, a.r8)) }
+    if slot == 1u32 { return doc_add_ref(mut st, this).to_u64() }
+    if slot == 2u32 { return doc_release(mut st, this).to_u64() }
+    let .Some(hid) = lookup_own_doc_html_id(st, this) else { return hr_to_rax(E_INVALIDARG) }
+    match slot {
+        3u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let cnames = a.u32(3u64).to_u64()
+            let dispids = a.arg(5u64)
+            if dispids != 0u64 && cnames > 0u64 {
+                let .Some(span) = checked_mul64(cnames, 4u64) else { return hr_to_rax(E_POINTER) }
+                if !valid_out_bytes(st, dispids, span) { return hr_to_rax(E_POINTER) }
+                for i in 0u64..cnames { let _ = guest_wr_u32(dispids + i * 4u64, 0xFFFF_FFFFu32) }
+            }
+            hr_to_rax(DISP_E_UNKNOWNNAME)
+        }
+        6u32 => hr_to_rax(DISP_E_MEMBERNOTFOUND)
+        8u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, new_mime_collection(mut st, "DIV", [], hid))
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, new_mime_element(mut st, "BODY", true, "", hid))
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let items = match st.html_states.get_view(hid) {
+                .Some(hs) => clone_strs(hs.images.view_of())
+                .None => []
+            }
+            let _ = guest_wr_u64(a.rdx, new_mime_collection(mut st, "IMG", move items, hid))
+            hr_to_rax(S_OK)
+        }
+        16u32 => {
+            let s = match read_bstr_arg(a.rdx) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if st.html_states.remove(hid) is .Some(hs) {
+                hs.title = move s
+                hs.dirty = true
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        17u32 | 58u32 => {
+            let s = match st.html_states.get_view(hid) {
+                .Some(hs) => hs.title.clone()
+                .None => ""
+            }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        22u32 => {
+            let s = match st.html_states.get_view(hid) {
+                .Some(hs) => hs.ready_state.clone()
+                .None => "complete"
+            }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        24u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let items = match st.html_states.get_view(hid) {
+                .Some(hs) => clone_strs(hs.embeds.view_of())
+                .None => []
+            }
+            let _ = guest_wr_u64(a.rdx, new_mime_collection(mut st, "EMBED", move items, hid))
+            hr_to_rax(S_OK)
+        }
+        39u32 => {
+            let s = match read_bstr_arg(a.rdx) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if st.html_states.remove(hid) is .Some(hs) {
+                hs.url = move s
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        40u32 => {
+            let s = match st.html_states.get_view(hid) {
+                .Some(hs) => hs.url.clone()
+                .None => ""
+            }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        51u32 => hr_to_rax(write_bstr_out(mut st, a.rdx, "HTML Document"))
+        52u32 => {
+            let len = match st.html_states.get_view(hid) {
+                .Some(hs) => html_state_serialize(hs).len()
+                .None => 0u64
+            }
+            let s: str = ""
+            std.text.push_u64(mut s, len)
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        59u32 => hr_to_rax(doc_write_impl(mut st, hid, a.rdx, false))
+        60u32 => hr_to_rax(doc_write_impl(mut st, hid, a.rdx, true))
+        62u32 => {
+            if st.html_states.remove(hid) is .Some(hs) {
+                hs.ready_state = "complete"
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        63u32 => {
+            if st.html_states.remove(hid) is .Some(hs) {
+                html_state_parse(mut hs, "")
+                hs.dirty = true
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        114u32 => hr_to_rax(write_bstr_out(mut st, a.rdx, "[object HTMLDocument]"))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_html_doc_persist_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    if slot == 0u32 { return hr_to_rax(doc_qi(mut st, this, a.rdx, a.r8)) }
+    if slot == 1u32 { return doc_add_ref(mut st, this).to_u64() }
+    if slot == 2u32 { return doc_release(mut st, this).to_u64() }
+    let .Some(e) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+    if e.kind != KIND_HTML_DOC || e.iface != IFACE_HTML_DOC_PERSIST { return hr_to_rax(E_INVALIDARG) }
+    let .Some(obj) = st.html_docs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    let hid = obj.html_id
+    match slot {
+        3u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 16u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_guid(a.rdx, CLSID_HTML_DOCUMENT)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let dirty = match st.html_states.get_view(hid) {
+                .Some(hs) => hs.dirty
+                .None => false
+            }
+            hr_to_rax(if dirty { S_OK } else { S_FALSE })
+        }
+        5u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            add_ref_html_state(mut st, hid)
+            let bytes = match istream_read_all_err(mut st, a.rdx, MAX_HTML_STREAM_BYTES, false) {
+                .Ok(b) => move b
+                .Err(hr) => {
+                    release_html_state(mut st, hid)
+                    return hr_to_rax(hr)
+                }
+            }
+            let html = decode_html_bytes(bytes.view_of())
+            if st.html_states.remove(hid) is .Some(hs) {
+                html_state_parse(mut hs, html)
+                hs.dirty = false
+                st.html_states.insert(hid, move hs)
+            }
+            release_html_state(mut st, hid)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            add_ref_html_state(mut st, hid)
+            let html = match st.html_states.get_view(hid) {
+                .Some(hs) => html_state_serialize(hs)
+                .None => ""
+            }
+            let raw: [u8] = html
+            let hr = istream_write_all(mut st, a.rdx, raw)
+            if hr >= 0i32 && a.i32(2u64) != FALSE_BOOL {
+                if st.html_states.remove(hid) is .Some(hs) {
+                    hs.dirty = false
+                    st.html_states.insert(hid, move hs)
+                }
+            }
+            release_html_state(mut st, hid)
+            hr_to_rax(hr)
+        }
+        7u32 => {
+            if a.rdx == 0u64 || !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let len = match st.html_states.get_view(hid) {
+                .Some(hs) => html_state_serialize(hs).len()
+                .None => 0u64
+            }
+            let _ = guest_wr_u64(a.rdx, len)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if st.html_states.remove(hid) is .Some(hs) {
+                html_state_parse(mut hs, "")
+                hs.dirty = false
+                st.html_states.insert(hid, move hs)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/mime115.rs (HTML/CSS parser & MHTML helpers).
+// Corroborated with Wine 12 include/mimeole.idl and include/mshtml.idl.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// HTML/CSS parsing, entity decoding, CSS `url(...)` unwrapping and rewriting,
+/// MIME boundary selection, and `MimeHtmlState` serialization for `MimeEdit*`.
+namespace win32_inetcomm_ext
+
+priv const MAX_HTML_STREAM_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_HTML_TAGS: u64 = 16_384u64
+priv const MAX_TAG_ATTRS: u64 = 64u64
+priv const MAX_COLLECTED_URLS: u64 = 512u64
+priv const MAX_CSS_BYTES: u64 = 256u64 * 1024u64
+priv const MAX_CSS_RULES: u64 = 1024u64
+priv const MAX_HEADER_VALUE_CHARS: u64 = 1024u64
+
+priv struct PackagedResource {
+    orig_url: str
+    cid: str
+    content_type: str
+    content_location: str
+    data: Vec<u8>
+}
+
+priv fn decode_html_bytes(bytes: [u8]) -> str {
+    if bytes.len() >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        let rest = bytes[2u64..bytes.len()]
+        let pairs = rest.len() / 2u64
+        return (try win32_rt_base.utf16le_to_utf8_lossy(rest[0u64..pairs * 2u64])).ok() ?? ""
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 {
+        let rest = bytes[2u64..bytes.len()]
+        let pairs = rest.len() / 2u64
+        let swapped = std.bytes.Bytes.with_capacity(pairs * 2u64)
+        for i in 0u64..pairs {
+            swapped.push_byte(rest[i * 2u64 + 1u64])
+            swapped.push_byte(rest[i * 2u64])
+        }
+        return (try win32_rt_base.utf16le_to_utf8_lossy(swapped.view_of())).ok() ?? ""
+    }
+    let start = if bytes.len() >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let body = bytes[start..bytes.len()]
+    if (try std.text.from_utf8_slice(body)) is .Ok(s) { return move s }
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    for i in 0u64..body.len() { push_utf8_scalar(mut out, body[i].to_u32()) }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn decode_scalar_opt(cp: u32) -> Option<u32> {
+    if cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) { .Some(cp) } else { .None }
+}
+
+priv fn decode_html_entities(input: str) -> str {
+    let raw: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '&' {
+            let scan_end = if i + 14u64 < n { i + 14u64 } else { n }
+            if find_byte(raw[i + 1u64..scan_end], ';') is .Some(semi) {
+                if semi <= 12u64 {
+                    let ent = str_from_bytes_range(raw, i + 1u64, i + 1u64 + semi)
+                    let decoded: Option<u32> = if ent == "amp" {
+                        .Some(38u32)
+                    } else if ent == "lt" {
+                        .Some(60u32)
+                    } else if ent == "gt" {
+                        .Some(62u32)
+                    } else if ent == "quot" {
+                        .Some(34u32)
+                    } else if ent == "apos" {
+                        .Some(39u32)
+                    } else if ent == "nbsp" {
+                        .Some(32u32)
+                    } else if ent.starts_with("#x") || ent.starts_with("#X") {
+                        let er: [u8] = ent
+                        match parse_hex_u32(str_from_bytes_range(er, 2u64, er.len())) {
+                            .Some(cp) => decode_scalar_opt(cp)
+                            .None => .None
+                        }
+                    } else if ent.starts_with("#") {
+                        let er: [u8] = ent
+                        match parse_u64_strict(str_from_bytes_range(er, 1u64, er.len())) {
+                            .Some(cp) => if cp <= 0x10FFFFu64 { decode_scalar_opt(cp.to_u32()) } else { .None }
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if decoded is .Some(cp) {
+                        push_utf8_scalar(mut out, cp)
+                        i += semi + 2u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? input.clone()
+}
+
+priv fn unwrap_css_url(raw_s: str) -> Option<str> {
+    let trimmed = raw_s.trim()
+    if trimmed.is_empty() || eq_ascii_ci(trimmed, "none") { return .None }
+    let tb: [u8] = trimmed
+    let inner = match find_byte(tb, '(') {
+        .Some(open) => match find_byte(tb[open + 1u64..tb.len()], ')') {
+            .Some(close_rel) => str_from_bytes_range(tb, open + 1u64, open + 1u64 + close_rel)
+            .None => trimmed.clone()
+        }
+        .None => trimmed.clone()
+    }
+    let cleaned = inner.trim()
+    let cb: [u8] = cleaned
+    if cb.len() >= 2u64 && ((cb[0] == '"' && cb[cb.len() - 1u64] == '"') || (cb[0] == '\'' && cb[cb.len() - 1u64] == '\'')) {
+        cleaned = str_from_bytes_range(cb, 1u64, cb.len() - 1u64).trim()
+    }
+    if cleaned.is_empty() || eq_ascii_ci(cleaned, "none") { .None } else { .Some(decode_html_entities(cleaned)) }
+}
+
+priv fn extract_css_bg_image_prop(decls: str) -> Option<str> {
+    let parts = decls.split(";")
+    let fallback: Option<str> = .None
+    let lim = if parts.len() < MAX_TAG_ATTRS { parts.len() } else { MAX_TAG_ATTRS }
+    for i in 0u64..lim {
+        let .Some((raw_k, raw_v)) = split_once_byte(parts[i], ':') else { continue }
+        let key = raw_k.trim()
+        let val = raw_v.trim()
+        if eq_ascii_ci(key, "background-image") {
+            return unwrap_css_url(val)
+        }
+        if eq_ascii_ci(key, "background") {
+            let vb: [u8] = val
+            if find_ascii_ci(vb, "url(") is .Some(pos) {
+                if unwrap_css_url(str_from_bytes_range(vb, pos, vb.len())) is .Some(u) {
+                    fallback = .Some(move u)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+priv fn strip_css_comments(css: str) -> str {
+    let limit = if css.len() < MAX_CSS_BYTES { css.len() } else { MAX_CSS_BYTES }
+    while limit > 0u64 && !css.is_char_boundary(limit) { limit -= 1u64 }
+    let slice: [u8] = css[0u64..limit]
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let i = 0u64
+    let copied = 0u64
+    while i + 1u64 < slice.len() {
+        if slice[i] == '/' && slice[i + 1u64] == '*' {
+            out.push_bytes(slice[copied..i])
+            if find_bytes(slice[i + 2u64..slice.len()], "*/") is .Some(end) {
+                i = i + 2u64 + end + 2u64
+                copied = i
+                continue
+            }
+            copied = slice.len()
+            break
+        }
+        i += 1u64
+    }
+    out.push_bytes(slice[copied..slice.len()])
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn selector_matches_body(selector: str) -> bool {
+    let parts = selector.split(",")
+    let lim = if parts.len() < MAX_TAG_ATTRS { parts.len() } else { MAX_TAG_ATTRS }
+    for i in 0u64..lim {
+        let s = parts[i].trim()
+        if eq_ascii_ci(s, "body") { return true }
+        let b: [u8] = s
+        if b.len() >= 5u64 && eq_bytes_ci(b[b.len() - 5u64..b.len()], " body") { return true }
+        if b.len() >= 5u64 && eq_bytes_ci(b[0u64..4u64], "body") && (b[4] == '.' || b[4] == '#') { return true }
+    }
+    false
+}
+
+priv fn extract_stylesheet_body_bg(css: str) -> Option<str> {
+    let cleaned = strip_css_comments(css)
+    let raw: [u8] = cleaned
+    let pos = 0u64
+    let rules = 0u64
+    while pos < raw.len() && rules < MAX_CSS_RULES {
+        let .Some(open_rel) = find_byte(raw[pos..raw.len()], '{') else { break }
+        rules += 1u64
+        let open = pos + open_rel
+        let sel = str_from_bytes_range(raw, pos, open).trim()
+        let .Some(close_rel) = find_byte(raw[open + 1u64..raw.len()], '}') else { break }
+        let close = open + 1u64 + close_rel
+        let decls = str_from_bytes_range(raw, open + 1u64, close)
+        if selector_matches_body(sel) {
+            if extract_css_bg_image_prop(decls) is .Some(u) { return .Some(move u) }
+        }
+        pos = close + 1u64
+    }
+    .None
+}
+
+priv struct HtmlAttr {
+    key: str
+    val: str
+}
+
+priv struct HtmlTag {
+    name: str
+    closing: bool
+    attrs: Vec<HtmlAttr>
+    start: u64
+    end: u64
+}
+
+priv fn html_tag_attr(tag: HtmlTag, key: str) -> Option<str> {
+    for i in 0u64..tag.attrs.len() {
+        if eq_ascii_ci(tag.attrs[i].key, key) { return .Some(tag.attrs[i].val.clone()) }
+    }
+    .None
+}
+
+priv fn parse_html_tags(html: str) -> Vec<HtmlTag> {
+    let tags: Vec<HtmlTag> = []
+    let bytes: [u8] = html
+    let len = bytes.len()
+    let i = 0u64
+    while i < len && tags.len() < MAX_HTML_TAGS {
+        if bytes[i] != '<' {
+            i += 1u64
+            continue
+        }
+        if i + 4u64 <= len && bytes_eq(bytes[i..i + 4u64], "<!--") {
+            if find_bytes(bytes[i + 4u64..len], "-->") is .Some(end) {
+                i = i + 4u64 + end + 3u64
+                continue
+            }
+            break
+        }
+        let start = i
+        i += 1u64
+        let closing = i < len && bytes[i] == '/'
+        if closing { i += 1u64 }
+        while i < len && is_ascii_ws(bytes[i]) { i += 1u64 }
+        let name_start = i
+        while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != '>' && bytes[i] != '/' { i += 1u64 }
+        if i == name_start { continue }
+        let name = to_ascii_lower(str_from_bytes_range(bytes, name_start, i))
+        let attrs: Vec<HtmlAttr> = []
+        while i < len {
+            while i < len && (is_ascii_ws(bytes[i]) || bytes[i] == '/') { i += 1u64 }
+            if i >= len || bytes[i] == '>' {
+                if i < len { i += 1u64 }
+                break
+            }
+            let k_start = i
+            while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != '=' && bytes[i] != '>' && bytes[i] != '/' {
+                i += 1u64
+            }
+            let key = to_ascii_lower(str_from_bytes_range(bytes, k_start, i))
+            while i < len && is_ascii_ws(bytes[i]) { i += 1u64 }
+            let val: str = ""
+            if i < len && bytes[i] == '=' {
+                i += 1u64
+                while i < len && is_ascii_ws(bytes[i]) { i += 1u64 }
+                if i < len && (bytes[i] == '"' || bytes[i] == '\'') {
+                    let quote = bytes[i]
+                    i += 1u64
+                    let v_start = i
+                    while i < len && bytes[i] != quote { i += 1u64 }
+                    if attrs.len() < MAX_TAG_ATTRS {
+                        val = decode_html_entities(str_from_bytes_range(bytes, v_start, i))
+                    }
+                    if i < len { i += 1u64 }
+                } else {
+                    let v_start = i
+                    while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != '>' { i += 1u64 }
+                    if attrs.len() < MAX_TAG_ATTRS {
+                        val = decode_html_entities(str_from_bytes_range(bytes, v_start, i))
+                    }
+                }
+            }
+            if !key.is_empty() && attrs.len() < MAX_TAG_ATTRS {
+                attrs.push(HtmlAttr { key: move key, val: move val })
+            }
+        }
+        let is_open_script = !closing && name == "script"
+        let is_open_style = !closing && name == "style"
+        tags.push(HtmlTag { name: move name, closing, attrs: move attrs, start, end: i })
+        if is_open_script {
+            if find_ascii_ci(bytes[i..len], "</script") is .Some(pos) {
+                i += pos
+                if find_byte(bytes[i..len], '>') is .Some(gt) { i += gt + 1u64 } else { break }
+            } else {
+                break
+            }
+        } else if is_open_style {
+            if find_ascii_ci(bytes[i..len], "</style") is .Some(pos) { i += pos } else { break }
+        }
+    }
+    tags
+}
+
+priv fn strip_html_to_text(html: str) -> str {
+    let bytes: [u8] = html
+    let len = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = 0u64
+    let no_more_gt = false
+    let skip_mode = 0u32 // 1 = </script, 2 = </style
+    while i < len {
+        if skip_mode != 0u32 {
+            let needle = if skip_mode == 1u32 { "</script" } else { "</style" }
+            if find_ascii_ci(bytes[i..len], needle) is .Some(pos) {
+                i += pos + needle.len()
+                if find_byte(bytes[i..len], '>') is .Some(gt) {
+                    i += gt + 1u64
+                    skip_mode = 0u32
+                    continue
+                }
+            }
+            break
+        }
+        if bytes[i] == '<' {
+            if i + 4u64 <= len && bytes_eq(bytes[i..i + 4u64], "<!--") {
+                if find_bytes(bytes[i + 4u64..len], "-->") is .Some(end) {
+                    i = i + 4u64 + end + 3u64
+                    continue
+                }
+                break
+            }
+            if !no_more_gt {
+                if find_byte(bytes[i + 1u64..len], '>') is .Some(gt) {
+                    let raw_tag = str_from_bytes_range(bytes, i + 1u64, i + 1u64 + gt).trim()
+                    let is_closing = raw_tag.starts_with("/")
+                    let rb: [u8] = raw_tag
+                    let ns = 0u64
+                    while ns < rb.len() && rb[ns] == '/' { ns += 1u64 }
+                    let ne = ns
+                    while ne < rb.len() && !is_ascii_ws(rb[ne]) && rb[ne] != '/' { ne += 1u64 }
+                    let name_part = to_ascii_lower(str_from_bytes_range(rb, ns, ne))
+                    if !is_closing && name_part == "script" {
+                        skip_mode = 1u32
+                    } else if !is_closing && name_part == "style" {
+                        skip_mode = 2u32
+                    } else {
+                        let is_break = name_part == "br"
+                            || (is_closing && (name_part == "p" || name_part == "div" || name_part == "tr"
+                                || name_part == "li" || name_part == "h1" || name_part == "h2" || name_part == "h3"))
+                        let ov = out.view_of()
+                        if is_break && ov.len() > 0u64 && ov[ov.len() - 1u64] != '\n' {
+                            out.push_str("\r\n")
+                        }
+                    }
+                    i += gt + 2u64
+                    continue
+                } else {
+                    no_more_gt = true
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    let s = (try out.to_str()).ok() ?? ""
+    decode_html_entities(s.trim())
+}
+
+priv fn infer_mime_type(path_or_url: str) -> str {
+    let raw: [u8] = path_or_url
+    let cut = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == '?' || raw[i] == '#' {
+            cut = i
+            break
+        }
+    }
+    let clean = raw[0u64..cut]
+    let .Some(dot) = rfind_byte(clean, '.') else { return "application/octet-stream" }
+    let ext = to_ascii_lower(str_from_bytes_range(clean, dot + 1u64, clean.len()))
+    match ext {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "bmp" => "image/bmp"
+        "ico" => "image/x-icon"
+        "svg" => "image/svg+xml"
+        "wav" => "audio/wav"
+        "mid" | "midi" => "audio/midi"
+        "mp3" => "audio/mpeg"
+        "css" => "text/css"
+        "htm" | "html" => "text/html"
+        "txt" => "text/plain"
+        "xml" => "text/xml"
+        _ => "application/octet-stream"
+    }
+}
+
+priv fn sanitize_header_value(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    for ch in s.chars() {
+        if count >= MAX_HEADER_VALUE_CHARS { break }
+        if ch != 0u32 && (ch >= 0x20u32 || ch == 0x09u32) {
+            push_utf8_scalar(mut out, ch)
+            count += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn sanitize_cid(s: str, fallback_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = s
+    let count = 0u64
+    for i in 0u64..raw.len() {
+        if count >= 256u64 { break }
+        let b = raw[i]
+        if b > ' ' && b < 0x7Fu8 && b != '<' && b != '>' && b != '"' && b != '\\'
+            && b != '(' && b != ')' && b != ',' && b != ';' && b != ':'
+        {
+            out.push_byte(b)
+            count += 1u64
+        }
+    }
+    let cleaned = (try out.to_str()).ok() ?? ""
+    if cleaned.is_empty() {
+        let fb: str = "mimeedit_part_"
+        std.text.push_u64(mut fb, fallback_idx)
+        fb.push("@local")
+        return fb
+    }
+    cleaned
+}
+
+priv fn rewrite_css_urls(css: str, url_map: Map<str, str>) -> str {
+    let bytes: [u8] = css
+    let len = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = 0u64
+    let copied = 0u64
+    while i < len {
+        let .Some(rel) = find_ascii_ci(bytes[i..len], "url(") else { break }
+        let open_paren = i + rel + 3u64
+        let .Some(close_rel) = find_byte(bytes[open_paren + 1u64..len], ')') else { break }
+        let close_paren = open_paren + 1u64 + close_rel
+        let inner_trim = str_from_bytes_range(bytes, open_paren + 1u64, close_paren).trim()
+        let ib: [u8] = inner_trim
+        let quote = 0u8
+        let unquoted = inner_trim.clone()
+        if ib.len() >= 2u64 && ((ib[0] == '"' && ib[ib.len() - 1u64] == '"') || (ib[0] == '\'' && ib[ib.len() - 1u64] == '\'')) {
+            quote = ib[0]
+            unquoted = str_from_bytes_range(ib, 1u64, ib.len() - 1u64).trim()
+        }
+        let key = to_ascii_lower(decode_html_entities(unquoted).trim())
+        if url_map.get_cloned_str(key) is .Some(cid_url) {
+            out.push_bytes(bytes[copied..open_paren + 1u64])
+            if quote != 0u8 { out.push_byte(quote) }
+            out.push_str(cid_url)
+            if quote != 0u8 { out.push_byte(quote) }
+            copied = close_paren
+        }
+        i = close_paren + 1u64
+    }
+    out.push_bytes(bytes[copied..len])
+    (try out.to_str()).ok() ?? css.clone()
+}
+
+priv fn escape_for_attr_quote(val: str, quote: u8) -> str {
+    if quote == '"' { return val.replace("\"", "&quot;") }
+    if quote == '\'' { return val.replace("'", "&#39;") }
+    val.clone()
+}
+
+priv fn rewrite_html_resource_urls(html: str, resources: [PackagedResource]) -> str {
+    let url_map: Map<str, str> = Map.new()
+    for i in 0u64..resources.len() {
+        let orig = resources[i].orig_url.trim()
+        if !orig.is_empty() && !starts_with_ascii_ci(orig, "cid:") {
+            let cid_url: str = "cid:"
+            cid_url.push(resources[i].cid)
+            let k1 = to_ascii_lower(orig)
+            if !url_map.contains_str(k1) { url_map.insert(move k1, cid_url.clone()) }
+            let loc = resources[i].content_location.trim()
+            if !loc.is_empty() && !starts_with_ascii_ci(loc, "cid:") {
+                let k2 = to_ascii_lower(loc)
+                if !url_map.contains_str(k2) { url_map.insert(move k2, move cid_url) }
+            }
+        }
+    }
+    if url_map.len() == 0u64 { return html.clone() }
+    let bytes: [u8] = html
+    let len = bytes.len()
+    let max_out_raw = sat_add_u64(len, resources.len() * 256u64)
+    let cap_lim = MAX_HTML_STREAM_BYTES * 2u64
+    let max_out = if max_out_raw < cap_lim { max_out_raw } else { cap_lim }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = 0u64
+    let copied = 0u64
+    let tags_seen = 0u64
+    while i < len && tags_seen < MAX_HTML_TAGS {
+        if bytes[i] != '<' {
+            i += 1u64
+            continue
+        }
+        if i + 4u64 <= len && bytes_eq(bytes[i..i + 4u64], "<!--") {
+            if find_bytes(bytes[i + 4u64..len], "-->") is .Some(end) {
+                i = i + 4u64 + end + 3u64
+                continue
+            }
+            break
+        }
+        tags_seen += 1u64
+        i += 1u64
+        let closing = i < len && bytes[i] == '/'
+        if closing { i += 1u64 }
+        while i < len && is_ascii_ws(bytes[i]) { i += 1u64 }
+        let name_start = i
+        while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != '>' && bytes[i] != '/' { i += 1u64 }
+        if i == name_start { continue }
+        let tag_name = to_ascii_lower(str_from_bytes_range(bytes, name_start, i))
+        let is_res_tag = !closing && (tag_name == "img" || tag_name == "body"
+            || tag_name == "bgsound" || tag_name == "embed" || tag_name == "object")
+        let attrs_seen = 0u64
+        while i < len {
+            while i < len && (is_ascii_ws(bytes[i]) || bytes[i] == '/') { i += 1u64 }
+            if i >= len || bytes[i] == '>' {
+                if i < len { i += 1u64 }
+                break
+            }
+            let k_start = i
+            while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != '=' && bytes[i] != '>' && bytes[i] != '/' {
+                i += 1u64
+            }
+            let key = str_from_bytes_range(bytes, k_start, i)
+            while i < len && is_ascii_ws(bytes[i]) { i += 1u64 }
+            let has_val = false
+            let vs = 0u64
+            let ve = 0u64
+            let quote = 0u8
+            if i < len && bytes[i] == '=' {
+                i += 1u64
+                while i < len && is_ascii_ws(bytes[i]) { i += 1u64 }
+                if i < len && (bytes[i] == '"' || bytes[i] == '\'') {
+                    quote = bytes[i]
+                    i += 1u64
+                    vs = i
+                    while i < len && bytes[i] != quote { i += 1u64 }
+                    ve = i
+                    has_val = true
+                    if i < len { i += 1u64 }
+                } else {
+                    vs = i
+                    while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != '>' { i += 1u64 }
+                    ve = i
+                    has_val = true
+                }
+            }
+            attrs_seen += 1u64
+            if is_res_tag && has_val && attrs_seen <= MAX_TAG_ATTRS {
+                if eq_ascii_ci(key, "src") || eq_ascii_ci(key, "background") || eq_ascii_ci(key, "data") {
+                    let lookup = to_ascii_lower(decode_html_entities(str_from_bytes_range(bytes, vs, ve)).trim())
+                    if url_map.get_cloned_str(lookup) is .Some(cid_url) {
+                        if sat_add_u64(out.len(), (vs - copied) + cid_url.len()) <= max_out {
+                            out.push_bytes(bytes[copied..vs])
+                            out.push_str(cid_url)
+                            copied = ve
+                        }
+                    }
+                } else if tag_name == "body" && eq_ascii_ci(key, "style") {
+                    let decoded = decode_html_entities(str_from_bytes_range(bytes, vs, ve))
+                    let rewritten = rewrite_css_urls(decoded, url_map)
+                    if rewritten != decoded {
+                        let escaped = escape_for_attr_quote(rewritten, quote)
+                        if sat_add_u64(out.len(), (vs - copied) + escaped.len()) <= max_out {
+                            out.push_bytes(bytes[copied..vs])
+                            out.push_str(escaped)
+                            copied = ve
+                        }
+                    }
+                }
+            }
+        }
+        if !closing && tag_name == "script" {
+            if find_ascii_ci(bytes[i..len], "</script") is .Some(pos) {
+                i += pos
+                if find_byte(bytes[i..len], '>') is .Some(gt) { i += gt + 1u64 } else { break }
+            } else {
+                break
+            }
+        } else if !closing && tag_name == "style" {
+            if find_ascii_ci(bytes[i..len], "</style") is .Some(pos) {
+                let css_end = i + pos
+                let css_slice = str_from_bytes_range(bytes, i, css_end)
+                let rewritten = rewrite_css_urls(css_slice, url_map)
+                if rewritten != css_slice {
+                    if sat_add_u64(out.len(), (i - copied) + rewritten.len()) <= max_out {
+                        out.push_bytes(bytes[copied..i])
+                        out.push_str(rewritten)
+                        copied = css_end
+                    }
+                }
+                i = css_end
+            } else {
+                break
+            }
+        }
+    }
+    out.push_bytes(bytes[copied..len])
+    (try out.to_str()).ok() ?? html.clone()
+}
+
+priv fn choose_unique_boundary(prefix: str, plain: str, html: str, other: Option<str>) -> str {
+    for n in 1u64..10_000u64 {
+        let cand = prefix.clone()
+        cand.push("_")
+        if n < 10u64 { cand.push("00") } else if n < 100u64 { cand.push("0") }
+        std.text.push_u64(mut cand, n)
+        if other is .Some(prev) && cand == prev { continue }
+        if !plain.contains(cand) && !html.contains(cand) { return cand }
+    }
+    let fb = prefix.clone()
+    fb.push("_fallback")
+    fb
+}
+
+priv fn html_state_empty() -> MimeHtmlState {
+    MimeHtmlState {
+        refs: 1u32
+        raw_html: ""
+        title: ""
+        url: ""
+        base_href: ""
+        body_background: ""
+        body_style_bg_image: ""
+        css_body_bg_image: ""
+        body_inner_html: ""
+        body_inner_text: ""
+        images: []
+        bgsounds: []
+        embeds: []
+        body_attrs: Map.new()
+        dirty: false
+        ready_state: "complete"
+    }
+}
+
+priv fn html_state_parse(mut s: MimeHtmlState, html: str) {
+    s.raw_html = html.clone()
+    s.title = ""
+    s.base_href = ""
+    s.body_background = ""
+    s.body_style_bg_image = ""
+    s.css_body_bg_image = ""
+    s.body_inner_html = ""
+    s.body_inner_text = ""
+    s.images = []
+    s.bgsounds = []
+    s.embeds = []
+    s.body_attrs = Map.new()
+    s.ready_state = "complete"
+    let raw: [u8] = html
+    let tags = parse_html_tags(html)
+    let has_title = false
+    let title_start = 0u64
+    let has_style = false
+    let style_start = 0u64
+    let has_body_start = false
+    let body_start = 0u64
+    let has_body_end = false
+    let body_end = 0u64
+    for i in 0u64..tags.len() {
+        let tag = tags[i]
+        if tag.name == "title" && !tag.closing {
+            has_title = true
+            title_start = tag.end
+        } else if tag.name == "title" && tag.closing {
+            if has_title && title_start <= tag.start && s.title.is_empty() {
+                s.title = decode_html_entities(str_from_bytes_range(raw, title_start, tag.start).trim())
+            }
+            has_title = false
+        } else if tag.name == "base" && !tag.closing {
+            if s.base_href.is_empty() {
+                if html_tag_attr(tag, "href") is .Some(h) {
+                    let t = h.trim()
+                    if !t.is_empty() { s.base_href = move t }
+                }
+            }
+        } else if tag.name == "style" && !tag.closing {
+            has_style = true
+            style_start = tag.end
+        } else if tag.name == "style" && tag.closing {
+            if has_style && style_start <= tag.start && s.css_body_bg_image.is_empty() {
+                if extract_stylesheet_body_bg(str_from_bytes_range(raw, style_start, tag.start)) is .Some(bg) {
+                    s.css_body_bg_image = move bg
+                }
+            }
+            has_style = false
+        } else if tag.name == "body" && !tag.closing {
+            if !has_body_start {
+                has_body_start = true
+                body_start = tag.end
+                let alim = if tag.attrs.len() < MAX_TAG_ATTRS { tag.attrs.len() } else { MAX_TAG_ATTRS }
+                for a in 0u64..alim {
+                    s.body_attrs.insert(tag.attrs[a].key.clone(), tag.attrs[a].val.clone())
+                }
+                if html_tag_attr(tag, "background") is .Some(bg) {
+                    let t = bg.trim()
+                    if !t.is_empty() { s.body_background = move t }
+                }
+                if html_tag_attr(tag, "style") is .Some(st_val) {
+                    if extract_css_bg_image_prop(st_val) is .Some(bg) {
+                        let wrapped: str = "url("
+                        wrapped.push(bg)
+                        wrapped.push(")")
+                        s.body_style_bg_image = move wrapped
+                    }
+                }
+            }
+        } else if tag.name == "body" && tag.closing {
+            if has_body_start && !has_body_end {
+                has_body_end = true
+                body_end = tag.start
+            }
+        } else if tag.name == "img" && !tag.closing {
+            if s.images.len() < MAX_COLLECTED_URLS {
+                if html_tag_attr(tag, "src") is .Some(src) {
+                    let t = src.trim()
+                    if !t.is_empty() { s.images.push(move t) }
+                }
+            }
+        } else if tag.name == "bgsound" && !tag.closing {
+            if s.bgsounds.len() < MAX_COLLECTED_URLS {
+                if html_tag_attr(tag, "src") is .Some(src) {
+                    let t = src.trim()
+                    if !t.is_empty() { s.bgsounds.push(move t) }
+                }
+            }
+        } else if tag.name == "embed" && !tag.closing {
+            if s.embeds.len() < MAX_COLLECTED_URLS {
+                if html_tag_attr(tag, "src") is .Some(src) {
+                    let t = src.trim()
+                    if !t.is_empty() { s.embeds.push(move t) }
+                }
+            }
+        } else if tag.name == "object" && !tag.closing {
+            if s.embeds.len() < MAX_COLLECTED_URLS {
+                if html_tag_attr(tag, "data") is .Some(data) {
+                    let t = data.trim()
+                    if !t.is_empty() { s.embeds.push(move t) }
+                }
+            }
+        }
+    }
+    if has_body_start {
+        let be = if has_body_end && body_end >= body_start { body_end } else { raw.len() }
+        s.body_inner_html = str_from_bytes_range(raw, body_start, be)
+        s.body_inner_text = strip_html_to_text(s.body_inner_html)
+    } else {
+        s.body_inner_html = html.clone()
+        s.body_inner_text = strip_html_to_text(html)
+    }
+}
+
+priv fn html_state_effective_bg(s: MimeHtmlState) -> Option<str> {
+    let t1 = s.body_background.trim()
+    if !t1.is_empty() { return .Some(move t1) }
+    if unwrap_css_url(s.body_style_bg_image) is .Some(u) { return .Some(move u) }
+    let t2 = s.css_body_bg_image.trim()
+    if !t2.is_empty() { return .Some(move t2) }
+    .None
+}
+
+priv fn html_state_serialize(s: MimeHtmlState) -> str {
+    if !s.raw_html.is_empty() && !s.dirty { return s.raw_html.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<html><head>")
+    if !s.title.is_empty() {
+        out.push_str("<title>")
+        out.push_str(s.title)
+        out.push_str("</title>")
+    }
+    if !s.base_href.is_empty() {
+        out.push_str("<base href=\"")
+        out.push_str(s.base_href.replace("\"", "&quot;"))
+        out.push_str("\">")
+    }
+    if !s.css_body_bg_image.is_empty() {
+        out.push_str("<style>body { background-image: url('")
+        out.push_str(s.css_body_bg_image.replace("'", "%27"))
+        out.push_str("'); }</style>")
+    }
+    out.push_str("</head><body")
+    if !s.body_background.is_empty() {
+        out.push_str(" background=\"")
+        out.push_str(s.body_background.replace("\"", "&quot;"))
+        out.push_str("\"")
+    }
+    if !s.body_style_bg_image.is_empty() {
+        out.push_str(" style=\"background-image: ")
+        out.push_str(s.body_style_bg_image.replace("\"", "&quot;"))
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    out.push_str(s.body_inner_html)
+    out.push_str("</body></html>")
+    (try out.to_str()).ok() ?? ""
+}

@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/hash_table.rs.
+// Interface IID, CLSID, `HF_NO_DUPLICATES`, and 9-slot vtable layout adapted
+// from Wine 12.0-rc2 include/mimeole.idl and Windows 10 SDK mimeole.idl.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local `IHashTable` COM implementation (`MimeOleCreateHashTable`,
+/// `CLSID_IHASH_TABLE`, 9-slot vtable). Stores in-memory byte-string keys
+/// mapped to caller-owned opaque 64-bit values.
+namespace win32_inetcomm_ext
+
+pub const HF_NO_DUPLICATES: u32 = 0x0000_0001u32
+priv const HT_MAX_ENTRIES: u64 = 1_048_576u64
+priv const HT_MAX_INITIAL_RESERVE: u64 = 65_536u64
+
+priv fn ht_read_key(psz: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if psz == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(k) = read_terminated_u8(psz, DEFAULT_MAX_STR_LEN) else {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(move k)
+}
+
+priv fn ht_qi(mut st: InetcommExtState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IHASH_TABLE {
+        let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        st.hash_tables.insert(entry.id, move obj)
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ht_add_ref(mut st: InetcommExtState, this: u64) -> u32 {
+    let .Some(entry) = st.com_map.lookup(this) else { return 0u32 }
+    if entry.kind != KIND_HASH_TABLE { return 0u32 }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let refs = obj.refs
+    st.hash_tables.insert(entry.id, move obj)
+    refs
+}
+
+priv fn ht_release(mut st: InetcommExtState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = st.com_map.lookup(this) else { return 0u32 }
+    if entry.kind != KIND_HASH_TABLE { return 0u32 }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_header(mut st, obj.base)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let refs = obj.refs
+    st.hash_tables.insert(entry.id, move obj)
+    refs
+}
+
+priv fn ht_init(mut st: InetcommExtState, this: u64, dw_size: u32, f_dupe_keys: i32) -> i32 {
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+    let sz = dw_size.to_u64()
+    let reserve = if sz < HT_MAX_INITIAL_RESERVE { sz } else { HT_MAX_INITIAL_RESERVE }
+    obj.entries = if reserve > 0u64 { Vec.with_capacity(reserve) } else { [] }
+    obj.dupe_keys = f_dupe_keys != 0i32
+    obj.cursor = 0u64
+    obj.initialized = true
+    st.hash_tables.insert(entry.id, move obj)
+    S_OK
+}
+
+priv fn ht_insert(mut st: InetcommExtState, this: u64, psz: u64, pv: u64, dw_flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    let key = match ht_read_key(psz) {
+        .Ok(k) => move k
+        .Err(hr) => return hr
+    }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+    if !obj.initialized {
+        st.hash_tables.insert(entry.id, move obj)
+        return MIME_E_NOT_INITIALIZED
+    }
+    let found = false
+    let found_idx = 0u64
+    for i in 0u64..obj.entries.len() {
+        if bytes_eq(obj.entries[i].key.view_of(), key.view_of()) {
+            found = true
+            found_idx = i
+            break
+        }
+    }
+    if found {
+        if (dw_flags & HF_NO_DUPLICATES) != 0u32 {
+            obj.entries[found_idx].value = pv
+            st.hash_tables.insert(entry.id, move obj)
+            return S_OK
+        }
+        if !obj.dupe_keys {
+            st.hash_tables.insert(entry.id, move obj)
+            return E_FAIL
+        }
+    }
+    if obj.entries.len() >= HT_MAX_ENTRIES {
+        st.hash_tables.insert(entry.id, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.entries.push(HashEntry { key: move key, value: pv })
+    st.hash_tables.insert(entry.id, move obj)
+    S_OK
+}
+
+priv fn ht_replace(mut st: InetcommExtState, this: u64, psz: u64, pv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    let key = match ht_read_key(psz) {
+        .Ok(k) => move k
+        .Err(hr) => return hr
+    }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+    if !obj.initialized {
+        st.hash_tables.insert(entry.id, move obj)
+        return MIME_E_NOT_INITIALIZED
+    }
+    for i in 0u64..obj.entries.len() {
+        if bytes_eq(obj.entries[i].key.view_of(), key.view_of()) {
+            obj.entries[i].value = pv
+            st.hash_tables.insert(entry.id, move obj)
+            return S_OK
+        }
+    }
+    st.hash_tables.insert(entry.id, move obj)
+    MIME_E_NOT_FOUND
+}
+
+priv fn ht_find(mut st: InetcommExtState, this: u64, psz: u64, f_remove: i32, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if this == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    let key = match ht_read_key(psz) {
+        .Ok(k) => move k
+        .Err(hr) => return hr
+    }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+    if !obj.initialized {
+        st.hash_tables.insert(entry.id, move obj)
+        return MIME_E_NOT_INITIALIZED
+    }
+    let found = false
+    let idx = 0u64
+    let val = 0u64
+    for i in 0u64..obj.entries.len() {
+        if bytes_eq(obj.entries[i].key.view_of(), key.view_of()) {
+            found = true
+            idx = i
+            val = obj.entries[i].value
+            break
+        }
+    }
+    if !found {
+        st.hash_tables.insert(entry.id, move obj)
+        return MIME_E_NOT_FOUND
+    }
+    if f_remove != 0i32 {
+        let next_entries: Vec<HashEntry> = Vec.with_capacity(obj.entries.len() - 1u64)
+        for i in 0u64..obj.entries.len() {
+            if i != idx {
+                next_entries.push(HashEntry {
+                    key: clone_bytes(obj.entries[i].key.view_of())
+                    value: obj.entries[i].value
+                })
+            }
+        }
+        obj.entries = move next_entries
+        if idx < obj.cursor {
+            obj.cursor -= 1u64
+        }
+    }
+    st.hash_tables.insert(entry.id, move obj)
+    let _ = guest_wr_u64(ppv, val)
+    S_OK
+}
+
+priv fn ht_reset(mut st: InetcommExtState, this: u64) -> i32 {
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+    if !obj.initialized {
+        st.hash_tables.insert(entry.id, move obj)
+        return MIME_E_NOT_INITIALIZED
+    }
+    obj.cursor = 0u64
+    st.hash_tables.insert(entry.id, move obj)
+    S_OK
+}
+
+priv fn ht_next(mut st: InetcommExtState, this: u64, c_fetch: u32, prgpv: u64, pc_fetched: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if this == 0u64 || !valid_out_bytes(st, prgpv, 8u64) || !valid_out_bytes(st, pc_fetched, 4u64) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(prgpv, 0u64)
+    let _ = guest_wr_u32(pc_fetched, 0u32)
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
+    let .Some(obj) = st.hash_tables.remove(entry.id) else { return E_INVALIDARG }
+    if !obj.initialized {
+        st.hash_tables.insert(entry.id, move obj)
+        return MIME_E_NOT_INITIALIZED
+    }
+    let want = c_fetch.to_u64()
+    if want == 0u64 {
+        st.hash_tables.insert(entry.id, move obj)
+        return S_OK
+    }
+    let remaining = sat_sub_u64(obj.entries.len(), obj.cursor)
+    if remaining == 0u64 {
+        st.hash_tables.insert(entry.id, move obj)
+        return E_FAIL
+    }
+    let count = if want < remaining { want } else { remaining }
+    let .Some(byte_len) = checked_mul64(count, 8u64) else {
+        st.hash_tables.insert(entry.id, move obj)
+        return E_OUTOFMEMORY
+    }
+    let arr = task_alloc(mut st, byte_len)
+    if arr == 0u64 {
+        st.hash_tables.insert(entry.id, move obj)
+        return E_OUTOFMEMORY
+    }
+    for i in 0u64..count {
+        let _ = guest_wr_u64(arr + i * 8u64, obj.entries[obj.cursor + i].value)
+    }
+    obj.cursor += count
+    st.hash_tables.insert(entry.id, move obj)
+    let _ = guest_wr_u64(prgpv, arr)
+    let _ = guest_wr_u32(pc_fetched, count.to_u32())
+    if count == want { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_hash_table_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    match slot {
+        0u32 => hr_to_rax(ht_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => ht_add_ref(mut st, a.rcx).to_u64()
+        2u32 => ht_release(mut st, a.rcx).to_u64()
+        3u32 => hr_to_rax(ht_init(mut st, a.rcx, a.u32(1u64), a.i32(2u64)))
+        4u32 => hr_to_rax(ht_insert(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64)))
+        5u32 => hr_to_rax(ht_replace(mut st, a.rcx, a.rdx, a.r8))
+        6u32 => hr_to_rax(ht_find(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9))
+        7u32 => hr_to_rax(ht_reset(mut st, a.rcx))
+        8u32 => hr_to_rax(ht_next(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Cross-slice helper for `win32_inetcomm_core` (`0x78`) `DllGetClassObject`
+/// (`CLSID_IHASH_TABLE`): creates an uninitialized `IHashTable` COM object.
+pub fn create_hash_table_uninitialized(mut st: InetcommExtState, pp_hash_table: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, pp_hash_table, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(pp_hash_table, 0u64)
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_HASH_TABLE, IFACE_HASH_TABLE, id)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.hash_tables.insert(id, HashTableObj {
+        refs: 1u32
+        base
+        initialized: false
+        dupe_keys: false
+        entries: []
+        cursor: 0u64
+    })
+    let _ = guest_wr_u64(pp_hash_table, base)
+    S_OK
+}
+
+/// `MimeOleCreateHashTable(dwSize, fDupeKeys, ppHashTable)`.
+pub fn op_mime_ole_create_hash_table(
+    mut st: InetcommExtState,
+    dw_size: u32,
+    f_dupe_keys: i32,
+    pp_hash_table: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if !valid_out_bytes(st, pp_hash_table, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(pp_hash_table, 0u64)
+    let slot = heap_alloc_raw(mut st, 8u64)
+    if slot == 0u64 { return E_OUTOFMEMORY }
+    let hr = create_hash_table_uninitialized(mut st, slot)
+    let obj_va = guest_rd_u64(slot) ?? 0u64
+    heap_free_raw(mut st, slot)
+    if hr < 0i32 { return hr }
+    let init_hr = ht_init(mut st, obj_va, dw_size, f_dupe_keys)
+    if init_hr < 0i32 {
+        let _ = ht_release(mut st, obj_va)
+        return init_hr
+    }
+    let _ = guest_wr_u64(pp_hash_table, obj_va)
+    S_OK
+}

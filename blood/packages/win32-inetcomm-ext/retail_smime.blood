@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/retail.rs (S/MIME capability exports).
+// Corroborated with Wine 12 dlls/inetcomm/inetcomm.spec and include/mimeole.idl.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// All 11 retail `MimeOle*SMimeCap*` exports and strict ASN.1 DER codecs for
+/// `PKCS_SMIME_CAPABILITIES` (`0x2a`) and `PKCS_RC2_CBC_PARAMETERS` (`0x29`)
+/// over the 9-entry S/MIME algorithm table.
+namespace win32_inetcomm_ext
+
+priv const SMIME_CAP_COUNT: u64 = 9u64
+priv const SMIME_KIND_ENC: u32 = 1u32
+priv const SMIME_KIND_HASH: u32 = 2u32
+priv const SMIME_KIND_PREF: u32 = 3u32
+
+priv const MAX_SMIME_BLOB_BYTES: u64 = 65_536u64
+priv const MAX_SMIME_ENTRIES: u64 = 256u64
+
+priv const CB_ADDSTRING: u32 = 0x0143u32
+priv const CB_GETCOUNT: u32 = 0x0146u32
+priv const CB_GETCURSEL: u32 = 0x0147u32
+priv const CB_RESETCONTENT: u32 = 0x014Bu32
+priv const CB_SELECTSTRING: u32 = 0x014Du32
+priv const CB_GETITEMDATA: u32 = 0x0150u32
+priv const CB_SETITEMDATA: u32 = 0x0151u32
+priv const BM_GETCHECK: u32 = 0x00F0u32
+priv const BM_SETCHECK: u32 = 0x00F1u32
+
+priv const OID_3DES: str = "1.2.840.113549.3.7"
+priv const OID_RC2: str = "1.2.840.113549.3.2"
+priv const OID_DES: str = "1.3.14.3.2.7"
+priv const OID_SKIPJACK: str = "2.16.840.1.101.2.1.1.4"
+priv const OID_SHA1: str = "1.3.14.3.2.26"
+priv const OID_MD5: str = "1.2.840.113549.2.5"
+priv const OID_PREFER_SIGNED_DATA: str = "1.2.840.113549.1.9.15.1"
+priv const OID_SHA1_RSA_OIW: str = "1.3.14.3.2.29"
+
+priv const RC2_PARAM_128: [u8; 4] = [0x02u8, 0x02u8, 0x00u8, 0x80u8]
+priv const RC2_PARAM_64: [u8; 3] = [0x02u8, 0x01u8, 0x40u8]
+priv const RC2_PARAM_40: [u8; 3] = [0x02u8, 0x01u8, 0x28u8]
+
+priv struct SMimeEntry {
+    kind: u32
+    oid: str
+    param: Vec<u8>
+    bits: u32
+    has_short: bool
+    short_name: str
+    has_long: bool
+    long_str_id: u64
+    long_label: str
+}
+
+priv fn smime_entry(idx: u64) -> SMimeEntry {
+    match idx {
+        0u64 => SMimeEntry { kind: SMIME_KIND_ENC, oid: OID_3DES, param: [], bits: 168u32, has_short: true, short_name: "3DES", has_long: true, long_str_id: STR_ID_3DES, long_label: "3DES" }
+        1u64 => SMimeEntry { kind: SMIME_KIND_ENC, oid: OID_RC2, param: clone_bytes(RC2_PARAM_128), bits: 128u32, has_short: true, short_name: "RC2", has_long: true, long_str_id: STR_ID_RC2_128, long_label: "RC2 (128-bit)" }
+        2u64 => SMimeEntry { kind: SMIME_KIND_ENC, oid: OID_RC2, param: clone_bytes(RC2_PARAM_64), bits: 64u32, has_short: true, short_name: "RC2", has_long: true, long_str_id: STR_ID_RC2_64, long_label: "RC2 (64-bit)" }
+        3u64 => SMimeEntry { kind: SMIME_KIND_ENC, oid: OID_DES, param: [], bits: 56u32, has_short: true, short_name: "DES", has_long: true, long_str_id: STR_ID_DES, long_label: "DES" }
+        4u64 => SMimeEntry { kind: SMIME_KIND_ENC, oid: OID_RC2, param: clone_bytes(RC2_PARAM_40), bits: 40u32, has_short: true, short_name: "RC2", has_long: true, long_str_id: STR_ID_RC2_40, long_label: "RC2 (40-bit)" }
+        5u64 => SMimeEntry { kind: SMIME_KIND_ENC, oid: OID_SKIPJACK, param: [], bits: 80u32, has_short: true, short_name: "SKIPJACK", has_long: true, long_str_id: STR_ID_SKIPJACK, long_label: "SKIPJACK" }
+        6u64 => SMimeEntry { kind: SMIME_KIND_HASH, oid: OID_SHA1, param: [], bits: 160u32, has_short: true, short_name: "SHA-1", has_long: true, long_str_id: STR_ID_SHA1, long_label: "SHA1" }
+        7u64 => SMimeEntry { kind: SMIME_KIND_HASH, oid: OID_MD5, param: [], bits: 128u32, has_short: true, short_name: "MD5", has_long: true, long_str_id: STR_ID_MD5, long_label: "MD5" }
+        _ => SMimeEntry { kind: SMIME_KIND_PREF, oid: OID_PREFER_SIGNED_DATA, param: [], bits: 0u32, has_short: false, short_name: "", has_long: false, long_str_id: 0u64, long_label: "" }
+    }
+}
+
+priv struct DecodedCap {
+    oid: str
+    param: Vec<u8>
+}
+
+priv fn der_push_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 0x80u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push_byte(0x81u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push_byte(0x82u8)
+        out.push_byte(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x83u8)
+        out.push_byte(((len >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    }
+}
+
+/// Read one strict DER TLV at `off`, returning `(tag, val_start, val_end, next_off)`.
+priv fn der_read_tlv(data: [u8], off: u64) -> Option<(u8, u64, u64, u64)> {
+    if off + 2u64 > data.len() { return .None }
+    let t = data[off]
+    let lb = data[off + 1u64]
+    let len = 0u64
+    let hdr = 0u64
+    if lb < 0x80u8 {
+        len = lb.to_u64()
+        hdr = off + 2u64
+    } else {
+        let count = (lb & 0x7Fu8).to_u64()
+        if count == 0u64 || count > 4u64 || off + 2u64 + count > data.len() { return .None }
+        if data[off + 2u64] == 0u8 { return .None }
+        for i in 0u64..count {
+            len = (len << 8u64) | data[off + 2u64 + i].to_u64()
+        }
+        if len < 0x80u64 { return .None }
+        hdr = off + 2u64 + count
+    }
+    let .Some(end) = checked_add64(hdr, len) else { return .None }
+    if end > data.len() { return .None }
+    .Some((t, hdr, end, end))
+}
+
+priv fn push_base128(mut out: std.bytes.Bytes, value: u64) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let n = 0u64
+    let v = value
+    while true {
+        tmp[n] = (v & 0x7Fu64).to_u8()
+        n += 1u64
+        v = v >> 7u64
+        if v == 0u64 { break }
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let byte = tmp[i] | (if i > 0u64 { 0x80u8 } else { 0u8 })
+        out.push_byte(byte)
+    }
+}
+
+priv fn encode_oid_body(oid: str) -> Option<Vec<u8>> {
+    let parts = oid.split(".")
+    if parts.len() < 2u64 { return .None }
+    let .Some(first) = parse_u64_strict(parts[0]) else { return .None }
+    let .Some(second) = parse_u64_strict(parts[1]) else { return .None }
+    if first > 2u64 || (first < 2u64 && second >= 40u64) { return .None }
+    let .Some(f40) = checked_mul64(first, 40u64) else { return .None }
+    let .Some(combined) = checked_add64(f40, second) else { return .None }
+    let body = std.bytes.Bytes.new()
+    push_base128(mut body, combined)
+    for i in 2u64..parts.len() {
+        let .Some(arc) = parse_u64_strict(parts[i]) else { return .None }
+        push_base128(mut body, arc)
+    }
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+priv fn decode_oid_body(body: [u8]) -> Option<str> {
+    if body.len() == 0u64 { return .None }
+    let idx = 0u64
+    let arcs: Vec<u64> = []
+    while idx < body.len() {
+        if body[idx] == 0x80u8 { return .None }
+        let val = 0u64
+        let terminated = false
+        while idx < body.len() {
+            let b = body[idx]
+            idx += 1u64
+            let .Some(v128) = checked_mul64(val, 128u64) else { return .None }
+            let .Some(vn) = checked_add64(v128, (b & 0x7Fu8).to_u64()) else { return .None }
+            val = vn
+            if (b & 0x80u8) == 0u8 {
+                terminated = true
+                break
+            }
+        }
+        if !terminated { return .None }
+        if arcs.is_empty() {
+            if val < 40u64 {
+                arcs.push(0u64)
+                arcs.push(val)
+            } else if val < 80u64 {
+                arcs.push(1u64)
+                arcs.push(val - 40u64)
+            } else {
+                arcs.push(2u64)
+                arcs.push(val - 80u64)
+            }
+        } else {
+            arcs.push(val)
+        }
+    }
+    if arcs.len() < 2u64 { return .None }
+    let s: str = ""
+    for i in 0u64..arcs.len() {
+        if i > 0u64 { s.push(".") }
+        std.text.push_u64(mut s, arcs[i])
+    }
+    .Some(move s)
+}
+
+priv fn encode_smime_capabilities(items: [DecodedCap]) -> Option<Vec<u8>> {
+    let inner = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        let .Some(oid_body) = encode_oid_body(items[i].oid) else { return .None }
+        let cap_body = std.bytes.Bytes.new()
+        cap_body.push_byte(0x06u8)
+        der_push_len(mut cap_body, oid_body.len())
+        cap_body.push_bytes(oid_body.view_of())
+        cap_body.push_bytes(items[i].param.view_of())
+        inner.push_byte(0x30u8)
+        der_push_len(mut inner, cap_body.len())
+        inner.push_bytes(cap_body.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30u8)
+    der_push_len(mut out, inner.len())
+    out.push_bytes(inner.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn decode_smime_capabilities(der: [u8]) -> Option<Vec<DecodedCap>> {
+    let .Some((t, vs, ve, next)) = der_read_tlv(der, 0u64) else { return .None }
+    if t != 0x30u8 || next != der.len() { return .None }
+    let caps: Vec<DecodedCap> = []
+    let pos = vs
+    while pos < ve {
+        if caps.len() >= MAX_SMIME_ENTRIES { return .None }
+        let .Some((ct, cs, ce, cn)) = der_read_tlv(der, pos) else { return .None }
+        if ct != 0x30u8 || cn > ve { return .None }
+        let .Some((ot, os, oe, on)) = der_read_tlv(der, cs) else { return .None }
+        if ot != 0x06u8 || on > ce { return .None }
+        let .Some(oid) = decode_oid_body(der[os..oe]) else { return .None }
+        let param: Vec<u8> = if on == ce {
+            []
+        } else {
+            let .Some((_, _, _, pn)) = der_read_tlv(der, on) else { return .None }
+            if pn != ce { return .None }
+            clone_bytes(der[on..ce])
+        }
+        caps.push(DecodedCap { oid: move oid, param: move param })
+        pos = cn
+    }
+    .Some(move caps)
+}
+
+priv fn decode_rc2_cbc_version(der: [u8]) -> Option<u32> {
+    let .Some((t, vs, ve, next)) = der_read_tlv(der, 0u64) else { return .None }
+    if t != 0x30u8 || next != der.len() { return .None }
+    let .Some((ft, fs, fe, fn_off)) = der_read_tlv(der, vs) else { return .None }
+    if fn_off > ve { return .None }
+    if ft == 0x02u8 {
+        let flen = fe - fs
+        if flen == 0u64 || flen > 5u64 || (der[fs] & 0x80u8) != 0u8 { return .None }
+        let ver = 0u64
+        for i in fs..fe { ver = (ver << 8u64) | der[i].to_u64() }
+        if ver > std.u32.MAX.to_u64() { return .None }
+        let .Some((it, is_off, ie_off, in_off)) = der_read_tlv(der, fn_off) else { return .None }
+        if it != 0x04u8 || (ie_off - is_off) != 8u64 || in_off != ve { return .None }
+        return .Some(ver.to_u32())
+    }
+    if ft == 0x04u8 && (fe - fs) == 8u64 && fn_off == ve {
+        return .Some(0u32)
+    }
+    .None
+}
+
+priv fn find_smime_table_index(cap: DecodedCap) -> Option<u64> {
+    for i in 0u64..SMIME_CAP_COUNT {
+        let e = smime_entry(i)
+        if e.oid == cap.oid && bytes_eq(e.param.view_of(), cap.param.view_of()) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_smime_blob(ptr: u64, len: u32) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let n = len.to_u64()
+    if n == 0u64 { return .Some([]) }
+    if n > MAX_SMIME_BLOB_BYTES { return .None }
+    guest_read_bytes(ptr, n)
+}
+
+priv fn mark_csp_supported_mask(mut mask: [u8; 9]) needs { InetcommExtHost } {
+    let algs = InetcommExtHost.probe_local_csp_algs(.None)
+    for a in 0u64..algs.len() {
+        for i in 0u64..SMIME_CAP_COUNT {
+            let e = smime_entry(i)
+            if e.has_short && eq_ascii_ci(algs[a].name, e.short_name) && algs[a].bits >= e.bits {
+                mask[i] = 1u8
+            }
+        }
+    }
+}
+
+priv fn mark_cert_csp_dlg_flags(cert: u64, mut enabled: [u32; 9]) needs { InetcommExtHost } {
+    let prov: Option<str> = if cert != 0u64 && accessible(cert, 8u64, false) {
+        InetcommExtHost.cert_key_prov_name(cert)
+    } else {
+        .None
+    }
+    let algs = InetcommExtHost.probe_local_csp_algs(prov)
+    for a in 0u64..algs.len() {
+        for i in 0u64..8u64 {
+            let e = smime_entry(i)
+            if e.has_short && eq_ascii_ci(algs[a].name, e.short_name) && algs[a].bits >= e.bits {
+                enabled[i] = 1u32
+            }
+        }
+    }
+}
+
+priv fn intersect_smime_cap_mask(der: [u8], mut mask: [u8; 9]) -> i32 {
+    let .Some(caps) = decode_smime_capabilities(der) else { return CRYPT_E_ASN1_CORRUPT }
+    let all_present = true
+    for i in 0u64..SMIME_CAP_COUNT {
+        if mask[i] == 0u8 {
+            all_present = false
+            continue
+        }
+        let e = smime_entry(i)
+        let found = for c in 0u64..caps.len() {
+            if caps[c].oid == e.oid && bytes_eq(caps[c].param.view_of(), e.param.view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            mask[i] = 0u8
+            all_present = false
+        }
+    }
+    if all_present { S_OK } else { S_FALSE }
+}
+
+priv fn smime_cap_get_alg(
+    kind: u32,
+    pv: u64,
+    pb_sym_caps: u64,
+    pcb_sym_caps: u64,
+    pdw_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pv == 0u64
+        || !accessible(pv, SMIME_CAP_COUNT, false)
+        || pcb_sym_caps == 0u64
+        || !accessible(pcb_sym_caps, 4u64, true)
+        || (pdw_bits != 0u64 && !accessible(pdw_bits, 4u64, true))
+    {
+        return E_INVALIDARG
+    }
+    let .Some(mask) = guest_read_bytes(pv, SMIME_CAP_COUNT) else { return E_INVALIDARG }
+    let found = false
+    let idx = 0u64
+    for i in 0u64..SMIME_CAP_COUNT {
+        if smime_entry(i).kind == kind && mask[i] != 0u8 {
+            found = true
+            idx = i
+            break
+        }
+    }
+    if !found {
+        let _ = guest_wr_u32(pcb_sym_caps, 0u32)
+        if pdw_bits != 0u64 { let _ = guest_wr_u32(pdw_bits, 0u32) }
+        return S_FALSE
+    }
+    let entry = smime_entry(idx)
+    if pdw_bits != 0u64 {
+        let out_val = if kind == SMIME_KIND_ENC { entry.bits } else { mask[8].to_u32() }
+        let _ = guest_wr_u32(pdw_bits, out_val)
+    }
+    let items: Vec<DecodedCap> = [DecodedCap { oid: entry.oid, param: move entry.param }]
+    let .Some(encoded) = encode_smime_capabilities(items.view_of()) else { return E_FAIL }
+    let needed = encoded.len().to_u32()
+    if pb_sym_caps == 0u64 {
+        let _ = guest_wr_u32(pcb_sym_caps, needed)
+        return S_OK
+    }
+    let cap = guest_rd_u32(pcb_sym_caps) ?? 0u32
+    let _ = guest_wr_u32(pcb_sym_caps, needed)
+    if cap < needed { return S_FALSE }
+    if !guest_write_bytes(pb_sym_caps, encoded.view_of()) { return E_INVALIDARG }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 11 Exported MIME S/MIME Capability Functions
+// ---------------------------------------------------------------------------
+
+/// `MimeOleAlgNameFromSMimeCap(pbSymCaps, cbSymCaps, ppszName)`.
+pub fn op_mime_ole_alg_name_from_smime_cap(
+    mut st: InetcommExtState,
+    pb_sym_caps: u64,
+    cb_sym_caps: u32,
+    ppsz_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if ppsz_name == 0u64 || !accessible(ppsz_name, 8u64, true) { return E_INVALIDARG }
+    if cb_sym_caps != 0u32 && pb_sym_caps != 0u64 {
+        if !accessible(pb_sym_caps, cb_sym_caps.to_u64(), false) { return E_INVALIDARG }
+    }
+    let caps_opt: Option<Vec<DecodedCap>> = if pb_sym_caps == 0u64 || cb_sym_caps == 0u32 {
+        .None
+    } else {
+        match read_smime_blob(pb_sym_caps, cb_sym_caps) {
+            .Some(raw) => decode_smime_capabilities(raw.view_of())
+            .None => .None
+        }
+    }
+    let .Some(caps) = caps_opt else {
+        let _ = guest_wr_u64(ppsz_name, get_static_str_addr(mut st, STR_ID_UNKNOWN))
+        return S_FALSE
+    }
+    let matched = false
+    let matched_idx = 0u64
+    for i in 0u64..caps.len() {
+        if find_smime_table_index(caps[i]) is .Some(tbl_idx) {
+            let e = smime_entry(tbl_idx)
+            let p = if e.has_long { get_static_str_addr(mut st, e.long_str_id) } else { 0u64 }
+            let _ = guest_wr_u64(ppsz_name, p)
+            matched = true
+            matched_idx = i
+            break
+        }
+    }
+    let loop_end = if matched { matched_idx } else { caps.len() }
+    if loop_end == SMIME_CAP_COUNT && !caps.is_empty() {
+        let first_oid = caps[0].oid.clone()
+        let ptr_out = if first_oid == OID_RC2 {
+            match decode_rc2_cbc_version(caps[0].param.view_of()) {
+                .Some(0xA0u32) => get_static_str_addr(mut st, STR_ID_RC2_40)
+                .Some(0x78u32) => get_static_str_addr(mut st, STR_ID_RC2_64)
+                .Some(0x3Au32) => get_static_str_addr(mut st, STR_ID_RC2_128)
+                _ => get_static_str_addr(mut st, STR_ID_RC2)
+            }
+        } else if first_oid == OID_3DES {
+            get_static_str_addr(mut st, STR_ID_3DES)
+        } else if first_oid == OID_DES {
+            get_static_str_addr(mut st, STR_ID_DES)
+        } else if first_oid == OID_SKIPJACK {
+            get_static_str_addr(mut st, STR_ID_SKIPJACK)
+        } else {
+            write_unknown_oid_buf(mut st, first_oid)
+        }
+        let _ = guest_wr_u64(ppsz_name, ptr_out)
+        return S_FALSE
+    }
+    if !matched {
+        let _ = guest_wr_u64(ppsz_name, get_static_str_addr(mut st, STR_ID_UNKNOWN))
+        return S_FALSE
+    }
+    S_OK
+}
+
+/// `MimeOleAlgStrengthFromSMimeCap(pbSymCaps, cbSymCaps, fHash, pdwBits)`.
+pub fn op_mime_ole_alg_strength_from_smime_cap(
+    pb_sym_caps: u64,
+    cb_sym_caps: u32,
+    f_hash: i32,
+    pdw_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pdw_bits == 0u64 || !accessible(pdw_bits, 4u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u32(pdw_bits, 0u32)
+    if pb_sym_caps == 0u64 || cb_sym_caps == 0u32 {
+        let target_kind = if f_hash != 0i32 { SMIME_KIND_HASH } else { SMIME_KIND_ENC }
+        let algs = InetcommExtHost.probe_local_csp_algs(.None)
+        let best = 0u32
+        for a in 0u64..algs.len() {
+            for i in 0u64..SMIME_CAP_COUNT {
+                let e = smime_entry(i)
+                if e.kind == target_kind && e.has_short && eq_ascii_ci(algs[a].name, e.short_name) && algs[a].bits > best {
+                    best = algs[a].bits
+                }
+            }
+        }
+        let _ = guest_wr_u32(pdw_bits, best)
+        return S_OK
+    }
+    let .Some(raw) = read_smime_blob(pb_sym_caps, cb_sym_caps) else { return E_INVALIDARG }
+    let .Some(caps) = decode_smime_capabilities(raw.view_of()) else { return CRYPT_E_ASN1_CORRUPT }
+    if caps.is_empty() {
+        let _ = guest_wr_u32(pdw_bits, 0u32)
+        return S_FALSE
+    }
+    if find_smime_table_index(caps[0]) is .Some(tbl_idx) {
+        let _ = guest_wr_u32(pdw_bits, smime_entry(tbl_idx).bits)
+        return S_OK
+    }
+    let bits = if caps[0].oid == OID_RC2 {
+        match decode_rc2_cbc_version(caps[0].param.view_of()) {
+            .Some(0x78u32) => 64u32
+            .Some(0x3Au32) => 128u32
+            _ => 40u32
+        }
+    } else if caps[0].oid == OID_3DES {
+        168u32
+    } else if caps[0].oid == OID_DES {
+        56u32
+    } else if caps[0].oid == OID_SKIPJACK {
+        80u32
+    } else {
+        0u32
+    }
+    let _ = guest_wr_u32(pdw_bits, bits)
+    S_FALSE
+}
+
+/// `MimeOleSMimeCapInit(pbSymCaps, cbSymCaps, ppv)`.
+pub fn op_mime_ole_smime_cap_init(
+    mut st: InetcommExtState,
+    pb_sym_caps: u64,
+    cb_sym_caps: u32,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if ppv == 0u64 || !accessible(ppv, 8u64, true) { return E_INVALIDARG }
+    if cb_sym_caps != 0u32 && pb_sym_caps != 0u64 {
+        if !accessible(pb_sym_caps, cb_sym_caps.to_u64(), false) { return E_INVALIDARG }
+    }
+    let (buf, from_host) = task_alloc_tracked(mut st, SMIME_CAP_COUNT)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    if pb_sym_caps != 0u64 && cb_sym_caps != 0u32 {
+        let .Some(raw) = read_smime_blob(pb_sym_caps, cb_sym_caps) else {
+            task_free(mut st, buf)
+            return E_INVALIDARG
+        }
+        let mask: [u8; 9] = [1u8; 9]
+        let hr = intersect_smime_cap_mask(raw.view_of(), mut mask)
+        if hr < 0i32 {
+            task_free(mut st, buf)
+            return hr
+        }
+        let _ = (try port_guest_mem.write_from(buf, mask)).is_ok()
+        st.cap_buffers.insert(buf, from_host)
+        let _ = guest_wr_u64(ppv, buf)
+        return hr
+    }
+    let mask: [u8; 9] = [0u8; 9]
+    mark_csp_supported_mask(mut mask)
+    let _ = (try port_guest_mem.write_from(buf, mask)).is_ok()
+    st.cap_buffers.insert(buf, from_host)
+    let _ = guest_wr_u64(ppv, buf)
+    S_OK
+}
+
+/// `MimeOleSMimeCapRelease(pv)`.
+pub fn op_mime_ole_smime_cap_release(mut st: InetcommExtState, pv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if pv != 0u64 {
+        let .Some(_) = st.cap_buffers.remove(pv) else { return E_INVALIDARG }
+        task_free(mut st, pv)
+    }
+    S_OK
+}
+
+/// `MimeOleSMimeCapAddSMimeCap(pbSymCaps, cbSymCaps, pv)`.
+pub fn op_mime_ole_smime_cap_add_smime_cap(
+    pb_sym_caps: u64,
+    cb_sym_caps: u32,
+    pv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pb_sym_caps == 0u64 || cb_sym_caps == 0u32 || pv == 0u64 || !accessible(pv, SMIME_CAP_COUNT, true) {
+        return E_INVALIDARG
+    }
+    let .Some(raw) = read_smime_blob(pb_sym_caps, cb_sym_caps) else { return E_INVALIDARG }
+    let .Some(cur) = guest_read_bytes(pv, SMIME_CAP_COUNT) else { return E_INVALIDARG }
+    let mask: [u8; 9] = [cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7], cur[8]]
+    let hr = intersect_smime_cap_mask(raw.view_of(), mut mask)
+    if hr >= 0i32 {
+        let _ = (try port_guest_mem.write_from(pv, mask)).is_ok()
+    }
+    hr
+}
+
+/// `MimeOleSMimeCapAddCert(pbSymCaps, cbSymCaps, fParanoid, pv)`.
+pub fn op_mime_ole_smime_cap_add_cert(
+    _pb_sym_caps: u64,
+    _cb_sym_caps: u32,
+    f_paranoid: i32,
+    pv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pv == 0u64 || !accessible(pv, SMIME_CAP_COUNT, true) { return E_INVALIDARG }
+    let .Some(cur) = guest_read_bytes(pv, SMIME_CAP_COUNT) else { return E_INVALIDARG }
+    let mask: [u8; 9] = [cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7], cur[8]]
+    let kept_idx = if f_paranoid != 0i32 { 0u64 } else { 4u64 }
+    for i in 0u64..SMIME_CAP_COUNT {
+        if smime_entry(i).kind == SMIME_KIND_ENC && i != kept_idx {
+            mask[i] = 0u8
+        }
+    }
+    let _ = (try port_guest_mem.write_from(pv, mask)).is_ok()
+    S_FALSE
+}
+
+/// `MimeOleSMimeCapGetEncAlg(pv, pbSymCaps, pcbSymCaps, pdwBits)`.
+pub fn op_mime_ole_smime_cap_get_enc_alg(
+    pv: u64,
+    pb_sym_caps: u64,
+    pcb_sym_caps: u64,
+    pdw_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    smime_cap_get_alg(SMIME_KIND_ENC, pv, pb_sym_caps, pcb_sym_caps, pdw_bits)
+}
+
+/// `MimeOleSMimeCapGetHashAlg(pv, pbSymCaps, pcbSymCaps, pdwBits)`.
+pub fn op_mime_ole_smime_cap_get_hash_alg(
+    pv: u64,
+    pb_sym_caps: u64,
+    pcb_sym_caps: u64,
+    pdw_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    smime_cap_get_alg(SMIME_KIND_HASH, pv, pb_sym_caps, pcb_sym_caps, pdw_bits)
+}
+
+/// `MimeOleSMimeCapsFull(pv, fFullEncryption, fFullSigning, pbSymCaps, pcbSymCaps)`.
+pub fn op_mime_ole_smime_caps_full(
+    pv: u64,
+    f_full_enc: i32,
+    f_full_sign: i32,
+    pb_sym_caps: u64,
+    pcb_sym_caps: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pcb_sym_caps == 0u64 || !accessible(pcb_sym_caps, 4u64, true) { return E_INVALIDARG }
+    let need_pv = f_full_enc != 0i32 || f_full_sign != 0i32
+    let mask: [u8; 9] = [0u8; 9]
+    if need_pv {
+        if pv == 0u64 || !accessible(pv, SMIME_CAP_COUNT, false) { return E_INVALIDARG }
+        let .Some(cur) = guest_read_bytes(pv, SMIME_CAP_COUNT) else { return E_INVALIDARG }
+        for i in 0u64..SMIME_CAP_COUNT { mask[i] = cur[i] }
+    }
+    let items: Vec<DecodedCap> = Vec.with_capacity(SMIME_CAP_COUNT)
+    if f_full_enc != 0i32 {
+        for i in 0u64..SMIME_CAP_COUNT {
+            if items.len() >= SMIME_CAP_COUNT { break }
+            let e = smime_entry(i)
+            if mask[i] != 0u8 && e.kind == SMIME_KIND_ENC {
+                items.push(DecodedCap { oid: e.oid, param: move e.param })
+            }
+        }
+    } else {
+        items.push(DecodedCap { oid: OID_RC2, param: clone_bytes(RC2_PARAM_40) })
+    }
+    if f_full_sign != 0i32 {
+        for i in 0u64..SMIME_CAP_COUNT {
+            if items.len() >= SMIME_CAP_COUNT { break }
+            let e = smime_entry(i)
+            if mask[i] != 0u8 && e.kind == SMIME_KIND_HASH {
+                items.push(DecodedCap { oid: e.oid, param: move e.param })
+            }
+        }
+    } else if items.len() < SMIME_CAP_COUNT {
+        items.push(DecodedCap { oid: OID_SHA1_RSA_OIW, param: [] })
+    }
+    let .Some(encoded) = encode_smime_capabilities(items.view_of()) else { return E_FAIL }
+    let needed = encoded.len().to_u32()
+    if pb_sym_caps == 0u64 {
+        let _ = guest_wr_u32(pcb_sym_caps, needed)
+        return S_OK
+    }
+    let cap = guest_rd_u32(pcb_sym_caps) ?? 0u32
+    let _ = guest_wr_u32(pcb_sym_caps, needed)
+    if cap < needed { return E_FAIL }
+    if !guest_write_bytes(pb_sym_caps, encoded.view_of()) { return E_INVALIDARG }
+    S_OK
+}
+
+priv fn populate_smime_combo(hwnd_dlg: u64, ctrl_id: u32, kind: u32, enabled: [u32; 9], initial_sel: i32) needs {
+    InetcommExtHost,
+} {
+    let cid = ctrl_id.cast_signed()
+    let _ = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, cid, CB_RESETCONTENT, 0u64, 0u64)
+    let sel = initial_sel
+    for i in 0u64..SMIME_CAP_COUNT {
+        let e = smime_entry(i)
+        if enabled[i] != 0u32 && e.kind == kind && e.has_long {
+            let idx = InetcommExtHost.send_dlg_item_msg_str_a(hwnd_dlg, cid, CB_ADDSTRING, 0u64, e.long_label)
+            if idx >= 0i64 {
+                let _ = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, cid, CB_SETITEMDATA, idx.cast_unsigned(), i)
+            }
+            if sel == -1i32 { sel = i.to_i32() }
+        }
+    }
+    if sel >= 0i32 && sel.to_u64() < SMIME_CAP_COUNT {
+        let e = smime_entry(sel.to_u64())
+        if e.has_long {
+            let _ = InetcommExtHost.send_dlg_item_msg_str_a(hwnd_dlg, cid, CB_SELECTSTRING, std.u64.MAX, e.long_label)
+        }
+    }
+}
+
+/// `MimeOleSMimeCapsToDlg(pbSymCaps, cbSymCaps, cCerts, rgCerts, hwndDlg, idEncAlgs, idSignAlgs, idBlob)`.
+pub fn op_mime_ole_smime_caps_to_dlg(
+    pb_sym_caps: u64,
+    cb_sym_caps: u32,
+    c_certs: u32,
+    rg_certs: u64,
+    hwnd_dlg: u64,
+    id_enc: u32,
+    id_sign: u32,
+    id_blob: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    let enabled: [u32; 9] = [0u32; 9]
+    let sel_enc = -1i32
+    let sel_hash = -1i32
+    if cb_sym_caps != 0u32 {
+        if pb_sym_caps == 0u64 { return E_INVALIDARG }
+        let .Some(raw) = read_smime_blob(pb_sym_caps, cb_sym_caps) else { return E_INVALIDARG }
+        let .Some(caps) = decode_smime_capabilities(raw.view_of()) else { return CRYPT_E_ASN1_CORRUPT }
+        for c in 0u64..caps.len() {
+            if find_smime_table_index(caps[c]) is .Some(j) {
+                enabled[j] = 1u32
+                let k = smime_entry(j).kind
+                if k == SMIME_KIND_ENC && sel_enc == -1i32 {
+                    sel_enc = j.to_i32()
+                } else if k == SMIME_KIND_HASH && sel_hash == -1i32 {
+                    sel_hash = j.to_i32()
+                }
+            }
+        }
+    }
+    if c_certs != 0u32 {
+        let .Some(span) = checked_mul64(c_certs.to_u64(), 8u64) else { return E_INVALIDARG }
+        if rg_certs == 0u64 || !accessible(rg_certs, span, false) { return E_INVALIDARG }
+        for i in 0u64..c_certs.to_u64() {
+            let cert = guest_rd_u64(rg_certs + i * 8u64) ?? 0u64
+            mark_cert_csp_dlg_flags(cert, mut enabled)
+        }
+    } else {
+        mark_cert_csp_dlg_flags(0u64, mut enabled)
+    }
+    if id_enc != 0u32 { populate_smime_combo(hwnd_dlg, id_enc, SMIME_KIND_ENC, enabled, sel_enc) }
+    if id_sign != 0u32 { populate_smime_combo(hwnd_dlg, id_sign, SMIME_KIND_HASH, enabled, sel_hash) }
+    if id_blob != 0u32 {
+        let _ = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, id_blob.cast_signed(), BM_SETCHECK, enabled[8].to_u64(), 0u64)
+    }
+    S_OK
+}
+
+priv fn read_smime_combo(hwnd_dlg: u64, ctrl_id: u32, mut present: [u32; 9]) -> i32 needs { InetcommExtHost } {
+    let cid = ctrl_id.cast_signed()
+    let sel = -1i32
+    let cur = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, cid, CB_GETCURSEL, 0u64, 0u64)
+    if cur >= 0i64 {
+        sel = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, cid, CB_GETITEMDATA, cur.cast_unsigned(), 0u64).to_i32()
+    }
+    let count = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, cid, CB_GETCOUNT, 0u64, 0u64)
+    if count > 0i64 {
+        let lim = if count.cast_unsigned() < 256u64 { count.cast_unsigned() } else { 256u64 }
+        for k in 0u64..lim {
+            let data = InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, cid, CB_GETITEMDATA, k, 0u64)
+            if data >= 0i64 && data.cast_unsigned() < SMIME_CAP_COUNT {
+                present[data.cast_unsigned()] = 1u32
+            }
+        }
+    }
+    sel
+}
+
+/// `MimeOleSMimeCapsFromDlg(hwndDlg, idEncAlgs, idSignAlgs, idBlob, pbSymCaps, pcbSymCaps)`.
+pub fn op_mime_ole_smime_caps_from_dlg(
+    hwnd_dlg: u64,
+    id_enc: u32,
+    id_sign: u32,
+    id_blob: u32,
+    pb_sym_caps: u64,
+    pcb_sym_caps: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pcb_sym_caps == 0u64 || !accessible(pcb_sym_caps, 4u64, true) { return E_INVALIDARG }
+    let present: [u32; 9] = [0u32; 9]
+    let sel_enc = if id_enc != 0u32 { read_smime_combo(hwnd_dlg, id_enc, mut present) } else { -1i32 }
+    let sel_hash = if id_sign != 0u32 { read_smime_combo(hwnd_dlg, id_sign, mut present) } else { -1i32 }
+    let items: Vec<DecodedCap> = Vec.with_capacity(SMIME_CAP_COUNT)
+    if id_enc != 0u32 {
+        if sel_enc >= 0i32 && sel_enc.to_u64() < SMIME_CAP_COUNT {
+            let e = smime_entry(sel_enc.to_u64())
+            items.push(DecodedCap { oid: e.oid, param: move e.param })
+        }
+        for i in 0u64..SMIME_CAP_COUNT {
+            if items.len() >= SMIME_CAP_COUNT { break }
+            let e = smime_entry(i)
+            if present[i] != 0u32 && e.kind == SMIME_KIND_ENC && i.to_i32() != sel_enc {
+                items.push(DecodedCap { oid: e.oid, param: move e.param })
+            }
+        }
+    } else {
+        items.push(DecodedCap { oid: OID_RC2, param: clone_bytes(RC2_PARAM_40) })
+    }
+    if id_sign != 0u32 {
+        if sel_hash >= 0i32 && sel_hash.to_u64() < SMIME_CAP_COUNT && items.len() < SMIME_CAP_COUNT {
+            let e = smime_entry(sel_hash.to_u64())
+            items.push(DecodedCap { oid: e.oid, param: move e.param })
+        }
+        for i in 0u64..SMIME_CAP_COUNT {
+            if items.len() >= SMIME_CAP_COUNT { break }
+            let e = smime_entry(i)
+            if present[i] != 0u32 && e.kind == SMIME_KIND_HASH && i.to_i32() != sel_hash {
+                items.push(DecodedCap { oid: e.oid, param: move e.param })
+            }
+        }
+    } else if items.len() < SMIME_CAP_COUNT {
+        items.push(DecodedCap { oid: OID_SHA1_RSA_OIW, param: [] })
+    }
+    if id_blob != 0u32 && items.len() < SMIME_CAP_COUNT {
+        if InetcommExtHost.send_dlg_item_msg_a(hwnd_dlg, id_blob.cast_signed(), BM_GETCHECK, 0u64, 0u64) == 1i64 {
+            let e = smime_entry(8u64)
+            items.push(DecodedCap { oid: e.oid, param: move e.param })
+        }
+    }
+    let .Some(encoded) = encode_smime_capabilities(items.view_of()) else { return E_FAIL }
+    let needed = encoded.len().to_u32()
+    if pb_sym_caps == 0u64 {
+        let _ = guest_wr_u32(pcb_sym_caps, needed)
+        return S_OK
+    }
+    let cap = guest_rd_u32(pcb_sym_caps) ?? 0u32
+    let _ = guest_wr_u32(pcb_sym_caps, needed)
+    if cap < needed { return E_FAIL }
+    if !guest_write_bytes(pb_sym_caps, encoded.view_of()) { return E_INVALIDARG }
+    S_OK
+}

@@ -1,0 +1,1280 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/ ({attachments307,hash_table,
+// headers,message_parts,mime115,parameters,retail,table}.rs and table/*.rs)
+// and Wine 12.0-rc2 dlls/inetcomm tests.
+// Copyright (c) Port Factory contributors, Robert Shearman for CodeWeavers,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_inetcomm_ext` (`inetcomm.dll` slice `0x79`).
+namespace win32_inetcomm_ext
+
+priv const T_MEM_SIZE: u64 = 131_072u64
+priv const T_BAD_VA: u64 = 0x0000_0000_0000_0100u64
+priv const T_HWND_OWNER: u64 = 0x0000_0000_0001_0040u64
+priv const T_HWND_DLG: u64 = 0x0000_0000_0001_0080u64
+priv const T_HWND_EDIT: u64 = 0x0000_0000_0001_00C0u64
+priv const T_HICON_FILE: u64 = 0x0000_0000_0002_0001u64
+priv const T_HICON_LARGE: u64 = 0x0000_0000_0002_0002u64
+priv const T_HICON_APP: u64 = 0x0000_0000_0002_0003u64
+priv const T_HBODY: u64 = 0x0000_0000_0000_0042u64
+
+// MockHost control-block offsets (relative to `cfg` allocated via `t_alloc`).
+priv const CFG_ROLLBACKS: u64 = 0x08u64
+priv const CFG_COMMITS: u64 = 0x10u64
+priv const CFG_DST_LEN: u64 = 0x18u64
+priv const CFG_SRC_POS: u64 = 0x20u64
+priv const CFG_SRC_LEN: u64 = 0x28u64
+priv const CFG_STILL_BOUND: u64 = 0x30u64
+priv const CFG_AE_HR: u64 = 0x38u64
+priv const CFG_OPEN_ACCEPT: u64 = 0x40u64
+priv const CFG_SAVE_ACCEPT: u64 = 0x48u64
+priv const CFG_SEEN_INIT_DIR: u64 = 0x50u64
+priv const CFG_PINNED_LEN: u64 = 0x58u64
+priv const CFG_DESTROY_ICONS: u64 = 0x60u64
+priv const CFG_FAKE_MSG: u64 = 0x68u64
+priv const CFG_FAKE_SRC: u64 = 0x70u64
+priv const CFG_FAKE_DST: u64 = 0x78u64
+priv const CFG_FAKE_AE: u64 = 0x80u64
+priv const CFG_DESTROY_WINS: u64 = 0x88u64
+priv const CFG_DLG_ENC_CNT: u64 = 0x90u64
+priv const CFG_DLG_SIGN_CNT: u64 = 0x98u64
+priv const CFG_DLG_ENC_SEL: u64 = 0xA0u64
+priv const CFG_DLG_SIGN_SEL: u64 = 0xA8u64
+priv const CFG_SRC_BUF: u64 = 0x0800u64
+priv const CFG_DST_BUF: u64 = 0x1000u64
+priv const CFG_PINNED_BUF: u64 = 0x2000u64
+priv const CFG_DLG_ENC_DATA: u64 = 0x3000u64
+priv const CFG_DLG_SIGN_DATA: u64 = 0x3100u64
+priv const CFG_VTBL_MSG: u64 = 0x0000_0000_0009_1000u64
+priv const CFG_VTBL_SRC: u64 = 0x0000_0000_0009_2000u64
+priv const CFG_VTBL_DST: u64 = 0x0000_0000_0009_3000u64
+priv const CFG_VTBL_AE: u64 = 0x0000_0000_0009_4000u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_alloc(0u64, T_MEM_SIZE, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, T_MEM_SIZE)
+    }
+}
+
+priv fn t_wr_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(va, data)).is_ok()
+    }
+}
+
+priv fn t_rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    if len == 0u64 { return .Some(move buf) }
+    if (try port_guest_mem.read_into(va, mut buf.items.slice_mut(0u64, len))).is_ok() {
+        .Some(move buf)
+    } else {
+        .None
+    }
+}
+
+priv fn t_wr_a(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b: [u8] = s
+    t_wr_bytes(va, b)
+    let _ = guest_wr_u8(va + b.len(), 0u8)
+    va
+}
+
+priv fn t_wr_w(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    t_wr_bytes(va, enc.view_of())
+    va
+}
+
+priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..4096u64 {
+        let b = guest_rd_u8(va + i) ?? 0u8
+        if b == 0u8 { break }
+        out.push_byte(b)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn t_rd_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16_lossy(va, 4096u64)).ok() ?? ""
+}
+
+priv fn t_hr(rax: u64) -> i32 {
+    (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_setup_fake_com(cfg: u64) needs { port_guest_mem.GuestMemSys } {
+    // Place 4 fake COM objects (each holds vtable pointer + 20 vtable slots).
+    let base = cfg + 0x4000u64
+    let objs: [u64; 4] = [CFG_FAKE_MSG, CFG_FAKE_SRC, CFG_FAKE_DST, CFG_FAKE_AE]
+    let tags: [u64; 4] = [CFG_VTBL_MSG, CFG_VTBL_SRC, CFG_VTBL_DST, CFG_VTBL_AE]
+    for k in 0u64..4u64 {
+        let obj_va = base + k * 0x0200u64
+        let vtbl_va = obj_va + 0x10u64
+        let _ = guest_wr_u64(obj_va, vtbl_va)
+        for s in 0u64..40u64 {
+            let _ = guest_wr_u64(vtbl_va + s * 8u64, tags[k] + s)
+        }
+        let _ = guest_wr_u64(cfg + objs[k], obj_va)
+    }
+}
+
+priv fn t_wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_BASE + i * 8u64, vals[i])
+    }
+}
+
+priv fn t_rd_bstr(bstr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if bstr <= 0x1000u64 { return "" }
+    let byte_len = (guest_rd_u32(bstr - 4u64) ?? 0u32).to_u64()
+    let units = byte_len / 2u64
+    (try win32_rt_base.read_wstr_u16_lossy(bstr, units + 1u64)).ok() ?? ""
+}
+
+priv layer MockHost(cfg: u64): InetcommExtHost needs { port_guest_mem.GuestMemSys } {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        if addr == T_BAD_VA || addr < 0x1000u64 { return .Some(false) }
+        .Some(checked_add64(addr, len).is_some())
+    }
+    fn is_valid_com_target(obj: u64, slot: u32) -> bool {
+        if obj < 0x1000u64 || slot >= 40u32 { return false }
+        let msg = guest_rd_u64(cfg + CFG_FAKE_MSG) ?? 0u64
+        let src = guest_rd_u64(cfg + CFG_FAKE_SRC) ?? 0u64
+        let dst = guest_rd_u64(cfg + CFG_FAKE_DST) ?? 0u64
+        let ae = guest_rd_u64(cfg + CFG_FAKE_AE) ?? 0u64
+        obj == msg || obj == src || obj == dst || obj == ae
+    }
+    fn call_guest8(target: u64, _a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+        // Fake IMimeMessage: slot 16 BindToObject -> fake_src
+        if target == CFG_VTBL_MSG + 16u64 {
+            let _ = guest_wr_u64(a3, guest_rd_u64(cfg + CFG_FAKE_SRC) ?? 0u64)
+            return hr_to_rax(S_OK)
+        }
+        // Fake src IStream: slot 3 Read, slot 5 Seek
+        if target == CFG_VTBL_SRC + 3u64 {
+            let pos = guest_rd_u64(cfg + CFG_SRC_POS) ?? 0u64
+            let slen = guest_rd_u64(cfg + CFG_SRC_LEN) ?? 0u64
+            let want = a2 & 0xFFFF_FFFFu64
+            let rem = if pos < slen { slen - pos } else { 0u64 }
+            let n = if want < rem { want } else { rem }
+            if n > 0u64 {
+                if t_rd_bytes(cfg + CFG_SRC_BUF + pos, n) is .Some(chunk) {
+                    t_wr_bytes(a1, chunk.view_of())
+                }
+            }
+            let _ = guest_wr_u64(cfg + CFG_SRC_POS, pos + n)
+            if a3 != 0u64 { let _ = guest_wr_u32(a3, n.to_u32()) }
+            return hr_to_rax(if n == want { S_OK } else { S_FALSE })
+        }
+        if target == CFG_VTBL_SRC + 5u64 {
+            let _ = guest_wr_u64(cfg + CFG_SRC_POS, a1)
+            if a3 != 0u64 { let _ = guest_wr_u64(a3, a1) }
+            return hr_to_rax(S_OK)
+        }
+        // Fake dst IStream: slot 4 Write
+        if target == CFG_VTBL_DST + 4u64 {
+            let dlen = guest_rd_u64(cfg + CFG_DST_LEN) ?? 0u64
+            let cb = a2 & 0xFFFF_FFFFu64
+            if cb > 0u64 && dlen + cb <= 0x1000u64 {
+                if t_rd_bytes(a1, cb) is .Some(chunk) {
+                    t_wr_bytes(cfg + CFG_DST_BUF + dlen, chunk.view_of())
+                }
+            }
+            let _ = guest_wr_u64(cfg + CFG_DST_LEN, dlen + cb)
+            if a3 != 0u64 { let _ = guest_wr_u32(a3, cb.to_u32()) }
+            return hr_to_rax(S_OK)
+        }
+        // Fake IAttachmentExecute: slot 11 Save returns cfg[CFG_AE_HR]
+        if target == CFG_VTBL_AE + 11u64 {
+            return guest_rd_u64(cfg + CFG_AE_HR) ?? 0u64
+        }
+        // AddRef / Release / other trivial slots return 1 or S_OK.
+        if (target & 0xFFu64) == 1u64 || (target & 0xFFu64) == 2u64 { return 1u64 }
+        hr_to_rax(S_OK)
+    }
+
+    fn task_alloc(_size: u64) -> Option<u64> { .None }
+    fn task_free(_ptr: u64) -> bool { false }
+    fn bstr_alloc(_text: str) -> Option<u64> { .None }
+    fn bstr_free(_bstr: u64) -> bool { false }
+
+    fn charset_default_handle() -> Option<u64> { .None }
+    fn charset_lookup_handle(_handle: u64) -> Option<HostCharsetInfo> { .None }
+    fn charset_lookup_name(_name: str) -> Option<HostCharsetInfo> { .None }
+    fn schema_lookup_by_id(_id: u32) -> Option<str> { .None }
+    fn schema_lookup_by_name(_lower: str) -> Option<str> { .None }
+    fn schema_definition(_name: str) -> Option<Result<HostSchemaDef, i32>> { .None }
+    fn schema_has_parameters(_name: str) -> Option<bool> { .None }
+    fn create_mime_message() -> Result<u64, i32> { .Err(CLASS_E_CLASSNOTAVAILABLE) }
+    fn create_memory_stream(_data: [u8]) -> Option<u64> { .None }
+    fn mime_get_body_prop_w(_p_msg: u64, h_body: u64, prop_id: u32) -> Result<str, i32> {
+        if h_body == T_HBODY && prop_id == PID_ATT_GENFNAME { return .Ok("report.pdf") }
+        .Err(MIME_E_NOT_FOUND)
+    }
+    fn mime_get_body_prop_a(_p_msg: u64, _h_body: u64, _header_name: str) -> Result<str, i32> {
+        .Err(MIME_E_NOT_FOUND)
+    }
+    fn bind_header_body(_body_va: u64, _iid: port_bytes.Guid) -> Result<u64, i32> { .Err(E_NOINTERFACE) }
+
+    fn mb_to_wide_strict(_cp: u32, _data: [u8]) -> Result<Vec<u16>, i32> { .Err(MIME_E_CHARSET_TRANSLATE) }
+    fn wide_to_mb_strict(_cp: u32, _units: [u16]) -> Result<Vec<u8>, i32> { .Err(MIME_E_CHARSET_TRANSLATE) }
+    fn wide_to_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn acp_to_wide(_data: [u8]) -> Option<Vec<u16>> { .None }
+
+    fn probe_local_csp_algs(_provider_name: Option<str>) -> Vec<HostCspAlg> {
+        [
+            HostCspAlg { name: "3DES", bits: 168u32 },
+            HostCspAlg { name: "RC2", bits: 128u32 },
+            HostCspAlg { name: "SHA-1", bits: 160u32 },
+        ]
+    }
+    fn cert_key_prov_name(_cert_ctx: u64) -> Option<str> { .None }
+
+    fn send_dlg_item_msg_a(_hwnd_dlg: u64, ctrl_id: i32, msg: u32, wp: u64, lp: u64) -> i64 {
+        let is_enc = ctrl_id == 101i32
+        let cnt_off = if is_enc { CFG_DLG_ENC_CNT } else { CFG_DLG_SIGN_CNT }
+        let sel_off = if is_enc { CFG_DLG_ENC_SEL } else { CFG_DLG_SIGN_SEL }
+        let data_off = if is_enc { CFG_DLG_ENC_DATA } else { CFG_DLG_SIGN_DATA }
+        if ctrl_id == 103i32 && msg == BM_GETCHECK { return 1i64 }
+        if msg == CB_RESETCONTENT {
+            let _ = guest_wr_u64(cfg + cnt_off, 0u64)
+            let _ = guest_wr_u64(cfg + sel_off, 0u64)
+            return 0i64
+        }
+        if msg == CB_GETCOUNT { return (guest_rd_u64(cfg + cnt_off) ?? 0u64).cast_signed() }
+        if msg == CB_GETCURSEL { return (guest_rd_u64(cfg + sel_off) ?? 0u64).cast_signed() }
+        if msg == CB_SETITEMDATA {
+            let _ = guest_wr_u64(cfg + data_off + wp * 8u64, lp)
+            return 0i64
+        }
+        if msg == CB_GETITEMDATA { return (guest_rd_u64(cfg + data_off + wp * 8u64) ?? 0u64).cast_signed() }
+        0i64
+    }
+    fn send_dlg_item_msg_str_a(_hwnd_dlg: u64, ctrl_id: i32, msg: u32, _wp: u64, _text: str) -> i64 {
+        let cnt_off = if ctrl_id == 101i32 { CFG_DLG_ENC_CNT } else { CFG_DLG_SIGN_CNT }
+        if msg == CB_ADDSTRING {
+            let idx = guest_rd_u64(cfg + cnt_off) ?? 0u64
+            let _ = guest_wr_u64(cfg + cnt_off, idx + 1u64)
+            return idx.cast_signed()
+        }
+        0i64
+    }
+    fn is_window(hwnd: u64) -> bool { hwnd == T_HWND_OWNER || hwnd == T_HWND_DLG }
+    fn is_window_same_thread(hwnd: u64) -> Option<u64> {
+        if hwnd == T_HWND_OWNER { .Some(1u64) } else { .None }
+    }
+    fn is_window_visible(hwnd: u64) -> bool { hwnd == T_HWND_OWNER }
+    fn is_interactive_session() -> bool { true }
+    fn has_modal_driver() -> bool { true }
+    fn show_window(_hwnd: u64, _cmd: i32) {}
+    fn destroy_window(_hwnd: u64) {
+        let c = guest_rd_u64(cfg + CFG_DESTROY_WINS) ?? 0u64
+        let _ = guest_wr_u64(cfg + CFG_DESTROY_WINS, c + 1u64)
+    }
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) {}
+    fn get_dlg_item(hdlg: u64, ctrl_id: i32) -> u64 {
+        if hdlg == T_HWND_DLG && ctrl_id == IDC_VIEW_SOURCE_EDIT { T_HWND_EDIT } else { 0u64 }
+    }
+    fn send_msg_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_msg_set_text_w(_hwnd: u64, _text: str) -> i64 { 1i64 }
+    fn pump_modal_dialog_step(_hdlg: u64) -> bool { false }
+    fn ensure_richedit20w() -> bool { true }
+    fn create_modeless_dialog(_tmpl: [u8], _owner: u64, _dlg_proc_va: u64, _lparam: u64) -> u64 { T_HWND_DLG }
+
+    fn get_open_file_name(pofn: u64, wide: bool) -> bool {
+        if (guest_rd_u64(pofn + OFN_OFF_INITIAL_DIR) ?? 0u64) != 0u64 {
+            let _ = guest_wr_u64(cfg + CFG_SEEN_INIT_DIR, 1u64)
+        }
+        if (guest_rd_u64(cfg + CFG_OPEN_ACCEPT) ?? 0u64) == 0u64 { return false }
+        let buf = guest_rd_u64(pofn + OFN_OFF_FILE) ?? 0u64
+        if buf != 0u64 {
+            if wide {
+                let _ = t_wr_w(buf, "C:\\Docs\\Picked\\note.txt")
+            } else {
+                let _ = t_wr_a(buf, "C:\\Docs\\Ansi\\a.txt")
+            }
+        }
+        true
+    }
+    fn get_save_file_name(pofn: u64, wide: bool) -> bool {
+        if (guest_rd_u64(cfg + CFG_SAVE_ACCEPT) ?? 0u64) == 0u64 { return false }
+        let buf = guest_rd_u64(pofn + OFN_OFF_FILE) ?? 0u64
+        if buf != 0u64 && wide {
+            let _ = t_wr_w(buf, "C:\\Users\\Public\\out.txt")
+        }
+        true
+    }
+
+    fn personal_folder_path() -> Option<str> { .Some("C:\\Users\\Public\\Documents") }
+    fn path_exists(win_path: str) -> bool {
+        eq_ascii_ci(win_path, "C:\\Docs\\sample.bin")
+            || eq_ascii_ci(win_path, "C:\\Docs\\Picked")
+            || eq_ascii_ci(win_path, "C:\\Docs\\Ansi")
+            || eq_ascii_ci(win_path, "C:\\Users\\Public\\Documents")
+    }
+    fn path_is_dir(win_path: str) -> bool {
+        eq_ascii_ci(win_path, "C:\\Docs\\Picked")
+            || eq_ascii_ci(win_path, "C:\\Docs\\Ansi")
+            || eq_ascii_ci(win_path, "C:\\Users\\Public\\Documents")
+    }
+    fn get_file_size(win_path: str) -> Option<u64> {
+        if eq_ascii_ci(win_path, "C:\\Docs\\sample.bin") { .Some(2048u64) } else { .None }
+    }
+    fn sh_get_file_icon(_path_or_ext: str, _use_attrs: bool, large: bool) -> u64 {
+        if large { T_HICON_LARGE } else { T_HICON_FILE }
+    }
+    fn load_copy_app_icon() -> u64 { T_HICON_APP }
+    fn destroy_icon(_h_icon: u64) {
+        let c = guest_rd_u64(cfg + CFG_DESTROY_ICONS) ?? 0u64
+        let _ = guest_wr_u64(cfg + CFG_DESTROY_ICONS, c + 1u64)
+    }
+    fn assoc_is_dangerous(ext: str) -> bool { eq_ascii_ci(ext, ".custombad") }
+    fn path_is_html_content_type(_win_path: str) -> Option<bool> { .None }
+    fn url_combine(_base: str, _rel: str) -> Option<str> { .None }
+    fn create_file_stream_write(_win_path: str) -> Result<u64, i32> {
+        .Ok(guest_rd_u64(cfg + CFG_FAKE_DST) ?? 0u64)
+    }
+    fn create_file_stream_read(_win_path: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn is_local_guest_mount_path(win_path: str) -> bool {
+        let b: [u8] = win_path
+        b.len() >= 3u64 && (b[0] == 'C' || b[0] == 'c') && b[1] == ':' && b[2] == '\\'
+    }
+    fn read_local_guest_file(_win_path: str, _max_bytes: u64) -> Result<Vec<u8>, i32> { .Err(E_ACCESSDENIED) }
+    fn create_pinned_local_file(_win_path: str, data: [u8]) -> Result<HostPinnedFile, i32> {
+        let n = if data.len() <= 0x1000u64 { data.len() } else { 0x1000u64 }
+        if n > 0u64 { t_wr_bytes(cfg + CFG_PINNED_BUF, data[0u64..n]) }
+        let _ = guest_wr_u64(cfg + CFG_PINNED_LEN, n)
+        .Ok(HostPinnedFile { id: 7u64 })
+    }
+    fn pinned_file_still_bound(_handle: HostPinnedFile) -> bool {
+        (guest_rd_u64(cfg + CFG_STILL_BOUND) ?? 0u64) != 0u64
+    }
+    fn pinned_file_rollback(_handle: HostPinnedFile) {
+        let c = guest_rd_u64(cfg + CFG_ROLLBACKS) ?? 0u64
+        let _ = guest_wr_u64(cfg + CFG_ROLLBACKS, c + 1u64)
+    }
+    fn pinned_file_commit(_handle: HostPinnedFile) {
+        let c = guest_rd_u64(cfg + CFG_COMMITS) ?? 0u64
+        let _ = guest_wr_u64(cfg + CFG_COMMITS, c + 1u64)
+    }
+    fn co_create_attachment_execute() -> Result<u64, i32> {
+        .Ok(guest_rd_u64(cfg + CFG_FAKE_AE) ?? 0u64)
+    }
+    fn read_safearray_1d(_psa: u64, _max_items: u64) -> Option<Vec<HostSafeArrayItem>> { .None }
+}
+
+test "catalog constants hresults guids registration and destroy lifecycle" {
+    assert DISPATCH_BASE == 0xFFFF_4000_7900_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 34u64
+    assert DISPATCH_END == DISPATCH_BASE + (34u64 * 16u64)
+    assert DISPATCH_END <= DISPATCH_BAND_END
+    assert COM_VTABLE_BASE == 0xFFFF_4000_7901_0000u64
+    assert COM_VTABLE_END == COM_VTABLE_BASE + (14u64 * 0x1000u64)
+    assert COM_VTABLE_END <= DISPATCH_BAND_END
+    assert TOTAL_VTABLE_SLOTS == 345u64
+    assert DATA_EXPORT_COUNT == 0u64
+
+    let slot_sum = 0u64
+    for i in 0u64..14u64 { slot_sum += VTABLE_SLOT_COUNTS[i].to_u64() }
+    assert slot_sum == TOTAL_VTABLE_SLOTS
+
+    // Verify signed HRESULT bit patterns match documented Windows hex values.
+    assert MIME_E_NO_DATA.cast_unsigned() == 0x800C_CE05u32
+    assert MIME_E_BUFFER_TOO_SMALL.cast_unsigned() == 0x800C_CE06u32
+    assert MIME_E_INVALID_ITEM_FLAGS.cast_unsigned() == 0x800C_CE07u32
+    assert MIME_E_INVALID_HANDLE.cast_unsigned() == 0x800C_CE09u32
+    assert MIME_E_CHARSET_TRANSLATE.cast_unsigned() == 0x800C_CE0Au32
+    assert MIME_E_NOT_INITIALIZED.cast_unsigned() == 0x800C_CE0Bu32
+    assert MIME_E_INVALID_HEADER_NAME.cast_unsigned() == 0x800C_CE21u32
+    assert MIME_E_INVALID_PROP_FLAGS.cast_unsigned() == 0x800C_CE26u32
+    assert CRYPT_E_ASN1_CORRUPT.cast_unsigned() == 0x8009_3102u32
+    assert STRSAFE_E_INSUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
+    assert HR_FILE_EXISTS.cast_unsigned() == 0x8007_0050u32
+    assert HR_USER_CANCEL.cast_unsigned() == 0x8004_100Au32
+    assert HR_ATTACH_FILE_NOT_FOUND.cast_unsigned() == 0x8004_1055u32
+    assert MIMEEDIT_E_CANTLOADRICHEDIT.cast_unsigned() == 0x800C_1702u32
+    assert MIMEEDIT_E_USERCANCEL.cast_unsigned() == 0x800C_1703u32
+
+    // Verify GUIDs against canonical string form.
+    assert (try port_bytes.Guid.parse("64577981-86D7-11D1-BDFC-00C04FA31009")).ok() == .Some(IID_IHASH_TABLE)
+    assert (try port_bytes.Guid.parse("FD853CD1-7F86-11D0-8252-00C04FD85AB4")).ok() == .Some(IID_IMIME_HEADER_TABLE)
+    assert (try port_bytes.Guid.parse("C558834F-7F86-11D0-8252-00C04FD85AB4")).ok() == .Some(IID_IMIME_MESSAGE_PARTS)
+    assert (try port_bytes.Guid.parse("332C4425-26CB-11D0-B483-00C04FD90119")).ok() == .Some(IID_IHTML_DOCUMENT2)
+    assert (try port_bytes.Guid.parse("73DB1241-1E85-4581-8E4F-A81E1D0F8C57")).ok() == .Some(IID_IATTACHMENT_EXECUTE)
+
+    // Strictly ASCII-sorted, unique, zero fixed ordinals, valid VA decode.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false }
+        assert seen.insert(name.clone())
+        assert ordinal_for_id(i).is_none()
+        assert export_id_by_name(name) == .Some(i)
+        let .Some(va) = export_va_by_id(i) else { assert false }
+        assert export_va(i) == .Some(va)
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(va) == .Some(i)
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id(i - 1u64) else { assert false }
+            assert prev < name
+        }
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    // Sibling 0x78 exports & TSV stubs must not appear here.
+    assert export_id_by_name("DllGetClassObject").is_none()
+    assert export_id_by_name("CreateRASTransport").is_none()
+    assert export_id_by_name("EssSignCertificateDecodeEx").is_none()
+    assert export_id_by_name("EssSignCertificateEncodeEx").is_none()
+
+    // Vtable VA round-trip.
+    let .Some(vt_va) = vtable_slot_va(IFACE_HEADER_TABLE, 5u32) else { assert false }
+    assert is_com_vtable_va(vt_va)
+    assert is_dispatch_va(vt_va)
+    assert decode_vtable_va(vt_va) == .Some(VtableTarget { iface: IFACE_HEADER_TABLE, slot: 5u32 })
+    assert vtable_slot_va(IFACE_HEADER_TABLE, 20u32).is_none()
+    assert decode_vtable_va(vt_va + 1u64).is_none()
+
+    // Registration validation & upgrade/preserve semantics.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)).err() == .Some(.AddressOverflow)
+    reg.register_export(INETCOMM_DLL, .Name("HrFreeAttachData"), .FnPtr(0x0000_0000_1234_5000u64))
+    reg.register_export(INETCOMM_DLL, .Name("MimeOleCreateHashTable"), .WineStub { module: "inetcomm", key: .Name("MimeOleCreateHashTable"), syscall: false })
+    reg.register_export(INETCOMM_DLL, .Name("MimeOleEncodeHeader"), .Forward { dll: "other.dll", key: .Name("X") })
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 33u64
+    assert stats.skipped_existing == 1u64
+    assert stats.fwd_added == 0u64
+    let .Ok(kept) = (try reg.resolve_detailed(INETCOMM_DLL, .Name("HrFreeAttachData"))) else { assert false }
+    assert kept.target == .FnPtr(0x0000_0000_1234_5000u64)
+    let .Ok(upg) = (try reg.resolve_detailed(INETCOMM_DLL, .Name("MimeOleEncodeHeader"))) else { assert false }
+    let .Some(enc_hdr_id) = export_id_by_name("MimeOleEncodeHeader") else { assert false }
+    assert upg.target == .FnPtr(export_va(enc_hdr_id) ?? 0u64)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = InetcommExtState.new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        assert st.live_object_count() == 0u64
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_by_id(mut st, 0u64, Win64Args {}).is_none()
+        assert dispatch_by_name(mut st, "HrFreeAttachData", Win64Args {}).is_none()
+        assert !st.try_free_alloc(0x1000u64)
+        assert !st.try_free_bstr(0x1000u64)
+    }
+}
+
+test "hash table uninitialized init insert duplicate replace find cursor and next" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        assert mem != 0u64
+        let st = InetcommExtState.new()
+        let pp = mem + 0x10u64
+        let k1 = t_wr_a(mem + 0x100u64, "alpha")
+        let k2 = t_wr_a(mem + 0x120u64, "beta")
+        let out_v = mem + 0x200u64
+        let arr = mem + 0x220u64
+        let fetched = mem + 0x260u64
+
+        provide { InetcommExtHost.Unavailable } {
+            assert create_hash_table_uninitialized(mut st, pp) == S_OK
+            let ht = guest_rd_u64(pp) ?? 0u64
+            assert ht != 0u64
+            assert st.live_object_count() == 1u64
+            // Uninitialized Insert returns MIME_E_NOT_INITIALIZED.
+            assert call_com_slot(mut st, ht, 4u32, k1, 11u64, 0u64, 0u64, 0u64) == MIME_E_NOT_INITIALIZED
+            assert call_com_slot(mut st, ht, 3u32, 16u64, 1u64, 0u64, 0u64, 0u64) == S_OK
+            // Re-init allowed or resets cleanly via MimeOleCreateHashTable.
+            assert call_com_slot(mut st, ht, 4u32, k1, 11u64, 0u64, 0u64, 0u64) == S_OK
+            // HF_NO_DUPLICATES replaces existing entry in place and returns S_OK.
+            assert call_com_slot(mut st, ht, 4u32, k1, 77u64, HF_NO_DUPLICATES.to_u64(), 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, ht, 4u32, k1, 22u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, ht, 5u32, k1, 99u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, ht, 4u32, k2, 33u64, 0u64, 0u64, 0u64) == S_OK
+
+            // Next batching: 3 items (99, 22, 33).
+            assert call_com_slot(mut st, ht, 7u32, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, ht, 8u32, 2u64, arr, fetched, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(fetched) ?? 0u32) == 2u32
+            let batch1 = guest_rd_u64(arr) ?? 0u64
+            assert batch1 != 0u64
+            assert (guest_rd_u64(batch1) ?? 0u64) == 99u64
+            assert (guest_rd_u64(batch1 + 8u64) ?? 0u64) == 22u64
+            assert st.try_free_alloc(batch1)
+
+            // Find + remove first "alpha" (index 0 < cursor 2) shifts cursor to 1.
+            assert call_com_slot(mut st, ht, 6u32, k1, 1u64, out_v, 0u64, 0u64) == S_OK
+            assert (guest_rd_u64(out_v) ?? 0u64) == 99u64
+            assert call_com_slot(mut st, ht, 8u32, 2u64, arr, fetched, 0u64, 0u64) == S_FALSE
+            assert (guest_rd_u32(fetched) ?? 0u32) == 1u32
+            let batch2 = guest_rd_u64(arr) ?? 0u64
+            assert batch2 != 0u64
+            assert (guest_rd_u64(batch2) ?? 0u64) == 33u64
+            assert st.try_free_alloc(batch2)
+            // Exhausted Next returns E_FAIL or S_FALSE with 0 fetched.
+            let hr_end = call_com_slot(mut st, ht, 8u32, 1u64, arr, fetched, 0u64, 0u64)
+            assert hr_end != S_OK
+            assert (guest_rd_u32(fetched) ?? 99u32) == 0u32
+
+            // QI for IID_IHASH_TABLE succeeds; Release twice drops object.
+            let qi_guid = mem + 0x300u64
+            let _ = guest_wr_guid(qi_guid, IID_IHASH_TABLE)
+            assert call_com_slot(mut st, ht, 0u32, qi_guid, out_v, 0u64, 0u64, 0u64) == S_OK
+            safe_com_release(mut st, ht)
+            safe_com_release(mut st, ht)
+            assert st.live_object_count() == 0u64
+
+            // Export entry point via dispatch_by_name (fDupeKeys = FALSE rejects duplicate).
+            let r = dispatch_by_name_with_host(mut st, "MimeOleCreateHashTable", Win64Args.from_regs(8u64, 0u64, pp, 0u64, 0u64))
+            assert t_hr(r ?? 1u64) == S_OK
+            let ht2 = guest_rd_u64(pp) ?? 0u64
+            assert call_com_slot(mut st, ht2, 4u32, k1, 1u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, ht2, 4u32, k1, 2u64, 0u64, 0u64, 0u64) == E_FAIL
+            safe_com_release(mut st, ht2)
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "rfc2047 encode and decode header b q folding overrides and errors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let pv_in = mem + 0x20u64
+        let pv_out = mem + 0x60u64
+        let out_ptr = mem + 0xA0u64
+        let info = mem + 0xC0u64
+        provide { InetcommExtHost.Unavailable } {
+            // Encode UTF-8 wide string "Caf\u{00E9}" -> =?utf-8?B?...?=
+            let wide_va = t_wr_w(mem + 0x200u64, "Caf\u{00E9}")
+            let _ = guest_zero(pv_in, 24u64)
+            let _ = guest_wr_u16(pv_in, VT_LPWSTR)
+            let _ = guest_wr_u64(pv_in + 8u64, wide_va)
+            let _ = guest_zero(info, 24u64)
+            let _ = guest_wr_u32(info, 1u32) // fRfc1522Allowed
+            assert op_mime_ole_encode_header(mut st, 1u64, pv_in, out_ptr, info) == S_OK
+            assert (guest_rd_u32(info + 4u64) ?? 0u32) == 1u32
+            let enc_va = guest_rd_u64(out_ptr) ?? 0u64
+            let enc_str = t_rd_a(enc_va)
+            assert enc_str == "=?utf-8?B?Q2Fmw6k=?="
+            assert st.try_free_alloc(enc_va)
+
+            // Decode adjacent Q-words (whitespace stripped) -> VT_LPWSTR.
+            let q_va = t_wr_a(mem + 0x300u64, "=?utf-8?Q?Hello_?=  =?utf-8?Q?Caf=C3=A9?=")
+            let _ = guest_zero(pv_out, 24u64)
+            let _ = guest_wr_u16(pv_out, VT_LPWSTR)
+            let _ = guest_zero(info, 24u64)
+            assert op_mime_ole_decode_header(mut st, 0u64, q_va, pv_out, info) == S_OK
+            assert (guest_rd_u32(info + 4u64) ?? 0u32) == 1u32
+            assert (guest_rd_u64(info + 16u64) ?? 0u64) == 1u64
+            let dec_va = guest_rd_u64(pv_out + 8u64) ?? 0u64
+            assert t_rd_w(dec_va) == "Hello Caf\u{00E9}"
+            assert st.try_free_alloc(dec_va)
+
+            // Decode plain ASCII to VT_LPSTR under UTF-8 (handle 1) succeeds; CP1252 fails closed without host hook.
+            let plain_va = t_wr_a(mem + 0x400u64, "Plain Subject")
+            let _ = guest_zero(pv_out, 24u64)
+            let _ = guest_wr_u16(pv_out, VT_LPSTR)
+            assert op_mime_ole_decode_header(mut st, 2u64, plain_va, pv_out, 0u64) == MIME_E_CHARSET_TRANSLATE
+            let _ = guest_zero(pv_out, 24u64)
+            let _ = guest_wr_u16(pv_out, VT_LPSTR)
+            let _ = guest_zero(info, 24u64)
+            assert op_mime_ole_decode_header(mut st, 1u64, plain_va, pv_out, info) == S_OK
+            assert (guest_rd_u32(info + 4u64) ?? 9u32) == 0u32
+            let dec_a = guest_rd_u64(pv_out + 8u64) ?? 0u64
+            assert t_rd_a(dec_a) == "Plain Subject"
+            assert st.try_free_alloc(dec_a)
+
+            // Reject invalid requested vt (VT_I4) and non-canonical B-word stays literal or fails.
+            let _ = guest_wr_u16(pv_out, VT_I4)
+            assert op_mime_ole_decode_header(mut st, 0u64, plain_va, pv_out, 0u64) == E_INVALIDARG
+            assert op_mime_ole_encode_header(mut st, 1u64, pv_in, 0u64, 0u64) == E_INVALIDARG
+
+            // Non-canonical base64 padding inside B-word must not decode silently to wrong bytes.
+            let bad_b = "=?utf-8?B?QQ==?="
+            let ok_dec = decode_property(st, bad_b)
+            assert ok_dec == .Ok("A")
+            let non_canon = "=?utf-8?B?QR==?="
+            let nc_dec = decode_property(st, non_canon)
+            assert nc_dec == .Ok("=?utf-8?B?QR==?=")
+
+            // Long UTF-8 encode folds lines <= 76 bytes.
+            let long_s = "\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}"
+            let .Ok(folded) = encode_property_as(st, long_s, 1u64, IET_RFC1522) else { assert false }
+            assert folded.contains("\r\n ")
+            let .Ok(rt) = decode_property(st, folded) else { assert false }
+            assert rt == long_s
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "header table rows find sort clone persist stream parameters and properties" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let pp = mem + 0x10u64
+        let out_h1 = mem + 0x20u64
+        let out_h2 = mem + 0x28u64
+        let out_cnt = mem + 0x30u64
+        let out_p = mem + 0x38u64
+        let out_len = mem + 0x40u64
+        let find_buf = mem + 0x50u64
+        let n_sub = t_wr_a(mem + 0x100u64, "Subject")
+        let v_sub = t_wr_a(mem + 0x120u64, "Hello")
+        let n_ct = t_wr_a(mem + 0x140u64, "Content-Type")
+        let v_ct = t_wr_a(mem + 0x160u64, "text/plain; charset=\"utf-8\"; name=a.txt")
+        let v_sub2 = t_wr_a(mem + 0x1B0u64, "Updated")
+        let info_buf = mem + 0x200u64
+        let enum_rows = mem + 0x280u64
+        let fetched = mem + 0x380u64
+        let sz_buf = mem + 0x390u64
+
+        provide { InetcommExtHost.Unavailable } {
+            assert op_mime_ole_create_header_table(mut st, pp) == S_OK
+            let tbl = guest_rd_u64(pp) ?? 0u64
+            assert tbl != 0u64
+            assert call_com_slot(mut st, tbl, 4u32, 0u64, 0u64, 0u64, 0u64, 0u64) == S_FALSE // IsDirty
+
+            // Append two rows (Subject, Content-Type).
+            assert call_com_slot(mut st, tbl, 11u32, n_sub, 0u64, v_sub, 5u64, out_h1) == S_OK
+            assert call_com_slot(mut st, tbl, 11u32, n_ct, 0u64, v_ct, 39u64, out_h2) == S_OK
+            let h1 = guest_rd_u64(out_h1) ?? 0u64
+            let h2 = guest_rd_u64(out_h2) ?? 0u64
+            assert h1 != 0u64 && h2 != 0u64
+            assert call_com_slot(mut st, tbl, 4u32, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+
+            // CountRows (all and filtered).
+            assert call_com_slot(mut st, tbl, 10u32, 0u64, out_cnt, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(out_cnt) ?? 0u32) == 2u32
+            assert call_com_slot(mut st, tbl, 10u32, n_sub, out_cnt, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(out_cnt) ?? 0u32) == 1u32
+
+            // GetRowData (with and without HTF_NAMEINDATA) and SetRowData.
+            assert call_com_slot(mut st, tbl, 13u32, h1, 0u64, out_p, out_len, 0u64) == S_OK
+            let p_val = guest_rd_u64(out_p) ?? 0u64
+            assert t_rd_a(p_val) == "Hello"
+            assert st.try_free_alloc(p_val)
+            assert call_com_slot(mut st, tbl, 13u32, h1, HTF_NAMEINDATA.to_u64(), out_p, out_len, 0u64) == S_OK
+            let p_full = guest_rd_u64(out_p) ?? 0u64
+            assert t_rd_a(p_full).starts_with("Subject:")
+            assert st.try_free_alloc(p_full)
+            assert call_com_slot(mut st, tbl, 14u32, h1, 0u64, v_sub2, 7u64, 0u64) == S_OK
+
+            // FindFirstRow / FindNextRow.
+            let _ = guest_zero(find_buf, 16u64)
+            let _ = guest_wr_u64(find_buf, 0u64)
+            assert call_com_slot(mut st, tbl, 8u32, find_buf, out_p, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u64(out_p) ?? 0u64) == h1
+            assert call_com_slot(mut st, tbl, 9u32, find_buf, out_p, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u64(out_p) ?? 0u64) == h2
+            assert call_com_slot(mut st, tbl, 9u32, find_buf, out_p, 0u64, 0u64, 0u64) == MIME_E_NOT_FOUND
+
+            // GetRowInfo & SetRowNumber (move h2 before h1).
+            let _ = guest_zero(info_buf, 64u64)
+            assert call_com_slot(mut st, tbl, 15u32, h2, info_buf, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, tbl, 16u32, h2, 1u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, tbl, 16u32, h1, 2u64, 0u64, 0u64, 0u64) == S_OK
+
+            // EnumRows (handles only) sees 2 entries.
+            assert call_com_slot(mut st, tbl, 17u32, 0u64, HTF_ENUMHANDLESONLY.to_u64(), out_p, 0u64, 0u64) == S_OK
+            let en = guest_rd_u64(out_p) ?? 0u64
+            let _ = guest_zero(enum_rows, 80u64)
+            assert call_com_slot(mut st, en, 3u32, 4u64, enum_rows, fetched, 0u64, 0u64) == S_FALSE
+            assert (guest_rd_u32(fetched) ?? 0u32) == 2u32
+            assert op_free_enum_row_array(mut st, 2u32, enum_rows, false) == S_OK
+            safe_com_release(mut st, en)
+
+            // IPersistStream GetSizeMax / Save / Load round-trip via internal IStream.
+            assert call_com_slot(mut st, tbl, 7u32, sz_buf, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u64(sz_buf) ?? 0u64) > 0u64
+            let stm = create_temp_mem_stream(mut st, [])
+            assert call_com_slot(mut st, tbl, 6u32, stm, 1u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, tbl, 4u32, 0u64, 0u64, 0u64, 0u64, 0u64) == S_FALSE
+
+            assert call_com_slot(mut st, stm, 5u32, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert op_mime_ole_create_header_table(mut st, pp) == S_OK
+            let tbl2 = guest_rd_u64(pp) ?? 0u64
+            assert call_com_slot(mut st, tbl2, 5u32, stm, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, tbl2, 10u32, 0u64, out_cnt, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(out_cnt) ?? 0u32) == 2u32
+
+            // Clone & DeleteRow.
+            assert call_com_slot(mut st, tbl2, 18u32, out_p, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let tbl3 = guest_rd_u64(out_p) ?? 0u64
+            assert call_com_slot(mut st, tbl, 12u32, h1, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert call_com_slot(mut st, tbl, 10u32, 0u64, out_cnt, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(out_cnt) ?? 0u32) == 1u32
+            safe_com_release(mut st, tbl3)
+            safe_com_release(mut st, tbl2)
+            safe_com_release(mut st, stm)
+            safe_com_release(mut st, tbl)
+
+            // Parameters & cross-slice HeaderBody property helpers.
+            let hdr_v = "text/html (note); charset=\"utf-8\"; boundary=abc_1"
+            assert param_primary(hdr_v) == "text/html (note)"
+            assert param_find(hdr_v, "CHARSET") == .Some("utf-8")
+            assert param_find(hdr_v, "boundary") == .Some("abc_1")
+            assert param_is_token("utf-8")
+            assert !param_is_token("a/b")
+
+            let bid = create_header_body(mut st, 0u64)
+            assert header_body_put(mut st, bid, "Content-Type", "text/plain; charset=utf-8", false)
+            assert header_body_put(mut st, bid, "Subject", "Hi", false)
+            assert header_body_put(mut st, bid, "Subject", "Replaced", false)
+            assert body_get_parameters(mut st, bid, n_ct, out_cnt, out_p) == S_OK
+            assert (guest_rd_u32(out_cnt) ?? 0u32) == 1u32
+            assert op_free_param_info_array(mut st, 1u32, guest_rd_u64(out_p) ?? 0u64, true) == S_OK
+
+            let pi = mem + 0x400u64
+            let _ = guest_zero(pi, MIMEPROPINFO_SIZE)
+            let _ = guest_wr_u32(pi, PIM_PROPID | PIM_VTCURRENT | PIM_VALUES)
+            assert body_get_prop_info(mut st, bid, n_sub, pi) == S_OK
+            assert (guest_rd_u32(pi + 28u64) ?? 0u32) == 5u32
+            assert (guest_rd_u32(pi + 32u64) ?? 0u32) == 1u32
+            let _ = guest_wr_u32(pi, PIM_ENCODINGTYPE)
+            let _ = guest_wr_u32(pi + 16u64, IET_8BIT)
+            assert body_set_prop_info(mut st, bid, n_sub, pi) == E_INVALIDARG
+            let _ = guest_wr_u32(pi + 16u64, IET_RFC1522)
+            assert body_set_prop_info(mut st, bid, n_sub, pi) == S_OK
+
+            assert body_enumerate_properties(mut st, bid, EPF_NONAME, out_p) == S_OK
+            safe_com_release(mut st, guest_rd_u64(out_p) ?? 0u64)
+
+            let keep_arr = mem + 0x460u64
+            let _ = guest_wr_u64(keep_arr, n_sub)
+            assert body_delete_except(mut st, bid, 1u32, keep_arr) == S_OK
+            assert body_get_prop_info(mut st, bid, n_ct, pi) == MIME_E_NOT_FOUND
+            release_header_body(mut st, bid)
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "message parts container enumeration and rfc2046 partial reassembly" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let pp = mem + 0x10u64
+        let cnt = mem + 0x20u64
+        let arr = mem + 0x40u64
+        let fetched = mem + 0x80u64
+        provide { InetcommExtHost.Unavailable } {
+            assert op_mime_ole_create_message_parts(mut st, pp) == S_OK
+            let mp = guest_rd_u64(pp) ?? 0u64
+            assert call_com_slot(mut st, mp, 5u32, 4u64, 0u64, 0u64, 0u64, 0u64) == S_OK // SetMaxParts
+            assert call_com_slot(mut st, mp, 6u32, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK // CountParts
+            assert (guest_rd_u32(cnt) ?? 9u32) == 0u32
+            assert call_com_slot(mut st, mp, 7u32, pp, 0u64, 0u64, 0u64, 0u64) == S_OK // EnumParts
+            let en = guest_rd_u64(pp) ?? 0u64
+            assert call_com_slot(mut st, en, 3u32, 2u64, arr, fetched, 0u64, 0u64) == S_FALSE
+            assert (guest_rd_u32(fetched) ?? 9u32) == 0u32
+            safe_com_release(mut st, en)
+            // CombineParts on empty container returns MIME_E_NO_DATA.
+            assert call_com_slot(mut st, mp, 3u32, pp, 0u64, 0u64, 0u64, 0u64) == MIME_E_NO_DATA
+            safe_com_release(mut st, mp)
+        }
+
+        // Pure RFC 2046 §5.2.2.1 partial reassembly (out-of-order + header merge).
+        let p2 = std.bytes.of_str("X-Part: 2\r\nContent-Type: message/partial; id=\"m1\"; number=2; total=2\r\n\r\n world!")
+        let p1 = std.bytes.of_str("From: outer@example\r\nSubject: Outer\r\nContent-Type: message/partial; id=\"m1\"; number=1; total=2\r\n\r\nContent-Type: text/plain\r\nSubject: Inner\r\n\r\nHello")
+        let parts: Vec<Vec<u8>> = [move p2, move p1]
+        let .Ok(combined) = combine_raw_parts(parts.view_of()) else { assert false }
+        let comb_str = utf8_bytes_lossy(combined.view_of())
+        assert comb_str.contains("From: outer@example")
+        assert !comb_str.contains("Subject: Outer")
+        assert comb_str.contains("Subject: Inner")
+        assert comb_str.contains("Content-Type: text/plain")
+        assert comb_str.ends_with("Hello world!")
+
+        // Missing part 2 -> MIME_E_NO_DATA.
+        let solo: Vec<Vec<u8>> = [std.bytes.of_str("Content-Type: message/partial; id=\"m2\"; number=1; total=2\r\n\r\nA")]
+        assert combine_raw_parts(solo.view_of()) == .Err(MIME_E_NO_DATA)
+
+        // Mismatched id -> E_INVALIDARG.
+        let bad_a = std.bytes.of_str("Content-Type: message/partial; id=\"a\"; number=1; total=2\r\n\r\nA")
+        let bad_b = std.bytes.of_str("Content-Type: message/partial; id=\"b\"; number=2; total=2\r\n\r\nB")
+        let mismatch: Vec<Vec<u8>> = [move bad_a, move bad_b]
+        assert combine_raw_parts(mismatch.view_of()) == .Err(E_INVALIDARG)
+
+        // Empty list -> MIME_E_NO_DATA.
+        let empty: Vec<Vec<u8>> = []
+        assert combine_raw_parts(empty.view_of()) == .Err(MIME_E_NO_DATA)
+
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "smime capability der codecs alg name strength init add get full and dialogs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let e_3des = smime_entry(0u64)
+        let e_rc2_128 = smime_entry(1u64)
+        let e_sha1 = smime_entry(6u64)
+        let items: Vec<DecodedCap> = [
+            DecodedCap { oid: e_3des.oid, param: clone_bytes(e_3des.param.view_of()) },
+            DecodedCap { oid: e_rc2_128.oid, param: clone_bytes(e_rc2_128.param.view_of()) },
+            DecodedCap { oid: e_sha1.oid, param: clone_bytes(e_sha1.param.view_of()) },
+        ]
+        let .Some(der) = encode_smime_capabilities(items.view_of()) else { assert false }
+        let der_va = mem + 0x100u64
+        t_wr_bytes(der_va, der.view_of())
+        let out_name = mem + 0x200u64
+        let out_bits = mem + 0x210u64
+        let out_pv = mem + 0x220u64
+        let out_cb = mem + 0x230u64
+        let out_buf = mem + 0x300u64
+        let rsp = mem + 0x500u64
+
+        // Non-minimal DER length (0x30 0x81 0x00) rejected.
+        let bad_der: [u8; 3] = [0x30u8, 0x81u8, 0x00u8]
+        assert der_read_tlv(bad_der, 0u64).is_none()
+
+        provide { MockHost(mem) } {
+            // Single-entry name lookup for 3DES and RC2-128.
+            let .Some(der_3des) = encode_smime_capabilities([DecodedCap { oid: OID_3DES, param: [] }]) else { assert false }
+            let d3_va = mem + 0x180u64
+            t_wr_bytes(d3_va, der_3des.view_of())
+            assert op_mime_ole_alg_name_from_smime_cap(mut st, d3_va, der_3des.len().to_u32(), out_name) == S_OK
+            assert t_rd_a(guest_rd_u64(out_name) ?? 0u64) == "3DES"
+
+            // Strength for 3DES (168) and SHA-1 (160); empty blob probes CSP.
+            let .Some(der_sha1) = encode_smime_capabilities([DecodedCap { oid: OID_SHA1, param: [] }]) else { assert false }
+            let ds_va = mem + 0x1C0u64
+            t_wr_bytes(ds_va, der_sha1.view_of())
+            assert op_mime_ole_alg_strength_from_smime_cap(d3_va, der_3des.len().to_u32(), 0i32, out_bits) == S_OK
+            assert (guest_rd_u32(out_bits) ?? 0u32) == 168u32
+            assert op_mime_ole_alg_strength_from_smime_cap(ds_va, der_sha1.len().to_u32(), 1i32, out_bits) == S_OK
+            assert (guest_rd_u32(out_bits) ?? 0u32) == 160u32
+            assert op_mime_ole_alg_strength_from_smime_cap(0u64, 0u32, 0i32, out_bits) == S_OK
+            assert (guest_rd_u32(out_bits) ?? 0u32) == 168u32
+
+            // Init / AddSMimeCap / AddCert return S_FALSE when fewer than all 9 algorithms remain enabled.
+            assert op_mime_ole_smime_cap_init(mut st, der_va, der.len().to_u32(), out_pv) == S_FALSE
+            let pv = guest_rd_u64(out_pv) ?? 0u64
+            assert pv != 0u64
+            assert op_mime_ole_smime_cap_add_smime_cap(der_va, der.len().to_u32(), pv) == S_FALSE
+            assert op_mime_ole_smime_cap_add_cert(0u64, 0u32, 1i32, pv) == S_FALSE
+
+            // Size query + short buffer S_FALSE + exact copy S_OK.
+            let _ = guest_wr_u32(out_cb, 0u32)
+            assert op_mime_ole_smime_cap_get_enc_alg(pv, 0u64, out_cb, out_bits) == S_OK
+            let need = guest_rd_u32(out_cb) ?? 0u32
+            assert need > 0u32
+            let _ = guest_wr_u32(out_cb, 1u32)
+            assert op_mime_ole_smime_cap_get_enc_alg(pv, out_buf, out_cb, out_bits) == S_FALSE
+            let _ = guest_wr_u32(out_cb, need)
+            assert op_mime_ole_smime_cap_get_enc_alg(pv, out_buf, out_cb, out_bits) == S_OK
+            assert (guest_rd_u32(out_bits) ?? 0u32) == 168u32
+
+            let _ = guest_wr_u32(out_cb, 0u32)
+            assert op_mime_ole_smime_cap_get_hash_alg(pv, 0u64, out_cb, out_bits) == S_OK
+            let hneed = guest_rd_u32(out_cb) ?? 0u32
+            let _ = guest_wr_u32(out_cb, hneed)
+            assert op_mime_ole_smime_cap_get_hash_alg(pv, out_buf, out_cb, out_bits) == S_OK
+            // GetHashAlg reports pv[8] (preferSignedData bit: 0 here) in pdwBits.
+            assert (guest_rd_u32(out_bits) ?? 9u32) == 0u32
+
+            // CapsFull via 5-arg Win64 dispatch.
+            let _ = guest_wr_u32(out_cb, 0u32)
+            t_wr_stack(rsp, [out_cb])
+            let r_full = dispatch_by_name_with_host(mut st, "MimeOleSMimeCapsFull", Win64Args.from_regs(pv, 1u64, 1u64, 0u64, rsp))
+            assert t_hr(r_full ?? 1u64) == S_OK
+            assert (guest_rd_u32(out_cb) ?? 0u32) > 0u32
+
+            // CapsToDlg (8 args) & CapsFromDlg (6 args) via Win64 dispatch.
+            t_wr_stack(rsp, [T_HWND_DLG, 101u64, 102u64, 103u64])
+            let r_to = dispatch_by_name_with_host(mut st, "MimeOleSMimeCapsToDlg", Win64Args.from_regs(der_va, der.len(), 0u64, 0u64, rsp))
+            assert t_hr(r_to ?? 1u64) == S_OK
+            assert (guest_rd_u64(mem + CFG_DLG_ENC_CNT) ?? 0u64) >= 1u64
+            let _ = guest_wr_u32(out_cb, 0u32)
+            t_wr_stack(rsp, [0u64, out_cb])
+            let r_from = dispatch_by_name_with_host(mut st, "MimeOleSMimeCapsFromDlg", Win64Args.from_regs(T_HWND_DLG, 101u64, 102u64, 103u64, rsp))
+            assert t_hr(r_from ?? 1u64) == S_OK
+            assert (guest_rd_u32(out_cb) ?? 0u32) > 0u32
+
+            // Release rejects bogus pointer and frees real buffer.
+            assert op_mime_ole_smime_cap_release(mut st, mem + 0x10u64) != S_OK
+            assert op_mime_ole_smime_cap_release(mut st, pv) == S_OK
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "attachment metadata display name icons attach data and last open directory" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let path_ok = t_wr_w(mem + 0x100u64, "C:\\Docs\\sample.bin")
+        let path_miss = t_wr_w(mem + 0x180u64, "C:\\Docs\\missing.bin")
+        let disp = mem + 0x200u64
+        let out_icon = mem + 0x300u64
+        let out_att = mem + 0x310u64
+        let dir_buf = mem + 0x380u64
+
+        provide { MockHost(mem) } {
+            assert op_hr_get_display_name_with_size_for_file(path_ok, disp, 128u64) == S_OK
+            let s_ok = t_rd_w(disp)
+            assert s_ok.starts_with("sample.bin")
+            assert s_ok.contains("2.00 KB")
+            assert op_hr_get_display_name_with_size_for_file(path_ok, disp, 4u64) == E_INVALIDARG
+            assert op_hr_get_display_name_with_size_for_file(path_miss, disp, 4u64) == STRSAFE_E_INSUFFICIENT_BUFFER
+            assert op_hr_get_display_name_with_size_for_file(path_miss, disp, 9u64) == STRSAFE_S_TRUNCATED
+            assert op_hr_get_display_name_with_size_for_file(path_miss, disp, 128u64) == S_OK
+            assert t_rd_w(disp) == "missing.bin"
+
+            // Icons by file & body part.
+            assert op_hr_get_attach_icon_by_file(path_ok, 0i32, out_icon) == S_OK
+            assert (guest_rd_u64(out_icon) ?? 0u64) == T_HICON_FILE
+            assert op_hr_get_attach_icon_by_file(path_ok, 1i32, out_icon) == S_OK
+            assert (guest_rd_u64(out_icon) ?? 0u64) == T_HICON_LARGE
+            t_setup_fake_com(mem)
+            let msg = guest_rd_u64(mem + CFG_FAKE_MSG) ?? 0u64
+            assert op_hr_get_attach_icon(st, msg, T_HBODY, 0i32, out_icon) == S_OK
+            assert (guest_rd_u64(out_icon) ?? 0u64) == T_HICON_FILE
+
+            // HrAttachDataFromFile + HrFreeAttachData (null/bogus + real).
+            assert op_hr_attach_data_from_file(mut st, 0u64, path_ok, out_att) == S_OK
+            let att = guest_rd_u64(out_att) ?? 0u64
+            assert att != 0u64
+            assert (guest_rd_u64(att + ATTACH_OFF_HICON) ?? 0u64) == T_HICON_FILE
+            assert t_rd_w(att + ATTACH_OFF_FILE_NAME) == "C:\\Docs\\sample.bin"
+            assert op_hr_free_attach_data(mut st, 0u64) == S_OK
+            assert op_hr_free_attach_data(mut st, mem + 0x10u64) == E_INVALIDARG
+            assert op_hr_free_attach_data(mut st, att) == S_OK
+            assert (guest_rd_u64(mem + CFG_DESTROY_ICONS) ?? 0u64) == 1u64
+
+            // HrAttachDataFromBodyPart returns E_INVALIDARG on null msg/body.
+            assert op_hr_attach_data_from_body_part(mut st, 0u64, 0u64, out_att, 0i32) == E_INVALIDARG
+
+            // Last open directory defaults to personal folder when empty.
+            assert op_hr_get_last_open_file_directory_w(mut st, 128i32, dir_buf) == S_OK
+            assert t_rd_w(dir_buf) == "C:\\Users\\Public\\Documents"
+            assert op_hr_get_last_open_file_directory(mut st, 128i32, dir_buf) == S_OK
+            assert t_rd_a(dir_buf) == "C:\\Users\\Public\\Documents"
+            assert op_hr_get_last_open_file_directory(mut st, 0i32, dir_buf) == E_INVALIDARG
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "save attach to file html motw bom preservation and fail closed errors" {
+    // Pure HTML MOTW insertion with plain, UTF-8 BOM, and UTF-16 LE BOM.
+    let .Ok(m_plain) = prepend_html_motw(std.bytes.of_str("<b>hi</b>").view_of(), 1024u64) else { assert false }
+    assert utf8_bytes_lossy(m_plain.view_of()) == "<!-- saved from url=(0022)http://internet.e-mail -->\r\n<b>hi</b>"
+    let u8_bom: [u8; 6] = [0xEFu8, 0xBBu8, 0xBFu8, '<', 'p', '>']
+    let .Ok(m_u8) = prepend_html_motw(u8_bom, 1024u64) else { assert false }
+    assert m_u8[0] == 0xEFu8 && m_u8[1] == 0xBBu8 && m_u8[2] == 0xBFu8
+    assert utf8_bytes_lossy(m_u8.view_of()[3u64..m_u8.len()]).starts_with("<!-- saved from url=")
+    let u16_bom: [u8; 4] = [0xFFu8, 0xFEu8, '<', 0u8]
+    let .Ok(m_u16) = prepend_html_motw(u16_bom, 1024u64) else { assert false }
+    assert m_u16[0] == 0xFFu8 && m_u16[1] == 0xFEu8 && m_u16[2] == '<' && m_u16[3] == 0u8
+    assert prepend_html_motw(u8_bom, 10u64) == .Err(E_OUTOFMEMORY)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        t_setup_fake_com(mem)
+        let st = InetcommExtState.new()
+        let msg = guest_rd_u64(mem + CFG_FAKE_MSG) ?? 0u64
+        let dst_html = t_wr_w(mem + 0x500u64, "C:\\Docs\\page.html")
+        let dst_txt = t_wr_w(mem + 0x580u64, "C:\\Docs\\plain.txt")
+        let body: [u8] = "<h1>ok</h1>"
+        t_wr_bytes(mem + CFG_SRC_BUF, body)
+
+        // Fail-closed under Unavailable.
+        provide { InetcommExtHost.Unavailable } {
+            assert op_hr_save_attach_to_file(mut st, msg, T_HBODY, dst_txt) == E_INVALIDARG
+        }
+        // End-to-end under MockHost: HTML gets MOTW, TXT stays raw.
+        provide { MockHost(mem) } {
+            let _ = guest_wr_u64(mem + CFG_SRC_POS, 0u64)
+            let _ = guest_wr_u64(mem + CFG_SRC_LEN, body.len())
+            let _ = guest_wr_u64(mem + CFG_DST_LEN, 0u64)
+            assert op_hr_save_attach_to_file(mut st, msg, T_HBODY, dst_html) == S_OK
+            let hlen = guest_rd_u64(mem + CFG_DST_LEN) ?? 0u64
+            let .Some(hbytes) = t_rd_bytes(mem + CFG_DST_BUF, hlen) else { assert false }
+            assert utf8_bytes_lossy(hbytes.view_of()).starts_with("<!-- saved from url=")
+
+            let _ = guest_wr_u64(mem + CFG_SRC_POS, 0u64)
+            let _ = guest_wr_u64(mem + CFG_DST_LEN, 0u64)
+            assert op_hr_save_attach_to_file(mut st, msg, T_HBODY, dst_txt) == S_OK
+            let tlen = guest_rd_u64(mem + CFG_DST_LEN) ?? 0u64
+            assert tlen == body.len()
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "save attachment as do attachment verb and strict local guest path validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        t_setup_fake_com(mem)
+        let st = InetcommExtState.new()
+        let att = mem + 0x5000u64
+        let _ = guest_zero(att, ATTACHDATA_SIZE)
+        let _ = t_wr_w(att + ATTACH_OFF_FILE_NAME, "C:\\Docs\\note.txt")
+        let _ = guest_wr_u64(att + ATTACH_OFF_HATTACH, T_HBODY)
+        let msg = guest_rd_u64(mem + CFG_FAKE_MSG) ?? 0u64
+        let data: [u8] = "payload-bytes"
+        t_wr_bytes(mem + CFG_SRC_BUF, data)
+
+        // Path validation checks.
+        provide { MockHost(mem) } {
+            assert is_valid_local_guest_path("C:\\Users\\Public\\out.txt")
+            assert !is_valid_local_guest_path("Z:\\host\\escape.txt")
+            assert !is_valid_local_guest_path("\\\\server\\share\\x.txt")
+            assert !is_valid_local_guest_path("C:\\Users\\..\\evil.txt")
+            assert !is_valid_local_guest_path("C:\\Users\\a.txt:ads")
+            assert !is_valid_local_guest_path("C:\\Users\\CON.txt")
+            assert !is_valid_local_guest_path("relative\\file.txt")
+
+            // Commit path when owner valid, AE returns S_OK, and pinned file stays bound.
+            let _ = guest_wr_u64(mem + CFG_SRC_POS, 0u64)
+            let _ = guest_wr_u64(mem + CFG_SRC_LEN, data.len())
+            let _ = guest_wr_u64(mem + CFG_SAVE_ACCEPT, 1u64)
+            let _ = guest_wr_u64(mem + CFG_STILL_BOUND, 1u64)
+            let _ = guest_wr_u64(mem + CFG_AE_HR, hr_to_rax(S_OK))
+            assert op_hr_save_attachment_as(mut st, T_HWND_OWNER, msg, att, 1i32) == S_OK
+            assert (guest_rd_u64(mem + CFG_COMMITS) ?? 0u64) == 1u64
+            assert (guest_rd_u64(mem + CFG_ROLLBACKS) ?? 0u64) == 0u64
+            assert (guest_rd_u64(mem + CFG_PINNED_LEN) ?? 0u64) == data.len()
+
+            // Rebound path: closes without unlinking replacement (`commit` called, no `rollback`), returns E_ACCESSDENIED.
+            let _ = guest_wr_u64(mem + CFG_SRC_POS, 0u64)
+            let _ = guest_wr_u64(mem + CFG_STILL_BOUND, 0u64)
+            assert op_hr_save_attachment_as(mut st, T_HWND_OWNER, msg, att, 0i32) == E_ACCESSDENIED
+            assert (guest_rd_u64(mem + CFG_COMMITS) ?? 0u64) == 2u64
+            assert (guest_rd_u64(mem + CFG_ROLLBACKS) ?? 0u64) == 0u64
+
+            // AE rejection triggers rollback.
+            let _ = guest_wr_u64(mem + CFG_SRC_POS, 0u64)
+            let _ = guest_wr_u64(mem + CFG_STILL_BOUND, 1u64)
+            let _ = guest_wr_u64(mem + CFG_AE_HR, hr_to_rax(E_ACCESSDENIED))
+            assert op_hr_save_attachment_as(mut st, T_HWND_OWNER, msg, att, 1i32) == E_ACCESSDENIED
+            assert (guest_rd_u64(mem + CFG_ROLLBACKS) ?? 0u64) == 1u64
+
+            // Headless save dialog bridge callback handles WM_INITDIALOG (1) and ignores others (0).
+            assert dispatch_headless_save_dialog_bridge(T_HWND_DLG, WM_INITDIALOG) == 1u64
+            assert dispatch_headless_save_dialog_bridge(T_HWND_DLG, WM_CLOSE) == 0u64
+        }
+
+        // Fail-closed under Unavailable & HrDoAttachmentVerb.
+        provide { InetcommExtHost.Unavailable } {
+            assert op_hr_save_attachment_as(mut st, 0u64, 0u64, 0u64, 0i32) == E_INVALIDARG
+            assert op_hr_do_attachment_verb(mut st, 0u64, AV_PROPERTIES, 0u64, 0u64, 0i32, 0i32) == E_NOTIMPL
+            assert op_hr_do_attachment_verb(mut st, 0u64, AV_OPEN, 0u64, 0u64, 0i32, 0i32) == E_INVALIDARG
+            assert op_hr_do_attachment_verb(mut st, 0u64, 99u32, 0u64, att, 0i32, 0i32) == E_INVALIDARG
+            assert op_hr_do_attachment_verb(mut st, 0u64, AV_OPEN, 0u64, att, 0i32, 0i32) == E_INVALIDARG
+            assert op_hr_do_attachment_verb(mut st, 0u64, AV_OPEN, msg, att, 0i32, 0i32) == E_NOTIMPL
+            assert op_hr_do_attachment_verb(mut st, 0u64, AV_PRINT, msg, att, 0i32, 0i32) == E_NOTIMPL
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "ath get file name ansi wide open and save dialog state updates" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let ofn = mem + 0x100u64
+        let fbuf = mem + 0x200u64
+        let dbuf = mem + 0x400u64
+
+        // Invalid lStructSize and Unavailable cancel -> E_FAIL / E_INVALIDARG.
+        provide { InetcommExtHost.Unavailable } {
+            assert op_hr_ath_get_file_name_w(mut st, 0u64, 1i32) == E_INVALIDARG
+            let _ = guest_zero(ofn, OFN_SIZE_MODERN)
+            let _ = guest_wr_u32(ofn, 16u32)
+            // Invalid lStructSize delegates without mutating flags and returns E_FAIL.
+            assert op_hr_ath_get_file_name_w(mut st, ofn, 1i32) == E_FAIL
+            assert (guest_rd_u32(ofn + OFN_OFF_FLAGS) ?? 1u32) == 0u32
+            let _ = guest_wr_u32(ofn, OFN_SIZE_MODERN.to_u32())
+            let _ = guest_wr_u64(ofn + OFN_OFF_FILE, fbuf)
+            let _ = guest_wr_u32(ofn + OFN_OFF_MAXFILE, 260u32)
+            assert op_hr_ath_get_file_name_w(mut st, ofn, 1i32) == E_FAIL
+            assert ((guest_rd_u32(ofn + OFN_OFF_FLAGS) ?? 0u32) & OFN_NOCHANGEDIR) != 0u32
+        }
+
+        // MockHost accept updates last_open_dir and restores original lpstrInitialDir (0).
+        provide { MockHost(mem) } {
+            let _ = guest_wr_u64(mem + CFG_OPEN_ACCEPT, 1u64)
+            let _ = guest_zero(ofn, OFN_SIZE_MODERN)
+            let _ = guest_wr_u32(ofn, OFN_SIZE_MODERN.to_u32())
+            let _ = guest_wr_u64(ofn + OFN_OFF_FILE, fbuf)
+            let _ = guest_wr_u32(ofn + OFN_OFF_MAXFILE, 260u32)
+            assert op_hr_ath_get_file_name_w(mut st, ofn, 1i32) == S_OK
+            assert (guest_rd_u64(ofn + OFN_OFF_INITIAL_DIR) ?? 1u64) == 0u64
+            assert op_hr_get_last_open_file_directory_w(mut st, 128i32, dbuf) == S_OK
+            assert t_rd_w(dbuf) == "C:\\Docs\\Picked"
+
+            // Second ANSI open observes injected lpstrInitialDir and updates last_open_dir.
+            let _ = guest_wr_u64(mem + CFG_SEEN_INIT_DIR, 0u64)
+            assert op_hr_ath_get_file_name(mut st, ofn, 1i32) == S_OK
+            assert (guest_rd_u64(mem + CFG_SEEN_INIT_DIR) ?? 0u64) == 1u64
+            assert (guest_rd_u64(ofn + OFN_OFF_INITIAL_DIR) ?? 1u64) == 0u64
+            assert op_hr_get_last_open_file_directory(mut st, 128i32, dbuf) == S_OK
+            assert t_rd_a(dbuf) == "C:\\Docs\\Ansi"
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "mime edit document from stream com interfaces background image and compose" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let iid_va = mem + 0x10u64
+        let out_doc = mem + 0x30u64
+        let out_val = mem + 0x40u64
+        let out_body = mem + 0x48u64
+        let out_coll = mem + 0x50u64
+        let out_msg = mem + 0x58u64
+        let html = "<html><head><title>Hi &amp; Bye</title><base href=\"https://ex.test/dir/\"><style>body { background-image: url('bg.png'); }</style></head><body><p>Hello</p><img src=\"pic.jpg\"></body></html>"
+        provide { InetcommExtHost.Unavailable } {
+            let stm = create_temp_mem_stream(mut st, html)
+            let _ = guest_wr_guid(iid_va, IID_IHTML_DOCUMENT2)
+            assert op_mime_edit_document_from_stream(mut st, stm, iid_va, out_doc) == S_OK
+            let doc = guest_rd_u64(out_doc) ?? 0u64
+            assert doc != 0u64
+            safe_com_release(mut st, stm)
+
+            // MimeEditGetBackgroundImageUrl resolves CSS url against <base href>.
+            assert op_mime_edit_get_background_image_url(mut st, doc, out_val) == S_OK
+            let bg_bstr = guest_rd_u64(out_val) ?? 0u64
+            assert t_rd_bstr(bg_bstr) == "https://ex.test/dir/bg.png"
+            assert st.try_free_bstr(bg_bstr)
+
+            // IHTMLDocument2::get_title (slot 17), get_body (slot 11), get_images (slot 8).
+            assert call_com_slot(mut st, doc, 17u32, out_val, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let title_b = guest_rd_u64(out_val) ?? 0u64
+            assert t_rd_bstr(title_b) == "Hi & Bye"
+            assert st.try_free_bstr(title_b)
+
+            assert call_com_slot(mut st, doc, 9u32, out_body, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let body_el = guest_rd_u64(out_body) ?? 0u64
+            assert call_com_slot(mut st, body_el, 14u32, out_val, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let tag_b = guest_rd_u64(out_val) ?? 0u64
+            assert t_rd_bstr(tag_b) == "BODY"
+            assert st.try_free_bstr(tag_b)
+            safe_com_release(mut st, body_el)
+
+            assert call_com_slot(mut st, doc, 11u32, out_coll, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let coll = guest_rd_u64(out_coll) ?? 0u64
+            assert call_com_slot(mut st, coll, 9u32, out_val, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(out_val) ?? 0u32) == 1u32
+            safe_com_release(mut st, coll)
+
+            // IPersistStreamInit::IsDirty (slot 4) after QI.
+            let _ = guest_wr_guid(iid_va, IID_IPERSIST_STREAM_INIT)
+            assert call_com_slot(mut st, doc, 0u32, iid_va, out_val, 0u64, 0u64, 0u64) == S_OK
+            let psi = guest_rd_u64(out_val) ?? 0u64
+            assert call_com_slot(mut st, psi, 4u32, 0u64, 0u64, 0u64, 0u64, 0u64) == S_FALSE
+            safe_com_release(mut st, psi)
+
+            // MimeEditCreateMimeDocument fails closed with CLASS_E_CLASSNOTAVAILABLE under Unavailable.
+            assert op_mime_edit_create_mime_document(mut st, doc, 0u64, MHTML_HTML | MHTML_PLAIN, out_msg) == CLASS_E_CLASSNOTAVAILABLE
+            safe_com_release(mut st, doc)
+        }
+
+        // Pure HTML text stripping & compose helpers.
+        assert strip_html_to_text("<p>One</p><p>Two &amp; Three</p>").contains("Two & Three")
+        let res: Vec<PackagedResource> = [PackagedResource { orig_url: "pic.jpg", cid: "cid_1", content_type: "image/jpeg", content_location: "", data: [1u8, 2u8] }]
+        let rewritten = rewrite_html_resource_urls("<img src=\"pic.jpg\">", res.view_of())
+        assert rewritten == "<img src=\"cid:cid_1\">"
+        let composed = compose_mime_document("<img src=\"pic.jpg\">", "alt", "Demo", true, true, res.view_of())
+        let comp_str = utf8_bytes_lossy(composed.view_of())
+        assert comp_str.contains("multipart/related")
+        assert comp_str.contains("multipart/alternative")
+        assert comp_str.contains("Content-ID: <cid_1>")
+
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "mime edit is safe to run view source template and dialog procedure" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = InetcommExtState.new()
+        let p_txt = t_wr_a(mem + 0x100u64, "C:\\Docs\\readme.txt")
+        let p_exe = t_wr_a(mem + 0x140u64, "C:\\Docs\\evil.exe")
+        let p_dot = t_wr_a(mem + 0x180u64, "C:\\Docs\\evil.exe.")
+        let p_spc = t_wr_a(mem + 0x1C0u64, "C:\\Docs\\run.bat ")
+        let p_cust = t_wr_a(mem + 0x200u64, "C:\\Docs\\plug.custombad")
+
+        provide { InetcommExtHost.Unavailable } {
+            assert op_mime_edit_is_safe_to_run(0u64, p_txt) == MIMEEDIT_S_OPENFILE
+            assert op_mime_edit_is_safe_to_run(0u64, p_exe) == MIMEEDIT_E_USERCANCEL
+            assert op_mime_edit_is_safe_to_run(0u64, p_dot) == MIMEEDIT_E_USERCANCEL
+            assert op_mime_edit_is_safe_to_run(0u64, p_spc) == MIMEEDIT_E_USERCANCEL
+            assert op_mime_edit_is_safe_to_run(0u64, p_cust) == MIMEEDIT_S_OPENFILE
+            assert op_mime_edit_is_safe_to_run(0u64, 0u64) == E_INVALIDARG
+            assert op_mime_edit_is_safe_to_run(0u64, T_BAD_VA) == E_INVALIDARG
+
+            // ViewSource rejects invalid hwnd / msg, and fails closed when RichEdit cannot load.
+            t_setup_fake_com(mem)
+            let msg = guest_rd_u64(mem + CFG_FAKE_MSG) ?? 0u64
+            assert op_mime_edit_view_source(mut st, T_HWND_OWNER, 0u64) == E_INVALIDARG
+            assert op_mime_edit_view_source(mut st, 0u64, 0u64) == MIMEEDIT_E_CANTLOADRICHEDIT
+            assert op_mime_edit_view_source(mut st, 0u64, msg) == E_INVALIDARG
+        }
+
+        provide { MockHost(mem) } {
+            assert op_mime_edit_is_safe_to_run(0u64, p_cust) == MIMEEDIT_E_USERCANCEL
+            // Dialog template is non-empty and 2-byte WORD-aligned at end (DLGITEMTEMPLATE is DWORD-aligned).
+            let tmpl = build_view_source_template()
+            assert tmpl.len() >= 32u64
+            assert (tmpl.len() & 1u64) == 0u64
+            assert callback_va(st, CB_SLOT_VIEW_SOURCE_DLGPROC) == (vtable_slot_va(IFACE_CALLBACKS, 0u32) ?? 0u64)
+
+            // Exercise WM_INITDIALOG -> WM_SIZE -> WM_COMMAND(COPY/SELECTALL/CANCEL) -> WM_DESTROY.
+            st.pending_views.insert(99u64, PendingViewSource {
+                text: "From: a@b\r\n\r\nhi"
+                initialized_hwnd: 0u64
+                has_initialized: false
+                edit_ok: false
+            })
+            assert dispatch_view_source_dlg_proc(mut st, T_HWND_DLG, WM_INITDIALOG, 0u64, 99u64) == 1u64
+            assert dispatch_view_source_dlg_proc(mut st, T_HWND_DLG, WM_SIZE, 0u64, 0x0100_0200u64) == 0u64
+            assert dispatch_view_source_dlg_proc(mut st, T_HWND_DLG, WM_COMMAND, IDM_VIEW_SOURCE_COPY.to_u64(), 0u64) == 1u64
+            assert dispatch_view_source_dlg_proc(mut st, T_HWND_DLG, WM_COMMAND, IDM_VIEW_SOURCE_SELECTALL.to_u64(), 0u64) == 1u64
+            assert dispatch_view_source_dlg_proc(mut st, T_HWND_DLG, WM_COMMAND, IDCANCEL_ID.to_u64(), 0u64) == 1u64
+            assert (guest_rd_u64(mem + CFG_DESTROY_WINS) ?? 0u64) == 1u64
+            assert dispatch_view_source_dlg_proc(mut st, T_HWND_DLG, WM_DESTROY, 0u64, 0u64) == 0u64
+        }
+
+        // Non-IMimeMessage COM object passed to ViewSource returns E_NOINTERFACE from QI.
+        let stm = provide { InetcommExtHost.Unavailable } { create_temp_mem_stream(mut st, "hi") }
+        provide { InetcommExtHost.Unavailable } {
+            assert op_mime_edit_view_source(mut st, 0u64, stm) == E_NOINTERFACE
+            safe_com_release(mut st, stm)
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}

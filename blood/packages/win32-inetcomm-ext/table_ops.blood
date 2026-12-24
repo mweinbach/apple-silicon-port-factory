@@ -1,0 +1,964 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/table/{enumeration,metadata,batch}.rs.
+// ABI adapted from Wine 12.0-rc2 include/mimeole.idl, Copyright 2007
+// Robert Shearman for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IMimeEnumHeaderRows` (8 slots), `IMimeEnumProperties` (8 slots),
+/// `IMimePropertySet` metadata (`GetPropInfo`/`SetPropInfo`) and batch
+/// operations (`CopyProps`/`MoveProps`/`DeleteExcept`), plus the internal
+/// read/write `IStream` fallback (`IFACE_MEM_STREAM`, 14 slots).
+namespace win32_inetcomm_ext
+
+priv const EPF_NONAME: u32 = 1u32
+priv const ENUM_ROW_SIZE: u64 = 40u64  // +0 hRow, +8 pszHeader, +16 pszData, +24 cchData, +32 dwReserved
+priv const ENUM_PROP_SIZE: u64 = 24u64 // +0 pszPropName, +8 hRow, +16 dwPropId
+priv const MIMEPROPINFO_SIZE: u64 = 40u64
+
+priv const PIM_CHARSET: u32 = 1u32
+priv const PIM_ENCODINGTYPE: u32 = 2u32
+priv const PIM_ROWNUMBER: u32 = 4u32
+priv const PIM_FLAGS: u32 = 8u32
+priv const PIM_PROPID: u32 = 16u32
+priv const PIM_VALUES: u32 = 32u32
+priv const PIM_VTDEFAULT: u32 = 64u32
+priv const PIM_VTCURRENT: u32 = 128u32
+
+// ---------------------------------------------------------------------------
+// Array free helpers (`IMimeAllocator` slots 13 & 14)
+// ---------------------------------------------------------------------------
+
+/// `IMimeAllocator::FreeEnumHeaderRowArray(cRows, prgRow, fFreeArray)`.
+pub fn op_free_enum_row_array(
+    mut st: InetcommExtState,
+    count: u32,
+    array_va: u64,
+    free_array: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    let n = count.to_u64()
+    if n != 0u64 {
+        let .Some(span) = checked_mul64(n, ENUM_ROW_SIZE) else { return E_INVALIDARG }
+        if array_va == 0u64 || !accessible(array_va, span, true) { return E_INVALIDARG }
+    }
+    for i in 0u64..n {
+        let elem = array_va + i * ENUM_ROW_SIZE
+        let pn = guest_rd_u64(elem + 8u64) ?? 0u64
+        if pn != 0u64 {
+            task_free(mut st, pn)
+            let _ = guest_wr_u64(elem + 8u64, 0u64)
+        }
+        let pd = guest_rd_u64(elem + 16u64) ?? 0u64
+        if pd != 0u64 {
+            task_free(mut st, pd)
+            let _ = guest_wr_u64(elem + 16u64, 0u64)
+        }
+    }
+    if free_array && array_va != 0u64 { task_free(mut st, array_va) }
+    S_OK
+}
+
+/// `IMimeAllocator::FreeEnumPropertyArray(cProps, prgProp, fFreeArray)`.
+pub fn op_free_enum_property_array(
+    mut st: InetcommExtState,
+    count: u32,
+    array_va: u64,
+    free_array: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    let n = count.to_u64()
+    if n != 0u64 {
+        let .Some(span) = checked_mul64(n, ENUM_PROP_SIZE) else { return E_INVALIDARG }
+        if array_va == 0u64 || !accessible(array_va, span, true) { return E_INVALIDARG }
+    }
+    for i in 0u64..n {
+        let elem = array_va + i * ENUM_PROP_SIZE
+        let pn = guest_rd_u64(elem) ?? 0u64
+        if pn != 0u64 {
+            task_free(mut st, pn)
+            let _ = guest_wr_u64(elem, 0u64)
+        }
+    }
+    if free_array && array_va != 0u64 { task_free(mut st, array_va) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IMimeEnumHeaderRows` (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn clone_enum_rows(src: [EnumRowEntry]) -> Vec<EnumRowEntry> {
+    let out: Vec<EnumRowEntry> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(EnumRowEntry {
+            handle: src[i].handle
+            has_text: src[i].has_text
+            name: src[i].name.clone()
+            data: clone_bytes(src[i].data.view_of())
+        })
+    }
+    out
+}
+
+priv fn new_enum_rows_com(mut st: InetcommExtState, move entries: Vec<EnumRowEntry>, cursor: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_ENUM_HEADER_ROWS, IFACE_ENUM_HEADER_ROWS, id)
+    if base == 0u64 { return 0u64 }
+    st.enum_header_rows.insert(id, EnumHeaderRowsObj { refs: 1u32, base, entries: move entries, cursor })
+    base
+}
+
+priv fn dispatch_enum_header_rows_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if entry.kind != KIND_ENUM_HEADER_ROWS { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_ENUM_HEADER_ROWS {
+                let .Some(obj) = st.enum_header_rows.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.enum_header_rows.insert(entry.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            if entry.kind != KIND_ENUM_HEADER_ROWS { return 0u64 }
+            let .Some(obj) = st.enum_header_rows.remove(entry.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.enum_header_rows.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            if entry.kind != KIND_ENUM_HEADER_ROWS { return 0u64 }
+            let .Some(obj) = st.enum_header_rows.remove(entry.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.enum_header_rows.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            let count = a.u32(1u64).to_u64()
+            let out_va = a.r8
+            let fetched_va = a.r9
+            if (fetched_va != 0u64 && !valid_out_bytes(st, fetched_va, 4u64)) || (count != 0u64 && out_va == 0u64) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, 0u32) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if entry.kind != KIND_ENUM_HEADER_ROWS { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_header_rows.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.entries.len(), obj.cursor)
+            let len = if count < rem { count } else { rem }
+            if len != 0u64 {
+                let .Some(span) = checked_mul64(len, ENUM_ROW_SIZE) else {
+                    st.enum_header_rows.insert(entry.id, move obj)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                if !accessible(out_va, span, true) {
+                    st.enum_header_rows.insert(entry.id, move obj)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+            }
+            for i in 0u64..len {
+                let item = obj.entries[obj.cursor + i]
+                let dst = out_va + i * ENUM_ROW_SIZE
+                let pn = 0u64
+                let pd = 0u64
+                let dlen = 0u32
+                if item.has_text {
+                    if item.data.len() > std.u32.MAX.to_u64() {
+                        let _ = op_free_enum_row_array(mut st, i.to_u32(), out_va, false)
+                        st.enum_header_rows.insert(entry.id, move obj)
+                        return hr_to_rax(E_OUTOFMEMORY)
+                    }
+                    pn = alloc_cotask_ansi(mut st, item.name)
+                    if pn == 0u64 {
+                        let _ = op_free_enum_row_array(mut st, i.to_u32(), out_va, false)
+                        st.enum_header_rows.insert(entry.id, move obj)
+                        return hr_to_rax(E_OUTOFMEMORY)
+                    }
+                    pd = alloc_cotask_bytes_z(mut st, item.data.view_of())
+                    if pd == 0u64 {
+                        task_free(mut st, pn)
+                        let _ = op_free_enum_row_array(mut st, i.to_u32(), out_va, false)
+                        st.enum_header_rows.insert(entry.id, move obj)
+                        return hr_to_rax(E_OUTOFMEMORY)
+                    }
+                    dlen = item.data.len().to_u32()
+                }
+                let _ = guest_wr_u64(dst, item.handle)
+                let _ = guest_wr_u64(dst + 8u64, pn)
+                let _ = guest_wr_u64(dst + 16u64, pd)
+                let _ = guest_wr_u32(dst + 24u64, dlen)
+                let _ = guest_wr_u32(dst + 28u64, 0u32)
+                let _ = guest_wr_u64(dst + 32u64, 0u64)
+            }
+            obj.cursor += len
+            st.enum_header_rows.insert(entry.id, move obj)
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, len.to_u32()) }
+            hr_to_rax(if len == count { S_OK } else { S_FALSE })
+        }
+        4u32 => {
+            let count = a.u32(1u64).to_u64()
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_header_rows.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.entries.len(), obj.cursor)
+            let moved = if count < rem { count } else { rem }
+            obj.cursor += moved
+            st.enum_header_rows.insert(entry.id, move obj)
+            hr_to_rax(if moved == count { S_OK } else { S_FALSE })
+        }
+        5u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_header_rows.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.cursor = 0u64
+            st.enum_header_rows.insert(entry.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_header_rows.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let copy = clone_enum_rows(obj.entries.view_of())
+            let cur = obj.cursor
+            let cloned = new_enum_rows_com(mut st, move copy, cur)
+            if cloned == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, cloned)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_header_rows.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, obj.entries.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn tbl_enumerate(
+    mut st: InetcommExtState,
+    this: u64,
+    name_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if (flags & not32(HTF_ENUMHANDLESONLY)) != 0u32 { return MIME_E_INVALID_ITEM_FLAGS }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let flt = match header_filter(name_va) {
+        .Ok(opt) => move opt
+        .Err(hr) => return hr
+    }
+    let entries: Vec<EnumRowEntry> = []
+    let build_hr = match st.header_bodies.get_view(body_id) {
+        .None => E_INVALIDARG
+        .Some(body) => {
+            let err_hr = S_OK
+            for i in 0u64..body.items.len() {
+                if !row_matches(body.items[i].name, flt) { continue }
+                if (flags & HTF_ENUMHANDLESONLY) != 0u32 {
+                    entries.push(EnumRowEntry {
+                        handle: body.items[i].handle
+                        has_text: false
+                        name: ""
+                        data: []
+                    })
+                } else {
+                    match row_wire(st, body.items[i], body.charset, false) {
+                        .Ok(data) => entries.push(EnumRowEntry {
+                            handle: body.items[i].handle
+                            has_text: true
+                            name: body.items[i].name.clone()
+                            data: move data
+                        })
+                        .Err(hr) => {
+                            err_hr = hr
+                            break
+                        }
+                    }
+                }
+            }
+            err_hr
+        }
+    }
+    if build_hr < 0i32 { return build_hr }
+    let obj = new_enum_rows_com(mut st, move entries, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IMimeEnumProperties` (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn clone_enum_props(src: [EnumPropEntry]) -> Vec<EnumPropEntry> {
+    let out: Vec<EnumPropEntry> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(EnumPropEntry {
+            handle: src[i].handle
+            id: src[i].id
+            has_name: src[i].has_name
+            name: src[i].name.clone()
+        })
+    }
+    out
+}
+
+priv fn new_enum_props_com(mut st: InetcommExtState, move entries: Vec<EnumPropEntry>, cursor: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_ENUM_PROPERTIES, IFACE_ENUM_PROPERTIES, id)
+    if base == 0u64 { return 0u64 }
+    st.enum_properties.insert(id, EnumPropertiesObj { refs: 1u32, base, entries: move entries, cursor })
+    base
+}
+
+priv fn dispatch_enum_properties_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if entry.kind != KIND_ENUM_PROPERTIES { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_ENUM_PROPERTIES {
+                let .Some(obj) = st.enum_properties.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.enum_properties.insert(entry.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.enum_properties.remove(entry.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.enum_properties.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.enum_properties.remove(entry.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.enum_properties.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            let count = a.u32(1u64).to_u64()
+            let out_va = a.r8
+            let fetched_va = a.r9
+            if (fetched_va != 0u64 && !valid_out_bytes(st, fetched_va, 4u64)) || (count != 0u64 && out_va == 0u64) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, 0u32) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_properties.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.entries.len(), obj.cursor)
+            let len = if count < rem { count } else { rem }
+            if len != 0u64 {
+                let .Some(span) = checked_mul64(len, ENUM_PROP_SIZE) else {
+                    st.enum_properties.insert(entry.id, move obj)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                if !accessible(out_va, span, true) {
+                    st.enum_properties.insert(entry.id, move obj)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+            }
+            for i in 0u64..len {
+                let item = obj.entries[obj.cursor + i]
+                let dst = out_va + i * ENUM_PROP_SIZE
+                let pn = if item.has_name {
+                    let p = alloc_cotask_ansi(mut st, item.name)
+                    if p == 0u64 {
+                        let _ = op_free_enum_property_array(mut st, i.to_u32(), out_va, false)
+                        st.enum_properties.insert(entry.id, move obj)
+                        return hr_to_rax(E_OUTOFMEMORY)
+                    }
+                    p
+                } else {
+                    0u64
+                }
+                let _ = guest_wr_u64(dst, pn)
+                let _ = guest_wr_u64(dst + 8u64, item.handle)
+                let _ = guest_wr_u32(dst + 16u64, item.id)
+                let _ = guest_wr_u32(dst + 20u64, 0u32)
+            }
+            obj.cursor += len
+            st.enum_properties.insert(entry.id, move obj)
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, len.to_u32()) }
+            hr_to_rax(if len == count { S_OK } else { S_FALSE })
+        }
+        4u32 => {
+            let count = a.u32(1u64).to_u64()
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_properties.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.entries.len(), obj.cursor)
+            let moved = if count < rem { count } else { rem }
+            obj.cursor += moved
+            st.enum_properties.insert(entry.id, move obj)
+            hr_to_rax(if moved == count { S_OK } else { S_FALSE })
+        }
+        5u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_properties.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.cursor = 0u64
+            st.enum_properties.insert(entry.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_properties.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let copy = clone_enum_props(obj.entries.view_of())
+            let cur = obj.cursor
+            let cloned = new_enum_props_com(mut st, move copy, cur)
+            if cloned == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, cloned)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_properties.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, obj.entries.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `IMimePropertySet::EnumProps` helper operating on a tracked `HeaderBody` ID.
+pub fn body_enumerate_properties(
+    mut st: InetcommExtState,
+    body_id: u32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if (flags & not32(EPF_NONAME)) != 0u32 { return MIME_E_INVALID_PROP_FLAGS }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    let entries: Vec<EnumPropEntry> = Vec.with_capacity(body.items.len())
+    let no_name = (flags & EPF_NONAME) != 0u32
+    for i in 0u64..body.items.len() {
+        let def = match schema_definition(mut st, body.items[i].name) {
+            .Ok(d) => d
+            .Err(hr) => {
+                st.header_bodies.insert(body_id, move body)
+                return hr
+            }
+        }
+        entries.push(EnumPropEntry {
+            handle: body.items[i].handle
+            id: def.id
+            has_name: !no_name
+            name: if no_name { "" } else { body.items[i].name.clone() }
+        })
+    }
+    st.header_bodies.insert(body_id, move body)
+    let obj = new_enum_props_com(mut st, move entries, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IMimePropertySet::GetPropInfo` & `SetPropInfo` (metadata.rs)
+// ---------------------------------------------------------------------------
+
+/// `IMimePropertySet::GetPropInfo` helper for a tracked `HeaderBody` ID.
+pub fn body_get_prop_info(
+    mut st: InetcommExtState,
+    body_id: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if name_va == 0u64 || !valid_out_bytes(st, out_va, MIMEPROPINFO_SIZE) { return E_INVALIDARG }
+    let name = match resolve_header_name_arg(mut st, name_va) {
+        .Ok(n) => move n
+        .Err(hr) => return if hr == MIME_E_INVALID_HEADER_NAME { MIME_E_NOT_FOUND } else { hr }
+    }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    let found = false
+    let first_idx = 0u64
+    let count = 0u32
+    for i in 0u64..body.items.len() {
+        if eq_ascii_ci(body.items[i].name, name) {
+            if !found {
+                found = true
+                first_idx = i
+            }
+            count += 1u32
+        }
+    }
+    if !found {
+        st.header_bodies.insert(body_id, move body)
+        return MIME_E_NOT_FOUND
+    }
+    let row_name = body.items[first_idx].name.clone()
+    let row_attrs = body.items[first_idx].attrs
+    let row_num = body.items[first_idx].number
+    let body_cs = body.charset
+    st.header_bodies.insert(body_id, move body)
+    let def = match schema_definition(mut st, row_name) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    let mask = guest_rd_u32(out_va) ?? 0u32
+    if (mask & PIM_CHARSET) != 0u32 {
+        let cs = if row_attrs.has_charset { row_attrs.charset } else { body_cs }
+        let _ = guest_wr_u64(out_va + 8u64, cs)
+    }
+    if (mask & PIM_ENCODINGTYPE) != 0u32 { let _ = guest_wr_u32(out_va + 16u64, row_attrs.encoding) }
+    if (mask & PIM_ROWNUMBER) != 0u32 { let _ = guest_wr_u32(out_va + 20u64, row_num) }
+    if (mask & PIM_FLAGS) != 0u32 { let _ = guest_wr_u32(out_va + 24u64, def.flags) }
+    if (mask & PIM_PROPID) != 0u32 { let _ = guest_wr_u32(out_va + 28u64, def.id) }
+    if (mask & PIM_VALUES) != 0u32 { let _ = guest_wr_u32(out_va + 32u64, count) }
+    if (mask & PIM_VTDEFAULT) != 0u32 { let _ = guest_wr_u16(out_va + 36u64, def.kind) }
+    if (mask & PIM_VTCURRENT) != 0u32 { let _ = guest_wr_u16(out_va + 38u64, row_attrs.kind) }
+    S_OK
+}
+
+/// `IMimePropertySet::SetPropInfo` helper for a tracked `HeaderBody` ID.
+pub fn body_set_prop_info(
+    mut st: InetcommExtState,
+    body_id: u32,
+    name_va: u64,
+    input_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if name_va == 0u64 || input_va == 0u64 || !accessible(input_va, MIMEPROPINFO_SIZE, false) {
+        return E_INVALIDARG
+    }
+    let name = match resolve_header_name_arg(mut st, name_va) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    let mask = guest_rd_u32(input_va) ?? 0u32
+    let writable_mask = PIM_CHARSET | PIM_ENCODINGTYPE | PIM_ROWNUMBER
+    if (mask & not32(writable_mask)) != 0u32 { return E_INVALIDARG }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let found = false
+    let idx = 0u64
+    for i in 0u64..body.items.len() {
+        if eq_ascii_ci(body.items[i].name, name) {
+            found = true
+            idx = i
+            break
+        }
+    }
+    if !found {
+        st.header_bodies.insert(body_id, move body)
+        return MIME_E_NOT_FOUND
+    }
+    if mask == 0u32 {
+        st.header_bodies.insert(body_id, move body)
+        return S_OK
+    }
+    if (mask & (PIM_CHARSET | PIM_ENCODINGTYPE)) != 0u32 {
+        let attrs = body.items[idx].attrs
+        if (mask & PIM_CHARSET) != 0u32 {
+            let cs = guest_rd_u64(input_va + 8u64) ?? 0u64
+            if cs != 0u64 {
+                if lookup_charset(st, cs) is .Err(_) {
+                    st.header_bodies.insert(body_id, move body)
+                    return MIME_E_INVALID_HANDLE
+                }
+            }
+            attrs.has_charset = cs != 0u64
+            attrs.charset = cs
+        }
+        if (mask & PIM_ENCODINGTYPE) != 0u32 {
+            let enc = guest_rd_u32(input_va + 16u64) ?? 0u32
+            if enc != IET_BINARY && enc != IET_RFC1522 {
+                st.header_bodies.insert(body_id, move body)
+                return E_INVALIDARG
+            }
+            attrs.encoding = enc
+        }
+        let plain = match row_plain(st, body.items[idx]) {
+            .Ok(v) => move v
+            .Err(hr) => {
+                st.header_bodies.insert(body_id, move body)
+                return hr
+            }
+        }
+        let eff_cs = if attrs.has_charset { attrs.charset } else { body.charset }
+        if encode_property_as(st, plain, eff_cs, attrs.encoding) is .Err(hr) {
+            st.header_bodies.insert(body_id, move body)
+            return hr
+        }
+        body.items[idx].is_wire = false
+        body.items[idx].wire = []
+        body.items[idx].text = move plain
+        body.items[idx].attrs = attrs
+    }
+    if (mask & PIM_ROWNUMBER) != 0u32 {
+        body.items[idx].number = guest_rd_u32(input_va + 20u64) ?? 0u32
+        sort_rows_by_number(mut body.items)
+    }
+    body.revision = wrap_add_u64(body.revision, 1u64)
+    body.dirty = true
+    st.header_bodies.insert(body_id, move body)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IMimePropertySet::DeleteExcept`, `CopyProps`, `MoveProps` (batch.rs)
+// ---------------------------------------------------------------------------
+
+priv fn capture_selected_names(mut st: InetcommExtState, count: u32, names_va: u64) -> Result<Set<str>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if (count == 0u32) != (names_va == 0u64) { return .Err(E_INVALIDARG) }
+    let selected: Set<str> = Set.new()
+    let n = count.to_u64()
+    if n != 0u64 {
+        let .Some(span) = checked_mul64(n, 8u64) else { return .Err(E_INVALIDARG) }
+        if !accessible(names_va, span, false) { return .Err(E_INVALIDARG) }
+        for i in 0u64..n {
+            let p = guest_rd_u64(names_va + i * 8u64) ?? 0u64
+            let name = match resolve_header_name_arg(mut st, p) {
+                .Ok(s) => move s
+                .Err(hr) => return .Err(hr)
+            }
+            let _ = selected.insert(to_ascii_lower(name))
+        }
+    }
+    .Ok(move selected)
+}
+
+priv fn selected_matches(sel: Set<str>, name: str) -> bool {
+    sel.len() == 0u64 || sel.contains(to_ascii_lower(name))
+}
+
+/// `IMimePropertySet::DeleteExcept` helper for a tracked `HeaderBody` ID.
+pub fn body_delete_except(
+    mut st: InetcommExtState,
+    body_id: u32,
+    count: u32,
+    names_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    let sel = match capture_selected_names(mut st, count, names_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let kept: Vec<HeaderRow> = []
+    for i in 0u64..body.items.len() {
+        if count != 0u32 && selected_matches(sel, body.items[i].name) {
+            kept.push(clone_header_row(body.items[i], body.items[i].handle))
+        }
+    }
+    if kept.len() != body.items.len() {
+        body.items = move kept
+        body.revision = wrap_add_u64(body.revision, 1u64)
+        body.dirty = true
+    }
+    st.header_bodies.insert(body_id, move body)
+    S_OK
+}
+
+priv struct PropSnapshot {
+    name: str
+    value: str
+}
+
+priv fn body_transfer_props(
+    mut st: InetcommExtState,
+    body_id: u32,
+    self_va: u64,
+    count: u32,
+    names_va: u64,
+    dest_va: u64,
+    remove: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if dest_va == 0u64 { return E_INVALIDARG }
+    let sel = match capture_selected_names(mut st, count, names_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if self_va != 0u64 && self_va == dest_va { return S_OK }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if remove && body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let rev = body.revision
+    let snap: Vec<PropSnapshot> = []
+    for i in 0u64..body.items.len() {
+        if selected_matches(sel, body.items[i].name) {
+            let text = match row_plain(st, body.items[i]) {
+                .Ok(t) => move t
+                .Err(hr) => {
+                    st.header_bodies.insert(body_id, move body)
+                    return hr
+                }
+            }
+            snap.push(PropSnapshot { name: body.items[i].name.clone(), value: move text })
+        }
+    }
+    st.header_bodies.insert(body_id, move body)
+
+    let sent: Set<str> = Set.new()
+    for i in 0u64..snap.len() {
+        let low = to_ascii_lower(snap[i].name)
+        let first = sent.insert(move low)
+        let name_buf = alloc_cotask_ansi(mut st, snap[i].name)
+        let val_buf = alloc_cotask_wide(mut st, snap[i].value)
+        let pv_buf = heap_alloc_raw(mut st, 24u64)
+        if name_buf == 0u64 || val_buf == 0u64 || pv_buf == 0u64 {
+            task_free(mut st, name_buf)
+            task_free(mut st, val_buf)
+            heap_free_raw(mut st, pv_buf)
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u16(pv_buf, VT_LPWSTR)
+        let _ = guest_wr_u64(pv_buf + 8u64, val_buf)
+        let slot = if first { 12u32 } else { 13u32 }
+        let hr = call_com_slot(mut st, dest_va, slot, name_buf, 0u64, pv_buf, 0u64, 0u64)
+        task_free(mut st, name_buf)
+        task_free(mut st, val_buf)
+        heap_free_raw(mut st, pv_buf)
+        if hr != S_OK { return hr }
+    }
+    if remove {
+        let .Some(b2) = st.header_bodies.remove(body_id) else { return STG_E_REVERTED }
+        if b2.revision != rev {
+            st.header_bodies.insert(body_id, move b2)
+            return STG_E_REVERTED
+        }
+        let kept: Vec<HeaderRow> = []
+        for i in 0u64..b2.items.len() {
+            if !selected_matches(sel, b2.items[i].name) {
+                kept.push(clone_header_row(b2.items[i], b2.items[i].handle))
+            }
+        }
+        if kept.len() != b2.items.len() {
+            b2.items = move kept
+            b2.revision = wrap_add_u64(b2.revision, 1u64)
+            b2.dirty = true
+        }
+        st.header_bodies.insert(body_id, move b2)
+    }
+    S_OK
+}
+
+/// `IMimePropertySet::CopyProps` helper for a tracked `HeaderBody` ID.
+pub fn body_copy_props(
+    mut st: InetcommExtState,
+    body_id: u32,
+    self_va: u64,
+    count: u32,
+    names_va: u64,
+    dest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    body_transfer_props(mut st, body_id, self_va, count, names_va, dest_va, false)
+}
+
+/// `IMimePropertySet::MoveProps` helper for a tracked `HeaderBody` ID.
+pub fn body_move_props(
+    mut st: InetcommExtState,
+    body_id: u32,
+    self_va: u64,
+    count: u32,
+    names_va: u64,
+    dest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    body_transfer_props(mut st, body_id, self_va, count, names_va, dest_va, true)
+}
+
+// ---------------------------------------------------------------------------
+// Internal in-memory `IStream` fallback (`IFACE_MEM_STREAM`, 14 slots)
+// ---------------------------------------------------------------------------
+
+priv fn new_internal_mem_stream(mut st: InetcommExtState, initial: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_MEM_STREAM, IFACE_MEM_STREAM, id)
+    if base == 0u64 { return 0u64 }
+    st.mem_streams.insert(id, MemStreamObj {
+        refs: 1u32
+        base
+        data: clone_bytes(initial)
+        pos: 0u64
+    })
+    base
+}
+
+priv fn dispatch_mem_stream_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if entry.kind != KIND_MEM_STREAM { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_ISEQUENTIAL_STREAM || iid == IID_ISTREAM {
+                let .Some(obj) = st.mem_streams.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.mem_streams.insert(entry.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.mem_streams.remove(entry.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.mem_streams.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.mem_streams.remove(entry.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.mem_streams.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            let dst = a.rdx
+            let cb = a.u32(2u64).to_u64()
+            let pcb = a.r9
+            if cb > 0u64 && !accessible(dst, cb, true) { return hr_to_rax(STG_E_READFAULT) }
+            if pcb != 0u64 && !accessible(pcb, 4u64, true) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.mem_streams.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.data.len(), obj.pos)
+            let n = if cb < rem { cb } else { rem }
+            if n > 0u64 {
+                let _ = (try port_guest_mem.write_from(dst, obj.data.view_of()[obj.pos..obj.pos + n])).is_ok()
+                obj.pos += n
+            }
+            st.mem_streams.insert(entry.id, move obj)
+            if pcb != 0u64 { let _ = guest_wr_u32(pcb, n.to_u32()) }
+            hr_to_rax(if n == cb { S_OK } else { S_FALSE })
+        }
+        4u32 => {
+            let src = a.rdx
+            let cb = a.u32(2u64).to_u64()
+            let pcb = a.r9
+            if cb > 0u64 && !accessible(src, cb, false) { return hr_to_rax(STG_E_WRITEFAULT) }
+            if pcb != 0u64 && !accessible(pcb, 4u64, true) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.mem_streams.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            if cb > 0u64 {
+                let .Some(chunk) = guest_read_bytes(src, cb) else {
+                    st.mem_streams.insert(entry.id, move obj)
+                    return hr_to_rax(STG_E_WRITEFAULT)
+                }
+                if cb > MAX_ATTACH_STREAM_BYTES || obj.pos > MAX_ATTACH_STREAM_BYTES - cb {
+                    st.mem_streams.insert(entry.id, move obj)
+                    return hr_to_rax(E_OUTOFMEMORY)
+                }
+                let end_pos = obj.pos + cb
+                if end_pos > obj.data.len() {
+                    obj.data.resize_u8(end_pos, 0u8)
+                }
+                for i in 0u64..cb {
+                    obj.data[obj.pos + i] = chunk[i]
+                }
+                obj.pos = end_pos
+            }
+            st.mem_streams.insert(entry.id, move obj)
+            if pcb != 0u64 { let _ = guest_wr_u32(pcb, cb.to_u32()) }
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let move_i64 = a.rdx.cast_signed()
+            let origin = a.u32(2u64)
+            let new_pos_va = a.r9
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.mem_streams.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let base = if origin == 0u32 {
+                0i64
+            } else if origin == 1u32 {
+                obj.pos.cast_signed()
+            } else if origin == 2u32 {
+                obj.data.len().cast_signed()
+            } else {
+                st.mem_streams.insert(entry.id, move obj)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let next_pos = if move_i64 >= 0i64 {
+                let delta = move_i64.cast_unsigned()
+                let base_u = base.cast_unsigned()
+                if delta > std.u64.MAX - base_u {
+                    st.mem_streams.insert(entry.id, move obj)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                base_u + delta
+            } else {
+                let base_u = base.cast_unsigned()
+                // Avoid signed negation overflow on `i64.MIN`.
+                let mag = (-(move_i64 + 1i64)).cast_unsigned() + 1u64
+                if mag > base_u {
+                    st.mem_streams.insert(entry.id, move obj)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                base_u - mag
+            }
+            obj.pos = next_pos
+            let out_p = obj.pos
+            st.mem_streams.insert(entry.id, move obj)
+            if new_pos_va != 0u64 && accessible(new_pos_va, 8u64, true) {
+                let _ = guest_wr_u64(new_pos_va, out_p)
+            }
+            hr_to_rax(S_OK)
+        }
+        8u32 => hr_to_rax(S_OK) // Commit
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

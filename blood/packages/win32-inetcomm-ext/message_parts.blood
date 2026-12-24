@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/message_parts.rs.
+// Interface IIDs, CLSID, and 8-slot vtable layouts adapted from Wine 12.0-rc2
+// include/mimeole.idl and Windows 10 SDK mimeole.idl.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors. Reassembly follows RFC 2046 §5.2.2.1.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local `IMimeMessageParts` and `IMimeEnumMessageParts` COM implementation
+/// (`MimeOleCreateMessageParts`, `CLSID_IMIME_MESSAGE_PARTS`, 8-slot vtables).
+namespace win32_inetcomm_ext
+
+priv const MP_MAX_PARTS: u64 = 65_536u64
+priv const MP_MAX_COMBINED_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+priv struct PartialMeta {
+    has_id: bool
+    id: str
+    has_number: bool
+    number: u32
+    has_total: bool
+    total: u32
+}
+
+priv struct RawHeaderLine {
+    name: str
+    line: Vec<u8>
+}
+
+priv struct ParsedPart {
+    headers: Vec<RawHeaderLine>
+    body: Vec<u8>
+    partial: Option<PartialMeta>
+}
+
+priv fn split_rfc2822(raw: [u8]) -> Option<(u64, u64)> {
+    let n = raw.len()
+    if n >= 2u64 && raw[0] == '\r' && raw[1] == '\n' { return .Some((0u64, 2u64)) }
+    if n >= 1u64 && raw[0] == '\n' { return .Some((0u64, 1u64)) }
+    for i in 0u64..n {
+        if i + 4u64 <= n && raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' {
+            return .Some((i, i + 4u64))
+        }
+        if i + 2u64 <= n && raw[i] == '\n' && raw[i + 1u64] == '\n' {
+            return .Some((i, i + 2u64))
+        }
+    }
+    .None
+}
+
+priv fn is_header_name_byte(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8 && b != ':'
+}
+
+priv fn looks_like_rfc2822_headers(hdr: [u8]) -> bool {
+    if hdr.len() == 0u64 { return false }
+    let saw_header = false
+    let pos = 0u64
+    let n = hdr.len()
+    while pos <= n {
+        let end = pos
+        while end < n && hdr[end] != '\n' { end += 1u64 }
+        let line_end = if end > pos && hdr[end - 1u64] == '\r' { end - 1u64 } else { end }
+        let line = hdr[pos..line_end]
+        if line.len() == 0u64 { return false }
+        if line[0] == ' ' || line[0] == '\t' {
+            if !saw_header { return false }
+        } else {
+            let .Some(colon) = find_byte(line, ':') else { return false }
+            if colon == 0u64 { return false }
+            for i in 0u64..colon {
+                if !is_header_name_byte(line[i]) { return false }
+            }
+            saw_header = true
+        }
+        if end == n { break }
+        pos = end + 1u64
+    }
+    saw_header
+}
+
+priv fn parse_header_entries(hdr: [u8]) -> Vec<RawHeaderLine> {
+    let out: Vec<RawHeaderLine> = []
+    let pos = 0u64
+    let n = hdr.len()
+    while pos < n {
+        let end = pos
+        while end < n && hdr[end] != '\n' { end += 1u64 }
+        let line_end = if end > pos && hdr[end - 1u64] == '\r' { end - 1u64 } else { end }
+        let line = hdr[pos..line_end]
+        if line.len() > 0u64 {
+            if line[0] == ' ' || line[0] == '\t' {
+                if out.len() > 0u64 {
+                    let li = out.len() - 1u64
+                    let acc = std.bytes.Bytes.with_capacity(out[li].line.len() + 2u64 + line.len())
+                    acc.push_bytes(out[li].line.view_of())
+                    acc.push_str("\r\n")
+                    acc.push_bytes(line)
+                    out[li].line = std.bytes.Bytes.into_vec(move acc)
+                }
+            } else if find_byte(line, ':') is .Some(colon) {
+                if colon > 0u64 {
+                    let ok = for i in 0u64..colon {
+                        if !is_header_name_byte(line[i]) { break false }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        out.push(RawHeaderLine {
+                            name: utf8_bytes_lossy(line[0u64..colon])
+                            line: clone_bytes(line)
+                        })
+                    }
+                }
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn unfold_raw_header_value(line: [u8]) -> Option<str> {
+    let .Some(colon) = find_byte(line, ':') else { return .None }
+    let s = utf8_bytes_lossy(line[colon + 1u64..line.len()])
+    .Some(s.replace("\r\n", " ").replace("\n", " "))
+}
+
+priv fn extract_partial_meta(headers: [RawHeaderLine]) -> Option<PartialMeta> {
+    let ct_opt: Option<u64> = for i in 0u64..headers.len() {
+        if eq_ascii_ci(headers[i].name, "Content-Type") { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ct_idx) = ct_opt else { return .None }
+    let .Some(val) = unfold_raw_header_value(headers[ct_idx].line.view_of()) else { return .None }
+    let media = without_comments(param_primary(val)).trim()
+    if !eq_ascii_ci(media, "message/partial") { return .None }
+    let id_opt = param_find(val, "id")
+    let (has_id, id) = match id_opt {
+        .Some(s) => (true, move s)
+        .None => (false, "")
+    }
+    let (has_number, number) = match param_find(val, "number") {
+        .Some(s) => match parse_u64_strict(s) {
+            .Some(v) => if v >= 1u64 && v <= std.u32.MAX.to_u64() { (true, v.to_u32()) } else { (false, 0u32) }
+            .None => (false, 0u32)
+        }
+        .None => (false, 0u32)
+    }
+    let (has_total, total) = match param_find(val, "total") {
+        .Some(s) => match parse_u64_strict(s) {
+            .Some(v) => if v <= std.u32.MAX.to_u64() { (true, v.to_u32()) } else { (true, 0u32) }
+            .None => (true, 0u32)
+        }
+        .None => (false, 0u32)
+    }
+    .Some(PartialMeta { has_id, id: move id, has_number, number, has_total, total })
+}
+
+priv fn is_enclosed_owned_header(lower_name: str) -> bool {
+    lower_name.starts_with("content-")
+        || lower_name == "mime-version"
+        || lower_name == "message-id"
+        || lower_name == "subject"
+        || lower_name == "encrypted"
+}
+
+priv fn part_sort_key(p: ParsedPart) -> (bool, u32) {
+    match p.partial {
+        .Some(m) => (m.has_number, m.number)
+        .None => (false, 0u32)
+    }
+}
+
+priv fn part_key_gt(a: (bool, u32), b: (bool, u32)) -> bool {
+    if a.0 != b.0 { return a.0 && !b.0 }
+    a.1 > b.1
+}
+
+/// RFC 2046 §5.2.2.1 partial message combination & header merging.
+pub fn combine_raw_parts(raw_parts: [Vec<u8>]) -> Result<Vec<u8>, i32> {
+    if raw_parts.len() == 0u64 { return .Err(MIME_E_NO_DATA) }
+    let parsed: Vec<ParsedPart> = Vec.with_capacity(raw_parts.len())
+    let any_partial = false
+    for i in 0u64..raw_parts.len() {
+        let raw = raw_parts[i].view_of()
+        let (headers, body): (Vec<RawHeaderLine>, Vec<u8>) = match split_rfc2822(raw) {
+            .Some((h_end, b_start)) => (parse_header_entries(raw[0u64..h_end]), clone_bytes(raw[b_start..raw.len()]))
+            .None => (Vec.new<RawHeaderLine>(), clone_bytes(raw))
+        }
+        let partial = extract_partial_meta(headers.view_of())
+        if partial.is_some() { any_partial = true }
+        parsed.push(ParsedPart { headers: move headers, body: move body, partial: move partial })
+    }
+
+    if any_partial {
+        // Stable insertion sort by `(has_number, number)` (None/missing first).
+        let i = 1u64
+        while i < parsed.len() {
+            let j = i
+            while j > 0u64 && part_key_gt(part_sort_key(parsed[j - 1u64]), part_sort_key(parsed[j])) {
+                parsed.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        let first_id: str = match parsed[0].partial {
+            .Some(m) => {
+                if !m.has_id || m.id.is_empty() { return .Err(E_INVALIDARG) }
+                m.id.clone()
+            }
+            .None => return .Err(E_INVALIDARG)
+        }
+        let has_total = false
+        let total = 0u32
+        for k in 0u64..parsed.len() {
+            let meta_ok = match parsed[k].partial {
+                .None => return .Err(E_INVALIDARG)
+                .Some(m) => {
+                    if !m.has_number || !m.has_id || m.id != first_id { return .Err(E_INVALIDARG) }
+                    let n = m.number.to_u64()
+                    if n <= k || (m.has_total && m.total == 0u32) { return .Err(E_INVALIDARG) }
+                    if n != k + 1u64 { return .Err(MIME_E_NO_DATA) }
+                    if m.has_total {
+                        if has_total && total != m.total { return .Err(E_INVALIDARG) }
+                        has_total = true
+                        total = m.total
+                    }
+                    if n == parsed.len() && (!m.has_total || m.total != n.to_u32()) {
+                        return .Err(MIME_E_NO_DATA)
+                    }
+                    true
+                }
+            }
+            let _ = meta_ok
+        }
+    }
+
+    let combined_body = std.bytes.Bytes.new()
+    for i in 0u64..parsed.len() {
+        let blen = parsed[i].body.len()
+        if sat_add_u64(combined_body.len(), blen) > MP_MAX_COMBINED_BYTES {
+            return .Err(E_OUTOFMEMORY)
+        }
+        combined_body.push_bytes(parsed[i].body.view_of())
+    }
+    let body_vec = std.bytes.Bytes.into_vec(move combined_body)
+    let out = std.bytes.Bytes.new()
+
+    if any_partial {
+        let bv = body_vec.view_of()
+        if split_rfc2822(bv) is .Some((ih_end, ib_start)) {
+            if looks_like_rfc2822_headers(bv[0u64..ih_end]) {
+                let inner_headers = parse_header_entries(bv[0u64..ih_end])
+                for i in 0u64..parsed[0].headers.len() {
+                    if is_enclosed_owned_header(to_ascii_lower(parsed[0].headers[i].name)) { continue }
+                    out.push_bytes(parsed[0].headers[i].line.view_of())
+                    out.push_str("\r\n")
+                }
+                for i in 0u64..inner_headers.len() {
+                    if !is_enclosed_owned_header(to_ascii_lower(inner_headers[i].name)) { continue }
+                    out.push_bytes(inner_headers[i].line.view_of())
+                    out.push_str("\r\n")
+                }
+                out.push_str("\r\n")
+                out.push_bytes(bv[ib_start..bv.len()])
+                return .Ok(std.bytes.Bytes.into_vec(move out))
+            }
+        }
+    }
+
+    for i in 0u64..parsed[0].headers.len() {
+        if any_partial && eq_ascii_ci(parsed[0].headers[i].name, "Content-Type") { continue }
+        out.push_bytes(parsed[0].headers[i].line.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body_vec.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn read_message_bytes(mut st: InetcommExtState, msg_va: u64, limit: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let slot = heap_alloc_raw(mut st, 8u64)
+    if slot == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(slot, 0u64)
+    let hr = call_com_slot(mut st, msg_va, 9u32, slot, 0u64, 0u64, 0u64, 0u64)
+    let src_stm = guest_rd_u64(slot) ?? 0u64
+    heap_free_raw(mut st, slot)
+    if hr >= 0i32 && src_stm != 0u64 {
+        let _ = istream_seek(mut st, src_stm, 0i64, 0u32)
+        let res = istream_read_all_err(mut st, src_stm, limit, false)
+        safe_com_release(mut st, src_stm)
+        return res
+    }
+    let tmp = create_temp_mem_stream(mut st, [])
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let save_hr = call_com_slot(mut st, msg_va, 6u32, tmp, 0u64, 0u64, 0u64, 0u64)
+    if save_hr < 0i32 {
+        safe_com_release(mut st, tmp)
+        return .Err(save_hr)
+    }
+    let res = istream_read_all_err(mut st, tmp, limit, true)
+    safe_com_release(mut st, tmp)
+    res
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn new_enum_parts_com(mut st: InetcommExtState, move parts: Vec<u64>, cursor: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_ENUM_MESSAGE_PARTS, IFACE_ENUM_MESSAGE_PARTS, id)
+    if base == 0u64 { return 0u64 }
+    st.enum_message_parts.insert(id, EnumMessagePartsObj { refs: 1u32, base, parts: move parts, cursor })
+    base
+}
+
+priv fn dispatch_enum_message_parts_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if entry.kind != KIND_ENUM_MESSAGE_PARTS { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_ENUM_MESSAGE_PARTS {
+                let .Some(obj) = st.enum_message_parts.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.enum_message_parts.insert(entry.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.enum_message_parts.remove(entry.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.enum_message_parts.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.enum_message_parts.remove(entry.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let base = obj.base
+                let parts = obj.parts
+                free_com_header(mut st, base)
+                for i in 0u64..parts.len() { safe_com_release(mut st, parts[i]) }
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.enum_message_parts.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            let c_fetch = a.u32(1u64).to_u64()
+            let prgp = a.r8
+            let pc_fetched = a.r9
+            if this == 0u64 || (c_fetch > 1u64 && pc_fetched == 0u64) { return hr_to_rax(E_INVALIDARG) }
+            if pc_fetched != 0u64 {
+                if !valid_out_bytes(st, pc_fetched, 4u64) { return hr_to_rax(E_INVALIDARG) }
+                let _ = guest_wr_u32(pc_fetched, 0u32)
+            }
+            if c_fetch > 0u64 {
+                let .Some(span) = checked_mul64(c_fetch, 8u64) else { return hr_to_rax(E_INVALIDARG) }
+                if prgp == 0u64 || !accessible(prgp, span, true) { return hr_to_rax(E_INVALIDARG) }
+            }
+            if c_fetch == 0u64 { return hr_to_rax(S_OK) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_message_parts.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.parts.len(), obj.cursor)
+            let count = if c_fetch < rem { c_fetch } else { rem }
+            let fetched = clone_u64s(obj.parts.view_of()[obj.cursor..obj.cursor + count])
+            obj.cursor += count
+            st.enum_message_parts.insert(entry.id, move obj)
+            for i in 0u64..fetched.len() {
+                safe_com_add_ref(mut st, fetched[i])
+                let _ = guest_wr_u64(prgp + i * 8u64, fetched[i])
+            }
+            if pc_fetched != 0u64 { let _ = guest_wr_u32(pc_fetched, fetched.len().to_u32()) }
+            hr_to_rax(if fetched.len() == c_fetch { S_OK } else { S_FALSE })
+        }
+        4u32 => {
+            let c_items = a.u32(1u64).to_u64()
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_message_parts.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = sat_sub_u64(obj.parts.len(), obj.cursor)
+            let ok = c_items <= rem
+            obj.cursor = if ok { obj.cursor + c_items } else { obj.parts.len() }
+            st.enum_message_parts.insert(entry.id, move obj)
+            hr_to_rax(if ok { S_OK } else { S_FALSE })
+        }
+        5u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_message_parts.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.cursor = 0u64
+            st.enum_message_parts.insert(entry.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_message_parts.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let parts = clone_u64s(obj.parts.view_of())
+            let cur = obj.cursor
+            for i in 0u64..parts.len() { safe_com_add_ref(mut st, parts[i]) }
+            let cloned = new_enum_parts_com(mut st, move parts, cur)
+            if cloned == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, cloned)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_message_parts.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, obj.parts.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_message_parts_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !valid_out_bytes(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            if entry.kind != KIND_MESSAGE_PARTS { return hr_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_MESSAGE_PARTS {
+                let .Some(obj) = st.message_parts.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs = sat_add_u32(obj.refs, 1u32)
+                st.message_parts.insert(entry.id, move obj)
+                let _ = guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.message_parts.remove(entry.id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.message_parts.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(entry) = st.com_map.lookup(this) else { return 0u64 }
+            let .Some(obj) = st.message_parts.remove(entry.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let base = obj.base
+                let parts = obj.parts
+                free_com_header(mut st, base)
+                for i in 0u64..parts.len() { safe_com_release(mut st, parts[i]) }
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.message_parts.insert(entry.id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            let pp_msg = a.rdx
+            if !valid_out_bytes(st, pp_msg, 8u64) { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(pp_msg, 0u64)
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.message_parts.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let snap = clone_u64s(obj.parts.view_of())
+            if snap.is_empty() { return hr_to_rax(MIME_E_NO_DATA) }
+            for i in 0u64..snap.len() { safe_com_add_ref(mut st, snap[i]) }
+            let raw_parts: Vec<Vec<u8>> = Vec.with_capacity(snap.len())
+            let remaining = MP_MAX_COMBINED_BYTES
+            let has_err = false
+            let err_hr = S_OK
+            for i in 0u64..snap.len() {
+                if !has_err {
+                    match read_message_bytes(mut st, snap[i], remaining) {
+                        .Ok(bytes) => {
+                            remaining -= bytes.len()
+                            raw_parts.push(move bytes)
+                        }
+                        .Err(hr) => {
+                            has_err = true
+                            err_hr = hr
+                        }
+                    }
+                }
+                safe_com_release(mut st, snap[i])
+            }
+            if has_err { return hr_to_rax(err_hr) }
+            let combined = match combine_raw_parts(raw_parts.view_of()) {
+                .Ok(b) => move b
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let out_msg = match InetcommExtHost.create_mime_message() {
+                .Ok(p) => if p == 0u64 { return hr_to_rax(E_OUTOFMEMORY) } else { p }
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let combined_stm = create_temp_mem_stream(mut st, combined.view_of())
+            if combined_stm == 0u64 {
+                safe_com_release(mut st, out_msg)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let load_hr = call_com_slot(mut st, out_msg, 5u32, combined_stm, 0u64, 0u64, 0u64, 0u64)
+            safe_com_release(mut st, combined_stm)
+            if load_hr < 0i32 {
+                safe_com_release(mut st, out_msg)
+                return hr_to_rax(load_hr)
+            }
+            let _ = guest_wr_u64(pp_msg, out_msg)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let p_msg = a.rdx
+            if !is_valid_com_slot(st, p_msg, 2u32) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            safe_com_add_ref(mut st, p_msg)
+            let .Some(obj) = st.message_parts.remove(entry.id) else {
+                safe_com_release(mut st, p_msg)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if obj.parts.len() >= MP_MAX_PARTS {
+                st.message_parts.insert(entry.id, move obj)
+                safe_com_release(mut st, p_msg)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            obj.parts.push(p_msg)
+            st.message_parts.insert(entry.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let target = a.u32(1u64).to_u64()
+            if target > MP_MAX_PARTS { return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(_) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if !valid_out_bytes(st, a.rdx, 4u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.message_parts.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, obj.parts.len().to_u32())
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if !valid_out_bytes(st, a.rdx, 8u64) { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(entry) = st.com_map.lookup(this) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.message_parts.get_view(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+            let parts = clone_u64s(obj.parts.view_of())
+            for i in 0u64..parts.len() { safe_com_add_ref(mut st, parts[i]) }
+            let en = new_enum_parts_com(mut st, move parts, 0u64)
+            if en == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, en)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `MimeOleCreateMessageParts(ppParts)` (also used by `0x78` `DllGetClassObject`
+/// for `CLSID_IMIME_MESSAGE_PARTS`).
+pub fn op_mime_ole_create_message_parts(mut st: InetcommExtState, pp_parts: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, pp_parts, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(pp_parts, 0u64)
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_MESSAGE_PARTS, IFACE_MESSAGE_PARTS, id)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.message_parts.insert(id, MessagePartsObj { refs: 1u32, base, parts: [] })
+    let _ = guest_wr_u64(pp_parts, base)
+    S_OK
+}

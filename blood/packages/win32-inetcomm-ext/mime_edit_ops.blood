@@ -1,0 +1,1159 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/mime115.rs (7 exported functions).
+// Corroborated with Wine 12 include/{mimeole,mshtml}.idl and include/commdlg.h.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// All 7 historical `HrAthGetFileName*` and `MimeEdit*` exports plus the
+/// `MimeEditViewSource` dialog procedure callback and DLGTEMPLATE builder.
+namespace win32_inetcomm_ext
+
+priv const OFN_NOCHANGEDIR: u32 = 0x0000_0008u32
+priv const OFN_SIZE_V400: u64 = 136u64
+priv const OFN_SIZE_MODERN: u64 = 152u64
+priv const OFN_OFF_FILE: u64 = 0x30u64
+priv const OFN_OFF_MAXFILE: u64 = 0x38u64
+priv const OFN_OFF_INITIAL_DIR: u64 = 0x50u64
+priv const OFN_OFF_FLAGS: u64 = 0x60u64
+
+priv const MHTML_HTML: u32 = 0x0000_0001u32
+priv const MHTML_PLAIN: u32 = 0x0000_0002u32
+priv const MHTML_IMAGES: u32 = 0x0000_0004u32
+priv const MHTML_BGSOUNDS: u32 = 0x0000_0010u32
+priv const MHTML_ACTIVEMOVIE: u32 = 0x0000_0020u32
+
+priv const IBL_ROOT: u32 = 0u32
+priv const IBL_FIRST: u32 = 2u32
+priv const IBL_NEXT: u32 = 4u32
+
+priv const MAX_RESOURCE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const MAX_TOTAL_RESOURCE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_EMBEDDED_RESOURCES: u64 = 64u64
+priv const MAX_VIEW_SOURCE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv const IDC_VIEW_SOURCE_EDIT: i32 = 0x64i32
+priv const IDCANCEL_ID: u16 = 2u16
+priv const IDM_VIEW_SOURCE_COPY: u16 = 0x66u16
+priv const IDM_VIEW_SOURCE_SELECTALL: u16 = 0x69u16
+priv const WM_DESTROY: u32 = 0x0002u32
+priv const WM_SIZE: u32 = 0x0005u32
+priv const WM_CLOSE: u32 = 0x0010u32
+priv const WM_NCDESTROY: u32 = 0x0082u32
+priv const WM_COMMAND: u32 = 0x0111u32
+priv const WM_COPY: u32 = 0x0301u32
+priv const EM_SETSEL: u32 = 0x00B1u32
+priv const EM_LIMITTEXT: u32 = 0x00C5u32
+priv const EM_EXLIMITTEXT: u32 = 0x0400u32 + 53u32
+priv const SIZE_MINIMIZED: u64 = 1u64
+priv const SW_SHOW: i32 = 5i32
+
+// ---------------------------------------------------------------------------
+// 1 & 2. `HrAthGetFileName` / `HrAthGetFileNameW`
+// ---------------------------------------------------------------------------
+
+priv fn update_last_open_dir_from_str(mut st: InetcommExtState, path: str) needs { InetcommExtHost } {
+    if path.is_empty() { return }
+    let cand = path.clone()
+    if !InetcommExtHost.path_is_dir(cand) {
+        cand = path_remove_file_spec_str(cand)
+    }
+    if cand.is_empty() || !InetcommExtHost.path_is_dir(cand) { return }
+    st.last_open_dir = move cand
+}
+
+priv fn ath_get_file_name_impl(mut st: InetcommExtState, pofn: u64, f_open: i32, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if pofn == 0u64 || !valid_out_bytes(st, pofn, OFN_SIZE_V400) { return E_INVALIDARG }
+    let sz = (guest_rd_u32(pofn) ?? 0u32).to_u64()
+    if sz == OFN_SIZE_MODERN && !valid_out_bytes(st, pofn, OFN_SIZE_MODERN) { return E_INVALIDARG }
+    if sz != OFN_SIZE_V400 && sz != OFN_SIZE_MODERN {
+        if f_open != FALSE_BOOL {
+            let _ = InetcommExtHost.get_open_file_name(pofn, wide)
+        } else {
+            let _ = InetcommExtHost.get_save_file_name(pofn, wide)
+        }
+        return E_FAIL
+    }
+    let orig_init = guest_rd_u64(pofn + OFN_OFF_INITIAL_DIR) ?? 0u64
+    let temp_init = 0u64
+    if orig_init == 0u64 {
+        let dir = ensure_last_open_dir(mut st)
+        if !dir.is_empty() && InetcommExtHost.path_is_dir(dir) {
+            if wide {
+                temp_init = alloc_cotask_wide(mut st, dir)
+            } else {
+                let units = win32_rt_base.utf8_to_utf16_units(dir)
+                let bytes = match InetcommExtHost.wide_to_acp(units.view_of()) {
+                    .Some(b) => move b
+                    .None => {
+                        let raw: [u8] = dir
+                        clone_bytes(raw)
+                    }
+                }
+                temp_init = alloc_cotask_bytes_z(mut st, bytes.view_of())
+            }
+            if temp_init == 0u64 { return E_OUTOFMEMORY }
+        }
+    }
+    let flags = guest_rd_u32(pofn + OFN_OFF_FLAGS) ?? 0u32
+    let _ = guest_wr_u32(pofn + OFN_OFF_FLAGS, flags | OFN_NOCHANGEDIR)
+    if temp_init != 0u64 {
+        let _ = guest_wr_u64(pofn + OFN_OFF_INITIAL_DIR, temp_init)
+    }
+    let ok = if f_open != FALSE_BOOL {
+        InetcommExtHost.get_open_file_name(pofn, wide)
+    } else {
+        InetcommExtHost.get_save_file_name(pofn, wide)
+    }
+    if temp_init != 0u64 {
+        if valid_out_bytes(st, pofn, sz) {
+            if (guest_rd_u64(pofn + OFN_OFF_INITIAL_DIR) ?? 0u64) == temp_init {
+                let _ = guest_wr_u64(pofn + OFN_OFF_INITIAL_DIR, 0u64)
+            }
+        }
+        task_free(mut st, temp_init)
+    }
+    if !ok { return E_FAIL }
+    if accessible(pofn, sz, false) {
+        let lpstr_file = guest_rd_u64(pofn + OFN_OFF_FILE) ?? 0u64
+        let n_max = (guest_rd_u32(pofn + OFN_OFF_MAXFILE) ?? 0u32).to_u64()
+        let lim = if n_max < MAX_SCAN_CHARS { n_max } else { MAX_SCAN_CHARS }
+        if lpstr_file != 0u64 && lim > 0u64 {
+            if wide {
+                if read_terminated_u16(lpstr_file, lim) is .Some(u) {
+                    update_last_open_dir_from_str(mut st, utf16_units_to_str_lossy(u.view_of()))
+                }
+            } else if read_terminated_u8(lpstr_file, lim) is .Some(b) {
+                if !b.is_empty() {
+                    let s = match InetcommExtHost.acp_to_wide(b.view_of()) {
+                        .Some(u) => utf16_units_to_str_lossy(u.view_of())
+                        .None => utf8_bytes_lossy(b.view_of())
+                    }
+                    update_last_open_dir_from_str(mut st, s)
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+/// `HrAthGetFileName(pofn, fOpen)`.
+pub fn op_hr_ath_get_file_name(mut st: InetcommExtState, pofn: u64, f_open: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    ath_get_file_name_impl(mut st, pofn, f_open, false)
+}
+
+/// `HrAthGetFileNameW(pofn, fOpen)`.
+pub fn op_hr_ath_get_file_name_w(mut st: InetcommExtState, pofn: u64, f_open: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    ath_get_file_name_impl(mut st, pofn, f_open, true)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `MimeEditDocumentFromStream`
+// ---------------------------------------------------------------------------
+
+/// `MimeEditDocumentFromStream(pstm, riid, ppv)`.
+pub fn op_mime_edit_document_from_stream(
+    mut st: InetcommExtState,
+    pstm: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if pstm == 0u64 || ppv == 0u64 { return E_FAIL }
+    if !valid_out_bytes(st, ppv, 8u64) || ranges_overlap(ppv, 8u64, pstm, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(target_iid) = guest_rd_guid(riid) else { return E_INVALIDARG }
+    let bytes = match istream_read_all_err(mut st, pstm, MAX_HTML_STREAM_BYTES, true) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    if !valid_out_bytes(st, ppv, 8u64) { return E_INVALIDARG }
+    let html = decode_html_bytes(bytes.view_of())
+    let hs = html_state_empty()
+    html_state_parse(mut hs, html)
+    hs.dirty = false
+    let doc = new_mime_html_doc(mut st, move hs)
+    if doc == 0u64 { return E_OUTOFMEMORY }
+    let iid_buf = heap_alloc_raw(mut st, 16u64)
+    if iid_buf == 0u64 {
+        let _ = doc_release(mut st, doc)
+        return E_OUTOFMEMORY
+    }
+    let _ = (try port_guest_mem.write_from(iid_buf, target_iid.to_le_bytes())).is_ok()
+    let hr = doc_qi(mut st, doc, iid_buf, ppv)
+    heap_free_raw(mut st, iid_buf)
+    let _ = doc_release(mut st, doc)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// 4. `MimeEditGetBackgroundImageUrl`
+// ---------------------------------------------------------------------------
+
+priv fn combine_with_base_url(base: str, rel: str) -> str needs { InetcommExtHost } {
+    let bt = base.trim()
+    let rt = rel.trim()
+    if bt.is_empty() || rt.is_empty() { return rt }
+    if starts_with_ascii_ci(rt, "http:") || starts_with_ascii_ci(rt, "https:")
+        || starts_with_ascii_ci(rt, "file:") || starts_with_ascii_ci(rt, "cid:")
+        || starts_with_ascii_ci(rt, "mhtml:") || starts_with_ascii_ci(rt, "data:")
+        || starts_with_ascii_ci(rt, "about:")
+    {
+        return rt
+    }
+    if InetcommExtHost.url_combine(bt, rt) is .Some(s) {
+        if !s.is_empty() { return move s }
+    }
+    combine_url_fallback(bt, rt)
+}
+
+priv fn read_and_cleanup_variant_bstr(mut st: InetcommExtState, var_va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let vt = guest_rd_u16(var_va) ?? 0u16
+    if vt == VT_BSTR {
+        let p = guest_rd_u64(var_va + 8u64) ?? 0u64
+        let out = read_bstr_checked(p)
+        bstr_free(mut st, p)
+        return out
+    }
+    if vt == VT_DISPATCH || vt == VT_UNKNOWN {
+        let p = guest_rd_u64(var_va + 8u64) ?? 0u64
+        safe_com_release(mut st, p)
+    }
+    .None
+}
+
+priv fn read_com_bstr_prop(mut st: InetcommExtState, obj: u64, slot: u32) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let out_va = heap_alloc_raw(mut st, 8u64)
+    if out_va == 0u64 { return .None }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let hr = call_com_slot(mut st, obj, slot, out_va, 0u64, 0u64, 0u64, 0u64)
+    let b = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut st, out_va)
+    if hr != S_OK || b == 0u64 { return .None }
+    let res = read_bstr_checked(b)
+    bstr_free(mut st, b)
+    res
+}
+
+priv fn read_com_ptr_prop(mut st: InetcommExtState, obj: u64, slot: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let out_va = heap_alloc_raw(mut st, 8u64)
+    if out_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let hr = call_com_slot(mut st, obj, slot, out_va, 0u64, 0u64, 0u64, 0u64)
+    let p = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut st, out_va)
+    if hr == S_OK { p } else { 0u64 }
+}
+
+priv fn read_doc_via_persist_stream(mut st: InetcommExtState, p_doc: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let .Ok(p_ps) = safe_com_qi(mut st, p_doc, IID_IPERSIST_STREAM_INIT) else { return .None }
+    let stm = create_temp_mem_stream(mut st, [])
+    if stm == 0u64 {
+        safe_com_release(mut st, p_ps)
+        return .None
+    }
+    let hr = call_com_slot(mut st, p_ps, 6u32, stm, 0u64, 0u64, 0u64, 0u64)
+    safe_com_release(mut st, p_ps)
+    let out: Option<str> = if hr >= 0i32 {
+        match istream_read_all_err(mut st, stm, MAX_HTML_STREAM_BYTES, true) {
+            .Ok(b) => if b.is_empty() { .None } else { .Some(decode_html_bytes(b.view_of())) }
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    safe_com_release(mut st, stm)
+    out
+}
+
+priv fn extract_background_from_doc(mut st: InetcommExtState, p_doc: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let candidate: Option<str> = .None
+    let p_body_elem = read_com_ptr_prop(mut st, p_doc, 9u32)
+    if p_body_elem != 0u64 {
+        if safe_com_qi(mut st, p_body_elem, IID_IHTML_BODY_ELEMENT) is .Ok(p_body_iface) {
+            if read_com_bstr_prop(mut st, p_body_iface, 8u32) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { candidate = .Some(move t) }
+            }
+            safe_com_release(mut st, p_body_iface)
+        }
+        if candidate.is_none() {
+            let p_style = read_com_ptr_prop(mut st, p_body_elem, 16u32)
+            if p_style != 0u64 {
+                if read_com_bstr_prop(mut st, p_style, 26u32) is .Some(s) {
+                    candidate = unwrap_css_url(s)
+                }
+                safe_com_release(mut st, p_style)
+            }
+        }
+        if candidate.is_none() {
+            let attr_name = bstr_alloc(mut st, "background")
+            let var_va = heap_alloc_raw(mut st, 24u64)
+            if attr_name != 0u64 && var_va != 0u64 {
+                if call_com_slot(mut st, p_body_elem, 8u32, attr_name, 0u64, var_va, 0u64, 0u64) == S_OK {
+                    if read_and_cleanup_variant_bstr(mut st, var_va) is .Some(s) {
+                        let t = s.trim()
+                        if !t.is_empty() { candidate = .Some(move t) }
+                    }
+                }
+            }
+            bstr_free(mut st, attr_name)
+            heap_free_raw(mut st, var_va)
+        }
+        if candidate.is_none() {
+            if read_com_bstr_prop(mut st, p_body_elem, 62u32) is .Some(outer) {
+                let tmp = html_state_empty()
+                html_state_parse(mut tmp, outer)
+                candidate = html_state_effective_bg(tmp)
+            }
+        }
+        safe_com_release(mut st, p_body_elem)
+    }
+
+    let own_base: str = ""
+    let is_own = false
+    if lookup_own_doc_html_id(st, p_doc) is .Some(hid) {
+        is_own = true
+        if st.html_states.get_view(hid) is .Some(hs) {
+            if candidate.is_none() { candidate = html_state_effective_bg(hs) }
+            if !hs.base_href.is_empty() { own_base = hs.base_href.clone() }
+        }
+    }
+    if (candidate.is_none() || own_base.is_empty()) && !is_own {
+        if read_doc_via_persist_stream(mut st, p_doc) is .Some(html) {
+            let tmp = html_state_empty()
+            html_state_parse(mut tmp, html)
+            if candidate.is_none() { candidate = html_state_effective_bg(tmp) }
+            if own_base.is_empty() { own_base = tmp.base_href.clone() }
+        }
+    }
+    let .Some(raw_url) = candidate else { return .None }
+    let base_url = if !own_base.is_empty() {
+        move own_base
+    } else {
+        read_com_bstr_prop(mut st, p_doc, 40u32) ?? ""
+    }
+    let combined = combine_with_base_url(base_url, raw_url)
+    if combined.trim().is_empty() { .None } else { .Some(move combined) }
+}
+
+/// `MimeEditGetBackgroundImageUrl(pUnk, pbstrUrl)`.
+pub fn op_mime_edit_get_background_image_url(
+    mut st: InetcommExtState,
+    p_unk: u64,
+    pbstr_url: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if p_unk == 0u64
+        || pbstr_url == 0u64
+        || !valid_out_bytes(st, pbstr_url, 8u64)
+        || ranges_overlap(pbstr_url, 8u64, p_unk, 8u64)
+        || !is_valid_com_slot(st, p_unk, 0u32)
+    {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(pbstr_url, 0u64)
+    let p_doc = match safe_com_qi(mut st, p_unk, IID_IHTML_DOCUMENT2) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !valid_out_bytes(st, pbstr_url, 8u64) || ranges_overlap(pbstr_url, 8u64, p_doc, 8u64) {
+        safe_com_release(mut st, p_doc)
+        return E_INVALIDARG
+    }
+    let found = extract_background_from_doc(mut st, p_doc)
+    safe_com_release(mut st, p_doc)
+    if !valid_out_bytes(st, pbstr_url, 8u64) { return E_INVALIDARG }
+    let .Some(url) = found else { return E_FAIL }
+    let b = bstr_alloc(mut st, url)
+    if b == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pbstr_url, b)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 5. `MimeEditCreateMimeDocument`
+// ---------------------------------------------------------------------------
+
+priv fn percent_decode_bytes(s: str, reject_nul: bool) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' && i + 2u64 < b.len() {
+            if std.enc.hex_nibble(b[i + 1u64]) is .Some(hi) {
+                if std.enc.hex_nibble(b[i + 2u64]) is .Some(lo) {
+                    let val = (hi << 4u8) | lo
+                    if reject_nul && val == 0u8 { return .None }
+                    out.push_byte(val)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        if reject_nul && b[i] == 0u8 { return .None }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn file_url_to_guest_path(url: str) -> Option<str> {
+    if !starts_with_ascii_ci(url, "file://") { return .None }
+    let ub: [u8] = url
+    let after = str_from_bytes_range(ub, 7u64, ub.len())
+    let ab: [u8] = after
+    let cut = ab.len()
+    for i in 0u64..ab.len() {
+        if ab[i] == '?' || ab[i] == '#' {
+            cut = i
+            break
+        }
+    }
+    let clean = str_from_bytes_range(ab, 0u64, cut)
+    let cb: [u8] = clean
+    let body = if cb.len() > 0u64 && cb[0] == '/' {
+        str_from_bytes_range(cb, 1u64, cb.len())
+    } else if starts_with_ascii_ci(clean, "localhost/") {
+        str_from_bytes_range(cb, 10u64, cb.len())
+    } else {
+        move clean
+    }
+    let .Some(decoded) = percent_decode_bytes(body, true) else { return .None }
+    let raw_path = utf8_bytes_lossy(decoded.view_of()).replace("/", "\\")
+    let rb: [u8] = raw_path
+    if rb.len() < 4u64 || !is_ascii_alpha(rb[0]) || rb[1] != ':' || rb[2] != '\\' { return .None }
+    for i in 0u64..rb.len() {
+        let ch = rb[i]
+        if ch < 0x20u8 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*' {
+            return .None
+        }
+        if ch == ':' && i != 1u64 { return .None }
+    }
+    let norm = normalize_win_drive_path(raw_path)
+    let nb: [u8] = norm
+    if nb.len() < 4u64 || !is_ascii_alpha(nb[0]) || nb[1] != ':' || nb[2] != '\\' { return .None }
+    for i in 2u64..nb.len() {
+        if nb[i] == ':' { return .None }
+    }
+    .Some(move norm)
+}
+
+priv fn read_src_prop_a(st: InetcommExtState, p_msg: u64, h_body: u64, header: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !is_valid_com_slot(st, p_msg, 33u32) { return .None }
+    match InetcommExtHost.mime_get_body_prop_a(p_msg, h_body, header) {
+        .Ok(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn find_part_in_src_message(
+    mut st: InetcommExtState,
+    p_msg_src: u64,
+    target_url: str,
+    max_bytes: u64,
+) -> Option<(Vec<u8>, str, Option<str>)> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if max_bytes == 0u64 || p_msg_src == 0u64
+        || !is_valid_com_slot(st, p_msg_src, 19u32)
+        || !is_valid_com_slot(st, p_msg_src, 16u32)
+        || !is_valid_com_slot(st, p_msg_src, 33u32)
+    {
+        return .None
+    }
+    let has_cid = starts_with_ascii_ci(target_url, "cid:")
+    let want_cid: str = ""
+    if has_cid {
+        let tb: [u8] = target_url
+        let raw = str_from_bytes_range(tb, 4u64, tb.len())
+        let dec = match percent_decode_bytes(raw, true) {
+            .Some(b) => utf8_bytes_lossy(b.view_of())
+            .None => raw
+        }
+        want_cid = trim_angle_brackets(dec)
+    }
+    let want_loc = if starts_with_ascii_ci(target_url, "mhtml:") {
+        match split_once_byte(target_url, '!') {
+            .Some((_, part)) => move part
+            .None => target_url.clone()
+        }
+    } else {
+        target_url.clone()
+    }
+    let out_slot = heap_alloc_raw(mut st, 8u64)
+    if out_slot == 0u64 { return .None }
+    let _ = guest_wr_u64(out_slot, 0u64)
+    let rhr = call_com_slot(mut st, p_msg_src, 19u32, IBL_ROOT.to_u64(), 0u64, out_slot, 0u64, 0u64)
+    let root = guest_rd_u64(out_slot) ?? 0u64
+    if rhr != S_OK || root == 0u64 {
+        heap_free_raw(mut st, out_slot)
+        return .None
+    }
+    let stack: Vec<u64> = [root]
+    let visited: Set<u64> = Set.new()
+    let steps = 0u64
+    while !stack.is_empty() && steps < 256u64 {
+        let .Ok(h) = (try stack.pop()) else { break }
+        if !visited.insert(h) { continue }
+        steps += 1u64
+        let cid_hdr = read_src_prop_a(st, p_msg_src, h, "Content-ID")
+        let loc_hdr = read_src_prop_a(st, p_msg_src, h, "Content-Location")
+        let matched = if has_cid {
+            match cid_hdr {
+                .Some(c) => eq_ascii_ci(trim_angle_brackets(c), want_cid)
+                .None => false
+            }
+        } else {
+            let m1 = match loc_hdr {
+                .Some(l) => eq_ascii_ci(l, want_loc)
+                .None => false
+            }
+            let m2 = match cid_hdr {
+                .Some(c) => eq_ascii_ci(trim_angle_brackets(c), want_loc)
+                .None => false
+            }
+            m1 || m2
+        }
+        if matched {
+            if bind_body_stream(mut st, p_msg_src, h) is .Ok(p_stm) {
+                let data_res = istream_read_all_err(mut st, p_stm, max_bytes, true)
+                safe_com_release(mut st, p_stm)
+                if data_res is .Ok(bytes) {
+                    heap_free_raw(mut st, out_slot)
+                    let ctype = read_src_prop_a(st, p_msg_src, h, "Content-Type") ?? infer_mime_type(target_url)
+                    let clean_cid: Option<str> = match cid_hdr {
+                        .Some(c) => .Some(trim_angle_brackets(c))
+                        .None => .None
+                    }
+                    return .Some((move bytes, move ctype, move clean_cid))
+                }
+            }
+        }
+        let _ = guest_wr_u64(out_slot, 0u64)
+        if call_com_slot(mut st, p_msg_src, 19u32, IBL_NEXT.to_u64(), h, out_slot, 0u64, 0u64) == S_OK {
+            let nxt = guest_rd_u64(out_slot) ?? 0u64
+            if nxt != 0u64 { stack.push(nxt) }
+        }
+        let _ = guest_wr_u64(out_slot, 0u64)
+        if call_com_slot(mut st, p_msg_src, 19u32, IBL_FIRST.to_u64(), h, out_slot, 0u64, 0u64) == S_OK {
+            let ch = guest_rd_u64(out_slot) ?? 0u64
+            if ch != 0u64 { stack.push(ch) }
+        }
+    }
+    heap_free_raw(mut st, out_slot)
+    .None
+}
+
+priv fn collect_collection_src_urls(mut st: InetcommExtState, p_doc: u64, slot: u32, mut out: Vec<str>) needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let p_coll = read_com_ptr_prop(mut st, p_doc, slot)
+    if p_coll == 0u64 { return }
+    let len_va = heap_alloc_raw(mut st, 4u64)
+    if len_va != 0u64 {
+        let _ = guest_wr_u32(len_va, 0u32)
+        if call_com_slot(mut st, p_coll, 9u32, len_va, 0u64, 0u64, 0u64, 0u64) == S_OK {
+            let len_i = (guest_rd_u32(len_va) ?? 0u32).cast_signed()
+            if len_i > 0i32 {
+                let lim = MAX_EMBEDDED_RESOURCES * 2u64
+                let count = if len_i.to_u64() < lim { len_i.to_u64() } else { lim }
+                let attr_src = bstr_alloc(mut st, "src")
+                let scratch = heap_alloc_raw(mut st, 56u64) // 24 v_idx + 24 var + 8 p_elem
+                if attr_src != 0u64 && scratch != 0u64 {
+                    for idx in 0u64..count {
+                        let _ = guest_zero(scratch, 56u64)
+                        let _ = guest_wr_u16(scratch, VT_I4)
+                        let _ = guest_wr_u32(scratch + 8u64, idx.to_u32())
+                        if call_com_slot(mut st, p_coll, 11u32, scratch, scratch, scratch + 48u64, 0u64, 0u64) == S_OK {
+                            let p_elem = guest_rd_u64(scratch + 48u64) ?? 0u64
+                            if p_elem != 0u64 {
+                                if call_com_slot(mut st, p_elem, 8u32, attr_src, 0u64, scratch + 24u64, 0u64, 0u64) == S_OK {
+                                    if read_and_cleanup_variant_bstr(mut st, scratch + 24u64) is .Some(s) {
+                                        let t = s.trim()
+                                        if !t.is_empty() && out.len() < MAX_COLLECTED_URLS { out.push(move t) }
+                                    }
+                                }
+                                safe_com_release(mut st, p_elem)
+                            }
+                        }
+                    }
+                }
+                bstr_free(mut st, attr_src)
+                heap_free_raw(mut st, scratch)
+            }
+        }
+        heap_free_raw(mut st, len_va)
+    }
+    safe_com_release(mut st, p_coll)
+}
+
+priv fn make_unique_cid(mut used: Set<str>, preferred: Option<str>, prefix: str, idx: u64) -> str {
+    let base_cid = match preferred {
+        .Some(raw) => sanitize_cid(raw, idx)
+        .None => {
+            let s = prefix.clone()
+            s.push("_")
+            std.text.push_u64(mut s, idx)
+            s.push("@local")
+            move s
+        }
+    }
+    let cand = base_cid.clone()
+    let suffix = 2u64
+    while !used.insert(to_ascii_lower(cand)) {
+        cand = base_cid.clone()
+        cand.push(".")
+        std.text.push_u64(mut cand, suffix)
+        suffix += 1u64
+    }
+    cand
+}
+
+priv fn collect_local_resources(
+    mut st: InetcommExtState,
+    p_doc: u64,
+    p_msg_src: u64,
+    dw_flags: u32,
+    html: str,
+    base_url: str,
+) -> Vec<PackagedResource> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if (dw_flags & (MHTML_IMAGES | MHTML_BGSOUNDS | MHTML_ACTIVEMOVIE)) == 0u32 { return [] }
+    let parsed = html_state_empty()
+    html_state_parse(mut parsed, html)
+    let urls: Vec<str> = []
+    if (dw_flags & MHTML_IMAGES) != 0u32 {
+        for i in 0u64..parsed.images.len() { urls.push(parsed.images[i].clone()) }
+        if html_state_effective_bg(parsed) is .Some(bg) { urls.push(move bg) }
+        if extract_background_from_doc(mut st, p_doc) is .Some(lbg) { urls.push(move lbg) }
+        if !is_live_own_doc(st, p_doc) { collect_collection_src_urls(mut st, p_doc, 11u32, mut urls) }
+    }
+    if (dw_flags & MHTML_BGSOUNDS) != 0u32 {
+        for i in 0u64..parsed.bgsounds.len() { urls.push(parsed.bgsounds[i].clone()) }
+    }
+    if (dw_flags & MHTML_ACTIVEMOVIE) != 0u32 {
+        for i in 0u64..parsed.embeds.len() { urls.push(parsed.embeds[i].clone()) }
+        if !is_live_own_doc(st, p_doc) { collect_collection_src_urls(mut st, p_doc, 24u32, mut urls) }
+    }
+    let seen: Set<str> = Set.new()
+    let seen_res: Set<str> = Set.new()
+    let used_cids: Set<str> = Set.new()
+    let packaged: Vec<PackagedResource> = []
+    let total_bytes = 0u64
+    for i in 0u64..urls.len() {
+        if packaged.len() >= MAX_EMBEDDED_RESOURCES || total_bytes >= MAX_TOTAL_RESOURCE_BYTES { break }
+        let trimmed = urls[i].trim()
+        if trimmed.is_empty() || !seen.insert(to_ascii_lower(trimmed)) { continue }
+        let resolved = combine_with_base_url(base_url, trimmed)
+        if !seen_res.insert(to_ascii_lower(resolved)) { continue }
+        let rem = sat_sub_u64(MAX_TOTAL_RESOURCE_BYTES, total_bytes)
+        let cap = if MAX_RESOURCE_BYTES < rem { MAX_RESOURCE_BYTES } else { rem }
+        if cap == 0u64 { break }
+        let src_hit = find_part_in_src_message(mut st, p_msg_src, resolved, cap)
+        let hit = if src_hit.is_some() { move src_hit } else { find_part_in_src_message(mut st, p_msg_src, trimmed, cap) }
+        if hit is .Some((data, ctype, existing_cid)) {
+            total_bytes += data.len()
+            let cid = make_unique_cid(mut used_cids, existing_cid, "mimeedit_part", packaged.len() + 1u64)
+            packaged.push(PackagedResource {
+                orig_url: move trimmed
+                cid: move cid
+                content_type: move ctype
+                content_location: move resolved
+                data: move data
+            })
+            continue
+        }
+        if file_url_to_guest_path(resolved) is .Some(guest_path) {
+            if InetcommExtHost.create_file_stream_read(guest_path) is .Ok(p_stm) {
+                if p_stm != 0u64 {
+                    let data_res = istream_read_all_err(mut st, p_stm, cap, true)
+                    safe_com_release(mut st, p_stm)
+                    if data_res is .Ok(bytes) {
+                        total_bytes += bytes.len()
+                        let cid = make_unique_cid(mut used_cids, .None, "mimeedit_res", packaged.len() + 1u64)
+                        packaged.push(PackagedResource {
+                            orig_url: move trimmed
+                            cid: move cid
+                            content_type: infer_mime_type(guest_path)
+                            content_location: move resolved
+                            data: move bytes
+                        })
+                    }
+                }
+            }
+        }
+    }
+    packaged
+}
+
+priv fn push_text_part(mut out: std.bytes.Bytes, boundary: str, ctype: str, body: str) {
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(ctype)
+    out.push_str("; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
+    out.push_str(body)
+    if !body.ends_with("\r\n") { out.push_str("\r\n") }
+}
+
+priv fn compose_mime_document(
+    html: str,
+    plain: str,
+    title: str,
+    want_html: bool,
+    want_plain: bool,
+    resources: [PackagedResource],
+) -> Vec<u8> {
+    let remapped = rewrite_html_resource_urls(html, resources)
+    let out = std.bytes.Bytes.new()
+    out.push_str("MIME-Version: 1.0\r\n")
+    let tt = title.trim()
+    if !tt.is_empty() {
+        out.push_str("Subject: ")
+        out.push_str(sanitize_header_value(tt))
+        out.push_str("\r\n")
+    }
+    let alt_b = choose_unique_boundary("----=_MimeEdit_Alt", plain, remapped, .None)
+    let rel_b = choose_unique_boundary("----=_MimeEdit_Rel", plain, remapped, .Some(alt_b.clone()))
+    if resources.len() == 0u64 {
+        if want_html && want_plain {
+            out.push_str("Content-Type: multipart/alternative; boundary=\"")
+            out.push_str(alt_b)
+            out.push_str("\"\r\n\r\n")
+            push_text_part(mut out, alt_b, "text/plain", plain)
+            push_text_part(mut out, alt_b, "text/html", remapped)
+            out.push_str("--")
+            out.push_str(alt_b)
+            out.push_str("--\r\n")
+        } else if want_html {
+            out.push_str("Content-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
+            out.push_str(remapped)
+        } else {
+            out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
+            out.push_str(plain)
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let root_type = if want_html && want_plain {
+        "multipart/alternative"
+    } else if want_plain && !want_html {
+        "text/plain"
+    } else {
+        "text/html"
+    }
+    out.push_str("Content-Type: multipart/related; type=\"")
+    out.push_str(root_type)
+    out.push_str("\"; boundary=\"")
+    out.push_str(rel_b)
+    out.push_str("\"\r\n\r\n")
+    if want_html && want_plain {
+        out.push_str("--")
+        out.push_str(rel_b)
+        out.push_str("\r\nContent-Type: multipart/alternative; boundary=\"")
+        out.push_str(alt_b)
+        out.push_str("\"\r\n\r\n")
+        push_text_part(mut out, alt_b, "text/plain", plain)
+        push_text_part(mut out, alt_b, "text/html", remapped)
+        out.push_str("--")
+        out.push_str(alt_b)
+        out.push_str("--\r\n")
+    } else if want_html || !want_plain {
+        push_text_part(mut out, rel_b, "text/html", remapped)
+    } else {
+        push_text_part(mut out, rel_b, "text/plain", plain)
+    }
+    for i in 0u64..resources.len() {
+        out.push_str("--")
+        out.push_str(rel_b)
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(sanitize_header_value(resources[i].content_type))
+        out.push_str("\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <")
+        out.push_str(sanitize_header_value(resources[i].cid))
+        out.push_str(">\r\n")
+        if !resources[i].content_location.is_empty() {
+            out.push_str("Content-Location: ")
+            out.push_str(sanitize_header_value(resources[i].content_location))
+            out.push_str("\r\n")
+        }
+        out.push_str("\r\n")
+        out.push_str(base64_encode_mime(resources[i].data.view_of()))
+    }
+    out.push_str("--")
+    out.push_str(rel_b)
+    out.push_str("--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `MimeEditCreateMimeDocument(pUnk, pMsgSrc, dwFlags, ppMsg)`.
+pub fn op_mime_edit_create_mime_document(
+    mut st: InetcommExtState,
+    p_unk: u64,
+    p_msg_src: u64,
+    dw_flags: u32,
+    pp_msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if p_unk == 0u64 || pp_msg == 0u64
+        || !valid_out_bytes(st, pp_msg, 8u64)
+        || ranges_overlap(pp_msg, 8u64, p_unk, 8u64)
+        || !is_valid_com_slot(st, p_unk, 0u32)
+    {
+        return E_INVALIDARG
+    }
+    if p_msg_src != 0u64 && (ranges_overlap(pp_msg, 8u64, p_msg_src, 8u64) || !is_valid_com_slot(st, p_msg_src, 0u32)) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(pp_msg, 0u64)
+    let p_src_tree = 0u64
+    if p_msg_src != 0u64 {
+        p_src_tree = match safe_com_qi(mut st, p_msg_src, IID_IMIME_MESSAGE_TREE) {
+            .Ok(p) => p
+            .Err(_) => match safe_com_qi(mut st, p_msg_src, IID_IMIME_MESSAGE) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+        }
+    }
+    let p_doc = match safe_com_qi(mut st, p_unk, IID_IHTML_DOCUMENT2) {
+        .Ok(p) => p
+        .Err(hr) => {
+            safe_com_release(mut st, p_src_tree)
+            return hr
+        }
+    }
+    if !valid_out_bytes(st, pp_msg, 8u64)
+        || ranges_overlap(pp_msg, 8u64, p_doc, 8u64)
+        || (p_src_tree != 0u64 && ranges_overlap(pp_msg, 8u64, p_src_tree, 8u64))
+    {
+        safe_com_release(mut st, p_doc)
+        safe_com_release(mut st, p_src_tree)
+        return E_INVALIDARG
+    }
+
+    let title = read_com_bstr_prop(mut st, p_doc, 17u32) ?? ""
+    let base_url = read_com_bstr_prop(mut st, p_doc, 40u32) ?? ""
+    let html = read_doc_via_persist_stream(mut st, p_doc) ?? ""
+    let plain: str = ""
+    let p_body = read_com_ptr_prop(mut st, p_doc, 9u32)
+    if p_body != 0u64 {
+        plain = read_com_bstr_prop(mut st, p_body, 60u32) ?? ""
+        if html.is_empty() { html = read_com_bstr_prop(mut st, p_body, 62u32) ?? "" }
+        if html.is_empty() {
+            if read_com_bstr_prop(mut st, p_body, 58u32) is .Some(inner) {
+                let s: str = "<html><body>"
+                s.push(inner)
+                s.push("</body></html>")
+                html = move s
+            }
+        }
+        safe_com_release(mut st, p_body)
+    }
+    if html.is_empty() && !plain.is_empty() {
+        let s: str = "<html><body>"
+        s.push(plain)
+        s.push("</body></html>")
+        html = move s
+    }
+    if plain.is_empty() && !html.is_empty() { plain = strip_html_to_text(html) }
+    if lookup_own_doc_html_id(st, p_doc) is .Some(hid) {
+        if st.html_states.get_view(hid) is .Some(hs) {
+            if title.is_empty() && !hs.title.is_empty() { title = hs.title.clone() }
+            if !hs.base_href.is_empty() { base_url = hs.base_href.clone() }
+        }
+    } else if !html.is_empty() {
+        let tmp = html_state_empty()
+        html_state_parse(mut tmp, html)
+        if title.is_empty() && !tmp.title.is_empty() { title = tmp.title.clone() }
+        if !tmp.base_href.is_empty() { base_url = tmp.base_href.clone() }
+    }
+    let resources = collect_local_resources(mut st, p_doc, p_src_tree, dw_flags, html, base_url)
+    safe_com_release(mut st, p_doc)
+    safe_com_release(mut st, p_src_tree)
+
+    let p_msg_out = match InetcommExtHost.create_mime_message() {
+        .Ok(p) => if p == 0u64 { return E_OUTOFMEMORY } else { p }
+        .Err(hr) => return hr
+    }
+    let hr_init = call_com_slot(mut st, p_msg_out, 8u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if hr_init < 0i32 {
+        safe_com_release(mut st, p_msg_out)
+        return hr_init
+    }
+    let want_html = (dw_flags & MHTML_HTML) != 0u32
+    let want_plain = (dw_flags & MHTML_PLAIN) != 0u32
+    if want_html || want_plain || !resources.is_empty() {
+        let mime_bytes = compose_mime_document(html, plain, title, want_html, want_plain, resources.view_of())
+        let p_stm = create_temp_mem_stream(mut st, mime_bytes.view_of())
+        if p_stm == 0u64 {
+            safe_com_release(mut st, p_msg_out)
+            return E_OUTOFMEMORY
+        }
+        let hr_load = call_com_slot(mut st, p_msg_out, 5u32, p_stm, 0u64, 0u64, 0u64, 0u64)
+        safe_com_release(mut st, p_stm)
+        if hr_load < 0i32 {
+            safe_com_release(mut st, p_msg_out)
+            return hr_load
+        }
+    }
+    if !valid_out_bytes(st, pp_msg, 8u64) || ranges_overlap(pp_msg, 8u64, p_msg_out, 8u64) {
+        safe_com_release(mut st, p_msg_out)
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(pp_msg, p_msg_out)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 6. `MimeEditIsSafeToRun`
+// ---------------------------------------------------------------------------
+
+priv fn valid_attachment_filename(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return false }
+    let b: [u8] = trimmed
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < 0x20u8 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*' {
+            return false
+        }
+        if ch == ':' && (i != 1u64 || !is_ascii_alpha(b[0])) { return false }
+    }
+    let sep_pos = 0u64
+    let found_sep = false
+    for i in 0u64..b.len() {
+        if b[i] == '\\' || b[i] == '/' {
+            sep_pos = i + 1u64
+            found_sep = true
+        }
+    }
+    let leaf_raw = if found_sep { str_from_bytes_range(b, sep_pos, b.len()) } else { move trimmed }
+    let leaf = trim_end_spaces_dots(leaf_raw)
+    !leaf.is_empty() && !leaf.contains(":")
+}
+
+/// `MimeEditIsSafeToRun(hwnd, lpszPath)`.
+pub fn op_mime_edit_is_safe_to_run(_hwnd: u64, lpsz_path: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if lpsz_path == 0u64 { return E_INVALIDARG }
+    let .Some(bytes) = read_terminated_u8(lpsz_path, MAX_SCAN_CHARS) else { return E_INVALIDARG }
+    let path = utf8_bytes_lossy(bytes.view_of())
+    if !valid_attachment_filename(path) { return E_FAIL }
+    let normalized = trim_end_spaces_dots(path.trim())
+    let ext = path_find_extension_str(normalized)
+    if !ext.is_empty() {
+        if InetcommExtHost.assoc_is_dangerous(ext) || is_oe_level1_unsafe_ext(ext) {
+            return MIMEEDIT_E_USERCANCEL
+        }
+    }
+    MIMEEDIT_S_OPENFILE
+}
+
+// ---------------------------------------------------------------------------
+// 7. `MimeEditViewSource`
+// ---------------------------------------------------------------------------
+
+priv fn close_view_source_dialog(mut st: InetcommExtState, hdlg: u64) needs { InetcommExtHost } {
+    let should = false
+    if st.live_view_dialogs.remove(hdlg) is .Some(entry) {
+        if !entry.closing { should = true }
+        st.live_view_dialogs.insert(hdlg, LiveViewDialog { closing: true })
+    }
+    if should && InetcommExtHost.is_window(hdlg) {
+        InetcommExtHost.destroy_window(hdlg)
+    }
+}
+
+priv fn dispatch_view_source_dlg_proc(
+    mut st: InetcommExtState,
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { InetcommExtHost } {
+    if hdlg == 0u64 { return 0u64 }
+    if msg == WM_INITDIALOG {
+        if st.live_view_dialogs.contains(hdlg) { return 0u64 }
+        let .Some(entry) = st.pending_views.remove(lp) else { return 0u64 }
+        if entry.has_initialized {
+            st.pending_views.insert(lp, move entry)
+            return 0u64
+        }
+        let text = entry.text
+        st.live_view_dialogs.insert(hdlg, LiveViewDialog { closing: false })
+        let edit_ok = false
+        let h_edit = InetcommExtHost.get_dlg_item(hdlg, IDC_VIEW_SOURCE_EDIT)
+        if h_edit != 0u64 {
+            let ulen = win32_rt_base.utf16_code_unit_len(text)
+            let floor_lim = if ulen > 0x0010_0000u64 { ulen } else { 0x0010_0000u64 }
+            let lim = if floor_lim < MAX_VIEW_SOURCE_BYTES { floor_lim } else { MAX_VIEW_SOURCE_BYTES }
+            let _ = InetcommExtHost.send_msg_w(h_edit, EM_EXLIMITTEXT, 0u64, lim.cast_signed())
+            let _ = InetcommExtHost.send_msg_w(h_edit, EM_LIMITTEXT, lim, 0i64)
+            let _ = InetcommExtHost.send_msg_set_text_w(h_edit, text)
+            let _ = InetcommExtHost.send_msg_w(h_edit, EM_SETSEL, 0u64, 0i64)
+            edit_ok = true
+        }
+        st.pending_views.insert(lp, PendingViewSource {
+            text: ""
+            initialized_hwnd: hdlg
+            has_initialized: true
+            edit_ok
+        })
+        return 1u64
+    }
+    if msg == WM_SIZE {
+        if !st.live_view_dialogs.contains(hdlg) || wp == SIZE_MINIMIZED { return 0u64 }
+        let h_edit = InetcommExtHost.get_dlg_item(hdlg, IDC_VIEW_SOURCE_EDIT)
+        if h_edit != 0u64 {
+            let w = (lp & 0xFFFFu64).to_i32()
+            let h = ((lp >> 16u64) & 0xFFFFu64).to_i32()
+            InetcommExtHost.move_window(h_edit, 0i32, 0i32, w, h, true)
+        }
+        return 0u64
+    }
+    if msg == WM_COMMAND {
+        if !st.live_view_dialogs.contains(hdlg) { return 0u64 }
+        let id = (wp & 0xFFFFu64).to_u16()
+        if id == IDCANCEL_ID {
+            close_view_source_dialog(mut st, hdlg)
+            return 1u64
+        }
+        let h_edit = InetcommExtHost.get_dlg_item(hdlg, IDC_VIEW_SOURCE_EDIT)
+        if h_edit != 0u64 {
+            if id == IDM_VIEW_SOURCE_COPY {
+                let _ = InetcommExtHost.send_msg_w(h_edit, WM_COPY, 0u64, 0i64)
+                return 1u64
+            }
+            if id == IDM_VIEW_SOURCE_SELECTALL {
+                let _ = InetcommExtHost.send_msg_w(h_edit, EM_SETSEL, 0u64, -1i64)
+                return 1u64
+            }
+        }
+        return 0u64
+    }
+    if msg == WM_CLOSE {
+        if !st.live_view_dialogs.contains(hdlg) { return 0u64 }
+        close_view_source_dialog(mut st, hdlg)
+        return 1u64
+    }
+    if msg == WM_DESTROY || msg == WM_NCDESTROY {
+        let _ = st.live_view_dialogs.remove(hdlg)
+    }
+    0u64
+}
+
+priv fn build_view_source_template() -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    // WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    data.push_u32_le(0x80CF_0000u32)
+    data.push_u32_le(0u32)
+    let hdr: [u16; 7] = [1u16, 20u16, 20u16, 320u16, 220u16, 0u16, 0u16]
+    for i in 0u64..7u64 { data.push_u16_le(hdr[i]) }
+    let title = win32_rt_base.utf8_to_utf16le_z("Message Source")
+    data.push_bytes(title.view_of())
+    while (data.len() % 4u64) != 0u64 { data.push_byte(0u8) }
+    // WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL
+    data.push_u32_le(0x5030_08C4u32)
+    data.push_u32_le(0u32)
+    let item: [u16; 5] = [0u16, 0u16, 320u16, 220u16, IDC_VIEW_SOURCE_EDIT.to_u16()]
+    for i in 0u64..5u64 { data.push_u16_le(item[i]) }
+    let cls = win32_rt_base.utf8_to_utf16le_z("RichEdit20W")
+    data.push_bytes(cls.view_of())
+    data.push_u16_le(0u16)
+    data.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+/// `MimeEditViewSource(hwnd, pMsg)`.
+pub fn op_mime_edit_view_source(mut st: InetcommExtState, hwnd: u64, p_msg: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if hwnd != 0u64 && !InetcommExtHost.is_window(hwnd) { return E_INVALIDARG }
+    let source_text: str = ""
+    if p_msg != 0u64 {
+        if !is_valid_com_slot(st, p_msg, 0u32) { return E_INVALIDARG }
+        let p_msg_iface = match safe_com_qi(mut st, p_msg, IID_IMIME_MESSAGE) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        if !is_valid_com_slot(st, p_msg_iface, 9u32) {
+            safe_com_release(mut st, p_msg_iface)
+            return E_INVALIDARG
+        }
+        let stm_slot = heap_alloc_raw(mut st, 8u64)
+        if stm_slot == 0u64 {
+            safe_com_release(mut st, p_msg_iface)
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(stm_slot, 0u64)
+        let hr = call_com_slot(mut st, p_msg_iface, 9u32, stm_slot, 0u64, 0u64, 0u64, 0u64)
+        let p_stm = guest_rd_u64(stm_slot) ?? 0u64
+        heap_free_raw(mut st, stm_slot)
+        safe_com_release(mut st, p_msg_iface)
+        if hr == MIME_E_NOT_FOUND {
+            source_text = ""
+        } else if hr < 0i32 {
+            return hr
+        } else if p_stm != 0u64 {
+            let bytes_res = istream_read_all_err(mut st, p_stm, MAX_VIEW_SOURCE_BYTES, true)
+            safe_com_release(mut st, p_stm)
+            match bytes_res {
+                .Ok(b) => { source_text = decode_html_bytes(b.view_of()) }
+                .Err(e) => return e
+            }
+        }
+        if hwnd != 0u64 && !InetcommExtHost.is_window(hwnd) { return E_INVALIDARG }
+    }
+    if !InetcommExtHost.ensure_richedit20w() { return MIMEEDIT_E_CANTLOADRICHEDIT }
+    let token = st.next_view_token
+    st.next_view_token = wrap_add_u64(st.next_view_token, 1u64)
+    if st.next_view_token == 0u64 { st.next_view_token = 1u64 }
+    st.pending_views.insert(token, PendingViewSource {
+        text: move source_text
+        initialized_hwnd: 0u64
+        has_initialized: false
+        edit_ok: false
+    })
+    let tmpl = build_view_source_template()
+    let proc_va = callback_va(st, CB_SLOT_VIEW_SOURCE_DLGPROC)
+    let hdlg = InetcommExtHost.create_modeless_dialog(tmpl.view_of(), hwnd, proc_va, token)
+    let (init_ok, edit_ok) = match st.pending_views.remove(token) {
+        .Some(ps) => (ps.has_initialized && ps.initialized_hwnd == hdlg, ps.edit_ok)
+        .None => (false, false)
+    }
+    if hdlg == 0u64 || !init_ok || !edit_ok || !InetcommExtHost.is_window(hdlg) || !st.live_view_dialogs.contains(hdlg) {
+        if hdlg != 0u64 && InetcommExtHost.is_window(hdlg) { InetcommExtHost.destroy_window(hdlg) }
+        if hdlg != 0u64 { let _ = st.live_view_dialogs.remove(hdlg) }
+        return if hdlg != 0u64 && !edit_ok { MIMEEDIT_E_CANTLOADRICHEDIT } else { E_OUTOFMEMORY }
+    }
+    InetcommExtHost.show_window(hdlg, SW_SHOW)
+    S_OK
+}

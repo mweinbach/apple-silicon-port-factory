@@ -1,0 +1,988 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm.rs and inetcomm/*.rs (slice 0x79).
+// Adapted from Wine 11.23 and Wine 12.0-rc2 dlls/inetcomm/ and
+// include/{mimeole,mshtml}.idl, include/commdlg.h.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core constants, GUIDs, HRESULTs, Win64 ABI contract types, fail-closed
+/// `InetcommExtHost` service, and caller-owned `InetcommExtState` for
+/// `win32_inetcomm_ext` (Wave W5 slot `0x79`).
+namespace win32_inetcomm_ext
+
+/// Package ABI version for `win32_inetcomm_ext`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered in `DllRegistry`.
+pub const INETCOMM_DLL: str = "inetcomm.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_7900_0000, 0xFFFF_4000_7A00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7900_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `.FnPtr` exports registered by `win32_inetcomm_ext` (`0..34`).
+pub const EXPORT_COUNT: u64 = 34u64
+/// Exclusive upper bound of the default primary export dispatch range.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the default primary export dispatch range.
+pub const DISPATCH_END: u64 = EXPORT_DISPATCH_END
+/// Exclusive upper bound of the reserved 16 MiB slot `0x79` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_7A00_0000u64
+/// Offset from `dispatch_base` to the internal COM vtable / callback thunk sub-band.
+pub const COM_VTABLE_OFFSET: u64 = 0x0001_0000u64
+/// Default base VA of internal COM vtable and callback dispatch tokens.
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + COM_VTABLE_OFFSET
+/// Byte stride between interface IDs inside the COM vtable sub-band (256 slots/iface).
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+/// Number of internal COM vtable / callback interface tables (`0..14`).
+pub const COM_VTABLE_IFACE_COUNT: u32 = 14u32
+/// Total vtable/callback thunk slots across all 14 internal interfaces.
+pub const TOTAL_VTABLE_SLOTS: u64 = 345u64
+/// Exclusive upper bound of the default COM vtable dispatch sub-band.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+/// Number of exported `.DataPtr` globals (`inetcomm.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Byte offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20u64
+/// Default maximum character count scanned for bounded guest strings.
+pub const DEFAULT_MAX_STR_LEN: u64 = 1_048_576u64
+
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+priv const MAX_COM_CALL_DEPTH: u32 = 16u32
+priv const MAX_SAVE_DIALOG_DEPTH: u32 = 8u32
+priv const UNKNOWN_OID_BUF_LEN: u64 = 256u64
+
+// Internal COM interface table indices (dense `u32`, zero top-byte tags).
+pub const IFACE_HASH_TABLE: u32 = 0u32          // IHashTable (9 slots)
+pub const IFACE_HEADER_TABLE: u32 = 1u32        // IMimeHeaderTable (20 slots)
+pub const IFACE_ENUM_HEADER_ROWS: u32 = 2u32    // IMimeEnumHeaderRows (8 slots)
+pub const IFACE_ENUM_PROPERTIES: u32 = 3u32     // IMimeEnumProperties (8 slots)
+pub const IFACE_MESSAGE_PARTS: u32 = 4u32       // IMimeMessageParts (8 slots)
+pub const IFACE_ENUM_MESSAGE_PARTS: u32 = 5u32  // IMimeEnumMessageParts (8 slots)
+pub const IFACE_HTML_DOC: u32 = 6u32            // IHTMLDocument2 (116 slots)
+pub const IFACE_HTML_DOC_PERSIST: u32 = 7u32    // IPersistStreamInit (9 slots)
+pub const IFACE_HTML_ELEM: u32 = 8u32           // IHTMLElement (94 slots)
+pub const IFACE_HTML_BODY: u32 = 9u32           // IHTMLBodyElement (9 slots)
+pub const IFACE_HTML_STYLE: u32 = 10u32         // IHTMLStyle (27 slots)
+pub const IFACE_HTML_COLL: u32 = 11u32          // IHTMLElementCollection (13 slots)
+pub const IFACE_CALLBACKS: u32 = 12u32          // internal dialog procs (2 slots)
+pub const IFACE_MEM_STREAM: u32 = 13u32         // internal IStream fallback (14 slots)
+
+/// Slot counts per internal interface (`9+20+8+8+8+8+116+9+94+9+27+13+2+14 = 345`).
+pub const VTABLE_SLOT_COUNTS: [u32; 14] = [
+    9u32, 20u32, 8u32, 8u32, 8u32, 8u32, 116u32, 9u32, 94u32, 9u32, 27u32, 13u32, 2u32, 14u32,
+]
+
+/// Internal callback slot indices under `IFACE_CALLBACKS`.
+pub const CB_SLOT_VIEW_SOURCE_DLGPROC: u32 = 0u32
+pub const CB_SLOT_HEADLESS_SAVE_BRIDGE: u32 = 1u32
+
+// Internal COM object kind discriminants (dense `u32`, never top-byte `u64` tags).
+priv const KIND_HASH_TABLE: u32 = 1u32
+priv const KIND_HEADER_TABLE: u32 = 2u32
+priv const KIND_ENUM_HEADER_ROWS: u32 = 3u32
+priv const KIND_ENUM_PROPERTIES: u32 = 4u32
+priv const KIND_MESSAGE_PARTS: u32 = 5u32
+priv const KIND_ENUM_MESSAGE_PARTS: u32 = 6u32
+priv const KIND_HTML_DOC: u32 = 7u32
+priv const KIND_HTML_ELEM: u32 = 8u32
+priv const KIND_HTML_STYLE: u32 = 9u32
+priv const KIND_HTML_COLL: u32 = 10u32
+priv const KIND_MEM_STREAM: u32 = 11u32
+
+// Static ASCII string IDs placed in the sealed `PROT_READ` page.
+priv const STR_ID_UNKNOWN: u64 = 0u64
+priv const STR_ID_RC2: u64 = 1u64
+priv const STR_ID_RC2_40: u64 = 2u64
+priv const STR_ID_RC2_64: u64 = 3u64
+priv const STR_ID_RC2_128: u64 = 4u64
+priv const STR_ID_3DES: u64 = 5u64
+priv const STR_ID_DES: u64 = 6u64
+priv const STR_ID_SKIPJACK: u64 = 7u64
+priv const STR_ID_SHA1: u64 = 8u64
+priv const STR_ID_MD5: u64 = 9u64
+priv const STATIC_STR_COUNT: u64 = 10u64
+
+priv const STATIC_STR_VALUES: [str; 10] = [
+    "Unknown",
+    "RC2",
+    "RC2 (40-bit)",
+    "RC2 (64-bit)",
+    "RC2 (128-bit)",
+    "3DES",
+    "DES",
+    "SKIPJACK",
+    "SHA1",
+    "MD5",
+]
+
+// ---------------------------------------------------------------------------
+// HRESULT & Win32 / MIME / MimeEdit constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+
+pub const STRSAFE_S_TRUNCATED: i32 = 0x0004_01A0i32
+pub const MIMEEDIT_S_OPENFILE: i32 = 0x000C_1750i32
+
+pub const MIME_E_NO_DATA: i32 = -0x7FF331FBi32                 // 0x800CCE05
+pub const MIME_E_NOT_FOUND: i32 = -0x7FF331FBi32               // 0x800CCE05
+pub const MIME_E_BUFFER_TOO_SMALL: i32 = -0x7FF331FAi32        // 0x800CCE06
+pub const MIME_E_INVALID_ITEM_FLAGS: i32 = -0x7FF331F9i32      // 0x800CCE07
+pub const MIME_E_INVALID_HANDLE: i32 = -0x7FF331F7i32          // 0x800CCE09
+pub const MIME_E_CHARSET_TRANSLATE: i32 = -0x7FF331F6i32       // 0x800CCE0A
+pub const MIME_E_NOT_INITIALIZED: i32 = -0x7FF331F5i32         // 0x800CCE0B
+pub const MIME_E_INVALID_HEADER_NAME: i32 = -0x7FF331DFi32     // 0x800CCE21
+pub const MIME_E_INVALID_PROP_FLAGS: i32 = -0x7FF331DAi32      // 0x800CCE26
+pub const STG_E_WRITEFAULT: i32 = -0x7FFCFFE3i32               // 0x8003001D
+pub const STG_E_READFAULT: i32 = -0x7FFCFFE2i32                // 0x8003001E
+pub const STG_E_REVERTED: i32 = -0x7FFCFEFEi32                 // 0x80030102
+pub const CRYPT_E_ASN1_CORRUPT: i32 = -0x7FF6CEFEi32           // 0x80093102
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8FF86i32  // 0x8007007A
+pub const HR_FILE_EXISTS: i32 = -0x7FF8FFB0i32                 // 0x80070050
+pub const HR_USER_CANCEL: i32 = -0x7FFBEFF6i32                 // 0x8004100A
+pub const HR_ATTACH_FILE_NOT_FOUND: i32 = -0x7FFBEFABi32       // 0x80041055
+pub const MIMEEDIT_E_CANTLOADRICHEDIT: i32 = -0x7FF3E8FEi32    // 0x800C1702
+pub const MIMEEDIT_E_USERCANCEL: i32 = -0x7FF3E8FDi32          // 0x800C1703
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFDFFFDi32          // 0x80020003
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFDFFFAi32             // 0x80020006
+
+pub const TRUE_BOOL: i32 = 1i32
+pub const FALSE_BOOL: i32 = 0i32
+pub const IET_BINARY: u32 = 0u32
+pub const IET_7BIT: u32 = 4u32
+pub const IET_8BIT: u32 = 5u32
+pub const IET_RFC1522: u32 = 8u32
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_I4: u16 = 3u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+
+// ---------------------------------------------------------------------------
+// CLSIDs & IIDs (Windows mixed-endian `port_bytes.Guid`)
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x00000000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid { data1: 0x00020400u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISEQUENTIAL_STREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0C733A30u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8] }
+pub const IID_ISTREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000000Cu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST: port_bytes.Guid = port_bytes.Guid { data1: 0x0000010Cu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST_STREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x00000109u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST_STREAM_INIT: port_bytes.Guid = port_bytes.Guid { data1: 0x7FD52380u32, data2: 0x4E07u16, data3: 0x101Bu16, data4: [0xAEu8, 0x2Du8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8] }
+pub const CLSID_IHASH_TABLE: port_bytes.Guid = port_bytes.Guid { data1: 0x64577982u32, data2: 0x86D7u16, data3: 0x11D1u16, data4: [0xBDu8, 0xFCu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x10u8, 0x09u8] }
+pub const IID_IHASH_TABLE: port_bytes.Guid = port_bytes.Guid { data1: 0x64577981u32, data2: 0x86D7u16, data3: 0x11D1u16, data4: [0xBDu8, 0xFCu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x10u8, 0x09u8] }
+pub const IID_IMIME_HEADER_TABLE: port_bytes.Guid = port_bytes.Guid { data1: 0xFD853CD1u32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_ENUM_HEADER_ROWS: port_bytes.Guid = port_bytes.Guid { data1: 0xC558834Du32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_ENUM_PROPERTIES: port_bytes.Guid = port_bytes.Guid { data1: 0xFD853CEEu32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const CLSID_IMIME_MESSAGE_PARTS: port_bytes.Guid = port_bytes.Guid { data1: 0xFD853CDCu32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_MESSAGE_PARTS: port_bytes.Guid = port_bytes.Guid { data1: 0xC558834Fu32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_ENUM_MESSAGE_PARTS: port_bytes.Guid = port_bytes.Guid { data1: 0xC5588350u32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_PROPERTY_SET: port_bytes.Guid = port_bytes.Guid { data1: 0xFD853CD3u32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_BODY: port_bytes.Guid = port_bytes.Guid { data1: 0xC558834Cu32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_BODY_W: port_bytes.Guid = port_bytes.Guid { data1: 0x2F38042Bu32, data2: 0xD02Fu16, data3: 0x11D2u16, data4: [0xA0u8, 0x04u8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Cu8, 0x9Bu8, 0xB6u8] }
+pub const IID_IMIME_MESSAGE_TREE: port_bytes.Guid = port_bytes.Guid { data1: 0xFD853CD4u32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const IID_IMIME_MESSAGE: port_bytes.Guid = port_bytes.Guid { data1: 0xFD853CD5u32, data2: 0x7F86u16, data3: 0x11D0u16, data4: [0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8] }
+pub const CLSID_HTML_DOCUMENT: port_bytes.Guid = port_bytes.Guid { data1: 0x25336920u32, data2: 0x03F9u16, data3: 0x11CFu16, data4: [0x8Fu8, 0xD0u8, 0x00u8, 0xAAu8, 0x00u8, 0x68u8, 0x6Fu8, 0x13u8] }
+pub const IID_IHTML_DOCUMENT: port_bytes.Guid = port_bytes.Guid { data1: 0x626FC520u32, data2: 0xA41Eu16, data3: 0x11CFu16, data4: [0xA7u8, 0x31u8, 0x00u8, 0xA0u8, 0xC9u8, 0x08u8, 0x26u8, 0x37u8] }
+pub const IID_IHTML_DOCUMENT2: port_bytes.Guid = port_bytes.Guid { data1: 0x332C4425u32, data2: 0x26CBu16, data3: 0x11D0u16, data4: [0xB4u8, 0x83u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x01u8, 0x19u8] }
+pub const IID_IHTML_ELEMENT: port_bytes.Guid = port_bytes.Guid { data1: 0x3050F1FFu32, data2: 0x98B5u16, data3: 0x11CFu16, data4: [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8] }
+pub const IID_IHTML_BODY_ELEMENT: port_bytes.Guid = port_bytes.Guid { data1: 0x3050F1D8u32, data2: 0x98B5u16, data3: 0x11CFu16, data4: [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8] }
+pub const IID_IHTML_STYLE: port_bytes.Guid = port_bytes.Guid { data1: 0x3050F25Eu32, data2: 0x98B5u16, data3: 0x11CFu16, data4: [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8] }
+pub const IID_IHTML_ELEMENT_COLLECTION: port_bytes.Guid = port_bytes.Guid { data1: 0x3050F21Fu32, data2: 0x98B5u16, data3: 0x11CFu16, data4: [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8] }
+pub const CLSID_ATTACHMENT_SERVICES: port_bytes.Guid = port_bytes.Guid { data1: 0x4125DD96u32, data2: 0xE03Au16, data3: 0x4103u16, data4: [0x8Fu8, 0x70u8, 0xE0u8, 0x59u8, 0x7Du8, 0x80u8, 0x3Bu8, 0x9Cu8] }
+pub const IID_IATTACHMENT_EXECUTE: port_bytes.Guid = port_bytes.Guid { data1: 0x73DB1241u32, data2: 0x1E85u16, data3: 0x4581u16, data4: [0x8Eu8, 0x4Fu8, 0xA8u8, 0x1Eu8, 0x1Du8, 0x0Fu8, 0x8Cu8, 0x57u8] }
+pub const GUID_OE_CLIENT: port_bytes.Guid = port_bytes.Guid { data1: 0xDEEAA3ECu32, data2: 0x685Fu16, data3: 0x46AEu16, data4: [0x81u8, 0x10u8, 0x8Du8, 0x39u8, 0xA0u8, 0x55u8, 0x6Bu8, 0x78u8] }
+
+// ---------------------------------------------------------------------------
+// Uniform Wave contract types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (empty for `inetcomm.dll`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments passed from a `HostCall` stop.
+/// `rsp` points at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from `HostCall` register values (alias).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (`rsp` = shadow space).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read the `index`-th Win64 integer/pointer argument (0-based; `>= 4` from stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_STACK_ARG_BASE) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the `index`-th Win64 argument truncated to `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read the `index`-th Win64 argument truncated to `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the `index`-th Win64 argument truncated to `u16`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Decoded internal COM vtable / callback dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Return the synthetic thunk VA for `(base, iface, slot)` inside the 16 MiB band.
+pub fn vtable_slot_va_at(base: u64, iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    let .Some(vt_base) = checked_add64(base, COM_VTABLE_OFFSET) else { return .None }
+    let .Some(ioff) = checked_mul64(iface.to_u64(), COM_VTABLE_IFACE_STRIDE) else { return .None }
+    let .Some(soff) = checked_mul64(slot.to_u64(), DISPATCH_STRIDE) else { return .None }
+    let .Some(a) = checked_add64(vt_base, ioff) else { return .None }
+    checked_add64(a, soff)
+}
+
+/// Return the default synthetic thunk VA for `(iface, slot)`.
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    vtable_slot_va_at(DISPATCH_BASE, iface, slot)
+}
+
+/// Decode a synthetic COM vtable / callback thunk VA relative to `base`.
+pub fn decode_vtable_va_at(base: u64, va: u64) -> Option<VtableTarget> {
+    let .Some(vt_base) = checked_add64(base, COM_VTABLE_OFFSET) else { return .None }
+    let span = COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE
+    let .Some(vt_end) = checked_add64(vt_base, span) else { return .None }
+    if va < vt_base || va >= vt_end { return .None }
+    let rel = va - vt_base
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+/// Decode a synthetic COM vtable / callback thunk VA relative to `DISPATCH_BASE`.
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    decode_vtable_va_at(DISPATCH_BASE, va)
+}
+
+/// Convert a signed Win64 `HRESULT` / `i32` return code into the `RAX` value.
+pub fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+/// Charset descriptor bridged from sibling `win32_inetcomm_core` (`0x78`).
+@derive(Eq, Show)
+pub struct HostCharsetInfo {
+    pub handle: u64
+    pub name: str
+    pub cpi_internet: u32
+    pub cpi_windows: u32
+}
+
+/// Supported local CSP algorithm descriptor (`name`, max `bits`).
+@derive(Eq, Show)
+pub struct HostCspAlg {
+    pub name: str
+    pub bits: u32
+}
+
+/// Schema definition entry (`flags`, `number`, `kind`) bridged from `0x78`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSchemaDef {
+    pub id: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub number: u32 = 0u32
+    pub kind: u16 = 30u16
+}
+
+/// Opaque host-managed pinned newly created local guest file handle (dense `u64`, `0` = invalid).
+@derive(Copy, Eq, Show)
+pub struct HostPinnedFile {
+    pub id: u64
+}
+
+/// `SAFEARRAY` 1-D string/integer batch extracted by host `oleaut32`.
+@derive(Eq, Show)
+pub struct HostSafeArrayItem {
+    pub is_bstr: bool
+    pub is_i4: bool
+    pub text: str
+    pub int_val: i32
+}
+
+/// Optional host-integration service bridging `win32_inetcomm_ext` to
+/// `port-runner`, OS/VFS/dialog/shell/crypto services, and sibling
+/// `win32_inetcomm_core` (`0x78`).
+///
+/// The default `InetcommExtHost.Unavailable` layer fails closed on every
+/// external operation without faking success. Optional fallbacks (documented
+/// per method) only cover pure in-memory data operations (private `GuestHeap`
+/// `CoTaskMem`/`BSTR` allocation, built-in 17-entry charset table, built-in
+/// header schema, and internal read/write `IStream` scratch buffers).
+pub service InetcommExtHost default InetcommExtHost.Unavailable {
+    // Memory accessibility & guest callback dispatch
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_valid_com_target(obj: u64, slot: u32) -> bool
+    fn call_guest8(target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64
+
+    // CoTaskMem & BSTR allocators (`.None` -> private `GuestHeap` fallback; `.Some(0)` -> OOM)
+    fn task_alloc(size: u64) -> Option<u64>
+    fn task_free(ptr: u64) -> bool
+    fn bstr_alloc(text: str) -> Option<u64>
+    fn bstr_free(bstr: u64) -> bool
+
+    // Sibling `0x78` (`win32_inetcomm_core`) charset, schema & COM factory hooks
+    fn charset_default_handle() -> Option<u64>
+    fn charset_lookup_handle(handle: u64) -> Option<HostCharsetInfo>
+    fn charset_lookup_name(name: str) -> Option<HostCharsetInfo>
+    fn schema_lookup_by_id(id: u32) -> Option<str>
+    fn schema_lookup_by_name(lower: str) -> Option<str>
+    fn schema_definition(name: str) -> Option<Result<HostSchemaDef, i32>>
+    fn schema_has_parameters(name: str) -> Option<bool>
+    fn create_mime_message() -> Result<u64, i32>
+    fn create_memory_stream(data: [u8]) -> Option<u64>
+    fn mime_get_body_prop_w(p_msg: u64, h_body: u64, prop_id: u32) -> Result<str, i32>
+    fn mime_get_body_prop_a(p_msg: u64, h_body: u64, header_name: str) -> Result<str, i32>
+    fn bind_header_body(body_va: u64, iid: port_bytes.Guid) -> Result<u64, i32>
+
+    // Codepage conversion for non-UTF-8/ISO-8859-1/US-ASCII code pages (strict, no lossy sub)
+    fn mb_to_wide_strict(cp: u32, data: [u8]) -> Result<Vec<u16>, i32>
+    fn wide_to_mb_strict(cp: u32, units: [u16]) -> Result<Vec<u8>, i32>
+    fn wide_to_acp(units: [u16]) -> Option<Vec<u8>>
+    fn acp_to_wide(data: [u8]) -> Option<Vec<u16>>
+
+    // Crypto provider & certificate property hooks (`retail.rs` S/MIME)
+    fn probe_local_csp_algs(provider_name: Option<str>) -> Vec<HostCspAlg>
+    fn cert_key_prov_name(cert_ctx: u64) -> Option<str>
+
+    // Dialog, window & RichEdit hooks (`retail.rs`, `mime115.rs`, `attachments307.rs`)
+    fn send_dlg_item_msg_a(hwnd_dlg: u64, ctrl_id: i32, msg: u32, wp: u64, lp: u64) -> i64
+    fn send_dlg_item_msg_str_a(hwnd_dlg: u64, ctrl_id: i32, msg: u32, wp: u64, text: str) -> i64
+    fn is_window(hwnd: u64) -> bool
+    fn is_window_same_thread(hwnd: u64) -> Option<u64>
+    fn is_window_visible(hwnd: u64) -> bool
+    fn is_interactive_session() -> bool
+    fn has_modal_driver() -> bool
+    fn show_window(hwnd: u64, cmd: i32)
+    fn destroy_window(hwnd: u64)
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool)
+    fn get_dlg_item(hdlg: u64, ctrl_id: i32) -> u64
+    fn send_msg_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_msg_set_text_w(hwnd: u64, text: str) -> i64
+    fn pump_modal_dialog_step(hdlg: u64) -> bool
+    fn ensure_richedit20w() -> bool
+    fn create_modeless_dialog(tmpl: [u8], owner: u64, dlg_proc_va: u64, lparam: u64) -> u64
+
+    // Common file dialogs (`comdlg32`)
+    fn get_open_file_name(pofn: u64, wide: bool) -> bool
+    fn get_save_file_name(pofn: u64, wide: bool) -> bool
+
+    // Shell, shlwapi, icon & guest VFS file hooks
+    fn personal_folder_path() -> Option<str>
+    fn path_exists(win_path: str) -> bool
+    fn path_is_dir(win_path: str) -> bool
+    fn get_file_size(win_path: str) -> Option<u64>
+    fn sh_get_file_icon(path_or_ext: str, use_attrs: bool, large: bool) -> u64
+    fn load_copy_app_icon() -> u64
+    fn destroy_icon(h_icon: u64)
+    fn assoc_is_dangerous(ext: str) -> bool
+    fn path_is_html_content_type(win_path: str) -> Option<bool>
+    fn url_combine(base: str, rel: str) -> Option<str>
+    fn create_file_stream_write(win_path: str) -> Result<u64, i32>
+    fn create_file_stream_read(win_path: str) -> Result<u64, i32>
+
+    // Strict local guest filesystem pinning & `IAttachmentExecute` (`attachments307.rs`)
+    fn is_local_guest_mount_path(win_path: str) -> bool
+    fn read_local_guest_file(win_path: str, max_bytes: u64) -> Result<Vec<u8>, i32>
+    fn create_pinned_local_file(win_path: str, data: [u8]) -> Result<HostPinnedFile, i32>
+    fn pinned_file_still_bound(handle: HostPinnedFile) -> bool
+    fn pinned_file_rollback(handle: HostPinnedFile)
+    fn pinned_file_commit(handle: HostPinnedFile)
+    fn co_create_attachment_execute() -> Result<u64, i32>
+
+    // `oleaut32` SAFEARRAY extraction for `IHTMLDocument2::write` / `writeln`
+    fn read_safearray_1d(psa: u64, max_items: u64) -> Option<Vec<HostSafeArrayItem>>
+}
+
+/// Default fail-closed `InetcommExtHost` layer.
+pub layer InetcommExtHost.Unavailable: InetcommExtHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_valid_com_target(_obj: u64, _slot: u32) -> bool { false }
+    fn call_guest8(_target: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+        hr_to_rax(E_INVALIDARG)
+    }
+
+    fn task_alloc(_size: u64) -> Option<u64> { .None }
+    fn task_free(_ptr: u64) -> bool { false }
+    fn bstr_alloc(_text: str) -> Option<u64> { .None }
+    fn bstr_free(_bstr: u64) -> bool { false }
+
+    fn charset_default_handle() -> Option<u64> { .None }
+    fn charset_lookup_handle(_handle: u64) -> Option<HostCharsetInfo> { .None }
+    fn charset_lookup_name(_name: str) -> Option<HostCharsetInfo> { .None }
+    fn schema_lookup_by_id(_id: u32) -> Option<str> { .None }
+    fn schema_lookup_by_name(_lower: str) -> Option<str> { .None }
+    fn schema_definition(_name: str) -> Option<Result<HostSchemaDef, i32>> { .None }
+    fn schema_has_parameters(_name: str) -> Option<bool> { .None }
+    fn create_mime_message() -> Result<u64, i32> { .Err(CLASS_E_CLASSNOTAVAILABLE) }
+    fn create_memory_stream(_data: [u8]) -> Option<u64> { .None }
+    fn mime_get_body_prop_w(_p_msg: u64, _h_body: u64, _prop_id: u32) -> Result<str, i32> { .Err(MIME_E_NOT_FOUND) }
+    fn mime_get_body_prop_a(_p_msg: u64, _h_body: u64, _header_name: str) -> Result<str, i32> { .Err(MIME_E_NOT_FOUND) }
+    fn bind_header_body(_body_va: u64, _iid: port_bytes.Guid) -> Result<u64, i32> { .Err(E_NOINTERFACE) }
+
+    fn mb_to_wide_strict(_cp: u32, _data: [u8]) -> Result<Vec<u16>, i32> { .Err(MIME_E_CHARSET_TRANSLATE) }
+    fn wide_to_mb_strict(_cp: u32, _units: [u16]) -> Result<Vec<u8>, i32> { .Err(MIME_E_CHARSET_TRANSLATE) }
+    fn wide_to_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn acp_to_wide(_data: [u8]) -> Option<Vec<u16>> { .None }
+
+    fn probe_local_csp_algs(_provider_name: Option<str>) -> Vec<HostCspAlg> { [] }
+    fn cert_key_prov_name(_cert_ctx: u64) -> Option<str> { .None }
+
+    fn send_dlg_item_msg_a(_hwnd_dlg: u64, _ctrl_id: i32, _msg: u32, _wp: u64, _lp: u64) -> i64 { -1i64 }
+    fn send_dlg_item_msg_str_a(_hwnd_dlg: u64, _ctrl_id: i32, _msg: u32, _wp: u64, _text: str) -> i64 { -1i64 }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_window_same_thread(_hwnd: u64) -> Option<u64> { .None }
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn is_interactive_session() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) {}
+    fn destroy_window(_hwnd: u64) {}
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) {}
+    fn get_dlg_item(_hdlg: u64, _ctrl_id: i32) -> u64 { 0u64 }
+    fn send_msg_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_msg_set_text_w(_hwnd: u64, _text: str) -> i64 { 0i64 }
+    fn pump_modal_dialog_step(_hdlg: u64) -> bool { false }
+    fn ensure_richedit20w() -> bool { false }
+    fn create_modeless_dialog(_tmpl: [u8], _owner: u64, _dlg_proc_va: u64, _lparam: u64) -> u64 { 0u64 }
+
+    fn get_open_file_name(_pofn: u64, _wide: bool) -> bool { false }
+    fn get_save_file_name(_pofn: u64, _wide: bool) -> bool { false }
+
+    fn personal_folder_path() -> Option<str> { .None }
+    fn path_exists(_win_path: str) -> bool { false }
+    fn path_is_dir(_win_path: str) -> bool { false }
+    fn get_file_size(_win_path: str) -> Option<u64> { .None }
+    fn sh_get_file_icon(_path_or_ext: str, _use_attrs: bool, _large: bool) -> u64 { 0u64 }
+    fn load_copy_app_icon() -> u64 { 0u64 }
+    fn destroy_icon(_h_icon: u64) {}
+    fn assoc_is_dangerous(_ext: str) -> bool { false }
+    fn path_is_html_content_type(_win_path: str) -> Option<bool> { .None }
+    fn url_combine(_base: str, _rel: str) -> Option<str> { .None }
+    fn create_file_stream_write(_win_path: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_file_stream_read(_win_path: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn is_local_guest_mount_path(_win_path: str) -> bool { false }
+    fn read_local_guest_file(_win_path: str, _max_bytes: u64) -> Result<Vec<u8>, i32> { .Err(E_ACCESSDENIED) }
+    fn create_pinned_local_file(_win_path: str, _data: [u8]) -> Result<HostPinnedFile, i32> { .Err(E_ACCESSDENIED) }
+    fn pinned_file_still_bound(_handle: HostPinnedFile) -> bool { false }
+    fn pinned_file_rollback(_handle: HostPinnedFile) {}
+    fn pinned_file_commit(_handle: HostPinnedFile) {}
+    fn co_create_attachment_execute() -> Result<u64, i32> { .Err(REGDB_E_CLASSNOTREG) }
+
+    fn read_safearray_1d(_psa: u64, _max_items: u64) -> Option<Vec<HostSafeArrayItem>> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Internal object records stored inside `InetcommExtState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ComEntry {
+    kind: u32
+    iface: u32
+    id: u32
+    base: u64
+    size: u64
+}
+
+@derive(Eq, Show)
+priv struct HashEntry {
+    key: Vec<u8>
+    value: u64
+}
+
+priv struct HashTableObj {
+    refs: u32
+    base: u64
+    initialized: bool
+    dupe_keys: bool
+    entries: Vec<HashEntry>
+    cursor: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct HeaderPropAttrs {
+    kind: u16 = 30u16
+    has_charset: bool = false
+    charset: u64 = 0u64
+    encoding: u32 = 0u32
+}
+
+priv struct HeaderRow {
+    handle: u64
+    number: u32
+    name: str
+    space: bool
+    is_wire: bool
+    wire: Vec<u8>
+    text: str
+    attrs: HeaderPropAttrs
+}
+
+priv struct HeaderBody {
+    refs: u32
+    dirty: bool
+    readonly: bool
+    charset: u64
+    revision: u64
+    base_offset: u64
+    external_body_va: u64
+    items: Vec<HeaderRow>
+}
+
+@derive(Copy)
+priv struct HeaderTableObj {
+    refs: u32
+    base: u64
+    body_id: u32
+}
+
+priv struct EnumRowEntry {
+    handle: u64
+    has_text: bool
+    name: str
+    data: Vec<u8>
+}
+
+priv struct EnumPropEntry {
+    handle: u64
+    id: u32
+    has_name: bool
+    name: str
+}
+
+priv struct EnumHeaderRowsObj {
+    refs: u32
+    base: u64
+    entries: Vec<EnumRowEntry>
+    cursor: u64
+}
+
+priv struct EnumPropertiesObj {
+    refs: u32
+    base: u64
+    entries: Vec<EnumPropEntry>
+    cursor: u64
+}
+
+priv struct MessagePartsObj {
+    refs: u32
+    base: u64
+    parts: Vec<u64>
+}
+
+priv struct EnumMessagePartsObj {
+    refs: u32
+    base: u64
+    parts: Vec<u64>
+    cursor: u64
+}
+
+priv struct MimeHtmlState {
+    refs: u32
+    raw_html: str
+    title: str
+    url: str
+    base_href: str
+    body_background: str
+    body_style_bg_image: str
+    css_body_bg_image: str
+    body_inner_html: str
+    body_inner_text: str
+    images: Vec<str>
+    bgsounds: Vec<str>
+    embeds: Vec<str>
+    body_attrs: Map<str, str>
+    dirty: bool
+    ready_state: str
+}
+
+@derive(Copy)
+priv struct HtmlDocObj {
+    refs: u32
+    base: u64
+    html_id: u32
+}
+
+priv struct HtmlElemObj {
+    refs: u32
+    base: u64
+    html_id: u32
+    tag_name: str
+    is_body: bool
+    src_attr: str
+}
+
+@derive(Copy)
+priv struct HtmlStyleObj {
+    refs: u32
+    base: u64
+    html_id: u32
+}
+
+priv struct HtmlCollObj {
+    refs: u32
+    base: u64
+    html_id: u32
+    tag_name: str
+    items: Vec<str>
+}
+
+priv struct MemStreamObj {
+    refs: u32
+    base: u64
+    data: Vec<u8>
+    pos: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct AttachRecord {
+    stream_va: u64
+    icon_handle: u64
+    from_host: bool
+}
+
+priv struct PendingViewSource {
+    text: str
+    initialized_hwnd: u64
+    has_initialized: bool
+    edit_ok: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct LiveViewDialog {
+    closing: bool
+}
+
+priv struct LocalSchemaEntry {
+    id: u32
+    name: str
+    flags: u32
+    number: u32
+    kind: u16
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate subsystem state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free state for `win32_inetcomm_ext` (slot `0x79`).
+/// All object IDs are dense `u32` (zero top-byte `u64` tag constants).
+pub struct InetcommExtState {
+    priv destroyed: bool
+    priv dispatch_base: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_task_allocs: Set<u64>
+    priv local_bstrs: Map<u64, u64> // bstr_ptr -> header_alloc_ptr
+
+    // Sealed `PROT_READ` page holding all 14 COM vtables + static ANSI strings.
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv vtbl_addrs: Vec<u64>
+    priv static_str_addrs: Vec<u64>
+    // Lazy 256-byte RW buffer on `heap` for `MimeOleAlgNameFromSMimeCap` unknown OID.
+    priv unknown_oid_buf_va: u64
+
+    priv com_call_depth: u32
+    priv save_dialog_depth: u32
+    priv next_id: u32
+    priv next_row_handle: u64
+    priv next_view_token: u64
+    priv default_charset_handle: u64
+
+    priv com_map: Map<u64, ComEntry>
+    priv com_spans: Map<u64, u64> // base -> size
+
+    priv hash_tables: Map<u32, HashTableObj>
+    priv header_bodies: Map<u32, HeaderBody>
+    priv header_tables: Map<u32, HeaderTableObj>
+    priv enum_header_rows: Map<u32, EnumHeaderRowsObj>
+    priv enum_properties: Map<u32, EnumPropertiesObj>
+    priv message_parts: Map<u32, MessagePartsObj>
+    priv enum_message_parts: Map<u32, EnumMessagePartsObj>
+    priv html_states: Map<u32, MimeHtmlState>
+    priv html_docs: Map<u32, HtmlDocObj>
+    priv html_elems: Map<u32, HtmlElemObj>
+    priv html_styles: Map<u32, HtmlStyleObj>
+    priv html_colls: Map<u32, HtmlCollObj>
+    priv mem_streams: Map<u32, MemStreamObj>
+
+    priv cap_buffers: Map<u64, bool> // ptr -> from_host
+    priv attachments: Map<u64, AttachRecord>
+    priv last_open_dir: str
+
+    priv pending_views: Map<u64, PendingViewSource>
+    priv live_view_dialogs: Map<u64, LiveViewDialog>
+
+    priv local_schema_next_id: u32
+    priv local_schema_by_name: Map<str, LocalSchemaEntry>
+}
+
+/// Construct an empty, lazy `InetcommExtState` at the default `DISPATCH_BASE`.
+pub fn InetcommExtState.new() -> InetcommExtState {
+    InetcommExtState.with_dispatch_base(DISPATCH_BASE)
+}
+
+/// Construct an empty, lazy `InetcommExtState` targeting a custom dispatch band base.
+pub fn InetcommExtState.with_dispatch_base(base: u64) -> InetcommExtState {
+    InetcommExtState {
+        destroyed: false
+        dispatch_base: if base == 0u64 { DISPATCH_BASE } else { base }
+        heap: .None
+        local_task_allocs: Set.new()
+        local_bstrs: Map.new()
+        static_page_va: 0u64
+        static_page_len: 0u64
+        vtbl_addrs: []
+        static_str_addrs: []
+        unknown_oid_buf_va: 0u64
+        com_call_depth: 0u32
+        save_dialog_depth: 0u32
+        next_id: 1u32
+        next_row_handle: 1u64
+        next_view_token: 1u64
+        default_charset_handle: 1u64 // utf-8 in built-in table
+        com_map: Map.new()
+        com_spans: Map.new()
+        hash_tables: Map.new()
+        header_bodies: Map.new()
+        header_tables: Map.new()
+        enum_header_rows: Map.new()
+        enum_properties: Map.new()
+        message_parts: Map.new()
+        enum_message_parts: Map.new()
+        html_states: Map.new()
+        html_docs: Map.new()
+        html_elems: Map.new()
+        html_styles: Map.new()
+        html_colls: Map.new()
+        mem_streams: Map.new()
+        cap_buffers: Map.new()
+        attachments: Map.new()
+        last_open_dir: ""
+        pending_views: Map.new()
+        live_view_dialogs: Map.new()
+        local_schema_next_id: 0x100u32
+        local_schema_by_name: Map.new()
+    }
+}
+
+/// Release all owned guest memory, sealed vtable page, and host-held icons /
+/// task allocations / external COM refs. Idempotent; dispatch returns `.None` afterward.
+pub fn InetcommExtState.destroy_with_host(mut st: InetcommExtState) needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+
+    // Free tracked host-allocated capability buffers and attachment records.
+    let cap_keys = st.cap_buffers.keys_view()
+    let cap_list: Vec<u64> = []
+    for i in 0u64..cap_keys.len() {
+        cap_list.push(cap_keys[i])
+    }
+    for i in 0u64..cap_list.len() {
+        let p = cap_list[i]
+        if st.cap_buffers.remove(p) is .Some(from_host) {
+            if from_host {
+                let _ = InetcommExtHost.task_free(p)
+            }
+        }
+    }
+
+    let att_keys = st.attachments.keys_view()
+    let att_list: Vec<u64> = []
+    for i in 0u64..att_keys.len() {
+        att_list.push(att_keys[i])
+    }
+    for i in 0u64..att_list.len() {
+        let p = att_list[i]
+        if st.attachments.remove(p) is .Some(rec) {
+            if rec.from_host {
+                let _ = InetcommExtHost.task_free(p)
+            }
+            if rec.icon_handle != 0u64 {
+                InetcommExtHost.destroy_icon(rec.icon_handle)
+            }
+        }
+    }
+
+    if st.static_page_va != 0u64 && st.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_page_va, st.static_page_len)).is_ok()
+    }
+    st.static_page_va = 0u64
+    st.static_page_len = 0u64
+    st.vtbl_addrs = []
+    st.static_str_addrs = []
+    st.unknown_oid_buf_va = 0u64
+
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.local_task_allocs = Set.new()
+    st.local_bstrs = Map.new()
+    st.com_map = Map.new()
+    st.com_spans = Map.new()
+    st.hash_tables = Map.new()
+    st.header_bodies = Map.new()
+    st.header_tables = Map.new()
+    st.enum_header_rows = Map.new()
+    st.enum_properties = Map.new()
+    st.message_parts = Map.new()
+    st.enum_message_parts = Map.new()
+    st.html_states = Map.new()
+    st.html_docs = Map.new()
+    st.html_elems = Map.new()
+    st.html_styles = Map.new()
+    st.html_colls = Map.new()
+    st.mem_streams = Map.new()
+    st.cap_buffers = Map.new()
+    st.attachments = Map.new()
+    st.last_open_dir = ""
+    st.pending_views = Map.new()
+    st.live_view_dialogs = Map.new()
+    st.local_schema_by_name = Map.new()
+}
+
+/// Release all owned guest memory and tables under `InetcommExtHost.Unavailable`.
+/// Idempotent; dispatch returns `.None` afterward.
+pub fn InetcommExtState.destroy(mut st: InetcommExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { InetcommExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has been called.
+pub fn InetcommExtState.is_destroyed(st: InetcommExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the count of live COM object headers owned by `st`.
+pub fn InetcommExtState.live_object_count(st: InetcommExtState) -> u64 {
+    st.com_spans.len()
+}
+
+/// Free a `CoTaskMem` pointer allocated from `st`'s private fallback `GuestHeap`.
+pub fn InetcommExtState.try_free_alloc(mut st: InetcommExtState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if st.destroyed || ptr == 0u64 {
+        return false
+    }
+    if !st.local_task_allocs.remove(ptr) {
+        return false
+    }
+    heap_free_raw(mut st, ptr)
+    true
+}
+
+/// Free a `BSTR` allocated from `st`'s private fallback `GuestHeap`.
+pub fn InetcommExtState.try_free_bstr(mut st: InetcommExtState, bstr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if st.destroyed || bstr == 0u64 {
+        return false
+    }
+    let .Some(hdr) = st.local_bstrs.remove(bstr) else { return false }
+    heap_free_raw(mut st, hdr)
+    true
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_st: InetcommExtState) -> Vec<DataExport> {
+    []
+}

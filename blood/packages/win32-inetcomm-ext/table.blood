@@ -1,0 +1,1130 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/table.rs and table/stream.rs.
+// IDL and vtable layout adapted from Wine 12.0-rc2 include/mimeole.idl,
+// Copyright 2007 Robert Shearman for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IMimeHeaderTable` (20-slot vtable), `IPersistStream` header serialization
+/// and loading, ordered `HeaderBody` rows, and built-in MIME header schema
+/// lookups (delegating to `InetcommExtHost` when sibling `0x78` is wired).
+namespace win32_inetcomm_ext
+
+pub const HTF_NAMEINDATA: u32 = 1u32
+pub const HTF_ENUMHANDLESONLY: u32 = 2u32
+priv const MPF_ADDRESS: u32 = 0x04u32
+priv const MPF_HASPARAMS: u32 = 0x08u32
+priv const MPF_MIME: u32 = 0x10u32
+priv const MAX_HEADER_ROWS: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Built-in MIME property schema fallback (matches `properties.rs` / `schema.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn builtin_header_by_id(id: u32) -> Option<str> {
+    match id {
+        2u32 => .Some("X-Newsgroup")
+        3u32 => .Some("Newsgroups")
+        4u32 => .Some("References")
+        5u32 => .Some("Subject")
+        6u32 => .Some("From")
+        7u32 => .Some("Message-ID")
+        8u32 => .Some("Return-Path")
+        9u32 => .Some("Rr")
+        10u32 => .Some("Return-Receipt-To")
+        11u32 => .Some("Apparently-To")
+        12u32 => .Some("Date")
+        13u32 => .Some("Received")
+        14u32 => .Some("Reply-To")
+        15u32 => .Some("X-Mailer")
+        16u32 => .Some("Bcc")
+        17u32 => .Some("MIME-Version")
+        18u32 => .Some("Content-Type")
+        19u32 => .Some("Content-Transfer-Encoding")
+        20u32 => .Some("Content-ID")
+        21u32 => .Some("Content-Description")
+        22u32 => .Some("Content-Disposition")
+        23u32 => .Some("Content-Base")
+        24u32 => .Some("Content-Location")
+        25u32 => .Some("To")
+        26u32 => .Some("Path")
+        27u32 => .Some("Followup-To")
+        28u32 => .Some("Expires")
+        29u32 => .Some("Cc")
+        30u32 => .Some("Control")
+        31u32 => .Some("Distribution")
+        32u32 => .Some("Keywords")
+        33u32 => .Some("Summary")
+        34u32 => .Some("Approved")
+        35u32 => .Some("Lines")
+        36u32 => .Some("Xref")
+        37u32 => .Some("Organization")
+        38u32 => .Some("X-Newsreader")
+        39u32 => .Some("X-Priority")
+        40u32 => .Some("X-MSMail-Priority")
+        41u32 => .Some("par:content-disposition:filename")
+        42u32 => .Some("par:content-type:boundary")
+        43u32 => .Some("par:content-type:charset")
+        44u32 => .Some("par:content-type:name")
+        47u32 => .Some("att:pri-content-type")
+        48u32 => .Some("att:sub-content-type")
+        55u32 => .Some("Comment")
+        56u32 => .Some("Encoding")
+        57u32 => .Some("Encrypted")
+        58u32 => .Some("X-Offsets")
+        59u32 => .Some("X-Unsent")
+        60u32 => .Some("X-ArticleId")
+        61u32 => .Some("Sender")
+        73u32 => .Some("Disposition-Notification-To")
+        74u32 => .Some("par:Content-Type:reply-type")
+        75u32 => .Some("par:Content-Type:format")
+        77u32 => .Some("In-Reply-To")
+        _ => .None
+    }
+}
+
+priv fn builtin_header_id_by_lower(low: str) -> Option<(u32, str)> {
+    let ids: [u32; 56] = [
+        2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32,
+        14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32,
+        26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 32u32, 33u32, 34u32, 35u32, 36u32, 37u32,
+        38u32, 39u32, 40u32, 41u32, 42u32, 43u32, 44u32, 47u32, 48u32, 55u32, 56u32, 57u32,
+        58u32, 59u32, 60u32, 61u32, 73u32, 74u32, 75u32, 77u32,
+    ]
+    for i in 0u64..56u64 {
+        let id = ids[i]
+        if builtin_header_by_id(id) is .Some(name) {
+            if eq_ascii_ci(name, low) {
+                return .Some((id, move name))
+            }
+        }
+    }
+    .None
+}
+
+priv fn builtin_schema_flags(id: u32) -> u32 {
+    match id {
+        6u32 | 8u32 | 10u32 | 11u32 | 14u32 | 16u32 | 25u32 | 29u32 | 61u32 => MPF_ADDRESS
+        18u32 | 22u32 => MPF_MIME | MPF_HASPARAMS
+        x if x >= 17u32 && x <= 24u32 => MPF_MIME
+        _ => 0u32
+    }
+}
+
+priv fn schema_definition(mut st: InetcommExtState, name: str) -> Result<HostSchemaDef, i32> needs {
+    InetcommExtHost,
+} {
+    if InetcommExtHost.schema_definition(name) is .Some(res) {
+        return res
+    }
+    let low = to_ascii_lower(name)
+    if builtin_header_id_by_lower(low) is .Some((id, _)) {
+        return .Ok(HostSchemaDef { id, flags: builtin_schema_flags(id), number: 0u32, kind: VT_LPSTR })
+    }
+    if st.local_schema_by_name.get_view_str(low) is .Some(e) {
+        return .Ok(HostSchemaDef { id: e.id, flags: e.flags, number: e.number, kind: e.kind })
+    }
+    let id = st.local_schema_next_id
+    if id > 0xFFFFu32 { return .Err(E_OUTOFMEMORY) }
+    st.local_schema_next_id += 1u32
+    st.local_schema_by_name.insert(move low, LocalSchemaEntry {
+        id
+        name: name.clone()
+        flags: 0u32
+        number: 0u32
+        kind: VT_LPSTR
+    })
+    .Ok(HostSchemaDef { id, flags: 0u32, number: 0u32, kind: VT_LPSTR })
+}
+
+priv fn schema_has_parameters(st: InetcommExtState, name: str) -> bool needs { InetcommExtHost } {
+    if InetcommExtHost.schema_has_parameters(name) is .Some(v) { return v }
+    let low = to_ascii_lower(name)
+    if builtin_header_id_by_lower(low) is .Some((id, _)) {
+        return (builtin_schema_flags(id) & MPF_HASPARAMS) != 0u32
+    }
+    if st.local_schema_by_name.get_view_str(low) is .Some(e) {
+        return (e.flags & MPF_HASPARAMS) != 0u32
+    }
+    false
+}
+
+priv fn resolve_header_name_arg(mut st: InetcommExtState, name_va: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if name_va == 0u64 { return .Err(E_INVALIDARG) }
+    if name_va <= 0xFFFFu64 {
+        let id = name_va.to_u32()
+        let found: Option<str> = InetcommExtHost.schema_lookup_by_id(id)
+        let resolved = match found {
+            .Some(s) => move s
+            .None => match builtin_header_by_id(id) {
+                .Some(s) => move s
+                .None => {
+                    let hit: Option<str> = .None
+                    for e in st.local_schema_by_name.values_view() {
+                        if e.id == id {
+                            hit = .Some(e.name.clone())
+                            break
+                        }
+                    }
+                    let .Some(s) = hit else { return .Err(MIME_E_NOT_FOUND) }
+                    move s
+                }
+            }
+        }
+        if resolved.contains(":") { return .Err(MIME_E_INVALID_HEADER_NAME) }
+        return .Ok(move resolved)
+    }
+    let raw = match read_raw_header_cstr(name_va) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    let name = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(MIME_E_INVALID_HEADER_NAME)
+    }
+    let nr: [u8] = name
+    if nr.len() == 0u64 { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    for i in 0u64..nr.len() {
+        if !is_ascii_graphic(nr[i]) { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    }
+    let low = to_ascii_lower(name)
+    if InetcommExtHost.schema_lookup_by_name(low) is .Some(canon) {
+        if canon.contains(":") { return .Err(MIME_E_INVALID_HEADER_NAME) }
+        return .Ok(move canon)
+    }
+    if builtin_header_id_by_lower(low) is .Some((_, canon)) {
+        if canon.contains(":") { return .Err(MIME_E_INVALID_HEADER_NAME) }
+        return .Ok(move canon)
+    }
+    if st.local_schema_by_name.get_view_str(low) is .Some(e) {
+        if e.name.contains(":") { return .Err(MIME_E_INVALID_HEADER_NAME) }
+        return .Ok(e.name.clone())
+    }
+    if name.contains(":") { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    .Ok(move name)
+}
+
+// ---------------------------------------------------------------------------
+// Header row helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_row_handle(mut st: InetcommExtState) -> u64 {
+    let h = st.next_row_handle
+    st.next_row_handle = wrap_add_u64(st.next_row_handle, 1u64)
+    if st.next_row_handle == 0u64 { st.next_row_handle = 1u64 }
+    h
+}
+
+priv fn row_matches(row_name: str, filter: Option<str>) -> bool {
+    match filter {
+        .None => true
+        .Some(f) => eq_ascii_ci(row_name, f)
+    }
+}
+
+priv fn row_plain(st: InetcommExtState, row: HeaderRow) -> Result<str, i32> needs { InetcommExtHost } {
+    if row.is_wire {
+        decode_property(st, row.wire.view_of())
+    } else {
+        .Ok(row.text.clone())
+    }
+}
+
+priv fn row_wire(
+    st: InetcommExtState,
+    row: HeaderRow,
+    charset: u64,
+    include_name: bool,
+) -> Result<Vec<u8>, i32> needs { InetcommExtHost } {
+    let out = std.bytes.Bytes.new()
+    if include_name {
+        out.push_str(row.name)
+        out.push_byte(':')
+        if row.space { out.push_byte(' ') }
+    }
+    if row.is_wire {
+        out.push_bytes(row.wire.view_of())
+    } else {
+        let cs = if row.attrs.has_charset { row.attrs.charset } else { charset }
+        let enc = match encode_property_as(st, row.text, cs, row.attrs.encoding) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+        out.push_str(enc)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn clone_header_row(row: HeaderRow, new_handle: u64) -> HeaderRow {
+    HeaderRow {
+        handle: new_handle
+        number: row.number
+        name: row.name.clone()
+        space: row.space
+        is_wire: row.is_wire
+        wire: clone_bytes(row.wire.view_of())
+        text: row.text.clone()
+        attrs: row.attrs
+    }
+}
+
+/// Stable sort by `number` (insertion sort — preserves order for equal row numbers).
+priv fn sort_rows_by_number(mut items: Vec<HeaderRow>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && items[j - 1u64].number > items[j].number {
+            items.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn body_push_row(
+    mut st: InetcommExtState,
+    mut body: HeaderBody,
+    move name: str,
+    is_wire: bool,
+    move wire: Vec<u8>,
+    move text: str,
+    space: bool,
+) -> u64 {
+    let handle = alloc_row_handle(mut st)
+    let number = if body.items.is_empty() {
+        1u32
+    } else {
+        sat_add_u32(body.items[body.items.len() - 1u64].number, 1u32)
+    }
+    body.items.push(HeaderRow {
+        handle
+        number
+        name: move name
+        space
+        is_wire
+        wire: move wire
+        text: move text
+        attrs: HeaderPropAttrs {}
+    })
+    body.revision = wrap_add_u64(body.revision, 1u64)
+    handle
+}
+
+priv fn body_find_index(body: HeaderBody, handle: u64) -> Option<u64> {
+    for i in 0u64..body.items.len() {
+        if body.items[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn header_body_first_plain(st: InetcommExtState, body_id: u32, key: str) -> Result<Option<str>, i32> needs {
+    InetcommExtHost,
+} {
+    let .Some(body) = st.header_bodies.get_view(body_id) else { return .Err(E_INVALIDARG) }
+    for i in 0u64..body.items.len() {
+        if eq_ascii_ci(body.items[i].name, key) {
+            let p = match row_plain(st, body.items[i]) {
+                .Ok(s) => move s
+                .Err(hr) => return .Err(hr)
+            }
+            return .Ok(.Some(move p))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn valid_header_name(data: [u8]) -> Result<str, i32> {
+    if data.len() == 0u64 { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    for i in 0u64..data.len() {
+        if !is_ascii_graphic(data[i]) || data[i] == ':' {
+            return .Err(MIME_E_INVALID_HEADER_NAME)
+        }
+    }
+    match (try std.text.from_utf8_slice(data)) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(MIME_E_INVALID_HEADER_NAME)
+    }
+}
+
+priv fn split_header_row(data: [u8]) -> Result<(str, bool, Vec<u8>), i32> {
+    let .Some(colon) = find_byte(data, ':') else { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    let name = match valid_header_name(data[0u64..colon]) {
+        .Ok(n) => move n
+        .Err(hr) => return .Err(hr)
+    }
+    let rest = data[colon + 1u64..data.len()]
+    let space = rest.len() > 0u64 && rest[0] == ' '
+    let val_start = if space { 1u64 } else { 0u64 }
+    .Ok((move name, space, clone_bytes(rest[val_start..rest.len()])))
+}
+
+priv fn checked_header_value(data: [u8]) -> Result<(), i32> {
+    let i = 0u64
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == '\r' {
+            if i + 2u64 < n && data[i + 1u64] == '\n' && (data[i + 2u64] == ' ' || data[i + 2u64] == '\t') {
+                i += 2u64
+                continue
+            }
+            return .Err(E_INVALIDARG)
+        }
+        if b == '\n' || b == 0u8 { return .Err(E_INVALIDARG) }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn header_filter(name_va: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if name_va == 0u64 { return .Ok(.None) }
+    let raw = match read_raw_header_cstr(name_va) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    match valid_header_name(raw.view_of()) {
+        .Ok(s) => .Ok(.Some(move s))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv struct CapturedHeaderInput {
+    has_name: bool
+    name: str
+    space: bool
+    data: Vec<u8>
+}
+
+priv fn capture_header_input(flags: u32, input_va: u64, count: u32) -> Result<CapturedHeaderInput, i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if (flags & not32(HTF_NAMEINDATA)) != 0u32 { return .Err(MIME_E_INVALID_ITEM_FLAGS) }
+    let n = count.to_u64()
+    let bytes: Vec<u8> = if n == 0u64 {
+        []
+    } else {
+        if input_va == 0u64 || !accessible(input_va, n, false) { return .Err(E_INVALIDARG) }
+        let .Some(b) = guest_read_bytes(input_va, n) else { return .Err(E_INVALIDARG) }
+        move b
+    }
+    if (flags & HTF_NAMEINDATA) != 0u32 {
+        let (name, space, val) = match split_header_row(bytes.view_of()) {
+            .Ok(t) => move t
+            .Err(hr) => return .Err(hr)
+        }
+        if checked_header_value(val.view_of()) is .Err(hr) { return .Err(hr) }
+        .Ok(CapturedHeaderInput { has_name: true, name: move name, space, data: move val })
+    } else {
+        if checked_header_value(bytes.view_of()) is .Err(hr) { return .Err(hr) }
+        .Ok(CapturedHeaderInput { has_name: false, name: "", space: true, data: move bytes })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPersistStream header block parsing & serialization
+// ---------------------------------------------------------------------------
+
+priv fn parse_header_block(mut st: InetcommExtState, base_offset: u64, bytes: [u8]) -> Result<Vec<HeaderRow>, i32> {
+    let items: Vec<HeaderRow> = []
+    let pos = 0u64
+    let n = bytes.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && bytes[line_end] != '\n' {
+            line_end += 1u64
+        }
+        let next_pos = if line_end < n { line_end + 1u64 } else { n }
+        let slice_end = if next_pos >= pos + 2u64 && bytes[next_pos - 2u64] == '\r' && bytes[next_pos - 1u64] == '\n' {
+            next_pos - 2u64
+        } else {
+            next_pos
+        }
+        let line = bytes[pos..slice_end]
+        if line.len() > 0u64 && (line[0] == ' ' || line[0] == '\t') {
+            if checked_header_value(line) is .Err(hr) { return .Err(hr) }
+            if items.is_empty() { return .Err(MIME_E_INVALID_HEADER_NAME) }
+            let last_idx = items.len() - 1u64
+            let combined = std.bytes.Bytes.with_capacity(items[last_idx].wire.len() + 2u64 + line.len())
+            combined.push_bytes(items[last_idx].wire.view_of())
+            combined.push_str("\r\n")
+            combined.push_bytes(line)
+            items[last_idx].wire = std.bytes.Bytes.into_vec(move combined)
+        } else {
+            if items.len() >= MAX_HEADER_ROWS { return .Err(MIME_E_BUFFER_TOO_SMALL) }
+            let (name, space, data) = match split_header_row(line) {
+                .Ok(t) => move t
+                .Err(hr) => return .Err(hr)
+            }
+            if checked_header_value(data.view_of()) is .Err(hr) { return .Err(hr) }
+            let handle = alloc_row_handle(mut st)
+            let number = (items.len() + 1u64).to_u32()
+            items.push(HeaderRow {
+                handle
+                number
+                name: move name
+                space
+                is_wire: true
+                wire: move data
+                text: ""
+                attrs: HeaderPropAttrs {}
+            })
+        }
+        pos = next_pos
+    }
+    let _ = base_offset
+    .Ok(move items)
+}
+
+priv fn ends_with_crlf_crlf(data: [u8]) -> bool {
+    let n = data.len()
+    n >= 4u64 && data[n - 4u64] == '\r' && data[n - 3u64] == '\n' && data[n - 2u64] == '\r' && data[n - 1u64] == '\n'
+}
+
+priv fn read_headers_from_stream(mut st: InetcommExtState, stm: u64) -> Result<(u64, Vec<HeaderRow>), i32> needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    let pos_res = istream_seek(mut st, stm, 0i64, 1u32)
+    let (seekable, base_pos) = match pos_res {
+        .Ok(p) => (true, p)
+        .Err(_) => (false, 0u64)
+    }
+    let chunk_size = if seekable { 4096u64 } else { 1u64 }
+    let acc = std.bytes.Bytes.new()
+    while true {
+        let (chunk, hr) = match istream_read_chunk(mut st, stm, chunk_size) {
+            .Ok(pair) => move pair
+            .Err(e) => return .Err(e)
+        }
+        let n = chunk.len()
+        for i in 0u64..n {
+            if acc.len() == DEFAULT_MAX_STR_LEN { return .Err(MIME_E_BUFFER_TOO_SMALL) }
+            acc.push_byte(chunk[i])
+            let cur = acc.view_of()
+            let is_empty_hdr = cur.len() == 2u64 && cur[0] == '\r' && cur[1] == '\n'
+            if is_empty_hdr || ends_with_crlf_crlf(cur) {
+                if i + 1u64 != n {
+                    let back = (n - i - 1u64).cast_signed()
+                    if istream_seek(mut st, stm, -back, 1u32) is .Err(e) { return .Err(e) }
+                }
+                let raw = std.bytes.Bytes.into_vec(move acc)
+                let rows = match parse_header_block(mut st, base_pos, raw.view_of()[0u64..raw.len() - 2u64]) {
+                    .Ok(r) => move r
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok((base_pos, move rows))
+            }
+        }
+        if n == 0u64 || hr == S_FALSE {
+            let raw = std.bytes.Bytes.into_vec(move acc)
+            let rows = match parse_header_block(mut st, base_pos, raw.view_of()) {
+                .Ok(r) => move r
+                .Err(e) => return .Err(e)
+            }
+            return .Ok((base_pos, move rows))
+        }
+    }
+    .Err(E_FAIL)
+}
+
+priv fn serialize_header_body(st: InetcommExtState, body_id: u32) -> Result<(Vec<u8>, u64), i32> needs {
+    InetcommExtHost,
+} {
+    let .Some(body) = st.header_bodies.get_view(body_id) else { return .Err(E_INVALIDARG) }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..body.items.len() {
+        let data = match row_wire(st, body.items[i], body.charset, true) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if sat_add_u64(out.len(), sat_add_u64(data.len(), 4u64)) > std.u32.MAX.to_u64() {
+            return .Err(E_OUTOFMEMORY)
+        }
+        out.push_bytes(data.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    let rev = body.revision
+    .Ok((std.bytes.Bytes.into_vec(move out), rev))
+}
+
+// ---------------------------------------------------------------------------
+// Body lifecycle & `IMimeHeaderTable` (20-slot vtable)
+// ---------------------------------------------------------------------------
+
+/// Allocate a new internal `HeaderBody` container (refcount 1) and return its dense `u32` ID.
+pub fn create_header_body(mut st: InetcommExtState, external_body_va: u64) -> u32 needs { InetcommExtHost } {
+    let id = alloc_next_id(mut st)
+    let cs = effective_default_charset(st)
+    st.header_bodies.insert(id, HeaderBody {
+        refs: 1u32
+        dirty: false
+        readonly: false
+        charset: cs
+        revision: 0u64
+        base_offset: 0u64
+        external_body_va
+        items: []
+    })
+    id
+}
+
+/// Set or append a text property on a tracked `HeaderBody` ID.
+pub fn header_body_put(
+    mut st: InetcommExtState,
+    body_id: u32,
+    move name: str,
+    move value: str,
+    append: bool,
+) -> bool {
+    let .Some(body) = st.header_bodies.remove(body_id) else { return false }
+    if !append {
+        let found = false
+        let found_idx = 0u64
+        for i in 0u64..body.items.len() {
+            if eq_ascii_ci(body.items[i].name, name) {
+                found_idx = i
+                found = true
+                break
+            }
+        }
+        if found {
+            let keep_handle = body.items[found_idx].handle
+            body.items[found_idx].is_wire = false
+            body.items[found_idx].wire = []
+            body.items[found_idx].text = move value
+            body.items[found_idx].attrs.kind = VT_LPSTR
+            let kept: Vec<HeaderRow> = []
+            for i in 0u64..body.items.len() {
+                if body.items[i].handle == keep_handle || !eq_ascii_ci(body.items[i].name, name) {
+                    kept.push(clone_header_row(body.items[i], body.items[i].handle))
+                }
+            }
+            body.items = move kept
+            body.revision = wrap_add_u64(body.revision, 1u64)
+            body.dirty = true
+            st.header_bodies.insert(body_id, move body)
+            return true
+        }
+    }
+    let _ = body_push_row(mut st, mut body, move name, false, [], move value, true)
+    body.dirty = true
+    st.header_bodies.insert(body_id, move body)
+    true
+}
+
+/// Mark a tracked `HeaderBody` ID read-only (for loaded multipart children).
+pub fn header_body_set_readonly(mut st: InetcommExtState, body_id: u32, readonly: bool) {
+    if st.header_bodies.remove(body_id) is .Some(body) {
+        body.readonly = readonly
+        st.header_bodies.insert(body_id, move body)
+    }
+}
+
+/// Release a reference to a tracked `HeaderBody` ID.
+pub fn release_header_body(mut st: InetcommExtState, body_id: u32) {
+    if st.header_bodies.remove(body_id) is .Some(body) {
+        if body.refs > 1u32 {
+            body.refs -= 1u32
+            st.header_bodies.insert(body_id, move body)
+        }
+    }
+}
+
+priv fn add_ref_header_body(mut st: InetcommExtState, body_id: u32) -> bool {
+    let .Some(body) = st.header_bodies.remove(body_id) else { return false }
+    body.refs = sat_add_u32(body.refs, 1u32)
+    st.header_bodies.insert(body_id, move body)
+    true
+}
+
+priv fn new_header_table_com(mut st: InetcommExtState, body_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_next_id(mut st)
+    let base = alloc_com_header_1(mut st, KIND_HEADER_TABLE, IFACE_HEADER_TABLE, id)
+    if base == 0u64 { return 0u64 }
+    st.header_tables.insert(id, HeaderTableObj { refs: 1u32, base, body_id })
+    base
+}
+
+priv fn lookup_table_body_id(st: InetcommExtState, this: u64) -> Option<u32> {
+    let .Some(entry) = st.com_map.lookup(this) else { return .None }
+    if entry.kind != KIND_HEADER_TABLE { return .None }
+    let .Some(tbl) = st.header_tables.get_view(entry.id) else { return .None }
+    .Some(tbl.body_id)
+}
+
+priv fn tbl_qi(mut st: InetcommExtState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
+    if entry.kind != KIND_HEADER_TABLE { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM || iid == IID_IMIME_HEADER_TABLE {
+        let .Some(tbl) = st.header_tables.remove(entry.id) else { return E_INVALIDARG }
+        tbl.refs = sat_add_u32(tbl.refs, 1u32)
+        st.header_tables.insert(entry.id, move tbl)
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn tbl_add_ref(mut st: InetcommExtState, this: u64) -> u32 {
+    let .Some(entry) = st.com_map.lookup(this) else { return 0u32 }
+    if entry.kind != KIND_HEADER_TABLE { return 0u32 }
+    let .Some(tbl) = st.header_tables.remove(entry.id) else { return 0u32 }
+    tbl.refs = sat_add_u32(tbl.refs, 1u32)
+    let r = tbl.refs
+    st.header_tables.insert(entry.id, move tbl)
+    r
+}
+
+priv fn tbl_release(mut st: InetcommExtState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = st.com_map.lookup(this) else { return 0u32 }
+    if entry.kind != KIND_HEADER_TABLE { return 0u32 }
+    let .Some(tbl) = st.header_tables.remove(entry.id) else { return 0u32 }
+    if tbl.refs <= 1u32 {
+        release_header_body(mut st, tbl.body_id)
+        free_com_header(mut st, tbl.base)
+        return 0u32
+    }
+    tbl.refs -= 1u32
+    let r = tbl.refs
+    st.header_tables.insert(entry.id, move tbl)
+    r
+}
+
+priv fn tbl_class_id(st: InetcommExtState, out_va: u64) -> i32 needs { InetcommExtHost } {
+    if !valid_out_bytes(st, out_va, 16u64) { return E_POINTER }
+    E_NOTIMPL
+}
+
+priv fn tbl_is_dirty(st: InetcommExtState, this: u64) -> i32 {
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(body) = st.header_bodies.get_view(body_id) else { return E_INVALIDARG }
+    if body.dirty { S_OK } else { S_FALSE }
+}
+
+priv fn tbl_load(mut st: InetcommExtState, this: u64, stm_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if stm_va == 0u64 { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(rev) = (match st.header_bodies.get_view(body_id) {
+        .Some(b) => .Some(b.revision)
+        .None => .None
+    }) else { return E_INVALIDARG }
+    let (base_pos, rows) = match read_headers_from_stream(mut st, stm_va) {
+        .Ok(pair) => move pair
+        .Err(hr) => return hr
+    }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return STG_E_REVERTED }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    if body.revision != rev {
+        st.header_bodies.insert(body_id, move body)
+        return STG_E_REVERTED
+    }
+    body.items = move rows
+    body.base_offset = base_pos
+    body.revision = wrap_add_u64(rev, 1u64)
+    body.dirty = false
+    st.header_bodies.insert(body_id, move body)
+    S_OK
+}
+
+priv fn tbl_save(mut st: InetcommExtState, this: u64, stm_va: u64, clear_dirty: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if stm_va == 0u64 { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let (bytes, rev) = match serialize_header_body(st, body_id) {
+        .Ok(pair) => move pair
+        .Err(hr) => return hr
+    }
+    let hr = istream_write_all(mut st, stm_va, bytes.view_of())
+    if hr < 0i32 { return hr }
+    if clear_dirty != 0i32 {
+        if st.header_bodies.remove(body_id) is .Some(body) {
+            if body.revision == rev { body.dirty = false }
+            st.header_bodies.insert(body_id, move body)
+        }
+    }
+    S_OK
+}
+
+priv fn tbl_size_max(st: InetcommExtState, this: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    match serialize_header_body(st, body_id) {
+        .Ok((data, _)) => {
+            let _ = guest_wr_u64(out_va, data.len())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn tbl_find(st: InetcommExtState, this: u64, find_va: u64, out_va: u64, first: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, find_va, 16u64) || !valid_out_bytes(st, out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let name_ptr = guest_rd_u64(find_va) ?? 0u64
+    let flt = match header_filter(name_ptr) {
+        .Ok(opt) => move opt
+        .Err(hr) => return hr
+    }
+    let start = if first { 0u64 } else { (guest_rd_u32(find_va + 8u64) ?? 0u32).to_u64() }
+    let .Some(body) = st.header_bodies.get_view(body_id) else { return E_INVALIDARG }
+    let i = start
+    while i < body.items.len() {
+        if row_matches(body.items[i].name, flt) {
+            let _ = guest_wr_u32(find_va + 8u64, (i + 1u64).to_u32())
+            let _ = guest_wr_u64(out_va, body.items[i].handle)
+            return S_OK
+        }
+        i += 1u64
+    }
+    let _ = guest_wr_u32(find_va + 8u64, body.items.len().to_u32())
+    MIME_E_NOT_FOUND
+}
+
+priv fn tbl_count(st: InetcommExtState, this: u64, name_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 4u64) { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let flt = match header_filter(name_va) {
+        .Ok(opt) => move opt
+        .Err(hr) => return hr
+    }
+    let .Some(body) = st.header_bodies.get_view(body_id) else { return E_INVALIDARG }
+    let cnt = 0u64
+    for i in 0u64..body.items.len() {
+        if row_matches(body.items[i].name, flt) { cnt += 1u64 }
+    }
+    let _ = guest_wr_u32(out_va, cnt.to_u32())
+    S_OK
+}
+
+priv fn tbl_append(
+    mut st: InetcommExtState,
+    this: u64,
+    name_va: u64,
+    flags: u32,
+    data_va: u64,
+    len: u32,
+    row_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if row_out_va != 0u64 && !valid_out_bytes(st, row_out_va, 8u64) { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let inp = match capture_header_input(flags, data_va, len) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let row_name = if inp.has_name {
+        inp.name
+    } else {
+        match header_filter(name_va) {
+            .Ok(.Some(n)) => move n
+            .Ok(.None) => return E_INVALIDARG
+            .Err(hr) => return hr
+        }
+    }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let handle = body_push_row(mut st, mut body, move row_name, true, move inp.data, "", inp.space)
+    body.dirty = true
+    st.header_bodies.insert(body_id, move body)
+    if row_out_va != 0u64 {
+        let _ = guest_wr_u64(row_out_va, handle)
+    }
+    S_OK
+}
+
+priv fn tbl_delete(mut st: InetcommExtState, this: u64, handle: u64) -> i32 {
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let .Some(idx) = body_find_index(body, handle) else {
+        st.header_bodies.insert(body_id, move body)
+        return MIME_E_INVALID_HANDLE
+    }
+    let kept: Vec<HeaderRow> = Vec.with_capacity(body.items.len() - 1u64)
+    for i in 0u64..body.items.len() {
+        if i != idx {
+            kept.push(clone_header_row(body.items[i], body.items[i].handle))
+        }
+    }
+    body.items = move kept
+    body.revision = wrap_add_u64(body.revision, 1u64)
+    body.dirty = true
+    st.header_bodies.insert(body_id, move body)
+    S_OK
+}
+
+priv fn tbl_get(
+    mut st: InetcommExtState,
+    this: u64,
+    handle: u64,
+    flags: u32,
+    out_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if !valid_out_bytes(st, out_va, 8u64) || (len_va != 0u64 && !valid_out_bytes(st, len_va, 4u64)) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if (flags & not32(HTF_NAMEINDATA)) != 0u32 { return MIME_E_INVALID_ITEM_FLAGS }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let wire_res: Result<Vec<u8>, i32> = match st.header_bodies.get_view(body_id) {
+        .None => .Err(E_INVALIDARG)
+        .Some(body) => match body_find_index(body, handle) {
+            .None => .Err(MIME_E_INVALID_HANDLE)
+            .Some(idx) => row_wire(st, body.items[idx], body.charset, (flags & HTF_NAMEINDATA) != 0u32)
+        }
+    }
+    let bytes = match wire_res {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    if bytes.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let owned = alloc_cotask_bytes_z(mut st, bytes.view_of())
+    if owned == 0u64 { return E_OUTOFMEMORY }
+    if len_va != 0u64 { let _ = guest_wr_u32(len_va, bytes.len().to_u32()) }
+    let _ = guest_wr_u64(out_va, owned)
+    S_OK
+}
+
+priv fn tbl_set(
+    mut st: InetcommExtState,
+    this: u64,
+    handle: u64,
+    flags: u32,
+    data_va: u64,
+    len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let inp = match capture_header_input(flags, data_va, len) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let .Some(idx) = body_find_index(body, handle) else {
+        st.header_bodies.insert(body_id, move body)
+        return MIME_E_INVALID_HANDLE
+    }
+    if inp.has_name {
+        body.items[idx].name = move inp.name
+        body.items[idx].space = inp.space
+    }
+    body.items[idx].is_wire = true
+    body.items[idx].wire = move inp.data
+    body.items[idx].text = ""
+    body.items[idx].attrs = HeaderPropAttrs {}
+    body.revision = wrap_add_u64(body.revision, 1u64)
+    body.dirty = true
+    st.header_bodies.insert(body_id, move body)
+    S_OK
+}
+
+priv fn tbl_info(st: InetcommExtState, this: u64, handle: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 16u64) { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(body) = st.header_bodies.get_view(body_id) else { return E_INVALIDARG }
+    let start = body.base_offset
+    for i in 0u64..body.items.len() {
+        let bytes = match row_wire(st, body.items[i], body.charset, true) {
+            .Ok(b) => move b
+            .Err(hr) => return hr
+        }
+        let .Some(end) = checked_add64(start, bytes.len() + 2u64) else { return E_FAIL }
+        if body.items[i].handle == handle {
+            if end > std.u32.MAX.to_u64() { return E_FAIL }
+            let _ = guest_wr_u32(out_va, body.items[i].number)
+            let _ = guest_wr_u32(out_va + 4u64, start.to_u32())
+            let _ = guest_wr_u32(out_va + 8u64, (start + body.items[i].name.len()).to_u32())
+            let _ = guest_wr_u32(out_va + 12u64, end.to_u32())
+            return S_OK
+        }
+        start = end
+    }
+    MIME_E_INVALID_HANDLE
+}
+
+priv fn tbl_set_number(mut st: InetcommExtState, this: u64, handle: u64, number: u32) -> i32 {
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(body) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    if body.readonly {
+        st.header_bodies.insert(body_id, move body)
+        return E_ACCESSDENIED
+    }
+    let .Some(idx) = body_find_index(body, handle) else {
+        st.header_bodies.insert(body_id, move body)
+        return MIME_E_INVALID_HANDLE
+    }
+    body.items[idx].number = number
+    sort_rows_by_number(mut body.items)
+    body.revision = wrap_add_u64(body.revision, 1u64)
+    body.dirty = true
+    st.header_bodies.insert(body_id, move body)
+    S_OK
+}
+
+priv fn tbl_clone(mut st: InetcommExtState, this: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(src) = st.header_bodies.remove(body_id) else { return E_INVALIDARG }
+    let cloned_items: Vec<HeaderRow> = Vec.with_capacity(src.items.len())
+    for i in 0u64..src.items.len() {
+        let h = alloc_row_handle(mut st)
+        cloned_items.push(clone_header_row(src.items[i], h))
+    }
+    let cs = src.charset
+    let dirty = src.dirty
+    let base_off = src.base_offset
+    st.header_bodies.insert(body_id, move src)
+    let new_body_id = alloc_next_id(mut st)
+    st.header_bodies.insert(new_body_id, HeaderBody {
+        refs: 1u32
+        dirty
+        readonly: false
+        charset: cs
+        revision: 0u64
+        base_offset: base_off
+        external_body_va: 0u64
+        items: move cloned_items
+    })
+    let obj = new_header_table_com(mut st, new_body_id)
+    if obj == 0u64 {
+        release_header_body(mut st, new_body_id)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+priv fn tbl_bind(mut st: InetcommExtState, this: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    let .Some(body_id) = lookup_table_body_id(st, this) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(iid_va) else { return E_POINTER }
+    if iid == IID_IMIME_HEADER_TABLE {
+        return tbl_qi(mut st, this, iid_va, out_va)
+    }
+    let ext_va = match st.header_bodies.get_view(body_id) {
+        .Some(b) => b.external_body_va
+        .None => 0u64
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if ext_va == 0u64 { return E_NOINTERFACE }
+    match InetcommExtHost.bind_header_body(ext_va, iid) {
+        .Ok(p) => {
+            let _ = guest_wr_u64(out_va, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn dispatch_header_table_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    match slot {
+        0u32 => hr_to_rax(tbl_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => tbl_add_ref(mut st, a.rcx).to_u64()
+        2u32 => tbl_release(mut st, a.rcx).to_u64()
+        3u32 => hr_to_rax(tbl_class_id(st, a.rdx))
+        4u32 => hr_to_rax(tbl_is_dirty(st, a.rcx))
+        5u32 => hr_to_rax(tbl_load(mut st, a.rcx, a.rdx))
+        6u32 => hr_to_rax(tbl_save(mut st, a.rcx, a.rdx, a.i32(2u64)))
+        7u32 => hr_to_rax(tbl_size_max(st, a.rcx, a.rdx))
+        8u32 => hr_to_rax(tbl_find(st, a.rcx, a.rdx, a.r8, true))
+        9u32 => hr_to_rax(tbl_find(st, a.rcx, a.rdx, a.r8, false))
+        10u32 => hr_to_rax(tbl_count(st, a.rcx, a.rdx, a.r8))
+        11u32 => hr_to_rax(tbl_append(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64)))
+        12u32 => hr_to_rax(tbl_delete(mut st, a.rcx, a.rdx))
+        13u32 => hr_to_rax(tbl_get(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        14u32 => hr_to_rax(tbl_set(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64)))
+        15u32 => hr_to_rax(tbl_info(st, a.rcx, a.rdx, a.r8))
+        16u32 => hr_to_rax(tbl_set_number(mut st, a.rcx, a.rdx, a.u32(2u64)))
+        17u32 => hr_to_rax(tbl_enumerate(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        18u32 => hr_to_rax(tbl_clone(mut st, a.rcx, a.rdx))
+        19u32 => hr_to_rax(tbl_bind(mut st, a.rcx, a.rdx, a.r8))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Cross-slice helper: create an `IMimeHeaderTable` sharing an existing `HeaderBody` ID.
+pub fn create_header_table_for_body(mut st: InetcommExtState, body_id: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    if !add_ref_header_body(mut st, body_id) { return E_INVALIDARG }
+    let obj = new_header_table_com(mut st, body_id)
+    if obj == 0u64 {
+        release_header_body(mut st, body_id)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+/// `MimeOleCreateHeaderTable(ppHeaderTable)`.
+pub fn op_mime_ole_create_header_table(mut st: InetcommExtState, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    if !valid_out_bytes(st, out_va, 8u64) { return E_INVALIDARG }
+    let body_id = create_header_body(mut st, 0u64)
+    let obj = new_header_table_com(mut st, body_id)
+    if obj == 0u64 {
+        release_header_body(mut st, body_id)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}

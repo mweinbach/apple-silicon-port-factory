@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/parameters.rs.
+// ABI and parameter property IDs adapted from Wine 12.0-rc2
+// include/mimeole.idl and dlls/inetcomm/mimeole.c, Copyright 2006-2007
+// Robert Shearman and 2007 Huw Davies for CodeWeavers, and the Wine project authors.
+// RFC 2045 §5.1 and RFC 2183 §2 specify media type and disposition parameters.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// MIME field parameter parsing (`Content-Type`, `Content-Disposition`) and
+/// `IMimeAllocator::FreeParamInfoArray` / `IMimePropertySet::GetParameters` helpers.
+namespace win32_inetcomm_ext
+
+priv const PARAM_STRUCT_SIZE: u64 = 16u64 // { pszName: u64, pszData: u64 }
+
+@derive(Eq, Show)
+pub struct MimeParamPair {
+    pub name: str
+    pub value: str
+}
+
+/// Split `text` on semicolons outside quoted strings, nested comments, and escapes.
+pub fn param_fields(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let out: Vec<str> = []
+    let comment = 0u64
+    let quoted = false
+    let escaped = false
+    let start = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if escaped {
+            escaped = false
+        } else if b == '\\' && (quoted || comment > 0u64) {
+            escaped = true
+        } else if b == '"' && comment == 0u64 {
+            quoted = !quoted
+        } else if !quoted && b == '(' {
+            comment += 1u64
+        } else if !quoted && b == ')' && comment > 0u64 {
+            comment -= 1u64
+        } else if b == ';' && !quoted && comment == 0u64 {
+            out.push(str_from_bytes_range(raw, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(str_from_bytes_range(raw, start, raw.len()))
+    out
+}
+
+/// Return the trimmed primary (pre-semicolon) value of a parameterized MIME header.
+pub fn param_primary(text: str) -> str {
+    let parts = param_fields(text)
+    if parts.is_empty() { return "" }
+    parts[0].trim()
+}
+
+/// Return `true` iff `text` is a valid non-empty RFC 2045 §5.1 `token`.
+pub fn param_is_token(text: str) -> bool {
+    let raw: [u8] = text
+    if raw.len() == 0u64 { return false }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if !is_ascii_graphic(b) { return false }
+        if b == '(' || b == ')' || b == '<' || b == '>' || b == '@'
+            || b == ',' || b == ';' || b == ':' || b == '\\' || b == '"'
+            || b == '/' || b == '[' || b == ']' || b == '?' || b == '='
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn param_parse_one(field: str) -> Option<MimeParamPair> {
+    let clean = without_comments(field)
+    let .Some((raw_name, raw_data)) = split_once_byte(clean, '=') else { return .None }
+    let name = raw_name.trim()
+    if !param_is_token(name) { return .None }
+    let data = raw_data.trim()
+    let dr: [u8] = data
+    let value: str = if dr.len() >= 2u64 && dr[0] == '"' && dr[dr.len() - 1u64] == '"' {
+        let inner = dr[1u64..dr.len() - 1u64]
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let i = 0u64
+        while i < inner.len() {
+            let b = inner[i]
+            if b == '\\' {
+                if i + 1u64 >= inner.len() { return .None }
+                out.push_byte(inner[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if b == '"' || b == 0u8 || b == '\r' || b == '\n' { return .None }
+            out.push_byte(b)
+            i += 1u64
+        }
+        (try out.to_str()).ok() ?? return .None
+    } else if param_is_token(data) {
+        data.clone()
+    } else {
+        return .None
+    }
+    .Some(MimeParamPair { name: move name, value: move value })
+}
+
+/// Parse all valid `name=value` parameters from `text` in original order.
+pub fn param_pairs(text: str) -> Vec<MimeParamPair> {
+    let parts = param_fields(text)
+    let out: Vec<MimeParamPair> = []
+    if parts.len() <= 1u64 { return out }
+    for i in 1u64..parts.len() {
+        if param_parse_one(parts[i]) is .Some(pair) {
+            out.push(move pair)
+        }
+    }
+    out
+}
+
+/// Find the first parameter whose name matches `key` (ASCII case-insensitive).
+pub fn param_find(text: str, key: str) -> Option<str> {
+    let items = param_pairs(text)
+    for i in 0u64..items.len() {
+        if eq_ascii_ci(items[i].name, key) {
+            return .Some(items[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// `IMimeAllocator::FreeParamInfoArray(cParams, prgParam, fFreeArray)`.
+pub fn op_free_param_info_array(
+    mut st: InetcommExtState,
+    count: u32,
+    array_va: u64,
+    free_array: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    let n = count.to_u64()
+    if n != 0u64 {
+        let .Some(span) = checked_mul64(n, PARAM_STRUCT_SIZE) else { return E_INVALIDARG }
+        if array_va == 0u64 || !accessible(array_va, span, true) { return E_INVALIDARG }
+    }
+    for i in 0u64..n {
+        let elem = array_va + i * PARAM_STRUCT_SIZE
+        let p_name = guest_rd_u64(elem) ?? 0u64
+        if p_name != 0u64 {
+            task_free(mut st, p_name)
+            let _ = guest_wr_u64(elem, 0u64)
+        }
+        let p_val = guest_rd_u64(elem + 8u64) ?? 0u64
+        if p_val != 0u64 {
+            task_free(mut st, p_val)
+            let _ = guest_wr_u64(elem + 8u64, 0u64)
+        }
+    }
+    if free_array && array_va != 0u64 {
+        task_free(mut st, array_va)
+    }
+    S_OK
+}
+
+/// `IMimePropertySet::GetParameters` helper operating on a tracked `HeaderBody` ID.
+pub fn body_get_parameters(
+    mut st: InetcommExtState,
+    body_id: u32,
+    name_va: u64,
+    count_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    if name_va == 0u64 || !valid_out_bytes(st, count_va, 4u64) || !valid_out_bytes(st, out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(count_va, 0u32)
+    let _ = guest_wr_u64(out_va, 0u64)
+    let name = match resolve_header_name_arg(mut st, name_va) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    let text_opt = match header_body_first_plain(st, body_id, name) {
+        .Ok(opt) => move opt
+        .Err(hr) => return hr
+    }
+    let .Some(text) = text_opt else { return MIME_E_NOT_FOUND }
+    if !schema_has_parameters(st, name) {
+        return S_OK
+    }
+    let fields = param_pairs(text)
+    if fields.is_empty() {
+        return S_OK
+    }
+    if fields.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let .Some(arr_bytes) = checked_mul64(fields.len(), PARAM_STRUCT_SIZE) else { return E_OUTOFMEMORY }
+    let arr = task_alloc(mut st, arr_bytes)
+    if arr == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..fields.len() {
+        let pn = alloc_cotask_ansi(mut st, fields[i].name)
+        let pv = alloc_cotask_ansi(mut st, fields[i].value)
+        let elem = arr + i * PARAM_STRUCT_SIZE
+        let _ = guest_wr_u64(elem, pn)
+        let _ = guest_wr_u64(elem + 8u64, pv)
+        if pn == 0u64 || pv == 0u64 {
+            let _ = op_free_param_info_array(mut st, (i + 1u64).to_u32(), arr, true)
+            return E_OUTOFMEMORY
+        }
+    }
+    let _ = guest_wr_u32(count_va, fields.len().to_u32())
+    let _ = guest_wr_u64(out_va, arr)
+    S_OK
+}
