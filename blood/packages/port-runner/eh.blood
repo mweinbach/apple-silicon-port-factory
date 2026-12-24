@@ -520,6 +520,8 @@ priv fn dispatch_guest_exception_at(
                 if (try x86_eh.read_context_raw(bva)) is .Ok(bctx) {
                     let brsp = bctx.gpr[win32_abi_core.RSP]
                     if brsp >= search_bridge_floor && brsp >= walk_ctx.gpr[win32_abi_core.RSP] {
+                        let exc_obj = if exc.number_parameters >= 2u32 { exc.information[1] } else { 0u64 }
+                        eh_on_cross_search_bridge(h, bva, exc.code, exc_obj)
                         search_bridge_floor = brsp
                         walk_ctx = bctx
                         bridged = true
@@ -722,22 +724,28 @@ priv fn runner_rtl_unwind_ex(
 
     let bridges = eh_snapshot_bridges(h)
     let bridge_rem = bridges.len()
+    let unwind_bridge_floor: u64 = 0u64
     let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
     let steps: u64 = 0u64
 
-    let target_caller_ctx = cur_ctx.clone()
-    let has_target_caller = false
     while steps < EH_MAX_FRAMES {
         if cur_ctx.rip == 0u64 || cur_ctx.rip == sentinel {
-            if bridge_rem == 0u64 {
-                break
+            let bridged = false
+            while bridge_rem > 0u64 {
+                bridge_rem -= 1u64
+                let bva = bridges[bridge_rem]
+                if (try x86_eh.read_context_raw(bva)) is .Ok(bctx) {
+                    let brsp = bctx.gpr[win32_abi_core.RSP]
+                    if brsp >= unwind_bridge_floor && brsp >= cur_ctx.gpr[win32_abi_core.RSP] {
+                        eh_on_cross_unwind_bridge(h, bva)
+                        unwind_bridge_floor = brsp
+                        cur_ctx = bctx
+                        bridged = true
+                        break
+                    }
+                }
             }
-            bridge_rem -= 1u64
-            let bva = bridges[bridge_rem]
-            if (try x86_eh.read_context_raw(bva)) is .Ok(bctx) {
-                cur_ctx = bctx
-                continue
-            }
+            if bridged { continue }
             break
         }
         steps += 1u64
@@ -823,8 +831,6 @@ priv fn runner_rtl_unwind_ex(
                     }
                 }
                 if is_target {
-                    target_caller_ctx = next_ctx
-                    has_target_caller = true
                     break
                 }
                 cur_ctx = next_ctx
@@ -837,13 +843,8 @@ priv fn runner_rtl_unwind_ex(
         let cb_va = exc.information[0]
         // Snapshot the consolidated target frame BEFORE replacing `rip` with
         // `target_ip` so rethrows from the catch funclet resume walking the
-        // enclosing function's frame (skipping already-unwound inner frames).
-        let bridge_ctx = if has_target_caller && cb_va == runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB) {
-            target_caller_ctx
-        } else {
-            cur_ctx
-        }
-        let _ = (try x86_eh.write_context_raw(cons_ctx_va, bridge_ctx)).is_ok()
+        // target function's own enclosing `try` scopes via the catch bridge.
+        let _ = (try x86_eh.write_context_raw(cons_ctx_va, cur_ctx)).is_ok()
         if target_ip != 0u64 {
             cur_ctx.rip = target_ip
         }
@@ -851,7 +852,7 @@ priv fn runner_rtl_unwind_ex(
         let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
         eh_push_bridge(h, cons_ctx_va)
         let cb_res: EhCallbackResult = if cb_va == runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB) {
-            match runner_cxx_consolidate_cb(h, exc_va) {
+            match runner_cxx_consolidate_cb_with_bridge(h, exc_va, cons_ctx_va) {
                 .Continue { rax } => .Returned { rax }
                 .Stop(.Unwind { target }) => .Unwind { target }
                 .Stop(stop) => .Stopped { stop }
@@ -925,19 +926,74 @@ priv fn eh_resolve_module_base_for_addr(
     }
 }
 
-priv fn eh_pop_and_destroy_active_cxx(
+priv fn eh_on_cross_search_bridge(
     h: RunnerHandle,
+    bva: u64,
+    exc_code: u32,
+    exc_obj: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let ov: Option<i32> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let r = win32_crt.crt_cxx_cross_catch_bridge_search(mut crt, bva, exc_code, exc_obj)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        r
+    } else {
+        .None
+    }
+    if ov is .Some(ch) {
+        x86_eh.fh4_set_state_override(ch)
+    }
+}
+
+priv fn eh_on_cross_unwind_bridge(
+    h: RunnerHandle,
+    bva: u64,
+) needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    let info: Option<(i32, bool)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let r = win32_crt.crt_cxx_cross_catch_bridge_unwind(mut crt, bva)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        r
+    } else {
+        .None
+    }
+    if info is .Some((uw_state, rethrown)) {
+        // Pop/destroy before setting the override so a dtor cannot consume it.
+        eh_pop_and_destroy_active_cxx_mode(h, rethrown)
+        x86_eh.fh4_set_state_override(uw_state)
+    }
+}
+
+priv fn eh_unregister_catch_bridge(
+    h: RunnerHandle,
+    bridge_ctx_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let r = win32_crt.crt_cxx_unregister_catch_bridge(mut crt, bridge_ctx_va)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        r
+    } else {
+        false
+    }
+}
+
+priv fn eh_resolve_synth_copy_va(
+    h: RunnerHandle,
+    throw_image_base: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let va = win32_crt.crt_cxx_resolve_synth_copy_va(crt, throw_image_base)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        va
+    } else {
+        0u64
+    }
+}
+
+priv fn eh_pop_and_destroy_active_cxx_mode(
+    h: RunnerHandle,
+    in_use: bool,
 ) needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
     let popped: Option<(win32_crt.ActiveCxxException, bool)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
-        let out: Option<(win32_crt.ActiveCxxException, bool)> = match win32_crt.crt_cxx_pop_active_exception(mut crt) {
-            .Some(entry) => {
-                let do_destroy = !entry.rethrown
-                    && entry.exc_obj_va != 0u64
-                    && win32_crt.crt_is_exception_object_to_be_destroyed(crt, entry.exc_obj_va) != 0i32
-                .Some((entry, do_destroy))
-            }
-            .None => .None
-        }
+        let out = win32_crt.crt_cxx_pop_and_check_destroy(mut crt, in_use)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         out
     } else {
@@ -945,6 +1001,10 @@ priv fn eh_pop_and_destroy_active_cxx(
     }
     if popped is .Some((entry, do_destroy)) && do_destroy {
         win32_crt.crt_cxx_destroy_exception_object(entry.exc_obj_va, entry.throw_info_va, entry.throw_image_base)
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            let _ = win32_crt.crt_cxx_free_owned_exception_object(mut crt, entry.exc_obj_va)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        }
     }
 }
 
@@ -956,11 +1016,29 @@ priv fn runner_cxx_consolidate_cb(
     h: RunnerHandle,
     cons_va: u64,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    runner_cxx_consolidate_cb_with_bridge(h, cons_va, 0u64)
+}
+
+priv fn runner_cxx_consolidate_cb_with_bridge(
+    h: RunnerHandle,
+    cons_va: u64,
+    bridge_ctx_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
     let plan_opt = with_meta(h) { mut m => m.eh_catch_plans.remove(cons_va) }
     let .Some(plan) = move plan_opt else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "missing FH3/FH4 catch plan" })
     }
+    if plan.copy_fn_va == 0u64 && !plan.is_catch_all && !plan.is_reference && plan.throw_image_base != 0u64 {
+        let synth_copy = eh_resolve_synth_copy_va(h, plan.throw_image_base)
+        if synth_copy != 0u64 {
+            plan.copy_fn_va = synth_copy
+        }
+    }
     let _ = win32_crt.crt_cxx_build_catch_object(plan)
+    let unwind_help_va = plan.unwind_help_va
+    let target_state = plan.target_state
+    let catch_high = plan.catch_high
+    let exc_obj_va = plan.exc_obj_va
     let pushed = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         win32_crt.crt_cxx_push_active_exception(
             mut crt,
@@ -970,18 +1048,22 @@ priv fn runner_cxx_consolidate_cb(
             plan.exc_rec_va,
             plan.ctx_va,
         )
+        win32_crt.crt_cxx_register_catch_bridge(mut crt, bridge_ctx_va, target_state, catch_high, exc_obj_va)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         true
     } else {
         false
     }
     defer {
-        if pushed {
-            eh_pop_and_destroy_active_cxx(h)
+        if pushed && eh_unregister_catch_bridge(h, bridge_ctx_va) {
+            eh_pop_and_destroy_active_cxx_mode(h, false)
         }
     }
     match invoke_guest_callback_eh(h, plan.handler_va, plan.handler_va, plan.primary_frame, x86_eh.NLG_CATCH_ENTER, 0u64) {
-        .Returned { rax } => .Continue { rax }
+        .Returned { rax } => {
+            win32_crt.crt_cxx_reset_unwind_help(unwind_help_va)
+            .Continue { rax }
+        }
         .Unwind { target } => .Stop(.Unwind { target })
         .Stopped { stop } => .Stop(stop)
     }
@@ -990,6 +1072,13 @@ priv fn runner_cxx_consolidate_cb(
 priv fn eh_inc_processing_throw(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
     if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         let _ = win32_crt.crt_cxx_inc_processing_throw(mut crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    }
+}
+
+priv fn eh_register_owned_exception_object(h: RunnerHandle, obj_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        win32_crt.crt_cxx_register_owned_exception_object(mut crt, obj_va)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     }
 }

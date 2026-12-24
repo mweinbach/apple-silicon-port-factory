@@ -1210,6 +1210,7 @@ priv fn destroy_ext_states(
     win32_crypt32.Crypt32AppleFfi,
     win32_steam.SteamBridgeSys,
     win32_audio.CoreAudioSys,
+    bink2_vt.VideoToolbox,
     std.sys.Fs,
 } {
     if take_lazy_opt(e.opengl32) is .Some(st) { st.destroy() }
@@ -1860,7 +1861,12 @@ priv fn dispatch_ext_msvcp(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp" })
+        .Busy => {
+            if win32_msvcp.try_dispatch_msvcp_stateless(va, rcx, rdx, r8) is .Some(v) {
+                return .Continue { rax: v }
+            }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp" })
+        }
     }
     let frame = port_guest_mem.CallFrame.zero()
     frame.gpr[0] = rcx
@@ -1906,6 +1912,9 @@ priv fn dispatch_ext_msvcp(
                 let nparams = if pe.num_params > 4u32 { 4u32 } else { pe.num_params }
                 let exc_addr = if pe.code == win32_abi_core.CXX_EXCEPTION {
                     eh_inc_processing_throw(h)
+                    if pe.owns_object && pe.object_va != 0u64 {
+                        eh_register_owned_exception_object(h, pe.object_va)
+                    }
                     0u64
                 } else {
                     raw_target_va

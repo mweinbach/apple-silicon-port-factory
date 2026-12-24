@@ -946,12 +946,8 @@ priv fn dispatch_ext_bink2(
         .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-bink2" })
     }
     let args = win32_bink2.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    // NOTE: `bink2_vt.VideoToolbox` is declared without `shareable` at
-    // `blood/packages/bink2-vt/lib.blood:162`, so Blood refuses crossing `fork`
-    // into guest workers/window-pump tasks. Flip to `Kb2vDecodeHook.VideoToolbox`
-    // once `bink2_vt.VideoToolbox` is marked `shareable`.
     let res = provide {
-        win32_bink2.Kb2vDecodeHook.Unavailable,
+        win32_bink2.Kb2vDecodeHook.VideoToolbox,
         win32_bink2.BinkAudioSink.Discard,
         win32_bink2.AsyncDecodeHook.Inline,
     } {
@@ -967,8 +963,8 @@ priv fn dispatch_ext_bink2(
 
 priv fn destroy_bink2_with_hooks(
     mut st: win32_bink2.Bink2State,
-) needs { port_guest_mem.GuestMemSys } {
-    provide { win32_bink2.Kb2vDecodeHook.Unavailable } {
+) needs { port_guest_mem.GuestMemSys, bink2_vt.VideoToolbox } {
+    provide { win32_bink2.Kb2vDecodeHook.VideoToolbox } {
         st.destroy_with_hooks()
     }
 }
