@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs and string/codepages.rs.
+// Windows code-page conversion adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c
+// and tools/make_unicode. Copyright 1995 Martin von Loewis, 1998 David Lee Lambert,
+// 2000 Julio César Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov,
+// 2000, 2002, 2019 Alexandre Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Code-page catalog (`72` Windows pages), SBCS/DBCS/UTF-7/UTF-8 conversion,
+/// best-fit alias expansion, `GetCPInfoEx{A,W}`, and `IsDBCSLeadByte{,Ex}`.
+namespace win32_kernel32_c
+
+pub const MB_COMPOSITE: u32 = 0x2u32
+pub const MB_USEGLYPHCHARS: u32 = 0x4u32
+pub const MB_ERR_INVALID_CHARS: u32 = 0x8u32
+pub const WC_DISCARDNS: u32 = 0x10u32
+pub const WC_DEFAULTCHAR: u32 = 0x40u32
+pub const WC_ERR_INVALID_CHARS: u32 = 0x80u32
+pub const WC_COMPOSITECHECK: u32 = 0x0200u32
+pub const WC_NO_BEST_FIT_CHARS: u32 = 0x0400u32
+
+pub const CODE_PAGE_COUNT: u64 = 70u64
+
+pub const CODE_PAGES: [u32; 70] = [
+    37u32, 437u32, 500u32, 708u32, 720u32, 737u32, 775u32, 850u32, 852u32, 855u32,
+    857u32, 860u32, 861u32, 862u32, 863u32, 864u32, 865u32, 866u32, 869u32, 874u32,
+    875u32, 932u32, 936u32, 949u32, 950u32, 1026u32, 1250u32, 1251u32, 1252u32, 1253u32,
+    1254u32, 1255u32, 1256u32, 1257u32, 1258u32, 1361u32, 10000u32, 10001u32, 10002u32, 10003u32,
+    10004u32, 10005u32, 10006u32, 10007u32, 10008u32, 10010u32, 10017u32, 10021u32, 10029u32, 10079u32,
+    10081u32, 10082u32, 20127u32, 20866u32, 20932u32, 20949u32, 21866u32, 28591u32, 28592u32, 28593u32,
+    28594u32, 28595u32, 28596u32, 28597u32, 28598u32, 28599u32, 28603u32, 28605u32, 65000u32, 65001u32,
+]
+
+pub fn code_page_known(cp: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = CODE_PAGE_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = CODE_PAGES[mid]
+        if cur == cp { return true }
+        if cur < cp { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+pub fn icu_cp_name(cp: u32) -> Option<str> {
+    match cp {
+        37u32 => .Some("IBM037")
+        437u32 => .Some("IBM437")
+        500u32 => .Some("IBM500")
+        708u32 | 10004u32 | 28596u32 => .Some("ISO-8859-6")
+        720u32 => .Some("windows-720")
+        737u32 => .Some("IBM737")
+        775u32 => .Some("IBM775")
+        850u32 => .Some("IBM850")
+        852u32 => .Some("IBM852")
+        855u32 => .Some("IBM855")
+        857u32 => .Some("IBM857")
+        860u32 => .Some("IBM860")
+        861u32 => .Some("IBM861")
+        862u32 => .Some("IBM862")
+        863u32 => .Some("IBM863")
+        864u32 => .Some("IBM864")
+        865u32 => .Some("IBM865")
+        866u32 => .Some("IBM866")
+        869u32 => .Some("IBM869")
+        874u32 | 10021u32 => .Some("windows-874")
+        875u32 => .Some("IBM875")
+        932u32 | 10001u32 => .Some("windows-932")
+        936u32 | 10008u32 => .Some("windows-936")
+        949u32 | 1361u32 => .Some("windows-949")
+        950u32 | 10002u32 => .Some("windows-950")
+        1026u32 => .Some("IBM1026")
+        1200u32 => .Some("UTF-16LE")
+        1201u32 => .Some("UTF-16BE")
+        1250u32 => .Some("windows-1250")
+        1251u32 => .Some("windows-1251")
+        1252u32 => .Some("windows-1252")
+        1253u32 => .Some("windows-1253")
+        1254u32 => .Some("windows-1254")
+        1255u32 => .Some("windows-1255")
+        1256u32 => .Some("windows-1256")
+        1257u32 => .Some("windows-1257")
+        1258u32 => .Some("windows-1258")
+        10000u32 | 10005u32 | 10010u32 | 10079u32 | 10082u32 => .Some("macintosh")
+        10003u32 | 20949u32 => .Some("EUC-KR")
+        10006u32 => .Some("windows-10006")
+        10007u32 | 10017u32 => .Some("windows-10007")
+        10029u32 => .Some("windows-10029")
+        10081u32 => .Some("windows-10081")
+        20127u32 => .Some("US-ASCII")
+        20866u32 => .Some("KOI8-R")
+        20932u32 => .Some("ibm-954")
+        21866u32 => .Some("KOI8-U")
+        28591u32 => .Some("ISO-8859-1")
+        28592u32 => .Some("ISO-8859-2")
+        28593u32 => .Some("ISO-8859-3")
+        28594u32 => .Some("ISO-8859-4")
+        28595u32 => .Some("ISO-8859-5")
+        28597u32 => .Some("ISO-8859-7")
+        28598u32 => .Some("ISO-8859-8")
+        28599u32 => .Some("ISO-8859-9")
+        28603u32 => .Some("ISO-8859-13")
+        28605u32 => .Some("ISO-8859-15")
+        65000u32 => .Some("UTF-7")
+        65001u32 => .Some("UTF-8")
+        _ => .None
+    }
+}
+
+pub fn code_page_label(cp: u32) -> str {
+    match cp {
+        37u32 => "IBM EBCDIC US Canada"
+        437u32 => "OEM United States"
+        500u32 => "IBM EBCDIC International"
+        708u32 => "Arabic ASMO"
+        720u32 => "Arabic (Transparent ASMO)"
+        737u32 => "OEM Greek 437G"
+        775u32 => "OEM Baltic"
+        850u32 => "OEM Multilingual Latin 1"
+        852u32 => "OEM Slovak Latin 2"
+        855u32 => "OEM Cyrillic"
+        857u32 => "OEM Turkish"
+        860u32 => "OEM Portuguese"
+        861u32 => "OEM Icelandic"
+        862u32 => "OEM Hebrew"
+        863u32 => "OEM Canadian French"
+        864u32 => "OEM Arabic"
+        865u32 => "OEM Nordic"
+        866u32 => "OEM Russian"
+        869u32 => "OEM Greek"
+        874u32 => "ANSI/OEM Thai"
+        875u32 => "IBM EBCDIC Greek"
+        932u32 => "ANSI/OEM Japanese Shift-JIS"
+        936u32 => "ANSI/OEM Simplified Chinese GBK"
+        949u32 => "ANSI/OEM Korean Unified Hangul"
+        950u32 => "ANSI/OEM Traditional Chinese Big5"
+        1026u32 => "IBM EBCDIC Latin 5 Turkish"
+        1250u32 => "ANSI Eastern Europe"
+        1251u32 => "ANSI Cyrillic"
+        1252u32 => "ANSI Latin 1"
+        1253u32 => "ANSI Greek"
+        1254u32 => "ANSI Turkish"
+        1255u32 => "ANSI Hebrew"
+        1256u32 => "ANSI Arabic"
+        1257u32 => "ANSI Baltic"
+        1258u32 => "ANSI/OEM Viet Nam"
+        1361u32 => "Korean Johab"
+        10000u32 => "Mac Roman"
+        10001u32 => "Mac Japanese"
+        10002u32 => "Mac Traditional Chinese"
+        10003u32 => "Mac Korean"
+        10004u32 => "Mac Arabic"
+        10005u32 => "Mac Hebrew"
+        10006u32 => "Mac Greek"
+        10007u32 => "Mac Cyrillic"
+        10008u32 => "Mac Simplified Chinese"
+        10010u32 => "Mac Romanian"
+        10017u32 => "Mac Ukrainian"
+        10021u32 => "Mac Thai"
+        10029u32 => "Mac Latin 2"
+        10079u32 => "Mac Icelandic"
+        10081u32 => "Mac Turkish"
+        10082u32 => "Mac Croatian"
+        20127u32 => "US-ASCII (7bit)"
+        20866u32 => "Russian KOI8"
+        20932u32 => "EUC-JP"
+        20949u32 => "Korean Wansung"
+        21866u32 => "Ukrainian KOI8"
+        28591u32 => "ISO 8859-1 Latin 1"
+        28592u32 => "ISO 8859-2 Latin 2 (East European)"
+        28593u32 => "ISO 8859-3 Latin 3 (South European)"
+        28594u32 => "ISO 8859-4 Latin 4 (Baltic old)"
+        28595u32 => "ISO 8859-5 Cyrillic"
+        28596u32 => "ISO 8859-6 Arabic"
+        28597u32 => "ISO 8859-7 Greek"
+        28598u32 => "ISO 8859-8 Hebrew"
+        28599u32 => "ISO 8859-9 Latin 5 (Turkish)"
+        28603u32 => "ISO 8859-13 Latin 7 (Baltic)"
+        28605u32 => "ISO 8859-15 Latin 9 (Euro)"
+        65000u32 => "65000 (UTF-7)"
+        65001u32 => "65001 (UTF-8)"
+        _ => ""
+    }
+}
+
+pub fn cp_default_byte(cp: u32) -> u8 {
+    match cp {
+        37u32 | 500u32 | 875u32 | 1026u32 => 0x6Fu8
+        _ => 0x3Fu8
+    }
+}
+
+priv fn cp_is_multibyte(cp: u32) -> bool {
+    cp == CP_UTF7 || cp == CP_UTF8 || dbcs_has_leads(cp)
+}
+
+priv fn sbcs_set_private(mut units: Vec<u16>, start: u16, indices: [u64]) {
+    for i in 0u64..indices.len() {
+        units[indices[i]] = start + i.to_u16()
+    }
+}
+
+priv fn sbcs_set_slice(mut units: Vec<u16>, start: u64, vals: [u16]) {
+    for i in 0u64..vals.len() {
+        units[start + i] = vals[i]
+    }
+}
+
+priv fn sbcs_set_str(mut units: Vec<u16>, start: u64, text: str) {
+    let w = str_to_wide_units(text)
+    for i in 0u64..w.len() {
+        units[start + i] = w[i]
+    }
+}
+
+priv fn sbcs_correct(cp: u32, mut units: Vec<u16>) {
+    if cp == 437u32 || cp == 720u32 || cp == 737u32 || cp == 775u32 || (cp >= 850u32 && cp <= 869u32) {
+        units[0x1Au64] = 0x1Au16
+        units[0x1Cu64] = 0x1Cu16
+        units[0x7Fu64] = 0x7Fu16
+    }
+    if cp == 437u32 || (cp >= 860u32 && cp <= 863u32) || cp == 865u32 {
+        units[0xE6u64] = 0x00B5u16
+        return
+    }
+    if cp == 708u32 {
+        sbcs_set_str(mut units, 0x80u64, "│┤éâ╡à╢çêëèïî╖╕╣║╗╝ô╜╛ûù┐└")
+        sbcs_set_str(mut units, 0xA1u64, "┴┬├")
+        sbcs_set_str(mut units, 0xA5u64, "─┼╞╟╚╔╩")
+        sbcs_set_str(mut units, 0xADu64, "╦«»░▒▓╠═╬╧╨╤╥╙")
+        sbcs_set_str(mut units, 0xBCu64, "╘╒╓")
+        sbcs_set_str(mut units, 0xC0u64, "╫")
+        sbcs_set_str(mut units, 0xDBu64, "█▄▌▐▀")
+        sbcs_set_str(mut units, 0xF9u64, "╪┘┌µ£■")
+        let idx708: [u64; 7] = [0xA0u64, 0xF3u64, 0xF4u64, 0xF5u64, 0xF6u64, 0xF7u64, 0xF8u64]
+        sbcs_set_private(mut units, 0xF8C1u16, idx708)
+        units[0xFFu64] = 0x00A0u16
+    } else if cp == 10004u32 {
+        let a: [u16; 32] = [
+            0xC4u16, 0xA0u16, 0xC7u16, 0xC9u16, 0xD1u16, 0xD6u16, 0xDCu16, 0xE1u16,
+            0xE0u16, 0xE2u16, 0xE4u16, 0x06BAu16, 0xABu16, 0xE7u16, 0xE9u16, 0xE8u16,
+            0xEAu16, 0xEBu16, 0xEDu16, 0x2026u16, 0xEEu16, 0xEFu16, 0xF1u16, 0xF3u16,
+            0xBBu16, 0xF4u16, 0xF6u16, 0xF7u16, 0xFAu16, 0xF9u16, 0xFBu16, 0xFCu16,
+        ]
+        sbcs_set_slice(mut units, 0x80u64, a)
+        let idx: [u64; 26] = [
+            0xA0u64, 0xA1u64, 0xA2u64, 0xA3u64, 0xA4u64, 0xA6u64, 0xA7u64, 0xA8u64, 0xA9u64,
+            0xAAu64, 0xABu64, 0xADu64, 0xAEu64, 0xAFu64, 0xBAu64, 0xBCu64, 0xBDu64, 0xBEu64,
+            0xDBu64, 0xDCu64, 0xDDu64, 0xDEu64, 0xDFu64, 0xFBu64, 0xFCu64, 0xFDu64,
+        ]
+        sbcs_set_private(mut units, 0xF827u16, idx)
+        units[0xA5u64] = 0x066Au16
+        for i in 0u64..10u64 { units[0xB0u64 + i] = 0x0660u16 + i.to_u16() }
+        units[0xC0u64] = 0x066Du16
+        let b: [u16; 8] = [0x067Eu16, 0x0679u16, 0x0686u16, 0x06D5u16, 0x06A4u16, 0x06AFu16, 0x0688u16, 0x0691u16]
+        sbcs_set_slice(mut units, 0xF3u64, b)
+        units[0xFEu64] = 0x0698u16
+        units[0xFFu64] = 0x06D2u16
+    } else if cp == 10005u32 {
+        let next: u16 = 0xF7FCu16
+        for b in 0xA0u64..=0xC8u64 {
+            units[b] = match b {
+                0xA4u64 => 0x00A4u16
+                0xA6u64 => 0x20AAu16
+                0xC1u64 => 0x201Eu16
+                0xC5u64 => 0x05BDu16
+                0xC6u64 => 0x05BCu16
+                _ => { let v = next; next += 1u16; v }
+            }
+        }
+        units[0xD6u64] = next; next += 1u16
+        units[0xD7u64] = next; next += 1u16
+        for b in 0xFBu64..=0xFFu64 { units[b] = next; next += 1u16 }
+        let c1: [u16; 5] = [0x05B8u16, 0x05B7u16, 0x05B5u16, 0x05B6u16, 0x05B4u16]
+        sbcs_set_slice(mut units, 0xCBu64, c1)
+        let c2: [u16; 8] = [0x05BEu16, 0x05B0u16, 0x05B2u16, 0x05B1u16, 0x05BBu16, 0x05C1u16, 0x05B8u16, 0x05B3u16]
+        sbcs_set_slice(mut units, 0xD8u64, c2)
+        for i in 0u64..27u64 { units[0xE0u64 + i] = 0x05D0u16 + i.to_u16() }
+    } else if cp == 10010u32 || cp == 10079u32 || cp == 10082u32 {
+        units[0xBDu64] = 0x2126u16
+        units[0xDBu64] = 0x00A4u16
+        if cp == 10010u32 {
+            units[0xAEu64] = 0x0102u16; units[0xAFu64] = 0x015Eu16
+            units[0xBEu64] = 0x0103u16; units[0xBFu64] = 0x015Fu16
+            units[0xDEu64] = 0x0162u16; units[0xDFu64] = 0x0163u16
+        } else if cp == 10079u32 {
+            units[0xA0u64] = 0x00DDu16
+            let ic: [u16; 5] = [0x00D0u16, 0x00F0u16, 0x00DEu16, 0x00FEu16, 0x00FDu16]
+            sbcs_set_slice(mut units, 0xDCu64, ic)
+        } else {
+            let hr: [(u64, u16); 20] = [
+                (0xA9u64, 0x0160u16), (0xAEu64, 0x017Du16), (0xB4u64, 0x2206u16), (0xB9u64, 0x0161u16),
+                (0xBEu64, 0x017Eu16), (0xC6u64, 0x0106u16), (0xC8u64, 0x010Cu16), (0xD0u64, 0x0110u16),
+                (0xD8u64, 0xF8FFu16), (0xD9u64, 0x00A9u16), (0xDEu64, 0x00C6u16), (0xDFu64, 0x00BBu16),
+                (0xE0u64, 0x2013u16), (0xE6u64, 0x0107u16), (0xE8u64, 0x010Du16), (0xF0u64, 0x0111u16),
+                (0xF9u64, 0x03C0u16), (0xFAu64, 0x00CBu16), (0xFDu64, 0x00CAu16), (0xFEu64, 0x00E6u16),
+            ]
+            for i in 0u64..20u64 { units[hr[i].0] = hr[i].1 }
+        }
+    } else if cp == 10021u32 {
+        let th: [u16; 33] = [
+            0u16, 0xABu16, 0xBBu16, 0x2026u16, 0x0E48u16, 0x0E49u16, 0x0E4Au16, 0x0E4Bu16, 0x0E4Cu16,
+            0x0E48u16, 0x0E49u16, 0x0E4Au16, 0x0E4Bu16, 0x0E4Cu16, 0x201Cu16, 0x201Du16, 0x0E4Du16,
+            0u16, 0x2022u16, 0x0E31u16, 0x0E47u16, 0x0E34u16, 0x0E35u16, 0x0E36u16, 0x0E37u16,
+            0x0E48u16, 0x0E49u16, 0x0E4Au16, 0x0E4Bu16, 0x0E4Cu16, 0x2018u16, 0x2019u16, 0u16,
+        ]
+        sbcs_set_slice(mut units, 0x7Fu64, th)
+        let th2: [u16; 4] = [0xFEFFu16, 0x200Bu16, 0x2013u16, 0x2014u16]
+        sbcs_set_slice(mut units, 0xDBu64, th2)
+        units[0xEEu64] = 0x2122u16
+        let th3: [u16; 6] = [0x00AEu16, 0x00A9u16, 0u16, 0u16, 0u16, 0u16]
+        sbcs_set_slice(mut units, 0xFAu64, th3)
+    } else if cp == 720u32 || cp == 869u32 {
+        for b in 0x80u64..=0x9Fu64 {
+            if units[b] == 0xFFFDu16 { units[b] = b.to_u16() }
+        }
+        if cp == 869u32 {
+            units[0x88u64] = 0x00B7u16
+            units[0xEFu64] = 0x0384u16
+        }
+    } else if cp == 852u32 {
+        units[0xAAu64] = 0x00ACu16
+    } else if cp == 857u32 {
+        sbcs_set_private(mut units, 0xF8BBu16, [0xD5u64, 0xE7u64, 0xF2u64])
+    } else if cp == 864u32 {
+        units[0x9Bu64] = 0x9Bu16; units[0x9Cu64] = 0x9Cu16; units[0x9Fu64] = 0x9Fu16
+        units[0xD7u64] = 0xFEC1u16; units[0xD8u64] = 0xFEC5u16; units[0xF1u64] = 0x0651u16
+        sbcs_set_private(mut units, 0xF8BEu16, [0xA6u64, 0xA7u64, 0xFFu64])
+    } else if cp == 875u32 {
+        let idx875: [u64; 6] = [0xDCu64, 0xE1u64, 0xECu64, 0xEDu64, 0xFCu64, 0xFDu64]
+        for i in 0u64..6u64 { units[idx875[i]] = 0x001Au16 }
+    } else if cp == 1026u32 {
+        units[0x9Au64] = 0x00AAu16
+    } else if cp == 1253u32 {
+        sbcs_set_private(mut units, 0xF8F9u16, [0xAAu64, 0xD2u64, 0xFFu64])
+    } else if cp == 1255u32 {
+        units[0xCAu64] = 0x05BAu16
+        let idx1255: [u64; 10] = [0xD9u64, 0xDAu64, 0xDBu64, 0xDCu64, 0xDDu64, 0xDEu64, 0xDFu64, 0xFBu64, 0xFCu64, 0xFFu64]
+        sbcs_set_private(mut units, 0xF88Du16, idx1255)
+    } else if cp == 1257u32 {
+        sbcs_set_private(mut units, 0xF8FCu16, [0xA1u64, 0xA5u64])
+    } else if cp == 10000u32 || cp == 10081u32 {
+        units[0xBDu64] = 0x2126u16
+    } else if cp == 10006u32 {
+        units[0x9Cu64] = 0x00ADu16; units[0xAFu64] = 0x0387u16; units[0xFFu64] = 0xF8A0u16
+    } else if cp == 10007u32 {
+        units[0xA2u64] = 0x00A2u16; units[0xB6u64] = 0x2202u16; units[0xFFu64] = 0x00A4u16
+    } else if cp == 10017u32 {
+        units[0xFFu64] = 0x00A4u16
+    } else if cp == 20127u32 {
+        for i in 0u64..256u64 { units[i] = (i & 0x7Fu64).to_u16() }
+    } else if cp == 21866u32 {
+        units[0xAEu64] = 0x045Eu16; units[0xBEu64] = 0x040Eu16
+    } else if cp == 28593u32 {
+        sbcs_set_private(mut units, 0xF7F5u16, [0xA5u64, 0xAEu64, 0xBEu64, 0xC3u64, 0xD0u64, 0xE3u64, 0xF0u64])
+    } else if cp == 28596u32 {
+        let next: u16 = 0xF7C8u16
+        for i in 0u64..256u64 {
+            if units[i] == 0xFFFDu16 { units[i] = next; next += 1u16 }
+        }
+    } else if cp == 28597u32 {
+        units[0xA1u64] = 0x02BDu16; units[0xA2u64] = 0x02BCu16
+        sbcs_set_private(mut units, 0xF7C2u16, [0xA4u64, 0xA5u64, 0xAAu64, 0xAEu64, 0xD2u64, 0xFFu64])
+    } else if cp == 28598u32 {
+        units[0xAFu64] = 0x203Eu16
+        let next: u16 = 0xF79Cu16
+        for i in 0u64..256u64 {
+            if units[i] == 0xFFFDu16 || i == 0xFDu64 || i == 0xFEu64 { units[i] = next; next += 1u16 }
+        }
+    }
+}
+
+priv fn sort_dedup_sbcs_encode(cp: u32, units: [u16]) -> Vec<(u16, u8)> {
+    // Simple insertion sort of 256 items by (unit, thai_alt, byte), then dedup by unit.
+    let items: Vec<(u16, u8)> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        let pair = (units[i], i.to_u8())
+        let thai_a = cp == 10021u32 && pair.1 >= 0x83u8 && pair.1 <= 0x9Cu8
+        items.push(pair)
+        let j = items.len() - 1u64
+        while j > 0u64 {
+            let prev = items[j - 1u64]
+            let thai_p = cp == 10021u32 && prev.1 >= 0x83u8 && prev.1 <= 0x9Cu8
+            let less = pair.0 < prev.0
+                || (pair.0 == prev.0 && !thai_a && thai_p)
+                || (pair.0 == prev.0 && thai_a == thai_p && pair.1 < prev.1)
+            if !less { break }
+            items[j] = prev
+            j -= 1u64
+        }
+        items[j] = pair
+    }
+    let out: Vec<(u16, u8)> = Vec.with_capacity(256u64)
+    for i in 0u64..items.len() {
+        let cur = items[i]
+        if out.len() == 0u64 || out[out.len() - 1u64].0 != cur.0 {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+pub fn sbcs_ensure_loaded(mut state: Kernel32CState, cp: u32) -> bool needs { Kernel32CHost } {
+    if cp_is_multibyte(cp) || !code_page_known(cp) { return false }
+    if state.sbcs_cache.get_view(cp) is .Some(opt) {
+        return opt.is_some()
+    }
+    let .Some(name) = icu_cp_name(cp) else {
+        state.sbcs_cache.insert(cp, .None)
+        return false
+    }
+    let .Some(raw) = Kernel32CHost.icu_ucnv_load_sbcs(name) else {
+        state.sbcs_cache.insert(cp, .None)
+        return false
+    }
+    if raw.len() != 256u64 {
+        state.sbcs_cache.insert(cp, .None)
+        return false
+    }
+    let units = move raw
+    sbcs_correct(cp, mut units)
+    let encode = sort_dedup_sbcs_encode(cp, units.view_of())
+    state.sbcs_cache.insert(cp, .Some(SingleBytePage { decode: move units, encode: move encode }))
+    true
+}
+
+priv fn sbcs_lookup_cached(state: Kernel32CState, cp: u32, unit: u16) -> Option<u8> {
+    if state.sbcs_cache.get_view(cp) is .Some(opt) {
+        if opt is .Some(page) {
+            if unit < 128u16 && page.decode[unit.to_u64()] == unit {
+                return .Some(unit.to_u8())
+            }
+            let lo: u64 = 0u64
+            let hi = page.encode.len()
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1u64)
+                let cur = page.encode[mid]
+                if cur.0 == unit { return .Some(cur.1) }
+                if cur.0 < unit { lo = mid + 1u64 } else { hi = mid }
+            }
+        }
+    }
+    .None
+}
+
+pub fn codepages_installed(mut state: Kernel32CState, cp: u32) -> bool needs { Kernel32CHost } {
+    if cp == CP_UTF7 || cp == CP_UTF8 { return true }
+    if !cp_is_multibyte(cp) { return sbcs_ensure_loaded(mut state, cp) }
+    if !code_page_known(cp) { return false }
+    if state.cp_avail_cache.lookup(cp) is .Some(v) { return v }
+    let ok = if icu_cp_name(cp) is .Some(name) {
+        Kernel32CHost.icu_ucnv_max_char_size(name).is_some()
+    } else {
+        false
+    }
+    state.cp_avail_cache.insert(cp, ok)
+    ok
+}
+
+pub fn resolve_cp(mut state: Kernel32CState, cp: u32) -> u32 needs { Kernel32CHost } {
+    match cp {
+        CP_ACP | CP_OEMCP => RUNTIME_ACP
+        CP_MACCP => 10000u32
+        CP_THREAD_ACP => lcid_code_page(mut state, get_thread_locale_val(state))
+        _ => cp
+    }
+}
+
+pub fn valid_cp(mut state: Kernel32CState, cp: u32) -> bool needs { Kernel32CHost } {
+    let r = resolve_cp(mut state, cp)
+    codepages_installed(mut state, r)
+}
+
+pub fn cp_max_char_size(mut state: Kernel32CState, cp: u32) -> u32 needs { Kernel32CHost } {
+    let c = resolve_cp(mut state, cp)
+    if c == 65001u32 { return 4u32 }
+    if c == 65000u32 { return 5u32 }
+    if dbcs_has_leads(c) { return 2u32 }
+    if icu_cp_name(c) is .Some(name) {
+        if Kernel32CHost.icu_ucnv_max_char_size(name) is .Some(m) {
+            return if m == 0u32 { 1u32 } else { m }
+        }
+    }
+    1u32
+}
+
+priv fn sort_pairs_u16(mut v: Vec<(u16, u16)>) {
+    // Simple insertion sort (bestfit alias tables are tiny per code page).
+    for i in 1u64..v.len() {
+        let key = v[i]
+        let j = i
+        while j > 0u64 {
+            let prev = v[j - 1u64]
+            if prev.0 < key.0 || (prev.0 == key.0 && prev.1 <= key.1) { break }
+            v[j] = prev
+            j -= 1u64
+        }
+        v[j] = key
+    }
+}
+
+priv fn ensure_bestfit_aliases(mut state: Kernel32CState, cp: u32, is_dbcs: bool) {
+    if state.bestfit_cache.contains(cp) { return }
+    let cands = bestfit_candidates_for_cp(cp)
+    let res: Vec<(u16, u16)> = Vec.new()
+    for i in 0u64..cands.len() {
+        let (src_u, tgt_u) = cands[i]
+        let has_direct = if is_dbcs { dbcs_lookup_cached(state, cp, src_u).is_some() }
+            else { sbcs_lookup_cached(state, cp, src_u).is_some() }
+        if has_direct { continue }
+        if cp == 10001u32 && src_u == 0x00FFu16 {
+            res.push((src_u, 0x00FFu16))
+        } else {
+            let mapped = if is_dbcs { dbcs_lookup_cached(state, cp, tgt_u) }
+                else { sbcs_lookup_cached(state, cp, tgt_u).map { move b => b.to_u16() } }
+            if mapped is .Some(code) { res.push((src_u, code)) }
+        }
+    }
+    sort_pairs_u16(mut res)
+    state.bestfit_cache.insert(cp, move res)
+}
+
+priv fn lookup_bestfit_cached(state: Kernel32CState, cp: u32, unit: u16) -> Option<u16> {
+    if state.bestfit_cache.get_view(cp) is .Some(v) {
+        let lo: u64 = 0u64
+        let hi = v.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let cur = v[mid]
+            if cur.0 == unit { return .Some(cur.1) }
+            if cur.0 < unit { lo = mid + 1u64 } else { hi = mid }
+        }
+    }
+    .None
+}
+
+pub fn decode_cp_to_utf16_strict(
+    mut state: Kernel32CState,
+    cp: u32,
+    src: [u8],
+    strict: bool,
+) -> Result<Vec<u16>, u32> needs { Kernel32CHost } {
+    if cp == CP_UTF7 { return .Ok(utf7_decode(src)) }
+    if sbcs_ensure_loaded(mut state, cp) {
+        let out: Vec<u16> = Vec.with_capacity(src.len())
+        let .Some(opt) = state.sbcs_cache.get_view(cp) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(page) = opt else { return .Err(ERROR_INVALID_PARAMETER) }
+        for i in 0u64..src.len() {
+            let u = page.decode[src[i].to_u64()]
+            if strict && u >= 0xE000u16 && u <= 0xF8FFu16 {
+                return .Err(ERROR_NO_UNICODE_TRANSLATION)
+            }
+            out.push(u)
+        }
+        return .Ok(move out)
+    }
+    if dbcs_has_leads(cp) {
+        return dbcs_decode_bytes(mut state, cp, src, strict)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+pub fn mb_to_wide_vec(
+    mut state: Kernel32CState,
+    cp_in: u32,
+    flags: u32,
+    src: [u8],
+) -> Result<Vec<u16>, u32> needs { Kernel32CHost } {
+    let cp = resolve_cp(mut state, cp_in)
+    if cp == CP_SYMBOL {
+        if flags != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+        let out: Vec<u16> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() {
+            let b = src[i].to_u16()
+            out.push(if b < 0x20u16 { b } else { 0xF000u16 + b })
+        }
+        return .Ok(move out)
+    }
+    if cp == CP_UTF7 {
+        if flags != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+        return .Ok(utf7_decode(src))
+    }
+    if cp == CP_UTF8 {
+        let s = match (try std.text.from_utf8_slice(src)) {
+            .Ok(ok) => ok
+            .Err(_) => {
+                if (flags & MB_ERR_INVALID_CHARS) != 0u32 {
+                    return .Err(ERROR_NO_UNICODE_TRANSLATION)
+                }
+                from_utf8_lossy_bytes(src)
+            }
+        }
+        return .Ok(str_to_wide_units(s))
+    }
+    if !codepages_installed(mut state, cp) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let units = match decode_cp_to_utf16_strict(mut state, cp, src, (flags & MB_ERR_INVALID_CHARS) != 0u32) {
+        .Ok(u) => move u
+        .Err(e) => { return .Err(e) }
+    }
+    if (flags & MB_USEGLYPHCHARS) != 0u32 && (cp == 437u32 || cp == 720u32 || cp == 737u32 || cp == 775u32 || (cp >= 850u32 && cp <= 869u32) || cp == 874u32) {
+        let c0: [u16; 32] = [
+            0u16, 0x263Au16, 0x263Bu16, 0x2665u16, 0x2666u16, 0x2663u16, 0x2660u16, 0x2022u16,
+            0x25D8u16, 0x25CBu16, 0x25D9u16, 0x2642u16, 0x2640u16, 0x266Au16, 0x266Bu16, 0x263Cu16,
+            0x25BAu16, 0x25C4u16, 0x2195u16, 0x203Cu16, 0x00B6u16, 0x00A7u16, 0x25ACu16, 0x21A8u16,
+            0x2191u16, 0x2193u16, 0x2192u16, 0x2190u16, 0x221Fu16, 0x2194u16, 0x25B2u16, 0x25BCu16,
+        ]
+        for i in 0u64..units.len() {
+            let u = units[i]
+            if u == 0x7Fu16 { units[i] = 0x2302u16 }
+            else if u < 32u16 && cp != 864u32 { units[i] = c0[u.to_u64()] }
+        }
+    }
+    if (flags & MB_COMPOSITE) != 0u32 {
+        if !Kernel32CHost.icu_available() { return .Err(ERROR_NOT_SUPPORTED) }
+        let dec: Vec<u16> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() {
+            let u = units[i]
+            if u >= 0xAC00u16 && u <= 0xD7A3u16 {
+                dec.push(u)
+            } else if Kernel32CHost.icu_nfd_decompose_unit(u) is .Some(seq) {
+                for j in 0u64..seq.len() { dec.push(seq[j]) }
+            } else {
+                dec.push(u)
+            }
+        }
+        return .Ok(move dec)
+    }
+    .Ok(move units)
+}
+
+pub fn wide_to_mb_vec(
+    mut state: Kernel32CState,
+    cp_in: u32,
+    flags: u32,
+    src: [u16],
+    def_byte: Option<u8>,
+) -> Result<(Vec<u8>, bool), u32> needs { Kernel32CHost } {
+    let cp = resolve_cp(mut state, cp_in)
+    if cp == CP_UTF7 {
+        if def_byte.is_some() { return .Err(ERROR_INVALID_PARAMETER) }
+        if flags != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+        return utf7_bytes(src)
+    }
+    if cp == CP_UTF8 {
+        let used = false
+        let out = std.bytes.Bytes.with_capacity(src.len())
+        let i: u64 = 0u64
+        while i < src.len() {
+            let (u_cp, step) = next_utf16_cp(src, i)
+            if u_cp >= 0xD800u32 && u_cp <= 0xDFFFu32 {
+                if (flags & WC_ERR_INVALID_CHARS) != 0u32 {
+                    return .Err(ERROR_NO_UNICODE_TRANSLATION)
+                }
+                used = true
+                push_utf8_scalar(mut out, 0xFFFDu32)
+            } else {
+                push_utf8_scalar(mut out, u_cp)
+            }
+            i += step
+        }
+        return .Ok((std.bytes.Bytes.into_vec(move out), used))
+    }
+    let is_dbcs = dbcs_has_leads(cp)
+    let loaded = if is_dbcs { dbcs_ensure_loaded(mut state, cp) } else { sbcs_ensure_loaded(mut state, cp) }
+    if !loaded { return .Err(ERROR_INVALID_PARAMETER) }
+    let def_u16 = (def_byte ?? cp_default_byte(cp)).to_u16()
+    let no_bf = (flags & WC_NO_BEST_FIT_CHARS) != 0u32
+    let use_comp = (flags & WC_COMPOSITECHECK) != 0u32 && src.len() >= 2u64
+    if use_comp && !Kernel32CHost.icu_available() { return .Err(ERROR_NOT_SUPPORTED) }
+    let bytes: Vec<u8> = Vec.with_capacity(src.len())
+    let used = false
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let unit = src[pos]
+        let consumed: u64 = 1u64
+        let code = lookup_cp_unit(mut state, cp, is_dbcs, unit, no_bf)
+        if use_comp && pos + 1u64 < src.len() {
+            if Kernel32CHost.icu_compose_pair(unit, src[pos + 1u64]) is .Some(comp_i) {
+                if comp_i >= 0i32 && comp_i <= 0xFFFFi32 {
+                    let cu = comp_i.cast_unsigned().to_u16()
+                    if !(cu >= 0xAC00u16 && cu <= 0xD7A3u16) {
+                        let mapped = lookup_cp_unit(mut state, cp, is_dbcs, cu, no_bf)
+                        if mapped.is_some() {
+                            code = mapped
+                            consumed = 2u64
+                        } else if (flags & WC_DEFAULTCHAR) != 0u32 {
+                            code = .None
+                            consumed = 2u64
+                        } else if (flags & WC_DISCARDNS) != 0u32 {
+                            consumed = 2u64
+                        }
+                    }
+                }
+            }
+        }
+        let val = match code {
+            .Some(v) => v
+            .None => { used = true; def_u16 }
+        }
+        if val > 0xFFu16 {
+            bytes.push((val >> 8u16).to_u8())
+        }
+        bytes.push((val & 0xFFu16).to_u8())
+        pos += consumed
+    }
+    .Ok((move bytes, used))
+}
+
+priv fn lookup_cp_unit(
+    mut state: Kernel32CState,
+    cp: u32,
+    is_dbcs: bool,
+    unit: u16,
+    no_bf: bool,
+) -> Option<u16> {
+    let direct = if is_dbcs { dbcs_lookup_cached(state, cp, unit) }
+        else { sbcs_lookup_cached(state, cp, unit).map { move b => b.to_u16() } }
+    if direct.is_some() || no_bf { return direct }
+    ensure_bestfit_aliases(mut state, cp, is_dbcs)
+    lookup_bestfit_cached(state, cp, unit)
+}
+
+/// Write UTF-16 units `src` encoded into `cp` into guest buffer `(dst, cap)`.
+pub fn wide_to_mb_write_guest(
+    mut state: Kernel32CState,
+    cp_in: u32,
+    src: [u16],
+    dst: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src.len() == 0u64 || cap < 0i32 || (cap > 0i32 && dst == 0u64) {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    if cp_in == CP_UTF7 {
+        return utf7_write(src, dst, cap.cast_unsigned().to_u64())
+    }
+    let cp = resolve_cp(mut state, cp_in)
+    let encoded = match wide_to_mb_vec(mut state, cp, 0u32, src, .None) {
+        .Ok(pair) => move pair.0
+        .Err(e) => { return fail_i32(e) }
+    }
+    if encoded.len() > 0x7FFF_FFFFu64 {
+        return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let need = encoded.len().to_u32().cast_signed()
+    if cap == 0i32 { return need }
+    let cap_u = cap.cast_unsigned().to_u64()
+    if encoded.len() > cap_u {
+        let _ = guest_write_bytes(dst, encoded.slice(0u64, cap_u).view_of())
+        return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let _ = guest_write_bytes(dst, encoded.view_of())
+    need
+}
+
+/// Internal `GetCPInfo` helper (used by `GetCPInfoEx{A,W}`).
+pub fn get_cp_info_internal(
+    mut state: Kernel32CState,
+    cp: u32,
+    info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if !valid_cp(mut state, cp) || info == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let c = resolve_cp(mut state, cp)
+    let _ = guest_write_zero(info, 18u64)
+    let _ = guest_write_u32(info, cp_max_char_size(mut state, c))
+    let _ = guest_write_u8(info + 4u64, cp_default_byte(c))
+    let ranges = dbcs_lead_ranges(c)
+    for i in 0u64..ranges.len() {
+        let (first, last) = ranges[i]
+        let _ = guest_write_u8(info + 6u64 + i * 2u64, first)
+        let _ = guest_write_u8(info + 7u64 + i * 2u64, last)
+    }
+    WIN32_TRUE
+}
+
+priv fn cp_info_ex(
+    mut state: Kernel32CState,
+    cp: u32,
+    info: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if get_cp_info_internal(mut state, cp, info) == 0i32 {
+        return WIN32_FALSE
+    }
+    let c = resolve_cp(mut state, cp)
+    let rep: u16 = if c == CP_UTF7 || c == CP_UTF8 { 0xFFFDu16 } else { dbcs_replacement(c) }
+    let _ = guest_write_u16(info + 18u64, rep)
+    let _ = guest_write_u32(info + 20u64, c)
+    let label = code_page_label(c)
+    if wide {
+        let _ = guest_write_wide_trunc(label, info + 24u64, 260u64)
+    } else {
+        let (ok, _) = guest_write_ansi_buf(label, info + 24u64, 260u64)
+        if !ok {
+            return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn get_cp_info_ex_w(mut state: Kernel32CState, cp: u32, _flags: u32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    cp_info_ex(mut state, cp, info, true)
+}
+
+pub fn get_cp_info_ex_a(mut state: Kernel32CState, cp: u32, _flags: u32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    cp_info_ex(mut state, cp, info, false)
+}
+
+pub fn is_dbcs_lead_byte(_b: u8) -> i32 {
+    WIN32_FALSE
+}
+
+pub fn is_dbcs_lead_byte_ex(mut state: Kernel32CState, cp: u32, b: u8) -> i32 needs { Kernel32CHost } {
+    if dbcs_is_lead(resolve_cp(mut state, cp), b) { WIN32_TRUE } else { WIN32_FALSE }
+}

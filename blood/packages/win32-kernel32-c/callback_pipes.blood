@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/{callback,pipes}.rs and
+// crates/win32-rt/src/kernel32/file.rs (`normalize_pipe_name`).
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/sync.c,
+// dlls/ntdll/threadpool.c, and include/winbase.h.
+// Copyright 1998 Alexandre Julliard, 2006 Robert Shearman,
+// 2014-2016 Sebastian Lackner.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy I/O completion callback (`BindIoCompletionCallback`) and local
+/// named-pipe identity, client computer name, and one-shot transaction exports
+/// (`GetNamedPipeClientProcessId`, `GetNamedPipeServerProcessId`,
+/// `GetNamedPipeClientSessionId`, `GetNamedPipeServerSessionId`,
+/// `GetNamedPipeClientComputerNameA`, `GetNamedPipeClientComputerNameW`,
+/// `CallNamedPipeA`, `CallNamedPipeW`).
+namespace win32_kernel32_c
+
+priv const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+priv const GENERIC_READ_WRITE: u32 = 0xC000_0000u32
+
+// ---------------------------------------------------------------------------
+// Legacy I/O completion callback (`file/callback.rs`)
+// ---------------------------------------------------------------------------
+
+/// Bind a legacy thread-pool completion callback to an overlapped file handle.
+/// Wine accepts and ignores `flags`.
+pub fn bind_io_completion_callback(
+    handle: u64,
+    callback: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let rc = Kernel32CHost.bind_io_completion_callback(handle, callback, flags)
+    if rc == ERROR_SUCCESS {
+        WIN32_TRUE
+    } else {
+        fail_bool(rc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named-pipe identity & client computer name (`file/pipes.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn pipe_role_pid(role: PipeEndpointRole, client: bool) -> Result<u32, u32> {
+    match role {
+        .InvalidHandle => .Err(ERROR_INVALID_HANDLE)
+        .NotSupported => .Err(ERROR_NOT_SUPPORTED)
+        .NotConnected => .Err(ERROR_PIPE_NOT_CONNECTED)
+        .Client { client_pid, server_pid } => {
+            if client { .Ok(client_pid) } else { .Ok(server_pid) }
+        }
+        .Server { connected_client_pid, server_pid, anonymous } => {
+            if !client || anonymous {
+                .Ok(server_pid)
+            } else {
+                match connected_client_pid {
+                    .Some(pid) => .Ok(pid)
+                    .None => .Err(ERROR_NOT_FOUND)
+                }
+            }
+        }
+    }
+}
+
+priv fn pipe_id_query(
+    handle: u64,
+    out_va: u64,
+    client: bool,
+    session: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let role = Kernel32CHost.pipe_endpoint_role(handle)
+    match role {
+        .InvalidHandle => { return fail_bool(ERROR_INVALID_HANDLE) }
+        .NotSupported => { return fail_bool(ERROR_NOT_SUPPORTED) }
+        .NotConnected => { return fail_bool(ERROR_PIPE_NOT_CONNECTED) }
+        _ => {}
+    }
+    if out_va == 0u64 {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let pid = match pipe_role_pid(role, client) {
+        .Ok(p) => p
+        .Err(code) => { return fail_bool(code) }
+    }
+    let id = if session {
+        match Kernel32CHost.process_id_to_session_id(pid) {
+            .Ok(sid) => sid
+            .Err(code) => { return fail_bool(code) }
+        }
+    } else {
+        pid
+    }
+    if !guest_accessible(out_va, 4u64, true) || !guest_write_u32(out_va, id) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+pub fn get_named_pipe_client_process_id(
+    handle: u64,
+    pid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    pipe_id_query(handle, pid_va, true, false)
+}
+
+pub fn get_named_pipe_server_process_id(
+    handle: u64,
+    pid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    pipe_id_query(handle, pid_va, false, false)
+}
+
+pub fn get_named_pipe_client_session_id(
+    handle: u64,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    pipe_id_query(handle, id_va, true, true)
+}
+
+pub fn get_named_pipe_server_session_id(
+    handle: u64,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    pipe_id_query(handle, id_va, false, true)
+}
+
+priv fn pipe_client_computer(
+    handle: u64,
+    name_va: u64,
+    cap: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let role = Kernel32CHost.pipe_endpoint_role(handle)
+    match role {
+        .InvalidHandle => { return fail_bool(ERROR_INVALID_HANDLE) }
+        .NotSupported => { return fail_bool(ERROR_NOT_SUPPORTED) }
+        .NotConnected => { return fail_bool(ERROR_PIPE_NOT_CONNECTED) }
+        .Client { .. } => { return fail_bool(ERROR_INVALID_PARAMETER) }
+        .Server { .. } => {}
+    }
+    match pipe_role_pid(role, true) {
+        .Ok(_) => {}
+        .Err(code) => { return fail_bool(code) }
+    }
+    let .Some(cname) = Kernel32CHost.computer_name() else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    if wide {
+        let units = str_to_wide_units_z(cname)
+        if name_va == 0u64 || cap.to_u64() < units.len() {
+            return fail_bool(ERROR_BUFFER_OVERFLOW)
+        }
+        let byte_len = units.len() * 2u64
+        if !guest_accessible(name_va, byte_len, true) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        guest_write_wide_units(name_va, units.view_of())
+        WIN32_TRUE
+    } else {
+        let raw = std.bytes.of_str(cname)
+        let needed = raw.len() + 1u64
+        if name_va == 0u64 || cap.to_u64() < needed {
+            return fail_bool(ERROR_BUFFER_OVERFLOW)
+        }
+        if !guest_accessible(name_va, needed, true) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        if !raw.is_empty() && !guest_write_bytes_checked(name_va, raw.view_of()) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        if !guest_write_u8(name_va + raw.len(), 0u8) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        WIN32_TRUE
+    }
+}
+
+pub fn get_named_pipe_client_computer_name_w(
+    handle: u64,
+    name_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    pipe_client_computer(handle, name_va, cap, true)
+}
+
+pub fn get_named_pipe_client_computer_name_a(
+    handle: u64,
+    name_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    pipe_client_computer(handle, name_va, cap, false)
+}
+
+// ---------------------------------------------------------------------------
+// One-shot named-pipe transactions (`CallNamedPipeA` / `CallNamedPipeW`)
+// ---------------------------------------------------------------------------
+
+priv fn normalize_pipe_name(name: str) -> Option<str> {
+    let slashed = str_replace_ascii_byte(name, 47u8, 92u8)
+    let lower = ascii_lower(slashed)
+    let p_dot = r"\\.\pipe\"
+    let p_q = r"\\?\pipe\"
+    if lower.starts_with(p_dot) && lower.len() > p_dot.len() {
+        return .Some(str_slice_bytes(lower, p_dot.len(), lower.len()))
+    }
+    if lower.starts_with(p_q) && lower.len() > p_q.len() {
+        return .Some(str_slice_bytes(lower, p_q.len(), lower.len()))
+    }
+    .None
+}
+
+pub fn call_named_pipe_w(
+    name_va: u64,
+    input_va: u64,
+    in_size: u32,
+    output_va: u64,
+    out_size: u32,
+    count_va: u64,
+    timeout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if count_va == 0u64
+        || (in_size != 0u32 && input_va == 0u64)
+        || (out_size != 0u32 && output_va == 0u64)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let original = from_wide(name_va)
+    let .Some(norm) = normalize_pipe_name(original) else {
+        return fail_bool(ERROR_INVALID_NAME)
+    }
+    let first = Kernel32CHost.pipe_connect_client(norm, original, GENERIC_READ_WRITE)
+    let pipe: u64 = match first {
+        .Ok(h) => h
+        .Err(ERROR_PIPE_BUSY) => {
+            match Kernel32CHost.pipe_wait_named(name_va, timeout) {
+                .Ok(_) => {}
+                .Err(code) => { return fail_bool(code) }
+            }
+            match Kernel32CHost.pipe_connect_client(norm, original, GENERIC_READ_WRITE) {
+                .Ok(h) => h
+                .Err(code) => { return fail_bool(code) }
+            }
+        }
+        .Err(code) => { return fail_bool(code) }
+    }
+    let ok: i32 = match Kernel32CHost.pipe_set_read_mode_message(pipe) {
+        .Ok(_) => match Kernel32CHost.pipe_transact(pipe, input_va, in_size, output_va, out_size, count_va) {
+            .Ok(_) => WIN32_TRUE
+            .Err(code) => fail_bool(code)
+        }
+        .Err(code) => fail_bool(code)
+    }
+    let last = get_last_error()
+    let _ = Kernel32CHost.close_handle(pipe)
+    set_last_error(last)
+    ok
+}
+
+pub fn call_named_pipe_a(
+    mut state: Kernel32CState,
+    name_va: u64,
+    input_va: u64,
+    in_size: u32,
+    output_va: u64,
+    out_size: u32,
+    count_va: u64,
+    timeout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if count_va == 0u64
+        || (in_size != 0u32 && input_va == 0u64)
+        || (out_size != 0u32 && output_va == 0u64)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let original = from_ansi(name_va)
+    if normalize_pipe_name(original).is_none() {
+        return fail_bool(ERROR_INVALID_NAME)
+    }
+    let units = str_to_wide_units_z(original)
+    let buf_va = alloc_raw_heap(mut state, units.len() * 2u64, false)
+    if buf_va == 0u64 {
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    guest_write_wide_units(buf_va, units.view_of())
+    let ok = call_named_pipe_w(buf_va, input_va, in_size, output_va, out_size, count_va, timeout)
+    let last = get_last_error()
+    let _ = free_raw_heap(mut state, buf_va)
+    set_last_error(last)
+    ok
+}

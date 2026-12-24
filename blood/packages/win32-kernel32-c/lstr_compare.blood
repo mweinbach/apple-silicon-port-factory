@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs, string/search.rs, and string/version.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/{string,locale}.c and dlls/kernel32/virtual.c.
+// Copyright 1995 Martin von Loewis, 1997 Alexandre Julliard, 1998 David Lee Lambert,
+// 2000 Julio César Gázquez, 2002 YASAR Mehmet, 2003 Jon Griffiths,
+// 2005 Dmitry Timoshkov, 2019 Nikolay Sivov for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `lstr*`, `CompareStringA`/`W`, `FindStringOrdinal`, `FindNLSString{,Ex}`,
+/// `GetNLSVersion{,Ex}`, `IsValidNLSVersion`, `IsNLSDefinedString`, and the
+/// 5 `normaliz` bridges (`IdnTo*`, `NormalizeString`, `IsNormalizedString`).
+namespace win32_kernel32_c
+
+// ---------------------------------------------------------------------------
+// lstr* (Wine 12.0-rc2 dlls/kernelbase/string.c)
+// ---------------------------------------------------------------------------
+
+priv fn guest_memmove_bytes(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || dst == src { return }
+    let tmp = guest_read_bytes(src, len)
+    let _ = guest_write_bytes(dst, tmp.view_of())
+}
+
+pub fn lstrlen_a(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
+    guest_strlen(s, DEFAULT_MAX_STR_LEN).to_u32().cast_signed()
+}
+
+pub fn lstrlen_w(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
+    guest_wcslen(s, DEFAULT_MAX_STR_LEN).to_u32().cast_signed()
+}
+
+pub fn lstrcpy_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d == 0u64 || s == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let n = guest_wcslen(s, DEFAULT_MAX_STR_LEN)
+    guest_memmove_bytes(d, s, (n + 1u64) * 2u64)
+    d
+}
+
+pub fn lstrcpy_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d == 0u64 || s == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let n = guest_strlen(s, DEFAULT_MAX_STR_LEN)
+    guest_memmove_bytes(d, s, n + 1u64)
+    d
+}
+
+pub fn lstrcpyn_a(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let count = n.cast_unsigned().to_u64()
+    if count == 0u64 { return d }
+    if d == 0u64 || (count > 1u64 && s == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < count {
+        let u = port_guest_mem.GuestMemSys.rd_u8(s + i)
+        if u == 0u8 { break }
+        port_guest_mem.GuestMemSys.wr_u8(d + i, u)
+        i += 1u64
+    }
+    port_guest_mem.GuestMemSys.wr_u8(d + i, 0u8)
+    d
+}
+
+pub fn lstrcpyn_w(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let count = n.cast_unsigned().to_u64()
+    if count == 0u64 { return d }
+    if d == 0u64 || (count > 1u64 && s == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < count {
+        let u = port_guest_mem.GuestMemSys.rd_u16(s + i * 2u64)
+        if u == 0u16 { break }
+        port_guest_mem.GuestMemSys.wr_u16(d + i * 2u64, u)
+        i += 1u64
+    }
+    port_guest_mem.GuestMemSys.wr_u16(d + i * 2u64, 0u16)
+    d
+}
+
+pub fn lstrcat_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d == 0u64 || s == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let off = guest_strlen(d, DEFAULT_MAX_STR_LEN)
+    let _ = lstrcpy_a(d + off, s)
+    d
+}
+
+pub fn lstrcat_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d == 0u64 || s == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let off = guest_wcslen(d, DEFAULT_MAX_STR_LEN)
+    let _ = lstrcpy_w(d + off * 2u64, s)
+    d
+}
+
+pub fn lstrcmp_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if a == 0u64 || b == 0u64 {
+        let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
+        let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
+        return bn - an
+    }
+    let tid_loc = get_thread_locale_val(state)
+    compare_string_w_internal(mut state, tid_loc, 0u32, a, -1i32, b, -1i32) - 2i32
+}
+
+pub fn lstrcmpi_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if a == 0u64 || b == 0u64 {
+        let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
+        let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
+        return bn - an
+    }
+    let tid_loc = get_thread_locale_val(state)
+    compare_string_w_internal(mut state, tid_loc, 1u32, a, -1i32, b, -1i32) - 2i32
+}
+
+pub fn lstrcmp_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if a == 0u64 || b == 0u64 {
+        let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
+        let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
+        return bn - an
+    }
+    let tid_loc = get_thread_locale_val(state)
+    compare_string_a(mut state, tid_loc, 0x4000_0000u32, a, -1i32, b, -1i32) - 2i32
+}
+
+pub fn lstrcmpi_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if a == 0u64 || b == 0u64 {
+        let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
+        let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
+        return bn - an
+    }
+    let tid_loc = get_thread_locale_val(state)
+    compare_string_a(mut state, tid_loc, 0x4000_0001u32, a, -1i32, b, -1i32) - 2i32
+}
+
+// ---------------------------------------------------------------------------
+// Collation and CompareString
+// ---------------------------------------------------------------------------
+
+priv const COMPARE_FLAGS: u32 = NORM_IGNORECASE
+    | NORM_IGNORENONSPACE
+    | NORM_IGNORESYMBOLS
+    | SORT_STRINGSORT
+    | NORM_IGNOREKANATYPE
+    | NORM_IGNOREWIDTH
+    | NORM_LINGUISTIC_CASING
+    | LINGUISTIC_IGNORECASE
+    | LINGUISTIC_IGNOREDIACRITIC
+    | SORT_DIGITSASNUMBERS
+    | 0x1000_0000u32
+    | LOCALE_USE_CP_ACP
+
+priv fn strip_diacritic_cp(cp: u32) -> u32 {
+    if (cp >= 0xE0u32 && cp <= 0xE5u32) || cp == 0x0101u32 || cp == 0x0103u32 || cp == 0x0105u32 { return 0x61u32 }
+    if (cp >= 0xC0u32 && cp <= 0xC5u32) || cp == 0x0100u32 || cp == 0x0102u32 || cp == 0x0104u32 { return 0x41u32 }
+    if cp == 0xE7u32 || cp == 0x0107u32 || cp == 0x0109u32 || cp == 0x010Bu32 || cp == 0x010Du32 { return 0x63u32 }
+    if cp == 0xC7u32 || cp == 0x0106u32 || cp == 0x0108u32 || cp == 0x010Au32 || cp == 0x010Cu32 { return 0x43u32 }
+    if (cp >= 0xE8u32 && cp <= 0xEBu32) || cp == 0x0113u32 || cp == 0x0115u32 || cp == 0x0117u32 || cp == 0x0119u32 || cp == 0x011Bu32 { return 0x65u32 }
+    if (cp >= 0xC8u32 && cp <= 0xCBu32) || cp == 0x0112u32 || cp == 0x0114u32 || cp == 0x0116u32 || cp == 0x0118u32 || cp == 0x011Au32 { return 0x45u32 }
+    if (cp >= 0xECu32 && cp <= 0xEFu32) || cp == 0x0129u32 || cp == 0x012Bu32 || cp == 0x012Du32 || cp == 0x012Fu32 || cp == 0x0131u32 { return 0x69u32 }
+    if (cp >= 0xCCu32 && cp <= 0xCFu32) || cp == 0x0128u32 || cp == 0x012Au32 || cp == 0x012Cu32 || cp == 0x012Eu32 || cp == 0x0130u32 { return 0x49u32 }
+    if cp == 0xF1u32 || cp == 0x0144u32 || cp == 0x0146u32 || cp == 0x0148u32 || cp == 0x0149u32 { return 0x6Eu32 }
+    if cp == 0xD1u32 || cp == 0x0143u32 || cp == 0x0145u32 || cp == 0x0147u32 { return 0x4Eu32 }
+    if (cp >= 0xF2u32 && cp <= 0xF6u32) || cp == 0xF8u32 || cp == 0x014Du32 || cp == 0x014Fu32 || cp == 0x0151u32 { return 0x6Fu32 }
+    if (cp >= 0xD2u32 && cp <= 0xD6u32) || cp == 0xD8u32 || cp == 0x014Cu32 || cp == 0x014Eu32 || cp == 0x0150u32 { return 0x4Fu32 }
+    if (cp >= 0xF9u32 && cp <= 0xFCu32) || cp == 0x0169u32 || cp == 0x016Bu32 || cp == 0x016Du32 || cp == 0x016Fu32 || cp == 0x0171u32 || cp == 0x0173u32 { return 0x75u32 }
+    if (cp >= 0xD9u32 && cp <= 0xDCu32) || cp == 0x0168u32 || cp == 0x016Au32 || cp == 0x016Cu32 || cp == 0x016Eu32 || cp == 0x0170u32 || cp == 0x0172u32 { return 0x55u32 }
+    if cp == 0xFDu32 || cp == 0xFFu32 || cp == 0x0177u32 { return 0x79u32 }
+    if cp == 0xDDu32 || cp == 0x0178u32 || cp == 0x0176u32 { return 0x59u32 }
+    if cp == 0x015Bu32 || cp == 0x015Du32 || cp == 0x015Fu32 || cp == 0x0161u32 { return 0x73u32 }
+    if cp == 0x015Au32 || cp == 0x015Cu32 || cp == 0x015Eu32 || cp == 0x0160u32 { return 0x53u32 }
+    if cp == 0x017Au32 || cp == 0x017Cu32 || cp == 0x017Eu32 { return 0x7Au32 }
+    if cp == 0x0179u32 || cp == 0x017Bu32 || cp == 0x017Du32 { return 0x5Au32 }
+    cp
+}
+
+priv fn cp_is_alpha(cp: u32) -> bool {
+    if cp < 128u32 { return is_ascii_alpha_byte(cp.to_u8()) }
+    (cp >= 0xC0u32 && cp <= 0x024Fu32 && cp != 0xD7u32 && cp != 0xF7u32)
+        || (cp >= 0x0370u32 && cp <= 0x052Fu32)
+        || (cp >= 0x3041u32 && cp <= 0x30FFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+}
+
+priv fn cp_is_digit(cp: u32) -> bool {
+    cp >= 0x30u32 && cp <= 0x39u32
+}
+
+priv fn cp_is_ws(cp: u32) -> bool {
+    cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0xA0u32 || cp == 0x3000u32
+}
+
+priv fn coll_key(cp_in: u32, flags: u32) -> (u32, u8) {
+    let cp = if (flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC)) != 0u32 { strip_diacritic_cp(cp_in) } else { cp_in }
+    let lower = if cp <= 0xFFFFu32 { wlower_bmp(cp.to_u16()).to_u32() } else { cp }
+    let case_bit: u8 = if lower != cp { 1u8 } else { 0u8 }
+    let cls: u32 = if cp_is_alpha(lower) { 3u32 }
+        else if cp_is_digit(lower) { 2u32 }
+        else if cp_is_ws(lower) { 0u32 }
+        else { 1u32 }
+    ((cls << 24u32) | (lower & 0xFF_FFFFu32), case_bit)
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_u8(a: u8, b: u8) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn map_fullwidth_unit(c: u16) -> u16 {
+    if c >= 0xFF01u16 && c <= 0xFF5Eu16 { return c - 0xFEE0u16 }
+    match c {
+        0x3000u16 => 0x0020u16
+        0xFF5Fu16 => 0x2985u16
+        0xFF60u16 => 0x2986u16
+        0xFFE0u16 => 0x00A2u16
+        0xFFE1u16 => 0x00A3u16
+        0xFFE2u16 => 0x00ACu16
+        0xFFE3u16 => 0x00AFu16
+        0xFFE4u16 => 0x00A6u16
+        0xFFE5u16 => 0x00A5u16
+        0xFFE6u16 => 0x20A9u16
+        0xFFE8u16 => 0x2502u16
+        0xFFE9u16 => 0x2190u16
+        0xFFEAu16 => 0x2191u16
+        0xFFEBu16 => 0x2192u16
+        0xFFECu16 => 0x2193u16
+        0xFFEDu16 => 0x25A0u16
+        0xFFEEu16 => 0x25CBu16
+        _ => c
+    }
+}
+
+pub fn normalize_collation_input(icu_locale: str, s: [u16], flags: u32) -> Vec<u16> needs { Kernel32CHost } {
+    let ignore_width = (flags & NORM_IGNOREWIDTH) != 0u32
+    let ignore_kana = (flags & NORM_IGNOREKANATYPE) != 0u32
+    let ling_case = (flags & LINGUISTIC_IGNORECASE) != 0u32
+        || ((flags & NORM_IGNORECASE) != 0u32 && (flags & NORM_LINGUISTIC_CASING) != 0u32)
+    let ignore_diac = (flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC)) != 0u32
+    let ling_diac = (flags & LINGUISTIC_IGNOREDIACRITIC) != 0u32 && (flags & NORM_IGNORENONSPACE) == 0u32
+    let ignore_sym = (flags & NORM_IGNORESYMBOLS) != 0u32
+    let out: Vec<u16> = if ignore_width {
+        let buf: Vec<u16> = Vec.with_capacity(s.len())
+        let i: u64 = 0u64
+        while i < s.len() {
+            let c = s[i]
+            if (c >= 0xFF61u16 && c <= 0xFF9Fu16) || (c >= 0xFFA0u16 && c <= 0xFFDCu16) {
+                let start = i
+                while i < s.len() && ((s[i] >= 0xFF61u16 && s[i] <= 0xFF9Fu16) || (s[i] >= 0xFFA0u16 && s[i] <= 0xFFDCu16)) {
+                    i += 1u64
+                }
+                let span = clone_u16s(s)
+                let slice_v = span.slice(start, i)
+                if Kernel32CHost.icu_transliterate("Halfwidth-Fullwidth", slice_v.view_of()) is .Some(fw) {
+                    for j in 0u64..fw.len() { buf.push(fw[j]) }
+                } else {
+                    for j in start..i { buf.push(s[j]) }
+                }
+                continue
+            }
+            buf.push(map_fullwidth_unit(c))
+            i += 1u64
+        }
+        move buf
+    } else {
+        clone_u16s(s)
+    }
+    if ignore_kana {
+        let folded: Vec<u16> = Vec.with_capacity(out.len())
+        for i in 0u64..out.len() {
+            let c = out[i]
+            if (c >= 0x30A1u16 && c <= 0x30F6u16) || c == 0x30FDu16 || c == 0x30FEu16 {
+                folded.push(c - 0x60u16)
+            } else if c >= 0x30F7u16 && c <= 0x30FAu16 {
+                folded.push(c - 0x68u16)
+                folded.push(0x3099u16)
+            } else {
+                folded.push(c)
+            }
+        }
+        out = move folded
+    }
+    if ling_case {
+        if Kernel32CHost.icu_case_fold(icu_locale, out.view_of()) is .Some(cf) {
+            out = move cf
+        } else {
+            for elem in mut out { elem = wlower_bmp(elem) }
+        }
+    }
+    if ignore_diac {
+        if Kernel32CHost.icu_strip_diacritics(icu_locale, out.view_of(), ling_diac) is .Some(sd) {
+            out = move sd
+        }
+    }
+    if ignore_sym && Kernel32CHost.icu_available() {
+        let kept: Vec<u16> = Vec.with_capacity(out.len())
+        let i: u64 = 0u64
+        while i < out.len() {
+            let (cp, step) = next_utf16_cp(out.view_of(), i)
+            let cat = Kernel32CHost.icu_char_category(cp) ?? 0i8
+            let is_sp = (cat >= 12i8 && cat <= 14i8) || (cat >= 19i8 && cat <= 29i8)
+                || (cat == 15i8 && ((cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0x85u32))
+            if !is_sp {
+                for k in 0u64..step { kept.push(out[i + k]) }
+            }
+            i += step
+        }
+        out = move kept
+    }
+    out
+}
+
+priv fn word_sort_strip(s: [u16]) -> (Vec<u16>, Vec<(u32, u8)>) {
+    let stripped: Vec<u16> = Vec.with_capacity(s.len())
+    let special: Vec<(u32, u8)> = Vec.new()
+    for i in 0u64..s.len() {
+        let u = s[i]
+        if u == 0x27u16 { special.push((i.to_u32(), 2u8)) }
+        else if u == 0x2Du16 { special.push((i.to_u32(), 3u8)) }
+        else { stripped.push(u) }
+    }
+    (move stripped, move special)
+}
+
+priv fn compare_special_weights(a: [(u32, u8)], b: [(u32, u8)]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let c1 = cmp_u32(a[i].0, b[i].0)
+        if c1 != 0i32 { return c1 }
+        let c2 = cmp_u8(a[i].1, b[i].1)
+        if c2 != 0i32 { return c2 }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn filter_linguistic(s: [u16], flags: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let (cp0, step) = next_utf16_cp(s, i)
+        i += step
+        let cp = if cp0 >= 0xD800u32 && cp0 <= 0xDFFFu32 { 0xFFFDu32 } else { cp0 }
+        if (flags & NORM_IGNORESYMBOLS) != 0u32 && !cp_is_alpha(cp) && !cp_is_digit(cp) { continue }
+        if (flags & SORT_STRINGSORT) == 0u32 && (cp == 0x2Du32 || cp == 0x27u32) { continue }
+        out.push(cp)
+    }
+    out
+}
+
+priv fn compare_digits_as_numbers(a: [u32], b: [u32], flags: u32) -> i32 {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if cp_is_digit(a[i]) && cp_is_digit(b[j]) {
+            let si = i
+            while i < a.len() && cp_is_digit(a[i]) { i += 1u64 }
+            let sj = j
+            while j < b.len() && cp_is_digit(b[j]) { j += 1u64 }
+            while si < i && a[si] == 0x30u32 { si += 1u64 }
+            while sj < j && b[sj] == 0x30u32 { sj += 1u64 }
+            let cl = cmp_u64(i - si, j - sj)
+            if cl != 0i32 { return cl }
+            for k in 0u64..(i - si) {
+                let cd = cmp_u32(a[si + k], b[sj + k])
+                if cd != 0i32 { return cd }
+            }
+        } else {
+            let co = cmp_u32(coll_key(a[i], flags | NORM_IGNORECASE).0, coll_key(b[j], flags | NORM_IGNORECASE).0)
+            if co != 0i32 { return co }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    cmp_u64(a.len() - i, b.len() - j)
+}
+
+pub fn compare_for_locale(icu_locale: str, lhs_in: [u16], rhs_in: [u16], flags: u32) -> i32 needs { Kernel32CHost } {
+    let lhs = normalize_collation_input(icu_locale, lhs_in, flags)
+    let rhs = normalize_collation_input(icu_locale, rhs_in, flags)
+    let word_sort = (flags & SORT_STRINGSORT) == 0u32 && (flags & NORM_IGNORESYMBOLS) == 0u32
+    if Kernel32CHost.icu_available() {
+        if word_sort {
+            let (ls, lsw) = word_sort_strip(lhs.view_of())
+            let (rs, rsw) = word_sort_strip(rhs.view_of())
+            if Kernel32CHost.icu_strcoll(icu_locale, ls.view_of(), rs.view_of(), flags) is .Some(ord) {
+                if ord < 0i32 { return -1i32 }
+                if ord > 0i32 { return 1i32 }
+                return compare_special_weights(lsw.view_of(), rsw.view_of())
+            }
+        } else if Kernel32CHost.icu_strcoll(icu_locale, lhs.view_of(), rhs.view_of(), flags) is .Some(ord) {
+            if ord < 0i32 { return -1i32 }
+            if ord > 0i32 { return 1i32 }
+            return 0i32
+        }
+    }
+    let ca = filter_linguistic(lhs.view_of(), flags)
+    let cb = filter_linguistic(rhs.view_of(), flags)
+    if (flags & SORT_DIGITSASNUMBERS) != 0u32 {
+        return compare_digits_as_numbers(ca.view_of(), cb.view_of(), flags)
+    }
+    let n = if ca.len() < cb.len() { ca.len() } else { cb.len() }
+    for i in 0u64..n {
+        let cp = cmp_u32(coll_key(ca[i], flags).0, coll_key(cb[i], flags).0)
+        if cp != 0i32 { return cp }
+    }
+    let cl = cmp_u64(ca.len(), cb.len())
+    if cl != 0i32 || (flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) != 0u32 { return cl }
+    for i in 0u64..n {
+        let cc = cmp_u8(coll_key(ca[i], flags).1, coll_key(cb[i], flags).1)
+        if cc != 0i32 { return cc }
+    }
+    if (flags & SORT_STRINGSORT) == 0u32 {
+        return cmp_u64(lhs.len(), rhs.len())
+    }
+    0i32
+}
+
+priv fn ord_to_cstr(o: i32) -> i32 {
+    if o < 0i32 { CSTR_LESS_THAN } else if o > 0i32 { CSTR_GREATER_THAN } else { CSTR_EQUAL }
+}
+
+priv fn read_wslice_nul(addr: u64, n: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return Vec.new() }
+    let limit = if n < 0i32 { DEFAULT_MAX_STR_LEN } else { n.cast_unsigned().to_u64() }
+    guest_read_wide_z(addr, limit)
+}
+
+pub fn compare_string_w_internal(
+    mut state: Kernel32CState,
+    lcid: u32,
+    flags: u32,
+    a: u64,
+    na: i32,
+    b: u64,
+    nb: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if (flags & bnot32(COMPARE_FLAGS)) != 0u32 { return fail_i32(ERROR_INVALID_FLAGS) }
+    if a == 0u64 || b == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let icu_loc = if loc.invariant { "" } else { loc.icu_id }
+    let wa = read_wslice_nul(a, na)
+    let wb = read_wslice_nul(b, nb)
+    ord_to_cstr(compare_for_locale(icu_loc, wa.view_of(), wb.view_of(), flags))
+}
+
+pub fn compare_string_a(
+    mut state: Kernel32CState,
+    lcid: u32,
+    flags: u32,
+    a: u64,
+    na: i32,
+    b: u64,
+    nb: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if a == 0u64 || b == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
+    if (flags & (bnot32(COMPARE_FLAGS) | SORT_DIGITSASNUMBERS)) != 0u32 { return fail_i32(ERROR_INVALID_FLAGS) }
+    let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let cp = if (flags & LOCALE_USE_CP_ACP) != 0u32 { RUNTIME_ACP } else { lcid_code_page(mut state, lcid) }
+    let ba = if na < 0i32 { guest_read_ansi_z(a, DEFAULT_MAX_STR_LEN) } else { guest_read_bytes(a, na.cast_unsigned().to_u64()) }
+    let bb = if nb < 0i32 { guest_read_ansi_z(b, DEFAULT_MAX_STR_LEN) } else { guest_read_bytes(b, nb.cast_unsigned().to_u64()) }
+    let wa = match mb_to_wide_vec(mut state, cp, 0u32, ba.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let wb = match mb_to_wide_vec(mut state, cp, 0u32, bb.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_i32(e) }
+    }
+    ord_to_cstr(compare_for_locale(loc.icu_id, wa.view_of(), wb.view_of(), flags))
+}
+
+// ---------------------------------------------------------------------------
+// FindStringOrdinal
+// ---------------------------------------------------------------------------
+
+priv const FIND_STARTS_WITH: u32 = 0x0010_0000u32
+priv const FIND_ENDS_WITH: u32 = 0x0020_0000u32
+priv const FIND_FROM_START: u32 = 0x0040_0000u32
+priv const FIND_FROM_END: u32 = 0x0080_0000u32
+
+priv fn ordinal_len(addr: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if n < 0i32 { guest_wcslen(addr, DEFAULT_MAX_STR_LEN) } else { n.cast_unsigned().to_u64() }
+}
+
+priv fn ordinal_eq(a: u64, b: u64, len: u64, fold: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        let ca = port_guest_mem.GuestMemSys.rd_u16(a + i * 2u64)
+        let cb = port_guest_mem.GuestMemSys.rd_u16(b + i * 2u64)
+        if ca != cb {
+            if !fold || wupper_bmp(ca) != wupper_bmp(cb) { return false }
+        }
+    }
+    true
+}
+
+pub fn find_string_ordinal(
+    flags: u32,
+    source: u64,
+    n_in: i32,
+    value: u64,
+    m_in: i32,
+    ignore_case: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if source == 0u64 || value == 0u64 || n_in < -1i32 || m_in < -1i32 {
+        return fail_neg1(ERROR_INVALID_PARAMETER)
+    }
+    if !(flags == FIND_STARTS_WITH || flags == FIND_ENDS_WITH || flags == FIND_FROM_START || flags == FIND_FROM_END) {
+        return fail_neg1(ERROR_INVALID_FLAGS)
+    }
+    let n = ordinal_len(source, n_in)
+    let m = ordinal_len(value, m_in)
+    set_last_error(ERROR_SUCCESS)
+    if m > n { return -1i32 }
+    let last = n - m
+    let limit = if flags == FIND_FROM_START || flags == FIND_FROM_END { last } else { 0u64 }
+    let fold = ignore_case != 0i32
+    let rev = flags == FIND_FROM_END || flags == FIND_ENDS_WITH
+    for step in 0u64..=limit {
+        let at = if rev { last - step } else { step }
+        if ordinal_eq(source + at * 2u64, value, m, fold) {
+            return at.to_u32().cast_signed()
+        }
+    }
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// FindNLSString / FindNLSStringEx (string/search.rs)
+// ---------------------------------------------------------------------------
+
+priv const SEARCH_DIR: u32 = FIND_STARTS_WITH | FIND_ENDS_WITH | FIND_FROM_START | FIND_FROM_END
+priv const SEARCH_XFORM: u32 = NORM_IGNORENONSPACE | NORM_IGNORESYMBOLS | LINGUISTIC_IGNORECASE
+    | LINGUISTIC_IGNOREDIACRITIC | NORM_IGNOREKANATYPE | NORM_IGNOREWIDTH
+priv const SEARCH_ALLOWED: u32 = SEARCH_DIR | SEARCH_XFORM | NORM_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_STRINGSORT
+
+priv fn search_map_source_range(
+    spans: [(i32, i32)],
+    index: i32,
+    length: i32,
+    reverse: bool,
+) -> Option<(i32, i32)> {
+    if length <= 0i32 || index < 0i32 { return .None }
+    let end = index + length
+    if spans.len() == 0u64 { return .Some((index, end)) }
+    let su = index.cast_unsigned().to_u64()
+    let eu = end.cast_unsigned().to_u64()
+    if su >= spans.len() || eu == 0u64 || eu > spans.len() { return .None }
+    let first = spans[su]
+    let last = spans[eu - 1u64]
+    let previous = if su == 0u64 { 0i32 } else { spans[su - 1u64].1 }
+    if previous > first.0 { return .None }
+    if eu < spans.len() && spans[eu].0 < last.1 { return .None }
+    .Some((if reverse { first.0 } else { previous }, last.1))
+}
+
+priv fn find_nls_impl(
+    loc_opt: Option<ResolvedLocale>,
+    flags: u32,
+    src_va: u64,
+    n_in: i32,
+    val_va: u64,
+    m_in: i32,
+    found_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src_va == 0u64 || val_va == 0u64 || n_in < -1i32 || m_in < -1i32 || n_in == 0i32 || m_in == 0i32 {
+        return fail_neg1(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(loc) = loc_opt else { return fail_neg1(ERROR_INVALID_PARAMETER) }
+    if popcount_u32(flags & SEARCH_DIR) != 1u32 || (flags & bnot32(SEARCH_ALLOWED)) != 0u32 {
+        return fail_neg1(ERROR_INVALID_FLAGS)
+    }
+    let n = ordinal_len(src_va, n_in)
+    let m = ordinal_len(val_va, m_in)
+    if n > 0x7FFF_FFFFu64 || m > 0x7FFF_FFFFu64 { return fail_neg1(ERROR_INVALID_PARAMETER) }
+    if !Kernel32CHost.icu_available() { return fail_neg1(ERROR_NOT_SUPPORTED) }
+    let src = guest_read_wide_slice(src_va, n)
+    let raw_needle = guest_read_wide_slice(val_va, m)
+    let mode = flags & SEARCH_DIR
+    let reverse = mode == FIND_FROM_END || mode == FIND_ENDS_WITH
+    let ling_case = (flags & LINGUISTIC_IGNORECASE) != 0u32
+        || (flags & (NORM_IGNORECASE | NORM_LINGUISTIC_CASING)) == (NORM_IGNORECASE | NORM_LINGUISTIC_CASING)
+    let text: Vec<u16> = Vec.new()
+    let spans: Vec<(i32, i32)> = Vec.new()
+    if (flags & SEARCH_XFORM) == 0u32 && !ling_case {
+        text = clone_u16s(src.view_of())
+    } else {
+        let pos: u64 = 0u64
+        while pos < src.len() {
+            let start = pos
+            let (cp, width) = next_utf16_cp(src.view_of(), pos)
+            pos += width
+            while pos < src.len() && src[pos] >= 0x0300u16 {
+                let (nxt, nw) = next_utf16_cp(src.view_of(), pos)
+                let cat = Kernel32CHost.icu_char_category(nxt) ?? 0i8
+                let combine = cat == 7i8 || cat == 8i8 || (cat == 6i8 && (flags & NORM_IGNORENONSPACE) == 0u32)
+                if !combine && !((flags & NORM_IGNOREWIDTH) != 0u32 && (nxt == 0xFF9Eu32 || nxt == 0xFF9Fu32)) {
+                    break
+                }
+                pos += nw
+            }
+            if cp <= 0x7Fu32 && pos == start + 1u64 && !(ling_case && cp == 0x49u32) {
+                let cb = cp.to_u8()
+                if (flags & NORM_IGNORESYMBOLS) != 0u32 && (is_ascii_punct_byte(cb) || (cb >= 9u8 && cb <= 13u8) || cb == 32u8) {
+                    continue
+                }
+                text.push((if ling_case { ascii_lower_byte(cb) } else { cb }).to_u16())
+            } else {
+                let seg = src.slice(start, pos)
+                let norm = normalize_collation_input(loc.icu_id, seg.view_of(), flags)
+                for k in 0u64..norm.len() { text.push(norm[k]) }
+            }
+            let pair = (start.to_u32().cast_signed(), pos.to_u32().cast_signed())
+            while spans.len() < text.len() { spans.push(pair) }
+        }
+    }
+    let needle = normalize_collation_input(loc.icu_id, raw_needle.view_of(), flags)
+    if text.len() == 0u64 || needle.len() == 0u64 { return -1i32 }
+    let overlap = spans.len() != 0u64
+    let .Some(matches) = Kernel32CHost.icu_search(loc.icu_id, needle.view_of(), text.view_of(), flags, reverse, overlap) else {
+        return fail_neg1(ERROR_NOT_SUPPORTED)
+    }
+    let src_len_i = n.to_u32().cast_signed()
+    for i in 0u64..matches.len() {
+        let (pos_m, len_m) = matches[i]
+        if search_map_source_range(spans.view_of(), pos_m, len_m, reverse) is .Some((st_i, en_i)) {
+            if (mode != FIND_STARTS_WITH || st_i == 0i32) && (mode != FIND_ENDS_WITH || en_i == src_len_i) {
+                if found_va != 0u64 {
+                    let _ = guest_write_u32(found_va, (en_i - st_i).cast_unsigned())
+                }
+                return st_i
+            }
+            return -1i32
+        }
+    }
+    -1i32
+}
+
+pub fn find_nls_string(
+    mut state: Kernel32CState,
+    lcid: u32,
+    flags: u32,
+    src_va: u64,
+    n: i32,
+    val_va: u64,
+    m: i32,
+    found_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = locale_names_sort_by_id(mut state, lcid)
+    find_nls_impl(loc, flags, src_va, n, val_va, m, found_va)
+}
+
+pub fn find_nls_string_ex(
+    mut state: Kernel32CState,
+    name_va: u64,
+    flags: u32,
+    src_va: u64,
+    n: i32,
+    val_va: u64,
+    m: i32,
+    found_va: u64,
+    ver_va: u64,
+    res_va: u64,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if ver_va != 0u64 || res_va != 0u64 || handle != 0u64 {
+        return fail_neg1(ERROR_INVALID_PARAMETER)
+    }
+    let loc = resolve_locale_name_w(mut state, name_va)
+    find_nls_impl(loc, flags, src_va, n, val_va, m, found_va)
+}
+
+// ---------------------------------------------------------------------------
+// GetNLSVersion / GetNLSVersionEx / IsValidNLSVersion / IsNLSDefinedString
+// ---------------------------------------------------------------------------
+
+priv const NLS_COMPARE_STRING: u32 = 1u32
+priv const NLS_VER_LEGACY: u32 = 12u32
+priv const NLS_VER_FULL: u32 = 32u32
+priv const SORT_GUID_TAIL: [u8; 12] = [
+    0xEEu8, 0x57u8, 0x5Cu8, 0x1Eu8, 0x00u8, 0xB4u8, 0xD0u8, 0x00u8, 0x0Bu8, 0xB1u8, 0xE1u8, 0x1Eu8,
+]
+
+priv fn nls_table_version(mut state: Kernel32CState) -> Option<u32> needs { Kernel32CHost } {
+    if !state.nls_version_loaded {
+        state.nls_version_loaded = true
+        state.nls_version = Kernel32CHost.icu_collator_version()
+    }
+    state.nls_version
+}
+
+priv fn nls_known_guid(guid: [u8]) -> bool {
+    let all_zero = true
+    for i in 0u64..16u64 {
+        if guid[i] != 0u8 { all_zero = false }
+    }
+    if all_zero { return true }
+    let id = guid[0u64].to_u32() | (guid[1u64].to_u32() << 8u32)
+        | (guid[2u64].to_u32() << 16u32) | (guid[3u64].to_u32() << 24u32)
+    if id < 1u32 || id > 75u32 { return false }
+    for i in 0u64..12u64 {
+        if guid[4u64 + i] != SORT_GUID_TAIL[i] { return false }
+    }
+    true
+}
+
+priv fn nls_version_fill(
+    mut state: Kernel32CState,
+    function: u32,
+    info_va: u64,
+    loc_opt: Option<ResolvedLocale>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if function != NLS_COMPARE_STRING { return fail_bool(ERROR_INVALID_FLAGS) }
+    if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let size = port_guest_mem.GuestMemSys.rd_u32(info_va)
+    if size != NLS_VER_LEGACY && size < NLS_VER_FULL { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(loc) = loc_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(ver) = nls_table_version(mut state) else { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let _ = guest_write_u32(info_va + 4u64, ver)
+    let _ = guest_write_u32(info_va + 8u64, ver)
+    if size >= NLS_VER_FULL {
+        let eff = locale_names_id_for_name(mut state, loc.bcp47, false) ?? ld_specific_lcid(loc.lcid)
+        let _ = guest_write_u32(info_va + 12u64, eff)
+        let sid = ld_sort_id(loc.bcp47)
+        let _ = guest_write_u32(info_va + 16u64, sid)
+        let _ = guest_write_bytes(info_va + 20u64, SORT_GUID_TAIL)
+    }
+    WIN32_TRUE
+}
+
+pub fn get_nls_version(mut state: Kernel32CState, function: u32, lcid: u32, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if port_guest_mem.GuestMemSys.rd_u32(info_va) < NLS_VER_LEGACY { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    nls_version_fill(mut state, function, info_va, .Some(move loc))
+}
+
+pub fn get_nls_version_ex(mut state: Kernel32CState, function: u32, name_va: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = resolve_locale_name_w(mut state, name_va)
+    nls_version_fill(mut state, function, info_va, loc)
+}
+
+pub fn is_valid_nls_version(mut state: Kernel32CState, function: u32, name_va: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if function != NLS_COMPARE_STRING || info_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let size = port_guest_mem.GuestMemSys.rd_u32(info_va)
+    if (size != NLS_VER_LEGACY && size < NLS_VER_FULL) || resolve_locale_name_w(mut state, name_va).is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(ver) = nls_table_version(mut state) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let saved = port_guest_mem.GuestMemSys.rd_u32(info_va + 4u64)
+    if ((saved ^ ver) & bnot32(0xFFu32)) != 0u32 {
+        set_last_error(ERROR_SUCCESS)
+        return 0u32
+    }
+    if size >= NLS_VER_FULL {
+        let guid = guest_read_bytes(info_va + 16u64, 16u64)
+        if !nls_known_guid(guid.view_of()) {
+            set_last_error(ERROR_SUCCESS)
+            return 0u32
+        }
+    }
+    1u32
+}
+
+pub fn is_nls_defined_string(
+    function: u32,
+    _flags: u32,
+    info_va: u64,
+    src_va: u64,
+    n_in: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if function != NLS_COMPARE_STRING { return fail_bool(ERROR_INVALID_FLAGS) }
+    if info_va != 0u64 {
+        let sz = port_guest_mem.GuestMemSys.rd_u32(info_va)
+        if sz != NLS_VER_LEGACY && sz != NLS_VER_FULL { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    if src_va == 0u64 && n_in != 0i32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !Kernel32CHost.icu_available() { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let n = if n_in < 0i32 { guest_wcslen(src_va, DEFAULT_MAX_STR_LEN) + 1u64 } else { n_in.cast_unsigned().to_u64() }
+    let i: u64 = 0u64
+    while i < n {
+        let unit = port_guest_mem.GuestMemSys.rd_u16(src_va + i * 2u64)
+        i += 1u64
+        if unit >= 0xD800u16 && unit <= 0xDBFFu16 {
+            if i == n { return WIN32_FALSE }
+            let lo = port_guest_mem.GuestMemSys.rd_u16(src_va + i * 2u64)
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return WIN32_FALSE }
+            i += 1u64
+        } else if unit >= 0xDC00u16 && unit <= 0xF8FFu16 {
+            return WIN32_FALSE
+        } else if (ctype1(unit) & C1_DEFINED) == 0u16 {
+            return WIN32_FALSE
+        }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Normaliz bridges (IdnTo* / NormalizeString / IsNormalizedString)
+// ---------------------------------------------------------------------------
+
+pub fn idn_to_ascii(flags: u32, src: u64, n: i32, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_media_extra.idn_to_ascii(flags, src, n, dst, cap)
+}
+
+pub fn idn_to_unicode(flags: u32, src: u64, n: i32, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_media_extra.idn_to_unicode(flags, src, n, dst, cap)
+}
+
+pub fn idn_to_nameprep_unicode(flags: u32, src: u64, n: i32, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_media_extra.idn_to_nameprep_unicode(flags, src, n, dst, cap)
+}
+
+pub fn normalize_string(form: i32, src: u64, n: i32, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_media_extra.normalize_string(form, src, n, dst, cap)
+}
+
+pub fn is_normalized_string(form: i32, src: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_media_extra.is_normalized_string(form, src, n)
+}

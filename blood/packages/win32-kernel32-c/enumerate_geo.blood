@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs and string/enumerate.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernel32/locale.c, dlls/kernelbase/locale.c,
+// and tools/make_unicode. Copyright 1995 Martin von Loewis, 1998 David Lee
+// Lambert, 2000 Julio César Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov,
+// 2000, 2002, 2019 Alexandre Julliard for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// NLS enumeration APIs (`EnumSystemLocales{A,Ex}`, `EnumSystemCodePages{A,W}`,
+/// `EnumUILanguages{A,W}`, `EnumSystemLanguageGroups{A,W}`,
+/// `EnumLanguageGroupLocales{A,W}`, `EnumDateFormats*`, `EnumTimeFormats*`,
+/// `EnumCalendarInfo*`) and geography APIs (`EnumSystemGeoID`, `GetGeoInfo{A,Ex}`,
+/// `GetUserDefaultGeoName`, `SetUserGeoID`, `SetUserGeoName`).
+namespace win32_kernel32_c
+
+priv const MUI_LANGUAGE_ID: u32 = 4u32
+priv const MUI_LANGUAGE_NAME: u32 = 8u32
+priv const GEO_REG_KEY: str = r"Control Panel\International\Geo"
+
+priv fn alloc_cb_text(
+    mut state: Kernel32CState,
+    s: str,
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if wide {
+        let w = win32_rt_base.utf8_to_utf16le_z(s)
+        let p = alloc_raw_heap(mut state, w.len(), false)
+        if p == 0u64 { return .None }
+        let _ = guest_write_bytes(p, w.view_of())
+        return .Some(p)
+    }
+    let p = alloc_raw_heap(mut state, s.len() + 1u64, false)
+    if p == 0u64 { return .None }
+    for i in 0u64..s.len() { port_guest_mem.GuestMemSys.wr_u8(p + i, s.byte(i)) }
+    port_guest_mem.GuestMemSys.wr_u8(p + s.len(), 0u8)
+    .Some(p)
+}
+
+priv fn alloc_cb_text_cp(
+    mut state: Kernel32CState,
+    s: str,
+    cp_opt: Option<u32>,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(cp) = cp_opt else {
+        let .Some(p) = alloc_cb_text(mut state, s, true) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        return .Ok(p)
+    }
+    let w = str_to_wide_units(s)
+    let bytes = match wide_to_mb_vec(mut state, cp, 0u32, w.view_of(), .None) {
+        .Ok(pair) => move pair.0
+        .Err(e) => { return .Err(e) }
+    }
+    let p = alloc_raw_heap(mut state, bytes.len() + 1u64, false)
+    if p == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if bytes.len() > 0u64 { let _ = guest_write_bytes(p, bytes.view_of()) }
+    port_guest_mem.GuestMemSys.wr_u8(p + bytes.len(), 0u8)
+    .Ok(p)
+}
+
+/// Invoke `callback` via `Kernel32CHost.call_guest5`.
+/// Returns `.Ok(keep_going)` or `.Err(ERROR_NOT_SUPPORTED)` when the host callback bridge is unavailable.
+priv fn invoke_cb(cb: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Result<bool, u32> needs { Kernel32CHost } {
+    let .Some(rv) = Kernel32CHost.call_guest5(cb, a0, a1, a2, a3, a4) else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok(low_i32(rv) != WIN32_FALSE)
+}
+
+pub fn enum_system_locales_impl(
+    mut state: Kernel32CState,
+    callback: u64,
+    wanted: u32,
+    wide: bool,
+    param_opt: Option<u64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let f_windows: u32 = 1u32
+    let f_alternate: u32 = 4u32
+    let f_neutral: u32 = 0x10u32
+    let f_specific: u32 = 0x20u32
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let seen: Set<str> = Set.new()
+    let items: Vec<(str, u32, u32)> = Vec.new()
+    items.push(("", LOCALE_INVARIANT, f_windows | f_specific))
+    let inv = inventory_all_entries(mut state)
+    for i in 0u64..inv.len() {
+        let e = inv[i]
+        items.push((e.name.clone(), e.id, f_windows | (if e.specific { f_specific } else { f_neutral })))
+    }
+    ensure_alt_sorts_loaded(mut state)
+    for i in 0u64..state.alt_sorts.len() {
+        let a = state.alt_sorts[i]
+        items.push((a.1.clone(), a.0, f_alternate))
+    }
+    for i in 0u64..items.len() {
+        let (tag, lcid, flags) = items[i]
+        let name = ""
+        let bits: u64 = 0u64
+        let arg: u64 = 0u64
+        if param_opt is .Some(param) {
+            if wanted != 0u32 && (flags & wanted) == 0u32 { continue }
+            name = tag.clone()
+            bits = flags.to_u64()
+            arg = param
+        } else {
+            let filter = if wanted == 0u32 { 2u32 } else { wanted }
+            let mask = if (lcid & 0xF_0000u32) == 0u32 { 3u32 } else { f_alternate }
+            if (filter & mask) == 0u32 || (flags & f_neutral) != 0u32
+                || lcid == 0u32 || lcid == LOCALE_INVARIANT || lcid == 0x1000u32
+                || ld_specific_lcid(lcid) != lcid
+            {
+                continue
+            }
+            name = fmt_u32_hex_pad(lcid, 8u64, false)
+        }
+        if !seen.insert(name.clone()) { continue }
+        let .Some(ptr) = alloc_cb_text(mut state, name, wide) else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let res = invoke_cb(callback, ptr, bits, arg, 0u64, 0u64)
+        let _ = free_raw_heap(mut state, ptr)
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { return WIN32_TRUE }
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn enum_system_locales_a(mut state: Kernel32CState, cb: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    enum_system_locales_impl(mut state, cb, flags, false, .None)
+}
+
+pub fn enum_system_locales_ex(mut state: Kernel32CState, cb: u64, flags: u32, param: u64, reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if reserved != 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    enum_system_locales_impl(mut state, cb, flags, true, .Some(param))
+}
+
+pub fn enum_system_code_pages(mut state: Kernel32CState, callback: u64, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if flags > 2u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    for i in 0u64..CODE_PAGE_COUNT {
+        let cp = CODE_PAGES[i]
+        if !codepages_installed(mut state, cp) { continue }
+        let .Some(ptr) = alloc_cb_text(mut state, fmt_u32_dec(cp), wide) else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let res = invoke_cb(callback, ptr, 0u64, 0u64, 0u64, 0u64)
+        let _ = free_raw_heap(mut state, ptr)
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn enum_system_language_groups(mut state: Kernel32CState, callback: u64, flags_in: u32, param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let flags: u64 = if flags_in == 0u32 || flags_in == 1u32 { 1u64 }
+        else if flags_in == 2u32 { 2u64 }
+        else { return fail_bool(ERROR_INVALID_FLAGS) }
+    for i in 0u64..LANGUAGE_GROUP_COUNT {
+        let grp = (i + 1u64).to_u32()
+        let .Some(p_num) = alloc_cb_text(mut state, fmt_u32_hex_pad(grp, 1u64, false), wide) else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(p_desc) = alloc_cb_text(mut state, LANGUAGE_GROUP_NAMES[i], wide) else {
+            let _ = free_raw_heap(mut state, p_num)
+            return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let res = invoke_cb(callback, grp.to_u64(), p_num, p_desc, flags, param)
+        let _ = free_raw_heap(mut state, p_num)
+        let _ = free_raw_heap(mut state, p_desc)
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn enum_language_group_locales(mut state: Kernel32CState, callback: u64, group: u32, flags: u32, param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if callback == 0u64 || group == 0u32 || group.to_u64() > LANGUAGE_GROUP_COUNT {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if flags != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let gi = (group - 1u32).to_u64()
+    let off = LANGUAGE_GROUP_OFF[gi].to_u64()
+    let cnt = LANGUAGE_GROUP_LEN[gi].to_u64()
+    for i in 0u64..cnt {
+        let lcid = LANGUAGE_GROUP_LCIDS[off + i]
+        let .Some(ptr) = alloc_cb_text(mut state, fmt_u32_hex_pad(lcid, 8u64, false), wide) else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let res = invoke_cb(callback, group.to_u64(), lcid.to_u64(), ptr, param, 0u64)
+        let _ = free_raw_heap(mut state, ptr)
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn enum_ui_languages(mut state: Kernel32CState, callback: u64, flags: u32, param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if (flags & bnot32(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME)) != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
+    let use_names = (flags & MUI_LANGUAGE_NAME) != 0u32
+    let inv = inventory_all_entries(mut state)
+    for i in 0u64..inv.len() {
+        let e = inv[i]
+        if !e.specific { continue }
+        let label = if use_names {
+            e.name.clone()
+        } else {
+            if e.id == 0x1000u32 { continue }
+            fmt_u32_hex_pad(e.id, 4u64, false)
+        }
+        let .Some(ptr) = alloc_cb_text(mut state, label, wide) else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let res = invoke_cb(callback, ptr, param, 0u64, 0u64, 0u64)
+        let _ = free_raw_heap(mut state, ptr)
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e_c) => { return fail_bool(e_c) }
+        }
+    }
+    WIN32_TRUE
+}
+
+/// Format kind for `enum_formats_impl`: `0=Date, 1=DateEx, 2=DateExEx, 3=Time, 4=TimeEx`.
+pub const ENUM_FMT_DATE: u32 = 0u32
+pub const ENUM_FMT_DATE_EX: u32 = 1u32
+pub const ENUM_FMT_DATE_EX_EX: u32 = 2u32
+pub const ENUM_FMT_TIME: u32 = 3u32
+pub const ENUM_FMT_TIME_EX: u32 = 4u32
+
+pub fn enum_formats_impl(
+    mut state: Kernel32CState,
+    callback: u64,
+    loc_opt: Option<ResolvedLocale>,
+    flags: u32,
+    wide: bool,
+    kind: u32,
+    param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if !wide && kind == ENUM_FMT_TIME && (flags & bnot32(LOCALE_USE_CP_ACP)) != 0u32 {
+        return fail_bool(ERROR_INVALID_FLAGS)
+    }
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = loc_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let f = flags & bnot32(LOCALE_USE_CP_ACP)
+    let is_time = kind == ENUM_FMT_TIME || kind == ENUM_FMT_TIME_EX
+    let field: u32 = if is_time {
+        if f == 0u32 { 0x1003u32 }
+        else if f == TIME_NOSECONDS { 0x79u32 }
+        else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    } else if f == 0u32 || f == 1u32 {
+        0x1Fu32
+    } else if f == DATE_LONGDATE {
+        0x20u32
+    } else if f == DATE_YEARMONTH {
+        0x1006u32
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(first) = locale_info_for(mut state, loc.dup(), field) else { return fail_bool(ERROR_INVALID_FLAGS) }
+    let values: Vec<str> = [first]
+    if loc.invariant {
+        if field == 0x1Fu32 {
+            values.push("yyyy-MM-dd")
+        } else if field == 0x79u32 {
+            values.push("hh:mm tt")
+            values.push("H:mm")
+            values.push("h:mm tt")
+        }
+    } else {
+        let skel = if field == 0x1Fu32 { "yMMMd" }
+            else if field == 0x20u32 { "yMMMMd" }
+            else if field == 0x1003u32 { "Hms" }
+            else if field == 0x79u32 { "Hm" }
+            else { "" }
+        if !skel.is_empty() {
+            if best_calendar_pattern(gregorian_icu_id(loc.icu_id), skel) is .Some(alt) {
+                if !alt.is_empty() && alt != values[0u64] { values.push(alt) }
+            }
+        }
+    }
+    let cp_opt: Option<u32> = if wide { .None } else { .Some(locale_ansi_code_page(mut state, loc, flags)) }
+    let arg2: u64 = if kind == ENUM_FMT_DATE_EX || kind == ENUM_FMT_DATE_EX_EX { 1u64 }
+        else if kind == ENUM_FMT_TIME_EX { param }
+        else { 0u64 }
+    let arg3: u64 = if kind == ENUM_FMT_DATE_EX_EX { param } else { 0u64 }
+    for i in 0u64..values.len() {
+        let ptr = match alloc_cb_text_cp(mut state, values[i].clone(), cp_opt) {
+            .Ok(p) => p
+            .Err(e) => { return fail_bool(e) }
+        }
+        let res = invoke_cb(callback, ptr, arg2, arg3, 0u64, 0u64)
+        let _ = free_raw_heap(mut state, ptr)
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub const ENUM_CAL_BASIC: u32 = 0u32
+pub const ENUM_CAL_EX: u32 = 1u32
+pub const ENUM_CAL_EX_EX: u32 = 2u32
+
+pub fn enum_calendars_impl(
+    mut state: Kernel32CState,
+    callback: u64,
+    loc_opt: Option<ResolvedLocale>,
+    id_in: u32,
+    ty: u32,
+    wide: bool,
+    kind: u32,
+    param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = loc_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let id = if id_in == 0xFFFF_FFFFu32 { 1u32 } else { id_in }
+    let text = match calendar_info_str(mut state, loc.dup(), id, ty & bnot32(CAL_RETURN_NUMBER)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e) }
+    }
+    let cp_opt: Option<u32> = if wide { .None } else { .Some(locale_ansi_code_page(mut state, loc, ty)) }
+    let ptr = match alloc_cb_text_cp(mut state, text, cp_opt) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e) }
+    }
+    let arg2: u64 = if kind == ENUM_CAL_BASIC { 0u64 } else { id.to_u64() }
+    let arg4: u64 = if kind == ENUM_CAL_EX_EX { param } else { 0u64 }
+    let res = invoke_cb(callback, ptr, arg2, 0u64, arg4, 0u64)
+    let _ = free_raw_heap(mut state, ptr)
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geography APIs
+// ---------------------------------------------------------------------------
+
+priv fn geo_by_name_w(name_va: u64) -> Option<GeoRow> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return .None }
+    let raw = guest_read_wide_z(name_va, 4u64)
+    if raw.len() < 2u64 || raw.len() > 3u64 { return .None }
+    geo_by_iso2(wide_to_str_lossy(raw.view_of()))
+}
+
+pub fn enum_system_geo_id(cls: u32, parent: i32, callback: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !(cls == 0u32 || cls == 14u32 || cls == 16u32) { return fail_bool(ERROR_INVALID_FLAGS) }
+    for i in 0u64..GEO_TABLE_LEN {
+        if geo_row_at(i) is .Some(g) {
+            if (cls == 0u32 || cls == g.class) && (parent == 0i32 || parent == g.parent) {
+                match invoke_cb(callback, g.geoid.to_i64().cast_unsigned(), 0u64, 0u64, 0u64, 0u64) {
+                    .Ok(true) => {}
+                    .Ok(false) => { break }
+                    .Err(e) => { return fail_bool(e) }
+                }
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn get_user_geo_id_val(cls: u32) -> i32 needs { Kernel32CHost } {
+    let (key, fallback) = if cls == 16u32 { ("Nation", 244i32) }
+        else if cls == 14u32 { ("Region", 39070i32) }
+        else { return -1i32 }
+    if Kernel32CHost.reg_get_sz(HKEY_CURRENT_USER, GEO_REG_KEY, key) is .Some(s) {
+        if parse_i32_dec(s) is .Some(v) { return v }
+    }
+    fallback
+}
+
+pub fn set_user_geo_id(id: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(g) = geo_by_id(id) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let key = if g.class == 16u32 { "Nation" } else { "Region" }
+    let st = Kernel32CHost.reg_set_sz(HKEY_CURRENT_USER, GEO_REG_KEY, key, fmt_i32_dec(id))
+    if st == ERROR_SUCCESS && g.class == 16u32 && g.iso2 != "XX" {
+        st = Kernel32CHost.reg_set_sz(HKEY_CURRENT_USER, GEO_REG_KEY, "Name", g.iso2)
+    }
+    if st != ERROR_SUCCESS { return fail_bool(st) }
+    WIN32_TRUE
+}
+
+pub fn set_user_geo_name(name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(g) = geo_by_name_w(name_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    set_user_geo_id(g.geoid)
+}
+
+pub fn get_user_default_geo_name(out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let name = match Kernel32CHost.reg_get_sz(HKEY_CURRENT_USER, GEO_REG_KEY, "Name") {
+        .Some(s) => s
+        .None => match geo_by_id(get_user_geo_id_val(16u32)) {
+            .Some(e) if e.class == 16u32 => e.iso2
+            _ => "001"
+        }
+    }
+    put_wide_name(out_va, cap, name)
+}
+
+priv fn geo_info_string(
+    mut state: Kernel32CState,
+    geo: i32,
+    ty: u32,
+    lang: u16,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(entry) = geo_by_id(geo) else { return .Err(ERROR_INVALID_PARAMETER) }
+    match ty {
+        1u32 => {
+            if entry.class != 16u32 { return .Err(get_last_error()) }
+            .Ok(fmt_i32_dec(entry.geoid))
+        }
+        18u32 => .Ok(fmt_i32_dec(entry.geoid))
+        2u32 => if entry.has_coords { .Ok(entry.lat) } else { .Err(ERROR_NOT_SUPPORTED) }
+        3u32 => if entry.has_coords { .Ok(entry.lon) } else { .Err(ERROR_NOT_SUPPORTED) }
+        4u32 => .Ok(entry.iso2)
+        5u32 => .Ok(entry.iso3)
+        6u32 => {
+            let id = if lang == 0u16 { get_user_default_lang_id() } else { lang }
+            let .Some(loc) = resolve_lcid(mut state, id.to_u32()) else { return .Err(ERROR_INVALID_PARAMETER) }
+            let lg = str_before_char(loc.bcp47, 0x2Du8)
+            lg.push("-")
+            lg.push(entry.iso2)
+            .Ok(ascii_lower(lg))
+        }
+        7u32 => {
+            let id = if lang == 0u16 { get_user_default_lang_id() } else { lang }
+            let .Some(loc) = resolve_lcid(mut state, id.to_u32()) else { return .Err(ERROR_INVALID_PARAMETER) }
+            .Ok(fmt_u32_hex_pad(loc.lcid, 8u64, true))
+        }
+        8u32 => {
+            if !Kernel32CHost.icu_available() { return .Err(ERROR_NOT_SUPPORTED) }
+            let id = if lang == 0u16 { get_user_default_lang_id() } else { lang }
+            let .Some(loc) = resolve_lcid(mut state, id.to_u32()) else { return .Err(ERROR_INVALID_PARAMETER) }
+            let reg = if entry.class == 14u32 { fmt_u32_dec_pad(entry.un_num.to_u32(), 3u64) } else { entry.iso2 }
+            let und = "und_"
+            und.push(reg)
+            let .Some(dn) = Kernel32CHost.icu_display_country(und, loc.icu_id) else { return .Err(ERROR_NOT_SUPPORTED) }
+            .Ok(dn)
+        }
+        9u32 => .Err(ERROR_CALL_NOT_IMPLEMENTED)
+        10u32 | 11u32 => .Err(get_last_error())
+        12u32 => .Ok(fmt_u32_dec_pad(entry.un_num.to_u32(), 3u64))
+        13u32 => .Ok(fmt_i32_dec(entry.parent))
+        14u32 => .Ok(fmt_u32_dec(entry.dialing.to_u32()))
+        15u32 => .Ok(entry.currency)
+        16u32 => .Ok(entry.symbol)
+        17u32 => .Ok(if entry.class == 14u32 { fmt_u32_dec_pad(entry.un_num.to_u32(), 3u64) } else { entry.iso2 })
+        _ => .Err(ERROR_INVALID_FLAGS)
+    }
+}
+
+priv fn get_geo_info_w_internal(
+    mut state: Kernel32CState,
+    geo: i32,
+    ty: u32,
+    out_va: u64,
+    cap: i32,
+    lang: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let val = match geo_info_string(mut state, geo, ty, lang) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let wide = str_to_wide_units_z(val)
+    if out_va != 0u64 && cap > 0i32 {
+        let cap_u = cap.cast_unsigned().to_u64()
+        let count = if wide.len() < cap_u { wide.len() } else { cap_u }
+        guest_write_wide_units(out_va, wide.slice(0u64, count).view_of())
+        if count < wide.len() { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    wide.len().to_u32().cast_signed()
+}
+
+pub fn get_geo_info_ex(mut state: Kernel32CState, loc_va: u64, ty: u32, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(entry) = geo_by_name_w(loc_va) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    if ty == 1u32 || ty == 6u32 || ty == 7u32 { return fail_i32(ERROR_INVALID_FLAGS) }
+    get_geo_info_w_internal(mut state, entry.geoid, ty, out_va, cap, 0u16)
+}
+
+pub fn get_geo_info_a(mut state: Kernel32CState, geo: i32, ty: u32, out_va: u64, cap: i32, lang: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let val = match geo_info_string(mut state, geo, ty, lang) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let need = (val.len() + 1u64).to_u32().cast_signed()
+    if cap == 0i32 { return need }
+    if need > cap {
+        let cap_u = cap.cast_unsigned().to_u64()
+        for i in 0u64..cap_u { port_guest_mem.GuestMemSys.wr_u8(out_va + i, val.byte(i)) }
+        return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    for i in 0u64..val.len() { port_guest_mem.GuestMemSys.wr_u8(out_va + i, val.byte(i)) }
+    port_guest_mem.GuestMemSys.wr_u8(out_va + val.len(), 0u8)
+    need
+}

@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string/utf7.rs.
+// Windows CP_UTF7 adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c
+// and dlls/kernel32/tests/codepage.c. Copyright 1995 Martin von Loewis,
+// 1998 David Lee Lambert, 2000 Julio César Gázquez, 2002, 2003 Dmitry
+// Timoshkov, 2003 Jon Griffiths, 2008 Colin Finck, 2002, 2019 Alexandre
+// Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Windows `CP_UTF7` (65000) encoder and decoder matching Wine 12.0-rc2.
+namespace win32_kernel32_c
+
+priv const UTF7_BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn utf7_direct(unit: u16) -> bool {
+    if unit > 0x7Fu16 { return false }
+    let b = unit.to_u8()
+    if is_ascii_alnum_byte(b) { return true }
+    b == 0u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 || b == 0x20u8
+        || b == 0x27u8 || b == 0x28u8 || b == 0x29u8 || b == 0x2Bu8
+        || (b >= 0x2Cu8 && b <= 0x2Fu8) || b == 0x3Au8 || b == 0x3Fu8
+}
+
+pub fn utf7_bytes(src: [u16]) -> Result<(Vec<u8>, bool), u32> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let u = src[i]
+        if utf7_direct(u) {
+            out.push(u.to_u8())
+            if u == 0x2Bu16 {
+                out.push(0x2Du8)
+            }
+            i += 1u64
+            continue
+        }
+        out.push(0x2Bu8)
+        let bits: u32 = 0u32
+        let value: u32 = 0u32
+        while i < src.len() && !utf7_direct(src[i]) {
+            value = (value << 16u32) | src[i].to_u32()
+            i += 1u64
+            bits += 16u32
+            while bits >= 6u32 {
+                bits -= 6u32
+                out.push(UTF7_BASE64.byte(((value >> bits) & 63u32).to_u64()))
+            }
+        }
+        if bits == 0u32 {
+            out.push(0x2Du8)
+        } else {
+            let tail = UTF7_BASE64.byte(((value << (6u32 - bits)) & 63u32).to_u64())
+            out.push(tail)
+            out.push(0x2Du8)
+        }
+    }
+    .Ok((move out, false))
+}
+
+pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len() {
+        let u = src[i]
+        if utf7_direct(u) {
+            if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
+                return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+            }
+            if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, u.to_u8()) }
+            pos += 1u64
+            if u == 0x2Bu16 {
+                if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
+                    return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+                }
+                if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, 0x2Du8) }
+                pos += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
+            return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+        }
+        if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, 0x2Bu8) }
+        pos += 1u64
+        let bits: u32 = 0u32
+        let value: u32 = 0u32
+        while i < src.len() && !utf7_direct(src[i]) {
+            value = (value << 16u32) | src[i].to_u32()
+            i += 1u64
+            bits += 16u32
+            while bits >= 6u32 {
+                bits -= 6u32
+                if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
+                    return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+                }
+                if cap > 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u8(dst + pos, UTF7_BASE64.byte(((value >> bits) & 63u32).to_u64()))
+                }
+                pos += 1u64
+            }
+        }
+        if bits == 0u32 {
+            if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
+                return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+            }
+            if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, 0x2Du8) }
+            pos += 1u64
+        } else {
+            // A padded final sextet is emitted only if the dash also fits.
+            if pos + 2u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 2u64 > cap) {
+                return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+            }
+            let tail = UTF7_BASE64.byte(((value << (6u32 - bits)) & 63u32).to_u64())
+            if cap > 0u64 {
+                port_guest_mem.GuestMemSys.wr_u8(dst + pos, tail)
+                port_guest_mem.GuestMemSys.wr_u8(dst + pos + 1u64, 0x2Du8)
+            }
+            pos += 2u64
+        }
+    }
+    low_u32(pos).cast_signed()
+}
+
+priv fn utf7_sextet(b: u8) -> Option<u32> {
+    if b >= 0x41u8 && b <= 0x5Au8 { return .Some((b - 0x41u8).to_u32()) }
+    if b >= 0x61u8 && b <= 0x7Au8 { return .Some((b - 0x61u8 + 26u8).to_u32()) }
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some((b - 0x30u8 + 52u8).to_u32()) }
+    if b == 0x2Bu8 { return .Some(62u32) }
+    if b == 0x2Fu8 { return .Some(63u32) }
+    .None
+}
+
+pub fn utf7_decode(src: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    let pending: u32 = 0u32
+    let bits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        i += 1u64
+        if b != 0x2Bu8 {
+            out.push(b.to_u16())
+            continue
+        }
+        if i < src.len() && src[i] == 0x2Du8 {
+            i += 1u64
+            out.push(0x2Bu16)
+            continue
+        }
+        while i < src.len() {
+            let nb = src[i]
+            let .Some(val) = utf7_sextet(nb) else {
+                if nb < 0x80u8 {
+                    bits = 0u32
+                }
+                if nb == 0x2Du8 {
+                    i += 1u64
+                }
+                break
+            }
+            i += 1u64
+            pending = (pending << 6u32) | val
+            bits += 6u32
+            if bits >= 16u32 {
+                bits -= 16u32
+                out.push(((pending >> bits) & 0xFFFFu32).to_u16())
+            }
+        }
+    }
+    out
+}

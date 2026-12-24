@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs, string/ctype.rs, and string/fold.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c, dlls/kernel32/locale.c,
+// and tools/make_unicode. Copyright 1995 Martin von Loewis, 1998 David Lee Lambert,
+// 2000 Julio César Gázquez, 2000, 2002, 2019 Alexandre Julliard for CodeWeavers,
+// 2002 YASAR Mehmet, 2003 Jon Griffiths, 2003, 2005 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CT_CTYPE1`/`CT_CTYPE2`/`CT_CTYPE3` (`GetStringType{Ex}{A,W}`) and
+/// `FoldString{A,W}` (digits, ligatures, normalization).
+namespace win32_kernel32_c
+
+priv const C3_NONSPACING: u16 = 0x0001u16
+priv const C3_DIACRITIC: u16 = 0x0002u16
+priv const C3_VOWELMARK: u16 = 0x0004u16
+priv const C3_SYMBOL: u16 = 0x0008u16
+priv const C3_KATAKANA: u16 = 0x0010u16
+priv const C3_HIRAGANA: u16 = 0x0020u16
+priv const C3_HALFWIDTH: u16 = 0x0040u16
+priv const C3_FULLWIDTH: u16 = 0x0080u16
+priv const C3_IDEOGRAPH: u16 = 0x0100u16
+priv const C3_KASHIDA: u16 = 0x0200u16
+priv const C3_LEXICAL: u16 = 0x0400u16
+priv const C3_HIGH_SURROGATE: u16 = 0x0800u16
+priv const C3_LOW_SURROGATE: u16 = 0x1000u16
+priv const C3_ALPHA: u16 = 0x8000u16
+
+priv fn ctype_recent(c: u16) -> [u16; 3] {
+    let letter = C1_DEFINED | C1_ALPHA
+    if c == 0x0558u16 || c == 0x058Bu16 || c == 0x058Cu16 { return [letter, 1u16, C3_ALPHA | C3_DIACRITIC] }
+    if c == 0x05C8u16 || c == 0x05C9u16 || c == 0x0B53u16 || c == 0x0B54u16 { return [C1_DEFINED, 11u16, C3_NONSPACING] }
+    if c == 0x1ADEu16 || c == 0x1ADFu16 || (c >= 0x1AECu16 && c <= 0x1AF0u16) { return [C1_DEFINED, 11u16, C3_NONSPACING | C3_DIACRITIC] }
+    if c == 0x208Fu16 { return [letter, 11u16, C3_ALPHA | C3_DIACRITIC] }
+    if c >= 0x209Du16 && c <= 0x209Fu16 { return [letter, 1u16, C3_ALPHA] }
+    if c >= 0x20C2u16 && c <= 0x20C4u16 { return [C1_DEFINED, 5u16, C3_SYMBOL] }
+    if c >= 0x2E60u16 && c <= 0x2E63u16 { return [C1_DEFINED | C1_PUNCT, 11u16, 0u16] }
+    if c == 0xA7DDu16 || c == 0xA7E2u16 || c == 0xAB6Cu16 || c == 0xAB6Du16 { return [letter | C1_UPPER, 1u16, C3_ALPHA] }
+    [0u16, 0u16, 0u16]
+}
+
+priv fn ctype_primary(c: u16, category: i8) -> u16 {
+    if c >= 0xE000u16 && c <= 0xF8FFu16 { return C1_DEFINED }
+    let base: u16 = match category {
+        0i8 => return ctype_recent(c)[0u64]
+        1i8 => C1_UPPER | C1_ALPHA
+        2i8 => C1_LOWER | C1_ALPHA
+        3i8 => C1_UPPER | C1_LOWER | C1_ALPHA
+        4i8 | 5i8 | 10i8 => C1_ALPHA
+        9i8 => C1_DIGIT
+        12i8 | 13i8 | 14i8 => C1_SPACE
+        15i8 | 16i8 => C1_CNTRL
+        19i8 | 20i8 | 21i8 | 22i8 | 23i8 | 28i8 | 29i8 => C1_PUNCT
+        _ => 0u16
+    }
+    let ty = C1_DEFINED | base
+    if c == 0x0E31u16 || (c >= 0x0E34u16 && c <= 0x0E3Au16) || (c >= 0x0E47u16 && c <= 0x0E4Eu16) || c == 0x1885u16 || c == 0x1886u16 {
+        ty = ty | C1_ALPHA
+    }
+    if c == 0x00AAu16 || c == 0x00BAu16 || c == 0x2071u16 || c == 0x207Fu16 {
+        ty = ty | C1_LOWER
+    }
+    if c == 0x00B2u16 || c == 0x00B3u16 || c == 0x00B9u16 {
+        ty = ty | C1_DIGIT
+    }
+    if (c >= 0x00A2u16 && c <= 0x00BEu16) || c == 0x00D7u16 || c == 0x00F7u16 {
+        ty = ty | C1_PUNCT
+    }
+    if c == 0x0085u16 { ty = ty | C1_SPACE }
+    if c == 0x00A0u16 || c == 0x3000u16 || c == 0xFEFFu16 { ty = ty | C1_BLANK }
+    if (c >= 0xFF10u16 && c <= 0xFF19u16) || (c >= 0xFF21u16 && c <= 0xFF26u16) || (c >= 0xFF41u16 && c <= 0xFF46u16) {
+        ty = ty | C1_XDIGIT
+    }
+    ty
+}
+
+/// Shared `CT_CTYPE1` classifier for a single UTF-16 code unit.
+pub fn ctype1(c: u16) -> u16 needs { Kernel32CHost } {
+    if c < 128u16 {
+        let b = c.to_u8()
+        if b >= 0x41u8 && b <= 0x46u8 { return C1_DEFINED | C1_ALPHA | C1_UPPER | C1_XDIGIT }
+        if b >= 0x61u8 && b <= 0x66u8 { return C1_DEFINED | C1_ALPHA | C1_LOWER | C1_XDIGIT }
+        if b >= 0x47u8 && b <= 0x5Au8 { return C1_DEFINED | C1_ALPHA | C1_UPPER }
+        if b >= 0x67u8 && b <= 0x7Au8 { return C1_DEFINED | C1_ALPHA | C1_LOWER }
+        if b >= 0x30u8 && b <= 0x39u8 { return C1_DEFINED | C1_DIGIT | C1_XDIGIT }
+        if b == 0x09u8 { return C1_DEFINED | C1_SPACE | C1_CNTRL | C1_BLANK }
+        if b >= 10u8 && b <= 13u8 { return C1_DEFINED | C1_SPACE | C1_CNTRL }
+        if b == 0x20u8 { return C1_DEFINED | C1_SPACE | C1_BLANK }
+        if b < 0x20u8 || b == 0x7Fu8 { return C1_DEFINED | C1_CNTRL }
+        return C1_DEFINED | C1_PUNCT
+    }
+    if Kernel32CHost.icu_char_category(c.to_u32()) is .Some(cat) {
+        return ctype_primary(c, cat)
+    }
+    0u16
+}
+
+priv fn ctype_named_marks(name: str) -> u16 {
+    let ty: u16 = 0u16
+    if name.starts_with("COMBINING") || name.contains("MODIFIER LETTER ") { ty = ty | C3_DIACRITIC }
+    if name.contains(" VOWEL") { ty = ty | C3_VOWELMARK }
+    ty
+}
+
+priv fn ctype_is_nonspacing_extra(c: u16) -> bool {
+    (c >= 0x00C0u16 && c <= 0x00C5u16) || (c >= 0x00C7u16 && c <= 0x00CFu16)
+        || (c >= 0x00D1u16 && c <= 0x00D6u16) || (c >= 0x00D8u16 && c <= 0x00DDu16)
+        || (c >= 0x00E0u16 && c <= 0x00E5u16) || (c >= 0x00E7u16 && c <= 0x00EFu16)
+        || (c >= 0x00F1u16 && c <= 0x00F6u16) || (c >= 0x00F8u16 && c <= 0x00FDu16)
+        || c == 0x00FFu16 || c == 0x06DEu16 || c == 0x0CC0u16 || c == 0x0CC7u16
+        || c == 0x0CC8u16 || c == 0x0CCAu16 || c == 0x0CCBu16
+        || (c >= 0x1929u16 && c <= 0x192Bu16) || (c >= 0x1B3Au16 && c <= 0x1B3Du16)
+        || c == 0x1B42u16 || c == 0x1B43u16 || c == 0x302Eu16 || c == 0x302Fu16
+}
+
+priv fn ctype_is_fullwidth(c: u16) -> bool {
+    c == 0x2018u16 || c == 0x2019u16 || c == 0x201Cu16 || c == 0x201Du16
+        || (c >= 0x3000u16 && c <= 0x3002u16) || c == 0x300Cu16 || c == 0x300Du16
+        || c == 0x309Bu16 || c == 0x309Cu16 || (c >= 0x30A1u16 && c <= 0x30ABu16)
+        || c == 0x30ADu16 || c == 0x30AFu16 || c == 0x30B1u16 || c == 0x30B3u16 || c == 0x30B5u16
+        || c == 0x30B7u16 || c == 0x30B9u16 || c == 0x30BBu16 || c == 0x30BDu16 || c == 0x30BFu16
+        || c == 0x30C1u16 || c == 0x30C3u16 || c == 0x30C4u16 || c == 0x30C6u16 || c == 0x30C8u16
+        || (c >= 0x30CAu16 && c <= 0x30CFu16) || c == 0x30D2u16 || c == 0x30D5u16 || c == 0x30D8u16
+        || c == 0x30DBu16 || (c >= 0x30DEu16 && c <= 0x30EDu16) || c == 0x30EFu16 || c == 0x30F2u16
+        || c == 0x30F3u16 || c == 0x30FBu16 || (c >= 0x3131u16 && c <= 0x3164u16)
+        || (c >= 0xFF01u16 && c <= 0xFF60u16) || (c >= 0xFFE0u16 && c <= 0xFFE6u16)
+}
+
+priv fn ctype_is_lexical(c: u16) -> bool {
+    if c == 0x22u16 || c == 0x24u16 || c == 0x27u16 || c == 0x2Du16 || c == 0x2Fu16
+        || c == 0x3Du16 || c == 0x40u16 || c == 0x5Cu16 || (c >= 0x5Eu16 && c <= 0x60u16)
+        || c == 0x7Eu16 || c == 0xA8u16 || c == 0xAAu16 || c == 0xADu16 || c == 0xAFu16
+        || c == 0xB4u16 || c == 0xB8u16 || c == 0xBAu16
+        || (c >= 0x02B0u16 && c <= 0x02B8u16) || c == 0x02BCu16 || c == 0x02C7u16
+        || c == 0x02CAu16 || c == 0x02CBu16 || c == 0x02CFu16
+        || (c >= 0x02D8u16 && c <= 0x02DDu16) || (c >= 0x02E0u16 && c <= 0x02E3u16)
+        || c == 0x037Au16 || c == 0x0384u16 || c == 0x0385u16 || c == 0x0387u16
+        || c == 0x0559u16 || c == 0x055Au16 || c == 0x0640u16
+    {
+        return true
+    }
+    if (c >= 0x1FBDu16 && c <= 0x1FC1u16) || (c >= 0x1FCDu16 && c <= 0x1FCFu16)
+        || (c >= 0x1FDDu16 && c <= 0x1FDFu16) || (c >= 0x1FEDu16 && c <= 0x1FEFu16)
+        || c == 0x1FFDu16 || c == 0x1FFEu16 || (c >= 0x2010u16 && c <= 0x2015u16)
+        || (c >= 0x2032u16 && c <= 0x2034u16) || c == 0x2038u16 || c == 0x2043u16 || c == 0x2044u16
+        || c == 0x207Bu16 || c == 0x207Cu16 || c == 0x207Fu16 || c == 0x208Bu16 || c == 0x208Cu16
+        || c == 0x2212u16 || c == 0x2215u16 || c == 0x2216u16
+        || c == 0x2500u16 || c == 0x2504u16 || c == 0x2505u16 || c == 0x2508u16 || c == 0x2509u16
+        || c == 0x254Cu16 || c == 0x254Du16 || c == 0x3003u16 || c == 0x301Cu16
+        || (c >= 0x3030u16 && c <= 0x3035u16) || (c >= 0x309Bu16 && c <= 0x309Eu16)
+        || c == 0x30FDu16 || c == 0x30FEu16 || c == 0xFE31u16 || c == 0xFE32u16
+        || c == 0xFE58u16 || c == 0xFE63u16 || c == 0xFE66u16 || c == 0xFE68u16 || c == 0xFE69u16
+        || c == 0xFE6Bu16 || c == 0xFF04u16 || c == 0xFF07u16 || c == 0xFF0Du16 || c == 0xFF0Fu16
+        || c == 0xFF1Du16 || c == 0xFF20u16 || c == 0xFF3Cu16 || c == 0xFF3Eu16 || c == 0xFF40u16
+        || c == 0xFF5Eu16
+    {
+        return true
+    }
+    false
+}
+
+priv fn ctype_extended(c: u16, kind: u32, info: IcuCharInfo) -> u16 needs { Kernel32CHost } {
+    if c >= 0xE000u16 && c <= 0xF8FFu16 { return if kind == 2u32 { 1u16 } else { 0u16 } }
+    if info.category == 0i8 { return ctype_recent(c)[(kind / 2u32).to_u64()] }
+    if kind == 2u32 {
+        if c == 0x1B3Au16 || c == 0x1B3Cu16 || c == 0x1B42u16 { return 1u16 }
+        if info.bidi >= 0i32 && info.bidi <= 10i32 { return info.bidi.cast_unsigned().to_u16() + 1u16 }
+        if info.bidi == 13i32 { return 2u16 }
+        if info.bidi == 18i32 { return 0u16 }
+        return 11u16
+    }
+    let ty: u16 = 0u16
+    if (ctype_primary(c, info.category) & C1_ALPHA) != 0u16 { ty = ty | C3_ALPHA }
+    if info.category == 6i8 || info.bidi == 17i32 || ctype_is_nonspacing_extra(c) { ty = ty | C3_NONSPACING }
+    if (info.category >= 24i8 && info.category <= 27i8)
+        || (c >= 0x09u16 && c <= 0x0Du16) || (c >= 0x20u16 && c <= 0x26u16) || (c >= 0x28u16 && c <= 0x2Cu16)
+        || c == 0x2Eu16 || c == 0x2Fu16 || (c >= 0x3Au16 && c <= 0x40u16) || (c >= 0x5Bu16 && c <= 0x60u16)
+        || (c >= 0x7Bu16 && c <= 0x7Eu16) || (c >= 0xA0u16 && c <= 0xA9u16) || (c >= 0xABu16 && c <= 0xB1u16)
+        || (c >= 0xB4u16 && c <= 0xB8u16) || c == 0xBBu16 || c == 0xBFu16
+        || c == 0x02B9u16 || c == 0x02BAu16 || (c >= 0x02C6u16 && c <= 0x02CFu16)
+    {
+        ty = ty | C3_SYMBOL
+    }
+    if (c >= 0x3031u16 && c <= 0x3035u16) || (c >= 0x3099u16 && c <= 0x309Cu16)
+        || (c >= 0x30A0u16 && c <= 0x30FFu16) || (c >= 0x31F0u16 && c <= 0x31FFu16)
+        || (c >= 0x32D0u16 && c <= 0x32FEu16) || (c >= 0xFF65u16 && c <= 0xFF9Fu16)
+    {
+        ty = ty | C3_KATAKANA
+    }
+    if (c >= 0x3031u16 && c <= 0x3035u16) || (c >= 0x3041u16 && c <= 0x3096u16)
+        || (c >= 0x3099u16 && c <= 0x30A0u16) || c == 0x30FCu16 || c == 0xFF70u16
+    {
+        ty = ty | C3_HIRAGANA
+    }
+    if (c >= 0x20u16 && c <= 0x7Eu16) || c == 0xA2u16 || c == 0xA3u16 || c == 0xA5u16
+        || c == 0xA6u16 || c == 0xACu16 || c == 0xAFu16 || c == 0x20A9u16
+        || (c >= 0xFF61u16 && c <= 0xFFDCu16) || (c >= 0xFFE8u16 && c <= 0xFFEEu16)
+    {
+        ty = ty | C3_HALFWIDTH
+    }
+    if ctype_is_fullwidth(c) { ty = ty | C3_FULLWIDTH }
+    if c == 0x3006u16 || c == 0x3007u16 || (c >= 0x3021u16 && c <= 0x3029u16)
+        || (c >= 0x3038u16 && c <= 0x303Au16) || (c >= 0x3400u16 && c <= 0x4DBFu16)
+        || (c >= 0x4E00u16 && c <= 0x9FFFu16) || (c >= 0xF900u16 && c <= 0xFAFFu16)
+    {
+        ty = ty | C3_IDEOGRAPH
+    }
+    if ctype_is_lexical(c) { ty = ty | C3_LEXICAL }
+    if c == 0x0640u16 { return ty | C3_KASHIDA }
+    if c >= 0xD800u16 && c <= 0xDBFFu16 { return ty | C3_HIGH_SURROGATE }
+    if c >= 0xDC00u16 && c <= 0xDFFFu16 { return ty | C3_LOW_SURROGATE }
+    if c == 0x5Eu16 || c == 0x60u16 || c == 0xB7u16 || c == 0xD8u16 || c == 0xF8u16
+        || c == 0x013Fu16 || c == 0x0140u16 || (c >= 0x01C4u16 && c <= 0x01C6u16)
+        || c == 0x0374u16 || c == 0x3310u16 || c == 0x334Bu16
+    {
+        return ty | C3_DIACRITIC
+    }
+    if (c >= 0x0E30u16 && c <= 0x0E3Au16) || (c >= 0x0E40u16 && c <= 0x0E44u16) || c == 0x0E47u16 {
+        return ty | C3_VOWELMARK
+    }
+    if c <= 0x7Fu16 || (c >= 0x3400u16 && c <= 0x9FFFu16) || (c >= 0xAC00u16 && c <= 0xD7AFu16) || (c >= 0xE000u16 && c <= 0xFAFFu16) {
+        return ty
+    }
+    let bits = ctype_named_marks(info.name)
+    if info.raw_nfkd_pair is .Some((_, second)) {
+        if Kernel32CHost.icu_char_name(second.to_u32()) is .Some(n2) {
+            bits = bits | (ctype_named_marks(n2) & C3_DIACRITIC)
+        }
+    }
+    ty | bits
+}
+
+priv fn get_string_type_units(info: u32, units: [u16], out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if !Kernel32CHost.icu_available() { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if info == 1u32 {
+        for i in 0u64..units.len() {
+            let _ = guest_write_u16(out_va + i * 2u64, ctype1(units[i]))
+        }
+        return WIN32_TRUE
+    }
+    for i in 0u64..units.len() {
+        let u = units[i]
+        let .Some(ci) = Kernel32CHost.icu_char_info(u) else { return fail_bool(ERROR_NOT_SUPPORTED) }
+        let _ = guest_write_u16(out_va + i * 2u64, ctype_extended(u, info, ci))
+    }
+    WIN32_TRUE
+}
+
+pub fn get_string_type_ex_w(_lcid: u32, info: u32, src_va: u64, n: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src_va == 0u64 || out_va == 0u64 || n < -1i32 || !(info == 1u32 || info == 2u32 || info == 4u32) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let count = if n == -1i32 { guest_wcslen(src_va, DEFAULT_MAX_STR_LEN) + 1u64 } else { n.cast_unsigned().to_u64() }
+    let units = guest_read_wide_slice(src_va, count)
+    get_string_type_units(info, units.view_of(), out_va)
+}
+
+pub fn get_string_type_ex_a(mut state: Kernel32CState, lcid: u32, info: u32, src_va: u64, n: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src_va == 0u64 || out_va == 0u64 || n < -1i32 || !(info == 1u32 || info == 2u32 || info == 4u32) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cp = lcid_code_page(mut state, lcid)
+    let count = if n == -1i32 { guest_strlen(src_va, DEFAULT_MAX_STR_LEN) + 1u64 } else { n.cast_unsigned().to_u64() }
+    let raw = guest_read_bytes(src_va, count)
+    let units = match mb_to_wide_vec(mut state, cp, 0u32, raw.view_of()) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    get_string_type_units(info, units.view_of(), out_va)
+}
+
+// ---------------------------------------------------------------------------
+// FoldStringA / FoldStringW
+// ---------------------------------------------------------------------------
+
+priv const FOLD_CZONE: u32 = 0x10u32
+priv const FOLD_PRECOMPOSED: u32 = 0x20u32
+priv const FOLD_COMPOSITE: u32 = 0x40u32
+priv const FOLD_DIGITS_FLAG: u32 = 0x80u32
+priv const FOLD_EXPAND_LIGATURES: u32 = 0x2000u32
+
+priv const FOLD_DIGIT_COUNT: u64 = 100u64
+priv const FOLD_DIGIT_START: [u32; 100] = [
+    0x0030u32, 0x00B2u32, 0x00B9u32, 0x0660u32, 0x06F0u32, 0x07C0u32, 0x0966u32, 0x09E6u32, 0x0A66u32, 0x0AE6u32,
+    0x0B66u32, 0x0BE6u32, 0x0C66u32, 0x0C78u32, 0x0C7Cu32, 0x0CE6u32, 0x0D66u32, 0x0DE6u32, 0x0E50u32, 0x0ED0u32,
+    0x0F20u32, 0x1040u32, 0x1090u32, 0x1369u32, 0x17E0u32, 0x1810u32, 0x1946u32, 0x19D0u32, 0x19DAu32, 0x1A80u32,
+    0x1A90u32, 0x1B50u32, 0x1BB0u32, 0x1C40u32, 0x1C50u32, 0x2070u32, 0x2074u32, 0x2080u32, 0x2460u32, 0x2474u32,
+    0x2488u32, 0x24EAu32, 0x24F5u32, 0x24FFu32, 0x2776u32, 0x2780u32, 0x278Au32, 0x3007u32, 0x3021u32, 0xA620u32,
+    0xA8D0u32, 0xA8E0u32, 0xA900u32, 0xA9D0u32, 0xA9F0u32, 0xAA50u32, 0xABF0u32, 0xFF10u32, 0x10107u32, 0x10320u32,
+    0x10321u32, 0x104A0u32, 0x10A40u32, 0x10D30u32, 0x10D40u32, 0x10E60u32, 0x11052u32, 0x11066u32, 0x110F0u32, 0x11136u32,
+    0x111D0u32, 0x112F0u32, 0x11450u32, 0x114D0u32, 0x11650u32, 0x116C0u32, 0x116D0u32, 0x116DAu32, 0x11730u32, 0x118E0u32,
+    0x11950u32, 0x11BF0u32, 0x11C50u32, 0x11D50u32, 0x11DA0u32, 0x11DE0u32, 0x11F50u32, 0x16130u32, 0x16A60u32, 0x16AC0u32,
+    0x16B50u32, 0x16D70u32, 0x1CCF0u32, 0x1D7CEu32, 0x1D7D8u32, 0x1D7E2u32, 0x1D7ECu32, 0x1D7F6u32, 0x1E140u32, 0x1E2F0u32,
+]
+priv const FOLD_DIGIT_FIRST: [u8; 100] = [
+    0u8, 2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 1u8, 1u8,
+    1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8,
+    5u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const FOLD_DIGIT_LAST: [u8; 100] = [
+    9u8, 3u8, 1u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 3u8, 3u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 1u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 0u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 0u8, 9u8, 0u8, 9u8, 9u8, 9u8, 0u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 1u8,
+    5u8, 9u8, 4u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+]
+
+priv fn fold_digit(cp: u32) -> Option<u16> {
+    if cp >= 0x1E4F0u32 {
+        if cp >= 0x1E4F0u32 && cp <= 0x1E4F9u32 { return .Some(0x30u16 + (cp - 0x1E4F0u32).to_u16()) }
+        if cp >= 0x1E5F1u32 && cp <= 0x1E5FAu32 { return .Some(0x30u16 + (cp - 0x1E5F1u32).to_u16()) }
+        if cp >= 0x1E950u32 && cp <= 0x1E959u32 { return .Some(0x30u16 + (cp - 0x1E950u32).to_u16()) }
+        if cp == 0x1F100u32 { return .Some(0x30u16) }
+        if cp >= 0x1F101u32 && cp <= 0x1F10Au32 { return .Some(0x30u16 + (cp - 0x1F101u32).to_u16()) }
+        if cp >= 0x1FBF0u32 && cp <= 0x1FBF9u32 { return .Some(0x30u16 + (cp - 0x1FBF0u32).to_u16()) }
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = FOLD_DIGIT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if FOLD_DIGIT_START[mid] <= cp { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return .None }
+    let idx = lo - 1u64
+    let delta = cp - FOLD_DIGIT_START[idx]
+    let first = FOLD_DIGIT_FIRST[idx]
+    let last = FOLD_DIGIT_LAST[idx]
+    if delta <= (last - first).to_u32() {
+        return .Some(0x30u16 + (first.to_u32() + delta).to_u16())
+    }
+    .None
+}
+
+priv fn fold_ligature(unit: u16) -> Option<str> {
+    match unit {
+        0x00C6u16 => .Some("AE")
+        0x00DEu16 => .Some("TH")
+        0x00DFu16 => .Some("ss")
+        0x00E6u16 => .Some("ae")
+        0x00FEu16 => .Some("th")
+        0x0132u16 => .Some("IJ")
+        0x0133u16 => .Some("ij")
+        0x0152u16 => .Some("OE")
+        0x0153u16 => .Some("oe")
+        0x01C4u16 => .Some("DŽ")
+        0x01C5u16 => .Some("Dž")
+        0x01C6u16 => .Some("dž")
+        0x01C7u16 => .Some("LJ")
+        0x01C8u16 => .Some("Lj")
+        0x01C9u16 => .Some("lj")
+        0x01CAu16 => .Some("NJ")
+        0x01CBu16 => .Some("Nj")
+        0x01CCu16 => .Some("nj")
+        0x01E2u16 => .Some("ĀĒ")
+        0x01E3u16 => .Some("āē")
+        0x01F1u16 => .Some("DZ")
+        0x01F2u16 => .Some("Dz")
+        0x01F3u16 => .Some("dz")
+        0x01FCu16 => .Some("ÁÉ")
+        0x01FDu16 => .Some("áé")
+        0x05F0u16 => .Some("וו")
+        0x05F1u16 => .Some("וי")
+        0x05F2u16 => .Some("יי")
+        0xFB00u16 => .Some("ff")
+        0xFB01u16 => .Some("fi")
+        0xFB02u16 => .Some("fl")
+        0xFB03u16 => .Some("ffi")
+        0xFB04u16 => .Some("ffl")
+        0xFB05u16 => .Some("ſt")
+        0xFB06u16 => .Some("st")
+        _ => .None
+    }
+}
+
+priv fn fold_valid_flags(flags: u32) -> bool {
+    let all = FOLD_CZONE | FOLD_PRECOMPOSED | FOLD_COMPOSITE | FOLD_DIGITS_FLAG | FOLD_EXPAND_LIGATURES
+    flags != 0u32 && (flags & bnot32(all)) == 0u32
+        && popcount_u32(flags & (FOLD_PRECOMPOSED | FOLD_COMPOSITE | FOLD_EXPAND_LIGATURES)) <= 1u32
+}
+
+priv fn fold_digits_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let (cp, sz) = next_utf16_cp(src, i)
+        if fold_digit(cp) is .Some(u) {
+            out.push(u)
+        } else {
+            for k in 0u64..sz { out.push(src[i + k]) }
+        }
+        i += sz
+    }
+    out
+}
+
+priv fn fold_normalized(
+    mut state: Kernel32CState,
+    form: i32,
+    src: [u16],
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src.len() > 0x7FFF_FFFFu64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let len_i = src.len().to_u32().cast_signed()
+    let saved = get_last_error()
+    let src_bytes = src.len() * 2u64
+    let src_va = alloc_raw_heap(mut state, src_bytes, false)
+    if src_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    guest_write_wide_units(src_va, src)
+    let cap_u = if src.len() == 0u64 { 1u64 } else { src.len() }
+    let dst_va = alloc_raw_heap(mut state, cap_u * 2u64, false)
+    if dst_va == 0u64 {
+        let _ = free_raw_heap(mut state, src_va)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let count = win32_media_extra.normalize_string(form, src_va, len_i, dst_va, len_i)
+    if count < 0i32 && get_last_error() == ERROR_INSUFFICIENT_BUFFER {
+        let req_u = (-count).cast_unsigned().to_u64()
+        let _ = free_raw_heap(mut state, dst_va)
+        dst_va = alloc_raw_heap(mut state, req_u * 2u64, false)
+        if dst_va == 0u64 {
+            let _ = free_raw_heap(mut state, src_va)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        count = win32_media_extra.normalize_string(form, src_va, len_i, dst_va, req_u.to_u32().cast_signed())
+    }
+    if count <= 0i32 {
+        let err_c = get_last_error()
+        let _ = free_raw_heap(mut state, src_va)
+        let _ = free_raw_heap(mut state, dst_va)
+        return .Err(err_c)
+    }
+    let out = guest_read_wide_slice(dst_va, count.cast_unsigned().to_u64())
+    let _ = free_raw_heap(mut state, src_va)
+    let _ = free_raw_heap(mut state, dst_va)
+    set_last_error(saved)
+    .Ok(move out)
+}
+
+priv fn fold_transform(
+    mut state: Kernel32CState,
+    flags: u32,
+    src: [u16],
+    cap: u64,
+) -> Result<(Vec<u16>, u64), u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let input = if (flags & FOLD_DIGITS_FLAG) != 0u32 { fold_digits_vec(src) } else { clone_u16s(src) }
+    if (flags & FOLD_EXPAND_LIGATURES) != 0u32 {
+        let out: Vec<u16> = Vec.with_capacity(input.len())
+        let prefix: u64 = 0u64
+        for i in 0u64..input.len() {
+            let u = input[i]
+            if fold_ligature(u) is .Some(s) {
+                let w = str_to_wide_units(s)
+                for j in 0u64..w.len() { out.push(w[j]) }
+            } else {
+                out.push(u)
+            }
+            if out.len() <= cap { prefix = out.len() }
+        }
+        return .Ok((move out, prefix))
+    }
+    if flags == FOLD_DIGITS_FLAG {
+        let prefix = if cap < input.len() { cap } else { input.len() }
+        if prefix != 0u64 && prefix < input.len()
+            && input[prefix - 1u64] >= 0xD800u16 && input[prefix - 1u64] <= 0xDBFFu16
+            && input[prefix] >= 0xDC00u16 && input[prefix] <= 0xDFFFu16
+        {
+            prefix -= 1u64
+        }
+        return .Ok((move input, prefix))
+    }
+    let czone = (flags & FOLD_CZONE) != 0u32
+    let comp = (flags & FOLD_COMPOSITE) != 0u32
+    let form: i32 = if !czone && !comp { 1i32 }
+        else if !czone && comp { 2i32 }
+        else if czone && !comp { 5i32 }
+        else { 6i32 }
+    let out = match fold_normalized(mut state, form, input.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return .Err(e) }
+    }
+    let prefix = if out.len() <= cap { out.len() } else { 0u64 }
+    .Ok((move out, prefix))
+}
+
+pub fn fold_string_w(
+    mut state: Kernel32CState,
+    flags: u32,
+    src_va: u64,
+    n: i32,
+    dst_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src_va == 0u64 || src_va == dst_va || n == 0i32 || n < -1i32 || cap < 0i32 || (cap > 0i32 && dst_va == 0u64) {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    if !fold_valid_flags(flags) { return fail_i32(ERROR_INVALID_FLAGS) }
+    let cnt = if n < 0i32 { guest_wcslen(src_va, DEFAULT_MAX_STR_LEN) + 1u64 } else { n.cast_unsigned().to_u64() }
+    let src = guest_read_wide_slice(src_va, cnt)
+    let (out, prefix) = match fold_transform(mut state, flags, src.view_of(), cap.cast_unsigned().to_u64()) {
+        .Ok(p) => move p
+        .Err(e) => { return fail_i32(e) }
+    }
+    if out.len() > 0x7FFF_FFFFu64 { return fail_i32(ERROR_NOT_ENOUGH_MEMORY) }
+    let len_i = out.len().to_u32().cast_signed()
+    if cap > 0i32 {
+        guest_write_wide_units(dst_va, out.slice(0u64, prefix).view_of())
+        if len_i > cap { set_last_error(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    len_i
+}
+
+pub fn fold_string_a(
+    mut state: Kernel32CState,
+    flags: u32,
+    src_va: u64,
+    n: i32,
+    dst_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if src_va == 0u64 || src_va == dst_va || n == 0i32 || n < -1i32 || cap < 0i32 || (cap > 0i32 && dst_va == 0u64) {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    if !fold_valid_flags(flags) { return fail_i32(ERROR_INVALID_FLAGS) }
+    let cnt = if n < 0i32 { guest_strlen(src_va, DEFAULT_MAX_STR_LEN) + 1u64 } else { n.cast_unsigned().to_u64() }
+    let raw = guest_read_bytes(src_va, cnt)
+    let input = match mb_to_wide_vec(mut state, CP_ACP, 0u32, raw.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let (out, _) = match fold_transform(mut state, flags, input.view_of(), 0u64) {
+        .Ok(p) => move p
+        .Err(e) => { return fail_i32(e) }
+    }
+    wide_to_mb_write_guest(mut state, CP_ACP, out.view_of(), dst_va, cap)
+}

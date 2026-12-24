@@ -1,0 +1,879 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs.
+// Locale information queries adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c
+// and tools/make_unicode. Copyright 1995 Martin von Loewis, 1998 David Lee Lambert,
+// 2000 Julio César Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov,
+// 2000, 2002, 2019 Alexandre Julliard for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Locale information (`locale_info_for`, `locale_info_en_or_inv`,
+/// `get_locale_info_resolved`), ICU-to-Windows date pattern conversion,
+/// `LOCALESIGNATURE` synthesis, and Gregorian era lookup.
+namespace win32_kernel32_c
+
+priv const UDAT_FULL: i32 = 0i32
+priv const UDAT_MEDIUM: i32 = 2i32
+priv const UDAT_SHORT: i32 = 3i32
+priv const UDAT_NONE: i32 = -1i32
+
+priv const UDAT_ERAS: i32 = 0i32
+priv const UDAT_MONTHS: i32 = 1i32
+priv const UDAT_SHORT_MONTHS: i32 = 2i32
+priv const UDAT_WEEKDAYS: i32 = 3i32
+priv const UDAT_SHORT_WEEKDAYS: i32 = 4i32
+priv const UDAT_AM_PMS: i32 = 5i32
+priv const UDAT_STANDALONE_MONTHS: i32 = 10i32
+priv const UDAT_STANDALONE_SHORT_MONTHS: i32 = 11i32
+priv const UDAT_SHORTER_WEEKDAYS: i32 = 20i32
+
+priv const UNUM_DECIMAL: i32 = 1i32
+priv const UNUM_CURRENCY: i32 = 2i32
+priv const UNUM_PERCENT: i32 = 3i32
+priv const UNUM_CURRENCY_ACCOUNTING: i32 = 12i32
+
+priv const UNUM_DECIMAL_SEPARATOR_SYMBOL: i32 = 0i32
+priv const UNUM_GROUPING_SEPARATOR_SYMBOL: i32 = 1i32
+priv const UNUM_PERCENT_SYMBOL: i32 = 3i32
+priv const UNUM_MINUS_SIGN_SYMBOL: i32 = 6i32
+priv const UNUM_CURRENCY_SYMBOL: i32 = 8i32
+priv const UNUM_INTL_CURRENCY_SYMBOL: i32 = 9i32
+priv const UNUM_PERMILL_SYMBOL: i32 = 12i32
+priv const UNUM_INFINITY_SYMBOL: i32 = 14i32
+priv const UNUM_NAN_SYMBOL: i32 = 15i32
+
+priv const UNUM_MAX_FRACTION_DIGITS: i32 = 6i32
+priv const UNUM_GROUPING_SIZE: i32 = 10i32
+priv const UNUM_SECONDARY_GROUPING_SIZE: i32 = 15i32
+
+priv const UCAL_FIRST_DAY_OF_WEEK: i32 = 1i32
+priv const UCAL_MINIMAL_DAYS_IN_FIRST_WEEK: i32 = 2i32
+
+pub fn icu_pattern_to_win(pat: str, force_4digit_year: bool) -> str {
+    let chars = str_to_scalars(pat)
+    let out = std.bytes.Bytes.with_capacity(pat.len() + 4u64)
+    let i: u64 = 0u64
+    let in_quote = false
+    while i < chars.len() {
+        let c = chars[i]
+        if c == 0x27u32 {
+            in_quote = !in_quote
+            out.push_byte(0x27u8)
+            i += 1u64
+            continue
+        }
+        if in_quote {
+            push_utf8_scalar(mut out, c)
+            i += 1u64
+            continue
+        }
+        let n: u64 = 1u64
+        while i + n < chars.len() && chars[i + n] == c { n += 1u64 }
+        if c == 0x45u32 || c == 0x65u32 || c == 0x63u32 {
+            out.push_str(if n >= 4u64 { "dddd" } else { "ddd" })
+        } else if c == 0x61u32 || c == 0x42u32 {
+            out.push_str("tt")
+        } else if c == 0x202Fu32 {
+            out.push_byte(0x20u8)
+        } else if c == 0x79u32 {
+            out.push_str(if force_4digit_year || n != 2u64 { "yyyy" } else { "yy" })
+        } else if c == 0x4Cu32 {
+            let cnt = if n < 4u64 { n } else { 4u64 }
+            for _ in 0u64..cnt { out.push_byte(0x4Du8) }
+        } else if c == 0x47u32 {
+            out.push_str("gg")
+        } else if c == 0x7Au32 || c == 0x5Au32 || c == 0x76u32 || c == 0x56u32 || c == 0x4Fu32 {
+            // strip timezone suffix
+        } else {
+            for _ in 0u64..n { push_utf8_scalar(mut out, c) }
+        }
+        i += n
+    }
+    let s = (try out.to_str()).ok() ?? ""
+    s.trim()
+}
+
+pub fn best_calendar_pattern(date_icu_id: str, skel: str) -> Option<str> needs { Kernel32CHost } {
+    if Kernel32CHost.icu_best_date_pattern(date_icu_id, skel) is .Some(raw) {
+        return .Some(icu_pattern_to_win(raw, true))
+    }
+    .None
+}
+
+priv fn infer_script(lang: str, country: str, explicit_script: str) -> str {
+    if !explicit_script.is_empty() { return explicit_script.clone() }
+    match lang {
+        "ja" => "Jpan"
+        "zh" => match country {
+            "TW" | "HK" | "MO" => "Hant"
+            _ => "Hans"
+        }
+        "ko" => "Kore"
+        "ru" | "uk" | "bg" | "be" | "mk" | "kk" | "ky" | "tt" | "ba" | "sah" | "tg" | "sr" | "mn" => "Cyrl"
+        "el" => "Grek"
+        "ar" | "fa" | "ur" | "ps" | "ug" | "prs" | "ckb" | "sd" | "ku" => "Arab"
+        "he" | "iw" | "yi" => "Hebr"
+        "th" => "Thai"
+        "hi" | "mr" | "ne" | "sa" | "kok" => "Deva"
+        "bn" | "as" => "Beng"
+        "pa" => "Guru"
+        "gu" => "Gujr"
+        "or" => "Orya"
+        "ta" => "Taml"
+        "te" => "Telu"
+        "kn" => "Knda"
+        "ml" => "Mlym"
+        "si" => "Sinh"
+        "lo" => "Laoo"
+        "my" => "Mymr"
+        "km" => "Khmr"
+        "ka" => "Geor"
+        "hy" => "Armn"
+        "am" | "ti" => "Ethi"
+        "bo" | "dz" => "Tibt"
+        "dv" => "Thaa"
+        "syr" => "Syrc"
+        "chr" => "Cher"
+        "iu" => "Cans"
+        _ => "Latn"
+    }
+}
+
+priv fn csb_bit_for_cp(cp: u32) -> Option<(u64, u32)> {
+    match cp {
+        1252u32 => .Some((0u64, 1u32 << 0u32))
+        1250u32 => .Some((0u64, 1u32 << 1u32))
+        1251u32 => .Some((0u64, 1u32 << 2u32))
+        1253u32 => .Some((0u64, 1u32 << 3u32))
+        1254u32 => .Some((0u64, 1u32 << 4u32))
+        1255u32 => .Some((0u64, 1u32 << 5u32))
+        1256u32 => .Some((0u64, 1u32 << 6u32))
+        1257u32 => .Some((0u64, 1u32 << 7u32))
+        1258u32 => .Some((0u64, 1u32 << 8u32))
+        874u32 => .Some((0u64, 1u32 << 16u32))
+        932u32 => .Some((0u64, 1u32 << 17u32))
+        936u32 => .Some((0u64, 1u32 << 18u32))
+        949u32 => .Some((0u64, 1u32 << 19u32))
+        950u32 => .Some((0u64, 1u32 << 20u32))
+        869u32 => .Some((1u64, 1u32 << 16u32))
+        866u32 => .Some((1u64, 1u32 << 17u32))
+        865u32 => .Some((1u64, 1u32 << 18u32))
+        864u32 => .Some((1u64, 1u32 << 19u32))
+        863u32 => .Some((1u64, 1u32 << 20u32))
+        862u32 => .Some((1u64, 1u32 << 21u32))
+        861u32 => .Some((1u64, 1u32 << 22u32))
+        860u32 => .Some((1u64, 1u32 << 23u32))
+        857u32 => .Some((1u64, 1u32 << 24u32))
+        855u32 => .Some((1u64, 1u32 << 25u32))
+        852u32 => .Some((1u64, 1u32 << 26u32))
+        775u32 => .Some((1u64, 1u32 << 27u32))
+        737u32 => .Some((1u64, 1u32 << 28u32))
+        708u32 | 720u32 => .Some((1u64, 1u32 << 29u32))
+        850u32 => .Some((1u64, 1u32 << 30u32))
+        437u32 => .Some((1u64, 1u32 << 31u32))
+        _ => .None
+    }
+}
+
+priv fn sig_set_usb(mut sig: Vec<u32>, bit: u32) {
+    let idx = (bit / 32u32).to_u64()
+    sig[idx] = sig[idx] | (1u32 << (bit % 32u32))
+}
+
+pub fn build_locale_signature(loc: ResolvedLocale) -> Option<Vec<u32>> needs { Kernel32CHost } {
+    let lang = "en"
+    let country = "US"
+    let explicit_script = ""
+    if !loc.invariant {
+        if Kernel32CHost.icu_locale_parts(loc.icu_id) is .Some((l, c, sc)) {
+            lang = l
+            country = c
+            explicit_script = sc
+        } else {
+            let parts = loc.bcp47.split("-")
+            lang = if parts.len() > 0u64 { ascii_lower(parts[0u64]) } else { "en" }
+            country = ""
+            explicit_script = ""
+            for i in 1u64..parts.len() {
+                let p = parts[i]
+                if p.len() == 4u64 && is_all_ascii_alpha(p) {
+                    explicit_script = p.clone()
+                } else if p.len() == 2u64 && is_all_ascii_alpha(p) {
+                    country = ascii_upper(p)
+                }
+            }
+        }
+    }
+    let script = infer_script(lang, country, explicit_script)
+    let cps = ld_code_pages(loc.bcp47)
+    let ansi_cp = cps[0u64]
+    let oem_cp = cps[1u64]
+    let sig: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    sig_set_usb(mut sig, 127u32)
+    sig_set_usb(mut sig, 0u32)
+    let mapped = true
+    match script {
+        "Latn" => {
+            sig_set_usb(mut sig, 1u32)
+            if ansi_cp == 1250u32 || ansi_cp == 1254u32 || ansi_cp == 1257u32 || ansi_cp == 1258u32 {
+                sig_set_usb(mut sig, 2u32)
+                sig_set_usb(mut sig, 3u32)
+            }
+            if ansi_cp == 1258u32 { sig_set_usb(mut sig, 29u32) }
+        }
+        "Grek" => sig_set_usb(mut sig, 7u32)
+        "Cyrl" => sig_set_usb(mut sig, 9u32)
+        "Armn" => sig_set_usb(mut sig, 10u32)
+        "Hebr" => sig_set_usb(mut sig, 11u32)
+        "Arab" => sig_set_usb(mut sig, 13u32)
+        "Deva" => sig_set_usb(mut sig, 15u32)
+        "Beng" => sig_set_usb(mut sig, 16u32)
+        "Guru" => sig_set_usb(mut sig, 17u32)
+        "Gujr" => sig_set_usb(mut sig, 18u32)
+        "Orya" => sig_set_usb(mut sig, 19u32)
+        "Taml" => sig_set_usb(mut sig, 20u32)
+        "Telu" => sig_set_usb(mut sig, 21u32)
+        "Knda" => sig_set_usb(mut sig, 22u32)
+        "Mlym" => sig_set_usb(mut sig, 23u32)
+        "Thai" => sig_set_usb(mut sig, 24u32)
+        "Laoo" => sig_set_usb(mut sig, 25u32)
+        "Geor" => sig_set_usb(mut sig, 26u32)
+        "Jpan" => {
+            sig_set_usb(mut sig, 48u32)
+            sig_set_usb(mut sig, 49u32)
+            sig_set_usb(mut sig, 50u32)
+            sig_set_usb(mut sig, 59u32)
+            sig_set_usb(mut sig, 68u32)
+        }
+        "Hans" => {
+            sig_set_usb(mut sig, 48u32)
+            sig_set_usb(mut sig, 59u32)
+            sig_set_usb(mut sig, 68u32)
+        }
+        "Hant" => {
+            sig_set_usb(mut sig, 48u32)
+            sig_set_usb(mut sig, 51u32)
+            sig_set_usb(mut sig, 59u32)
+            sig_set_usb(mut sig, 61u32)
+            sig_set_usb(mut sig, 68u32)
+        }
+        "Kore" => {
+            sig_set_usb(mut sig, 28u32)
+            sig_set_usb(mut sig, 52u32)
+            sig_set_usb(mut sig, 56u32)
+            sig_set_usb(mut sig, 59u32)
+            sig_set_usb(mut sig, 68u32)
+        }
+        "Tibt" => sig_set_usb(mut sig, 70u32)
+        "Syrc" => sig_set_usb(mut sig, 71u32)
+        "Thaa" => sig_set_usb(mut sig, 72u32)
+        "Sinh" => sig_set_usb(mut sig, 73u32)
+        "Mymr" => sig_set_usb(mut sig, 74u32)
+        "Ethi" => sig_set_usb(mut sig, 75u32)
+        "Cher" => sig_set_usb(mut sig, 76u32)
+        "Cans" => sig_set_usb(mut sig, 77u32)
+        "Khmr" => sig_set_usb(mut sig, 80u32)
+        "Mong" => sig_set_usb(mut sig, 81u32)
+        _ => { mapped = false }
+    }
+    if !mapped && ansi_cp == 0u32 { return .None }
+    if csb_bit_for_cp(ansi_cp) is .Some((w, m)) {
+        sig[4u64 + w] = sig[4u64 + w] | m
+        sig[6u64 + w] = sig[6u64 + w] | m
+    }
+    if csb_bit_for_cp(oem_cp) is .Some((w, m)) {
+        sig[4u64 + w] = sig[4u64 + w] | m
+        sig[6u64 + w] = sig[6u64 + w] | m
+    }
+    if ansi_cp == 1252u32 {
+        if csb_bit_for_cp(437u32) is .Some((w, m)) { sig[6u64 + w] = sig[6u64 + w] | m }
+        if csb_bit_for_cp(850u32) is .Some((w, m)) { sig[6u64 + w] = sig[6u64 + w] | m }
+    }
+    .Some(move sig)
+}
+
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0xA0u32 || cp == 0x202Fu32 || cp == 0x2009u32
+}
+
+priv fn parse_currency_subpattern(sub: str, is_neg: bool) -> (u8, u8, u8) {
+    let raw_chars = str_to_scalars(sub)
+    let chars: Vec<u32> = Vec.with_capacity(raw_chars.len())
+    for i in 0u64..raw_chars.len() {
+        let cu = raw_chars[i]
+        if cu != 0x27u32 { chars.push(cu) }
+    }
+    let has_cp = false
+    let cp_pos: u64 = 0u64
+    let has_ns = false
+    let ns: u64 = 0u64
+    let ne: u64 = 0u64
+    let has_lp = false
+    let has_rp = false
+    let has_mp = false
+    let mp: u64 = 0u64
+    for i in 0u64..chars.len() {
+        let c = chars[i]
+        if c == 0x00A4u32 && !has_cp {
+            has_cp = true
+            cp_pos = i
+        }
+        if c == 0x23u32 || c == 0x30u32 {
+            if !has_ns {
+                has_ns = true
+                ns = i
+            }
+            ne = i + 1u64
+        }
+        if c == 0x28u32 { has_lp = true }
+        if c == 0x29u32 { has_rp = true }
+        if (c == 0x2Du32 || c == 0x2212u32) && !has_mp {
+            has_mp = true
+            mp = i
+        }
+    }
+    if !has_cp || !has_ns {
+        return (1u8, 0u8, if is_neg { 1u8 } else { 3u8 })
+    }
+    let cs_precedes: u8 = if cp_pos < ns { 1u8 } else { 0u8 }
+    let sep_by_space: u8 = 0u8
+    if cs_precedes == 1u8 {
+        for i in (cp_pos + 1u64)..ns {
+            if is_unicode_ws(chars[i]) { sep_by_space = 1u8 }
+        }
+    } else if ne <= cp_pos {
+        for i in ne..cp_pos {
+            if is_unicode_ws(chars[i]) { sep_by_space = 1u8 }
+        }
+    }
+    let sign_posn: u8 = if !is_neg {
+        if cs_precedes == 1u8 { 3u8 } else { 1u8 }
+    } else if has_lp && has_rp {
+        0u8
+    } else if mp < cp_pos && mp < ns {
+        1u8
+    } else if mp > cp_pos && mp >= ne {
+        2u8
+    } else if cs_precedes == 1u8 {
+        4u8
+    } else {
+        3u8
+    }
+    (cs_precedes, sep_by_space, sign_posn)
+}
+
+priv fn parse_currency_pattern(pat: str) -> (u8, u8) {
+    let pos_sub = pat.clone()
+    let neg_sub = "-"
+    neg_sub.push(pat)
+    if str_split_once_byte(pat, 0x3Bu8) is .Some((p, n)) {
+        pos_sub = p
+        neg_sub = n
+    }
+    let (pp, ps, _) = parse_currency_subpattern(pos_sub, false)
+    let (np, ns, nsp) = parse_currency_subpattern(neg_sub, true)
+    let icurr: u8 = if pp == 1u8 && ps == 0u8 { 0u8 }
+        else if pp == 0u8 && ps == 0u8 { 1u8 }
+        else if pp == 1u8 && ps == 1u8 { 2u8 }
+        else { 3u8 }
+    let key = (np.to_u32() << 8u32) | (ns.to_u32() << 4u32) | nsp.to_u32()
+    let ineg: u8 = match key {
+        0x100u32 => 0u8
+        0x101u32 => 1u8
+        0x104u32 => 2u8
+        0x102u32 => 3u8
+        0x000u32 => 4u8
+        0x001u32 => 5u8
+        0x003u32 => 6u8
+        0x002u32 => 7u8
+        0x011u32 => 8u8
+        0x111u32 => 9u8
+        0x012u32 => 10u8
+        0x112u32 => 11u8
+        0x114u32 => 12u8
+        0x013u32 => 13u8
+        0x110u32 => 14u8
+        0x010u32 => 15u8
+        _ => 1u8
+    }
+    (icurr, ineg)
+}
+
+pub fn gregorian_era(loc: ResolvedLocale) -> str needs { Kernel32CHost } {
+    if Kernel32CHost.icu_available() {
+        let base = if loc.invariant { "en_US" } else { loc.icu_id }
+        let d_id = gregorian_icu_id(base)
+        if Kernel32CHost.icu_date_symbol(d_id, UDAT_ERAS, 1i32) is .Some(s) {
+            if !s.is_empty() { return s }
+        }
+    }
+    "A.D."
+}
+
+priv const EN_DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+priv const EN_DAYS_3: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const EN_DAYS_2: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+priv const EN_MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+priv const EN_MONTHS_3: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+pub fn locale_info_en_or_inv(lctype: u32, invariant: bool) -> Option<str> {
+    let t = lctype & 0x0FFF_FFFFu32 & bnot32(0x0800_0000u32)
+    if t >= 0x2Au32 && t <= 0x30u32 { return .Some(EN_DAYS[(t - 0x2Au32).to_u64()]) }
+    if t >= 0x31u32 && t <= 0x37u32 { return .Some(EN_DAYS_3[(t - 0x31u32).to_u64()]) }
+    if t >= 0x38u32 && t <= 0x43u32 { return .Some(EN_MONTHS[(t - 0x38u32).to_u64()]) }
+    if t >= 0x44u32 && t <= 0x4Fu32 { return .Some(EN_MONTHS_3[(t - 0x44u32).to_u64()]) }
+    if t >= 0x60u32 && t <= 0x66u32 { return .Some(EN_DAYS_2[(t - 0x60u32).to_u64()]) }
+    if t >= 0x1015u32 && t <= 0x1018u32 { return .Some("") }
+    match t {
+        0x01u32 => .Some(if invariant { "007f" } else { "0409" })
+        0x09u32 => .Some("0409")
+        0x02u32 | 0x72u32 => .Some(if invariant { "Invariant Language (Invariant Country)" } else { "English (United States)" })
+        0x03u32 => .Some(if invariant { "IVL" } else { "ENU" })
+        0x04u32 | 0x6Fu32 | 0x1001u32 => .Some(if invariant { "Invariant Language" } else { "English" })
+        0x05u32 | 0x0Au32 => .Some("1")
+        0x06u32 | 0x08u32 | 0x1002u32 => .Some(if invariant { "Invariant Country" } else { "United States" })
+        0x07u32 | 0x68u32 => .Some(if invariant { "" } else { "USA" })
+        0x0Bu32 => .Some("437")
+        0x0Cu32 => .Some(",")
+        0x0Du32 => .Some(if invariant { "0" } else { "1" })
+        0x0Eu32 | 0x16u32 => .Some(".")
+        0x0Fu32 | 0x17u32 => .Some(",")
+        0x10u32 | 0x18u32 => .Some("3;0")
+        0x11u32 | 0x19u32 | 0x1Au32 => .Some("2")
+        0x12u32 => .Some("1")
+        0x13u32 => .Some("0123456789")
+        0x14u32 => .Some(if invariant { "¤" } else { "$" })
+        0x15u32 => .Some(if invariant { "XDR" } else { "USD" })
+        0x1Bu32 | 0x1Cu32 => .Some("0")
+        0x1Du32 => .Some("/")
+        0x1Eu32 => .Some(":")
+        0x1Fu32 => .Some(if invariant { "MM/dd/yyyy" } else { "M/d/yyyy" })
+        0x20u32 => .Some(if invariant { "dddd, dd MMMM yyyy" } else { "dddd, MMMM d, yyyy" })
+        0x21u32 => .Some("0")
+        0x22u32 | 0x23u32 | 0x25u32 | 0x26u32 | 0x27u32 => .Some(if invariant { "1" } else { "0" })
+        0x24u32 => .Some("1")
+        0x28u32 => .Some("AM")
+        0x29u32 => .Some("PM")
+        0x50u32 => .Some(if invariant { "+" } else { "" })
+        0x51u32 => .Some("-")
+        0x52u32 => .Some("3")
+        0x53u32 => .Some("0")
+        0x54u32 | 0x56u32 => .Some("1")
+        0x55u32 | 0x57u32 => .Some("0")
+        0x59u32 => .Some(if invariant { "iv" } else { "en" })
+        0x5Au32 => .Some(if invariant { "IV" } else { "US" })
+        0x5Bu32 => .Some("244")
+        0x5Cu32 | 0x6Eu32 | 0x7Bu32 => .Some(if invariant { "" } else { LOCALE_NAME_EN_US })
+        0x7Au32 => .Some(if invariant { "dflt" } else { "ENG " })
+        0x5Du32 => .Some("HH:mm:ss")
+        0x5Eu32 => .Some("0409:00000409")
+        0x67u32 => .Some(if invariant { "ivl" } else { "eng" })
+        0x69u32 => .Some("NaN")
+        0x6Au32 => .Some("Infinity")
+        0x6Bu32 => .Some("-Infinity")
+        0x6Cu32 => .Some("Latn;")
+        0x6Du32 => .Some(if invariant { "" } else { "en" })
+        0x70u32 | 0x71u32 => .Some("0")
+        0x73u32 => .Some(if invariant { "Invariant Language (Invariant Country)" } else { "English (United States)" })
+        0x74u32 | 0x75u32 => .Some(if invariant { "0" } else { "1" })
+        0x76u32 => .Some("%")
+        0x77u32 => .Some("‰")
+        0x78u32 => .Some("MMMM d")
+        0x79u32 => .Some(if invariant { "HH:mm" } else { "h:mm tt" })
+        0x7Cu32 => .Some("MMMM d, yyyy")
+        0x7Eu32 => .Some("A")
+        0x7Fu32 => .Some("P")
+        0x1003u32 => .Some(if invariant { "HH:mm:ss" } else { "h:mm:ss tt" })
+        0x1004u32 => .Some("1252")
+        0x1005u32 => .Some("0")
+        0x1006u32 => .Some(if invariant { "yyyy MMMM" } else { "MMMM yyyy" })
+        0x1007u32 | 0x1008u32 => .Some(if invariant { "International Monetary Fund" } else { "US Dollar" })
+        0x1009u32 => .Some("1")
+        0x100Au32 => .Some(if invariant { "9" } else { "1" })
+        0x100Bu32 => .Some("0")
+        0x100Cu32 => .Some("6")
+        0x100Du32 => .Some("0")
+        0x100Eu32 | 0x100Fu32 => .Some("")
+        0x1013u32 => .Some(if invariant { "Maths Alphanumerics" } else { "Default" })
+        0x1010u32 | 0x1014u32 => .Some("1")
+        0x1011u32 => .Some("10000")
+        0x1012u32 => .Some("037")
+        _ => .None
+    }
+}
+
+priv fn icu_curr_placement(name: str, icu_id: str) -> (u8, u8) needs { Kernel32CHost } {
+    if ld_currency_order(name) is .Some(p) { return p }
+    if Kernel32CHost.icu_num_pattern(icu_id, UNUM_CURRENCY_ACCOUNTING) is .Some(pat) {
+        return parse_currency_pattern(pat)
+    }
+    parse_currency_pattern("¤#,##0.00")
+}
+
+priv fn icu_date_pat(date_id: str, ts: i32, ds: i32, force4y: bool) -> Option<str> needs { Kernel32CHost } {
+    if Kernel32CHost.icu_date_pattern(date_id, ts, ds) is .Some(raw) {
+        return .Some(icu_pattern_to_win(raw, force4y))
+    }
+    .None
+}
+
+priv fn is_us_letter_country(c: str) -> bool {
+    match c {
+        "BZ" | "CA" | "CL" | "CO" | "CR" | "GT" | "MX" | "NI" | "PA" | "PH" | "PR" | "SV" | "US" | "VE" => true
+        _ => false
+    }
+}
+
+pub fn locale_info_for(mut state: Kernel32CState, loc: ResolvedLocale, lctype: u32) -> Option<str> needs { Kernel32CHost } {
+    if loc.invariant { return locale_info_en_or_inv(lctype, true) }
+    let t = lctype & 0x0FFF_FFFFu32 & bnot32(0x0800_0000u32)
+    if t == 0x0Bu32 || t == 0x1004u32 || t == 0x1011u32 || t == 0x1012u32 {
+        let cps = ld_code_pages(loc.bcp47)
+        if t == 0x0Bu32 { return .Some(fmt_u32_dec(cps[1u64])) }
+        if t == 0x1004u32 { return .Some(fmt_u32_dec(cps[0u64])) }
+        if t == 0x1011u32 { return .Some(fmt_u32_dec(cps[2u64])) }
+        return .Some(fmt_u32_dec_pad(cps[3u64], 3u64))
+    }
+    if loc.lcid == LCID_EN_US && (lctype & LOCALE_NOUSEROVERRIDE) == 0u32 {
+        match settings_query(mut state, t) {
+            .Ok(.Some(v)) => { return .Some(v) }
+            .Ok(.None) => {}
+            .Err(_) => { return .None }
+        }
+    }
+    if !Kernel32CHost.icu_available() {
+        return locale_info_en_or_inv(lctype, false)
+    }
+    let neutral = locale_names_neutral_default(mut state, loc.dup())
+    if t == 0x01u32 || t == 0x09u32 {
+        let id = match neutral {
+            .Some(nn) => locale_names_by_name(mut state, nn) ?? loc.lcid
+            .None => loc.lcid
+        }
+        return .Some(fmt_u32_hex_pad(id & 0xFFFFu32, 4u64, false))
+    }
+    if t == 0x59u32 { return .Some(str_before_char(loc.bcp47, 0x2Du8)) }
+    if t == 0x5Cu32 { return .Some(loc.bcp47.clone()) }
+    if t == 0x6Du32 { return .Some(ld_parent(loc.bcp47)) }
+    if t == 0x6Eu32 && loc.lcid > 0xFFFFu32 { return .Some(str_before_char(loc.bcp47, 0x5Fu8)) }
+    if t == 0x6Eu32 || t == 0x7Bu32 { return .Some(neutral ?? loc.bcp47.clone()) }
+    if t == 0x71u32 { return .Some(if neutral.is_some() { "1" } else { "0" }) }
+    if t == 0x1013u32 { return .Some(ld_sort_name(loc.lcid)) }
+
+    let keep_neutral = t == 0x02u32 || t == 0x03u32 || t == 0x04u32 || t == 0x67u32 || t == 0x6Cu32
+        || t == 0x6Fu32 || t == 0x72u32 || t == 0x73u32 || t == 0x7Au32 || t == 0x1001u32
+    let icu_id = loc.icu_id.clone()
+    if !keep_neutral {
+        if neutral is .Some(nn) {
+            if !nn.is_empty() {
+                if locale_names_named(mut state, nn) is .Some(reg_loc) {
+                    icu_id = reg_loc.icu_id
+                }
+            }
+        }
+    }
+    let date_id = gregorian_icu_id(icu_id)
+    let need_latn = t == 0x0Eu32 || t == 0x0Fu32 || t == 0x16u32 || t == 0x17u32
+        || (t >= 0x69u32 && t <= 0x6Bu32) || t == 0x76u32 || t == 0x77u32
+    let sym_id = if need_latn {
+        let s = icu_id.clone()
+        s.push(if s.contains("@") { ";numbers=latn" } else { "@numbers=latn" })
+        s
+    } else {
+        icu_id.clone()
+    }
+    let (lang, country, script) = Kernel32CHost.icu_locale_parts(icu_id) ?? ("", "", "")
+    let name = str_before_char(loc.bcp47, 0x5Fu8)
+    let primary = str_before_char(name, 0x2Du8)
+
+    if t >= 0x2Au32 && t <= 0x30u32 {
+        let icu_d = (((t - 0x2Au32) + 1u32) % 7u32 + 1u32).cast_signed()
+        return .Some(Kernel32CHost.icu_date_symbol(date_id, UDAT_WEEKDAYS, icu_d) ?? "")
+    }
+    if t >= 0x31u32 && t <= 0x37u32 {
+        let icu_d = (((t - 0x31u32) + 1u32) % 7u32 + 1u32).cast_signed()
+        return .Some(Kernel32CHost.icu_date_symbol(date_id, UDAT_SHORT_WEEKDAYS, icu_d) ?? "")
+    }
+    if t >= 0x38u32 && t <= 0x4Fu32 {
+        let short = t >= 0x44u32
+        let gen = (lctype & LOCALE_RETURN_GENITIVE_NAMES) != 0u32
+        let idx = (t - if short { 0x44u32 } else { 0x38u32 }).cast_signed()
+        let ord_s = if short { UDAT_SHORT_MONTHS } else { UDAT_MONTHS }
+        let sta_s = if short { UDAT_STANDALONE_SHORT_MONTHS } else { UDAT_STANDALONE_MONTHS }
+        let primary_sym = Kernel32CHost.icu_date_symbol(date_id.clone(), if gen { ord_s } else { sta_s }, idx)
+        if primary_sym is .Some(ps) {
+            if !ps.is_empty() { return .Some(ps) }
+        }
+        return .Some(Kernel32CHost.icu_date_symbol(date_id, ord_s, idx) ?? "")
+    }
+    if t >= 0x52u32 && t <= 0x57u32 {
+        let (po, no) = icu_curr_placement(name, icu_id)
+        let ord = if t == 0x54u32 || t == 0x55u32 { po.to_u64() } else { no.to_u64() }
+        return settings_from_currency(t, ord)
+    }
+    if t >= 0x60u32 && t <= 0x66u32 {
+        let icu_d = (((t - 0x60u32) + 1u32) % 7u32 + 1u32).cast_signed()
+        if Kernel32CHost.icu_date_symbol(date_id, UDAT_SHORTER_WEEKDAYS, icu_d) is .Some(s) {
+            return .Some(s)
+        }
+        return .Some(Kernel32CHost.icu_date_symbol(date_id, UDAT_SHORT_WEEKDAYS, icu_d) ?? "")
+    }
+    if t >= 0x1015u32 && t <= 0x1018u32 { return .Some("") }
+
+    match t {
+        0x02u32 | 0x72u32 => .Some(Kernel32CHost.icu_display_name(icu_id, "en_US") ?? loc.bcp47.clone())
+        0x03u32 | 0x67u32 | 0x7Au32 => {
+            let iso3 = if primary == "ku" { "kur" }
+                else if primary == "prs" || primary == "quz" { primary }
+                else {
+                    let .Some(i3) = Kernel32CHost.icu_iso3_language(icu_id) else { return .None }
+                    i3
+                }
+            if t == 0x03u32 { .Some(ld_abbreviated_language(loc.lcid, iso3)) }
+            else if t == 0x7Au32 { .Some(ld_open_type_language(loc.bcp47, iso3)) }
+            else { .Some(iso3) }
+        }
+        0x04u32 => .Some(Kernel32CHost.icu_display_language(icu_id, icu_id) ?? lang)
+        0x05u32 | 0x0Au32 => {
+            let dial: u32 = if geo_by_iso2(country) is .Some(g) {
+                if g.dialing != 0u16 { g.dialing.to_u32() } else { 1u32 }
+            } else { 1u32 }
+            .Some(fmt_u32_dec(dial))
+        }
+        0x06u32 | 0x1002u32 => .Some(Kernel32CHost.icu_display_country(icu_id, "en_US") ?? "")
+        0x07u32 | 0x68u32 => {
+            if country.len() == 3u64 { return .Some(country) }
+            if country == "EA" || country == "IC" { return .Some("") }
+            if Kernel32CHost.icu_iso3_country(icu_id) is .Some(i3) { .Some(ascii_upper(i3)) } else { .Some("") }
+        }
+        0x08u32 => .Some(Kernel32CHost.icu_display_country(icu_id, icu_id) ?? "")
+        0x0Cu32 => .Some(ld_list_separator(name))
+        0x0Du32 => {
+            if country == "BS" || country == "BZ" || country == "KY" || country == "PR" || country == "PW" {
+                return .Some("1")
+            }
+            .Some(if Kernel32CHost.icu_measurement_is_us(icu_id) == .Some(true) { "1" } else { "0" })
+        }
+        0x0Eu32 | 0x16u32 => {
+            if t == 0x16u32 && name == "fr-CH" { return .Some(".") }
+            if ld_separators(name) is .Some((d, _)) { return .Some(d) }
+            Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_DECIMAL_SEPARATOR_SYMBOL)
+        }
+        0x0Fu32 | 0x17u32 => {
+            if t == 0x17u32 && name == "de-AT" { return .Some(".") }
+            if ld_separators(name) is .Some((_, g)) { return .Some(g) }
+            let .Some(raw_g) = Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_GROUPING_SEPARATOR_SYMBOL) else { return .None }
+            .Some(raw_g.replace(" ", " "))
+        }
+        0x10u32 | 0x18u32 => {
+            let style = if t == 0x18u32 { UNUM_CURRENCY } else { UNUM_DECIMAL }
+            let g1i = Kernel32CHost.icu_num_attr(icu_id, style, UNUM_GROUPING_SIZE) ?? 3i32
+            let g2i = Kernel32CHost.icu_num_attr(icu_id, style, UNUM_SECONDARY_GROUPING_SIZE) ?? 0i32
+            let g1 = if g1i > 0i32 { g1i.cast_unsigned() } else { 0u32 }
+            let g2 = if g2i > 0i32 { g2i.cast_unsigned() } else { 0u32 }
+            if g1 == 0u32 { .Some("0") }
+            else if g2 > 0u32 && g2 != g1 { .Some("${g1};${g2};0") }
+            else { .Some("${g1};0") }
+        }
+        0x11u32 => .Some(if primary == "nqo" { "3" } else { "2" })
+        0x12u32 => .Some("1")
+        0x13u32 => .Some(ld_native_digits(name))
+        0x14u32 => {
+            if ld_currency_symbol(name, country) is .Some(cs) { return .Some(cs) }
+            Kernel32CHost.icu_num_symbol(sym_id, UNUM_CURRENCY, UNUM_CURRENCY_SYMBOL)
+        }
+        0x15u32 => {
+            if country == "001" || country == "150" || country == "419" { return .Some("XDR") }
+            if country == "029" { return .Some("XCD") }
+            if country == "VE" { return .Some("VES") }
+            Kernel32CHost.icu_num_symbol(sym_id, UNUM_CURRENCY, UNUM_INTL_CURRENCY_SYMBOL)
+        }
+        0x19u32 | 0x1Au32 => {
+            if country == "PK" || country == "RS" { return .Some("2") }
+            let di = Kernel32CHost.icu_num_attr(icu_id, UNUM_CURRENCY, UNUM_MAX_FRACTION_DIGITS) ?? 2i32
+            .Some(fmt_u32_dec(if di > 0i32 { di.cast_unsigned() } else { 0u32 }))
+        }
+        0x1Bu32 => .Some(fmt_u32_dec(icu_curr_placement(name, icu_id).0.to_u32()))
+        0x1Cu32 => .Some(fmt_u32_dec(icu_curr_placement(name, icu_id).1.to_u32()))
+        0x1Du32 | 0x21u32 | 0x24u32 | 0x26u32 | 0x27u32 => {
+            let p = icu_date_pat(date_id, UDAT_NONE, UDAT_SHORT, true) ?? "M/d/yyyy"
+            settings_from_picture(t, p)
+        }
+        0x1Eu32 | 0x23u32 | 0x25u32 | 0x1005u32 => {
+            let p = icu_date_pat(date_id, UDAT_MEDIUM, UDAT_NONE, false) ?? "h:mm:ss tt"
+            settings_from_picture(t, p)
+        }
+        0x1Fu32 => .Some(icu_date_pat(date_id, UDAT_NONE, UDAT_SHORT, true) ?? "M/d/yyyy")
+        0x20u32 => .Some(icu_date_pat(date_id, UDAT_NONE, UDAT_FULL, true) ?? "dddd, MMMM d, yyyy")
+        0x22u32 => {
+            let p = icu_date_pat(date_id, UDAT_NONE, UDAT_FULL, true) ?? "dddd, MMMM d, yyyy"
+            settings_from_picture(t, p)
+        }
+        0x28u32 => .Some(Kernel32CHost.icu_date_symbol(date_id, UDAT_AM_PMS, 0i32) ?? "AM")
+        0x29u32 => .Some(Kernel32CHost.icu_date_symbol(date_id, UDAT_AM_PMS, 1i32) ?? "PM")
+        0x50u32 => .Some("")
+        0x51u32 => .Some("-")
+        0x5Au32 => .Some(country)
+        0x5Bu32 => {
+            if country == "SJ" { return .Some("125") }
+            let gid = if geo_by_iso2(country) is .Some(g) { g.geoid } else { 0i32 }
+            .Some(fmt_i32_dec(gid))
+        }
+        0x5Du32 => .Some("HH:mm:ss")
+        0x5Eu32 => .Some("0409:00000409")
+        0x69u32 => .Some(Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_NAN_SYMBOL) ?? "NaN")
+        0x6Au32 => .Some(Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_INFINITY_SYMBOL) ?? "Infinity")
+        0x6Bu32 => {
+            let neg = Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_MINUS_SIGN_SYMBOL) ?? "-"
+            let inf = Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_INFINITY_SYMBOL) ?? "Infinity"
+            neg.push(inf)
+            .Some(neg)
+        }
+        0x6Cu32 => {
+            if ld_scripts(name) is .Some(sc) { return .Some(sc) }
+            let inf = infer_script(lang, country, script)
+            inf.push(";")
+            .Some(inf)
+        }
+        0x6Fu32 | 0x1001u32 => .Some(Kernel32CHost.icu_display_language(icu_id, "en_US") ?? lang)
+        0x70u32 => {
+            if primary == "ja" || primary == "ko" || primary == "zh" { return .Some("2") }
+            if name.starts_with("mn-Mong") { return .Some("3") }
+            if primary == "ku" { return .Some("1") }
+            .Some(if Kernel32CHost.icu_is_rtl(icu_id) == .Some(true) { "1" } else { "0" })
+        }
+        0x73u32 => .Some(Kernel32CHost.icu_display_name(icu_id, icu_id) ?? loc.bcp47.clone())
+        0x74u32 | 0x75u32 => {
+            if primary == "blo" || primary == "co" || primary == "sma" || primary == "smj" || primary == "sms" {
+                return .Some("0")
+            }
+            if primary == "ku" || name == "en-CZ" || name == "en-FR" || name == "en-LT" || name == "en-SK" {
+                return .Some("1")
+            }
+            let .Some(pat) = Kernel32CHost.icu_num_pattern(icu_id, UNUM_PERCENT) else { return .None }
+            let .Some((left, right)) = str_split_once_byte(pat, 0x25u8) else { return .None }
+            if left.contains("0") { .Some(if left.ends_with("0") { "1" } else { "0" }) }
+            else if right.starts_with("#") { .Some("2") }
+            else if t == 0x74u32 { .Some("7") }
+            else { .Some("3") }
+        }
+        0x76u32 => .Some(Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_PERCENT_SYMBOL) ?? "%")
+        0x77u32 => .Some(Kernel32CHost.icu_num_symbol(sym_id, UNUM_DECIMAL, UNUM_PERMILL_SYMBOL) ?? "‰")
+        0x78u32 => .Some(best_calendar_pattern(date_id, "MMMMd") ?? "MMMM d")
+        0x79u32 => .Some(icu_date_pat(date_id, UDAT_SHORT, UDAT_NONE, false) ?? "h:mm tt")
+        0x7Cu32 => .Some(best_calendar_pattern(date_id, "yMMMMd") ?? "MMMM d, yyyy")
+        0x7Eu32 => {
+            let s = Kernel32CHost.icu_date_symbol(date_id, UDAT_AM_PMS, 0i32) ?? "A"
+            for c in s.chars() {
+                let b = std.bytes.Bytes.new()
+                push_utf8_scalar(mut b, c)
+                return .Some((try b.to_str()).ok() ?? "A")
+            }
+            .Some("A")
+        }
+        0x7Fu32 => {
+            let s = Kernel32CHost.icu_date_symbol(date_id, UDAT_AM_PMS, 1i32) ?? "P"
+            for c in s.chars() {
+                let b = std.bytes.Bytes.new()
+                push_utf8_scalar(mut b, c)
+                return .Some((try b.to_str()).ok() ?? "P")
+            }
+            .Some("P")
+        }
+        0x1003u32 => .Some(icu_date_pat(date_id, UDAT_MEDIUM, UDAT_NONE, false) ?? "h:mm:ss tt")
+        0x1006u32 => .Some(best_calendar_pattern(date_id, "yMMMM") ?? "MMMM yyyy")
+        0x1007u32 => .Some(Kernel32CHost.icu_currency_name(icu_id, "en_US") ?? "")
+        0x1008u32 => .Some(Kernel32CHost.icu_currency_name(icu_id, icu_id) ?? "")
+        0x1009u32 => .Some("1")
+        0x100Au32 => .Some(if is_us_letter_country(country) { "1" } else { "9" })
+        0x100Bu32 => .Some("0")
+        0x100Cu32 | 0x100Du32 => {
+            if country == "CN" { return .Some("0") }
+            if t == 0x100Du32 && country == "SI" { return .Some("0") }
+            if t == 0x100Cu32 && (country == "DZ" || country == "JO") { return .Some("5") }
+            let attr = if t == 0x100Cu32 { UCAL_FIRST_DAY_OF_WEEK } else { UCAL_MINIMAL_DAYS_IN_FIRST_WEEK }
+            let .Some(v) = Kernel32CHost.icu_cal_attr(icu_id, attr) else { return .None }
+            if t == 0x100Cu32 && v >= 1i32 && v <= 7i32 {
+                return .Some(fmt_u32_dec(((v.cast_unsigned() + 5u32) % 7u32)))
+            }
+            if t == 0x100Du32 && v == 1i32 { return .Some("0") }
+            if t == 0x100Du32 && v == 4i32 { return .Some("2") }
+            if t == 0x100Du32 && v == 7i32 { return .Some("1") }
+            .None
+        }
+        0x100Eu32 | 0x100Fu32 => .Some("")
+        0x1010u32 => {
+            if name == "fa" || name == "fa-IR" || name == "nqo" || name == "nqo-GN"
+                || name == "prs" || name == "prs-AF" || name == "sd" || name == "sd-Arab" || name == "sd-Arab-PK"
+            {
+                .Some("3")
+            } else if name == "hr" || name == "hr-HR" || name == "km" || name == "km-KH" || name == "pa-Arab" || name == "pa-Arab-PK" {
+                .Some("2")
+            } else {
+                .Some("1")
+            }
+        }
+        0x1014u32 => {
+            let nd = ld_native_digits(name)
+            for c in nd.chars() {
+                return .Some(if c >= 0x0600u32 && c <= 0x06FFu32 { "0" } else { "1" })
+            }
+            .Some("1")
+        }
+        _ => .None
+    }
+}
+
+pub fn is_numeric_lctype(base: u32) -> bool {
+    base == 0x01u32 || base == 0x05u32 || (base >= 0x09u32 && base <= 0x0Bu32) || base == 0x0Du32
+        || base == 0x11u32 || base == 0x12u32 || (base >= 0x19u32 && base <= 0x1Cu32)
+        || (base >= 0x21u32 && base <= 0x27u32) || (base >= 0x52u32 && base <= 0x57u32)
+        || base == 0x5Bu32 || base == 0x70u32 || base == 0x71u32 || base == 0x74u32 || base == 0x75u32
+        || base == 0x1004u32 || base == 0x1005u32 || (base >= 0x1009u32 && base <= 0x100Du32)
+        || (base >= 0x1010u32 && base <= 0x1012u32) || base == 0x1014u32
+}
+
+pub fn get_locale_info_resolved(
+    mut state: Kernel32CState,
+    loc: ResolvedLocale,
+    lctype: u32,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let base = lctype & 0x0FFF_FFFFu32 & bnot32(0x0800_0000u32)
+    if (lctype & LOCALE_RETURN_NUMBER) != 0u32 && !is_numeric_lctype(base) {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    if base == LOCALE_FONTSIGNATURE {
+        let .Some(sig) = build_locale_signature(loc) else { return fail_i32(ERROR_INVALID_FLAGS) }
+        if cap == 0i32 { return 16i32 }
+        if cap < 16i32 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+        for i in 0u64..8u64 {
+            let _ = guest_write_u32(out_va + i * 4u64, sig[i])
+        }
+        return 16i32
+    }
+    let .Some(v) = locale_info_for(mut state, loc, lctype) else {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    if (lctype & LOCALE_RETURN_NUMBER) != 0u32 {
+        let radix = if base == 0x01u32 || base == 0x09u32 { 16u32 } else { 10u32 }
+        let .Some(n) = parse_u32_radix(v, radix) else { return fail_i32(ERROR_INVALID_FLAGS) }
+        if cap == 0i32 { return 2i32 }
+        if cap < 2i32 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+        let _ = guest_write_u32(out_va, n)
+        return 2i32
+    }
+    let w = str_to_wide_units_z(v)
+    let need = w.len().to_u32().cast_signed()
+    if cap == 0i32 { return need }
+    if need > cap { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    guest_write_wide_units(out_va, w.view_of())
+    need
+}

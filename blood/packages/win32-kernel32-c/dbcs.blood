@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string/dbcs.rs.
+// Windows double-byte conversion rules adapted from Wine 12.0-rc2
+// dlls/kernelbase/locale.c, tools/make_unicode and dlls/kernel32/tests/codepage.c.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2002, 2003 Dmitry Timoshkov, 2003 Jon Griffiths, 2008 Colin Finck,
+// 2000, 2002, 2019 Alexandre Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Windows DBCS lead-byte ranges, replacement characters, and 65536-entry
+/// decode/encode tables (cached inside `Kernel32CState.dbcs_cache`).
+namespace win32_kernel32_c
+
+pub const DBCS_INVALID: u16 = 0xFFFFu16
+priv const DBCS_ENTRIES: u64 = 65_536u64
+
+pub fn dbcs_lead_ranges(cp: u32) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = Vec.new()
+    match cp {
+        932u32 | 10001u32 => {
+            out.push((0x81u8, 0x9Fu8))
+            out.push((0xE0u8, 0xFCu8))
+        }
+        936u32 | 949u32 | 950u32 => {
+            out.push((0x81u8, 0xFEu8))
+        }
+        1361u32 => {
+            out.push((0x84u8, 0xD3u8))
+            out.push((0xD8u8, 0xDEu8))
+            out.push((0xE0u8, 0xF9u8))
+        }
+        10002u32 => {
+            out.push((0x81u8, 0xFCu8))
+        }
+        10003u32 | 20949u32 => {
+            out.push((0xA1u8, 0xACu8))
+            out.push((0xB0u8, 0xC8u8))
+            out.push((0xCAu8, 0xFDu8))
+        }
+        10008u32 => {
+            out.push((0xA1u8, 0xA9u8))
+            out.push((0xB0u8, 0xF7u8))
+        }
+        20932u32 => {
+            out.push((0x8Eu8, 0x8Eu8))
+            out.push((0xA1u8, 0xFEu8))
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn dbcs_has_leads(cp: u32) -> bool {
+    match cp {
+        932u32 | 936u32 | 949u32 | 950u32 | 1361u32 | 10001u32 | 10002u32 | 10003u32 | 10008u32 | 20932u32 | 20949u32 => true
+        _ => false
+    }
+}
+
+pub fn dbcs_is_lead(cp: u32, b: u8) -> bool {
+    let ranges = dbcs_lead_ranges(cp)
+    for i in 0u64..ranges.len() {
+        let (lo, hi) = ranges[i]
+        if b >= lo && b <= hi { return true }
+    }
+    false
+}
+
+pub fn dbcs_replacement(cp: u32) -> u16 {
+    match cp {
+        932u32 | 10001u32 | 20932u32 => 0x30FBu16
+        _ => 0x003Fu16
+    }
+}
+
+priv fn dbcs_write_str_units(mut units: Vec<u16>, start: u64, text: str) {
+    let w = str_to_wide_units(text)
+    for i in 0u64..w.len() {
+        units[start + i] = w[i]
+    }
+}
+
+priv fn dbcs_patch_mac_japanese(mut units: Vec<u16>) {
+    units[0xA0u64] = 0x00A0u16
+    units[0xFDu64] = 0x00A9u16
+    units[0xFEu64] = 0x2122u16
+    units[0xFFu64] = 0x2026u16
+    for i in 0u64..20u64 { units[0x8540u64 + i] = 0x2460u16 + i.to_u16() }
+    for i in 0u64..10u64 { units[0x859Fu64 + i] = 0x2160u16 + i.to_u16() }
+    for i in 0u64..10u64 { units[0x85B3u64 + i] = 0x2170u16 + i.to_u16() }
+    dbcs_write_str_units(mut units, 0x8640u64, "㎜")
+    dbcs_write_str_units(mut units, 0x8642u64, "㎝")
+    dbcs_write_str_units(mut units, 0x8646u64, "㎡")
+    dbcs_write_str_units(mut units, 0x8648u64, "㎞")
+    dbcs_write_str_units(mut units, 0x864Au64, "㎎")
+    dbcs_write_str_units(mut units, 0x864Cu64, "㎏㏄")
+    dbcs_write_str_units(mut units, 0x869Bu64, "№㏍℡")
+    dbcs_write_str_units(mut units, 0x86D3u64, "→←↑↓")
+    dbcs_write_str_units(mut units, 0x8740u64, "日月火水木金土祭祝自至㈹呼㈱資名㈲学財社特監企協労")
+    dbcs_write_str_units(mut units, 0x8791u64, "大小㊤㊥㊦㊧㊨医財優労印控秘㍉㌢㍍㌔")
+    dbcs_write_str_units(mut units, 0x87A7u64, "㌃㌶㌘")
+    dbcs_write_str_units(mut units, 0x87ABu64, "㌧㍑㍊")
+    dbcs_write_str_units(mut units, 0x87AFu64, "㍗㌍")
+    dbcs_write_str_units(mut units, 0x87B2u64, "㌣㌦㌻㌫")
+    dbcs_write_str_units(mut units, 0x87E5u64, "㍾㍽㍼㍻")
+    dbcs_write_str_units(mut units, 0x8840u64, "∮∟⊿")
+}
+
+priv const JOHAB_VOWELS: [u64; 21] = [
+    3u64, 4u64, 5u64, 6u64, 7u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64,
+    18u64, 19u64, 20u64, 21u64, 22u64, 23u64, 26u64, 27u64, 28u64, 29u64,
+]
+
+priv const JOHAB_ARCHAIC: [u16; 43] = [
+    0x115Fu16, 0x1114u16, 0x1115u16, 0x11C7u16, 0x11C8u16, 0x11CCu16, 0x11CEu16, 0x11D3u16,
+    0x11D7u16, 0x11D9u16, 0x111Cu16, 0x11DDu16, 0x11DFu16, 0x111Du16, 0x111Eu16, 0x1120u16,
+    0x1122u16, 0x1123u16, 0x1127u16, 0x1128u16, 0x112Bu16, 0x112Cu16, 0x112Du16, 0x112Eu16,
+    0x112Fu16, 0x1132u16, 0x1136u16, 0x1140u16, 0x1147u16, 0x114Cu16, 0x1145u16, 0x1146u16,
+    0x1157u16, 0x1158u16, 0x1159u16, 0x1184u16, 0x1185u16, 0x1188u16, 0x1191u16, 0x1192u16,
+    0x1194u16, 0x119Eu16, 0x11A1u16,
+]
+
+priv fn dbcs_build_johab(mut state: Kernel32CState) -> Option<Vec<u16>> needs { Kernel32CHost } {
+    if !dbcs_ensure_loaded(mut state, 949u32) { return .None }
+    let korean: Vec<u16> = Vec.new()
+    if state.dbcs_cache.get_view(949u32) is .Some(opt) {
+        if opt is .Some(p) {
+            korean = clone_u16s(p.decode.view_of())
+        }
+    }
+    if korean.len() != DBCS_ENTRIES { return .None }
+    let units: Vec<u16> = Vec.with_capacity(DBCS_ENTRIES)
+    for _ in 0u64..DBCS_ENTRIES { units.push(DBCS_INVALID) }
+    let priv_u: u16 = 0xF8ECu16
+    for b in 0u64..256u64 {
+        let bb = b.to_u8()
+        if b < 0x84u64 {
+            units[b] = b.to_u16()
+        } else if !dbcs_is_lead(1361u32, bb) {
+            units[b] = priv_u
+            priv_u += 1u16
+        }
+    }
+    for v in 0u64..21u64 {
+        units[0x8401u64 | (JOHAB_VOWELS[v] << 5u64)] = 0x1161u16 + v.to_u16()
+    }
+    for t in 0u64..28u64 {
+        let trailing = t + if t < 17u64 { 1u64 } else { 2u64 }
+        if t != 0u64 {
+            units[0x8440u64 | trailing] = 0x11A7u16 + t.to_u16()
+        }
+        for l in 0u64..19u64 {
+            let initial = 0x8000u64 | ((l + 2u64) << 10u64)
+            units[initial | 0x41u64] = 0x1100u16 + l.to_u16()
+            for v in 0u64..21u64 {
+                units[initial | (JOHAB_VOWELS[v] << 5u64) | trailing] =
+                    0xAC00u16 + ((l * 21u64 + v) * 28u64 + t).to_u16()
+            }
+        }
+    }
+    for lead in 0xD8u64..=0xF9u64 {
+        if lead == 0xDFu64 { continue }
+        let base_row = if lead == 0xD8u64 { 0xC9u64 }
+            else if lead <= 0xDEu64 { 0xA1u64 + 2u64 * (lead - 0xD9u64) }
+            else { 0xCAu64 + 2u64 * (lead - 0xE0u64) }
+        for trail in 0x31u64..=0x7Eu64 {
+            units[lead * 256u64 + trail] = korean[base_row * 256u64 + trail + 0x70u64]
+        }
+        for trail in 0x91u64..=0xFEu64 {
+            let row = if trail <= 0xA0u64 { base_row } else if lead == 0xD8u64 { 0xFEu64 } else { base_row + 1u64 }
+            let cell = if trail <= 0xA0u64 { trail + 0x5Eu64 } else { trail }
+            units[lead * 256u64 + trail] = korean[row * 256u64 + cell]
+        }
+    }
+    for idx in 0xDAA1u64..=0xDAD3u64 { units[idx] = DBCS_INVALID }
+    for i in 0u64..43u64 { units[0xDAD4u64 + i] = JOHAB_ARCHAIC[i] }
+    .Some(move units)
+}
+
+priv fn dbcs_native_map(mut state: Kernel32CState, cp: u32) -> Option<Vec<u16>> needs { Kernel32CHost } {
+    if cp == 1361u32 { return dbcs_build_johab(mut state) }
+    if cp == 10001u32 {
+        if !dbcs_ensure_loaded(mut state, 932u32) { return .None }
+        let units: Vec<u16> = Vec.new()
+        if state.dbcs_cache.get_view(932u32) is .Some(opt) {
+            if opt is .Some(p) {
+                units = clone_u16s(p.decode.view_of())
+            }
+        }
+        if units.len() != DBCS_ENTRIES { return .None }
+        dbcs_patch_mac_japanese(mut units)
+        return .Some(move units)
+    }
+    let .Some(name) = icu_cp_name(cp) else { return .None }
+    let native_size: u32 = if cp == 20932u32 { 3u32 } else { 2u32 }
+    let .Some(msz) = Kernel32CHost.icu_ucnv_max_char_size(name) else { return .None }
+    if msz != native_size { return .None }
+    let units: Vec<u16> = Vec.with_capacity(DBCS_ENTRIES)
+    for _ in 0u64..DBCS_ENTRIES { units.push(DBCS_INVALID) }
+    let b1: Vec<u8> = [0u8]
+    let b2: Vec<u8> = [0u8, 0u8]
+    let b3: Vec<u8> = [0x8Fu8, 0u8, 0u8]
+    for byte_i in 0u64..256u64 {
+        let lead = byte_i.to_u8()
+        if dbcs_is_lead(cp, lead) {
+            for trail_i in 1u64..256u64 {
+                let trail = trail_i.to_u8()
+                let code = (byte_i << 8u64) | trail_i
+                let mapped: Option<u16> = if cp == 20932u32 && lead >= 0xA1u8 && trail < 0x80u8 {
+                    b3[1u64] = lead
+                    b3[2u64] = trail | 0x80u8
+                    Kernel32CHost.icu_ucnv_to_u16_single(name, b3.view_of())
+                } else {
+                    b2[0u64] = lead
+                    b2[1u64] = trail
+                    Kernel32CHost.icu_ucnv_to_u16_single(name, b2.view_of())
+                }
+                if mapped is .Some(u) { units[code] = u }
+            }
+        } else {
+            b1[0u64] = lead
+            if Kernel32CHost.icu_ucnv_to_u16_single(name, b1.view_of()) is .Some(u) {
+                units[byte_i] = u
+            }
+        }
+    }
+    if cp == 932u32 {
+        units[0x1Au64] = 0x1Au16
+        units[0x1Cu64] = 0x1Cu16
+        units[0x7Fu64] = 0x7Fu16
+        units[0x80u64] = 0x80u16
+        units[0xA0u64] = 0xF8F0u16
+        units[0xFDu64] = 0xF8F1u16
+        units[0xFEu64] = 0xF8F2u16
+        units[0xFFu64] = 0xF8F3u16
+    } else if cp == 10002u32 {
+        units[0xFDu64] = 0x00A9u16
+        units[0xFEu64] = 0x2122u16
+        units[0xFFu64] = 0x2026u16
+        units[0xA3E1u64] = DBCS_INVALID
+        let user: u16 = 0xE000u16
+        for idx in 0x8100u64..DBCS_ENTRIES {
+            let u = units[idx]
+            if u >= 0xE000u16 && u <= 0xF8FFu16 {
+                units[idx] = user
+                user += 1u16
+            }
+        }
+    } else if cp == 10003u32 || cp == 20949u32 {
+        units[0x8Eu64] = 0x8Eu16
+        units[0x8Fu64] = 0x8Fu16
+        units[0xA0u64] = 0xF8E6u16
+        units[0xADu64] = 0xF8E7u16
+        units[0xAEu64] = 0xF8E8u16
+        units[0xAFu64] = 0xF8E9u16
+        units[0xC9u64] = 0u16
+        units[0xFEu64] = 0xF8EAu16
+        units[0xFFu64] = 0xF8EBu16
+        if cp == 20949u32 {
+            units[0xA2E6u64] = 0x20ACu16
+            units[0xA2E7u64] = 0x00AEu16
+        } else {
+            units[0xB4D3u64] = 0xB2D6u16
+        }
+    } else if cp == 10008u32 {
+        for code in 256u64..DBCS_ENTRIES {
+            let trail = (code & 0xFFu64).to_u8()
+            let u = units[code]
+            let drop = trail < 0xA1u8
+                || (u >= 0xE000u16 && u <= 0xF8FFu16)
+                || (code >= 0xA2A1u64 && code <= 0xA2AAu64)
+                || code == 0xA2E3u64
+                || (code >= 0xA6E0u64 && code <= 0xA6FFu64)
+                || (code >= 0xA8BBu64 && code <= 0xA8C4u64)
+                || (code >= 0xA9F0u64 && code <= 0xA9FFu64)
+            if drop { units[code] = DBCS_INVALID }
+        }
+        units[0x80u64] = 0x80u16
+        for i in 0u64..=0x1Fu64 { units[0x81u64 + i] = 0xF8D8u16 + i.to_u16() }
+        for i in 0xAAu64..=0xAFu64 { units[i] = 0u16 }
+        for i in 0u64..=7u64 { units[0xF8u64 + i] = 0xF8F8u16 + i.to_u16() }
+        units[0xA1A4u64] = 0x30FBu16
+        units[0xA1AAu64] = 0x2015u16
+        units[0xA1ACu64] = 0x2225u16
+    } else if cp == 20932u32 {
+        units[0x8Fu64] = 0x8Fu16
+        units[0xA0u64] = 0xF8F0u16
+        units[0xFFu64] = 0xF8F3u16
+        for i in 0x8EE0u64..=0x8EE4u64 { units[i] = DBCS_INVALID }
+        units[0xA1BDu64] = 0x2015u16
+        units[0xA1F1u64] = 0x00A2u16
+        units[0xA1F2u64] = 0x00A3u16
+        units[0xA237u64] = 0x007Eu16
+        units[0xA2CCu64] = 0x00ACu16
+        for i in 0x21u64..=0x7Eu64 {
+            units[0xF300u64 + i] = DBCS_INVALID
+            units[0xF400u64 + i] = DBCS_INVALID
+        }
+    }
+    .Some(move units)
+}
+
+pub fn dbcs_ensure_loaded(mut state: Kernel32CState, cp: u32) -> bool needs { Kernel32CHost } {
+    if !dbcs_has_leads(cp) { return false }
+    if state.dbcs_cache.get_view(cp) is .Some(opt) {
+        return opt.is_some()
+    }
+    let .Some(decode) = dbcs_native_map(mut state, cp) else {
+        state.dbcs_cache.insert(cp, .None)
+        return false
+    }
+    let encode: Vec<u16> = Vec.with_capacity(DBCS_ENTRIES)
+    for _ in 0u64..DBCS_ENTRIES { encode.push(DBCS_INVALID) }
+    for code in 0u64..DBCS_ENTRIES {
+        let unit = decode[code]
+        if unit == DBCS_INVALID || (cp == 20932u32 && code >= 0x80u64 && code <= 0xFFu64) {
+            continue
+        }
+        let ui = unit.to_u64()
+        let cur = encode[ui]
+        let replace = if cp == 932u32 {
+            cur >= 0xED40u16 && cur <= 0xEEFCu16
+        } else if cp == 10001u32 {
+            (cur == 0xFFu16 || (cur >= 0x8740u16 && cur <= 0x879Eu16) || (cur >= 0xED40u16 && cur <= 0xEEFCu16))
+                && !(cur == 0x874Bu16 || cur == 0x874Du16 || cur == 0x8750u16)
+        } else if cp == 950u32 || cp == 10002u32 {
+            (cur >= 0xA2A4u16 && cur <= 0xA2A7u16) || cur == 0xA2CCu16 || cur == 0xA2CEu16
+        } else {
+            false
+        }
+        if cur == DBCS_INVALID || replace {
+            encode[ui] = code.to_u16()
+        }
+    }
+    state.dbcs_cache.insert(cp, .Some(DbcsPage { cp, decode: move decode, encode: move encode }))
+    true
+}
+
+pub fn dbcs_decode_bytes(
+    mut state: Kernel32CState,
+    cp: u32,
+    src: [u8],
+    strict: bool,
+) -> Result<Vec<u16>, u32> needs { Kernel32CHost } {
+    if !dbcs_ensure_loaded(mut state, cp) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let result: Vec<u16> = Vec.with_capacity(src.len())
+    let rep = dbcs_replacement(cp)
+    let pos: u64 = 0u64
+    let .Some(opt) = state.dbcs_cache.get_view(cp) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(page) = opt else { return .Err(ERROR_INVALID_PARAMETER) }
+    while pos < src.len() {
+        let first = src[pos]
+        pos += 1u64
+        let lead = dbcs_is_lead(cp, first)
+        let code: u64 = if lead && pos < src.len() && src[pos] != 0u8 {
+            let second = src[pos]
+            pos += 1u64
+            (first.to_u64() << 8u64) | second.to_u64()
+        } else {
+            first.to_u64()
+        }
+        let unit = page.decode[code]
+        if strict && (unit == DBCS_INVALID || (!lead && unit >= 0xE000u16 && unit <= 0xF8FFu16)) {
+            return .Err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+        result.push(if unit == DBCS_INVALID { rep } else { unit })
+    }
+    .Ok(move result)
+}
+
+pub fn dbcs_lookup_cached(state: Kernel32CState, cp: u32, unit: u16) -> Option<u16> {
+    if state.dbcs_cache.get_view(cp) is .Some(opt) {
+        if opt is .Some(page) {
+            let code = page.encode[unit.to_u64()]
+            if code != DBCS_INVALID { return .Some(code) }
+        }
+    }
+    .None
+}

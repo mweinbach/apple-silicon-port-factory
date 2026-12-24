@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs and string/locale_names.rs.
+// Locale name lookup and fallback follow Wine 12.0-rc2 kernelbase/locale.c.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2002, 2019 Alexandre
+// Julliard for CodeWeavers. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Locale resolution, inventory caching (inside `Kernel32CState`), alternate
+/// sort discovery, and LCID/BCP-47 name conversion helpers.
+namespace win32_kernel32_c
+
+pub fn gregorian_icu_id(icu_id: str) -> str {
+    let base = if icu_id.is_empty() { "en_US" } else { icu_id.clone() }
+    if str_split_once_byte(base, 0x40u8) is .Some(pair) {
+        let head = pair.0
+        let kws = pair.1
+        let parts = kws.split(";")
+        let kept: Vec<str> = Vec.new()
+        for i in 0u64..parts.len() {
+            let kv = parts[i]
+            if !kv.is_empty() && !ascii_lower(kv).starts_with("calendar=") {
+                kept.push(kv.clone())
+            }
+        }
+        kept.push("calendar=gregorian")
+        let out = head
+        out.push("@")
+        out.push(std.text.join(kept, ";"))
+        return out
+    }
+    let out = base
+    out.push("@calendar=gregorian")
+    out
+}
+
+pub fn locale_with_gregorian(loc: ResolvedLocale) -> ResolvedLocale {
+    if loc.invariant { return loc.dup() }
+    ResolvedLocale {
+        invariant: false
+        lcid: loc.lcid
+        icu_id: gregorian_icu_id(loc.icu_id)
+        bcp47: loc.bcp47.clone()
+    }
+}
+
+pub fn icu_to_bcp47(icu_id: str) -> str needs { Kernel32CHost } {
+    if Kernel32CHost.icu_to_language_tag(icu_id) is .Some(tag) {
+        if !tag.is_empty() && tag != "und" {
+            return tag
+        }
+    }
+    str_replace_ascii_byte(icu_id, 0x5Fu8, 0x2Du8)
+}
+
+pub fn locale_key(name: str) -> str {
+    str_replace_ascii_byte(ascii_lower(name), 0x5Fu8, 0x2Du8)
+}
+
+pub fn locale_canonical(name: str) -> str {
+    let k = locale_key(name)
+    if ld_alias(k) is .Some(c) { c } else { name.clone() }
+}
+
+priv fn language_group_contains(id: u32) -> bool {
+    for i in 0u64..LANGUAGE_GROUP_LCIDS.len() {
+        if LANGUAGE_GROUP_LCIDS[i] == id { return true }
+    }
+    false
+}
+
+pub fn ensure_alt_sorts_loaded(mut state: Kernel32CState) needs { Kernel32CHost } {
+    if state.alt_sorts_loaded { return }
+    state.alt_sorts_loaded = true
+    state.alt_sorts = Vec.new()
+    if !Kernel32CHost.icu_available() { return }
+    for i in 0u64..ALTERNATE_SORTS_COUNT {
+        let entry = ALTERNATE_SORTS[i]
+        if Kernel32CHost.icu_collator_has_actual_keyword(entry.2) {
+            state.alt_sorts.push(entry)
+        }
+    }
+}
+
+priv fn alt_sorts_has_id(mut state: Kernel32CState, id: u32) -> bool needs { Kernel32CHost } {
+    ensure_alt_sorts_loaded(mut state)
+    for i in 0u64..state.alt_sorts.len() {
+        if state.alt_sorts[i].0 == id { return true }
+    }
+    false
+}
+
+priv fn alt_sorts_by_name(mut state: Kernel32CState, name: str) -> Option<(u32, str)> needs { Kernel32CHost } {
+    ensure_alt_sorts_loaded(mut state)
+    for i in 0u64..state.alt_sorts.len() {
+        let e = state.alt_sorts[i]
+        if ld_same_name(e.1, name) { return .Some((e.0, e.1.clone())) }
+    }
+    .None
+}
+
+pub fn locale_names_valid_id(mut state: Kernel32CState, id: u32) -> bool needs { Kernel32CHost } {
+    if id == 0u32 || id == LOCALE_USER_DEFAULT || id == LOCALE_SYSTEM_DEFAULT { return false }
+    if id == LOCALE_INVARIANT || id == LOCALE_CUSTOM_DEFAULT || id == 0x1000u32 || id == 0x1400u32 { return true }
+    if id == 0x040Au32 || id > 0xFFFFu32 {
+        return alt_sorts_has_id(mut state, id)
+    }
+    ld_specific_lcid(id) != id || language_group_contains(id)
+}
+
+pub fn resolve_lcid(mut state: Kernel32CState, lcid: u32) -> Option<ResolvedLocale> needs { Kernel32CHost } {
+    for i in 0u64..ALTERNATE_SORTS_COUNT {
+        let e = ALTERNATE_SORTS[i]
+        if e.0 == lcid {
+            if !locale_names_valid_id(mut state, e.0) { return .None }
+            return .Some(ResolvedLocale { invariant: false, lcid: e.0, icu_id: e.2.clone(), bcp47: e.1.clone() })
+        }
+    }
+    for i in 0u64..WINDOWS_NAMES_COUNT {
+        let e = WINDOWS_NAMES[i]
+        if e.0 == lcid {
+            if (e.0 == 0x040Au32 || e.0 > 0xFFFFu32) && !locale_names_valid_id(mut state, e.0) { return .None }
+            return .Some(ResolvedLocale { invariant: false, lcid: e.0, icu_id: e.2.clone(), bcp47: e.1.clone() })
+        }
+    }
+    if lcid > 0x000F_FFFFu32 { return .None }
+    let base = lcid & 0xFFFFu32
+    if base == 0u32 || base == LOCALE_USER_DEFAULT || base == LOCALE_SYSTEM_DEFAULT
+        || base == LOCALE_CUSTOM_DEFAULT || base == 0x1000u32 || base == 0x1400u32
+        || base == LCID_EN_US || base == 0x09u32
+    {
+        return .Some(ResolvedLocale.en_us())
+    }
+    if base == LOCALE_INVARIANT { return .Some(ResolvedLocale.invariant_loc()) }
+    if Kernel32CHost.icu_available() {
+        let found = Kernel32CHost.icu_locale_for_lcid(lcid)
+        let icu_opt: Option<str> = match found {
+            .Some(s) if !s.is_empty() => .Some(s)
+            _ => if lcid != base {
+                match Kernel32CHost.icu_locale_for_lcid(base) {
+                    .Some(s2) if !s2.is_empty() => .Some(s2)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        if icu_opt is .Some(icu_id) {
+            let bcp47 = icu_to_bcp47(icu_id)
+            return .Some(ResolvedLocale { invariant: false, lcid: base, icu_id, bcp47 })
+        }
+    }
+    .None
+}
+
+priv fn is_valid_bcp47_syntax(norm: str) -> bool {
+    let parts = norm.split("-")
+    if parts.len() == 0u64 { return false }
+    let lang = parts[0u64]
+    if lang.len() < 2u64 || lang.len() > 3u64 || !is_all_ascii_alpha(lang) { return false }
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 8u64 { return false }
+        for j in 0u64..p.len() {
+            if !is_ascii_alnum_byte(p.byte(j)) { return false }
+        }
+    }
+    true
+}
+
+pub fn resolve_locale_tag(mut state: Kernel32CState, name: str) -> Option<ResolvedLocale> needs { Kernel32CHost } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return .Some(ResolvedLocale.invariant_loc()) }
+    let lc = ascii_lower(trimmed)
+    if lc == "!x-sys-default-locale" || lc == "en-us" || lc == "en_us" {
+        return .Some(ResolvedLocale.en_us())
+    }
+    for i in 0u64..ALTERNATE_SORTS_COUNT {
+        let e = ALTERNATE_SORTS[i]
+        if ld_same_name(e.1, trimmed) { return resolve_lcid(mut state, e.0) }
+    }
+    for i in 0u64..WINDOWS_NAMES_COUNT {
+        let e = WINDOWS_NAMES[i]
+        if ld_same_name(e.1, trimmed) { return resolve_lcid(mut state, e.0) }
+    }
+    let norm_lc = str_replace_ascii_byte(lc, 0x5Fu8, 0x2Du8)
+    if ld_alias(norm_lc) is .Some(a) {
+        if !ld_same_name(a, trimmed) {
+            return resolve_locale_tag(mut state, a)
+        }
+    }
+    let norm = str_replace_ascii_byte(trimmed, 0x5Fu8, 0x2Du8)
+    if !is_valid_bcp47_syntax(norm) { return .None }
+    if !Kernel32CHost.icu_available() { return .None }
+    let .Some((icu_id, raw_lcid)) = Kernel32CHost.icu_for_language_tag(norm) else { return .None }
+    if icu_id.is_empty() { return .None }
+    let bcp47 = icu_to_bcp47(icu_id)
+    let lcid = if raw_lcid != 0u32 { raw_lcid } else { 0x1000u32 }
+    .Some(ResolvedLocale { invariant: false, lcid, icu_id, bcp47 })
+}
+
+priv fn is_special_parent(p: str) -> bool {
+    match p {
+        "bgc-Deva" | "bho-Deva" | "bm-Latn" | "ccp-Cakm" | "ceb-Latn" | "cv-Cyrl"
+        | "doi-Deva" | "jv-Latn" | "kgp-Latn" | "kr-Latn" | "pcm-Latn" | "raj-Deva"
+        | "sc-Latn" | "sn-Latn" | "yrl-Latn" | "zgh-Tfng" => true
+        _ => false
+    }
+}
+
+pub fn ensure_inventory_loaded(mut state: Kernel32CState) needs { Kernel32CHost } {
+    if state.inventory_loaded { return }
+    state.inventory_loaded = true
+    state.inventory = std.OrderedMap.new()
+    if !Kernel32CHost.icu_available() {
+        state.inventory_icu_mode = false
+        state.inventory.insert(
+            locale_key(LOCALE_NAME_EN_US),
+            LocaleInventoryEntry { name: LOCALE_NAME_EN_US, id: LCID_EN_US, specific: true },
+        )
+        return
+    }
+    state.inventory_icu_mode = true
+    let temp: Map<str, LocaleInventoryEntry> = Map.new()
+    for i in 0u64..LANGUAGE_GROUP_LCIDS.len() {
+        let id = LANGUAGE_GROUP_LCIDS[i]
+        if id < 0x1_0000u32 && id != 0x040Au32 {
+            if resolve_lcid(mut state, id) is .Some(loc) {
+                let nm = if id == 9u32 { "en" } else { loc.bcp47 }
+                let k = locale_key(nm)
+                temp.insert(k, LocaleInventoryEntry { name: nm, id, specific: ld_specific_lcid(id) == id })
+            }
+        }
+    }
+    for id in 1u32..=0xFFFFu32 {
+        if ld_specific_lcid(id) != id {
+            if resolve_lcid(mut state, id) is .Some(loc) {
+                let nm = if id == 9u32 { "en" } else { loc.bcp47 }
+                let k = locale_key(nm)
+                temp.insert(k, LocaleInventoryEntry { name: nm, id, specific: false })
+            }
+        }
+    }
+    let avail = Kernel32CHost.icu_available_locales()
+    for i in 0u64..avail.len() {
+        let (raw_icu, country) = avail[i]
+        let nm0 = icu_to_bcp47(raw_icu)
+        let nm = locale_canonical(nm0)
+        if nm.is_empty() { continue }
+        let k = locale_key(nm)
+        if temp.contains(k.clone()) { continue }
+        if resolve_locale_tag(mut state, nm).is_none() { continue }
+        temp.insert(k, LocaleInventoryEntry { name: nm, id: 0x1000u32, specific: !country.is_empty() })
+    }
+    let parents: Vec<str> = Vec.new()
+    for k in temp.keys_view() {
+        if temp.get_view(k) is .Some(row) {
+            if row.specific {
+                let par = ld_parent(row.name.clone())
+                if is_special_parent(par) {
+                    let pk = locale_key(par)
+                    if !temp.contains(pk) && resolve_locale_tag(mut state, par).is_some() {
+                        parents.push(par)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..parents.len() {
+        let nm = parents[i].clone()
+        let k = locale_key(nm)
+        if !temp.contains(k.clone()) {
+            temp.insert(k, LocaleInventoryEntry { name: nm, id: 0x1000u32, specific: false })
+        }
+    }
+    if temp.contains("pap") && !temp.contains("pap-cw") && resolve_locale_tag(mut state, "pap-CW").is_some() {
+        temp.insert("pap-cw", LocaleInventoryEntry { name: "pap-CW", id: 0x1000u32, specific: true })
+    }
+    // Sort keys lexicographically to match Rust `BTreeMap` order.
+    let keys: Vec<str> = Vec.with_capacity(temp.len())
+    for k in temp.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        if temp.remove(k.clone()) is .Some(v) {
+            state.inventory.insert(k, move v)
+        }
+    }
+}
+
+pub fn inventory_get_cloned(state: Kernel32CState, key: str) -> Option<LocaleInventoryEntry> {
+    if state.inventory.get_view(key) is .Some(e) {
+        .Some(LocaleInventoryEntry { name: e.name.clone(), id: e.id, specific: e.specific })
+    } else {
+        .None
+    }
+}
+
+pub fn inventory_all_entries(mut state: Kernel32CState) -> Vec<LocaleInventoryEntry> needs { Kernel32CHost } {
+    ensure_inventory_loaded(mut state)
+    let out: Vec<LocaleInventoryEntry> = Vec.new()
+    for i in 0u64..state.inventory.len() {
+        if state.inventory.value_view_at(i) is .Some(v) {
+            out.push(LocaleInventoryEntry { name: v.name.clone(), id: v.id, specific: v.specific })
+        }
+    }
+    out
+}
+
+priv fn specific_name_for_entry(mut state: Kernel32CState, entry: LocaleInventoryEntry) -> str needs { Kernel32CHost } {
+    if entry.specific { return entry.name.clone() }
+    if ld_specific_name(entry.id) is .Some(tag) { return tag }
+    let id = ld_specific_lcid(entry.id)
+    if id != 0x1000u32 {
+        ensure_inventory_loaded(mut state)
+        for i in 0u64..state.inventory.len() {
+            if state.inventory.value_view_at(i) is .Some(other) {
+                if other.id == id { return other.name.clone() }
+            }
+        }
+        return ""
+    }
+    ensure_inventory_loaded(mut state)
+    if ld_custom_specific_name(entry.name) is .Some(tag) {
+        if inventory_get_cloned(state, locale_key(tag)) is .Some(row) {
+            return row.name
+        }
+        return ""
+    }
+    let prefix = locale_key(entry.name)
+    prefix.push("-")
+    let found = ""
+    let count: u64 = 0u64
+    for i in 0u64..state.inventory.len() {
+        if state.inventory.key_view_at(i) is .Some(k) {
+            if k.starts_with(prefix) {
+                if state.inventory.value_view_at(i) is .Some(row) {
+                    if row.specific {
+                        found = row.name.clone()
+                        count += 1u64
+                        if count > 1u64 { return "" }
+                    }
+                }
+            }
+        }
+    }
+    if count == 1u64 { found } else { "" }
+}
+
+pub fn locale_names_id_for_name(mut state: Kernel32CState, name: str, allow_neutral: bool) -> Option<u32> needs { Kernel32CHost } {
+    if name.is_empty() { return .Some(LOCALE_INVARIANT) }
+    if name.len() >= 85u64 { return .None }
+    let canon = locale_canonical(name)
+    if alt_sorts_by_name(mut state, canon) is .Some(pair) {
+        return .Some(pair.0)
+    }
+    ensure_inventory_loaded(mut state)
+    let .Some(row) = inventory_get_cloned(state, locale_key(canon)) else { return .None }
+    if allow_neutral || row.specific { return .Some(row.id) }
+    if row.id == 0x1000u32 {
+        let tag = specific_name_for_entry(mut state, LocaleInventoryEntry { name: row.name.clone(), id: row.id, specific: row.specific })
+        if inventory_get_cloned(state, locale_key(tag)) is .Some(spec) {
+            return .Some(spec.id)
+        }
+    }
+    .Some(ld_specific_lcid(row.id))
+}
+
+pub fn locale_names_by_name(mut state: Kernel32CState, name: str) -> Option<u32> needs { Kernel32CHost } {
+    locale_names_id_for_name(mut state, name, true)
+}
+
+pub fn locale_names_named(mut state: Kernel32CState, name: str) -> Option<ResolvedLocale> needs { Kernel32CHost } {
+    if name.is_empty() { return .Some(ResolvedLocale.invariant_loc()) }
+    if ascii_eq_ci(name, "!x-sys-default-locale") { return .Some(ResolvedLocale.en_us()) }
+    if name.len() >= 85u64 { return .None }
+    let canon = locale_canonical(name)
+    if alt_sorts_by_name(mut state, canon) is .Some(pair) {
+        return resolve_lcid(mut state, pair.0)
+    }
+    ensure_inventory_loaded(mut state)
+    let .Some(entry) = inventory_get_cloned(state, locale_key(canon)) else { return .None }
+    if entry.id != 9u32 && entry.id != 0x1000u32 {
+        return resolve_lcid(mut state, entry.id)
+    }
+    let .Some(loc) = resolve_locale_tag(mut state, entry.name) else { return .None }
+    .Some(ResolvedLocale { invariant: loc.invariant, lcid: entry.id, icu_id: loc.icu_id, bcp47: entry.name })
+}
+
+pub fn resolve_locale_name_w(mut state: Kernel32CState, name_va: u64) -> Option<ResolvedLocale> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if name_va == 0u64 { return .Some(ResolvedLocale.en_us()) }
+    locale_names_named(mut state, from_wide(name_va))
+}
+
+pub fn locale_names_sort_by_id(mut state: Kernel32CState, id: u32) -> Option<ResolvedLocale> needs { Kernel32CHost } {
+    if id == 0u32 || id == LCID_EN_US || id == LOCALE_USER_DEFAULT || id == LOCALE_SYSTEM_DEFAULT {
+        return .Some(ResolvedLocale.en_us())
+    }
+    if !locale_names_valid_id(mut state, id) { return .None }
+    if id == 9u32 { return locale_names_named(mut state, "en") }
+    resolve_lcid(mut state, id)
+}
+
+pub fn locale_names_specific_by_id(mut state: Kernel32CState, id: u32) -> Option<ResolvedLocale> needs { Kernel32CHost } {
+    if ld_specific_name(id) is .Some(tag) {
+        return locale_names_named(mut state, tag)
+    }
+    locale_names_sort_by_id(mut state, ld_specific_lcid(id))
+}
+
+pub fn locale_names_neutral_default(mut state: Kernel32CState, loc: ResolvedLocale) -> Option<str> needs { Kernel32CHost } {
+    if loc.lcid != 0x1000u32 && ld_specific_lcid(loc.lcid) == loc.lcid { return .None }
+    ensure_inventory_loaded(mut state)
+    let .Some(entry) = inventory_get_cloned(state, locale_key(loc.bcp47)) else { return .None }
+    if entry.specific { return .None }
+    .Some(specific_name_for_entry(mut state, entry))
+}
+
+pub fn locale_names_resolve(mut state: Kernel32CState, name: str) -> Option<str> needs { Kernel32CHost } {
+    if ascii_eq_ci(name, "!x-sys-default-locale") { return .Some(LOCALE_NAME_EN_US) }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 0x2Du8 || b == 0x5Fu8) { return .None }
+    }
+    let lim = if name.len() < 84u64 { name.len() } else { 84u64 }
+    let cand = str_slice_bytes(name, 0u64, lim)
+    ensure_inventory_loaded(mut state)
+    loop {
+        let norm = locale_canonical(cand)
+        if alt_sorts_by_name(mut state, norm) is .Some(pair) {
+            return .Some(str_before_char(pair.1, 0x5Fu8))
+        }
+        if inventory_get_cloned(state, locale_key(norm)) is .Some(entry) {
+            return .Some(specific_name_for_entry(mut state, entry))
+        }
+        if str_rsplit_once_either(cand, 0x2Du8, 0x5Fu8) is .Some(pair) {
+            cand = pair.0
+            continue
+        }
+        return .Some("")
+    }
+}
+
+pub fn locale_ansi_code_page(mut state: Kernel32CState, loc: ResolvedLocale, flags: u32) -> u32 needs { Kernel32CHost } {
+    if (flags & LOCALE_USE_CP_ACP) != 0u32 { return RUNTIME_ACP }
+    let ansi = ld_code_pages(loc.bcp47)[0u64]
+    if ansi != 0u32 && valid_cp(mut state, ansi) { ansi } else { RUNTIME_ACP }
+}
+
+pub fn lcid_code_page(mut state: Kernel32CState, lcid: u32) -> u32 needs { Kernel32CHost } {
+    if lcid == LCID_EN_US { return RUNTIME_ACP }
+    if locale_names_specific_by_id(mut state, lcid) is .Some(loc) {
+        return locale_ansi_code_page(mut state, loc, 0u32)
+    }
+    RUNTIME_ACP
+}
+
+pub fn get_thread_locale_val(state: Kernel32CState) -> u32 needs { Kernel32CHost } {
+    let tid = Kernel32CHost.current_thread_id()
+    state.thread_locales.lookup(tid) ?? LCID_EN_US
+}
+
+pub fn installed_ui_languages(mut state: Kernel32CState) -> Vec<str> needs { Kernel32CHost } {
+    let all = inventory_all_entries(mut state)
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..all.len() {
+        if all[i].specific { out.push(all[i].name.clone()) }
+    }
+    out
+}

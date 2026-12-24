@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/kernel32/
+// ({appcompat_cache,retail50,string,virtual_buffer}.rs, string/*.rs,
+// and file/{callback,pipes}.rs).
+// Copyright the Wine project authors, ReactOS Team, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_kernel32_c` (`kernel32.dll` slice `0x22`).
+namespace win32_kernel32_c
+
+priv const T_BUF_SIZE: u64 = 32_768u64
+priv const T_NOACC_VA: u64 = 0xDEAD_BEEF_0000u64
+priv const T_CB_TRUE: u64 = 0x0000_7FF0_0000_1000u64
+priv const T_CB_FALSE: u64 = 0x0000_7FF0_0000_2000u64
+priv const T_FILE_GOOD: u64 = 0x0000_1000_0004u64
+priv const T_FILE_CHANGED: u64 = 0x0000_1000_0008u64
+priv const T_PIPE_SRV_CONN: u64 = 0x0000_2000_0004u64
+priv const T_PIPE_SRV_WAIT: u64 = 0x0000_2000_0008u64
+priv const T_PIPE_SRV_ANON: u64 = 0x0000_2000_000Cu64
+priv const T_PIPE_CLI: u64 = 0x0000_2000_0010u64
+priv const T_PIPE_DETACHED: u64 = 0x0000_2000_0014u64
+priv const T_PIPE_TRANSACT: u64 = 0x0000_2000_0018u64
+priv const T_VB_BASE: u64 = 0x0000_5000_0000_0000u64
+
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn t_write_ascii_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    t_write_bytes(va, b.view_of())
+    port_guest_mem.GuestMemSys.wr_u8(va + b.len(), 0u8)
+}
+
+priv fn t_write_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_write_wide_raw(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le(s)
+    t_write_bytes(va, b.view_of())
+    b.len()
+}
+
+priv fn t_pack_lookup(va: u64, buf_va: u64, byte_len: u16, max_len: u16, handle: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(va, byte_len)
+    port_guest_mem.GuestMemSys.wr_u16(va + 2u64, max_len)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, buf_va)
+    port_guest_mem.GuestMemSys.wr_u64(va + 16u64, handle)
+}
+
+priv fn t_write_stack_args(rsp: u64, args: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..args.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + (i * 8u64), args[i])
+    }
+}
+
+priv fn t_fill(va: u64, len: u64, byte: u8) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, byte)
+    }
+}
+
+priv fn t_read_ascii_z(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = guest_read_ansi_z(va, max_len)
+    from_utf8_lossy_bytes(b.view_of())
+}
+
+priv layer MockKernel32CHost: Kernel32CHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr >= T_NOACC_VA && addr < T_NOACC_VA + 0x10000u64 {
+            return false
+        }
+        checked_va_span(addr, len)
+    }
+    fn local_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, _protect: u32) -> u64 {
+        if size == 0u64 { return 0u64 }
+        if (alloc_type & 0x2000u32) != 0u32 && addr == 0u64 {
+            return T_VB_BASE
+        }
+        if (alloc_type & 0x1000u32) != 0u32 && addr >= T_VB_BASE {
+            return addr
+        }
+        0u64
+    }
+    fn virtual_free(addr: u64, _size: u64, _free_type: u32) -> bool {
+        addr == T_VB_BASE
+    }
+
+    fn current_thread_id() -> u32 { 42u32 }
+    fn get_local_time() -> Option<SystemTime> {
+        .Some(SystemTime {
+            year: 2026u16
+            month: 7u16
+            day_of_week: 6u16
+            day: 4u16
+            hour: 15u16
+            minute: 30u16
+            second: 45u16
+            milliseconds: 0u16
+        })
+    }
+    fn computer_name() -> Option<str> { .Some("WIN11BOX") }
+
+    fn valid_callback(addr: u64) -> bool {
+        addr == T_CB_TRUE || addr == T_CB_FALSE
+    }
+    fn call_guest5(fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> {
+        if fn_va == T_CB_TRUE { return .Some(1u64) }
+        if fn_va == T_CB_FALSE { return .Some(0u64) }
+        .None
+    }
+
+    fn is_live_file_handle(handle: u64) -> bool {
+        handle == T_FILE_GOOD || handle == T_FILE_CHANGED
+    }
+    fn query_file_stamp(handle: u64) -> Result<FileStamp, i32> {
+        if handle == T_FILE_GOOD {
+            return .Ok(FileStamp { last_write_time: 1000u64, file_size: 4096u64 })
+        }
+        if handle == T_FILE_CHANGED {
+            return .Ok(FileStamp { last_write_time: 2000u64, file_size: 8192u64 })
+        }
+        .Err(STATUS_INVALID_HANDLE)
+    }
+    fn close_handle(handle: u64) -> bool { handle != 0u64 }
+    fn appcompat_epoch() -> u64 { 1u64 }
+    fn flush_appcompat_epoch() -> u64 { 2u64 }
+    fn is_temp_dir_bypass(dos_path: str) -> bool {
+        ascii_upper(dos_path).starts_with(r"C:\TEMP\")
+    }
+    fn sdb_has_perm_layer(p: str) -> bool {
+        ascii_eq_ci(p, r"C:\Games\Shimmed.exe")
+    }
+    fn has_custom_sdb_exclusion(dos_path: str) -> bool {
+        ascii_eq_ci(dos_path, r"C:\Games\Excluded.exe")
+    }
+    fn reg_has_layer_value(hive: u64, _subkey: str, value_name: str) -> bool {
+        hive == HKEY_CURRENT_USER && ascii_eq_ci(value_name, r"C:\Games\RegLayer.exe")
+    }
+    fn reg_get_sz(_hive: u64, _subkey: str, _value_name: str) -> Option<str> { .None }
+    fn reg_set_sz(_hive: u64, _subkey: str, _value_name: str, _value: str) -> u32 { ERROR_SUCCESS }
+    fn bump_nls_cache_update_count() {}
+
+    fn console_vdm_dirs_get() -> Option<Vec<u8>> {
+        let v: Vec<u8> = std.bytes.of_str(r"C=C:\DOS")
+        v.push(0u8)
+        v.push(0u8)
+        .Some(move v)
+    }
+    fn console_vdm_dirs_set(_data: [u8]) -> u32 { ERROR_SUCCESS }
+    fn console_vdm_dirs_clear_if_attached() {}
+
+    fn default_locale(_user: bool) -> u32 { LCID_EN_US }
+    fn default_ui_language() -> u16 { 0x0409u16 }
+    fn rtl_get_preferred_ui_languages(_scope: u32, _flags: u32, _num_va: u64, _buf_va: u64, _size_va: u64) -> i32 {
+        STATUS_SUCCESS
+    }
+    fn rtl_set_preferred_ui_languages(_scope: u32, _flags: u32, _buf_va: u64, _num_va: u64) -> i32 {
+        STATUS_SUCCESS
+    }
+    fn rtl_nt_status_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
+
+    fn bind_io_completion_callback(handle: u64, callback: u64, _flags: u32) -> u32 {
+        if callback != T_CB_TRUE && callback != T_CB_FALSE { return ERROR_INVALID_PARAMETER }
+        if handle == T_FILE_GOOD { return ERROR_SUCCESS }
+        ERROR_INVALID_HANDLE
+    }
+    fn pipe_endpoint_role(handle: u64) -> PipeEndpointRole {
+        match handle {
+            T_PIPE_SRV_CONN => .Server { connected_client_pid: .Some(1234u32), server_pid: 5678u32, anonymous: false }
+            T_PIPE_SRV_WAIT => .Server { connected_client_pid: .None, server_pid: 5678u32, anonymous: false }
+            T_PIPE_SRV_ANON => .Server { connected_client_pid: .None, server_pid: 5678u32, anonymous: true }
+            T_PIPE_CLI => .Client { client_pid: 1234u32, server_pid: 5678u32 }
+            T_PIPE_DETACHED => .NotConnected
+            _ => .InvalidHandle
+        }
+    }
+    fn process_id_to_session_id(pid: u32) -> Result<u32, u32> {
+        if pid == 1234u32 { return .Ok(3u32) }
+        if pid == 5678u32 { return .Ok(4u32) }
+        .Err(ERROR_INVALID_PARAMETER)
+    }
+    fn pipe_connect_client(norm_name: str, _orig_name: str, _access: u32) -> Result<u64, u32> {
+        if norm_name == "goodpipe" { return .Ok(T_PIPE_TRANSACT) }
+        if norm_name == "busypipe" { return .Err(ERROR_PIPE_BUSY) }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn pipe_wait_named(_name_w_va: u64, timeout: u32) -> Result<(), u32> {
+        if timeout == 0u32 { return .Err(ERROR_SEM_TIMEOUT) }
+        .Ok(())
+    }
+    fn pipe_set_read_mode_message(pipe: u64) -> Result<(), u32> {
+        if pipe == T_PIPE_TRANSACT { .Ok(()) } else { .Err(ERROR_INVALID_PARAMETER) }
+    }
+    fn pipe_transact(pipe: u64, _in_va: u64, _in_size: u32, _out_va: u64, _out_size: u32, _count_va: u64) -> Result<(), u32> {
+        if pipe == T_PIPE_TRANSACT { .Ok(()) } else { .Err(ERROR_INVALID_HANDLE) }
+    }
+
+    fn icu_available() -> bool { false }
+    fn icu_char_category(_cp: u32) -> Option<i8> { .None }
+    fn icu_char_info(_unit: u16) -> Option<IcuCharInfo> { .None }
+    fn icu_char_name(_cp: u32) -> Option<str> { .None }
+    fn icu_nfd_decompose_unit(_unit: u16) -> Option<Vec<u16>> { .None }
+    fn icu_compose_pair(_a: u16, _b: u16) -> Option<i32> { .None }
+    fn icu_case_fold(_icu_locale: str, _src: [u16]) -> Option<Vec<u16>> { .None }
+    fn icu_strip_diacritics(_icu_locale: str, _src: [u16], _linguistic_only: bool) -> Option<Vec<u16>> { .None }
+    fn icu_transliterate(_id: str, _src: [u16]) -> Option<Vec<u16>> { .None }
+    fn icu_collator_version() -> Option<u32> { .None }
+    fn icu_collator_has_actual_keyword(_icu_id: str) -> bool { false }
+    fn icu_strcoll(_icu_locale: str, _lhs: [u16], _rhs: [u16], _flags: u32) -> Option<i32> { .None }
+    fn icu_search(_icu_locale: str, _needle: [u16], _haystack: [u16], _flags: u32, _reverse: bool, _overlap: bool) -> Option<Vec<(i32, i32)>> { .None }
+    fn icu_locale_for_lcid(_lcid: u32) -> Option<str> { .None }
+    fn icu_to_language_tag(_icu_id: str) -> Option<str> { .None }
+    fn icu_for_language_tag(_tag: str) -> Option<(str, u32)> { .None }
+    fn icu_available_locales() -> Vec<(str, str)> { Vec.new() }
+    fn icu_locale_parts(_icu_id: str) -> Option<(str, str, str)> { .None }
+    fn icu_display_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_display_language(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_display_country(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_iso3_language(_icu_id: str) -> Option<str> { .None }
+    fn icu_iso3_country(_icu_id: str) -> Option<str> { .None }
+    fn icu_measurement_is_us(_icu_id: str) -> Option<bool> { .None }
+    fn icu_is_rtl(_icu_id: str) -> Option<bool> { .None }
+    fn icu_num_symbol(_icu_id: str, _style: i32, _sym: i32) -> Option<str> { .None }
+    fn icu_num_attr(_icu_id: str, _style: i32, _attr: i32) -> Option<i32> { .None }
+    fn icu_num_pattern(_icu_id: str, _style: i32) -> Option<str> { .None }
+    fn icu_date_pattern(_date_icu_id: str, _tstyle: i32, _dstyle: i32) -> Option<str> { .None }
+    fn icu_best_date_pattern(_date_icu_id: str, _skeleton: str) -> Option<str> { .None }
+    fn icu_date_symbol(_date_icu_id: str, _sym_type: i32, _idx: i32) -> Option<str> { .None }
+    fn icu_cal_attr(_icu_id: str, _attr: i32) -> Option<i32> { .None }
+    fn icu_currency_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_ucnv_max_char_size(_cp_name: str) -> Option<u32> { .None }
+    fn icu_ucnv_load_sbcs(_cp_name: str) -> Option<Vec<u16>> { .None }
+    fn icu_ucnv_to_u16_single(_cp_name: str, _bytes: [u8]) -> Option<u16> { .None }
+}
+
+test "dispatch registry count uniqueness bounds and exclusions" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_2200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 145u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (145u64 * 16u64)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 145u64
+    assert reg.builtin_count() == 145u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; return }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        let .Some(va) = export_va_by_id(i) else { assert false; return }
+        assert va == DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        assert is_dispatch_va(va)
+        assert reg.resolve_name(KERNEL32_DLL, name)? == .FnPtr(va)
+    }
+    assert seen.len() == 145u64
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert export_va_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    // Excluded symbols (owned by win32-kernel32, win32-ntdll-core, win32-kernelbase-ext, sibling slices, or withheld).
+    let excluded: Vec<str> = [
+        "CompareStringW",
+        "CompareStringEx",
+        "CompareStringOrdinal",
+        "GetLocaleInfoW",
+        "GetLocaleInfoA",
+        "GetLocaleInfoEx",
+        "MultiByteToWideChar",
+        "WideCharToMultiByte",
+        "GetACP",
+        "GetOEMCP",
+        "lstrlenA",
+        "lstrlenW",
+        "lstrcpynA",
+        "lstrcpynW",
+        "lstrcmpW",
+        "NtApphelpCacheControl",
+        "NotifyMountMgr",
+        "WaitNamedPipeA",
+        "GetNamedPipeHandleStateA",
+        "GetNamedPipeHandleStateW",
+        "ConsoleSubst",
+        "GetNextVDMCommand",
+        "RegisterWowExec",
+    ]
+    for ex in excluded {
+        assert export_id_by_name(ex).is_none()
+    }
+
+    let r2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut r2, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut r2, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut r2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+}
+
+test "lstr compare find fold and normaliz bridges with unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, T_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, T_BUF_SIZE)?
+        let st = Kernel32CState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, T_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        provide { Kernel32CHost.Unavailable } {
+            // Odd-aligned ASCII buffers with sentinels.
+            let a = page + 1u64
+            let b = page + 65u64
+            let c = page + 129u64
+            port_guest_mem.GuestMemSys.wr_u8(page, 0xAAu8)
+            t_write_ascii_z(a, "Hello")
+            t_write_ascii_z(b, "World")
+            assert dispatch_by_name(mut st, "lstrlen", Win64Args.from_regs(a, 0u64, 0u64, 0u64, 0u64)) == .Some(5u64)
+            assert lstrcpy_a(c, a) == c
+            assert lstrcat_a(c, b) == c
+            assert t_read_ascii_z(c, 32u64) == "HelloWorld"
+            assert dispatch_by_name(mut st, "lstrcpyn", Win64Args.from_regs(c, a, 4u64, 0u64, 0u64)) == .Some(c)
+            assert t_read_ascii_z(c, 32u64) == "Hel"
+            assert lstrcmpi_a(mut st, a, a) == 0i32
+            t_write_ascii_z(b, "hello")
+            assert lstrcmpi_a(mut st, a, b) == 0i32
+            assert port_guest_mem.GuestMemSys.rd_u8(page) == 0xAAu8
+
+            // Odd-aligned wide lstr*.
+            let wa = page + 257u64
+            let wb = page + 321u64
+            let wc = page + 385u64
+            t_write_wide_z(wa, "Alpha")
+            t_write_wide_z(wb, "Beta")
+            assert lstrcpy_w(wc, wa) == wc
+            assert lstrcat_w(wc, wb) == wc
+            assert from_wide(wc) == "AlphaBeta"
+            assert lstrcmpi_w(mut st, wa, wa) == 0i32
+
+            // CompareStringA via stack args.
+            let rsp = page + 512u64
+            t_write_ascii_z(a, "Abc")
+            t_write_ascii_z(b, "aBC")
+            t_write_stack_args(rsp, [b, 3u64])
+            let cmp = dispatch_by_name(mut st, "CompareStringA", Win64Args.from_regs(LCID_EN_US.to_u64(), NORM_IGNORECASE.to_u64(), a, 3u64, rsp))
+            assert cmp == .Some(CSTR_EQUAL.to_u64())
+
+            // FindStringOrdinal (FROM_START, FROM_END, STARTS_WITH, ENDS_WITH, ignore_case).
+            t_write_wide_z(wa, "Hello World Hello")
+            t_write_wide_z(wb, "hello")
+            assert find_string_ordinal(0x0040_0000u32, wa, -1i32, wb, -1i32, 1i32) == 0i32
+            assert find_string_ordinal(0x0080_0000u32, wa, -1i32, wb, -1i32, 1i32) == 12i32
+            assert find_string_ordinal(0x0010_0000u32, wa, -1i32, wb, -1i32, 1i32) == 0i32
+            assert find_string_ordinal(0x0020_0000u32, wa, -1i32, wb, -1i32, 1i32) == 12i32
+            assert find_string_ordinal(0x0040_0000u32, wa, -1i32, wb, -1i32, 0i32) == -1i32
+            assert get_last_error() == ERROR_SUCCESS
+
+            // FoldStringW (digits + ligatures).
+            t_write_wide_z(wa, "\u{FF11}\u{FF12}\u{00E6}")
+            let needed = fold_string_w(mut st, 0x80u32 | 0x2000u32, wa, -1i32, 0u64, 0i32)
+            assert needed == 5i32
+            assert fold_string_w(mut st, 0x80u32 | 0x2000u32, wa, -1i32, wc, 16i32) == 5i32
+            assert from_wide(wc) == "12ae"
+
+            // FoldStringW tail digit U+1E5F1 -> '0' and U+1FBF5 -> '5' (matching fold.rs DIGITS).
+            port_guest_mem.GuestMemSys.wr_u16(wa, 0xD839u16)
+            port_guest_mem.GuestMemSys.wr_u16(wa + 2u64, 0xDDF1u16)
+            port_guest_mem.GuestMemSys.wr_u16(wa + 4u64, 0xD83Eu16)
+            port_guest_mem.GuestMemSys.wr_u16(wa + 6u64, 0xDFF5u16)
+            port_guest_mem.GuestMemSys.wr_u16(wa + 8u64, 0u16)
+            assert fold_string_w(mut st, 0x80u32, wa, 4i32, wc, 8i32) == 2i32
+            assert port_guest_mem.GuestMemSys.rd_u16(wc) == 0x30u16
+            assert port_guest_mem.GuestMemSys.rd_u16(wc + 2u64) == 0x35u16
+
+            // NormalizeString / IsNormalizedString / IdnToAscii round-trip.
+            t_write_wide_z(wa, "example.com")
+            let n_ascii = idn_to_ascii(0u32, wa, -1i32, wc, 64i32)
+            assert n_ascii == 12i32
+            assert from_wide(wc) == "example.com"
+            let n_uni = idn_to_unicode(0u32, wc, -1i32, wb, 64i32)
+            assert n_uni == 12i32
+            assert from_wide(wb) == "example.com"
+            let n_np = idn_to_nameprep_unicode(0u32, wa, -1i32, wb, 64i32)
+            assert n_np == 12i32
+            assert is_normalized_string(1i32, wa, -1i32) == WIN32_TRUE
+            assert normalize_string(1i32, wa, -1i32, wc, 64i32) == 12i32
+        }
+    }
+}
+
+test "codepages dbcs utf7 locales datetime numbers calendar geo and enum" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, T_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, T_BUF_SIZE)?
+        let st = Kernel32CState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, T_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        provide { Kernel32CHost.Unavailable } {
+            // GetCPInfoExW/A (unaligned +1).
+            let cp_info = page + 1u64
+            assert get_cp_info_ex_w(mut st, CP_UTF8, 0u32, cp_info) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(cp_info) == 4u32
+            assert get_cp_info_ex_a(mut st, CP_UTF8, 0u32, cp_info) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(cp_info) == 4u32
+            assert get_cp_info_ex_w(mut st, 99999u32, 0u32, cp_info) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            // IsDBCSLeadByte / Ex.
+            assert is_dbcs_lead_byte(0x81u8) == WIN32_FALSE
+            assert is_dbcs_lead_byte_ex(mut st, CP_UTF8, 0xC3u8) == WIN32_FALSE
+            assert is_dbcs_lead_byte_ex(mut st, 99999u32, 0x81u8) == WIN32_FALSE
+
+            // UTF-7 round-trip.
+            let sample_u = str_to_wide_units("Hi+A")
+            match utf7_bytes(sample_u.view_of()) {
+                .Ok((enc, _)) => {
+                    let dec = utf7_decode(enc.view_of())
+                    assert wide_to_str_lossy(dec.view_of()) == "Hi+A"
+                }
+                .Err(_) => { assert false }
+            }
+
+            // Defaults & LCID/name conversions.
+            let out_w = page + 1025u64
+            let out_a = page + 2049u64
+            let in_w = page + 3073u64
+            assert get_system_default_lcid() == LCID_EN_US
+            assert get_system_default_lang_id() == 0x0409u16
+            assert get_user_default_lang_id() == 0x0409u16
+            assert get_system_default_ui_language() == 0x0409u16
+            assert get_user_default_ui_language() == 0x0409u16
+            assert get_system_default_locale_name(out_w, 85i32) == 6i32
+            assert from_wide(out_w) == "en-US"
+            assert get_thread_locale(st) == LCID_EN_US
+            assert set_thread_locale(mut st, LOCALE_INVARIANT) == WIN32_TRUE
+            assert get_thread_locale(st) == LOCALE_INVARIANT
+            assert set_thread_locale(mut st, LCID_EN_US) == WIN32_TRUE
+            assert convert_default_locale(LOCALE_USER_DEFAULT) == LCID_EN_US
+            assert lcid_to_locale_name(mut st, LCID_EN_US, out_w, 85i32, 0u32) == 6i32
+            assert from_wide(out_w) == "en-US"
+            t_write_wide_z(in_w, "en-US")
+            assert locale_name_to_lcid(mut st, in_w, 0u32) == LCID_EN_US
+            assert is_valid_locale_name(mut st, in_w) == WIN32_TRUE
+            assert resolve_locale_name(mut st, in_w, out_w, 85i32) == 6i32
+            assert from_wide(out_w) == "en-US"
+            assert is_valid_language_group(1u32, 0u32) == WIN32_TRUE
+            assert is_valid_language_group(17u32, 0u32) == WIN32_TRUE
+            assert is_valid_language_group(0u32, 0u32) == WIN32_FALSE
+            assert is_valid_language_group(18u32, 0u32) == WIN32_FALSE
+
+            // Geo data & currency symbol literal `$` (from `$$`).
+            assert geo_by_iso2("US").is_some()
+            if geo_by_iso2("US") is .Some(us_row) {
+                assert us_row.geoid == 244i32
+                assert us_row.symbol == "$$"
+            }
+            assert get_user_default_geo_name(out_w, 8i32) == 3i32
+            assert from_wide(out_w) == "US"
+            t_write_wide_z(in_w, "US")
+            assert get_geo_info_ex(mut st, in_w, 4u32, out_w, 16i32) == 3i32
+            assert from_wide(out_w) == "US"
+            assert get_geo_info_a(mut st, 244i32, 5u32, out_a, 16i32, 0u16) == 4i32
+            assert t_read_ascii_z(out_a, 16u64) == "USA"
+            assert set_user_geo_id(244i32) == WIN32_FALSE
+            assert set_user_geo_name(in_w) == WIN32_FALSE
+
+            // Date/Time formatting with explicit SYSTEMTIME.
+            let st_va = page + 4097u64
+            port_guest_mem.GuestMemSys.wr_u16(st_va, 2026u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 2u64, 7u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 4u64, 6u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 6u64, 4u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 8u64, 15u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 10u64, 5u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 12u64, 9u16)
+            port_guest_mem.GuestMemSys.wr_u16(st_va + 14u64, 0u16)
+            let fmt_w = page + 4201u64
+            t_write_wide_z(fmt_w, "yyyy-MM-dd")
+            assert get_date_format_ex(mut st, 0u64, 0u32, st_va, fmt_w, out_w, 32i32, 0u64) == 11i32
+            assert from_wide(out_w) == "2026-07-04"
+            t_write_wide_z(fmt_w, "HH:mm:ss")
+            assert get_time_format_ex(mut st, 0u64, 0u32, st_va, fmt_w, out_w, 32i32) == 9i32
+            assert from_wide(out_w) == "15:05:09"
+
+            // Number & currency formatting (en-US).
+            let val_w = page + 4401u64
+            let val_a = page + 4501u64
+            t_write_wide_z(val_w, "1234.5")
+            t_write_ascii_z(val_a, "1234.5")
+            assert get_number_format_w(mut st, LCID_EN_US, 0u32, val_w, 0u64, out_w, 32i32) == 9i32
+            assert from_wide(out_w) == "1,234.50"
+            assert get_number_format_a(mut st, LCID_EN_US, 0u32, val_a, 0u64, out_a, 32i32) == 9i32
+            assert t_read_ascii_z(out_a, 32u64) == "1,234.50"
+            assert get_currency_format_w(mut st, LCID_EN_US, 0u32, val_w, 0u64, out_w, 32i32) == 10i32
+            assert from_wide(out_w) == "$$1,234.50"
+
+            // CalendarInfo (string + CAL_RETURN_NUMBER).
+            let num_va = page + 4601u64
+            assert get_calendar_info_w(mut st, LCID_EN_US, 1u32, 0x02u32, out_w, 64i32, 0u64) > 0i32
+            assert from_wide(out_w) == "Gregorian Calendar"
+            assert get_calendar_info_w(mut st, LCID_EN_US, 1u32, 0x01u32 | CAL_RETURN_NUMBER, 0u64, 0i32, num_va) == 2i32
+            assert port_guest_mem.GuestMemSys.rd_u32(num_va) == 1u32
+            assert get_calendar_info_a(mut st, LCID_EN_US, 1u32, 0x01u32 | CAL_RETURN_NUMBER, 0u64, 0i32, num_va) == 4i32
+
+            // Fail-closed under .Unavailable for ICU-only & write-only APIs.
+            assert set_locale_info_w(mut st, LCID_EN_US, 0x0Eu32, in_w) == WIN32_FALSE
+            assert set_calendar_info_w(mut st, LCID_EN_US, 1u32, CAL_ITWODIGITYEARMAX, in_w) == WIN32_FALSE
+            assert get_preferred_ui_languages(UI_LANG_USER, 0u32, num_va, 0u64, num_va + 4u64) == WIN32_FALSE
+            assert set_preferred_ui_languages(UI_LANG_THREAD, 0u32, in_w, num_va) == WIN32_FALSE
+            assert get_nls_version(mut st, 1u32, LCID_EN_US, out_a) == WIN32_FALSE
+            assert get_nls_version_ex(mut st, 1u32, 0u64, out_a) == WIN32_FALSE
+            assert is_valid_nls_version(mut st, 1u32, 0u64, out_a) == 0u32
+            assert is_nls_defined_string(1u32, 0u32, 0u64, val_w, -1i32) == WIN32_FALSE
+            assert find_nls_string(mut st, LCID_EN_US, 0x0040_0000u32, val_w, -1i32, val_w, -1i32, 0u64) == -1i32
+            assert find_nls_string_ex(mut st, 0u64, 0x0040_0000u32, val_w, -1i32, val_w, -1i32, 0u64, 1u64, 0u64, 0u64) == -1i32
+            assert invalidate_nls_cache(mut st) == WIN32_TRUE
+            assert enum_system_locales_a(mut st, T_CB_TRUE, 1u32) == WIN32_FALSE
+        }
+
+        provide { MockKernel32CHost } {
+            let in_w = page + 3073u64
+            t_write_wide_z(in_w, "en-US")
+            assert enum_system_locales_a(mut st, T_CB_TRUE, 1u32) == WIN32_TRUE
+            assert enum_system_locales_ex(mut st, T_CB_TRUE, 0u32, 0u64, 0u64) == WIN32_TRUE
+            assert enum_system_code_pages(mut st, T_CB_TRUE, 1u32, true) == WIN32_TRUE
+            assert enum_system_language_groups(mut st, T_CB_FALSE, 1u32, 0u64, false) == WIN32_TRUE
+            assert enum_language_group_locales(mut st, T_CB_FALSE, 1u32, 0u32, 0u64, true) == WIN32_TRUE
+            assert enum_ui_languages(mut st, T_CB_TRUE, 0u32, 0u64, true) == WIN32_TRUE
+            assert enum_system_geo_id(16u32, 0i32, T_CB_FALSE) == WIN32_TRUE
+            assert dispatch_by_name(mut st, "EnumDateFormatsExEx", Win64Args.from_regs(T_CB_TRUE, in_w, 0u64, 9u64, 0u64)) == .Some(1u64)
+            assert dispatch_by_name(mut st, "EnumTimeFormatsEx", Win64Args.from_regs(T_CB_TRUE, in_w, 0u64, 9u64, 0u64)) == .Some(1u64)
+            assert dispatch_by_name(mut st, "EnumCalendarInfoW", Win64Args.from_regs(T_CB_TRUE, LCID_EN_US.to_u64(), 1u64, 0x02u64, 0u64)) == .Some(1u64)
+        }
+    }
+}
+
+test "pathcch and pathalloc suite" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, T_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, T_BUF_SIZE)?
+        let st = Kernel32CState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, T_BUF_SIZE)).is_ok()
+        }
+        provide { Kernel32CHost.Unavailable } {
+            let buf = page + 1u64
+            let a = page + 1025u64
+            let b = page + 2049u64
+            let ptr_out = page + 3073u64
+            t_write_wide_z(buf, r"C:\dir")
+            assert path_cch_add_backslash(buf, 64u64) == S_OK
+            assert from_wide(buf) == r"C:\dir\"
+            assert path_cch_add_backslash(buf, 64u64) == S_FALSE
+            assert path_cch_remove_backslash(buf, 64u64) == S_OK
+            assert from_wide(buf) == r"C:\dir"
+            t_write_wide_z(a, ".txt")
+            assert path_cch_add_extension(buf, 64u64, a) == S_OK
+            assert from_wide(buf) == r"C:\dir.txt"
+            assert path_cch_find_extension(buf, 64u64, ptr_out) == S_OK
+            assert from_wide(port_guest_mem.GuestMemSys.rd_u64(ptr_out)) == ".txt"
+            t_write_wide_z(a, ".log")
+            assert path_cch_rename_extension(buf, 64u64, a) == S_OK
+            assert from_wide(buf) == r"C:\dir.log"
+            assert path_cch_remove_extension(buf, 64u64) == S_OK
+            assert from_wide(buf) == r"C:\dir"
+            assert path_cch_remove_file_spec(buf, 64u64) == S_OK
+            assert from_wide(buf) == r"C:\"
+            assert path_cch_is_root(buf) == WIN32_TRUE
+            assert path_cch_skip_root(buf, ptr_out) == S_OK
+            t_write_wide_z(buf, r"C:\a\b\c")
+            assert path_cch_strip_to_root(buf, 64u64) == S_OK
+            assert from_wide(buf) == r"C:\"
+            t_write_wide_z(buf, r"\\?\C:\foo")
+            assert path_cch_strip_prefix(buf, 64u64) == S_OK
+            assert from_wide(buf) == r"C:\foo"
+            t_write_wide_z(a, r"\\srv\share\x")
+            assert path_is_unc_ex(a, ptr_out) == WIN32_TRUE
+            assert from_wide(port_guest_mem.GuestMemSys.rd_u64(ptr_out)) == r"srv\share\x"
+            t_write_wide_z(a, r"C:\a\b\..\c")
+            assert path_cch_canonicalize(buf, 64u64, a) == S_OK
+            assert from_wide(buf) == r"C:\a\c"
+            t_write_wide_z(a, r"C:\base")
+            t_write_wide_z(b, r"sub\file.bin")
+            assert path_cch_combine(buf, 64u64, a, b) == S_OK
+            assert from_wide(buf) == r"C:\base\sub\file.bin"
+            t_write_wide_z(buf, r"C:\base")
+            assert path_cch_append(buf, 64u64, b) == S_OK
+            assert from_wide(buf) == r"C:\base\sub\file.bin"
+            t_write_wide_z(a, r"C:\x\..\y")
+            assert path_alloc_canonicalize(mut st, a, 0u32, ptr_out) == S_OK
+            let alloc_p = port_guest_mem.GuestMemSys.rd_u64(ptr_out)
+            assert alloc_p != 0u64
+            assert from_wide(alloc_p) == r"C:\y"
+            assert st.try_free_alloc(alloc_p)
+            assert !st.try_free_alloc(alloc_p)
+            assert path_alloc_combine(mut st, a, b, 0u32, ptr_out) == S_OK
+            let alloc_p2 = port_guest_mem.GuestMemSys.rd_u64(ptr_out)
+            assert alloc_p2 != 0u64
+            assert from_wide(alloc_p2) == r"C:\y\sub\file.bin"
+            assert st.try_free_alloc(alloc_p2)
+        }
+    }
+}
+
+test "appcompat retail50 virtual buffer callback and named pipes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, T_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, T_BUF_SIZE)?
+        let st = Kernel32CState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, T_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        // Fail-closed under .Unavailable.
+        provide { Kernel32CHost.Unavailable } {
+            let vb = page + 1u64
+            let out = page + 65u64
+            set_last_error(0u32)
+            assert create_virtual_buffer(vb, 0x1000u64, 0x4000u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert set_vdm_current_directories(4u32, out) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert get_vdm_current_directories(16u32, out) == 0u32
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert bind_io_completion_callback(T_FILE_GOOD, T_CB_TRUE, 0u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert get_named_pipe_client_process_id(T_PIPE_SRV_CONN, out) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            t_write_ascii_z(out, r"\\.\pipe\goodpipe")
+            assert call_named_pipe_a(mut st, out, 0u64, 0u32, 0u64, 0u32, out + 64u64, 10u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+        }
+
+        // Mock host lifecycle.
+        provide { MockKernel32CHost } {
+            // AppCompat cache (unaligned lookup struct & reason).
+            let nt_str = page + 1u64
+            let dos_str = page + 257u64
+            let env_str = page + 513u64
+            let req = page + 769u64
+            let reason = page + 833u64
+            let nbytes = t_write_wide_raw(nt_str, r"\??\c:/games/Sample.exe")
+            t_write_wide_z(dos_str, r"C:\Games\Sample.exe")
+            t_pack_lookup(req, nt_str, nbytes.to_u16(), nbytes.to_u16(), T_FILE_GOOD)
+            assert nt_apphelp_cache_control(mut st, APPHELP_CACHE_SERVICE_LOOKUP, req) == STATUS_NOT_FOUND
+            assert nt_apphelp_cache_control(mut st, APPHELP_CACHE_SERVICE_UPDATE, req) == STATUS_SUCCESS
+            assert nt_apphelp_cache_control(mut st, APPHELP_CACHE_SERVICE_LOOKUP, req) == STATUS_SUCCESS
+            t_fill(reason - 1u64, 6u64, 0x55u8)
+            set_last_error(0x4321u32)
+            assert base_check_appcompat_cache(mut st, dos_str, T_FILE_GOOD, 0u64, reason) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(reason) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u8(reason - 1u64) == 0x55u8
+            assert port_guest_mem.GuestMemSys.rd_u8(reason + 4u64) == 0x55u8
+            assert get_last_error() == 0x4321u32
+
+            // __COMPAT_LAYER bypasses without evicting.
+            let env_u = str_to_wide_units("FOO=1")
+            let off: u64 = 0u64
+            for i in 0u64..env_u.len() {
+                port_guest_mem.GuestMemSys.wr_u16(env_str + off, env_u[i])
+                off += 2u64
+            }
+            port_guest_mem.GuestMemSys.wr_u16(env_str + off, 0u16)
+            off += 2u64
+            let env_u2 = str_to_wide_units("__compat_layer=WINXPSP3")
+            for i in 0u64..env_u2.len() {
+                port_guest_mem.GuestMemSys.wr_u16(env_str + off, env_u2[i])
+                off += 2u64
+            }
+            port_guest_mem.GuestMemSys.wr_u16(env_str + off, 0u16)
+            port_guest_mem.GuestMemSys.wr_u16(env_str + off + 2u64, 0u16)
+            assert base_check_appcompat_cache(mut st, dos_str, T_FILE_GOOD, env_str, reason) == WIN32_FALSE
+            assert port_guest_mem.GuestMemSys.rd_u32(reason) == 2u32
+
+            // Dump increments counter; snapshot/restore works.
+            let dumps_before = st.appcompat_dump_count
+            assert base_dump_appcompat_cache(mut st) == WIN32_TRUE
+            assert st.appcompat_dump_count == dumps_before + 1u64
+            let snap = snapshot_live_appcompat_entries(mut st)
+            assert snap.len() == 1u64
+
+            // BaseUpdateAppcompatCache.
+            set_last_error(0x1234u32)
+            assert base_update_appcompat_cache(mut st, dos_str, T_FILE_GOOD, WIN32_FALSE) == WIN32_FALSE
+            assert get_last_error() == 0x1234u32
+            assert base_update_appcompat_cache(mut st, dos_str, 0xDEADu64, WIN32_TRUE) == WIN32_FALSE
+            assert base_update_appcompat_cache(mut st, dos_str, T_FILE_GOOD, WIN32_TRUE) == WIN32_TRUE
+            assert get_last_error() == 0x1234u32
+            assert base_update_appcompat_cache(mut st, dos_str, T_FILE_GOOD, WIN32_TRUE) == WIN32_FALSE
+
+            restore_persisted_appcompat_entries(mut st, snap.view_of())
+            assert base_check_appcompat_cache(mut st, dos_str, T_FILE_GOOD, 0u64, reason) == WIN32_TRUE
+            // Changed stamp evicts entry.
+            assert base_check_appcompat_cache(mut st, dos_str, T_FILE_CHANGED, 0u64, reason) == WIN32_FALSE
+            assert port_guest_mem.GuestMemSys.rd_u32(reason) == 1u32
+            assert nt_apphelp_cache_control(mut st, APPHELP_DBG_READ_REGISTRY, 0u64) == STATUS_NOT_IMPLEMENTED
+            assert nt_apphelp_cache_control(mut st, 999u32, 0u64) == STATUS_INVALID_PARAMETER
+            assert base_check_appcompat_cache(mut st, T_NOACC_VA, INVALID_HANDLE_VALUE, 0u64, reason) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOACCESS
+
+            // VDM current directories & WOW handler.
+            let vdm_out = page + 1025u64
+            assert get_vdm_current_directories(0u32, 0u64) == 10u32
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert get_vdm_current_directories(10u32, vdm_out) == 10u32
+            assert t_read_ascii_z(vdm_out, 16u64) == r"C=C:\DOS"
+            assert set_vdm_current_directories(0u32, 0u64) == WIN32_TRUE
+            assert set_vdm_current_directories(4u32, T_NOACC_VA) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOACCESS
+            exit_vdm(WIN32_TRUE, 1u32)
+            exit_vdm(WIN32_FALSE, 0u32)
+
+            assert notify_wow_global_free(mut st, 0x1234u64)
+            register_wow_base_handlers(mut st, T_CB_FALSE)
+            assert !notify_wow_global_free(mut st, 0x1234u64)
+            set_last_error(0u32)
+            register_wow_base_handlers(mut st, 0x12345u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert !notify_wow_global_free(mut st, 0x1234u64)
+            register_wow_base_handlers(mut st, T_CB_TRUE)
+            assert notify_wow_global_free(mut st, 0x1234u64)
+            register_wow_base_handlers(mut st, 0u64)
+            assert notify_wow_global_free(mut st, 0x1234u64)
+
+            // VirtualBuffer (odd-aligned +1 descriptor).
+            let vb = page + 1281u64
+            port_guest_mem.GuestMemSys.wr_u8(vb - 1u64, 0xCCu8)
+            port_guest_mem.GuestMemSys.wr_u8(vb + 24u64, 0xCCu8)
+            assert create_virtual_buffer(vb, 0x1000u64, 0x4000u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u8(vb - 1u64) == 0xCCu8
+            assert port_guest_mem.GuestMemSys.rd_u8(vb + 24u64) == 0xCCu8
+            assert port_guest_mem.GuestMemSys.rd_u64(vb) == T_VB_BASE
+            assert port_guest_mem.GuestMemSys.rd_u64(vb + 8u64) == T_VB_BASE + 0x1000u64
+            assert port_guest_mem.GuestMemSys.rd_u64(vb + 16u64) == T_VB_BASE + 0x4000u64
+            assert extend_virtual_buffer(vb, T_VB_BASE + 0x2017u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(vb + 8u64) == T_VB_BASE + 0x3000u64
+
+            let rec = page + 1409u64
+            let ep = page + 1537u64
+            port_guest_mem.GuestMemSys.wr_u32(rec + 24u64, 2u32)
+            port_guest_mem.GuestMemSys.wr_u64(rec + 40u64, T_VB_BASE + 0x3008u64)
+            port_guest_mem.GuestMemSys.wr_u64(ep, rec)
+            assert virtual_buffer_exception_handler(0xC000_0005u32, ep, vb) == -1i32
+            assert port_guest_mem.GuestMemSys.rd_u64(vb + 8u64) == T_VB_BASE + 0x4000u64
+            port_guest_mem.GuestMemSys.wr_u64(rec + 40u64, T_VB_BASE + 0x4100u64)
+            assert virtual_buffer_exception_handler(0xC000_0005u32, ep, vb) == 0i32
+            assert trim_virtual_buffer(vb) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(vb + 8u64) == T_VB_BASE
+            assert free_virtual_buffer(vb) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(vb) == 0u64
+            assert free_virtual_buffer(vb) == WIN32_FALSE
+
+            // BindIoCompletionCallback & Named pipes.
+            assert bind_io_completion_callback(T_FILE_GOOD, T_CB_TRUE, 99u32) == WIN32_TRUE
+            assert bind_io_completion_callback(T_FILE_GOOD, 0u64, 0u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert bind_io_completion_callback(0u64, T_CB_TRUE, 0u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_HANDLE
+
+            let pid_out = page + 1601u64
+            assert get_named_pipe_client_process_id(T_PIPE_SRV_CONN, pid_out) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(pid_out) == 1234u32
+            assert get_named_pipe_server_process_id(T_PIPE_SRV_CONN, pid_out) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(pid_out) == 5678u32
+            assert get_named_pipe_client_session_id(T_PIPE_CLI, pid_out) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(pid_out) == 3u32
+            assert get_named_pipe_server_session_id(T_PIPE_CLI, pid_out) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(pid_out) == 4u32
+            assert get_named_pipe_client_process_id(T_PIPE_SRV_ANON, pid_out) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(pid_out) == 5678u32
+            assert get_named_pipe_client_process_id(T_PIPE_SRV_WAIT, pid_out) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_FOUND
+            assert get_named_pipe_client_process_id(T_PIPE_DETACHED, pid_out) == WIN32_FALSE
+            assert get_last_error() == ERROR_PIPE_NOT_CONNECTED
+            assert get_named_pipe_client_process_id(T_PIPE_CLI, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+
+            let cname_w = page + 1701u64
+            let cname_a = page + 1801u64
+            assert get_named_pipe_client_computer_name_w(T_PIPE_SRV_CONN, cname_w, 32u32) == WIN32_TRUE
+            assert from_wide(cname_w) == "WIN11BOX"
+            assert get_named_pipe_client_computer_name_a(T_PIPE_SRV_CONN, cname_a, 32u32) == WIN32_TRUE
+            assert t_read_ascii_z(cname_a, 32u64) == "WIN11BOX"
+            assert get_named_pipe_client_computer_name_w(T_PIPE_SRV_CONN, cname_w, 4u32) == WIN32_FALSE
+            assert get_last_error() == 111u32
+            assert get_named_pipe_client_computer_name_w(T_PIPE_CLI, cname_w, 32u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            let pname = page + 1901u64
+            let cnt = page + 2001u64
+            t_write_ascii_z(pname, "ordinary.bin")
+            assert call_named_pipe_a(mut st, pname, 0u64, 0u32, 0u64, 0u32, cnt, 10u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_NAME
+            t_write_ascii_z(pname, r"\\.\pipe\GoodPipe")
+            assert call_named_pipe_a(mut st, pname, 0u64, 0u32, 0u64, 0u32, cnt, 10u32) == WIN32_TRUE
+            t_write_wide_z(pname, r"\\?\pipe\BusyPipe")
+            assert call_named_pipe_w(pname, 0u64, 0u32, 0u64, 0u32, cnt, 0u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_SEM_TIMEOUT
+            assert call_named_pipe_w(pname, 0u64, 0u32, 0u64, 0u32, 0u64, 10u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+        }
+
+        // Idempotent destroy & post-destroy dispatch rejection.
+        let va_lcid = export_va_by_id(export_id_by_name("GetSystemDefaultLCID") ?? 0u64) ?? 0u64
+        assert dispatch_va(mut st, va_lcid, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(LCID_EN_US.to_u64())
+        assert dispatch_token(mut st, va_lcid, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(LCID_EN_US.to_u64())
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, va_lcid, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+        provide { Kernel32CHost.Unavailable } {
+            assert dispatch_by_name(mut st, "GetSystemDefaultLCID", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+        }
+    }
+}

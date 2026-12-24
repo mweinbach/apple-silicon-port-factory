@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/kernel32/string.rs (GEO_TABLE) and
+// Wine 12.0-rc2 dlls/kernelbase/locale.c / tools/make_unicode (nls/locale.nls).
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2000, 2002, 2019 Alexandre
+// Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Complete sorted `GEO_TABLE` (301 entries) and lookup helpers.
+namespace win32_kernel32_c
+
+@derive(Eq, Show)
+pub struct GeoRow {
+    pub geoid: i32
+    pub class: u32
+    pub parent: i32
+    pub iso2: str
+    pub iso3: str
+    pub un_num: u16
+    pub dialing: u16
+    pub currency: str
+    pub symbol: str
+    pub lookup_name: str
+    pub has_coords: bool
+    pub lat: str
+    pub lon: str
+}
+
+pub const GEO_TABLE_LEN: u64 = 301u64
+
+pub const GEO_IDS: [i32; 301] = [
+    2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 14i32
+    17i32, 18i32, 19i32, 20i32, 21i32, 22i32, 23i32, 24i32, 25i32, 26i32, 27i32, 28i32
+    29i32, 30i32, 32i32, 34i32, 35i32, 37i32, 38i32, 39i32, 40i32, 41i32, 42i32, 43i32
+    44i32, 45i32, 46i32, 49i32, 50i32, 51i32, 54i32, 55i32, 56i32, 57i32, 59i32, 61i32
+    62i32, 63i32, 65i32, 66i32, 67i32, 68i32, 69i32, 70i32, 71i32, 72i32, 73i32, 75i32
+    77i32, 78i32, 80i32, 81i32, 84i32, 86i32, 87i32, 88i32, 89i32, 90i32, 91i32, 93i32
+    94i32, 98i32, 99i32, 100i32, 101i32, 103i32, 104i32, 106i32, 108i32, 109i32, 110i32, 111i32
+    113i32, 114i32, 116i32, 117i32, 118i32, 119i32, 121i32, 122i32, 124i32, 125i32, 126i32, 127i32
+    129i32, 130i32, 131i32, 133i32, 134i32, 136i32, 137i32, 138i32, 139i32, 140i32, 141i32, 142i32
+    143i32, 145i32, 146i32, 147i32, 148i32, 149i32, 151i32, 152i32, 154i32, 156i32, 157i32, 158i32
+    159i32, 160i32, 162i32, 163i32, 164i32, 165i32, 166i32, 167i32, 168i32, 173i32, 174i32, 175i32
+    176i32, 177i32, 178i32, 180i32, 181i32, 182i32, 183i32, 184i32, 185i32, 187i32, 190i32, 191i32
+    192i32, 193i32, 194i32, 195i32, 196i32, 197i32, 198i32, 199i32, 200i32, 201i32, 202i32, 203i32
+    204i32, 205i32, 206i32, 207i32, 208i32, 209i32, 210i32, 212i32, 213i32, 214i32, 215i32, 216i32
+    217i32, 218i32, 219i32, 220i32, 221i32, 222i32, 223i32, 224i32, 225i32, 227i32, 228i32, 231i32
+    232i32, 233i32, 234i32, 235i32, 236i32, 237i32, 238i32, 239i32, 240i32, 241i32, 242i32, 244i32
+    245i32, 246i32, 247i32, 248i32, 249i32, 251i32, 252i32, 253i32, 254i32, 257i32, 258i32, 259i32
+    260i32, 261i32, 263i32, 264i32, 269i32, 270i32, 271i32, 273i32, 276i32, 300i32, 301i32, 302i32
+    303i32, 304i32, 305i32, 306i32, 307i32, 308i32, 309i32, 310i32, 311i32, 312i32, 313i32, 314i32
+    315i32, 317i32, 318i32, 319i32, 321i32, 322i32, 323i32, 324i32, 325i32, 326i32, 327i32, 328i32
+    329i32, 330i32, 331i32, 332i32, 333i32, 334i32, 335i32, 336i32, 337i32, 338i32, 339i32, 340i32
+    341i32, 342i32, 343i32, 346i32, 347i32, 348i32, 349i32, 351i32, 352i32, 742i32, 2129i32, 10541i32
+    15126i32, 19618i32, 20900i32, 21206i32, 21242i32, 23581i32, 26286i32, 27082i32, 27114i32, 30967i32, 31396i32, 31706i32
+    39070i32, 42483i32, 42484i32, 42487i32, 47590i32, 47599i32, 47600i32, 47603i32, 47609i32, 47610i32, 47611i32, 47614i32
+    7299303i32, 9914689i32, 10026358i32, 10028789i32, 10039880i32, 10039882i32, 10039883i32, 10210824i32, 10210825i32, 161832015i32, 161832256i32, 161832257i32
+    161832258i32
+]
+
+priv fn geo_row_part_0(idx: u64) -> Option<GeoRow> {
+    match idx {
+        0u64 => .Some(GeoRow { geoid: 2i32, class: 16u32, parent: 10039880i32, iso2: "AG", iso3: "ATG", un_num: 28u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "AG", has_coords: true, lat: "17.078", lon: "-61.807" })
+        1u64 => .Some(GeoRow { geoid: 3i32, class: 16u32, parent: 47614i32, iso2: "AF", iso3: "AFG", un_num: 4u16, dialing: 93u16, currency: "AFN", symbol: "؋", lookup_name: "AF", has_coords: true, lat: "33.831", lon: "66.026" })
+        2u64 => .Some(GeoRow { geoid: 4i32, class: 16u32, parent: 42487i32, iso2: "DZ", iso3: "DZA", un_num: 12u16, dialing: 213u16, currency: "DZD", symbol: "د.ج.‏", lookup_name: "DZ", has_coords: true, lat: "28.163", lon: "2.632" })
+        3u64 => .Some(GeoRow { geoid: 5i32, class: 16u32, parent: 47611i32, iso2: "AZ", iso3: "AZE", un_num: 31u16, dialing: 994u16, currency: "AZN", symbol: "₼", lookup_name: "AZ", has_coords: true, lat: "40.288", lon: "47.532" })
+        4u64 => .Some(GeoRow { geoid: 6i32, class: 16u32, parent: 47610i32, iso2: "AL", iso3: "ALB", un_num: 8u16, dialing: 355u16, currency: "ALL", symbol: "Lekë", lookup_name: "AL", has_coords: true, lat: "41.145", lon: "20.069" })
+        5u64 => .Some(GeoRow { geoid: 7i32, class: 16u32, parent: 47611i32, iso2: "AM", iso3: "ARM", un_num: 51u16, dialing: 374u16, currency: "AMD", symbol: "֏", lookup_name: "AM", has_coords: true, lat: "40.289", lon: "44.948" })
+        6u64 => .Some(GeoRow { geoid: 8i32, class: 16u32, parent: 47610i32, iso2: "AD", iso3: "AND", un_num: 20u16, dialing: 376u16, currency: "EUR", symbol: "€", lookup_name: "AD", has_coords: true, lat: "42.541", lon: "1.576" })
+        7u64 => .Some(GeoRow { geoid: 9i32, class: 16u32, parent: 42484i32, iso2: "AO", iso3: "AGO", un_num: 24u16, dialing: 244u16, currency: "AOA", symbol: "Kz", lookup_name: "AO", has_coords: true, lat: "-12.296", lon: "17.544" })
+        8u64 => .Some(GeoRow { geoid: 10i32, class: 16u32, parent: 26286i32, iso2: "AS", iso3: "ASM", un_num: 16u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "AS", has_coords: true, lat: "-14.307", lon: "-170.718" })
+        9u64 => .Some(GeoRow { geoid: 11i32, class: 16u32, parent: 31396i32, iso2: "AR", iso3: "ARG", un_num: 32u16, dialing: 54u16, currency: "ARS", symbol: "$$", lookup_name: "AR", has_coords: true, lat: "-35.376", lon: "-65.167" })
+        10u64 => .Some(GeoRow { geoid: 12i32, class: 16u32, parent: 10210825i32, iso2: "AU", iso3: "AUS", un_num: 36u16, dialing: 61u16, currency: "AUD", symbol: "$$", lookup_name: "AU", has_coords: true, lat: "-25.730", lon: "134.491" })
+        11u64 => .Some(GeoRow { geoid: 14i32, class: 16u32, parent: 10210824i32, iso2: "AT", iso3: "AUT", un_num: 40u16, dialing: 43u16, currency: "EUR", symbol: "€", lookup_name: "AT", has_coords: true, lat: "47.588", lon: "14.142" })
+        12u64 => .Some(GeoRow { geoid: 17i32, class: 16u32, parent: 47611i32, iso2: "BH", iso3: "BHR", un_num: 48u16, dialing: 973u16, currency: "BHD", symbol: "د.ب.‏", lookup_name: "BH", has_coords: true, lat: "26.019", lon: "50.562" })
+        13u64 => .Some(GeoRow { geoid: 18i32, class: 16u32, parent: 10039880i32, iso2: "BB", iso3: "BRB", un_num: 52u16, dialing: 1u16, currency: "BBD", symbol: "$$", lookup_name: "BB", has_coords: true, lat: "13.180", lon: "-59.559" })
+        14u64 => .Some(GeoRow { geoid: 19i32, class: 16u32, parent: 10039883i32, iso2: "BW", iso3: "BWA", un_num: 72u16, dialing: 267u16, currency: "BWP", symbol: "P", lookup_name: "BW", has_coords: true, lat: "-22.186", lon: "23.814" })
+        15u64 => .Some(GeoRow { geoid: 20i32, class: 16u32, parent: 23581i32, iso2: "BM", iso3: "BMU", un_num: 60u16, dialing: 1u16, currency: "BMD", symbol: "$$", lookup_name: "BM", has_coords: true, lat: "32.313", lon: "-64.756" })
+        16u64 => .Some(GeoRow { geoid: 21i32, class: 16u32, parent: 10210824i32, iso2: "BE", iso3: "BEL", un_num: 56u16, dialing: 32u16, currency: "EUR", symbol: "€", lookup_name: "BE", has_coords: true, lat: "50.643", lon: "4.664" })
+        17u64 => .Some(GeoRow { geoid: 22i32, class: 16u32, parent: 10039880i32, iso2: "BS", iso3: "BHS", un_num: 44u16, dialing: 1u16, currency: "BSD", symbol: "$$", lookup_name: "BS", has_coords: true, lat: "24.628", lon: "-78.034" })
+        18u64 => .Some(GeoRow { geoid: 23i32, class: 16u32, parent: 47614i32, iso2: "BD", iso3: "BGD", un_num: 50u16, dialing: 880u16, currency: "BDT", symbol: "৳", lookup_name: "BD", has_coords: true, lat: "23.845", lon: "90.281" })
+        19u64 => .Some(GeoRow { geoid: 24i32, class: 16u32, parent: 27082i32, iso2: "BZ", iso3: "BLZ", un_num: 84u16, dialing: 501u16, currency: "BZD", symbol: "$$", lookup_name: "BZ", has_coords: true, lat: "17.219", lon: "-88.703" })
+        20u64 => .Some(GeoRow { geoid: 25i32, class: 16u32, parent: 47610i32, iso2: "BA", iso3: "BIH", un_num: 70u16, dialing: 387u16, currency: "BAM", symbol: "KM", lookup_name: "BA", has_coords: true, lat: "44.168", lon: "17.787" })
+        21u64 => .Some(GeoRow { geoid: 26i32, class: 16u32, parent: 31396i32, iso2: "BO", iso3: "BOL", un_num: 68u16, dialing: 591u16, currency: "BOB", symbol: "Bs", lookup_name: "BO", has_coords: true, lat: "-16.715", lon: "-64.666" })
+        22u64 => .Some(GeoRow { geoid: 27i32, class: 16u32, parent: 47599i32, iso2: "MM", iso3: "MMR", un_num: 104u16, dialing: 95u16, currency: "MMK", symbol: "K", lookup_name: "MM", has_coords: true, lat: "21.154", lon: "96.506" })
+        23u64 => .Some(GeoRow { geoid: 28i32, class: 16u32, parent: 42483i32, iso2: "BJ", iso3: "BEN", un_num: 204u16, dialing: 229u16, currency: "XOF", symbol: "F CFA", lookup_name: "BJ", has_coords: true, lat: "9.647", lon: "2.339" })
+        24u64 => .Some(GeoRow { geoid: 29i32, class: 16u32, parent: 47609i32, iso2: "BY", iso3: "BLR", un_num: 112u16, dialing: 375u16, currency: "BYN", symbol: "Br", lookup_name: "BY", has_coords: true, lat: "53.538", lon: "28.046" })
+        25u64 => .Some(GeoRow { geoid: 30i32, class: 16u32, parent: 20900i32, iso2: "SB", iso3: "SLB", un_num: 90u16, dialing: 677u16, currency: "SBD", symbol: "$$", lookup_name: "SB", has_coords: false, lat: "", lon: "" })
+        26u64 => .Some(GeoRow { geoid: 32i32, class: 16u32, parent: 31396i32, iso2: "BR", iso3: "BRA", un_num: 76u16, dialing: 55u16, currency: "BRL", symbol: "R$$", lookup_name: "BR", has_coords: true, lat: "-10.773", lon: "-53.090" })
+        27u64 => .Some(GeoRow { geoid: 34i32, class: 16u32, parent: 47614i32, iso2: "BT", iso3: "BTN", un_num: 64u16, dialing: 975u16, currency: "BTN", symbol: "Nu.", lookup_name: "BT", has_coords: true, lat: "27.415", lon: "90.429" })
+        28u64 => .Some(GeoRow { geoid: 35i32, class: 16u32, parent: 47609i32, iso2: "BG", iso3: "BGR", un_num: 100u16, dialing: 359u16, currency: "EUR", symbol: "€", lookup_name: "BG", has_coords: true, lat: "42.761", lon: "25.231" })
+        29u64 => .Some(GeoRow { geoid: 37i32, class: 16u32, parent: 47599i32, iso2: "BN", iso3: "BRN", un_num: 96u16, dialing: 673u16, currency: "BND", symbol: "$$", lookup_name: "BN", has_coords: true, lat: "4.525", lon: "114.754" })
+        30u64 => .Some(GeoRow { geoid: 38i32, class: 16u32, parent: 47603i32, iso2: "BI", iso3: "BDI", un_num: 108u16, dialing: 257u16, currency: "BIF", symbol: "FBu", lookup_name: "BI", has_coords: false, lat: "", lon: "" })
+        31u64 => .Some(GeoRow { geoid: 39i32, class: 16u32, parent: 23581i32, iso2: "CA", iso3: "CAN", un_num: 124u16, dialing: 1u16, currency: "CAD", symbol: "$$", lookup_name: "CA", has_coords: true, lat: "62.832", lon: "-95.913" })
+        32u64 => .Some(GeoRow { geoid: 40i32, class: 16u32, parent: 47599i32, iso2: "KH", iso3: "KHM", un_num: 116u16, dialing: 855u16, currency: "KHR", symbol: "៛", lookup_name: "KH", has_coords: true, lat: "12.714", lon: "104.923" })
+        33u64 => .Some(GeoRow { geoid: 41i32, class: 16u32, parent: 42484i32, iso2: "TD", iso3: "TCD", un_num: 148u16, dialing: 235u16, currency: "XAF", symbol: "FCFA", lookup_name: "TD", has_coords: false, lat: "", lon: "" })
+        34u64 => .Some(GeoRow { geoid: 42i32, class: 16u32, parent: 47614i32, iso2: "LK", iso3: "LKA", un_num: 144u16, dialing: 94u16, currency: "LKR", symbol: "රු.", lookup_name: "LK", has_coords: true, lat: "7.612", lon: "80.703" })
+        35u64 => .Some(GeoRow { geoid: 43i32, class: 16u32, parent: 42484i32, iso2: "CG", iso3: "COG", un_num: 178u16, dialing: 242u16, currency: "XAF", symbol: "FCFA", lookup_name: "CG", has_coords: false, lat: "", lon: "" })
+        36u64 => .Some(GeoRow { geoid: 44i32, class: 16u32, parent: 42484i32, iso2: "CD", iso3: "COD", un_num: 180u16, dialing: 243u16, currency: "CDF", symbol: "FC", lookup_name: "CD", has_coords: false, lat: "", lon: "" })
+        37u64 => .Some(GeoRow { geoid: 45i32, class: 16u32, parent: 47600i32, iso2: "CN", iso3: "CHN", un_num: 156u16, dialing: 86u16, currency: "CNY", symbol: "¥", lookup_name: "CN", has_coords: true, lat: "36.553", lon: "103.975" })
+        38u64 => .Some(GeoRow { geoid: 46i32, class: 16u32, parent: 31396i32, iso2: "CL", iso3: "CHL", un_num: 152u16, dialing: 56u16, currency: "CLP", symbol: "$$", lookup_name: "CL", has_coords: true, lat: "-37.743", lon: "-71.364" })
+        39u64 => .Some(GeoRow { geoid: 49i32, class: 16u32, parent: 42484i32, iso2: "CM", iso3: "CMR", un_num: 120u16, dialing: 237u16, currency: "XAF", symbol: "FCFA", lookup_name: "CM", has_coords: true, lat: "5.689", lon: "12.724" })
+        40u64 => .Some(GeoRow { geoid: 50i32, class: 16u32, parent: 47603i32, iso2: "KM", iso3: "COM", un_num: 174u16, dialing: 269u16, currency: "KMF", symbol: "CF", lookup_name: "KM", has_coords: false, lat: "", lon: "" })
+        41u64 => .Some(GeoRow { geoid: 51i32, class: 16u32, parent: 31396i32, iso2: "CO", iso3: "COL", un_num: 170u16, dialing: 57u16, currency: "COP", symbol: "$$", lookup_name: "CO", has_coords: true, lat: "3.900", lon: "-73.077" })
+        42u64 => .Some(GeoRow { geoid: 54i32, class: 16u32, parent: 27082i32, iso2: "CR", iso3: "CRI", un_num: 188u16, dialing: 506u16, currency: "CRC", symbol: "₡", lookup_name: "CR", has_coords: true, lat: "9.971", lon: "-84.192" })
+        43u64 => .Some(GeoRow { geoid: 55i32, class: 16u32, parent: 42484i32, iso2: "CF", iso3: "CAF", un_num: 140u16, dialing: 236u16, currency: "XAF", symbol: "FCFA", lookup_name: "CF", has_coords: false, lat: "", lon: "" })
+        44u64 => .Some(GeoRow { geoid: 56i32, class: 16u32, parent: 10039880i32, iso2: "CU", iso3: "CUB", un_num: 192u16, dialing: 53u16, currency: "CUP", symbol: "$$", lookup_name: "CU", has_coords: true, lat: "21.622", lon: "-79.035" })
+        45u64 => .Some(GeoRow { geoid: 57i32, class: 16u32, parent: 42483i32, iso2: "CV", iso3: "CPV", un_num: 132u16, dialing: 238u16, currency: "CVE", symbol: "​", lookup_name: "CV", has_coords: false, lat: "", lon: "" })
+        46u64 => .Some(GeoRow { geoid: 59i32, class: 16u32, parent: 47611i32, iso2: "CY", iso3: "CYP", un_num: 196u16, dialing: 357u16, currency: "EUR", symbol: "€", lookup_name: "CY", has_coords: true, lat: "35.043", lon: "33.219" })
+        47u64 => .Some(GeoRow { geoid: 61i32, class: 16u32, parent: 10039882i32, iso2: "DK", iso3: "DNK", un_num: 208u16, dialing: 45u16, currency: "DKK", symbol: "kr.", lookup_name: "DK", has_coords: true, lat: "55.963", lon: "10.046" })
+        48u64 => .Some(GeoRow { geoid: 62i32, class: 16u32, parent: 47603i32, iso2: "DJ", iso3: "DJI", un_num: 262u16, dialing: 253u16, currency: "DJF", symbol: "Fdj", lookup_name: "DJ", has_coords: false, lat: "", lon: "" })
+        49u64 => .Some(GeoRow { geoid: 63i32, class: 16u32, parent: 10039880i32, iso2: "DM", iso3: "DMA", un_num: 212u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "DM", has_coords: false, lat: "", lon: "" })
+        50u64 => .Some(GeoRow { geoid: 65i32, class: 16u32, parent: 10039880i32, iso2: "DO", iso3: "DOM", un_num: 214u16, dialing: 1u16, currency: "DOP", symbol: "RD$$", lookup_name: "DO", has_coords: true, lat: "18.895", lon: "-70.493" })
+        51u64 => .Some(GeoRow { geoid: 66i32, class: 16u32, parent: 31396i32, iso2: "EC", iso3: "ECU", un_num: 218u16, dialing: 593u16, currency: "USD", symbol: "$$", lookup_name: "EC", has_coords: true, lat: "-1.425", lon: "-78.765" })
+        52u64 => .Some(GeoRow { geoid: 67i32, class: 16u32, parent: 42487i32, iso2: "EG", iso3: "EGY", un_num: 818u16, dialing: 20u16, currency: "EGP", symbol: "ج.م.‏", lookup_name: "EG", has_coords: true, lat: "26.494", lon: "29.871" })
+        53u64 => .Some(GeoRow { geoid: 68i32, class: 16u32, parent: 10039882i32, iso2: "IE", iso3: "IRL", un_num: 372u16, dialing: 353u16, currency: "EUR", symbol: "€", lookup_name: "IE", has_coords: true, lat: "53.175", lon: "-8.151" })
+        54u64 => .Some(GeoRow { geoid: 69i32, class: 16u32, parent: 42484i32, iso2: "GQ", iso3: "GNQ", un_num: 226u16, dialing: 240u16, currency: "XAF", symbol: "FCFA", lookup_name: "GQ", has_coords: false, lat: "", lon: "" })
+        55u64 => .Some(GeoRow { geoid: 70i32, class: 16u32, parent: 10039882i32, iso2: "EE", iso3: "EST", un_num: 233u16, dialing: 372u16, currency: "EUR", symbol: "€", lookup_name: "EE", has_coords: true, lat: "58.674", lon: "25.542" })
+        56u64 => .Some(GeoRow { geoid: 71i32, class: 16u32, parent: 47603i32, iso2: "ER", iso3: "ERI", un_num: 232u16, dialing: 291u16, currency: "ERN", symbol: "Nfk", lookup_name: "ER", has_coords: false, lat: "", lon: "" })
+        57u64 => .Some(GeoRow { geoid: 72i32, class: 16u32, parent: 27082i32, iso2: "SV", iso3: "SLV", un_num: 222u16, dialing: 503u16, currency: "USD", symbol: "$$", lookup_name: "SV", has_coords: true, lat: "13.736", lon: "-88.867" })
+        58u64 => .Some(GeoRow { geoid: 73i32, class: 16u32, parent: 47603i32, iso2: "ET", iso3: "ETH", un_num: 231u16, dialing: 251u16, currency: "ETB", symbol: "Br", lookup_name: "ET", has_coords: true, lat: "8.626", lon: "39.637" })
+        59u64 => .Some(GeoRow { geoid: 75i32, class: 16u32, parent: 47609i32, iso2: "CZ", iso3: "CZE", un_num: 203u16, dialing: 420u16, currency: "CZK", symbol: "Kč", lookup_name: "CZ", has_coords: true, lat: "49.742", lon: "15.338" })
+        60u64 => .Some(GeoRow { geoid: 77i32, class: 16u32, parent: 10039882i32, iso2: "FI", iso3: "FIN", un_num: 246u16, dialing: 358u16, currency: "EUR", symbol: "€", lookup_name: "FI", has_coords: true, lat: "64.504", lon: "26.211" })
+        61u64 => .Some(GeoRow { geoid: 78i32, class: 16u32, parent: 20900i32, iso2: "FJ", iso3: "FJI", un_num: 242u16, dialing: 679u16, currency: "FJD", symbol: "$$", lookup_name: "FJ", has_coords: true, lat: "-17.819", lon: "177.973" })
+        62u64 => .Some(GeoRow { geoid: 80i32, class: 16u32, parent: 21206i32, iso2: "FM", iso3: "FSM", un_num: 583u16, dialing: 691u16, currency: "USD", symbol: "US$$", lookup_name: "FM", has_coords: false, lat: "", lon: "" })
+        63u64 => .Some(GeoRow { geoid: 81i32, class: 16u32, parent: 10039882i32, iso2: "FO", iso3: "FRO", un_num: 234u16, dialing: 298u16, currency: "DKK", symbol: "kr", lookup_name: "FO", has_coords: false, lat: "", lon: "" })
+        64u64 => .Some(GeoRow { geoid: 84i32, class: 16u32, parent: 10210824i32, iso2: "FR", iso3: "FRA", un_num: 250u16, dialing: 33u16, currency: "EUR", symbol: "€", lookup_name: "FR", has_coords: true, lat: "46.564", lon: "2.552" })
+        65u64 => .Some(GeoRow { geoid: 86i32, class: 16u32, parent: 42483i32, iso2: "GM", iso3: "GMB", un_num: 270u16, dialing: 220u16, currency: "GMD", symbol: "D", lookup_name: "GM", has_coords: false, lat: "", lon: "" })
+        66u64 => .Some(GeoRow { geoid: 87i32, class: 16u32, parent: 42484i32, iso2: "GA", iso3: "GAB", un_num: 266u16, dialing: 241u16, currency: "XAF", symbol: "FCFA", lookup_name: "GA", has_coords: false, lat: "", lon: "" })
+        67u64 => .Some(GeoRow { geoid: 88i32, class: 16u32, parent: 47611i32, iso2: "GE", iso3: "GEO", un_num: 268u16, dialing: 995u16, currency: "GEL", symbol: "₾", lookup_name: "GE", has_coords: true, lat: "42.176", lon: "43.517" })
+        68u64 => .Some(GeoRow { geoid: 89i32, class: 16u32, parent: 42483i32, iso2: "GH", iso3: "GHA", un_num: 288u16, dialing: 233u16, currency: "GHS", symbol: "GH₵", lookup_name: "GH", has_coords: true, lat: "7.960", lon: "-1.207" })
+        69u64 => .Some(GeoRow { geoid: 90i32, class: 16u32, parent: 47610i32, iso2: "GI", iso3: "GIB", un_num: 292u16, dialing: 350u16, currency: "GIP", symbol: "£", lookup_name: "GI", has_coords: true, lat: "36.132", lon: "-5.353" })
+        _ => .None
+    }
+}
+
+priv fn geo_row_part_1(idx: u64) -> Option<GeoRow> {
+    match idx {
+        70u64 => .Some(GeoRow { geoid: 91i32, class: 16u32, parent: 10039880i32, iso2: "GD", iso3: "GRD", un_num: 308u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "GD", has_coords: false, lat: "", lon: "" })
+        71u64 => .Some(GeoRow { geoid: 93i32, class: 16u32, parent: 23581i32, iso2: "GL", iso3: "GRL", un_num: 304u16, dialing: 299u16, currency: "DKK", symbol: "kr.", lookup_name: "GL", has_coords: true, lat: "74.710", lon: "-41.391" })
+        72u64 => .Some(GeoRow { geoid: 94i32, class: 16u32, parent: 10210824i32, iso2: "DE", iso3: "DEU", un_num: 276u16, dialing: 49u16, currency: "EUR", symbol: "€", lookup_name: "DE", has_coords: true, lat: "51.106", lon: "10.381" })
+        73u64 => .Some(GeoRow { geoid: 98i32, class: 16u32, parent: 47610i32, iso2: "GR", iso3: "GRC", un_num: 300u16, dialing: 30u16, currency: "EUR", symbol: "€", lookup_name: "GR", has_coords: true, lat: "39.075", lon: "22.955" })
+        74u64 => .Some(GeoRow { geoid: 99i32, class: 16u32, parent: 27082i32, iso2: "GT", iso3: "GTM", un_num: 320u16, dialing: 502u16, currency: "GTQ", symbol: "Q", lookup_name: "GT", has_coords: true, lat: "15.695", lon: "-90.359" })
+        75u64 => .Some(GeoRow { geoid: 100i32, class: 16u32, parent: 42483i32, iso2: "GN", iso3: "GIN", un_num: 324u16, dialing: 224u16, currency: "GNF", symbol: "FG", lookup_name: "GN", has_coords: false, lat: "", lon: "" })
+        76u64 => .Some(GeoRow { geoid: 101i32, class: 16u32, parent: 31396i32, iso2: "GY", iso3: "GUY", un_num: 328u16, dialing: 592u16, currency: "GYD", symbol: "$$", lookup_name: "GY", has_coords: false, lat: "", lon: "" })
+        77u64 => .Some(GeoRow { geoid: 103i32, class: 16u32, parent: 10039880i32, iso2: "HT", iso3: "HTI", un_num: 332u16, dialing: 509u16, currency: "HTG", symbol: "G", lookup_name: "HT", has_coords: true, lat: "18.935", lon: "-72.685" })
+        78u64 => .Some(GeoRow { geoid: 104i32, class: 16u32, parent: 47600i32, iso2: "HK", iso3: "HKG", un_num: 344u16, dialing: 852u16, currency: "HKD", symbol: "HK$$", lookup_name: "HK", has_coords: true, lat: "22.352", lon: "114.139" })
+        79u64 => .Some(GeoRow { geoid: 106i32, class: 16u32, parent: 27082i32, iso2: "HN", iso3: "HND", un_num: 340u16, dialing: 504u16, currency: "HNL", symbol: "L", lookup_name: "HN", has_coords: true, lat: "14.819", lon: "-86.615" })
+        80u64 => .Some(GeoRow { geoid: 108i32, class: 16u32, parent: 47610i32, iso2: "HR", iso3: "HRV", un_num: 191u16, dialing: 385u16, currency: "EUR", symbol: "€", lookup_name: "HR", has_coords: true, lat: "45.075", lon: "16.405" })
+        81u64 => .Some(GeoRow { geoid: 109i32, class: 16u32, parent: 47609i32, iso2: "HU", iso3: "HUN", un_num: 348u16, dialing: 36u16, currency: "HUF", symbol: "Ft", lookup_name: "HU", has_coords: true, lat: "47.161", lon: "19.395" })
+        82u64 => .Some(GeoRow { geoid: 110i32, class: 16u32, parent: 10039882i32, iso2: "IS", iso3: "ISL", un_num: 352u16, dialing: 354u16, currency: "ISK", symbol: "kr.", lookup_name: "IS", has_coords: true, lat: "64.997", lon: "-18.570" })
+        83u64 => .Some(GeoRow { geoid: 111i32, class: 16u32, parent: 47599i32, iso2: "ID", iso3: "IDN", un_num: 360u16, dialing: 62u16, currency: "IDR", symbol: "Rp", lookup_name: "ID", has_coords: true, lat: "-2.222", lon: "117.240" })
+        84u64 => .Some(GeoRow { geoid: 113i32, class: 16u32, parent: 47614i32, iso2: "IN", iso3: "IND", un_num: 356u16, dialing: 91u16, currency: "INR", symbol: "₹", lookup_name: "IN", has_coords: true, lat: "22.758", lon: "79.566" })
+        85u64 => .Some(GeoRow { geoid: 114i32, class: 16u32, parent: 47603i32, iso2: "IO", iso3: "IOT", un_num: 86u16, dialing: 246u16, currency: "USD", symbol: "US$$", lookup_name: "IO", has_coords: false, lat: "", lon: "" })
+        86u64 => .Some(GeoRow { geoid: 116i32, class: 16u32, parent: 47614i32, iso2: "IR", iso3: "IRN", un_num: 364u16, dialing: 98u16, currency: "IRR", symbol: "ریال", lookup_name: "IR", has_coords: true, lat: "32.565", lon: "54.274" })
+        87u64 => .Some(GeoRow { geoid: 117i32, class: 16u32, parent: 47611i32, iso2: "IL", iso3: "ISR", un_num: 376u16, dialing: 972u16, currency: "ILS", symbol: "₪", lookup_name: "IL", has_coords: true, lat: "31.448", lon: "35.060" })
+        88u64 => .Some(GeoRow { geoid: 118i32, class: 16u32, parent: 47610i32, iso2: "IT", iso3: "ITA", un_num: 380u16, dialing: 39u16, currency: "EUR", symbol: "€", lookup_name: "IT", has_coords: true, lat: "42.791", lon: "12.078" })
+        89u64 => .Some(GeoRow { geoid: 119i32, class: 16u32, parent: 42483i32, iso2: "CI", iso3: "CIV", un_num: 384u16, dialing: 225u16, currency: "XOF", symbol: "F CFA", lookup_name: "CI", has_coords: false, lat: "", lon: "" })
+        90u64 => .Some(GeoRow { geoid: 121i32, class: 16u32, parent: 47611i32, iso2: "IQ", iso3: "IRQ", un_num: 368u16, dialing: 964u16, currency: "IQD", symbol: "د.ع.‏", lookup_name: "IQ", has_coords: true, lat: "33.048", lon: "43.772" })
+        91u64 => .Some(GeoRow { geoid: 122i32, class: 16u32, parent: 47600i32, iso2: "JP", iso3: "JPN", un_num: 392u16, dialing: 81u16, currency: "JPY", symbol: "¥", lookup_name: "JP", has_coords: true, lat: "37.549", lon: "137.968" })
+        92u64 => .Some(GeoRow { geoid: 124i32, class: 16u32, parent: 10039880i32, iso2: "JM", iso3: "JAM", un_num: 388u16, dialing: 1u16, currency: "JMD", symbol: "$$", lookup_name: "JM", has_coords: true, lat: "18.151", lon: "-77.319" })
+        93u64 => .Some(GeoRow { geoid: 125i32, class: 16u32, parent: 10039882i32, iso2: "SJ", iso3: "SJM", un_num: 744u16, dialing: 47u16, currency: "NOK", symbol: "kr", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        94u64 => .Some(GeoRow { geoid: 126i32, class: 16u32, parent: 47611i32, iso2: "JO", iso3: "JOR", un_num: 400u16, dialing: 962u16, currency: "JOD", symbol: "د.أ.‏", lookup_name: "JO", has_coords: true, lat: "31.245", lon: "36.783" })
+        95u64 => .Some(GeoRow { geoid: 127i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        96u64 => .Some(GeoRow { geoid: 129i32, class: 16u32, parent: 47603i32, iso2: "KE", iso3: "KEN", un_num: 404u16, dialing: 254u16, currency: "KES", symbol: "Ksh", lookup_name: "KE", has_coords: true, lat: "0.530", lon: "37.858" })
+        97u64 => .Some(GeoRow { geoid: 130i32, class: 16u32, parent: 47590i32, iso2: "KG", iso3: "KGZ", un_num: 417u16, dialing: 996u16, currency: "KGS", symbol: "сом", lookup_name: "KG", has_coords: true, lat: "41.465", lon: "74.555" })
+        98u64 => .Some(GeoRow { geoid: 131i32, class: 16u32, parent: 47600i32, iso2: "KP", iso3: "PRK", un_num: 408u16, dialing: 850u16, currency: "KPW", symbol: "¤", lookup_name: "KP", has_coords: true, lat: "40.143", lon: "127.187" })
+        99u64 => .Some(GeoRow { geoid: 133i32, class: 16u32, parent: 21206i32, iso2: "KI", iso3: "KIR", un_num: 296u16, dialing: 686u16, currency: "AUD", symbol: "$$", lookup_name: "KI", has_coords: false, lat: "", lon: "" })
+        100u64 => .Some(GeoRow { geoid: 134i32, class: 16u32, parent: 47600i32, iso2: "KR", iso3: "KOR", un_num: 410u16, dialing: 82u16, currency: "KRW", symbol: "₩", lookup_name: "KR", has_coords: true, lat: "36.369", lon: "127.821" })
+        101u64 => .Some(GeoRow { geoid: 136i32, class: 16u32, parent: 47611i32, iso2: "KW", iso3: "KWT", un_num: 414u16, dialing: 965u16, currency: "KWD", symbol: "د.ك.‏", lookup_name: "KW", has_coords: true, lat: "29.349", lon: "47.590" })
+        102u64 => .Some(GeoRow { geoid: 137i32, class: 16u32, parent: 47590i32, iso2: "KZ", iso3: "KAZ", un_num: 398u16, dialing: 7u16, currency: "KZT", symbol: "₸", lookup_name: "KZ", has_coords: true, lat: "48.160", lon: "67.204" })
+        103u64 => .Some(GeoRow { geoid: 138i32, class: 16u32, parent: 47599i32, iso2: "LA", iso3: "LAO", un_num: 418u16, dialing: 856u16, currency: "LAK", symbol: "₭", lookup_name: "LA", has_coords: true, lat: "18.501", lon: "103.765" })
+        104u64 => .Some(GeoRow { geoid: 139i32, class: 16u32, parent: 47611i32, iso2: "LB", iso3: "LBN", un_num: 422u16, dialing: 961u16, currency: "LBP", symbol: "ل.ل.‏", lookup_name: "LB", has_coords: true, lat: "33.920", lon: "35.888" })
+        105u64 => .Some(GeoRow { geoid: 140i32, class: 16u32, parent: 10039882i32, iso2: "LV", iso3: "LVA", un_num: 428u16, dialing: 371u16, currency: "EUR", symbol: "€", lookup_name: "LV", has_coords: true, lat: "56.854", lon: "24.929" })
+        106u64 => .Some(GeoRow { geoid: 141i32, class: 16u32, parent: 10039882i32, iso2: "LT", iso3: "LTU", un_num: 440u16, dialing: 370u16, currency: "EUR", symbol: "€", lookup_name: "LT", has_coords: true, lat: "55.336", lon: "23.897" })
+        107u64 => .Some(GeoRow { geoid: 142i32, class: 16u32, parent: 42483i32, iso2: "LR", iso3: "LBR", un_num: 430u16, dialing: 231u16, currency: "LRD", symbol: "$$", lookup_name: "LR", has_coords: false, lat: "", lon: "" })
+        108u64 => .Some(GeoRow { geoid: 143i32, class: 16u32, parent: 47609i32, iso2: "SK", iso3: "SVK", un_num: 703u16, dialing: 421u16, currency: "EUR", symbol: "€", lookup_name: "SK", has_coords: true, lat: "48.707", lon: "19.486" })
+        109u64 => .Some(GeoRow { geoid: 145i32, class: 16u32, parent: 10210824i32, iso2: "LI", iso3: "LIE", un_num: 438u16, dialing: 423u16, currency: "CHF", symbol: "CHF", lookup_name: "LI", has_coords: true, lat: "47.152", lon: "9.555" })
+        110u64 => .Some(GeoRow { geoid: 146i32, class: 16u32, parent: 10039883i32, iso2: "LS", iso3: "LSO", un_num: 426u16, dialing: 266u16, currency: "ZAR", symbol: "R", lookup_name: "LS", has_coords: false, lat: "", lon: "" })
+        111u64 => .Some(GeoRow { geoid: 147i32, class: 16u32, parent: 10210824i32, iso2: "LU", iso3: "LUX", un_num: 442u16, dialing: 352u16, currency: "EUR", symbol: "€", lookup_name: "LU", has_coords: true, lat: "49.771", lon: "6.095" })
+        112u64 => .Some(GeoRow { geoid: 148i32, class: 16u32, parent: 42487i32, iso2: "LY", iso3: "LBY", un_num: 434u16, dialing: 218u16, currency: "LYD", symbol: "د.ل.‏", lookup_name: "LY", has_coords: true, lat: "27.044", lon: "18.023" })
+        113u64 => .Some(GeoRow { geoid: 149i32, class: 16u32, parent: 47603i32, iso2: "MG", iso3: "MDG", un_num: 450u16, dialing: 261u16, currency: "MGA", symbol: "Ar", lookup_name: "MG", has_coords: false, lat: "", lon: "" })
+        114u64 => .Some(GeoRow { geoid: 151i32, class: 16u32, parent: 47600i32, iso2: "MO", iso3: "MAC", un_num: 446u16, dialing: 853u16, currency: "MOP", symbol: "MOP$$", lookup_name: "MO", has_coords: true, lat: "22.157", lon: "113.559" })
+        115u64 => .Some(GeoRow { geoid: 152i32, class: 16u32, parent: 47609i32, iso2: "MD", iso3: "MDA", un_num: 498u16, dialing: 373u16, currency: "MDL", symbol: "L", lookup_name: "MD", has_coords: true, lat: "47.199", lon: "28.465" })
+        116u64 => .Some(GeoRow { geoid: 154i32, class: 16u32, parent: 47600i32, iso2: "MN", iso3: "MNG", un_num: 496u16, dialing: 976u16, currency: "MNT", symbol: "₮", lookup_name: "MN", has_coords: true, lat: "46.836", lon: "103.067" })
+        117u64 => .Some(GeoRow { geoid: 156i32, class: 16u32, parent: 47603i32, iso2: "MW", iso3: "MWI", un_num: 454u16, dialing: 265u16, currency: "MWK", symbol: "MK", lookup_name: "MW", has_coords: false, lat: "", lon: "" })
+        118u64 => .Some(GeoRow { geoid: 157i32, class: 16u32, parent: 42483i32, iso2: "ML", iso3: "MLI", un_num: 466u16, dialing: 223u16, currency: "XOF", symbol: "F CFA", lookup_name: "ML", has_coords: false, lat: "", lon: "" })
+        119u64 => .Some(GeoRow { geoid: 158i32, class: 16u32, parent: 10210824i32, iso2: "MC", iso3: "MCO", un_num: 492u16, dialing: 377u16, currency: "EUR", symbol: "€", lookup_name: "MC", has_coords: true, lat: "43.738", lon: "7.425" })
+        120u64 => .Some(GeoRow { geoid: 159i32, class: 16u32, parent: 42487i32, iso2: "MA", iso3: "MAR", un_num: 504u16, dialing: 212u16, currency: "MAD", symbol: "د.م.‏", lookup_name: "MA", has_coords: true, lat: "31.838", lon: "-6.374" })
+        121u64 => .Some(GeoRow { geoid: 160i32, class: 16u32, parent: 47603i32, iso2: "MU", iso3: "MUS", un_num: 480u16, dialing: 230u16, currency: "MUR", symbol: "Rs", lookup_name: "MU", has_coords: false, lat: "", lon: "" })
+        122u64 => .Some(GeoRow { geoid: 162i32, class: 16u32, parent: 42483i32, iso2: "MR", iso3: "MRT", un_num: 478u16, dialing: 222u16, currency: "MRU", symbol: "أ.م.", lookup_name: "MR", has_coords: false, lat: "", lon: "" })
+        123u64 => .Some(GeoRow { geoid: 163i32, class: 16u32, parent: 47610i32, iso2: "MT", iso3: "MLT", un_num: 470u16, dialing: 356u16, currency: "EUR", symbol: "€", lookup_name: "MT", has_coords: true, lat: "35.888", lon: "14.442" })
+        124u64 => .Some(GeoRow { geoid: 164i32, class: 16u32, parent: 47611i32, iso2: "OM", iso3: "OMN", un_num: 512u16, dialing: 968u16, currency: "OMR", symbol: "ر.ع.‏", lookup_name: "OM", has_coords: true, lat: "20.605", lon: "56.095" })
+        125u64 => .Some(GeoRow { geoid: 165i32, class: 16u32, parent: 47614i32, iso2: "MV", iso3: "MDV", un_num: 462u16, dialing: 960u16, currency: "MVR", symbol: "ރ.", lookup_name: "MV", has_coords: false, lat: "", lon: "" })
+        126u64 => .Some(GeoRow { geoid: 166i32, class: 16u32, parent: 27082i32, iso2: "MX", iso3: "MEX", un_num: 484u16, dialing: 52u16, currency: "MXN", symbol: "$$", lookup_name: "MX", has_coords: true, lat: "23.950", lon: "-102.533" })
+        127u64 => .Some(GeoRow { geoid: 167i32, class: 16u32, parent: 47599i32, iso2: "MY", iso3: "MYS", un_num: 458u16, dialing: 60u16, currency: "MYR", symbol: "RM", lookup_name: "MY", has_coords: true, lat: "3.788", lon: "102.313" })
+        128u64 => .Some(GeoRow { geoid: 168i32, class: 16u32, parent: 47603i32, iso2: "MZ", iso3: "MOZ", un_num: 508u16, dialing: 258u16, currency: "MZN", symbol: "MTn", lookup_name: "MZ", has_coords: false, lat: "", lon: "" })
+        129u64 => .Some(GeoRow { geoid: 173i32, class: 16u32, parent: 42483i32, iso2: "NE", iso3: "NER", un_num: 562u16, dialing: 227u16, currency: "XOF", symbol: "F CFA", lookup_name: "NE", has_coords: false, lat: "", lon: "" })
+        130u64 => .Some(GeoRow { geoid: 174i32, class: 16u32, parent: 20900i32, iso2: "VU", iso3: "VUT", un_num: 548u16, dialing: 678u16, currency: "VUV", symbol: "VT", lookup_name: "VU", has_coords: false, lat: "", lon: "" })
+        131u64 => .Some(GeoRow { geoid: 175i32, class: 16u32, parent: 42483i32, iso2: "NG", iso3: "NGA", un_num: 566u16, dialing: 234u16, currency: "NGN", symbol: "₦", lookup_name: "NG", has_coords: true, lat: "9.593", lon: "8.105" })
+        132u64 => .Some(GeoRow { geoid: 176i32, class: 16u32, parent: 10210824i32, iso2: "NL", iso3: "NLD", un_num: 528u16, dialing: 31u16, currency: "EUR", symbol: "€", lookup_name: "NL", has_coords: true, lat: "52.247", lon: "5.512" })
+        133u64 => .Some(GeoRow { geoid: 177i32, class: 16u32, parent: 10039882i32, iso2: "NO", iso3: "NOR", un_num: 578u16, dialing: 47u16, currency: "NOK", symbol: "kr", lookup_name: "NO", has_coords: true, lat: "64.455", lon: "11.503" })
+        134u64 => .Some(GeoRow { geoid: 178i32, class: 16u32, parent: 47614i32, iso2: "NP", iso3: "NPL", un_num: 524u16, dialing: 977u16, currency: "NPR", symbol: "नेरू", lookup_name: "NP", has_coords: true, lat: "28.253", lon: "83.944" })
+        135u64 => .Some(GeoRow { geoid: 180i32, class: 16u32, parent: 21206i32, iso2: "NR", iso3: "NRU", un_num: 520u16, dialing: 674u16, currency: "AUD", symbol: "$$", lookup_name: "NR", has_coords: false, lat: "", lon: "" })
+        136u64 => .Some(GeoRow { geoid: 181i32, class: 16u32, parent: 31396i32, iso2: "SR", iso3: "SUR", un_num: 740u16, dialing: 597u16, currency: "SRD", symbol: "$$", lookup_name: "SR", has_coords: false, lat: "", lon: "" })
+        137u64 => .Some(GeoRow { geoid: 182i32, class: 16u32, parent: 27082i32, iso2: "NI", iso3: "NIC", un_num: 558u16, dialing: 505u16, currency: "NIO", symbol: "C$$", lookup_name: "NI", has_coords: true, lat: "12.840", lon: "-85.035" })
+        138u64 => .Some(GeoRow { geoid: 183i32, class: 16u32, parent: 10210825i32, iso2: "NZ", iso3: "NZL", un_num: 554u16, dialing: 64u16, currency: "NZD", symbol: "$$", lookup_name: "NZ", has_coords: true, lat: "-42.633", lon: "172.371" })
+        139u64 => .Some(GeoRow { geoid: 184i32, class: 16u32, parent: 47611i32, iso2: "PS", iso3: "PSE", un_num: 275u16, dialing: 972u16, currency: "ILS", symbol: "₪", lookup_name: "PS", has_coords: false, lat: "", lon: "" })
+        _ => .None
+    }
+}
+
+priv fn geo_row_part_2(idx: u64) -> Option<GeoRow> {
+    match idx {
+        140u64 => .Some(GeoRow { geoid: 185i32, class: 16u32, parent: 31396i32, iso2: "PY", iso3: "PRY", un_num: 600u16, dialing: 595u16, currency: "PYG", symbol: "₲", lookup_name: "PY", has_coords: true, lat: "-23.236", lon: "-58.391" })
+        141u64 => .Some(GeoRow { geoid: 187i32, class: 16u32, parent: 31396i32, iso2: "PE", iso3: "PER", un_num: 604u16, dialing: 51u16, currency: "PEN", symbol: "S/", lookup_name: "PE", has_coords: true, lat: "-9.164", lon: "-74.375" })
+        142u64 => .Some(GeoRow { geoid: 190i32, class: 16u32, parent: 47614i32, iso2: "PK", iso3: "PAK", un_num: 586u16, dialing: 92u16, currency: "PKR", symbol: "Rs", lookup_name: "PK", has_coords: true, lat: "29.967", lon: "69.386" })
+        143u64 => .Some(GeoRow { geoid: 191i32, class: 16u32, parent: 47609i32, iso2: "PL", iso3: "POL", un_num: 616u16, dialing: 48u16, currency: "PLN", symbol: "zł", lookup_name: "PL", has_coords: true, lat: "52.125", lon: "19.399" })
+        144u64 => .Some(GeoRow { geoid: 192i32, class: 16u32, parent: 27082i32, iso2: "PA", iso3: "PAN", un_num: 591u16, dialing: 507u16, currency: "PAB", symbol: "B/.", lookup_name: "PA", has_coords: true, lat: "8.517", lon: "-80.112" })
+        145u64 => .Some(GeoRow { geoid: 193i32, class: 16u32, parent: 47610i32, iso2: "PT", iso3: "PRT", un_num: 620u16, dialing: 351u16, currency: "EUR", symbol: "€", lookup_name: "PT", has_coords: true, lat: "39.599", lon: "-8.501" })
+        146u64 => .Some(GeoRow { geoid: 194i32, class: 16u32, parent: 20900i32, iso2: "PG", iso3: "PNG", un_num: 598u16, dialing: 675u16, currency: "PGK", symbol: "K", lookup_name: "PG", has_coords: false, lat: "", lon: "" })
+        147u64 => .Some(GeoRow { geoid: 195i32, class: 16u32, parent: 21206i32, iso2: "PW", iso3: "PLW", un_num: 585u16, dialing: 680u16, currency: "USD", symbol: "US$$", lookup_name: "PW", has_coords: false, lat: "", lon: "" })
+        148u64 => .Some(GeoRow { geoid: 196i32, class: 16u32, parent: 42483i32, iso2: "GW", iso3: "GNB", un_num: 624u16, dialing: 245u16, currency: "XOF", symbol: "𞤅𞤊𞤀", lookup_name: "GW", has_coords: false, lat: "", lon: "" })
+        149u64 => .Some(GeoRow { geoid: 197i32, class: 16u32, parent: 47611i32, iso2: "QA", iso3: "QAT", un_num: 634u16, dialing: 974u16, currency: "QAR", symbol: "ر.ق.‏", lookup_name: "QA", has_coords: true, lat: "25.315", lon: "51.191" })
+        150u64 => .Some(GeoRow { geoid: 198i32, class: 16u32, parent: 47603i32, iso2: "RE", iso3: "REU", un_num: 638u16, dialing: 262u16, currency: "EUR", symbol: "€", lookup_name: "RE", has_coords: false, lat: "", lon: "" })
+        151u64 => .Some(GeoRow { geoid: 199i32, class: 16u32, parent: 21206i32, iso2: "MH", iso3: "MHL", un_num: 584u16, dialing: 692u16, currency: "USD", symbol: "$$", lookup_name: "MH", has_coords: false, lat: "", lon: "" })
+        152u64 => .Some(GeoRow { geoid: 200i32, class: 16u32, parent: 47609i32, iso2: "RO", iso3: "ROU", un_num: 642u16, dialing: 40u16, currency: "RON", symbol: "lei", lookup_name: "RO", has_coords: true, lat: "45.844", lon: "24.969" })
+        153u64 => .Some(GeoRow { geoid: 201i32, class: 16u32, parent: 47599i32, iso2: "PH", iso3: "PHL", un_num: 608u16, dialing: 63u16, currency: "PHP", symbol: "₱", lookup_name: "PH", has_coords: true, lat: "11.772", lon: "122.879" })
+        154u64 => .Some(GeoRow { geoid: 202i32, class: 16u32, parent: 10039880i32, iso2: "PR", iso3: "PRI", un_num: 630u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "PR", has_coords: true, lat: "18.221", lon: "-66.414" })
+        155u64 => .Some(GeoRow { geoid: 203i32, class: 16u32, parent: 47609i32, iso2: "RU", iso3: "RUS", un_num: 643u16, dialing: 7u16, currency: "RUB", symbol: "₽", lookup_name: "RU", has_coords: true, lat: "61.988", lon: "96.689" })
+        156u64 => .Some(GeoRow { geoid: 204i32, class: 16u32, parent: 47603i32, iso2: "RW", iso3: "RWA", un_num: 646u16, dialing: 250u16, currency: "RWF", symbol: "RF", lookup_name: "RW", has_coords: false, lat: "", lon: "" })
+        157u64 => .Some(GeoRow { geoid: 205i32, class: 16u32, parent: 47611i32, iso2: "SA", iso3: "SAU", un_num: 682u16, dialing: 966u16, currency: "SAR", symbol: "ر.س.‏", lookup_name: "SA", has_coords: true, lat: "24.127", lon: "44.544" })
+        158u64 => .Some(GeoRow { geoid: 206i32, class: 16u32, parent: 23581i32, iso2: "PM", iso3: "SPM", un_num: 666u16, dialing: 508u16, currency: "EUR", symbol: "€", lookup_name: "PM", has_coords: false, lat: "", lon: "" })
+        159u64 => .Some(GeoRow { geoid: 207i32, class: 16u32, parent: 10039880i32, iso2: "KN", iso3: "KNA", un_num: 659u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "KN", has_coords: false, lat: "", lon: "" })
+        160u64 => .Some(GeoRow { geoid: 208i32, class: 16u32, parent: 47603i32, iso2: "SC", iso3: "SYC", un_num: 690u16, dialing: 248u16, currency: "SCR", symbol: "SR", lookup_name: "SC", has_coords: false, lat: "", lon: "" })
+        161u64 => .Some(GeoRow { geoid: 209i32, class: 16u32, parent: 10039883i32, iso2: "ZA", iso3: "ZAF", un_num: 710u16, dialing: 27u16, currency: "ZAR", symbol: "R", lookup_name: "ZA", has_coords: true, lat: "-28.996", lon: "25.085" })
+        162u64 => .Some(GeoRow { geoid: 210i32, class: 16u32, parent: 42483i32, iso2: "SN", iso3: "SEN", un_num: 686u16, dialing: 221u16, currency: "XOF", symbol: "F CFA", lookup_name: "SN", has_coords: false, lat: "", lon: "" })
+        163u64 => .Some(GeoRow { geoid: 212i32, class: 16u32, parent: 47610i32, iso2: "SI", iso3: "SVN", un_num: 705u16, dialing: 386u16, currency: "EUR", symbol: "€", lookup_name: "SI", has_coords: true, lat: "46.120", lon: "14.817" })
+        164u64 => .Some(GeoRow { geoid: 213i32, class: 16u32, parent: 42483i32, iso2: "SL", iso3: "SLE", un_num: 694u16, dialing: 232u16, currency: "SLE", symbol: "Le", lookup_name: "SL", has_coords: false, lat: "", lon: "" })
+        165u64 => .Some(GeoRow { geoid: 214i32, class: 16u32, parent: 47610i32, iso2: "SM", iso3: "SMR", un_num: 674u16, dialing: 378u16, currency: "EUR", symbol: "€", lookup_name: "SM", has_coords: false, lat: "", lon: "" })
+        166u64 => .Some(GeoRow { geoid: 215i32, class: 16u32, parent: 47599i32, iso2: "SG", iso3: "SGP", un_num: 702u16, dialing: 65u16, currency: "SGD", symbol: "$$", lookup_name: "SG", has_coords: true, lat: "1.351", lon: "103.817" })
+        167u64 => .Some(GeoRow { geoid: 216i32, class: 16u32, parent: 47603i32, iso2: "SO", iso3: "SOM", un_num: 706u16, dialing: 252u16, currency: "SOS", symbol: "S", lookup_name: "SO", has_coords: false, lat: "", lon: "" })
+        168u64 => .Some(GeoRow { geoid: 217i32, class: 16u32, parent: 47610i32, iso2: "ES", iso3: "ESP", un_num: 724u16, dialing: 34u16, currency: "EUR", symbol: "€", lookup_name: "ES", has_coords: true, lat: "40.227", lon: "-3.646" })
+        169u64 => .Some(GeoRow { geoid: 218i32, class: 16u32, parent: 10039880i32, iso2: "LC", iso3: "LCA", un_num: 662u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "LC", has_coords: false, lat: "", lon: "" })
+        170u64 => .Some(GeoRow { geoid: 219i32, class: 16u32, parent: 42487i32, iso2: "SD", iso3: "SDN", un_num: 729u16, dialing: 249u16, currency: "SDG", symbol: "ج.س.", lookup_name: "SD", has_coords: false, lat: "", lon: "" })
+        171u64 => .Some(GeoRow { geoid: 220i32, class: 16u32, parent: 10039882i32, iso2: "SJ", iso3: "SJM", un_num: 744u16, dialing: 47u16, currency: "NOK", symbol: "kr", lookup_name: "SJ", has_coords: false, lat: "", lon: "" })
+        172u64 => .Some(GeoRow { geoid: 221i32, class: 16u32, parent: 10039882i32, iso2: "SE", iso3: "SWE", un_num: 752u16, dialing: 46u16, currency: "SEK", symbol: "kr", lookup_name: "SE", has_coords: true, lat: "62.785", lon: "16.749" })
+        173u64 => .Some(GeoRow { geoid: 222i32, class: 16u32, parent: 47611i32, iso2: "SY", iso3: "SYR", un_num: 760u16, dialing: 963u16, currency: "SYP", symbol: "ل.س.‏", lookup_name: "SY", has_coords: true, lat: "35.013", lon: "38.506" })
+        174u64 => .Some(GeoRow { geoid: 223i32, class: 16u32, parent: 10210824i32, iso2: "CH", iso3: "CHE", un_num: 756u16, dialing: 41u16, currency: "CHF", symbol: "CHF", lookup_name: "CH", has_coords: true, lat: "46.798", lon: "8.234" })
+        175u64 => .Some(GeoRow { geoid: 224i32, class: 16u32, parent: 47611i32, iso2: "AE", iso3: "ARE", un_num: 784u16, dialing: 971u16, currency: "AED", symbol: "د.إ.‏", lookup_name: "AE", has_coords: true, lat: "23.913", lon: "54.329" })
+        176u64 => .Some(GeoRow { geoid: 225i32, class: 16u32, parent: 10039880i32, iso2: "TT", iso3: "TTO", un_num: 780u16, dialing: 1u16, currency: "TTD", symbol: "$$", lookup_name: "TT", has_coords: true, lat: "10.428", lon: "-61.264" })
+        177u64 => .Some(GeoRow { geoid: 227i32, class: 16u32, parent: 47599i32, iso2: "TH", iso3: "THA", un_num: 764u16, dialing: 66u16, currency: "THB", symbol: "฿", lookup_name: "TH", has_coords: true, lat: "15.107", lon: "101.007" })
+        178u64 => .Some(GeoRow { geoid: 228i32, class: 16u32, parent: 47590i32, iso2: "TJ", iso3: "TJK", un_num: 762u16, dialing: 992u16, currency: "TJS", symbol: "сом.", lookup_name: "TJ", has_coords: true, lat: "38.530", lon: "71.031" })
+        179u64 => .Some(GeoRow { geoid: 231i32, class: 16u32, parent: 26286i32, iso2: "TO", iso3: "TON", un_num: 776u16, dialing: 676u16, currency: "TOP", symbol: "T$$", lookup_name: "TO", has_coords: false, lat: "", lon: "" })
+        180u64 => .Some(GeoRow { geoid: 232i32, class: 16u32, parent: 42483i32, iso2: "TG", iso3: "TGO", un_num: 768u16, dialing: 228u16, currency: "XOF", symbol: "F CFA", lookup_name: "TG", has_coords: false, lat: "", lon: "" })
+        181u64 => .Some(GeoRow { geoid: 233i32, class: 16u32, parent: 42484i32, iso2: "ST", iso3: "STP", un_num: 678u16, dialing: 239u16, currency: "STN", symbol: "Db", lookup_name: "ST", has_coords: false, lat: "", lon: "" })
+        182u64 => .Some(GeoRow { geoid: 234i32, class: 16u32, parent: 42487i32, iso2: "TN", iso3: "TUN", un_num: 788u16, dialing: 216u16, currency: "TND", symbol: "د.ت.‏", lookup_name: "TN", has_coords: true, lat: "34.111", lon: "9.555" })
+        183u64 => .Some(GeoRow { geoid: 235i32, class: 16u32, parent: 47611i32, iso2: "TR", iso3: "TUR", un_num: 792u16, dialing: 90u16, currency: "TRY", symbol: "₺", lookup_name: "TR", has_coords: true, lat: "39.060", lon: "35.180" })
+        184u64 => .Some(GeoRow { geoid: 236i32, class: 16u32, parent: 26286i32, iso2: "TV", iso3: "TUV", un_num: 798u16, dialing: 688u16, currency: "AUD", symbol: "$$", lookup_name: "TV", has_coords: false, lat: "", lon: "" })
+        185u64 => .Some(GeoRow { geoid: 237i32, class: 16u32, parent: 47600i32, iso2: "TW", iso3: "TWN", un_num: 158u16, dialing: 886u16, currency: "TWD", symbol: "NT$$", lookup_name: "TW", has_coords: true, lat: "23.753", lon: "120.955" })
+        186u64 => .Some(GeoRow { geoid: 238i32, class: 16u32, parent: 47590i32, iso2: "TM", iso3: "TKM", un_num: 795u16, dialing: 993u16, currency: "TMT", symbol: "¤", lookup_name: "TM", has_coords: true, lat: "39.122", lon: "59.376" })
+        187u64 => .Some(GeoRow { geoid: 239i32, class: 16u32, parent: 47603i32, iso2: "TZ", iso3: "TZA", un_num: 834u16, dialing: 255u16, currency: "TZS", symbol: "TSh", lookup_name: "TZ", has_coords: false, lat: "", lon: "" })
+        188u64 => .Some(GeoRow { geoid: 240i32, class: 16u32, parent: 47603i32, iso2: "UG", iso3: "UGA", un_num: 800u16, dialing: 256u16, currency: "UGX", symbol: "USh", lookup_name: "UG", has_coords: false, lat: "", lon: "" })
+        189u64 => .Some(GeoRow { geoid: 241i32, class: 16u32, parent: 47609i32, iso2: "UA", iso3: "UKR", un_num: 804u16, dialing: 380u16, currency: "UAH", symbol: "UAH", lookup_name: "UA", has_coords: true, lat: "49.016", lon: "31.383" })
+        190u64 => .Some(GeoRow { geoid: 242i32, class: 16u32, parent: 10039882i32, iso2: "GB", iso3: "GBR", un_num: 826u16, dialing: 44u16, currency: "GBP", symbol: "£", lookup_name: "GB", has_coords: true, lat: "54.150", lon: "-2.888" })
+        191u64 => .Some(GeoRow { geoid: 244i32, class: 16u32, parent: 23581i32, iso2: "US", iso3: "USA", un_num: 840u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "US", has_coords: true, lat: "39.450", lon: "-98.908" })
+        192u64 => .Some(GeoRow { geoid: 245i32, class: 16u32, parent: 42483i32, iso2: "BF", iso3: "BFA", un_num: 854u16, dialing: 226u16, currency: "XOF", symbol: "𞤅𞤊𞤀", lookup_name: "BF", has_coords: false, lat: "", lon: "" })
+        193u64 => .Some(GeoRow { geoid: 246i32, class: 16u32, parent: 31396i32, iso2: "UY", iso3: "URY", un_num: 858u16, dialing: 598u16, currency: "UYU", symbol: "$$", lookup_name: "UY", has_coords: true, lat: "-32.799", lon: "-56.013" })
+        194u64 => .Some(GeoRow { geoid: 247i32, class: 16u32, parent: 47590i32, iso2: "UZ", iso3: "UZB", un_num: 860u16, dialing: 998u16, currency: "UZS", symbol: "soʻm", lookup_name: "UZ", has_coords: true, lat: "41.750", lon: "63.170" })
+        195u64 => .Some(GeoRow { geoid: 248i32, class: 16u32, parent: 10039880i32, iso2: "VC", iso3: "VCT", un_num: 670u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "VC", has_coords: false, lat: "", lon: "" })
+        196u64 => .Some(GeoRow { geoid: 249i32, class: 16u32, parent: 31396i32, iso2: "VE", iso3: "VEN", un_num: 862u16, dialing: 58u16, currency: "VES", symbol: "Bs.S", lookup_name: "VE", has_coords: true, lat: "7.125", lon: "-66.166" })
+        197u64 => .Some(GeoRow { geoid: 251i32, class: 16u32, parent: 47599i32, iso2: "VN", iso3: "VNM", un_num: 704u16, dialing: 84u16, currency: "VND", symbol: "₫", lookup_name: "VN", has_coords: true, lat: "16.647", lon: "106.298" })
+        198u64 => .Some(GeoRow { geoid: 252i32, class: 16u32, parent: 10039880i32, iso2: "VI", iso3: "VIR", un_num: 850u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "VI", has_coords: false, lat: "", lon: "" })
+        199u64 => .Some(GeoRow { geoid: 253i32, class: 16u32, parent: 47610i32, iso2: "VA", iso3: "VAT", un_num: 336u16, dialing: 39u16, currency: "EUR", symbol: "€", lookup_name: "VA", has_coords: false, lat: "", lon: "" })
+        200u64 => .Some(GeoRow { geoid: 254i32, class: 16u32, parent: 10039883i32, iso2: "NA", iso3: "NAM", un_num: 516u16, dialing: 264u16, currency: "NAD", symbol: "$$", lookup_name: "NA", has_coords: false, lat: "", lon: "" })
+        201u64 => .Some(GeoRow { geoid: 257i32, class: 16u32, parent: 42487i32, iso2: "EH", iso3: "ESH", un_num: 732u16, dialing: 212u16, currency: "MAD", symbol: "د.م.‏", lookup_name: "EH", has_coords: false, lat: "", lon: "" })
+        202u64 => .Some(GeoRow { geoid: 258i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        203u64 => .Some(GeoRow { geoid: 259i32, class: 16u32, parent: 26286i32, iso2: "WS", iso3: "WSM", un_num: 882u16, dialing: 685u16, currency: "WST", symbol: "WS$$", lookup_name: "WS", has_coords: false, lat: "", lon: "" })
+        204u64 => .Some(GeoRow { geoid: 260i32, class: 16u32, parent: 10039883i32, iso2: "SZ", iso3: "SWZ", un_num: 748u16, dialing: 268u16, currency: "SZL", symbol: "E", lookup_name: "SZ", has_coords: false, lat: "", lon: "" })
+        205u64 => .Some(GeoRow { geoid: 261i32, class: 16u32, parent: 47611i32, iso2: "YE", iso3: "YEM", un_num: 887u16, dialing: 967u16, currency: "YER", symbol: "ر.ي.‏", lookup_name: "YE", has_coords: true, lat: "15.905", lon: "47.590" })
+        206u64 => .Some(GeoRow { geoid: 263i32, class: 16u32, parent: 47603i32, iso2: "ZM", iso3: "ZMB", un_num: 894u16, dialing: 260u16, currency: "ZMW", symbol: "K", lookup_name: "ZM", has_coords: false, lat: "", lon: "" })
+        207u64 => .Some(GeoRow { geoid: 264i32, class: 16u32, parent: 47603i32, iso2: "ZW", iso3: "ZWE", un_num: 716u16, dialing: 263u16, currency: "ZWG", symbol: "ZWG", lookup_name: "ZW", has_coords: true, lat: "-19.000", lon: "29.869" })
+        208u64 => .Some(GeoRow { geoid: 269i32, class: 16u32, parent: 47610i32, iso2: "CS", iso3: "SCG", un_num: 891u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "CS", has_coords: false, lat: "", lon: "" })
+        209u64 => .Some(GeoRow { geoid: 270i32, class: 16u32, parent: 47610i32, iso2: "ME", iso3: "MNE", un_num: 499u16, dialing: 382u16, currency: "EUR", symbol: "€", lookup_name: "ME", has_coords: true, lat: "42.789", lon: "19.245" })
+        _ => .None
+    }
+}
+
+priv fn geo_row_part_3(idx: u64) -> Option<GeoRow> {
+    match idx {
+        210u64 => .Some(GeoRow { geoid: 271i32, class: 16u32, parent: 47610i32, iso2: "RS", iso3: "SRB", un_num: 688u16, dialing: 381u16, currency: "RSD", symbol: "¤", lookup_name: "RS", has_coords: true, lat: "44.205", lon: "20.790" })
+        211u64 => .Some(GeoRow { geoid: 273i32, class: 16u32, parent: 10039880i32, iso2: "CW", iso3: "CUW", un_num: 531u16, dialing: 599u16, currency: "XCG", symbol: "Cg.", lookup_name: "CW", has_coords: false, lat: "", lon: "" })
+        212u64 => .Some(GeoRow { geoid: 276i32, class: 16u32, parent: 47603i32, iso2: "SS", iso3: "SSD", un_num: 728u16, dialing: 211u16, currency: "SSP", symbol: "£", lookup_name: "SS", has_coords: false, lat: "", lon: "" })
+        213u64 => .Some(GeoRow { geoid: 300i32, class: 16u32, parent: 10039880i32, iso2: "AI", iso3: "AIA", un_num: 660u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "AI", has_coords: false, lat: "", lon: "" })
+        214u64 => .Some(GeoRow { geoid: 301i32, class: 16u32, parent: 39070i32, iso2: "AQ", iso3: "ATA", un_num: 10u16, dialing: 672u16, currency: "XDR", symbol: "¤", lookup_name: "AQ", has_coords: false, lat: "", lon: "" })
+        215u64 => .Some(GeoRow { geoid: 302i32, class: 16u32, parent: 10039880i32, iso2: "AW", iso3: "ABW", un_num: 533u16, dialing: 297u16, currency: "AWG", symbol: "Afl.", lookup_name: "AW", has_coords: false, lat: "", lon: "" })
+        216u64 => .Some(GeoRow { geoid: 303i32, class: 16u32, parent: 343i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        217u64 => .Some(GeoRow { geoid: 304i32, class: 16u32, parent: 10210825i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        218u64 => .Some(GeoRow { geoid: 305i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        219u64 => .Some(GeoRow { geoid: 306i32, class: 16u32, parent: 31396i32, iso2: "BV", iso3: "BVT", un_num: 74u16, dialing: 0u16, currency: "NOK", symbol: "¤", lookup_name: "BV", has_coords: false, lat: "", lon: "" })
+        220u64 => .Some(GeoRow { geoid: 307i32, class: 16u32, parent: 10039880i32, iso2: "KY", iso3: "CYM", un_num: 136u16, dialing: 1u16, currency: "KYD", symbol: "$$", lookup_name: "KY", has_coords: false, lat: "", lon: "" })
+        221u64 => .Some(GeoRow { geoid: 308i32, class: 14u32, parent: 10210824i32, iso2: "XX", iso3: "XX", un_num: 830u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "830", has_coords: false, lat: "", lon: "" })
+        222u64 => .Some(GeoRow { geoid: 309i32, class: 16u32, parent: 10210825i32, iso2: "CX", iso3: "CXR", un_num: 162u16, dialing: 61u16, currency: "AUD", symbol: "$$", lookup_name: "CX", has_coords: false, lat: "", lon: "" })
+        223u64 => .Some(GeoRow { geoid: 310i32, class: 16u32, parent: 27114i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        224u64 => .Some(GeoRow { geoid: 311i32, class: 16u32, parent: 10210825i32, iso2: "CC", iso3: "CCK", un_num: 166u16, dialing: 61u16, currency: "AUD", symbol: "$$", lookup_name: "CC", has_coords: false, lat: "", lon: "" })
+        225u64 => .Some(GeoRow { geoid: 312i32, class: 16u32, parent: 26286i32, iso2: "CK", iso3: "COK", un_num: 184u16, dialing: 682u16, currency: "NZD", symbol: "$$", lookup_name: "CK", has_coords: false, lat: "", lon: "" })
+        226u64 => .Some(GeoRow { geoid: 313i32, class: 16u32, parent: 10210825i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        227u64 => .Some(GeoRow { geoid: 314i32, class: 16u32, parent: 114i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        228u64 => .Some(GeoRow { geoid: 315i32, class: 16u32, parent: 31396i32, iso2: "FK", iso3: "FLK", un_num: 238u16, dialing: 500u16, currency: "FKP", symbol: "£", lookup_name: "FK", has_coords: false, lat: "", lon: "" })
+        229u64 => .Some(GeoRow { geoid: 317i32, class: 16u32, parent: 31396i32, iso2: "GF", iso3: "GUF", un_num: 254u16, dialing: 594u16, currency: "EUR", symbol: "€", lookup_name: "GF", has_coords: false, lat: "", lon: "" })
+        230u64 => .Some(GeoRow { geoid: 318i32, class: 16u32, parent: 26286i32, iso2: "PF", iso3: "PYF", un_num: 258u16, dialing: 689u16, currency: "XPF", symbol: "FCFP", lookup_name: "PF", has_coords: false, lat: "", lon: "" })
+        231u64 => .Some(GeoRow { geoid: 319i32, class: 16u32, parent: 47603i32, iso2: "TF", iso3: "ATF", un_num: 260u16, dialing: 262u16, currency: "EUR", symbol: "¤", lookup_name: "TF", has_coords: false, lat: "", lon: "" })
+        232u64 => .Some(GeoRow { geoid: 321i32, class: 16u32, parent: 10039880i32, iso2: "GP", iso3: "GLP", un_num: 312u16, dialing: 590u16, currency: "EUR", symbol: "€", lookup_name: "GP", has_coords: false, lat: "", lon: "" })
+        233u64 => .Some(GeoRow { geoid: 322i32, class: 16u32, parent: 21206i32, iso2: "GU", iso3: "GUM", un_num: 316u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "GU", has_coords: false, lat: "", lon: "" })
+        234u64 => .Some(GeoRow { geoid: 323i32, class: 16u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        235u64 => .Some(GeoRow { geoid: 324i32, class: 16u32, parent: 10039882i32, iso2: "GG", iso3: "GGY", un_num: 831u16, dialing: 44u16, currency: "GBP", symbol: "£", lookup_name: "GG", has_coords: false, lat: "", lon: "" })
+        236u64 => .Some(GeoRow { geoid: 325i32, class: 16u32, parent: 10210825i32, iso2: "HM", iso3: "HMD", un_num: 334u16, dialing: 0u16, currency: "AUD", symbol: "¤", lookup_name: "HM", has_coords: false, lat: "", lon: "" })
+        237u64 => .Some(GeoRow { geoid: 326i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        238u64 => .Some(GeoRow { geoid: 327i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        239u64 => .Some(GeoRow { geoid: 328i32, class: 16u32, parent: 10039882i32, iso2: "JE", iso3: "JEY", un_num: 832u16, dialing: 44u16, currency: "GBP", symbol: "£", lookup_name: "JE", has_coords: false, lat: "", lon: "" })
+        240u64 => .Some(GeoRow { geoid: 329i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        241u64 => .Some(GeoRow { geoid: 330i32, class: 16u32, parent: 10039880i32, iso2: "MQ", iso3: "MTQ", un_num: 474u16, dialing: 596u16, currency: "EUR", symbol: "€", lookup_name: "MQ", has_coords: false, lat: "", lon: "" })
+        242u64 => .Some(GeoRow { geoid: 331i32, class: 16u32, parent: 47603i32, iso2: "YT", iso3: "MYT", un_num: 175u16, dialing: 262u16, currency: "EUR", symbol: "€", lookup_name: "YT", has_coords: false, lat: "", lon: "" })
+        243u64 => .Some(GeoRow { geoid: 332i32, class: 16u32, parent: 10039880i32, iso2: "MS", iso3: "MSR", un_num: 500u16, dialing: 1u16, currency: "XCD", symbol: "$$", lookup_name: "MS", has_coords: false, lat: "", lon: "" })
+        244u64 => .Some(GeoRow { geoid: 333i32, class: 14u32, parent: 10039880i32, iso2: "AN", iso3: "ANT", un_num: 530u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "AN", has_coords: false, lat: "", lon: "" })
+        245u64 => .Some(GeoRow { geoid: 334i32, class: 16u32, parent: 20900i32, iso2: "NC", iso3: "NCL", un_num: 540u16, dialing: 687u16, currency: "XPF", symbol: "FCFP", lookup_name: "NC", has_coords: false, lat: "", lon: "" })
+        246u64 => .Some(GeoRow { geoid: 335i32, class: 16u32, parent: 26286i32, iso2: "NU", iso3: "NIU", un_num: 570u16, dialing: 683u16, currency: "NZD", symbol: "$$", lookup_name: "NU", has_coords: false, lat: "", lon: "" })
+        247u64 => .Some(GeoRow { geoid: 336i32, class: 16u32, parent: 10210825i32, iso2: "NF", iso3: "NFK", un_num: 574u16, dialing: 672u16, currency: "AUD", symbol: "$$", lookup_name: "NF", has_coords: false, lat: "", lon: "" })
+        248u64 => .Some(GeoRow { geoid: 337i32, class: 16u32, parent: 21206i32, iso2: "MP", iso3: "MNP", un_num: 580u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "MP", has_coords: false, lat: "", lon: "" })
+        249u64 => .Some(GeoRow { geoid: 338i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        250u64 => .Some(GeoRow { geoid: 339i32, class: 16u32, parent: 26286i32, iso2: "PN", iso3: "PCN", un_num: 612u16, dialing: 870u16, currency: "NZD", symbol: "$$", lookup_name: "PN", has_coords: false, lat: "", lon: "" })
+        251u64 => .Some(GeoRow { geoid: 340i32, class: 16u32, parent: 337i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        252u64 => .Some(GeoRow { geoid: 341i32, class: 16u32, parent: 337i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        253u64 => .Some(GeoRow { geoid: 342i32, class: 16u32, parent: 31396i32, iso2: "GS", iso3: "SGS", un_num: 239u16, dialing: 500u16, currency: "GBP", symbol: "£", lookup_name: "GS", has_coords: false, lat: "", lon: "" })
+        254u64 => .Some(GeoRow { geoid: 343i32, class: 16u32, parent: 42483i32, iso2: "SH", iso3: "SHN", un_num: 654u16, dialing: 290u16, currency: "SHP", symbol: "£", lookup_name: "SH", has_coords: false, lat: "", lon: "" })
+        255u64 => .Some(GeoRow { geoid: 346i32, class: 16u32, parent: 337i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        256u64 => .Some(GeoRow { geoid: 347i32, class: 16u32, parent: 26286i32, iso2: "TK", iso3: "TKL", un_num: 772u16, dialing: 690u16, currency: "NZD", symbol: "$$", lookup_name: "TK", has_coords: false, lat: "", lon: "" })
+        257u64 => .Some(GeoRow { geoid: 348i32, class: 16u32, parent: 343i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        258u64 => .Some(GeoRow { geoid: 349i32, class: 16u32, parent: 10039880i32, iso2: "TC", iso3: "TCA", un_num: 796u16, dialing: 1u16, currency: "USD", symbol: "US$$", lookup_name: "TC", has_coords: false, lat: "", lon: "" })
+        259u64 => .Some(GeoRow { geoid: 351i32, class: 16u32, parent: 10039880i32, iso2: "VG", iso3: "VGB", un_num: 92u16, dialing: 1u16, currency: "USD", symbol: "US$$", lookup_name: "VG", has_coords: false, lat: "", lon: "" })
+        260u64 => .Some(GeoRow { geoid: 352i32, class: 16u32, parent: 26286i32, iso2: "WF", iso3: "WLF", un_num: 876u16, dialing: 681u16, currency: "XPF", symbol: "FCFP", lookup_name: "WF", has_coords: false, lat: "", lon: "" })
+        261u64 => .Some(GeoRow { geoid: 742i32, class: 14u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 2u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "002", has_coords: false, lat: "", lon: "" })
+        262u64 => .Some(GeoRow { geoid: 2129i32, class: 14u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 142u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "142", has_coords: false, lat: "", lon: "" })
+        263u64 => .Some(GeoRow { geoid: 10541i32, class: 14u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 150u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "150", has_coords: false, lat: "", lon: "" })
+        264u64 => .Some(GeoRow { geoid: 15126i32, class: 16u32, parent: 10039882i32, iso2: "IM", iso3: "IMN", un_num: 833u16, dialing: 44u16, currency: "GBP", symbol: "£", lookup_name: "IM", has_coords: false, lat: "", lon: "" })
+        265u64 => .Some(GeoRow { geoid: 19618i32, class: 16u32, parent: 47610i32, iso2: "MK", iso3: "MKD", un_num: 807u16, dialing: 389u16, currency: "MKD", symbol: "ден.", lookup_name: "MK", has_coords: true, lat: "41.600", lon: "21.700" })
+        266u64 => .Some(GeoRow { geoid: 20900i32, class: 14u32, parent: 27114i32, iso2: "XX", iso3: "XX", un_num: 54u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "054", has_coords: false, lat: "", lon: "" })
+        267u64 => .Some(GeoRow { geoid: 21206i32, class: 14u32, parent: 27114i32, iso2: "XX", iso3: "XX", un_num: 57u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "057", has_coords: false, lat: "", lon: "" })
+        268u64 => .Some(GeoRow { geoid: 21242i32, class: 16u32, parent: 161832256i32, iso2: "XX", iso3: "XX", un_num: 0u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "", has_coords: false, lat: "", lon: "" })
+        269u64 => .Some(GeoRow { geoid: 23581i32, class: 14u32, parent: 10026358i32, iso2: "XX", iso3: "XX", un_num: 21u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "021", has_coords: false, lat: "", lon: "" })
+        270u64 => .Some(GeoRow { geoid: 26286i32, class: 14u32, parent: 27114i32, iso2: "XX", iso3: "XX", un_num: 61u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "061", has_coords: false, lat: "", lon: "" })
+        271u64 => .Some(GeoRow { geoid: 27082i32, class: 14u32, parent: 10026358i32, iso2: "XX", iso3: "XX", un_num: 13u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "013", has_coords: false, lat: "", lon: "" })
+        272u64 => .Some(GeoRow { geoid: 27114i32, class: 14u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 9u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "009", has_coords: false, lat: "", lon: "" })
+        273u64 => .Some(GeoRow { geoid: 30967i32, class: 16u32, parent: 10039880i32, iso2: "SX", iso3: "SXM", un_num: 534u16, dialing: 1u16, currency: "XCG", symbol: "Cg.", lookup_name: "SX", has_coords: false, lat: "", lon: "" })
+        274u64 => .Some(GeoRow { geoid: 31396i32, class: 14u32, parent: 10026358i32, iso2: "XX", iso3: "XX", un_num: 5u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "005", has_coords: false, lat: "", lon: "" })
+        275u64 => .Some(GeoRow { geoid: 31706i32, class: 16u32, parent: 10039880i32, iso2: "MF", iso3: "MAF", un_num: 663u16, dialing: 590u16, currency: "EUR", symbol: "€", lookup_name: "MF", has_coords: false, lat: "", lon: "" })
+        276u64 => .Some(GeoRow { geoid: 39070i32, class: 14u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 1u16, dialing: 388u16, currency: "XDR", symbol: "¤", lookup_name: "001", has_coords: false, lat: "", lon: "" })
+        277u64 => .Some(GeoRow { geoid: 42483i32, class: 14u32, parent: 742i32, iso2: "XX", iso3: "XX", un_num: 11u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "011", has_coords: false, lat: "", lon: "" })
+        278u64 => .Some(GeoRow { geoid: 42484i32, class: 14u32, parent: 742i32, iso2: "XX", iso3: "XX", un_num: 17u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "017", has_coords: false, lat: "", lon: "" })
+        279u64 => .Some(GeoRow { geoid: 42487i32, class: 14u32, parent: 742i32, iso2: "XX", iso3: "XX", un_num: 15u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "015", has_coords: false, lat: "", lon: "" })
+        _ => .None
+    }
+}
+
+priv fn geo_row_part_4(idx: u64) -> Option<GeoRow> {
+    match idx {
+        280u64 => .Some(GeoRow { geoid: 47590i32, class: 14u32, parent: 2129i32, iso2: "XX", iso3: "XX", un_num: 143u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "143", has_coords: false, lat: "", lon: "" })
+        281u64 => .Some(GeoRow { geoid: 47599i32, class: 14u32, parent: 2129i32, iso2: "XX", iso3: "XX", un_num: 35u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "035", has_coords: false, lat: "", lon: "" })
+        282u64 => .Some(GeoRow { geoid: 47600i32, class: 14u32, parent: 2129i32, iso2: "XX", iso3: "XX", un_num: 30u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "030", has_coords: false, lat: "", lon: "" })
+        283u64 => .Some(GeoRow { geoid: 47603i32, class: 14u32, parent: 742i32, iso2: "XX", iso3: "XX", un_num: 14u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "014", has_coords: false, lat: "", lon: "" })
+        284u64 => .Some(GeoRow { geoid: 47609i32, class: 14u32, parent: 10541i32, iso2: "XX", iso3: "XX", un_num: 151u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "151", has_coords: false, lat: "", lon: "" })
+        285u64 => .Some(GeoRow { geoid: 47610i32, class: 14u32, parent: 10541i32, iso2: "XX", iso3: "XX", un_num: 39u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "039", has_coords: false, lat: "", lon: "" })
+        286u64 => .Some(GeoRow { geoid: 47611i32, class: 14u32, parent: 2129i32, iso2: "XX", iso3: "XX", un_num: 145u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "145", has_coords: false, lat: "", lon: "" })
+        287u64 => .Some(GeoRow { geoid: 47614i32, class: 14u32, parent: 2129i32, iso2: "XX", iso3: "XX", un_num: 34u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "034", has_coords: false, lat: "", lon: "" })
+        288u64 => .Some(GeoRow { geoid: 7299303i32, class: 16u32, parent: 47599i32, iso2: "TL", iso3: "TLS", un_num: 626u16, dialing: 670u16, currency: "USD", symbol: "US$$", lookup_name: "TL", has_coords: false, lat: "", lon: "" })
+        289u64 => .Some(GeoRow { geoid: 9914689i32, class: 16u32, parent: 47610i32, iso2: "XK", iso3: "XKK", un_num: 983u16, dialing: 377u16, currency: "EUR", symbol: "€", lookup_name: "XK", has_coords: false, lat: "", lon: "" })
+        290u64 => .Some(GeoRow { geoid: 10026358i32, class: 14u32, parent: 39070i32, iso2: "XX", iso3: "XX", un_num: 19u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "019", has_coords: false, lat: "", lon: "" })
+        291u64 => .Some(GeoRow { geoid: 10028789i32, class: 16u32, parent: 10039882i32, iso2: "AX", iso3: "ALA", un_num: 248u16, dialing: 358u16, currency: "EUR", symbol: "€", lookup_name: "AX", has_coords: false, lat: "", lon: "" })
+        292u64 => .Some(GeoRow { geoid: 10039880i32, class: 14u32, parent: 10026358i32, iso2: "XX", iso3: "XX", un_num: 29u16, dialing: 0u16, currency: "XCD", symbol: "EC$$", lookup_name: "029", has_coords: false, lat: "", lon: "" })
+        293u64 => .Some(GeoRow { geoid: 10039882i32, class: 14u32, parent: 10541i32, iso2: "XX", iso3: "XX", un_num: 154u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "154", has_coords: false, lat: "", lon: "" })
+        294u64 => .Some(GeoRow { geoid: 10039883i32, class: 14u32, parent: 742i32, iso2: "XX", iso3: "XX", un_num: 18u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "018", has_coords: false, lat: "", lon: "" })
+        295u64 => .Some(GeoRow { geoid: 10210824i32, class: 14u32, parent: 10541i32, iso2: "XX", iso3: "XX", un_num: 155u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "155", has_coords: false, lat: "", lon: "" })
+        296u64 => .Some(GeoRow { geoid: 10210825i32, class: 14u32, parent: 27114i32, iso2: "XX", iso3: "XX", un_num: 53u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "053", has_coords: false, lat: "", lon: "" })
+        297u64 => .Some(GeoRow { geoid: 161832015i32, class: 16u32, parent: 10039880i32, iso2: "BL", iso3: "BLM", un_num: 652u16, dialing: 590u16, currency: "EUR", symbol: "€", lookup_name: "BL", has_coords: false, lat: "", lon: "" })
+        298u64 => .Some(GeoRow { geoid: 161832256i32, class: 16u32, parent: 21206i32, iso2: "UM", iso3: "UMI", un_num: 581u16, dialing: 1u16, currency: "USD", symbol: "$$", lookup_name: "UM", has_coords: false, lat: "", lon: "" })
+        299u64 => .Some(GeoRow { geoid: 161832257i32, class: 14u32, parent: 10026358i32, iso2: "XX", iso3: "XX", un_num: 419u16, dialing: 0u16, currency: "XDR", symbol: "¤", lookup_name: "419", has_coords: false, lat: "", lon: "" })
+        300u64 => .Some(GeoRow { geoid: 161832258i32, class: 16u32, parent: 10039880i32, iso2: "BQ", iso3: "BES", un_num: 535u16, dialing: 599u16, currency: "USD", symbol: "$$", lookup_name: "BQ", has_coords: false, lat: "", lon: "" })
+        _ => .None
+    }
+}
+
+pub fn geo_row_at(idx: u64) -> Option<GeoRow> {
+    if idx >= GEO_TABLE_LEN { return .None }
+    let part = idx / 70u64
+    match part {
+        0u64 => geo_row_part_0(idx)
+        1u64 => geo_row_part_1(idx)
+        2u64 => geo_row_part_2(idx)
+        3u64 => geo_row_part_3(idx)
+        4u64 => geo_row_part_4(idx)
+        _ => .None
+    }
+}
+
+pub fn geo_by_id(id: i32) -> Option<GeoRow> {
+    let lo: u64 = 0u64
+    let hi: u64 = GEO_TABLE_LEN
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = GEO_IDS[mid]
+        if cur == id { return geo_row_at(mid) }
+        if cur < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn geo_by_iso2(name: str) -> Option<GeoRow> {
+    if name.is_empty() { return .None }
+    let key = if ascii_eq_ci(name, "XX") { "001" } else { name.clone() }
+    for i in 0u64..GEO_TABLE_LEN {
+        if geo_row_at(i) is .Some(row) {
+            if ascii_eq_ci(row.lookup_name, key) { return .Some(row) }
+        }
+    }
+    .None
+}
+
+pub fn geo_id_for_region_code(code: str) -> Option<i32> {
+    let n = code.len()
+    if n == 3u64 && is_all_ascii_digits(code) {
+        let .Some(num) = parse_u32_radix(code, 10u32) else { return .None }
+        if num == 0u32 || num > 0xFFFFu32 { return .None }
+        let num16 = num.to_u16()
+        for i in 0u64..GEO_TABLE_LEN {
+            if geo_row_at(i) is .Some(row) {
+                if !row.lookup_name.is_empty() && row.un_num == num16 { return .Some(row.geoid) }
+            }
+        }
+        return .None
+    }
+    if (n == 2u64 || n == 3u64) && is_all_ascii_alpha(code) {
+        for i in 0u64..GEO_TABLE_LEN {
+            if geo_row_at(i) is .Some(row) {
+                if !row.lookup_name.is_empty() && row.iso2 != "XX" && (ascii_eq_ci(row.iso2, code) || ascii_eq_ci(row.iso3, code)) {
+                    return .Some(row.geoid)
+                }
+            }
+        }
+    }
+    .None
+}

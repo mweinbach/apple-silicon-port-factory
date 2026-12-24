@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{appcompat_cache,retail50,string,virtual_buffer}.rs,
+// crates/win32-rt/src/kernel32/string/*.rs, and crates/win32-rt/src/kernel32/file/{callback,pipes}.rs
+// (including Wine 12.0-rc2 dlls/{kernel32,kernelbase}/{locale,path,string,sync}.c and
+// ReactOS dll/win32/kernel32; Copyright 1995-2023 Alexandre Julliard, Nikolay Sivov,
+// Martin von Loewis, Dmitry Timoshkov, Jon Griffiths, and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Kernel32CState`), synthetic dispatch band constants (slot `0x22`),
+/// `Kernel32CHost` service contract (fail-closed `.Unavailable` default),
+/// `Win64Args`, Win32/NTSTATUS/HRESULT constants, and lazy owned `GuestHeap`
+/// allocation helpers for `win32_kernel32_c` (`kernel32.dll` part C).
+namespace win32_kernel32_c
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x22`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2200_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of primary `FnPtr` exports registered on `kernel32.dll` (per `#710`).
+pub const EXPORT_COUNT: u64 = 145u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (after shadow home).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Initial reservation size for the lazy owned fallback `GuestHeap`.
+priv const INITIAL_HEAP_BYTES: u64 = 0x1_0000u64
+
+// ---------------------------------------------------------------------------
+// Sentinels, booleans, Win32 errors, NTSTATUS, and HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_BAD_LENGTH: u32 = 24u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_SEM_TIMEOUT: u32 = 121u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_PIPE_BUSY: u32 = 231u32
+pub const ERROR_NO_DATA: u32 = 232u32
+pub const ERROR_PIPE_NOT_CONNECTED: u32 = 233u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317u32
+pub const ERROR_INVALID_ADDRESS: u32 = 487u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_BUFFER_OVERFLOW: i32 = -0x7FFF_FFFB
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFF
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFE
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFB
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3
+pub const STATUS_NO_SUCH_FILE: i32 = -0x3FFF_FFF1
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDE
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFF_FFDD
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -0x3FFF_FFCD
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCC
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45
+pub const STATUS_NAME_TOO_LONG: i32 = -0x3FFF_FEFA
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_OUTOFMEMORY: i32 = -0x7FF8_FFF2      // 0x8007_000E
+pub const E_INVALIDARG: i32 = -0x7FF8_FFA9       // 0x8007_0057
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86 // 0x8007_007A
+pub const HRESULT_FILENAME_EXCED_RANGE: i32 = -0x7FF8_FF32  // 0x8007_00CE
+
+// ---------------------------------------------------------------------------
+// Code page and NLS constants
+// ---------------------------------------------------------------------------
+
+pub const CP_ACP: u32 = 0u32
+pub const CP_OEMCP: u32 = 1u32
+pub const CP_MACCP: u32 = 2u32
+pub const CP_THREAD_ACP: u32 = 3u32
+pub const CP_SYMBOL: u32 = 42u32
+pub const CP_UTF7: u32 = 65000u32
+pub const CP_UTF8: u32 = 65001u32
+/// Default process ANSI/OEM code page (UTF-8, matching Win10 1903+ and Rust `win32-rt`).
+pub const RUNTIME_ACP: u32 = 65001u32
+
+pub const LOCALE_NAME_EN_US: str = "en-US"
+pub const LCID_EN_US: u32 = 0x0409u32
+pub const LOCALE_INVARIANT: u32 = 0x007Fu32
+pub const LOCALE_USER_DEFAULT: u32 = 0x0400u32
+pub const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800u32
+pub const LOCALE_CUSTOM_DEFAULT: u32 = 0x0C00u32
+
+pub const LOCALE_ALLOW_NEUTRAL_NAMES: u32 = 0x0800_0000u32
+pub const LOCALE_RETURN_GENITIVE_NAMES: u32 = 0x1000_0000u32
+pub const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000u32
+pub const LOCALE_USE_CP_ACP: u32 = 0x4000_0000u32
+pub const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000u32
+pub const LOCALE_FONTSIGNATURE: u32 = 0x0058u32
+
+pub const C1_UPPER: u16 = 0x0001u16
+pub const C1_LOWER: u16 = 0x0002u16
+pub const C1_DIGIT: u16 = 0x0004u16
+pub const C1_SPACE: u16 = 0x0008u16
+pub const C1_PUNCT: u16 = 0x0010u16
+pub const C1_CNTRL: u16 = 0x0020u16
+pub const C1_BLANK: u16 = 0x0040u16
+pub const C1_XDIGIT: u16 = 0x0080u16
+pub const C1_ALPHA: u16 = 0x0100u16
+pub const C1_DEFINED: u16 = 0x0200u16
+
+pub const CSTR_LESS_THAN: i32 = 1i32
+pub const CSTR_EQUAL: i32 = 2i32
+pub const CSTR_GREATER_THAN: i32 = 3i32
+
+pub const NORM_IGNORECASE: u32 = 0x0000_0001u32
+pub const NORM_IGNORENONSPACE: u32 = 0x0000_0002u32
+pub const NORM_IGNORESYMBOLS: u32 = 0x0000_0004u32
+pub const SORT_DIGITSASNUMBERS: u32 = 0x0000_0008u32
+pub const LINGUISTIC_IGNORECASE: u32 = 0x0000_0010u32
+pub const LINGUISTIC_IGNOREDIACRITIC: u32 = 0x0000_0020u32
+pub const SORT_STRINGSORT: u32 = 0x0000_1000u32
+pub const NORM_IGNOREKANATYPE: u32 = 0x0001_0000u32
+pub const NORM_IGNOREWIDTH: u32 = 0x0002_0000u32
+pub const NORM_LINGUISTIC_CASING: u32 = 0x0800_0000u32
+
+pub const DATE_LONGDATE: u32 = 0x0002u32
+pub const DATE_YEARMONTH: u32 = 0x0008u32
+pub const TIME_NOMINUTESORSECONDS: u32 = 0x0001u32
+pub const TIME_NOSECONDS: u32 = 0x0002u32
+pub const TIME_NOTIMEMARKER: u32 = 0x0004u32
+pub const TIME_FORCE24HOURFORMAT: u32 = 0x0008u32
+
+pub const CAL_RETURN_NUMBER: u32 = 0x2000_0000u32
+pub const CAL_ITWODIGITYEARMAX: u32 = 0x0030u32
+
+pub const UI_LANG_USER: u32 = 0u32
+pub const UI_LANG_SYSTEM: u32 = 1u32
+pub const UI_LANG_THREAD: u32 = 2u32
+pub const UI_LANG_PROCESS: u32 = 3u32
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors propagated from `Kernel32CHost` or internal checked helpers.
+@derive(Copy, Eq, Show)
+pub struct HostWin32Error {
+    pub code: u32
+}
+
+/// File timestamp + size tuple returned for AppCompat cache validation.
+@derive(Copy, Eq, Show)
+pub struct FileStamp {
+    pub last_write_time: u64
+    pub file_size: u64
+}
+
+/// Win32 `SYSTEMTIME` value (16 bytes, eight `u16` fields).
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Resolved Windows/ICU locale metadata.
+@derive(Eq, Show)
+pub struct ResolvedLocale {
+    pub invariant: bool
+    pub lcid: u32
+    pub icu_id: str
+    pub bcp47: str
+}
+
+pub fn ResolvedLocale.invariant_loc() -> ResolvedLocale {
+    ResolvedLocale { invariant: true, lcid: LOCALE_INVARIANT, icu_id: "", bcp47: "" }
+}
+
+pub fn ResolvedLocale.en_us() -> ResolvedLocale {
+    ResolvedLocale { invariant: false, lcid: LCID_EN_US, icu_id: "en_US", bcp47: LOCALE_NAME_EN_US }
+}
+
+pub fn ResolvedLocale.dup(loc: ResolvedLocale) -> ResolvedLocale {
+    ResolvedLocale {
+        invariant: loc.invariant
+        lcid: loc.lcid
+        icu_id: loc.icu_id.clone()
+        bcp47: loc.bcp47.clone()
+    }
+}
+
+/// Entry stored in `Kernel32CState`'s cached locale inventory.
+@derive(Eq, Show)
+pub struct LocaleInventoryEntry {
+    pub name: str
+    pub id: u32
+    pub specific: bool
+}
+
+/// Entry stored in `Kernel32CState`'s process-local AppCompat cache.
+@derive(Eq, Show)
+pub struct AppcompatEntry {
+    pub key: str
+    pub display_path: str
+    pub stamp: Option<FileStamp>
+}
+
+/// Parsed single-byte code page table (256-entry decode + sorted `(u16, u8)` encode).
+pub struct SingleBytePage {
+    pub decode: Vec<u16>
+    pub encode: Vec<(u16, u8)>
+}
+
+/// Parsed DBCS code page table (65536-entry decode + encode, `0xFFFF` = invalid).
+pub struct DbcsPage {
+    pub cp: u32
+    pub decode: Vec<u16>
+    pub encode: Vec<u16>
+}
+
+/// Optional ICU character properties bundle for a single BMP code unit.
+@derive(Eq, Show)
+pub struct IcuCharInfo {
+    pub category: i8
+    pub bidi: i32
+    pub name: str
+    pub raw_nfkd_pair: Option<(u16, u16)>
+}
+
+/// Result of querying a named-pipe endpoint's identity/role via `Kernel32CHost`.
+@derive(Copy, Eq, Show)
+pub enum PipeEndpointRole {
+    InvalidHandle
+    NotSupported
+    NotConnected
+    Server { pub connected_client_pid: Option<u32>, pub server_pid: u32, pub anonymous: bool }
+    Client { pub client_pid: u32, pub server_pid: u32 }
+}
+
+/// Decoupled host hook service for `win32_kernel32_c` covering Apple ICU
+/// queries, guest memory/heap/VM, registry, SDB, AppCompat epoch, console VDM
+/// directories, `ntdll` UI language lists, named pipes, completion callbacks,
+/// clock, and guest callback invocation.
+///
+/// The default `Kernel32CHost.Unavailable` layer fails closed without faking success.
+pub service Kernel32CHost default Kernel32CHost.Unavailable {
+    // Memory probing, guest heap (`LocalAlloc`/`LocalFree`), and `VirtualAlloc`/`VirtualFree`
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn local_alloc(bytes: u64, zero: bool) -> u64
+    fn local_free(ptr: u64) -> bool
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> bool
+
+    // Thread, clock, and host identity
+    fn current_thread_id() -> u32
+    fn get_local_time() -> Option<SystemTime>
+    fn computer_name() -> Option<str>
+
+    // Guest callback validation & invocation
+    fn valid_callback(addr: u64) -> bool
+    fn call_guest5(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64>
+
+    // File handles & AppCompat/SDB/registry hooks
+    fn is_live_file_handle(handle: u64) -> bool
+    fn query_file_stamp(handle: u64) -> Result<FileStamp, i32>
+    fn close_handle(handle: u64) -> bool
+    fn appcompat_epoch() -> u64
+    fn flush_appcompat_epoch() -> u64
+    fn is_temp_dir_bypass(dos_path: str) -> bool
+    fn sdb_has_perm_layer(path: str) -> bool
+    fn has_custom_sdb_exclusion(dos_path: str) -> bool
+    fn reg_has_layer_value(hive: u64, subkey: str, value_name: str) -> bool
+    fn reg_get_sz(hive: u64, subkey: str, value_name: str) -> Option<str>
+    fn reg_set_sz(hive: u64, subkey: str, value_name: str, value: str) -> u32
+    fn bump_nls_cache_update_count()
+
+    // Console session VDM current directories (`retail50.rs`)
+    fn console_vdm_dirs_get() -> Option<Vec<u8>>
+    fn console_vdm_dirs_set(data: [u8]) -> u32
+    fn console_vdm_dirs_clear_if_attached()
+
+    // `ntdll` default locale & preferred UI language hooks (`UI_LANG_*` scopes)
+    fn default_locale(user: bool) -> u32
+    fn default_ui_language() -> u16
+    fn rtl_get_preferred_ui_languages(scope: u32, flags: u32, num_va: u64, buf_va: u64, size_va: u64) -> i32
+    fn rtl_set_preferred_ui_languages(scope: u32, flags: u32, buf_va: u64, num_va: u64) -> i32
+    fn rtl_nt_status_to_dos_error(status: i32) -> u32
+
+    // Legacy I/O completion callback (`file/callback.rs`) and named pipes (`file/pipes.rs`)
+    fn bind_io_completion_callback(handle: u64, callback: u64, flags: u32) -> u32
+    fn pipe_endpoint_role(handle: u64) -> PipeEndpointRole
+    fn process_id_to_session_id(pid: u32) -> Result<u32, u32>
+    fn pipe_connect_client(norm_name: str, orig_name: str, access: u32) -> Result<u64, u32>
+    fn pipe_wait_named(name_w_va: u64, timeout: u32) -> Result<(), u32>
+    fn pipe_set_read_mode_message(pipe: u64) -> Result<(), u32>
+    fn pipe_transact(pipe: u64, in_va: u64, in_size: u32, out_va: u64, out_size: u32, count_va: u64) -> Result<(), u32>
+
+    // Optional Apple ICU backend (`libicucore.A.dylib`) for full NLS parity.
+    // All methods return `false` / `.None` when unavailable (matching `icu::api() == None`).
+    fn icu_available() -> bool
+    fn icu_char_category(cp: u32) -> Option<i8>
+    fn icu_char_info(unit: u16) -> Option<IcuCharInfo>
+    fn icu_char_name(cp: u32) -> Option<str>
+    fn icu_nfd_decompose_unit(unit: u16) -> Option<Vec<u16>>
+    fn icu_compose_pair(a: u16, b: u16) -> Option<i32>
+    fn icu_case_fold(icu_locale: str, src: [u16]) -> Option<Vec<u16>>
+    fn icu_strip_diacritics(icu_locale: str, src: [u16], linguistic_only: bool) -> Option<Vec<u16>>
+    fn icu_transliterate(id: str, src: [u16]) -> Option<Vec<u16>>
+    fn icu_collator_version() -> Option<u32>
+    fn icu_collator_has_actual_keyword(icu_id: str) -> bool
+    fn icu_strcoll(icu_locale: str, lhs: [u16], rhs: [u16], flags: u32) -> Option<i32>
+    fn icu_search(icu_locale: str, needle: [u16], haystack: [u16], flags: u32, reverse: bool, overlap: bool) -> Option<Vec<(i32, i32)>>
+    fn icu_locale_for_lcid(lcid: u32) -> Option<str>
+    fn icu_to_language_tag(icu_id: str) -> Option<str>
+    fn icu_for_language_tag(tag: str) -> Option<(str, u32)>
+    fn icu_available_locales() -> Vec<(str, str)>
+    fn icu_locale_parts(icu_id: str) -> Option<(str, str, str)>
+    fn icu_display_name(icu_id: str, in_locale: str) -> Option<str>
+    fn icu_display_language(icu_id: str, in_locale: str) -> Option<str>
+    fn icu_display_country(icu_id: str, in_locale: str) -> Option<str>
+    fn icu_iso3_language(icu_id: str) -> Option<str>
+    fn icu_iso3_country(icu_id: str) -> Option<str>
+    fn icu_measurement_is_us(icu_id: str) -> Option<bool>
+    fn icu_is_rtl(icu_id: str) -> Option<bool>
+    fn icu_num_symbol(icu_id: str, style: i32, sym: i32) -> Option<str>
+    fn icu_num_attr(icu_id: str, style: i32, attr: i32) -> Option<i32>
+    fn icu_num_pattern(icu_id: str, style: i32) -> Option<str>
+    fn icu_date_pattern(date_icu_id: str, tstyle: i32, dstyle: i32) -> Option<str>
+    fn icu_best_date_pattern(date_icu_id: str, skeleton: str) -> Option<str>
+    fn icu_date_symbol(date_icu_id: str, sym_type: i32, idx: i32) -> Option<str>
+    fn icu_cal_attr(icu_id: str, attr: i32) -> Option<i32>
+    fn icu_currency_name(icu_id: str, in_locale: str) -> Option<str>
+    fn icu_ucnv_max_char_size(cp_name: str) -> Option<u32>
+    fn icu_ucnv_load_sbcs(cp_name: str) -> Option<Vec<u16>>
+    fn icu_ucnv_to_u16_single(cp_name: str, bytes: [u8]) -> Option<u16>
+}
+
+/// Fail-closed default `Kernel32CHost` layer.
+pub layer Kernel32CHost.Unavailable: Kernel32CHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn local_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn virtual_alloc(_addr: u64, _size: u64, _alloc_type: u32, _protect: u32) -> u64 { 0u64 }
+    fn virtual_free(_addr: u64, _size: u64, _free_type: u32) -> bool { false }
+
+    fn current_thread_id() -> u32 { 1u32 }
+    fn get_local_time() -> Option<SystemTime> { .None }
+    fn computer_name() -> Option<str> { .None }
+
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+
+    fn is_live_file_handle(_handle: u64) -> bool { false }
+    fn query_file_stamp(_handle: u64) -> Result<FileStamp, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn appcompat_epoch() -> u64 { 0u64 }
+    fn flush_appcompat_epoch() -> u64 { 0u64 }
+    fn is_temp_dir_bypass(_dos_path: str) -> bool { false }
+    fn sdb_has_perm_layer(_path: str) -> bool { false }
+    fn has_custom_sdb_exclusion(_dos_path: str) -> bool { false }
+    fn reg_has_layer_value(_hive: u64, _subkey: str, _value_name: str) -> bool { false }
+    fn reg_get_sz(_hive: u64, _subkey: str, _value_name: str) -> Option<str> { .None }
+    fn reg_set_sz(_hive: u64, _subkey: str, _value_name: str, _value: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn bump_nls_cache_update_count() {}
+
+    fn console_vdm_dirs_get() -> Option<Vec<u8>> { .None }
+    fn console_vdm_dirs_set(_data: [u8]) -> u32 { ERROR_INVALID_PARAMETER }
+    fn console_vdm_dirs_clear_if_attached() {}
+
+    fn default_locale(_user: bool) -> u32 { LCID_EN_US }
+    fn default_ui_language() -> u16 { 0x0409u16 }
+    fn rtl_get_preferred_ui_languages(_scope: u32, _flags: u32, _num_va: u64, _buf_va: u64, _size_va: u64) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn rtl_set_preferred_ui_languages(_scope: u32, _flags: u32, _buf_va: u64, _num_va: u64) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn rtl_nt_status_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
+
+    fn bind_io_completion_callback(_handle: u64, _callback: u64, _flags: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pipe_endpoint_role(_handle: u64) -> PipeEndpointRole { .InvalidHandle }
+    fn process_id_to_session_id(_pid: u32) -> Result<u32, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_connect_client(_norm_name: str, _orig_name: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_wait_named(_name_w_va: u64, _timeout: u32) -> Result<(), u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_set_read_mode_message(_pipe: u64) -> Result<(), u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_transact(_pipe: u64, _in_va: u64, _in_size: u32, _out_va: u64, _out_size: u32, _count_va: u64) -> Result<(), u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+
+    fn icu_available() -> bool { false }
+    fn icu_char_category(_cp: u32) -> Option<i8> { .None }
+    fn icu_char_info(_unit: u16) -> Option<IcuCharInfo> { .None }
+    fn icu_char_name(_cp: u32) -> Option<str> { .None }
+    fn icu_nfd_decompose_unit(_unit: u16) -> Option<Vec<u16>> { .None }
+    fn icu_compose_pair(_a: u16, _b: u16) -> Option<i32> { .None }
+    fn icu_case_fold(_icu_locale: str, _src: [u16]) -> Option<Vec<u16>> { .None }
+    fn icu_strip_diacritics(_icu_locale: str, _src: [u16], _linguistic_only: bool) -> Option<Vec<u16>> { .None }
+    fn icu_transliterate(_id: str, _src: [u16]) -> Option<Vec<u16>> { .None }
+    fn icu_collator_version() -> Option<u32> { .None }
+    fn icu_collator_has_actual_keyword(_icu_id: str) -> bool { false }
+    fn icu_strcoll(_icu_locale: str, _lhs: [u16], _rhs: [u16], _flags: u32) -> Option<i32> { .None }
+    fn icu_search(_icu_locale: str, _needle: [u16], _haystack: [u16], _flags: u32, _reverse: bool, _overlap: bool) -> Option<Vec<(i32, i32)>> {
+        .None
+    }
+    fn icu_locale_for_lcid(_lcid: u32) -> Option<str> { .None }
+    fn icu_to_language_tag(_icu_id: str) -> Option<str> { .None }
+    fn icu_for_language_tag(_tag: str) -> Option<(str, u32)> { .None }
+    fn icu_available_locales() -> Vec<(str, str)> { Vec.new() }
+    fn icu_locale_parts(_icu_id: str) -> Option<(str, str, str)> { .None }
+    fn icu_display_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_display_language(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_display_country(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_iso3_language(_icu_id: str) -> Option<str> { .None }
+    fn icu_iso3_country(_icu_id: str) -> Option<str> { .None }
+    fn icu_measurement_is_us(_icu_id: str) -> Option<bool> { .None }
+    fn icu_is_rtl(_icu_id: str) -> Option<bool> { .None }
+    fn icu_num_symbol(_icu_id: str, _style: i32, _sym: i32) -> Option<str> { .None }
+    fn icu_num_attr(_icu_id: str, _style: i32, _attr: i32) -> Option<i32> { .None }
+    fn icu_num_pattern(_icu_id: str, _style: i32) -> Option<str> { .None }
+    fn icu_date_pattern(_date_icu_id: str, _tstyle: i32, _dstyle: i32) -> Option<str> { .None }
+    fn icu_best_date_pattern(_date_icu_id: str, _skeleton: str) -> Option<str> { .None }
+    fn icu_date_symbol(_date_icu_id: str, _sym_type: i32, _idx: i32) -> Option<str> { .None }
+    fn icu_cal_attr(_icu_id: str, _attr: i32) -> Option<i32> { .None }
+    fn icu_currency_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_ucnv_max_char_size(_cp_name: str) -> Option<u32> { .None }
+    fn icu_ucnv_load_sbcs(_cp_name: str) -> Option<Vec<u16>> { .None }
+    fn icu_ucnv_to_u16_single(_cp_name: str, _bytes: [u8]) -> Option<u16> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 arguments envelope (`HostCall` convention: 5th arg at `[rsp + 0x20]`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    guest_read_u64(addr)
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => args.rcx
+        1u64 => args.rdx
+        2u64 => args.r8
+        3u64 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `Kernel32CState` (zero new TLS or global slots)
+// ---------------------------------------------------------------------------
+
+pub struct Kernel32CState {
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub local_buffers: Map<u64, u64>
+    pub thread_locales: Map<u32, u32>
+    pub locale_cache: Map<u32, Option<str>>
+    pub calendar_cache: Map<u32, Option<str>>
+    pub sbcs_cache: Map<u32, Option<SingleBytePage>>
+    pub dbcs_cache: Map<u32, Option<DbcsPage>>
+    pub cp_avail_cache: Map<u32, bool>
+    pub bestfit_cache: Map<u32, Vec<(u16, u16)>>
+    pub inventory_loaded: bool
+    pub inventory_icu_mode: bool
+    pub inventory: std.OrderedMap<str, LocaleInventoryEntry>
+    pub alt_sorts_loaded: bool
+    pub alt_sorts: Vec<(u32, str, str)>
+    pub nls_version_loaded: bool
+    pub nls_version: Option<u32>
+    pub appcompat_last_epoch: u64
+    pub appcompat_entries: Vec<AppcompatEntry>
+    pub appcompat_dump_count: u64
+    pub wow_global_free_notify: u64
+    pub destroyed: bool
+}
+
+pub fn Kernel32CState.new() -> Kernel32CState {
+    Kernel32CState {
+        heap: .None
+        local_buffers: Map.new()
+        thread_locales: Map.new()
+        locale_cache: Map.new()
+        calendar_cache: Map.new()
+        sbcs_cache: Map.new()
+        dbcs_cache: Map.new()
+        cp_avail_cache: Map.new()
+        bestfit_cache: Map.new()
+        inventory_loaded: false
+        inventory_icu_mode: false
+        inventory: std.OrderedMap.new()
+        alt_sorts_loaded: false
+        alt_sorts: Vec.new()
+        nls_version_loaded: false
+        nls_version: .None
+        appcompat_last_epoch: 0u64
+        appcompat_entries: Vec.new()
+        appcompat_dump_count: 0u64
+        wow_global_free_notify: 0u64
+        destroyed: false
+    }
+}
+
+pub fn Kernel32CState.is_destroyed(state: Kernel32CState) -> bool {
+    state.destroyed
+}
+
+/// Release all cached tables and the lazy owned fallback `GuestHeap`. Idempotent.
+pub fn Kernel32CState.destroy(
+    mut state: Kernel32CState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let mh = move h
+        let _ = (try mh.destroy()).is_ok()
+    }
+    state.local_buffers = Map.new()
+    state.thread_locales = Map.new()
+    state.locale_cache = Map.new()
+    state.calendar_cache = Map.new()
+    state.sbcs_cache = Map.new()
+    state.dbcs_cache = Map.new()
+    state.cp_avail_cache = Map.new()
+    state.bestfit_cache = Map.new()
+    state.inventory_loaded = false
+    state.inventory_icu_mode = false
+    state.inventory = std.OrderedMap.new()
+    state.alt_sorts_loaded = false
+    state.alt_sorts = Vec.new()
+    state.nls_version_loaded = false
+    state.nls_version = .None
+    state.appcompat_entries = Vec.new()
+    state.appcompat_dump_count = 0u64
+    state.wow_global_free_notify = 0u64
+}
+
+/// Free a buffer allocated from `state`'s fallback `GuestHeap` (e.g. `PathAlloc*` -> `LocalFree`).
+pub fn Kernel32CState.try_free_alloc(
+    mut state: Kernel32CState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if ptr == 0u64 { return false }
+    let had = state.local_buffers.remove(ptr).is_some()
+    if !had { return false }
+    free_raw_heap(mut state, ptr)
+}
+
+pub fn alloc_raw_heap(
+    mut state: Kernel32CState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if state.destroyed { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let hp = Kernel32CHost.local_alloc(req, zero)
+    if hp != 0u64 {
+        return hp
+    }
+    if state.heap.is_none() {
+        let init = if req > INITIAL_HEAP_BYTES { req } else { INITIAL_HEAP_BYTES }
+        match (try win32_rt_base.GuestHeap.create(0u32, init, 0u64)) {
+            .Ok(h) => { state.heap = .Some(move h) }
+            .Err(_) => { return 0u64 }
+        }
+    }
+    let flags: u32 = if zero { 0x0000_0008u32 } else { 0u32 }
+    let taken = std.mem.replace(mut state.heap, .None)
+    if taken is .Some(h) {
+        let heap = move h
+        let res = try heap.alloc(flags, req)
+        state.heap = .Some(move heap)
+        match res {
+            .Ok(p) => p
+            .Err(_) => 0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+pub fn free_raw_heap(
+    mut state: Kernel32CState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if ptr == 0u64 { return true }
+    if Kernel32CHost.local_free(ptr) {
+        return true
+    }
+    let taken = std.mem.replace(mut state.heap, .None)
+    if taken is .Some(h) {
+        let heap = move h
+        let ok = (try heap.free(ptr)).is_ok()
+        state.heap = .Some(move heap)
+        ok
+    } else {
+        false
+    }
+}
+
+/// Allocate a `LocalAlloc`-compatible buffer (tracked if allocated from fallback heap).
+pub fn alloc_local_mem(
+    mut state: Kernel32CState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let hp = Kernel32CHost.local_alloc(req, false)
+    if hp != 0u64 {
+        return hp
+    }
+    if state.destroyed { return 0u64 }
+    if state.heap.is_none() {
+        let init = if req > INITIAL_HEAP_BYTES { req } else { INITIAL_HEAP_BYTES }
+        match (try win32_rt_base.GuestHeap.create(0u32, init, 0u64)) {
+            .Ok(h) => { state.heap = .Some(move h) }
+            .Err(_) => { return 0u64 }
+        }
+    }
+    let taken = std.mem.replace(mut state.heap, .None)
+    if taken is .Some(h) {
+        let heap = move h
+        let res = try heap.alloc(0u32, req)
+        state.heap = .Some(move heap)
+        match res {
+            .Ok(p) => {
+                state.local_buffers.insert(p, req)
+                p
+            }
+            .Err(_) => 0u64
+        }
+    } else {
+        0u64
+    }
+}

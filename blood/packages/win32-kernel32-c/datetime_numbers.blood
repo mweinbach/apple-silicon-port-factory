@@ -1,0 +1,1015 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs, string/datetime.rs, and string/numbers.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c and dlls/kernel32/locale.c.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2000, 2002, 2019 Alexandre
+// Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Date/time formatting, number/currency formatting, calendar info, and
+/// locale/language/UI-language query and setter exports.
+namespace win32_kernel32_c
+
+priv const DATE_MONTHDAY: u32 = 0x80u32
+priv const DATE_STYLE: u32 = 1u32 | DATE_LONGDATE | DATE_YEARMONTH | DATE_MONTHDAY
+
+@derive(Copy, Eq, Show)
+priv enum PicToken {
+    Literal { pub cp: u32, pub quoted: bool }
+    Field { pub ch: u32, pub width: u64 }
+}
+
+priv fn pic_is_field(cp: u32, fields: str) -> bool {
+    if cp >= 128u32 { return false }
+    let b = cp.to_u8()
+    for i in 0u64..fields.len() {
+        if fields.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn tokenize_picture(pic: str, fields: str) -> Vec<PicToken> {
+    let chars = str_to_scalars(pic)
+    let out: Vec<PicToken> = Vec.new()
+    let i: u64 = 0u64
+    while i < chars.len() {
+        let ch = chars[i]
+        i += 1u64
+        if ch == 0x27u32 {
+            while i < chars.len() {
+                let lit = chars[i]
+                i += 1u64
+                if lit == 0x27u32 {
+                    if i < chars.len() && chars[i] == 0x27u32 {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                out.push(.Literal { cp: lit, quoted: true })
+            }
+        } else if pic_is_field(ch, fields) {
+            let n: u64 = 1u64
+            while i < chars.len() && chars[i] == ch {
+                n += 1u64
+                i += 1u64
+            }
+            out.push(.Field { ch, width: n })
+        } else {
+            out.push(.Literal { cp: ch, quoted: false })
+        }
+    }
+    out
+}
+
+priv fn push_num_pad(mut out: std.bytes.Bytes, value: u16, width: u64) {
+    if value < 10u16 && width > 1u64 { out.push_byte(0x30u8) }
+    out.push_u64(value.to_u64())
+}
+
+priv fn format_date_str(
+    mut state: Kernel32CState,
+    loc: ResolvedLocale,
+    flags: u32,
+    st_in: SystemTime,
+    pic: str,
+) -> Result<str, u32> needs { Kernel32CHost } {
+    let norm_in = SystemTime {
+        year: st_in.year, month: st_in.month, day_of_week: 0u16, day: st_in.day,
+        hour: 0u16, minute: 0u16, second: 0u16, milliseconds: 0u16,
+    }
+    let .Some(ft) = systemtime_to_filetime(norm_in) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let st = filetime_to_systemtime(ft)
+    let ov = flags & LOCALE_NOUSEROVERRIDE
+    let toks = tokenize_picture(pic, "yMdg")
+    let out = std.bytes.Bytes.new()
+    let genitive = false
+    for i in 0u64..toks.len() {
+        match toks[i] {
+            .Literal { cp, .. } => push_utf8_scalar(mut out, cp)
+            .Field { ch, width } => {
+                if ch == 0x79u32 {
+                    push_num_pad(mut out, if width <= 2u64 { st.year % 100u16 } else { st.year }, 2u64)
+                } else if ch == 0x4Du32 && width <= 2u64 {
+                    push_num_pad(mut out, st.month, width)
+                } else if ch == 0x4Du32 {
+                    if !genitive {
+                        let k = i + 1u64
+                        while k < toks.len() {
+                            if toks[k] is .Field { ch: fc, width: fw } {
+                                if fc == 0x64u32 {
+                                    genitive = fw <= 2u64
+                                    break
+                                }
+                            }
+                            k += 1u64
+                        }
+                    }
+                    let base: u32 = if width == 3u64 { 0x44u32 } else { 0x38u32 }
+                    let mo = (base + st.month.to_u32() - 1u32) | (if genitive { LOCALE_RETURN_GENITIVE_NAMES } else { 0u32 }) | ov
+                    let .Some(v) = locale_info_for(mut state, loc.dup(), mo) else { return .Err(ERROR_INVALID_PARAMETER) }
+                    out.push_str(v)
+                } else if ch == 0x64u32 && width <= 2u64 {
+                    genitive = true
+                    push_num_pad(mut out, st.day, width)
+                } else if ch == 0x64u32 {
+                    genitive = false
+                    let base: u32 = if width == 3u64 { 0x31u32 } else { 0x2Au32 }
+                    let wd = (base + ((st.day_of_week.to_u32() + 6u32) % 7u32)) | ov
+                    let .Some(v) = locale_info_for(mut state, loc.dup(), wd) else { return .Err(ERROR_INVALID_PARAMETER) }
+                    out.push_str(v)
+                } else if ch == 0x67u32 {
+                    out.push_str(gregorian_era(loc.dup()))
+                } else {
+                    return .Err(ERROR_INVALID_FLAGS)
+                }
+            }
+        }
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn format_time_str(
+    mut state: Kernel32CState,
+    loc: ResolvedLocale,
+    flags: u32,
+    st: SystemTime,
+    pic: str,
+) -> Result<str, u32> needs { Kernel32CHost } {
+    if st.hour > 23u16 || st.minute > 59u16 || st.second > 59u16 || st.milliseconds > 999u16 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let ov = flags & LOCALE_NOUSEROVERRIDE
+    let toks = tokenize_picture(pic, "Hhmst")
+    let out: Vec<u8> = Vec.new()
+    let last_num: u64 = 0u64
+    let skip = false
+    for i in 0u64..toks.len() {
+        match toks[i] {
+            .Literal { cp, quoted } => {
+                if !skip || (!quoted && cp == 0x20u32) {
+                    let b = std.bytes.Bytes.new()
+                    push_utf8_scalar(mut b, cp)
+                    let bv = std.bytes.Bytes.into_vec(move b)
+                    for k in 0u64..bv.len() { out.push(bv[k]) }
+                }
+            }
+            .Field { ch, width } => {
+                let omit = (ch == 0x6Du32 && (flags & TIME_NOMINUTESORSECONDS) != 0u32)
+                    || (ch == 0x73u32 && (flags & (TIME_NOMINUTESORSECONDS | TIME_NOSECONDS)) != 0u32)
+                    || (ch == 0x74u32 && (flags & TIME_NOTIMEMARKER) != 0u32)
+                if omit {
+                    while out.len() > last_num { let _ = (try out.pop()).is_ok() }
+                    skip = true
+                    continue
+                }
+                skip = false
+                if ch == 0x74u32 {
+                    let field = (if st.hour < 12u16 { 0x28u32 } else { 0x29u32 }) | ov
+                    let .Some(marker) = locale_info_for(mut state, loc.dup(), field) else { return .Err(ERROR_INVALID_PARAMETER) }
+                    if width == 1u64 {
+                        for c in marker.chars() {
+                            let b = std.bytes.Bytes.new()
+                            push_utf8_scalar(mut b, c)
+                            let bv = std.bytes.Bytes.into_vec(move b)
+                            for k in 0u64..bv.len() { out.push(bv[k]) }
+                            break
+                        }
+                    } else {
+                        for k in 0u64..marker.len() { out.push(marker.byte(k)) }
+                    }
+                    continue
+                }
+                let val: u16 = if ch == 0x68u32 && (flags & TIME_FORCE24HOURFORMAT) == 0u32 { (st.hour + 11u16) % 12u16 + 1u16 }
+                    else if ch == 0x68u32 || ch == 0x48u32 { st.hour }
+                    else if ch == 0x6Du32 { st.minute }
+                    else if ch == 0x73u32 { st.second }
+                    else { return .Err(ERROR_INVALID_FLAGS) }
+                let b = std.bytes.Bytes.new()
+                push_num_pad(mut b, val, width)
+                let bv = std.bytes.Bytes.into_vec(move b)
+                for k in 0u64..bv.len() { out.push(bv[k]) }
+                last_num = out.len()
+            }
+        }
+    }
+    .Ok(from_utf8_lossy_bytes(out.view_of()))
+}
+
+priv fn render_datetime(
+    mut state: Kernel32CState,
+    loc: ResolvedLocale,
+    is_date: bool,
+    flags: u32,
+    st_va: u64,
+    fmt: Option<str>,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let ov = flags & LOCALE_NOUSEROVERRIDE
+    if fmt.is_some() && ov != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+    let field: u32 = if is_date {
+        if (fmt.is_some() && (flags & DATE_STYLE) != 0u32)
+            || (flags & bnot32(LOCALE_NOUSEROVERRIDE | LOCALE_USE_CP_ACP | DATE_STYLE | 0x74u32)) != 0u32
+            || (flags & 0x30u32) == 0x30u32
+        {
+            return .Err(ERROR_INVALID_FLAGS)
+        }
+        if (flags & 0x74u32) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+        let ds = flags & DATE_STYLE
+        if ds == 0u32 || ds == 1u32 { 0x1Fu32 }
+        else if ds == DATE_LONGDATE { 0x20u32 }
+        else if ds == DATE_YEARMONTH { 0x1006u32 }
+        else if ds == DATE_MONTHDAY { 0x78u32 }
+        else { return .Err(ERROR_INVALID_FLAGS) }
+    } else {
+        if (flags & bnot32(LOCALE_NOUSEROVERRIDE | LOCALE_USE_CP_ACP | 0x0Fu32)) != 0u32 {
+            return .Err(ERROR_INVALID_FLAGS)
+        }
+        0x1003u32
+    }
+    let pic = match fmt {
+        .Some(s) => s
+        .None => {
+            let .Some(dp) = locale_info_for(mut state, loc.dup(), field | ov) else { return .Err(ERROR_INVALID_PARAMETER) }
+            dp
+        }
+    }
+    let st = if st_va != 0u64 {
+        guest_read_system_time(st_va)
+    } else {
+        let .Some(now) = Kernel32CHost.get_local_time() else { return .Err(ERROR_NOT_SUPPORTED) }
+        now
+    }
+    if is_date { format_date_str(mut state, loc, flags, st, pic) }
+    else { format_time_str(mut state, loc, flags, st, pic) }
+}
+
+priv fn datetime_wide(
+    mut state: Kernel32CState,
+    loc_opt: Option<ResolvedLocale>,
+    is_date: bool,
+    flags: u32,
+    st_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = loc_opt else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let text = match render_datetime(mut state, loc, is_date, flags, st_va, from_wide_opt(fmt_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_i32(e) }
+    }
+    let units = str_to_wide_units_z(text)
+    let need = units.len().to_u32().cast_signed()
+    if cap > 0i32 {
+        let cap_u = cap.cast_unsigned().to_u64()
+        let copy_n = if units.len() < cap_u { units.len() } else { cap_u - 1u64 }
+        for i in 0u64..copy_n { port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, units[i]) }
+        if units.len() > cap_u {
+            port_guest_mem.GuestMemSys.wr_u16(out_va + (cap_u - 1u64) * 2u64, 0u16)
+            return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+        }
+    }
+    need
+}
+
+pub fn get_date_format_ex(
+    mut state: Kernel32CState,
+    locale_va: u64,
+    flags: u32,
+    st_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+    cal_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cal_va != 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let loc = resolve_locale_name_w(mut state, locale_va)
+    datetime_wide(mut state, loc, true, flags, st_va, fmt_va, out_va, cap)
+}
+
+pub fn get_date_format_a(
+    mut state: Kernel32CState,
+    lcid: u32,
+    flags: u32,
+    st_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = locale_names_specific_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let cp = if (flags & LOCALE_USE_CP_ACP) != 0u32 { RUNTIME_ACP } else { lcid_code_page(mut state, lcid) }
+    let pic_opt: Option<str> = if fmt_va == 0u64 {
+        .None
+    } else {
+        let raw = guest_read_ansi_z(fmt_va, DEFAULT_MAX_STR_LEN)
+        match mb_to_wide_vec(mut state, cp, 0u32, raw.view_of()) {
+            .Ok(w) => .Some(wide_to_str_lossy(w.view_of()))
+            .Err(e) => { return fail_i32(e) }
+        }
+    }
+    let text = match render_datetime(mut state, loc, true, flags, st_va, pic_opt) {
+        .Ok(s) => s
+        .Err(e) => { return fail_i32(e) }
+    }
+    let wide = str_to_wide_units_z(text)
+    if wide.len() > 0x7FFF_FFFFu64 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    wide_to_mb_write_guest(mut state, cp, wide.view_of(), out_va, cap)
+}
+
+pub fn get_time_format_ex(
+    mut state: Kernel32CState,
+    locale_va: u64,
+    flags: u32,
+    st_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = resolve_locale_name_w(mut state, locale_va)
+    datetime_wide(mut state, loc, false, flags, st_va, fmt_va, out_va, cap)
+}
+
+// ---------------------------------------------------------------------------
+// Number & currency formatting (string.rs + string/numbers.rs)
+// ---------------------------------------------------------------------------
+
+priv fn parse_locale_grouping(s: str) -> Vec<u64> {
+    let parts = s.split(";")
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..parts.len() {
+        if parse_u32_radix(parts[i].trim(), 10u32) is .Some(n) { out.push(n.to_u64()) }
+    }
+    if out.len() == 0u64 || out[0u64] == 0u64 { return Vec.new() }
+    for i in 0u64..out.len() {
+        if out[i] == 0u64 { return out.slice(0u64, i) }
+    }
+    out.push(0u64)
+    out
+}
+
+priv fn parse_numberfmt_grouping(g: u32) -> Vec<u64> {
+    if g == 0u32 { return Vec.new() }
+    let s = fmt_u32_dec(g)
+    let out: Vec<u64> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push((s.byte(i) - 0x30u8).to_u64()) }
+    out
+}
+
+priv fn format_number_body(
+    raw: str,
+    num_digits: u64,
+    leading_zero: bool,
+    groups: [u64],
+    dec_sep: str,
+    thou_sep: str,
+) -> Option<(str, bool)> {
+    if raw.is_empty() { return .None }
+    let neg = raw.starts_with("-")
+    let rest = if neg { str_slice_bytes(raw, 1u64, raw.len()) } else { raw }
+    if rest.is_empty() { return .None }
+    let int_raw = rest.clone()
+    let frac_raw = ""
+    if str_split_once_byte(rest, 0x2Eu8) is .Some((i_s, f_s)) {
+        if f_s.contains(".") { return .None }
+        int_raw = i_s
+        frac_raw = f_s
+    }
+    if (int_raw.is_empty() && frac_raw.is_empty()) || !is_all_ascii_digits(int_raw) || !is_all_ascii_digits(frac_raw) {
+        return .None
+    }
+    let int_d: Vec<u8> = Vec.with_capacity(int_raw.len() + 1u64)
+    for i in 0u64..int_raw.len() { int_d.push(int_raw.byte(i) - 0x30u8) }
+    let frac_d: Vec<u8> = Vec.with_capacity(num_digits)
+    let round_up = num_digits < frac_raw.len() && (frac_raw.byte(num_digits) - 0x30u8) >= 5u8
+    let keep = if num_digits < frac_raw.len() { num_digits } else { frac_raw.len() }
+    for i in 0u64..keep { frac_d.push(frac_raw.byte(i) - 0x30u8) }
+    if num_digits > frac_d.len() {
+        frac_d.reserve(num_digits - frac_d.len())
+        while frac_d.len() < num_digits {
+            frac_d.push(0u8)
+        }
+    }
+    if round_up {
+        let carry: u8 = 1u8
+        let fi = frac_d.len()
+        while fi > 0u64 && carry > 0u8 {
+            fi -= 1u64
+            let s = frac_d[fi] + carry
+            if s >= 10u8 { frac_d[fi] = s - 10u8 } else { frac_d[fi] = s; carry = 0u8 }
+        }
+        let ii = int_d.len()
+        while ii > 0u64 && carry > 0u8 {
+            ii -= 1u64
+            let s = int_d[ii] + carry
+            if s >= 10u8 { int_d[ii] = s - 10u8 } else { int_d[ii] = s; carry = 0u8 }
+        }
+        if carry > 0u8 {
+            let shifted: Vec<u8> = Vec.with_capacity(int_d.len() + 1u64)
+            shifted.push(1u8)
+            for i in 0u64..int_d.len() { shifted.push(int_d[i]) }
+            int_d = move shifted
+        }
+    }
+    let fnz: u64 = 0u64
+    while fnz < int_d.len() && int_d[fnz] == 0u8 { fnz += 1u64 }
+    let trimmed_len = int_d.len() - fnz
+    let body = std.bytes.Bytes.new()
+    if trimmed_len == 0u64 {
+        if leading_zero || num_digits == 0u64 { body.push_byte(0x30u8) }
+    } else if groups.len() == 0u64 {
+        for i in fnz..int_d.len() { body.push_byte(0x30u8 + int_d[i]) }
+    } else {
+        let chunks: Vec<str> = Vec.new()
+        let end = int_d.len()
+        let gi: u64 = 0u64
+        while end > fnz {
+            let sz = groups[if gi < groups.len() { gi } else { groups.len() - 1u64 }]
+            if sz == 0u64 && gi + 1u64 == groups.len() {
+                let cb = std.bytes.Bytes.new()
+                for i in fnz..end { cb.push_byte(0x30u8 + int_d[i]) }
+                chunks.push((try cb.to_str()).ok() ?? "")
+                break
+            }
+            let start = if end - fnz > sz { end - sz } else { fnz }
+            let cb = std.bytes.Bytes.new()
+            for i in start..end { cb.push_byte(0x30u8 + int_d[i]) }
+            chunks.push((try cb.to_str()).ok() ?? "")
+            end = start
+            if gi + 1u64 < groups.len() { gi += 1u64 }
+        }
+        let ci = chunks.len()
+        let first_c = true
+        while ci > 0u64 {
+            ci -= 1u64
+            if !first_c { body.push_str(thou_sep) }
+            first_c = false
+            body.push_str(chunks[ci])
+        }
+    }
+    if num_digits > 0u64 {
+        body.push_str(dec_sep)
+        for i in 0u64..frac_d.len() { body.push_byte(0x30u8 + frac_d[i]) }
+    }
+    .Some(((try body.to_str()).ok() ?? "", neg))
+}
+
+priv struct NumFmt {
+    pub digits: u64
+    pub leading_zero: bool
+    pub groups: Vec<u64>
+    pub decimal: str
+    pub thousands: str
+    pub neg_order: u32
+    pub pos_order: u32
+    pub symbol: Option<str>
+}
+
+priv fn read_num_text(
+    mut state: Kernel32CState,
+    ptr: u64,
+    cp_opt: Option<u32>,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    match cp_opt {
+        .None => .Ok(from_wide(ptr))
+        .Some(cp) => {
+            let raw = guest_read_ansi_z(ptr, DEFAULT_MAX_STR_LEN)
+            match mb_to_wide_vec(mut state, cp, 0u32, raw.view_of()) {
+                .Ok(w) => .Ok(wide_to_str_lossy(w.view_of()))
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+priv fn read_custom_fmt(
+    mut state: Kernel32CState,
+    ptr: u64,
+    cp_opt: Option<u32>,
+    currency: bool,
+) -> Result<NumFmt, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let digits = port_guest_mem.GuestMemSys.rd_u32(ptr)
+    let leading = port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)
+    let grouping = port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)
+    let neg_ord = port_guest_mem.GuestMemSys.rd_u32(ptr + 32u64)
+    let pos_ord = if currency { port_guest_mem.GuestMemSys.rd_u32(ptr + 36u64) } else { 0u32 }
+    if digits > 9u32 || leading > 1u32 || pos_ord > 3u32 || neg_ord > (if currency { 15u32 } else { 4u32 }) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let dec_p = port_guest_mem.GuestMemSys.rd_u64(ptr + 16u64)
+    let thou_p = port_guest_mem.GuestMemSys.rd_u64(ptr + 24u64)
+    if dec_p == 0u64 || thou_p == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let dec = match read_num_text(mut state, dec_p, cp_opt) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    if win32_rt_base.utf16_code_unit_len(dec) > 3u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let thou = match read_num_text(mut state, thou_p, cp_opt) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    if win32_rt_base.utf16_code_unit_len(thou) > 3u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let sym_opt: Option<str> = if currency {
+        let sp = port_guest_mem.GuestMemSys.rd_u64(ptr + 40u64)
+        if sp == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let sym = match read_num_text(mut state, sp, cp_opt) {
+            .Ok(s) => s
+            .Err(e) => { return .Err(e) }
+        }
+        if win32_rt_base.utf16_code_unit_len(sym) > 12u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        .Some(sym)
+    } else {
+        .None
+    }
+    .Ok(NumFmt {
+        digits: digits.to_u64()
+        leading_zero: leading != 0u32
+        groups: parse_numberfmt_grouping(grouping)
+        decimal: dec
+        thousands: thou
+        neg_order: neg_ord
+        pos_order: pos_ord
+        symbol: sym_opt
+    })
+}
+
+priv fn load_locale_fmt(mut state: Kernel32CState, loc: ResolvedLocale, flags: u32, currency: bool) -> Option<NumFmt> needs { Kernel32CHost } {
+    let ov = flags & LOCALE_NOUSEROVERRIDE
+    let .Some(ds) = locale_info_for(mut state, loc.dup(), (if currency { 0x19u32 } else { 0x11u32 }) | ov) else { return .None }
+    let .Some(ls) = locale_info_for(mut state, loc.dup(), 0x12u32 | ov) else { return .None }
+    let .Some(ns) = locale_info_for(mut state, loc.dup(), (if currency { 0x1Cu32 } else { 0x1010u32 }) | ov) else { return .None }
+    let .Some(digits) = parse_u32_radix(ds, 10u32) else { return .None }
+    let .Some(leading) = parse_u32_radix(ls, 10u32) else { return .None }
+    let .Some(neg_ord) = parse_u32_radix(ns, 10u32) else { return .None }
+    let pos_ord: u32 = if currency {
+        let .Some(ps) = locale_info_for(mut state, loc.dup(), 0x1Bu32 | ov) else { return .None }
+        let .Some(pv) = parse_u32_radix(ps, 10u32) else { return .None }
+        pv
+    } else { 0u32 }
+    if digits > 9u32 || leading > 1u32 || pos_ord > 3u32 || neg_ord > (if currency { 15u32 } else { 4u32 }) { return .None }
+    let .Some(gs) = locale_info_for(mut state, loc.dup(), (if currency { 0x18u32 } else { 0x10u32 }) | ov) else { return .None }
+    let .Some(dec) = locale_info_for(mut state, loc.dup(), (if currency { 0x16u32 } else { 0x0Eu32 }) | ov) else { return .None }
+    let .Some(thou) = locale_info_for(mut state, loc.dup(), (if currency { 0x17u32 } else { 0x0Fu32 }) | ov) else { return .None }
+    let sym_opt: Option<str> = if currency {
+        let .Some(sym) = locale_info_for(mut state, loc, 0x14u32 | ov) else { return .None }
+        .Some(sym)
+    } else { .None }
+    .Some(NumFmt {
+        digits: digits.to_u64(), leading_zero: leading != 0u32, groups: parse_locale_grouping(gs),
+        decimal: dec, thousands: thou, neg_order: neg_ord, pos_order: pos_ord, symbol: sym_opt,
+    })
+}
+
+priv fn render_number(
+    mut state: Kernel32CState,
+    loc: ResolvedLocale,
+    flags: u32,
+    val_va: u64,
+    fmt_va: u64,
+    currency: bool,
+    cp_opt: Option<u32>,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if (flags & bnot32(LOCALE_NOUSEROVERRIDE | LOCALE_USE_CP_ACP)) != 0u32
+        || (fmt_va != 0u64 && (flags & LOCALE_NOUSEROVERRIDE) != 0u32)
+    {
+        return .Err(ERROR_INVALID_FLAGS)
+    }
+    let fmt = if fmt_va == 0u64 {
+        let .Some(f) = load_locale_fmt(mut state, loc.dup(), flags, currency) else { return .Err(ERROR_INVALID_PARAMETER) }
+        move f
+    } else {
+        match read_custom_fmt(mut state, fmt_va, cp_opt, currency) {
+            .Ok(f) => move f
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let raw = match read_num_text(mut state, val_va, cp_opt) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    let sign = if raw.starts_with("-") {
+        let .Some(sg) = locale_info_for(mut state, loc, 0x51u32 | (flags & LOCALE_NOUSEROVERRIDE)) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        sg
+    } else { "" }
+    let .Some((amount, neg)) = format_number_body(raw, fmt.digits, fmt.leading_zero, fmt.groups.view_of(), fmt.decimal, fmt.thousands) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sym) = fmt.symbol else {
+        if !neg { return .Ok(amount) }
+        return match fmt.neg_order {
+            0u32 => .Ok("(${amount})")
+            1u32 => .Ok("${sign}${amount}")
+            2u32 => .Ok("${sign} ${amount}")
+            3u32 => .Ok("${amount}${sign}")
+            4u32 => .Ok("${amount} ${sign}")
+            _ => .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if !neg {
+        return match fmt.pos_order {
+            0u32 => .Ok("${sym}${amount}")
+            1u32 => .Ok("${amount}${sym}")
+            2u32 => .Ok("${sym} ${amount}")
+            3u32 => .Ok("${amount} ${sym}")
+            _ => .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    match fmt.neg_order {
+        0u32 => .Ok("(${sym}${amount})")
+        1u32 => .Ok("${sign}${sym}${amount}")
+        2u32 => .Ok("${sym}${sign}${amount}")
+        3u32 => .Ok("${sym}${amount}${sign}")
+        4u32 => .Ok("(${amount}${sym})")
+        5u32 => .Ok("${sign}${amount}${sym}")
+        6u32 => .Ok("${amount}${sign}${sym}")
+        7u32 => .Ok("${amount}${sym}${sign}")
+        8u32 => .Ok("${sign}${amount} ${sym}")
+        9u32 => .Ok("${sign}${sym} ${amount}")
+        10u32 => .Ok("${amount} ${sym}${sign}")
+        11u32 => .Ok("${sym} ${amount}${sign}")
+        12u32 => .Ok("${sym} ${sign}${amount}")
+        13u32 => .Ok("${amount}${sign} ${sym}")
+        14u32 => .Ok("(${sym} ${amount})")
+        15u32 => .Ok("(${amount} ${sym})")
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn num_fmt_wide(
+    mut state: Kernel32CState,
+    loc_opt: Option<ResolvedLocale>,
+    flags: u32,
+    val_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+    currency: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if val_va == 0u64 || cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = loc_opt else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let s = match render_number(mut state, loc, flags, val_va, fmt_va, currency, .None) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let need_u = win32_rt_base.utf16_code_unit_len(s) + 1u64
+    if need_u > 0x7FFF_FFFFu64 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    let need = need_u.to_u32().cast_signed()
+    if cap > 0i32 {
+        let _ = guest_write_wide_trunc(s, out_va, cap.cast_unsigned().to_u64())
+        if cap < need { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    need
+}
+
+priv fn num_fmt_ansi(
+    mut state: Kernel32CState,
+    lcid: u32,
+    flags: u32,
+    val_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+    currency: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if val_va == 0u64 || cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = locale_names_specific_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let cp = locale_ansi_code_page(mut state, loc.dup(), flags)
+    let s = match render_number(mut state, loc, flags, val_va, fmt_va, currency, .Some(cp)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let w = str_to_wide_units_z(s)
+    if w.len() > 0x7FFF_FFFFu64 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    wide_to_mb_write_guest(mut state, cp, w.view_of(), out_va, cap)
+}
+
+pub fn get_number_format_ex(mut state: Kernel32CState, loc_va: u64, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = resolve_locale_name_w(mut state, loc_va)
+    num_fmt_wide(mut state, loc, flags, val_va, fmt_va, out_va, cap, false)
+}
+pub fn get_number_format_w(mut state: Kernel32CState, lcid: u32, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = locale_names_specific_by_id(mut state, lcid)
+    num_fmt_wide(mut state, loc, flags, val_va, fmt_va, out_va, cap, false)
+}
+pub fn get_number_format_a(mut state: Kernel32CState, lcid: u32, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    num_fmt_ansi(mut state, lcid, flags, val_va, fmt_va, out_va, cap, false)
+}
+pub fn get_currency_format_ex(mut state: Kernel32CState, loc_va: u64, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = resolve_locale_name_w(mut state, loc_va)
+    num_fmt_wide(mut state, loc, flags, val_va, fmt_va, out_va, cap, true)
+}
+pub fn get_currency_format_w(mut state: Kernel32CState, lcid: u32, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let loc = locale_names_specific_by_id(mut state, lcid)
+    num_fmt_wide(mut state, loc, flags, val_va, fmt_va, out_va, cap, true)
+}
+pub fn get_currency_format_a(mut state: Kernel32CState, lcid: u32, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    num_fmt_ansi(mut state, lcid, flags, val_va, fmt_va, out_va, cap, true)
+}
+
+// ---------------------------------------------------------------------------
+// Calendar info & setters
+// ---------------------------------------------------------------------------
+
+pub fn put_wide_name(out_va: u64, cap: i32, s: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let w = str_to_wide_units_z(s)
+    let need = w.len().to_u32().cast_signed()
+    if cap == 0i32 { return need }
+    if cap < need { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    guest_write_wide_units(out_va, w.view_of())
+    need
+}
+
+pub fn calendar_info_str(
+    mut state: Kernel32CState,
+    loc: ResolvedLocale,
+    cal: u32,
+    ty: u32,
+) -> Result<str, u32> needs { Kernel32CHost } {
+    let allowed = 0xFFFFu32 | LOCALE_NOUSEROVERRIDE | CAL_RETURN_NUMBER | LOCALE_RETURN_GENITIVE_NAMES | LOCALE_USE_CP_ACP
+    if (ty & bnot32(allowed)) != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+    let base = ty & 0xFFFFu32
+    if base == CAL_ITWODIGITYEARMAX {
+        let .Some(y) = settings_year(mut state, cal, ty) else { return .Err(ERROR_INVALID_PARAMETER) }
+        return .Ok(fmt_u32_dec(y))
+    }
+    let cal_loc = if cal == 1u32 { loc }
+        else if cal == 2u32 { ResolvedLocale.en_us() }
+        else { return .Err(ERROR_INVALID_PARAMETER) }
+    let pinned = ResolvedLocale {
+        invariant: cal_loc.invariant
+        lcid: cal_loc.lcid
+        icu_id: gregorian_icu_id(if cal_loc.invariant { "en_US" } else { cal_loc.icu_id })
+        bcp47: cal_loc.bcp47
+    }
+    let gen = ty & LOCALE_RETURN_GENITIVE_NAMES
+    if base >= 0x07u32 && base <= 0x0Du32 { return .Ok(locale_info_for(mut state, pinned, 0x2Au32 + (base - 0x07u32)) ?? "") }
+    if base >= 0x0Eu32 && base <= 0x14u32 { return .Ok(locale_info_for(mut state, pinned, 0x31u32 + (base - 0x0Eu32)) ?? "") }
+    if base >= 0x15u32 && base <= 0x20u32 { return .Ok(locale_info_for(mut state, pinned, (0x38u32 + (base - 0x15u32)) | gen) ?? "") }
+    if base >= 0x22u32 && base <= 0x2Du32 { return .Ok(locale_info_for(mut state, pinned, (0x44u32 + (base - 0x22u32)) | gen) ?? "") }
+    if base >= 0x31u32 && base <= 0x37u32 { return .Ok(locale_info_for(mut state, pinned, 0x60u32 + (base - 0x31u32)) ?? "") }
+    match base {
+        0x01u32 => .Ok(fmt_u32_dec(cal))
+        0x02u32 => .Ok("Gregorian Calendar")
+        0x03u32 => .Ok("0")
+        0x04u32 | 0x39u32 => .Ok(gregorian_era(pinned))
+        0x05u32 => .Ok(locale_info_for(mut state, pinned, 0x1Fu32 | LOCALE_NOUSEROVERRIDE) ?? "M/d/yyyy")
+        0x06u32 => .Ok(locale_info_for(mut state, pinned, 0x20u32 | LOCALE_NOUSEROVERRIDE) ?? "dddd, MMMM d, yyyy")
+        0x21u32 | 0x2Eu32 => .Ok("")
+        0x2Fu32 => .Ok(locale_info_for(mut state, pinned, 0x1006u32 | LOCALE_NOUSEROVERRIDE) ?? "MMMM yyyy")
+        0x38u32 => .Ok(locale_info_for(mut state, pinned, 0x78u32) ?? "MMMM d")
+        0x3Au32 => .Ok(locale_info_for(mut state, pinned, 0x7Cu32) ?? "MMMM d, yyyy")
+        0x3Bu32 => .Ok("A.D.")
+        0x3Cu32 => .Ok("AD")
+        _ => .Err(ERROR_INVALID_FLAGS)
+    }
+}
+
+pub fn get_calendar_info_ex(
+    mut state: Kernel32CState,
+    locale_va: u64,
+    cal: u32,
+    _reserved: u64,
+    ty: u32,
+    out_va: u64,
+    cap: i32,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let return_num = (ty & CAL_RETURN_NUMBER) != 0u32
+    if (return_num && (out_va != 0u64 || cap != 0i32 || val_va == 0u64))
+        || (!return_num && (cap < 0i32 || (cap > 0i32 && out_va == 0u64) || val_va != 0u64))
+    {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(loc) = resolve_locale_name_w(mut state, locale_va) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let base = ty & 0xFFFFu32
+    if return_num && !(base == 0x01u32 || base == 0x03u32 || base == CAL_ITWODIGITYEARMAX) {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    let s = match calendar_info_str(mut state, loc, cal, ty) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    if return_num {
+        let .Some(n) = parse_u32_radix(s, 10u32) else { return fail_i32(ERROR_INVALID_FLAGS) }
+        let _ = guest_write_u32(val_va, n)
+        return 2i32
+    }
+    put_wide_name(out_va, cap, s)
+}
+
+pub fn get_calendar_info_w(
+    mut state: Kernel32CState,
+    lcid: u32,
+    cal: u32,
+    ty: u32,
+    out_va: u64,
+    cap: i32,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let return_num = (ty & CAL_RETURN_NUMBER) != 0u32
+    if (return_num && (out_va != 0u64 || cap != 0i32 || val_va == 0u64))
+        || (!return_num && (cap < 0i32 || (cap > 0i32 && out_va == 0u64) || val_va != 0u64))
+    {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(loc) = locale_names_specific_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let base = ty & 0xFFFFu32
+    if return_num && !(base == 0x01u32 || base == 0x03u32 || base == CAL_ITWODIGITYEARMAX) {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    let s = match calendar_info_str(mut state, loc, cal, ty) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    if return_num {
+        let .Some(n) = parse_u32_radix(s, 10u32) else { return fail_i32(ERROR_INVALID_FLAGS) }
+        let _ = guest_write_u32(val_va, n)
+        return 2i32
+    }
+    put_wide_name(out_va, cap, s)
+}
+
+pub fn get_calendar_info_a(
+    mut state: Kernel32CState,
+    lcid: u32,
+    cal: u32,
+    ty: u32,
+    out_va: u64,
+    cap: i32,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if (ty & CAL_RETURN_NUMBER) != 0u32 {
+        return 2i32 * get_calendar_info_w(mut state, lcid, cal, ty, out_va, cap, val_va)
+    }
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) || val_va != 0u64 {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(loc) = locale_names_specific_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let cp = locale_ansi_code_page(mut state, loc.dup(), ty)
+    let s = match calendar_info_str(mut state, loc, cal, ty) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e) }
+    }
+    let w = str_to_wide_units_z(s)
+    wide_to_mb_write_guest(mut state, cp, w.view_of(), out_va, cap)
+}
+
+pub fn set_calendar_info_a(mut state: Kernel32CState, lcid: u32, cal: u32, ty: u32, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    settings_set_year(mut state, lcid, cal, ty, data_va, false)
+}
+
+pub fn set_calendar_info_w(mut state: Kernel32CState, lcid: u32, cal: u32, ty: u32, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    settings_set_year(mut state, lcid, cal, ty, data_va, true)
+}
+
+// ---------------------------------------------------------------------------
+// Default locale / language / UI language / name conversions
+// ---------------------------------------------------------------------------
+
+pub fn get_system_default_lcid() -> u32 needs { Kernel32CHost } { Kernel32CHost.default_locale(false) }
+pub fn get_user_default_lcid_val() -> u32 needs { Kernel32CHost } { Kernel32CHost.default_locale(true) }
+pub fn get_thread_locale(state: Kernel32CState) -> u32 needs { Kernel32CHost } { get_thread_locale_val(state) }
+
+pub fn set_thread_locale(mut state: Kernel32CState, lcid: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if !(lcid == 0u32 || lcid == LOCALE_USER_DEFAULT || lcid == LOCALE_SYSTEM_DEFAULT) && !locale_names_valid_id(mut state, lcid) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(loc) = resolve_lcid(mut state, lcid) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    state.thread_locales.insert(Kernel32CHost.current_thread_id(), loc.lcid)
+    WIN32_TRUE
+}
+
+pub fn get_user_default_lang_id() -> u16 needs { Kernel32CHost } { (Kernel32CHost.default_locale(true) & 0xFFFFu32).to_u16() }
+pub fn get_system_default_lang_id() -> u16 needs { Kernel32CHost } { (Kernel32CHost.default_locale(false) & 0xFFFFu32).to_u16() }
+pub fn get_user_default_ui_language() -> u16 needs { Kernel32CHost } { Kernel32CHost.default_ui_language() }
+pub fn get_system_default_ui_language() -> u16 needs { Kernel32CHost } { (Kernel32CHost.default_locale(false) & 0xFFFFu32).to_u16() }
+pub fn get_system_default_locale_name(out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } { put_wide_name(out_va, cap, LOCALE_NAME_EN_US) }
+
+pub fn convert_default_locale(lcid: u32) -> u32 needs { Kernel32CHost } {
+    match lcid {
+        0u32 | LOCALE_USER_DEFAULT | LOCALE_CUSTOM_DEFAULT | 0x1000u32 => Kernel32CHost.default_locale(true)
+        LOCALE_SYSTEM_DEFAULT => Kernel32CHost.default_locale(false)
+        0x1400u32 => Kernel32CHost.default_ui_language().to_u32()
+        _ => ld_specific_lcid(lcid)
+    }
+}
+
+pub fn lcid_to_locale_name(
+    mut state: Kernel32CState,
+    lcid: u32,
+    out_va: u64,
+    cap: i32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if !(lcid == 0u32 || lcid == LOCALE_USER_DEFAULT || lcid == LOCALE_SYSTEM_DEFAULT) && !locale_names_valid_id(mut state, lcid) {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    let id = if (flags & LOCALE_ALLOW_NEUTRAL_NAMES) != 0u32 {
+        if lcid == 0x09u32 { return put_wide_name(out_va, cap, "en") }
+        lcid
+    } else if ld_specific_name(lcid) is .Some(nm) {
+        return put_wide_name(out_va, cap, nm)
+    } else {
+        ld_specific_lcid(lcid)
+    }
+    let .Some(loc) = resolve_lcid(mut state, id) else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    put_wide_name(out_va, cap, loc.bcp47)
+}
+
+pub fn locale_name_to_lcid(mut state: Kernel32CState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if name_va == 0u64 { return Kernel32CHost.default_locale(true) }
+    let name = from_wide(name_va)
+    if ascii_eq_ci(name, "!x-sys-default-locale") { return Kernel32CHost.default_locale(false) }
+    if locale_names_id_for_name(mut state, name, (flags & LOCALE_ALLOW_NEUTRAL_NAMES) != 0u32) is .Some(id) {
+        return id
+    }
+    set_last_error(ERROR_INVALID_PARAMETER)
+    0u32
+}
+
+pub fn resolve_locale_name(mut state: Kernel32CState, name_va: u64, out_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let resolved: Option<str> = if name_va == 0u64 { .Some(LOCALE_NAME_EN_US) } else { locale_names_resolve(mut state, from_wide(name_va)) }
+    let .Some(tag) = resolved else { return fail_i32(ERROR_INVALID_PARAMETER) }
+    if cap > 0i32 {
+        let (trunc, _) = guest_write_wide_trunc(tag, out_va, cap.cast_unsigned().to_u64())
+        if trunc { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    (tag.len() + 1u64).to_u32().cast_signed()
+}
+
+pub fn is_valid_locale_name(mut state: Kernel32CState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if name_va == 0u64 { return WIN32_FALSE }
+    if locale_names_by_name(mut state, from_wide(name_va)).is_some() { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn is_valid_language_group(group: u32, _flags: u32) -> i32 {
+    if group >= 1u32 && group.to_u64() <= LANGUAGE_GROUP_COUNT { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn ui_lang_result(status: i32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if status == 0i32 { return WIN32_TRUE }
+    fail_bool(Kernel32CHost.rtl_nt_status_to_dos_error(status))
+}
+
+pub fn get_preferred_ui_languages(scope: u32, flags: u32, num_va: u64, buf_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    ui_lang_result(Kernel32CHost.rtl_get_preferred_ui_languages(scope, flags, num_va, buf_va, size_va))
+}
+
+pub fn set_preferred_ui_languages(scope: u32, flags: u32, buf_va: u64, num_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    ui_lang_result(Kernel32CHost.rtl_set_preferred_ui_languages(scope, flags, buf_va, num_va))
+}
+
+pub fn get_thread_ui_language(mut state: Kernel32CState) -> u16 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let flags: u32 = 4u32 | 0x10u32 | 0x20u32
+    let size_va = alloc_raw_heap(mut state, 4u64, true)
+    if size_va == 0u64 { return 0u16 }
+    if get_preferred_ui_languages(UI_LANG_THREAD, flags, 0u64, 0u64, size_va) == WIN32_FALSE {
+        let _ = free_raw_heap(mut state, size_va)
+        return 0u16
+    }
+    let sz = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    if sz == 0u64 || sz > 65_536u64 {
+        let _ = free_raw_heap(mut state, size_va)
+        return 0u16
+    }
+    let buf_va = alloc_raw_heap(mut state, sz * 2u64, true)
+    if buf_va == 0u64 {
+        let _ = free_raw_heap(mut state, size_va)
+        return 0u16
+    }
+    let ok = get_preferred_ui_languages(UI_LANG_THREAD, flags, 0u64, buf_va, size_va)
+    let first = if ok != WIN32_FALSE { from_wide(buf_va) } else { "" }
+    let _ = free_raw_heap(mut state, buf_va)
+    let _ = free_raw_heap(mut state, size_va)
+    if first.is_empty() { return 0u16 }
+    if parse_u32_radix(first, 16u32) is .Some(v) { (v & 0xFFFFu32).to_u16() } else { 0u16 }
+}
+
+pub fn set_thread_ui_language(mut state: Kernel32CState, language: u16) -> u16 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if language == 0u16 { return get_thread_ui_language(mut state) }
+    let lu = language.to_u32()
+    let id = if lu == LOCALE_USER_DEFAULT || lu == LOCALE_SYSTEM_DEFAULT || lu == LOCALE_CUSTOM_DEFAULT || lu == 0x1000u32 || lu == 0x1400u32 {
+        convert_default_locale(lu)
+    } else { lu }
+    if !locale_names_valid_id(mut state, id) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let .Some(loc) = locale_names_specific_by_id(mut state, id) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let units = str_to_wide_units_z(loc.bcp47)
+    units.push(0u16)
+    let buf_va = alloc_raw_heap(mut state, units.len() * 2u64, false)
+    if buf_va == 0u64 { return 0u16 }
+    guest_write_wide_units(buf_va, units.view_of())
+    let ok = set_preferred_ui_languages(UI_LANG_THREAD, 8u32, buf_va, 0u64)
+    let _ = free_raw_heap(mut state, buf_va)
+    if ok == WIN32_FALSE { return 0u16 }
+    (id & 0xFFFFu32).to_u16()
+}

@@ -1,0 +1,881 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{appcompat_cache,retail50,virtual_buffer}.rs.
+// Primary references:
+// - ReactOS NDK sdk/include/ndk/{pstypes,psfuncs}.h, ntoskrnl/ps/apphelp.c,
+//   and dll/win32/kernel32/client/appcache.c (Copyright ReactOS Team).
+// - Wine 12.0-rc2 dlls/ntdll/signal_arm64ec.c (Copyright the Wine project authors).
+// - Windows NT kernel32 VIRTUAL_BUFFER layout and ReactOS dll/win32/kernel32.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local AppCompat / Shim cache (`BaseCheckAppcompatCache`,
+/// `BaseDumpAppcompatCache`, `BaseUpdateAppcompatCache`, plus the `pub fn`
+/// helper `nt_apphelp_cache_control` for `ntdll!NtApphelpCacheControl`),
+/// retail50 VDM/WOW hooks (`SetVDMCurrentDirectories`,
+/// `GetVDMCurrentDirectories`, `ExitVDM`, `RegisterWowBaseHandlers`, plus
+/// `notify_wow_global_free`), and NT virtual buffer management
+/// (`CreateVirtualBuffer`, `ExtendVirtualBuffer`, `TrimVirtualBuffer`,
+/// `FreeVirtualBuffer`, `VirtualBufferExceptionHandler`).
+namespace win32_kernel32_c
+
+// ---------------------------------------------------------------------------
+// AppCompat / Shim Cache (`appcompat_cache.rs`)
+// ---------------------------------------------------------------------------
+
+pub const APPHELP_CACHE_SERVICE_LOOKUP: u32 = 0u32
+pub const APPHELP_CACHE_SERVICE_REMOVE: u32 = 1u32
+pub const APPHELP_CACHE_SERVICE_UPDATE: u32 = 2u32
+pub const APPHELP_CACHE_SERVICE_FLUSH: u32 = 3u32
+pub const APPHELP_CACHE_SERVICE_DUMP: u32 = 4u32
+pub const APPHELP_DBG_READ_REGISTRY: u32 = 0x100u32
+pub const APPHELP_DBG_WRITE_REGISTRY: u32 = 0x101u32
+
+priv const SHIM_CACHE_MAX_ENTRIES: u64 = 512u64
+priv const MAX_IMAGE_NAME_BYTES: u64 = 65_534u64
+priv const MAX_APPCOMPAT_PATH_UNITS: u64 = 32_767u64
+priv const MAX_ENV_UNITS: u64 = 65_536u64
+priv const LAYERS_SUBKEY: str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+
+priv struct NormalizedAppPath {
+    key: str
+    dos: str
+    raw: str
+}
+
+priv fn appcompat_sync_epoch(mut state: Kernel32CState) needs { Kernel32CHost } {
+    let cur = Kernel32CHost.appcompat_epoch()
+    if cur != state.appcompat_last_epoch {
+        state.appcompat_entries = Vec.new()
+        state.appcompat_last_epoch = cur
+    }
+}
+
+priv fn strip_nt_dos_prefix(p: str) -> str {
+    if p.len() >= 6u64
+        && p.byte(0u64) == 92u8
+        && p.byte(1u64) == 63u8
+        && p.byte(2u64) == 63u8
+        && p.byte(3u64) == 92u8
+        && is_ascii_alpha_byte(p.byte(4u64))
+        && p.byte(5u64) == 58u8
+    {
+        str_slice_bytes(p, 4u64, p.len())
+    } else {
+        p.clone()
+    }
+}
+
+priv fn normalize_appcompat_path(units: [u16]) -> Option<NormalizedAppPath> {
+    let end: u64 = units.len()
+    while end > 0u64 && units[end - 1u64] == 0u16 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let trimmed: Vec<u16> = Vec.with_capacity(end)
+    for i in 0u64..end {
+        trimmed.push(units[i])
+    }
+    let raw = str_replace_ascii_byte(wide_to_str_lossy(trimmed.view_of()), 47u8, 92u8)
+    let dos = strip_nt_dos_prefix(raw)
+    let key = ascii_upper(dos)
+    .Some(NormalizedAppPath { key, dos, raw })
+}
+
+priv fn appcompat_find_key(state: Kernel32CState, key: str) -> Option<u64> {
+    for i in 0u64..state.appcompat_entries.len() {
+        if state.appcompat_entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn appcompat_remove_at(mut state: Kernel32CState, pos: u64) -> Option<AppcompatEntry> {
+    let n = state.appcompat_entries.len()
+    if pos >= n {
+        return .None
+    }
+    let removed = AppcompatEntry {
+        key: state.appcompat_entries[pos].key.clone()
+        display_path: state.appcompat_entries[pos].display_path.clone()
+        stamp: state.appcompat_entries[pos].stamp
+    }
+    let next: Vec<AppcompatEntry> = Vec.with_capacity(n - 1u64)
+    for i in 0u64..n {
+        if i != pos {
+            next.push(AppcompatEntry {
+                key: state.appcompat_entries[i].key.clone()
+                display_path: state.appcompat_entries[i].display_path.clone()
+                stamp: state.appcompat_entries[i].stamp
+            })
+        }
+    }
+    state.appcompat_entries = move next
+    .Some(move removed)
+}
+
+priv fn appcompat_insert_entry(
+    mut state: Kernel32CState,
+    key: str,
+    display_path: str,
+    stamp: Option<FileStamp>,
+) {
+    if appcompat_find_key(state, key) is .Some(pos) {
+        let _ = appcompat_remove_at(mut state, pos)
+    } else if state.appcompat_entries.len() >= SHIM_CACHE_MAX_ENTRIES {
+        let _ = appcompat_remove_at(mut state, 0u64)
+    }
+    state.appcompat_entries.push(AppcompatEntry {
+        key: key.clone()
+        display_path: display_path.clone()
+        stamp
+    })
+}
+
+// Win64 `APPHELP_CACHE_SERVICE_LOOKUP` (24 bytes):
+//   [0..2]   UNICODE_STRING.Length (bytes)
+//   [2..4]   UNICODE_STRING.MaximumLength (bytes)
+//   [4..8]   padding
+//   [8..16]  UNICODE_STRING.Buffer
+//   [16..24] HANDLE ImageHandle
+priv fn read_lookup_request(
+    service_data: u64,
+) -> Result<(NormalizedAppPath, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if service_data == 0u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let .Some(raw) = guest_read_bytes_checked(service_data, 24u64) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let length: u64 = raw[0u64].to_u64() | (raw[1u64].to_u64() << 8u64)
+    let max_length: u64 = raw[2u64].to_u64() | (raw[3u64].to_u64() << 8u64)
+    let buffer: u64 = le_u64_from_slice(raw.view_of(), 8u64)
+    let handle: u64 = le_u64_from_slice(raw.view_of(), 16u64)
+    if length == 0u64
+        || (length & 1u64) != 0u64
+        || length > max_length
+        || length > MAX_IMAGE_NAME_BYTES
+        || buffer == 0u64
+    {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if !guest_accessible(buffer, length, false) {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let .Some(bytes) = guest_read_bytes_checked(buffer, length) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let count = length / 2u64
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let lo = bytes[i * 2u64].to_u16()
+        let hi = bytes[i * 2u64 + 1u64].to_u16()
+        units.push(lo | (hi << 8u16))
+    }
+    let .Some(norm) = normalize_appcompat_path(units.view_of()) else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok((move norm, handle))
+}
+
+priv fn le_u64_from_slice(src: [u8], off: u64) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..8u64 {
+        out = out | (src[off + i].to_u64() << (i * 8u64))
+    }
+    out
+}
+
+priv fn appcompat_query_stamp(
+    file_handle: u64,
+) -> Result<Option<FileStamp>, i32> needs { Kernel32CHost } {
+    if file_handle == INVALID_HANDLE_VALUE {
+        return .Ok(.None)
+    }
+    match Kernel32CHost.query_file_stamp(file_handle) {
+        .Ok(s) => .Ok(.Some(s))
+        .Err(status) => .Err(status)
+    }
+}
+
+priv fn appcompat_cache_lookup(
+    mut state: Kernel32CState,
+    key: str,
+    file_handle: u64,
+) -> i32 needs { Kernel32CHost } {
+    appcompat_sync_epoch(mut state)
+    let .Some(pos) = appcompat_find_key(state, key) else {
+        return STATUS_NOT_FOUND
+    }
+    if file_handle == INVALID_HANDLE_VALUE {
+        if appcompat_remove_at(mut state, pos) is .Some(entry) {
+            state.appcompat_entries.push(move entry)
+        }
+        return STATUS_SUCCESS
+    }
+    let stamp = match appcompat_query_stamp(file_handle) {
+        .Ok(s) => s
+        .Err(status) => { return status }
+    }
+    appcompat_sync_epoch(mut state)
+    let .Some(pos2) = appcompat_find_key(state, key) else {
+        return STATUS_NOT_FOUND
+    }
+    let same = match (state.appcompat_entries[pos2].stamp, stamp) {
+        (.Some(a), .Some(b)) => a.last_write_time == b.last_write_time && a.file_size == b.file_size
+        (.None, .None) => true
+        _ => false
+    }
+    if same {
+        if appcompat_remove_at(mut state, pos2) is .Some(entry) {
+            state.appcompat_entries.push(move entry)
+        }
+        STATUS_SUCCESS
+    } else {
+        let _ = appcompat_remove_at(mut state, pos2)
+        STATUS_NOT_FOUND
+    }
+}
+
+priv fn appcompat_cache_remove(
+    mut state: Kernel32CState,
+    key: str,
+) -> i32 needs { Kernel32CHost } {
+    appcompat_sync_epoch(mut state)
+    if appcompat_find_key(state, key) is .Some(pos) {
+        let _ = appcompat_remove_at(mut state, pos)
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_FOUND
+    }
+}
+
+priv fn appcompat_cache_update(
+    mut state: Kernel32CState,
+    path: NormalizedAppPath,
+    file_handle: u64,
+) -> i32 needs { Kernel32CHost } {
+    let stamp = match appcompat_query_stamp(file_handle) {
+        .Ok(s) => s
+        .Err(status) => { return status }
+    }
+    appcompat_sync_epoch(mut state)
+    appcompat_insert_entry(mut state, path.key, path.raw, stamp)
+    STATUS_SUCCESS
+}
+
+priv fn appcompat_cache_flush(mut state: Kernel32CState) -> i32 needs { Kernel32CHost } {
+    state.appcompat_entries = Vec.new()
+    state.appcompat_last_epoch = Kernel32CHost.flush_appcompat_epoch()
+    STATUS_SUCCESS
+}
+
+@overflow(wrap)
+priv fn inc_u64_wrap(v: u64) -> u64 {
+    v + 1u64
+}
+
+priv fn appcompat_cache_dump(mut state: Kernel32CState) -> i32 needs { Kernel32CHost } {
+    appcompat_sync_epoch(mut state)
+    state.appcompat_dump_count = inc_u64_wrap(state.appcompat_dump_count)
+    STATUS_SUCCESS
+}
+
+/// Snapshot live AppCompat cache entries for persistence (oldest to newest).
+pub fn snapshot_live_appcompat_entries(
+    mut state: Kernel32CState,
+) -> Vec<(str, Option<(u64, u64)>)> needs { Kernel32CHost } {
+    appcompat_sync_epoch(mut state)
+    let out: Vec<(str, Option<(u64, u64)>)> = Vec.with_capacity(state.appcompat_entries.len())
+    for i in 0u64..state.appcompat_entries.len() {
+        let st_opt: Option<(u64, u64)> = match state.appcompat_entries[i].stamp {
+            .Some(s) => .Some((s.last_write_time, s.file_size))
+            .None => .None
+        }
+        out.push((state.appcompat_entries[i].display_path.clone(), st_opt))
+    }
+    out
+}
+
+/// Restore persisted AppCompat cache entries into `state`.
+pub fn restore_persisted_appcompat_entries(
+    mut state: Kernel32CState,
+    entries: [(str, Option<(u64, u64)>)],
+) needs { Kernel32CHost } {
+    appcompat_sync_epoch(mut state)
+    for i in 0u64..entries.len() {
+        let name = entries[i].0
+        let units = str_to_wide_units(name)
+        if normalize_appcompat_path(units.view_of()) is .Some(norm) {
+            let stamp: Option<FileStamp> = match entries[i].1 {
+                .Some((mtime, size)) => .Some(FileStamp { last_write_time: mtime, file_size: size })
+                .None => .None
+            }
+            appcompat_insert_entry(mut state, norm.key, norm.raw, stamp)
+        }
+    }
+}
+
+/// Native `ntdll!NtApphelpCacheControl` implementation exposed as a `pub fn`
+/// helper for `win32-ntdll-core` (NOT registered on `kernel32.dll`).
+pub fn nt_apphelp_cache_control(
+    mut state: Kernel32CState,
+    service: u32,
+    service_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    match service {
+        APPHELP_CACHE_SERVICE_LOOKUP => match read_lookup_request(service_data) {
+            .Ok((path, handle)) => appcompat_cache_lookup(mut state, path.key, handle)
+            .Err(status) => status
+        }
+        APPHELP_CACHE_SERVICE_REMOVE => match read_lookup_request(service_data) {
+            .Ok((path, _)) => appcompat_cache_remove(mut state, path.key)
+            .Err(status) => status
+        }
+        APPHELP_CACHE_SERVICE_UPDATE => match read_lookup_request(service_data) {
+            .Ok((path, handle)) => appcompat_cache_update(mut state, path, handle)
+            .Err(status) => status
+        }
+        APPHELP_CACHE_SERVICE_FLUSH => appcompat_cache_flush(mut state)
+        APPHELP_CACHE_SERVICE_DUMP => appcompat_cache_dump(mut state)
+        APPHELP_DBG_READ_REGISTRY => STATUS_NOT_IMPLEMENTED
+        APPHELP_DBG_WRITE_REGISTRY => STATUS_NOT_IMPLEMENTED
+        _ => STATUS_INVALID_PARAMETER
+    }
+}
+
+priv fn entry_has_nonempty_compat_layer(units: [u16]) -> bool {
+    let prefix = "__COMPAT_LAYER="
+    let plen = prefix.len()
+    if units.len() <= plen {
+        return false
+    }
+    for i in 0u64..plen {
+        let u = units[i]
+        if u > 0x7Fu16 || ascii_upper_byte(u.to_u8()) != prefix.byte(i) {
+            return false
+        }
+    }
+    for i in plen..units.len() {
+        let u = units[i]
+        if u != 32u16 && u != 9u16 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn env_has_compat_layer(
+    env: u64,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if env == 0u64 {
+        return .Ok(false)
+    }
+    let offset: u64 = 0u64
+    while offset < MAX_ENV_UNITS {
+        let remaining = MAX_ENV_UNITS - offset
+        let .Ok(byte_off) = (try port_bytes.checked_mul_u64(offset, 2u64)) else {
+            return .Err(ERROR_NOACCESS)
+        }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(env, byte_off)) else {
+            return .Err(ERROR_NOACCESS)
+        }
+        let entry = match guest_wide_checked(addr, remaining) {
+            .Ok(u) => u
+            .Err(code) => { return .Err(code) }
+        }
+        if entry.is_empty() {
+            return .Ok(false)
+        }
+        offset += entry.len() + 1u64
+        if entry_has_nonempty_compat_layer(entry.view_of()) {
+            return .Ok(true)
+        }
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn has_perm_compat_layer(path: NormalizedAppPath) -> bool needs { Kernel32CHost } {
+    let has_raw = path.raw != path.dos
+    if Kernel32CHost.sdb_has_perm_layer(path.dos) {
+        return true
+    }
+    if has_raw && Kernel32CHost.sdb_has_perm_layer(path.raw) {
+        return true
+    }
+    if Kernel32CHost.reg_has_layer_value(HKEY_CURRENT_USER, LAYERS_SUBKEY, path.dos) {
+        return true
+    }
+    if has_raw && Kernel32CHost.reg_has_layer_value(HKEY_CURRENT_USER, LAYERS_SUBKEY, path.raw) {
+        return true
+    }
+    if Kernel32CHost.reg_has_layer_value(HKEY_LOCAL_MACHINE, LAYERS_SUBKEY, path.dos) {
+        return true
+    }
+    if has_raw && Kernel32CHost.reg_has_layer_value(HKEY_LOCAL_MACHINE, LAYERS_SUBKEY, path.raw) {
+        return true
+    }
+    false
+}
+
+priv fn write_reason_opt(reason: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if reason != 0u64 {
+        let _ = guest_write_u32(reason, val)
+    }
+}
+
+pub fn base_check_appcompat_cache(
+    mut state: Kernel32CState,
+    application_name: u64,
+    file_handle: u64,
+    environment: u64,
+    reason: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if reason != 0u64 && !guest_accessible(reason, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let app_units = match guest_wide_checked(application_name, 32_768u64) {
+        .Ok(u) => u
+        .Err(code) => {
+            write_reason_opt(reason, 1u32)
+            return fail_bool(code)
+        }
+    }
+    let .Some(path) = normalize_appcompat_path(app_units.view_of()) else {
+        write_reason_opt(reason, 1u32)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    match env_has_compat_layer(environment) {
+        .Ok(true) => {
+            write_reason_opt(reason, 2u32)
+            return WIN32_FALSE
+        }
+        .Ok(false) => {}
+        .Err(code) => {
+            write_reason_opt(reason, 1u32)
+            return fail_bool(code)
+        }
+    }
+    let temp_bypass = Kernel32CHost.is_temp_dir_bypass(path.dos)
+    if appcompat_cache_lookup(mut state, path.key, file_handle) < 0i32 {
+        write_reason_opt(reason, if temp_bypass { 0x13u32 } else { 1u32 })
+        return WIN32_FALSE
+    }
+    if temp_bypass {
+        write_reason_opt(reason, 0x12u32)
+        return WIN32_FALSE
+    }
+    if has_perm_compat_layer(path) || Kernel32CHost.has_custom_sdb_exclusion(path.dos) {
+        let _ = appcompat_cache_remove(mut state, path.key)
+        write_reason_opt(reason, 1u32)
+        return WIN32_FALSE
+    }
+    write_reason_opt(reason, 0u32)
+    WIN32_TRUE
+}
+
+pub fn base_dump_appcompat_cache(
+    mut state: Kernel32CState,
+) -> i32 needs { Kernel32CHost } {
+    if appcompat_cache_dump(mut state) >= 0i32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retail50 AppCompat / VDM / WOW handlers (`retail50.rs`)
+// ---------------------------------------------------------------------------
+
+priv const MAX_VDM_CURDIR_BYTES: u64 = 1024u64 * 1024u64
+
+pub fn base_update_appcompat_cache(
+    mut state: Kernel32CState,
+    path_name: u64,
+    file_handle: u64,
+    remove: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if remove == WIN32_FALSE {
+        return WIN32_FALSE
+    }
+    let saved = get_last_error()
+    let units = match guest_wide_checked(path_name, MAX_APPCOMPAT_PATH_UNITS) {
+        .Ok(u) if !u.is_empty() => u
+        _ => {
+            set_last_error(saved)
+            return WIN32_FALSE
+        }
+    }
+    if file_handle != 0u64
+        && file_handle != INVALID_HANDLE_VALUE
+        && !Kernel32CHost.is_live_file_handle(file_handle)
+    {
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    let byte_len = units.len() * 2u64
+    if byte_len == 0u64 || byte_len > MAX_IMAGE_NAME_BYTES {
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    let .Some(norm) = normalize_appcompat_path(units.view_of()) else {
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    let status = appcompat_cache_remove(mut state, norm.key)
+    set_last_error(saved)
+    if status >= 0i32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+pub fn set_vdm_current_directories(
+    cch: u32,
+    lpszz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if Kernel32CHost.console_vdm_dirs_get().is_none() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if cch == 0u32 || lpszz == 0u64 {
+        return WIN32_TRUE
+    }
+    let len = cch.to_u64()
+    if len > MAX_VDM_CURDIR_BYTES {
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if !guest_accessible(lpszz, len, false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let .Some(staged) = guest_read_bytes_checked(lpszz, len) else {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let rc = Kernel32CHost.console_vdm_dirs_set(staged.view_of())
+    if rc != ERROR_SUCCESS {
+        return fail_bool(rc)
+    }
+    WIN32_TRUE
+}
+
+pub fn get_vdm_current_directories(
+    cch: u32,
+    lpszz: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(snapshot) = Kernel32CHost.console_vdm_dirs_get() else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if snapshot.is_empty() {
+        return 0u32
+    }
+    let required = snapshot.len().to_u32()
+    if cch == 0u32 || lpszz == 0u64 || cch.to_u64() < snapshot.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return required
+    }
+    if !guest_write_bytes_checked(lpszz, snapshot.view_of()) {
+        set_last_error(ERROR_NOACCESS)
+        return 0u32
+    }
+    required
+}
+
+pub fn exit_vdm(is_wow: i32, _wow_task: u32) needs { Kernel32CHost } {
+    if is_wow == WIN32_FALSE {
+        Kernel32CHost.console_vdm_dirs_clear_if_attached()
+    }
+}
+
+pub fn register_wow_base_handlers(
+    mut state: Kernel32CState,
+    handler: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if handler == 0u64 {
+        state.wow_global_free_notify = 0u64
+        return
+    }
+    if !Kernel32CHost.valid_callback(handler) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return
+    }
+    state.wow_global_free_notify = handler
+}
+
+/// Pre-free hook for `GlobalFree`. Returns `true` when `GlobalFree` should
+/// proceed with `LocalFree(handle)`, or `false` when the registered WOW
+/// callback claimed `handle` (returned `0`).
+pub fn notify_wow_global_free(
+    mut state: Kernel32CState,
+    handle: u64,
+) -> bool needs { Kernel32CHost } {
+    let cb = state.wow_global_free_notify
+    if cb == 0u64 {
+        return true
+    }
+    if !Kernel32CHost.valid_callback(cb) {
+        state.wow_global_free_notify = 0u64
+        return true
+    }
+    match Kernel32CHost.call_guest5(cb, handle, 0u64, 0u64, 0u64, 0u64) {
+        .Some(ret) => low_u32(ret) != 0u32
+        .None => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NT Virtual Buffers (`virtual_buffer.rs`)
+// ---------------------------------------------------------------------------
+
+priv const VB_PAGE_SIZE: u64 = 0x1000u64
+priv const VB_SIZE: u64 = 24u64
+priv const MEM_COMMIT: u32 = 0x1000u32
+priv const MEM_RESERVE: u32 = 0x2000u32
+priv const MEM_DECOMMIT: u32 = 0x4000u32
+priv const MEM_RELEASE: u32 = 0x8000u32
+priv const PAGE_NOACCESS: u32 = 0x01u32
+priv const PAGE_READWRITE: u32 = 0x04u32
+
+priv const STATUS_ACCESS_VIOLATION_U32: u32 = 0xC000_0005u32
+priv const EXCEPTION_CONTINUE_EXECUTION: i32 = -1i32
+priv const EXCEPTION_CONTINUE_SEARCH: i32 = 0i32
+
+@derive(Copy, Eq, Show)
+priv struct VirtualBufferDesc {
+    base: u64
+    commit_limit: u64
+    reserve_limit: u64
+}
+
+priv fn vb_round_up_page(size: u64) -> Option<u64> {
+    if size == 0u64 {
+        return .Some(0u64)
+    }
+    let .Ok(added) = (try port_bytes.checked_add_u64(size, VB_PAGE_SIZE - 1u64)) else {
+        return .None
+    }
+    let mask = 0xFFFF_FFFF_FFFF_F000u64
+    .Some(added & mask)
+}
+
+priv fn vb_read(
+    buffer: u64,
+) -> Option<VirtualBufferDesc> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if buffer == 0u64 || !guest_accessible(buffer, VB_SIZE, true) {
+        return .None
+    }
+    let .Some(raw) = guest_read_bytes_checked(buffer, VB_SIZE) else {
+        return .None
+    }
+    .Some(VirtualBufferDesc {
+        base: le_u64_from_slice(raw.view_of(), 0u64)
+        commit_limit: le_u64_from_slice(raw.view_of(), 8u64)
+        reserve_limit: le_u64_from_slice(raw.view_of(), 16u64)
+    })
+}
+
+priv fn vb_write(buffer: u64, vb: VirtualBufferDesc) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u64(buffer, vb.base)
+    let _ = guest_write_u64(buffer + 8u64, vb.commit_limit)
+    let _ = guest_write_u64(buffer + 16u64, vb.reserve_limit)
+}
+
+priv fn host_virtual_alloc(
+    addr: u64,
+    size: u64,
+    alloc_type: u32,
+    protect: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let saved = get_last_error()
+    set_last_error(ERROR_SUCCESS)
+    let ptr = Kernel32CHost.virtual_alloc(addr, size, alloc_type, protect)
+    if ptr == 0u64 {
+        if get_last_error() == ERROR_SUCCESS {
+            set_last_error(ERROR_NOT_SUPPORTED)
+        }
+    } else if get_last_error() == ERROR_SUCCESS {
+        set_last_error(saved)
+    }
+    ptr
+}
+
+priv fn host_virtual_free(
+    addr: u64,
+    size: u64,
+    free_type: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let saved = get_last_error()
+    set_last_error(ERROR_SUCCESS)
+    let ok = Kernel32CHost.virtual_free(addr, size, free_type)
+    if !ok {
+        if get_last_error() == ERROR_SUCCESS {
+            set_last_error(ERROR_NOT_SUPPORTED)
+        }
+    } else if get_last_error() == ERROR_SUCCESS {
+        set_last_error(saved)
+    }
+    ok
+}
+
+pub fn create_virtual_buffer(
+    buffer: u64,
+    commit_size: u64,
+    reserve_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if buffer == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(buffer, VB_SIZE, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let .Some(commit) = vb_round_up_page(commit_size) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let req0 = if reserve_size > commit { reserve_size } else { commit }
+    let req_reserve = if req0 > VB_PAGE_SIZE { req0 } else { VB_PAGE_SIZE }
+    let .Some(reserve) = vb_round_up_page(req_reserve) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let base = host_virtual_alloc(0u64, reserve, MEM_RESERVE, PAGE_NOACCESS)
+    if base == 0u64 {
+        return WIN32_FALSE
+    }
+    if commit > 0u64 {
+        let committed = host_virtual_alloc(base, commit, MEM_COMMIT, PAGE_READWRITE)
+        if committed == 0u64 {
+            let err_code = get_last_error()
+            let _ = Kernel32CHost.virtual_free(base, 0u64, MEM_RELEASE)
+            set_last_error(err_code)
+            return WIN32_FALSE
+        }
+    }
+    let .Ok(commit_limit) = (try port_bytes.checked_add_u64(base, commit)) else {
+        let _ = Kernel32CHost.virtual_free(base, 0u64, MEM_RELEASE)
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    let .Ok(reserve_limit) = (try port_bytes.checked_add_u64(base, reserve)) else {
+        let _ = Kernel32CHost.virtual_free(base, 0u64, MEM_RELEASE)
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    vb_write(buffer, VirtualBufferDesc { base, commit_limit, reserve_limit })
+    WIN32_TRUE
+}
+
+pub fn extend_virtual_buffer(
+    buffer: u64,
+    address: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(vb) = vb_read(buffer) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let base = vb.base
+    let commit = vb.commit_limit
+    let reserve = vb.reserve_limit
+    let target = address
+    if base == 0u64 || base > commit || commit > reserve || target < base || target >= reserve {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    if target < commit {
+        return WIN32_TRUE
+    }
+    let .Ok(t1) = (try port_bytes.checked_add_u64(target, 1u64)) else {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    if t1 < base {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    let .Some(delta) = vb_round_up_page(t1 - base) else {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    let .Ok(end_needed) = (try port_bytes.checked_add_u64(base, delta)) else {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    let new_commit = if end_needed < reserve { end_needed } else { reserve }
+    if new_commit > commit {
+        let grow = new_commit - commit
+        let p = host_virtual_alloc(commit, grow, MEM_COMMIT, PAGE_READWRITE)
+        if p == 0u64 {
+            return WIN32_FALSE
+        }
+        vb_write(buffer, VirtualBufferDesc { base, commit_limit: new_commit, reserve_limit: reserve })
+    }
+    WIN32_TRUE
+}
+
+pub fn trim_virtual_buffer(
+    buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(vb) = vb_read(buffer) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let base = vb.base
+    let commit = vb.commit_limit
+    let reserve = vb.reserve_limit
+    if base == 0u64 || base > commit || commit > reserve {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let committed = commit - base
+    if committed > 0u64 && !host_virtual_free(base, committed, MEM_DECOMMIT) {
+        return WIN32_FALSE
+    }
+    vb_write(buffer, VirtualBufferDesc { base, commit_limit: base, reserve_limit: reserve })
+    WIN32_TRUE
+}
+
+pub fn free_virtual_buffer(
+    buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(vb) = vb_read(buffer) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if vb.base == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let ok = host_virtual_free(vb.base, 0u64, MEM_RELEASE)
+    if ok {
+        vb_write(buffer, VirtualBufferDesc { base: 0u64, commit_limit: 0u64, reserve_limit: 0u64 })
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+pub fn virtual_buffer_exception_handler(
+    exception_code: u32,
+    exception_info: u64,
+    buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if exception_code != STATUS_ACCESS_VIOLATION_U32 || exception_info == 0u64 || buffer == 0u64 {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    if !guest_accessible(exception_info, 8u64, false) {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    let .Some(rec) = guest_read_u64(exception_info) else {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    // EXCEPTION_RECORD: NumberParameters at +24 (u32), ExceptionInformation[1] at +40 (u64).
+    if rec == 0u64 || !guest_accessible(rec, 48u64, false) {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    let .Some(num_params) = guest_read_u32(rec + 24u64) else {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    if num_params < 2u32 {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    let .Some(fault_addr) = guest_read_u64(rec + 40u64) else {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    let .Some(vb) = vb_read(buffer) else {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    if fault_addr >= vb.commit_limit && fault_addr < vb.reserve_limit {
+        if extend_virtual_buffer(buffer, fault_addr) != WIN32_FALSE {
+            return EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
