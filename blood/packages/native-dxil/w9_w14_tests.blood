@@ -1,0 +1,291 @@
+namespace native_dxil
+
+// Comprehensive W9/W14 verification covering:
+// - AS/MS (`mesh.{as,ms}`, `mesh_direct.ms`, `mesh_wave.{as,ms}`, `mesh_lines.ms`, `guard_stages.ms`)
+// - DXR 1.0/1.1 `lib_6_*` (`dispatch_rays.lib` with local root signature, `procedural.lib`, `native_ray`,
+//   and honest rejection of `ray_paq` for `!dx.dxrPayloadAnnotations`)
+// - `Texture2dMs` and `Texture2dMsArray` load (`read(coord, sample)`) and `getDimensions`
+// - ROV (`standalone_ordered.ps`, `rov.ps`, `ordered_Words.ps`, `ordered_Heap.ps`, `ordered_routes_both.ps`)
+// - GS adjacency (`Adjacent`, `HeapAdjacent`), multi-stream (`Multiple`), and non-zero `row` indexing
+// - HS/DS (`tess_quad`, `tess_tri`, `entry_hull_v2`, `line`, `point`)
+// - `pf_spec_flags` `[[function_constant(0)]]` emission toggle
+// - `llvm_bitcode.lower_dxil_container` fallback (`fp64_in_register.cs` lowered, `binary64` stays exact `pf_dmul`)
+
+priv fn assert_compiles_metal4(
+    metal_bin: str,
+    src_path: str,
+    label: str,
+    msl: str,
+) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (ok, err) = compile_msl_on_metal(metal_bin, src_path, msl)?
+    if !ok {
+        std.r#test.fail_msg("metal4.0 compile failed for $label: $err")
+    }
+}
+
+priv fn make_local_cbv_rs(reg: u32, space: u32, words: u32) -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        parameters: [
+            dxbc_core.RootParameter {
+                kind: .Constants { shader_register: reg, register_space: space, num_32bit_values: words }
+                visibility: 0u32
+            },
+        ]
+        static_samplers: []
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+    }
+}
+
+test "w9 dxr 1.0/1.1 libraries compile cleanly on Metal 4 and reject PAQ honestly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let metal_opt = find_metal_compiler()
+        if require_metal && metal_opt.is_none() {
+            std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            return
+        }
+
+        // `ray_paq.dxil` uses `!dx.dxrPayloadAnnotations` and must stay honestly rejected.
+        let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        let paq_res = try translate_library(paq, .None, .None, 64u32, 32u32)
+        assert paq_res is .Err(.Unsupported(m)) && m.contains("payload access qualifiers")
+
+        // `dispatch_rays.lib.dxil` exercises embedded global RS + local RS `RootConstants(2, b0, space1)`.
+        let disp = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil")?
+        let local_rs = make_local_cbv_rs(0u32, 1u32, 2u32)
+        let disp_t = translate_library(disp, .None, .Some(local_rs), 64u32, 32u32)?
+        assert disp_t.producer == .NativeDxil
+        assert disp_t.dispatch_entry == "pf_dispatch_rays"
+        assert !disp_t.entry_names.is_empty()
+        assert disp_t.msl.contains("[[visible]]")
+        assert disp_t.msl.contains("pf_local_root")
+        assert disp_t.msl.contains("pf_rt_trace_ray")
+        assert disp_t.msl.contains("kernel void pf_dispatch_rays")
+        assert disp_t.export_stages.contains(.RayGeneration)
+        assert disp_t.export_stages.contains(.ClosestHit)
+        assert disp_t.export_stages.contains(.AnyHit)
+        assert disp_t.export_stages.contains(.Miss)
+
+        // `procedural.lib.dxil` covers procedural `Intersection` (`ReportHit` + `[[intersection]]`).
+        let proc_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/procedural.lib.dxil")?
+        let proc_t = translate_library(proc_bytes, .None, .None, 64u32, 32u32)?
+        assert proc_t.entry_names.len() == 6u64
+        assert proc_t.export_stages.contains(.Intersection)
+        assert proc_t.msl.contains("[[intersection(bounding_box")
+        assert proc_t.msl.contains("pf_rt_report_hit")
+
+        // `native_ray.dxil` covers 10 exports including `Callable` (`CallShader`).
+        let nat_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_ray.dxil")?
+        let nat_t = translate_library(nat_bytes, .None, .None, 64u32, 32u32)?
+        assert nat_t.entry_names.len() == 10u64
+
+        if metal_opt is .Some(metal_bin) {
+            std.r#test.with_temp_dir("native-dxil-dxr-m4-") { dir =>
+                let src = std.path.join(dir, "lib.metal")
+                assert_compiles_metal4(metal_bin, src, "dispatch_rays.lib", disp_t.msl)?
+                assert_compiles_metal4(metal_bin, src, "procedural.lib", proc_t.msl)?
+                assert_compiles_metal4(metal_bin, src, "native_ray.lib", nat_t.msl)?
+            }?
+        }
+    }
+}
+
+test "w9 and w14 d3d12-metal AS/MS, ROV, and HS/DS fixtures compile on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let metal_opt = find_metal_compiler()
+        if require_metal && metal_opt.is_none() {
+            std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            return
+        }
+
+        let cases: Vec<(str, shader_types.ShaderStage, str)> = [
+            ("../crates/d3d12-metal/tests/fixtures/mesh.as.dxil", .Amplification, "port_amplification")
+            ("../crates/d3d12-metal/tests/fixtures/mesh.ms.dxil", .Mesh, "port_mesh")
+            ("../crates/d3d12-metal/tests/fixtures/mesh_direct.ms.dxil", .Mesh, "port_mesh")
+            ("../crates/d3d12-metal/tests/fixtures/mesh_wave.as.dxil", .Amplification, "port_amplification")
+            ("../crates/d3d12-metal/tests/fixtures/mesh_wave.ms.dxil", .Mesh, "port_mesh")
+            ("../crates/d3d12-metal/tests/fixtures/mesh_lines.ms.dxil", .Mesh, "port_mesh")
+            ("../crates/d3d12-metal/tests/fixtures/rov.ps.dxil", .Fragment, "port_fragment")
+            ("../crates/d3d12-metal/tests/fixtures/ordered_Words.ps.dxil", .Fragment, "port_fragment")
+            ("../crates/d3d12-metal/tests/fixtures/ordered_Heap.ps.dxil", .Fragment, "port_fragment")
+            ("../crates/d3d12-metal/tests/fixtures/ordered_routes_both.ps.dxil", .Fragment, shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY)
+            ("../crates/d3d12-metal/tests/fixtures/tess_quad.hs.dxil", .Hull, "pf_tess_object_v2")
+            ("../crates/d3d12-metal/tests/fixtures/tess_quad.ds.dxil", .Domain, "pf_tess_domain_v3")
+            ("../crates/d3d12-metal/tests/fixtures/tess_tri.hs.dxil", .Hull, "pf_tess_object_v2")
+            ("../crates/d3d12-metal/tests/fixtures/tess_tri.ds.dxil", .Domain, "pf_tess_domain_v3")
+            ("../crates/d3d12-metal/tests/fixtures/tess_swizzle.gs.dxil", .Geometry, "port_geometry")
+        ]
+        std.r#test.with_temp_dir("native-dxil-w9w14-m4-") { dir =>
+            let src = std.path.join(dir, "stage.metal")
+            for c in cases {
+                let (file_path, expected_stage, expected_entry) = c
+                let data = std.sys.Fs.read(file_path)?
+                let t = translate_strict(data)?
+                assert t.stage == expected_stage
+                assert t.entry_name == expected_entry
+                if metal_opt is .Some(metal_bin) {
+                    assert_compiles_metal4(metal_bin, src, file_path, t.msl)?
+                }
+            }
+        }?
+
+        // Check ROV reflection, raster_order_group(0), and flat ordered-routing varyings.
+        let standalone = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/standalone_ordered.ps.dxil")?
+        let st_t = translate_strict(standalone)?
+        assert st_t.stage == .Fragment
+        assert st_t.msl.contains("raster_order_group(0)")
+
+        let routed = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/ordered_routes_both.ps.dxil")?
+        let rt_t = translate_strict(routed)?
+        assert rt_t.entry_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY
+        assert rt_t.stage_info is .OrderedStandaloneFragment { .. }
+        assert rt_t.msl.contains("pf_sv_rendertargetarrayindex_0")
+        assert rt_t.msl.contains("pf_sv_viewportarrayindex_0")
+        assert rt_t.msl.contains("raster_order_group(0)")
+
+        // Multi-stream GS emits auxiliary `pf_so1` stream-out buffer and a clear warning.
+        let multi = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/Multiple.dxil")?
+        let m_t = translate_strict(multi)?
+        assert m_t.stage == .Geometry
+        assert m_t.msl.contains("pf_so1")
+        assert !m_t.warnings.is_empty()
+    }
+}
+
+test "w14 Texture2dMs and Texture2dMsArray load and getDimensions compile on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let sh = dxil_parse.Shader.new()
+        sh.entry = "ms_test"
+        sh.threads = [1u32, 1u32, 1u32]
+        sh.wave = dxil_parse.WaveContext {
+            profile: .Some(dxbc_core.ProgramInfo { kind: .Compute, major: 6u8, minor: 6u8, dxil_version: 0x106u32 })
+            size: .None
+            declared: false
+        }
+        sh.resources.push(dxil_parse.Resource {
+            class: .Srv, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+            kind: .Texture2dMs { component: 9u32 }, name: "t_ms", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        sh.resources.push(dxil_parse.Resource {
+            class: .Srv, id: 1u32, space: 0u32, register: 1u32, upper: .Some(1u32)
+            kind: .Texture2dMsArray { component: 5u32 }, name: "t_msa", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        sh.resources.push(dxil_parse.Resource {
+            class: .Uav, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+            kind: .Raw, name: "out_buf", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        let f_ch = rq_push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+        let f_ld_f = rq_push_val(mut sh, .Other, .Function("dx.op.textureLoad.f32"))
+        let f_ld_i = rq_push_val(mut sh, .Other, .Function("dx.op.textureLoad.i32"))
+        let f_dim = rq_push_val(mut sh, .Other, .Function("dx.op.getDimensions"))
+        let f_st = rq_push_val(mut sh, .Other, .Function("dx.op.rawBufferStore.i32"))
+        let b_srv = rq_push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+        let b_uav = rq_push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+        let u0 = rq_push_val(mut sh, dxil_parse.UINT, .Zero)
+        let u1 = rq_push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+        let u2 = rq_push_val(mut sh, dxil_parse.UINT, .Bits(2u64))
+        let u4 = rq_push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+        let b4 = rq_push_val(mut sh, dxil_parse.BYTE, .Bits(15u64))
+        let bf = rq_push_val(mut sh, dxil_parse.BOOL, .Zero)
+        let und = rq_push_val(mut sh, dxil_parse.UINT, .Undef)
+        let h_ms = rq_push_val(mut sh, .Handle, .Result)
+        let h_msa = rq_push_val(mut sh, .Handle, .Result)
+        let h_out = rq_push_val(mut sh, .Handle, .Result)
+        let r_ms = rq_push_val(mut sh, .Resource(.F32), .Result)
+        let r_msa = rq_push_val(mut sh, .Resource(.U32), .Result)
+        let d_ms = rq_push_val(mut sh, .Dimensions, .Result)
+        let d_msa = rq_push_val(mut sh, .Dimensions, .Result)
+        let x0 = rq_push_val(mut sh, dxil_parse.UINT, .Result)
+        let x1 = rq_push_val(mut sh, dxil_parse.UINT, .Result)
+        let x2 = rq_push_val(mut sh, dxil_parse.UINT, .Result)
+        let x3 = rq_push_val(mut sh, dxil_parse.UINT, .Result)
+        sh.blocks = [dxil_parse.Block {
+            code: [
+                rq_inst(0, 0, .Some(h_ms), 57u32, f_ch, [b_srv, u0, u0, bf])
+                rq_inst(0, 1, .Some(h_msa), 57u32, f_ch, [b_srv, u1, u1, bf])
+                rq_inst(0, 2, .Some(h_out), 57u32, f_ch, [b_uav, u0, u0, bf])
+                rq_inst(0, 3, .Some(r_ms), 66u32, f_ld_f, [h_ms, u2, u0, u1, und, und, und, und])
+                rq_inst(0, 4, .Some(r_msa), 66u32, f_ld_i, [h_msa, u1, u0, u1, u0, und, und, und])
+                rq_inst(0, 5, .Some(d_ms), 72u32, f_dim, [h_ms, und])
+                rq_inst(0, 6, .Some(d_msa), 72u32, f_dim, [h_msa, und])
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 7u64 }, result: .Some(x0), op: .Extract(0u32), args: [d_ms] }
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 8u64 }, result: .Some(x1), op: .Extract(1u32), args: [d_ms] }
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 9u64 }, result: .Some(x2), op: .Extract(3u32), args: [d_ms] }
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 10u64 }, result: .Some(x3), op: .Extract(2u32), args: [d_msa] }
+                rq_inst(0, 11, .None, 140u32, f_st, [h_out, u0, und, x0, x1, x2, x3, b4, u4])
+            ]
+            exit: .Return
+        }]
+        let _ = r_ms
+        let _ = r_msa
+        let rs = dxil_bind.covering_root_signature(sh, 0u32)?
+        let opts = shader_types.CompileOptions.default()
+        let plan = try { dxil_bind.plan_shader(sh, .Some(rs), opts)? } catch {
+            e => {
+                std.r#test.fail_msg("plan_shader failed: ${e.to_string()}")
+                return
+            }
+        }
+        let em = try { dxil_emit.emit_shader(sh, plan, dxil_bind.OptHints.empty(), plan.config)? } catch {
+            e => {
+                std.r#test.fail_msg("emit_shader failed: ${e.to_string()}")
+                return
+            }
+        }
+        assert em.msl.contains("texture2d_ms<float, access::read>")
+        assert em.msl.contains("texture2d_ms_array<uint, access::read>")
+        assert em.msl.contains("t.tex.read(")
+        assert em.msl.contains("get_width")
+        assert em.msl.contains("get_height")
+        assert em.msl.contains("get_num_samples")
+
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let metal_opt = find_metal_compiler()
+        if require_metal && metal_opt.is_none() {
+            std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            return
+        }
+        if metal_opt is .Some(metal_bin) {
+            std.r#test.with_temp_dir("native-dxil-ms-m4-") { dir =>
+                let src = std.path.join(dir, "ms.metal")
+                assert_compiles_metal4(metal_bin, src, "texture2d_ms", em.msl)?
+            }?
+        }
+    }
+}
+
+test "w14 pf_spec_flags toggle and fp64 lowering preserve exact binary64" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let t_off = translate_strict(cs)?
+        assert !t_off.msl.contains("pf_spec_flags")
+        assert !t_off.reflection.needs_function_constants
+        assert allows_native_function_constants(t_off.reflection)
+
+        let req_on = CompileRequest.strict(cs)
+        req_on.function_constants = true
+        let t_on = translate(req_on)?
+        assert t_on.msl.contains("constant uint pf_spec_flags [[function_constant(0)]];")
+        assert t_on.reflection.needs_function_constants
+        assert t_on.reflection.function_constants.len() == 1u64
+        assert allows_native_function_constants(t_on.reflection)
+
+        // `binary64.dxil` keeps exact 64-bit `pf_dmul` with zero fallback warnings.
+        let bin64 = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/binary64.dxil")?
+        let b_t = translate_strict(bin64)?
+        assert b_t.msl.contains("pf_dmul")
+        assert b_t.warnings.is_empty()
+
+        // `fp64_in_register.cs.dxil` lowers cleanly via `llvm_bitcode.lower_dxil_container`.
+        let fp64 = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/fp64_in_register.cs.dxil")?
+        assert inspect(fp64)?.supported
+        let f_t = translate_strict(fp64)?
+        assert !f_t.warnings.is_empty()
+        assert f_t.warnings[0].contains("lower_dxil_container")
+    }
+}

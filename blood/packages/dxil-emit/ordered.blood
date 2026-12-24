@@ -1,0 +1,421 @@
+namespace dxil_emit
+
+// Concrete typed Metal argument-buffer layouts for fragment shaders containing
+// rasterizer-ordered views (ROVs). Mirrors Rust `native_dxil/raster_order/layout.rs`.
+// Every access through an argument buffer (root or resource heap) containing an
+// ordered resource must follow that single reflected layout so Metal preserves
+// `[[raster_order_group(0)]]` metadata.
+
+priv const ORDERED_MAX_SLOTS: u32 = 1_000_000u32
+priv const ORDERED_MAX_SAMPLERS: u64 = 500_000u64
+
+priv struct OrderedField {
+    pub first: u32
+    pub end: u32
+    pub ty: str
+}
+
+priv struct OrderedTable {
+    pub fields: Vec<OrderedField>
+}
+
+priv fn OrderedTable.empty() -> OrderedTable {
+    OrderedTable { fields: [] }
+}
+
+priv fn OrderedTable.is_empty(t: OrderedTable) -> bool {
+    t.fields.is_empty()
+}
+
+// Insert in ascending `index` order, merging touching/overlapping equal types
+// so overlapping lane-varying selections stay inside a single array field.
+priv fn OrderedTable.add(mut t: OrderedTable, index: u32, count: Option<u32>, ty: str) fails { EmitError } {
+    let .Some(n) = count else {
+        fail .Unsupported("unbounded descriptor in a raster-ordered argument")
+    }
+    if n == 0u32 || n > ORDERED_MAX_SLOTS || index > ORDERED_MAX_SLOTS - n {
+        fail .Unsupported("raster-ordered descriptor span exceeds argument layout limit")
+    }
+    let end = index + n
+    if !t.fields.is_empty() {
+        let last_idx = t.fields.len() - 1u64
+        let prev_end = t.fields[last_idx].end
+        let prev_ty = t.fields[last_idx].ty.clone()
+        if index < prev_end && prev_ty != ty {
+            fail .Unsupported("incompatible overlapping fields in a raster-ordered table or heap")
+        }
+        if index <= prev_end && prev_ty == ty {
+            if end > prev_end {
+                t.fields[last_idx].end = end
+            }
+            return
+        }
+    }
+    t.fields.push(OrderedField { first: index, end, ty: ty.clone() })
+}
+
+priv fn ordered_padding(mut out: std.bytes.Bytes, from_bytes: u32, to_bytes: u32) {
+    if to_bytes > from_bytes {
+        out.push_str("  uint pad$from_bytes[${(to_bytes - from_bytes) / 4u32}];\n")
+    }
+}
+
+priv fn ordered_offset_assert(mut out: std.bytes.Bytes, name: str, member: str, offset: u32) {
+    out.push_str("static_assert(__builtin_offsetof($name, $member) == $offset, \"ordered argument offset\");\n")
+}
+
+priv fn OrderedTable.declare(t: OrderedTable, mut out: std.bytes.Bytes, name: str) {
+    out.push_str("struct $name {\n")
+    let cursor: u32 = 0u32
+    for f in t.fields {
+        ordered_padding(mut out, cursor * 24u32, f.first * 24u32)
+        out.push_str("  ${f.ty} d${f.first}[${f.end - f.first}];\n")
+        cursor = f.end
+    }
+    out.push_str("};\n")
+    for f in t.fields {
+        ordered_offset_assert(mut out, name, "d${f.first}", f.first * 24u32)
+    }
+}
+
+priv fn OrderedTable.select(
+    t: OrderedTable,
+    base: str,
+    index: u32,
+    delta: Option<str>,
+) -> str fails { EmitError } {
+    for f in t.fields {
+        if index >= f.first && index < f.end {
+            let sub: str = "${index - f.first}u"
+            if delta is .Some(d) {
+                sub.push(" + ($d)")
+            }
+            return "$base->d${f.first}[$sub]"
+        }
+    }
+    fail .Invalid("missing ordered argument field")
+}
+
+priv enum OrderedRootMember {
+    Words(bool)
+    Constants(u32)
+    Table(OrderedTable)
+}
+
+priv struct OrderedRootEntry {
+    pub offset: u32
+    pub member: OrderedRootMember
+}
+
+priv struct OrderedLayout {
+    pub root: Vec<OrderedRootEntry>
+    pub heap: OrderedTable
+    pub has_typed_buffer: bool
+}
+
+priv fn ordered_layout_empty() -> OrderedLayout {
+    OrderedLayout {
+        root: []
+        heap: OrderedTable.empty()
+        has_typed_buffer: false
+    }
+}
+
+priv fn uses_ordered_argument(r: dxil_bind.ResourceAccess, access: [dxil_bind.ResourceAccess]) -> bool {
+    let is_heap = r.binding is .Heap { .. }
+    if is_heap && r.class == .Sampler {
+        return false
+    }
+    for other in access {
+        if other.raster_ordered && (other.binding is .Heap { .. }) == is_heap {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_ordered_resource(r: dxil_bind.ResourceAccess) fails { EmitError } {
+    if r.class != .Uav || r.comparison || r.sampled || r.zero_bias {
+        fail .Invalid("raster order requires a UAV load, store or dimensions query")
+    }
+    match r.kind {
+        .Raw => {}
+        .Texture2d { component } if component == 4u32 || component == 5u32 || component == 9u32 => {}
+        .Structured { stride } => {
+            if stride == 0u32 {
+                fail .Invalid("zero-stride structured raster-ordered view")
+            }
+        }
+        other => fail .Unsupported("rasterizer-ordered ${std.text.show(other)} has no tested Metal layout")
+    }
+    if r.texel_load && (!r.read || r.kind.texture_component().is_none()) {
+        fail .Invalid("inconsistent ordered texture load")
+    }
+}
+
+priv fn ordered_member_type(
+    r: dxil_bind.ResourceAccess,
+    access: [dxil_bind.ResourceAccess],
+    compat: bool,
+) -> (str, bool) fails { EmitError } {
+    match r.kind {
+        .Raw | .Structured { .. } | .ConstantBuffer { .. } => {
+            (if r.raster_ordered { "PFOrderedBuffer" } else { "PFBuffer" }, false)
+        }
+        .Sampler => ("PFSampler", false)
+        .TypedBuffer { component } if r.class == .Srv && !r.write => {
+            (typed_buffer_descriptor_type(component, "read")?, true)
+        }
+        .Texture2d { component } if r.raster_ordered => {
+            let t: str = match component {
+                4 => "int"
+                5 => "uint"
+                9 => "float"
+                _ => fail .Invalid("invalid ordered texture component")
+            }
+            ("PFOrderedTexture<$t>", false)
+        }
+        other if other.texture_component().is_some() => {
+            (tex_descriptor_type(r, r.needs_texture_read_write_for(access, compat))?, false)
+        }
+        other => fail .Unsupported("${std.text.show(other)} sibling in an ordered argument")
+    }
+}
+
+priv fn find_root_entry_idx(entries: [OrderedRootEntry], offset: u32) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].offset == offset {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn binding_sort_index(b: dxil_bind.Binding) -> u32 {
+    match b {
+        .Table { offset: _, index } | .StaticSampler { offset: _, index } | .Heap { index } => index
+        _ => 0u32
+    }
+}
+
+priv fn ordered_layout_from_access(
+    access: [dxil_bind.ResourceAccess],
+    compat: bool,
+) -> OrderedLayout fails { EmitError } {
+    for r in access {
+        if r.atomic || r.counter || r.globally_coherent {
+            fail .Unsupported("raster order with atomics, counters or device coherence")
+        }
+    }
+    for r in access {
+        if r.raster_ordered {
+            check_ordered_resource(r)?
+            if !(r.binding is .Heap { .. } | .Root { .. } | .Table { .. }) {
+                fail .Invalid("invalid raster-ordered binding")
+            }
+        }
+    }
+    let indices: Vec<u64> = []
+    for i in 0u64..access.len() {
+        if uses_ordered_argument(access[i], access) {
+            indices.push(i)
+        }
+    }
+    indices.sort_by { a, b =>
+        let ia = binding_sort_index(access[a].binding)
+        let ib = binding_sort_index(access[b].binding)
+        if ia < ib { .Less } else if ia > ib { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    let layout = ordered_layout_empty()
+    let textures: u64 = 0u64
+    let samplers: u64 = 0u64
+    let conflict_msg = "overlapping or misaligned root members in a raster-ordered argument"
+    for idx in indices {
+        let r = access[idx]
+        let (ty, is_tb) = ordered_member_type(r, access, compat)?
+        if is_tb {
+            layout.has_typed_buffer = true
+        }
+        if r.count is .Some(n) {
+            if r.kind.texture_component().is_some() || r.kind is .TypedBuffer { .. } {
+                textures += n.to_u64()
+            } else if r.kind == .Sampler {
+                samplers += n.to_u64()
+            }
+            if textures > ORDERED_MAX_SLOTS.to_u64() || samplers > ORDERED_MAX_SAMPLERS {
+                fail .Unsupported("raster-ordered arguments exceed Metal stage limits")
+            }
+        }
+        match r.binding {
+            .Heap { index } => layout.heap.add(index, r.count, ty)?
+            .Table { offset, index } | .StaticSampler { offset, index } if (offset % 8u32) == 0u32 => {
+                if find_root_entry_idx(layout.root, offset) is .Some(pos) {
+                    let prev = layout.root[pos].member.clone()
+                    match prev {
+                        .Table(tbl) => {
+                            let t = tbl
+                            t.add(index, r.count, ty)?
+                            layout.root[pos].member = .Table(t)
+                        }
+                        _ => fail .Invalid(conflict_msg)
+                    }
+                } else {
+                    let t = OrderedTable.empty()
+                    t.add(index, r.count, ty)?
+                    layout.root.push(OrderedRootEntry { offset, member: .Table(t) })
+                }
+            }
+            .Root { offset }
+                if (offset % 8u32) == 0u32
+                    && r.count == .Some(1u32)
+                    && (r.kind == .Raw || r.kind is .Structured { .. } | .ConstantBuffer { .. }) =>
+            {
+                if find_root_entry_idx(layout.root, offset) is .Some(pos) {
+                    if !(layout.root[pos].member is .Words(o) && o == r.raster_ordered) {
+                        fail .Invalid(conflict_msg)
+                    }
+                } else {
+                    layout.root.push(OrderedRootEntry { offset, member: .Words(r.raster_ordered) })
+                }
+            }
+            .Constants { offset, words }
+                if (offset % 4u32) == 0u32
+                    && words >= 1u32
+                    && words <= 64u32
+                    && r.kind is .ConstantBuffer { .. } =>
+            {
+                if find_root_entry_idx(layout.root, offset) is .Some(pos) {
+                    if !(layout.root[pos].member is .Constants(n) && n == words) {
+                        fail .Invalid(conflict_msg)
+                    }
+                } else {
+                    layout.root.push(OrderedRootEntry { offset, member: .Constants(words) })
+                }
+            }
+            _ => fail .Invalid(conflict_msg)
+        }
+    }
+    layout.root.sort_by { a, b =>
+        if a.offset < b.offset { .Less } else if a.offset > b.offset { .Greater } else { .Equal }
+    }
+    let cursor: u32 = 0u32
+    for entry in layout.root {
+        if entry.offset < cursor || entry.offset > 64u32 * 8u32 {
+            fail .Invalid(conflict_msg)
+        }
+        let span: u32 = match entry.member {
+            .Constants(n) => 4u32 * n
+            _ => 8u32
+        }
+        cursor = entry.offset + span
+    }
+    layout
+}
+
+priv fn ordered_layout_typed(layout: OrderedLayout, r: dxil_bind.ResourceAccess) -> bool {
+    match r.binding {
+        .Heap { .. } => !layout.heap.is_empty() && r.class != .Sampler
+        _ => !layout.root.is_empty()
+    }
+}
+
+priv fn ordered_layout_slot(layout: OrderedLayout, r: dxil_bind.ResourceAccess) -> str fails { EmitError } {
+    match r.binding {
+        .Table { offset, index } | .StaticSampler { offset, index } => {
+            let delta: Option<str> = match r.index_value {
+                .Some(v) => .Some("v$v - ${r.register}u")
+                .None => .None
+            }
+            let .Some(pos) = find_root_entry_idx(layout.root, offset) else {
+                fail .Invalid("missing ordered root table")
+            }
+            let .Table(t) = layout.root[pos].member else {
+                fail .Invalid("missing ordered root table")
+            }
+            t.select("pf_ordered_root->b$offset", index, delta)?
+        }
+        .Heap { index } => {
+            let delta: Option<str> = match r.index_value {
+                .Some(v) => .Some("v$v - ${index}u")
+                .None => .None
+            }
+            layout.heap.select("pf_ordered_heap", index, delta)?
+        }
+        _ => fail .Invalid("expected descriptor in an ordered argument")
+    }
+}
+
+priv const ORDERED_ABI_MSL: str = r#"struct PFOrderedBuffer { device uint* data [[raster_order_group(0)]]; ulong view; ulong meta; };
+template<typename T> struct PFOrderedTexture { ulong unused; texture2d<T, access::read_write> tex [[raster_order_group(0)]]; ulong meta; };
+static_assert(sizeof(PFOrderedBuffer) == 24 && sizeof(PFOrderedTexture<uint>) == 24, "ordered descriptor ABI");
+"#
+
+priv fn ordered_layout_parameters(
+    layout: OrderedLayout,
+    mut out: std.bytes.Bytes,
+    mut args: Vec<str>,
+    plan: dxil_bind.BindingPlan,
+    has_root: bool,
+) {
+    let has_heap = !layout.heap.is_empty()
+    if has_heap || !layout.root.is_empty() {
+        out.push_str(ORDERED_ABI_MSL)
+    }
+    let need_res = plan.root.uses_resource_heap
+    let need_smp = plan.root.uses_sampler_heap
+    for r in plan.access {
+        if r.binding is .Heap { .. } {
+            if r.class == .Sampler { need_smp = true } else { need_res = true }
+        }
+    }
+    if need_res {
+        let (name, slot) = dxil_bind.heap_bind_info(false)
+        if has_heap && slot == dxbc_core.DESCRIPTOR_HEAP_BIND_POINT {
+            layout.heap.declare(mut out, "PFOrderedHeap")
+            args.push("constant PFOrderedHeap* pf_ordered_heap [[buffer($slot)]]")
+        } else {
+            args.push("constant ulong* $name [[buffer($slot)]]")
+        }
+    }
+    if need_smp {
+        let (name, slot) = dxil_bind.heap_bind_info(true)
+        args.push("constant ulong* $name [[buffer($slot)]]")
+    }
+    let root_slot = dxbc_core.ARGUMENT_BUFFER_BIND_POINT
+    if !layout.root.is_empty() {
+        for entry in layout.root {
+            if entry.member is .Table(t) {
+                t.declare(mut out, "PFOrderedTable${entry.offset}")
+            }
+        }
+        out.push_str("struct PFOrderedRoot {\n")
+        let cursor: u32 = 0u32
+        for entry in layout.root {
+            ordered_padding(mut out, cursor, entry.offset)
+            let bytes: u32 = match entry.member {
+                .Words(ordered) => {
+                    let attr = if ordered { " [[raster_order_group(0)]]" } else { "" }
+                    out.push_str("  device uint* b${entry.offset}$attr;\n")
+                    8u32
+                }
+                .Constants(n) => {
+                    out.push_str("  uint b${entry.offset}[$n];\n")
+                    n * 4u32
+                }
+                .Table(_) => {
+                    out.push_str("  constant PFOrderedTable${entry.offset}* b${entry.offset};\n")
+                    8u32
+                }
+            }
+            cursor = entry.offset + bytes
+        }
+        out.push_str("};\n")
+        for entry in layout.root {
+            ordered_offset_assert(mut out, "PFOrderedRoot", "b${entry.offset}", entry.offset)
+        }
+        args.push("constant PFOrderedRoot* pf_ordered_root [[buffer($root_slot)]]")
+    } else if has_root {
+        args.push("constant uint* root [[buffer($root_slot)]]")
+    }
+}

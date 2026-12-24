@@ -141,6 +141,7 @@ pub enum GsOutputSemantic {
 @derive(Eq, Show)
 pub struct GsInputAttr {
     pub id: u32
+    pub row: u32 = 0u32
     pub name: str
     pub index: u32 = 0u32
     pub field: str = ""
@@ -148,11 +149,12 @@ pub struct GsInputAttr {
     pub width: u32 = 4u32
 }
 
-/// One output attribute emitted by a geometry shader (routed to `PFGsVertexOut`
-/// or `PFGsPrimOut` according to `semantic`).
+/// One output attribute emitted by a geometry shader (routed to `PFGsVertexOut`,
+/// `PFGsPrimOut`, or `PFGsStream<S>Out` according to `stream` and `semantic`).
 @derive(Eq, Show)
 pub struct GsOutputAttr {
     pub id: u32
+    pub row: u32 = 0u32
     pub name: str
     pub index: u32 = 0u32
     pub field: str = ""
@@ -161,6 +163,7 @@ pub struct GsOutputAttr {
     pub width: u32 = 4u32
     pub register: u32 = 0u32
     pub interpolation: dxil_parse.InterpolationMode = .Undefined
+    pub stream: u32 = 0u32
 }
 
 /// Stream event consumed by the pure host-side strip-to-list expander.
@@ -192,7 +195,7 @@ pub fn GsConfig.from_geometry_state(state: dxil_parse.GeometryState) -> GsConfig
         output_topology: GsOutputTopology.from_dxil(state.topology)?
         max_vertex_count: state.max_vertices
         instance_count: state.instances
-        stream_mask: 1u32
+        stream_mask: state.stream_mask
     }
 }
 
@@ -200,10 +203,10 @@ priv fn gs_output_is_primitive(sem: GsOutputSemantic) -> bool {
     sem is .Layer | .Viewport | .PrimitiveId
 }
 
-/// Return `true` iff `cfg` emits any per-primitive raster attributes.
+/// Return `true` iff `cfg` emits any per-primitive raster attributes on stream 0.
 pub fn GsConfig.has_primitive_outputs(cfg: GsConfig) -> bool {
     for o in cfg.outputs {
-        if gs_output_is_primitive(o.semantic) {
+        if o.stream == 0u32 && gs_output_is_primitive(o.semantic) {
             return true
         }
     }
@@ -223,17 +226,12 @@ pub fn GsConfig.max_primitive_count(cfg: GsConfig) -> u32 {
 /// Validate `cfg` against D3D11/12 GS and Metal 4 `metal::mesh` limits.
 pub fn GsConfig.validate(cfg: GsConfig) fails { StageError } {
     validate_msl_ident(cfg.entry_name, "geometry entry")?
-    if cfg.stream_mask == 0u32 {
-        fail .Invalid("geometry stream_mask must enable raster stream 0")
+    if cfg.stream_mask == 0u32 || (cfg.stream_mask & (~0xFu32)) != 0u32 {
+        fail .Invalid("geometry stream_mask ${cfg.stream_mask} must be a non-empty subset of streams 0..4")
     }
-    if (cfg.stream_mask & (~1u32)) != 0u32 {
+    if cfg.stream_mask != 1u32 && cfg.output_topology != .Point {
         fail .Unsupported(
-            "geometry multi-stream output (stream_mask ${cfg.stream_mask}) is unsupported; only stream 0 is supported",
-        )
-    }
-    if cfg.input_primitive.is_adjacency() {
-        fail .Unsupported(
-            "geometry adjacency input primitive ${std.text.show(cfg.input_primitive)} is not yet mapped",
+            "geometry multi-stream output (stream_mask ${cfg.stream_mask}) requires Point output topology",
         )
     }
     if cfg.instance_count == 0u32 || cfg.instance_count > DXIL_MAX_GS_INSTANCES {
@@ -252,28 +250,31 @@ pub fn GsConfig.validate(cfg: GsConfig) fails { StageError } {
             "geometry max_vertex_count ${cfg.max_vertex_count} exceeds Metal 4 mesh limit of $METAL_MAX_GS_VERTICES",
         )
     }
-    let in_ids: Set<u32> = Set.new()
+    let in_ids: Set<(u32, u32)> = Set.new()
     let in_fields: Set<str> = Set.new()
     for a in cfg.inputs {
-        let fname = resolve_field_name(a.field, a.id, 0u32)?
-        if !in_ids.insert(a.id) {
-            fail .Invalid("duplicate geometry input id ${a.id}")
+        let fname = resolve_field_name(a.field, a.id, a.row)?
+        if !in_ids.insert((a.id, a.row)) {
+            fail .Invalid("duplicate geometry input id ${a.id} row ${a.row}")
         }
         if !in_fields.insert(fname) {
             fail .Invalid("duplicate geometry input field ${a.field}")
         }
         validate_width(a.width, "geometry input ${a.name}")?
     }
-    let out_ids: Set<u32> = Set.new()
+    let out_ids: Set<(u32, u32)> = Set.new()
     let out_fields: Set<str> = Set.new()
     let has_pos = false
     let comp_sum: u64 = 0u64
     for o in cfg.outputs {
-        let fname = resolve_field_name(o.field, o.id, 0u32)?
-        if !out_ids.insert(o.id) {
-            fail .Invalid("duplicate geometry output id ${o.id}")
+        if o.stream >= 4u32 || (cfg.stream_mask & (1u32 << o.stream)) == 0u32 {
+            fail .Invalid("geometry output ${o.name} stream ${o.stream} not enabled in stream_mask ${cfg.stream_mask}")
         }
-        if !out_fields.insert(fname) {
+        let fname = resolve_field_name(o.field, o.id, o.row)?
+        if !out_ids.insert((o.id, o.row)) {
+            fail .Invalid("duplicate geometry output id ${o.id} row ${o.row}")
+        }
+        if !out_fields.insert("${o.stream}:$fname") {
             fail .Invalid("duplicate geometry output field ${o.field}")
         }
         validate_width(o.width, "geometry output ${o.name}")?
@@ -283,10 +284,12 @@ pub fn GsConfig.validate(cfg: GsConfig) fails { StageError } {
                 if o.component != .Float || o.width != 4u32 || o.index != 0u32 {
                     fail .Invalid("geometry SV_Position must be float4 with semantic index 0")
                 }
-                if has_pos {
-                    fail .Invalid("duplicate geometry SV_Position output")
+                if o.stream == 0u32 {
+                    if has_pos {
+                        fail .Invalid("duplicate geometry SV_Position output")
+                    }
+                    has_pos = true
                 }
-                has_pos = true
             }
             .Layer | .Viewport | .PrimitiveId => {
                 if o.component != .Uint || o.width != 1u32 || o.index != 0u32 {
@@ -451,7 +454,7 @@ pub fn emit_gs_runtime(cfg: GsConfig) -> str fails { StageError } {
     if !cfg.inputs.is_empty() {
         out.push_str("struct PFGsVertexIn {\n")
         for a in cfg.inputs {
-            let fname = resolve_field_name(a.field, a.id, 0u32)?
+            let fname = resolve_field_name(a.field, a.id, a.row)?
             let ty = vec_msl_type(a.component, a.width, false)?
             out.push_str("  $ty $fname;\n")
         }
@@ -467,8 +470,8 @@ pub fn emit_gs_runtime(cfg: GsConfig) -> str fails { StageError } {
     let pos_field: Option<str> = .None
     out.push_str("struct PFGsVertexOut {\n")
     for o in cfg.outputs {
-        if !gs_output_is_primitive(o.semantic) {
-            let fname = resolve_field_name(o.field, o.id, 0u32)?
+        if o.stream == 0u32 && !gs_output_is_primitive(o.semantic) {
+            let fname = resolve_field_name(o.field, o.id, o.row)?
             let ty = vec_msl_type(o.component, o.width, false)?
             let attr = gs_output_attr_msl(o)?
             if o.semantic == .Position {
@@ -486,14 +489,39 @@ pub fn emit_gs_runtime(cfg: GsConfig) -> str fails { StageError } {
     if has_prim {
         out.push_str("struct PFGsPrimOut {\n")
         for o in cfg.outputs {
-            if gs_output_is_primitive(o.semantic) {
-                let fname = resolve_field_name(o.field, o.id, 0u32)?
+            if o.stream == 0u32 && gs_output_is_primitive(o.semantic) {
+                let fname = resolve_field_name(o.field, o.id, o.row)?
                 let ty = vec_msl_type(o.component, o.width, false)?
                 let attr = gs_output_attr_msl(o)?
                 out.push_str("  $ty $fname [[$attr]];\n")
             }
         }
         out.push_str("};\n")
+    }
+    for s in 1u32..4u32 {
+        if (cfg.stream_mask & (1u32 << s)) == 0u32 {
+            continue
+        }
+        out.push_str("struct PFGsStream${s}Out {\n")
+        let count_s: u32 = 0u32
+        for o in cfg.outputs {
+            if o.stream == s {
+                let fname = resolve_field_name(o.field, o.id, o.row)?
+                let ty = vec_msl_type(o.component, o.width, false)?
+                out.push_str("  $ty $fname;\n")
+                count_s += 1u32
+            }
+        }
+        if count_s == 0u32 {
+            out.push_str("  uint _unused;\n")
+        }
+        out.push_str("};\n")
+        out.push_str("inline void pf_gs_emit_stream$s(device PFGsStream${s}Out* out_buf, device atomic_uint* out_cnt, thread const PFGsStream${s}Out& v_in) {\n")
+        out.push_str("  if (out_buf != nullptr && out_cnt != nullptr) {\n")
+        out.push_str("    uint idx = atomic_fetch_add_explicit(out_cnt, 1u, memory_order_relaxed);\n")
+        out.push_str("    out_buf[idx] = v_in;\n")
+        out.push_str("  }\n")
+        out.push_str("}\n")
     }
 
     out.push_str("using PFGsMesh = metal::mesh<PFGsVertexOut, $prim_ty, $max_v, $max_p, metal::topology::$topo>;\n")
@@ -567,6 +595,14 @@ pub fn emit_gs_signature_with_params(
     if cfg.uses_view_id {
         params.push("constant uint& pf_view_id [[buffer($UNIFORMS_BUFFER_SLOT)]]")
     }
+    for s in 1u32..4u32 {
+        if (cfg.stream_mask & (1u32 << s)) != 0u32 {
+            let slot_buf = 10u32 + (s - 1u32) * 2u32
+            let slot_cnt = slot_buf + 1u32
+            params.push("device PFGsStream${s}Out* pf_so$s [[buffer($slot_buf)]]")
+            params.push("device atomic_uint* pf_so_count$s [[buffer($slot_cnt)]]")
+        }
+    }
     for ep in extra_params {
         validate_msl_expr(ep, "geometry extra parameter")?
         params.push(ep.clone())
@@ -597,6 +633,11 @@ pub fn emit_gs_prologue(cfg: GsConfig) -> str fails { StageError } {
     if cfg.has_primitive_outputs() {
         out.push_str("  PFGsPrimOut cur_p = {};\n")
     }
+    for s in 1u32..4u32 {
+        if (cfg.stream_mask & (1u32 << s)) != 0u32 {
+            out.push_str("  PFGsStream${s}Out cur_s$s = {};\n")
+        }
+    }
     bytes_to_str(move out)?
 }
 
@@ -618,38 +659,47 @@ pub fn emit_gs_shader(cfg: GsConfig, body_msl: str) -> str fails { StageError } 
 
 // --- GS intrinsic lowering helpers ---
 
-priv fn check_gs_stream_id(stream_id: u32, op_label: str) fails { StageError } {
-    if stream_id != 0u32 {
-        fail .Unsupported("$op_label on stream $stream_id is unsupported; only raster stream 0 is supported")
+priv fn check_gs_stream_enabled(cfg: GsConfig, stream_id: u32, op_label: str) fails { StageError } {
+    if stream_id >= 4u32 || (cfg.stream_mask & (1u32 << stream_id)) == 0u32 {
+        fail .Unsupported("$op_label on stream $stream_id is not enabled in stream_mask ${cfg.stream_mask}")
     }
 }
 
-priv fn gs_emit_call(has_prim: bool) -> str {
-    if has_prim {
+priv fn gs_emit_call(has_prim: bool, stream_id: u32) -> str {
+    if stream_id > 0u32 {
+        "pf_gs_emit_stream$stream_id(pf_so$stream_id, pf_so_count$stream_id, cur_s$stream_id);"
+    } else if has_prim {
         "pf_gs_emit(out_mesh, pf_stream, cur_v, cur_p);"
     } else {
         "pf_gs_emit(out_mesh, pf_stream, cur_v);"
     }
 }
 
-/// Lower `dx.op.emitStream` (97); rejects `stream_id > 0` with `StageError.Unsupported`.
+/// Lower `dx.op.emitStream` (97); stream 0 writes to `out_mesh`, streams `1..=3`
+/// append to optional null-checked `pf_so<S>` / `pf_so_count<S>` stream-out buffers.
 pub fn lower_emit_stream(cfg: GsConfig, stream_id: u32) -> str fails { StageError } {
     cfg.validate()?
-    check_gs_stream_id(stream_id, "emitStream")?
-    gs_emit_call(cfg.has_primitive_outputs())
+    check_gs_stream_enabled(cfg, stream_id, "emitStream")?
+    gs_emit_call(cfg.has_primitive_outputs(), stream_id)
 }
 
-/// Lower `dx.op.cutStream` (98); rejects `stream_id > 0` with `StageError.Unsupported`.
+/// Lower `dx.op.cutStream` (98); non-zero streams use Point topology where cut is a no-op.
 pub fn lower_cut_stream(stream_id: u32) -> str fails { StageError } {
-    check_gs_stream_id(stream_id, "cutStream")?
-    "pf_gs_cut(pf_stream);"
+    if stream_id >= 4u32 {
+        fail .Invalid("cutStream stream $stream_id outside 0..4")
+    }
+    if stream_id == 0u32 { "pf_gs_cut(pf_stream);" } else { "((void)0);" }
 }
 
-/// Lower `dx.op.emitThenCutStream` (99); rejects `stream_id > 0` with `StageError.Unsupported`.
+/// Lower `dx.op.emitThenCutStream` (99).
 pub fn lower_emit_then_cut_stream(cfg: GsConfig, stream_id: u32) -> str fails { StageError } {
     cfg.validate()?
-    check_gs_stream_id(stream_id, "emitThenCutStream")?
-    "${gs_emit_call(cfg.has_primitive_outputs())} pf_gs_cut(pf_stream);"
+    check_gs_stream_enabled(cfg, stream_id, "emitThenCutStream")?
+    if stream_id == 0u32 {
+        "${gs_emit_call(cfg.has_primitive_outputs(), 0u32)} pf_gs_cut(pf_stream);"
+    } else {
+        gs_emit_call(false, stream_id)
+    }
 }
 
 /// Lower `dx.op.gsInstanceID` (100).
@@ -678,27 +728,49 @@ pub fn lower_gs_load_input(
     col: u32,
     vertex_idx: str,
 ) -> str fails { StageError } {
+    lower_gs_load_input_row(cfg, attr_id, 0u32, col, vertex_idx)?
+}
+
+/// Lower `dx.op.loadInput` (4) in a geometry shader for an explicit signature `row`.
+pub fn lower_gs_load_input_row(
+    cfg: GsConfig,
+    attr_id: u32,
+    row: u32,
+    col: u32,
+    vertex_idx: str,
+) -> str fails { StageError } {
     cfg.validate()?
     let found: Option<GsInputAttr> = .None
     for a in cfg.inputs {
-        if a.id == attr_id {
+        if a.id == attr_id && a.row == row {
             found = .Some(a.clone())
             break
         }
     }
     let .Some(attr) = found else {
-        fail .Invalid("unknown geometry input id $attr_id")
+        fail .Invalid("unknown geometry input id $attr_id row $row")
     }
-    let fname = resolve_field_name(attr.field, attr.id, 0u32)?
+    let fname = resolve_field_name(attr.field, attr.id, attr.row)?
     let lane = lane_access(fname, col, attr.width)?
     let idx = clamped_index_expr(vertex_idx, cfg.input_primitive.vertex_count(), "gs input vertex")?
     "payload.vertices[$idx].$lane"
 }
 
-/// Lower `dx.op.storeOutput` (5) in a geometry shader into `cur_v` or `cur_p`.
+/// Lower `dx.op.storeOutput` (5) in a geometry shader into `cur_v`, `cur_p`, or `cur_s<S>`.
 pub fn lower_gs_store_output(
     cfg: GsConfig,
     attr_id: u32,
+    col: u32,
+    val: str,
+) -> str fails { StageError } {
+    lower_gs_store_output_row(cfg, attr_id, 0u32, col, val)?
+}
+
+/// Lower `dx.op.storeOutput` (5) in a geometry shader for an explicit signature `row`.
+pub fn lower_gs_store_output_row(
+    cfg: GsConfig,
+    attr_id: u32,
+    row: u32,
     col: u32,
     val: str,
 ) -> str fails { StageError } {
@@ -706,18 +778,24 @@ pub fn lower_gs_store_output(
     validate_msl_expr(val, "gs storeOutput.value")?
     let found: Option<GsOutputAttr> = .None
     for o in cfg.outputs {
-        if o.id == attr_id {
+        if o.id == attr_id && o.row == row {
             found = .Some(o.clone())
             break
         }
     }
     let .Some(out_attr) = found else {
-        fail .Invalid("unknown geometry output id $attr_id")
+        fail .Invalid("unknown geometry output id $attr_id row $row")
     }
-    let fname = resolve_field_name(out_attr.field, out_attr.id, 0u32)?
+    let fname = resolve_field_name(out_attr.field, out_attr.id, out_attr.row)?
     let lane = lane_access(fname, col, out_attr.width)?
     let rhs = coerce_component_rhs(out_attr.component, false, val)
-    let target = if gs_output_is_primitive(out_attr.semantic) { "cur_p" } else { "cur_v" }
+    let target: str = if out_attr.stream > 0u32 {
+        "cur_s${out_attr.stream}"
+    } else if gs_output_is_primitive(out_attr.semantic) {
+        "cur_p"
+    } else {
+        "cur_v"
+    }
     "$target.$lane = $rhs;"
 }
 
@@ -738,22 +816,20 @@ pub fn lower_gs_ir_inst(
             if a.len() < 4u64 { fail .Invalid("gs loadInput expects 4 operands") }
             let id = ir_const_u32(shader, a[0])?
             let row = ir_const_u32(shader, a[1])?
-            if row != 0u32 { fail .Unsupported("non-zero row $row in gs loadInput") }
             let col = ir_const_u32(shader, a[2])?
             let vidx = ir_value_expr(shader, a[3])?
             let .Some(rid) = inst.result else {
                 fail .Invalid("gs loadInput must produce an SSA result")
             }
-            "v$rid = ${lower_gs_load_input(cfg, id, col, vidx)?};"
+            "v$rid = ${lower_gs_load_input_row(cfg, id, row, col, vidx)?};"
         }
         5 => {
             if a.len() < 4u64 { fail .Invalid("gs storeOutput expects 4 operands") }
             let id = ir_const_u32(shader, a[0])?
             let row = ir_const_u32(shader, a[1])?
-            if row != 0u32 { fail .Unsupported("non-zero row $row in gs storeOutput") }
             let col = ir_const_u32(shader, a[2])?
             let val = ir_value_expr(shader, a[3])?
-            lower_gs_store_output(cfg, id, col, val)?
+            lower_gs_store_output_row(cfg, id, row, col, val)?
         }
         97 => {
             if a.len() < 1u64 { fail .Invalid("emitStream expects 1 operand") }

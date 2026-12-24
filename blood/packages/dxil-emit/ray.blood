@@ -1,0 +1,297 @@
+namespace dxil_emit
+
+// DXR 1.0/1.1 `lib_6_*` library emission producing MSL 4.0 `[[visible]]` stage
+// wrappers, `[[intersection(bounding_box, ...)]]` wrappers for procedural
+// intersection exports, and the `pf_dispatch_rays` compute entry kernel via
+// `dxil_ray`.
+
+/// Emitted MSL 4.0 source and exported function table metadata for a DXR library.
+@derive(Eq, Show)
+pub struct EmittedLibrary {
+    pub msl: str
+    pub entry_names: Vec<str>
+    pub dispatch_entry: str
+    pub export_stages: Vec<shader_types.ShaderStage>
+    pub warnings: Vec<str>
+}
+
+priv fn sanitize_ray_export_ident(raw_name: str, fallback_idx: u64, mut used: Set<str>) -> str {
+    let raw: [u8] = raw_name
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    buf.push_str("pf_rt_")
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ok = b == '_'
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+        buf.push_byte(if ok { b } else { '_' })
+    }
+    let base: str = match (try std.bytes.Bytes.into_str(move buf)) {
+        .Ok(s) => s
+        .Err(_) => "pf_rt_fn_$fallback_idx"
+    }
+    if used.insert(base.clone()) {
+        return base
+    }
+    let n: u64 = 1u64
+    loop {
+        let cand = "${base}_$n"
+        if used.insert(cand.clone()) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn emit_accel_ptr_expr(
+    plan: dxil_bind.BindingPlan,
+    ridx: u64,
+    st: EmitState,
+) -> str fails { EmitError } {
+    let r = plan.access[ridx]
+    if r.class != .Srv || r.kind != .AccelerationStructure {
+        fail .Invalid("expected an acceleration structure SRV")
+    }
+    let is_local = is_local_resource(st, ridx)
+    let address: str = match r.binding {
+        .Root { offset } => {
+            if (offset % 4u32) != 0u32 {
+                fail .Invalid("unaligned root acceleration structure offset $offset")
+            }
+            if is_local {
+                "reinterpret_cast<const device PFAddress*>(pf_local_root + ${offset / 4u32})->data"
+            } else {
+                "reinterpret_cast<constant PFAddress*>(root + ${offset / 4u32})->data"
+            }
+        }
+        .Table { .. } | .StaticSampler { .. } | .Heap { .. } => {
+            "${table_expr_for(st, r, "PFBuffer", is_local)?}.data"
+        }
+        _ => fail .Unsupported("acceleration structure requires a root, descriptor table, or direct heap SRV")
+    }
+    "reinterpret_cast<const device PFAccelerationStructure*>($address)"
+}
+
+priv fn ray_record_ptr_expr(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    ptr_id: u64,
+) -> str fails { EmitError } {
+    let .Some(base) = plan.memory.origin_of(ptr_id) else {
+        fail .Unsupported("ray record pointer %$ptr_id without a known allocation")
+    }
+    let off = value_str(shader, ptr_id)?
+    "(reinterpret_cast<thread uchar*>(pf_mem$base) + ($off))"
+}
+
+priv fn emit_ray_trace_intrinsic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    inst: dxil_parse.Inst,
+    op: u32,
+    mut st: EmitState,
+) fails { EmitError } {
+    let .Some(stage) = st.ray_stage else {
+        fail .Unsupported("DXR ray-tracing opcode $op requires a lib_6_* ray-tracing export")
+    }
+    st.flags.need_ray_trace = true
+    if op == dxil_ray.OP_CREATE_HANDLE_FOR_LIB {
+        return
+    }
+    let a = inst.args
+    let operands: Vec<str> = []
+    if op == dxil_ray.OP_RT_TRACE_RAY {
+        if a.len() != 15u64 {
+            fail .Invalid("traceRay expects 15 operands")
+        }
+        let ridx = lookup_resource_idx(plan, a[0])?
+        operands.push(emit_accel_ptr_expr(plan, ridx, st)?)
+        for k in 1u64..14u64 {
+            operands.push(value_str(shader, a[k])?)
+        }
+        operands.push(ray_record_ptr_expr(shader, plan, a[14])?)
+        let bytes = st.ray_record_bytes.get_cloned(inst.loc) ?? 0u32
+        operands.push("${bytes}u")
+    } else if op == dxil_ray.OP_RT_REPORT_HIT {
+        if a.len() != 3u64 {
+            fail .Invalid("reportHit expects 3 operands")
+        }
+        operands.push(value_str(shader, a[0])?)
+        operands.push(value_str(shader, a[1])?)
+        operands.push(ray_record_ptr_expr(shader, plan, a[2])?)
+        let bytes = st.ray_record_bytes.get_cloned(inst.loc) ?? 0u32
+        operands.push("${bytes}u")
+    } else if op == dxil_ray.OP_RT_CALL_SHADER {
+        if a.len() != 2u64 {
+            fail .Invalid("callShader expects 2 operands")
+        }
+        operands.push(value_str(shader, a[0])?)
+        operands.push(ray_record_ptr_expr(shader, plan, a[1])?)
+        let bytes = st.ray_record_bytes.get_cloned(inst.loc) ?? 0u32
+        operands.push("${bytes}u")
+    } else if op == dxil_ray.OP_RT_OBJECT_TO_WORLD || op == dxil_ray.OP_RT_WORLD_TO_OBJECT {
+        if a.len() != 2u64 {
+            fail .Invalid("DXR matrix intrinsic $op expects 2 operands")
+        }
+        let row_s: str = if shader_value(shader, a[0])?.data is .Result {
+            value_str(shader, a[0])?
+        } else {
+            "${shader_uint(shader, a[0])?}u"
+        }
+        operands.push(row_s)
+        operands.push("${shader_uint(shader, a[1])?}u")
+    } else if op >= dxil_ray.OP_RT_DISPATCH_RAYS_INDEX && op <= dxil_ray.OP_RT_OBJECT_RAY_DIRECTION {
+        if a.len() != 1u64 {
+            fail .Invalid("DXR vector intrinsic $op expects 1 operand")
+        }
+        operands.push("${shader_uint(shader, a[0])?}u")
+    } else if op == dxil_ray.OP_RT_IGNORE_HIT || op == dxil_ray.OP_RT_ACCEPT_HIT_AND_END_SEARCH {
+        if !a.is_empty() {
+            fail .Invalid("DXR control intrinsic $op expects 0 operands")
+        }
+    } else if !a.is_empty() {
+        fail .Invalid("DXR scalar intrinsic $op expects 0 operands")
+    }
+
+    let lowered = try {
+        dxil_ray.lower_ray_trace_op(stage, op, operands)?
+    } catch {
+        e => fail emit_err_from_ray(e)
+    }
+    let is_stmt = op == dxil_ray.OP_RT_TRACE_RAY
+        || op == dxil_ray.OP_RT_CALL_SHADER
+        || op == dxil_ray.OP_RT_IGNORE_HIT
+        || op == dxil_ray.OP_RT_ACCEPT_HIT_AND_END_SEARCH
+    if is_stmt {
+        out.push_str("  $lowered\n")
+    } else {
+        emit_assign(mut out, inst, lowered)?
+    }
+}
+
+/// Emit a complete MSL 4.0 translation unit for a decoded DXR `lib_6_*`
+/// library and its parallel `dxil_bind.RayExportPlan` list.
+pub fn emit_ray_library(
+    lib: dxil_parse.DecodedLibrary,
+    plans: [dxil_bind.RayExportPlan],
+    cfg: dxil_bind.StageEmitConfig,
+) -> EmittedLibrary fails { EmitError } {
+    if lib.exports.len() != plans.len() {
+        fail .Invalid("library export count ${lib.exports.len()} disagrees with plan count ${plans.len()}")
+    }
+    if lib.exports.is_empty() {
+        fail .Unsupported("DXR library contains no ray-tracing exports")
+    }
+    if lib.profile.major != 6u8 || lib.profile.minor < 3u8 || lib.profile.minor > 8u8 {
+        fail .Unsupported("DXR library shader model ${lib.profile.profile()} (supported: lib_6_3..lib_6_8)")
+    }
+
+    let all_flags = helper_flags_none()
+    all_flags.need_ray_trace = true
+    let all_wave = dxil_wave.StageInputFlags.none()
+    let warnings: Vec<str> = []
+    let entry_names: Vec<str> = Vec.with_capacity(lib.exports.len())
+    let export_stages: Vec<shader_types.ShaderStage> = Vec.with_capacity(lib.exports.len())
+    let used_names: Set<str> = Set.new()
+    let body_out = std.bytes.Bytes.with_capacity(4096u64)
+
+    for i in 0u64..lib.exports.len() {
+        let exp = lib.exports[i]
+        let rp = plans[i]
+        let plan = rp.plan.clone()
+        for k in rp.loaded_handles.keys_view() {
+            if !plan.handles.contains(k) {
+                if rp.loaded_handles.get_cloned(k) is .Some(v) {
+                    plan.handles.insert(k, v)
+                }
+            }
+        }
+        let fn_name = sanitize_ray_export_ident(
+            if !rp.unmangled_name.is_empty() { rp.unmangled_name } else { rp.export_name },
+            i,
+            mut used_names,
+        )
+        let lut_scope = "r_$fn_name"
+        emit_constant_declarations(mut body_out, exp.ir, plan, lut_scope)?
+
+        let st = emit_state_new(false)
+        st.flags.need_ray_trace = true
+        st.local_mask = rp.local_mask.clone()
+        st.ray_stage = .Some(rp.ray_stage)
+        st.ray_record_bytes = exp.record_bytes.clone()
+        let empty_hints = dxil_bind.OptHints.empty()
+        prepare_scalar_allocas(exp.ir, plan, empty_hints, mut st)
+
+        let fn_body = std.bytes.Bytes.with_capacity(2048u64)
+        fn_body.push_str("  [[maybe_unused]] constant uint* root = ctx.sbt != nullptr ? ctx.sbt->global_root : nullptr;\n")
+        fn_body.push_str("  [[maybe_unused]] constant ulong* pf_resources = ctx.sbt != nullptr ? ctx.sbt->global_resources : nullptr;\n")
+        fn_body.push_str("  [[maybe_unused]] constant ulong* pf_samplers = ctx.sbt != nullptr ? ctx.sbt->global_samplers : nullptr;\n")
+        fn_body.push_str("  [[maybe_unused]] const device uint* pf_local_root = reinterpret_cast<const device uint*>(ctx.local_root);\n")
+        let default_ret = rp.ray_stage.default_return_stmt()
+        if !rp.params.is_empty() {
+            let p0 = rp.params[0]
+            let sz0 = if !rp.param_sizes.is_empty() { rp.param_sizes[0] } else { rp.payload_size }
+            fn_body.push_str("  if (ctx.payload == nullptr || ctx.payload_bytes < ${sz0}u) $default_ret\n")
+            fn_body.push_str("  thread uint* pf_mem$p0 = reinterpret_cast<thread uint*>(ctx.payload);\n")
+            fn_body.push_str("  [[maybe_unused]] uint v$p0 = 0u;\n")
+        }
+        if rp.params.len() >= 2u64 {
+            let p1 = rp.params[1]
+            let sz1 = if rp.param_sizes.len() >= 2u64 { rp.param_sizes[1] } else { rp.attribute_size }
+            fn_body.push_str("  if (ctx.attributes == nullptr || ctx.attribute_bytes < ${sz1}u) $default_ret\n")
+            fn_body.push_str("  thread uint* pf_mem$p1 = reinterpret_cast<thread uint*>(ctx.attributes);\n")
+            fn_body.push_str("  [[maybe_unused]] uint v$p1 = 0u;\n")
+        }
+        let _ = emit_common_body(mut fn_body, exp.ir, plan, empty_hints, cfg, mut st, default_ret, lut_scope)?
+        mark_plan_and_double_flags(exp.ir, plan, mut st.flags)
+        merge_helper_flags(mut all_flags, st.flags)
+        all_wave.merge(st.wave_flags)
+        for w in st.warnings {
+            warnings.push(w.clone())
+        }
+        let fn_body_str = bytes_to_str(move fn_body)?
+        let wrapper = try {
+            dxil_ray.emit_stage_wrapper(rp.ray_stage, fn_name, fn_body_str)?
+        } catch {
+            e => fail emit_err_from_ray(e)
+        }
+        body_out.push_str("$wrapper\n")
+        if rp.ray_stage == .Intersection {
+            let ift_name = sanitize_ray_export_ident("${fn_name}_ift", i, mut used_names)
+            let ift_body = "    PfRayContext ctx = {};\n    ctx.origin = origin;\n    ctx.direction = direction;\n    ctx.tmin = min_distance;\n    ctx.tmax = max_distance;\n    $fn_name(ctx);\n    result.accept = ctx.hit_accepted;\n    result.distance = ctx.tmax;\n"
+            let ift = try {
+                dxil_ray.emit_intersection_function_table_wrapper(ift_name, true, ift_body)?
+            } catch {
+                e => fail emit_err_from_ray(e)
+            }
+            body_out.push_str("$ift\n")
+        }
+        entry_names.push(fn_name)
+        export_stages.push(rp.ray_stage.to_shader_stage())
+    }
+
+    let dispatch_entry = "pf_dispatch_rays"
+    let dispatch_kernel = try {
+        dxil_ray.emit_dispatch_rays_kernel(dispatch_entry, 0u32)?
+    } catch {
+        e => fail emit_err_from_ray(e)
+    }
+    body_out.push_str("$dispatch_kernel\n")
+
+    if cfg.function_constants {
+        all_flags.need_spec_flags = true
+    }
+    let msl_buf = std.bytes.Bytes.with_capacity(body_out.len() + 2048u64)
+    emit_preamble(mut msl_buf, cfg, all_flags, all_wave)?
+    msl_buf.push_bytes(body_out.view_of())
+
+    EmittedLibrary {
+        msl: bytes_to_str(move msl_buf)?
+        entry_names
+        dispatch_entry
+        export_stages
+        warnings
+    }
+}

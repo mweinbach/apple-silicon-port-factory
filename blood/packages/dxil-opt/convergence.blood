@@ -972,6 +972,36 @@ priv fn check_convergence_impl(
 
     let fragment_gradients: Map<u64, dxil_bind.FragmentGradientSite> = Map.new()
     let varying_blocks: Set<u64> = Set.new()
+    if ir.mesh.is_some() {
+        let mesh_sites: Vec<(u64, u32, dxil_parse.Location)> = []
+        for b in 0u64..ir.blocks.len() {
+            for inst in ir.blocks[b].code {
+                if inst.op is .Dx { opcode, callee: _ } && (opcode == 168u32 || opcode == 173u32) {
+                    mesh_sites.push((b, opcode, inst.loc))
+                }
+            }
+        }
+        if !mesh_sites.is_empty() {
+            let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new())?
+            let graph = build_fact_graph(ir, .None)?
+            let variation = compute_variation(ir, analysis, graph)?
+            for (b, opcode, loc) in mesh_sites {
+                if graph.reachable[b] && b != 0u64 && variation.blocks[b] {
+                    let msg = if opcode == 168u32 {
+                        "potentially divergent SetMeshOutputCounts"
+                    } else {
+                        "cannot prove a single converged DispatchMesh"
+                    }
+                    fail OptError.Unsupported(msg).at(loc.to_string())
+                }
+            }
+            for b in 0u64..variation.blocks.len() {
+                if variation.blocks[b] {
+                    let _ = varying_blocks.insert(b)
+                }
+            }
+        }
+    }
     if !derivs.is_empty() {
         let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new())?
         let graph = build_fact_graph(ir, .None)?

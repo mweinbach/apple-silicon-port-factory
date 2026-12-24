@@ -96,6 +96,7 @@ priv fn emit_typed_buffer_op(
     inst: dxil_parse.Inst,
     op: u32,
     r: dxil_bind.ResourceAccess,
+    is_local: bool,
     mut st: EmitState,
 ) fails { EmitError } {
     let .TypedBuffer { component } = r.kind else {
@@ -116,7 +117,7 @@ priv fn emit_typed_buffer_op(
         st.flags.need_atomic_buf = true
         let guard = typed_buffer_word_guard(component)?
         out.push_str("  {\n")
-        emit_buffer_bind(mut out, r, false, mut st)?
+        emit_buffer_bind(mut out, r, false, is_local, mut st)?
         out.push_str("    if ($guard) {\n")
         match op {
             68 => {
@@ -142,14 +143,14 @@ priv fn emit_typed_buffer_op(
             }
         } else {
             st.flags.need_typed_buffer = true
-            let view = table_expr(r, typed_buffer_descriptor_type(component, access)?)?
+            let view = table_expr_for(st, r, typed_buffer_descriptor_type(component, access)?, is_local)?
             emit_typed_buffer_view(mut out, shader, inst, op, view, component, fence)?
         }
         out.push_str("    }\n  }\n")
         return
     }
     st.flags.need_typed_buffer = true
-    let slot = table_expr(r, typed_buffer_descriptor_type(component, access)?)?
+    let slot = table_expr_for(st, r, typed_buffer_descriptor_type(component, access)?, is_local)?
     emit_typed_buffer_view(mut out, shader, inst, op, slot, component, fence)?
 }
 

@@ -93,6 +93,12 @@ pub fn is_ray_trace_opcode(opcode: u32) -> bool {
     (opcode >= 141u32 && opcode <= 159u32) || opcode == 161u32 || opcode == 213u32
 }
 
+/// Return `true` iff `opcode` is a DXR ray-stage op (`141..=159, 161, 213`) or
+/// `CreateHandleForLib` (`160`).
+pub fn is_ray_trace_or_lib_opcode(opcode: u32) -> bool {
+    is_ray_trace_opcode(opcode) || opcode == OP_CREATE_HANDLE_FOR_LIB
+}
+
 /// The six DXR raytracing shader stages.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum RayStageKind {
@@ -476,6 +482,9 @@ struct PfShaderBindingTable {
     uint max_trace_depth [[id(15)]];
     uint max_call_depth [[id(16)]];
     uint pipeline_flags [[id(17)]];
+    constant uint* global_root [[id(18)]];
+    constant ulong* global_resources [[id(19)]];
+    constant ulong* global_samplers [[id(20)]];
 };
 
 // Compute the DXR hit-group SBT index:
@@ -1144,6 +1153,68 @@ pub fn lower_ray_trace_op(
             lower_call_shader(stage, operands[0u64], operands[1u64], param_bytes)?
         }
     }
+}
+
+/// Lower `dx.op.createHandleForLib` (opcode 160) from an already-resolved
+/// library resource handle expression (no runtime work; returns the validated
+/// descriptor expression or optional comment statement).
+pub fn lower_create_handle_for_lib(resource_expr: str) -> str fails { RayError } {
+    validate_msl_expr(resource_expr, "createHandleForLib resource")?
+    resource_expr.trim().clone()
+}
+
+/// Lower `dx.op.createHandleForLib` (opcode 160) when selecting element
+/// `index_expr` from a library descriptor array `resource_expr`.
+pub fn lower_create_handle_for_lib_indexed(
+    resource_expr: str,
+    index_expr: str,
+) -> str fails { RayError } {
+    validate_msl_expr(resource_expr, "createHandleForLib resource")?
+    validate_msl_expr(index_expr, "createHandleForLib index")?
+    "(${resource_expr.trim()}[uint(${index_expr.trim()})])"
+}
+
+/// Emit the compute `DispatchRays` entry kernel invoking raygen record 0 with
+/// an explicit `global_root` argument buffer binding at `root_buffer_index`.
+pub fn emit_dispatch_rays_kernel_with_root(
+    kernel_name: str,
+    sbt_buffer_index: u32,
+    root_buffer_index: u32,
+) -> str fails { RayError } {
+    validate_msl_ident(kernel_name, "dispatch kernel name")?
+    let param = emit_sbt_binding_param(sbt_buffer_index, "sbt")?
+    let out: str = "kernel void $kernel_name(\n"
+    out.push("    $param,\n")
+    out.push("    constant uint* root [[buffer($root_buffer_index)]],\n")
+    out.push("    metal::uint3 tid [[thread_position_in_grid]],\n")
+    out.push("    metal::uint3 dims [[threads_per_grid]]) {\n")
+    out.push("    (void)root;\n")
+    out.push("    if (sbt.raygen_count == 0u || sbt.raygen_records == nullptr) return;\n")
+    out.push("    PfShaderRecord rec = sbt.raygen_records[0];\n")
+    out.push("    if (rec.function_index == PF_SBT_NULL_INDEX) return;\n")
+    out.push("    PfRayContext ctx = {};\n")
+    out.push("    ctx.dispatch_idx = tid;\n")
+    out.push("    ctx.dispatch_dims = dims;\n")
+    out.push("    ctx.local_root = rec.local_root_data;\n")
+    out.push("    ctx.local_root_bytes = rec.local_root_bytes;\n")
+    out.push("    ctx.sbt = &sbt;\n")
+    out.push("    sbt.raygen_table[rec.function_index](ctx);\n")
+    out.push("}")
+    out
+}
+
+/// Lower `dx.op.createHandleForLib` (160) alongside all 21 DXR 1.0/1.1 ray-stage
+/// opcodes (`141..=159, 161, 213`).
+pub fn lower_ray_trace_op_with_lib(
+    stage: RayStageKind,
+    opcode: u32,
+    operands: [str],
+) -> str fails { RayError } {
+    if opcode == OP_CREATE_HANDLE_FOR_LIB {
+        require_operand_count(operands, 1u64, "createHandleForLib")?
+        return lower_create_handle_for_lib(operands[0u64])?
+    }
+    lower_ray_trace_op(stage, opcode, operands)?
 }
 
 /// Lower a DXR 1.0/1.1 ray-stage op given a general `shader_types.ShaderStage`,

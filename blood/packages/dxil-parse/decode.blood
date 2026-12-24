@@ -590,6 +590,58 @@ pub fn Import.definition_index(r: Import, module: StreamBlock, id: u64) -> u64 f
     child_idx
 }
 
+/// Result of decoding a `void(ptr...)` function definition while keeping its
+/// LLVM type table intact for library resource and payload checks.
+pub struct ReadFunctionResult {
+    pub ir: Shader
+    pub params: Vec<u64>
+    pub param_sizes: Vec<u32>
+    pub record_bytes: Map<Location, u32>
+    pub types: Vec<LlvmType>
+    pub value_types: Vec<u64>
+}
+
+/// Decode a `void(ptr...)` defined function `id` (e.g. a DXR library export),
+/// binding `expected_sizes.len()` private-struct pointer arguments.
+pub fn Import.read_function(
+    move r: Import,
+    module: StreamBlock,
+    id: u64,
+    expected_sizes: [u32],
+) -> ReadFunctionResult fails { DxilParseError } {
+    let body_idx = r.definition_index(module, id)?
+    let fn_ty_idx = r.value_types[id]
+    let .Function(ret, args) = r.types[fn_ty_idx].clone() else {
+        fail .Invalid("bad definition type")
+    }
+    if r.shape(ret)? != .Void || args.len() != expected_sizes.len() {
+        fail .Invalid("function signature disagrees with expected parameter count")
+    }
+    let params: Vec<u64> = Vec.with_capacity(args.len())
+    let param_sizes: Vec<u32> = Vec.with_capacity(args.len())
+    for k in 0u64..args.len() {
+        let pty = args[k]
+        let base = r.ir.values.len()
+        let pid = r.push(pty, .Address { base, bytes: 0u32 })?
+        let (_, bytes) = import_record_struct(r, pid)?
+        if expected_sizes[k] != 0u32 && bytes != expected_sizes[k] {
+            fail .Unsupported("record size $bytes differs from declared ${expected_sizes[k]}")
+        }
+        params.push(pid)
+        param_sizes.push(bytes)
+    }
+    r.body(module, module.children[body_idx].block)?
+    let record_bytes = collect_ray_record_bytes(r)?
+    ReadFunctionResult {
+        ir: r.ir
+        params
+        param_sizes
+        record_bytes
+        types: r.types
+        value_types: r.value_types
+    }
+}
+
 /// Decode a `void()` defined function `id` and return the completed `Shader`.
 pub fn Import.read_void(move r: Import, module: StreamBlock, id: u64) -> Shader fails { DxilParseError } {
     let body_idx = r.definition_index(module, id)?
@@ -919,6 +971,17 @@ pub fn import_shader(
     import_shader_inner(module, c, profile, false)?
 }
 
+/// Import a single-entry DXIL shader produced by `llvm_bitcode.lower_dxil_container`
+/// after in-register FP64 lowering (accepts a cleared `SFI0` `Doubles` bit when
+/// zero `DOUBLE` values remain in the IR and clears `DOUBLE_FLAG` on `shader_flags`).
+pub fn import_shader_fp64_lowered(
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+) -> Shader fails { DxilParseError } {
+    import_shader_impl(module, c, profile, false, true)?
+}
+
 /// Import a single-entry DXIL shader with optional quantization flag check.
 /// Note: `can_refactor_float` and `can_quantize` remain `false` because the full
 /// `refactor::allowed` pass is deferred to a later package; `!dx.precise`
@@ -929,25 +992,121 @@ pub fn import_shader_inner(
     profile: dxbc_core.ProgramInfo,
     check_bins: bool,
 ) -> Shader fails { DxilParseError } {
+    import_shader_impl(module, c, profile, check_bins, false)?
+}
+
+priv fn import_shader_impl(
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+    check_bins: bool,
+    allow_cleared_doubles: bool,
+) -> Shader fails { DxilParseError } {
     let _ = check_bins
     let reader = if profile.kind == .Compute {
         Import.open(module, .Compute)?
     } else {
         Import.module(module)?
     }
-    if reader.definitions.len() != 1 {
+    if profile.kind != .Hull && reader.definitions.len() != 1 {
         fail .Unsupported("multiple function bodies")
     }
-    let function = reader.definitions[0]
+    if profile.kind == .Hull && reader.definitions.len() != 2 {
+        fail .Invalid("hull shader must define control-point and patch-constant functions")
+    }
     let md = Metadata.parse(module)?
+    let ep_fields = md.node(md.named("dx.entryPoints")?)?
+    if ep_fields.len() != 5 {
+        fail .Invalid("bad !dx.entryPoints")
+    }
+    let function = md.value(ep_fields[0])?
+    let has_def = for d in reader.definitions {
+        if d == function { break true }
+    } else {
+        false
+    }
+    if !has_def {
+        fail .Invalid("entry does not name a defined function")
+    }
     let flags = md.entry(mut reader.ir, profile, function)?
+    if profile.kind == .Hull {
+        if reader.ir.tessellation is .Some(ts) {
+            if ts.phase is .Hull(h) {
+                let has_pc = for d in reader.definitions {
+                    if d == h.patch_fn && d != function { break true }
+                } else {
+                    false
+                }
+                if !has_pc {
+                    fail .Invalid("hull patch-constant function is not a distinct definition")
+                }
+            }
+        }
+    }
     reader.ir.view_id_state = md.view_id_state(reader.ir)?
     check_container(c, reader.ir)?
-    let ir = reader.read_void(module, function)?
+    let body_idx = reader.definition_index(module, function)?
+    let fn_ty_idx = reader.value_types[function]
+    let .Function(ret, args) = reader.types[fn_ty_idx] else {
+        fail .Invalid("bad definition type")
+    }
+    if reader.shape(ret)? != .Void || !args.is_empty() {
+        fail .Unsupported("non-void() entry signature")
+    }
+    reader.body(module, module.children[body_idx].block)?
+    if reader.ir.mesh is .Some(ms) {
+        mesh_check_payload_types(ms, reader)?
+    }
+    let ir = reader.ir
     ir.disable_math_refactoring = (flags & 2u64) != 0u64
-    ir.precise = precise_locations(module)
-    check_profile(ir, module, c, profile, flags)?
+    ir.precise = precise_locations_for(module, body_idx)
+    check_profile_opts(ir, module, c, profile, flags, allow_cleared_doubles)?
+    if allow_cleared_doubles && (c.feature_flags() & DOUBLE_FEATURE) == 0u64 {
+        ir.shader_flags &= ~DOUBLE_FLAG
+    }
     ir
+}
+
+/// Import both the control-point and patch-constant functions of a DXIL hull shader.
+pub fn import_hull_pair(
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+) -> HullPair fails { DxilParseError } {
+    if profile.kind != .Hull {
+        fail .Invalid("import_hull_pair requires a hull shader")
+    }
+    let cp = import_shader_inner(module, c, profile, false)?
+    let .Some(ts) = cp.tessellation.clone() else {
+        fail .Invalid("missing hull tessellation interface")
+    }
+    let .Hull(h) = ts.phase else {
+        fail .Invalid("expected hull phase on control-point function")
+    }
+    let pc_reader = Import.module(module)?
+    let pc_md = Metadata.parse(module)?
+    let flags = pc_md.entry(mut pc_reader.ir, profile, pc_reader.definitions[if pc_reader.definitions[0] == h.patch_fn { 1u64 } else { 0u64 }])?
+    let pc_name: str = match pc_reader.ir.value(h.patch_fn)?.data {
+        .Function(n) => n.clone()
+        _ => fail .Invalid("bad hull patch-constant symbol")
+    }
+    pc_reader.ir.entry = move pc_name
+    pc_reader.ir.view_id_state = cp.view_id_state.clone()
+    let pc_ts = TessInterface {
+        phase: .Patch(h)
+        domain: ts.domain
+        inputs: ts.inputs
+        input: ts.input
+        output: ts.output
+        patch: ts.patch
+    }
+    pc_reader.ir.tessellation = .Some(move pc_ts)
+    let pc_body_idx = pc_reader.definition_index(module, h.patch_fn)?
+    let pc = pc_reader.read_void(module, h.patch_fn)?
+    pc.disable_math_refactoring = (flags & 2u64) != 0u64
+    pc.precise = precise_locations_for(module, pc_body_idx)
+    check_profile(pc, module, c, profile, flags)?
+    HullPair { control_point: cp, patch_constant: pc }
 }
 
 /// Cross-check profile-level shader flags and SFI0 features against decoded IR,
@@ -959,9 +1118,20 @@ pub fn check_profile(
     profile: dxbc_core.ProgramInfo,
     flags: u64,
 ) fails { DxilParseError } {
+    check_profile_opts(ir, module, c, profile, flags, false)?
+}
+
+priv fn check_profile_opts(
+    ir: Shader,
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+    flags: u64,
+    allow_cleared_doubles: bool,
+) fails { DxilParseError } {
     u64_check_profile(ir, c, flags)?
     if profile.kind == .Compute {
-        precision_check_profile(ir, c, flags)?
+        precision_check_profile_opts(ir, c, flags, allow_cleared_doubles)?
     }
     arrays_check_profile(ir, profile, c, flags)?
     raster_order_check_profile(ir, profile, c, flags)?

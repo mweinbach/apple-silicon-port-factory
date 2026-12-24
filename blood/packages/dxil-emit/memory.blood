@@ -294,6 +294,9 @@ priv fn emit_storage_op(
     let nh = st.native_half
     match mop {
         .DescriptorIndex | .DescriptorLoad => {
+            if st.ray_stage.is_some() {
+                return
+            }
             fail .Invalid("unresolved library descriptor access")
         }
         .Lifetime => return
@@ -495,6 +498,7 @@ priv fn is_read_only_constant_buf(
         && !r.atomic
         && !r.globally_coherent
         && !r.counter
+        && !r.raster_ordered
         && !dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat())
 }
 
@@ -503,8 +507,38 @@ priv fn emit_buffer_bind(
     mut out: std.bytes.Bytes,
     r: dxil_bind.ResourceAccess,
     read_only_const: bool,
+    is_local: bool,
     mut st: EmitState,
 ) fails { EmitError } {
+    if !is_local && ordered_layout_typed(st.ordered, r) {
+        match r.binding {
+            .Constants { offset, words } => {
+                if (offset % 4u32) != 0u32 {
+                    fail .Invalid("unaligned root constant offset $offset")
+                }
+                let bytes = words.to_u64() * 4u64
+                out.push_str("    constant uint* p = pf_ordered_root->b$offset;\n")
+                out.push_str("    ulong size = ${bytes}ul;\n")
+                return
+            }
+            .Root { offset } => {
+                let sz: str = match r.kind {
+                    .ConstantBuffer { bytes } => "${bytes}ul"
+                    _ => "~0ul"
+                }
+                out.push_str("    device uint* p = pf_ordered_root->b$offset;\n")
+                out.push_str("    ulong size = $sz;\n")
+                return
+            }
+            _ => {
+                let slot = ordered_layout_slot(st.ordered, r)?
+                out.push_str("    constant auto& slot = $slot;\n")
+                out.push_str("    device uint* p = slot.data;\n")
+                out.push_str("    ulong size = uint(slot.meta);\n")
+                return
+            }
+        }
+    }
     let addr_ty: str = if r.globally_coherent {
         st.flags.need_coherent = true
         "PFCoherentAddress"
@@ -535,7 +569,11 @@ priv fn emit_buffer_bind(
             }
             let woff = offset / 4u32
             let bytes = words.to_u64() * 4u64
-            out.push_str("    constant uint* p = root + $woff;\n")
+            if is_local {
+                out.push_str("    const device uint* p = pf_local_root + $woff;\n")
+            } else {
+                out.push_str("    constant uint* p = root + $woff;\n")
+            }
             out.push_str("    ulong size = ${bytes}ul;\n")
         }
         .Root { offset } => {
@@ -547,11 +585,15 @@ priv fn emit_buffer_bind(
                 .ConstantBuffer { bytes } => "${bytes}ul"
                 _ => "~0ul"
             }
-            out.push_str("    $ptr_decl p = reinterpret_cast<constant $addr_ty*>(root + $woff)->data;\n")
+            if is_local {
+                out.push_str("    $ptr_decl p = reinterpret_cast<const device $addr_ty*>(pf_local_root + $woff)->data;\n")
+            } else {
+                out.push_str("    $ptr_decl p = reinterpret_cast<constant $addr_ty*>(root + $woff)->data;\n")
+            }
             out.push_str("    ulong size = $sz;\n")
         }
         _ => {
-            let slot = table_expr(r, buf_ty)?
+            let slot = table_expr_for(st, r, buf_ty, is_local)?
             out.push_str("    constant $buf_ty& slot = $slot;\n")
             out.push_str("    $ptr_decl p = slot.data;\n")
             out.push_str("    ulong size = uint(slot.meta);\n")
@@ -569,13 +611,14 @@ priv fn emit_buffer_op(
     op: u32,
     ty: dxil_parse.Ty,
     r: dxil_bind.ResourceAccess,
+    is_local: bool,
     mut st: EmitState,
 ) fails { EmitError } {
     let a = inst.args
     let is_load = op == 59u32 || op == 68u32 || op == 139u32
     let ro_const = is_load && is_read_only_constant_buf(plan, cfg, r)
     out.push_str("  { // ${inst.loc.to_string()} buffer\n")
-    emit_buffer_bind(mut out, r, ro_const, mut st)?
+    emit_buffer_bind(mut out, r, ro_const, is_local, mut st)?
 
     let prefix: str = if r.globally_coherent {
         st.flags.need_coherent = true
@@ -685,7 +728,7 @@ priv fn emit_counter_update(
         fail .Invalid("bufferUpdateCounter delta must be constant i8 +1 or -1")
     }
     st.flags.need_counter = true
-    let slot = table_expr(r, "PFCounter")?
+    let slot = table_expr_for(st, r, "PFCounter", is_local_resource(st, ridx))?
     let dest = atomic_dest(inst, hints)?
     out.push_str("  { // ${inst.loc.to_string()} bufferUpdateCounter\n")
     out.push_str("    constant PFCounter& slot = $slot;\n")
@@ -720,14 +763,15 @@ priv fn emit_interlocked(
     }
     let ridx = lookup_resource_idx(plan, inst.args[0])?
     let r = plan.access[ridx]
+    let is_local = is_local_resource(st, ridx)
     let dest = atomic_dest(inst, hints)?
     if r.globally_coherent {
         out.push_str(DEVICE_FENCE_MSL)
     }
     if r.kind.texture_component().is_some() {
-        emit_texture_atomic(mut out, shader, r, info, dest)?
+        emit_texture_atomic(mut out, shader, r, is_local, st, info, dest)?
     } else {
-        emit_buffer_atomic(mut out, shader, inst, r, info, dest, mut st)?
+        emit_buffer_atomic(mut out, shader, inst, r, is_local, info, dest, mut st)?
     }
     if r.globally_coherent {
         out.push_str(DEVICE_FENCE_MSL)
@@ -739,6 +783,7 @@ priv fn emit_buffer_atomic(
     shader: dxil_parse.Shader,
     inst: dxil_parse.Inst,
     r: dxil_bind.ResourceAccess,
+    is_local: bool,
     info: dxil_bind.InterlockedInfo,
     dest: Option<u64>,
     mut st: EmitState,
@@ -754,7 +799,7 @@ priv fn emit_buffer_atomic(
     if dest is .Some(id) {
         out.push_str("    v$id = 0u;\n")
     }
-    emit_buffer_bind(mut out, r, false, mut st)?
+    emit_buffer_bind(mut out, r, false, is_local, mut st)?
     match r.kind {
         .Raw => out.push_str("    ulong offset = ulong($index);\n")
         .TypedBuffer { component } => {

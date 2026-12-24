@@ -1,0 +1,473 @@
+namespace dxil_bind
+
+// Raster-order view (ROV) validation (port of `native_dxil/raster_order.rs`)
+// and DXR `lib_6_*` library export binding with global + local root signatures
+// (port of `native_dxil/ray/import.rs`).
+
+priv fn check_raster_order_stage(
+    shader: dxil_parse.Shader,
+    access: [ResourceAccess],
+    ordered_routing: bool,
+) fails { BindError } {
+    let .Some(g) = shader.graphics else {
+        fail .Invalid("rasterizer-ordered UAV outside a pixel shader")
+    }
+    if g.vertex || shader.geometry.is_some() {
+        fail .Invalid("rasterizer-ordered UAV outside a pixel shader")
+    }
+    for f in g.inputs {
+        let bad_sem = match f.semantic {
+            .SampleIndex => true
+            .Layer | .Viewport => !ordered_routing
+            _ => false
+        }
+        let bad_interp = f.interpolation == .SamplePerspective || f.interpolation == .SampleNoPerspective
+        if bad_sem || bad_interp {
+            fail .Unsupported("raster order with sample frequency, explicit coverage, conservative depth or layered inputs")
+        }
+    }
+    for f in g.outputs {
+        let bad_sem = match f.semantic {
+            .Coverage | .Depth(.Less) | .Depth(.Greater) => true
+            _ => false
+        }
+        if bad_sem {
+            fail .Unsupported("raster order with sample frequency, explicit coverage, conservative depth or layered inputs")
+        }
+    }
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ } && (opcode == 90u32 || opcode == 91u32) {
+                fail .Unsupported("raster order with sample frequency, explicit coverage, conservative depth or layered inputs")
+            }
+        }
+    }
+    for r in access {
+        if r.atomic || r.counter || r.globally_coherent {
+            fail .Unsupported("raster order with atomics, counters or device coherence")
+        }
+        if r.raster_ordered {
+            if r.class != .Uav || r.comparison || r.sampled || r.zero_bias {
+                fail .Invalid("raster order requires a UAV load, store or dimensions query")
+            }
+            match r.kind {
+                .Raw | .Texture2d { component: 4 | 5 | 9 } => {}
+                .Structured { stride } if stride >= 4u32 && stride <= 2048u32 && (stride % 4u32) == 0u32 => {}
+                _ => fail .Unsupported("rasterizer-ordered ${std.text.show(r.kind)} has no supported Metal layout")
+            }
+            if r.texel_load && (!r.read || r.kind.texture_component().is_none()) {
+                fail .Invalid("inconsistent ordered texture load")
+            }
+            if !(r.binding is .Heap { .. } | .Root { .. } | .Table { .. }) {
+                fail .Invalid("invalid raster-ordered binding")
+            }
+        }
+    }
+}
+
+/// Checked binding plan for a single DXR `lib_6_*` ray-tracing export.
+@derive(Eq, Show)
+pub struct RayExportPlan {
+    pub export_name: str
+    pub unmangled_name: str
+    pub ray_stage: dxil_ray.RayStageKind
+    pub payload_size: u32
+    pub attribute_size: u32
+    pub plan: BindingPlan
+    /// Parallel to `plan.access`: `true` iff the binding lives in `ctx.local_root`.
+    pub local_mask: Vec<bool>
+    /// SSA value ID -> `plan.access` index for `DescriptorLoad` / `CreateHandleForLib`.
+    pub loaded_handles: Map<u64, u64>
+    pub params: Vec<u64>
+    pub param_sizes: Vec<u32>
+}
+
+priv fn ray_stage_from_kind(kind: dxbc_core.ProgramKind) -> dxil_ray.RayStageKind fails { BindError } {
+    match kind {
+        .RayGeneration => .RayGeneration
+        .Intersection => .Intersection
+        .AnyHit => .AnyHit
+        .ClosestHit => .ClosestHit
+        .Miss => .Miss
+        .Callable => .Callable
+        other => fail .Unsupported("non-ray library export kind ${other.short_name()}")
+    }
+}
+
+/// Build a covering global `RootSignatureDesc` for all resources referenced by
+/// any export in `lib` (for standalone library compilation without an explicit RS).
+pub fn covering_library_root_signature(
+    lib: dxil_parse.DecodedLibrary,
+) -> dxbc_core.RootSignatureDesc {
+    let bindings: Vec<dxbc_core.CoveringBinding> = []
+    let seen: Set<(u32, u32, u32)> = Set.new()
+    for exp in lib.exports {
+        for r in exp.ir.resources {
+            if !seen.insert((r.class.to_raw(), r.space, r.register)) {
+                continue
+            }
+            let count: u32 = match r.upper {
+                .None => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+                .Some(hi) => {
+                    if hi >= r.register {
+                        match checked_add_u32_opt(hi - r.register, 1u32) {
+                            .Some(n) => n
+                            .None => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+                        }
+                    } else {
+                        1u32
+                    }
+                }
+            }
+            bindings.push(dxbc_core.CoveringBinding {
+                range_type: r.class
+                space: r.space
+                base_register: r.register
+                count
+            })
+        }
+    }
+    dxbc_core.RootSignatureDesc.covering_bindings(bindings)
+}
+
+priv fn compute_local_root_layout(
+    rs: dxbc_core.RootSignatureDesc,
+) -> dxbc_core.RootSignatureLayout fails { BindError } {
+    for p in rs.parameters {
+        if p.kind is .DescriptorTable(ranges) {
+            check_descriptor_table(ranges)?
+        }
+    }
+    try { dxbc_core.RootSignatureLayout.compute(rs)? } catch {
+        e => fail BindError.from_dxbc(e)
+    }
+}
+
+/// Plan resource bindings (global + optional local root signature), handles
+/// (`DescriptorLoad`, `CreateHandleForLib` 160, `annotateHandle` 216), and memory
+/// layout for one decoded DXR `lib_6_*` export.
+pub fn plan_library_export(
+    exp: dxil_parse.LibraryExport,
+    global_rs: Option<dxbc_core.RootSignatureDesc>,
+    local_rs: Option<dxbc_core.RootSignatureDesc>,
+    max_payload_bytes: u32,
+    max_attribute_bytes: u32,
+) -> RayExportPlan fails { BindError } {
+    let ray_stage = ray_stage_from_kind(exp.func.kind)?
+    let stage = ray_stage.to_shader_stage()
+    let shader = exp.ir
+    if exp.profile_minor >= 3u8 {
+        try { dxil_ray.validate_shader_model(6u8, exp.profile_minor, false)? } catch {
+            e => fail bind_err_from_ray(e)
+        }
+    }
+    if exp.func.payload_size > max_payload_bytes {
+        fail .Invalid("export ${exp.func.name} payload ${exp.func.payload_size} exceeds $max_payload_bytes")
+    }
+    if exp.func.attribute_size > max_attribute_bytes {
+        fail .Invalid("export ${exp.func.name} attributes ${exp.func.attribute_size} exceeds $max_attribute_bytes")
+    }
+    let global_layout: Option<dxbc_core.RootSignatureLayout> = .None
+    let root = RootArgumentLayout.empty()
+    let root_flags: Option<u32> = .None
+    if global_rs is .Some(grs) {
+        let (gl, al) = build_root_layout(grs)?
+        global_layout = .Some(move gl)
+        root = move al
+        root_flags = .Some(grs.flags)
+    }
+    let local_layout: Option<dxbc_core.RootSignatureLayout> = .None
+    if local_rs is .Some(lrs) {
+        local_layout = .Some(compute_local_root_layout(lrs)?)
+    }
+    let access: Vec<ResourceAccess> = Vec.with_capacity(shader.resources.len())
+    let local_mask: Vec<bool> = Vec.with_capacity(shader.resources.len())
+    let locations: Vec<shader_types.ResourceLocation> = []
+    for r in shader.resources {
+        let matches: Vec<(bool, Binding, u32, Option<u32>)> = []
+        if global_rs is .Some(grs) && global_layout is .Some(gl) {
+            for c in resolve_resource_candidates(r, grs, gl, 0u32)? {
+                matches.push((false, c.0, c.1, c.2))
+            }
+        }
+        if local_rs is .Some(lrs) && local_layout is .Some(ll) {
+            for c in resolve_resource_candidates(r, lrs, ll, 0u32)? {
+                matches.push((true, c.0, c.1, c.2))
+            }
+        }
+        if matches.len() != 1u64 {
+            fail .Invalid(
+                "${matches.len()} global/local bindings for ${std.text.show(r.class)} register ${r.register} space ${r.space}",
+            )
+        }
+        let is_local = matches[0].0
+        let binding = matches[0].1
+        let flags = matches[0].2
+        let count = matches[0].3
+        if r.kind is .TypedBuffer { .. } {
+            fail .Unsupported("typed buffer in linked ray stage")
+        }
+        if is_local && r.kind == .AccelerationStructure {
+            fail .Unsupported("local acceleration structures require live TLAS validation")
+        }
+        if is_local && (r.kind.texture_component().is_some() || r.kind == .Sampler) {
+            fail .Unsupported("local textures or samplers require a view contract for GPU shader records")
+        }
+        access.push(ResourceAccess.declared(r, binding, flags, count))
+        local_mask.push(is_local)
+        if !is_local {
+            let (offset, size_bytes, res_type): (u32, u64, shader_types.ResourceType) = match binding {
+                .Constants { offset, words } => (offset, words.to_u64() * 4u64, .Constant)
+                .Root { offset } => {
+                    let rt: shader_types.ResourceType = match r.class {
+                        .Cbv => .Cbv
+                        .Srv => .Srv
+                        .Uav => .Uav
+                        .Sampler => fail .Invalid("root sampler")
+                    }
+                    (offset, 8u64, rt)
+                }
+                .Table { offset, index: _ } | .StaticSampler { offset, index: _ } => (offset, 8u64, .Table)
+                .Heap { .. } => fail .Invalid("direct heap in root layout")
+            }
+            locations.push(shader_types.ResourceLocation {
+                resource_type: res_type
+                space: if res_type == .Table { std.u32.MAX } else { r.space }
+                slot: if res_type == .Table { std.u32.MAX } else { r.register }
+                top_level_offset: offset
+                size_bytes
+                name: if res_type == .Table { "" } else { r.name.clone() }
+            })
+        }
+    }
+    let order = try { dxil_parse.cfg_order(shader.blocks)? } catch {
+        e => fail BindError.from_parse(e)
+    }
+    let sel = HandleSelections.new(root_flags)
+    let handles: Map<u64, u64> = Map.new()
+    let loaded_handles: Map<u64, u64> = Map.new()
+    for b in order {
+        for inst in shader.blocks[b].code {
+            if inst.op is .Memory(.DescriptorLoad) {
+                if inst.args.is_empty() {
+                    fail BindError.Invalid("empty DescriptorLoad").at(inst.loc.to_string())
+                }
+                let sym = inst.args[0]
+                let .Some(decl_idx) = exp.symbols.get_cloned(sym) else {
+                    fail BindError.Invalid("resource load without metadata").at(inst.loc.to_string())
+                }
+                let target_idx: u64 = if inst.args.len() == 1u64 {
+                    decl_idx
+                } else {
+                    // Array element load; reuse declaration slot when static or record selection.
+                    let reg_id = inst.args[1]
+                    let r = shader.resources[decl_idx]
+                    let is_const = reg_id < shader.values.len() && !(shader.values[reg_id].data is .Result)
+                    if is_const {
+                        let reg_val = try { shader.uint(reg_id)? } catch { e => fail BindError.from_parse(e) }
+                        if reg_val < r.register || reg_val > (r.upper ?? std.u32.MAX) {
+                            fail BindError.Invalid("library descriptor index outside range").at(inst.loc.to_string())
+                        }
+                        if reg_val == r.register && r.upper == .Some(r.register) {
+                            decl_idx
+                        } else {
+                            let clone_r = access[decl_idx].clone()
+                            let delta = reg_val - r.register
+                            clone_r.register = reg_val
+                            clone_r.count = .Some(1u32)
+                            clone_r.index_value = .None
+                            clone_r.binding = match clone_r.binding {
+                                .Table { offset, index } => .Table { offset, index: index + delta }
+                                .StaticSampler { offset, index } => .StaticSampler { offset, index: index + delta }
+                                other => other
+                            }
+                            let ni = access.len()
+                            access.push(move clone_r)
+                            local_mask.push(local_mask[decl_idx])
+                            ni
+                        }
+                    } else {
+                        let clone_r = access[decl_idx].clone()
+                        clone_r.index_value = .Some(reg_id.to_u32())
+                        let ni = access.len()
+                        access.push(move clone_r)
+                        local_mask.push(local_mask[decl_idx])
+                        ni
+                    }
+                }
+                let .Some(rid) = inst.result else {
+                    fail BindError.Invalid("void resource load").at(inst.loc.to_string())
+                }
+                loaded_handles.insert(rid, target_idx)
+                continue
+            }
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode == dxil_ray.OP_CREATE_HANDLE_FOR_LIB {
+                if inst.args.len() != 1u64 {
+                    fail BindError.Invalid("createHandleForLib expects 1 operand").at(inst.loc.to_string())
+                }
+                let .Some(aidx) = loaded_handles.get_cloned(inst.args[0]) else {
+                    fail BindError.Unsupported("library handle without a direct resource load")
+                        .at(inst.loc.to_string())
+                }
+                let .Some(rid) = inst.result else {
+                    fail BindError.Invalid("void createHandleForLib").at(inst.loc.to_string())
+                }
+                handles.insert(rid, aidx)
+                loaded_handles.insert(rid, aidx)
+            } else if opcode == 216u32 {
+                // SM 6.6 annotateHandle over a CreateHandleForLib result or direct heap handle.
+                if inst.args.len() == 2u64 && loaded_handles.get_cloned(inst.args[0]) is .Some(aidx) {
+                    if inst.result is .Some(rid) {
+                        handles.insert(rid, aidx)
+                    }
+                } else {
+                    try {
+                        resolve_handle_inst(shader, inst, opcode, mut sel, mut access, mut handles)?
+                    } catch {
+                        e => fail e.at(inst.loc.to_string())
+                    }
+                    while local_mask.len() < access.len() {
+                        local_mask.push(false)
+                    }
+                }
+            } else if opcode == 57u32 || opcode == 217u32 || opcode == 218u32 {
+                try {
+                    resolve_handle_inst(shader, inst, opcode, mut sel, mut access, mut handles)?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+                while local_mask.len() < access.len() {
+                    local_mask.push(false)
+                }
+            }
+        }
+    }
+    for b in order {
+        for inst in shader.blocks[b].code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode == dxil_ray.OP_RT_TRACE_RAY {
+                if inst.args.is_empty() {
+                    fail BindError.Invalid("traceRay missing scene").at(inst.loc.to_string())
+                }
+                let .Some(sidx) = handles.get_cloned(inst.args[0]) else {
+                    fail BindError.Invalid("unresolved TraceRay scene").at(inst.loc.to_string())
+                }
+                if access[sidx].kind != .AccelerationStructure {
+                    fail BindError.Invalid("TraceRay requires an acceleration structure SRV")
+                        .at(inst.loc.to_string())
+                }
+                access[sidx].read = true
+                if exp.record_bytes.get_cloned(inst.loc) is .Some(sz) && sz > max_payload_bytes {
+                    fail BindError.Invalid("TraceRay payload $sz exceeds $max_payload_bytes")
+                        .at(inst.loc.to_string())
+                }
+            } else if opcode == dxil_ray.OP_RT_REPORT_HIT {
+                if exp.record_bytes.get_cloned(inst.loc) is .Some(sz) && sz > max_attribute_bytes {
+                    fail BindError.Invalid("ReportHit attributes $sz exceeds $max_attribute_bytes")
+                        .at(inst.loc.to_string())
+                }
+            } else if dxil_ray.is_ray_trace_or_lib_opcode(opcode) {
+                // System values, ignoreHit, acceptHitAndEndSearch, callShader, createHandleForLib.
+                if opcode != dxil_ray.OP_CREATE_HANDLE_FOR_LIB {
+                    let rop = try { dxil_ray.RayTraceOp.from_opcode(opcode)? } catch {
+                        e => fail bind_err_from_ray(e).at(inst.loc.to_string())
+                    }
+                    try { rop.require_stage(ray_stage)? } catch {
+                        e => fail bind_err_from_ray(e).at(inst.loc.to_string())
+                    }
+                }
+            } else {
+                try {
+                    accumulate_usage(shader, inst, opcode, handles, sel.counter_handles, mut access)?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+    let inputs: Vec<(u64, u32)> = Vec.with_capacity(exp.params.len())
+    for k in 0u64..exp.params.len() {
+        let words = exp.param_sizes[k] / 4u32
+        if words > 0u32 {
+            inputs.push((exp.params[k], words))
+        }
+    }
+    let memory = compute_memory_layout_with_inputs(shader, inputs.view_of())?
+    let uav_ordering = analyze_uav_ordering(shader, access, handles)?
+    let arrays = extract_array_layouts(access)
+    let cfg = StageEmitConfig {
+        sample_mask: .None
+        target: shader_types.MetalTarget.macos(27u16, 0u16)
+        profile: .Strict
+        compatibility_flags: 0u32
+        root_flags
+        function_name: exp.func.unmangled_name.clone()
+        int_rt_mask: 0u8
+        fast_math: false
+        native_min_float: false
+        rtz_half_pack: false
+        no_fragment_faults: false
+        direct_resource_heap: root.has_resource_heap
+        direct_sampler_heap: root.has_sampler_heap
+    }
+    let reflection = shader_types.ShaderReflection {
+        stage
+        function_name: exp.func.unmangled_name.clone()
+        resources: locations.clone()
+        needs_function_constants: false
+        function_constants: []
+        info: .None
+        json: ""
+    }
+    let plan = BindingPlan {
+        stage
+        visibility: 0u32
+        root
+        access
+        handles
+        counter_handles: sel.counter_handles
+        arrays
+        load_lanes: Map.new()
+        order
+        undef_phi_edges: []
+        memory
+        uav_ordering
+        pixel_outputs: .None
+        config: cfg
+        reflection
+        locations
+        hints: OptHints.empty()
+    }
+    RayExportPlan {
+        export_name: exp.func.name.clone()
+        unmangled_name: exp.func.unmangled_name.clone()
+        ray_stage
+        payload_size: exp.func.payload_size
+        attribute_size: exp.func.attribute_size
+        plan
+        local_mask
+        loaded_handles
+        params: exp.params.clone()
+        param_sizes: exp.param_sizes.clone()
+    }
+}
+
+/// Plan every ray-tracing export in a decoded `lib_6_*` library.
+pub fn plan_library(
+    lib: dxil_parse.DecodedLibrary,
+    global_rs: Option<dxbc_core.RootSignatureDesc>,
+    local_rs: Option<dxbc_core.RootSignatureDesc>,
+    max_payload_bytes: u32,
+    max_attribute_bytes: u32,
+) -> Vec<RayExportPlan> fails { BindError } {
+    let eff_global: Option<dxbc_core.RootSignatureDesc> = match global_rs {
+        .Some(rs) => .Some(rs.clone())
+        .None => lib.embedded_root.clone()
+    }
+    let out: Vec<RayExportPlan> = Vec.with_capacity(lib.exports.len())
+    for exp in lib.exports {
+        out.push(plan_library_export(exp, eff_global, local_rs, max_payload_bytes, max_attribute_bytes)?)
+    }
+    out
+}

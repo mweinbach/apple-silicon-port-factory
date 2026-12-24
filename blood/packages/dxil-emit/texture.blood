@@ -15,17 +15,20 @@ priv struct TexShape {
     pub axes: u64
     pub array: bool
     pub cube: bool
+    pub ms: bool
 }
 
 priv fn tex_shape(kind: dxil_parse.ResourceKind) -> TexShape fails { EmitError } {
     match kind {
-        .Texture1d { .. } => TexShape { metal: "texture2d", axes: 1u64, array: false, cube: false }
-        .Texture1dArray { .. } => TexShape { metal: "texture2d_array", axes: 1u64, array: true, cube: false }
-        .Texture2d { .. } => TexShape { metal: "texture2d", axes: 2u64, array: false, cube: false }
-        .Texture2dArray { .. } => TexShape { metal: "texture2d_array", axes: 2u64, array: true, cube: false }
-        .Texture3d { .. } => TexShape { metal: "texture3d", axes: 3u64, array: false, cube: false }
-        .TextureCube { .. } => TexShape { metal: "texturecube", axes: 3u64, array: false, cube: true }
-        .TextureCubeArray { .. } => TexShape { metal: "texturecube_array", axes: 3u64, array: true, cube: true }
+        .Texture1d { .. } => TexShape { metal: "texture2d", axes: 1u64, array: false, cube: false, ms: false }
+        .Texture1dArray { .. } => TexShape { metal: "texture2d_array", axes: 1u64, array: true, cube: false, ms: false }
+        .Texture2d { .. } => TexShape { metal: "texture2d", axes: 2u64, array: false, cube: false, ms: false }
+        .Texture2dArray { .. } => TexShape { metal: "texture2d_array", axes: 2u64, array: true, cube: false, ms: false }
+        .Texture2dMs { .. } => TexShape { metal: "texture2d_ms", axes: 2u64, array: false, cube: false, ms: true }
+        .Texture2dMsArray { .. } => TexShape { metal: "texture2d_ms_array", axes: 2u64, array: true, cube: false, ms: true }
+        .Texture3d { .. } => TexShape { metal: "texture3d", axes: 3u64, array: false, cube: false, ms: false }
+        .TextureCube { .. } => TexShape { metal: "texturecube", axes: 3u64, array: false, cube: true, ms: false }
+        .TextureCubeArray { .. } => TexShape { metal: "texturecube_array", axes: 3u64, array: true, cube: true, ms: false }
         other => fail .Invalid("expected texture resource, got ${std.text.show(other)}")
     }
 }
@@ -192,9 +195,11 @@ priv fn begin_atomic_texture(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
     r: dxil_bind.ResourceAccess,
+    is_local: bool,
+    st: EmitState,
     coords: [u64],
 ) -> str fails { EmitError } {
-    let slot = table_expr(r, tex_descriptor_type(r, true)?)?
+    let slot = table_expr_for(st, r, tex_descriptor_type(r, true)?, is_local)?
     let x = value_str(shader, coords[0])?
     let (y, z, bound, args): (str, str, str, str) = match r.kind {
         .Texture1d { .. } => ("0u", "0u", "", "pf_pos.xy")
@@ -215,6 +220,8 @@ priv fn emit_texture_atomic(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
     r: dxil_bind.ResourceAccess,
+    is_local: bool,
+    st: EmitState,
     info: dxil_bind.InterlockedInfo,
     dest: Option<u64>,
 ) fails { EmitError } {
@@ -227,7 +234,7 @@ priv fn emit_texture_atomic(
         out.push_str("  v$id = 0u;\n")
     }
     let coords: Vec<u64> = [info.coordinates[0], info.coordinates[1], info.coordinates[2]]
-    let args = begin_atomic_texture(mut out, shader, r, coords)?
+    let args = begin_atomic_texture(mut out, shader, r, is_local, st, coords)?
     let new_val = value_str(shader, info.new_value)?
     out.push_str("      if (pf_in_range) {\n")
     out.push_str("        ${elem}4 pf_desired(as_type<$elem>($new_val), 0, 0, 1);\n")
@@ -257,6 +264,8 @@ priv fn emit_atomic_texture_load_store(
     shader: dxil_parse.Shader,
     inst: dxil_parse.Inst,
     r: dxil_bind.ResourceAccess,
+    is_local: bool,
+    st: EmitState,
     op: u32,
 ) fails { EmitError } {
     let elem: str = match r.kind.texture_component() {
@@ -268,12 +277,12 @@ priv fn emit_atomic_texture_load_store(
         let .Some(id) = inst.result else { fail .Invalid("textureLoad missing result") }
         out.push_str("  v$id = uint4(0u);\n")
         let coords: Vec<u64> = [inst.args[2], inst.args[3], inst.args[4]]
-        let args = begin_atomic_texture(mut out, shader, r, coords)?
+        let args = begin_atomic_texture(mut out, shader, r, is_local, st, coords)?
         out.push_str("      v$id.w = 1u;\n")
         out.push_str("      if (pf_in_range) v$id.x = as_type<uint>(t.tex.atomic_load($args).x);\n")
     } else {
         let coords: Vec<u64> = [inst.args[1], inst.args[2], inst.args[3]]
-        let args = begin_atomic_texture(mut out, shader, r, coords)?
+        let args = begin_atomic_texture(mut out, shader, r, is_local, st, coords)?
         let v0 = value_str(shader, inst.args[4])?
         out.push_str("      if (pf_in_range) t.tex.atomic_store(${elem}4(as_type<$elem>($v0), 0, 0, 1), $args);\n")
     }
@@ -335,7 +344,7 @@ priv fn emit_sample_call(
     let .Some(id) = inst.result else { fail .Invalid("sample missing result") }
     let sidx = lookup_resource_idx(plan, a[1])?
     let smp_r = plan.access[sidx]
-    let smp_slot = table_expr(smp_r, "PFSampler")?
+    let smp_slot = table_expr_for(st, smp_r, "PFSampler", is_local_resource(st, sidx))?
     out.push_str("      constant auto& smp = $smp_slot;\n")
 
     let compat = cfg.is_compat()
@@ -428,8 +437,9 @@ priv fn emit_texture_op(
     let a = inst.args
     let ridx = lookup_resource_idx(plan, a[0])?
     let r = plan.access[ridx]
+    let is_local = is_local_resource(st, ridx)
     if r.atomic && (op == 66u32 || op == 67u32) {
-        emit_atomic_texture_load_store(mut out, shader, inst, r, op)?
+        emit_atomic_texture_load_store(mut out, shader, inst, r, is_local, st, op)?
         return
     }
     let is_implicit = op == 60u32 || op == 61u32 || op == 64u32
@@ -448,21 +458,39 @@ priv fn emit_texture_op(
         }
         let .Some(id) = inst.result else { fail .Invalid("getDimensions missing result") }
         let ro = is_read_only_constant_buf(plan, cfg, r)
-        emit_buffer_bind(mut out, r, ro, mut st)?
-        let stride: u32 = match r.kind {
-            .Structured { stride: s } => s
-            _ => 1u32
+        emit_buffer_bind(mut out, r, ro, is_local, mut st)?
+        let ext_kind = try {
+            dxil_wave.ExtResourceKind.from_dxil_parse(r.kind)?
+        } catch {
+            e => fail emit_err_from_wave(e)
         }
-        out.push_str("    v$id = uint4(p != nullptr ? uint(size) / ${stride}u : 0u, 0u, 0u, 0u);\n")
+        let dims_expr = try {
+            dxil_wave.lower_get_dimensions(
+                dxil_wave.GetDimensionsRequest {
+                    kind: ext_kind
+                    resource: "p"
+                    byte_size: .Some("size")
+                    mip_level: .None
+                    is_uav: !srv
+                },
+                mut st.wave_flags,
+            )?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        out.push_str("    v$id = $dims_expr;\n")
         out.push_str("  }\n")
         return
     }
 
     let sh = tex_shape(r.kind)?
+    if sh.ms && op != 66u32 && op != 72u32 {
+        fail .Unsupported("opcode $op on multisampled texture ${std.text.show(r.kind)}")
+    }
     let (is_int, elem) = tex_component(r.kind)?
     let vec_ty = if is_int { "uint4" } else { "float4" }
     let read_write = r.needs_texture_read_write_for(plan.access, cfg.is_compat())
-    let slot = table_expr(r, tex_descriptor_type(r, read_write)?)?
+    let slot = table_expr_for(st, r, tex_descriptor_type(r, read_write)?, is_local)?
     out.push_str("    constant auto& t = $slot;\n")
 
     if inst.result is .Some(id) {
@@ -501,6 +529,28 @@ priv fn emit_texture_op(
         if read_write && !hints.is_terminal_write(inst.loc) {
             out.push_str("      t.tex.fence();\n")
         }
+    } else if op == 72u32 && sh.ms {
+        let .Some(id) = inst.result else { fail .Invalid("getDimensions missing result") }
+        let ext_kind = try {
+            dxil_wave.ExtResourceKind.from_dxil_parse(r.kind)?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        let dims_expr = try {
+            dxil_wave.lower_get_dimensions(
+                dxil_wave.GetDimensionsRequest {
+                    kind: ext_kind
+                    resource: "t.tex"
+                    byte_size: .None
+                    mip_level: .None
+                    is_uav: false
+                },
+                mut st.wave_flags,
+            )?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        out.push_str("      v$id = $dims_expr;\n")
     } else if op == 72u32 {
         let .Some(id) = inst.result else { fail .Invalid("getDimensions missing result") }
         let level_arg: str = if srv {
@@ -529,7 +579,7 @@ priv fn emit_texture_op(
     } else if op == 73u32 {
         let .Some(id) = inst.result else { fail .Invalid("textureGather missing result") }
         let sidx = lookup_resource_idx(plan, a[1])?
-        let smp_slot = table_expr(plan.access[sidx], "PFSampler")?
+        let smp_slot = table_expr_for(st, plan.access[sidx], "PFSampler", is_local_resource(st, sidx))?
         let compat = cfg.is_compat()
         let args: str = if sh.cube {
             let sp = fmt_sample_spatial(sh, shader, a[2..6])?

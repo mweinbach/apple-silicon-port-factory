@@ -476,16 +476,41 @@ priv fn translate_dxil(
     dxil_req.root_signature = req.root_signature.clone()
     dxil_req.options = req.compile_options.clone()
     dxil_req.profile = req.profile
-    dxil_req.target = target
+    dxil_req.target = target.clone()
     dxil_req.synthesize_root_signature = req.synthesize_root_signature
     dxil_req.rtz_half_pack = req.rtz_half_pack
     dxil_req.sample_mask = req.compile_options.sample_mask
-    let t = try { native_dxil.translate(dxil_req)? } catch {
-        e => fail map_dxil_err(e)
+    dxil_req.lower_dxil_fallback = false
+    let t: native_dxil.Translation = match (try native_dxil.translate(dxil_req)) {
+        .Ok(tr) => move tr
+        .Err(.Unsupported(msg)) if native_dxil.should_lower_dxil_for_error(msg) => {
+            let was_fp64 = llvm_bitcode.needs_fp64_lowering(req.bytes)
+            if (try lower_dxil_container(req.bytes)) is .Ok(.Some(lowered)) {
+                let retry = native_dxil.CompileRequest.default_for(lowered.view_of())
+                retry.entry = req.entry_point.clone()
+                retry.root_signature = req.root_signature.clone()
+                retry.options = req.compile_options.clone()
+                retry.profile = req.profile
+                retry.target = target
+                retry.synthesize_root_signature = req.synthesize_root_signature
+                retry.rtz_half_pack = req.rtz_half_pack
+                retry.sample_mask = req.compile_options.sample_mask
+                retry.lower_dxil_fallback = false
+                retry.fp64_lowered = was_fp64
+                let tr = try { native_dxil.translate(retry)? } catch {
+                    e => fail map_dxil_err(e)
+                }
+                tr.warnings.push("lowered SM 6.9 / in-register FP64 via llvm_bitcode.lower_dxil_container")
+                move tr
+            } else {
+                fail map_dxil_err(.Unsupported(msg))
+            }
+        }
+        .Err(e) => fail map_dxil_err(e)
     }
     check_expected_stage(req.expected_stage, t.stage)?
     let reflection = reflection_summary_from_raw(t.reflection)
-    if t.stage == .Compute {
+    if t.stage == .Compute || t.stage == .Mesh || t.stage == .Amplification {
         reflection.threadgroup_size = .Some(t.numthreads)
     }
     let warnings = t.warnings
@@ -646,10 +671,46 @@ priv fn translate_passthrough_msl(
     }
 }
 
+/// Return `true` iff `e` represents an unsupported compiler backend policy
+/// (for example `PORT_SHADER_COMPILER=msc`, which is not shipped).
+pub fn HubError.is_unsupported_backend(e: HubError) -> bool {
+    e is .ToolchainUnavailable { message } && message.starts_with("UnsupportedBackend:")
+}
+
+/// Read and validate `PORT_SHADER_COMPILER` from the process environment.
+pub fn compiler_policy_from_env() -> shader_types.CompilerPolicy needs { std.sys.Env } fails { HubError } {
+    let raw = std.sys.Env.var(ENV_SHADER_COMPILER)
+    try { shader_types.CompilerPolicy.from_env_value(raw)? } catch {
+        e => fail .InvalidInput { message: "invalid $ENV_SHADER_COMPILER: ${e.message()}" }
+    }
+}
+
+/// Verify that `policy` selects an available shader compiler backend.
+/// `Native` and `PreferNative` route through the shipped native compilers;
+/// `Msc` fails honestly with `HubError.ToolchainUnavailable` (`is_unsupported_backend`).
+pub fn check_compiler_policy(policy: shader_types.CompilerPolicy) fails { HubError } {
+    if policy == .Msc {
+        fail .ToolchainUnavailable {
+            message: "UnsupportedBackend: MSC shader compiler is not shipped; use $ENV_SHADER_COMPILER=native or prefer-native"
+        }
+    }
+}
+
+/// Lower SM 6.9 vector ops or in-register FP64 in a DXBC-wrapped DXIL container
+/// via `llvm_bitcode.lower_dxil_container`. Returns `.None` if unchanged.
+pub fn lower_dxil_container(bytes: [u8]) -> Option<Vec<u8>> fails { HubError } {
+    try { llvm_bitcode.lower_dxil_container(bytes)? } catch {
+        e => fail .InvalidInput { message: "DXIL bitcode lowering failed: ${e.message()}" }
+    }
+}
+
 /// Translate `req` into Metal Shading Language source and unified reflection.
 /// Pure (zero filesystem, environment, or process effects).
 pub fn translate(req: ShaderRequest) -> TranslatedShader fails { HubError } {
     let (_, producer) = resolve_format_and_producer(req)?
+    if producer is .NativeSm13 | .NativeDxbc | .NativeDxil {
+        check_compiler_policy(req.policy ?? .Native)?
+    }
     let input_hash = shader_types.hash128(req.bytes)
     match producer {
         .NativeSm13 => translate_sm13(req, input_hash)?
@@ -664,6 +725,26 @@ pub fn translate(req: ShaderRequest) -> TranslatedShader fails { HubError } {
             }
         }
     }
+}
+
+/// Translate `req` using an explicit `shader_types.CompilerPolicy`.
+pub fn translate_with_policy(
+    req: ShaderRequest,
+    policy: shader_types.CompilerPolicy,
+) -> TranslatedShader fails { HubError } {
+    let r = req.clone()
+    r.policy = .Some(policy)
+    translate(r)?
+}
+
+/// Translate `req` after reading `PORT_SHADER_COMPILER` from the environment
+/// (when `req.policy` is `.None`).
+pub fn translate_from_env(req: ShaderRequest) -> TranslatedShader needs { std.sys.Env } fails { HubError } {
+    let policy = match req.policy {
+        .Some(p) => p
+        .None => compiler_policy_from_env()?
+    }
+    translate_with_policy(req, policy)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,6 +1083,9 @@ pub fn compile_to_metallib_with_fingerprint(
     mut cache: shader_cache.ShaderCache,
 ) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
     let (fmt, producer) = resolve_format_and_producer(req)?
+    if producer is .NativeSm13 | .NativeDxbc | .NativeDxil {
+        check_compiler_policy(req.policy ?? .Native)?
+    }
     let input_hash = shader_types.hash128(req.bytes)
     let build_id = resolve_shader_build(req)
     let key = cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, build_id)?
@@ -1071,6 +1155,9 @@ pub fn compile_to_metallib_uncached_with_fingerprint(
     toolchain_fingerprint: str,
 ) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
     let (fmt, producer) = resolve_format_and_producer(req)?
+    if producer is .NativeSm13 | .NativeDxbc | .NativeDxil {
+        check_compiler_policy(req.policy ?? .Native)?
+    }
     let input_hash = shader_types.hash128(req.bytes)
     let build_id = resolve_shader_build(req)
     let key = cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, build_id)?

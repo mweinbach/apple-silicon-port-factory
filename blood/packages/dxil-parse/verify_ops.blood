@@ -265,8 +265,9 @@ pub fn properties_check(r: ResourceUsage, basic: u32, detail: u32) fails { DxilP
             } else {
                 r.kind.texture_component()
             }
-            let count = detail >> 8
-            comp == .Some(detail & 255u32) && count >= 1u32 && count <= 4u32
+            let count = (detail >> 8) & 255u32
+            let hi_ok = r.kind.is_multisampled() || (detail >> 16) == 0u32
+            comp == .Some(detail & 255u32) && count >= 1u32 && count <= 4u32 && hi_ok
         }
     }
     if (basic & (~mask)) != expected || !matches {
@@ -317,11 +318,13 @@ pub fn properties_direct(
         }
         fail .Invalid("malformed direct acceleration structure SRV annotation")
     }
-    let eff_detail = if shape == 1u32 || shape == 2u32 || shape == 4u32 || shape == 5u32
-        || shape == 6u32 || shape == 7u32 || shape == 9u32 || shape == 10u32
+    let eff_detail = if shape == 1u32 || shape == 2u32 || shape == 3u32 || shape == 4u32
+        || shape == 5u32 || shape == 6u32 || shape == 7u32 || shape == 8u32
+        || shape == 9u32 || shape == 10u32
     {
-        let cnt = detail >> 8
-        if cnt < 1u32 || cnt > 4u32 {
+        let is_ms = shape == 3u32 || shape == 8u32
+        let cnt = (detail >> 8) & 255u32
+        if cnt < 1u32 || cnt > 4u32 || (!is_ms && (detail >> 16) != 0u32) {
             fail .Invalid("invalid direct typed component count or sample fields")
         }
         detail & 255u32
@@ -660,17 +663,20 @@ priv struct TextureShape {
     pub axes: u64
     pub array: bool
     pub cube: bool
+    pub ms: bool
 }
 
 priv fn texture_shape(kind: ResourceKind) -> TextureShape fails { DxilParseError } {
     match kind {
-        .Texture1d { .. } => TextureShape { axes: 1, array: false, cube: false }
-        .Texture1dArray { .. } => TextureShape { axes: 1, array: true, cube: false }
-        .Texture2d { .. } => TextureShape { axes: 2, array: false, cube: false }
-        .Texture2dArray { .. } => TextureShape { axes: 2, array: true, cube: false }
-        .Texture3d { .. } => TextureShape { axes: 3, array: false, cube: false }
-        .TextureCube { .. } => TextureShape { axes: 3, array: false, cube: true }
-        .TextureCubeArray { .. } => TextureShape { axes: 3, array: true, cube: true }
+        .Texture1d { .. } => TextureShape { axes: 1, array: false, cube: false, ms: false }
+        .Texture1dArray { .. } => TextureShape { axes: 1, array: true, cube: false, ms: false }
+        .Texture2d { .. } => TextureShape { axes: 2, array: false, cube: false, ms: false }
+        .Texture2dArray { .. } => TextureShape { axes: 2, array: true, cube: false, ms: false }
+        .Texture2dMs { .. } => TextureShape { axes: 2, array: false, cube: false, ms: true }
+        .Texture2dMsArray { .. } => TextureShape { axes: 2, array: true, cube: false, ms: true }
+        .Texture3d { .. } => TextureShape { axes: 3, array: false, cube: false, ms: false }
+        .TextureCube { .. } => TextureShape { axes: 3, array: false, cube: true, ms: false }
+        .TextureCubeArray { .. } => TextureShape { axes: 3, array: true, cube: true, ms: false }
         _ => fail .Invalid("expected a color texture")
     }
 }
@@ -757,6 +763,9 @@ priv fn texture_verify(
     let h: Ty = .Handle
     if op == 60u32 || op == 61u32 || op == 62u32 {
         let s = texture_shape(r.kind)?
+        if s.ms {
+            fail .Invalid("cannot sample a multisample texture")
+        }
         let scalar = texture_component_scalar(r.kind)?
         if scalar != .F32 {
             fail .Unsupported("integer texture sampling")
@@ -805,6 +814,9 @@ priv fn texture_verify(
             fail .Unsupported("integer texture sampling")
         }
         let dim = texture_shape(r.kind)?
+        if dim.ms {
+            fail .Invalid("cannot sample a multisample texture")
+        }
         texture_check_coords(dim, ir, a[2..6])?
         texture_check_offsets(dim, ir, a[6..9])?
         if compare {
@@ -871,7 +883,7 @@ priv fn texture_verify(
             .Void,
             [h, UINT, UINT, UINT, t, t, t, t, BYTE],
         )?
-        if r.class != .Uav || s.cube {
+        if r.class != .Uav || s.cube || s.ms {
             fail .Invalid("texture store requires UAV")
         }
         texture_check_coords(s, ir, a[1..4])?
@@ -891,8 +903,12 @@ priv fn texture_verify(
         if is_buf {
             texture_absent(ir, a[1])?
         } else {
-            let _ = texture_shape(r.kind)?
-            if srv {
+            let s = texture_shape(r.kind)?
+            if s.ms {
+                if !ir.undef(a[1]) && (try ir.uint(a[1])) != .Ok(0u32) {
+                    fail .Invalid("mip on multisample texture dimensions")
+                }
+            } else if srv {
                 ir.defined(a[1])?
             } else if !ir.undef(a[1]) && ir.uint(a[1])? != 0u32 {
                 fail .Invalid("mip on UAV dimensions")
@@ -901,7 +917,7 @@ priv fn texture_verify(
         plan.access[n].read = true
     } else if op == 73u32 {
         let dim = texture_shape(r.kind)?
-        if dim.axes != 2u64 && !dim.cube {
+        if dim.ms || (dim.axes != 2u64 && !dim.cube) {
             fail .Invalid("gather requires a 2D or cube texture, optionally arrayed")
         }
         let scalar = texture_component_scalar(r.kind)?
@@ -1458,9 +1474,13 @@ priv fn graphics_check_complete(
     set: [u8],
     what: str,
     targets: TargetCompleteness,
+    stream: Option<u32>,
 ) fails { DxilParseError } {
     for k in 0u64..g.outputs.len() {
         let f = g.outputs[k]
+        if stream is .Some(st) && f.stream != st {
+            continue
+        }
         if (targets is .Deferred) && !g.vertex && f.semantic == .Target {
             continue
         }
@@ -1530,7 +1550,8 @@ priv fn graphics_check_stage(
             if ir.geometry.is_some()
                 && (inst.op is .Dx { opcode: 97, callee: _ } || inst.op is .Dx { opcode: 99, callee: _ })
             {
-                graphics_check_complete(g, b, cur_set, "emit", .Strict)?
+                let st = ir.uint(inst.args[0])?
+                graphics_check_complete(g, b, cur_set, "emit", .Strict, .Some(st))?
             }
         } else {
             false
@@ -1539,7 +1560,7 @@ priv fn graphics_check_stage(
             continue
         }
         if ir.geometry.is_none() && ir.blocks[b].exit is .Return {
-            graphics_check_complete(g, b, cur_set, "return", targets)?
+            graphics_check_complete(g, b, cur_set, "return", targets, .None)?
         }
         for next in ir.blocks[b].exit.targets() {
             if next >= incoming.len() {
@@ -1585,7 +1606,8 @@ priv fn geometry_verify(
         }
         check_signature(ir, name, ty, a, family, .Void, [BYTE])?
         let stream = ir.uint(a[0])?
-        if stream != 0u32 {
+        let mask: u32 = if ir.geometry is .Some(gs) { gs.stream_mask } else { 1u32 }
+        if stream >= 4u32 || (mask & (1u32 << stream)) == 0u32 {
             fail .Unsupported("geometry output stream $stream")
         }
     } else if op == 100u32 {

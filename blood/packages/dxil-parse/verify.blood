@@ -186,7 +186,7 @@ pub fn verify_ordinary_with_targets(
         }
     }
     let no_group = ir.threads[0] == 0u32 || ir.threads[1] == 0u32 || ir.threads[2] == 0u32
-    if has_counter_or_coherent && (no_group || ir.graphics.is_some() || ir.geometry.is_some()) {
+    if has_counter_or_coherent && (no_group || ir.graphics.is_some() || ir.geometry.is_some() || ir.mesh.is_some() || ir.tessellation.is_some()) {
         fail .Unsupported("native UAV counters and device coherence require compute")
     }
     if has_coherent {
@@ -229,6 +229,9 @@ pub fn verify_ordinary_with_targets(
     }
     if ir.graphics is .Some(g) {
         graphics_check_stage(g, ir, targets)?
+    }
+    if ir.tessellation is .Some(ts) {
+        tess_check_body(ts, ir, plan)?
     }
     for b in ir.blocks {
         for inst in b.code {
@@ -349,6 +352,7 @@ priv fn verify_instruction(
                 || (code == 8u32 && src == FLOAT && ty == DOUBLE)
                 || (code == 7u32 && src == FLOAT && ty == MIN_FLOAT)
                 || (code == 8u32 && src == MIN_FLOAT && ty == FLOAT)
+                || (code == 11u32 && src == ty && (ty == FLOAT || ty == UINT || ty == DOUBLE || ty == ULONG))
             if !ok {
                 fail .Unsupported("cast $code from ${ty_name(src)} to ${ty_name(ty)}")
             }
@@ -421,7 +425,15 @@ priv fn verify_dx(
             ir.defined(id)?
         }
     } else if op >= 168u32 && op <= 173u32 {
-        fail .Unsupported("mesh instruction $name opcode $op (mesh stage deferred)")
+        if ir.mesh is .Some(ms) {
+            mesh_verify(ms, ir, inst, ty, op, name)?
+        } else {
+            fail .Invalid("mesh/amplification instruction $name opcode $op outside AS/MS stage")
+        }
+    } else if tess_handles(op) && ir.tessellation.is_some() {
+        if ir.tessellation is .Some(ts) {
+            tess_verify(ts, ir, inst, ty, op, name)?
+        }
     } else if wave_is_opcode(op) {
         wave_verify(ir, inst, op, name, ty)?
     } else if ((op >= 97u32 && op <= 100u32) || op == 108u32) && ir.geometry.is_some() {
@@ -449,7 +461,7 @@ priv fn verify_dx(
     } else if op == 57u32 || (op >= 216u32 && op <= 218u32) {
         arrays_verify(ir, inst, mut plan, op, name, ty)?
     } else if op >= 93u32 && op <= 96u32 {
-        if ir.graphics.is_some() {
+        if ir.graphics.is_some() || ir.tessellation.is_some() {
             fail .Invalid("compute invocation ID in a graphics shader")
         }
         let family = if op == 93u32 {

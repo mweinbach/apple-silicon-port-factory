@@ -87,6 +87,7 @@ pub struct Passes {
     pub dead_values: bool
     pub narrow_reads: bool
     pub terminal_texture_writes: bool
+    pub function_constants: bool = false
 }
 
 /// Pass mask with all 6 optimization passes disabled (mandatory soundness
@@ -98,6 +99,7 @@ pub const Passes.NONE: Passes = Passes {
     dead_values: false
     narrow_reads: false
     terminal_texture_writes: false
+    function_constants: false
 }
 
 /// Pass mask with all 6 default optimization passes enabled.
@@ -108,6 +110,7 @@ pub const Passes.DEFAULT: Passes = Passes {
     dead_values: true
     narrow_reads: true
     terminal_texture_writes: true
+    function_constants: false
 }
 
 /// Return `Passes.NONE`.
@@ -274,6 +277,8 @@ priv fn checked_mul_u64_opt(a: u64, b: u64) -> Option<u64> {
 pub fn is_compute_shader(shader: dxil_parse.Shader) -> bool {
     shader.graphics.is_none()
         && shader.geometry.is_none()
+        && shader.mesh.is_none()
+        && shader.tessellation.is_none()
         && shader.threads[0] != 0u32
         && shader.threads[1] != 0u32
         && shader.threads[2] != 0u32
@@ -456,7 +461,14 @@ priv fn compile_options_from_config(
     opts.compatibility_flags = cfg.compatibility_flags
     opts.int_rt_mask = cfg.int_rt_mask
     opts.sample_mask = cfg.sample_mask
-    opts.metal_function_name = .Some(cfg.function_name.clone())
+    if cfg.standalone_ordered_inputs.is_some() {
+        opts.metal_function_name = .None
+    } else if cfg.ordered_routing {
+        opts.native_ordered_routing = true
+        opts.metal_function_name = .None
+    } else {
+        opts.metal_function_name = .Some(cfg.function_name.clone())
+    }
     if plan.pixel_outputs is .Some(pp) {
         if pp.linked is .Some(linked) {
             let proj = shader_types.FragmentProjection {
@@ -490,6 +502,7 @@ priv fn replan_shader(
         .Ok(p) => move p
         .Err(e) => fail OptError.from_bind(e)
     }
+    next.config.function_constants = cfg.function_constants
     // Retain any atomic storage bases proven on `prev_plan`.
     for base in prev_plan.memory.atomics.items_view() {
         let _ = next.memory.atomics.insert(base)
@@ -770,6 +783,7 @@ pub fn optimize_shader(
         )?
     }
 
+    hints.function_constants = passes.function_constants || cfg.function_constants
     cur_plan.hints = hints.clone()
     OptResult {
         shader: move cur_shader
@@ -838,5 +852,6 @@ pub fn analyze_hints(
     if run_opt && passes.terminal_texture_writes && is_compute_shader(shader) {
         run_terminal_texture_writes(shader, plan, cfg.is_compat(), mut hints, mut stats)?
     }
+    hints.function_constants = passes.function_constants || cfg.function_constants
     hints
 }

@@ -1,0 +1,364 @@
+namespace dxil_stages
+
+// Amplification/mesh container linkage (`mesh_check_link`, port of
+// `native_dxil/mesh/link.rs`) and `SetMeshOutputCounts` / `DispatchMesh`
+// dominance & uniformity verifiers (port of `native_dxil/mesh/{verify,payload}.rs`).
+
+priv fn mesh_psv_word(p: [u8], off: u64) -> u32 fails { StageError } {
+    if off > p.len() || p.len() - off < 4u64 {
+        fail .Invalid("truncated mesh PSV0")
+    }
+    std.bytes.load_u32_le(p, off)
+}
+
+priv fn mesh_link_primitives(
+    c: dxbc_core.Container,
+) -> Vec<dxbc_core.SignatureParameter> fails { StageError } {
+    let has_psg = for p in c.parts {
+        if p.fourcc == dxbc_core.FOURCC_PSG1 || p.fourcc == dxbc_core.FOURCC_PCSG {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_psg {
+        return []
+    }
+    try { dxbc_core.read_signature(c, .PatchConstant)? } catch {
+        e => fail .Invalid(e.message())
+    }
+}
+
+priv fn mesh_link_payload(bytes: u32) -> u32 fails { StageError } {
+    if bytes > METAL_MAX_PAYLOAD_BYTES {
+        fail .Invalid("mesh payload exceeds 16 KiB")
+    }
+    if (bytes % 4u32) != 0u32 {
+        fail .Unsupported("sub-dword mesh payload")
+    }
+    bytes
+}
+
+/// Extract and validate `shader_types.StageInfo.{Amplification,Mesh}` from `c`'s
+/// `DXIL` header and `PSV0` runtime info without importing the LLVM body.
+pub fn mesh_stage_info_from_container(
+    c: dxbc_core.Container,
+    kind: dxbc_core.ProgramKind,
+) -> shader_types.StageInfo fails { StageError } {
+    let .Some(profile) = c.program() else {
+        fail .Invalid("missing mesh program header")
+    }
+    if profile.kind != kind {
+        fail .Invalid("expected a ${kind.short_name()} program, got ${profile.kind.short_name()}")
+    }
+    if (profile.major == 6u8 && profile.minor < 5u8) || profile.major < 6u8 || profile.dxil_version < 0x105u32 {
+        fail .Invalid("mesh stages require SM 6.5 and DXIL 1.5 or later")
+    }
+    if profile.major != 6u8 || profile.minor > 8u8 || (profile.dxil_version >> 8) != 1u32 {
+        fail .Unsupported("mesh profile ${profile.profile()}")
+    }
+    let .Some(p) = c.part(dxbc_core.FOURCC_PSV0) else {
+        fail .Invalid("missing mesh PSV0")
+    }
+    let size = mesh_psv_word(p, 0u64)?
+    if size.to_u64() > p.len() - 4u64 {
+        fail .Invalid("truncated mesh PSV0 runtime record")
+    }
+    if size < 48u32 {
+        fail .Unsupported("mesh PSV0 without group dimensions")
+    }
+    let x = mesh_psv_word(p, 40u64)?
+    let y = mesh_psv_word(p, 44u64)?
+    let z = mesh_psv_word(p, 48u64)?
+    if x == 0u32 || y == 0u32 || z == 0u32
+        || std.u32.saturating_mul(std.u32.saturating_mul(x, y), z) > DXIL_MAX_MESH_THREADS
+    {
+        fail .Invalid("invalid AS/MS threadgroup size")
+    }
+    let tg: [u32; 3] = [x, y, z]
+    if kind == .Amplification && p[28] == 14u8 {
+        let pay = mesh_link_payload(mesh_psv_word(p, 4u64)?)?
+        .Amplification { threadgroup_size: tg, max_payload_size_in_bytes: pay }
+    } else if kind == .Mesh && p[28] == 13u8 {
+        let w16 = mesh_psv_word(p, 16u64)?
+        let verts = w16 & 0xFFFFu32
+        let prims = w16 >> 16
+        let topo = p[31].to_u32()
+        if verts > METAL_MAX_MESH_VERTICES || prims > DXIL_MAX_MESH_PRIMITIVES {
+            fail .Invalid("mesh output maximum exceeds 256")
+        }
+        if verts == 0u32 || prims == 0u32 || (topo != 1u32 && topo != 2u32) {
+            fail .Unsupported("mesh output maxima $verts/$prims, topology $topo")
+        }
+        let pay = mesh_link_payload(mesh_psv_word(p, 12u64)?)?
+        .Mesh {
+            threadgroup_size: tg
+            max_vertex_output_count: verts
+            max_primitive_output_count: prims
+            primitive_topology: topo
+            max_payload_size_in_bytes: pay
+        }
+    } else {
+        fail .Invalid("PSV0 mesh stage disagreement")
+    }
+}
+
+priv fn mesh_check_pixel_link(mesh: dxbc_core.Container, pixel: dxbc_core.Container) fails { StageError } {
+    if pixel.program() is .Some(prof) {
+        if prof.kind != .Pixel {
+            fail .Invalid("expected a pixel program")
+        }
+    } else {
+        fail .Invalid("expected a pixel program")
+    }
+    if pixel.is_sm4_bytecode() {
+        fail .Unsupported("native mesh linkage requires a DXIL pixel shader")
+    }
+    let outputs = try { dxbc_core.read_signature(mesh, .Output)? } catch {
+        e => fail .Invalid(e.message())
+    }
+    for pr in mesh_link_primitives(mesh)? {
+        outputs.push(pr.clone())
+    }
+    let inputs = try { dxbc_core.read_signature(pixel, .Input)? } catch {
+        e => fail .Invalid(e.message())
+    }
+    for inp in inputs {
+        let sv = inp.system_value_type
+        if sv == 9u32 || sv == 10u32 {
+            continue
+        }
+        if sv != 0u32 && sv != 1u32 && sv != 4u32 && sv != 5u32 && sv != 7u32 {
+            fail .Unsupported("mesh pixel system input $sv")
+        }
+        let label = "${inp.semantic_name}${inp.semantic_index}"
+        let found: Option<u64> = .None
+        for i in 0u64..outputs.len() {
+            let o = outputs[i]
+            if o.system_value_type == sv && o.matches(inp.semantic_name, inp.semantic_index) {
+                if found.is_some() {
+                    fail .Invalid("ambiguous mesh output $label")
+                }
+                found = .Some(i)
+            }
+        }
+        let .Some(oidx) = found else {
+            fail .Invalid("missing mesh output $label")
+        }
+        let out = outputs[oidx]
+        let om = out.mask.to_u32()
+        let im = inp.mask.to_u32()
+        if out.component_type != inp.component_type
+            || std.u32.popcount(om) != std.u32.popcount(im)
+            || out.min_precision != inp.min_precision
+        {
+            fail .Unsupported("mesh pixel type or width mismatch for $label")
+        }
+        if om == 0u32 || om > 15u32 || im == 0u32 || im > 15u32 {
+            fail .Invalid("bad mesh varying mask")
+        }
+        let orw = out.read_write_mask.to_u32()
+        let irw = inp.read_write_mask.to_u32()
+        let written = (om & (~orw)) >> std.u32.trailing_zeros(om)
+        let read = (im & irw) >> std.u32.trailing_zeros(im)
+        if (read & (~written)) != 0u32 {
+            fail .Invalid("pixel reads unwritten mesh lanes of $label")
+        }
+    }
+}
+
+/// Validate AS/MS payload size, alignment, stage headers, threadgroup counts,
+/// and optional MS->PS semantic linkage (port of `native_dxil/mesh/link.rs`).
+pub fn mesh_check_link(
+    amplification: Option<[u8]>,
+    mesh: [u8],
+    pixel: Option<[u8]>,
+) -> (Option<shader_types.StageInfo>, shader_types.StageInfo) fails { StageError } {
+    let mc = try { dxbc_core.Container.parse(mesh)? } catch { e => fail .Invalid(e.message()) }
+    let m_info = mesh_stage_info_from_container(mc, .Mesh)?
+    let a_info: Option<shader_types.StageInfo> = if amplification is .Some(ab) {
+        let ac = try { dxbc_core.Container.parse(ab)? } catch { e => fail .Invalid(e.message()) }
+        .Some(mesh_stage_info_from_container(ac, .Amplification)?)
+    } else {
+        .None
+    }
+    let expected: u32 = match a_info {
+        .Some(.Amplification { max_payload_size_in_bytes, .. }) => max_payload_size_in_bytes
+        _ => 0u32
+    }
+    let actual: u32 = match m_info {
+        .Mesh { max_payload_size_in_bytes, .. } => max_payload_size_in_bytes
+        _ => std.u32.MAX
+    }
+    if actual != expected {
+        fail .Invalid("amplification and mesh payload sizes disagree ($expected vs $actual)")
+    }
+    if pixel is .Some(pb) {
+        let pc = try { dxbc_core.Container.parse(pb)? } catch { e => fail .Invalid(e.message()) }
+        mesh_check_pixel_link(mc, pc)?
+    }
+    (a_info, m_info)
+}
+
+/// Verify `SetMeshOutputCounts` (168) uniqueness, loop-freedom, and dominance
+/// over every reachable `EmitIndices` (169) / `StoreVertexOutput` (171) /
+/// `StorePrimitiveOutput` (172) call (port of `native_dxil/mesh/verify.rs`).
+pub fn verify_set_mesh_output_counts(shader: dxil_parse.Shader) fails { StageError } {
+    verify_set_mesh_output_counts_with_varying(shader, Set.new())?
+}
+
+/// Like `verify_set_mesh_output_counts`, additionally rejecting `168` in any
+/// non-entry block contained in `varying_blocks` as potentially divergent.
+pub fn verify_set_mesh_output_counts_with_varying(
+    shader: dxil_parse.Shader,
+    varying_blocks: Set<u64>,
+) fails { StageError } {
+    let order = try { dxil_parse.cfg_order(shader.blocks)? } catch {
+        e => fail StageError.from_parse(e)
+    }
+    let preds = try { dxil_parse.cfg_predecessors(shader.blocks)? } catch {
+        e => fail StageError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, preds)
+    let count: Option<(u64, u64, dxil_parse.Location)> = .None
+    for b in 0u64..shader.blocks.len() {
+        let code = shader.blocks[b].code
+        for n in 0u64..code.len() {
+            if code[n].op is .Dx { opcode: 168, callee: _ } {
+                if count.is_some() {
+                    fail StageError.Invalid("multiple SetMeshOutputCounts calls")
+                        .at(code[n].loc.to_string())
+                }
+                count = .Some((b, n, code[n].loc))
+            }
+        }
+    }
+    if count is .Some((blk, _, loc)) {
+        if blk != 0u64 && varying_blocks.contains(blk) {
+            fail StageError.Unsupported("potentially divergent SetMeshOutputCounts")
+                .at(loc.to_string())
+        }
+        let seen: Vec<bool> = Vec.with_capacity(shader.blocks.len())
+        for _ in 0u64..shader.blocks.len() {
+            seen.push(false)
+        }
+        let stack = shader.blocks[blk].exit.targets()
+        while !stack.is_empty() {
+            let .Ok(cur) = try stack.pop() else { break }
+            if cur == blk {
+                fail StageError.Invalid("SetMeshOutputCounts in a loop").at(loc.to_string())
+            }
+            if cur < seen.len() && !seen[cur] {
+                seen[cur] = true
+                for t in shader.blocks[cur].exit.targets() {
+                    stack.push(t)
+                }
+            }
+        }
+    }
+    for b in order {
+        let code = shader.blocks[b].code
+        for n in 0u64..code.len() {
+            if code[n].op is .Dx { opcode, callee: _ }
+                && (opcode == 169u32 || opcode == 171u32 || opcode == 172u32)
+            {
+                let dominated = match count {
+                    .Some((blk, pos, _)) => if blk == b { pos < n } else { dxil_parse.cfg_dominates(dom, blk, b) }
+                    .None => false
+                }
+                if !dominated {
+                    fail StageError.Invalid("SetMeshOutputCounts must dominate mesh writes")
+                        .at(code[n].loc.to_string())
+                }
+            }
+        }
+    }
+}
+
+/// Find the unique `DispatchMesh` (173) call in `shader` and return `(block, inst_index)`.
+pub fn find_dispatch_mesh(shader: dxil_parse.Shader) -> (u64, u64) fails { StageError } {
+    let found: Option<(u64, u64)> = .None
+    for b in 0u64..shader.blocks.len() {
+        let code = shader.blocks[b].code
+        for n in 0u64..code.len() {
+            if code[n].op is .Dx { opcode: 173, callee: _ } {
+                if found.is_some() {
+                    fail .Invalid("multiple DispatchMesh calls")
+                }
+                found = .Some((b, n))
+            }
+        }
+    }
+    let .Some(res) = found else {
+        fail .Invalid("amplification entry without DispatchMesh")
+    }
+    res
+}
+
+/// Verify `DispatchMesh` (173) uniqueness, single converged termination, and
+/// complete groupshared or private payload allocation (port of `mesh/payload.rs`).
+pub fn verify_dispatch_mesh_flow(
+    shader: dxil_parse.Shader,
+    payload_words: u32,
+    varying_blocks: Set<u64>,
+) fails { StageError } {
+    let (blk, idx) = find_dispatch_mesh(shader)?
+    let inst = shader.blocks[blk].code[idx]
+    let b = shader.blocks[blk]
+    let is_ret = b.exit is .Return
+    let last_non_life: Option<u32> = .None
+    let k = b.code.len()
+    while k > 0u64 {
+        k -= 1u64
+        if b.code[k].op is .Memory(.Lifetime) {
+            continue
+        }
+        if b.code[k].op is .Dx { opcode, callee: _ } {
+            last_non_life = .Some(opcode)
+        }
+        break
+    }
+    if !is_ret || last_non_life != .Some(173u32) {
+        fail StageError.Unsupported("DispatchMesh must terminate the amplification entry")
+            .at(inst.loc.to_string())
+    }
+    let order = try { dxil_parse.cfg_order(shader.blocks)? } catch {
+        e => fail StageError.from_parse(e)
+    }
+    let reached = false
+    for ob in order {
+        if ob == blk {
+            reached = true
+        } else if shader.blocks[ob].exit is .Return {
+            fail StageError.Unsupported("cannot prove a single converged DispatchMesh")
+                .at(inst.loc.to_string())
+        }
+    }
+    if !reached || varying_blocks.contains(blk) {
+        fail StageError.Unsupported("cannot prove a single converged DispatchMesh")
+            .at(inst.loc.to_string())
+    }
+    if inst.args.len() < 4u64 {
+        fail StageError.Invalid("missing DispatchMesh payload").at(inst.loc.to_string())
+    }
+    let ptr = inst.args[3]
+    let shared = shader.globals.get_view(ptr) is .Some(g) && g.initial.is_none() && g.words == payload_words
+    let private = if !shader.blocks.is_empty() {
+        for i in shader.blocks[0].code {
+            if i.result == .Some(ptr) {
+                if i.op is .Memory(.Alloca { words }) && words == payload_words {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !shared && !private {
+        fail StageError.Unsupported(
+            "DispatchMesh needs one complete groupshared or private payload allocation",
+        ).at(inst.loc.to_string())
+    }
+}

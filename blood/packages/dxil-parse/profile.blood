@@ -44,6 +44,15 @@ priv fn precision_check_profile(
     c: dxbc_core.Container,
     flags: u64,
 ) fails { DxilParseError } {
+    precision_check_profile_opts(ir, c, flags, false)?
+}
+
+priv fn precision_check_profile_opts(
+    ir: Shader,
+    c: dxbc_core.Container,
+    flags: u64,
+    allow_cleared_doubles: bool,
+) fails { DxilParseError } {
     if (flags & LOW_PRECISION) != 0u64 && (flags & NATIVE_LAYOUT) != 0u64 {
         fail .Unsupported("native 16-bit operations require exact narrow types")
     }
@@ -70,10 +79,18 @@ priv fn precision_check_profile(
     ]
     for p in pairs {
         let declared = (flags & p.0) != 0u64
+        let is_used = (used & p.0) != 0u64
+        if allow_cleared_doubles
+            && p.0 == DOUBLE_FLAG
+            && declared
+            && !is_used
+            && (!has_sfi0 || (sfi0 & DOUBLE_FEATURE) == 0u64)
+        {
+            continue
+        }
         if has_sfi0 && declared != ((sfi0 & p.1) != 0u64) {
             fail .Invalid("${p.2} entry flag and SFI0 disagree")
         }
-        let is_used = (used & p.0) != 0u64
         if is_used && !declared {
             fail .Invalid("entry omits ${p.2}")
         }
@@ -565,7 +582,19 @@ priv fn wave_check_layout(ir: Shader) fails { DxilParseError } {
 // --- refactor::precise_locations ---
 
 priv fn precise_locations(module: StreamBlock) -> Set<Location> {
+    let .Ok(body_idx) = try module.one_index(llvm_bitcode.FUNCTION_BLOCK) else {
+        return Set.new()
+    }
+    precise_locations_for(module, body_idx)
+}
+
+/// Collect `!dx.precise` instruction locations for the `FUNCTION_BLOCK` at
+/// `module.children[body_idx]`.
+pub fn precise_locations_for(module: StreamBlock, body_idx: u64) -> Set<Location> {
     let out: Set<Location> = Set.new()
+    if body_idx >= module.children.len() {
+        return out
+    }
     let needle: [u8; 10] = b"dx.precise"
     let precise_kind: Option<u64> = .None
     for child in module.children {
@@ -591,9 +620,6 @@ priv fn precise_locations(module: StreamBlock) -> Set<Location> {
         if precise_kind.is_some() { break }
     }
     let .Some(kind_id) = precise_kind else {
-        return out
-    }
-    let .Ok(body_idx) = try module.one_index(llvm_bitcode.FUNCTION_BLOCK) else {
         return out
     }
     let ordinals: Set<u64> = Set.new()
@@ -768,11 +794,12 @@ priv fn graphics_parse_fields(
     let geometry = stage == .Geometry
     let fields: Vec<SignatureField> = []
     let names: Set<str> = Set.new()
-    let occupied: [u32; 32] = [0u32; 32]
+    let occupied: [u32; 128] = [0u32; 128]
     let next_attribute: u8 = 0u8
     for r in parse_signature_rows(m, ir, list)? {
         let name = ascii_upper(r.name)
-        if r.stream != 0u32 || r.dynamic_mask != 0u32 {
+        let allow_stream = geometry && !input && r.stream < 4u32
+        if (r.stream != 0u32 && !allow_stream) || r.dynamic_mask != 0u32 {
             fail .Unsupported("stream or dynamic signature indexing of $name")
         }
         let component: SignatureComponent = match r.component {
@@ -792,7 +819,7 @@ priv fn graphics_parse_fields(
             7 => .SampleNoPerspective
             mode => fail .Unsupported("$name interpolation $mode")
         }
-        let full_name = "$name${r.index}"
+        let full_name = "${r.stream}:$name#${r.index}"
         if !names.insert(full_name) {
             fail .Invalid("duplicate semantic $name${r.index}")
         }
@@ -878,7 +905,7 @@ priv fn graphics_parse_fields(
                 fail .Invalid("$name register or column out of range")
             }
             mask = ((1u32 << r.width) - 1u32) << r.column
-            let reg_idx = r.register.to_u64()
+            let reg_idx = (r.stream * 32u32 + r.register).to_u64()
             if (occupied[reg_idx] & mask) != 0u32
                 || (semantic == .Target && (r.register != r.index || r.column != 0u32))
             {
@@ -898,6 +925,7 @@ priv fn graphics_parse_fields(
             interpolation
             register
             mask
+            stream: r.stream
         })
     }
     fields
@@ -970,12 +998,12 @@ priv fn graphics_check_packed(
     }
     let seen: Set<(u32, u32)> = Set.new()
     for param in table {
-        if param.stream != 0u32 || param.min_precision != 0u32 {
+        if param.stream >= 4u32 || param.min_precision != 0u32 {
             fail .Unsupported("signature stream or minimum precision")
         }
         let found: Option<u64> = .None
         for i in 0u64..fields.len() {
-            if param.matches(fields[i].name, fields[i].index) {
+            if fields[i].stream == param.stream && param.matches(fields[i].name, fields[i].index) {
                 found = .Some(i)
                 break
             }
@@ -1091,8 +1119,11 @@ priv fn geometry_parse_state(
     let streams = m.uint(ir, fs[2])?
     let topology = m.uint(ir, fs[3])?
     let instances = m.uint(ir, fs[4])?
-    if streams != 1u32 {
-        fail .Unsupported("geometry stream mask ${fmt_hex(streams.to_u64())}, only raster stream 0 is supported")
+    if streams == 0u32 || (streams & (~0xFu32)) != 0u32 {
+        fail .Invalid("invalid geometry stream mask ${fmt_hex(streams.to_u64())}")
+    }
+    if streams != 1u32 && topology != 1u32 {
+        fail .Unsupported("multi-stream geometry (${fmt_hex(streams.to_u64())}) requires pointlist output topology")
     }
     if input != 1u32 && input != 2u32 && input != 3u32 && input != 6u32 && input != 7u32 {
         fail .Unsupported("geometry input primitive $input")
@@ -1109,7 +1140,7 @@ priv fn geometry_parse_state(
     if max_vertices > 256u32 {
         fail .Unsupported("geometry output exceeds the 256 vertex Metal mesh limit")
     }
-    GeometryState { input, max_vertices, topology, instances }
+    GeometryState { input, max_vertices, topology, instances, stream_mask: streams }
 }
 
 priv fn geometry_check_psv(gs: GeometryState, p: [u8], size: u32) fails { DxilParseError } {
@@ -1117,12 +1148,13 @@ priv fn geometry_check_psv(gs: GeometryState, p: [u8], size: u32) fails { DxilPa
     let w8 = std.bytes.load_u32_le(p, 8)
     let w12 = std.bytes.load_u32_le(p, 12)
     let max_v_mismatch = size >= 36u32 && std.bytes.load_u16_le(p, 30).to_u32() != gs.max_vertices
-    if w4 != gs.input || w8 != gs.topology || w12 != 1u32 || p[16] != 1u8 || max_v_mismatch {
+    if w4 != gs.input || w8 != gs.topology || w12 != gs.stream_mask || p[16] != 1u8 || max_v_mismatch {
         fail .Invalid("PSV0 disagrees with geometry state or position output")
     }
 }
 
-priv fn geometry_vertices(gs: GeometryState) -> u32 {
+/// Return the number of input vertices per geometry primitive (`6` LineAdj -> 4, `7` TriangleAdj -> 6).
+pub fn geometry_vertices(gs: GeometryState) -> u32 {
     match gs.input {
         6 => 4
         7 => 6

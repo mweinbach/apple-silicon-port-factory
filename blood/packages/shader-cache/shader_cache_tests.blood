@@ -101,23 +101,39 @@ priv fn make_test_shader(
     with_v4_bindings: bool,
 ) -> shader_types.CompiledShader {
     let bindings: Option<shader_types.NativeBindings> = if with_v4_bindings {
-        .Some(.Raw { tag: 7u8, payload: [0x10u8, 0x20u8, 0x30u8] })
+        .Some(.Dxil([shader_types.DxilBinding {
+            class: .Uav
+            space: 0u32
+            register: 0u32
+            kind: .Raw
+            binding: .Root { offset: 0u32 }
+            read: true
+            write: true
+            raster_ordered: true
+        }]))
     } else {
         .None
+    }
+    let stage: shader_types.ShaderStage = if with_v4_bindings { .Fragment } else { .Compute }
+    let mtlb_kind: u8 = if with_v4_bindings { 1u8 } else { 2u8 }
+    let info: shader_types.StageInfo = if with_v4_bindings {
+        .Fragment { num_render_targets: 0, rt_index_int: 0u8, discards: false }
+    } else {
+        .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
     }
     shader_types.CompiledShader {
         producer
         native_bindings: bindings
-        metallib: make_test_mtlb(platform, major, minor, fn_name, 2u8)
+        metallib: make_test_mtlb(platform, major, minor, fn_name, mtlb_kind)
         function_name: fn_name.clone()
-        stage: .Compute
+        stage
         reflection: shader_types.ShaderReflection {
-            stage: .Compute
+            stage
             function_name: fn_name.clone()
             resources: []
             needs_function_constants: false
             function_constants: []
-            info: .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
+            info
             json: "{}"
         }
         key
@@ -758,5 +774,134 @@ test "v4 read_only fallback sealed fallback and PORT_SHADER_BUILD helpers" {
         let missing_fb = ShaderCache.with_fallback_root(prim_cfg, ns, .Some("/no-such-bundle"), false)?
         assert missing_fb.fallback_entry_path(key).is_none()
         assert missing_fb.load(key)?.is_none()
+    }
+}
+
+test "precompiled index accepts structured Vulkan and VulkanProgram Naga bindings" {
+    provide { std.sys.MemFs } {
+        let tools_h = shader_types.Hash128.from_u64(77u64)
+        let ns = shader_types.recorded_native_namespace("build-1", tools_h)
+        let vk_orig = shader_types.Hash128.from_parts(0xAA00_0000_0000_0000u64, 1u64)
+        let vk_opts = shader_types.VulkanStageOptions {
+            entry: "main"
+            specialization: []
+            optimize: false
+            flip_y: false
+            point_size: false
+        }
+        let k_vk = shader_types.vulkan_request_key(ns, vk_orig, .Compute, vk_opts)
+        let vk_mtlb = make_test_mtlb(.MacOS, 26u16, 0u16, "vk_cs", 2u8)
+        let s_vk = shader_types.CompiledShader {
+            producer: .Naga
+            native_bindings: .Some(.Vulkan(Box.new(shader_types.VulkanStageMetadata {
+                build: .Some(shader_types.VulkanBuild {
+                    ns: ns.clone()
+                    compiler: "build-1"
+                    tools_hash: tools_h
+                    target: "macos-26.0"
+                    library_hash: shader_types.hash128(vk_mtlb)
+                })
+                original_hash: vk_orig
+                entry: "main"
+                workgroup_size: [8u32, 8u32, 1u32]
+            })))
+            metallib: vk_mtlb
+            function_name: "vk_cs"
+            stage: .Compute
+            reflection: shader_types.ShaderReflection {
+                stage: .Compute
+                function_name: "vk_cs"
+                resources: []
+                needs_function_constants: false
+                function_constants: []
+                info: .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
+                json: "{}"
+            }
+            key: k_vk
+        }
+        let req_h = shader_types.Hash128.from_parts(0xBB00_0000_0000_0000u64, 2u64)
+        let prog_kind = shader_types.VulkanProgramKind.Tessellation
+        let prog_stage = prog_kind.artifact_stage()
+        let k_vp = shader_types.vulkan_program_key(ns, prog_kind, req_h)
+        let vp_mtlb = make_test_mtlb(.MacOS, 26u16, 0u16, "vp_vs", 0u8)
+        let s_vp = shader_types.CompiledShader {
+            producer: .Naga
+            native_bindings: .Some(.VulkanProgram(Box.new(shader_types.VulkanProgramMetadata {
+                build: .Some(shader_types.VulkanBuild {
+                    ns: ns.clone()
+                    compiler: "build-1"
+                    tools_hash: tools_h
+                    target: "macos-26.0"
+                    library_hash: shader_types.hash128(vp_mtlb)
+                })
+                kind: prog_kind
+                request_hash: req_h
+                functions_json: "[\"vp_vs\",\"vp_fs\"]"
+                interface_json: "{}"
+            })))
+            metallib: vp_mtlb
+            function_name: "vp_vs"
+            stage: prog_stage
+            reflection: shader_types.ShaderReflection {
+                stage: prog_stage
+                function_name: "vp_vs"
+                resources: []
+                needs_function_constants: false
+                function_constants: []
+                info: .None
+                json: "{}"
+            }
+            key: k_vp
+        }
+        let raw_vk = encode_aw2s(s_vk)
+        let raw_vp = encode_aw2s(s_vp)
+        let rel_vk = "$ns/${sharded_rel_path(k_vk, AW2S_EXT)}"
+        let rel_vp = "$ns/${sharded_rel_path(k_vp, AW2S_EXT)}"
+        write_atomic("/vkbundle/$rel_vk", raw_vk)?
+        write_atomic("/vkbundle/$rel_vp", raw_vp)?
+        let idx = PrecompileIndex.new(
+            .V2,
+            pso_manifest.PrecompiledBundle {
+                root: "/vkbundle"
+                ns: ns.clone()
+                gpu_family: 1009u32
+                moltenvk: false
+                requests: 0
+                recipes: 0
+            },
+            "27.0.0",
+            shader_types.Hash128.zero(),
+            .Native,
+            .MacOS,
+            [
+                PrecompileEntry {
+                    hash: shader_types.hash128(raw_vk)
+                    size_bytes: raw_vk.len()
+                    rel_path: rel_vk.clone()
+                    producer: .Some(.Naga)
+                    shader_key: .Some(k_vk)
+                },
+                PrecompileEntry {
+                    hash: shader_types.hash128(raw_vp)
+                    size_bytes: raw_vp.len()
+                    rel_path: rel_vp.clone()
+                    producer: .Some(.Naga)
+                    shader_key: .Some(k_vp)
+                },
+            ],
+        )?
+        let verified = try { idx.verify_files(.Some(.MacOS))? } catch {
+            e => {
+                std.r#test.fail_msg("verify_files failed: ${e.message()}")
+                return
+            }
+        }
+        assert verified.verified_files == 2
+        // Also confirm tag-7 DXIL_V6 structured binding encodes with tag 7.
+        let k_dx = shader_types.Hash128.from_u64(99u64)
+        let s_dx = make_test_shader(k_dx, .NativeDxil, .MacOS, 26u16, 0u16, "dx_v6", true)
+        let .Some(nb) = s_dx.native_bindings.clone() else { assert false; return }
+        let encoded = shader_types.encode_native_bindings(.Fragment, nb)
+        assert encoded.len() > 0 && encoded[0] == shader_types.BINDING_TAG_DXIL_V6
     }
 }

@@ -935,14 +935,14 @@ priv const DXIL_MAX_GS_OUTPUT_COMPONENTS: u32 = 1024u32
 priv const METAL_MAX_GS_VERTICES: u32 = 256u32
 
 priv fn check_geometry_state(gs: dxil_parse.GeometryState) fails { BindError } {
-    if gs.input == 6u32 {
-        fail .Unsupported("geometry adjacency input primitive LineAdj is not yet mapped")
-    }
-    if gs.input == 7u32 {
-        fail .Unsupported("geometry adjacency input primitive TriangleAdj is not yet mapped")
-    }
-    if gs.input != 1u32 && gs.input != 2u32 && gs.input != 3u32 {
+    if gs.input != 1u32 && gs.input != 2u32 && gs.input != 3u32 && gs.input != 6u32 && gs.input != 7u32 {
         fail .Unsupported("unsupported DXIL geometry input primitive ${gs.input}")
+    }
+    if gs.stream_mask == 0u32 || (gs.stream_mask & (~0xFu32)) != 0u32 {
+        fail .Invalid("invalid geometry stream mask ${fmt_hex_u32(gs.stream_mask)}")
+    }
+    if gs.stream_mask != 1u32 && gs.topology != 1u32 {
+        fail .Unsupported("multi-stream geometry requires pointlist output topology")
     }
     if gs.topology != 1u32 && gs.topology != 3u32 && gs.topology != 5u32 {
         fail .Unsupported("unsupported DXIL geometry output topology ${gs.topology}")
@@ -977,17 +977,14 @@ priv fn validate_geometry_interface(
         fail .Invalid("geometry shader cannot enable early depth tests")
     }
     let in_names: Set<str> = Set.new()
-    let in_ids: Set<u32> = Set.new()
+    let in_ids: Set<(u32, u32)> = Set.new()
     let in_occ: [u32; 32] = [0u32; 32]
     for f in g.inputs {
         let upper = std.text.ascii_upper_str(f.name)
-        if f.row != 0u32 {
-            fail .Unsupported("geometry input $upper with non-zero row ${f.row}")
-        }
         if f.width < 1u32 || f.width > 4u32 {
             fail .Invalid("$upper${f.index} signature width ${f.width} outside 1..=4")
         }
-        if !in_names.insert("$upper${f.index}") {
+        if !in_names.insert("$upper#${f.index}") {
             fail .Invalid("duplicate geometry input semantic $upper${f.index}")
         }
         match f.semantic {
@@ -1008,8 +1005,8 @@ priv fn validate_geometry_interface(
             .Varying => {}
             _ => fail .Unsupported("geometry input semantic $upper${f.index}")
         }
-        if !in_ids.insert(f.id) {
-            fail .Invalid("duplicate geometry input id ${f.id}")
+        if !in_ids.insert((f.id, f.row)) {
+            fail .Invalid("duplicate geometry input id ${f.id} row ${f.row}")
         }
         if f.register >= 32u32 || f.mask == 0u32 || f.mask > 15u32 {
             fail .Invalid("geometry input $upper register or mask out of range")
@@ -1022,22 +1019,22 @@ priv fn validate_geometry_interface(
     }
 
     let out_names: Set<str> = Set.new()
-    let out_ids: Set<u32> = Set.new()
-    let out_occ: [u32; 32] = [0u32; 32]
+    let out_ids: Set<(u32, u32)> = Set.new()
+    let out_occ: [u32; 128] = [0u32; 128]
     let has_pos = false
     let comp_sum: u64 = 0u64
     for f in g.outputs {
         let upper = std.text.ascii_upper_str(f.name)
-        if f.row != 0u32 {
-            fail .Unsupported("geometry output $upper with non-zero row ${f.row}")
+        if f.stream >= 4u32 || (gs.stream_mask & (1u32 << f.stream)) == 0u32 {
+            fail .Invalid("geometry output $upper stream ${f.stream} outside stream_mask ${fmt_hex_u32(gs.stream_mask)}")
         }
         if f.width < 1u32 || f.width > 4u32 {
             fail .Invalid("$upper${f.index} signature width ${f.width} outside 1..=4")
         }
-        if !out_ids.insert(f.id) {
-            fail .Invalid("duplicate geometry output id ${f.id}")
+        if !out_ids.insert((f.id, f.row)) {
+            fail .Invalid("duplicate geometry output id ${f.id} row ${f.row}")
         }
-        if !out_names.insert("$upper${f.index}") {
+        if !out_names.insert("${f.stream}:$upper#${f.index}") {
             fail .Invalid("duplicate geometry output semantic $upper${f.index}")
         }
         comp_sum += f.width.to_u64()
@@ -1046,10 +1043,12 @@ priv fn validate_geometry_interface(
                 if f.component != .Float || f.width != 4u32 || f.index != 0u32 {
                     fail .Invalid("geometry SV_Position must be float4 with semantic index 0")
                 }
-                if has_pos {
-                    fail .Invalid("duplicate geometry SV_Position output")
+                if f.stream == 0u32 {
+                    if has_pos {
+                        fail .Invalid("duplicate geometry SV_Position output")
+                    }
+                    has_pos = true
                 }
-                has_pos = true
             }
             .Layer | .Viewport | .PrimitiveId => {
                 if f.component != .Uint || f.width != 1u32 || f.index != 0u32 {
@@ -1064,7 +1063,7 @@ priv fn validate_geometry_interface(
         if f.register >= 32u32 || f.mask == 0u32 || f.mask > 15u32 {
             fail .Invalid("geometry output $upper register or mask out of range")
         }
-        let reg = f.register.to_u64()
+        let reg = (f.stream * 32u32 + f.register).to_u64()
         if (out_occ[reg] & f.mask) != 0u32 {
             fail .Invalid("overlapping geometry output semantic $upper${f.index}")
         }
@@ -1108,7 +1107,7 @@ priv fn geometry_payload_approx_bytes(
     if v_tail != 0u64 {
         per_v += max_align - v_tail
     }
-    let total = per_v * gs.input.to_u64() + 4u64
+    let total = per_v * dxil_parse.geometry_vertices(gs).to_u64() + 4u64
     let rem = total % max_align
     (if rem == 0u64 { total } else { total + (max_align - rem) }).to_u32()
 }
@@ -1151,5 +1150,28 @@ priv fn geometry_stage_info(
         max_input_primitives_per_mesh_threadgroup: 1u32
         max_payload_size_in_bytes: geometry_payload_approx_bytes(g, gs)
         instance_count: gs.instances
+    }
+}
+
+/// Return the ordered-routing fragment inputs when a pixel interface declares
+/// `SV_RenderTargetArrayIndex` or `SV_ViewportArrayIndex`, or `.None` otherwise.
+pub fn ordered_fragment_inputs(
+    g: dxil_parse.GraphicsInterface,
+) -> Option<shader_types.OrderedFragmentInputs> {
+    if g.vertex {
+        return .None
+    }
+    let layer = false
+    let viewport = false
+    let primitive_base = false
+    for f in g.inputs {
+        if f.semantic == .Layer { layer = true }
+        else if f.semantic == .Viewport { viewport = true }
+        else if f.semantic == .PrimitiveId { primitive_base = true }
+    }
+    if layer || viewport {
+        .Some(shader_types.OrderedFragmentInputs { layer, viewport, primitive_base })
+    } else {
+        .None
     }
 }

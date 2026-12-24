@@ -1,0 +1,645 @@
+namespace dxil_parse
+
+// Strict DXR `RDAT` export table parsing and `lib_6_*` multi-function-body
+// decode (port of `native_dxil/ray/{rdat,import,import/indices}.rs`).
+
+priv fn rdat_word(d: [u8], off: u64) -> u32 fails { DxilParseError } {
+    try {
+        port_bytes.read_u32_le(d, off)?
+    } catch {
+        _ => fail .Invalid("truncated library word")
+    }
+}
+
+priv fn rdat_cstr(data: [u8], off: u32) -> str fails { DxilParseError } {
+    let start = off.to_u64()
+    if start >= data.len() {
+        fail .Invalid("RDAT string offset")
+    }
+    let end = std.bytes.find_byte(data, start, data.len(), 0u8)
+    if end >= data.len() {
+        fail .Invalid("unterminated RDAT string")
+    }
+    try {
+        std.text.from_utf8_slice(data[start..end])?
+    } catch {
+        std.Malformed { .. } => fail .Invalid("non-UTF8 RDAT string")
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RdatSpan {
+    pub kind: u32
+    pub start: u64
+    pub data_start: u64
+    pub end: u64
+}
+
+priv fn rdat_parts(d: [u8]) -> Vec<RdatSpan> fails { DxilParseError } {
+    if rdat_word(d, 0u64)? != 0x10u32 {
+        fail .Unsupported("RDAT version")
+    }
+    let n = rdat_word(d, 4u64)?.to_u64()
+    let head = try {
+        port_bytes.checked_add_u64(8u64, port_bytes.checked_mul_u64(n, 4u64)?)?
+    } catch {
+        _ => fail .Invalid("truncated RDAT directory")
+    }
+    if head > d.len() {
+        fail .Invalid("truncated RDAT directory")
+    }
+    let seen: Set<u32> = Set.new()
+    let spans: Vec<RdatSpan> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let off = rdat_word(d, 8u64 + i * 4u64)?.to_u64()
+        let kind = rdat_word(d, off)?
+        let sz = rdat_word(d, off + 4u64)?.to_u64()
+        let data_start = try { port_bytes.checked_add_u64(off, 8u64)? } catch {
+            _ => fail .Invalid("RDAT part extent")
+        }
+        let end = try { port_bytes.checked_add_u64(data_start, sz)? } catch {
+            _ => fail .Invalid("RDAT part extent")
+        }
+        if off < head || (off % 4u64) != 0u64 || end > d.len() || !seen.insert(kind) {
+            fail .Invalid("misplaced or duplicate RDAT part")
+        }
+        spans.push(RdatSpan { kind, start: off, data_start, end })
+    }
+    spans.sort_by { (a: RdatSpan, b: RdatSpan) -> Ordering =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    }
+    for i in 1u64..spans.len() {
+        if spans[i - 1u64].end > spans[i].start {
+            fail .Invalid("overlapping RDAT parts")
+        }
+    }
+    spans
+}
+
+priv fn rdat_find_part(spans: [RdatSpan], kind: u32) -> Option<RdatSpan> {
+    for sp in spans {
+        if sp.kind == kind {
+            return .Some(sp)
+        }
+    }
+    .None
+}
+
+priv fn rdat_table_bounds(d: [u8], sp: RdatSpan, min_stride: u64) -> (u64, u64) fails { DxilParseError } {
+    let slice = d[sp.data_start..sp.end]
+    let n = rdat_word(slice, 0u64)?.to_u64()
+    let stride = rdat_word(slice, 4u64)?.to_u64()
+    if stride < min_stride || (stride % 4u64) != 0u64 || slice.len() < 8u64 {
+        fail .Invalid("RDAT table count or stride")
+    }
+    let total = try { port_bytes.checked_mul_u64(n, stride)? } catch {
+        _ => fail .Invalid("RDAT table count or stride")
+    }
+    if total != slice.len() - 8u64 {
+        fail .Invalid("RDAT table count or stride")
+    }
+    (n, stride)
+}
+
+/// Strictly parse DXR `RDAT` v0x10 function exports and optional embedded global
+/// root signature from `c` (port of `native_dxil/ray/rdat.rs`).
+pub fn parse_rdat_exports(
+    c: dxbc_core.Container,
+) -> (Vec<dxbc_core.LibraryFunction>, Option<dxbc_core.RootSignatureDesc>) fails { DxilParseError } {
+    let .Some(rdat) = c.part(dxbc_core.FOURCC_RDAT) else {
+        fail .Unsupported("ray library without RDAT")
+    }
+    let spans = rdat_parts(rdat)?
+    let .Some(names_sp) = rdat_find_part(spans, 1u32) else {
+        fail .Invalid("missing RDAT part 1")
+    }
+    let .Some(funcs_sp) = rdat_find_part(spans, 4u32) else {
+        fail .Invalid("missing RDAT part 4")
+    }
+    let names = rdat[names_sp.data_start..names_sp.end]
+    let (count, stride) = rdat_table_bounds(rdat, funcs_sp, 44u64)?
+    let fbase = funcs_sp.data_start + 8u64
+    for i in 0u64..count {
+        let o = fbase + i * stride
+        let mangled = rdat_cstr(names, rdat_word(rdat, o)?)?
+        let unmangled = rdat_cstr(names, rdat_word(rdat, o + 4u64)?)?
+        if mangled.is_empty() || unmangled.is_empty() {
+            fail .Invalid("empty RDAT export name")
+        }
+        let kind = rdat_word(rdat, o + 16u64)?
+        if kind < 7u32 || kind > 12u32 {
+            fail .Unsupported("non-ray RDAT export kind $kind")
+        }
+        if rdat_word(rdat, o + 12u64)? != std.u32.MAX {
+            fail .Unsupported("external library function dependencies")
+        }
+    }
+    let functions = c.library_functions()
+    if count == 0u64 || functions.len() != count {
+        fail .Invalid("missing or truncated RDAT functions")
+    }
+    let root: Option<dxbc_core.RootSignatureDesc> = if c.part(dxbc_core.FOURCC_RTS0) is .Some(blob) {
+        let desc = try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+            e => fail .Invalid("embedded global root: ${e.message()}")
+        }
+        .Some(move desc)
+    } else {
+        .None
+    }
+    if rdat_find_part(spans, 6u32) is .Some(sub_sp) {
+        let (scount, sstride) = rdat_table_bounds(rdat, sub_sp, 16u64)?
+        let sbase = sub_sp.data_start + 8u64
+        for i in 0u64..scount {
+            let o = sbase + i * sstride
+            let kind = rdat_word(rdat, o)?
+            let sname = rdat_cstr(names, rdat_word(rdat, o + 4u64)?)?
+            if kind != 1u32 {
+                fail .Unsupported("embedded state subobject \"$sname\" kind $kind")
+            }
+            if root.is_some() {
+                fail .Unsupported("multiple embedded global roots")
+            }
+            let .Some(raw_sp) = rdat_find_part(spans, 5u32) else {
+                fail .Invalid("missing RDAT part 5")
+            }
+            let start = rdat_word(rdat, o + 8u64)?.to_u64()
+            let len = rdat_word(rdat, o + 12u64)?.to_u64()
+            let end = try { port_bytes.checked_add_u64(start, len)? } catch {
+                _ => fail .Invalid("RDAT global root extent")
+            }
+            let raw_len = raw_sp.end - raw_sp.data_start
+            if end > raw_len {
+                fail .Invalid("RDAT global root extent")
+            }
+            let blob = rdat[raw_sp.data_start + start..raw_sp.data_start + end]
+            let desc = try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+                e => fail .Invalid("embedded global root: ${e.message()}")
+            }
+            root = .Some(move desc)
+        }
+    }
+    (functions, root)
+}
+
+priv fn import_record_struct(r: Import, id: u64) -> (str, u32) fails { DxilParseError } {
+    if id >= r.value_types.len() || r.value_types[id] >= r.types.len() {
+        fail .Invalid("expected private record pointer")
+    }
+    let .Pointer(elem, 0) = r.types[r.value_types[id]] else {
+        fail .Invalid("expected private record pointer")
+    }
+    if elem >= r.types.len() {
+        fail .Invalid("expected record type")
+    }
+    let .Struct(sname, _) = r.types[elem].clone() else {
+        fail .Invalid("expected record type")
+    }
+    let bytes = storage_bytes(r.types, elem)?
+    (sname, bytes)
+}
+
+priv fn collect_ray_record_bytes(r: Import) -> Map<Location, u32> fails { DxilParseError } {
+    let out: Map<Location, u32> = Map.new()
+    for b in r.ir.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee } = inst.op else { continue }
+            if opcode != 157u32 && opcode != 158u32 && opcode != 159u32 && opcode != 160u32 {
+                continue
+            }
+            let .Function(fn_name) = r.ir.value(callee)?.data else {
+                fail err_invalid("bad DXIL callee").at(inst.loc.to_string())
+            }
+            if opcode == 160u32 {
+                if inst.args.len() != 1 {
+                    fail err_invalid("expected one library resource").at(inst.loc.to_string())
+                }
+                let aid = inst.args[0]
+                if aid >= r.value_types.len() || r.value_types[aid] >= r.types.len() {
+                    fail err_invalid("expected resource object").at(inst.loc.to_string())
+                }
+                let .Struct(sname, _) = r.types[r.value_types[aid]].clone() else {
+                    fail err_invalid("expected resource object").at(inst.loc.to_string())
+                }
+                if fn_name != "dx.op.createHandleForLib.$sname" {
+                    fail err_invalid("createHandleForLib overload $fn_name disagrees with $sname")
+                        .at(inst.loc.to_string())
+                }
+                continue
+            }
+            if inst.args.is_empty() {
+                fail err_invalid("missing record argument").at(inst.loc.to_string())
+            }
+            let last = inst.args[inst.args.len() - 1u64]
+            let (sname, bytes) = try { import_record_struct(r, last)? } catch {
+                e => fail e.at(inst.loc.to_string())
+            }
+            let prefix = if opcode == 157u32 {
+                "traceRay"
+            } else if opcode == 158u32 {
+                "reportHit"
+            } else {
+                "callShader"
+            }
+            if fn_name != "dx.op.$prefix.$sname" {
+                fail err_invalid("$prefix overload $fn_name disagrees with $sname")
+                    .at(inst.loc.to_string())
+            }
+            out.insert(inst.loc, bytes)
+        }
+    }
+    out
+}
+
+priv fn library_entry_meta(
+    md: Metadata,
+    ir: Shader,
+    profile: dxbc_core.ProgramInfo,
+    f: dxbc_core.LibraryFunction,
+) -> (u64, u64, u64) fails { DxilParseError } {
+    md.profile(ir, profile)?
+    if md.contains("dx.dxrPayloadAnnotations") {
+        fail .Unsupported("ray payload access qualifiers")
+    }
+    if (f.features & 0x100u64) != 0u64 {
+        fail .Unsupported("tiled resources or residency in ray export")
+    }
+    let extra_feat = f.features & (~0x10080Cu64)
+    if extra_feat != 0u64 {
+        fail .Unsupported("ray feature bits ${fmt_hex(extra_feat)}")
+    }
+    let shader_flags: u64 = 0u64
+    let function: Option<u64> = .None
+    let resources: u64 = 0u64
+    for id in md.named_nodes("dx.entryPoints")? {
+        let row = md.node(id)?
+        if row.len() != 5 {
+            fail .Invalid("library metadata row")
+        }
+        let fun = row[0]
+        let name_md = row[1]
+        let sig = row[2]
+        let res = row[3]
+        let props_md = row[4]
+        if fun != 0u64 && md.string(name_md)? != f.name {
+            continue
+        }
+        if sig != 0u64 {
+            fail .Unsupported("ray signature metadata")
+        }
+        let props = md.properties(ir, props_md)?
+        if props.remove(0u32) is .Some(fid) {
+            let flags = ir.bits(md.value(fid)?)?
+            shader_flags |= flags
+            let library_tiled: u64 = if fun == 0u64 { 1u64 << 12 } else { 0u64 }
+            let known: u64 = 3u64
+                | 16u64
+                | 256u64
+                | library_tiled
+                | (1u64 << 13)
+                | (1u64 << 15)
+                | (1u64 << 16)
+                | (1u64 << 23)
+                | (1u64 << 25)
+                | (1u64 << 33)
+            let extra = flags & (~known)
+            if extra != 0u64 {
+                fail .Unsupported("library shader flags ${fmt_hex(extra)}")
+            }
+        }
+        if props.remove(5u32) is .Some(ab_id) {
+            let ab = md.node(ab_id)?
+            if ab.len() != 1 {
+                fail .Invalid("library auto-binding space")
+            }
+            let _ = md.uint(ir, ab[0])?
+        }
+        if fun == 0u64 {
+            resources = res
+        } else {
+            if res != 0u64 {
+                fail .Unsupported("per-entry resource list")
+            }
+            let fv = md.value(fun)?
+            let matches = match ir.value(fv)?.data {
+                .Function(n) => n == f.name
+                _ => false
+            }
+            if !matches {
+                fail .Invalid("metadata names a different function")
+            }
+            function = .Some(fv)
+            let kind: u32 = if props.remove(8u32) is .Some(kid) { md.uint(ir, kid)? } else { 0u32 }
+            let psz: u32 = if props.remove(6u32) is .Some(pid) { md.uint(ir, pid)? } else { 0u32 }
+            let asz: u32 = if props.remove(7u32) is .Some(aid) { md.uint(ir, aid)? } else { 0u32 }
+            if kind < 7u32 || kind > 12u32
+                || dxbc_core.ProgramKind.from_raw(kind.to_u16()) != f.kind
+                || psz != f.payload_size
+                || asz != f.attribute_size
+            {
+                fail .Invalid("RDAT stage or argument sizes disagree with DXIL metadata")
+            }
+        }
+        if props.len() > 0 {
+            fail .Unsupported("ray properties ${fmt_u32_keys(props)}")
+        }
+    }
+    let .Some(fn_id) = function else {
+        fail .Invalid("missing DXIL definition")
+    }
+    (fn_id, resources, shader_flags)
+}
+
+priv fn lower_library_resources(
+    md: Metadata,
+    mut ir: Shader,
+    types: [LlvmType],
+    value_types: [u64],
+    root: u64,
+) -> Map<u64, u64> fails { DxilParseError } {
+    let elem_to_sym: Map<u64, u64> = Map.new()
+    for id in 0u64..ir.values.len() {
+        if ir.values[id].data is .ExternalElement { symbol, index: _ } {
+            elem_to_sym.insert(id, symbol)
+        }
+    }
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Memory(.DescriptorIndex) {
+                if inst.result is .Some(rid) && !inst.args.is_empty() {
+                    elem_to_sym.insert(rid, inst.args[0])
+                }
+            }
+        }
+    }
+    let used: Set<u64> = Set.new()
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Memory(.Load) && !inst.args.is_empty() {
+                let p = inst.args[0]
+                let sym = elem_to_sym.get_cloned(p) ?? p
+                let _ = used.insert(sym)
+            }
+        }
+    }
+    let symbols: Map<u64, u64> = Map.new()
+    if root != 0u64 {
+        if md.named("dx.resources")? != root {
+            fail .Invalid("library entry disagrees with !dx.resources")
+        }
+        let lists = md.node(root)?
+        if lists.len() != 4 {
+            fail .Invalid("expected four library resource classes")
+        }
+        let ids: Set<(u32, u32)> = Set.new()
+        let slots: Vec<SlotEntry> = []
+        for n in 0u64..4u64 {
+            let list = lists[n]
+            if list == 0u64 { continue }
+            let n_u32 = n.to_u32()
+            let .Some(class) = dxbc_core.DescriptorRangeType.from_raw(n_u32) else {
+                fail .Invalid("expected four library resource classes")
+            }
+            for node in md.node(list)? {
+                let fs = md.node(node)?
+                if fs.len() < 2 {
+                    fail .Invalid("short library resource")
+                }
+                let raw_sym = md.value(fs[1])?
+                let sym = match ir.value(raw_sym)?.data {
+                    .ExternalCast(inner) => inner
+                    _ => raw_sym
+                }
+                if !used.contains(sym) {
+                    continue
+                }
+                let valid_ext = match ir.value(sym)?.data {
+                    .External(ename) => !ename.is_empty()
+                    _ => false
+                }
+                if !valid_ext {
+                    fail .Invalid("library binding must identify an external global")
+                }
+                let r = md.resource(ir, class, node)?
+                if r.register == std.u32.MAX || r.space == std.u32.MAX {
+                    fail .Unsupported("unassigned library resource binding")
+                }
+                if !ids.insert((n_u32, r.id)) || symbols.contains(sym) {
+                    fail .Invalid("duplicate library resource declaration")
+                }
+                let hi = r.upper ?? std.u32.MAX
+                slots.push(SlotEntry { class_idx: n_u32, space: r.space, register: r.register, upper: hi })
+                let idx = ir.resources.len()
+                symbols.insert(sym, idx)
+                ir.resources.push(move r)
+            }
+        }
+        slots.sort_by { (a: SlotEntry, b: SlotEntry) -> Ordering =>
+            if a.class_idx != b.class_idx {
+                if a.class_idx < b.class_idx { .Less } else { .Greater }
+            } else if a.space != b.space {
+                if a.space < b.space { .Less } else { .Greater }
+            } else if a.register != b.register {
+                if a.register < b.register { .Less } else { .Greater }
+            } else {
+                .Equal
+            }
+        }
+        for i in 1u64..slots.len() {
+            let prev = slots[i - 1u64]
+            let cur = slots[i]
+            if prev.class_idx == cur.class_idx && prev.space == cur.space && cur.register <= prev.upper {
+                fail .Invalid("overlapping library descriptor ranges")
+            }
+        }
+    }
+    let arrays: Set<u64> = Set.new()
+    for sym in symbols.keys_view() {
+        let .Some(n) = symbols.get_cloned(sym) else { continue }
+        let r = ir.resources[n]
+        if sym >= value_types.len() || value_types[sym] >= types.len() {
+            fail .Invalid("expected library resource pointer")
+        }
+        let .Pointer(elem, 0) = types[value_types[sym]] else {
+            fail .Invalid("expected library resource pointer")
+        }
+        if elem >= types.len() {
+            fail .Invalid("library resource type disagrees with range")
+        }
+        match types[elem] {
+            .Array(_, count) => {
+                let expected: u64 = if r.upper is .Some(hi) {
+                    (hi - r.register).to_u64() + 1u64
+                } else {
+                    0u64
+                }
+                if count != expected {
+                    fail .Invalid("library descriptor array extent differs from metadata")
+                }
+                let _ = arrays.insert(sym)
+            }
+            .Struct(_, _) if r.upper == .Some(r.register) => {}
+            _ => fail .Invalid("library resource type disagrees with range")
+        }
+    }
+    for bi in 0u64..ir.blocks.len() {
+        if ir.blocks[bi].exit.operand() is .Some(v) && elem_to_sym.contains(v) {
+            fail .Invalid("descriptor pointer used by terminator")
+        }
+        for ii in 0u64..ir.blocks[bi].code.len() {
+            if ir.blocks[bi].code[ii].op is .Memory(.Load) && !ir.blocks[bi].code[ii].args.is_empty() {
+                let ptr = ir.blocks[bi].code[ii].args[0]
+                let sym = elem_to_sym.get_cloned(ptr) ?? ptr
+                if symbols.get_cloned(sym) is .Some(n) {
+                    if arrays.contains(sym) != (ptr != sym) {
+                        fail err_invalid("descriptor array requires an element load")
+                            .at(ir.blocks[bi].code[ii].loc.to_string())
+                    }
+                    if ptr != sym {
+                        if ir.values[ptr].data is .ExternalElement { symbol: _, index } {
+                            let reg = try {
+                                port_bytes.checked_add_u32(ir.resources[n].register, index)?
+                            } catch {
+                                _ => fail .Invalid("library descriptor index overflow")
+                            }
+                            ir.values[ptr] = Value { ty: UINT, data: .Bits(reg.to_u64()) }
+                        }
+                        ir.blocks[bi].code[ii].args = [sym, ptr]
+                    }
+                    ir.blocks[bi].code[ii].op = .Memory(.DescriptorLoad)
+                    continue
+                }
+            }
+            for aid in ir.blocks[bi].code[ii].args {
+                if elem_to_sym.contains(aid) {
+                    fail err_unsupported("library element pointer escapes its direct load")
+                        .at(ir.blocks[bi].code[ii].loc.to_string())
+                }
+            }
+            if ir.blocks[bi].code[ii].op is .Memory(.DescriptorIndex) {
+                if ir.blocks[bi].code[ii].args.len() != 2 {
+                    fail .Invalid("library array address operands")
+                }
+                let sym = ir.blocks[bi].code[ii].args[0]
+                let idx_val = ir.blocks[bi].code[ii].args[1]
+                let .Some(n) = symbols.get_cloned(sym) else {
+                    fail .Invalid("unbound library array")
+                }
+                let base_id = ir.values.len()
+                ir.values.push(Value { ty: UINT, data: .Bits(ir.resources[n].register.to_u64()) })
+                let .Some(rid) = ir.blocks[bi].code[ii].result else {
+                    fail .Invalid("missing library index result")
+                }
+                ir.values[rid].ty = UINT
+                ir.blocks[bi].code[ii].args = [idx_val, base_id]
+                ir.blocks[bi].code[ii].op = .Binary { code: 0u32, flags: 0u32 }
+            }
+        }
+    }
+    symbols
+}
+
+/// Parse a DXR `lib_6_*` DXBC container (validating `RDAT` v0x10 and decoding
+/// each ray-stage export in its own isolated LLVM value namespace).
+pub fn parse_library_container(dxil_bytes: [u8]) -> DecodedLibrary fails { DxilParseError } {
+    let container = try { dxbc_core.Container.parse(dxil_bytes)? } catch {
+        e => fail .Invalid(e.message())
+    }
+    check_request_container(container, .None)?
+    if container.is_sm4_bytecode() {
+        fail .Unsupported("legacy SHDR/SHEX bytecode")
+    }
+    let .Some(part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        fail .Invalid("missing DXIL part")
+    }
+    let .Some(profile) = dxbc_core.ProgramInfo.parse(part) else {
+        fail .Invalid("bad DXIL program header")
+    }
+    if profile.kind != .Library {
+        fail .Invalid("expected library program, got ${profile.profile()}")
+    }
+    if profile.major != 6u8 || profile.minor < 3u8 || profile.minor > 8u8 || (profile.dxil_version >> 8) != 1u32 {
+        fail .Unsupported("library profile ${profile.profile()} DXIL ${fmt_hex(profile.dxil_version.to_u64())}")
+    }
+    let bc = try { llvm_bitcode.dxil_part_bitcode(part)? } catch {
+        _ => fail .Invalid("truncated DXIL bitcode")
+    }
+    let module = parse_module(bc)?
+    let md = Metadata.parse(module)?
+    if md.contains("dx.dxrPayloadAnnotations") {
+        fail .Unsupported("ray payload access qualifiers")
+    }
+    let (functions, embedded_root) = parse_rdat_exports(container)?
+    let exports: Vec<LibraryExport> = Vec.with_capacity(functions.len())
+    for f in functions {
+        let reader = Import.library(module)?
+        let (fn_id, root_node, shader_flags) = library_entry_meta(md, reader.ir, profile, f)?
+        for k in reader.ir.globals.keys_view() {
+            if reader.ir.globals.get_view(k) is .Some(g) && g.initial.is_none() {
+                fail .Unsupported("threadgroup storage in ray stage")
+            }
+        }
+        let param_count: u64 = match f.kind {
+            .RayGeneration | .Intersection => 0u64
+            .Miss | .Callable => 1u64
+            .ClosestHit | .AnyHit => 2u64
+            _ => fail .Unsupported("non-ray entry ${f.name}")
+        }
+        let all_sizes: [u32; 2] = [f.payload_size, f.attribute_size]
+        for k in param_count..2u64 {
+            if all_sizes[k] != 0u32 {
+                fail .Invalid("ray function signature for ${f.name}")
+            }
+        }
+        let expected_sizes: Vec<u32> = Vec.with_capacity(param_count)
+        for k in 0u64..param_count {
+            expected_sizes.push(all_sizes[k])
+        }
+        let body_idx = reader.definition_index(module, fn_id)?
+        reader.ir.entry = f.name.clone()
+        reader.ir.disable_optimizations = (shader_flags & 1u64) != 0u64
+        reader.ir.disable_math_refactoring = (shader_flags & 2u64) != 0u64
+        reader.ir.shader_flags = shader_flags
+        reader.ir.wave = WaveContext { profile: .Some(profile), size: .None, declared: (shader_flags & WAVE_SHADER_FLAG) != 0u64 }
+        let res = reader.read_function(module, fn_id, expected_sizes.view_of())?
+        let ir = res.ir
+        ir.precise = precise_locations_for(module, body_idx)
+        u64_check_profile(ir, container, shader_flags)?
+        if ray_query_uses(ir) {
+            ray_query_check_profile(ir, profile, container, shader_flags)?
+        }
+        arrays_check_profile(ir, profile, container, shader_flags)?
+        let symbols = lower_library_resources(md, mut ir, res.types.view_of(), res.value_types.view_of(), root_node)?
+        let _ = cfg_verify(ir)?
+        exports.push(LibraryExport {
+            func: f.clone()
+            ir
+            params: res.params
+            param_sizes: res.param_sizes
+            record_bytes: res.record_bytes
+            symbols
+            profile_minor: profile.minor
+            shader_flags
+        })
+    }
+    DecodedLibrary { profile, embedded_root, exports }
+}
+
+/// Decode every `void()` function body defined in `module` in its own isolated
+/// LLVM value namespace (additive general multi-function decode helper).
+pub fn import_module_functions(module: StreamBlock, kind: ModuleKind) -> Vec<Shader> fails { DxilParseError } {
+    let base = Import.open(module, kind)?
+    let out: Vec<Shader> = Vec.with_capacity(base.definitions.len())
+    for def_id in base.definitions {
+        let reader = Import.open(module, kind)?
+        let name: str = match reader.ir.value(def_id)?.data {
+            .Function(n) => n.clone()
+            _ => ""
+        }
+        let body_idx = reader.definition_index(module, def_id)?
+        reader.ir.entry = move name
+        let ir = reader.read_void(module, def_id)?
+        ir.precise = precise_locations_for(module, body_idx)
+        out.push(move ir)
+    }
+    out
+}

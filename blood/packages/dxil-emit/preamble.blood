@@ -9,6 +9,7 @@ namespace dxil_emit
 @derive(Copy, Eq)
 priv struct HelperFlags {
     pub need_buf_rw: bool
+    pub need_pos_f32: bool
     pub need_pos_f32x4: bool
     pub need_min_max: bool
     pub need_saturate: bool
@@ -30,11 +31,14 @@ priv struct HelperFlags {
     pub need_typed_buffer: bool
     pub need_gather_coord: bool
     pub need_ray_query: bool
+    pub need_ray_trace: bool
+    pub need_spec_flags: bool
 }
 
 priv fn helper_flags_none() -> HelperFlags {
     HelperFlags {
         need_buf_rw: false
+        need_pos_f32: false
         need_pos_f32x4: false
         need_min_max: false
         need_saturate: false
@@ -56,11 +60,14 @@ priv fn helper_flags_none() -> HelperFlags {
         need_typed_buffer: false
         need_gather_coord: false
         need_ray_query: false
+        need_ray_trace: false
+        need_spec_flags: false
     }
 }
 
 priv fn helper_flags_has_fp(f: HelperFlags) -> bool {
-    f.need_min_max
+    f.need_pos_f32
+        || f.need_min_max
         || f.need_saturate
         || f.need_fract
         || f.need_ftou32
@@ -73,6 +80,7 @@ priv fn helper_flags_has_fp(f: HelperFlags) -> bool {
         || f.need_typed_buffer
         || f.need_gather_coord
         || f.need_ray_query
+        || f.need_ray_trace
 }
 
 priv const DESCRIPTOR_ABI_MSL: str = r#"struct PFAddress { device uint* data; };
@@ -358,6 +366,9 @@ priv fn emit_preamble(
     if flags.need_buf_rw {
         out.push_str(BUF_RW_MSL)
     }
+    if flags.need_pos_f32 {
+        out.push_str(dxil_stages.POS_F32_MSL)
+    }
     if flags.need_pos_f32x4 {
         out.push_str(POS_F32X4_MSL)
     }
@@ -418,8 +429,13 @@ priv fn emit_preamble(
     if flags.need_typed_buffer {
         emit_typed_buffer_preamble(mut out)
     }
-    if flags.need_ray_query {
+    if flags.need_ray_trace {
+        out.push_str(dxil_ray.ray_trace_preamble())
+    } else if flags.need_ray_query {
         out.push_str(dxil_ray.ray_query_preamble())
+    }
+    if flags.need_spec_flags {
+        out.push_str("constant uint pf_spec_flags [[function_constant(0)]];\n")
     }
     if cfg.fast_math {
         out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")

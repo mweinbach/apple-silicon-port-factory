@@ -614,11 +614,8 @@ test "honest errors for empty, unknown, WGSL, mismatched producer, and unported 
             is .Err(.UnsupportedFormat { format: .Wgsl, .. })
 
         let unported = [
-            "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil",
-            "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil",
-            "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil",
-            "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil",
             "../crates/dxil-metal/tests/fixtures/ray_paq.dxil",
+            "../crates/dxil-metal/src/native_dxil/fixtures/gather_depth.dxil",
         ]
         for p in unported {
             let data = std.sys.Fs.read(p)?
@@ -829,7 +826,7 @@ test "discover toolchain honors env overrides and rejects invalid SM1-3 compile 
 test "batch translate routes all four native backends and counts outcomes" {
     provide { std.sys.SystemFs } {
         let dxil_cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
-        let dxil_hs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil")?
+        let dxil_hs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
 
         let r_sm13 = ShaderRequest.new(sample_sm13_vs1())
         r_sm13.label = "sm13-vs1"
@@ -1198,5 +1195,36 @@ test "v4 PORT_SHADER_BUILD canonical keys and SpirvMsl tag isolation" {
         assert Producer.SpirvMsl.to_shader_producer() == .Msl
         assert Producer.SpirvMsl.to_shader_producer() != .Naga
         assert SPIRV_MSL_REFLECTION_TAG != PASSTHROUGH_MSL_REFLECTION_TAG
+    }
+}
+
+test "shader_hub respects CompilerPolicy and lowers in-register FP64 DXIL" {
+    provide { std.sys.SystemFs } {
+        check_compiler_policy(.Native)?
+        check_compiler_policy(.PreferNative)?
+        let msc_err = try check_compiler_policy(.Msc)
+        assert msc_err is .Err(e) && e.is_unsupported_backend()
+
+        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let req = ShaderRequest.new(cs)
+        assert translate_with_policy(req, .Native)?.producer == .NativeDxil
+        assert translate_with_policy(req, .PreferNative)?.producer == .NativeDxil
+        assert (try translate_with_policy(req, .Msc)) is .Err(e) && e.is_unsupported_backend()
+
+        // Newly wired HS/DS/MS/ROV stages translate cleanly through shader_hub.
+        let hs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil")?
+        assert translate(ShaderRequest.new(hs))?.stage == .Hull
+        let ds = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil")?
+        assert translate(ShaderRequest.new(ds))?.stage == .Domain
+        let ms = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil")?
+        let ms_t = translate(ShaderRequest.new(ms))?
+        assert ms_t.stage == .Mesh && ms_t.reflection.threadgroup_size.is_some()
+
+        // `lower_dxil_container` lowers `fp64_in_register.cs.dxil` cleanly; `translate` retries on FP64.
+        let fp64 = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/fp64_in_register.cs.dxil")?
+        assert lower_dxil_container(fp64)?.is_some()
+        let fp64_t = translate(ShaderRequest.new(fp64))?
+        assert fp64_t.producer == .NativeDxil
+        assert !fp64_t.warnings.is_empty()
     }
 }

@@ -90,6 +90,8 @@ pub struct MemoryLayout {
     pub group_sync: bool
     /// True iff the shader contains a device-scope UAV fence/barrier.
     pub has_device_fence: bool
+    /// Optional mesh-shader `GetMeshPayload` (170) `(ssa_id, words)` read-only payload.
+    pub payload: Option<(u64, u32)> = .None
 }
 
 /// Construct an empty `MemoryLayout`.
@@ -111,6 +113,7 @@ pub fn MemoryLayout.empty() -> MemoryLayout {
         private_bytes: 0u64
         group_sync: false
         has_device_fence: false
+        payload: .None
     }
 }
 
@@ -302,7 +305,7 @@ pub fn compute_memory_layout_with_inputs(
         fail .Unsupported("${l.shared_aligned_bytes} bytes of threadgroup storage exceeds 32 KiB")
     }
     let no_group = shader.threads[0] == 0u32 || shader.threads[1] == 0u32 || shader.threads[2] == 0u32
-    if l.shared_words != 0u64 && (no_group || shader.graphics.is_some()) {
+    if l.shared_words != 0u64 && (no_group || shader.graphics.is_some() || shader.tessellation.is_some()) {
         fail .Unsupported("threadgroup storage requires a stage with group dimensions")
     }
 
@@ -373,6 +376,21 @@ pub fn compute_memory_layout_with_inputs(
                         aliases.insert(src, move list)
                     }
                 }
+                .Dx { opcode: 170, callee: _ } => {
+                    let .Some(ms) = shader.mesh else {
+                        fail .Invalid("getMeshPayload outside mesh shader")
+                    }
+                    let pw = ms.payload_words()
+                    if pw == 0u32 {
+                        fail .Invalid("getMeshPayload with zero-size mesh payload")
+                    }
+                    if l.payload.is_some() {
+                        fail .Unsupported("multiple getMeshPayload calls")
+                    }
+                    l.borrowed.insert(id, pw)
+                    l.origins.insert(id, id)
+                    l.payload = .Some((id, pw))
+                }
                 _ => fail BindError.Unsupported("unknown pointer producer").at(inst.loc.to_string())
             }
         }
@@ -432,10 +450,18 @@ pub fn compute_memory_layout_with_inputs(
             }
             if inst.op is .Memory(.Atomic(_)) && !inst.args.is_empty() {
                 if l.origins.get_cloned(inst.args[0]) is .Some(base) {
+                    if l.payload is .Some((pid, _)) && base == pid {
+                        fail BindError.Invalid("atomic through read-only mesh payload %$base")
+                            .at(inst.loc.to_string())
+                    }
                     let _ = l.atomics.insert(base)
                 }
             } else if inst.op is .Memory(.Store) && !inst.args.is_empty() {
                 if l.origins.get_cloned(inst.args[0]) is .Some(base) {
+                    if l.payload is .Some((pid, _)) && base == pid {
+                        fail BindError.Invalid("store through read-only mesh payload %$base")
+                            .at(inst.loc.to_string())
+                    }
                     if shader.globals.get_view(base) is .Some(g) && g.initial.is_some() {
                         fail BindError.Invalid("store through immutable global %$base")
                             .at(inst.loc.to_string())

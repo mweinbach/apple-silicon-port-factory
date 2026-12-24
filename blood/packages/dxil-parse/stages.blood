@@ -1,0 +1,984 @@
+namespace dxil_parse
+
+// Amplification/mesh (`mesh/{interface,verify,payload}.rs`) and tessellation
+// (`tessellation/{signature,intrinsic}.rs`) interface parsing, container
+// cross-checks, and opcode verification.
+
+priv const TESS_CONTROL_ROWS: u32 = 960u32
+
+priv fn varying_ident(name: str, index: u32) -> str fails { DxilParseError } {
+    let lower = ascii_lower(name)
+    let raw: [u8] = lower
+    if raw.is_empty() {
+        fail .Invalid("empty semantic name")
+    }
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail .Unsupported("non-identifier semantic name $name")
+        }
+    }
+    "pf_${lower}_$index"
+}
+
+priv fn read_optional_patch_signature(
+    c: dxbc_core.Container,
+) -> Vec<dxbc_core.SignatureParameter> fails { DxilParseError } {
+    let has_patch = for p in c.parts {
+        if p.fourcc == dxbc_core.FOURCC_PSG1 || p.fourcc == dxbc_core.FOURCC_PCSG {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_patch {
+        return []
+    }
+    try {
+        dxbc_core.read_signature(c, .PatchConstant)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+}
+
+priv fn read_sig_required(
+    c: dxbc_core.Container,
+    kind: dxbc_core.SignatureKind,
+) -> Vec<dxbc_core.SignatureParameter> fails { DxilParseError } {
+    try {
+        dxbc_core.read_signature(c, kind)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+}
+
+priv fn check_bounded_u32(ir: Shader, id: u64, limit: u32, what: str) fails { DxilParseError } {
+    ir.defined(id)?
+    if !(ir.value(id)?.data is .Result) && ir.uint(id)? >= limit {
+        fail .Invalid("$what %$id exceeds declared range 0..$limit")
+    }
+}
+
+// --- Amplification / Mesh ---
+
+/// Return the `(first_field_index, row_count)` of mesh signature element `id`.
+pub fn mesh_element(fields: [MeshOutputField], id: u32) -> (u64, u32) fails { DxilParseError } {
+    let first: Option<u64> = .None
+    let count: u32 = 0u32
+    for i in 0u64..fields.len() {
+        if fields[i].row.id == id {
+            if first.is_none() {
+                first = .Some(i)
+            }
+            count += 1u32
+        }
+    }
+    let .Some(idx) = first else {
+        fail .Invalid("unknown mesh signature ID $id")
+    }
+    (idx, count)
+}
+
+priv fn mesh_parse_outputs(
+    m: Metadata,
+    ir: Shader,
+    list: u64,
+    primitive: bool,
+    mut names: Set<str>,
+) -> (Vec<MeshOutputField>, u32) fails { DxilParseError } {
+    let fields: Vec<MeshOutputField> = []
+    let words: u32 = 0u32
+    let occupied: [u32; 32] = [0u32; 32]
+    for r in parse_signature_rows(m, ir, list)? {
+        if r.stream != 0u32 || r.interpolation > 7u32 {
+            fail .Unsupported("mesh stream or interpolation for ${r.name}")
+        }
+        let upper = ascii_upper(r.name)
+        let key = "$upper#${r.index}"
+        if !names.insert(key) {
+            fail .Invalid("duplicate mesh semantic $upper${r.index}")
+        }
+        let (attribute, system, semantic): (str, u32, MeshOutputSemantic) =
+            if r.kind == 0u32 && !upper.starts_with("SV_") {
+                ("user(${varying_ident(upper, r.index)?})", 0u32, .Varying)
+            } else if !primitive && r.kind == 3u32 && upper == "SV_POSITION" {
+                ("position", 1u32, .Position)
+            } else if primitive && r.kind == 4u32 && upper == "SV_RENDERTARGETARRAYINDEX" {
+                ("render_target_array_index", 4u32, .Layer)
+            } else if primitive && r.kind == 5u32 && upper == "SV_VIEWPORTARRAYINDEX" {
+                ("viewport_array_index", 5u32, .Viewport)
+            } else if primitive && r.kind == 10u32 && upper == "SV_PRIMITIVEID" {
+                ("primitive_id", 7u32, .PrimitiveId)
+            } else if primitive && r.kind == 30u32 && upper == "SV_CULLPRIMITIVE" {
+                ("primitive_culled", 25u32, .CullPrimitive)
+            } else {
+                fail .Unsupported("mesh semantic $upper (kind ${r.kind})")
+            }
+        let shape_ok = if system == 0u32 {
+            r.component == 4u32 || r.component == 5u32 || r.component == 9u32
+        } else if system == 1u32 {
+            r.component == 9u32 && r.width == 4u32
+        } else if system == 25u32 {
+            r.component == 1u32 && r.width == 1u32
+        } else {
+            r.component == 5u32 && r.width == 1u32
+        }
+        if !shape_ok
+            || (system != 0u32 && r.index != 0u32)
+            || (r.component != 9u32 && r.interpolation != 1u32)
+        {
+            fail .Unsupported("mesh type or interpolation for $upper")
+        }
+        let mask: u32 = if system == 25u32 && r.register == std.u32.MAX && r.column == 255u32 {
+            1u32
+        } else {
+            if r.register >= 32u32 || r.column + r.width > 4u32 {
+                fail .Invalid("bad packed mesh location for $upper")
+            }
+            let mk = ((1u32 << r.width) - 1u32) << r.column
+            let ri = r.register.to_u64()
+            if (occupied[ri] & mk) != 0u32 {
+                fail .Invalid("overlapping mesh signature for $upper")
+            }
+            occupied[ri] |= mk
+            mk
+        }
+        let offset = words
+        words += r.width
+        fields.push(MeshOutputField { row: r.clone(), offset, attribute, system, semantic, mask })
+    }
+    (fields, words)
+}
+
+priv fn mesh_check_packed(
+    fields: [MeshOutputField],
+    table: [dxbc_core.SignatureParameter],
+) fails { DxilParseError } {
+    if table.len() != fields.len() {
+        fail .Invalid("packed mesh signature length disagrees with DXIL")
+    }
+    for f in fields {
+        let r = f.row
+        let found: Option<u64> = .None
+        for i in 0u64..table.len() {
+            if table[i].matches(r.name, r.index) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail .Invalid("missing packed mesh semantic ${r.name}${r.index}")
+        }
+        let p = table[idx]
+        if p.stream != 0u32 || p.min_precision != 0u32 {
+            fail .Unsupported("mesh output stream or minimum precision")
+        }
+        let component: u32 = if r.component == 4u32 {
+            2u32
+        } else if r.component == 9u32 {
+            3u32
+        } else {
+            1u32
+        }
+        if p.system_value_type != f.system
+            || p.component_type != component
+            || p.register != r.register
+            || p.mask.to_u32() != f.mask
+        {
+            fail .Invalid("packed mesh signature disagrees with ${r.name}${r.index}")
+        }
+    }
+}
+
+priv fn mesh_check_payload_size(bytes: u32) -> u32 fails { DxilParseError } {
+    if bytes > 16384u32 {
+        fail .Invalid("mesh payload exceeds 16 KiB")
+    }
+    if (bytes % 4u32) != 0u32 {
+        fail .Unsupported("sub-dword mesh payload")
+    }
+    bytes
+}
+
+priv fn mesh_parse_interface(
+    m: Metadata,
+    mut ir: Shader,
+    profile: dxbc_core.ProgramInfo,
+    signatures: u64,
+    mut props: Map<u32, u64>,
+) -> MeshInterface fails { DxilParseError } {
+    if profile.minor < 5u8 || profile.dxil_version < 0x105u32 {
+        fail .Invalid("mesh stages require SM 6.5 and DXIL 1.5 or later")
+    }
+    let is_amp = profile.kind == .Amplification
+    let tag: u32 = if is_amp { 10u32 } else { 9u32 }
+    let .Some(node) = props.remove(tag) else {
+        fail .Invalid("missing AS/MS entry properties")
+    }
+    let fs = m.node(node)?
+    if fs.is_empty() {
+        fail .Invalid("empty AS/MS properties")
+    }
+    let dims = m.node(fs[0])?
+    if dims.len() != 3 {
+        fail .Invalid("bad AS/MS numthreads")
+    }
+    let x = m.uint(ir, dims[0])?
+    let y = m.uint(ir, dims[1])?
+    let z = m.uint(ir, dims[2])?
+    if x == 0u32 || y == 0u32 || z == 0u32
+        || std.u32.saturating_mul(std.u32.saturating_mul(x, y), z) > 128u32
+    {
+        fail .Invalid("invalid AS/MS threadgroup size")
+    }
+    let threads: [u32; 3] = [x, y, z]
+    ir.threads = threads
+    let payload_bytes: u32 = 0u32
+    let max_vertices: u32 = 0u32
+    let max_primitives: u32 = 0u32
+    let topology: u32 = 0u32
+    if is_amp {
+        if fs.len() != 2 {
+            fail .Invalid("bad AS entry properties")
+        }
+        payload_bytes = mesh_check_payload_size(m.uint(ir, fs[1])?)?
+    } else {
+        if fs.len() != 5 {
+            fail .Invalid("bad MS entry properties")
+        }
+        max_vertices = m.uint(ir, fs[1])?
+        max_primitives = m.uint(ir, fs[2])?
+        topology = m.uint(ir, fs[3])?
+        payload_bytes = mesh_check_payload_size(m.uint(ir, fs[4])?)?
+        if max_vertices > 256u32 || max_primitives > 256u32 {
+            fail .Invalid("mesh output maximum exceeds 256")
+        }
+        if max_vertices == 0u32 || max_primitives == 0u32 || (topology != 1u32 && topology != 2u32) {
+            fail .Unsupported("mesh output maxima $max_vertices/$max_primitives, topology $topology")
+        }
+    }
+    let v_node: u64 = 0u64
+    let p_node: u64 = 0u64
+    if signatures != 0u64 {
+        let tup = m.node(signatures)?
+        if tup.len() != 3 {
+            fail .Invalid("bad mesh signature tuple")
+        }
+        if tup[0] != 0u64 || (is_amp && (tup[1] != 0u64 || tup[2] != 0u64)) {
+            fail .Invalid("unexpected AS/MS signature")
+        }
+        v_node = tup[1]
+        p_node = tup[2]
+    }
+    let names: Set<str> = Set.new()
+    let (vertices, vertex_words) = mesh_parse_outputs(m, ir, v_node, false, mut names)?
+    let (primitives, primitive_words) = mesh_parse_outputs(m, ir, p_node, true, mut names)?
+    if !is_amp {
+        let has_pos = for f in vertices {
+            if f.system == 1u32 { break true }
+        } else {
+            false
+        }
+        if !has_pos {
+            fail .Unsupported("raster mesh entry requires SV_Position")
+        }
+    }
+    MeshInterface {
+        is_amplification: is_amp
+        threads
+        payload_bytes
+        max_vertices
+        max_primitives
+        topology
+        vertex_words
+        primitive_words
+        vertices
+        primitives
+    }
+}
+
+priv fn mesh_check_container(
+    c: dxbc_core.Container,
+    ms: MeshInterface,
+) -> (u8, u64) fails { DxilParseError } {
+    let stage: u8 = if ms.is_amplification { 14u8 } else { 13u8 }
+    let .Some(p) = c.part(dxbc_core.FOURCC_PSV0) else {
+        fail .Invalid("missing mesh PSV0")
+    }
+    let size = psv_word(p, 0)?
+    let size_end = try {
+        port_bytes.checked_add_u64(size.to_u64(), 4u64)?
+    } catch {
+        _ => fail .Invalid("truncated mesh PSV0 runtime record")
+    }
+    if size_end > p.len() {
+        fail .Invalid("truncated mesh PSV0 runtime record")
+    }
+    if size < 48u32 {
+        fail .Unsupported("mesh PSV0 without group dimensions")
+    }
+    let tx = psv_word(p, 40)?
+    let ty = psv_word(p, 44)?
+    let tz = psv_word(p, 48)?
+    if p[28] != stage || tx != ms.threads[0] || ty != ms.threads[1] || tz != ms.threads[2] {
+        fail .Invalid("PSV0 disagrees with AS/MS entry properties")
+    }
+    if ms.is_amplification {
+        let _ = mesh_check_payload_size(psv_word(p, 4)?)?
+        if psv_word(p, 4)? != ms.payload_bytes {
+            fail .Invalid("PSV0 disagrees with AS payload size")
+        }
+    } else {
+        let w16 = psv_word(p, 16)?
+        let verts = w16 & 0xFFFFu32
+        let prims = w16 >> 16
+        let topo = p[31].to_u32()
+        let pay = mesh_check_payload_size(psv_word(p, 12)?)?
+        if verts != ms.max_vertices || prims != ms.max_primitives || topo != ms.topology || pay != ms.payload_bytes {
+            fail .Invalid("PSV0 disagrees with MS entry properties")
+        }
+    }
+    let inputs = read_sig_required(c, .Input)?
+    if !inputs.is_empty() {
+        fail .Invalid("unexpected AS/MS input signature")
+    }
+    mesh_check_packed(ms.vertices, read_sig_required(c, .Output)?)?
+    mesh_check_packed(ms.primitives, read_optional_patch_signature(c)?)?
+    (stage, 0x2004u64)
+}
+
+priv fn mesh_check_payload_types(ms: MeshInterface, reader: Import) fails { DxilParseError } {
+    for b in reader.ir.blocks {
+        for inst in b.code {
+            let (ptr_opt, callee, family): (Option<u64>, u64, str) = match inst.op {
+                .Dx { opcode: 170, callee: c } => (inst.result, c, "getMeshPayload")
+                .Dx { opcode: 173, callee: c } => (
+                    if inst.args.len() > 3 { .Some(inst.args[3]) } else { .None },
+                    c,
+                    "dispatchMesh",
+                )
+                _ => continue
+            }
+            let .Some(pid) = ptr_opt else {
+                fail err_invalid("missing typed mesh payload pointer").at(inst.loc.to_string())
+            }
+            if pid >= reader.value_types.len() || reader.value_types[pid] >= reader.types.len() {
+                fail err_invalid("missing typed mesh payload pointer").at(inst.loc.to_string())
+            }
+            let .Pointer(elem, actual) = reader.types[reader.value_types[pid]] else {
+                fail err_invalid("missing typed mesh payload pointer").at(inst.loc.to_string())
+            }
+            if elem >= reader.types.len() {
+                fail err_invalid("missing typed mesh payload pointee").at(inst.loc.to_string())
+            }
+            let .Struct(sname, _) = reader.types[elem].clone() else {
+                fail err_unsupported("non-struct mesh payload").at(inst.loc.to_string())
+            }
+            if actual != ADDR_SPACE_PRIVATE && !(family == "dispatchMesh" && actual == ADDR_SPACE_SHARED) {
+                fail err_unsupported("mesh payload address space $actual").at(inst.loc.to_string())
+            }
+            let .Function(fn_name) = reader.ir.value(callee)?.data else {
+                fail err_invalid("missing payload declaration").at(inst.loc.to_string())
+            }
+            if fn_name != "dx.op.$family.$sname" {
+                fail err_invalid("payload overload $fn_name disagrees with $sname").at(inst.loc.to_string())
+            }
+            let bytes = try { storage_bytes(reader.types, elem)? } catch {
+                e => fail e.at(inst.loc.to_string())
+            }
+            if bytes != ms.payload_bytes {
+                fail err_invalid("payload type has $bytes bytes, disagrees with entry").at(inst.loc.to_string())
+            }
+        }
+    }
+}
+
+priv fn mesh_verify(
+    ms: MeshInterface,
+    ir: Shader,
+    inst: Inst,
+    ty: Ty,
+    op: u32,
+    name: str,
+) fails { DxilParseError } {
+    let a = inst.args
+    if op == 170u32 || op == 173u32 {
+        let .Some(family) = strip_prefix_str(name, "dx.op.") else {
+            fail .Invalid("bad payload intrinsic")
+        }
+        let ptr_priv: Ty = .Pointer { space: ADDR_SPACE_PRIVATE, scalar: .None }
+        let ptr_shared: Ty = .Pointer { space: ADDR_SPACE_SHARED, scalar: .None }
+        if op == 170u32 && !ms.is_amplification && family.starts_with("getMeshPayload.") {
+            check_signature(ir, name, ty, a, family, ptr_priv, [])?
+        } else if op == 173u32 && ms.is_amplification && family.starts_with("dispatchMesh.") {
+            if a.len() <= 3 {
+                fail .Invalid("missing DispatchMesh payload")
+            }
+            let pty = ir.ty(a[3])?
+            if pty != ptr_shared && pty != ptr_priv {
+                fail .Invalid("bad DispatchMesh payload type")
+            }
+            check_signature(ir, name, ty, a, family, .Void, [UINT, UINT, UINT, pty])?
+            for id in a {
+                ir.defined(id)?
+            }
+        } else {
+            fail .Invalid("payload operation or stage mismatch")
+        }
+        if ms.payload_words() == 0u32 {
+            fail .Invalid("missing mesh payload")
+        }
+        return
+    }
+    if ms.is_amplification {
+        fail .Invalid("mesh output in amplification stage")
+    }
+    if op == 168u32 {
+        check_signature(ir, name, ty, a, "setMeshOutputCounts", .Void, [UINT, UINT])?
+        check_bounded_u32(ir, a[0], ms.max_vertices + 1u32, "mesh value")?
+        check_bounded_u32(ir, a[1], ms.max_primitives + 1u32, "mesh value")?
+    } else if op == 169u32 {
+        check_signature(ir, name, ty, a, "emitIndices", .Void, [UINT, UINT, UINT, UINT])?
+        check_bounded_u32(ir, a[0], ms.max_primitives, "mesh value")?
+        check_bounded_u32(ir, a[1], ms.max_vertices, "mesh value")?
+        check_bounded_u32(ir, a[2], ms.max_vertices, "mesh value")?
+        if ms.topology == 2u32 {
+            check_bounded_u32(ir, a[3], ms.max_vertices, "mesh value")?
+        } else if !ir.undef(a[3]) && (try ir.uint(a[3])) != .Ok(0u32) {
+            fail .Unsupported("line with a nonzero third index")
+        }
+    } else if op == 171u32 || op == 172u32 {
+        if a.is_empty() {
+            fail .Invalid("missing mesh output ID")
+        }
+        let id = ir.uint(a[0])?
+        let is_v = op == 171u32
+        let (fidx, rows) = if is_v {
+            mesh_element(ms.vertices, id)?
+        } else {
+            mesh_element(ms.primitives, id)?
+        }
+        let field = if is_v { ms.vertices[fidx] } else { ms.primitives[fidx] }
+        let count = if is_v { ms.max_vertices } else { ms.max_primitives }
+        let family = if is_v { "storeVertexOutput" } else { "storePrimitiveOutput" }
+        let (fty, suffix) = if field.row.component == 9u32 { (FLOAT, "f32") } else { (UINT, "i32") }
+        check_signature(ir, name, ty, a, "$family.$suffix", .Void, [UINT, UINT, BYTE, fty, UINT])?
+        check_bounded_u32(ir, a[1], rows, "mesh row")?
+        if ir.uint(a[2])? >= field.row.width {
+            fail .Invalid("mesh output column exceeds signature width")
+        }
+        ir.defined(a[3])?
+        check_bounded_u32(ir, a[4], count, "mesh output index")?
+    } else {
+        fail .Invalid("amplification operation in mesh stage")
+    }
+}
+
+// --- Tessellation (HS / Patch Constant / DS) ---
+
+/// Return the number of packed 16-byte register rows needed by `fields`.
+pub fn tess_rows(fields: [SignatureRow]) -> u32 {
+    let hi: u32 = 0u32
+    for f in fields {
+        let next = f.register + 1u32
+        if next > hi { hi = next }
+    }
+    hi
+}
+
+/// Return the tessellation factor slot (`0..4` outer, `4..6` inner), or `.None`.
+pub fn tess_factor(f: SignatureRow) -> Option<u32> {
+    if f.kind == 25u32 {
+        .Some(f.index)
+    } else if f.kind == 26u32 {
+        .Some(4u32 + f.index)
+    } else {
+        .None
+    }
+}
+
+/// Map a D3D tessellator output topology (`1..=4`) to its raster mesh entry name.
+pub fn tess_mesh_entry(topology: u32) -> str fails { DxilParseError } {
+    match topology {
+        1 => "pf_tess_points"
+        2 => "pf_tess_lines"
+        3 | 4 => "pf_tess_triangles"
+        _ => fail .Invalid("tessellator output topology $topology")
+    }
+}
+
+priv fn tess_mask(f: SignatureRow) -> u32 {
+    ((1u32 << f.width) - 1u32) << f.column
+}
+
+priv fn tess_count(n: u32) -> u32 fails { DxilParseError } {
+    if n >= 1u32 && n <= 32u32 {
+        n
+    } else {
+        fail .Invalid("control point count $n")
+    }
+}
+
+priv fn tess_validate_fields(
+    phase: TessPhase,
+    domain: u32,
+    fields: [SignatureRow],
+    kind: dxbc_core.SignatureKind,
+) -> u32 fails { DxilParseError } {
+    let is_patch = kind == .PatchConstant
+    let occupied: [u32; 32] = [0u32; 32]
+    let names: Set<str> = Set.new()
+    let factors: u32 = 0u32
+    for f in fields {
+        if f.stream != 0u32
+            || (f.component != 4u32 && f.component != 5u32 && f.component != 9u32)
+            || f.interpolation > 7u32
+        {
+            fail .Unsupported("tessellation signature ${f.name}${f.index}")
+        }
+        if f.register >= 32u32 || f.column >= 4u32 || f.column + f.width > 4u32 {
+            fail .Invalid("${f.name}${f.index} register or column")
+        }
+        let mk = tess_mask(f)
+        let ri = f.register.to_u64()
+        let vname = varying_ident(f.name, f.index)?
+        if (occupied[ri] & mk) != 0u32 || !names.insert(vname) {
+            fail .Invalid("overlapping or duplicate ${f.name}${f.index}")
+        }
+        occupied[ri] |= mk
+        let upper = ascii_upper(f.name)
+        if f.kind == 0u32 && !upper.starts_with("SV_") {
+            // User varying / attribute.
+        } else if !is_patch && f.kind == 3u32 && upper == "SV_POSITION"
+            && f.component == 9u32 && f.width == 4u32 && f.index == 0u32
+        {
+            // SV_Position.
+        } else if !is_patch && kind == .Output && phase is .Domain
+            && ((f.kind == 4u32 && upper == "SV_RENDERTARGETARRAYINDEX")
+                || (f.kind == 5u32 && upper == "SV_VIEWPORTARRAYINDEX"))
+            && f.component == 5u32 && f.width == 1u32 && f.index == 0u32
+        {
+            // Domain layer/viewport routing output.
+        } else if is_patch
+            && ((f.kind == 25u32 && upper == "SV_TESSFACTOR")
+                || (f.kind == 26u32 && upper == "SV_INSIDETESSFACTOR"))
+        {
+            let cnt = if f.kind == 25u32 { domain + 1u32 } else { domain - 1u32 }
+            if f.index >= cnt || f.component != 9u32 || f.width != 1u32 || f.interpolation != 0u32 {
+                fail .Invalid("invalid ${f.name}${f.index} for domain $domain")
+            }
+            if tess_factor(f) is .Some(slot) {
+                factors |= 1u32 << slot
+            }
+        } else {
+            fail .Unsupported("${f.name}${f.index} tessellation semantic kind ${f.kind}")
+        }
+    }
+    factors
+}
+
+priv fn tess_parse_interface(
+    m: Metadata,
+    ir: Shader,
+    kind: dxbc_core.ProgramKind,
+    signatures: u64,
+    mut props: Map<u32, u64>,
+) -> TessInterface fails { DxilParseError } {
+    if signatures == 0u64 {
+        fail .Invalid("expected input, output and patch signatures")
+    }
+    let tup = m.node(signatures)?
+    if tup.len() != 3 {
+        fail .Invalid("expected input, output and patch signatures")
+    }
+    let (phase, domain, inputs): (TessPhase, u32, u32) = if kind == .Hull {
+        let .Some(state_id) = props.remove(3u32) else {
+            fail .Invalid("missing hull state")
+        }
+        let fs = m.node(state_id)?
+        if fs.len() != 7 {
+            fail .Invalid("expected seven hull state fields")
+        }
+        let limit_val = m.value(fs[6])?
+        if ir.ty(limit_val)? != FLOAT {
+            fail .Invalid("expected float max tessellation factor")
+        }
+        let limit_bits = ir.uint(limit_val)?
+        let limit_f = std.f32.from_bits(limit_bits)
+        let h = HullInfo {
+            patch_fn: m.value(fs[0])?
+            outputs: tess_count(m.uint(ir, fs[2])?)?
+            partition: m.uint(ir, fs[4])?
+            topology: m.uint(ir, fs[5])?
+            limit_bits
+        }
+        let dom = m.uint(ir, fs[3])?
+        if h.partition < 1u32 || h.partition > 4u32
+            || std.f32.is_nan(limit_f) || limit_f < 1.0f32 || limit_f > 64.0f32
+        {
+            fail .Invalid("partition ${h.partition} or max factor out of range")
+        }
+        let _ = tess_mesh_entry(h.topology)?
+        if h.topology != 1u32 && (dom == 1u32) != (h.topology == 2u32) {
+            fail .Invalid("line topology requires the isoline domain and conversely")
+        }
+        (.Hull(h), dom, tess_count(m.uint(ir, fs[1])?)?)
+    } else {
+        let .Some(state_id) = props.remove(2u32) else {
+            fail .Invalid("missing domain state")
+        }
+        let fs = m.node(state_id)?
+        if fs.len() != 2 {
+            fail .Invalid("expected two domain state fields")
+        }
+        (.Domain, m.uint(ir, fs[0])?, tess_count(m.uint(ir, fs[1])?)?)
+    }
+    if domain < 1u32 || domain > 3u32 {
+        fail .Invalid("tessellator domain $domain")
+    }
+    let input = parse_signature_rows(m, ir, tup[0])?
+    let output = parse_signature_rows(m, ir, tup[1])?
+    let patch = parse_signature_rows(m, ir, tup[2])?
+    let _ = tess_validate_fields(phase, domain, input, .Input)?
+    let _ = tess_validate_fields(phase, domain, output, .Output)?
+    let factors = tess_validate_fields(phase, domain, patch, .PatchConstant)?
+    if phase is .Hull(h) {
+        let expected: u32 = if domain == 1u32 {
+            0x3u32
+        } else if domain == 2u32 {
+            0x17u32
+        } else {
+            0x3Fu32
+        }
+        if factors != expected {
+            fail .Invalid("incomplete domain $domain factors ${fmt_hex(factors.to_u64())}")
+        }
+        if tess_rows(output) * h.outputs > TESS_CONTROL_ROWS {
+            fail .Unsupported("hull control points exceed Metal object payload")
+        }
+    }
+    TessInterface { phase, domain, inputs, input, output, patch }
+}
+
+priv fn tess_system_id(domain: u32, f: SignatureRow) -> u32 {
+    if f.kind == 3u32 { 1u32 }
+    else if f.kind == 4u32 || f.kind == 5u32 { f.kind }
+    else if f.kind == 25u32 && domain == 1u32 { 16u32 - f.index }
+    else if f.kind == 25u32 && domain == 2u32 { 13u32 }
+    else if f.kind == 26u32 && domain == 2u32 { 14u32 }
+    else if f.kind == 25u32 && domain == 3u32 { 11u32 }
+    else if f.kind == 26u32 && domain == 3u32 { 12u32 }
+    else { 0u32 }
+}
+
+priv fn tess_check_packed(
+    domain: u32,
+    c: dxbc_core.Container,
+    fields: [SignatureRow],
+    kind: dxbc_core.SignatureKind,
+) fails { DxilParseError } {
+    let table = if kind == .PatchConstant {
+        read_optional_patch_signature(c)?
+    } else {
+        read_sig_required(c, kind)?
+    }
+    if table.len() != fields.len() {
+        fail .Invalid("tessellation signature length disagrees with DXIL")
+    }
+    let seen: Set<(u32, u32)> = Set.new()
+    for p in table {
+        let found: Option<u64> = .None
+        for i in 0u64..fields.len() {
+            if p.matches(fields[i].name, fields[i].index) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail .Invalid("tessellation semantic disagrees with DXIL")
+        }
+        let f = fields[idx]
+        if p.min_precision != 0u32 || p.stream != 0u32 {
+            fail .Unsupported("minimum precision or stream in tessellation signature")
+        }
+        let component: u32 = if f.component == 4u32 {
+            2u32
+        } else if f.component == 5u32 {
+            1u32
+        } else {
+            3u32
+        }
+        if !seen.insert((f.id, f.row))
+            || p.component_type != component
+            || p.system_value_type != tess_system_id(domain, f)
+            || p.register != f.register
+            || p.mask.to_u32() != tess_mask(f)
+        {
+            fail .Invalid("tessellation ${f.name}${f.index} packing disagrees with DXIL")
+        }
+    }
+}
+
+priv fn tess_check_container(
+    c: dxbc_core.Container,
+    ts: TessInterface,
+) -> (u8, u64) fails { DxilParseError } {
+    tess_check_packed(ts.domain, c, ts.input, .Input)?
+    tess_check_packed(ts.domain, c, ts.output, .Output)?
+    tess_check_packed(ts.domain, c, ts.patch, .PatchConstant)?
+    let stage: u8 = if ts.phase is .Domain { 4u8 } else { 3u8 }
+    let has_route = for f in ts.output {
+        if f.kind == 4u32 || f.kind == 5u32 { break true }
+    } else {
+        false
+    }
+    if has_route && c.part(dxbc_core.FOURCC_SFI0).is_some() && (c.feature_flags() & 0x2000u64) == 0u64 {
+        fail .Invalid("SFI0 omits domain viewport or layer output")
+    }
+    if c.part(dxbc_core.FOURCC_PSV0) is .Some(p) {
+        let w4 = psv_word(p, 4)?
+        let w8 = psv_word(p, 8)?
+        let w12 = psv_word(p, 12)?
+        let mismatch = match ts.phase {
+            .Hull(h) | .Patch(h) => w8 != h.outputs || psv_word(p, 16)? != h.topology
+            .Domain => {
+                let has_pos = for f in ts.output {
+                    if f.kind == 3u32 { break true }
+                } else {
+                    false
+                }
+                let want: u32 = if has_pos { 1u32 } else { 0u32 }
+                (w8 & 255u32) != want
+            }
+        }
+        if mismatch || w4 != ts.inputs || w12 != ts.domain {
+            fail .Invalid("PSV0 disagrees with tessellation state")
+        }
+    }
+    (stage, 0x2004u64)
+}
+
+/// Return `true` iff `op` is a tessellation signature or system-value intrinsic (`4, 5, 103..=108`).
+pub fn tess_handles(op: u32) -> bool {
+    op == 4u32 || op == 5u32 || (op >= 103u32 && op <= 108u32)
+}
+
+/// Resolved tessellation signature lane for a load/store intrinsic.
+@derive(Copy, Eq, Show)
+pub struct TessLane {
+    pub register: u32
+    pub component: u32
+    pub rows: u32
+    pub column: u32
+    pub dynamic_mask: u32
+}
+
+/// Resolve the target register, row span, and physical column for `op` in `ts`.
+pub fn tess_find_lane(
+    ts: TessInterface,
+    ir: Shader,
+    args: [u64],
+    op: u32,
+) -> TessLane fails { DxilParseError } {
+    if args.len() < 3 {
+        fail .Invalid("short signature operation")
+    }
+    let table_kind: u32 = match (ts.phase, op) {
+        (_, 4) => 0u32
+        (.Hull(_) | .Domain, 5) | (.Patch(_), 103) => 1u32
+        (.Domain, 104) | (.Patch(_), 106) => 2u32
+        _ => fail .Invalid("tessellation opcode $op invalid for current phase")
+    }
+    let id = ir.uint(args[0])?
+    let rows: u32 = 0u32
+    let found_reg: u32 = 0u32
+    let found_comp: u32 = 0u32
+    let found_width: u32 = 0u32
+    let found_col: u32 = 0u32
+    let found_dyn: u32 = 0u32
+    let fields_len: u64 = if table_kind == 0u32 {
+        ts.input.len()
+    } else if table_kind == 1u32 {
+        ts.output.len()
+    } else {
+        ts.patch.len()
+    }
+    for i in 0u64..fields_len {
+        let f = if table_kind == 0u32 {
+            ts.input[i]
+        } else if table_kind == 1u32 {
+            ts.output[i]
+        } else {
+            ts.patch[i]
+        }
+        if f.id == id {
+            if rows == 0u32 {
+                found_reg = f.register
+                found_comp = f.component
+                found_width = f.width
+                found_col = f.column
+                found_dyn = f.dynamic_mask
+            }
+            rows += 1u32
+        }
+    }
+    if rows == 0u32 {
+        fail .Invalid("unknown signature id $id")
+    }
+    check_bounded_u32(ir, args[1], rows, "signature row")?
+    let column = ir.uint(args[2])?
+    if column >= found_width {
+        fail .Invalid("column outside signature element")
+    }
+    if ir.value(args[1])?.data is .Result {
+        if op == 5u32 || op == 106u32 {
+            fail .Unsupported("indirect tessellation output row")
+        }
+        if (found_dyn & (1u32 << column)) == 0u32 {
+            fail .Invalid("dynamic row missing from DXIL signature index mask")
+        }
+    }
+    TessLane {
+        register: found_reg
+        component: found_comp
+        rows
+        column: found_col + column
+        dynamic_mask: found_dyn
+    }
+}
+
+priv fn tess_verify(
+    ts: TessInterface,
+    ir: Shader,
+    inst: Inst,
+    ty: Ty,
+    op: u32,
+    name: str,
+) fails { DxilParseError } {
+    let a = inst.args
+    if op == 4u32 || op == 5u32 || op == 103u32 || op == 104u32 || op == 106u32 {
+        let lane = tess_find_lane(ts, ir, a, op)?
+        let (fty, suffix) = if lane.component == 9u32 { (FLOAT, "f32") } else { (UINT, "i32") }
+        let family = if op == 4u32 {
+            "loadInput"
+        } else if op == 5u32 {
+            "storeOutput"
+        } else if op == 103u32 {
+            "loadOutputControlPoint"
+        } else if op == 104u32 {
+            "loadPatchConstant"
+        } else {
+            "storePatchConstant"
+        }
+        if op == 4u32 || op == 103u32 {
+            check_signature(ir, name, ty, a, "$family.$suffix", fty, [UINT, UINT, BYTE, UINT])?
+            let count = match (ts.phase, op) {
+                (.Patch(h), 103) => h.outputs
+                _ => ts.inputs
+            }
+            check_bounded_u32(ir, a[3], count, "control point")?
+        } else if op == 104u32 {
+            check_signature(ir, name, ty, a, "$family.$suffix", fty, [UINT, UINT, BYTE])?
+        } else {
+            check_signature(ir, name, ty, a, "$family.$suffix", .Void, [UINT, UINT, BYTE, fty])?
+            ir.defined(a[3])?
+        }
+    } else if op == 105u32 && ts.phase is .Domain {
+        check_signature(ir, name, ty, a, "domainLocation.f32", FLOAT, [BYTE])?
+        let n: u32 = if ts.domain == 2u32 { 3u32 } else { 2u32 }
+        if ir.uint(a[0])? >= n {
+            fail .Invalid("domain location component")
+        }
+    } else if op == 107u32 && ts.phase is .Hull(_) {
+        check_signature(ir, name, ty, a, "outputControlPointID.i32", UINT, [])?
+    } else if op == 108u32 {
+        check_signature(ir, name, ty, a, "primitiveID.i32", UINT, [])?
+    } else {
+        fail .Invalid("opcode $op in tessellation phase")
+    }
+}
+
+priv fn tess_check_body(ts: TessInterface, ir: Shader, plan: VerifyPlan) fails { DxilParseError } {
+    for k in ir.globals.keys_view() {
+        if ir.globals.get_view(k) is .Some(g) && g.initial.is_none() {
+            fail .Unsupported("group storage or resource write in tessellation")
+        }
+    }
+    for r in plan.access {
+        if r.write {
+            fail .Unsupported("group storage or resource write in tessellation")
+        }
+    }
+    let writes: Vec<[u8; 32]> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        writes.push([0u8; 32])
+    }
+    for b in 0u64..ir.blocks.len() {
+        for inst in ir.blocks[b].code {
+            let .Dx { opcode: op, callee: _ } = inst.op else { continue }
+            if op == 5u32 || op == 106u32 {
+                let lane = tess_find_lane(ts, ir, inst.args, op)?
+                let reg = (lane.register + ir.uint(inst.args[1])?).to_u64()
+                writes[b][reg] |= (1u32 << lane.column).to_u8()
+            } else if !tess_handles(op)
+                && math_signature(op).is_none()
+                && op != 57u32 && op != 59u32 && op != 62u32 && op != 63u32
+                && op != 65u32 && op != 66u32 && op != 68u32 && op != 72u32
+                && op != 73u32 && op != 139u32 && (op < 216u32 || op > 218u32)
+            {
+                fail err_unsupported("opcode $op in tessellation").at(inst.loc.to_string())
+            }
+        }
+    }
+    if ir.blocks.is_empty() {
+        fail .Invalid("missing entry block")
+    }
+    let incoming: Vec<Option<[u8; 32]>> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        incoming.push(.None)
+    }
+    incoming[0] = .Some([0u8; 32])
+    let todo: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+    let is_patch = ts.phase is .Patch(_)
+    while head < todo.len() {
+        let b = todo[head]
+        head += 1u64
+        let .Some(cur) = incoming[b] else { continue }
+        for r in 0u64..32u64 {
+            cur[r] |= writes[b][r]
+        }
+        if ir.blocks[b].exit is .Return {
+            let out_len = if is_patch { ts.patch.len() } else { ts.output.len() }
+            for i in 0u64..out_len {
+                let f = if is_patch { ts.patch[i] } else { ts.output[i] }
+                let mk = (((1u32 << f.width) - 1u32) << f.column).to_u8()
+                if (cur[f.register.to_u64()] & mk) != mk {
+                    fail .Unsupported("block $b returns incomplete ${f.name}${f.index}")
+                }
+            }
+        }
+        for next in ir.blocks[b].exit.targets() {
+            if next >= incoming.len() {
+                fail .Invalid("missing successor")
+            }
+            if incoming[next] is .Some(old) {
+                let merged = cur
+                let changed = false
+                for r in 0u64..32u64 {
+                    merged[r] &= old[r]
+                    if merged[r] != old[r] {
+                        changed = true
+                    }
+                }
+                if changed {
+                    incoming[next] = .Some(merged)
+                    todo.push(next)
+                }
+            } else {
+                incoming[next] = .Some(cur)
+                todo.push(next)
+            }
+        }
+    }
+}

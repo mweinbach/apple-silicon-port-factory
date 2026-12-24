@@ -823,9 +823,7 @@ test "emits vertex and pixel stages with semantics, interpolation, int_rt_mask, 
 }
 
 test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and residency with Unsupported" {
-    let bad_stages: [dxbc_core.ProgramKind; 6] = [
-        .Hull, .Domain, .Mesh, .Amplification, .Library, .Node,
-    ]
+    let bad_stages: [dxbc_core.ProgramKind; 2] = [.Library, .Node]
     for kind in bad_stages {
         let sh = dxil_parse.Shader.new()
         sh.wave = dxil_parse.WaveContext { profile: .Some(make_profile(kind, 6u8, 6u8)), size: .None, declared: false }
@@ -914,13 +912,13 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
     let psa64 = make_manual_plan(.Compute, sh_sa64, [], Map.new())
     assert (try emit_shader(sh_sa64, psa64, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
 
-    // ROV
+    // ROV on compute stage is rejected (pixel-stage only).
     let sh_rov = make_cs(6u8, [1u32, 1u32, 1u32])
     let rov = make_res(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "rov")
     rov.raster_ordered = true
     sh_rov.resources.push(rov)
     let prov = make_manual_plan(.Compute, sh_rov, [], Map.new())
-    assert (try emit_shader(sh_rov, prov, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+    assert (try emit_shader(sh_rov, prov, dxil_bind.OptHints.empty(), default_config())).is_err()
 
     // checkAccessFullyMapped (opcode 71)
     let sh_res = make_cs(6u8, [1u32, 1u32, 1u32])

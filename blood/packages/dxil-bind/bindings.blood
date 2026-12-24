@@ -81,6 +81,7 @@ pub struct ResourceAccess {
     pub atomic: bool
     pub globally_coherent: bool
     pub counter: bool
+    pub raster_ordered: bool = false
     pub sampled: bool
     pub texel_load: bool
     pub comparison: bool
@@ -115,6 +116,7 @@ pub fn ResourceAccess.declared(
         atomic: false
         globally_coherent: r.globally_coherent
         counter: r.counter
+        raster_ordered: r.raster_ordered
         sampled: false
         texel_load: false
         comparison: r.comparison_sampler
@@ -152,7 +154,7 @@ pub fn ResourceAccess.needs_texture_read_write_for(
     if a.class != .Uav {
         return false
     }
-    if a.globally_coherent && a.kind.texture_component().is_some() {
+    if (a.globally_coherent || a.raster_ordered) && a.kind.texture_component().is_some() {
         return true
     }
     let a_sing = a.count == .Some(1u32) && !a.globally_coherent
@@ -450,9 +452,16 @@ priv fn check_descriptor_slot(
         | .Texture1dArray { .. }
         | .Texture2d { .. }
         | .Texture2dArray { .. }
+        | .Texture2dMs { .. }
+        | .Texture2dMsArray { .. }
         | .Texture3d { .. }
         | .TextureCube { .. }
         | .TextureCubeArray { .. } => {
+            if a.kind.is_multisampled()
+                && (a.class != .Srv || a.write || a.atomic || a.sampled || a.comparison)
+            {
+                fail .Invalid("multisample texture requires read-only SRV texel load or dimensions")
+            }
             if slot == null_entry {
                 return
             }
@@ -770,6 +779,8 @@ pub struct BindingPlan {
     pub locations: Vec<shader_types.ResourceLocation>
     /// Optimization side-table (starts as `OptHints.empty()`).
     pub hints: OptHints
+    /// True iff any declared or heap-annotated resource uses rasterizer-ordered views.
+    pub has_raster_order: bool = false
 }
 
 /// Return the `(is_sampler, bind_point)` pairs for SM 6.6 direct heaps actually used by `plan`.

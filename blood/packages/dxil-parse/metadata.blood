@@ -328,16 +328,19 @@ priv fn view_kind(
             .Structured { stride: detail }
         }
         12 => fail .Unsupported("structure stride $detail")
-        1 | 2 | 4 | 5 | 6 | 7 | 9 => {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
             if !typed_buffer_channel_valid(detail) {
                 fail .Unsupported("texture component $detail")
             }
             match shape {
                 1 => .Texture1d { component: detail }
                 2 => .Texture2d { component: detail }
+                3 if class == .Srv => .Texture2dMs { component: detail }
                 4 => .Texture3d { component: detail }
                 6 => .Texture1dArray { component: detail }
                 7 => .Texture2dArray { component: detail }
+                8 if class == .Srv => .Texture2dMsArray { component: detail }
+                3 | 8 => fail .Invalid("multisample UAV")
                 5 if class == .Srv => .TextureCube { component: detail }
                 9 if class == .Srv => .TextureCubeArray { component: detail }
                 _ => fail .Invalid("cube UAV")
@@ -449,7 +452,8 @@ pub fn Metadata.resource(
             if rest_len != 2 {
                 fail .Invalid("bad resource fields")
             }
-            if m.uint(ir, fields[7])? != 0u32 {
+            let samples = m.uint(ir, fields[7])?
+            if shape != 3u32 && shape != 8u32 && samples != 0u32 {
                 fail .Unsupported("multisample SRV")
             }
             fields[8]
@@ -491,7 +495,7 @@ pub fn Metadata.resource(
                 }
                 .AccelerationStructure
             }
-            1 | 2 | 4 | 5 | 6 | 7 | 9 | 10 | 12 => {
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 => {
                 let prop_key = if shape == 12u32 { 1u32 } else { 0u32 }
                 let .Some(detail_md) = props.remove(prop_key) else {
                     fail .Invalid("missing component type or structure stride")
@@ -692,9 +696,9 @@ pub fn Metadata.entry(
         }
         metadata_numthreads(m, mut ir, mut props)?
     } else if profile.kind == .Hull || profile.kind == .Domain {
-        fail .Unsupported("tessellation stage interface (${profile.kind.short_name()}) is deferred")
+        ir.tessellation = .Some(tess_parse_interface(m, ir, profile.kind, signatures, mut props)?)
     } else if profile.kind == .Mesh || profile.kind == .Amplification {
-        fail .Unsupported("mesh/amplification stage interface (${profile.kind.short_name()}) is deferred")
+        ir.mesh = .Some(mesh_parse_interface(m, mut ir, profile, signatures, mut props)?)
     } else {
         if profile.kind == .Geometry {
             ir.geometry = .Some(geometry_parse_state(m, ir, props.remove(1u32))?)
@@ -744,6 +748,14 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
             stage = st
             features = ft
         }
+    } else if ir.tessellation is .Some(ts) {
+        let (st, ft) = tess_check_container(c, ts)?
+        stage = st
+        features = ft
+    } else if ir.mesh is .Some(ms) {
+        let (st, ft) = mesh_check_container(c, ms)?
+        stage = st
+        features = ft
     } else if ir.geometry.is_some() {
         fail .Invalid("geometry state without graphics interface")
     }
@@ -778,7 +790,7 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
     if size >= 36u32 && p[28] != stage {
         fail .Invalid("PSV0 stage disagreement")
     }
-    if stage == 5u8 && size >= 48u32 {
+    if (stage == 5u8 || stage == 13u8 || stage == 14u8) && size >= 48u32 {
         let tx = psv_word(p, 40)?
         let ty = psv_word(p, 44)?
         let tz = psv_word(p, 48)?

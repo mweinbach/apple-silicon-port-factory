@@ -643,7 +643,7 @@ priv fn usage_of(r: ResourceAccess) -> dxil_parse.ResourceUsage {
         atomic: r.atomic
         sampled: r.sampled
         texel_load: r.texel_load
-        raster_ordered: false
+        raster_ordered: r.raster_ordered
         globally_coherent: r.globally_coherent
         counter: r.counter
         comparison: r.comparison
@@ -755,8 +755,9 @@ pub fn resolve_handle_inst(
                 if sampler != (class == .Sampler) {
                     fail .Invalid("annotation disagrees with selected heap")
                 }
-                if (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32 {
-                    fail .Unsupported("excluded feature: raster_order (ROV)")
+                let is_rov = (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32
+                if is_rov && class != .Uav {
+                    fail .Invalid("raster order on a non-UAV heap handle")
                 }
                 if kind == .AccelerationStructure && class != .Srv {
                     fail .Invalid("acceleration structure heap binding must be SRV")
@@ -783,6 +784,7 @@ pub fn resolve_handle_inst(
                     atomic: false
                     globally_coherent: (basic & PROP_GLOBALLY_COHERENT_BIT) != 0u32
                     counter: class == .Uav && (basic & PROP_COUNTER_OR_CMP_BIT) != 0u32 && (basic & PROP_UAV_BIT) != 0u32
+                    raster_ordered: is_rov
                     sampled: false
                     texel_load: false
                     comparison: sampler && (basic & PROP_COUNTER_OR_CMP_BIT) != 0u32

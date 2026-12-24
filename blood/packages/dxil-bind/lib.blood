@@ -170,6 +170,10 @@ pub const SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP: u64 = 1u64 << 31
 /// DXIL `ResourceProperties.Basic` raster-order bit (bit 13).
 pub const RESOURCE_PROP_RASTER_ORDER: u32 = 1u32 << 13
 
+/// Canonical Metal entry names for explicit `native_ordered_routing`.
+pub const ORDERED_VERTEX_ENTRY: str = "pf_ordered_vertex_v1"
+pub const ORDERED_FRAGMENT_ENTRY: str = "pf_ordered_fragment_v1"
+
 /// Allowed `shader_types.CompileOptions.compatibility_flags` bits for SM 6.0-6.8.
 pub const ALLOWED_COMPAT_FLAGS: u32 = dxbc_core.COMPAT_BOUNDS_CHECK
     | dxbc_core.COMPAT_VERTEX_POSITION_INF_TO_NAN
@@ -209,6 +213,12 @@ pub struct StageEmitConfig {
     pub direct_resource_heap: bool
     /// True when the root signature enables `SAMPLER_HEAP_DIRECTLY_INDEXED`.
     pub direct_sampler_heap: bool
+    /// True when `pf_spec_flags [[function_constant(0)]]` specialization emission is enabled.
+    pub function_constants: bool = false
+    /// True when ROV layered/viewport fragment inputs route via flat `[[user(...)]]` varyings.
+    pub ordered_routing: bool = false
+    /// Standalone ordered-fragment partner inputs when auto-routed.
+    pub standalone_ordered_inputs: Option<shader_types.OrderedFragmentInputs> = .None
 }
 
 /// Return the default Metal entry point name for `stage`.
@@ -218,6 +228,10 @@ pub fn default_entry_name(stage: shader_types.ShaderStage) -> str {
         .Vertex => "port_vertex"
         .Fragment => "port_fragment"
         .Geometry => "port_geometry"
+        .Hull => "pf_tess_object_v2"
+        .Domain => "pf_tess_domain_v3"
+        .Mesh => "port_mesh"
+        .Amplification => "port_amplification"
         _ => "port_shader"
     }
 }
@@ -252,12 +266,46 @@ pub fn StageEmitConfig.from_options(
     rtz_half_pack: bool,
 ) -> StageEmitConfig fails { BindError } {
     validate_compile_options(stage, opts)?
-    let function_name: str = match opts.metal_function_name {
-        .Some(n) => n.clone()
-        .None => default_entry_name(stage)
-    }
-    if function_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
-        fail .Invalid("reserved standalone ordered pixel entry")
+    let has_rov = stage == .Fragment && shader_has_raster_order(shader)
+    let standalone_ordered_inputs: Option<shader_types.OrderedFragmentInputs> = .None
+    let ordered_routing = false
+    let function_name: str = if opts.native_ordered_routing {
+        if opts.metal_function_name.is_some() || opts.geometry_tessellation_emulation {
+            fail .Unsupported("ordered routing requires the ordinary linked vertex and pixel stages")
+        }
+        if stage == .Fragment && !has_rov {
+            fail .Invalid("ordered routing requires a raster-ordered pixel shader")
+        }
+        ordered_routing = true
+        if stage == .Vertex { ORDERED_VERTEX_ENTRY } else { ORDERED_FRAGMENT_ENTRY }
+    } else if has_rov && opts.native_fragment.is_none() {
+        let oi_opt: Option<shader_types.OrderedFragmentInputs> = if shader.graphics is .Some(g) { ordered_fragment_inputs(g) } else { .None }
+        if oi_opt is .Some(oi) {
+            if opts.metal_function_name.is_some() {
+                fail .Unsupported("custom entry name for a standalone ordered pixel")
+            }
+            ordered_routing = true
+            standalone_ordered_inputs = .Some(oi)
+            shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY
+        } else {
+            let n = match opts.metal_function_name {
+                .Some(s) => s.clone()
+                .None => default_entry_name(stage)
+            }
+            if n == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
+                fail .Invalid("reserved standalone ordered pixel entry")
+            }
+            move n
+        }
+    } else {
+        let n = match opts.metal_function_name {
+            .Some(s) => s.clone()
+            .None => default_entry_name(stage)
+        }
+        if n == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
+            fail .Invalid("reserved standalone ordered pixel entry")
+        }
+        move n
     }
     if !is_valid_msl_identifier(function_name) {
         fail .Unsupported("Metal entry name \"$function_name\"")
@@ -293,6 +341,9 @@ pub fn StageEmitConfig.from_options(
             && (rflags & dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0u32
         direct_sampler_heap: !is_local
             && (rflags & dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED) != 0u32
+        function_constants: false
+        ordered_routing
+        standalone_ordered_inputs
     }
 }
 
@@ -380,6 +431,8 @@ pub struct OptHints {
     /// Potentially non-uniform fragment block indices (populated when at least one
     /// entry in `fragment_gradients` has `masked == true`).
     pub varying_blocks: Set<u64> = Set.new()
+    /// True when `pf_spec_flags [[function_constant(0)]]` emission is requested.
+    pub function_constants: bool = false
 }
 
 /// Construct an empty `OptHints` (for unoptimized emission).
@@ -396,6 +449,7 @@ pub fn OptHints.empty() -> OptHints {
         masked_rendezvous: .None
         fragment_gradients: Map.new()
         varying_blocks: Set.new()
+        function_constants: false
     }
 }
 
@@ -412,6 +466,7 @@ pub fn OptHints.is_empty(h: OptHints) -> bool {
         && h.masked_rendezvous.is_none()
         && h.fragment_gradients.is_empty()
         && h.varying_blocks.is_empty()
+        && !h.function_constants
 }
 
 /// Record a narrowed 4-bit component read mask (`1..=15`, or `0` for dead) for SSA load `id`.
@@ -493,18 +548,18 @@ pub fn OptHints.is_unobserved_edge(h: OptHints, phi: u64, predecessor: u64) -> b
 
 // --- Stage, shader-model, option, and feature admission ---
 
-/// Validate that a `dxbc_core.ProgramKind` is in the supported CS/VS/PS/GS subset.
+/// Validate that a `dxbc_core.ProgramKind` is in the supported CS/VS/PS/GS/HS/DS/MS/AS subset.
 pub fn check_program_kind(kind: dxbc_core.ProgramKind) -> shader_types.ShaderStage fails { BindError } {
     match kind {
         .Compute => .Compute
         .Vertex => .Vertex
         .Pixel => .Fragment
         .Geometry => .Geometry
-        .Hull => fail .Unsupported("excluded stage: hull shader")
-        .Domain => fail .Unsupported("excluded stage: domain shader")
-        .Mesh => fail .Unsupported("excluded stage: mesh shader")
-        .Amplification => fail .Unsupported("excluded stage: amplification shader")
-        .Library => fail .Unsupported("excluded stage: library shader")
+        .Hull => .Hull
+        .Domain => .Domain
+        .Mesh => .Mesh
+        .Amplification => .Amplification
+        .Library => fail .Unsupported("excluded stage: library shader (use plan_library)")
         .Node => fail .Unsupported("excluded stage: node (work graph) shader")
         .RayGeneration | .Intersection | .AnyHit | .ClosestHit | .Miss | .Callable => {
             fail .Unsupported("excluded stage: raytracing (${kind.short_name()})")
@@ -513,26 +568,26 @@ pub fn check_program_kind(kind: dxbc_core.ProgramKind) -> shader_types.ShaderSta
     }
 }
 
-/// Validate that a `shader_types.ShaderStage` is in the supported CS/VS/PS/GS subset.
+/// Validate that a `shader_types.ShaderStage` is in the supported single-entry subset.
 pub fn check_supported_stage(stage: shader_types.ShaderStage) fails { BindError } {
     match stage {
-        .Compute | .Vertex | .Fragment | .Geometry => {}
-        .Hull | .Domain | .Mesh | .Amplification => {
-            fail .Unsupported("excluded stage: ${stage.as_str()}")
-        }
+        .Compute | .Vertex | .Fragment | .Geometry | .Hull | .Domain | .Mesh | .Amplification => {}
         s if s.is_ray_tracing() => fail .Unsupported("excluded stage: raytracing (${s.as_str()})")
         other => fail .Unsupported("excluded stage: ${other.as_str()}")
     }
 }
 
-/// Return the `D3D12_SHADER_VISIBILITY` integer for a supported stage
-/// (`0` = ALL for compute, `1` = VERTEX, `4` = GEOMETRY, `5` = PIXEL).
+/// Return the `D3D12_SHADER_VISIBILITY` integer for a supported stage.
 pub fn stage_visibility(stage: shader_types.ShaderStage) -> u32 fails { BindError } {
     match stage {
         .Compute => 0u32
         .Vertex => 1u32
+        .Hull => 2u32
+        .Domain => 3u32
         .Geometry => 4u32
         .Fragment => 5u32
+        .Amplification => 6u32
+        .Mesh => 7u32
         other => fail .Unsupported("excluded stage: ${other.as_str()}")
     }
 }
@@ -545,6 +600,10 @@ pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStag
             fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.8)")
         }
         st
+    } else if shader.mesh is .Some(ms) {
+        if ms.is_amplification { .Amplification } else { .Mesh }
+    } else if shader.tessellation is .Some(ts) {
+        if ts.phase is .Domain { .Domain } else { .Hull }
     } else if shader.geometry.is_some() {
         .Geometry
     } else if shader.graphics is .Some(g) {
@@ -557,8 +616,24 @@ pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStag
     }
     match stage {
         .Compute => {
-            if shader.graphics.is_some() {
-                fail .Invalid("compute shader carries a graphics interface")
+            if shader.graphics.is_some() || shader.mesh.is_some() || shader.tessellation.is_some() {
+                fail .Invalid("compute shader carries a non-compute interface")
+            }
+        }
+        .Mesh | .Amplification => {
+            let .Some(ms) = shader.mesh else {
+                fail .Invalid("${stage.as_str()} shader missing mesh interface")
+            }
+            if ms.is_amplification != (stage == .Amplification) {
+                fail .Invalid("mesh/amplification interface kind mismatch")
+            }
+        }
+        .Hull | .Domain => {
+            let .Some(ts) = shader.tessellation else {
+                fail .Invalid("${stage.as_str()} shader missing tessellation interface")
+            }
+            if (ts.phase is .Domain) != (stage == .Domain) {
+                fail .Invalid("hull/domain interface kind mismatch")
             }
         }
         .Vertex => {
@@ -602,8 +677,8 @@ pub fn validate_compile_options(
     if opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
         fail .Unsupported("excluded feature: raytracing compile options")
     }
-    if opts.native_ordered_routing {
-        fail .Unsupported("excluded feature: raster_order ordered routing")
+    if opts.native_ordered_routing && stage != .Vertex && stage != .Fragment {
+        fail .Invalid("ordered routing on a non-raster stage")
     }
     if opts.function_constant_space.is_some()
         || opts.framebuffer_fetch_space.is_some()
@@ -622,8 +697,9 @@ pub fn validate_compile_options(
         fail .Unsupported("sample_mask is only supported on pixel shaders")
     }
     if stage != .Compute {
-        if opts.geometry_tessellation_emulation
-            || opts.input_topology.is_some()
+        let allow_tess = (stage == .Hull || stage == .Domain) && opts.geometry_tessellation_emulation
+        if (opts.geometry_tessellation_emulation && !allow_tess)
+            || (opts.input_topology.is_some() && !allow_tess)
             || opts.stage_in_mode != .MetalVertexFetch
             || opts.dual_source_blending == .ForceEnabled
             || opts.depth_feedback == .ForceEnabled
@@ -650,6 +726,10 @@ priv fn bind_err_from_ray(e: dxil_ray.RayError) -> BindError {
 priv fn stage_for_feature_check(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
     if shader.wave.profile is .Some(prof) {
         check_program_kind(prof.kind)?
+    } else if shader.mesh is .Some(ms) {
+        if ms.is_amplification { .Amplification } else { .Mesh }
+    } else if shader.tessellation is .Some(ts) {
+        if ts.phase is .Domain { .Domain } else { .Hull }
     } else if shader.geometry.is_some() {
         .Geometry
     } else if shader.graphics is .Some(g) {
@@ -698,18 +778,34 @@ priv fn property_basic_word(shader: dxil_parse.Shader, id: u64) -> Option<u32> {
     }
 }
 
+/// Return `true` iff `shader` declares or annotates any rasterizer-ordered view.
+pub fn shader_has_raster_order(shader: dxil_parse.Shader) -> bool {
+    if (shader.shader_flags & SHADER_FLAG_RASTER_ORDER) != 0u64 {
+        return true
+    }
+    for r in shader.resources {
+        if r.raster_ordered {
+            return true
+        }
+    }
+    for id in 0u64..shader.values.len() {
+        if property_basic_word(shader, id) is .Some(basic)
+            && (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Reject deferred DXIL features (DXR raytracing library ops, SM 6.9 SER/DXR 1.2,
-/// unsupported wave/quad ops or contexts, adjacency/unsupported geometry state,
-/// `raster_order`, 64-bit UAV/shared atomics, mesh/node intrinsics) honestly
-/// with `.Unsupported`.
+/// unsupported wave/quad ops or contexts, non-pixel `raster_order`, 64-bit
+/// UAV/shared atomics, work-graph node intrinsics) honestly with `.Unsupported`.
 pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
     if shader.geometry is .Some(gs) {
         check_geometry_state(gs)?
     }
     let flags = shader.shader_flags
-    if (flags & SHADER_FLAG_RASTER_ORDER) != 0u64 {
-        fail .Unsupported("excluded feature: raster_order (ROV)")
-    }
     let has_rt11_flag = (flags & SHADER_FLAG_RAYTRACING_TIER_1_1) != 0u64
     let has_tlas = false
     let has_ray_query_op = false
@@ -730,18 +826,18 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             }
             has_tlas = true
         }
-        if r.raster_ordered {
-            fail .Unsupported("excluded feature: raster_order (ROV)")
-        }
     }
     for id in 0u64..shader.values.len() {
         if property_basic_word(shader, id) is .Some(basic) {
             if (basic & 255u32) == 16u32 {
                 has_tlas = true
             }
-            if (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32 {
-                fail .Unsupported("excluded feature: raster_order (ROV)")
-            }
+        }
+    }
+    if shader_has_raster_order(shader) {
+        let st = stage_for_feature_check(shader)?
+        if st != .Fragment {
+            fail .Invalid("rasterizer-ordered UAV outside a pixel shader")
         }
     }
     for b in shader.blocks {
@@ -765,8 +861,8 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
                     fail .Unsupported("excluded feature: wave opcode $opcode")
                 }
             }
-            if is_mesh_opcode(opcode) {
-                fail .Unsupported("excluded stage: mesh/amplification instruction")
+            if is_mesh_opcode(opcode) && (shader.mesh.is_none() || opcode < 168u32 || opcode > 173u32) {
+                fail .Unsupported("excluded stage: mesh/amplification instruction (opcode $opcode)")
             }
             if is_node_opcode(opcode) {
                 fail .Unsupported("excluded stage: node (work graph) instruction")
@@ -803,18 +899,20 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             e => fail bind_err_from_ray(e)
         }
         if shader.wave.profile is .Some(prof) {
-            if !(prof.major == 6u8 && prof.minor >= 5u8 && prof.minor <= 8u8) {
-                try {
-                    dxil_ray.validate_shader_model(prof.major, prof.minor, true)?
-                } catch {
-                    e => fail bind_err_from_ray(e)
-                }
+            try {
+                dxil_ray.validate_shader_model(prof.major, prof.minor, true)?
+            } catch {
+                e => fail bind_err_from_ray(e)
             }
         }
     }
     if has_wave_meta || has_wave_op {
         let wave_stage = stage_for_feature_check(shader)?
-        if wave_stage != .Compute && wave_stage != .Fragment {
+        if wave_stage != .Compute
+            && wave_stage != .Fragment
+            && wave_stage != .Mesh
+            && wave_stage != .Amplification
+        {
             fail .Unsupported("excluded feature: wave operations in ${wave_stage.as_str()} shader")
         }
         if shader.wave.size.is_some() && wave_stage != .Compute {
@@ -964,6 +1062,18 @@ pub fn plan_shader_with_profile(
     // accumulate usage, validate UAV/counter rules, and derive `RootIndex` proofs.
     let built = build_bindings(shader, move verify_plan, root_sig_opt, visibility)?
 
+    // Validate ROV stage & resource rules (port of `raster_order.rs`).
+    let has_raster_order = for r in built.access {
+        if r.raster_ordered {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_raster_order {
+        check_raster_order_stage(shader, built.access, config.ordered_routing)?
+    }
+
     // Compute AS0 constant tables, AS3 TGSM, private allocas, and pointer origins.
     let memory = compute_memory_layout(shader)?
     let uav_ordering = analyze_uav_ordering(shader, built.access, built.handles)?
@@ -995,7 +1105,16 @@ pub fn plan_shader_with_profile(
                 pp.standalone = .Some(standalone)
             }
             pp.writes = writes
-            let st_info = graphics_stage_info(g, shader, .Some(pp.clone()), opts)?
+            let st_info: shader_types.StageInfo = if config.standalone_ordered_inputs is .Some(oi) {
+                let so = pp.standalone ?? shader_types.StandaloneOutputs.empty()
+                .OrderedStandaloneFragment {
+                    inputs: oi
+                    outputs: so
+                    discards: shader_uses_opcode(shader, 82u32)
+                }
+            } else {
+                graphics_stage_info(g, shader, .Some(pp.clone()), opts)?
+            }
             final_pixel = .Some(pp)
             st_info
         }
@@ -1007,6 +1126,68 @@ pub fn plan_shader_with_profile(
                 fail .Invalid("geometry shader missing geometry state")
             }
             geometry_stage_info(g, gs, opts)?
+        }
+        .Amplification => {
+            let .Some(ms) = shader.mesh else {
+                fail .Invalid("amplification shader missing mesh interface")
+            }
+            .Amplification {
+                threadgroup_size: ms.threads
+                max_payload_size_in_bytes: ms.payload_bytes
+            }
+        }
+        .Mesh => {
+            let .Some(ms) = shader.mesh else {
+                fail .Invalid("mesh shader missing mesh interface")
+            }
+            .Mesh {
+                threadgroup_size: ms.threads
+                max_vertex_output_count: ms.max_vertices
+                max_primitive_output_count: ms.max_primitives
+                primitive_topology: ms.topology
+                max_payload_size_in_bytes: ms.payload_bytes
+            }
+        }
+        .Hull => {
+            let .Some(ts) = shader.tessellation else {
+                fail .Invalid("hull shader missing tessellation interface")
+            }
+            let h = match ts.phase {
+                .Hull(hi) | .Patch(hi) => hi
+                .Domain => fail .Invalid("hull shader carries domain phase")
+            }
+            let stride = dxil_parse.tess_rows(ts.output)
+            let patch_rows = dxil_parse.tess_rows(ts.patch)
+            let tpp = std.num.max(ts.inputs, h.outputs)
+            .Hull {
+                max_patches_per_object_threadgroup: 1u32
+                max_object_threads_per_patch: tpp
+                patch_constants_size: patch_rows * 16u32
+                patch_constant_function: ""
+                static_payload_size: 0u32
+                payload_size_per_patch: 960u32 * 16u32 + 512u32 + 160u32 + 16u32
+                input_control_point_count: ts.inputs
+                output_control_point_count: h.outputs
+                output_control_point_size: stride * 16u32
+                tessellator_domain: ts.domain
+                tessellator_partitioning: h.partition
+                tessellator_output_primitive: h.topology
+                tessellation_type_half: false
+                max_tessellation_factor_bits: h.limit_bits
+            }
+        }
+        .Domain => {
+            let .Some(ts) = shader.tessellation else {
+                fail .Invalid("domain shader missing tessellation interface")
+            }
+            .Domain {
+                tessellator_domain: ts.domain
+                max_input_prims_per_mesh_threadgroup: 8u32
+                input_control_point_count: ts.inputs
+                input_control_point_size: dxil_parse.tess_rows(ts.input) * 16u32
+                patch_constants_size: dxil_parse.tess_rows(ts.patch) * 16u32
+                tessellation_type_half: false
+            }
         }
         _ => fail .Unsupported("excluded stage: ${stage.as_str()}")
     }
@@ -1039,6 +1220,7 @@ pub fn plan_shader_with_profile(
         reflection
         locations: built.locations
         hints: OptHints.empty()
+        has_raster_order
     }
 }
 

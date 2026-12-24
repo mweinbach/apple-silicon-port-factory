@@ -401,6 +401,8 @@ pub enum ResourceKind {
     Texture1dArray { component: u32 }
     Texture2d { component: u32 }
     Texture2dArray { component: u32 }
+    Texture2dMs { component: u32 }
+    Texture2dMsArray { component: u32 }
     Texture3d { component: u32 }
     TextureCube { component: u32 }
     TextureCubeArray { component: u32 }
@@ -425,6 +427,8 @@ pub fn ResourceKind.texture_component(k: ResourceKind) -> Option<u32> {
         | .Texture1dArray { component }
         | .Texture2d { component }
         | .Texture2dArray { component }
+        | .Texture2dMs { component }
+        | .Texture2dMsArray { component }
         | .Texture3d { component }
         | .TextureCube { component }
         | .TextureCubeArray { component } => .Some(component)
@@ -437,10 +441,12 @@ pub fn ResourceKind.dxil_code(k: ResourceKind) -> u32 {
     match k {
         .Texture1d { .. } => 1
         .Texture2d { .. } => 2
+        .Texture2dMs { .. } => 3
         .Texture3d { .. } => 4
         .TextureCube { .. } => 5
         .Texture1dArray { .. } => 6
         .Texture2dArray { .. } => 7
+        .Texture2dMsArray { .. } => 8
         .TextureCubeArray { .. } => 9
         .TypedBuffer { .. } => 10
         .Raw => 11
@@ -449,6 +455,11 @@ pub fn ResourceKind.dxil_code(k: ResourceKind) -> u32 {
         .Sampler => 14
         .AccelerationStructure => 16
     }
+}
+
+/// Return `true` iff `k` is a multisampled 2D texture (`Texture2DMS` or `Texture2DMSArray`).
+pub fn ResourceKind.is_multisampled(k: ResourceKind) -> bool {
+    k is .Texture2dMs { .. } | .Texture2dMsArray { .. }
 }
 
 /// One declared resource range from `!dx.resources`.
@@ -584,6 +595,7 @@ pub struct SignatureField {
     pub interpolation: InterpolationMode
     pub register: u32
     pub mask: u32
+    pub stream: u32 = 0u32
 }
 
 /// Checked VS/PS/GS entry signature metadata (port of `graphics::Interface`).
@@ -602,6 +614,105 @@ pub struct GeometryState {
     pub max_vertices: u32
     pub topology: u32
     pub instances: u32
+    pub stream_mask: u32 = 1u32
+}
+
+/// Semantic classification for a mesh-shader vertex or primitive output field.
+@derive(Copy, Eq, Show)
+pub enum MeshOutputSemantic {
+    Varying
+    Position
+    Layer
+    Viewport
+    PrimitiveId
+    CullPrimitive
+}
+
+/// One validated mesh-shader vertex or primitive output element.
+@derive(Eq, Show)
+pub struct MeshOutputField {
+    pub row: SignatureRow
+    pub offset: u32
+    pub attribute: str
+    pub system: u32
+    pub semantic: MeshOutputSemantic
+    pub mask: u32
+}
+
+/// Checked amplification or mesh shader entry metadata (port of `mesh::Interface`).
+@derive(Eq, Show)
+pub struct MeshInterface {
+    pub is_amplification: bool
+    pub threads: [u32; 3]
+    pub payload_bytes: u32
+    pub max_vertices: u32
+    pub max_primitives: u32
+    pub topology: u32
+    pub vertex_words: u32
+    pub primitive_words: u32
+    pub vertices: Vec<MeshOutputField>
+    pub primitives: Vec<MeshOutputField>
+}
+
+/// Return the mesh/amplification payload size in 32-bit words.
+pub fn MeshInterface.payload_words(m: MeshInterface) -> u32 {
+    m.payload_bytes / 4u32
+}
+
+/// Hull shader control-point / patch-constant state (port of `tessellation::Hull`).
+@derive(Copy, Eq, Show)
+pub struct HullInfo {
+    pub patch_fn: u64
+    pub outputs: u32
+    pub partition: u32
+    pub topology: u32
+    pub limit_bits: u32
+}
+
+/// Which tessellation entry function an IR `Shader` represents.
+@derive(Copy, Eq, Show)
+pub enum TessPhase {
+    Hull(HullInfo)
+    Patch(HullInfo)
+    Domain
+}
+
+/// Checked hull/patch-constant/domain entry metadata (port of `tessellation::Interface`).
+@derive(Eq, Show)
+pub struct TessInterface {
+    pub phase: TessPhase
+    pub domain: u32
+    pub inputs: u32
+    pub input: Vec<SignatureRow>
+    pub output: Vec<SignatureRow>
+    pub patch: Vec<SignatureRow>
+}
+
+/// Both functions of a decoded hull shader (control-point body + patch-constant body).
+pub struct HullPair {
+    pub control_point: Shader
+    pub patch_constant: Shader
+}
+
+/// One decoded ray-tracing library export from `lib_6_*`.
+pub struct LibraryExport {
+    pub func: dxbc_core.LibraryFunction
+    pub ir: Shader
+    pub params: Vec<u64>
+    pub param_sizes: Vec<u32>
+    /// Byte size of the struct operand for `TraceRay` (157), `ReportHit` (158), or `CallShader` (159).
+    pub record_bytes: Map<Location, u32>
+    /// External global value ID -> index in `ir.resources`.
+    pub symbols: Map<u64, u64>
+    pub profile_minor: u8
+    pub shader_flags: u64
+}
+
+/// Decoded DXR `lib_6_*` library container (validated `RDAT` + decoded exports).
+pub struct DecodedLibrary {
+    pub profile: dxbc_core.ProgramInfo
+    pub embedded_root: Option<dxbc_core.RootSignatureDesc>
+    pub exports: Vec<LibraryExport>
 }
 
 /// Decoded DXIL shader module/function in stage-independent SSA form.
@@ -629,6 +740,8 @@ pub struct Shader {
     pub values: Vec<Value>
     pub refined_control_points: bool
     pub blocks: Vec<Block>
+    pub mesh: Option<MeshInterface> = .None
+    pub tessellation: Option<TessInterface> = .None
 }
 
 /// Construct an empty default `Shader`.
@@ -652,6 +765,8 @@ pub fn Shader.new() -> Shader {
         values: []
         refined_control_points: false
         blocks: []
+        mesh: .None
+        tessellation: .None
     }
 }
 

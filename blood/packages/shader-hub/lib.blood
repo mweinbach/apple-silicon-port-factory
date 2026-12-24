@@ -10,6 +10,10 @@ pub const HUB_API_VERSION: u32 = 1u32
 /// `PORT_SHADER_BUILD`).
 pub const ENV_SHADER_BUILD: str = shader_cache.ENV_SHADER_BUILD
 
+/// Environment variable selecting the Direct3D shader compiler policy
+/// (`native`, `prefer-native`, or `msc`). Mirrors `shader_types.ENV_SHADER_COMPILER`.
+pub const ENV_SHADER_COMPILER: str = shader_types.ENV_SHADER_COMPILER
+
 /// Domain separator for non-SM1-3 sealed `shader_hub` cache keys.
 priv const HUB_CACHE_KEY_DOMAIN: str = "port-factory/shader-hub/v1"
 
@@ -421,6 +425,9 @@ pub struct ShaderRequest {
     /// Optional explicit build fingerprint overriding `PORT_SHADER_BUILD` in cache keys.
     /// Empty means inherit `PORT_SHADER_BUILD` when called through env-aware entrypoints.
     pub build_id: str = ""
+    /// Optional Direct3D compiler policy (`.None` defaults to `CompilerPolicy.Native`).
+    /// `CompilerPolicy.Msc` fails honestly with `ToolchainUnavailable` (`is_unsupported_backend`).
+    pub policy: Option<shader_types.CompilerPolicy> = .None
 }
 
 /// Construct a `ShaderRequest` by copying `bytes` into an owned buffer with strict defaults.
@@ -647,7 +654,7 @@ pub fn capabilities() -> HubCapabilities {
             can_translate: true
             can_compile: true
             default_producer: .Some(.NativeDxil)
-            notes: "DXBC-wrapped DXIL SM 6.0-6.6 CS/VS/PS subset via native_dxil"
+            notes: "DXBC-wrapped DXIL SM 6.0-6.8 CS/VS/PS/GS/HS/DS/MS/AS via native_dxil (plus DXR lib_6_* via translate_library)"
         },
         FormatSupport {
             format: .Spirv
@@ -714,12 +721,12 @@ pub fn capabilities() -> HubCapabilities {
         BackendCapability {
             producer: .NativeDxil
             format: .DxilSm6
-            supported_stages: [.Vertex, .Fragment, .Compute]
+            supported_stages: [.Vertex, .Fragment, .Compute, .Geometry, .Hull, .Domain, .Mesh, .Amplification]
             min_msl_std: .Metal4_0
             max_msl_std: .Metal4_1
             supports_root_signature: true
             supports_profile: true
-            notes: "SM 6.0-6.6 CS/VS/PS; HS/DS/GS/MS/AS/raytracing/SM 6.7+ fail honestly with UnsupportedShader"
+            notes: "SM 6.0-6.8 CS/VS/PS/GS/HS/DS/MS/AS with ROV, Texture2dMs, GS adjacency/streams, and inline RayQuery; unsupported ops/stages fail honestly with UnsupportedShader"
         },
         BackendCapability {
             producer: .SpirvMsl

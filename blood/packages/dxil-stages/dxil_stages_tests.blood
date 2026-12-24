@@ -719,15 +719,18 @@ test "geometry shader strip expansion alternating winding and limits" {
     assert lower_gs_view_id(gs)? == "pf_view_id"
 
     assert (try lower_emit_stream(gs, 1u32)) is .Err(.Unsupported(_))
-    assert (try lower_cut_stream(2u32)) is .Err(.Unsupported(_))
+    assert lower_cut_stream(2u32)? == "((void)0);"
+    assert (try lower_cut_stream(4u32)) is .Err(.Invalid(_))
     assert (try lower_emit_then_cut_stream(gs, 3u32)) is .Err(.Unsupported(_))
 
-    let multi_stream = GsConfig { stream_mask: 0b11u32, ..sample_gs_tri_strip_cfg() }
-    assert (try multi_stream.validate()) is .Err(.Unsupported(_))
+    // Multi-stream requires `Point` output topology; non-point multi-stream stays rejected.
+    let multi_stream_bad = GsConfig { stream_mask: 0b11u32, ..sample_gs_tri_strip_cfg() }
+    assert (try multi_stream_bad.validate()) is .Err(.Unsupported(_))
+    // `LineAdj` and `TriangleAdj` are now supported.
     let line_adj = GsConfig { input_primitive: .LineAdj, ..sample_gs_tri_strip_cfg() }
-    assert (try line_adj.validate()) is .Err(.Unsupported(_))
+    line_adj.validate()?
     let tri_adj = GsConfig { input_primitive: .TriangleAdj, ..sample_gs_tri_strip_cfg() }
-    assert (try tri_adj.validate()) is .Err(.Unsupported(_))
+    tri_adj.validate()?
     let over_v = GsConfig {
         max_vertex_count: 257u32
         outputs: [
@@ -934,4 +937,123 @@ test "emit_gs_signature_with_params and emit_gs_prologue helpers" {
     assert !pro.contains("PFGsPrimOut cur_p")
     let gs_tri = sample_gs_tri_strip_cfg()
     assert emit_gs_prologue(gs_tri)?.contains("PFGsPrimOut cur_p = {};")
+}
+
+test "mesh_check_link and SetMeshOutputCounts dominance verifier" {
+    provide { std.sys.SystemFs } {
+        let as_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/mesh.as.dxil")?
+        let ms_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/mesh.ms.dxil")?
+        let direct_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/mesh_direct.ms.dxil")?
+        let ps_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/mesh.ps.dxil")?
+
+        let (as_info, ms_info) = mesh_check_link(.Some(as_bytes), ms_bytes, .Some(ps_bytes))?
+        assert as_info is .Some(.Amplification { .. })
+        assert ms_info is .Mesh { .. }
+
+        let (no_as, direct_info) = mesh_check_link(.None, direct_bytes, .Some(ps_bytes))?
+        assert no_as.is_none()
+        assert direct_info is .Mesh { .. }
+
+        // Mesh expecting an AS payload cannot be linked without an AS (and vice versa).
+        assert (try mesh_check_link(.None, ms_bytes, .None)).is_err()
+        assert (try mesh_check_link(.Some(as_bytes), direct_bytes, .None)).is_err()
+
+        // Valid `mesh.ms.dxil` passes `verify_set_mesh_output_counts`.
+        let ms_sh = dxil_parse.parse_container(ms_bytes)?
+        verify_set_mesh_output_counts(ms_sh)?
+
+        // Empty mesh shader with no mesh writes is valid; writes without dominating `168`,
+        // duplicate `168`, in-loop `168`, and divergent `168` all fail verification.
+        let empty_sh = dxil_parse.Shader.new()
+        empty_sh.blocks = [dxil_parse.Block.empty()]
+        verify_set_mesh_output_counts(empty_sh)?
+
+        let fn_168 = 0u64
+        let c3 = 1u64
+        let cond = 2u64
+        let fn_169 = 3u64
+        let vals: Vec<dxil_parse.Value> = [
+            dxil_parse.Value { ty: .Other, data: .Function("dx.op.setMeshOutputCounts") }
+            dxil_parse.Value { ty: dxil_parse.UINT, data: .Bits(3u64) }
+            dxil_parse.Value { ty: dxil_parse.BOOL, data: .Result }
+            dxil_parse.Value { ty: .Other, data: .Function("dx.op.emitIndices") }
+        ]
+        let call168 = dxil_parse.Inst {
+            loc: dxil_parse.Location { block: 0u64, instruction: 0u64 }
+            result: .None
+            op: .Dx { opcode: 168u32, callee: fn_168 }
+            args: [c3, c3]
+        }
+        let call169 = dxil_parse.Inst {
+            loc: dxil_parse.Location { block: 0u64, instruction: 1u64 }
+            result: .None
+            op: .Dx { opcode: 169u32, callee: fn_169 }
+            args: [c3, c3, c3, c3]
+        }
+        let missing_sh = dxil_parse.Shader.new()
+        missing_sh.values = vals.clone()
+        missing_sh.blocks = [dxil_parse.Block { code: [call169.clone()], exit: .Return }]
+        assert (try verify_set_mesh_output_counts(missing_sh)).is_err()
+
+        let dup_sh = dxil_parse.Shader.new()
+        dup_sh.values = vals.clone()
+        dup_sh.blocks = [dxil_parse.Block { code: [call168.clone(), call168.clone()], exit: .Return }]
+        assert (try verify_set_mesh_output_counts(dup_sh)).is_err()
+
+        let loop_sh = dxil_parse.Shader.new()
+        loop_sh.values = vals.clone()
+        loop_sh.blocks = [
+            dxil_parse.Block { code: [], exit: .Jump(1u64) }
+            dxil_parse.Block { code: [call168.clone()], exit: .Branch { cond, yes: 1u64, no: 2u64 } }
+            dxil_parse.Block.empty()
+        ]
+        assert (try verify_set_mesh_output_counts(loop_sh)).is_err()
+
+        let div_sh = dxil_parse.Shader.new()
+        div_sh.values = vals.clone()
+        div_sh.blocks = [
+            dxil_parse.Block { code: [], exit: .Branch { cond, yes: 1u64, no: 2u64 } }
+            dxil_parse.Block { code: [call168.clone()], exit: .Jump(2u64) }
+            dxil_parse.Block { code: [call169], exit: .Return }
+        ]
+        assert (try verify_set_mesh_output_counts(div_sh)).is_err()
+
+        let unif_div = dxil_parse.Shader.new()
+        unif_div.values = vals
+        unif_div.blocks = [
+            dxil_parse.Block { code: [], exit: .Jump(1u64) }
+            dxil_parse.Block { code: [call168], exit: .Return }
+        ]
+        let varying: Set<u64> = Set.new()
+        let _ = varying.insert(1u64)
+        assert (try verify_set_mesh_output_counts_with_varying(unif_div, varying)).is_err()
+    }
+}
+
+test "gs non-zero row indexing and multi-stream point topology" {
+    let gs = GsConfig {
+        input_primitive: .TriangleAdj
+        output_topology: .Point
+        max_vertex_count: 8u32
+        stream_mask: 0b11u32
+        inputs: [
+            GsInputAttr { id: 0u32, row: 0u32, name: "TEXCOORD", index: 0u32, field: "tc0", component: .Float, width: 4u32 }
+            GsInputAttr { id: 0u32, row: 1u32, name: "TEXCOORD", index: 1u32, field: "tc1", component: .Float, width: 4u32 }
+        ]
+        outputs: [
+            GsOutputAttr { id: 0u32, row: 0u32, stream: 0u32, name: "SV_Position", field: "pos", semantic: .Position, component: .Float, width: 4u32 }
+            GsOutputAttr { id: 1u32, row: 0u32, stream: 1u32, name: "TEXCOORD", field: "s1", semantic: .Varying, component: .Float, width: 2u32 }
+        ]
+    }
+    gs.validate()?
+    let r0 = lower_gs_load_input_row(gs, 0u32, 0u32, 0u32, "0u")?
+    let r1 = lower_gs_load_input_row(gs, 0u32, 1u32, 2u32, "5u")?
+    assert r0.contains("tc0") && r1.contains("tc1")
+    let e0 = lower_emit_stream(gs, 0u32)?
+    let e1 = lower_emit_stream(gs, 1u32)?
+    assert e0.contains("pf_gs_emit") && e1.contains("pf_gs_emit_stream1")
+    let rt = emit_gs_runtime(gs)?
+    assert rt.contains("PFGsStream1Out")
+    let sig = emit_gs_signature(gs)?
+    assert sig.contains("pf_so1") && sig.contains("pf_so_count1")
 }

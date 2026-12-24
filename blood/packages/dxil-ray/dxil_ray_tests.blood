@@ -110,12 +110,15 @@ test "shader model and ray descriptor constant validation" {
     assert !is_supported_shader_model(6u8, 4u8, true)
     assert is_supported_shader_model(6u8, 5u8, true)
     assert is_supported_shader_model(6u8, 6u8, true)
-    assert !is_supported_shader_model(6u8, 7u8, false)
+    assert is_supported_shader_model(6u8, 7u8, false)
+    assert is_supported_shader_model(6u8, 8u8, true)
+    assert !is_supported_shader_model(6u8, 9u8, false)
     assert !is_supported_shader_model(5u8, 1u8, false)
 
     assert (try validate_shader_model(6u8, 2u8, false)) is .Err(.Invalid(_))
     assert (try validate_shader_model(6u8, 4u8, true)) is .Err(.Invalid(_))
-    assert (try validate_shader_model(6u8, 7u8, true)) is .Err(.Unsupported(_))
+    validate_shader_model(6u8, 7u8, true)?
+    validate_shader_model(6u8, 8u8, true)?
     assert (try validate_shader_model(6u8, 9u8, false)) is .Err(.Unsupported(_))
     assert (try validate_shader_model(5u8, 1u8, false)) is .Err(.Unsupported(_))
 
@@ -915,4 +918,19 @@ test "live xcrun metal -std=metal4.0 compiles all generated RayQuery and DXR 1.0
         }
         assert compiled == 9u64
     }
+}
+
+test "createHandleForLib opcode 160 and dispatch kernel with root" {
+    assert !is_ray_trace_opcode(OP_CREATE_HANDLE_FOR_LIB)
+    assert is_ray_trace_or_lib_opcode(OP_CREATE_HANDLE_FOR_LIB)
+    assert lower_create_handle_for_lib("g_scene")? == "g_scene"
+    assert lower_create_handle_for_lib_indexed("g_arr", "idx")? == "(g_arr[uint(idx)])"
+    assert lower_ray_trace_op_with_lib(.RayGeneration, OP_CREATE_HANDLE_FOR_LIB, ["g_scene"])? == "g_scene"
+    assert (try lower_ray_trace_op_with_lib(.RayGeneration, OP_CREATE_HANDLE_FOR_LIB, [])) is .Err(.Invalid(_))
+    let k = emit_dispatch_rays_kernel_with_root("pf_dispatch_rays_root", 0u32, 2u32)?
+    assert k.contains("[[buffer(2)]]")
+    assert k.contains("ctx.sbt = &sbt;")
+    assert ray_trace_preamble().contains("global_root [[id(18)]]")
+    assert ray_trace_preamble().contains("global_resources [[id(19)]]")
+    assert ray_trace_preamble().contains("global_samplers [[id(20)]]")
 }

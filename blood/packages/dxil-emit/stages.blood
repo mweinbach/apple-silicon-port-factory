@@ -1,0 +1,568 @@
+namespace dxil_emit
+
+// Amplification (object), Mesh, Hull (control-point + patch-constant object),
+// and Domain (visible/mesh) stage emission backed by `dxil_stages`.
+
+priv fn mesh_field_scalar(f: dxil_parse.MeshOutputField) -> str {
+    if f.semantic == .CullPrimitive {
+        return "bool"
+    }
+    match f.row.component {
+        4 => "int"
+        5 => "uint"
+        _ => "float"
+    }
+}
+
+priv fn emit_mesh_outputs_decl(
+    mut out: std.bytes.Bytes,
+    fields: [dxil_parse.MeshOutputField],
+    name: str,
+) {
+    out.push_str("struct $name {\n")
+    for f in fields {
+        let w = if f.row.width <= 1u32 { "" } else { "${f.row.width}" }
+        out.push_str("  ${mesh_field_scalar(f)}$w ${name}_${f.offset} [[${f.attribute}]];\n")
+    }
+    out.push_str("};\n")
+}
+
+priv fn emit_mesh_outputs_export(
+    mut out: std.bytes.Bytes,
+    fields: [dxil_parse.MeshOutputField],
+    words: u32,
+    vertex: bool,
+    stride: u32,
+    mut st: EmitState,
+) {
+    if fields.is_empty() {
+        return
+    }
+    let name = if vertex { "PFVertex" } else { "PFPrimitive" }
+    let data = if vertex { "pf_v" } else { "pf_p" }
+    let count = if vertex { "x" } else { "y" }
+    let method = if vertex { "set_vertex" } else { "set_primitive" }
+    out.push_str("  for (uint j = local_index; j < pf_counts.$count; j += ${stride}u) {\n")
+    out.push_str("    $name result = {};\n")
+    for f in fields {
+        for col in 0u32..f.row.width {
+            let lane = if f.row.width <= 1u32 { "" } else { "[$col]" }
+            let expr = "$data[j * ${words}u + ${f.offset + col}u]"
+            let val: str = if vertex && f.semantic == .Position {
+                st.flags.need_pos_f32 = true
+                "pf_pos_f32(as_type<float>($expr))"
+            } else {
+                let sc = mesh_field_scalar(f)
+                if sc == "bool" {
+                    "($expr != 0u)"
+                } else if sc == "uint" {
+                    expr
+                } else {
+                    "as_type<$sc>($expr)"
+                }
+            }
+            out.push_str("    result.${name}_${f.offset}$lane = $val;\n")
+        }
+    }
+    out.push_str("    pf_out.$method(j, result);\n  }\n")
+}
+
+priv fn emit_mesh_group_params_and_ids(
+    stage: shader_types.ShaderStage,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    mut args: Vec<str>,
+    mut st: EmitState,
+) -> (u32, str) fails { EmitError } {
+    let total_threads = try {
+        dxil_bind.validate_numthreads(shader.threads)?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let scan = scan_compute_wave_uses(shader)
+    let sm_minor: u8 = match shader.wave.profile {
+        .Some(prof) => prof.minor
+        .None => 6u8
+    }
+    let wave_usage = dxil_wave.ComputeWaveUsage {
+        has_wave: scan.has_wave
+        has_quad: scan.has_quad
+        has_non_quad_non_count: scan.has_non_quad_non_count
+    }
+    try {
+        dxil_wave.check_compute_quad_layout(stage, sm_minor, shader.threads, wave_usage)?
+    } catch {
+        e => fail emit_err_from_wave(e)
+    }
+    let quad_layout = dxil_wave.compute_quad_layout(stage, sm_minor, shader.threads, wave_usage)
+    for hp in heap_parameters(plan) {
+        args.push(hp.clone())
+    }
+    if plan.needs_root_buffer() || !shader.resources.is_empty() {
+        args.push("constant uint* root [[buffer(${dxbc_core.ARGUMENT_BUFFER_BIND_POINT})]]")
+    }
+    args.push("uint3 group [[threadgroup_position_in_grid]]")
+    let entry_ids: str = if quad_layout.remap {
+        let ids = dxil_wave.emit_compute_entry_ids(
+            quad_layout,
+            dxil_wave.ComputeEntryIdNeeds {
+                grid: scan.need_grid
+                local: scan.need_local
+                index: true
+            },
+            mut st.wave_flags,
+        )
+        args.push(dxil_wave.compute_quad_parameter(quad_layout))
+        ids
+    } else {
+        args.push("uint3 tid [[thread_position_in_grid]]")
+        args.push("uint3 local_id [[thread_position_in_threadgroup]]")
+        args.push("uint local_index [[thread_index_in_threadgroup]]")
+        "  (void)tid; (void)local_id; (void)local_index;\n"
+    }
+    (total_threads, entry_ids)
+}
+
+priv fn emit_mesh_intrinsic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+) fails { EmitError } {
+    let .Some(m) = shader.mesh else {
+        fail .Invalid("mesh intrinsic outside amplification/mesh stage")
+    }
+    let a = inst.args
+    if op == 173u32 {
+        if a.len() < 4u64 {
+            fail .Invalid("dispatchMesh expects 4 operands")
+        }
+        let x = value_str(shader, a[0])?
+        let y = value_str(shader, a[1])?
+        let z = value_str(shader, a[2])?
+        out.push_str("  pf_children = uint3($x, $y, $z);\n")
+        return
+    }
+    if op == 170u32 {
+        emit_assign(mut out, inst, "0u")?
+        return
+    }
+    if m.is_amplification {
+        fail .Invalid("mesh-only intrinsic $op in amplification stage")
+    }
+    match op {
+        168 => {
+            if a.len() < 2u64 { fail .Invalid("setMeshOutputCounts expects 2 operands") }
+            let vc = value_str(shader, a[0])?
+            let pc = value_str(shader, a[1])?
+            out.push_str("  if (local_index == 0u) pf_counts = uint2($vc, $pc);\n")
+        }
+        169 => {
+            let n = m.topology + 1u32
+            if a.len() < 1u64 + n.to_u64() {
+                fail .Invalid("emitIndices expects ${1u32 + n} operands")
+            }
+            let pid = value_str(shader, a[0])?
+            for j in 0u32..n {
+                let idx = value_str(shader, a[1u64 + j.to_u64()])?
+                out.push_str("  pf_out.set_index(${n}u * $pid + ${j}u, uchar($idx));\n")
+            }
+        }
+        171 | 172 => {
+            if a.len() < 5u64 { fail .Invalid("store mesh output expects 5 operands") }
+            let is_vert = op == 171u32
+            let fields: [dxil_parse.MeshOutputField] = if is_vert { m.vertices } else { m.primitives }
+            let words = if is_vert { m.vertex_words } else { m.primitive_words }
+            let data = if is_vert { "pf_v" } else { "pf_p" }
+            let elem_id = shader_uint(shader, a[0])?
+            let (fidx, _) = try {
+                dxil_parse.mesh_element(fields, elem_id)?
+            } catch {
+                e => fail EmitError.from_parse(e)
+            }
+            let f = fields[fidx]
+            let col = shader_uint(shader, a[2])?
+            let offset = f.offset + col
+            let row_expr = value_str(shader, a[1])?
+            let val_expr = value_str(shader, a[3])?
+            let idx_expr = value_str(shader, a[4])?
+            out.push_str("  $data[$idx_expr * ${words}u + $row_expr * ${f.row.width}u + ${offset}u] = as_type<uint>($val_expr);\n")
+        }
+        _ => fail .Invalid("unexpected mesh intrinsic $op")
+    }
+}
+
+priv fn emit_amplification_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) -> shader_types.StageInfo fails { EmitError } {
+    let .Some(m) = shader.mesh else {
+        fail .Invalid("amplification shader missing MeshInterface")
+    }
+    if !m.is_amplification {
+        fail .Invalid("expected amplification MeshInterface")
+    }
+    let words = m.payload_words()
+    try {
+        dxil_stages.verify_dispatch_mesh_flow(shader, words, hints.varying_blocks)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    let (dblk, didx) = try {
+        dxil_stages.find_dispatch_mesh(shader)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    let dispatch = shader.blocks[dblk].code[didx]
+    if dispatch.args.len() < 4u64 {
+        fail .Invalid("dispatchMesh missing payload operand")
+    }
+    let raw_base = dispatch.args[3]
+    let base = plan.memory.origin_of(raw_base) ?? raw_base
+    if words != 0u32 {
+        out.push_str("struct PFPayload { uint words[$words]; };\n")
+    }
+    let lut_scope = "o_$entry_name"
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    let args: Vec<str> = []
+    if words != 0u32 {
+        args.push("object_data PFPayload& pf_payload [[payload]]")
+    }
+    args.push("metal::mesh_grid_properties pf_grid")
+    let (stride, entry_ids) = emit_mesh_group_params_and_ids(.Amplification, shader, plan, mut args, mut st)?
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = emit_common_body_in_scope(
+        mut body_buf,
+        shader,
+        plan,
+        hints,
+        cfg,
+        mut st,
+        "return;",
+        lut_scope,
+        false,
+    )?
+    for wp in dxil_wave.stage_input_parameters(st.wave_flags) {
+        args.push(wp.clone())
+    }
+    out.push_str("[[host_name(\"$entry_name\"), max_total_threads_per_threadgroup($stride)]]\n")
+    out.push_str("[[object]] void pf_object_main(${join_comma(args)}) {\n")
+    out.push_str(entry_ids)
+    emit_local_declarations(mut out, plan, hints, st, lut_scope)
+    out.push_str("  uint3 pf_children = uint3(0u);\n")
+    if words != 0u32 {
+        let is_atomic = plan.memory.is_atomic(base)
+        let clear = if is_atomic {
+            "atomic_store_explicit(&pf_mem$base[j], 0u, memory_order_relaxed)"
+        } else {
+            "pf_mem$base[j] = 0u"
+        }
+        let load = if is_atomic {
+            "atomic_load_explicit(&pf_mem$base[j], memory_order_relaxed)"
+        } else {
+            "pf_mem$base[j]"
+        }
+        let transfer = if shader.globals.contains(base) {
+            "for (uint j = local_index; j < ${words}u; j += ${stride}u)"
+        } else {
+            "if (local_index == 0u) for (uint j = 0u; j < ${words}u; ++j)"
+        }
+        out.push_str("  $transfer $clear;\n")
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+        out.push_str("  [&]() __attribute__((always_inline)) {\n")
+        out.push_bytes(body_buf.view_of())
+        out.push_str("  }();\n")
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+        out.push_str("  $transfer pf_payload.words[j] = $load;\n")
+    } else {
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+        out.push_str("  [&]() __attribute__((always_inline)) {\n")
+        out.push_bytes(body_buf.view_of())
+        out.push_str("  }();\n")
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    }
+    out.push_str("  if (local_index == 0u) pf_grid.set_threadgroups_per_grid(pf_children);\n}\n")
+    shader_types.StageInfo.Amplification {
+        threadgroup_size: m.threads
+        max_payload_size_in_bytes: m.payload_bytes
+    }
+}
+
+priv fn emit_mesh_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) -> shader_types.StageInfo fails { EmitError } {
+    let .Some(m) = shader.mesh else {
+        fail .Invalid("mesh shader missing MeshInterface")
+    }
+    if m.is_amplification {
+        fail .Invalid("expected mesh MeshInterface")
+    }
+    try {
+        dxil_stages.verify_set_mesh_output_counts_with_varying(shader, hints.varying_blocks)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    let words = m.payload_words()
+    if words != 0u32 {
+        out.push_str("struct PFPayload { uint words[$words]; };\n")
+    }
+    let vertex_words = m.vertex_words.to_u64() * m.max_vertices.to_u64()
+    let primitive_words = m.primitive_words.to_u64() * m.max_primitives.to_u64()
+    if (plan.memory.shared_words + vertex_words + primitive_words) * 4u64 + 8u64 > 32768u64 {
+        fail .Unsupported("mesh output staging exceeds Metal threadgroup memory")
+    }
+    emit_mesh_outputs_decl(mut out, m.vertices, "PFVertex")
+    let prim_ty: str = if m.primitives.is_empty() {
+        "void"
+    } else {
+        emit_mesh_outputs_decl(mut out, m.primitives, "PFPrimitive")
+        "PFPrimitive"
+    }
+    let topology = if m.topology == 1u32 { "line" } else { "triangle" }
+    let lut_scope = "m_$entry_name"
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    let args: Vec<str> = [
+        "metal::mesh<PFVertex, $prim_ty, ${m.max_vertices}, ${m.max_primitives}, metal::topology::$topology> pf_out",
+    ]
+    if words != 0u32 {
+        args.push("const object_data PFPayload& pf_payload [[payload]]")
+    }
+    let (stride, entry_ids) = emit_mesh_group_params_and_ids(.Mesh, shader, plan, mut args, mut st)?
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = emit_common_body_in_scope(
+        mut body_buf,
+        shader,
+        plan,
+        hints,
+        cfg,
+        mut st,
+        "return;",
+        lut_scope,
+        false,
+    )?
+    for wp in dxil_wave.stage_input_parameters(st.wave_flags) {
+        args.push(wp.clone())
+    }
+    out.push_str("[[host_name(\"$entry_name\"), max_total_threads_per_threadgroup($stride)]]\n")
+    out.push_str("[[mesh]] void pf_mesh_main(${join_comma(args)}) {\n")
+    out.push_str(entry_ids)
+    emit_local_declarations(mut out, plan, hints, st, lut_scope)
+    if plan.memory.payload is .Some((pid, _)) {
+        out.push_str("  const object_data uint* pf_mem$pid = pf_payload.words;\n")
+    }
+    out.push_str("  threadgroup uint2 pf_counts;\n")
+    out.push_str("  if (local_index == 0u) pf_counts = uint2(0u);\n")
+    if vertex_words != 0u64 {
+        out.push_str("  threadgroup uint pf_v[$vertex_words];\n")
+        out.push_str("  for (uint j = local_index; j < ${vertex_words}u; j += ${stride}u) pf_v[j] = 0u;\n")
+    }
+    if primitive_words != 0u64 {
+        out.push_str("  threadgroup uint pf_p[$primitive_words];\n")
+        out.push_str("  for (uint j = local_index; j < ${primitive_words}u; j += ${stride}u) pf_p[j] = 0u;\n")
+    }
+    out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    out.push_str("  [&]() __attribute__((always_inline)) {\n")
+    out.push_bytes(body_buf.view_of())
+    out.push_str("  }();\n")
+    out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    emit_mesh_outputs_export(mut out, m.vertices, m.vertex_words, true, stride, mut st)
+    emit_mesh_outputs_export(mut out, m.primitives, m.primitive_words, false, stride, mut st)
+    out.push_str("  if (local_index == 0u) pf_out.set_primitive_count(pf_counts.y);\n}\n")
+    shader_types.StageInfo.Mesh {
+        max_vertex_output_count: m.max_vertices
+        max_primitive_output_count: m.max_primitives
+        primitive_topology: m.topology
+        max_payload_size_in_bytes: m.payload_bytes
+        threadgroup_size: m.threads
+    }
+}
+
+priv fn emit_tess_intrinsic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+) fails { EmitError } {
+    let .Some(ts) = shader.tessellation else {
+        fail .Invalid("tessellation intrinsic outside hull/domain stage")
+    }
+    let stmt = try {
+        dxil_stages.lower_tess_register_inst(ts, shader, inst)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    out.push_str("  $stmt\n")
+}
+
+priv fn emit_domain_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+) -> shader_types.StageInfo fails { EmitError } {
+    let .Some(ts) = shader.tessellation else {
+        fail .Invalid("domain shader missing TessInterface")
+    }
+    let const_buf = std.bytes.Bytes.new()
+    let lut_scope = "d_main"
+    emit_constant_declarations(mut const_buf, shader, plan, lut_scope)?
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = emit_common_body(mut body_buf, shader, plan, hints, cfg, mut st, "return result;", lut_scope)?
+    let const_str = bytes_to_str(move const_buf)?
+    let body_str = bytes_to_str(move body_buf)?
+    let (msl, info) = try {
+        dxil_stages.emit_tess_domain_mesh_body(ts, const_str, body_str)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    for f in ts.output {
+        if f.kind == 3u32 {
+            st.flags.need_pos_f32 = true
+            break
+        }
+    }
+    out.push_str(msl)
+    info
+}
+
+priv fn mark_plan_and_double_flags(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    mut flags: HelperFlags,
+) {
+    for r in plan.access {
+        if r.counter { flags.need_counter = true }
+        if r.globally_coherent && r.kind.texture_component().is_none() {
+            flags.need_coherent = true
+        }
+    }
+    for v in shader.values {
+        if v.ty == dxil_parse.DOUBLE {
+            flags.need_binary64 = true
+            break
+        }
+    }
+}
+
+priv fn merge_helper_flags(mut dst: HelperFlags, src: HelperFlags) {
+    dst.need_buf_rw = dst.need_buf_rw || src.need_buf_rw
+    dst.need_pos_f32 = dst.need_pos_f32 || src.need_pos_f32
+    dst.need_pos_f32x4 = dst.need_pos_f32x4 || src.need_pos_f32x4
+    dst.need_min_max = dst.need_min_max || src.need_min_max
+    dst.need_saturate = dst.need_saturate || src.need_saturate
+    dst.need_fract = dst.need_fract || src.need_fract
+    dst.need_ftou32 = dst.need_ftou32 || src.need_ftou32
+    dst.need_ftoi32 = dst.need_ftoi32 || src.need_ftoi32
+    dst.need_ftou64 = dst.need_ftou64 || src.need_ftou64
+    dst.need_ftoi64 = dst.need_ftoi64 || src.need_ftoi64
+    dst.need_div32 = dst.need_div32 || src.need_div32
+    dst.need_div64 = dst.need_div64 || src.need_div64
+    dst.need_pack_half = dst.need_pack_half || src.need_pack_half
+    dst.need_unpack_half = dst.need_unpack_half || src.need_unpack_half
+    dst.need_first_hi = dst.need_first_hi || src.need_first_hi
+    dst.need_bitfields = dst.need_bitfields || src.need_bitfields
+    dst.need_binary64 = dst.need_binary64 || src.need_binary64
+    dst.need_atomic_buf = dst.need_atomic_buf || src.need_atomic_buf
+    dst.need_coherent = dst.need_coherent || src.need_coherent
+    dst.need_counter = dst.need_counter || src.need_counter
+    dst.need_typed_buffer = dst.need_typed_buffer || src.need_typed_buffer
+    dst.need_gather_coord = dst.need_gather_coord || src.need_gather_coord
+    dst.need_ray_query = dst.need_ray_query || src.need_ray_query
+    dst.need_ray_trace = dst.need_ray_trace || src.need_ray_trace
+    dst.need_spec_flags = dst.need_spec_flags || src.need_spec_flags
+}
+
+/// Emit MSL 4.0 `[[object]] pf_tess_object_v2` for a decoded hull shader pair
+/// (control-point function + patch-constant function).
+pub fn emit_hull_pair(
+    cp: dxil_parse.Shader,
+    cp_plan: dxil_bind.BindingPlan,
+    cp_hints: dxil_bind.OptHints,
+    pc: dxil_parse.Shader,
+    pc_plan: dxil_bind.BindingPlan,
+    pc_hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+) -> EmittedShader fails { EmitError } {
+    let cp_stage = validate_stage_and_features(cp, cp_plan, cfg)?
+    let pc_stage = validate_stage_and_features(pc, pc_plan, cfg)?
+    if cp_stage != .Hull || pc_stage != .Hull {
+        fail .Invalid("emit_hull_pair requires two hull-stage functions")
+    }
+    let .Some(ts) = cp.tessellation else {
+        fail .Invalid("hull control-point shader missing TessInterface")
+    }
+    let cp_st = emit_state_new(false)
+    prepare_scalar_allocas(cp, cp_plan, cp_hints, mut cp_st)
+    let cp_consts = std.bytes.Bytes.new()
+    emit_constant_declarations(mut cp_consts, cp, cp_plan, "h_cp")?
+    let cp_body = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = emit_common_body(mut cp_body, cp, cp_plan, cp_hints, cfg, mut cp_st, "return result;", "h_cp")?
+    mark_plan_and_double_flags(cp, cp_plan, mut cp_st.flags)
+
+    let pc_st = emit_state_new(false)
+    prepare_scalar_allocas(pc, pc_plan, pc_hints, mut pc_st)
+    let pc_consts = std.bytes.Bytes.new()
+    emit_constant_declarations(mut pc_consts, pc, pc_plan, "h_pc")?
+    let pc_body = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = emit_common_body(mut pc_body, pc, pc_plan, pc_hints, cfg, mut pc_st, "return result;", "h_pc")?
+    mark_plan_and_double_flags(pc, pc_plan, mut pc_st.flags)
+
+    merge_helper_flags(mut cp_st.flags, pc_st.flags)
+    cp_st.wave_flags.merge(pc_st.wave_flags)
+    let want_fc = cfg.function_constants || cp_plan.config.function_constants || cp_hints.function_constants || pc_hints.function_constants
+    cp_st.flags.need_spec_flags = want_fc
+
+    let cp_consts_str = bytes_to_str(move cp_consts)?
+    let cp_body_str = bytes_to_str(move cp_body)?
+    let pc_consts_str = bytes_to_str(move pc_consts)?
+    let pc_body_str = bytes_to_str(move pc_body)?
+    let bodies = dxil_stages.TessHullBodies {
+        pc_entry: pc.entry.clone()
+        cp_consts: cp_consts_str
+        cp_body: cp_body_str
+        pc_consts: pc_consts_str
+        pc_body: pc_body_str
+    }
+    let (stage_msl, info) = try {
+        dxil_stages.emit_tess_hull_object_body(ts, bodies)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    let msl_buf = std.bytes.Bytes.with_capacity(stage_msl.len() + 2048u64)
+    emit_preamble(mut msl_buf, cfg, cp_st.flags, cp_st.wave_flags)?
+    msl_buf.push_str(stage_msl)
+
+    let entry_name = dxil_stages.TESS_OBJECT_ENTRY
+    let refl = cp_plan.reflection.clone()
+    refl.function_name = entry_name.clone()
+    refl.info = info.clone()
+    if want_fc {
+        refl.needs_function_constants = true
+        refl.function_constants = [shader_types.FunctionConstant { name: "pf_spec_flags", ty: 33u32 }]
+    }
+    let warnings = cp_st.warnings
+    for w in pc_st.warnings {
+        warnings.push(w.clone())
+    }
+    EmittedShader {
+        msl: bytes_to_str(move msl_buf)?
+        entry_name
+        stage: .Hull
+        numthreads: [0u32, 0u32, 0u32]
+        stage_info: info
+        reflection: refl
+        warnings
+    }
+}

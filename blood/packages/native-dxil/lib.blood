@@ -156,6 +156,13 @@ pub struct CompileRequest {
     pub synthesize_root_signature: bool = true
     pub rtz_half_pack: bool = false
     pub sample_mask: Option<u32> = .None
+    /// Emit `constant uint pf_spec_flags [[function_constant(0)]];` and record it in reflection.
+    pub function_constants: bool = false
+    /// When `true`, retry `Error.Unsupported` for SM 6.9 / FP64 using `llvm_bitcode.lower_dxil_container`.
+    pub lower_dxil_fallback: bool = true
+    /// Internal marker set when `container` was rewritten by `llvm_bitcode.lower_dxil_container`
+    /// for in-register FP64 lowering (SFI0 `Doubles` cleared after eliminating `double`).
+    pub fp64_lowered: bool = false
 }
 
 /// Construct a default `CompileRequest` (`Profile.Strict`, `Passes.DEFAULT`,
@@ -200,6 +207,17 @@ pub struct Translation {
     pub reflection: shader_types.ShaderReflection
     pub opt_stats: dxil_opt.OptStats
     pub refined_phi_count: u64
+    pub warnings: Vec<str>
+    pub producer: shader_types.ShaderProducer
+}
+
+/// Output of translating a DXR 1.0/1.1 `lib_6_*` library container.
+@derive(Eq, Show)
+pub struct LibraryTranslation {
+    pub msl: str
+    pub entry_names: Vec<str>
+    pub dispatch_entry: str
+    pub export_stages: Vec<shader_types.ShaderStage>
     pub warnings: Vec<str>
     pub producer: shader_types.ShaderProducer
 }
@@ -415,7 +433,11 @@ priv fn prepare_and_optimize(req: CompileRequest) -> dxil_opt.OptResult fails { 
         e => fail Error.from_bind(e)
     }
     let shader = try {
-        dxil_parse.import_shader(cm.module, container, cm.profile)?
+        if req.fp64_lowered {
+            dxil_parse.import_shader_fp64_lowered(cm.module, container, cm.profile)?
+        } else {
+            dxil_parse.import_shader(cm.module, container, cm.profile)?
+        }
     } catch {
         e => fail Error.from_parse(e)
     }
@@ -439,10 +461,179 @@ priv fn prepare_and_optimize(req: CompileRequest) -> dxil_opt.OptResult fails { 
     } catch {
         e => fail Error.from_bind(e)
     }
+    let want_fc = req.function_constants || req.passes.function_constants
+    if want_fc {
+        plan.config.function_constants = true
+    }
+    let passes = req.passes
+    passes.function_constants = want_fc
     try {
-        dxil_opt.optimize_shader(shader, plan, rs_opt, plan.config, req.passes)?
+        dxil_opt.optimize_shader(shader, plan, rs_opt, plan.config, passes)?
     } catch {
         e => fail Error.from_opt(e)
+    }
+}
+
+/// Return `true` when an `Unsupported` diagnostic warrants retrying through
+/// `llvm_bitcode.lower_dxil_container` (SM 6.9 or unsupported in-register FP64).
+pub fn should_lower_dxil_for_error(msg: str) -> bool {
+    msg.contains("6.9")
+        || msg.contains("F64")
+        || msg.contains("Double")
+        || msg.contains("double")
+        || msg.contains("64-bit float")
+}
+
+priv fn translate_hull_pair(
+    req: CompileRequest,
+    container: dxbc_core.Container,
+    cm: dxil_parse.CheckedModule,
+) -> Translation fails { Error } {
+    let pair = try {
+        dxil_parse.import_hull_pair(cm.module, container, cm.profile)?
+    } catch {
+        e => fail Error.from_parse(e)
+    }
+    let opts = effective_options(req)
+    let rs_opt = resolve_root_signature(
+        container,
+        pair.control_point,
+        req.root_signature,
+        opts,
+        req.synthesize_root_signature,
+    )?
+    let cp_plan = try {
+        dxil_bind.plan_shader_with_profile(
+            pair.control_point,
+            rs_opt,
+            opts,
+            req.profile,
+            req.target,
+            req.rtz_half_pack,
+        )?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    let pc_plan = try {
+        dxil_bind.plan_shader_with_profile(
+            pair.patch_constant,
+            rs_opt,
+            opts,
+            req.profile,
+            req.target,
+            req.rtz_half_pack,
+        )?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    let want_fc = req.function_constants || req.passes.function_constants
+    if want_fc {
+        cp_plan.config.function_constants = true
+        pc_plan.config.function_constants = true
+    }
+    let passes = req.passes
+    passes.function_constants = want_fc
+    let cp_opt = try {
+        dxil_opt.optimize_shader(pair.control_point, cp_plan, rs_opt, cp_plan.config, passes)?
+    } catch {
+        e => fail Error.from_opt(e)
+    }
+    let pc_opt = try {
+        dxil_opt.optimize_shader(pair.patch_constant, pc_plan, rs_opt, pc_plan.config, passes)?
+    } catch {
+        e => fail Error.from_opt(e)
+    }
+    let eff_cfg = cp_opt.plan.config.clone()
+    eff_cfg.function_constants = want_fc
+    let emitted = try {
+        dxil_emit.emit_hull_pair(
+            cp_opt.shader,
+            cp_opt.plan,
+            cp_opt.hints,
+            pc_opt.shader,
+            pc_opt.plan,
+            pc_opt.hints,
+            eff_cfg,
+        )?
+    } catch {
+        e => fail Error.from_emit(e)
+    }
+    let reflection = emitted.reflection.clone()
+    reflection.json = if req.profile == .Compat { COMPAT_REFLECTION_JSON } else { "" }
+    let total_stats = cp_opt.stats
+    total_stats.add(pc_opt.stats)
+    Translation {
+        msl: emitted.msl
+        entry_name: emitted.entry_name
+        stage: emitted.stage
+        numthreads: emitted.numthreads
+        stage_info: emitted.stage_info
+        reflection
+        opt_stats: total_stats
+        refined_phi_count: cp_opt.hints.refined_edges.len() + pc_opt.hints.refined_edges.len()
+        warnings: emitted.warnings
+        producer: .NativeDxil
+    }
+}
+
+priv fn translate_once(req: CompileRequest) -> Translation fails { Error } {
+    if req.entry is .Some(e) && e.is_empty() {
+        fail .Invalid("empty entry point name")
+    }
+    let container = try {
+        dxbc_core.Container.parse(req.container)?
+    } catch {
+        e => fail Error.from_dxbc(e)
+    }
+    let cm = try {
+        dxil_parse.checked_module(req.container, .None)?
+    } catch {
+        e => fail Error.from_parse(e)
+    }
+    if req.entry is .Some(e) {
+        try {
+            dxil_parse.check_requested_entry(cm.module, e)?
+        } catch {
+            err => fail Error.from_parse(err)
+        }
+    }
+    let _ = try {
+        dxil_bind.check_program_kind(cm.profile.kind)?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    if cm.profile.kind == .Hull {
+        return translate_hull_pair(req, container, cm)?
+    }
+    let opt_res = prepare_and_optimize(req)?
+    let refined_phi_count = opt_res.hints.refined_edges.len()
+    let eff_cfg = opt_res.plan.config.clone()
+    if req.function_constants || req.passes.function_constants {
+        eff_cfg.function_constants = true
+    }
+    let emitted = try {
+        dxil_emit.emit_shader(
+            opt_res.shader,
+            opt_res.plan,
+            opt_res.hints,
+            eff_cfg,
+        )?
+    } catch {
+        e => fail Error.from_emit(e)
+    }
+    let reflection = emitted.reflection.clone()
+    reflection.json = if req.profile == .Compat { COMPAT_REFLECTION_JSON } else { "" }
+    Translation {
+        msl: emitted.msl
+        entry_name: emitted.entry_name
+        stage: emitted.stage
+        numthreads: emitted.numthreads
+        stage_info: emitted.stage_info
+        reflection
+        opt_stats: opt_res.stats
+        refined_phi_count
+        warnings: emitted.warnings
+        producer: .NativeDxil
     }
 }
 
@@ -486,31 +677,91 @@ priv fn unsupported_inspection(
 // --- Public pipeline entry points ---
 
 /// Translate `req` through `dxil_parse -> dxil_bind -> dxil_opt.optimize_shader
-/// -> dxil_emit.emit_shader`.
+/// -> dxil_emit.emit_shader` (or `emit_hull_pair` for hull shaders). When
+/// `req.lower_dxil_fallback` is `true` and initial translation returns
+/// `Error.Unsupported` for SM 6.9 / FP64, retries once on
+/// `llvm_bitcode.lower_dxil_container`.
 pub fn translate(req: CompileRequest) -> Translation fails { Error } {
-    let opt_res = prepare_and_optimize(req)?
-    let refined_phi_count = opt_res.hints.refined_edges.len()
+    match (try translate_once(req)) {
+        .Ok(t) => move t
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            if req.lower_dxil_fallback && should_lower_dxil_for_error(msg) {
+                let was_fp64 = llvm_bitcode.needs_fp64_lowering(req.container)
+                if (try llvm_bitcode.lower_dxil_container(req.container)) is .Ok(.Some(lowered)) {
+                    let retry = CompileRequest {
+                        container: lowered.view_of()
+                        entry: req.entry.clone()
+                        root_signature: req.root_signature.clone()
+                        options: req.options.clone()
+                        profile: req.profile
+                        target: req.target.clone()
+                        passes: req.passes
+                        synthesize_root_signature: req.synthesize_root_signature
+                        rtz_half_pack: req.rtz_half_pack
+                        sample_mask: req.sample_mask
+                        function_constants: req.function_constants
+                        lower_dxil_fallback: false
+                        fp64_lowered: was_fp64
+                    }
+                    let t = translate_once(retry)?
+                    t.warnings.push("lowered SM 6.9 / in-register FP64 via llvm_bitcode.lower_dxil_container")
+                    return t
+                }
+            }
+            fail .Unsupported(msg)
+        }
+    }
+}
+
+/// Translate a DXR 1.0/1.1 `lib_6_*` container to MSL 4.0 `[[visible]]` /
+/// `[[intersection]]` functions and a `pf_dispatch_rays` entry kernel.
+pub fn translate_library(
+    container: [u8],
+    global_rs: Option<dxbc_core.RootSignatureDesc>,
+    local_rs: Option<dxbc_core.RootSignatureDesc>,
+    max_payload_bytes: u32,
+    max_attribute_bytes: u32,
+) -> LibraryTranslation fails { Error } {
+    let lib = try {
+        dxil_parse.parse_library_container(container)?
+    } catch {
+        e => fail Error.from_parse(e)
+    }
+    let eff_global: Option<dxbc_core.RootSignatureDesc> = match global_rs {
+        .Some(rs) => .Some(rs.clone())
+        .None => match lib.embedded_root {
+            .Some(rs) => .Some(rs.clone())
+            .None => {
+                let any_res = for exp in lib.exports {
+                    if !exp.ir.resources.is_empty() { break true }
+                } else {
+                    false
+                }
+                if any_res {
+                    .Some(dxil_bind.covering_library_root_signature(lib))
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+    let plans = try {
+        dxil_bind.plan_library(lib, eff_global, local_rs, max_payload_bytes, max_attribute_bytes)?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    let cfg = dxil_emit.default_config()
     let emitted = try {
-        dxil_emit.emit_shader(
-            opt_res.shader,
-            opt_res.plan,
-            opt_res.hints,
-            opt_res.plan.config,
-        )?
+        dxil_emit.emit_ray_library(lib, plans, cfg)?
     } catch {
         e => fail Error.from_emit(e)
     }
-    let reflection = emitted.reflection.clone()
-    reflection.json = if req.profile == .Compat { COMPAT_REFLECTION_JSON } else { "" }
-    Translation {
+    LibraryTranslation {
         msl: emitted.msl
-        entry_name: emitted.entry_name
-        stage: emitted.stage
-        numthreads: emitted.numthreads
-        stage_info: emitted.stage_info
-        reflection
-        opt_stats: opt_res.stats
-        refined_phi_count
+        entry_names: emitted.entry_names
+        dispatch_entry: emitted.dispatch_entry
+        export_stages: emitted.export_stages
         warnings: emitted.warnings
         producer: .NativeDxil
     }
@@ -569,6 +820,21 @@ pub fn phi_refinements(container: [u8]) -> Vec<(u64, str)> fails { Error } {
         out.push((r.phi, r.reason.clone()))
     }
     out
+}
+
+priv fn inspect_lowered_supported(container_bytes: [u8], msg: str) -> bool {
+    if !should_lower_dxil_for_error(msg) {
+        return false
+    }
+    let was_fp64 = llvm_bitcode.needs_fp64_lowering(container_bytes)
+    if (try llvm_bitcode.lower_dxil_container(container_bytes)) is .Ok(.Some(lowered)) {
+        let req = CompileRequest.strict(lowered.view_of())
+        req.passes = dxil_opt.Passes.NONE
+        req.lower_dxil_fallback = false
+        req.fp64_lowered = was_fp64
+        return (try translate_once(req)).is_ok()
+    }
+    false
 }
 
 /// Inspect a DXBC/DXIL container without requiring an external root signature.
@@ -660,10 +926,30 @@ pub fn inspect(container_bytes: [u8]) -> Inspection fails { Error } {
             }
         }
     }
+    if cm.profile.kind == .Hull {
+        let req = CompileRequest.strict(container_bytes)
+        req.passes = dxil_opt.Passes.NONE
+        match (try translate_hull_pair(req, container, cm)) {
+            .Ok(t) => {
+                info.entry_name = t.entry_name
+                info.supported = true
+                return info
+            }
+            .Err(.Invalid(msg)) => fail .Invalid(msg)
+            .Err(.Unsupported(msg)) => {
+                info.unsupported_reason = .Some(msg)
+                return info
+            }
+        }
+    }
     let shader = match (try dxil_parse.import_shader(cm.module, container, cm.profile)) {
         .Ok(s) => move s
         .Err(.Invalid(msg)) => fail .Invalid(msg)
         .Err(.Unsupported(msg)) => {
+            if inspect_lowered_supported(container_bytes, msg) {
+                info.supported = true
+                return info
+            }
             info.unsupported_reason = .Some(msg)
             return info
         }
@@ -671,7 +957,7 @@ pub fn inspect(container_bytes: [u8]) -> Inspection fails { Error } {
     if !shader.entry.is_empty() {
         info.entry_name = shader.entry.clone()
     }
-    if cm.stage == .Compute {
+    if cm.stage == .Compute || cm.stage == .Mesh || cm.stage == .Amplification {
         info.numthreads = shader.threads
     }
     info.uses_derivatives = dxil_bind.shader_uses_derivatives(shader)
@@ -697,6 +983,10 @@ pub fn inspect(container_bytes: [u8]) -> Inspection fails { Error } {
         .Ok(p) => move p
         .Err(.Invalid(msg)) => fail .Invalid(msg)
         .Err(.Unsupported(msg)) => {
+            if inspect_lowered_supported(container_bytes, msg) {
+                info.supported = true
+                return info
+            }
             if (try dxil_parse.verify_ordinary(shader, .None)) is .Ok(vp) {
                 info.undef_phi_count = vp.undef_phi_edges.len()
             }
@@ -712,6 +1002,10 @@ pub fn inspect(container_bytes: [u8]) -> Inspection fails { Error } {
         .Ok(r) => move r
         .Err(.Invalid(msg)) => fail .Invalid(msg)
         .Err(.Unsupported(msg)) => {
+            if inspect_lowered_supported(container_bytes, msg) {
+                info.supported = true
+                return info
+            }
             info.unsupported_reason = .Some(msg)
             return info
         }
@@ -728,6 +1022,10 @@ pub fn inspect(container_bytes: [u8]) -> Inspection fails { Error } {
         }
         .Err(.Invalid(msg)) => fail .Invalid(msg)
         .Err(.Unsupported(msg)) => {
+            if inspect_lowered_supported(container_bytes, msg) {
+                info.supported = true
+                return info
+            }
             info.unsupported_reason = .Some(msg)
             info
         }

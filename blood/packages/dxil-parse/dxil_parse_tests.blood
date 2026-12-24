@@ -34,11 +34,13 @@ test "separate hull namespaces and definition order" {
             assert false
             return
         }
-        let .Err(imp_err) = try import_shader(m, c, prof) else {
-            assert false
-            return
-        }
-        assert imp_err.is_unsupported()
+        // Hull shaders define both control-point and patch-constant functions:
+        // `import_shader` decodes the control-point entry and `import_hull_pair` decodes both.
+        let hull_cp = import_shader(m, c, prof)?
+        assert hull_cp.tessellation.is_some()
+        let hull_pair = import_hull_pair(m, c, prof)?
+        assert hull_pair.control_point.tessellation.is_some()
+        assert hull_pair.patch_constant.tessellation.is_some()
         let checks: [(u64, u32, u64); 2] = [(hull, 5u32, 6u64), (patch, 106u32, 4u64)]
         for chk in checks {
             let ir = Import.module(m)?.read_void(m, chk.0)?
@@ -612,4 +614,25 @@ test "widen f16 and verify overload classify unsupported vs invalid" {
     assert pe.is_unsupported()
     assert pe.to_string().contains("undef PHI")
     assert ir.dump().contains("Phi(")
+}
+
+test "parse_rdat_exports, parse_library_container, and import_module_functions" {
+    provide { std.sys.SystemFs } {
+        let disp = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil")?
+        let c = dxbc_core.Container.parse(disp)?
+        let (exports, rdat_rs) = parse_rdat_exports(c)?
+        assert !exports.is_empty()
+        let _ = rdat_rs
+        let lib = parse_library_container(disp)?
+        assert lib.exports.len() == exports.len()
+        assert lib.embedded_root.is_some()
+
+        let hs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil")?
+        let (_, hs_mod) = parse_container_module(hs)?
+        let fns = import_module_functions(hs_mod, .Stage)?
+        assert fns.len() == 2u64
+
+        let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        assert (try parse_library_container(paq)) is .Err(.Unsupported(_))
+    }
 }

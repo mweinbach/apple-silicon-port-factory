@@ -60,6 +60,7 @@ priv fn find_sig_field(
 priv fn emit_field_decl(
     f: dxil_parse.SignatureField,
     fragment_input: bool,
+    ordered_routing: bool,
     comp: dxil_parse.SignatureComponent,
     width: u32,
 ) -> str fails { EmitError } {
@@ -85,8 +86,28 @@ priv fn emit_field_decl(
             }
         }
         .Position => "position"
-        .Layer => "render_target_array_index"
-        .Viewport => "viewport_array_index"
+        .Layer => {
+            if ordered_routing {
+                if fragment_input {
+                    "user(pf_sv_rendertargetarrayindex_0), flat"
+                } else {
+                    "user(pf_sv_rendertargetarrayindex_0)"
+                }
+            } else {
+                "render_target_array_index"
+            }
+        }
+        .Viewport => {
+            if ordered_routing {
+                if fragment_input {
+                    "user(pf_sv_viewportarrayindex_0), flat"
+                } else {
+                    "user(pf_sv_viewportarrayindex_0)"
+                }
+            } else {
+                "viewport_array_index"
+            }
+        }
         .Target => "color(${f.index})"
         .Depth(mode) => "depth(${depth_mode_msl(mode)})"
         .Coverage => "sample_mask"
@@ -98,6 +119,7 @@ priv fn emit_field_decl(
 priv fn field_load_expr(
     f: dxil_parse.SignatureField,
     col: u32,
+    ordered_routing: bool,
 ) -> str fails { EmitError } {
     match f.semantic {
         .VertexId => "(pf_vertex - pf_base_vertex)"
@@ -111,8 +133,8 @@ priv fn field_load_expr(
         }
         .FrontFace => "(pf_front ? ~0u : 0u)"
         .PrimitiveId => "pf_primitive"
-        .Layer => "pf_layer"
-        .Viewport => "pf_viewport"
+        .Layer => if ordered_routing { "pf_in.${dxil_bind.field_member_name(f)}" } else { "pf_layer" }
+        .Viewport => if ordered_routing { "pf_in.${dxil_bind.field_member_name(f)}" } else { "pf_viewport" }
         .Attribute(_) | .Varying => {
             let access = "pf_in.${sig_lane(f, col, f.width)}"
             if f.component == .Int { "as_type<uint>($access)" } else { access }
@@ -307,12 +329,33 @@ priv fn emit_graphics_stage(
         .None
     }
 
+    let ordered_routing = cfg.ordered_routing || plan.config.ordered_routing
+    st.ordered_routing = ordered_routing
+    let has_rov = !g.vertex && plan.has_raster_order
+    if has_rov {
+        let layout = ordered_layout_from_access(plan.access, cfg.is_compat())?
+        if layout.has_typed_buffer {
+            st.flags.need_typed_buffer = true
+        }
+        st.ordered = layout
+    }
+
+    let uses_prim = dxil_bind.shader_uses_opcode(shader, 108u32)
+    let needs_prim = has_input_semantic(g, .PrimitiveId) || uses_prim
+    let ordered_prim_base = !g.vertex && ordered_routing && needs_prim
+
     let args: Vec<str> = []
     let in_fields = std.bytes.Bytes.new()
     for f in g.inputs {
-        if f.semantic is .Attribute(_) || f.semantic == .Varying {
-            in_fields.push_str(emit_field_decl(f, !g.vertex, f.component, f.width)?)
+        let in_struct = f.semantic is .Attribute(_)
+            || f.semantic == .Varying
+            || (!g.vertex && ordered_routing && (f.semantic == .Layer || f.semantic == .Viewport))
+        if in_struct {
+            in_fields.push_str(emit_field_decl(f, !g.vertex, ordered_routing, f.component, f.width)?)
         }
+    }
+    if ordered_prim_base {
+        in_fields.push_str("  uint pf_ordered_prim_base [[user(pf_ordered_primitive_base), flat]];\n")
     }
     let in_str = bytes_to_str(move in_fields)?
     if !in_str.is_empty() {
@@ -320,11 +363,16 @@ priv fn emit_graphics_stage(
         args.push("PFInput pf_in [[stage_in]]")
     }
 
-    for hp in heap_parameters(plan) {
-        args.push(hp.clone())
-    }
-    if plan.needs_root_buffer() || !shader.resources.is_empty() {
-        args.push("constant uint* root [[buffer(${dxbc_core.ARGUMENT_BUFFER_BIND_POINT})]]")
+    let has_root = plan.needs_root_buffer() || !shader.resources.is_empty()
+    if has_rov {
+        ordered_layout_parameters(st.ordered, mut out, mut args, plan, has_root)
+    } else {
+        for hp in heap_parameters(plan) {
+            args.push(hp.clone())
+        }
+        if has_root {
+            args.push("constant uint* root [[buffer(${dxbc_core.ARGUMENT_BUFFER_BIND_POINT})]]")
+        }
     }
 
     let has_vid = has_input_semantic(g, .VertexId)
@@ -332,16 +380,23 @@ priv fn emit_graphics_stage(
     let uses_start_v = dxil_bind.shader_uses_opcode(shader, 256u32)
     let uses_start_i = dxil_bind.shader_uses_opcode(shader, 257u32)
     let uses_cov = dxil_bind.shader_uses_opcode(shader, 91u32)
-    let uses_prim = dxil_bind.shader_uses_opcode(shader, 108u32)
     if has_vid { args.push("uint pf_vertex [[vertex_id]]") }
     if has_vid || uses_start_v { args.push("uint pf_base_vertex [[base_vertex]]") }
     if has_iid { args.push("uint pf_instance [[instance_id]]") }
     if has_iid || uses_start_i { args.push("uint pf_base_instance [[base_instance]]") }
     if has_input_semantic(g, .Position) { args.push("float4 pf_position [[position]]") }
     if has_input_semantic(g, .FrontFace) { args.push("bool pf_front [[front_facing]]") }
-    if has_input_semantic(g, .PrimitiveId) || uses_prim { args.push("uint pf_primitive [[primitive_id]]") }
-    if has_input_semantic(g, .Layer) { args.push("uint pf_layer [[render_target_array_index]]") }
-    if has_input_semantic(g, .Viewport) { args.push("uint pf_viewport [[viewport_array_index]]") }
+    if ordered_prim_base {
+        args.push("uint pf_local_primitive [[primitive_id]]")
+    } else if needs_prim {
+        args.push("uint pf_primitive [[primitive_id]]")
+    }
+    if has_input_semantic(g, .Layer) && !(!g.vertex && ordered_routing) {
+        args.push("uint pf_layer [[render_target_array_index]]")
+    }
+    if has_input_semantic(g, .Viewport) && !(!g.vertex && ordered_routing) {
+        args.push("uint pf_viewport [[viewport_array_index]]")
+    }
     if has_input_semantic(g, .SampleIndex) {
         args.push("uint pf_sample [[sample_id]]")
     }
@@ -379,7 +434,7 @@ priv fn emit_graphics_stage(
             if width != 0u32 {
                 let exp_bits = if pp_opt is .Some(pp) { pp.exports_float_bits(f) } else { false }
                 let comp: dxil_parse.SignatureComponent = if exp_bits { .Uint } else { f.component }
-                out.push_str(emit_field_decl(f, false, comp, width)?)
+                out.push_str(emit_field_decl(f, false, ordered_routing, comp, width)?)
             }
         }
         if synthetic_cov {
@@ -419,6 +474,9 @@ priv fn emit_graphics_stage(
     }
     out.push_str("[[host_name(\"$entry_name\")]]\n")
     let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    if ordered_prim_base {
+        body_buf.push_str("  uint pf_primitive = pf_in.pf_ordered_prim_base + pf_local_primitive;\n")
+    }
     let exit_stmt: str = if !has_outputs {
         "return;"
     } else {
@@ -508,7 +566,7 @@ priv fn emit_graphics_intrinsic(
         4 => {
             let (idx, col) = find_sig_field(g, shader, a, true)?
             let f = g.inputs[idx]
-            emit_assign(mut out, inst, field_load_expr(f, col)?)?
+            emit_assign(mut out, inst, field_load_expr(f, col, st.ordered_routing)?)?
         }
         5 => {
             let (idx, col) = find_sig_field(g, shader, a, false)?
@@ -584,11 +642,9 @@ priv fn build_gs_config(
         if f.semantic == .PrimitiveId {
             continue
         }
-        if f.row != 0u32 {
-            fail .Unsupported("geometry input ${f.name} with non-zero row ${f.row}")
-        }
         cfg.inputs.push(dxil_stages.GsInputAttr {
             id: f.id
+            row: f.row
             name: f.name.clone()
             index: f.index
             field: dxil_stages.signature_field_member(f)
@@ -597,9 +653,6 @@ priv fn build_gs_config(
         })
     }
     for f in g.outputs {
-        if f.row != 0u32 {
-            fail .Unsupported("geometry output ${f.name} with non-zero row ${f.row}")
-        }
         let sem: dxil_stages.GsOutputSemantic = match f.semantic {
             .Position => .Position
             .Varying => .Varying
@@ -610,6 +663,8 @@ priv fn build_gs_config(
         }
         cfg.outputs.push(dxil_stages.GsOutputAttr {
             id: f.id
+            row: f.row
+            stream: f.stream
             name: f.name.clone()
             index: f.index
             field: dxil_stages.signature_field_member(f)
@@ -649,6 +704,9 @@ priv fn emit_geometry_stage(
         gs_cfg.stage_info()?
     } catch {
         e => fail emit_err_from_stage(e)
+    }
+    if gs.stream_mask != 1u32 {
+        st.warnings.push("multi-stream geometry shader (mask ${fmt_hex_u32_short(gs.stream_mask)}): auxiliary streams write to optional pf_so1..3 buffers when bound")
     }
     st.flags.need_pos_f32x4 = true
     st.gs_config = .Some(gs_cfg.clone())
@@ -709,18 +767,15 @@ priv fn emit_geometry_intrinsic(
             fail .Unsupported("dynamic row in gs loadInput")
         }
         let row = shader_uint(shader, a[1])?
-        if row != 0u32 {
-            fail .Unsupported("non-zero row $row in gs loadInput")
-        }
         let col = shader_uint(shader, a[2])?
         let vidx = value_str(shader, a[3])?
         let access = try {
-            dxil_stages.lower_gs_load_input(gs_cfg, id, col, vidx)?
+            dxil_stages.lower_gs_load_input_row(gs_cfg, id, row, col, vidx)?
         } catch {
             e => fail emit_err_from_stage(e)
         }
         let is_int = for attr in gs_cfg.inputs {
-            if attr.id == id {
+            if attr.id == id && attr.row == row {
                 break attr.component == .Int
             }
         } else {

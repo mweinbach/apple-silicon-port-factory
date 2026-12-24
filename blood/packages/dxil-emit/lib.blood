@@ -164,11 +164,21 @@ priv struct EmitState {
     pub gs_config: Option<dxil_stages.GsConfig>
     /// SSA result IDs produced by `dx.op.allocateRayQuery` (declared at function scope).
     pub ray_queries: Set<u64>
+    /// Concrete typed argument-buffer layout when fragment shader uses ROVs.
+    pub ordered: OrderedLayout
+    /// True when fragment/vertex Layer/Viewport/PrimitiveId use ordered flat varyings.
+    pub ordered_routing: bool
+    /// Parallel to `plan.access`: `true` iff the binding lives in `ctx.local_root`.
+    pub local_mask: Vec<bool>
+    /// Active DXR `lib_6_*` stage when emitting inside `emit_ray_library`.
+    pub ray_stage: Option<dxil_ray.RayStageKind>
+    /// Per-call record byte size for `TraceRay`/`ReportHit`/`CallShader`.
+    pub ray_record_bytes: Map<dxil_parse.Location, u32>
     /// Effective `OptHints` passed to `emit_shader`.
     pub native_half: bool
 }
 
-priv fn EmitState.new(native_half: bool) -> EmitState {
+priv fn emit_state_new(native_half: bool) -> EmitState {
     EmitState {
         flags: helper_flags_none()
         wave_flags: dxil_wave.StageInputFlags.none()
@@ -178,8 +188,17 @@ priv fn EmitState.new(native_half: bool) -> EmitState {
         pixel_plan: .None
         gs_config: .None
         ray_queries: Set.new()
+        ordered: ordered_layout_empty()
+        ordered_routing: false
+        local_mask: []
+        ray_stage: .None
+        ray_record_bytes: Map.new()
         native_half
     }
+}
+
+priv fn is_local_resource(st: EmitState, ridx: u64) -> bool {
+    ridx < st.local_mask.len() && st.local_mask[ridx]
 }
 
 // --- Shared formatting & safety helpers ---
@@ -364,6 +383,33 @@ priv fn table_expr(r: dxil_bind.ResourceAccess, ty: str) -> str fails { EmitErro
     }
 }
 
+priv fn table_expr_for(
+    st: EmitState,
+    r: dxil_bind.ResourceAccess,
+    ty: str,
+    is_local: bool,
+) -> str fails { EmitError } {
+    if !is_local && ordered_layout_typed(st.ordered, r) {
+        return ordered_layout_slot(st.ordered, r)?
+    }
+    if is_local {
+        match r.binding {
+            .Table { offset, index } | .StaticSampler { offset, index } => {
+                if (offset % 4u32) != 0u32 {
+                    fail .Invalid("unaligned local descriptor table offset $offset")
+                }
+                let sub: str = match r.index_value {
+                    .Some(v) => "${index}ul + ulong(v$v - ${r.register}u)"
+                    .None => "${index}u"
+                }
+                return "reinterpret_cast<const device PFTable<$ty>*>(pf_local_root + ${offset / 4u32})->slots[$sub]"
+            }
+            _ => {}
+        }
+    }
+    table_expr(r, ty)?
+}
+
 priv fn join_comma(items: [str]) -> str {
     let out: str = ""
     for i in 0u64..items.len() {
@@ -538,7 +584,23 @@ priv fn emit_common_body(
     exit_stmt: str,
     const_scope: str,
 ) -> ControlFlow fails { EmitError } {
-    emit_local_declarations(mut out, plan, hints, st, const_scope)
+    emit_common_body_in_scope(mut out, shader, plan, hints, cfg, mut st, exit_stmt, const_scope, true)?
+}
+
+priv fn emit_common_body_in_scope(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    exit_stmt: str,
+    const_scope: str,
+    emit_decls: bool,
+) -> ControlFlow fails { EmitError } {
+    if emit_decls {
+        emit_local_declarations(mut out, plan, hints, st, const_scope)
+    }
     let unobserved_phis: Set<u64> = Set.new()
     for (phi_id, _) in hints.unobserved_phi_edges.items_view() {
         let _ = unobserved_phis.insert(phi_id)
@@ -784,7 +846,7 @@ priv fn emit_dx_op(
     ty: dxil_parse.Ty,
     fast: bool,
 ) fails { EmitError } {
-    if op == 57u32 || op == 216u32 || op == 217u32 || op == 218u32 {
+    if op == 57u32 || op == 160u32 || op == 216u32 || op == 217u32 || op == 218u32 {
         return
     }
     if op == 101u32 {
@@ -824,6 +886,18 @@ priv fn emit_dx_op(
         emit_assign(mut out, inst, "local_index")?
         return
     }
+    if shader.mesh.is_some() && op >= 168u32 && op <= 173u32 {
+        emit_mesh_intrinsic(mut out, shader, inst, op)?
+        return
+    }
+    if shader.tessellation.is_some() && dxil_parse.tess_handles(op) {
+        emit_tess_intrinsic(mut out, shader, inst)?
+        return
+    }
+    if dxil_ray.is_ray_trace_opcode(op) {
+        emit_ray_trace_intrinsic(mut out, shader, plan, inst, op, mut st)?
+        return
+    }
     if plan.stage == .Geometry
         && (op == 4u32 || op == 5u32 || (op >= 97u32 && op <= 100u32) || op == 108u32)
     {
@@ -859,11 +933,12 @@ priv fn emit_dx_op(
         if inst.args.len() < 2u64 { fail .Invalid("short buffer intrinsic (opcode $op)") }
         let ridx = lookup_resource_idx(plan, inst.args[0])?
         let r = plan.access[ridx]
+        let is_local = is_local_resource(st, ridx)
         if (op == 68u32 || op == 69u32) && r.kind is .TypedBuffer { .. } {
-            emit_typed_buffer_op(mut out, shader, plan, hints, cfg, inst, op, r, mut st)?
+            emit_typed_buffer_op(mut out, shader, plan, hints, cfg, inst, op, r, is_local, mut st)?
             return
         }
-        emit_buffer_op(mut out, shader, plan, hints, cfg, inst, op, ty, r, mut st)?
+        emit_buffer_op(mut out, shader, plan, hints, cfg, inst, op, ty, r, is_local, mut st)?
         return
     }
     if op == 72u32 {
@@ -871,7 +946,7 @@ priv fn emit_dx_op(
         let ridx = lookup_resource_idx(plan, inst.args[0])?
         let r = plan.access[ridx]
         if r.kind is .TypedBuffer { .. } {
-            emit_typed_buffer_op(mut out, shader, plan, hints, cfg, inst, op, r, mut st)?
+            emit_typed_buffer_op(mut out, shader, plan, hints, cfg, inst, op, r, is_local_resource(st, ridx), mut st)?
             return
         }
         emit_texture_op(mut out, shader, plan, hints, cfg, inst, op, mut st)?
@@ -926,23 +1001,7 @@ priv fn emit_ray_query_op(
             fail .Invalid("rayQuery_TraceRayInline expects 12 operands")
         }
         let ridx = lookup_resource_idx(plan, a[1])?
-        let r = plan.access[ridx]
-        if r.class != .Srv || r.kind != .AccelerationStructure {
-            fail .Invalid("TraceRayInline requires an acceleration structure SRV")
-        }
-        let address: str = match r.binding {
-            .Root { offset } => {
-                if (offset % 4u32) != 0u32 {
-                    fail .Invalid("unaligned root acceleration structure offset $offset")
-                }
-                "reinterpret_cast<constant PFAddress*>(root + ${offset / 4u32})->data"
-            }
-            .Table { .. } | .Heap { .. } => "${table_expr(r, "PFBuffer")?}.data"
-            _ => fail .Unsupported(
-                "RayQuery requires a root, descriptor table, or direct heap acceleration structure SRV",
-            )
-        }
-        operands.push("reinterpret_cast<const device PFAccelerationStructure*>($address)")
+        operands.push(emit_accel_ptr_expr(plan, ridx, st)?)
         for k in 2u64..12u64 {
             operands.push(value_str(shader, a[k])?)
         }
@@ -1262,7 +1321,9 @@ pub fn emit_shader(
     } else {
         dxil_bind.default_entry_name(stage)
     }
-    if entry_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
+    let allow_standalone_ordered = plan.config.standalone_ordered_inputs.is_some()
+        || cfg.standalone_ordered_inputs.is_some()
+    if entry_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY && !allow_standalone_ordered {
         fail .Invalid("reserved standalone ordered pixel entry")
     }
     if !is_valid_msl_ident(entry_name) {
@@ -1270,11 +1331,11 @@ pub fn emit_shader(
     }
 
     let native_half = cfg.native_min_float && stage == .Compute
-    let st = EmitState.new(native_half)
+    let st = emit_state_new(native_half)
     prepare_scalar_allocas(shader, plan, hints, mut st)
 
     let stage_buf = std.bytes.Bytes.with_capacity(4096u64)
-    let gs_info_opt: Option<shader_types.StageInfo> = .None
+    let stage_info_opt: Option<shader_types.StageInfo> = .None
     let numthreads: [u32; 3] = match stage {
         .Compute => {
             emit_compute_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?
@@ -1285,25 +1346,29 @@ pub fn emit_shader(
             [0u32, 0u32, 0u32]
         }
         .Geometry => {
-            gs_info_opt = .Some(emit_geometry_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?)
+            stage_info_opt = .Some(emit_geometry_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?)
             [0u32, 0u32, 0u32]
         }
+        .Amplification => {
+            stage_info_opt = .Some(emit_amplification_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?)
+            shader.threads
+        }
+        .Mesh => {
+            stage_info_opt = .Some(emit_mesh_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?)
+            shader.threads
+        }
+        .Domain => {
+            stage_info_opt = .Some(emit_domain_stage(mut stage_buf, shader, plan, hints, cfg, mut st)?)
+            [0u32, 0u32, 0u32]
+        }
+        .Hull => fail .Invalid("use emit_hull_pair for hull shaders")
         _ => fail .Unsupported("excluded stage: ${stage.as_str()}")
     }
 
-    if plan.access.len() > 0u64 {
-        for r in plan.access {
-            if r.counter { st.flags.need_counter = true }
-            if r.globally_coherent && !(r.kind.texture_component().is_some()) {
-                st.flags.need_coherent = true
-            }
-        }
-    }
-    for v in shader.values {
-        if v.ty == dxil_parse.DOUBLE {
-            st.flags.need_binary64 = true
-            break
-        }
+    mark_plan_and_double_flags(shader, plan, mut st.flags)
+    let want_fc = cfg.function_constants || plan.config.function_constants || hints.function_constants
+    if want_fc {
+        st.flags.need_spec_flags = true
     }
 
     let msl_buf = std.bytes.Bytes.with_capacity(stage_buf.len() + 2048u64)
@@ -1311,15 +1376,20 @@ pub fn emit_shader(
     msl_buf.push_bytes(stage_buf.view_of())
 
     let refl = plan.reflection.clone()
-    refl.function_name = entry_name.clone()
-    if gs_info_opt is .Some(gi) {
-        refl.info = gi
+    let final_entry = if stage == .Domain { dxil_stages.TESS_DOMAIN_ENTRY } else { entry_name }
+    refl.function_name = final_entry.clone()
+    if stage_info_opt is .Some(si) {
+        refl.info = si
+    }
+    if want_fc {
+        refl.needs_function_constants = true
+        refl.function_constants = [shader_types.FunctionConstant { name: "pf_spec_flags", ty: 33u32 }]
     }
     let stage_info = refl.info.clone()
 
     EmittedShader {
         msl: bytes_to_str(move msl_buf)?
-        entry_name
+        entry_name: final_entry
         stage
         numthreads
         stage_info
@@ -1349,6 +1419,36 @@ priv fn auto_covering_root_flags(
     flags
 }
 
+priv fn resolve_unopt_rs(
+    container: dxbc_core.Container,
+    shader: dxil_parse.Shader,
+    cfg: dxil_bind.StageEmitConfig,
+) -> Option<dxbc_core.RootSignatureDesc> fails { EmitError } {
+    match container.rts0() {
+        .Some(rts0) => {
+            let parsed = try {
+                dxbc_core.RootSignatureDesc.from_rts0(rts0)?
+            } catch {
+                e => fail EmitError.from_dxbc(e)
+            }
+            .Some(parsed)
+        }
+        .None => {
+            let rflags = auto_covering_root_flags(shader, cfg)
+            if !shader.resources.is_empty() || rflags != 0u32 {
+                let cov = try {
+                    dxil_bind.covering_root_signature(shader, rflags)?
+                } catch {
+                    e => fail EmitError.from_bind(e)
+                }
+                .Some(cov)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
 /// Convenience pipeline helper running `dxil_parse -> dxil_bind -> emit_shader`
 /// with `dxil_bind.OptHints.empty()`. Uses the container's embedded `RTS0` root
 /// signature when present, otherwise derives a covering root signature via
@@ -1372,11 +1472,6 @@ pub fn translate_unoptimized(
     } catch {
         e => fail EmitError.from_bind(e)
     }
-    let shader = try {
-        dxil_parse.import_shader(cm.module, container, cm.profile)?
-    } catch {
-        e => fail EmitError.from_parse(e)
-    }
     let opts = shader_types.CompileOptions.default()
     opts.compatibility_flags = cfg.compatibility_flags
     opts.int_rt_mask = cfg.int_rt_mask
@@ -1387,29 +1482,34 @@ pub fn translate_unoptimized(
     if !cfg.function_name.is_empty() {
         opts.metal_function_name = .Some(cfg.function_name.clone())
     }
-    let rs_opt: Option<dxbc_core.RootSignatureDesc> = match container.rts0() {
-        .Some(rts0) => {
-            let parsed = try {
-                dxbc_core.RootSignatureDesc.from_rts0(rts0)?
-            } catch {
-                e => fail EmitError.from_dxbc(e)
-            }
-            .Some(parsed)
+    if cm.profile.kind == .Hull {
+        let pair = try {
+            dxil_parse.import_hull_pair(cm.module, container, cm.profile)?
+        } catch {
+            e => fail EmitError.from_parse(e)
         }
-        .None => {
-            let rflags = auto_covering_root_flags(shader, cfg)
-            if !shader.resources.is_empty() || rflags != 0u32 {
-                let cov = try {
-                    dxil_bind.covering_root_signature(shader, rflags)?
-                } catch {
-                    e => fail EmitError.from_bind(e)
-                }
-                .Some(cov)
-            } else {
-                .None
-            }
+        let rs_opt = resolve_unopt_rs(container, pair.control_point, cfg)?
+        let cp_plan = try {
+            dxil_bind.plan_shader_with_profile(pair.control_point, rs_opt, opts, cfg.profile, cfg.target, cfg.rtz_half_pack)?
+        } catch {
+            e => fail EmitError.from_bind(e)
         }
+        let pc_plan = try {
+            dxil_bind.plan_shader_with_profile(pair.patch_constant, rs_opt, opts, cfg.profile, cfg.target, cfg.rtz_half_pack)?
+        } catch {
+            e => fail EmitError.from_bind(e)
+        }
+        let eff_cfg = cp_plan.config.clone()
+        eff_cfg.function_constants = cfg.function_constants
+        let empty = dxil_bind.OptHints.empty()
+        return emit_hull_pair(pair.control_point, cp_plan, empty, pair.patch_constant, pc_plan, empty, eff_cfg)?
     }
+    let shader = try {
+        dxil_parse.import_shader(cm.module, container, cm.profile)?
+    } catch {
+        e => fail EmitError.from_parse(e)
+    }
+    let rs_opt = resolve_unopt_rs(container, shader, cfg)?
     let plan = try {
         dxil_bind.plan_shader_with_profile(
             shader,
@@ -1427,6 +1527,7 @@ pub fn translate_unoptimized(
         eff_cfg.function_name = cfg.function_name.clone()
     }
     eff_cfg.rtz_half_pack = cfg.rtz_half_pack
+    eff_cfg.function_constants = cfg.function_constants
     if cfg.fast_math && !plan.config.fast_math && !shader.disable_optimizations && !shader.disable_math_refactoring {
         eff_cfg.fast_math = true
     } else if !cfg.fast_math {
@@ -1465,11 +1566,6 @@ pub fn translate_unoptimized_with_root(
     } catch {
         e => fail EmitError.from_bind(e)
     }
-    let shader = try {
-        dxil_parse.import_shader(cm.module, container, cm.profile)?
-    } catch {
-        e => fail EmitError.from_parse(e)
-    }
     let effective_rs: Option<dxbc_core.RootSignatureDesc> = match root_sig_opt {
         .Some(rs) => .Some(rs.clone())
         .None => {
@@ -1489,6 +1585,30 @@ pub fn translate_unoptimized_with_root(
                 .None
             }
         }
+    }
+    if cm.profile.kind == .Hull {
+        let pair = try {
+            dxil_parse.import_hull_pair(cm.module, container, cm.profile)?
+        } catch {
+            e => fail EmitError.from_parse(e)
+        }
+        let cp_plan = try {
+            dxil_bind.plan_shader_with_profile(pair.control_point, effective_rs, opts, profile, target, rtz_half_pack)?
+        } catch {
+            e => fail EmitError.from_bind(e)
+        }
+        let pc_plan = try {
+            dxil_bind.plan_shader_with_profile(pair.patch_constant, effective_rs, opts, profile, target, rtz_half_pack)?
+        } catch {
+            e => fail EmitError.from_bind(e)
+        }
+        let empty = dxil_bind.OptHints.empty()
+        return emit_hull_pair(pair.control_point, cp_plan, empty, pair.patch_constant, pc_plan, empty, cp_plan.config)?
+    }
+    let shader = try {
+        dxil_parse.import_shader(cm.module, container, cm.profile)?
+    } catch {
+        e => fail EmitError.from_parse(e)
     }
     let plan = try {
         dxil_bind.plan_shader_with_profile(
