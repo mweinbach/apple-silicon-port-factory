@@ -1322,3 +1322,519 @@ pub fn Ws2State.get_name_info_w(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
     getnameinfo_impl(st, sa_va, sa_len, host_va, host_len, serv_va, serv_len, flags, true)
 }
+
+// ---------------------------------------------------------------------------
+// `GetAddrInfoEx{A,W}`, `FreeAddrInfoEx{,W}`, `WSAConnectByName{A,W}`,
+// `WSAEnumNameSpaceProviders{,Ex}{A,W}`, `WSAProviderConfigChange`, `WSAJoinLeaf`
+// ---------------------------------------------------------------------------
+
+// Standard Windows `NS_DNS` provider GUID (`{22059D40-7E9E-11CF-AE5A-00AA00A7112B}`).
+priv fn ns_dns_provider_guid() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x2205_9D40u32
+        data2: 0x7E9Eu16
+        data3: 0x11CFu16
+        data4: [0xAE, 0x5A, 0x00, 0xAA, 0x00, 0xA7, 0x11, 0x2B]
+    }
+}
+
+priv fn getaddrinfo_ex_impl(
+    mut st: Ws2State,
+    name_va: u64,
+    serv_va: u64,
+    namespace_id: u32,
+    _nsp_id_va: u64,
+    hints_va: u64,
+    res_va: u64,
+    _timeout_va: u64,
+    overlapped_va: u64,
+    completion_va: u64,
+    handle_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if !require_initialized(st) {
+        return WSANOTINITIALISED.cast_signed()
+    }
+    if handle_va != 0 {
+        port_guest_mem.GuestMemSys.wr_u64(handle_va, 0)
+    }
+    if res_va == 0 {
+        return ret_gai_err(WSAEFAULT)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(res_va, 0)
+    if overlapped_va != 0 || completion_va != 0 {
+        return ret_gai_err(WSAEOPNOTSUPP)
+    }
+    if namespace_id != NS_ALL && namespace_id != NS_DNS {
+        return ret_gai_err(WSAHOST_NOT_FOUND)
+    }
+    if name_va == 0 && serv_va == 0 {
+        return ret_gai_err(WSAHOST_NOT_FOUND)
+    }
+    let node: Vec<u8> = []
+    let has_node = false
+    if name_va != 0 {
+        let .Some(nb) = read_utf8_guest(name_va, wide, 512u64) else {
+            return ret_gai_err(WSAHOST_NOT_FOUND)
+        }
+        node = move nb
+        has_node = !node.is_empty()
+    }
+    let serv: Vec<u8> = []
+    let has_serv = false
+    if serv_va != 0 {
+        let .Some(sb) = read_utf8_guest(serv_va, wide, 128u64) else {
+            return ret_gai_err(WSAHOST_NOT_FOUND)
+        }
+        serv = move sb
+        has_serv = !serv.is_empty()
+    }
+    let wflags: u32 = 0
+    let wfam: i32 = 0
+    let wst: i32 = 0
+    let wproto: i32 = 0
+    if hints_va != 0 {
+        wflags = port_guest_mem.GuestMemSys.rd_u32(hints_va + 0u64)
+        wfam = port_guest_mem.GuestMemSys.rd_u32(hints_va + 4u64).cast_signed()
+        wst = port_guest_mem.GuestMemSys.rd_u32(hints_va + 8u64).cast_signed()
+        wproto = port_guest_mem.GuestMemSys.rd_u32(hints_va + 12u64).cast_signed()
+    }
+    let sflags: u32 = 0
+    if (wflags & WIN_AI_PASSIVE) != 0u32 { sflags |= SHIM_AI_PASSIVE }
+    if (wflags & WIN_AI_CANONNAME) != 0u32 { sflags |= SHIM_AI_CANONNAME }
+    if (wflags & WIN_AI_NUMERICHOST) != 0u32 { sflags |= SHIM_AI_NUMERICHOST }
+    if (wflags & WIN_AI_NUMERICSERV) != 0u32 { sflags |= SHIM_AI_NUMERICSERV }
+    if (wflags & WIN_AI_ALL) != 0u32 { sflags |= SHIM_AI_ALL }
+    if (wflags & WIN_AI_ADDRCONFIG) != 0u32 { sflags |= SHIM_AI_ADDRCONFIG }
+    if (wflags & WIN_AI_V4MAPPED) != 0u32 { sflags |= SHIM_AI_V4MAPPED }
+    let saf = if wfam == 0 {
+        0
+    } else if wfam == AF_INET.to_i32() {
+        SHIM_AF_INET
+    } else if wfam == AF_INET6.to_i32() {
+        SHIM_AF_INET6
+    } else {
+        return ret_gai_err(WSAEAFNOSUPPORT)
+    }
+    let sst = if wst == 0 {
+        0
+    } else if wst == SOCK_STREAM {
+        SHIM_SOCK_STREAM
+    } else if wst == SOCK_DGRAM {
+        SHIM_SOCK_DGRAM
+    } else {
+        return ret_gai_err(WSAESOCKTNOSUPPORT)
+    }
+    let (packed, plen) = match call_shim_getaddrinfo(
+        node.view_of(), has_node, serv.view_of(), has_serv, sflags, saf, sst, wproto,
+    ) {
+        .Ok(p) => move p
+        .Err(code) => return ret_gai_err(code)
+    }
+    let pv = packed.view_of()
+    let end = if plen.to_u64() < pv.len() { plen.to_u64() } else { pv.len() }
+    if end < 4u64 { return ret_gai_err(WSAHOST_NOT_FOUND) }
+    let count = std.bytes.load_u32_le(pv, 0)
+    if count == 0u32 { return ret_gai_err(WSAHOST_NOT_FOUND) }
+
+    let needed: u64 = 0
+    let pos: u64 = 4u64
+    let valid_count: u64 = 0
+    for _ in 0u32..count {
+        if end - pos < 16u64 { break }
+        let sl = std.bytes.load_u32_le(pv, pos + 12u64).to_u64()
+        pos += 16u64
+        if end - pos < sl { break }
+        let sa_off = pos
+        pos += sl
+        if end - pos < 4u64 { break }
+        let cl = std.bytes.load_u32_le(pv, pos).to_u64()
+        pos += 4u64
+        if end - pos < cl { break }
+        let canon_off = pos
+        pos += cl
+        if darwin_sockaddr_to_win(pv[sa_off..(sa_off + sl)]) is .Some((_, wlen)) {
+            needed += ADDRINFOEX_SIZE
+            needed += align_up8(wlen.to_u64())
+            if cl > 0 {
+                let cbytes = if wide {
+                    let s = std.text.from_utf8_lossy(pv[canon_off..(canon_off + cl)])
+                    (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+                } else {
+                    cl + 1u64
+                }
+                needed += align_up8(cbytes)
+            }
+            valid_count += 1
+        }
+    }
+    if valid_count == 0 {
+        return ret_gai_err(WSAHOST_NOT_FOUND)
+    }
+    let mapped: u64 = 0
+    let base = Ws2Sys.vm_alloc_rw(needed, mut mapped)
+    if base == 0 || mapped < needed {
+        if base != 0 { Ws2Sys.vm_free_rw(base, mapped) }
+        return ret_gai_err(WSA_NOT_ENOUGH_MEMORY)
+    }
+    port_guest_mem.GuestMemSys.zero(base, needed)
+
+    // Materialize Win64 72-byte `ADDRINFOEXA`/`ADDRINFOEXW` linked list (`ai_next` at +64).
+    let nodes_off: u64 = 0
+    let data_off: u64 = valid_count * ADDRINFOEX_SIZE
+    let idx: u64 = 0
+    pos = 4u64
+    for _ in 0u32..count {
+        if idx >= valid_count || end - pos < 16u64 { break }
+        let rfam = std.bytes.load_u32_le(pv, pos + 0u64)
+        let rst = std.bytes.load_u32_le(pv, pos + 4u64)
+        let rpr = std.bytes.load_u32_le(pv, pos + 8u64)
+        let sl = std.bytes.load_u32_le(pv, pos + 12u64).to_u64()
+        pos += 16u64
+        if end - pos < sl { break }
+        let sa_off = pos
+        pos += sl
+        if end - pos < 4u64 { break }
+        let cl = std.bytes.load_u32_le(pv, pos).to_u64()
+        pos += 4u64
+        if end - pos < cl { break }
+        let canon_off = pos
+        pos += cl
+        if darwin_sockaddr_to_win(pv[sa_off..(sa_off + sl)]) is .Some((win_sa, wlen)) {
+            let node_va_cur = base + nodes_off
+            nodes_off += ADDRINFOEX_SIZE
+            let sa_va_cur = base + data_off
+            port_guest_mem.GuestMemSys.write_from(sa_va_cur, win_sa[0..wlen.to_u64()], wlen.to_u64())
+            data_off += align_up8(wlen.to_u64())
+            let canon_va_cur: u64 = 0
+            if cl > 0 {
+                canon_va_cur = base + data_off
+                if wide {
+                    let s = std.text.from_utf8_lossy(pv[canon_off..(canon_off + cl)])
+                    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+                    port_guest_mem.GuestMemSys.write_from(canon_va_cur, enc.view_of(), enc.len())
+                    data_off += align_up8(enc.len())
+                } else {
+                    port_guest_mem.GuestMemSys.write_from(canon_va_cur, pv[canon_off..(canon_off + cl)], cl)
+                    port_guest_mem.GuestMemSys.wr_u8(canon_va_cur + cl, 0u8)
+                    data_off += align_up8(cl + 1u64)
+                }
+            }
+            let next_va = if idx + 1u64 < valid_count { base + nodes_off } else { 0 }
+            port_guest_mem.GuestMemSys.wr_u32(node_va_cur + 4u64, rfam)
+            port_guest_mem.GuestMemSys.wr_u32(node_va_cur + 8u64, rst)
+            port_guest_mem.GuestMemSys.wr_u32(node_va_cur + 12u64, rpr)
+            port_guest_mem.GuestMemSys.wr_u64(node_va_cur + 16u64, wlen.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(node_va_cur + 24u64, canon_va_cur)
+            port_guest_mem.GuestMemSys.wr_u64(node_va_cur + 32u64, sa_va_cur)
+            port_guest_mem.GuestMemSys.wr_u64(node_va_cur + 64u64, next_va)
+            idx += 1
+        }
+    }
+    st.addrinfo_allocs.insert(base, mapped)
+    port_guest_mem.GuestMemSys.wr_u64(res_va, base)
+    wsa_set_last_error(0u32)
+    0
+}
+
+/// `GetAddrInfoExA` — synchronous resolution (returns `WSAEOPNOTSUPP` when overlapped).
+pub fn Ws2State.get_addr_info_ex_a(
+    mut st: Ws2State,
+    name_va: u64,
+    serv_va: u64,
+    namespace_id: u32,
+    nsp_id_va: u64,
+    hints_va: u64,
+    res_va: u64,
+    timeout_va: u64,
+    overlapped_va: u64,
+    completion_va: u64,
+    handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    getaddrinfo_ex_impl(
+        mut st, name_va, serv_va, namespace_id, nsp_id_va, hints_va,
+        res_va, timeout_va, overlapped_va, completion_va, handle_va, false,
+    )
+}
+
+/// `GetAddrInfoExW` — synchronous resolution (returns `WSAEOPNOTSUPP` when overlapped).
+pub fn Ws2State.get_addr_info_ex_w(
+    mut st: Ws2State,
+    name_va: u64,
+    serv_va: u64,
+    namespace_id: u32,
+    nsp_id_va: u64,
+    hints_va: u64,
+    res_va: u64,
+    timeout_va: u64,
+    overlapped_va: u64,
+    completion_va: u64,
+    handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    getaddrinfo_ex_impl(
+        mut st, name_va, serv_va, namespace_id, nsp_id_va, hints_va,
+        res_va, timeout_va, overlapped_va, completion_va, handle_va, true,
+    )
+}
+
+/// `FreeAddrInfoEx` — unmaps a result list returned by `GetAddrInfoExA`/`W`.
+pub fn Ws2State.free_addr_info_ex(mut st: Ws2State, addrinfo_va: u64) needs { Ws2Sys } {
+    st.freeaddrinfo(addrinfo_va)
+}
+
+/// `FreeAddrInfoExW` — unmaps a result list returned by `GetAddrInfoExW`/`A`.
+pub fn Ws2State.free_addr_info_ex_w(mut st: Ws2State, addrinfo_va: u64) needs { Ws2Sys } {
+    st.freeaddrinfo(addrinfo_va)
+}
+
+/// `GetAddrInfoExCancel` — no async `GetAddrInfoEx` ops are pending; returns `WSA_INVALID_HANDLE`.
+pub fn Ws2State.get_addr_info_ex_cancel(
+    st: Ws2State,
+    handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) {
+        return WSANOTINITIALISED.cast_signed()
+    }
+    if handle_va == 0 {
+        return ret_gai_err(WSA_INVALID_PARAMETER)
+    }
+    ret_gai_err(WSA_INVALID_HANDLE)
+}
+
+/// `GetAddrInfoExOverlappedResult` — validates `lpOverlapped`; returns `WSAEFAULT` or `WSAEINVAL`.
+pub fn Ws2State.get_addr_info_ex_overlapped_result(
+    st: Ws2State,
+    overlapped_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) {
+        return WSANOTINITIALISED.cast_signed()
+    }
+    if overlapped_va == 0 {
+        return ret_gai_err(WSAEFAULT)
+    }
+    let ov = Overlapped.read_guest(overlapped_va)
+    if ov.internal == OV_STATUS_PENDING {
+        return ret_gai_err(WSA_IO_INCOMPLETE)
+    }
+    if ov.internal == OV_STATUS_SUCCESS {
+        wsa_set_last_error(0u32)
+        return 0
+    }
+    ret_gai_err(WSAEINVAL)
+}
+
+priv fn wsa_connect_by_name_impl(
+    st: Ws2State,
+    sock: u64,
+    nodename_va: u64,
+    servicename_va: u64,
+    local_len_va: u64,
+    local_va: u64,
+    remote_len_va: u64,
+    remote_va: u64,
+    _timeout_va: u64,
+    reserved_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let .Some(info) = require_socket(st, sock) else { return win32_abi_core.FALSE }
+    if reserved_va != 0 || nodename_va == 0 || servicename_va == 0 {
+        wsa_set_last_error(WSAEINVAL)
+        return win32_abi_core.FALSE
+    }
+    let .Some(node) = read_utf8_guest(nodename_va, wide, 512u64) else {
+        wsa_set_last_error(WSAHOST_NOT_FOUND)
+        return win32_abi_core.FALSE
+    }
+    let .Some(serv) = read_utf8_guest(servicename_va, wide, 128u64) else {
+        wsa_set_last_error(WSAHOST_NOT_FOUND)
+        return win32_abi_core.FALSE
+    }
+    let saf = if info.family == AF_INET { SHIM_AF_INET } else if info.family == AF_INET6 { SHIM_AF_INET6 } else { 0 }
+    let sst = if info.socktype == SOCK_STREAM { SHIM_SOCK_STREAM } else if info.socktype == SOCK_DGRAM { SHIM_SOCK_DGRAM } else { 0 }
+    let (packed, plen) = match call_shim_getaddrinfo(
+        node.view_of(), !node.is_empty(), serv.view_of(), !serv.is_empty(), 0u32, saf, sst, info.protocol,
+    ) {
+        .Ok(p) => move p
+        .Err(code) => {
+            wsa_set_last_error(code)
+            return win32_abi_core.FALSE
+        }
+    }
+    let pv = packed.view_of()
+    let end = if plen.to_u64() < pv.len() { plen.to_u64() } else { pv.len() }
+    if end < 4u64 {
+        wsa_set_last_error(WSAHOST_NOT_FOUND)
+        return win32_abi_core.FALSE
+    }
+    let count = std.bytes.load_u32_le(pv, 0u64)
+    let blocking: i32 = if Ws2Sys.is_nonblocking(info.handle) != 0 { 0 } else { 1 }
+    let pos: u64 = 4u64
+    let last_wsa: u32 = WSAHOST_NOT_FOUND
+    for _ in 0u32..count {
+        if end - pos < 16u64 { break }
+        let sl = std.bytes.load_u32_le(pv, pos + 12u64).to_u64()
+        pos += 16u64
+        if end - pos < sl { break }
+        let sa_off = pos
+        pos += sl
+        if end - pos < 4u64 { break }
+        let cl = std.bytes.load_u32_le(pv, pos).to_u64()
+        pos += 4u64
+        if end - pos < cl { break }
+        pos += cl
+        if sl < 16u64 || sl > 28u64 { continue }
+        let err: i32 = 0
+        if Ws2Sys.connect(sock, pv[sa_off..(sa_off + sl)], sl.to_u32(), blocking, mut err) == 0 {
+            if remote_len_va != 0 && remote_va != 0 {
+                if darwin_sockaddr_to_win(pv[sa_off..(sa_off + sl)]) is .Some((wsa, wlen)) {
+                    let cap = port_guest_mem.GuestMemSys.rd_u32(remote_len_va)
+                    if cap >= wlen {
+                        port_guest_mem.GuestMemSys.write_from(remote_va, wsa[0..wlen.to_u64()], wlen.to_u64())
+                        port_guest_mem.GuestMemSys.wr_u32(remote_len_va, wlen)
+                    }
+                }
+            }
+            if local_len_va != 0 && local_va != 0 {
+                let _ = st.getsockname(sock, local_va, local_len_va)
+            }
+            wsa_set_last_error(0u32)
+            return win32_abi_core.TRUE
+        }
+        last_wsa = Ws2Sys.errno_to_wsa(err)
+    }
+    wsa_set_last_error(last_wsa)
+    win32_abi_core.FALSE
+}
+
+/// `WSAConnectByNameA`.
+pub fn Ws2State.wsa_connect_by_name_a(
+    st: Ws2State,
+    sock: u64,
+    nodename_va: u64,
+    servicename_va: u64,
+    local_len_va: u64,
+    local_va: u64,
+    remote_len_va: u64,
+    remote_va: u64,
+    timeout_va: u64,
+    reserved_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    wsa_connect_by_name_impl(
+        st, sock, nodename_va, servicename_va, local_len_va, local_va,
+        remote_len_va, remote_va, timeout_va, reserved_va, false,
+    )
+}
+
+/// `WSAConnectByNameW`.
+pub fn Ws2State.wsa_connect_by_name_w(
+    st: Ws2State,
+    sock: u64,
+    nodename_va: u64,
+    servicename_va: u64,
+    local_len_va: u64,
+    local_va: u64,
+    remote_len_va: u64,
+    remote_va: u64,
+    timeout_va: u64,
+    reserved_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    wsa_connect_by_name_impl(
+        st, sock, nodename_va, servicename_va, local_len_va, local_va,
+        remote_len_va, remote_va, timeout_va, reserved_va, true,
+    )
+}
+
+priv fn wsa_enum_namespace_providers_impl(
+    st: Ws2State,
+    buflen_va: u64,
+    buf_va: u64,
+    wide: bool,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    if buflen_va == 0 { return fail_wsa(WSAEFAULT) }
+    let label = "Tcpip"
+    let label_bytes = if wide {
+        (label.len() + 1u64) * 2u64
+    } else {
+        label.len() + 1u64
+    }
+    let hdr_size = if extended { WSANAMESPACE_INFOEX_SIZE } else { WSANAMESPACE_INFO_SIZE }
+    let needed = hdr_size + label_bytes
+    let have = port_guest_mem.GuestMemSys.rd_u32(buflen_va).to_u64()
+    let span_ok = buf_va != 0 && (try port_bytes.checked_add_u64(buf_va, needed)).is_ok()
+    if !span_ok || have < needed {
+        port_guest_mem.GuestMemSys.wr_u32(buflen_va, needed.to_u32())
+        return fail_wsa(WSAEFAULT)
+    }
+    port_guest_mem.GuestMemSys.zero(buf_va, needed)
+    let gb = ns_dns_provider_guid().to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(buf_va, gb, 16u64)
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 16u64, NS_DNS)
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 20u64, 1u32) // fActive = TRUE
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 24u64, 0u32) // dwVersion = 0
+    let id_va = buf_va + hdr_size
+    let _ = write_cstr_or_wstr(id_va, label.len() + 1u64, label, wide)
+    port_guest_mem.GuestMemSys.wr_u64(buf_va + 32u64, id_va)
+    port_guest_mem.GuestMemSys.wr_u32(buflen_va, needed.to_u32())
+    1
+}
+
+/// `WSAEnumNameSpaceProvidersA`.
+pub fn Ws2State.wsa_enum_namespace_providers_a(
+    st: Ws2State,
+    buflen_va: u64,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_enum_namespace_providers_impl(st, buflen_va, buf_va, false, false)
+}
+
+/// `WSAEnumNameSpaceProvidersW`.
+pub fn Ws2State.wsa_enum_namespace_providers_w(
+    st: Ws2State,
+    buflen_va: u64,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_enum_namespace_providers_impl(st, buflen_va, buf_va, true, false)
+}
+
+/// `WSAEnumNameSpaceProvidersExA`.
+pub fn Ws2State.wsa_enum_namespace_providers_ex_a(
+    st: Ws2State,
+    buflen_va: u64,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_enum_namespace_providers_impl(st, buflen_va, buf_va, false, true)
+}
+
+/// `WSAEnumNameSpaceProvidersExW`.
+pub fn Ws2State.wsa_enum_namespace_providers_ex_w(
+    st: Ws2State,
+    buflen_va: u64,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_enum_namespace_providers_impl(st, buflen_va, buf_va, true, true)
+}
+
+/// `WSAProviderConfigChange` — honest `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_provider_config_change(
+    st: Ws2State,
+    notify_handle_va: u64,
+    _overlapped_va: u64,
+    _completion_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    if notify_handle_va == 0 { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.wr_u64(notify_handle_va, 0)
+    fail_wsa(WSAEOPNOTSUPP)
+}
+
+/// `WSAJoinLeaf` — multipoint leaf join (honest `WSAEOPNOTSUPP`).
+pub fn Ws2State.wsa_join_leaf(
+    st: Ws2State,
+    sock: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() { return INVALID_SOCKET }
+    wsa_set_last_error(WSAEOPNOTSUPP)
+    INVALID_SOCKET
+}

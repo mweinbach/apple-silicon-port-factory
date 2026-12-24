@@ -21,6 +21,9 @@ extern "C" {
 #define ASPF_C32_MAX_TLS_RECORD_PAYLOAD 16384u
 #define ASPF_C32_MAX_TLS_RECORD_WIRE (16384u + 2048u)
 #define ASPF_C32_MAX_TLS_BUF (4u * 1024u * 1024u)
+#define ASPF_C32_DPAPI_KEY_LEN 32u
+#define ASPF_C32_MAX_KEYCHAIN_ACCOUNT 256u
+#define ASPF_C32_KEYCHAIN_DPAPI_SERVICE "com.portfactory.dpapi"
 
 /* Status codes returned by certificate/hash/CMS/PFX `aspf_c32_*` helpers. */
 enum {
@@ -285,6 +288,25 @@ int32_t aspf_c32_tls_copy_peer_cert(
     uint64_t handle,
     uint32_t index,
     uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/*
+ * Optional Apple Keychain helper: fetch (via `SecItemCopyMatching`) or create
+ * (via `SecRandomCopyBytes` + `SecItemAdd`) a 32-byte (256-bit) generic-password
+ * DPAPI master key stored under service `"com.portfactory.dpapi"` and the given
+ * UTF-8 account name (`1..=256` bytes). Not called by default in unit tests so
+ * tests never trigger Keychain authorization prompts.
+ *
+ * Returns `ASPF_C32_OK` (`*out_len = 32`), `ASPF_C32_ERR_BUFFER_TOO_SMALL`
+ * (`*out_len = 32`), `ASPF_C32_ERR_INVALID`, `ASPF_C32_ERR_AUTH`,
+ * `ASPF_C32_ERR_UNSUPPORTED`, or `ASPF_C32_ERR_INTERNAL`.
+ */
+int32_t aspf_c32_keychain_get_or_create_dpapi_key(
+    const uint8_t *account_utf8,
+    uint32_t account_len,
+    uint8_t *out_key,
     uint32_t out_cap,
     uint32_t *out_len
 );

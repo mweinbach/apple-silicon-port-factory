@@ -12,6 +12,10 @@ Supported suites:
   - `abi`:   `wine_abi_guests.rs` (freestanding MSVC-ABI `clang` + `lld-link`)
   - `wine`:  `wine_guest_corpus.rs` (`wine/mod.rs`, `ordinal_pass/mod.rs`,
              and `wine_abi/paired.rs`)
+  - `gpu`:   standalone GPU E2E C guests (`d3d12_e2e`, `d3d11_e2e`, `vulkan_e2e`,
+             `opengl_e2e`, `sm13_e2e`, plus any standalone `os_guests/*.c`)
+  - `e2e`:   standalone runtime E2E C guests (`create_process_guest`,
+             `fail_loudly_e2e`, `run_limits_and_json`, `stub_report_e2e`)
 
 Strictly Python 3.10+ standard library only.
 """
@@ -42,7 +46,7 @@ CACHE_SCHEMA_VERSION = "v1"
 DEFAULT_CACHE_DIR = "/tmp/blood-guest-corpus-cache"
 DEFAULT_TIMEOUT_SECS = 45.0
 STUBS_TIMEOUT_SECS = 180.0
-SUITES = ("os", "stubs", "abi", "wine")
+SUITES = ("os", "stubs", "abi", "wine", "gpu", "e2e")
 MODES = ("interp", "jit", "aot")
 FORBIDDEN_MARKERS = ("FAIL:", "PANIC", "UNIMPLEMENTED", "failed assertion")
 # Environment variables propagated from the host into the otherwise clean
@@ -389,6 +393,15 @@ class TestCase:
     ime_install_dll: bool = False
     # `wine-extensions` feature propagation (mirrors `compile_c_guest`)
     define_wine_extensions: bool = False
+    # Optional per-case compile/run extensions (used by `gpu` and `e2e` suites).
+    extra_c_flags: tuple[str, ...] = ()
+    no_default_warnings: bool = False
+    def_lib: tuple[str, str] | None = None
+    extra_env: tuple[tuple[str, str], ...] = ()
+    extra_runner_args: tuple[str, ...] = ()
+    expected_exit_code: int = 0
+    allow_forbidden: bool = False
+    forbidden_markers: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1099,6 +1112,404 @@ def discover_wine_suite(tests_dir: Path, wine_extensions: bool) -> list[TestCase
     return cases
 
 
+def _parse_u32_slice_const(src: str, const_name: str) -> list[str] | None:
+    pat = re.compile(
+        rf"^\s*(?:pub\s+)?const\s+{re.escape(const_name)}\s*:\s*&\s*\[\s*u32\s*\]\s*=",
+        re.MULTILINE,
+    )
+    m = pat.search(src)
+    if not m:
+        return None
+    pos = skip_ws_and_comments(src, m.end())
+    if pos < len(src) and src[pos] == "&":
+        pos += 1
+    inner, _ = read_balanced(src, pos, "[", "]")
+    words: list[str] = []
+    for item in split_top_level_commas(inner):
+        tok = item.split("//", 1)[0].strip().replace("_", "")
+        if tok:
+            words.append(tok if tok.endswith("u") else f"{tok}u")
+    return words if words else None
+
+
+def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
+    """Discover standalone GPU E2E C guest fixtures when their files exist."""
+    cases: list[TestCase] = []
+
+    # 1. `d3d12_e2e` (`d3d12/triangle_compute.c`)
+    d3d12_c = tests_dir / "d3d12/triangle_compute.c"
+    if d3d12_c.is_file():
+        markers: tuple[str, ...] = (
+            "D3D12_E2E: device+queue+fence created",
+            "D3D12_E2E: graphics+compute PSOs created",
+            "D3D12_E2E: fence signaled value=1",
+            "D3D12_E2E: pixels corner=(0,64,255,255) center=(0,255,0,255) far=(0,64,255,255)",
+            "D3D12_E2E: compute dispatch verified (64/64 float4 exact match)",
+            "D3D12_E2E: PASS ALL",
+        )
+        d3d12_rs = tests_dir / "d3d12_e2e.rs"
+        if d3d12_rs.is_file():
+            rs_src = d3d12_rs.read_text(encoding="utf-8")
+            calls = find_call_args(rs_src, "run_guest_both_modes")
+            if calls:
+                r_args = split_top_level_commas(calls[0])
+                if len(r_args) >= 4:
+                    markers = tuple(parse_string_slice_expr(r_args[3]))
+        cases.append(
+            TestCase(
+                suite="gpu",
+                name="d3d12_e2e_triangle_and_compute",
+                full_name="d3d12_e2e::d3d12_e2e_triangle_and_compute",
+                exe_stem="d3d12_e2e_guest",
+                build_kind="zig_c",
+                src_path=d3d12_c.resolve(),
+                libs=("d3d12", "kernel32"),
+                markers=markers,
+                default_timeout=60.0,
+                extra_env=(("PORT_SHADER_COMPILER", "native"),),
+            )
+        )
+
+    # 2. `d3d11_e2e` standalone inline stress guest (other d3d11_e2e/*.c files
+    #    require Rust `dxil_metal::dxbc::build_container` or external SDL2).
+    d3d11_rs = tests_dir / "d3d11_e2e.rs"
+    if d3d11_rs.is_file():
+        d3d11_consts = _parse_str_consts(d3d11_rs.read_text(encoding="utf-8"))
+        stress_src = d3d11_consts.get("STRESS_GUEST_C_SOURCE")
+        if stress_src:
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name="d3d11_e2e_stress_4096",
+                    full_name="d3d11_e2e::d3d11_e2e_stress_4096",
+                    exe_stem="d3d11_stress_4096",
+                    build_kind="zig_c",
+                    src_inline=stress_src,
+                    libs=("d3d11", "dxgi", "user32", "kernel32", "uuid"),
+                    markers=(
+                        "D3D11_STRESS: center=(0,255,255,255)",
+                        "D3D11_STRESS: PASS",
+                    ),
+                    default_timeout=90.0,
+                    extra_env=(("PORT_SHADER_COMPILER", "native"),),
+                )
+            )
+
+    # 3. `vulkan_e2e` headless guest (synthesizes `shader_words.h` from plain
+    #    u32 SPIR-V fixture arrays + `vulkan/compute.h` + `vulkan-1.def`).
+    vk_rs = tests_dir / "vulkan_e2e.rs"
+    vk_compute_h = tests_dir / "vulkan/compute.h"
+    vk_comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
+    vk_frag_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_fragment.rs"
+    if vk_rs.is_file() and vk_compute_h.is_file() and vk_comp_rs.is_file() and vk_frag_rs.is_file():
+        vk_consts = _parse_str_consts(vk_rs.read_text(encoding="utf-8"))
+        vk_c = vk_consts.get("VULKAN_E2E_C")
+        vk_def = vk_consts.get("VULKAN_DEF")
+        comp_words = _parse_u32_slice_const(vk_comp_rs.read_text(encoding="utf-8"), "COMPUTE")
+        frag_words = _parse_u32_slice_const(vk_frag_rs.read_text(encoding="utf-8"), "FRAGMENT")
+        if vk_c and vk_def and comp_words and frag_words:
+            shader_words_h = (
+                f"static const uint32_t COMPUTE_SPV[] = {{{','.join(comp_words)}}};\n"
+                f"static const uint32_t FRAG_SPV[] = {{{','.join(frag_words)}}};\n"
+            )
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name="vulkan_e2e_headless",
+                    full_name="vulkan_e2e::vulkan_e2e_headless",
+                    exe_stem="vulkan_e2e",
+                    build_kind="zig_c",
+                    src_inline=vk_c,
+                    extra_headers=(
+                        ("shader_words.h", shader_words_h),
+                        ("compute.h", vk_compute_h.read_text(encoding="utf-8")),
+                    ),
+                    libs=("user32", "kernel32"),
+                    markers=("VK_E2E_START", "VK_E2E_PASS"),
+                    default_timeout=90.0,
+                    no_default_warnings=True,
+                    def_lib=("vulkan-1.def", vk_def),
+                    extra_env=(("AW2_NO_ACTIVATE", "1"),),
+                )
+            )
+
+    # 4. `opengl_e2e` (`opengl/guest.c`, freestanding Win64 C11)
+    gl_c = tests_dir / "opengl/guest.c"
+    if gl_c.is_file():
+        gl_base_flags = (
+            "-std=c11",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-nostdlib",
+            "-Wl,-e,mainCRTStartup",
+            "-Wl,--subsystem,console",
+        )
+        cases.append(
+            TestCase(
+                suite="gpu",
+                name="opengl_e2e_wgl_default",
+                full_name="opengl_e2e::opengl_e2e_wgl_default",
+                exe_stem="opengl_guest_1",
+                build_kind="zig_c",
+                src_path=gl_c.resolve(),
+                libs=("opengl32", "gdi32", "kernel32"),
+                opt_flag="-O1",
+                markers=("WGL_DEFAULT_OK", "WGL_FIXED_OK"),
+                default_timeout=120.0,
+                extra_c_flags=(*gl_base_flags, "-DCASE=1"),
+                no_default_warnings=True,
+                extra_env=(("AW2_NO_ACTIVATE", "1"),),
+            )
+        )
+        cases.append(
+            TestCase(
+                suite="gpu",
+                name="opengl_e2e_wgl_programmable",
+                full_name="opengl_e2e::opengl_e2e_wgl_programmable",
+                exe_stem="opengl_guest_0",
+                build_kind="zig_c",
+                src_path=gl_c.resolve(),
+                libs=("opengl32", "gdi32", "kernel32"),
+                opt_flag="-O1",
+                markers=(
+                    "WGL_DRAW_OK",
+                    "WGL_COMPUTE_OK",
+                    "WGL_STRIP_OK",
+                    "WGL_FIXED_OK",
+                    "WGL_REPLAYABLE_OK",
+                ),
+                default_timeout=120.0,
+                extra_c_flags=(*gl_base_flags, "-DCASE=0"),
+                no_default_warnings=True,
+                extra_env=(("AW2_NO_ACTIVATE", "1"), ("PORT_GL_PROGRAMMABLE", "1")),
+            )
+        )
+
+    # 5. `sm13_e2e` standalone guests (`policy.c`, `d3d8.c`, `d3d9.c`; `yuv.c`
+    #    and `blit.c` require external SDL2/ANGLE sources).
+    sm13_dir = tests_dir / "sm13_guests"
+    sm13_check = sm13_dir / "check.h"
+    sm13_dev9 = sm13_dir / "device9.h"
+    if sm13_check.is_file():
+        check_txt = sm13_check.read_text(encoding="utf-8")
+        dev9_txt = sm13_dev9.read_text(encoding="utf-8") if sm13_dev9.is_file() else None
+        sm13_specs = (
+            ("sm13_policy", "policy.c", True, "#define EXPECT_NATIVE 1\n#define EXPECT_SEALED 0\n", ("SM13 POLICY PASS",)),
+            (
+                "sm13_d3d8",
+                "d3d8.c",
+                False,
+                "",
+                (
+                    "SM13 D3D8 PASS",
+                    "SM13 D3D8 clipped clears and masked redraw verified",
+                    "needs a live programmable pixel shader",
+                ),
+            ),
+            (
+                "sm13_d3d9",
+                "d3d9.c",
+                True,
+                "",
+                (
+                    "SM13 D3D9 PASS",
+                    "SM13 D3D9 clipped clears and additive redraw verified",
+                    "render target is also a sampled texture",
+                    "outside declared minimum",
+                    "stream 0 instancing",
+                    "cannot mix SM3",
+                    "D3DRS_ZENABLE",
+                ),
+            ),
+        )
+        for name, rel_c, needs_d3d9, prefix, mk in sm13_specs:
+            c_path = sm13_dir / rel_c
+            if not c_path.is_file() or (needs_d3d9 and dev9_txt is None):
+                continue
+            hdrs: tuple[tuple[str, str], ...] = (
+                (("check.h", check_txt), ("device9.h", dev9_txt))
+                if needs_d3d9 and dev9_txt is not None
+                else (("check.h", check_txt),)
+            )
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name=name,
+                    full_name=f"sm13_e2e::{name}",
+                    exe_stem=name,
+                    build_kind="zig_c",
+                    src_path=c_path.resolve(),
+                    src_prefix=prefix,
+                    extra_headers=hdrs,
+                    libs=("d3d9", "kernel32") if needs_d3d9 else ("kernel32",),
+                    markers=mk,
+                    default_timeout=90.0,
+                    extra_env=(("PORT_SHADER_COMPILER", "native"),),
+                )
+            )
+
+    # 6. Optional standalone `.c` overrides placed directly under `os_guests/`.
+    for stem in ("d3d12_e2e", "d3d11_e2e", "vulkan_e2e", "opengl_e2e", "sm13_e2e"):
+        cand = tests_dir / "os_guests" / f"{stem}.c"
+        if cand.is_file():
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name=f"{stem}_standalone",
+                    full_name=f"{stem}::{stem}_standalone",
+                    exe_stem=stem,
+                    build_kind="zig_c",
+                    src_path=cand.resolve(),
+                    header_kind="core",
+                    libs=("kernel32",),
+                    markers=(f"PASS {stem}",),
+                    default_timeout=90.0,
+                )
+            )
+
+    return cases
+
+
+def discover_e2e_suite(tests_dir: Path) -> list[TestCase]:
+    """Discover standalone runtime E2E C guest fixtures when their files exist.
+
+    Note: `create_process_guest.rs` and `run_limits_and_json.rs` currently
+    assemble raw PE bytes inline in Rust; they are included automatically if
+    standalone `.c` counterparts are placed under `crates/port-loader/tests/os_guests/`.
+    """
+    cases: list[TestCase] = []
+
+    fl_rs = tests_dir / "fail_loudly_e2e.rs"
+    if fl_rs.is_file():
+        fl_consts = _parse_str_consts(fl_rs.read_text(encoding="utf-8"))
+        nt_src = fl_consts.get("GUEST_NTSYSCALL_C")
+        if nt_src:
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="fail_loudly_ntsyscall",
+                    full_name="fail_loudly_e2e::fail_loudly_ntsyscall",
+                    exe_stem="ntsyscall_guest",
+                    build_kind="zig_c",
+                    src_inline=nt_src,
+                    libs=("kernel32",),
+                    markers=("NTSYSCALL_E2E: PASS ALL",),
+                )
+            )
+        unimpl_src = fl_consts.get("GUEST_UNIMPL_OP_C")
+        if unimpl_src:
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="fail_loudly_unimpl_op_default",
+                    full_name="fail_loudly_e2e::fail_loudly_unimpl_op_default",
+                    exe_stem="unimpl_op_guest",
+                    build_kind="zig_c",
+                    src_inline=unimpl_src,
+                    libs=("kernel32",),
+                    markers=("UNIMPLEMENTED mnemonic Rdpkru",),
+                    expected_exit_code=86,
+                    allow_forbidden=True,
+                    forbidden_markers=("SURVIVED_UNIMPL_OP",),
+                )
+            )
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="fail_loudly_unimpl_op_opt_out",
+                    full_name="fail_loudly_e2e::fail_loudly_unimpl_op_opt_out",
+                    exe_stem="unimpl_op_guest",
+                    build_kind="zig_c",
+                    src_inline=unimpl_src,
+                    libs=("kernel32",),
+                    markers=("SURVIVED_UNIMPL_OP",),
+                    extra_env=(("PORT_FAIL_ON_UNIMPL_OP", "0"),),
+                    allow_forbidden=True,
+                )
+            )
+        com_src = fl_consts.get("GUEST_COM_TRAP_C")
+        if com_src:
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="fail_loudly_com_trap",
+                    full_name="fail_loudly_e2e::fail_loudly_com_trap",
+                    exe_stem="com_trap_guest",
+                    build_kind="zig_c",
+                    src_inline=com_src,
+                    libs=("dxgi", "ole32", "kernel32", "uuid"),
+                    markers=("UNIMPLEMENTED IDXGIOutput6::GetGammaControlCapabilities",),
+                    expected_exit_code=0x39,
+                    allow_forbidden=True,
+                )
+            )
+
+    sr_rs = tests_dir / "stub_report_e2e.rs"
+    if sr_rs.is_file():
+        sr_consts = _parse_str_consts(sr_rs.read_text(encoding="utf-8"))
+        clean_src = sr_consts.get("CLEAN_WIN32_GUEST_C")
+        if clean_src:
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="stub_report_clean_win32",
+                    full_name="stub_report_e2e::stub_report_clean_win32",
+                    exe_stem="clean_win32_guest",
+                    build_kind="zig_c",
+                    src_inline=clean_src,
+                    libs=("ws2_32", "crypt32", "advapi32", "dbghelp", "user32", "oleaut32", "kernel32"),
+                    markers=("GUEST_WIN32_PASS",),
+                )
+            )
+        stub_src = sr_consts.get("STUB_HITTING_GUEST_C")
+        if stub_src:
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="stub_report_stub_hit",
+                    full_name="stub_report_e2e::stub_report_stub_hit",
+                    exe_stem="stub_hit_guest",
+                    build_kind="zig_c",
+                    src_inline=stub_src,
+                    libs=("ws2_32", "user32", "kernel32"),
+                    markers=("GUEST_STUBS_DONE",),
+                )
+            )
+        cred_src = sr_consts.get("CRED_WRITER_GUEST_C")
+        if cred_src:
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name="stub_report_cred_writer",
+                    full_name="stub_report_e2e::stub_report_cred_writer",
+                    exe_stem="cred_writer",
+                    build_kind="zig_c",
+                    src_inline=cred_src,
+                    libs=("advapi32", "crypt32", "kernel32"),
+                    markers=("CRED_WRITER_PASS",),
+                )
+            )
+
+    for stem in ("create_process_guest", "fail_loudly_e2e", "run_limits_and_json", "stub_report_e2e"):
+        cand = tests_dir / "os_guests" / f"{stem}.c"
+        if cand.is_file():
+            cases.append(
+                TestCase(
+                    suite="e2e",
+                    name=stem,
+                    full_name=f"{stem}::{stem}",
+                    exe_stem=stem,
+                    build_kind="zig_c",
+                    src_path=cand.resolve(),
+                    header_kind="core",
+                    libs=("kernel32",),
+                    markers=(f"PASS {stem}",),
+                )
+            )
+
+    return cases
+
+
 def discover_suites(
     repo_root: Path, selected: tuple[str, ...], wine_extensions: bool
 ) -> list[TestCase]:
@@ -1113,6 +1524,10 @@ def discover_suites(
             out.extend(discover_abi_suite(tests_dir))
         elif suite == "wine":
             out.extend(discover_wine_suite(tests_dir, wine_extensions))
+        elif suite == "gpu":
+            out.extend(discover_gpu_suite(repo_root, tests_dir))
+        elif suite == "e2e":
+            out.extend(discover_e2e_suite(tests_dir))
         else:
             raise ValueError(f"unknown suite: {suite}")
     return out
@@ -1413,6 +1828,13 @@ def _compute_cache_key(
         feed("ime_prov", case.ime_provider_path.read_bytes())
     if case.ime_install_rc_path is not None:
         feed("ime_rc", case.ime_install_rc_path.read_bytes())
+    for fl in case.extra_c_flags:
+        feed("extra_c_flag", fl.encode("utf-8"))
+    if case.no_default_warnings:
+        feed("no_default_warnings", b"1")
+    if case.def_lib is not None:
+        feed("def_lib_name", case.def_lib[0].encode("utf-8"))
+        feed("def_lib_body", case.def_lib[1].encode("utf-8"))
     return h.hexdigest()
 
 
@@ -1484,12 +1906,27 @@ def _build_into_dir(
         cmd = [zig, "c++" if is_cpp else "cc", "-target", "x86_64-windows-gnu", case.opt_flag]
         if is_cpp:
             cmd.append("-static")
-        cmd.extend(["-Wall", "-Wextra"])
+        if not case.no_default_warnings:
+            cmd.extend(["-Wall", "-Wextra"])
         if case.werror:
             cmd.append("-Werror")
         if case.define_wine_extensions and not is_cpp:
             cmd.append("-DPORT_TEST_WINE_EXTENSIONS=1")
-        cmd.extend([src_file.name, "-o", f"{case.exe_stem}.exe"])
+        if case.extra_c_flags:
+            cmd.extend(case.extra_c_flags)
+        cmd.append(src_file.name)
+        if case.def_lib is not None:
+            def_name, def_body = case.def_lib
+            lib_name = f"lib{Path(def_name).stem}.a"
+            (build_dir / def_name).write_text(def_body, encoding="utf-8")
+            _compile_checked(
+                [zig, "dlltool", "-d", def_name, "-l", lib_name, "-m", "i386:x86-64"],
+                build_dir,
+                env,
+                f"zig dlltool {def_name}",
+            )
+            cmd.append(lib_name)
+        cmd.extend(["-o", f"{case.exe_stem}.exe"])
         for lib in case.libs:
             cmd.append(f"-l{lib}")
         _compile_checked(cmd, build_dir, env, f"zig {'c++' if is_cpp else 'cc'} {case.exe_stem}")
@@ -1897,6 +2334,10 @@ def _invoke_once(
     needs_removable: bool = False,
     manifest_toml: str | None = None,
     extra_env: dict[str, str] | None = None,
+    extra_runner_args: tuple[str, ...] = (),
+    expected_exit_code: int = 0,
+    allow_forbidden: bool = False,
+    forbidden_markers: tuple[str, ...] = (),
     tag: str | None = None,
 ) -> _ExecFailure | None:
     run_tag = tag or mode
@@ -1947,6 +2388,9 @@ def _invoke_once(
     else:
         raise ValueError(f"unknown mode: {mode}")
 
+    if extra_runner_args:
+        cmd.extend(extra_runner_args)
+
     if extra_env:
         mode_env.update(extra_env)
     env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir, mode_env)
@@ -1954,11 +2398,13 @@ def _invoke_once(
     combined = _combine_output(log_dir, out, err)
     if timed_out:
         return _ExecFailure("timeout", "timeout", None, f"timed out after {timeout:g}s", combined)
-    if rc != 0:
+    if rc != expected_exit_code:
         diag = _first_diagnostic_line(combined)
-        msg = f"exit {rc}" + (f": {diag}" if diag else "")
+        expect_note = f" (expected {expected_exit_code})" if expected_exit_code != 0 else ""
+        msg = f"exit {rc}{expect_note}" + (f": {diag}" if diag else "")
         return _ExecFailure("failed", "runtime_error", rc, msg, combined)
-    for forbidden in FORBIDDEN_MARKERS:
+    active_forbidden = forbidden_markers if allow_forbidden else (*FORBIDDEN_MARKERS, *forbidden_markers)
+    for forbidden in active_forbidden:
         if forbidden in combined:
             line = next((ln.strip()[:200] for ln in combined.splitlines() if forbidden in ln), forbidden)
             return _ExecFailure(
@@ -2058,6 +2504,11 @@ def _run_case_mode(
                     is_ime,
                     timeout,
                     needs_removable=case.needs_removable,
+                    extra_env=dict(case.extra_env) if case.extra_env else None,
+                    extra_runner_args=case.extra_runner_args,
+                    expected_exit_code=case.expected_exit_code,
+                    allow_forbidden=case.allow_forbidden,
+                    forbidden_markers=case.forbidden_markers,
                 )
             if failure is None and case.extra_kind == "cpu_topo":
                 cap_below = 2 if host_cpu.logical > 2 else 1

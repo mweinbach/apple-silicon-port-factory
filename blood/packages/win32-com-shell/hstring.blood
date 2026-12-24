@@ -1,0 +1,331 @@
+/// Clean-room MIT/Apache-2.0 Windows Runtime `HSTRING` routines (`combase.dll`):
+/// - `WindowsCreateString`, `WindowsCreateStringReference`, `WindowsDeleteString`
+/// - `WindowsGetStringRawBuffer`, `WindowsGetStringLen`, `WindowsIsStringEmpty`
+/// - `WindowsDuplicateString`, `WindowsCompareStringOrdinal`
+/// - `WindowsStringHasEmbeddedNull`, `WindowsConcatString`
+///
+/// Uses the exact same 24-byte Win64 `HSTRING_HEADER` layout as `win32_media_extra`
+/// (`flags` at `+0`, `length` at `+4`, `buffer` at `+16`; heap `HSTRING`s append
+/// `refcount` at `+24` and NUL-terminated inline UTF-16LE code units at `+28`) so
+/// handles pass seamlessly between `combase.dll` and `wintypes.dll`.
+namespace win32_com_shell
+
+/// Byte size of `HSTRING_HEADER` on Win64.
+pub const HSTRING_HEADER_SIZE: u64 = 24
+/// Flag bit marking a caller-owned fast-pass `HSTRING` reference.
+pub const HSTRING_REFERENCE_FLAG: u32 = 1u32
+priv const HSTRING_OFF_FLAGS: u64 = 0
+priv const HSTRING_OFF_LENGTH: u64 = 4
+priv const HSTRING_OFF_BUFFER: u64 = 16
+priv const HSTRING_OFF_REFCOUNT: u64 = 24
+priv const HSTRING_OFF_INLINE_DATA: u64 = 28
+
+priv fn ensure_empty_hstring_buf(
+    mut state: ComShellState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.empty_hstring_buf_va != 0 {
+        return state.empty_hstring_buf_va
+    }
+    let .Ok(va) = (try state.heap.alloc(0, 16)) else { return 0 }
+    let _ = guest_zero(va, 16)
+    state.empty_hstring_buf_va = va
+    va
+}
+
+priv fn alloc_heap_hstring_from_guest(
+    state: ComShellState,
+    src_va: u64,
+    length: u32,
+) -> i32 {
+    if state.destroyed { return E_OUTOFMEMORY }
+    let len64 = length.to_u64()
+    if len64 > MAX_GUEST_LONG_WSTR_UNITS { return E_OUTOFMEMORY }
+    let .Some(payload_bytes) = checked_mul64(len64, 2) else { return E_OUTOFMEMORY }
+    if src_va != 0 && payload_bytes > 0 && !is_valid_guest_span(src_va, payload_bytes) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn create_heap_hstring_raw(
+    mut state: ComShellState,
+    src_va: u64,
+    length: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let len64 = length.to_u64()
+    if len64 == 0 { return .Some(0) }
+    let .Some(payload_bytes) = checked_mul64(len64, 2) else { return .None }
+    let .Some(data_bytes) = checked_add64(payload_bytes, 2) else { return .None }
+    let .Some(total) = checked_add64(HSTRING_OFF_INLINE_DATA, data_bytes) else { return .None }
+    let .Ok(va) = (try state.heap.alloc(0, total)) else { return .None }
+    let _ = guest_zero(va, HSTRING_OFF_INLINE_DATA)
+    let buf_va = va + HSTRING_OFF_INLINE_DATA
+    let _ = guest_wr_u32(va + HSTRING_OFF_FLAGS, 0u32)
+    let _ = guest_wr_u32(va + HSTRING_OFF_LENGTH, length)
+    let _ = guest_wr_u64(va + HSTRING_OFF_BUFFER, buf_va)
+    let _ = guest_wr_u32(va + HSTRING_OFF_REFCOUNT, 1u32)
+    let _ = guest_copy(buf_va, src_va, payload_bytes)
+    let _ = guest_wr_u16(buf_va + payload_bytes, 0u16)
+    let _ = state.hstring_ptrs.insert(va)
+    .Some(va)
+}
+
+/// `WindowsCreateString(sourceString, length, string)`.
+pub fn windows_create_string(
+    mut state: ComShellState,
+    source_va: u64,
+    length: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 8) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0)
+    if source_va == 0 && length != 0u32 {
+        return E_POINTER
+    }
+    if length == 0u32 {
+        return S_OK
+    }
+    let chk = alloc_heap_hstring_from_guest(state, source_va, length)
+    if chk != S_OK { return chk }
+    let .Some(h) = create_heap_hstring_raw(mut state, source_va, length) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, h)
+    S_OK
+}
+
+/// `WindowsCreateStringReference(sourceString, length, hstringHeader, string)`.
+pub fn windows_create_string_reference(
+    source_va: u64,
+    length: u32,
+    header_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0 && is_valid_guest_span(out_va, 8) {
+        let _ = guest_wr_u64(out_va, 0)
+    }
+    if out_va == 0 || header_va == 0
+        || !is_valid_guest_span(out_va, 8)
+        || !is_valid_guest_span(header_va, HSTRING_HEADER_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    if source_va == 0 && length != 0u32 {
+        return E_POINTER
+    }
+    if source_va != 0 {
+        let .Some(term_off) = checked_mul64(length.to_u64(), 2) else { return E_INVALIDARG }
+        let .Some(term_va) = checked_add64(source_va, term_off) else { return E_INVALIDARG }
+        if (guest_rd_u16(term_va) ?? 1u16) != 0u16 {
+            return E_INVALIDARG
+        }
+    }
+    let _ = guest_zero(header_va, HSTRING_HEADER_SIZE)
+    if length == 0u32 {
+        return S_OK
+    }
+    let _ = guest_wr_u32(header_va + HSTRING_OFF_FLAGS, HSTRING_REFERENCE_FLAG)
+    let _ = guest_wr_u32(header_va + HSTRING_OFF_LENGTH, length)
+    let _ = guest_wr_u64(header_va + HSTRING_OFF_BUFFER, source_va)
+    let _ = guest_wr_u64(out_va, header_va)
+    S_OK
+}
+
+/// `WindowsDeleteString(string)` — safe no-op for `NULL` and fast-pass references.
+pub fn windows_delete_string(
+    mut state: ComShellState,
+    hstring: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hstring == 0 || state.destroyed {
+        return S_OK
+    }
+    if !is_valid_guest_span(hstring, HSTRING_HEADER_SIZE) {
+        return S_OK
+    }
+    let flags = guest_rd_u32(hstring + HSTRING_OFF_FLAGS) ?? 0u32
+    if (flags & HSTRING_REFERENCE_FLAG) != 0u32 {
+        return S_OK
+    }
+    if !state.hstring_ptrs.contains(hstring) {
+        return S_OK
+    }
+    let rc = guest_rd_u32(hstring + HSTRING_OFF_REFCOUNT) ?? 1u32
+    if rc > 1u32 {
+        let _ = guest_wr_u32(hstring + HSTRING_OFF_REFCOUNT, rc - 1u32)
+        return S_OK
+    }
+    let _ = guest_zero(hstring, HSTRING_OFF_INLINE_DATA)
+    let _ = state.hstring_ptrs.remove(hstring)
+    let _ = (try state.heap.free(hstring)).is_ok()
+    S_OK
+}
+
+/// `WindowsGetStringLen(string)` — returns UTF-16 code-unit length (`0` if `NULL`).
+pub fn windows_get_string_len(hstring: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if hstring == 0 || !is_valid_guest_span(hstring, HSTRING_HEADER_SIZE) {
+        return 0u32
+    }
+    guest_rd_u32(hstring + HSTRING_OFF_LENGTH) ?? 0u32
+}
+
+/// `WindowsGetStringRawBuffer(string, length)` — returns a non-null pointer to
+/// the NUL-terminated UTF-16LE buffer (including for `NULL`, which returns `L""`).
+pub fn windows_get_string_raw_buffer(
+    mut state: ComShellState,
+    hstring: u64,
+    length_out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hstring == 0 || !is_valid_guest_span(hstring, HSTRING_HEADER_SIZE) {
+        if length_out_va != 0 && is_valid_guest_span(length_out_va, 4) {
+            let _ = guest_wr_u32(length_out_va, 0u32)
+        }
+        return ensure_empty_hstring_buf(mut state)
+    }
+    let len = guest_rd_u32(hstring + HSTRING_OFF_LENGTH) ?? 0u32
+    let buf = guest_rd_u64(hstring + HSTRING_OFF_BUFFER) ?? 0
+    if length_out_va != 0 && is_valid_guest_span(length_out_va, 4) {
+        let _ = guest_wr_u32(length_out_va, len)
+    }
+    if buf == 0 { ensure_empty_hstring_buf(mut state) } else { buf }
+}
+
+/// `WindowsIsStringEmpty(string)` — returns `1` (`TRUE`) for `NULL` or empty string.
+pub fn windows_is_string_empty(hstring: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if windows_get_string_len(hstring) == 0u32 { 1 } else { 0 }
+}
+
+/// `WindowsDuplicateString(string, newString)` — increments refcount on tracked
+/// heap `HSTRING`s, copies fast-pass references onto the heap, and maps `NULL` -> `NULL`.
+pub fn windows_duplicate_string(
+    mut state: ComShellState,
+    hstring: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 8) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0)
+    if hstring == 0 {
+        return S_OK
+    }
+    if !is_valid_guest_span(hstring, HSTRING_HEADER_SIZE) {
+        return E_INVALIDARG
+    }
+    let flags = guest_rd_u32(hstring + HSTRING_OFF_FLAGS) ?? 0u32
+    let len = guest_rd_u32(hstring + HSTRING_OFF_LENGTH) ?? 0u32
+    if len == 0u32 {
+        return S_OK
+    }
+    if (flags & HSTRING_REFERENCE_FLAG) == 0u32 && state.hstring_ptrs.contains(hstring) {
+        let rc = guest_rd_u32(hstring + HSTRING_OFF_REFCOUNT) ?? 0u32
+        if rc == 0u32 || rc == std.u32.MAX {
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u32(hstring + HSTRING_OFF_REFCOUNT, rc + 1u32)
+        let _ = guest_wr_u64(out_va, hstring)
+        return S_OK
+    }
+    let buf = guest_rd_u64(hstring + HSTRING_OFF_BUFFER) ?? 0
+    windows_create_string(mut state, buf, len, out_va)
+}
+
+/// `WindowsCompareStringOrdinal(string1, string2, result)`.
+pub fn windows_compare_string_ordinal(
+    h1: u64,
+    h2: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if result_va == 0 || !is_valid_guest_span(result_va, 4) {
+        return E_INVALIDARG
+    }
+    let len1 = windows_get_string_len(h1).to_u64()
+    let len2 = windows_get_string_len(h2).to_u64()
+    let buf1 = if h1 != 0 && len1 > 0 { guest_rd_u64(h1 + HSTRING_OFF_BUFFER) ?? 0 } else { 0 }
+    let buf2 = if h2 != 0 && len2 > 0 { guest_rd_u64(h2 + HSTRING_OFF_BUFFER) ?? 0 } else { 0 }
+    if (len1 > 0 && buf1 == 0) || (len2 > 0 && buf2 == 0) {
+        return E_INVALIDARG
+    }
+    let common = if len1 < len2 { len1 } else { len2 }
+    for i in 0u64..common {
+        let a = guest_rd_u16(buf1 + i * 2) ?? 0u16
+        let b = guest_rd_u16(buf2 + i * 2) ?? 0u16
+        if a < b {
+            let _ = guest_wr_u32(result_va, (-1i32).cast_unsigned())
+            return S_OK
+        }
+        if a > b {
+            let _ = guest_wr_u32(result_va, 1u32)
+            return S_OK
+        }
+    }
+    let cmp: i32 = if len1 < len2 { -1 } else if len1 > len2 { 1 } else { 0 }
+    let _ = guest_wr_u32(result_va, cmp.cast_unsigned())
+    S_OK
+}
+
+/// `WindowsStringHasEmbeddedNull(string, hasEmbedNull)`.
+pub fn windows_string_has_embedded_null(
+    hstring: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 4) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(out_va, 0u32)
+    let len = windows_get_string_len(hstring).to_u64()
+    if len == 0 { return S_OK }
+    let buf = guest_rd_u64(hstring + HSTRING_OFF_BUFFER) ?? 0
+    if buf == 0 { return E_INVALIDARG }
+    for i in 0u64..len {
+        if (guest_rd_u16(buf + i * 2) ?? 0u16) == 0u16 {
+            let _ = guest_wr_u32(out_va, 1u32)
+            return S_OK
+        }
+    }
+    S_OK
+}
+
+/// `WindowsConcatString(string1, string2, newString)`.
+pub fn windows_concat_string(
+    mut state: ComShellState,
+    h1: u64,
+    h2: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 8) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0)
+    if state.destroyed { return E_OUTOFMEMORY }
+    let len1 = windows_get_string_len(h1).to_u64()
+    let len2 = windows_get_string_len(h2).to_u64()
+    let .Some(total_len) = checked_add64(len1, len2) else { return E_OUTOFMEMORY }
+    if total_len == 0 { return S_OK }
+    if total_len > MAX_GUEST_LONG_WSTR_UNITS || total_len > std.u32.MAX.to_u64() {
+        return E_OUTOFMEMORY
+    }
+    let buf1 = if h1 != 0 && len1 > 0 { guest_rd_u64(h1 + HSTRING_OFF_BUFFER) ?? 0 } else { 0 }
+    let buf2 = if h2 != 0 && len2 > 0 { guest_rd_u64(h2 + HSTRING_OFF_BUFFER) ?? 0 } else { 0 }
+    if (len1 > 0 && buf1 == 0) || (len2 > 0 && buf2 == 0) {
+        return E_INVALIDARG
+    }
+    let .Some(total_bytes) = checked_add64(HSTRING_OFF_INLINE_DATA, (total_len + 1) * 2) else {
+        return E_OUTOFMEMORY
+    }
+    let .Ok(va) = (try state.heap.alloc(0, total_bytes)) else { return E_OUTOFMEMORY }
+    let _ = guest_zero(va, HSTRING_OFF_INLINE_DATA)
+    let dst = va + HSTRING_OFF_INLINE_DATA
+    let _ = guest_wr_u32(va + HSTRING_OFF_FLAGS, 0u32)
+    let _ = guest_wr_u32(va + HSTRING_OFF_LENGTH, total_len.to_u32())
+    let _ = guest_wr_u64(va + HSTRING_OFF_BUFFER, dst)
+    let _ = guest_wr_u32(va + HSTRING_OFF_REFCOUNT, 1u32)
+    if len1 > 0 { let _ = guest_copy(dst, buf1, len1 * 2) }
+    if len2 > 0 { let _ = guest_copy(dst + len1 * 2, buf2, len2 * 2) }
+    let _ = guest_wr_u16(dst + total_len * 2, 0u16)
+    let _ = state.hstring_ptrs.insert(va)
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}

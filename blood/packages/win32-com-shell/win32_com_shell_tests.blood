@@ -1071,9 +1071,9 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         let stride: u64 = 16
         let total = register_exports_table(mut reg, base, stride)?
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
-        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 114
-        assert total == 134
-        assert reg.builtin_count() == 141
+        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 150
+        assert total == 170
+        assert reg.builtin_count() == 190
         // Verify canonical oleaut32 ordinals (VariantInit = 8, VariantClear = 9).
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(2u16))?
             == .FnPtr(base + EXP_SYS_ALLOC_STRING.to_u64() * stride)
@@ -1563,5 +1563,235 @@ test "CoRegisterClassObject, CoGetClassObject, CoRevokeClassObject, and lookup_c
         assert co_get_class_object(state, clsid_va, CLSCTX_INPROC_SERVER, 0, iid_va, ppv_va) == REGDB_E_CLASSNOTREG
         assert revoke_class_object_entry(mut state, c2) is .Some(ent) && ent.unk_va == 0x7000_5678
         co_uninitialize(mut state)
+    }
+}
+
+test "shlwapi ANSI path and canonicalize exports" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("C:\\")?
+        let scratch = alloc_scratch(8192)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 8192)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let a_va = scratch + 1
+        let b_va = scratch + 513
+        let dst_va = scratch + 1025
+
+        // PathCanonicalizeA / PathCanonicalizeW
+        put_cstr(a_va, "C:\\a\\b\\..\\c\\.\\d.txt")
+        assert path_canonicalize_a(dst_va, a_va) == 1
+        assert get_cstr(dst_va) == "C:\\a\\c\\d.txt"
+        put_wstr(a_va, "C:\\x\\y\\..\\..\\z\\")
+        assert path_canonicalize_w(dst_va, a_va) == 1
+        assert get_wstr(dst_va) == "C:\\z\\"
+
+        // PathCombineA / PathAppendA
+        put_cstr(a_va, "C:\\dir\\sub")
+        put_cstr(b_va, "..\\file.bin")
+        assert path_combine_a(dst_va, a_va, b_va) == dst_va
+        assert get_cstr(dst_va) == "C:\\dir\\file.bin"
+        put_cstr(dst_va, "C:\\base")
+        put_cstr(b_va, "\\leaf\\item.dat")
+        assert path_append_a(dst_va, b_va) == 1
+        assert get_cstr(dst_va) == "C:\\base\\leaf\\item.dat"
+
+        // PathAddBackslashA / PathRemoveBackslashA / PathRemoveBackslashW
+        put_cstr(dst_va, "C:\\dir")
+        let end_a = path_add_backslash_a(dst_va)
+        assert end_a == dst_va + 7 && get_cstr(dst_va) == "C:\\dir\\"
+        let _ = path_remove_backslash_a(dst_va)
+        assert get_cstr(dst_va) == "C:\\dir"
+        put_cstr(dst_va, "C:\\")
+        let _ = path_remove_backslash_a(dst_va)
+        assert get_cstr(dst_va) == "C:\\"
+        put_wstr(dst_va, "C:\\wide\\")
+        let _ = path_remove_backslash_w(dst_va)
+        assert get_wstr(dst_va) == "C:\\wide"
+
+        // PathRemoveExtensionA / PathStripPathA
+        put_cstr(dst_va, "C:\\folder\\demo.exe")
+        path_remove_extension_a(dst_va)
+        assert get_cstr(dst_va) == "C:\\folder\\demo"
+        path_strip_path_a(dst_va)
+        assert get_cstr(dst_va) == "demo"
+
+        // StrCmpNIA / StrStrIA / StrStrA / StrStrW
+        put_cstr(a_va, "HelloWorld")
+        put_cstr(b_va, "hELLoXYZ")
+        assert str_cmp_nia(a_va, b_va, 5) == 0
+        assert str_cmp_nia(a_va, b_va, 6) == -1
+        put_cstr(b_va, "wORl")
+        assert str_str_ia(a_va, b_va) == a_va + 5
+        assert str_str_a(a_va, b_va) == 0
+        put_cstr(b_va, "Worl")
+        assert str_str_a(a_va, b_va) == a_va + 5
+        put_cstr(b_va, "")
+        assert str_str_ia(a_va, b_va) == 0
+        put_wstr(a_va, "AlphaBeta")
+        put_wstr(b_va, "Beta")
+        assert dispatch_com_shell(mut state, "StrStrW", Win64Args.from_host_call(a_va, b_va, 0, 0, 0))
+            == .Return64(a_va + 10)
+    }
+}
+
+test "oleaut32 SafeArray lifecycle bounds locking and copy" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("C:\\")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let bounds_va = scratch + 1
+        let ppv_va = scratch + 65
+        let out_va = scratch + 97
+        let vt_va = scratch + 113
+        let copy_va = scratch + 129
+
+        // 2D VT_I4 array: dim 1 = 3 elems starting at 10, dim 2 = 2 elems starting at -1.
+        let _ = guest_wr_u32(bounds_va, 3u32)
+        let _ = guest_wr_u32(bounds_va + 4, 10u32)
+        let _ = guest_wr_u32(bounds_va + 8, 2u32)
+        let _ = guest_wr_u32(bounds_va + 12, (-1i32).cast_unsigned())
+        let psa = safe_array_create(mut state, VT_I4, 2u32, bounds_va)
+        assert psa != 0 && (psa & 15u64) == 0
+        assert state.live_safearray_count() == 1
+        assert safe_array_get_dim(psa) == 2u32
+        assert safe_array_get_elemsize(psa) == 4u32
+        assert safe_array_get_vartype(psa, vt_va) == S_OK && guest_rd_u16(vt_va) == .Some(VT_I4)
+
+        assert safe_array_get_lbound(psa, 1u32, out_va) == S_OK && guest_rd_u32(out_va) == .Some(10u32)
+        assert safe_array_get_ubound(psa, 1u32, out_va) == S_OK && guest_rd_u32(out_va) == .Some(12u32)
+        assert safe_array_get_lbound(psa, 2u32, out_va) == S_OK
+            && (guest_rd_u32(out_va) ?? 0u32).cast_signed() == -1
+        assert safe_array_get_ubound(psa, 2u32, out_va) == S_OK && guest_rd_u32(out_va) == .Some(0u32)
+        assert safe_array_get_lbound(psa, 0u32, out_va) == DISP_E_BADINDEX
+        assert safe_array_get_ubound(psa, 3u32, out_va) == DISP_E_BADINDEX
+
+        // AccessData locks; Destroy fails with DISP_E_ARRAYISLOCKED while locked.
+        assert safe_array_unlock(state, psa) == E_UNEXPECTED
+        assert safe_array_access_data(state, psa, ppv_va) == S_OK
+        let pv = guest_rd_u64(ppv_va) ?? 0
+        assert pv != 0
+        let _ = guest_wr_u32(pv + 8, 0x1234_5678u32)
+        assert safe_array_destroy(mut state, psa) == DISP_E_ARRAYISLOCKED
+        assert safe_array_unaccess_data(state, psa) == S_OK
+
+        // SafeArrayCopy duplicates data independently.
+        assert safe_array_copy(mut state, psa, copy_va) == S_OK
+        let psa2 = guest_rd_u64(copy_va) ?? 0
+        assert psa2 != 0 && psa2 != psa && state.live_safearray_count() == 2
+        assert safe_array_access_data(state, psa2, ppv_va) == S_OK
+        let pv2 = guest_rd_u64(ppv_va) ?? 0
+        assert pv2 != pv && guest_rd_u32(pv2 + 8) == .Some(0x1234_5678u32)
+        assert safe_array_unaccess_data(state, psa2) == S_OK
+        assert safe_array_destroy(mut state, psa) == S_OK
+        assert safe_array_destroy(mut state, psa2) == S_OK
+        assert safe_array_destroy(mut state, 0) == S_OK
+        assert state.live_safearray_count() == 0
+
+        // BSTR vector deep-copy & destroy cleanup.
+        let src_va = scratch + 256
+        put_wstr(src_va, "hello")
+        let bv = safe_array_create_vector(mut state, VT_BSTR, 0, 1u32)
+        assert bv != 0 && safe_array_access_data(state, bv, ppv_va) == S_OK
+        let bpv = guest_rd_u64(ppv_va) ?? 0
+        let b1 = sys_alloc_string(mut state, src_va)
+        assert b1 != 0 && state.live_bstr_count() == 1
+        let _ = guest_wr_u64(bpv, b1)
+        assert safe_array_unaccess_data(state, bv) == S_OK
+        assert safe_array_copy(mut state, bv, copy_va) == S_OK
+        let bv2 = guest_rd_u64(copy_va) ?? 0
+        assert bv2 != 0 && state.live_bstr_count() == 2
+        assert safe_array_destroy(mut state, bv) == S_OK
+        assert state.live_bstr_count() == 1
+        assert safe_array_destroy(mut state, bv2) == S_OK
+        assert state.live_bstr_count() == 0
+    }
+}
+
+test "combase WinRT HSTRING exports and fast-pass references" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("C:\\")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let s1_va = scratch + 1
+        let s2_va = scratch + 129
+        let hdr_va = scratch + 257
+        let h1_va = scratch + 321
+        let h2_va = scratch + 337
+        let h3_va = scratch + 353
+        let len_va = scratch + 369
+        let cmp_va = scratch + 385
+
+        // Empty string yields NULL HSTRING; GetStringRawBuffer(NULL) yields non-null L"".
+        put_wstr(s1_va, "")
+        assert windows_create_string(mut state, s1_va, 0u32, h1_va) == S_OK
+        assert guest_rd_u64(h1_va) == .Some(0)
+        assert windows_is_string_empty(0) == 1
+        assert windows_get_string_len(0) == 0u32
+        let empty_buf = windows_get_string_raw_buffer(mut state, 0, len_va)
+        assert empty_buf != 0 && guest_rd_u16(empty_buf) == .Some(0u16)
+        assert guest_rd_u32(len_va) == .Some(0u32)
+
+        // Heap HSTRING create / duplicate (refcounted) / delete.
+        put_wstr(s1_va, "WinRT")
+        assert windows_create_string(mut state, s1_va, 5u32, h1_va) == S_OK
+        let h1 = guest_rd_u64(h1_va) ?? 0
+        assert h1 != 0 && state.live_hstring_count() == 1
+        assert windows_get_string_len(h1) == 5u32
+        assert windows_is_string_empty(h1) == 0
+        let raw1 = windows_get_string_raw_buffer(mut state, h1, len_va)
+        assert raw1 != 0 && guest_rd_u32(len_va) == .Some(5u32) && get_wstr(raw1) == "WinRT"
+        assert windows_duplicate_string(mut state, h1, h2_va) == S_OK
+        assert guest_rd_u64(h2_va) == .Some(h1) && state.live_hstring_count() == 1
+        assert windows_delete_string(mut state, h1) == S_OK && state.live_hstring_count() == 1
+
+        // Fast-pass reference requires NUL terminator at `length`; duplicate promotes to heap.
+        put_wstr(s2_va, "Fast")
+        assert windows_create_string_reference(s2_va, 3u32, hdr_va, h2_va) == E_INVALIDARG
+        assert windows_create_string_reference(s2_va, 4u32, hdr_va, h2_va) == S_OK
+        let href = guest_rd_u64(h2_va) ?? 0
+        assert href == hdr_va
+        assert windows_duplicate_string(mut state, href, h3_va) == S_OK
+        let hdup = guest_rd_u64(h3_va) ?? 0
+        assert hdup != 0 && hdup != href && state.live_hstring_count() == 2
+        assert windows_delete_string(mut state, href) == S_OK // no-op on fast-pass ref
+
+        // Compare & Concat & Embedded NUL.
+        assert windows_compare_string_ordinal(hdup, h1, cmp_va) == S_OK
+            && (guest_rd_u32(cmp_va) ?? 0u32).cast_signed() == -1
+        assert windows_concat_string(mut state, h1, href, h2_va) == S_OK
+        let hcat = guest_rd_u64(h2_va) ?? 0
+        assert get_wstr(windows_get_string_raw_buffer(mut state, hcat, 0)) == "WinRTFast"
+        assert windows_string_has_embedded_null(hcat, cmp_va) == S_OK
+            && guest_rd_u32(cmp_va) == .Some(0u32)
+        let _ = guest_wr_u16(s1_va, 0x0041u16)
+        let _ = guest_wr_u16(s1_va + 2, 0u16)
+        let _ = guest_wr_u16(s1_va + 4, 0x0042u16)
+        assert dispatch_com_shell(mut state, "WindowsCreateString", Win64Args.from_host_call(s1_va, 3, h2_va, 0, 0))
+            == .Return(0)
+        let hnul = guest_rd_u64(h2_va) ?? 0
+        assert windows_string_has_embedded_null(hnul, cmp_va) == S_OK
+            && guest_rd_u32(cmp_va) == .Some(1u32)
+
+        assert windows_delete_string(mut state, h1) == S_OK
+        assert windows_delete_string(mut state, hdup) == S_OK
+        assert windows_delete_string(mut state, hcat) == S_OK
+        assert windows_delete_string(mut state, hnul) == S_OK
+        assert state.live_hstring_count() == 0
     }
 }

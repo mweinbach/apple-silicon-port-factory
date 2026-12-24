@@ -782,7 +782,35 @@ pub fn Ws2State.setsockopt(
     0
 }
 
+/// Read the per-socket `SIO_UDP_CONNRESET` boolean (default `true`; `.None` if invalid).
+pub fn Ws2State.udp_connreset(st: Ws2State, sock: u64) -> Option<bool> needs { Ws2Sys } {
+    if !st.is_initialized() || !st.sockets.contains(sock) {
+        return .None
+    }
+    let enabled: i32 = 0
+    let err: i32 = 0
+    if Ws2Sys.get_udp_bool_opt(sock, SHIM_UDP_OPT_CONNRESET, mut enabled, mut err) < 0 {
+        return .None
+    }
+    .Some(enabled != 0)
+}
+
+/// Read the per-socket `SIO_UDP_NETRESET` boolean (default `true`; `.None` if invalid).
+pub fn Ws2State.udp_netreset(st: Ws2State, sock: u64) -> Option<bool> needs { Ws2Sys } {
+    if !st.is_initialized() || !st.sockets.contains(sock) {
+        return .None
+    }
+    let enabled: i32 = 0
+    let err: i32 = 0
+    if Ws2Sys.get_udp_bool_opt(sock, SHIM_UDP_OPT_NETRESET, mut enabled, mut err) < 0 {
+        return .None
+    }
+    .Some(enabled != 0)
+}
+
 /// `WSAIoctl` — supports `SIO_GET_EXTENSION_FUNCTION_POINTER`, `SIO_KEEPALIVE_VALS`,
+/// `SIO_UDP_CONNRESET`, `SIO_UDP_NETRESET`, `SIO_ADDRESS_LIST_QUERY`,
+/// `SIO_ROUTING_INTERFACE_QUERY`, `SIO_GET_QOS` (honest `WSAEOPNOTSUPP`),
 /// `FIONBIO`, `FIONREAD`, and `SIOCATMARK`.
 pub fn Ws2State.wsa_ioctl(
     st: Ws2State,
@@ -796,7 +824,7 @@ pub fn Ws2State.wsa_ioctl(
     overlapped_va: u64,
     completion_routine_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
-    if require_socket(st, sock).is_none() {
+    let .Some(info) = require_socket(st, sock) else {
         return SOCKET_ERROR
     }
     if completion_routine_va != 0 {
@@ -867,6 +895,139 @@ pub fn Ws2State.wsa_ioctl(
         }
         signal_overlapped_sync_st(st, overlapped_va, 0)
         return 0
+    }
+    if io_control_code == SIO_UDP_CONNRESET || io_control_code == SIO_UDP_NETRESET {
+        if in_buf_va == 0 || in_buf_len < 4u32 {
+            return fail_wsa(WSAEFAULT)
+        }
+        let enabled: i32 = if port_guest_mem.GuestMemSys.rd_u32(in_buf_va) != 0u32 { 1 } else { 0 }
+        let opt = if io_control_code == SIO_UDP_CONNRESET {
+            SHIM_UDP_OPT_CONNRESET
+        } else {
+            SHIM_UDP_OPT_NETRESET
+        }
+        let err: i32 = 0
+        if Ws2Sys.set_udp_bool_opt(sock, opt, enabled, mut err) < 0 {
+            return fail_errno(err)
+        }
+        if bytes_returned_va != 0 {
+            port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
+        }
+        signal_overlapped_sync_st(st, overlapped_va, 0)
+        return 0
+    }
+    if io_control_code == SIO_ADDRESS_LIST_QUERY {
+        let shim_af = if info.family == AF_INET {
+            SHIM_AF_INET
+        } else if info.family == AF_INET6 {
+            SHIM_AF_INET6
+        } else {
+            return fail_wsa(WSAEAFNOSUPPORT)
+        }
+        let cap: u32 = 1024u32
+        let packed: Vec<u8> = []
+        packed.resize_u8(cap.to_u64(), 0u8)
+        let plen: u32 = 0
+        let err: i32 = 0
+        let rc = Ws2Sys.get_local_addresses(shim_af, mut packed.view_of_mut(), cap, mut plen, mut err)
+        if rc == -2 && plen > cap && plen <= 1_048_576u32 {
+            cap = plen
+            packed.clear()
+            packed.resize_u8(cap.to_u64(), 0u8)
+            rc = Ws2Sys.get_local_addresses(shim_af, mut packed.view_of_mut(), cap, mut plen, mut err)
+        }
+        if rc < 0 {
+            return if rc == -2 { fail_wsa(WSA_NOT_ENOUGH_MEMORY) } else { fail_errno(err) }
+        }
+        let pv = packed.view_of()
+        let end = if plen.to_u64() < pv.len() { plen.to_u64() } else { pv.len() }
+        let raw_count = if end >= 4u64 { std.bytes.load_u32_le(pv, 0u64) } else { 0u32 }
+        let entries: Vec<([u8; 28], u32)> = []
+        let pos: u64 = 4u64
+        for _ in 0u32..raw_count {
+            if end - pos < 4u64 { break }
+            let sl = std.bytes.load_u32_le(pv, pos).to_u64()
+            pos += 4u64
+            if end - pos < sl { break }
+            if darwin_sockaddr_to_win(pv[pos..(pos + sl)]) is .Some(pair) {
+                entries.push(pair)
+            }
+            pos += sl
+        }
+        let count = entries.len()
+        let header_bytes = if count == 0u64 {
+            SOCKET_ADDRESS_LIST_MIN_SIZE
+        } else {
+            SOCKET_ADDRESS_LIST_HEADER_SIZE + count * SOCKET_ADDRESS_SIZE
+        }
+        let data_bytes: u64 = 0u64
+        for i in 0u64..count {
+            data_bytes += align_up8(entries[i].1.to_u64())
+        }
+        let required = header_bytes + data_bytes
+        if required > std.u32.MAX.to_u64() {
+            return fail_wsa(WSA_NOT_ENOUGH_MEMORY)
+        }
+        let span_ok = out_buf_va != 0 && (try port_bytes.checked_add_u64(out_buf_va, required)).is_ok()
+        if !span_ok || out_buf_len.to_u64() < required {
+            if bytes_returned_va != 0 {
+                port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, required.to_u32())
+            }
+            return fail_wsa(WSAEFAULT)
+        }
+        port_guest_mem.GuestMemSys.zero(out_buf_va, required)
+        port_guest_mem.GuestMemSys.wr_u32(out_buf_va, count.to_u32())
+        let cursor = header_bytes
+        for i in 0u64..count {
+            let (win_sa, wlen) = entries[i]
+            let sa_va = out_buf_va + cursor
+            port_guest_mem.GuestMemSys.write_from(sa_va, win_sa[0..wlen.to_u64()], wlen.to_u64())
+            let elem_va = out_buf_va + SOCKET_ADDRESS_LIST_HEADER_SIZE + i * SOCKET_ADDRESS_SIZE
+            port_guest_mem.GuestMemSys.wr_u64(elem_va, sa_va)
+            port_guest_mem.GuestMemSys.wr_u32(elem_va + 8u64, wlen)
+            cursor += align_up8(wlen.to_u64())
+        }
+        if bytes_returned_va != 0 {
+            port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, required.to_u32())
+        }
+        signal_overlapped_sync_st(st, overlapped_va, required)
+        return 0
+    }
+    if io_control_code == SIO_ROUTING_INTERFACE_QUERY {
+        if in_buf_va == 0 || in_buf_len < 2u32 {
+            return fail_wsa(WSAEFAULT)
+        }
+        let dst_len_i = if in_buf_len > 28u32 { 28i32 } else { in_buf_len.cast_signed() }
+        let (dst_darwin, dst_darwin_len) = match read_guest_sockaddr_darwin(in_buf_va, dst_len_i) {
+            .Ok(pair) => pair
+            .Err(code) => return fail_wsa(code)
+        }
+        let loc_darwin: [u8; 28] = [0u8; 28]
+        let loc_len: u32 = 28u32
+        let err: i32 = 0
+        if Ws2Sys.route_query(dst_darwin, dst_darwin_len, mut loc_darwin, mut loc_len, mut err) < 0 {
+            return fail_errno(err)
+        }
+        let slice_n = if loc_len > 28u32 { 28u64 } else { loc_len.to_u64() }
+        let .Some((win_sa, win_len)) = darwin_sockaddr_to_win(loc_darwin[0..slice_n]) else {
+            return fail_wsa(WSAEAFNOSUPPORT)
+        }
+        let span_ok = out_buf_va != 0 && (try port_bytes.checked_add_u64(out_buf_va, win_len.to_u64())).is_ok()
+        if !span_ok || out_buf_len < win_len {
+            if bytes_returned_va != 0 {
+                port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, win_len)
+            }
+            return fail_wsa(WSAEFAULT)
+        }
+        port_guest_mem.GuestMemSys.write_from(out_buf_va, win_sa[0..win_len.to_u64()], win_len.to_u64())
+        if bytes_returned_va != 0 {
+            port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, win_len)
+        }
+        signal_overlapped_sync_st(st, overlapped_va, win_len.to_u64())
+        return 0
+    }
+    if io_control_code == SIO_GET_QOS {
+        return fail_wsa(WSAEOPNOTSUPP)
     }
     fail_wsa(WSAEOPNOTSUPP)
 }

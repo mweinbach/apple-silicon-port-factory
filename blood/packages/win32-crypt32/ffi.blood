@@ -21,6 +21,13 @@ pub const C32_MAX_CHAIN: u64 = 64
 /// Maximum pinned trust anchors in a single chain evaluation.
 pub const C32_MAX_ANCHORS: u64 = 256
 
+/// Byte length of the Keychain-backed DPAPI master key (256 bits).
+pub const C32_DPAPI_KEY_LEN: u64 = 32
+/// Maximum UTF-8 byte length of the Keychain DPAPI account identifier.
+pub const C32_MAX_KEYCHAIN_ACCOUNT: u64 = 256
+/// Apple Keychain generic-password service name for DPAPI master keys.
+pub const C32_KEYCHAIN_DPAPI_SERVICE: str = "com.portfactory.dpapi"
+
 // Status codes mirroring `ASPF_C32_*` in `native/crypt32_apple.h`.
 pub const C32_OK: i32 = 0
 pub const C32_ERR_INVALID: i32 = -1
@@ -213,6 +220,14 @@ pub shareable extern service Crypt32AppleFfi {
         out_cap: u32,
         mut out_len: u32,
     ) -> i32 = "aspf_c32_tls_copy_peer_cert"
+
+    fn keychain_get_or_create_dpapi_key(
+        @ptr account_utf8: [u8],
+        account_len: u32,
+        @ptr mut out_key: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+    ) -> i32 = "aspf_c32_keychain_get_or_create_dpapi_key"
 }
 
 /// Validated X.509 certificate metadata extracted by `SecCertificateCreateWithData`.
@@ -528,4 +543,32 @@ pub fn verify_chain_der(
         trusted: trusted_u32 != 0u32
         osstatus
     }
+}
+
+/// Optional Apple Keychain helper: fetch or generate a persistent 256-bit
+/// DPAPI master key under service `"com.portfactory.dpapi"` and `account`.
+///
+/// Intended for host-side `DpapiKeyHook` wiring when persistent DPAPI keys are
+/// explicitly requested; never invoked by default so headless unit tests do not
+/// trigger macOS Keychain authorization prompts.
+pub fn keychain_get_or_create_dpapi_key(
+    account: str,
+) -> [u8; 32] needs { Crypt32AppleFfi } fails { AppleCertError } {
+    let acct = std.bytes.of_str(account)
+    if acct.is_empty() || acct.len() > C32_MAX_KEYCHAIN_ACCOUNT {
+        fail .InvalidData
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let out_len: u32 = 0u32
+    let rc = Crypt32AppleFfi.keychain_get_or_create_dpapi_key(
+        acct.view_of(),
+        acct.len().to_u32(),
+        mut key,
+        C32_DPAPI_KEY_LEN.to_u32(),
+        mut out_len,
+    )
+    if rc != C32_OK || out_len.to_u64() != C32_DPAPI_KEY_LEN {
+        fail map_ffi_error(rc)
+    }
+    key
 }

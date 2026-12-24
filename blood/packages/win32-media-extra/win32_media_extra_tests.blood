@@ -137,6 +137,17 @@ test "abi constants, hresult bits, and registry registration" {
     assert reg2.builtin_count() == EXPORT_COUNT
     assert (try reg2.resolve_name("normaliz.dll", "IdnToUnicode")) == .Ok(.FnPtr(0xFFFF_1000_0000_0020u64))
 
+    // `XAPOFX_CREATE_FX_INDEX` and additive `RegisterOptions { skip_xapofx: true }`.
+    assert XAPOFX_CREATE_FX_INDEX == 53u64
+    assert EXPORT_NAMES[XAPOFX_CREATE_FX_INDEX] == "CreateFX"
+    let reg_skip = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_skip, RegisterOptions { skip_xapofx: true })
+    assert reg_skip.builtin_count() == EXPORT_COUNT - 1u64
+    assert (try reg_skip.resolve_name("xapofx1_5.dll", "CreateFX")).is_err()
+    assert (try reg_skip.resolve_name("normaliz.dll", "IdnToAscii")) == .Ok(.FnPtr(DISPATCH_BASE))
+    assert (try reg_skip.resolve_name("gameinput.dll", "GameInputCreate"))
+        == .Ok(.FnPtr(DISPATCH_BASE + 54u64 * 16u64))
+
     // Built-in PCM driver handle carries tag '7' and is not a kernel handle.
     let st = MediaExtraState.new()
     let drv = st.pcm_driver_id()

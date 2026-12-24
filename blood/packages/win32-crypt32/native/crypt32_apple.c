@@ -26,9 +26,13 @@ uint32_t aspf_c32_abi_version(void) {
 
 #if defined(__APPLE__) && !defined(ASPF_C32_FORCE_STUB)
 
+#include <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
+#if TARGET_OS_OSX
 #include <Security/CMSDecoder.h>
+#endif
+#include <Security/SecRandom.h>
 #include <Security/Security.h>
 #include <pthread.h>
 
@@ -54,6 +58,7 @@ static void c32_secure_zero(void *ptr, size_t len) {
     }
 }
 
+#if TARGET_OS_OSX
 static int32_t copy_cfdata_out(
     CFDataRef data,
     uint8_t *out_buf,
@@ -86,6 +91,7 @@ static int32_t copy_cfdata_out(
     memcpy(out_buf, ptr, (size_t)needed);
     return ASPF_C32_OK;
 }
+#endif /* TARGET_OS_OSX */
 
 static int32_t build_cert_array(
     const uint8_t *const *ders,
@@ -628,8 +634,11 @@ int32_t aspf_c32_hash(
 }
 
 /* -------------------------------------------------------------------------
- * Stateless CMS/PKCS#7 helpers via Apple `CMSDecoder`
+ * Stateless CMS/PKCS#7 helpers via Apple `CMSDecoder` (macOS only; the iOS
+ * Security SDK does not ship `CMSDecoder.h`).
  * ------------------------------------------------------------------------- */
+
+#if TARGET_OS_OSX
 
 static int32_t open_cms_decoder(const uint8_t *der, uint32_t der_len, CMSDecoderRef *out_dec) {
     if (out_dec == NULL || der == NULL || der_len == 0u || der_len > ASPF_C32_MAX_CMS_LEN) {
@@ -774,6 +783,67 @@ int32_t aspf_c32_cms_copy_cert(
     CFRelease(cdata);
     return rc;
 }
+
+#else /* !TARGET_OS_OSX */
+
+int32_t aspf_c32_cms_inspect(
+    const uint8_t *der,
+    uint32_t der_len,
+    uint32_t *out_num_signers,
+    uint32_t *out_num_certs,
+    uint32_t *out_has_content
+) {
+    (void)der;
+    (void)der_len;
+    if (out_num_signers != NULL) {
+        *out_num_signers = 0u;
+    }
+    if (out_num_certs != NULL) {
+        *out_num_certs = 0u;
+    }
+    if (out_has_content != NULL) {
+        *out_has_content = 0u;
+    }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_cms_copy_content(
+    const uint8_t *der,
+    uint32_t der_len,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)der;
+    (void)der_len;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_cms_copy_cert(
+    const uint8_t *der,
+    uint32_t der_len,
+    uint32_t cert_index,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)der;
+    (void)der_len;
+    (void)cert_index;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+#endif /* TARGET_OS_OSX */
 
 /* -------------------------------------------------------------------------
  * In-memory PKCS#12/PFX certificate extraction (never touches host Keychain)
@@ -966,6 +1036,8 @@ int32_t aspf_c32_pfx_extract_certs(
  * FFI). Note: SecureTransport is deprecated on recent macOS SDKs and caps at
  * TLS 1.2; warnings are scoped strictly to this translation unit block.
  * ------------------------------------------------------------------------- */
+
+#if TARGET_OS_OSX
 
 #define C32_TLS_TAG_MASK    0xFF00000000000000ULL
 #define C32_TLS_TAG         0x5400000000000000ULL /* 'T' */
@@ -1821,6 +1893,338 @@ int32_t aspf_c32_tls_copy_peer_cert(
 
 #pragma clang diagnostic pop
 
+#else /* !TARGET_OS_OSX: SecureTransport is unavailable on modern iOS SDKs */
+
+int32_t aspf_c32_tls_create(
+    const char *server_name,
+    uint32_t server_name_len,
+    uint32_t min_ver,
+    uint32_t max_ver,
+    uint32_t manual_verify,
+    uint64_t *out_handle
+) {
+    (void)server_name;
+    (void)server_name_len;
+    (void)min_ver;
+    (void)max_ver;
+    (void)manual_verify;
+    if (out_handle != NULL) {
+        *out_handle = 0u;
+    }
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_tls_destroy(uint64_t handle) {
+    (void)handle;
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+uint32_t aspf_c32_tls_live_count(void) {
+    return 0u;
+}
+
+int32_t aspf_c32_tls_handshake(
+    uint64_t handle,
+    const uint8_t *in_buf,
+    uint32_t in_len,
+    uint32_t *out_consumed,
+    uint32_t *out_missing,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)handle;
+    (void)in_buf;
+    (void)in_len;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_consumed != NULL) {
+        *out_consumed = 0u;
+    }
+    if (out_missing != NULL) {
+        *out_missing = 0u;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_tls_shutdown(
+    uint64_t handle,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)handle;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_tls_encrypt(
+    uint64_t handle,
+    const uint8_t *plain,
+    uint32_t plain_len,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)handle;
+    (void)plain;
+    (void)plain_len;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_tls_decrypt(
+    uint64_t handle,
+    const uint8_t *in_buf,
+    uint32_t in_len,
+    uint32_t *out_consumed,
+    uint32_t *out_missing,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)handle;
+    (void)in_buf;
+    (void)in_len;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_consumed != NULL) {
+        *out_consumed = 0u;
+    }
+    if (out_missing != NULL) {
+        *out_missing = 0u;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_tls_get_info(
+    uint64_t handle,
+    uint32_t *out_protocol,
+    uint32_t *out_cipher_suite,
+    uint32_t *out_ready
+) {
+    (void)handle;
+    if (out_protocol != NULL) {
+        *out_protocol = 0u;
+    }
+    if (out_cipher_suite != NULL) {
+        *out_cipher_suite = 0u;
+    }
+    if (out_ready != NULL) {
+        *out_ready = 0u;
+    }
+    return ASPF_C32_TLS_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_tls_copy_peer_cert(
+    uint64_t handle,
+    uint32_t index,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)handle;
+    (void)index;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+#endif /* TARGET_OS_OSX */
+
+/* -------------------------------------------------------------------------
+ * Optional Keychain DPAPI 256-bit master-key helper (macOS & iOS)
+ * ------------------------------------------------------------------------- */
+
+static int32_t c32_keychain_map_status(OSStatus st) {
+    if (st == errSecAuthFailed || st == errSecInteractionNotAllowed || st == errSecUserCanceled) {
+        return ASPF_C32_ERR_AUTH;
+    }
+    if (st == errSecAllocate) {
+        return ASPF_C32_ERR_NOMEM;
+    }
+    if (st == errSecUnimplemented) {
+        return ASPF_C32_ERR_UNSUPPORTED;
+    }
+    if (st == errSecItemNotFound) {
+        return ASPF_C32_ERR_NOT_FOUND;
+    }
+    return ASPF_C32_ERR_INTERNAL;
+}
+
+static int32_t c32_keychain_copy_key(CFDictionaryRef query, uint8_t *out_key, OSStatus *out_status) {
+    CFTypeRef result = NULL;
+    OSStatus st = SecItemCopyMatching(query, &result);
+    *out_status = st;
+    if (st != errSecSuccess) {
+        if (result != NULL) {
+            CFRelease(result);
+        }
+        return c32_keychain_map_status(st);
+    }
+    int32_t rc = ASPF_C32_ERR_INTERNAL;
+    if (result != NULL && CFGetTypeID(result) == CFDataGetTypeID()) {
+        CFDataRef data = (CFDataRef)result;
+        if (CFDataGetLength(data) == (CFIndex)ASPF_C32_DPAPI_KEY_LEN) {
+            const UInt8 *ptr = CFDataGetBytePtr(data);
+            if (ptr != NULL) {
+                memcpy(out_key, ptr, (size_t)ASPF_C32_DPAPI_KEY_LEN);
+                rc = ASPF_C32_OK;
+            }
+        }
+    }
+    if (result != NULL) {
+        CFRelease(result);
+    }
+    return rc;
+}
+
+int32_t aspf_c32_keychain_get_or_create_dpapi_key(
+    const uint8_t *account_utf8,
+    uint32_t account_len,
+    uint8_t *out_key,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    if (out_len == NULL) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    *out_len = 0u;
+    if (account_utf8 == NULL || account_len == 0u || account_len > ASPF_C32_MAX_KEYCHAIN_ACCOUNT) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    *out_len = ASPF_C32_DPAPI_KEY_LEN;
+    if (out_key == NULL || out_cap < ASPF_C32_DPAPI_KEY_LEN) {
+        return ASPF_C32_ERR_BUFFER_TOO_SMALL;
+    }
+
+    CFStringRef service_cf = CFSTR(ASPF_C32_KEYCHAIN_DPAPI_SERVICE);
+    CFStringRef account_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault,
+        account_utf8,
+        (CFIndex)account_len,
+        kCFStringEncodingUTF8,
+        false
+    );
+    if (account_cf == NULL) {
+        return ASPF_C32_ERR_INVALID;
+    }
+
+    const void *q_keys[5] = {
+        kSecClass,
+        kSecAttrService,
+        kSecAttrAccount,
+        kSecReturnData,
+        kSecMatchLimit
+    };
+    const void *q_vals[5] = {
+        kSecClassGenericPassword,
+        service_cf,
+        account_cf,
+        kCFBooleanTrue,
+        kSecMatchLimitOne
+    };
+    CFDictionaryRef query = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        q_keys,
+        q_vals,
+        5,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+    if (query == NULL) {
+        CFRelease(account_cf);
+        return ASPF_C32_ERR_NOMEM;
+    }
+
+    OSStatus st = errSecSuccess;
+    int32_t rc = c32_keychain_copy_key(query, out_key, &st);
+    if (rc == ASPF_C32_OK || st != errSecItemNotFound) {
+        CFRelease(query);
+        CFRelease(account_cf);
+        return rc;
+    }
+
+    uint8_t key_buf[ASPF_C32_DPAPI_KEY_LEN];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(key_buf), key_buf) != errSecSuccess) {
+        c32_secure_zero(key_buf, sizeof(key_buf));
+        CFRelease(query);
+        CFRelease(account_cf);
+        return ASPF_C32_ERR_INTERNAL;
+    }
+
+    CFDataRef key_data = CFDataCreate(kCFAllocatorDefault, key_buf, (CFIndex)sizeof(key_buf));
+    if (key_data == NULL) {
+        c32_secure_zero(key_buf, sizeof(key_buf));
+        CFRelease(query);
+        CFRelease(account_cf);
+        return ASPF_C32_ERR_NOMEM;
+    }
+
+    const void *a_keys[5] = {
+        kSecClass,
+        kSecAttrService,
+        kSecAttrAccount,
+        kSecAttrAccessible,
+        kSecValueData
+    };
+    const void *a_vals[5] = {
+        kSecClassGenericPassword,
+        service_cf,
+        account_cf,
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        key_data
+    };
+    CFDictionaryRef add_dict = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        a_keys,
+        a_vals,
+        5,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+    CFRelease(key_data);
+    if (add_dict == NULL) {
+        c32_secure_zero(key_buf, sizeof(key_buf));
+        CFRelease(query);
+        CFRelease(account_cf);
+        return ASPF_C32_ERR_NOMEM;
+    }
+
+    OSStatus add_st = SecItemAdd(add_dict, NULL);
+    CFRelease(add_dict);
+    if (add_st == errSecSuccess) {
+        memcpy(out_key, key_buf, sizeof(key_buf));
+        rc = ASPF_C32_OK;
+    } else if (add_st == errSecDuplicateItem) {
+        rc = c32_keychain_copy_key(query, out_key, &st);
+    } else {
+        rc = c32_keychain_map_status(add_st);
+    }
+
+    c32_secure_zero(key_buf, sizeof(key_buf));
+    CFRelease(query);
+    CFRelease(account_cf);
+    return rc;
+}
+
 #else /* !defined(__APPLE__) || defined(ASPF_C32_FORCE_STUB) */
 
 int32_t aspf_c32_cert_validate_and_info(
@@ -2164,6 +2568,23 @@ int32_t aspf_c32_tls_copy_peer_cert(
     (void)handle;
     (void)index;
     (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_keychain_get_or_create_dpapi_key(
+    const uint8_t *account_utf8,
+    uint32_t account_len,
+    uint8_t *out_key,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    (void)account_utf8;
+    (void)account_len;
+    (void)out_key;
     (void)out_cap;
     if (out_len != NULL) {
         *out_len = 0u;

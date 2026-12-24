@@ -1209,7 +1209,186 @@ test "address conversion, gethostname, netdb scratch structs, getaddrinfo, and f
                 assert reg.resolve_name("ws2_32.dll", "GetAddrInfoW")? is .FnPtr(_)
                 assert reg.resolve_name("ws2_32.dll", "WSAPoll")? is .FnPtr(_)
                 assert reg.resolve_name("ws2_32.dll", "htonll")? is .FnPtr(_)
+                assert reg.resolve_name("ws2_32.dll", "GetAddrInfoExW")? is .FnPtr(_)
+                assert reg.resolve_name("ws2_32.dll", "WSAEnumNameSpaceProvidersW")? is .FnPtr(_)
+                assert reg.resolve_name("ws2_32.dll", "WSAJoinLeaf")? is .FnPtr(_)
             }
+        }
+    }
+}
+
+test "ws2_ioctl_udp_reset_address_list_route_query_and_new_exports" {
+    provide { port_guest_mem.GuestMemSys, Ws2Sys } {
+        provide { EventSignaler.Noop } {
+            let page = port_guest_mem.vm_alloc(0, 16384, port_guest_mem.PROT_RW, false)?
+            defer { let _ = try port_guest_mem.vm_free(page, 16384) }
+            let st = Ws2State.new()
+            defer { st.destroy() }
+            assert st.wsa_startup(WINSOCK_VERSION_2_2, page) == 0
+
+            let udp4 = st.socket(AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP)
+            let udp4_b = st.socket(AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP)
+            let udp6 = st.socket(AF_INET6.to_i32(), SOCK_DGRAM, IPPROTO_UDP)
+            assert udp4 != INVALID_SOCKET && udp4_b != INVALID_SOCKET && udp6 != INVALID_SOCKET
+
+            let in_va = page + 0x201 // unaligned +1
+            let out_va = page + 0x301
+            let n_va = page + 0x241
+
+            // Defaults are true; SIO_UDP_CONNRESET and SIO_UDP_NETRESET store per-socket booleans.
+            assert st.udp_connreset(udp4) == .Some(true)
+            assert st.udp_netreset(udp4) == .Some(true)
+            port_guest_mem.wr_u32(in_va, 0u32)?
+            assert st.wsa_ioctl(udp4, SIO_UDP_CONNRESET, in_va, 4u32, 0, 0, n_va, 0, 0) == 0
+            assert port_guest_mem.rd_u32(n_va)? == 0u32
+            assert st.udp_connreset(udp4) == .Some(false)
+            assert st.udp_connreset(udp4_b) == .Some(true)
+            assert st.udp_netreset(udp4) == .Some(true)
+
+            assert st.wsa_ioctl(udp4, SIO_UDP_NETRESET, in_va, 4u32, 0, 0, n_va, 0, 0) == 0
+            assert st.udp_netreset(udp4) == .Some(false)
+            assert st.udp_netreset(udp4_b) == .Some(true)
+
+            port_guest_mem.wr_u32(in_va, 1u32)?
+            assert st.wsa_ioctl(udp4, SIO_UDP_CONNRESET, in_va, 4u32, 0, 0, n_va, 0, 0) == 0
+            assert st.udp_connreset(udp4) == .Some(true)
+
+            // Short buffer -> WSAEFAULT.
+            assert st.wsa_ioctl(udp4, SIO_UDP_CONNRESET, in_va, 2u32, 0, 0, n_va, 0, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEFAULT
+
+            // SIO_GET_QOS -> honest WSAEOPNOTSUPP.
+            assert SIO_GET_QOS == 0xC800_0007u32
+            assert st.wsa_ioctl(udp4, SIO_GET_QOS, 0, 0, out_va, 64u32, n_va, 0, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEOPNOTSUPP
+
+            // SIO_ADDRESS_LIST_QUERY (IPv4): probe required size, then fetch SOCKET_ADDRESS_LIST.
+            assert st.wsa_ioctl(udp4, SIO_ADDRESS_LIST_QUERY, 0, 0, 0, 0, n_va, 0, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEFAULT
+            let need4 = port_guest_mem.rd_u32(n_va)?
+            assert need4 >= SOCKET_ADDRESS_LIST_MIN_SIZE.to_u32() && need4 <= 4096u32
+            let list_va = page + 0x1000
+            assert st.wsa_ioctl(udp4, SIO_ADDRESS_LIST_QUERY, 0, 0, list_va, need4, n_va, 0, 0) == 0
+            assert port_guest_mem.rd_u32(n_va)? == need4
+            let cnt4 = port_guest_mem.rd_u32(list_va)?
+            assert cnt4 >= 1u32
+            let first_sa = port_guest_mem.rd_u64(list_va + 8u64)?
+            let first_len = port_guest_mem.rd_u32(list_va + 16u64)?
+            assert first_len == SOCKADDR_IN_SIZE.to_u32()
+            assert first_sa >= list_va + 8u64 + cnt4.to_u64() * 16u64
+            assert port_guest_mem.rd_u16(first_sa)? == AF_INET
+
+            // SIO_ADDRESS_LIST_QUERY (IPv6)
+            assert st.wsa_ioctl(udp6, SIO_ADDRESS_LIST_QUERY, 0, 0, 0, 0, n_va, 0, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEFAULT
+            let need6 = port_guest_mem.rd_u32(n_va)?
+            assert need6 >= SOCKET_ADDRESS_LIST_MIN_SIZE.to_u32() && need6 <= 4096u32
+            assert st.wsa_ioctl(udp6, SIO_ADDRESS_LIST_QUERY, 0, 0, list_va, need6, n_va, 0, 0) == 0
+            let cnt6 = port_guest_mem.rd_u32(list_va)?
+            if cnt6 >= 1u32 {
+                let sa6 = port_guest_mem.rd_u64(list_va + 8u64)?
+                assert port_guest_mem.rd_u32(list_va + 16u64)? == SOCKADDR_IN6_SIZE.to_u32()
+                assert port_guest_mem.rd_u16(sa6)? == AF_INET6
+            }
+
+            // SIO_ROUTING_INTERFACE_QUERY to 127.0.0.1:0 -> 127.0.0.1:0.
+            let dst_va = page + 0x400
+            let loc_va = page + 0x440
+            port_guest_mem.zero(dst_va, 28u64)?
+            port_guest_mem.wr_u16(dst_va, AF_INET)?
+            port_guest_mem.wr_u8(dst_va + 4u64, 127u8)?
+            port_guest_mem.wr_u8(dst_va + 7u64, 1u8)?
+            // Short output buffer returns WSAEFAULT with required 16 bytes.
+            assert st.wsa_ioctl(udp4, SIO_ROUTING_INTERFACE_QUERY, dst_va, 16u32, loc_va, 8u32, n_va, 0, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEFAULT
+            assert port_guest_mem.rd_u32(n_va)? == 16u32
+            assert st.wsa_ioctl(udp4, SIO_ROUTING_INTERFACE_QUERY, dst_va, 16u32, loc_va, 16u32, n_va, 0, 0) == 0
+            assert port_guest_mem.rd_u32(n_va)? == 16u32
+            assert port_guest_mem.rd_u16(loc_va)? == AF_INET
+            assert port_guest_mem.rd_u16(loc_va + 2u64)? == 0u16
+            assert port_guest_mem.rd_u8(loc_va + 4u64)? == 127u8
+            assert port_guest_mem.rd_u8(loc_va + 7u64)? == 1u8
+
+            // GetAddrInfoExA / GetAddrInfoExW / FreeAddrInfoEx / FreeAddrInfoExW
+            let node_va = page + 0x500
+            let port_va = page + 0x580
+            let res_va = page + 0x5C0
+            let h_va = page + 0x5D0
+            write_ascii_z(node_va, "127.0.0.1")
+            write_ascii_z(port_va, "9001")
+            port_guest_mem.wr_u64(h_va, 0xBEEFu64)?
+            let ex_args: [u64; 10] = [node_va, port_va, NS_DNS.to_u64(), 0, 0, res_va, 0, 0, 0, h_va]
+            assert dispatch_ws2_by_name(mut st, "GetAddrInfoExA", ex_args) == .Some(0u64)
+            assert port_guest_mem.rd_u64(h_va)? == 0u64
+            let aix = port_guest_mem.rd_u64(res_va)?
+            assert aix != 0 && port_guest_mem.rd_u32(aix + 4u64)? == AF_INET.to_u32()
+            let aix_sa = port_guest_mem.rd_u64(aix + 32u64)?
+            assert port_guest_mem.rd_u16(aix_sa + 2u64)? == htons(9001u16)
+            assert dispatch_ws2_by_name(mut st, "FreeAddrInfoEx", [aix]) == .Some(0u64)
+            // Overlapped GetAddrInfoExW returns honest WSAEOPNOTSUPP.
+            assert st.get_addr_info_ex_w(node_va, port_va, NS_ALL, 0, 0, res_va, 0, page + 0x600, 0, 0)
+                == WSAEOPNOTSUPP.cast_signed()
+
+            write_utf16_z(node_va, "127.0.0.1")
+            write_utf16_z(port_va, "9002")
+            assert st.get_addr_info_ex_w(node_va, port_va, NS_ALL, 0, 0, res_va, 0, 0, 0, 0) == 0
+            let aixw = port_guest_mem.rd_u64(res_va)?
+            assert aixw != 0
+            st.free_addr_info_ex_w(aixw)
+
+            // GetAddrInfoExCancel & GetAddrInfoExOverlappedResult
+            assert st.get_addr_info_ex_cancel(h_va) == WSA_INVALID_HANDLE.cast_signed()
+            port_guest_mem.zero(page + 0x600, OVERLAPPED_SIZE)?
+            assert st.get_addr_info_ex_overlapped_result(page + 0x600) == 0
+            port_guest_mem.wr_u64(page + 0x600, OV_STATUS_PENDING)?
+            assert st.get_addr_info_ex_overlapped_result(page + 0x600) == WSA_IO_INCOMPLETE.cast_signed()
+
+            // WSAEnumNameSpaceProviders{,Ex}{A,W}
+            let ns_len_va = page + 0x700
+            let ns_buf_va = page + 0x720
+            port_guest_mem.wr_u32(ns_len_va, 0u32)?
+            assert st.wsa_enum_namespace_providers_a(ns_len_va, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEFAULT
+            let nsa_need = port_guest_mem.rd_u32(ns_len_va)?
+            assert nsa_need == 46u32 // 40 + "Tcpip\0" (6)
+            assert st.wsa_enum_namespace_providers_a(ns_len_va, ns_buf_va) == 1
+            assert port_guest_mem.rd_u32(ns_buf_va + 16u64)? == NS_DNS
+            let nsa_id = port_guest_mem.rd_u64(ns_buf_va + 32u64)?
+            assert win32_rt_base.read_cstr_u8(nsa_id, 16)? == "Tcpip"
+
+            port_guest_mem.wr_u32(ns_len_va, 0u32)?
+            assert st.wsa_enum_namespace_providers_ex_w(ns_len_va, 0) == SOCKET_ERROR
+            let nsw_need = port_guest_mem.rd_u32(ns_len_va)?
+            assert nsw_need == 68u32 // 56 + L"Tcpip\0" (12)
+            assert st.wsa_enum_namespace_providers_ex_w(ns_len_va, ns_buf_va) == 1
+            let nsw_id = port_guest_mem.rd_u64(ns_buf_va + 32u64)?
+            assert win32_rt_base.read_wstr_u16(nsw_id, 16)? == "Tcpip"
+
+            // WSAConnectByNameA (UDP connect to loopback)
+            write_ascii_z(node_va, "127.0.0.1")
+            write_ascii_z(port_va, "9")
+            let ll_va = page + 0x800
+            let la_va = page + 0x810
+            let rl_va = page + 0x840
+            let ra_va = page + 0x850
+            port_guest_mem.wr_u32(ll_va, 16u32)?
+            port_guest_mem.wr_u32(rl_va, 16u32)?
+            assert st.wsa_connect_by_name_a(udp4_b, node_va, port_va, ll_va, la_va, rl_va, ra_va, 0, 0) == 1
+            assert port_guest_mem.rd_u16(ra_va + 2u64)? == htons(9u16)
+            assert port_guest_mem.rd_u16(la_va)? == AF_INET
+
+            // WSAProviderConfigChange & WSAJoinLeaf -> honest WSAEOPNOTSUPP.
+            assert st.wsa_provider_config_change(h_va, 0, 0) == SOCKET_ERROR
+            assert wsa_get_last_error() == WSAEOPNOTSUPP
+            assert st.wsa_join_leaf(udp4) == INVALID_SOCKET
+            assert wsa_get_last_error() == WSAEOPNOTSUPP
+            assert st.wsa_join_leaf(INVALID_SOCKET) == INVALID_SOCKET
+            assert wsa_get_last_error() == WSAENOTSOCK
+
+            assert st.closesocket(udp4) == 0
+            assert st.closesocket(udp4_b) == 0
+            assert st.closesocket(udp6) == 0
+            assert st.wsa_cleanup() == 0
         }
     }
 }

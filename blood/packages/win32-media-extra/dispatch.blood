@@ -34,6 +34,11 @@ pub const MSACM32_EXPORT_COUNT: u64 = 19
 pub const USP10_EXPORT_COUNT: u64 = 23
 pub const WINTYPES_EXPORT_COUNT: u64 = 6
 pub const XAPOFX1_5_EXPORT_COUNT: u64 = 1
+/// Zero-based index of `xapofx1_5.dll!CreateFX` inside `EXPORT_NAMES` and the
+/// default dispatch band. `win32_xaudio2.Export.CreateFX.va()` provides the
+/// real `IXAPO`/`IXAPOParameters` DSP implementation; hosts should redirect
+/// `xapofx1_5.dll!CreateFX` there or pass `RegisterOptions { skip_xapofx: true }`.
+pub const XAPOFX_CREATE_FX_INDEX: u64 = 53
 pub const GAMEINPUT_EXPORT_COUNT: u64 = 1
 pub const XMLLITE_EXPORT_COUNT: u64 = 6
 pub const MSXML6_EXPORT_COUNT: u64 = 2
@@ -185,9 +190,28 @@ pub fn export_va(name: str) -> Option<u64> {
     .None
 }
 
+/// Additive registration flags for `register_exports_with_options`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterOptions {
+    /// When `true`, skip registering `xapofx1_5.dll!CreateFX` (index `53`) so a
+    /// host can bind `xapofx1_5.dll!CreateFX` directly to `win32_xaudio2`.
+    pub skip_xapofx: bool = false
+}
+
 /// Register all exports across the 11 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_exports_with_options(mut reg, RegisterOptions {})
+}
+
+/// Register exports across the 11 DLLs at `DISPATCH_BASE` (stride `16`) honoring `options`.
+pub fn register_exports_with_options(
+    mut reg: win32_abi_core.DllRegistry,
+    options: RegisterOptions,
+) {
     for i in 0u64..EXPORT_COUNT {
+        if options.skip_xapofx && i == XAPOFX_CREATE_FX_INDEX {
+            continue
+        }
         let .Some(dll) = dll_name_for_index(i) else { continue }
         let name = EXPORT_NAMES[i]
         reg.register_export(dll, .Name(name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
@@ -199,6 +223,16 @@ pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
     stride: u64,
+) fails { RegisterError } {
+    register_exports_at_with_options(mut reg, base, stride, RegisterOptions {})?
+}
+
+/// Register exports at `base + i * stride` (validated atomically) honoring `options`.
+pub fn register_exports_at_with_options(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    options: RegisterOptions,
 ) fails { RegisterError } {
     if base == 0u64 {
         fail .NullBase
@@ -213,6 +247,9 @@ pub fn register_exports_at(
         std.Overflow { .. } => fail .AddressOverflow
     }
     for i in 0u64..EXPORT_COUNT {
+        if options.skip_xapofx && i == XAPOFX_CREATE_FX_INDEX {
+            continue
+        }
         let .Some(dll) = dll_name_for_index(i) else { continue }
         let name = EXPORT_NAMES[i]
         reg.register_export(dll, .Name(name.clone()), .FnPtr(base + i * stride))

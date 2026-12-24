@@ -88,6 +88,12 @@ enum {
     ASPF_WS2_IOCTL_SIOCATMARK = 2
 };
 
+/* Per-socket UDP boolean ioctl option identifiers (aspf_ws2_{set,get}_udp_bool_opt). */
+enum {
+    ASPF_WS2_UDP_OPT_CONNRESET = 1,
+    ASPF_WS2_UDP_OPT_NETRESET  = 2
+};
+
 /* Canonical poll event bits (aspf_ws2_poll). */
 enum {
     ASPF_WS2_POLL_IN     = 1u << 0,
@@ -227,6 +233,29 @@ int32_t aspf_ws2_shutdown(uint64_t sock, int32_t how, int32_t *out_errno);
 int32_t aspf_ws2_set_nonblocking(uint64_t sock, int32_t nonblocking, int32_t *out_errno);
 int32_t aspf_ws2_is_nonblocking(uint64_t sock);
 int32_t aspf_ws2_ioctl_u32(uint64_t sock, int32_t cmd, uint32_t *out_val, int32_t *out_errno);
+
+/* Stores/reads a per-socket UDP boolean option (ASPF_WS2_UDP_OPT_*, default 1).
+ * Returns 0 on success or -1 on invalid socket/option (*out_errno set). */
+int32_t aspf_ws2_set_udp_bool_opt(uint64_t sock, int32_t opt, int32_t enabled, int32_t *out_errno);
+int32_t aspf_ws2_get_udp_bool_opt(uint64_t sock, int32_t opt, int32_t *out_enabled, int32_t *out_errno);
+
+/* Enumerates local UP interface addresses matching `af` (`ASPF_WS2_AF_INET` or
+ * `ASPF_WS2_AF_INET6`) via `getifaddrs`, formatted as:
+ *   [u32 count] followed by `count` records of [u32 sa_len][darwin sockaddr].
+ * Non-loopback addresses precede loopback; duplicates are removed.
+ * Returns 0 on success, -2 if `out_buf` is NULL/too small (*out_len = required),
+ * or -1 on failure (*out_errno set). */
+int32_t aspf_ws2_get_local_addresses(
+    int32_t af, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len, int32_t *out_errno
+);
+
+/* Probes the local routing interface for `dst_addr` (Darwin sockaddr) using a
+ * temporary UDP socket (`connect` + `getsockname`; zero packets transmitted).
+ * Clears the returned port to 0. Returns 0 on success or -1 on error (*out_errno set). */
+int32_t aspf_ws2_route_query(
+    const uint8_t *dst_addr, uint32_t dst_len,
+    uint8_t *out_addr, uint32_t *inout_len, int32_t *out_errno
+);
 uint64_t aspf_ws2_dup(uint64_t sock, int32_t *out_errno);
 uint32_t aspf_ws2_current_pid(void);
 

@@ -170,7 +170,9 @@ int32_t aspf_ws2_errno_is_canceled(int32_t err) {
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -237,6 +239,8 @@ typedef struct {
     uint8_t nonblocking;    /* protected by mu */
     uint8_t listening;      /* protected by mu */
     uint8_t connecting;     /* protected by mu */
+    uint8_t udp_connreset;  /* protected by mu; default 1 (TRUE) */
+    uint8_t udp_netreset;   /* protected by mu; default 1 (TRUE) */
     int32_t rcv_timeout_ms; /* protected by mu; 0 = infinite */
     int32_t snd_timeout_ms; /* protected by mu; 0 = infinite */
     int fd;
@@ -794,6 +798,8 @@ static uint64_t ws2_sock_register_fd(int fd, int host_type, uint8_t nonblocking,
     sock->wake_w = -1;
     sock->socktype = host_type;
     sock->nonblocking = nonblocking;
+    sock->udp_connreset = 1u;
+    sock->udp_netreset = 1u;
     sock->refs = 1u;
     if (pthread_mutex_init(&sock->mu, NULL) != 0) {
         (void)close(fd);
@@ -1929,6 +1935,244 @@ int32_t aspf_ws2_ioctl_u32(uint64_t sock_handle, int32_t cmd, uint32_t *out_val,
     return ret;
 }
 
+int32_t aspf_ws2_set_udp_bool_opt(uint64_t sock_handle, int32_t opt, int32_t enabled, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    if (opt != ASPF_WS2_UDP_OPT_CONNRESET && opt != ASPF_WS2_UDP_OPT_NETRESET) {
+        ws2_set_err(out_errno, EINVAL);
+        return -1;
+    }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    uint8_t flag = (enabled != 0) ? 1u : 0u;
+    pthread_mutex_lock(&sock->mu);
+    if (opt == ASPF_WS2_UDP_OPT_CONNRESET) {
+        sock->udp_connreset = flag;
+    } else {
+        sock->udp_netreset = flag;
+    }
+    pthread_mutex_unlock(&sock->mu);
+    ws2_sock_unref(sock);
+    return 0;
+}
+
+int32_t aspf_ws2_get_udp_bool_opt(uint64_t sock_handle, int32_t opt, int32_t *out_enabled, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    if (out_enabled != NULL) {
+        *out_enabled = 0;
+    }
+    if (opt != ASPF_WS2_UDP_OPT_CONNRESET && opt != ASPF_WS2_UDP_OPT_NETRESET) {
+        ws2_set_err(out_errno, EINVAL);
+        return -1;
+    }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    pthread_mutex_lock(&sock->mu);
+    uint8_t flag = (opt == ASPF_WS2_UDP_OPT_CONNRESET) ? sock->udp_connreset : sock->udp_netreset;
+    pthread_mutex_unlock(&sock->mu);
+    ws2_sock_unref(sock);
+    if (out_enabled != NULL) {
+        *out_enabled = (int32_t)flag;
+    }
+    return 0;
+}
+
+static uint32_t ws2_normalize_darwin_sa(const struct sockaddr *sa, uint8_t out[28]) {
+    memset(out, 0, 28u);
+    if (sa == NULL) {
+        return 0u;
+    }
+    if (sa->sa_family == AF_INET) {
+        struct sockaddr_in sin;
+        memcpy(&sin, sa, sizeof(sin));
+        sin.sin_len = (uint8_t)sizeof(sin);
+        sin.sin_port = 0u;
+        memset(sin.sin_zero, 0, sizeof(sin.sin_zero));
+        memcpy(out, &sin, sizeof(sin));
+        return (uint32_t)sizeof(sin);
+    }
+    if (sa->sa_family == AF_INET6) {
+        struct sockaddr_in6 sin6;
+        memcpy(&sin6, sa, sizeof(sin6));
+        sin6.sin6_len = (uint8_t)sizeof(sin6);
+        sin6.sin6_port = 0u;
+        if (IN6_IS_ADDR_LINKLOCAL(&sin6.sin6_addr) || IN6_IS_ADDR_MC_LINKLOCAL(&sin6.sin6_addr)) {
+            uint16_t zone = (uint16_t)(((uint16_t)sin6.sin6_addr.s6_addr[2] << 8)
+                | (uint16_t)sin6.sin6_addr.s6_addr[3]);
+            if (zone != 0u) {
+                if (sin6.sin6_scope_id == 0u) {
+                    sin6.sin6_scope_id = (uint32_t)zone;
+                }
+                sin6.sin6_addr.s6_addr[2] = 0u;
+                sin6.sin6_addr.s6_addr[3] = 0u;
+            }
+        }
+        memcpy(out, &sin6, sizeof(sin6));
+        return (uint32_t)sizeof(sin6);
+    }
+    return 0u;
+}
+
+int32_t aspf_ws2_get_local_addresses(
+    int32_t af, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len, int32_t *out_errno
+) {
+    ws2_set_err(out_errno, 0);
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    int want_fam = 0;
+    if (af == ASPF_WS2_AF_INET) {
+        want_fam = AF_INET;
+    } else if (af == ASPF_WS2_AF_INET6) {
+        want_fam = AF_INET6;
+    } else {
+        ws2_set_err(out_errno, EAFNOSUPPORT);
+        return -1;
+    }
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        return -1;
+    }
+    uint8_t addrs[256][28];
+    uint32_t lens[256];
+    uint32_t count = 0u;
+    /* Pass 0: non-loopback interfaces; pass 1: loopback interfaces. */
+    for (int pass = 0; pass < 2 && count < 256u; ++pass) {
+        for (struct ifaddrs *it = ifap; it != NULL && count < 256u; it = it->ifa_next) {
+            if (it->ifa_addr == NULL || (it->ifa_flags & IFF_UP) == 0u) {
+                continue;
+            }
+            if ((int)it->ifa_addr->sa_family != want_fam) {
+                continue;
+            }
+            int is_lo = ((it->ifa_flags & IFF_LOOPBACK) != 0u) ? 1 : 0;
+            if (is_lo != pass) {
+                continue;
+            }
+            uint8_t norm[28];
+            uint32_t nlen = ws2_normalize_darwin_sa(it->ifa_addr, norm);
+            if (nlen == 0u) {
+                continue;
+            }
+            int dup = 0;
+            for (uint32_t j = 0u; j < count; ++j) {
+                if (lens[j] == nlen && memcmp(addrs[j], norm, (size_t)nlen) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            memcpy(addrs[count], norm, (size_t)nlen);
+            lens[count] = nlen;
+            count += 1u;
+        }
+    }
+    freeifaddrs(ifap);
+
+    size_t needed = 4u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        needed += 4u + (size_t)lens[i];
+    }
+    if (out_len != NULL) {
+        *out_len = (uint32_t)needed;
+    }
+    if (out_buf == NULL || (size_t)out_cap < needed) {
+        return -2;
+    }
+    memcpy(out_buf, &count, 4u);
+    size_t pos = 4u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        memcpy(out_buf + pos, &lens[i], 4u);
+        pos += 4u;
+        memcpy(out_buf + pos, addrs[i], (size_t)lens[i]);
+        pos += (size_t)lens[i];
+    }
+    return 0;
+}
+
+int32_t aspf_ws2_route_query(
+    const uint8_t *dst_addr, uint32_t dst_len,
+    uint8_t *out_addr, uint32_t *inout_len, int32_t *out_errno
+) {
+    ws2_set_err(out_errno, 0);
+    if (inout_len == NULL) {
+        ws2_set_err(out_errno, EFAULT);
+        return -1;
+    }
+    uint32_t cap = *inout_len;
+    *inout_len = 0u;
+    struct sockaddr_storage dst_ss;
+    socklen_t dst_sl = 0;
+    int aerr = ws2_read_sockaddr(dst_addr, dst_len, &dst_ss, &dst_sl);
+    if (aerr != 0) {
+        ws2_set_err(out_errno, (int32_t)aerr);
+        return -1;
+    }
+    /* Darwin rejects UDP connect() to port 0; use discard port 9 on the local
+     * copy (connected UDP sockets perform only a kernel route lookup and send
+     * zero packets). */
+    if (dst_ss.ss_family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&dst_ss;
+        if (sin->sin_port == 0u) {
+            sin->sin_port = htons(9u);
+        }
+    } else if (dst_ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&dst_ss;
+        if (sin6->sin6_port == 0u) {
+            sin6->sin6_port = htons(9u);
+        }
+    }
+    int pfd = socket((int)dst_ss.ss_family, SOCK_DGRAM, 0);
+    if (pfd < 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        return -1;
+    }
+    int fd_fl = fcntl(pfd, F_GETFD, 0);
+    if (fd_fl >= 0) {
+        (void)fcntl(pfd, F_SETFD, fd_fl | FD_CLOEXEC);
+    }
+    int crc = 0;
+    do {
+        crc = connect(pfd, (const struct sockaddr *)&dst_ss, dst_sl);
+    } while (crc < 0 && errno == EINTR);
+    if (crc < 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        (void)close(pfd);
+        return -1;
+    }
+    struct sockaddr_storage loc_ss;
+    memset(&loc_ss, 0, sizeof(loc_ss));
+    socklen_t loc_sl = (socklen_t)sizeof(loc_ss);
+    if (getsockname(pfd, (struct sockaddr *)&loc_ss, &loc_sl) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        (void)close(pfd);
+        return -1;
+    }
+    (void)close(pfd);
+
+    uint8_t norm[28];
+    uint32_t nlen = ws2_normalize_darwin_sa((const struct sockaddr *)&loc_ss, norm);
+    if (nlen == 0u) {
+        ws2_set_err(out_errno, EAFNOSUPPORT);
+        return -1;
+    }
+    *inout_len = nlen;
+    if (out_addr == NULL || cap < nlen) {
+        ws2_set_err(out_errno, EFAULT);
+        return -1;
+    }
+    memcpy(out_addr, norm, (size_t)nlen);
+    return 0;
+}
+
 uint64_t aspf_ws2_dup(uint64_t sock_handle, int32_t *out_errno) {
     ws2_set_err(out_errno, 0);
     ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
@@ -1938,6 +2182,8 @@ uint64_t aspf_ws2_dup(uint64_t sock_handle, int32_t *out_errno) {
     }
     pthread_mutex_lock(&sock->mu);
     uint8_t nb = sock->nonblocking;
+    uint8_t ucr = sock->udp_connreset;
+    uint8_t unr = sock->udp_netreset;
     pthread_mutex_unlock(&sock->mu);
     int stype = sock->socktype;
     int dfd = dup(sock->fd);
@@ -1947,7 +2193,18 @@ uint64_t aspf_ws2_dup(uint64_t sock_handle, int32_t *out_errno) {
         ws2_set_err(out_errno, (int32_t)saved);
         return 0u;
     }
-    return ws2_sock_register_fd(dfd, stype, nb, out_errno);
+    uint64_t nh = ws2_sock_register_fd(dfd, stype, nb, out_errno);
+    if (nh != 0u) {
+        ws2_sock_t *ns = ws2_sock_acquire(nh);
+        if (ns != NULL) {
+            pthread_mutex_lock(&ns->mu);
+            ns->udp_connreset = ucr;
+            ns->udp_netreset = unr;
+            pthread_mutex_unlock(&ns->mu);
+            ws2_sock_unref(ns);
+        }
+    }
+    return nh;
 }
 
 uint32_t aspf_ws2_current_pid(void) {
@@ -2649,6 +2906,18 @@ int32_t aspf_ws2_set_nonblocking(uint64_t sock, int32_t nonblocking, int32_t *ou
 int32_t aspf_ws2_is_nonblocking(uint64_t sock) { return 0; }
 int32_t aspf_ws2_ioctl_u32(uint64_t sock, int32_t cmd, uint32_t *out_val, int32_t *out_errno) {
     if (out_val != NULL) { *out_val = 0u; } ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_set_udp_bool_opt(uint64_t sock, int32_t opt, int32_t enabled, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_get_udp_bool_opt(uint64_t sock, int32_t opt, int32_t *out_enabled, int32_t *out_errno) {
+    if (out_enabled != NULL) { *out_enabled = 0; } ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_get_local_addresses(int32_t af, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len, int32_t *out_errno) {
+    if (out_len != NULL) { *out_len = 0u; } ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_route_query(const uint8_t *dst_addr, uint32_t dst_len, uint8_t *out_addr, uint32_t *inout_len, int32_t *out_errno) {
+    if (inout_len != NULL) { *inout_len = 0u; } ws2_set_err(out_errno, ENOTSUP); return -1;
 }
 uint64_t aspf_ws2_dup(uint64_t sock, int32_t *out_errno) {
     ws2_set_err(out_errno, ENOTSUP); return 0u;

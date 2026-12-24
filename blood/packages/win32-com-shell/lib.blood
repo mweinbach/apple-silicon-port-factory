@@ -65,6 +65,10 @@ pub const RPC_E_CHANGED_MODE: i32 = -0x7FFE_FEFA
 pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8
 /// `DISP_E_OVERFLOW` (`0x8002_000A`).
 pub const DISP_E_OVERFLOW: i32 = -0x7FFD_FFF6
+/// `DISP_E_BADINDEX` (`0x8002_000B`).
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5
+/// `DISP_E_ARRAYISLOCKED` (`0x8002_000D`).
+pub const DISP_E_ARRAYISLOCKED: i32 = -0x7FFD_FFF3
 /// `STG_E_INVALIDPARAMETER` (`0x8003_0057`).
 pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9
 /// `CO_E_CLASSSTRING` (`0x8004_01F3`).
@@ -143,6 +147,9 @@ pub struct ComShellState {
     priv class_objects: Vec<ClassReg>
     priv next_class_cookie: u32
     priv bstr_ptrs: Set<u64>
+    priv safearray_ptrs: Set<u64>
+    priv hstring_ptrs: Set<u64>
+    priv empty_hstring_buf_va: u64
     priv rng_handles: win32_rt_base.HandleTable<RngProvider>
     /// Tracks `(pBlock_va -> total_bytes)` written by `GetFileVersionInfo{A,W}`
     /// so `VerQueryValueA` only inspects trailing ANSI pools inside owned blocks.
@@ -173,6 +180,9 @@ pub fn ComShellState.new(
         class_objects: Vec.new()
         next_class_cookie: 1
         bstr_ptrs: Set.new()
+        safearray_ptrs: Set.new()
+        hstring_ptrs: Set.new()
+        empty_hstring_buf_va: 0
         rng_handles: win32_rt_base.HandleTable.with_capacity(16)
         version_blocks: Map.new()
         app_user_model_id: .None
@@ -207,6 +217,16 @@ pub fn ComShellState.live_bstr_count(state: ComShellState) -> u64 {
     state.bstr_ptrs.len()
 }
 
+/// Return the number of currently live `SAFEARRAY` allocations tracked by `state`.
+pub fn ComShellState.live_safearray_count(state: ComShellState) -> u64 {
+    state.safearray_ptrs.len()
+}
+
+/// Return the number of currently live heap `HSTRING` allocations tracked by `state`.
+pub fn ComShellState.live_hstring_count(state: ComShellState) -> u64 {
+    state.hstring_ptrs.len()
+}
+
 /// Return accounting stats for `state`'s owned `GuestHeap`.
 pub fn ComShellState.heap_stats(state: ComShellState) -> win32_rt_base.HeapStats {
     state.heap.stats()
@@ -223,6 +243,9 @@ pub fn ComShellState.destroy(mut state: ComShellState) needs { port_guest_mem.Gu
     state.com_thread_ids.clear()
     state.class_objects.clear()
     state.bstr_ptrs.clear()
+    state.safearray_ptrs.clear()
+    state.hstring_ptrs.clear()
+    state.empty_hstring_buf_va = 0
     state.rng_handles = win32_rt_base.HandleTable.new()
     state.version_blocks.clear()
     state.app_user_model_id = .None
