@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/windows_storage.rs
+// (locked 6-way split slot 0x73, sha256_12 = a73d8424100d).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 GPR/stack ABI dispatcher for all 15 `windows_storage.dll` exports
+/// owned by `win32_winstorage_b`, the 212 internal COM vtable tokens
+/// (`COM_VTABLE_BASE..COM_VTABLE_END`), and `SCN_WNDPROC_VA`.
+namespace win32_winstorage_b
+
+priv fn dispatch_primary(
+    mut state: WinstorageBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    match id {
+        0u32 => {
+            cfs_folder_adjust_for_slow_column(mut state, a.rcx, a.u32(1u64), a.r8)
+            .Some(0u64)
+        }
+        1u32 => .Some(hr_rax(creg_folder_create_and_init(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        2u32 => .Some(hr_rax(creg_folder_create_instance(mut state, a.rcx, a.rdx, a.r8)))
+        3u32 => .Some(hr_rax(cview_settings_create_instance(
+            mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        )))
+        4u32 => .Some(hr_rax(create_localization_desktop_ini(state, a.rcx, a.rdx)))
+        5u32 => .Some(hr_rax(create_sort_column_array(
+            mut state, a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64),
+        )))
+        6u32 => .Some(hr_rax(deserialize_text_to_link(mut state, a.rcx, a.rdx, a.r8)))
+        7u32 => .Some(hr_rax(get_info_for_file_in_use(mut state, a.rcx, a.rdx)))
+        8u32 => .Some(hr_rax(storage_create_sort_column_array_from_list_desc(
+            mut state, a.rcx, a.rdx,
+        )))
+        9u32 => .Some(hr_rax(serialize_link_to_text(mut state, a.rcx, a.rdx)))
+        10u32 => .Some(hr_rax(sh_create_filter(
+            mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        11u32 => .Some(hr_rax(sh_load_filter_from_stream(mut state, a.rcx, a.rdx, a.r8)))
+        12u32 => .Some(hr_rax(create_date_group_description(
+            mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64),
+        )))
+        13u32 => .Some(scn_system_initialize(mut state).cast_unsigned().to_u64())
+        14u32 => .Some(scn_initialize_desktop(mut state).cast_unsigned().to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_com_vtable(
+    mut state: WinstorageBState,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if state.destroyed { return .None }
+    if slot < 13u64 { return .Some(dispatch_date_vtable(mut state, slot, a)) }
+    if slot < 26u64 { return .Some(dispatch_sca_vtable(mut state, slot - 13u64, a)) }
+    if slot < 55u64 { return .Some(dispatch_sl_vtable(mut state, slot - 26u64, a)) }
+    if slot < 76u64 { return .Some(dispatch_flt_vtable(mut state, slot - 55u64, a)) }
+    if slot < 92u64 { return .Some(dispatch_fiu_vtable(mut state, slot - 76u64, a)) }
+    if slot < 136u64 { return .Some(dispatch_rf_vtable(mut state, slot - 92u64, a)) }
+    if slot < 212u64 { return .Some(dispatch_vs_vtable(mut state, slot - 136u64, a)) }
+    .None
+}
+
+/// Dispatch a primary export by dense ID (`0..15`) with active `WinstorageBHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: WinstorageBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    dispatch_primary(mut state, id, a)
+}
+
+/// Dispatch a primary export by dense ID (`0..15`) with `WinstorageBHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: WinstorageBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinstorageBHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)`, an internal COM
+/// vtable token, or `SCN_WNDPROC_VA` with active `WinstorageBHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: WinstorageBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, a)
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return dispatch_com_vtable(mut state, slot, a)
+    }
+    if va == SCN_WNDPROC_VA {
+        return .Some(scn_wndproc(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
+    }
+    .None
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)`, an internal COM
+/// vtable token, or `SCN_WNDPROC_VA` with `WinstorageBHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: WinstorageBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinstorageBHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`),
+/// internal COM vtable token, or `SCN_WNDPROC_VA` with active `WinstorageBHost`.
+pub fn dispatch_va_with_host(
+    mut state: WinstorageBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`),
+/// internal COM vtable token, or `SCN_WNDPROC_VA` with `.Unavailable`.
+pub fn dispatch_va(
+    mut state: WinstorageBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinstorageBHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: WinstorageBState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: WinstorageBState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch a named export by exact case-sensitive symbol name with active host.
+/// Ordinal-only `"#N"` labels return `.None`.
+pub fn dispatch_by_name_with_host(
+    mut state: WinstorageBState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a named export by exact case-sensitive symbol name with `.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: WinstorageBState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinstorageBHost.Unavailable } {
+        dispatch_by_name_with_host(mut state, name, a)
+    }
+}
+
+/// Dispatch a default-band VA from a `win32_abi_core.Context` with active host.
+pub fn dispatch_context_with_host(
+    mut state: WinstorageBState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch a default-band VA from a `win32_abi_core.Context` with `.Unavailable`.
+pub fn dispatch_context(
+    mut state: WinstorageBState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}

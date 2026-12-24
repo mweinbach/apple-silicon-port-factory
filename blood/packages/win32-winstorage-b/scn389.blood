@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/scn389.rs
+// (`#1001` `SCNSystemInitialize`, `#1002` `SCNInitializeDesktop`), with
+// portions adapted from Wine 12.0-rc2 dlls/windows.storage/.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `windows_storage.dll` Shell Change Notify desktop initialization exports
+/// `#1001` (`SCNSystemInitialize`) and `#1002` (`SCNInitializeDesktop`), plus
+/// `CChangeNotify::s_WndProc` (`SCN_WNDPROC_VA`), shared-packet validation
+/// (`CHANGEREGISTER` / `CHANGEEVENT`), and autoplay drive dispatch.
+namespace win32_winstorage_b
+
+priv const CHANGEREGISTER_SIG: u32 = 0xDEAF_DEAFu32
+priv const CHANGEEVENT_SIG: u32 = 0xFADE_FADEu32
+priv const SCN_HEADER_SIZE: u64 = 0x30u64
+priv const MAX_SCN_PACKET_BYTES: u64 = 2_097_152u64
+priv const MAX_SCN_PIDL_BYTES: u64 = 0x10_0002u64
+priv const MAX_SCN_CLIENTS: u64 = 1024u64
+priv const SCNSUSPEND_SUSPEND: u32 = 0x1u32
+priv const SCNSUSPEND_RECURSIVE: u32 = 0x2u32
+
+priv const AUTOPLAY_SHELLUI_KEY: str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayExtensions\ShellUI"
+
+@derive(Eq, Show)
+priv struct ParsedChangeEvent {
+    l_event: i32
+    u_flags: u32
+    pidl1: Option<Vec<u8>>
+    pidl2: Option<Vec<u8>>
+}
+
+priv fn slice_copy_bytes(data: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(data[start + i])
+    }
+    move out
+}
+
+priv fn parse_change_event(buf: [u8]) -> Option<ParsedChangeEvent> {
+    let .Some(sig) = rd_u32_le(buf, 0x00u64) else { return .None }
+    let .Some(dw_size_u) = rd_u32_le(buf, 0x04u64) else { return .None }
+    let .Some(cb_header_u) = rd_u32_le(buf, 0x08u64) else { return .None }
+    let dw_size = dw_size_u.to_u64()
+    if sig != CHANGEEVENT_SIG
+        || cb_header_u.to_u64() != SCN_HEADER_SIZE
+        || dw_size < SCN_HEADER_SIZE
+        || dw_size > buf.len()
+    {
+        return .None
+    }
+    let .Some(ev_u) = rd_u32_le(buf, 0x0Cu64) else { return .None }
+    if ev_u != 0u32 && (ev_u & wrap_sub32(ev_u, 1u32)) != 0u32 {
+        return .None
+    }
+    let .Some(u_flags) = rd_u32_le(buf, 0x10u64) else { return .None }
+    let .Some(uidl1_u) = rd_u32_le(buf, 0x18u64) else { return .None }
+    let .Some(uidl2_u) = rd_u32_le(buf, 0x1Cu64) else { return .None }
+    let uidl1 = uidl1_u.to_u64()
+    let uidl2 = uidl2_u.to_u64()
+
+    let packet = slice_copy_bytes(buf, 0u64, dw_size)
+    let pidl1: Option<Vec<u8>> = .None
+    let pidl1_len: u64 = 0u64
+    if uidl1 == 0u64 {
+    } else if uidl1 == SCN_HEADER_SIZE {
+        let .Some(len) = pidl_slice_byte_len(packet.view_of(), SCN_HEADER_SIZE, MAX_SCN_PIDL_BYTES) else {
+            return .None
+        }
+        pidl1 = .Some(slice_copy_bytes(packet.view_of(), SCN_HEADER_SIZE, len))
+        pidl1_len = len
+    } else {
+        return .None
+    }
+
+    let pidl2: Option<Vec<u8>> = .None
+    if uidl2 != 0u64 {
+        let .Some(p_plus) = checked_add64(pidl1_len, 7u64) else { return .None }
+        let aligned = p_plus & (std.u64.MAX ^ 7u64)
+        let .Some(expected_uidl2) = checked_add64(SCN_HEADER_SIZE, aligned) else { return .None }
+        if uidl2 != expected_uidl2 || uidl2 >= dw_size { return .None }
+        let .Some(len) = pidl_slice_byte_len(packet.view_of(), uidl2, MAX_SCN_PIDL_BYTES) else {
+            return .None
+        }
+        pidl2 = .Some(slice_copy_bytes(packet.view_of(), uidl2, len))
+    }
+
+    .Some(ParsedChangeEvent { l_event: ev_u.cast_signed(), u_flags, pidl1: move pidl1, pidl2: move pidl2 })
+}
+
+priv fn scn_snapshot_packet(handle: u64, pid: u32, consume: bool) -> Option<Vec<u8>> needs {
+    WinstorageBHost
+} {
+    if pid != WinstorageBHost.get_current_process_id() || pid == 0u32 {
+        return .None
+    }
+    WinstorageBHost.scn_snapshot_shared_packet(handle, pid, consume, MAX_SCN_PACKET_BYTES)
+}
+
+priv fn scn_handle_registration(
+    mut state: WinstorageBState,
+    worker_hwnd: u64,
+    h_shared: u64,
+    pid: u32,
+) -> u64 needs { WinstorageBHost } {
+    let .Some(buf) = scn_snapshot_packet(h_shared, pid, false) else { return 0u64 }
+    let .Some(sig) = rd_u32_le(buf.view_of(), 0x00u64) else { return 0u64 }
+    let .Some(dw_size_u) = rd_u32_le(buf.view_of(), 0x04u64) else { return 0u64 }
+    let .Some(cb_header_u) = rd_u32_le(buf.view_of(), 0x08u64) else { return 0u64 }
+    let dw_size = dw_size_u.to_u64()
+    if sig != CHANGEREGISTER_SIG
+        || cb_header_u.to_u64() != SCN_HEADER_SIZE
+        || dw_size < SCN_HEADER_SIZE
+        || dw_size > buf.len()
+    {
+        return 0u64
+    }
+    let packet = slice_copy_bytes(buf.view_of(), 0u64, dw_size)
+    let .Some(hwnd_raw_u) = rd_u32_le(packet.view_of(), 0x0Cu64) else { return 0u64 }
+    let .Some(u_msg) = rd_u32_le(packet.view_of(), 0x10u64) else { return 0u64 }
+    let .Some(ul_id) = rd_u32_le(packet.view_of(), 0x14u64) else { return 0u64 }
+    let .Some(f_sources_u) = rd_u32_le(packet.view_of(), 0x18u64) else { return 0u64 }
+    let .Some(l_events_u) = rd_u32_le(packet.view_of(), 0x1Cu64) else { return 0u64 }
+    let .Some(f_rec_u) = rd_u32_le(packet.view_of(), 0x20u64) else { return 0u64 }
+    let .Some(uidl_u) = rd_u32_le(packet.view_of(), 0x24u64) else { return 0u64 }
+    let .Some(pkt_pid) = rd_u32_le(packet.view_of(), 0x28u64) else { return 0u64 }
+    let uidl = uidl_u.to_u64()
+    let f_recursive = f_rec_u.cast_signed()
+
+    let pidl_opt: Option<Vec<u8>> = if uidl == 0u64 {
+        .None
+    } else if uidl == SCN_HEADER_SIZE {
+        let .Some(len) = pidl_slice_byte_len(packet.view_of(), SCN_HEADER_SIZE, MAX_SCN_PIDL_BYTES) else {
+            return 0u64
+        }
+        .Some(slice_copy_bytes(packet.view_of(), SCN_HEADER_SIZE, len))
+    } else {
+        return 0u64
+    }
+
+    let client_hwnd = hwnd_raw_u.cast_signed().to_i64().cast_unsigned()
+    let (client_tid, client_pid) = WinstorageBHost.get_window_thread_process_id(client_hwnd)
+    if ul_id == 0u32
+        || pkt_pid != pid
+        || client_tid == 0u32
+        || client_pid != pid
+        || (f_recursive != 0i32 && f_recursive != 1i32)
+        || client_hwnd == worker_hwnd
+    {
+        return 0u64
+    }
+
+    // Prune dead subscriptions and check duplicates/capacity.
+    let .Some(worker) = state.scn_workers.remove(worker_hwnd) else { return 0u64 }
+    let kept: Vec<ScnClient> = []
+    for i in 0u64..worker.clients.len() {
+        let c = worker.clients[i]
+        if WinstorageBHost.scn_subscription_live(c.sub_id) {
+            kept.push(c)
+        }
+    }
+    let dup = false
+    for i in 0u64..kept.len() {
+        if kept[i].ul_id == ul_id { dup = true }
+    }
+    let full = kept.len() >= MAX_SCN_CLIENTS
+    let w_updated = ScnWorker {
+        generation: worker.generation
+        hwnd: worker.hwnd
+        tid: worker.tid
+        clients: move kept
+    }
+    state.scn_workers.insert(worker_hwnd, move w_updated)
+    if dup || full { return 0u64 }
+
+    let .Some(sub_id) = WinstorageBHost.scn_register_subscription(
+        client_hwnd,
+        f_sources_u.cast_signed(),
+        l_events_u.cast_signed(),
+        u_msg,
+        pidl_opt,
+        f_recursive != 0i32,
+    ) else {
+        return 0u64
+    }
+    if sub_id == 0u64 { return 0u64 }
+
+    if state.scn_workers.remove(worker_hwnd) is .Some(w2) {
+        w2.clients.push(ScnClient { ul_id, pid, hwnd: client_hwnd, sub_id })
+        state.scn_workers.insert(worker_hwnd, move w2)
+        ul_id.to_u64()
+    } else {
+        let _ = WinstorageBHost.scn_subscription_remove(sub_id)
+        0u64
+    }
+}
+
+priv fn scn_handle_deregister(
+    mut state: WinstorageBState,
+    worker_hwnd: u64,
+    msg: u32,
+    ul_id: u32,
+    pid: u32,
+) -> u64 needs { WinstorageBHost } {
+    let .Some(worker) = state.scn_workers.remove(worker_hwnd) else { return 0u64 }
+    let removed: Option<ScnClient> = .None
+    let kept: Vec<ScnClient> = []
+    for i in 0u64..worker.clients.len() {
+        let c = worker.clients[i]
+        if removed.is_none() && c.ul_id == ul_id && c.pid == pid {
+            removed = .Some(c)
+        } else {
+            kept.push(c)
+        }
+    }
+    state.scn_workers.insert(worker_hwnd, ScnWorker {
+        generation: worker.generation
+        hwnd: worker.hwnd
+        tid: worker.tid
+        clients: move kept
+    })
+    let .Some(client) = removed else { return 0u64 }
+    let ok = WinstorageBHost.scn_subscription_remove(client.sub_id)
+    if ok && msg == WM_SCN_DEREGISTER_AND_ACK && client.hwnd != 0u64 && WinstorageBHost.is_window(client.hwnd) {
+        let _ = WinstorageBHost.post_message_w(client.hwnd, WM_SCN_DEREGISTER_ACK, ul_id.to_u64(), 0u64)
+    }
+    if ok { 1u64 } else { 0u64 }
+}
+
+priv fn scn_handle_notify(h_shared: u64, pid: u32) -> u64 needs { WinstorageBHost } {
+    let .Some(bytes) = scn_snapshot_packet(h_shared, pid, true) else { return 0u64 }
+    if parse_change_event(bytes.view_of()) is .Some(ev) {
+        WinstorageBHost.scn_notify_receive(ev.l_event, ev.u_flags, ev.pidl1, ev.pidl2)
+    }
+    1u64
+}
+
+priv fn scn_handle_suspend_resume(h_shared: u64, pid: u32) -> u64 needs { WinstorageBHost } {
+    let .Some(bytes) = scn_snapshot_packet(h_shared, pid, true) else { return 0u64 }
+    let .Some(ev) = parse_change_event(bytes.view_of()) else { return 0u64 }
+    let .Some(pidl) = move ev.pidl1 else { return 0u64 }
+    let suspend = (ev.u_flags & SCNSUSPEND_SUSPEND) != 0u32
+    let recursive = (ev.u_flags & SCNSUSPEND_RECURSIVE) != 0u32
+    if WinstorageBHost.scn_notify_suspend_resume(suspend, pidl.view_of(), recursive) { 1u64 } else { 0u64 }
+}
+
+priv fn scn_handle_autoplay_drive(
+    mut state: WinstorageBState,
+    self_hwnd: u64,
+    drive_raw: i64,
+) needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let drive = (drive_raw.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if drive < 0i32 || drive >= 26i32 { return }
+
+    let fg = WinstorageBHost.get_foreground_window()
+    if fg != 0u64 && fg != self_hwnd && WinstorageBHost.is_window(fg) {
+        let cancel_msg = WinstorageBHost.register_window_message_w("QueryCancelAutoPlay")
+        if cancel_msg != 0u32 {
+            if WinstorageBHost.send_message_timeout_w(
+                fg, cancel_msg, drive.cast_unsigned().to_u64(), 0u64, SMTO_ABORTIFHUNG, 1000u32,
+            ) is .Some(reply) {
+                if reply != 0u64 { return }
+            }
+        }
+    }
+
+    let .Ok(clsid_units) = WinstorageBHost.reg_get_value_sz_w(
+        HKLM, AUTOPLAY_SHELLUI_KEY, .None, 128u32,
+    ) else {
+        return
+    }
+    let trimmed: Vec<u16> = []
+    for i in 0u64..clsid_units.len() {
+        if i >= 63u64 || clsid_units[i] == 0u16 { break }
+        trimmed.push(clsid_units[i])
+    }
+    let clsid_opt: Option<Guid> = {
+        let w_va = match alloc_priv_wide_units(mut state, trimmed.view_of()) {
+            .Ok(p) => p
+            .Err(_) => return
+        }
+        let host_res = WinstorageBHost.clsid_from_string(w_va)
+        priv_free(mut state, w_va)
+        match host_res {
+            .Some(.Ok(g)) => .Some(g)
+            .Some(.Err(_)) => .None
+            .None => parse_guid_braced_units(trimmed.view_of())
+        }
+    }
+    let .Some(clsid) = clsid_opt else { return }
+    let .Ok(ui) = WinstorageBHost.co_create_instance(clsid, 0u64, CLSCTX_INPROC_SERVER, IID_IAUTOPLAY_UI) else {
+        return
+    }
+    if ui != 0u64 {
+        let _ = com_call_release(mut state, ui)
+    }
+}
+
+priv fn scn_retire_worker(mut state: WinstorageBState, hwnd: u64) needs { WinstorageBHost } {
+    if state.scn_workers.remove(hwnd) is .Some(worker) {
+        for i in 0u64..worker.clients.len() {
+            let _ = WinstorageBHost.scn_subscription_remove(worker.clients[i].sub_id)
+        }
+    }
+    if state.scn_active_hwnd == hwnd {
+        state.scn_active_hwnd = 0u64
+    }
+    let _ = WinstorageBHost.scn_cas_hwnd(hwnd, 0u64)
+}
+
+/// Called by the host worker thread after `GetMessageW` exits (e.g. `WM_QUIT`).
+pub fn scn_worker_teardown(mut state: WinstorageBState, hwnd: u64) needs { WinstorageBHost } {
+    if state.destroyed || hwnd == 0u64 { return }
+    if WinstorageBHost.is_window(hwnd) {
+        let _ = WinstorageBHost.destroy_window(hwnd)
+    }
+    scn_retire_worker(mut state, hwnd)
+}
+
+/// `CChangeNotify::s_WndProc` (also routed via `SCN_WNDPROC_VA`).
+pub fn scn_wndproc(
+    mut state: WinstorageBState,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let cur_tid = WinstorageBHost.get_current_thread_id()
+    let owned = match state.scn_workers.get_view(hwnd) {
+        .Some(w) => w.tid != 0u32 && w.tid == cur_tid
+        .None => false
+    }
+    if !owned {
+        return WinstorageBHost.def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+    match msg {
+        0x0401u32 => scn_handle_registration(mut state, hwnd, wparam, (lparam & 0xFFFF_FFFFu64).to_u32())
+        0x0402u32 | 0x0409u32 => scn_handle_deregister(
+            mut state,
+            hwnd,
+            msg,
+            (wparam & 0xFFFF_FFFFu64).to_u32(),
+            (lparam & 0xFFFF_FFFFu64).to_u32(),
+        )
+        0x0403u32 => scn_handle_notify(wparam, (lparam & 0xFFFF_FFFFu64).to_u32())
+        0x0406u32 => scn_handle_suspend_resume(wparam, (lparam & 0xFFFF_FFFFu64).to_u32())
+        0x0408u32 => {
+            scn_handle_autoplay_drive(mut state, hwnd, wparam.cast_signed())
+            0u64
+        }
+        0x0404u32 | 0x0407u32 | 0x040Au32 => 0u64
+        0x0082u32 => {
+            scn_retire_worker(mut state, hwnd)
+            WinstorageBHost.post_quit_message(0i32)
+            WinstorageBHost.def_window_proc_w(hwnd, msg, wparam, lparam)
+        }
+        _ => WinstorageBHost.def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// `windows_storage.dll` `#1001` (`SCNSystemInitialize`, ordinal-only).
+pub fn scn_system_initialize(mut state: WinstorageBState) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    scn_initialize_desktop(mut state)
+}
+
+/// `windows_storage.dll` `#1002` (`SCNInitializeDesktop`, ordinal-only).
+pub fn scn_initialize_desktop(mut state: WinstorageBState) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if state.destroyed || !WinstorageBHost.scn_enter_cs() {
+        win32_rt_base.tls_set_last_error(ERROR_NOT_SUPPORTED)
+        return FALSE_VAL
+    }
+    defer { WinstorageBHost.scn_leave_cs() }
+
+    if state.scn_active_hwnd != 0u64 {
+        if state.scn_workers.get_view(state.scn_active_hwnd) is .Some(w) {
+            let ok = WinstorageBHost.refresh_notify_worker(w.hwnd, w.tid, SCN_WNDPROC_VA)
+            if ok {
+                return TRUE_VAL
+            }
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return FALSE_VAL
+        }
+        state.scn_active_hwnd = 0u64
+    }
+
+    if WinstorageBHost.get_shell_change_notify_window() != 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_ACCESS_DENIED)
+        return FALSE_VAL
+    }
+
+    let gen = state.scn_next_gen
+    state.scn_next_gen = sat_add64(gen, 1u64)
+    match WinstorageBHost.scn_spawn_worker(gen, SCN_WNDPROC_VA) {
+        .Ok(started) => {
+            if started.hwnd == 0u64 || started.tid == 0u32 {
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+                return FALSE_VAL
+            }
+            state.scn_workers.insert(started.hwnd, ScnWorker {
+                generation: gen
+                hwnd: started.hwnd
+                tid: started.tid
+                clients: []
+            })
+            state.scn_active_hwnd = started.hwnd
+            TRUE_VAL
+        }
+        .Err(code) => {
+            win32_rt_base.tls_set_last_error(code)
+            FALSE_VAL
+        }
+    }
+}

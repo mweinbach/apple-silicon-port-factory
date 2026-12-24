@@ -1,0 +1,1359 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/files124.rs
+// (`CRegFolder_CreateInstance`, `CRegFolder_CreateAndInit`, `CRegFolderEnum`),
+// with portions adapted from Wine 12.0-rc2 dlls/windows.storage/.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CRegFolder_CreateInstance`, `CRegFolder_CreateAndInit`, aggregated 5-vtable
+/// `CRegFolder` (`CUnkInner`, `IShellFolder2`, `IRegItemFolder`, `IShellIcon`,
+/// `IObjectWithBackReferences`), and `CRegFolderEnum` (`IEnumIDList`).
+namespace win32_winstorage_b
+
+priv const SHCONTF_FOLDERS: u32 = 0x0020u32
+priv const SHGDN_FORPARSING: u32 = 0x8000u32
+priv const SFGAO_FOLDER: u32 = 0x2000_0000u32
+priv const SFGAO_CANLINK: u32 = 0x0000_0004u32
+priv const MAX_REQ_ITEMS: u64 = 4096u64
+priv const MAX_REG_PADDING: u32 = 256u32
+priv const STRRET_WSTR: u32 = 0u32
+priv const STRRET_CSTR: u32 = 2u32
+
+priv fn rf_empty_config() -> RegFolderConfig {
+    RegFolderConfig {
+        reg_path: .None
+        prefix: ""
+        b_flags: 0u8
+        b_flags_legacy: 0u8
+        cb_padding: 0u32
+        req_items: []
+    }
+}
+
+priv fn validate_pidl_head(pidl: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if pidl == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable_range(pidl, 2u64) { return .Err(E_POINTER) }
+    let cb = port_guest_mem.GuestMemSys.rd_u16(pidl).to_u64()
+    if cb == 0u64 { return .Ok(0u64) }
+    if cb < 2u64 || !readable_range(pidl, cb) { return .Err(E_POINTER) }
+    .Ok(cb)
+}
+
+priv fn write_strret_wstr(mut state: WinstorageBState, p_str: u64, text: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if !writable_guest_bytes(state, p_str, STRRET_BYTES) { return E_POINTER }
+    let wide = match alloc_cotask_wide_str(mut state, text) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let _ = guest_zero(p_str, STRRET_BYTES)
+    port_guest_mem.GuestMemSys.wr_u32(p_str, STRRET_WSTR)
+    port_guest_mem.GuestMemSys.wr_u64(p_str + 8u64, wide)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// RegFolder lifecycle & pinning
+// ---------------------------------------------------------------------------
+
+priv fn rf_base_at(p: u64, slot_idx: u64) -> Option<u64> {
+    if p == 0u64 { return .None }
+    let .Some(base) = checked_sub64(p, slot_idx * 8u64) else { return .None }
+    if base == 0u64 { .None } else { .Some(base) }
+}
+
+priv fn rf_is_live(state: WinstorageBState, base: u64) -> bool {
+    match state.reg_folders.get_view(base) {
+        .Some(o) => o.refs > 0u32
+        .None => false
+    }
+}
+
+priv fn rf_pin(mut state: WinstorageBState, base: u64) -> bool {
+    let .Some(obj) = state.reg_folders.remove(base) else { return false }
+    let ok = obj.refs > 0u32
+    if ok { obj.pins = sat_add32(obj.pins, 1u32) }
+    state.reg_folders.insert(base, move obj)
+    ok
+}
+
+priv fn rf_unpin(mut state: WinstorageBState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.reg_folders.remove(base) else { return }
+    if obj.pins > 0u32 { obj.pins -= 1u32 }
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+    } else {
+        state.reg_folders.insert(base, move obj)
+    }
+}
+
+priv fn rf_inner_addref(mut state: WinstorageBState, base: u64) -> u32 {
+    let .Some(obj) = state.reg_folders.remove(base) else { return 0u32 }
+    let out = if obj.refs > 0u32 {
+        obj.refs = sat_add32(obj.refs, 1u32)
+        obj.refs
+    } else {
+        0u32
+    }
+    state.reg_folders.insert(base, move obj)
+    out
+}
+
+priv fn rf_inner_release(mut state: WinstorageBState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(obj) = state.reg_folders.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.reg_folders.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let rem = obj.refs
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+    } else {
+        state.reg_folders.insert(base, move obj)
+    }
+    rem
+}
+
+priv fn rf_outer_ptrs(state: WinstorageBState, base: u64) -> Option<(u64, u64, u64)> {
+    let .Some(obj) = state.reg_folders.get_view(base) else { return .None }
+    .Some((obj.punk_outer, obj.outer_sf2, obj.outer_shell_icon))
+}
+
+priv fn rf_snapshot_cfg(state: WinstorageBState, base: u64) -> Option<RegFolderConfig> {
+    let .Some(obj) = state.reg_folders.get_view(base) else { return .None }
+    let rp: Option<str> = match obj.cfg.reg_path { .Some(s) => .Some(s.clone()), .None => .None }
+    .Some(RegFolderConfig {
+        reg_path: move rp
+        prefix: obj.cfg.prefix.clone()
+        b_flags: obj.cfg.b_flags
+        b_flags_legacy: obj.cfg.b_flags_legacy
+        cb_padding: obj.cfg.cb_padding
+        req_items: obj.cfg.req_items.clone()
+    })
+}
+
+priv fn rf_internal_qi(
+    mut state: WinstorageBState,
+    base: u64,
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some((outer, _, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    if iid == CLSID_REG_FOLDER {
+        // Retail self-pointer without AddRef.
+        port_guest_mem.GuestMemSys.wr_u64(ppv, base)
+        return S_OK
+    }
+    let iface = if iid == IID_ISHELL_FOLDER || iid == IID_ISHELL_FOLDER2 {
+        base + 8u64
+    } else if iid == IID_IREG_ITEM_FOLDER {
+        base + 16u64
+    } else if iid == IID_ISHELL_ICON {
+        base + 24u64
+    } else if iid == IID_IOBJECT_WITH_BACK_REFERENCES {
+        base + 32u64
+    } else {
+        return E_NOINTERFACE
+    }
+    match com_call_add_ref(mut state, outer) {
+        .Ok(0u32) => return E_POINTER
+        .Ok(_) => {}
+        .Err(hr) => return hr
+    }
+    if !writable_guest_ptr(state, ppv) {
+        let _ = com_call_release(mut state, outer)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, iface)
+    S_OK
+}
+
+priv fn rf_outer_qi(
+    mut state: WinstorageBState,
+    base: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    if !rf_pin(mut state, base) { return E_POINTER }
+    defer { rf_unpin(mut state, base) }
+    let .Some((outer, _, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    let (hr, out) = com_call_qi(mut state, outer, iid)
+    if hr < 0i32 { return hr }
+    if out == 0u64 { return E_NOINTERFACE }
+    pin_and_write_out_ptr_hr(mut state, ppv, out, hr)
+}
+
+// ---------------------------------------------------------------------------
+// IDLREGITEM & registry helpers
+// ---------------------------------------------------------------------------
+
+priv fn rf_order_for_clsid(cfg: RegFolderConfig, clsid: Guid) -> u8 needs { WinstorageBHost } {
+    for i in 0u64..cfg.req_items.len() {
+        if cfg.req_items[i].clsid == clsid { return cfg.req_items[i].b_order }
+    }
+    let braced = format_guid_braced_upper(clsid)
+    if read_reg_dword_value(HKCU, "Software\\Classes\\CLSID\\${braced}", "SortOrderIndex") is .Some(v) {
+        return (v & 0xFFu32).to_u8()
+    }
+    if read_reg_dword_value(HKCR, "CLSID\\${braced}", "SortOrderIndex") is .Some(v) {
+        return (v & 0xFFu32).to_u8()
+    }
+    0x80u8
+}
+
+priv fn rf_build_idl(cfg: RegFolderConfig, clsid: Guid) -> Vec<u8> needs { WinstorageBHost } {
+    let pad = cfg.cb_padding.to_u64()
+    let cb = (pad + 0x14u64).to_u16()
+    let out: Vec<u8> = Vec.with_capacity(pad + 0x16u64)
+    push_u16_le(mut out, cb)
+    out.push(cfg.b_flags)
+    out.push(rf_order_for_clsid(cfg, clsid))
+    for _ in 0u64..pad { out.push(0u8) }
+    let cb_arr = guid_to_bytes(clsid)
+    push_bytes(mut out, cb_arr)
+    out.push(0u8)
+    out.push(0u8)
+    move out
+}
+
+priv fn rf_extract_clsid(cfg: RegFolderConfig, pidl: u64) -> Option<(Guid, u8)> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if !readable_range(pidl, 2u64) { return .None }
+    let cb = port_guest_mem.GuestMemSys.rd_u16(pidl).to_u64()
+    if cb < 4u64 || !readable_range(pidl, cb) { return .None }
+    let flags = port_guest_mem.GuestMemSys.rd_u8(pidl + 2u64)
+    let order = port_guest_mem.GuestMemSys.rd_u8(pidl + 3u64)
+    if flags == cfg.b_flags {
+        let pad = cfg.cb_padding.to_u64()
+        if cb >= pad + 0x14u64 {
+            return .Some((guest_read_guid_raw(pidl + 4u64 + pad), order))
+        }
+    } else if cfg.cb_padding != 0u32 && cfg.b_flags_legacy != 0u8 && flags == cfg.b_flags_legacy {
+        if cb >= 0x14u64 {
+            return .Some((guest_read_guid_raw(pidl + 4u64), order))
+        }
+    }
+    .None
+}
+
+priv fn rf_collect_all_clsids(cfg: RegFolderConfig) -> Vec<Guid> needs { WinstorageBHost } {
+    let out: Vec<Guid> = []
+    for i in 0u64..cfg.req_items.len() {
+        let c = cfg.req_items[i].clsid
+        if !out.contains(c) { out.push(c) }
+    }
+    if cfg.reg_path is .Some(reg_path) {
+        let hives: [u64; 2] = [HKLM, HKCU]
+        for h_idx in 0u64..2u64 {
+            let .Ok(hkey) = WinstorageBHost.reg_open_key_ex_w(hives[h_idx], reg_path, KEY_READ) else {
+                continue
+            }
+            for idx in 0u64..MAX_REQ_ITEMS {
+                match WinstorageBHost.reg_enum_key_ex_w(hkey, idx.to_u32()) {
+                    .Ok(name) => {
+                        if parse_guid_braced(name) is .Some(clsid) {
+                            if !out.contains(clsid) { out.push(clsid) }
+                        }
+                    }
+                    .Err(rc) if rc == ERROR_NO_MORE_ITEMS => break
+                    .Err(_) => {}
+                }
+            }
+            let _ = WinstorageBHost.reg_close_key(hkey)
+        }
+    }
+    move out
+}
+
+priv fn rf_display_name(cfg: RegFolderConfig, clsid: Guid, flags: u32) -> str needs {
+    WinstorageBHost
+} {
+    let braced = format_guid_braced_upper(clsid)
+    if (flags & SHGDN_FORPARSING) != 0u32 {
+        if !cfg.prefix.is_empty() { return "${cfg.prefix}${braced}" }
+        return "::${braced}"
+    }
+    if read_reg_sz_value(HKCU, "Software\\Classes\\CLSID\\${braced}", .None) is .Some(s) {
+        return move s
+    }
+    if read_reg_sz_value(HKCR, "CLSID\\${braced}", .None) is .Some(s) {
+        return move s
+    }
+    if cfg.reg_path is .Some(rp) {
+        let item_key = "${rp}\\${braced}"
+        if read_reg_sz_value(HKCU, item_key, .None) is .Some(s) { return move s }
+        if read_reg_sz_value(HKLM, item_key, .None) is .Some(s) { return move s }
+    }
+    "::${braced}"
+}
+
+priv fn rf_attributes(cfg: RegFolderConfig, clsid: Guid) -> u32 needs { WinstorageBHost } {
+    let attrs = SFGAO_FOLDER | SFGAO_CANLINK
+    for i in 0u64..cfg.req_items.len() {
+        if cfg.req_items[i].clsid == clsid {
+            attrs = cfg.req_items[i].dw_attributes
+            break
+        }
+    }
+    let braced = format_guid_braced_upper(clsid)
+    if read_reg_dword_value(HKCU, "Software\\Classes\\CLSID\\${braced}\\ShellFolder", "Attributes") is .Some(v) {
+        return v
+    }
+    if read_reg_dword_value(HKCR, "CLSID\\${braced}\\ShellFolder", "Attributes") is .Some(v) {
+        return v
+    }
+    attrs
+}
+
+priv fn rf_parse_init_info(prii: u64) -> Result<RegFolderConfig, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if !readable_range(prii, REGITEMSINFO_SIZE) { return .Err(E_POINTER) }
+    let psz_reg_path = port_guest_mem.GuestMemSys.rd_u64(prii + 0x00u64)
+    let pfn_create = port_guest_mem.GuestMemSys.rd_u64(prii + 0x08u64)
+    let b_flags = port_guest_mem.GuestMemSys.rd_u8(prii + 0x10u64)
+    let i_req_items = port_guest_mem.GuestMemSys.rd_u32(prii + 0x1Cu64).cast_signed()
+    let p_req_items = port_guest_mem.GuestMemSys.rd_u64(prii + 0x20u64)
+    let dw_flags = port_guest_mem.GuestMemSys.rd_u32(prii + 0x28u64)
+    let psz_prefix = port_guest_mem.GuestMemSys.rd_u64(prii + 0x30u64)
+    let cb_padding = port_guest_mem.GuestMemSys.rd_u32(prii + 0x38u64)
+    let b_flags_legacy = port_guest_mem.GuestMemSys.rd_u8(prii + 0x3Cu64)
+    let p_req_del = port_guest_mem.GuestMemSys.rd_u64(prii + 0x40u64)
+    let c_req_del = port_guest_mem.GuestMemSys.rd_u32(prii + 0x48u64)
+
+    if dw_flags != 1u32 && dw_flags != 2u32 && dw_flags != 4u32 { return .Err(E_INVALIDARG) }
+    if cb_padding > MAX_REG_PADDING { return .Err(E_INVALIDARG) }
+    if pfn_create != 0u64 { return .Err(E_NOTIMPL) }
+    if c_req_del != 0u32 {
+        let .Some(del_bytes) = checked_mul64(c_req_del.to_u64(), GUID_SIZE) else {
+            return .Err(INTSAFE_E_ARITHMETIC_OVERFLOW)
+        }
+        if p_req_del == 0u64 || !readable_range(p_req_del, del_bytes) { return .Err(E_POINTER) }
+        return .Err(E_NOTIMPL)
+    }
+
+    let reg_path: Option<str> = if psz_reg_path == 0u64 {
+        .None
+    } else {
+        match read_wide_z_checked(psz_reg_path, MAX_WIDE_INPUT) {
+            .Ok(u) => .Some(decode_utf16_lossy(u.view_of()))
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let prefix = if psz_prefix == 0u64 {
+        ""
+    } else {
+        match read_wide_z_checked(psz_prefix, MAX_WIDE_INPUT) {
+            .Ok(u) => decode_utf16_lossy(u.view_of())
+            .Err(hr) => return .Err(hr)
+        }
+    }
+
+    if i_req_items < 0i32 { return .Err(INTSAFE_E_ARITHMETIC_OVERFLOW) }
+    let req_count = i_req_items.cast_unsigned().to_u64()
+    let .Some(req_bytes) = checked_mul64(req_count, REQREGITEM_SIZE) else {
+        return .Err(INTSAFE_E_ARITHMETIC_OVERFLOW)
+    }
+    if req_count > MAX_REQ_ITEMS { return .Err(E_OUTOFMEMORY) }
+    let req_items: Vec<ReqRegItem> = Vec.with_capacity(req_count)
+    if req_count > 0u64 {
+        if p_req_items == 0u64 || !readable_range(p_req_items, req_bytes) {
+            return .Err(E_POINTER)
+        }
+        for i in 0u64..req_count {
+            let ea = p_req_items + i * REQREGITEM_SIZE
+            let pclsid = port_guest_mem.GuestMemSys.rd_u64(ea + 0x00u64)
+            let psz_icon = port_guest_mem.GuestMemSys.rd_u64(ea + 0x10u64)
+            let b_order = port_guest_mem.GuestMemSys.rd_u8(ea + 0x1Cu64)
+            let dw_attrs = port_guest_mem.GuestMemSys.rd_u32(ea + 0x20u64)
+            let psz_policy = port_guest_mem.GuestMemSys.rd_u64(ea + 0x28u64)
+            let .Some(clsid) = read_guid_checked(pclsid) else { return .Err(E_POINTER) }
+            if psz_icon != 0u64 {
+                if read_wide_z_checked(psz_icon, MAX_WIDE_INPUT) is .Err(hr) { return .Err(hr) }
+            }
+            if psz_policy != 0u64 {
+                if read_wide_z_checked(psz_policy, MAX_WIDE_INPUT) is .Err(hr) { return .Err(hr) }
+            }
+            req_items.push(ReqRegItem { clsid, b_order, dw_attributes: dw_attrs })
+        }
+    }
+    .Ok(RegFolderConfig {
+        reg_path: move reg_path
+        prefix: move prefix
+        b_flags
+        b_flags_legacy
+        cb_padding
+        req_items: move req_items
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CRegFolderEnum (IEnumIDList)
+// ---------------------------------------------------------------------------
+
+priv fn create_rf_enum(
+    mut state: WinstorageBState,
+    move reg_pidls: Vec<Vec<u8>>,
+    index: u64,
+    outer_enum_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let base = alloc_com_header(mut state, [state.vtables.rf_enum])
+    if base == 0u64 { return 0u64 }
+    state.rf_enums.insert(base, RegFolderEnumObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        reg_pidls: move reg_pidls
+        index
+        outer_enum_va
+    })
+    base
+}
+
+priv fn rf_enum_pin(mut state: WinstorageBState, this: u64) -> bool {
+    let .Some(obj) = state.rf_enums.remove(this) else { return false }
+    let ok = obj.refs > 0u32 && !obj.retired
+    if ok { obj.pins = sat_add32(obj.pins, 1u32) }
+    state.rf_enums.insert(this, move obj)
+    ok
+}
+
+priv fn rf_enum_unpin(mut state: WinstorageBState, this: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let .Some(obj) = state.rf_enums.remove(this) else { return }
+    if obj.pins > 0u32 { obj.pins -= 1u32 }
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        let outer = obj.outer_enum_va
+        free_com_header(mut state, this)
+        if outer != 0u64 { let _ = com_call_release(mut state, outer) }
+    } else {
+        state.rf_enums.insert(this, move obj)
+    }
+}
+
+priv fn rf_enum_addref(mut state: WinstorageBState, this: u64) -> u32 {
+    let .Some(obj) = state.rf_enums.remove(this) else { return 0u32 }
+    let out = if obj.refs > 0u32 && !obj.retired {
+        obj.refs = sat_add32(obj.refs, 1u32)
+        obj.refs
+    } else {
+        0u32
+    }
+    state.rf_enums.insert(this, move obj)
+    out
+}
+
+priv fn rf_enum_release(mut state: WinstorageBState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let .Some(obj) = state.rf_enums.remove(this) else { return 0u32 }
+    if obj.refs == 0u32 || obj.retired {
+        state.rf_enums.insert(this, move obj)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let rem = obj.refs
+    if obj.refs == 0u32 {
+        obj.retired = true
+        if obj.pins == 0u32 {
+            let outer = obj.outer_enum_va
+            free_com_header(mut state, this)
+            if outer != 0u64 { let _ = com_call_release(mut state, outer) }
+            return 0u32
+        }
+    }
+    state.rf_enums.insert(this, move obj)
+    rem
+}
+
+priv fn rf_enum_next(
+    mut state: WinstorageBState,
+    this: u64,
+    celt: u32,
+    rgelt: u64,
+    pcelt_fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if !rf_enum_pin(mut state, this) { return E_POINTER }
+    defer { rf_enum_unpin(mut state, this) }
+    if celt > 1u32 && pcelt_fetched == 0u64 { return E_INVALIDARG }
+    if pcelt_fetched != 0u64 {
+        if write_u32_checked(state, pcelt_fetched, 0u32) is .Err(hr) { return hr }
+    }
+    if celt == 0u32 { return S_OK }
+    let .Some(out_bytes) = checked_mul64(celt.to_u64(), 8u64) else { return E_OUTOFMEMORY }
+    if !writable_guest_bytes(state, rgelt, out_bytes) { return E_POINTER }
+
+    let fetched: u32 = 0u32
+    let produced: Vec<u64> = []
+    let scratch = priv_alloc_zero(mut state, 12u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    defer { priv_free(mut state, scratch) }
+
+    while fetched < celt {
+        let reg_bytes_opt: Option<Vec<u8>> = .None
+        let outer_va: u64 = 0u64
+        if state.rf_enums.remove(this) is .Some(obj) {
+            if obj.index < obj.reg_pidls.len() {
+                reg_bytes_opt = .Some(obj.reg_pidls[obj.index].clone())
+                obj.index += 1u64
+            } else {
+                outer_va = obj.outer_enum_va
+            }
+            state.rf_enums.insert(this, move obj)
+        }
+        if reg_bytes_opt is .Some(bytes) {
+            let cloned = il_clone_bytes(mut state, bytes.view_of())
+            if cloned == 0u64 {
+                for i in 0u64..produced.len() { il_free_va(mut state, produced[i]) }
+                return E_OUTOFMEMORY
+            }
+            produced.push(cloned)
+            fetched += 1u32
+        } else if outer_va != 0u64 {
+            let _ = guest_zero(scratch, 12u64)
+            let hr = com_call_hr(mut state, outer_va, 3u64, [1u64, scratch, scratch + 8u64])
+            let item = port_guest_mem.GuestMemSys.rd_u64(scratch)
+            let got = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+            if hr < 0i32 {
+                for i in 0u64..produced.len() { il_free_va(mut state, produced[i]) }
+                return hr
+            }
+            if hr == S_OK && got > 0u32 && item != 0u64 {
+                produced.push(item)
+                fetched += 1u32
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    let f_ok = pcelt_fetched == 0u64 || writable_guest_bytes(state, pcelt_fetched, 4u64)
+    if !writable_guest_bytes(state, rgelt, out_bytes) || !f_ok {
+        for i in 0u64..produced.len() { il_free_va(mut state, produced[i]) }
+        return E_POINTER
+    }
+    for i in 0u64..produced.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rgelt + i * 8u64, produced[i])
+    }
+    if pcelt_fetched != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(pcelt_fetched, fetched)
+    }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+priv fn rf_enum_clone(mut state: WinstorageBState, this: u64, ppenum: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if prepare_out_ptr(state, ppenum) is .Err(hr) { return hr }
+    if !rf_enum_pin(mut state, this) { return E_POINTER }
+    defer { rf_enum_unpin(mut state, this) }
+    let (pidls, index, outer_va) = match state.rf_enums.get_view(this) {
+        .Some(o) => {
+            let copy: Vec<Vec<u8>> = Vec.with_capacity(o.reg_pidls.len())
+            for i in 0u64..o.reg_pidls.len() { copy.push(o.reg_pidls[i].clone()) }
+            (move copy, o.index, o.outer_enum_va)
+        }
+        .None => return E_POINTER
+    }
+    let cloned_outer: u64 = 0u64
+    if outer_va != 0u64 {
+        let scratch = priv_alloc_zero(mut state, 8u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_hr(mut state, outer_va, 6u64, [scratch])
+        let raw = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        priv_free(mut state, scratch)
+        if hr < 0i32 { return hr }
+        cloned_outer = match com_adopt_checked(mut state, raw, [3u64], E_FAIL) {
+            .Ok(p) => p
+            .Err(e) => return e
+        }
+    }
+    let cloned = create_rf_enum(mut state, move pidls, index, cloned_outer)
+    if cloned == 0u64 {
+        if cloned_outer != 0u64 { let _ = com_call_release(mut state, cloned_outer) }
+        return E_OUTOFMEMORY
+    }
+    pin_and_write_out_ptr_hr(mut state, ppenum, cloned, S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// CRegFolder::IShellFolder2 methods
+// ---------------------------------------------------------------------------
+
+priv fn rf_bind_to_object_inner(
+    mut state: WinstorageBState,
+    base: u64,
+    pidl: u64,
+    pbc: u64,
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let first_cb = match validate_pidl_head(pidl) { .Ok(c) => c, .Err(hr) => return hr }
+    let .Some(snap) = rf_snapshot_cfg(state, base) else { return E_POINTER }
+    if rf_extract_clsid(snap, pidl) is .Some((clsid, _)) {
+        let .Some(next_addr) = checked_add64(pidl, first_cb) else { return E_POINTER }
+        if !readable_range(next_addr, 2u64) { return E_POINTER }
+        let next_cb = port_guest_mem.GuestMemSys.rd_u16(next_addr)
+        if next_cb != 0u16 {
+            let sub_raw = match WinstorageBHost.co_create_instance(
+                clsid, 0u64, CLSCTX_INPROC_AND_LOCAL, IID_ISHELL_FOLDER,
+            ) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+            let sub_sf = match com_adopt_checked(mut state, sub_raw, [5u64], E_FAIL) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+            let scratch = priv_alloc_zero(mut state, 24u64)
+            if scratch == 0u64 {
+                let _ = com_call_release(mut state, sub_sf)
+                return E_OUTOFMEMORY
+            }
+            guest_write_guid_raw(scratch, iid)
+            let hr_sub = com_call_hr(mut state, sub_sf, 5u64, [next_addr, pbc, scratch, scratch + 16u64])
+            let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+            priv_free(mut state, scratch)
+            let _ = com_call_release(mut state, sub_sf)
+            if hr_sub < 0i32 { return hr_sub }
+            if out == 0u64 { return E_NOINTERFACE }
+            return pin_and_write_out_ptr_hr(mut state, ppv, out, hr_sub)
+        }
+        let inst = match WinstorageBHost.co_create_instance(
+            clsid, 0u64, CLSCTX_INPROC_AND_LOCAL, iid,
+        ) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        if inst == 0u64 { return E_NOINTERFACE }
+        return pin_and_write_out_ptr_hr(mut state, ppv, inst, S_OK)
+    }
+    let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(scratch, iid)
+    let hr = com_call_hr(mut state, outer_sf2, 5u64, [pidl, pbc, scratch, scratch + 16u64])
+    let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    priv_free(mut state, scratch)
+    if hr < 0i32 { return hr }
+    if out == 0u64 { return E_NOINTERFACE }
+    pin_and_write_out_ptr_hr(mut state, ppv, out, hr)
+}
+
+priv fn rf_parse_display_name(
+    mut state: WinstorageBState,
+    base: u64,
+    hwnd: u64,
+    pbc: u64,
+    psz_name: u64,
+    pch_eaten: u64,
+    ppidl: u64,
+    pdw_attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppidl) is .Err(hr) { return hr }
+    if !rf_pin(mut state, base) { return E_POINTER }
+    defer { rf_unpin(mut state, base) }
+    if pch_eaten != 0u64 && !writable_guest_bytes(state, pch_eaten, 4u64) { return E_POINTER }
+    if pdw_attrs != 0u64 && !writable_guest_bytes(state, pdw_attrs, 4u64) { return E_POINTER }
+    let name_units = match read_wide_z_checked(psz_name, MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let name = decode_utf16_lossy(name_units.view_of())
+    let .Some(snap) = rf_snapshot_cfg(state, base) else { return E_POINTER }
+
+    let rest_start: Option<u64> = if !snap.prefix.is_empty() && name.starts_with(snap.prefix) {
+        .Some(snap.prefix.len())
+    } else if name.starts_with("::") {
+        .Some(2u64)
+    } else {
+        .None
+    }
+    if rest_start is .Some(rs) {
+        let rest: view str = name[rs..name.len()]
+        let slash_pos: Option<u64> = .None
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == 92u8 {
+                slash_pos = .Some(i)
+                break
+            }
+        }
+        let head: view str = match slash_pos {
+            .Some(pos) => rest[0u64..pos]
+            .None => rest
+        }
+        let sub_opt: Option<str> = match slash_pos {
+            .Some(pos) => .Some(rest[(pos + 1u64)..rest.len()].clone())
+            .None => .None
+        }
+        if parse_guid_braced(head) is .Some(clsid) {
+            let idl_bytes = rf_build_idl(snap, clsid)
+            let pidl = il_clone_bytes(mut state, idl_bytes.view_of())
+            if pidl == 0u64 { return E_OUTOFMEMORY }
+            if sub_opt is .Some(sub) {
+                if !sub.is_empty() {
+                    let out_sf = priv_alloc_zero(mut state, 8u64)
+                    if out_sf == 0u64 {
+                        il_free_va(mut state, pidl)
+                        return E_OUTOFMEMORY
+                    }
+                    let hr_b = rf_bind_to_object_inner(mut state, base, pidl, pbc, IID_ISHELL_FOLDER, out_sf)
+                    let sub_sf_raw = port_guest_mem.GuestMemSys.rd_u64(out_sf)
+                    priv_free(mut state, out_sf)
+                    if hr_b < 0i32 {
+                        il_free_va(mut state, pidl)
+                        return hr_b
+                    }
+                    let sub_sf = match com_adopt_checked(mut state, sub_sf_raw, [3u64], E_FAIL) {
+                        .Ok(g) => g
+                        .Err(hr) => {
+                            il_free_va(mut state, pidl)
+                            return hr
+                        }
+                    }
+                    let sub_w = match alloc_priv_wide_str(mut state, sub) {
+                        .Ok(w) => w
+                        .Err(hr) => {
+                            let _ = com_call_release(mut state, sub_sf)
+                            il_free_va(mut state, pidl)
+                            return hr
+                        }
+                    }
+                    let sc = priv_alloc_zero(mut state, 16u64)
+                    if sc == 0u64 {
+                        priv_free(mut state, sub_w)
+                        let _ = com_call_release(mut state, sub_sf)
+                        il_free_va(mut state, pidl)
+                        return E_OUTOFMEMORY
+                    }
+                    let hr_sub = com_call_hr(
+                        mut state, sub_sf, 3u64, [hwnd, pbc, sub_w, sc, sc + 8u64, pdw_attrs],
+                    )
+                    let sub_pidl = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+                    priv_free(mut state, sc)
+                    priv_free(mut state, sub_w)
+                    let _ = com_call_release(mut state, sub_sf)
+                    if hr_sub < 0i32 || sub_pidl == 0u64 {
+                        il_free_va(mut state, pidl)
+                        return if hr_sub < 0i32 { hr_sub } else { E_FAIL }
+                    }
+                    let combined = il_combine_va(mut state, pidl, sub_pidl)
+                    il_free_va(mut state, pidl)
+                    il_free_va(mut state, sub_pidl)
+                    if combined == 0u64 { return E_OUTOFMEMORY }
+                    pidl = combined
+                }
+            } else if pdw_attrs != 0u64 {
+                let req = port_guest_mem.GuestMemSys.rd_u32(pdw_attrs)
+                port_guest_mem.GuestMemSys.wr_u32(pdw_attrs, req & rf_attributes(snap, clsid))
+            }
+            if !writable_guest_ptr(state, ppidl) {
+                il_free_va(mut state, pidl)
+                return E_POINTER
+            }
+            port_guest_mem.GuestMemSys.wr_u64(ppidl, pidl)
+            if pch_eaten != 0u64 && writable_guest_bytes(state, pch_eaten, 4u64) {
+                port_guest_mem.GuestMemSys.wr_u32(pch_eaten, name_units.len().to_u32())
+            }
+            return S_OK
+        }
+    }
+
+    let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut state, outer_sf2, 3u64, [hwnd, pbc, psz_name, pch_eaten, sc, pdw_attrs])
+    let out_pidl = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return hr }
+    if !writable_guest_ptr(state, ppidl) {
+        if out_pidl != 0u64 { il_free_va(mut state, out_pidl) }
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppidl, out_pidl)
+    hr
+}
+
+priv fn rf_enum_objects(
+    mut state: WinstorageBState,
+    base: u64,
+    hwnd: u64,
+    grf_flags: u32,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppenum) is .Err(hr) { return hr }
+    if !rf_pin(mut state, base) { return E_POINTER }
+    defer { rf_unpin(mut state, base) }
+    let .Some(snap) = rf_snapshot_cfg(state, base) else { return E_POINTER }
+    let reg_pidls: Vec<Vec<u8>> = []
+    if (grf_flags & SHCONTF_FOLDERS) != 0u32 {
+        let clsids = rf_collect_all_clsids(snap)
+        for i in 0u64..clsids.len() {
+            reg_pidls.push(rf_build_idl(snap, clsids[i]))
+        }
+    }
+    let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr_outer = com_call_hr(mut state, outer_sf2, 4u64, [hwnd, grf_flags.to_u64(), sc])
+    let outer_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    let outer_enum: u64 = if hr_outer == S_OK && outer_raw != 0u64 {
+        match com_adopt_checked(mut state, outer_raw, [3u64], E_FAIL) {
+            .Ok(g) => g
+            .Err(hr) => return hr
+        }
+    } else {
+        0u64
+    }
+    if reg_pidls.is_empty() && outer_enum == 0u64 { return S_FALSE }
+    let en = create_rf_enum(mut state, move reg_pidls, 0u64, outer_enum)
+    if en == 0u64 {
+        if outer_enum != 0u64 { let _ = com_call_release(mut state, outer_enum) }
+        return E_OUTOFMEMORY
+    }
+    pin_and_write_out_ptr_hr(mut state, ppenum, en, S_OK)
+}
+
+priv fn rf_compare_ids(
+    mut state: WinstorageBState,
+    base: u64,
+    lparam: u64,
+    pidl1: u64,
+    pidl2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if !rf_pin(mut state, base) { return E_POINTER }
+    defer { rf_unpin(mut state, base) }
+    if validate_pidl_head(pidl1) is .Err(hr) { return hr }
+    if validate_pidl_head(pidl2) is .Err(hr) { return hr }
+    let .Some(snap) = rf_snapshot_cfg(state, base) else { return E_POINTER }
+    let r1 = rf_extract_clsid(snap, pidl1)
+    let r2 = rf_extract_clsid(snap, pidl2)
+    match (r1, r2) {
+        (.Some((c1, o1)), .Some((c2, o2))) => {
+            if c1 == c2 { return 0i32 }
+            let ord = if (lparam & 0xFFFFu64) == 0u64 && o1 != o2 {
+                if o1 < o2 { -1i32 } else { 1i32 }
+            } else {
+                let n1 = ascii_lower_str(rf_display_name(snap, c1, 0u32))
+                let n2 = ascii_lower_str(rf_display_name(snap, c2, 0u32))
+                let c = cmp_str_lex(n1, n2)
+                if c != 0i32 { c } else { cmp_guid_bytes(c1, c2) }
+            }
+            if ord < 0i32 { 0x0000_FFFFi32 } else if ord > 0i32 { 1i32 } else { 0i32 }
+        }
+        (.Some(_), .None) => 0x0000_FFFFi32
+        (.None, .Some(_)) => 1i32
+        (.None, .None) => {
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+            com_call_hr(mut state, outer_sf2, 7u64, [lparam, pidl1, pidl2])
+        }
+    }
+}
+
+priv fn rf_get_attributes_of(
+    mut state: WinstorageBState,
+    base: u64,
+    cidl: u32,
+    apidl: u64,
+    rgf_in_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if !rf_pin(mut state, base) { return E_POINTER }
+    defer { rf_unpin(mut state, base) }
+    if !writable_guest_bytes(state, rgf_in_out, 4u64) { return E_POINTER }
+    let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    if cidl == 0u32 {
+        return com_call_hr(mut state, outer_sf2, 9u64, [0u64, apidl, rgf_in_out])
+    }
+    let .Some(arr_bytes) = checked_mul64(cidl.to_u64(), 8u64) else { return E_OUTOFMEMORY }
+    if apidl == 0u64 || !readable_range(apidl, arr_bytes) { return E_POINTER }
+    let .Some(snap) = rf_snapshot_cfg(state, base) else { return E_POINTER }
+    let result = port_guest_mem.GuestMemSys.rd_u32(rgf_in_out)
+    let outer_items: Vec<u64> = []
+    for i in 0u64..cidl.to_u64() {
+        let child = port_guest_mem.GuestMemSys.rd_u64(apidl + i * 8u64)
+        if validate_pidl_head(child) is .Err(hr) { return hr }
+        if rf_extract_clsid(snap, child) is .Some((clsid, _)) {
+            result = result & rf_attributes(snap, clsid)
+        } else {
+            outer_items.push(child)
+        }
+    }
+    if outer_items.len() > 0u64 {
+        let sc = priv_alloc_zero(mut state, outer_items.len() * 8u64 + 4u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        for i in 0u64..outer_items.len() {
+            port_guest_mem.GuestMemSys.wr_u64(sc + i * 8u64, outer_items[i])
+        }
+        let mask_va = sc + outer_items.len() * 8u64
+        port_guest_mem.GuestMemSys.wr_u32(mask_va, result)
+        let hr = com_call_hr(mut state, outer_sf2, 9u64, [outer_items.len(), sc, mask_va])
+        let om = port_guest_mem.GuestMemSys.rd_u32(mask_va)
+        priv_free(mut state, sc)
+        if hr < 0i32 { return hr }
+        result = result & om
+    }
+    match write_u32_checked(state, rgf_in_out, result) { .Ok(()) => S_OK, .Err(e) => e }
+}
+
+priv fn rf_get_ui_object_of(
+    mut state: WinstorageBState,
+    base: u64,
+    hwnd: u64,
+    cidl: u32,
+    apidl: u64,
+    riid: u64,
+    rgf_res: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    if !rf_pin(mut state, base) { return E_POINTER }
+    defer { rf_unpin(mut state, base) }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    if cidl > 0u32 {
+        let .Some(arr_bytes) = checked_mul64(cidl.to_u64(), 8u64) else { return E_OUTOFMEMORY }
+        if apidl == 0u64 || !readable_range(apidl, arr_bytes) { return E_POINTER }
+        let .Some(snap) = rf_snapshot_cfg(state, base) else { return E_POINTER }
+        for i in 0u64..cidl.to_u64() {
+            let child = port_guest_mem.GuestMemSys.rd_u64(apidl + i * 8u64)
+            if validate_pidl_head(child) is .Err(hr) { return hr }
+            if rf_extract_clsid(snap, child).is_some() { return E_NOINTERFACE }
+        }
+    }
+    let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return E_POINTER }
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, iid)
+    let hr = com_call_hr(mut state, outer_sf2, 10u64, [hwnd, cidl.to_u64(), apidl, sc, rgf_res, sc + 16u64])
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return hr }
+    if out == 0u64 { return E_NOINTERFACE }
+    pin_and_write_out_ptr_hr(mut state, ppv, out, hr)
+}
+
+priv fn rf_dispatch_delegating_iunk(
+    mut state: WinstorageBState,
+    slot_in_iface: u64,
+    iface_idx: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(base) = rf_base_at(a.rcx, iface_idx) else {
+        if slot_in_iface == 0u64 {
+            let _ = prepare_out_ptr(state, a.r8)
+            return hr_rax(E_POINTER)
+        }
+        return 0u64
+    }
+    if slot_in_iface == 0u64 {
+        return hr_rax(rf_outer_qi(mut state, base, a.rdx, a.r8))
+    }
+    if !rf_pin(mut state, base) { return 0u64 }
+    defer { rf_unpin(mut state, base) }
+    let .Some((outer, _, _)) = rf_outer_ptrs(state, base) else { return 0u64 }
+    if slot_in_iface == 1u64 {
+        match com_call_add_ref(mut state, outer) { .Ok(r) => r.to_u64(), .Err(_) => 0u64 }
+    } else {
+        com_call_release(mut state, outer).to_u64()
+    }
+}
+
+priv fn dispatch_rf_sf2(
+    mut state: WinstorageBState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if slot < 3u64 { return rf_dispatch_delegating_iunk(mut state, slot, 1u64, a) }
+    let .Some(base) = rf_base_at(a.rcx, 1u64) else {
+        if slot == 3u64 { let _ = prepare_out_ptr(state, a.arg(5u64)) }
+        else if slot == 4u64 || slot == 8u64 { let _ = prepare_out_ptr(state, a.r9) }
+        else if slot == 5u64 || slot == 6u64 { let _ = prepare_out_ptr(state, a.arg(4u64)) }
+        else if slot == 10u64 { let _ = prepare_out_ptr(state, a.arg(6u64)) }
+        else if slot == 12u64 {
+            let ppidl_out = a.arg(5u64)
+            if ppidl_out != 0u64 { let _ = prepare_out_ptr(state, ppidl_out) }
+        } else if slot == 14u64 {
+            let _ = prepare_out_ptr(state, a.rdx)
+        }
+        return hr_rax(E_POINTER)
+    }
+    match slot {
+        3u64 => hr_rax(rf_parse_display_name(
+            mut state, base, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))
+        4u64 => hr_rax(rf_enum_objects(mut state, base, a.rdx, a.u32(2u64), a.r9))
+        5u64 => {
+            if prepare_out_ptr(state, a.arg(4u64)) is .Err(hr) { return hr_rax(hr) }
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            let .Some(iid) = read_guid_checked(a.r9) else { return hr_rax(E_POINTER) }
+            hr_rax(rf_bind_to_object_inner(mut state, base, a.rdx, a.r8, iid, a.arg(4u64)))
+        }
+        6u64 => {
+            let ppv = a.arg(4u64)
+            if prepare_out_ptr(state, ppv) is .Err(hr) { return hr_rax(hr) }
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            let .Some(iid) = read_guid_checked(a.r9) else { return hr_rax(E_POINTER) }
+            if validate_pidl_head(a.rdx) is .Err(hr) { return hr_rax(hr) }
+            let .Some(snap) = rf_snapshot_cfg(state, base) else { return hr_rax(E_POINTER) }
+            if rf_extract_clsid(snap, a.rdx).is_some() {
+                return hr_rax(rf_bind_to_object_inner(mut state, base, a.rdx, a.r8, iid, ppv))
+            }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            let sc = priv_alloc_zero(mut state, 24u64)
+            if sc == 0u64 { return hr_rax(E_OUTOFMEMORY) }
+            guest_write_guid_raw(sc, iid)
+            let hr = com_call_hr(mut state, outer_sf2, 6u64, [a.rdx, a.r8, sc, sc + 16u64])
+            let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+            priv_free(mut state, sc)
+            if hr < 0i32 { return hr_rax(hr) }
+            if out == 0u64 { return hr_rax(E_NOINTERFACE) }
+            hr_rax(pin_and_write_out_ptr_hr(mut state, ppv, out, hr))
+        }
+        7u64 => hr_rax(rf_compare_ids(mut state, base, a.rdx, a.r8, a.r9))
+        8u64 => {
+            if prepare_out_ptr(state, a.r9) is .Err(hr) { return hr_rax(hr) }
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            let .Some(iid) = read_guid_checked(a.r8) else { return hr_rax(E_POINTER) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            let sc = priv_alloc_zero(mut state, 24u64)
+            if sc == 0u64 { return hr_rax(E_OUTOFMEMORY) }
+            guest_write_guid_raw(sc, iid)
+            let hr = com_call_hr(mut state, outer_sf2, 8u64, [a.rdx, sc, sc + 16u64])
+            let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+            priv_free(mut state, sc)
+            if hr < 0i32 { return hr_rax(hr) }
+            if out == 0u64 { return hr_rax(E_NOINTERFACE) }
+            hr_rax(pin_and_write_out_ptr_hr(mut state, a.r9, out, hr))
+        }
+        9u64 => hr_rax(rf_get_attributes_of(mut state, base, a.u32(1u64), a.r8, a.r9))
+        10u64 => hr_rax(rf_get_ui_object_of(
+            mut state, base, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))
+        11u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if !writable_guest_bytes(state, a.r9, STRRET_BYTES) { return hr_rax(E_POINTER) }
+            if a.rdx != 0u64 {
+                if validate_pidl_head(a.rdx) is .Err(hr) { return hr_rax(hr) }
+                let .Some(snap) = rf_snapshot_cfg(state, base) else { return hr_rax(E_POINTER) }
+                if rf_extract_clsid(snap, a.rdx) is .Some((clsid, _)) {
+                    let text = rf_display_name(snap, clsid, a.u32(2u64))
+                    return hr_rax(write_strret_wstr(mut state, a.r9, text))
+                }
+            }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 11u64, [a.rdx, a.u32(2u64).to_u64(), a.r9]))
+        }
+        12u64 => {
+            let ppidl_out = a.arg(5u64)
+            if ppidl_out != 0u64 && prepare_out_ptr(state, ppidl_out) is .Err(hr) { return hr_rax(hr) }
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if validate_pidl_head(a.r8) is .Err(hr) { return hr_rax(hr) }
+            if read_wide_z_checked(a.r9, MAX_WIDE_INPUT) is .Err(hr) { return hr_rax(hr) }
+            let .Some(snap) = rf_snapshot_cfg(state, base) else { return hr_rax(E_POINTER) }
+            if rf_extract_clsid(snap, a.r8).is_some() { return hr_rax(E_NOTIMPL) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 12u64, [a.rdx, a.r8, a.r9, a.u32(4u64).to_u64(), ppidl_out]))
+        }
+        13u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if !writable_guest_bytes(state, a.rdx, GUID_SIZE) { return hr_rax(E_POINTER) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 13u64, [a.rdx]))
+        }
+        14u64 => {
+            if prepare_out_ptr(state, a.rdx) is .Err(hr) { return hr_rax(hr) }
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            let sc = priv_alloc_zero(mut state, 8u64)
+            if sc == 0u64 { return hr_rax(E_OUTOFMEMORY) }
+            let hr = com_call_hr(mut state, outer_sf2, 14u64, [sc])
+            let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+            priv_free(mut state, sc)
+            if hr < 0i32 || out == 0u64 { return hr_rax(hr) }
+            hr_rax(pin_and_write_out_ptr_hr(mut state, a.rdx, out, hr))
+        }
+        15u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if a.r8 != 0u64 && !writable_guest_bytes(state, a.r8, 4u64) { return hr_rax(E_POINTER) }
+            if a.r9 != 0u64 && !writable_guest_bytes(state, a.r9, 4u64) { return hr_rax(E_POINTER) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 15u64, [a.u32(1u64).to_u64(), a.r8, a.r9]))
+        }
+        16u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if !writable_guest_bytes(state, a.r8, 4u64) { return hr_rax(E_POINTER) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 16u64, [a.u32(1u64).to_u64(), a.r8]))
+        }
+        17u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if read_pkey_checked(a.r8).is_none() || !writable_guest_bytes(state, a.r9, VARIANT_SIZE) {
+                return hr_rax(E_POINTER)
+            }
+            if a.rdx != 0u64 {
+                if validate_pidl_head(a.rdx) is .Err(hr) { return hr_rax(hr) }
+                let .Some(snap) = rf_snapshot_cfg(state, base) else { return hr_rax(E_POINTER) }
+                if rf_extract_clsid(snap, a.rdx).is_some() { return hr_rax(E_NOTIMPL) }
+            }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 17u64, [a.rdx, a.r8, a.r9]))
+        }
+        18u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if !writable_guest_bytes(state, a.r9, SHELLDETAILS_BYTES) { return hr_rax(E_POINTER) }
+            if a.rdx != 0u64 {
+                if validate_pidl_head(a.rdx) is .Err(hr) { return hr_rax(hr) }
+                let .Some(snap) = rf_snapshot_cfg(state, base) else { return hr_rax(E_POINTER) }
+                if rf_extract_clsid(snap, a.rdx).is_some() { return hr_rax(E_NOTIMPL) }
+            }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 18u64, [a.rdx, a.u32(2u64).to_u64(), a.r9]))
+        }
+        19u64 => {
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            if !writable_guest_bytes(state, a.r8, PROPERTYKEY_SIZE) { return hr_rax(E_POINTER) }
+            let .Some((_, outer_sf2, _)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+            hr_rax(com_call_hr(mut state, outer_sf2, 19u64, [a.u32(1u64).to_u64(), a.r8]))
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_rf_vtable(
+    mut state: WinstorageBState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if slot < 3u64 {
+        return match slot {
+            0u64 => {
+                if prepare_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+                let .Some(iid) = read_guid_checked(a.rdx) else { return hr_rax(E_POINTER) }
+                if iid == IID_IUNKNOWN {
+                    if rf_inner_addref(mut state, a.rcx) == 0u32 { return hr_rax(E_POINTER) }
+                    port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                    return hr_rax(S_OK)
+                }
+                if !rf_pin(mut state, a.rcx) { return hr_rax(E_POINTER) }
+                defer { rf_unpin(mut state, a.rcx) }
+                hr_rax(rf_internal_qi(mut state, a.rcx, iid, a.r8))
+            }
+            1u64 => rf_inner_addref(mut state, a.rcx).to_u64()
+            _ => rf_inner_release(mut state, a.rcx).to_u64()
+        }
+    }
+    if slot < 23u64 { return dispatch_rf_sf2(mut state, slot - 3u64, a) }
+    if slot < 29u64 {
+        let s = slot - 23u64
+        if s < 3u64 { return rf_dispatch_delegating_iunk(mut state, s, 2u64, a) }
+        if s == 3u64 {
+            let .Some(base) = rf_base_at(a.rcx, 2u64) else { return hr_rax(E_POINTER) }
+            if !rf_is_live(state, base) { return hr_rax(E_POINTER) }
+            let next_cfg = match rf_parse_init_info(a.rdx) { .Ok(c) => move c, .Err(hr) => return hr_rax(hr) }
+            let .Some(obj) = state.reg_folders.remove(base) else { return hr_rax(E_POINTER) }
+            obj.cfg = move next_cfg
+            state.reg_folders.insert(base, move obj)
+            return hr_rax(S_OK)
+        }
+        if s == 4u64 {
+            if prepare_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Some(base) = rf_base_at(a.rcx, 2u64) else { return hr_rax(E_POINTER) }
+            if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+            defer { rf_unpin(mut state, base) }
+            let .Some(iid) = read_guid_checked(a.rdx) else { return hr_rax(E_POINTER) }
+            if iid == IID_ISHELL_FOLDER || iid == IID_ISHELL_FOLDER2 {
+                return hr_rax(rf_internal_qi(mut state, base, iid, a.r8))
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        let .Some(base) = rf_base_at(a.rcx, 2u64) else { return hr_rax(E_POINTER) }
+        return hr_rax(if rf_is_live(state, base) { E_NOTIMPL } else { E_POINTER })
+    }
+    if slot < 33u64 {
+        let s = slot - 29u64
+        if s < 3u64 { return rf_dispatch_delegating_iunk(mut state, s, 3u64, a) }
+        let .Some(base) = rf_base_at(a.rcx, 3u64) else { return hr_rax(E_POINTER) }
+        if !rf_pin(mut state, base) { return hr_rax(E_POINTER) }
+        defer { rf_unpin(mut state, base) }
+        if !writable_guest_bytes(state, a.r9, 4u64) { return hr_rax(E_POINTER) }
+        if a.rdx != 0u64 {
+            if validate_pidl_head(a.rdx) is .Err(hr) { return hr_rax(hr) }
+            let .Some(snap) = rf_snapshot_cfg(state, base) else { return hr_rax(E_POINTER) }
+            if rf_extract_clsid(snap, a.rdx).is_some() { return hr_rax(S_FALSE) }
+        }
+        let .Some((_, _, outer_icon)) = rf_outer_ptrs(state, base) else { return hr_rax(E_POINTER) }
+        if outer_icon != 0u64 {
+            return hr_rax(com_call_hr(mut state, outer_icon, 3u64, [a.rdx, a.u32(2u64).to_u64(), a.r9]))
+        }
+        return hr_rax(S_FALSE)
+    }
+    if slot < 37u64 {
+        let s = slot - 33u64
+        if s < 3u64 { return rf_dispatch_delegating_iunk(mut state, s, 4u64, a) }
+        let .Some(base) = rf_base_at(a.rcx, 4u64) else { return hr_rax(E_POINTER) }
+        return hr_rax(if rf_is_live(state, base) { S_OK } else { E_POINTER })
+    }
+    // CRegFolderEnum (37..44)
+    let es = slot - 37u64
+    match es {
+        0u64 => {
+            if prepare_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Some(iid) = read_guid_checked(a.rdx) else { return hr_rax(E_POINTER) }
+            match state.rf_enums.get_view(a.rcx) {
+                .Some(o) if o.refs > 0u32 && !o.retired => {}
+                _ => return hr_rax(E_POINTER)
+            }
+            if iid == IID_IUNKNOWN || iid == IID_IENUM_IDLIST {
+                let _ = rf_enum_addref(mut state, a.rcx)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                hr_rax(S_OK)
+            } else {
+                hr_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => rf_enum_addref(mut state, a.rcx).to_u64()
+        2u64 => rf_enum_release(mut state, a.rcx).to_u64()
+        3u64 => hr_rax(rf_enum_next(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
+        4u64 => {
+            if !rf_enum_pin(mut state, a.rcx) { return hr_rax(E_POINTER) }
+            defer { rf_enum_unpin(mut state, a.rcx) }
+            let celt = a.u32(1u64).to_u64()
+            let rem: u64 = 0u64
+            let outer_va: u64 = 0u64
+            if state.rf_enums.remove(a.rcx) is .Some(obj) {
+                let avail = if obj.reg_pidls.len() > obj.index { obj.reg_pidls.len() - obj.index } else { 0u64 }
+                let take = if celt < avail { celt } else { avail }
+                obj.index += take
+                rem = celt - take
+                if rem > 0u64 { outer_va = obj.outer_enum_va }
+                state.rf_enums.insert(a.rcx, move obj)
+            }
+            if rem == 0u64 { return hr_rax(S_OK) }
+            if outer_va != 0u64 { return hr_rax(com_call_hr(mut state, outer_va, 4u64, [rem])) }
+            hr_rax(S_FALSE)
+        }
+        5u64 => {
+            if !rf_enum_pin(mut state, a.rcx) { return hr_rax(E_POINTER) }
+            defer { rf_enum_unpin(mut state, a.rcx) }
+            let outer_va: u64 = 0u64
+            if state.rf_enums.remove(a.rcx) is .Some(obj) {
+                obj.index = 0u64
+                outer_va = obj.outer_enum_va
+                state.rf_enums.insert(a.rcx, move obj)
+            }
+            if outer_va != 0u64 {
+                let empty: [u64; 0] = []
+                let hr = com_call_hr(mut state, outer_va, 5u64, empty)
+                if hr < 0i32 { return hr_rax(hr) }
+            }
+            hr_rax(S_OK)
+        }
+        6u64 => hr_rax(rf_enum_clone(mut state, a.rcx, a.rdx))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn create_reg_folder_common(
+    mut state: WinstorageBState,
+    prii: u64,
+    punk_outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    if punk_outer == 0u64 || iid != IID_IUNKNOWN { return E_FAIL }
+    for s in 0u64..3u64 {
+        match com_method_hr(punk_outer, s) { .Ok(_) => {}, .Err(hr) => return hr }
+    }
+    let (hr_sf, sf2_raw) = com_call_qi(mut state, punk_outer, IID_ISHELL_FOLDER2)
+    if hr_sf < 0i32 { return hr_sf }
+    let sf2_slots: [u64; 20] = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64
+        10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64
+    ]
+    let outer_sf2 = match com_adopt_checked(mut state, sf2_raw, sf2_slots, E_NOINTERFACE) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    // Weak reference: release immediately to avoid self-cycle with controlling outer.
+    let _ = com_call_release(mut state, outer_sf2)
+
+    let outer_icon: u64 = 0u64
+    let (hr_ic, ic_raw) = com_call_qi(mut state, punk_outer, IID_ISHELL_ICON)
+    if hr_ic >= 0i32 && ic_raw != 0u64 {
+        if com_adopt_checked(mut state, ic_raw, [3u64], E_NOINTERFACE) is .Ok(p) {
+            outer_icon = p
+            let _ = com_call_release(mut state, p)
+        }
+    }
+
+    let init_cfg = if prii != 0u64 {
+        match rf_parse_init_info(prii) { .Ok(c) => move c, .Err(hr) => return hr }
+    } else {
+        rf_empty_config()
+    }
+    if !writable_guest_ptr(state, ppv) { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(
+        mut state,
+        [state.vtables.rf_inner, state.vtables.rf_sf2, state.vtables.rf_reg, state.vtables.rf_icon, state.vtables.rf_backref],
+    )
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.reg_folders.insert(base, RegFolderObj {
+        refs: 1u32
+        pins: 0u32
+        punk_outer
+        outer_sf2
+        outer_shell_icon: outer_icon
+        cfg: move init_cfg
+    })
+    port_guest_mem.GuestMemSys.wr_u64(ppv, base)
+    S_OK
+}
+
+/// `windows_storage.dll!CRegFolder_CreateInstance`.
+pub fn creg_folder_create_instance(
+    mut state: WinstorageBState,
+    punk_outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    create_reg_folder_common(mut state, 0u64, punk_outer, riid, ppv)
+}
+
+/// `windows_storage.dll!CRegFolder_CreateAndInit`.
+pub fn creg_folder_create_and_init(
+    mut state: WinstorageBState,
+    prii: u64,
+    punk_outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    create_reg_folder_common(mut state, prii, punk_outer, riid, ppv)
+}

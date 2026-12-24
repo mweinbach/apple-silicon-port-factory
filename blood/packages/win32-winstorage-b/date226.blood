@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/date226.rs
+// (ordinal-only `windows.storage.dll` `#910` `CreateDateGroupDescription`),
+// with portions adapted from Wine 12.0-rc2 dlls/windows.storage/.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `windows_storage.dll` `#910` (`CreateDateGroupDescription`) and its
+/// dual-vtable `CDateGroupingDescription` (`IDateGroupingDescription` +
+/// `IPersistStream`).
+namespace win32_winstorage_b
+
+priv const ISTREAM_SLOT_READ: u64 = 3u64
+priv const ISTREAM_SLOT_WRITE: u64 = 4u64
+priv const MAX_DATE_OBJS: u64 = 4096u64
+
+/// True iff `[addr, addr + len)` overlaps any live `CDateGroupingDescription`
+/// COM header (exposed for sibling `list244` output-aliasing checks).
+pub fn date_overlaps_any(state: WinstorageBState, addr: u64, len: u64) -> bool {
+    overlaps_date_headers(state, addr, len)
+}
+
+priv fn date_valid_out(state: WinstorageBState, addr: u64, len: u64) -> bool needs {
+    WinstorageBHost
+} {
+    addr != 0u64 && writable_range(addr, len) && !overlaps_live_headers(state, addr, len)
+}
+
+priv fn date_prepare_out_ptr(state: WinstorageBState, ppv: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if !date_valid_out(state, ppv, 8u64) { return .Err(E_POINTER) }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    .Ok(())
+}
+
+priv fn date_read_filetime(addr: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if addr == 0u64 || !readable_range(addr, FILETIME_SIZE) { return .Err(E_POINTER) }
+    let lo = port_guest_mem.GuestMemSys.rd_u32(addr).to_u64()
+    let hi = port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).to_u64()
+    .Ok(lo | (hi << 32u64))
+}
+
+priv fn date_write_filetime(addr: u64, ft: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, (ft & 0xFFFF_FFFFu64).to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, ((ft >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn date_is_live(state: WinstorageBState, base: u64) -> bool {
+    if base == 0u64 { return false }
+    if state.date_objs.get_cloned(base) is .Some(obj) {
+        obj.refs > 0u32
+    } else {
+        false
+    }
+}
+
+priv fn date_base_from_persist(this: u64) -> Option<u64> {
+    let .Some(base) = checked_sub64(this, 8u64) else { return .None }
+    if base == 0u64 { .None } else { .Some(base) }
+}
+
+priv fn date_pin(mut state: WinstorageBState, base: u64) -> bool {
+    if base == 0u64 { return false }
+    let .Some(obj) = state.date_objs.get_cloned(base) else { return false }
+    if obj.refs == 0u32 { return false }
+    let next = obj
+    next.pins = sat_add32(next.pins, 1u32)
+    state.date_objs.insert(base, next)
+    true
+}
+
+priv fn date_unpin(mut state: WinstorageBState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return }
+    let .Some(obj) = state.date_objs.get_cloned(base) else { return }
+    let next = obj
+    if next.pins > 0u32 { next.pins -= 1u32 }
+    if next.refs == 0u32 && next.pins == 0u32 {
+        let _ = state.date_objs.remove(base)
+        free_com_header(mut state, base)
+    } else {
+        state.date_objs.insert(base, next)
+    }
+}
+
+priv fn date_add_ref_base(mut state: WinstorageBState, base: u64) -> u32 {
+    if base == 0u64 { return 0u32 }
+    let .Some(obj) = state.date_objs.get_cloned(base) else { return 0u32 }
+    if obj.refs == 0u32 { return 0u32 }
+    let next = obj
+    next.refs = sat_add32(next.refs, 1u32)
+    let out = next.refs
+    state.date_objs.insert(base, next)
+    out
+}
+
+priv fn date_release_base(mut state: WinstorageBState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if base == 0u64 { return 0u32 }
+    let .Some(obj) = state.date_objs.get_cloned(base) else { return 0u32 }
+    if obj.refs == 0u32 { return 0u32 }
+    let next = obj
+    next.refs -= 1u32
+    let rem = next.refs
+    if next.refs == 0u32 && next.pins == 0u32 {
+        let _ = state.date_objs.remove(base)
+        free_com_header(mut state, base)
+    } else {
+        state.date_objs.insert(base, next)
+    }
+    rem
+}
+
+priv fn date_qi_iid(
+    mut state: WinstorageBState,
+    base: u64,
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if date_prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let iface = if iid == IID_IUNKNOWN || iid == IID_IDATE_GROUPING_DESCRIPTION {
+        base
+    } else if iid == IID_IPERSIST_STREAM || iid == IID_IPERSIST {
+        base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if date_add_ref_base(mut state, base) == 0u32 {
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, iface)
+    S_OK
+}
+
+priv fn date_qi_obj(
+    mut state: WinstorageBState,
+    base: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    // Snapshot `riid` before zeroing `ppv` in case `riid` and `ppv` alias.
+    let requested = read_guid_checked(riid)
+    if date_prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(iid) = requested else { return E_POINTER }
+    date_qi_iid(mut state, base, iid, ppv)
+}
+
+priv fn date_stream_read_exact(
+    mut state: WinstorageBState,
+    pstm: u64,
+    len: u64,
+) -> Result<(i32, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    match com_method_hr(pstm, ISTREAM_SLOT_READ) {
+        .Ok(_) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    let buf = priv_alloc_zero(mut state, len + 4u64)
+    if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let done_va = buf + len
+    let hr = com_call_hr(mut state, pstm, ISTREAM_SLOT_READ, [buf, len, done_va])
+    let done = port_guest_mem.GuestMemSys.rd_u32(done_va).to_u64()
+    let data = guest_read_bytes_raw(buf, len)
+    priv_free(mut state, buf)
+    if hr < 0i32 { return .Err(hr) }
+    if done != len { return .Err(E_FAIL) }
+    .Ok((hr, move data))
+}
+
+priv fn date_stream_write_exact(
+    mut state: WinstorageBState,
+    pstm: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    match com_method_hr(pstm, ISTREAM_SLOT_WRITE) {
+        .Ok(_) => {}
+        .Err(hr) => return hr
+    }
+    let len = data.len()
+    let buf = priv_alloc_zero(mut state, len + 4u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    guest_write_bytes_raw(buf, data)
+    let done_va = buf + len
+    let hr = com_call_hr(mut state, pstm, ISTREAM_SLOT_WRITE, [buf, len, done_va])
+    let done = port_guest_mem.GuestMemSys.rd_u32(done_va).to_u64()
+    priv_free(mut state, buf)
+    if hr < 0i32 { return hr }
+    if done != len { E_FAIL } else { hr }
+}
+
+priv fn date_get_unit_and_interval(
+    state: WinstorageBState,
+    this: u64,
+    p_unit: u64,
+    pft_start: u64,
+    pft_end: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(obj) = state.date_objs.get_cloned(this) else { return E_POINTER }
+    if obj.refs == 0u32 { return E_POINTER }
+    if !date_valid_out(state, p_unit, 4u64)
+        || !date_valid_out(state, pft_start, FILETIME_SIZE)
+        || !date_valid_out(state, pft_end, FILETIME_SIZE)
+        || spans_overlap(p_unit, 4u64, pft_start, FILETIME_SIZE)
+        || spans_overlap(p_unit, 4u64, pft_end, FILETIME_SIZE)
+        || spans_overlap(pft_start, FILETIME_SIZE, pft_end, FILETIME_SIZE)
+    {
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(p_unit, obj.unit)
+    date_write_filetime(pft_start, obj.ft_start)
+    date_write_filetime(pft_end, obj.ft_end)
+    S_OK
+}
+
+priv fn date_set_unit_and_interval(
+    mut state: WinstorageBState,
+    this: u64,
+    unit: u32,
+    pft_start: u64,
+    pft_end: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(obj) = state.date_objs.get_cloned(this) else { return E_POINTER }
+    if obj.refs == 0u32 { return E_POINTER }
+    let next_start: Option<u64> = if pft_start == 0u64 {
+        .None
+    } else {
+        match date_read_filetime(pft_start) {
+            .Ok(v) => .Some(v)
+            .Err(hr) => return hr
+        }
+    }
+    let next_end: Option<u64> = if pft_end == 0u64 {
+        .None
+    } else {
+        match date_read_filetime(pft_end) {
+            .Ok(v) => .Some(v)
+            .Err(hr) => return hr
+        }
+    }
+    let updated = obj
+    updated.unit = unit
+    if next_start is .Some(v) { updated.ft_start = v }
+    if next_end is .Some(v) { updated.ft_end = v }
+    state.date_objs.insert(this, updated)
+    S_OK
+}
+
+priv fn date_persist_load(
+    mut state: WinstorageBState,
+    this: u64,
+    pstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(base) = date_base_from_persist(this) else { return E_POINTER }
+    if !date_pin(mut state, base) { return E_POINTER }
+    let (unit_b, start_b, end_b, last_hr) = {
+        let u = match date_stream_read_exact(mut state, pstm, 4u64) {
+            .Ok((_, b)) => move b
+            .Err(hr) => {
+                date_unpin(mut state, base)
+                return hr
+            }
+        }
+        let s = match date_stream_read_exact(mut state, pstm, 8u64) {
+            .Ok((_, b)) => move b
+            .Err(hr) => {
+                date_unpin(mut state, base)
+                return hr
+            }
+        }
+        let (hr_e, e) = match date_stream_read_exact(mut state, pstm, 8u64) {
+            .Ok(pair) => move pair
+            .Err(hr) => {
+                date_unpin(mut state, base)
+                return hr
+            }
+        }
+        (move u, move s, move e, hr_e)
+    }
+    if state.date_objs.get_cloned(base) is .Some(cur) {
+        let next = cur
+        next.unit = rd_u32_le(unit_b.view_of(), 0u64) ?? 0u32
+        let s_lo = (rd_u32_le(start_b.view_of(), 0u64) ?? 0u32).to_u64()
+        let s_hi = (rd_u32_le(start_b.view_of(), 4u64) ?? 0u32).to_u64()
+        next.ft_start = s_lo | (s_hi << 32u64)
+        let e_lo = (rd_u32_le(end_b.view_of(), 0u64) ?? 0u32).to_u64()
+        let e_hi = (rd_u32_le(end_b.view_of(), 4u64) ?? 0u32).to_u64()
+        next.ft_end = e_lo | (e_hi << 32u64)
+        state.date_objs.insert(base, next)
+    }
+    date_unpin(mut state, base)
+    last_hr
+}
+
+priv fn date_persist_save(
+    mut state: WinstorageBState,
+    this: u64,
+    pstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(base) = date_base_from_persist(this) else { return E_POINTER }
+    let .Some(snap) = state.date_objs.get_cloned(base) else { return E_POINTER }
+    if snap.refs == 0u32 { return E_POINTER }
+    if !date_pin(mut state, base) { return E_POINTER }
+
+    let u_buf: [u8; 4] = [
+        (snap.unit & 0xFFu32).to_u8()
+        ((snap.unit >> 8u32) & 0xFFu32).to_u8()
+        ((snap.unit >> 16u32) & 0xFFu32).to_u8()
+        ((snap.unit >> 24u32) & 0xFFu32).to_u8()
+    ]
+    let hr1 = date_stream_write_exact(mut state, pstm, u_buf)
+    if hr1 < 0i32 {
+        date_unpin(mut state, base)
+        return hr1
+    }
+    let s_buf: [u8; 8] = [
+        (snap.ft_start & 0xFFu64).to_u8()
+        ((snap.ft_start >> 8u64) & 0xFFu64).to_u8()
+        ((snap.ft_start >> 16u64) & 0xFFu64).to_u8()
+        ((snap.ft_start >> 24u64) & 0xFFu64).to_u8()
+        ((snap.ft_start >> 32u64) & 0xFFu64).to_u8()
+        ((snap.ft_start >> 40u64) & 0xFFu64).to_u8()
+        ((snap.ft_start >> 48u64) & 0xFFu64).to_u8()
+        ((snap.ft_start >> 56u64) & 0xFFu64).to_u8()
+    ]
+    let hr2 = date_stream_write_exact(mut state, pstm, s_buf)
+    if hr2 < 0i32 {
+        date_unpin(mut state, base)
+        return hr2
+    }
+    let e_buf: [u8; 8] = [
+        (snap.ft_end & 0xFFu64).to_u8()
+        ((snap.ft_end >> 8u64) & 0xFFu64).to_u8()
+        ((snap.ft_end >> 16u64) & 0xFFu64).to_u8()
+        ((snap.ft_end >> 24u64) & 0xFFu64).to_u8()
+        ((snap.ft_end >> 32u64) & 0xFFu64).to_u8()
+        ((snap.ft_end >> 40u64) & 0xFFu64).to_u8()
+        ((snap.ft_end >> 48u64) & 0xFFu64).to_u8()
+        ((snap.ft_end >> 56u64) & 0xFFu64).to_u8()
+    ]
+    let hr3 = date_stream_write_exact(mut state, pstm, e_buf)
+    date_unpin(mut state, base)
+    hr3
+}
+
+priv fn dispatch_date_vtable(
+    mut state: WinstorageBState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    match slot {
+        0u64 => {
+            if !date_is_live(state, a.rcx) {
+                let _ = date_prepare_out_ptr(state, a.r8)
+                return hr_rax(E_POINTER)
+            }
+            hr_rax(date_qi_obj(mut state, a.rcx, a.rdx, a.r8))
+        }
+        1u64 => date_add_ref_base(mut state, a.rcx).to_u64()
+        2u64 => date_release_base(mut state, a.rcx).to_u64()
+        3u64 => hr_rax(date_get_unit_and_interval(state, a.rcx, a.rdx, a.r8, a.r9))
+        4u64 => hr_rax(date_set_unit_and_interval(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
+        5u64 => {
+            let .Some(base) = date_base_from_persist(a.rcx) else {
+                let _ = date_prepare_out_ptr(state, a.r8)
+                return hr_rax(E_POINTER)
+            }
+            if !date_is_live(state, base) {
+                let _ = date_prepare_out_ptr(state, a.r8)
+                return hr_rax(E_POINTER)
+            }
+            hr_rax(date_qi_obj(mut state, base, a.rdx, a.r8))
+        }
+        6u64 => {
+            let .Some(base) = date_base_from_persist(a.rcx) else { return 0u64 }
+            date_add_ref_base(mut state, base).to_u64()
+        }
+        7u64 => {
+            let .Some(base) = date_base_from_persist(a.rcx) else { return 0u64 }
+            date_release_base(mut state, base).to_u64()
+        }
+        8u64 | 9u64 | 12u64 => {
+            let .Some(base) = date_base_from_persist(a.rcx) else { return hr_rax(E_POINTER) }
+            if !date_is_live(state, base) { return hr_rax(E_POINTER) }
+            hr_rax(E_NOTIMPL)
+        }
+        10u64 => hr_rax(date_persist_load(mut state, a.rcx, a.rdx))
+        11u64 => hr_rax(date_persist_save(mut state, a.rcx, a.rdx))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+/// `windows_storage.dll` `#910` (`CreateDateGroupDescription`, ordinal-only).
+/// Also exported as a `pub fn` helper for sibling `views226` callers.
+pub fn create_date_group_description(
+    mut state: WinstorageBState,
+    unit: u32,
+    ft_start: u64,
+    ft_end: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    // Snapshot inputs before clearing a possibly aliased output slot.
+    let s_res = date_read_filetime(ft_start)
+    let e_res = date_read_filetime(ft_end)
+    let req = read_guid_checked(riid)
+    if date_prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let start = match s_res {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let end = match e_res {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(iid) = req else { return E_POINTER }
+    if state.date_objs.len() >= MAX_DATE_OBJS { return E_OUTOFMEMORY }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.date, state.vtables.date_persist])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.date_headers.insert(base, 16u64)
+    state.date_objs.insert(base, DateGroupObj {
+        refs: 1u32
+        pins: 0u32
+        unit
+        ft_start: start
+        ft_end: end
+    })
+    let hr = date_qi_iid(mut state, base, iid, ppv)
+    let _ = date_release_base(mut state, base)
+    hr
+}

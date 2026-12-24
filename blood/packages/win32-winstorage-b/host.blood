@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and
+// crates/win32-rt/src/misc/windows_storage/{date226,files124,filter226,
+// scn389,storage_links,storage_sort}.rs, with portions adapted from
+// Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed host service contract (`WinstorageBHost`, default
+/// `WinstorageBHost.Unavailable`) bridging `win32_winstorage_b` to
+/// `port-runner`, sibling `win32_winstorage_a` (`Global_WindowsStorage_*SCN`),
+/// `kernel32`, `advapi32`, `user32`, `ole32`, `combase`, `shlwapi`, `shcore`,
+/// `shell32`, `rstrtmgr`, and Win64 guest COM invocation.
+namespace win32_winstorage_b
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result of reading a registry value (`RegQueryValueExW`).
+@derive(Eq, Show)
+pub enum RegValueResult {
+    Found { pub ty: u32, pub data: Vec<u8> }
+    Err(u32)
+}
+
+/// Result of probing host symlink metadata for a normalized Windows path.
+@derive(Copy, Eq, Show)
+pub enum VfsMetaResult {
+    Found {
+        pub is_symlink: bool
+        pub is_dir: bool
+        pub is_file: bool
+        pub nlink: u64
+    }
+    NotFound
+    Err(u32)
+}
+
+/// Result of `RmGetList`.
+@derive(Copy, Eq, Show)
+pub struct RmGetListResult {
+    pub rc: u32
+    pub needed: u32
+    pub count: u32
+    pub reasons: u32
+}
+
+/// Thread/window tuple returned when `scn_spawn_worker` completes startup.
+@derive(Copy, Eq, Show)
+pub struct ScnWorkerStarted {
+    pub hwnd: u64
+    pub tid: u32
+}
+
+/// Host hook service for `win32_winstorage_b`. Defaults to `.Unavailable`.
+pub service WinstorageBHost default WinstorageBHost.Unavailable {
+    // Guest memory safety & Win64 callback invocation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn process_heap_size(ptr: u64) -> Option<u64>
+
+    // Allocators (`ole32` CoTaskMem, `kernel32` LocalAlloc/LocalFree)
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_owns(ptr: u64) -> bool
+    fn local_alloc_lptr(bytes: u64) -> HostPtrResult
+    fn local_free(ptr: u64) -> bool
+
+    // COM / OLE / shlwapi / shell32 / rstrtmgr / module
+    fn co_create_instance(clsid: Guid, outer: u64, clsctx: u32, iid: Guid) -> Result<u64, i32>
+    fn sh_co_create_instance(clsid: Guid, outer: u64, iid: Guid) -> Result<u64, i32>
+    fn sh_create_mem_stream(init_va: u64, init_len: u32) -> Result<u64, i32>
+    fn clsid_from_string(wide_z_va: u64) -> Option<Result<Guid, i32>>
+    fn prog_id_from_clsid(clsid: Guid) -> Result<str, i32>
+    fn assoc_create(clsid: Guid, iid: Guid) -> Result<u64, i32>
+    fn get_running_object_table(reserved: u32) -> Result<u64, i32>
+    fn create_file_moniker(path_z_va: u64) -> Result<u64, i32>
+    fn il_clone(pidl_va: u64) -> HostPtrResult
+    fn il_combine(pidl1_va: u64, pidl2_va: u64) -> HostPtrResult
+    fn il_free(pidl_va: u64) -> bool
+    fn sh_simple_idlist_from_path(path_z_va: u64) -> u64
+    fn sh_get_path_from_idlist_w(pidl_va: u64, out_buf_va: u64) -> bool
+    fn sh_bind_to_object(psf_va: u64, pidl_va: u64, pbc_va: u64, iid: Guid) -> Result<u64, i32>
+    fn get_module_file_name_w(hmodule: u64) -> Option<str>
+
+    fn rm_start_session(key_buf_va: u64) -> Result<u32, u32>
+    fn rm_register_resource(session: u32, path_z_va: u64) -> u32
+    fn rm_get_list(session: u32, infos_va: u64, count: u32) -> RmGetListResult
+    fn rm_end_session(session: u32) -> u32
+
+    // Registry (`advapi32`)
+    fn reg_open_key_ex_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value_ex_w(hkey: u64, value_name: Option<str>, max_bytes: u32) -> RegValueResult
+    fn reg_enum_key_ex_w(hkey: u64, index: u32) -> Result<str, u32>
+    fn reg_get_value_sz_w(root: u64, subkey: str, value_name: Option<str>, max_bytes: u32) -> Result<Vec<u16>, u32>
+
+    // VFS / filesystem / profile (`CreateLocalizationDesktopIni`)
+    fn vfs_check_symlink_meta(win_path: str, write: bool) -> VfsMetaResult
+    fn get_file_attributes_w(win_path: str) -> Result<u32, u32>
+    fn set_file_attributes_w(win_path: str, attrs: u32) -> Result<(), u32>
+    fn create_file_write_new(win_path: str, attrs: u32, data: [u8]) -> Result<(), u32>
+    fn write_private_profile_string_w(section: str, key: str, value: Option<str>, file_path: str) -> Result<(), u32>
+
+    // SCN / User32 / Threading (`scn389`)
+    fn get_current_process_id() -> u32
+    fn get_current_thread_id() -> u32
+    fn scn_enter_cs() -> bool
+    fn scn_leave_cs()
+    fn scn_cas_hwnd(expected: u64, new_val: u64) -> bool
+    fn get_shell_change_notify_window() -> u64
+    fn refresh_notify_worker(hwnd: u64, tid: u32, wndproc: u64) -> bool
+    /// Spawn the STA `ChangeNotify` worker thread without re-entering
+    /// `WinstorageBState` while blocked: configure thread description
+    /// `"ChangeNotify"`, `CoInitializeEx(COINIT_APARTMENTTHREADED)`,
+    /// `SHCreateWorkerWindowW(wndproc_va, NULL, 0, 0, 0, generation)`,
+    /// `ChangeWindowMessageFilterEx` for `SCN_FILTER_MESSAGES`, and
+    /// `SetShellChangeNotifyWindow(hwnd)`. Wait boundedly (5s) for startup,
+    /// then run `GetMessageW`/`TranslateMessage`/`DispatchMessageW` and call
+    /// `scn_worker_teardown(mut state, hwnd)` before `CoUninitialize`.
+    fn scn_spawn_worker(generation: u64, wndproc_va: u64) -> Result<ScnWorkerStarted, u32>
+    fn destroy_window(hwnd: u64) -> bool
+    fn is_window(hwnd: u64) -> bool
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32)
+    fn post_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool
+    fn post_quit_message(exit_code: i32)
+    fn def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64
+    fn get_foreground_window() -> u64
+    fn register_window_message_w(name: str) -> u32
+    fn send_message_timeout_w(
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        flags: u32,
+        timeout_ms: u32,
+    ) -> Option<u64>
+    fn scn_snapshot_shared_packet(handle: u64, pid: u32, consume: bool, max_bytes: u64) -> Option<Vec<u8>>
+    fn scn_register_subscription(
+        client_hwnd: u64,
+        sources: i32,
+        events: i32,
+        msg: u32,
+        pidl: Option<Vec<u8>>,
+        recursive: bool,
+    ) -> Option<u64>
+    fn scn_subscription_live(sub_id: u64) -> bool
+    fn scn_subscription_remove(sub_id: u64) -> bool
+    fn scn_notify_receive(event: i32, flags: u32, pidl1: Option<Vec<u8>>, pidl2: Option<Vec<u8>>)
+    fn scn_notify_suspend_resume(suspend: bool, pidl: [u8], recursive: bool) -> bool
+}
+
+/// Fail-closed default `WinstorageBHost` layer when no external host is wired.
+pub layer WinstorageBHost.Unavailable: WinstorageBHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+    fn local_alloc_lptr(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn co_create_instance(_clsid: Guid, _outer: u64, _clsctx: u32, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_co_create_instance(_clsid: Guid, _outer: u64, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_mem_stream(_init_va: u64, _init_len: u32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn clsid_from_string(_wide_z_va: u64) -> Option<Result<Guid, i32>> { .None }
+    fn prog_id_from_clsid(_clsid: Guid) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn assoc_create(_clsid: Guid, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn get_running_object_table(_reserved: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_file_moniker(_path_z_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn il_clone(_pidl_va: u64) -> HostPtrResult { .Unavailable }
+    fn il_combine(_pidl1_va: u64, _pidl2_va: u64) -> HostPtrResult { .Unavailable }
+    fn il_free(_pidl_va: u64) -> bool { false }
+    fn sh_simple_idlist_from_path(_path_z_va: u64) -> u64 { 0u64 }
+    fn sh_get_path_from_idlist_w(_pidl_va: u64, _out_buf_va: u64) -> bool { false }
+    fn sh_bind_to_object(_psf_va: u64, _pidl_va: u64, _pbc_va: u64, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn get_module_file_name_w(_hmodule: u64) -> Option<str> { .None }
+
+    fn rm_start_session(_key_buf_va: u64) -> Result<u32, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn rm_register_resource(_session: u32, _path_z_va: u64) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn rm_get_list(_session: u32, _infos_va: u64, _count: u32) -> RmGetListResult {
+        RmGetListResult { rc: ERROR_CALL_NOT_IMPLEMENTED, needed: 0u32, count: 0u32, reasons: 0u32 }
+    }
+    fn rm_end_session(_session: u32) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+
+    fn reg_open_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn reg_query_value_ex_w(_hkey: u64, _value_name: Option<str>, _max_bytes: u32) -> RegValueResult {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn reg_enum_key_ex_w(_hkey: u64, _index: u32) -> Result<str, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn reg_get_value_sz_w(_root: u64, _subkey: str, _value_name: Option<str>, _max_bytes: u32) -> Result<Vec<u16>, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+
+    fn vfs_check_symlink_meta(_win_path: str, _write: bool) -> VfsMetaResult {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_file_attributes_w(_win_path: str) -> Result<u32, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn set_file_attributes_w(_win_path: str, _attrs: u32) -> Result<(), u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn create_file_write_new(_win_path: str, _attrs: u32, _data: [u8]) -> Result<(), u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn write_private_profile_string_w(
+        _section: str,
+        _key: str,
+        _value: Option<str>,
+        _file_path: str,
+    ) -> Result<(), u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+
+    fn get_current_process_id() -> u32 { 0u32 }
+    fn get_current_thread_id() -> u32 { 0u32 }
+    fn scn_enter_cs() -> bool { false }
+    fn scn_leave_cs() {}
+    fn scn_cas_hwnd(_expected: u64, _new_val: u64) -> bool { false }
+    fn get_shell_change_notify_window() -> u64 { 0u64 }
+    fn refresh_notify_worker(_hwnd: u64, _tid: u32, _wndproc: u64) -> bool { false }
+    fn scn_spawn_worker(_generation: u64, _wndproc_va: u64) -> Result<ScnWorkerStarted, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_window_thread_process_id(_hwnd: u64) -> (u32, u32) { (0u32, 0u32) }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> bool { false }
+    fn post_quit_message(_exit_code: i32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn send_message_timeout_w(
+        _hwnd: u64,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+        _flags: u32,
+        _timeout_ms: u32,
+    ) -> Option<u64> {
+        .None
+    }
+    fn scn_snapshot_shared_packet(
+        _handle: u64,
+        _pid: u32,
+        _consume: bool,
+        _max_bytes: u64,
+    ) -> Option<Vec<u8>> {
+        .None
+    }
+    fn scn_register_subscription(
+        _client_hwnd: u64,
+        _sources: i32,
+        _events: i32,
+        _msg: u32,
+        _pidl: Option<Vec<u8>>,
+        _recursive: bool,
+    ) -> Option<u64> {
+        .None
+    }
+    fn scn_subscription_live(_sub_id: u64) -> bool { false }
+    fn scn_subscription_remove(_sub_id: u64) -> bool { false }
+    fn scn_notify_receive(
+        _event: i32,
+        _flags: u32,
+        _pidl1: Option<Vec<u8>>,
+        _pidl2: Option<Vec<u8>>,
+    ) {}
+    fn scn_notify_suspend_resume(_suspend: bool, _pidl: [u8], _recursive: bool) -> bool { false }
+}

@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/files124.rs
+// (`CViewSettings_CreateInstance`, `LocalKeyStore`, `IObjectWithSite`,
+// `IViewSettings`), with portions adapted from Wine 12.0-rc2.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CViewSettings` core lifecycle (with pinned deferred COM release),
+/// `LocalKeyStore` (`IPropertyKeyStore`), `IObjectWithSite`, change-event
+/// notification, lazy column discovery, `IPropertyBag` helpers, and core
+/// `IViewSettings` methods.
+namespace win32_winstorage_b
+
+priv const FLVM_DETAILS: i32 = 1i32
+priv const FLVM_TILES: i32 = 2i32
+priv const FLVM_ICONS: i32 = 3i32
+priv const FLVM_LIST: i32 = 4i32
+priv const FLVM_CONTENT: i32 = 5i32
+
+priv const VSCE_VIEWMODE: u32 = 0x0001u32
+priv const VSCE_ICONSIZE: u32 = 0x0002u32
+priv const VSCE_SORT: u32 = 0x0004u32
+priv const VSCE_GROUPBY: u32 = 0x0008u32
+priv const VSCE_FOLDERFLAGS: u32 = 0x0010u32
+priv const VSCE_COLUMNS: u32 = 0x0020u32
+priv const VSCE_GROUPSUBSET: u32 = 0x0040u32
+priv const VSCE_GROUPSTATE: u32 = 0x0080u32
+priv const VSCE_RELOAD_ALL: u32 = 0x039Fu32
+
+priv const CM_MASK_WIDTH: u32 = 0x0001u32
+priv const CM_MASK_DEFAULTWIDTH: u32 = 0x0002u32
+priv const CM_MASK_IDEALWIDTH: u32 = 0x0004u32
+priv const CM_MASK_NAME: u32 = 0x0008u32
+priv const CM_MASK_STATE: u32 = 0x0010u32
+priv const CM_STATE_VISIBLE: u32 = 0x0001u32
+priv const CM_ENUM_ALL: u32 = 1u32
+priv const CM_ENUM_VISIBLE: u32 = 2u32
+
+priv const MAX_COLUMNS: u64 = 512u64
+priv const MAX_SINKS: u64 = 1024u64
+priv const MAX_GROUP_STATES: u64 = 4096u64
+priv const VT_UI4_U16: u16 = 19u16
+priv const VT_I4_U16: u16 = 3u16
+
+// ---------------------------------------------------------------------------
+// LocalKeyStore (IPropertyKeyStore)
+// ---------------------------------------------------------------------------
+
+priv fn create_lks(mut state: WinstorageBState, move keys: Vec<PropertyKey>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let base = alloc_com_header(mut state, [state.vtables.lks])
+    if base == 0u64 { return 0u64 }
+    state.lks_objs.insert(base, LocalKeyStoreObj { refs: 1u32, keys: move keys })
+    base
+}
+
+priv fn dispatch_lks(
+    mut state: WinstorageBState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    match slot {
+        0u64 => {
+            if prepare_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Some(iid) = read_guid_checked(a.rdx) else { return hr_rax(E_POINTER) }
+            if !state.lks_objs.contains(a.rcx) { return hr_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_KEY_STORE {
+                if state.lks_objs.remove(a.rcx) is .Some(o) {
+                    o.refs = sat_add32(o.refs, 1u32)
+                    state.lks_objs.insert(a.rcx, move o)
+                }
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                hr_rax(S_OK)
+            } else {
+                hr_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(o) = state.lks_objs.remove(a.rcx) else { return 0u64 }
+            o.refs = sat_add32(o.refs, 1u32)
+            let r = o.refs
+            state.lks_objs.insert(a.rcx, move o)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(o) = state.lks_objs.remove(a.rcx) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut state, a.rcx)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            state.lks_objs.insert(a.rcx, move o)
+            r.to_u64()
+        }
+        3u64 => {
+            let .Some(o) = state.lks_objs.get_view(a.rcx) else { return hr_rax(E_POINTER) }
+            let n = o.keys.len().to_u32().cast_signed()
+            hr_rax(match write_i32_checked(state, a.rdx, n) { .Ok(()) => S_OK, .Err(e) => e })
+        }
+        4u64 => {
+            let .Some(o) = state.lks_objs.get_view(a.rcx) else { return hr_rax(E_POINTER) }
+            let idx = a.i32(1u64)
+            if idx < 0i32 || idx.cast_unsigned().to_u64() >= o.keys.len() {
+                return hr_rax(E_INVALIDARG)
+            }
+            let k = o.keys[idx.cast_unsigned().to_u64()]
+            hr_rax(match write_pkey_checked(state, a.r8, k) { .Ok(()) => S_OK, .Err(e) => e })
+        }
+        5u64 => {
+            let .Some(k) = read_pkey_checked(a.rdx) else { return hr_rax(E_POINTER) }
+            let .Some(o) = state.lks_objs.remove(a.rcx) else { return hr_rax(E_POINTER) }
+            if o.keys.len() >= MAX_COLUMNS {
+                state.lks_objs.insert(a.rcx, move o)
+                return hr_rax(E_OUTOFMEMORY)
+            }
+            o.keys.push(k)
+            state.lks_objs.insert(a.rcx, move o)
+            hr_rax(S_OK)
+        }
+        6u64 => {
+            let idx = a.i32(1u64)
+            let .Some(o) = state.lks_objs.remove(a.rcx) else { return hr_rax(E_POINTER) }
+            if idx < 0i32 || idx.cast_unsigned().to_u64() >= o.keys.len() {
+                state.lks_objs.insert(a.rcx, move o)
+                return hr_rax(E_INVALIDARG)
+            }
+            let skip = idx.cast_unsigned().to_u64()
+            let next: Vec<PropertyKey> = Vec.with_capacity(o.keys.len() - 1u64)
+            for i in 0u64..o.keys.len() {
+                if i != skip { next.push(o.keys[i]) }
+            }
+            o.keys = move next
+            state.lks_objs.insert(a.rcx, move o)
+            hr_rax(S_OK)
+        }
+        7u64 => {
+            let .Some(o) = state.lks_objs.get_view(a.rcx) else { return hr_rax(E_POINTER) }
+            let .Some(k) = read_pkey_checked(a.rdx) else { return hr_rax(E_POINTER) }
+            hr_rax(if o.keys.contains(k) { S_OK } else { S_FALSE })
+        }
+        8u64 => {
+            let .Some(k) = read_pkey_checked(a.rdx) else { return hr_rax(E_POINTER) }
+            let .Some(o) = state.lks_objs.remove(a.rcx) else { return hr_rax(E_POINTER) }
+            let found = false
+            let next: Vec<PropertyKey> = Vec.with_capacity(o.keys.len())
+            for i in 0u64..o.keys.len() {
+                if !found && o.keys[i] == k {
+                    found = true
+                } else {
+                    next.push(o.keys[i])
+                }
+            }
+            o.keys = move next
+            state.lks_objs.insert(a.rcx, move o)
+            hr_rax(if found { S_OK } else { TYPE_E_ELEMENTNOTFOUND })
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CViewSettings lifecycle, pinning, and deferred COM release
+// ---------------------------------------------------------------------------
+
+priv fn vs_default_values() -> ViewDefaults {
+    ViewDefaults {
+        view_mode: FLVM_DETAILS
+        image_size: 16u32
+        folder_flags: 0u32
+        group_by: PKEY_NULL
+        group_asc: TRUE_VAL
+    }
+}
+
+priv fn vs_default_columns() -> Vec<ColumnEntry> {
+    let out: Vec<ColumnEntry> = []
+    out.push(ColumnEntry {
+        key: PKEY_ITEM_NAME_DISPLAY, name: "Name", visible: true
+        width: 240u32, default_width: 240u32, ideal_width: 240u32, lv_fmt: 0u32, col_state: 0x11u32
+    })
+    out.push(ColumnEntry {
+        key: PKEY_DATE_MODIFIED, name: "Date modified", visible: true
+        width: 140u32, default_width: 140u32, ideal_width: 140u32, lv_fmt: 0u32, col_state: 0x13u32
+    })
+    out.push(ColumnEntry {
+        key: PKEY_ITEM_TYPE_TEXT, name: "Type", visible: true
+        width: 120u32, default_width: 120u32, ideal_width: 120u32, lv_fmt: 0u32, col_state: 0x11u32
+    })
+    out.push(ColumnEntry {
+        key: PKEY_SIZE, name: "Size", visible: true
+        width: 96u32, default_width: 96u32, ideal_width: 96u32, lv_fmt: 1u32, col_state: 0x12u32
+    })
+    move out
+}
+
+priv fn vs_slot_for_iid(iid: Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN || iid == IID_IOBJECT_WITH_SITE { .Some(0u64) }
+    else if iid == IID_IVIEW_SETTINGS { .Some(1u64) }
+    else if iid == IID_ICOLUMN_MANAGER { .Some(2u64) }
+    else if iid == IID_IOBJECT_PROVIDER { .Some(3u64) }
+    else if iid == IID_IPERSIST || iid == IID_IPERSIST_FOLDER { .Some(4u64) }
+    else { .None }
+}
+
+priv fn vs_base_at(p: u64, slot_idx: u64) -> Option<u64> {
+    if p == 0u64 { return .None }
+    let .Some(base) = checked_sub64(p, slot_idx * 8u64) else { return .None }
+    if base == 0u64 { .None } else { .Some(base) }
+}
+
+priv fn vs_pin(mut state: WinstorageBState, base: u64) -> bool {
+    let .Some(obj) = state.vs_objs.remove(base) else { return false }
+    let ok = obj.refs > 0u32 && !obj.retired
+    if ok { obj.pins = sat_add32(obj.pins, 1u32) }
+    state.vs_objs.insert(base, move obj)
+    ok
+}
+
+priv fn vs_release_list(mut state: WinstorageBState, list: Vec<u64>) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    for i in 0u64..list.len() {
+        let p = list[i]
+        if p != 0u64 { let _ = com_call_release(mut state, p) }
+    }
+}
+
+priv fn vs_unpin(mut state: WinstorageBState, base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let .Some(obj) = state.vs_objs.remove(base) else { return }
+    if obj.pins > 0u32 { obj.pins -= 1u32 }
+    if obj.pins == 0u32 && obj.refs == 0u32 {
+        let to_rel: Vec<u64> = []
+        for i in 0u64..obj.sinks.len() { to_rel.push(obj.sinks[i].sink_va) }
+        if obj.sort_columns_va != 0u64 { to_rel.push(obj.sort_columns_va) }
+        if obj.psf_va != 0u64 { to_rel.push(obj.psf_va) }
+        if obj.site_va != 0u64 { to_rel.push(obj.site_va) }
+        for i in 0u64..obj.deferred_releases.len() { to_rel.push(obj.deferred_releases[i]) }
+        free_com_header(mut state, base)
+        vs_release_list(mut state, to_rel)
+        return
+    }
+    let drained: Vec<u64> = []
+    if obj.pins == 0u32 && obj.deferred_releases.len() > 0u64 {
+        drained = move obj.deferred_releases
+        obj.deferred_releases = []
+    }
+    state.vs_objs.insert(base, move obj)
+    vs_release_list(mut state, drained)
+}
+
+priv fn vs_addref_base(mut state: WinstorageBState, base: u64) -> u32 {
+    let .Some(obj) = state.vs_objs.remove(base) else { return 0u32 }
+    let out = if obj.refs > 0u32 && !obj.retired {
+        obj.refs = sat_add32(obj.refs, 1u32)
+        obj.refs
+    } else {
+        0u32
+    }
+    state.vs_objs.insert(base, move obj)
+    out
+}
+
+priv fn vs_release_base(mut state: WinstorageBState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let .Some(obj) = state.vs_objs.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 || obj.retired {
+        state.vs_objs.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let rem = obj.refs
+    if obj.refs == 0u32 {
+        obj.retired = true
+        if obj.pins == 0u32 {
+            let to_rel: Vec<u64> = []
+            for i in 0u64..obj.sinks.len() { to_rel.push(obj.sinks[i].sink_va) }
+            if obj.sort_columns_va != 0u64 { to_rel.push(obj.sort_columns_va) }
+            if obj.psf_va != 0u64 { to_rel.push(obj.psf_va) }
+            if obj.site_va != 0u64 { to_rel.push(obj.site_va) }
+            for i in 0u64..obj.deferred_releases.len() { to_rel.push(obj.deferred_releases[i]) }
+            free_com_header(mut state, base)
+            vs_release_list(mut state, to_rel)
+            return 0u32
+        }
+    }
+    state.vs_objs.insert(base, move obj)
+    rem
+}
+
+priv fn vs_retire_com_ptr(mut obj: ViewSettingsObj, ptr: u64) {
+    if ptr != 0u64 { obj.deferred_releases.push(ptr) }
+}
+
+priv fn vs_qi_base(
+    mut state: WinstorageBState,
+    base: u64,
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(slot_idx) = vs_slot_for_iid(iid) else { return E_NOINTERFACE }
+    if vs_addref_base(mut state, base) == 0u32 { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, base + slot_idx * 8u64)
+    S_OK
+}
+
+priv fn vs_qi_at(
+    mut state: WinstorageBState,
+    p: u64,
+    slot_idx: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(base) = vs_base_at(p, slot_idx) else { return E_POINTER }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    vs_qi_base(mut state, base, iid, ppv)
+}
+
+// ---------------------------------------------------------------------------
+// Change-event notification, column discovery, and IPropertyBag helpers
+// ---------------------------------------------------------------------------
+
+priv fn vs_fire_change(mut state: WinstorageBState, base: u64, flags: u32) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if flags == 0u32 { return }
+    let sinks: Vec<u64> = []
+    if state.vs_objs.remove(base) is .Some(obj) {
+        if obj.batch_depth > 0u32 {
+            obj.pending_change_flags = obj.pending_change_flags | flags
+            state.vs_objs.insert(base, move obj)
+            return
+        }
+        for i in 0u64..obj.sinks.len() { sinks.push(obj.sinks[i].sink_va) }
+        state.vs_objs.insert(base, move obj)
+    } else {
+        return
+    }
+    for i in 0u64..sinks.len() {
+        let s_va = sinks[i]
+        let (hr, target_raw) = com_call_qi(mut state, s_va, IID_IVIEW_SETTINGS_EVENT_SINK)
+        if hr >= 0i32 && target_raw != 0u64 {
+            if com_adopt_checked(mut state, target_raw, [3u64], E_FAIL) is .Ok(target) {
+                let _ = com_call_hr(mut state, target, 3u64, [flags.to_u64()])
+                let _ = com_call_release(mut state, target)
+            }
+        } else {
+            let _ = com_call_hr(mut state, s_va, 3u64, [flags.to_u64()])
+        }
+    }
+}
+
+priv fn vs_ensure_columns(mut state: WinstorageBState, base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let psf_va: u64 = match state.vs_objs.get_view(base) {
+        .Some(o) => {
+            if o.columns_loaded { return }
+            o.psf_va
+        }
+        .None => return
+    }
+    let has_psf = psf_va != 0u64
+    let discovered: Vec<ColumnEntry> = []
+    if has_psf {
+        let sc = priv_alloc_zero(mut state, SHELLDETAILS_BYTES + PROPERTYKEY_SIZE + 4u64)
+        if sc != 0u64 {
+            let pk_va = sc
+            let st_va = sc + PROPERTYKEY_SIZE
+            let sd_va = sc + PROPERTYKEY_SIZE + 4u64
+            for idx in 0u64..64u64 {
+                let _ = guest_zero(pk_va, PROPERTYKEY_SIZE)
+                let hr = com_call_hr(mut state, psf_va, 19u64, [idx, pk_va])
+                let key = guest_read_pkey_raw(pk_va)
+                if hr < 0i32 || key == PKEY_NULL { break }
+                let dup = false
+                for j in 0u64..discovered.len() {
+                    if discovered[j].key == key { dup = true }
+                }
+                if dup { continue }
+                port_guest_mem.GuestMemSys.wr_u32(st_va, 0x11u32)
+                let _ = com_call_hr(mut state, psf_va, 16u64, [idx, st_va])
+                let col_state = port_guest_mem.GuestMemSys.rd_u32(st_va)
+                let visible = (col_state & 0x10u32) != 0u32
+
+                let _ = guest_zero(sd_va, SHELLDETAILS_BYTES)
+                let name = ""
+                let lv_fmt: u32 = 0u32
+                let width: u32 = 120u32
+                if com_call_hr(mut state, psf_va, 18u64, [0u64, idx, sd_va]) >= 0i32 {
+                    lv_fmt = port_guest_mem.GuestMemSys.rd_u32(sd_va)
+                    let cx_char = port_guest_mem.GuestMemSys.rd_u32(sd_va + 4u64)
+                    if cx_char > 0u32 && cx_char <= 256u32 { width = cx_char * 8u32 }
+                    let u_type = port_guest_mem.GuestMemSys.rd_u32(sd_va + 8u64)
+                    if u_type == STRRET_WSTR {
+                        let wstr = port_guest_mem.GuestMemSys.rd_u64(sd_va + 16u64)
+                        if wstr != 0u64 {
+                            if read_wide_z_checked(wstr, 260u64) is .Ok(u) {
+                                name = decode_utf16_lossy(u.view_of())
+                            }
+                            task_free_if_owned(mut state, wstr)
+                        }
+                    } else if u_type == STRRET_CSTR {
+                        let bytes: Vec<u8> = []
+                        for k in 0u64..260u64 {
+                            let b = port_guest_mem.GuestMemSys.rd_u8(sd_va + 16u64 + k)
+                            if b == 0u8 { break }
+                            bytes.push(b)
+                        }
+                        name = match try std.text.from_utf8(bytes) {
+                            .Ok(s) => move s
+                            .Err(_) => ""
+                        }
+                    }
+                }
+                discovered.push(ColumnEntry {
+                    key, name: move name, visible, width, default_width: width, ideal_width: width
+                    lv_fmt, col_state
+                })
+            }
+            priv_free(mut state, sc)
+        }
+    }
+    if !has_psf && discovered.is_empty() {
+        discovered = vs_default_columns()
+    }
+    if state.vs_objs.remove(base) is .Some(obj) {
+        if !obj.columns_loaded {
+            obj.columns = move discovered
+            obj.columns_loaded = true
+        }
+        state.vs_objs.insert(base, move obj)
+    }
+}
+
+priv fn image_size_for_view_mode(mode: i32) -> u32 {
+    if mode == FLVM_TILES || mode == FLVM_ICONS { 48u32 }
+    else if mode == FLVM_CONTENT { 32u32 }
+    else { 16u32 }
+}
+
+priv fn legacy_fvm_from_logical(mode: i32) -> u32 {
+    if mode == FLVM_TILES { 6u32 }
+    else if mode == FLVM_ICONS { 1u32 }
+    else if mode == FLVM_LIST { 3u32 }
+    else if mode == FLVM_CONTENT { 8u32 }
+    else { 4u32 }
+}
+
+priv fn vs_acquire_property_bag(mut state: WinstorageBState, base: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let site_va = match state.vs_objs.get_view(base) {
+        .Some(o) => o.site_va
+        .None => return .None
+    }
+    if site_va == 0u64 { return .None }
+    let (hr1, bag_raw) = com_call_qi(mut state, site_va, IID_IPROPERTY_BAG)
+    if hr1 >= 0i32 && bag_raw != 0u64 {
+        if com_adopt_checked(mut state, bag_raw, [3u64, 4u64], E_FAIL) is .Ok(b) {
+            return .Some(b)
+        }
+    }
+    let (hr2, sp_raw) = com_call_qi(mut state, site_va, IID_ISERVICE_PROVIDER)
+    if hr2 >= 0i32 && sp_raw != 0u64 {
+        if com_adopt_checked(mut state, sp_raw, [3u64], E_FAIL) is .Ok(sp) {
+            let sc = priv_alloc_zero(mut state, 24u64)
+            if sc != 0u64 {
+                guest_write_guid_raw(sc, IID_IPROPERTY_BAG)
+                let hr3 = com_call_hr(mut state, sp, 3u64, [sc, sc, sc + 16u64])
+                let bag2 = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                priv_free(mut state, sc)
+                let _ = com_call_release(mut state, sp)
+                if hr3 >= 0i32 && bag2 != 0u64 {
+                    if com_adopt_checked(mut state, bag2, [3u64, 4u64], E_FAIL) is .Ok(b) {
+                        return .Some(b)
+                    }
+                }
+                return .None
+            }
+            let _ = com_call_release(mut state, sp)
+        }
+    }
+    .None
+}
+
+priv fn bag_write_dword(mut state: WinstorageBState, bag: u64, name: str, val: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let name_va = match alloc_priv_wide_str(mut state, name) { .Ok(p) => p, .Err(hr) => return hr }
+    let v_va = priv_alloc_zero(mut state, VARIANT_SIZE)
+    if v_va == 0u64 {
+        priv_free(mut state, name_va)
+        return E_OUTOFMEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u16(v_va, VT_UI4_U16)
+    port_guest_mem.GuestMemSys.wr_u64(v_va + 8u64, val.to_u64())
+    let hr = com_call_hr(mut state, bag, 4u64, [name_va, v_va])
+    priv_free(mut state, v_va)
+    priv_free(mut state, name_va)
+    hr
+}
+
+priv fn bag_read_dword(mut state: WinstorageBState, bag: u64, name: str) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let .Ok(name_va) = alloc_priv_wide_str(mut state, name) else { return .None }
+    let v_va = priv_alloc_zero(mut state, VARIANT_SIZE)
+    if v_va == 0u64 {
+        priv_free(mut state, name_va)
+        return .None
+    }
+    port_guest_mem.GuestMemSys.wr_u16(v_va, VT_UI4_U16)
+    let hr = com_call_hr(mut state, bag, 3u64, [name_va, v_va, 0u64])
+    let vt = port_guest_mem.GuestMemSys.rd_u16(v_va)
+    let val = port_guest_mem.GuestMemSys.rd_u32(v_va + 8u64)
+    priv_free(mut state, v_va)
+    priv_free(mut state, name_va)
+    if hr >= 0i32 && (vt == VT_UI4_U16 || vt == VT_I4_U16) { .Some(val) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// IObjectWithSite & core IViewSettings (slots 3..=14)
+// ---------------------------------------------------------------------------
+
+priv fn vs_set_site(mut state: WinstorageBState, base: u64, punk_site: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if !vs_pin(mut state, base) { return E_POINTER }
+    defer { vs_unpin(mut state, base) }
+    let empty: [u64; 0] = []
+    let next_va: u64 = if punk_site == 0u64 {
+        0u64
+    } else {
+        match com_retain_checked(mut state, punk_site, empty) { .Ok(g) => g, .Err(hr) => return hr }
+    }
+    if state.vs_objs.remove(base) is .Some(obj) {
+        let old = obj.site_va
+        obj.site_va = next_va
+        vs_retire_com_ptr(mut obj, old)
+        state.vs_objs.insert(base, move obj)
+    }
+    S_OK
+}
+
+priv fn vs_get_site(mut state: WinstorageBState, base: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    if !vs_pin(mut state, base) { return E_POINTER }
+    defer { vs_unpin(mut state, base) }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    let site_va = match state.vs_objs.get_view(base) { .Some(o) => o.site_va, .None => return E_POINTER }
+    if site_va == 0u64 { return E_FAIL }
+    let (hr, out) = com_call_qi(mut state, site_va, iid)
+    if hr < 0i32 { return hr }
+    if out == 0u64 { return E_NOINTERFACE }
+    pin_and_write_out_ptr_hr(mut state, ppv, out, hr)
+}
+
+priv fn vs_get_sort_columns(mut state: WinstorageBState, base: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    if !vs_pin(mut state, base) { return E_POINTER }
+    defer { vs_unpin(mut state, base) }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    let sort_va = match state.vs_objs.get_view(base) { .Some(o) => o.sort_columns_va, .None => return E_POINTER }
+    if sort_va == 0u64 {
+        let def_col = SortColumn { propkey: PKEY_ITEM_NAME_DISPLAY, direction: 1i32 }
+        let sc = priv_alloc_zero(mut state, 8u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let hr_c = sca_create_from_slice(mut state, 0u32, [def_col], IID_ISORT_COLUMN_ARRAY, sc)
+        let raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+        priv_free(mut state, sc)
+        if hr_c < 0i32 { return hr_c }
+        let created = match com_adopt_checked(mut state, raw, [0u64, 3u64, 4u64], E_FAIL) {
+            .Ok(g) => g
+            .Err(hr) => return hr
+        }
+        if state.vs_objs.remove(base) is .Some(obj) {
+            if obj.sort_columns_va != 0u64 {
+                sort_va = obj.sort_columns_va
+                vs_retire_com_ptr(mut obj, created)
+            } else {
+                obj.sort_columns_va = created
+                sort_va = created
+            }
+            state.vs_objs.insert(base, move obj)
+        }
+    }
+    let (hr, out) = com_call_qi(mut state, sort_va, iid)
+    if hr < 0i32 { return hr }
+    if out == 0u64 { return E_NOINTERFACE }
+    pin_and_write_out_ptr_hr(mut state, ppv, out, hr)
+}
+
+priv fn vs_set_sort_columns(mut state: WinstorageBState, base: u64, psca: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if !vs_pin(mut state, base) { return E_POINTER }
+    defer { vs_unpin(mut state, base) }
+    let next_va: u64 = if psca == 0u64 {
+        0u64
+    } else {
+        match com_retain_checked(mut state, psca, [3u64, 4u64]) { .Ok(g) => g, .Err(hr) => return hr }
+    }
+    if state.vs_objs.remove(base) is .Some(obj) {
+        let old = obj.sort_columns_va
+        obj.sort_columns_va = next_va
+        vs_retire_com_ptr(mut obj, old)
+        state.vs_objs.insert(base, move obj)
+    }
+    vs_fire_change(mut state, base, VSCE_SORT)
+    S_OK
+}
+
+priv fn vs_dispatch_basic(
+    mut state: WinstorageBState,
+    base: u64,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if !vs_pin(mut state, base) { return E_POINTER }
+    defer { vs_unpin(mut state, base) }
+    match slot {
+        3u64 => {
+            if a.rdx != 0u64 && !writable_guest_bytes(state, a.rdx, PROPERTYKEY_SIZE) { return E_POINTER }
+            if a.r8 != 0u64 && !writable_guest_bytes(state, a.r8, 4u64) { return E_POINTER }
+            let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
+            let k = o.group_by
+            let asc = o.group_asc
+            if a.rdx != 0u64 { guest_write_pkey_raw(a.rdx, k) }
+            if a.r8 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a.r8, asc.cast_unsigned()) }
+            S_OK
+        }
+        4u64 => {
+            let .Some(key) = read_pkey_checked(a.rdx) else { return E_POINTER }
+            let asc = if a.i32(2u64) != 0i32 { TRUE_VAL } else { FALSE_VAL }
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                changed = obj.group_by != key || (key != PKEY_NULL && obj.group_asc != asc)
+                obj.group_by = key
+                obj.group_asc = if key == PKEY_NULL { TRUE_VAL } else { asc }
+                state.vs_objs.insert(base, move obj)
+            }
+            if changed { vs_fire_change(mut state, base, VSCE_GROUPBY) }
+            S_OK
+        }
+        5u64 => {
+            let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
+            let m = o.view_mode
+            match write_i32_checked(state, a.rdx, m) { .Ok(()) => S_OK, .Err(e) => e }
+        }
+        6u64 => {
+            let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
+            let sz = o.image_size
+            match write_u32_checked(state, a.rdx, sz) { .Ok(()) => S_OK, .Err(e) => e }
+        }
+        7u64 => {
+            let lvm = a.i32(1u64)
+            let u_size = a.u32(2u64)
+            if lvm != -1i32 && (lvm < FLVM_DETAILS || lvm > FLVM_CONTENT) { return E_INVALIDARG }
+            let flags: u32 = 0u32
+            if state.vs_objs.remove(base) is .Some(obj) {
+                let tm = if lvm == -1i32 { obj.view_mode } else { lvm }
+                let ts = if u_size == std.u32.MAX { image_size_for_view_mode(tm) } else { u_size }
+                if obj.view_mode != tm {
+                    obj.view_mode = tm
+                    flags = flags | VSCE_VIEWMODE
+                }
+                if obj.image_size != ts {
+                    obj.image_size = ts
+                    flags = flags | VSCE_ICONSIZE
+                }
+                state.vs_objs.insert(base, move obj)
+            }
+            if flags != 0u32 { vs_fire_change(mut state, base, flags) }
+            S_OK
+        }
+        8u64 => {
+            let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
+            let fl = o.folder_flags
+            match write_u32_checked(state, a.rdx, fl) { .Ok(()) => S_OK, .Err(e) => e }
+        }
+        9u64 => {
+            let mask = a.u32(1u64)
+            let fl = a.u32(2u64)
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                let next = (obj.folder_flags & (std.u32.MAX ^ mask)) | (fl & mask)
+                changed = next != obj.folder_flags
+                obj.folder_flags = next
+                state.vs_objs.insert(base, move obj)
+            }
+            if changed { vs_fire_change(mut state, base, VSCE_FOLDERFLAGS) }
+            S_OK
+        }
+        12u64 => {
+            let rows = a.u32(1u64)
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                changed = obj.group_subset_rows != rows
+                obj.group_subset_rows = rows
+                state.vs_objs.insert(base, move obj)
+            }
+            if changed { vs_fire_change(mut state, base, VSCE_GROUPSUBSET) }
+            S_OK
+        }
+        13u64 => {
+            let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
+            let rows = o.group_subset_rows
+            match write_u32_checked(state, a.rdx, rows) { .Ok(()) => S_OK, .Err(e) => e }
+        }
+        14u64 => {
+            if state.vs_objs.remove(base) is .Some(obj) {
+                obj.view_hwnd = a.rdx
+                state.vs_objs.insert(base, move obj)
+            }
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+/// `windows_storage.dll!CViewSettings_CreateInstance`.
+pub fn cview_settings_create_instance(
+    mut state: WinstorageBState,
+    psf: u64,
+    psfvcb: u64,
+    pif: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    if psfvcb != 0u64 || pif != 0u64 { return E_NOTIMPL }
+    let .Some(slot_idx) = vs_slot_for_iid(iid) else { return E_NOINTERFACE }
+    let retained_psf: u64 = if psf == 0u64 {
+        0u64
+    } else {
+        match com_method_hr(psf, 0u64) { .Ok(_) => {}, .Err(hr) => return hr }
+        let (hr, sf2_raw) = com_call_qi(mut state, psf, IID_ISHELL_FOLDER2)
+        if hr < 0i32 { return hr }
+        match com_adopt_checked(mut state, sf2_raw, [0u64, 1u64, 2u64, 16u64, 18u64, 19u64], E_NOINTERFACE) {
+            .Ok(g) => g
+            .Err(e) => return e
+        }
+    }
+    if !writable_guest_ptr(state, ppv) {
+        if retained_psf != 0u64 { let _ = com_call_release(mut state, retained_psf) }
+        return E_POINTER
+    }
+    if !ensure_vtables(mut state) {
+        if retained_psf != 0u64 { let _ = com_call_release(mut state, retained_psf) }
+        return E_OUTOFMEMORY
+    }
+    let base = alloc_com_header(
+        mut state,
+        [state.vtables.vs_site, state.vtables.vs_vs, state.vtables.vs_cm, state.vtables.vs_prov, state.vtables.vs_pers],
+    )
+    if base == 0u64 {
+        if retained_psf != 0u64 { let _ = com_call_release(mut state, retained_psf) }
+        return E_OUTOFMEMORY
+    }
+    let d = vs_default_values()
+    state.vs_objs.insert(base, ViewSettingsObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        site_va: 0u64
+        psf_va: retained_psf
+        sort_columns_va: 0u64
+        folder_pidl: .None
+        view_mode: d.view_mode
+        image_size: d.image_size
+        folder_flags: d.folder_flags
+        group_by: d.group_by
+        group_asc: d.group_asc
+        group_subset_rows: 0u32
+        view_hwnd: 0u64
+        char_width: 8u32
+        col_padding: 12u32
+        theme: .None
+        columns_loaded: false
+        columns: []
+        defaults: d
+        saved_snapshot: .None
+        batch_depth: 0u32
+        pending_change_flags: 0u32
+        next_cookie: 1u32
+        sinks: []
+        group_states: Map.new()
+        deferred_releases: []
+    })
+    port_guest_mem.GuestMemSys.wr_u64(ppv, base + slot_idx * 8u64)
+    S_OK
+}

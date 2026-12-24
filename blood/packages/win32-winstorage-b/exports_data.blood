@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/windows_storage.rs
+// (Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec; locked 6-way split
+// slot 0x73, sha256_12 = a73d8424100d).
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Exact 15 `windows_storage.dll` exports owned by `win32_winstorage_b`
+/// (2 `real`, 13 `partial`; 10 named ASCII-sorted in `0..10` including
+/// `GetInfoForFileInUse@945`, followed by 5 ordinal-only `-noname` exports in
+/// `10..15` registered strictly via `.Ordinal(N)` and never `.Name("#N")`).
+namespace win32_winstorage_b
+
+/// Canonical export labels aligned with dense IDs `0..15`.
+/// Indices `0..10` are public PE export names; indices `10..15` are diagnostic
+/// `"#N"` labels for ordinal-only (`-noname`) exports and are never registered
+/// under `ExportKey.Name` or returned by `export_id_by_name`.
+pub const EXPORT_NAMES: [str; 15] = [
+    "CFSFolder_AdjustForSlowColumn"             // 0:  real    (storage_sort)
+    "CRegFolder_CreateAndInit"                  // 1:  partial (files124)
+    "CRegFolder_CreateInstance"                 // 2:  partial (files124)
+    "CViewSettings_CreateInstance"              // 3:  partial (files124)
+    "CreateLocalizationDesktopIni"              // 4:  partial (storage_links)
+    "CreateSortColumnArray"                     // 5:  real    (storage_sort)
+    "DeserializeTextToLink"                     // 6:  partial (storage_links)
+    "GetInfoForFileInUse"                       // 7:  partial (files124) @945
+    "STORAGE_CreateSortColumnArrayFromListDesc" // 8:  partial (storage_sort)
+    "SerializeLinkToText"                       // 9:  partial (storage_links)
+    "#818"                                      // 10: partial (filter226) ordinal-only (SHCreateFilter)
+    "#819"                                      // 11: partial (filter226) ordinal-only (SHLoadFilterFromStream)
+    "#910"                                      // 12: partial (date226)   ordinal-only (CreateDateGroupDescription)
+    "#1001"                                     // 13: partial (scn389)    ordinal-only (SCNSystemInitialize)
+    "#1002"                                     // 14: partial (scn389)    ordinal-only (SCNInitializeDesktop)
+]
+
+/// Fixed PE ordinals aligned with dense IDs `0..15` (`0` = unnumbered).
+pub const EXPORT_ORDINALS: [u16; 15] = [
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 945u16, 0u16, 0u16
+    818u16, 819u16, 910u16, 1001u16, 1002u16
+]
+
+/// Return the canonical label (or `"#N"` for ordinal-only slots) for `id` (`0..15`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// True iff slot `id` is an ordinal-only (`-noname`) export (`10..15`).
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= NAMED_EXPORT_COUNT && idx < EXPORT_COUNT
+}
+
+/// Look up dense slot `id` (`0..10`) for an exact case-sensitive named export.
+/// Ordinal-only `"#N"` labels are excluded so they never resolve by name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the fixed PE ordinal for dense slot `id`, if assigned.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Look up dense slot `id` for a fixed PE ordinal (`6` entries).
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    if ord == 0u16 { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_ORDINALS[i] == ord {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return all 6 `(ordinal, slot_id)` pairs owned by `win32_winstorage_b`.
+pub fn ordinal_exports() -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = Vec.with_capacity(FIXED_ORDINAL_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            out.push((ord, i.to_u32()))
+        }
+    }
+    move out
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..15`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Alias for `export_va_by_id`.
+pub fn export_token(id: u32) -> Option<u64> {
+    export_va_by_id(id)
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into its dense ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` lies on a 16-byte-aligned primary export token,
+/// internal COM vtable token, or `SCN_WNDPROC_VA`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || is_com_vtable_va(va)
+        || va == SCN_WNDPROC_VA
+}
+
+/// True iff `(WINSTORAGE_DLL, key)` already has a direct 0-hop concrete
+/// `.FnPtr` or `.DataPtr`. Preserves existing concrete exports while allowing
+/// `.WineStub` / `.Forward` entries to be upgraded.
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(WINSTORAGE_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(WINSTORAGE_DLL, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Register all 15 exports at `(base, stride)` into `reg`:
+/// - `0..10`: `.Name(name)` plus `.Ordinal(ord)` when `ord != 0` (`GetInfoForFileInUse@945`).
+/// - `10..15`: strictly `.Ordinal(ord)` (never `.Name("#N")`).
+/// Returns the number of direct registry entries inserted (`16` on a clean registry).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    let added: u64 = 0u64
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        let va = base + i * stride
+        let name = EXPORT_NAMES[i].clone()
+        if !has_direct_concrete(reg, .Name(name.clone())) {
+            reg.register_export(WINSTORAGE_DLL, .Name(name), .FnPtr(va))
+            added += 1u64
+        }
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 && !has_direct_concrete(reg, .Ordinal(ord)) {
+            reg.register_export(WINSTORAGE_DLL, .Ordinal(ord), .FnPtr(va))
+            added += 1u64
+        }
+    }
+    for i in NAMED_EXPORT_COUNT..EXPORT_COUNT {
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            let va = base + i * stride
+            if !has_direct_concrete(reg, .Ordinal(ord)) {
+                reg.register_export(WINSTORAGE_DLL, .Ordinal(ord), .FnPtr(va))
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Register all 15 exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    match try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+}

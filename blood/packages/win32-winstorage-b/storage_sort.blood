@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/storage_sort.rs
+// (`CreateSortColumnArray`, `STORAGE_CreateSortColumnArrayFromListDesc`,
+// `CFSFolder_AdjustForSlowColumn`), with portions adapted from Wine 12.0-rc2.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CreateSortColumnArray`, `STORAGE_CreateSortColumnArrayFromListDesc`,
+/// `CFSFolder_AdjustForSlowColumn`, and `CSortColumnArray` (`IUnknown`,
+/// `ISortColumnArray`, `ISortColumnArrayInit`).
+namespace win32_winstorage_b
+
+priv const MAX_SORT_COLUMNS: u64 = 4u64
+priv const MAX_LIST_DESC_SCAN: u32 = 64u32
+
+priv const SHCOLSTATE_SLOW: u32 = 0x0000_0020u32
+priv const SHCOLSTATE_EXTENDED: u32 = 0x0000_0040u32
+priv const SHCOLSTATE_SECONDARYUI: u32 = 0x0002_0000u32
+priv const SHCOLSTATE_SLOW_DEFAULT_OR: u32 =
+    SHCOLSTATE_SLOW | SHCOLSTATE_EXTENDED | SHCOLSTATE_SECONDARYUI
+priv const FS_COL_FLAG_SEARCH_PROTOCOL_SLOW: u32 = 0x8000_0000u32
+
+priv fn sca_base_from(this: u64, off: u64) -> Option<u64> {
+    let .Some(base) = checked_sub64(this, off) else { return .None }
+    if base == 0u64 { .None } else { .Some(base) }
+}
+
+priv fn sca_add_ref(mut state: WinstorageBState, base: u64) -> u32 {
+    let .Some(obj) = state.sca_objs.remove(base) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.sca_objs.insert(base, move obj)
+    r
+}
+
+priv fn sca_release(mut state: WinstorageBState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(obj) = state.sca_objs.remove(base) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_header(mut state, base)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.sca_objs.insert(base, move obj)
+    r
+}
+
+priv fn sca_qi_base(
+    mut state: WinstorageBState,
+    base: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let req = read_guid_checked(riid)
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let from_sc = match state.sca_objs.get_view(base) {
+        .Some(obj) => obj.from_sort_column
+        .None => return E_POINTER
+    }
+    let .Some(iid) = req else { return E_POINTER }
+    if from_sc && iid == IID_ISORT_PROPERTY_ARRAY {
+        return E_NOINTERFACE
+    }
+    let iface = if iid == IID_IUNKNOWN {
+        base
+    } else if iid == IID_ISORT_COLUMN_ARRAY {
+        base + 8u64
+    } else if iid == IID_ISORT_COLUMN_ARRAY_INIT {
+        base + 16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = sca_add_ref(mut state, base)
+    port_guest_mem.GuestMemSys.wr_u64(ppv, iface)
+    S_OK
+}
+
+priv fn sca_initialize_base(
+    mut state: WinstorageBState,
+    base: u64,
+    flags: u32,
+    cols: [SortColumn],
+) -> i32 {
+    if !state.sca_objs.contains(base) { return E_POINTER }
+    if cols.len() > MAX_SORT_COLUMNS { return E_UNEXPECTED }
+    let .Some(obj) = state.sca_objs.remove(base) else { return E_POINTER }
+    let arr: [SortColumn; 4] = [SortColumn {}, SortColumn {}, SortColumn {}, SortColumn {}]
+    for i in 0u64..cols.len() {
+        arr[i] = cols[i]
+    }
+    obj.flags = flags
+    obj.count = cols.len().to_u32()
+    obj.columns = arr
+    obj.from_sort_column = true
+    state.sca_objs.insert(base, move obj)
+    S_OK
+}
+
+priv fn sca_read_guest_cols(
+    rg_cols: u64,
+    c_columns: u32,
+) -> Result<Vec<SortColumn>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let count = c_columns.to_u64()
+    if count > MAX_SORT_COLUMNS { return .Err(E_UNEXPECTED) }
+    let out: Vec<SortColumn> = Vec.with_capacity(count)
+    if count > 0u64 {
+        let .Some(bytes) = checked_mul64(count, SORTCOLUMN_SIZE) else { return .Err(E_INVALIDARG) }
+        if rg_cols == 0u64 || !readable_range(rg_cols, bytes) {
+            return .Err(E_INVALIDARG)
+        }
+        for i in 0u64..count {
+            out.push(guest_read_sort_col_raw(rg_cols + i * SORTCOLUMN_SIZE))
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn sca_create_from_slice(
+    mut state: WinstorageBState,
+    flags: u32,
+    cols: [SortColumn],
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(
+        mut state,
+        [state.vtables.sca_unk, state.vtables.sca_arr, state.vtables.sca_init],
+    )
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.sca_objs.insert(base, SortColumnArrayObj {
+        refs: 1u32
+        flags: 0u32
+        count: 0u32
+        columns: [SortColumn {}, SortColumn {}, SortColumn {}, SortColumn {}]
+        from_sort_column: false
+    })
+    let hr = sca_initialize_base(mut state, base, flags, cols)
+    if hr >= 0i32 {
+        let g_va = priv_alloc(mut state, GUID_SIZE)
+        if g_va == 0u64 {
+            let _ = sca_release(mut state, base)
+            return E_OUTOFMEMORY
+        }
+        guest_write_guid_raw(g_va, iid)
+        hr = sca_qi_base(mut state, base, g_va, ppv)
+        priv_free(mut state, g_va)
+    }
+    let _ = sca_release(mut state, base)
+    hr
+}
+
+priv fn sca_arr_get_at(
+    state: WinstorageBState,
+    this: u64,
+    index: u32,
+    psc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    let .Some(base) = sca_base_from(this, 8u64) else { return E_POINTER }
+    let idx = index.to_u64()
+    let found: Option<SortColumn> = match state.sca_objs.get_view(base) {
+        .None => return E_POINTER
+        .Some(obj) => {
+            if idx < obj.count.to_u64() && idx < MAX_SORT_COLUMNS {
+                .Some(obj.columns[idx])
+            } else {
+                .None
+            }
+        }
+    }
+    if !writable_guest_bytes(state, psc, SORTCOLUMN_SIZE) { return E_POINTER }
+    match found {
+        .Some(col) => {
+            guest_write_sort_col_raw(psc, col)
+            S_OK
+        }
+        .None => {
+            guest_write_sort_col_raw(psc, SortColumn {})
+            E_UNEXPECTED
+        }
+    }
+}
+
+priv fn dispatch_sca_vtable(
+    mut state: WinstorageBState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    match slot {
+        0u64 => hr_rax(sca_qi_base(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => sca_add_ref(mut state, a.rcx).to_u64()
+        2u64 => sca_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 8u64) else {
+                let _ = prepare_out_ptr(state, a.r8)
+                return hr_rax(E_POINTER)
+            }
+            hr_rax(sca_qi_base(mut state, base, a.rdx, a.r8))
+        }
+        4u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 8u64) else { return 0u64 }
+            sca_add_ref(mut state, base).to_u64()
+        }
+        5u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 8u64) else { return 0u64 }
+            sca_release(mut state, base).to_u64()
+        }
+        6u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 8u64) else { return hr_rax(E_POINTER) }
+            let count = match state.sca_objs.get_view(base) {
+                .Some(obj) => obj.count
+                .None => return hr_rax(E_POINTER)
+            }
+            hr_rax(match write_u32_checked(state, a.rdx, count) {
+                .Ok(()) => S_OK
+                .Err(e) => e
+            })
+        }
+        7u64 => hr_rax(sca_arr_get_at(state, a.rcx, a.u32(1u64), a.r8))
+        8u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 8u64) else { return hr_rax(E_POINTER) }
+            let flags = match state.sca_objs.get_view(base) {
+                .Some(obj) => obj.flags
+                .None => return hr_rax(E_POINTER)
+            }
+            hr_rax(match write_u32_checked(state, a.rdx, flags) {
+                .Ok(()) => S_OK
+                .Err(e) => e
+            })
+        }
+        9u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 16u64) else {
+                let _ = prepare_out_ptr(state, a.r8)
+                return hr_rax(E_POINTER)
+            }
+            hr_rax(sca_qi_base(mut state, base, a.rdx, a.r8))
+        }
+        10u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 16u64) else { return 0u64 }
+            sca_add_ref(mut state, base).to_u64()
+        }
+        11u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 16u64) else { return 0u64 }
+            sca_release(mut state, base).to_u64()
+        }
+        12u64 => {
+            let .Some(base) = sca_base_from(a.rcx, 16u64) else { return hr_rax(E_POINTER) }
+            let cols = match sca_read_guest_cols(a.r8, a.u32(3u64)) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_rax(hr)
+            }
+            hr_rax(sca_initialize_base(mut state, base, a.u32(1u64), cols.view_of()))
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+/// `windows_storage.dll!CreateSortColumnArray`.
+pub fn create_sort_column_array(
+    mut state: WinstorageBState,
+    flags: u32,
+    rg_sort_columns: u64,
+    c_columns: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let cols = match sca_read_guest_cols(rg_sort_columns, c_columns) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
+    sca_create_from_slice(mut state, flags, cols.view_of(), iid, ppv)
+}
+
+/// `windows_storage.dll!STORAGE_CreateSortColumnArrayFromListDesc`.
+/// Also exposed as a `pub fn` helper for sibling `scache110` (`#914`).
+pub fn storage_create_sort_column_array_from_list_desc(
+    mut state: WinstorageBState,
+    pld: u64,
+    ppsca: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if prepare_out_ptr(state, ppsca) is .Err(hr) { return hr }
+    if pld == 0u64 { return E_INVALIDARG }
+    match com_method_hr(pld, 7u64) {
+        .Ok(_) => {}
+        .Err(hr) => return hr
+    }
+    let scratch = priv_alloc_zero(mut state, SORTCOLUMN_SIZE)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let cols: Vec<SortColumn> = []
+    let idx: u32 = 0u32
+    while idx < MAX_LIST_DESC_SCAN {
+        let _ = guest_zero(scratch, SORTCOLUMN_SIZE)
+        let hr = com_call_hr(mut state, pld, 7u64, [idx.to_u64(), scratch, scratch + 20u64])
+        if hr < 0i32 { break }
+        cols.push(guest_read_sort_col_raw(scratch))
+        idx += 1u32
+    }
+    priv_free(mut state, scratch)
+    if cols.is_empty() { return E_INVALIDARG }
+    sca_create_from_slice(mut state, 0u32, cols.view_of(), IID_ISORT_COLUMN_ARRAY, ppsca)
+}
+
+priv fn is_process_search_protocol_host() -> bool needs { WinstorageBHost } {
+    let .Some(full) = WinstorageBHost.get_module_file_name_w(0u64) else { return false }
+    if full.is_empty() { return false }
+    let start: u64 = 0u64
+    for i in 0u64..full.len() {
+        let b = full.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    let base: view str = full[start..full.len()]
+    win32_rt_base.ascii_eq_ignore_case(base, "SearchProtocolHost.exe")
+}
+
+priv fn lookup_fs_column_flags(pkey: PropertyKey, is_sph: bool) -> u32 {
+    for i in 0u64..104u64 {
+        let e = FS_FOLDER_COLUMN_FLAGS[i]
+        if e.pid == pkey.pid && e.fmtid == pkey.fmtid {
+            if (e.flags & FS_COL_FLAG_SEARCH_PROTOCOL_SLOW) != 0u32 && is_sph {
+                return SHCOLSTATE_SLOW_DEFAULT_OR
+            }
+            return e.flags
+        }
+    }
+    SHCOLSTATE_SLOW_DEFAULT_OR
+}
+
+/// `windows_storage.dll!CFSFolder_AdjustForSlowColumn`.
+pub fn cfs_folder_adjust_for_slow_column(
+    mut state: WinstorageBState,
+    ppdl: u64,
+    i_elem: u32,
+    pcs_flags: u64,
+) needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    if !writable_guest_bytes(state, pcs_flags, 4u64) { return }
+    if ppdl == 0u64 { return }
+    match com_method_hr(ppdl, 4u64) {
+        .Ok(_) => {}
+        .Err(_) => return
+    }
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return }
+    guest_write_guid_raw(scratch, IID_IPROPERTY_DESCRIPTION)
+    let hr_at = com_call_hr(mut state, ppdl, 4u64, [i_elem.to_u64(), scratch, scratch + 16u64])
+    let prop_desc = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    if hr_at < 0i32 || prop_desc == 0u64 {
+        priv_free(mut state, scratch)
+        if prop_desc != 0u64 { let _ = com_call_release(mut state, prop_desc) }
+        return
+    }
+    let _ = guest_zero(scratch, PROPERTYKEY_SIZE)
+    let hr_key = com_call_hr(mut state, prop_desc, 3u64, [scratch])
+    let pkey = guest_read_pkey_raw(scratch)
+    priv_free(mut state, scratch)
+    let _ = com_call_release(mut state, prop_desc)
+    if hr_key < 0i32 { return }
+    let add_flags = lookup_fs_column_flags(pkey, is_process_search_protocol_host())
+    if writable_guest_bytes(state, pcs_flags, 4u64) {
+        let cur = port_guest_mem.GuestMemSys.rd_u32(pcs_flags)
+        port_guest_mem.GuestMemSys.wr_u32(pcs_flags, cur | add_flags)
+    }
+}

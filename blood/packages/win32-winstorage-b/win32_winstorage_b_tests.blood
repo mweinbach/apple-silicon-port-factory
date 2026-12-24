@@ -1,0 +1,1346 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/ unit tests and
+// Wine 11.23 / 12.0-rc2 dlls/windows.storage/tests/.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Arena-backed mock COM/host harness (zero globals/TLS) and unit tests for
+/// `win32_winstorage_b` (slot `0x73`): registration contract, lifecycle,
+/// `date226`, `storage_sort`, `storage_links`, `filter226`, and `scn389`.
+/// See `win32_winstorage_b_files_tests.blood` for `files124` tests.
+namespace win32_winstorage_b
+
+// ---------------------------------------------------------------------------
+// Test memory, ABI, and unified mock COM helpers (no globals/TLS)
+// ---------------------------------------------------------------------------
+
+priv const T_SLOT_BASE: u64 = 0x5000_1000u64
+priv const T_SLOT_COUNT: u64 = 32u64
+priv const T_OBJ_SIZE: u64 = 256u64
+priv const T_BAD_VA: u64 = 0x0000_DEAD_BEE0u64
+
+priv const K_STREAM: u64 = 1u64
+priv const K_PERSIST_RAW: u64 = 2u64
+priv const K_COND: u64 = 3u64
+priv const K_LIST_DESC: u64 = 4u64
+priv const K_PROP_DESC_LIST: u64 = 5u64
+priv const K_PROP_DESC: u64 = 6u64
+priv const K_SHELL_ITEM: u64 = 7u64
+priv const K_ROT: u64 = 8u64
+priv const K_ENUM_MK: u64 = 9u64
+priv const K_MONIKER: u64 = 10u64
+priv const K_OLE_OBJ: u64 = 11u64
+priv const K_OLE_WIN: u64 = 12u64
+priv const K_FIU_DIRECT: u64 = 13u64
+priv const K_QUERY_ASSOC: u64 = 14u64
+priv const K_OUTER_FOLDER: u64 = 15u64
+priv const K_OUTER_ICON: u64 = 16u64
+priv const K_OUTER_ENUM: u64 = 17u64
+priv const K_SINK: u64 = 18u64
+priv const K_PROP_BAG: u64 = 19u64
+priv const K_SVC_PROV: u64 = 20u64
+priv const K_AUTOPLAY_UI: u64 = 21u64
+priv const K_GENERIC: u64 = 22u64
+
+priv const T_GUID_BOGUS: Guid = Guid {
+    d1: 0x1111_2222u32, d2: 0x3333u16, d3: 0x4444u16
+    d4: [0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8]
+}
+priv const T_GUID_REQ: Guid = Guid {
+    d1: 0xAAAA_0001u32, d2: 0x1000u16, d3: 0x2000u16
+    d4: [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+}
+priv const T_GUID_REG_ENUM: Guid = Guid {
+    d1: 0xBBBB_0002u32, d2: 0x1000u16, d3: 0x2000u16
+    d4: [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]
+}
+priv const T_GUID_AUTOPLAY: Guid = Guid {
+    d1: 0xCCCC_0003u32, d2: 0x1000u16, d3: 0x2000u16
+    d4: [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8]
+}
+priv const T_GUID_OLE_APP: Guid = Guid {
+    d1: 0xDDDD_0004u32, d2: 0x1000u16, d3: 0x2000u16
+    d4: [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8]
+}
+
+priv fn t_rd(p: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(p + off)
+}
+
+priv fn t_wr(p: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(p + off, v)
+}
+
+priv fn t_alloc(mut st: WinstorageBState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = priv_alloc_zero(mut st, n)
+    assert(p != 0u64)
+    p
+}
+
+priv fn t_wide(mut st: WinstorageBState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(p) = alloc_priv_wide_str(mut st, s) else {
+        assert(false)
+        return 0u64
+    }
+    p
+}
+
+priv fn t_read_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 2048u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(ptr + i * 2u64)
+        if ch == 0u16 { break }
+        units.push(ch)
+        i += 1u64
+    }
+    decode_utf16_lossy(units.view_of())
+}
+
+priv fn t_guid(mut st: WinstorageBState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, GUID_SIZE)
+    guest_write_guid_raw(p, g)
+    p
+}
+
+priv fn t_pkey(mut st: WinstorageBState, pk: PropertyKey) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, PROPERTYKEY_SIZE)
+    guest_write_pkey_raw(p, pk)
+    p
+}
+
+priv fn t_arena_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = t_rd(cfg, 0x00u64)
+    let end = t_rd(cfg, 0x08u64)
+    let aligned = (bytes + 7u64) & (std.u64.MAX ^ 7u64)
+    if cur == 0u64 || cur + aligned > end { return 0u64 }
+    t_wr(cfg, 0x00u64, cur + aligned)
+    port_guest_mem.GuestMemSys.zero(cur, aligned)
+    cur
+}
+
+priv fn t_arena_wide(cfg: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let p = t_arena_alloc(cfg, (units.len() + 1u64) * 2u64)
+    assert(p != 0u64)
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i])
+    }
+    p
+}
+
+priv fn t_new_obj(cfg: u64, kind: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = t_arena_alloc(cfg, T_OBJ_SIZE)
+    assert(obj != 0u64)
+    t_wr(obj, 0x00u64, t_rd(cfg, 0x10u64))
+    t_wr(obj, 0x08u64, kind)
+    t_wr(obj, 0x10u64, 1u64)
+    obj
+}
+
+priv fn t_new_stream(cfg: u64, cap: u64, init: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let o = t_new_obj(cfg, K_STREAM)
+    let real_cap = if cap > init.len() { cap } else { init.len() }
+    let buf = t_arena_alloc(cfg, if real_cap == 0u64 { 64u64 } else { real_cap })
+    assert(buf != 0u64)
+    if init.len() > 0u64 {
+        guest_write_bytes_raw(buf, init)
+    }
+    t_wr(o, 0x18u64, buf)
+    t_wr(o, 0x20u64, real_cap)
+    t_wr(o, 0x28u64, init.len()) // len
+    t_wr(o, 0x30u64, 0u64)       // pos
+    o
+}
+
+priv fn t_new_cond(cfg: u64, clsid: Guid, payload: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let o = t_new_obj(cfg, K_COND)
+    guest_write_guid_raw(o + 0x18u64, clsid)
+    port_guest_mem.GuestMemSys.wr_u32(o + 0x28u64, payload)
+    o
+}
+
+priv fn t_make_cfg(mut st: WinstorageBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cfg = t_alloc(mut st, 0x400u64)
+    let arena = t_alloc(mut st, 262_144u64)
+    let vtbl = t_alloc(mut st, T_SLOT_COUNT * 8u64)
+    for i in 0u64..T_SLOT_COUNT {
+        t_wr(vtbl, i * 8u64, T_SLOT_BASE + i * 16u64)
+    }
+    t_wr(cfg, 0x00u64, arena)
+    t_wr(cfg, 0x08u64, arena + 262_144u64)
+    t_wr(cfg, 0x10u64, vtbl)
+    t_wr(cfg, 0x18u64, T_BAD_VA)
+    t_wr(cfg, 0x70u64, 1u64)    // scn_enter_ok
+    t_wr(cfg, 0x80u64, 1234u64) // scn_pid
+    t_wr(cfg, 0x88u64, 5678u64) // scn_tid
+    t_wr(cfg, 0xA8u64, 1u64)    // scn_refresh_ok
+    t_wr(cfg, 0xC8u64, 1u64)    // scn_next_sub_id
+    cfg
+}
+
+priv fn t_hr(raw: Option<u64>) -> i32 {
+    let .Some(v) = raw else {
+        assert(false)
+        return -1i32
+    }
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_vcall(mut st: WinstorageBState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    t_hr(com_call_raw(mut st, obj, slot, extra))
+}
+
+priv fn t_vcall_u32(mut st: WinstorageBState, obj: u64, slot: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    let empty: [u64; 0] = []
+    ((com_call_raw(mut st, obj, slot, empty) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn t_stack(mut st: WinstorageBState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, vals.len() * 8u64)
+    for i in 0u64..vals.len() {
+        t_wr(p, i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_str_to_utf16_bytes(s: str) -> Vec<u8> {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let out: Vec<u8> = Vec.with_capacity((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() {
+        push_u16_le(mut out, units[i])
+    }
+    push_u16_le(mut out, 0u16)
+    move out
+}
+
+priv fn t_stream_call(cfg: u64, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let buf = t_rd(obj, 0x18u64)
+    let cap = t_rd(obj, 0x20u64)
+    let len = t_rd(obj, 0x28u64)
+    let pos = t_rd(obj, 0x30u64)
+    if slot == 3u64 {
+        // Read(pv, cb, pcbRead)
+        let want = (a2 & 0xFFFF_FFFFu64)
+        let lim = t_rd(cfg, 0x20u64)
+        let avail = if len > pos { len - pos } else { 0u64 }
+        let take = if want < avail { want } else { avail }
+        if lim > 0u64 && take > lim { take = lim }
+        for i in 0u64..take {
+            port_guest_mem.GuestMemSys.wr_u8(a1 + i, port_guest_mem.GuestMemSys.rd_u8(buf + pos + i))
+        }
+        t_wr(obj, 0x30u64, pos + take)
+        if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, take.to_u32()) }
+        return if take == want { hr_rax(S_OK) } else { hr_rax(S_FALSE) }
+    }
+    if slot == 4u64 {
+        // Write(pv, cb, pcbWritten)
+        let want = (a2 & 0xFFFF_FFFFu64)
+        let lim = t_rd(cfg, 0x28u64)
+        let room = if cap > pos { cap - pos } else { 0u64 }
+        let take = if want < room { want } else { room }
+        if lim > 0u64 && take > lim { take = lim }
+        for i in 0u64..take {
+            port_guest_mem.GuestMemSys.wr_u8(buf + pos + i, port_guest_mem.GuestMemSys.rd_u8(a1 + i))
+        }
+        let npos = pos + take
+        t_wr(obj, 0x30u64, npos)
+        if npos > len { t_wr(obj, 0x28u64, npos) }
+        if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, take.to_u32()) }
+        return if take == want { hr_rax(S_OK) } else { hr_rax(STG_E_WRITEFAULT) }
+    }
+    if slot == 5u64 {
+        // Seek(dlibMove, dwOrigin, plibNewPosition)
+        let move_off = a1.cast_signed()
+        let base_pos: i64 = if a2 == 0u64 {
+            0i64
+        } else if a2 == 1u64 {
+            pos.cast_signed()
+        } else {
+            len.cast_signed()
+        }
+        let target = base_pos + move_off
+        if target < 0i64 { return hr_rax(E_INVALIDARG) }
+        t_wr(obj, 0x30u64, target.cast_unsigned())
+        if a3 != 0u64 { t_wr(a3, 0u64, target.cast_unsigned()) }
+        return hr_rax(S_OK)
+    }
+    if slot == 12u64 {
+        // Stat(pstatstg, grfStatFlag)
+        port_guest_mem.GuestMemSys.zero(a1, 80u64)
+        t_wr(a1, 16u64, len)
+        return hr_rax(S_OK)
+    }
+    hr_rax(E_NOTIMPL)
+}
+
+priv fn t_bag_slot_idx(name: str) -> u64 {
+    if name == "Mode" { 0u64 }
+    else if name == "LogicalViewMode" { 1u64 }
+    else if name == "FFlags" { 2u64 }
+    else if name == "IconSize" { 3u64 }
+    else { 99u64 }
+}
+
+priv fn t_mock_com_call(cfg: u64, slot: u64, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if args.is_empty() { return hr_rax(E_POINTER) }
+    let obj = args[0u64]
+    let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+    let a2 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+    let a3 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+    let a4 = if args.len() > 4u64 { args[4u64] } else { 0u64 }
+    let a5 = if args.len() > 5u64 { args[5u64] } else { 0u64 }
+    let kind = t_rd(obj, 0x08u64)
+
+    if slot == 1u64 {
+        let r = t_rd(obj, 0x10u64) + 1u64
+        t_wr(obj, 0x10u64, r)
+        return r
+    }
+    if slot == 2u64 {
+        let cur = t_rd(obj, 0x10u64)
+        let r = if cur > 0u64 { cur - 1u64 } else { 0u64 }
+        t_wr(obj, 0x10u64, r)
+        if kind == K_AUTOPLAY_UI && r == 0u64 {
+            t_wr(cfg, 0x130u64, t_rd(cfg, 0x130u64) + 1u64)
+        }
+        return r
+    }
+    if slot == 0u64 {
+        let iid = guest_read_guid_raw(a1)
+        t_wr(a2, 0u64, 0u64)
+        if kind == K_OUTER_FOLDER {
+            if iid == IID_ISHELL_FOLDER2 || iid == IID_ISHELL_FOLDER || iid == IID_IUNKNOWN {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            if iid == IID_ISHELL_ICON {
+                let ic = t_rd(obj, 0x18u64)
+                if ic != 0u64 {
+                    t_wr(ic, 0x10u64, t_rd(ic, 0x10u64) + 1u64)
+                    t_wr(a2, 0u64, ic)
+                    return hr_rax(S_OK)
+                }
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if kind == K_OLE_OBJ {
+            if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            if iid == IID_IOLE_WINDOW {
+                let w = t_rd(obj, 0x28u64)
+                if w != 0u64 {
+                    t_wr(w, 0x10u64, t_rd(w, 0x10u64) + 1u64)
+                    t_wr(a2, 0u64, w)
+                    return hr_rax(S_OK)
+                }
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if kind == K_FIU_DIRECT {
+            if iid == IID_IUNKNOWN || iid == IID_IFILE_IS_IN_USE {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if kind == K_PROP_BAG {
+            if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_BAG {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if kind == K_SVC_PROV {
+            if iid == IID_IUNKNOWN || iid == IID_ISERVICE_PROVIDER {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if kind == K_COND {
+            if iid == IID_IUNKNOWN || iid == IID_ICONDITION || iid == IID_IPERSIST_STREAM || iid == IID_IPERSIST {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if kind == K_PERSIST_RAW {
+            if iid == IID_IUNKNOWN || iid == IID_IPERSIST_STREAM {
+                t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+                t_wr(a2, 0u64, obj)
+                return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        // Default: accept self for known interfaces in tests.
+        t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+        t_wr(a2, 0u64, obj)
+        return hr_rax(S_OK)
+    }
+
+    if kind == K_STREAM { return t_stream_call(cfg, obj, slot, a1, a2, a3) }
+    if kind == K_PERSIST_RAW {
+        // +0x18 = data ptr, +0x20 = data len
+        if slot == 6u64 {
+            let dp = t_rd(obj, 0x18u64)
+            let dl = t_rd(obj, 0x20u64)
+            return t_stream_call(cfg, a1, 4u64, dp, dl, 0u64)
+        }
+        return hr_rax(E_NOTIMPL)
+    }
+    if kind == K_COND {
+        // +0x18 = CLSID (16B), +0x28 = u32 payload
+        if slot == 3u64 {
+            guest_write_guid_raw(a1, guest_read_guid_raw(obj + 0x18u64))
+            return hr_rax(S_OK)
+        }
+        if slot == 5u64 {
+            let rb = t_arena_alloc(cfg, 4u64)
+            let hr_u = t_stream_call(cfg, a1, 3u64, obj + 0x28u64, 4u64, rb)
+            if port_guest_mem.GuestMemSys.rd_u32(rb) != 4u32 { return hr_rax(E_FAIL) }
+            return hr_u
+        }
+        if slot == 6u64 {
+            return t_stream_call(cfg, a1, 4u64, obj + 0x28u64, 4u64, 0u64)
+        }
+        return hr_rax(E_NOTIMPL)
+    }
+    if kind == K_LIST_DESC && slot == 7u64 {
+        let cnt = t_rd(obj, 0x18u64)
+        if a1 >= cnt { return hr_rax(E_FAIL) }
+        let base = obj + 0x20u64 + a1 * SORTCOLUMN_SIZE
+        let sc = guest_read_sort_col_raw(base)
+        guest_write_pkey_raw(a2, sc.propkey)
+        port_guest_mem.GuestMemSys.wr_u32(a3, sc.direction.cast_unsigned())
+        return hr_rax(S_OK)
+    }
+    if kind == K_PROP_DESC_LIST && slot == 4u64 {
+        let pd = t_rd(obj, 0x18u64)
+        if pd == 0u64 || a1 != 0u64 { return hr_rax(E_FAIL) }
+        t_wr(pd, 0x10u64, t_rd(pd, 0x10u64) + 1u64)
+        t_wr(a3, 0u64, pd)
+        return hr_rax(S_OK)
+    }
+    if kind == K_PROP_DESC && slot == 3u64 {
+        guest_write_pkey_raw(a1, guest_read_pkey_raw(obj + 0x18u64))
+        return hr_rax(S_OK)
+    }
+    if kind == K_SHELL_ITEM && slot == 5u64 {
+        let path_w = t_rd(obj, 0x18u64)
+        if path_w == 0u64 { return hr_rax(E_FAIL) }
+        t_wr(a2, 0u64, path_w)
+        return hr_rax(S_OK)
+    }
+    if kind == K_ROT {
+        if slot == 6u64 {
+            let punk = t_rd(obj, 0x20u64)
+            if punk == 0u64 { return hr_rax(S_FALSE) }
+            t_wr(punk, 0x10u64, t_rd(punk, 0x10u64) + 1u64)
+            t_wr(a2, 0u64, punk)
+            return hr_rax(S_OK)
+        }
+        if slot == 9u64 {
+            let en = t_rd(obj, 0x18u64)
+            if en == 0u64 { return hr_rax(E_FAIL) }
+            t_wr(en, 0x10u64, t_rd(en, 0x10u64) + 1u64)
+            t_wr(a1, 0u64, en)
+            return hr_rax(S_OK)
+        }
+    }
+    if kind == K_ENUM_MK && slot == 3u64 {
+        let idx = t_rd(obj, 0x18u64)
+        let mk = t_rd(obj, 0x20u64)
+        if idx == 0u64 && mk != 0u64 {
+            t_wr(obj, 0x18u64, 1u64)
+            t_wr(mk, 0x10u64, t_rd(mk, 0x10u64) + 1u64)
+            t_wr(a2, 0u64, mk)
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, 1u32) }
+            return hr_rax(S_OK)
+        }
+        if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, 0u32) }
+        return hr_rax(S_FALSE)
+    }
+    if kind == K_MONIKER {
+        if slot == 13u64 { return hr_rax(S_OK) }
+        if slot == 18u64 {
+            t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64)
+            t_wr(a2, 0u64, obj)
+            return hr_rax(S_OK)
+        }
+        if slot == 22u64 {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 2u32) // MKSYS_FILEMONIKER
+            return hr_rax(S_OK)
+        }
+    }
+    if kind == K_OLE_OBJ && slot == 15u64 {
+        guest_write_guid_raw(a1, guest_read_guid_raw(obj + 0x18u64))
+        return hr_rax(S_OK)
+    }
+    if kind == K_OLE_WIN && slot == 3u64 {
+        t_wr(a1, 0u64, t_rd(obj, 0x18u64))
+        return hr_rax(S_OK)
+    }
+    if kind == K_QUERY_ASSOC {
+        if slot == 3u64 { return hr_rax(S_OK) }
+        if slot == 4u64 {
+            let name = "MockOleApp"
+            let units = win32_rt_base.utf8_to_utf16_units(name)
+            let need = (units.len() + 1u64).to_u32()
+            if a4 == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(a5, need)
+                return hr_rax(S_OK)
+            }
+            for i in 0u64..units.len() {
+                port_guest_mem.GuestMemSys.wr_u16(a4 + i * 2u64, units[i])
+            }
+            port_guest_mem.GuestMemSys.wr_u16(a4 + units.len() * 2u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u32(a5, need)
+            return hr_rax(S_OK)
+        }
+    }
+    if kind == K_OUTER_FOLDER {
+        // +0x18 = icon, +0x20 = enum, +0x28 = sf2_col_count, +0x30 = parse_called
+        if slot == 3u64 {
+            t_wr(obj, 0x30u64, t_rd(obj, 0x30u64) + 1u64)
+            return hr_rax(E_FAIL)
+        }
+        if slot == 4u64 {
+            let en = t_rd(obj, 0x20u64)
+            if en == 0u64 {
+                t_wr(a3, 0u64, 0u64)
+                return hr_rax(S_FALSE)
+            }
+            t_wr(en, 0x10u64, t_rd(en, 0x10u64) + 1u64)
+            t_wr(a3, 0u64, en)
+            return hr_rax(S_OK)
+        }
+        if slot == 16u64 {
+            port_guest_mem.GuestMemSys.wr_u32(a2, 0x11u32)
+            return hr_rax(S_OK)
+        }
+        if slot == 18u64 {
+            port_guest_mem.GuestMemSys.zero(a3, SHELLDETAILS_BYTES)
+            port_guest_mem.GuestMemSys.wr_u32(a3 + 4u64, 15u32)
+            port_guest_mem.GuestMemSys.wr_u32(a3 + 8u64, 0u32) // STRRET_WSTR
+            t_wr(a3, 16u64, t_arena_wide(cfg, if a2 == 0u64 { "Name" } else { "Size" }))
+            return hr_rax(S_OK)
+        }
+        if slot == 19u64 {
+            let cnt = t_rd(obj, 0x28u64)
+            if a1 >= cnt { return hr_rax(E_FAIL) }
+            guest_write_pkey_raw(a2, if a1 == 0u64 { PKEY_ITEM_NAME_DISPLAY } else { PKEY_SIZE })
+            return hr_rax(S_OK)
+        }
+        return hr_rax(E_NOTIMPL)
+    }
+    if kind == K_OUTER_ENUM {
+        if slot == 3u64 {
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, 0u32) }
+            return hr_rax(S_FALSE)
+        }
+        if slot == 5u64 { return hr_rax(S_OK) }
+        if slot == 6u64 {
+            let c = t_new_obj(cfg, K_OUTER_ENUM)
+            t_wr(a1, 0u64, c)
+            return hr_rax(S_OK)
+        }
+        return hr_rax(S_FALSE)
+    }
+    if kind == K_OUTER_ICON && slot == 3u64 {
+        port_guest_mem.GuestMemSys.wr_u32(a3, 42u32)
+        return hr_rax(S_OK)
+    }
+    if kind == K_SINK && slot == 3u64 {
+        t_wr(obj, 0x18u64, t_rd(obj, 0x18u64) + 1u64)
+        t_wr(obj, 0x20u64, t_rd(obj, 0x20u64) | a1)
+        return hr_rax(S_OK)
+    }
+    if kind == K_PROP_BAG {
+        let nm = t_read_wide(a1)
+        let idx = t_bag_slot_idx(nm)
+        if idx >= 4u64 { return hr_rax(E_INVALIDARG) }
+        if slot == 3u64 {
+            if t_rd(obj, 0x18u64 + idx * 16u64) == 0u64 { return hr_rax(E_FAIL) }
+            port_guest_mem.GuestMemSys.wr_u16(a2, 19u16) // VT_UI4
+            port_guest_mem.GuestMemSys.wr_u32(a2 + 8u64, t_rd(obj, 0x20u64 + idx * 16u64).to_u32())
+            return hr_rax(S_OK)
+        }
+        if slot == 4u64 {
+            let v = port_guest_mem.GuestMemSys.rd_u32(a2 + 8u64)
+            t_wr(obj, 0x18u64 + idx * 16u64, 1u64)
+            t_wr(obj, 0x20u64 + idx * 16u64, v.to_u64())
+            return hr_rax(S_OK)
+        }
+    }
+    if kind == K_SVC_PROV && slot == 3u64 {
+        let bag = t_rd(obj, 0x18u64)
+        if bag == 0u64 { return hr_rax(E_NOINTERFACE) }
+        t_wr(bag, 0x10u64, t_rd(bag, 0x10u64) + 1u64)
+        t_wr(a3, 0u64, bag)
+        return hr_rax(S_OK)
+    }
+    if kind == K_FIU_DIRECT {
+        if slot == 4u64 { port_guest_mem.GuestMemSys.wr_u32(a1, 1u32); return hr_rax(S_OK) }
+        return hr_rax(E_NOTIMPL)
+    }
+    hr_rax(E_NOTIMPL)
+}
+
+priv layer MockHost(cfg: u64): WinstorageBHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if !is_valid_guest_span(addr, len) { return false }
+        let bad = t_rd(cfg, 0x18u64)
+        if bad != 0u64 && spans_overlap(addr, len, bad, 16u64) { return false }
+        true
+    }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= T_SLOT_BASE && fn_va < T_SLOT_BASE + T_SLOT_COUNT * 16u64 && ((fn_va - T_SLOT_BASE) % 16u64) == 0u64
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va < T_SLOT_BASE || fn_va >= T_SLOT_BASE + T_SLOT_COUNT * 16u64 { return .None }
+        let slot = (fn_va - T_SLOT_BASE) / 16u64
+        .Some(t_mock_com_call(cfg, slot, args))
+    }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+    fn local_alloc_lptr(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn co_create_instance(clsid: Guid, _outer: u64, _clsctx: u32, iid: Guid) -> Result<u64, i32> {
+        if clsid == T_GUID_AUTOPLAY && iid == IID_IAUTOPLAY_UI {
+            t_wr(cfg, 0x128u64, t_rd(cfg, 0x128u64) + 1u64)
+            return .Ok(t_new_obj(cfg, K_AUTOPLAY_UI))
+        }
+        if clsid == CLSID_LEAF_CONDITION || clsid == CLSID_COMPOUND_CONDITION || clsid == CLSID_NOT_CONDITION {
+            let c = t_new_cond(cfg, clsid, 0u32)
+            t_wr(cfg, 0x178u64, c)
+            return .Ok(c)
+        }
+        if clsid == T_GUID_REQ {
+            let tgt = t_rd(cfg, 0x168u64)
+            if tgt != 0u64 {
+                t_wr(tgt, 0x10u64, t_rd(tgt, 0x10u64) + 1u64)
+                return .Ok(tgt)
+            }
+        }
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn sh_co_create_instance(clsid: Guid, _outer: u64, _iid: Guid) -> Result<u64, i32> {
+        if clsid == CLSID_SHELL_LINK && t_rd(cfg, 0x38u64) == 1u64 {
+            let o = t_rd(cfg, 0x40u64)
+            t_wr(o, 0x10u64, t_rd(o, 0x10u64) + 1u64)
+            return .Ok(o)
+        }
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn sh_create_mem_stream(init_va: u64, init_len: u32) -> Result<u64, i32> {
+        let init: Vec<u8> = if init_va != 0u64 && init_len > 0u32 {
+            guest_read_bytes_raw(init_va, init_len.to_u64())
+        } else {
+            []
+        }
+        .Ok(t_new_stream(cfg, 4096u64, init.view_of()))
+    }
+    fn clsid_from_string(_wide_z_va: u64) -> Option<Result<Guid, i32>> { .None }
+    fn prog_id_from_clsid(clsid: Guid) -> Result<str, i32> {
+        if clsid == T_GUID_OLE_APP { .Ok("MockOle.Document") } else { .Err(REGDB_E_CLASSNOTREG) }
+    }
+    fn assoc_create(_clsid: Guid, _iid: Guid) -> Result<u64, i32> {
+        let qa = t_rd(cfg, 0x150u64)
+        if qa == 0u64 { return .Err(E_FAIL) }
+        t_wr(qa, 0x10u64, t_rd(qa, 0x10u64) + 1u64)
+        .Ok(qa)
+    }
+    fn get_running_object_table(_reserved: u32) -> Result<u64, i32> {
+        let r = t_rd(cfg, 0x140u64)
+        if r == 0u64 { return .Err(E_FAIL) }
+        t_wr(r, 0x10u64, t_rd(r, 0x10u64) + 1u64)
+        .Ok(r)
+    }
+    fn create_file_moniker(_path_z_va: u64) -> Result<u64, i32> {
+        let m = t_rd(cfg, 0x148u64)
+        if m == 0u64 { return .Err(E_FAIL) }
+        t_wr(m, 0x10u64, t_rd(m, 0x10u64) + 1u64)
+        .Ok(m)
+    }
+    fn il_clone(_pidl_va: u64) -> HostPtrResult { .Unavailable }
+    fn il_combine(_pidl1_va: u64, _pidl2_va: u64) -> HostPtrResult { .Unavailable }
+    fn il_free(_pidl_va: u64) -> bool { false }
+    fn sh_simple_idlist_from_path(_path_z_va: u64) -> u64 { 0u64 }
+    fn sh_get_path_from_idlist_w(_pidl_va: u64, _out_buf_va: u64) -> bool { false }
+    fn sh_bind_to_object(_psf_va: u64, _pidl_va: u64, _pbc_va: u64, _iid: Guid) -> Result<u64, i32> {
+        let sf = t_rd(cfg, 0x170u64)
+        if sf == 0u64 { return .Err(E_FAIL) }
+        t_wr(sf, 0x10u64, t_rd(sf, 0x10u64) + 1u64)
+        .Ok(sf)
+    }
+    fn get_module_file_name_w(_hmodule: u64) -> Option<str> {
+        if t_rd(cfg, 0x30u64) == 1u64 {
+            .Some(r"C:\Windows\System32\SearchProtocolHost.exe")
+        } else {
+            .Some(r"C:\Windows\explorer.exe")
+        }
+    }
+
+    fn rm_start_session(_key_buf_va: u64) -> Result<u32, u32> {
+        if t_rd(cfg, 0x158u64) == 0u64 { .Err(ERROR_CALL_NOT_IMPLEMENTED) } else { .Ok(77u32) }
+    }
+    fn rm_register_resource(_session: u32, _path_z_va: u64) -> u32 { ERROR_SUCCESS }
+    fn rm_get_list(_session: u32, infos_va: u64, count: u32) -> RmGetListResult {
+        if count < 2u32 {
+            return RmGetListResult { rc: ERROR_MORE_DATA, needed: 2u32, count: 0u32, reasons: 0u32 }
+        }
+        // Entry 0 empty app name, entry 1 = "MockEditor.exe" at +12
+        let base = infos_va + RM_PROCESS_INFO_SIZE + 12u64
+        let units = win32_rt_base.utf8_to_utf16_units("MockEditor.exe")
+        for i in 0u64..units.len() {
+            port_guest_mem.GuestMemSys.wr_u16(base + i * 2u64, units[i])
+        }
+        RmGetListResult { rc: ERROR_SUCCESS, needed: 2u32, count: 2u32, reasons: 0u32 }
+    }
+    fn rm_end_session(_session: u32) -> u32 {
+        t_wr(cfg, 0x160u64, t_rd(cfg, 0x160u64) + 1u64)
+        ERROR_SUCCESS
+    }
+
+    fn reg_open_key_ex_w(root: u64, subkey: str, _sam: u32) -> Result<u64, u32> {
+        if root == HKLM && subkey == r"Software\MockNameSpace" { return .Ok(10u64) }
+        if root == HKCR && subkey == r"CLSID\{AAAA0001-1000-2000-8000-000000000001}" { return .Ok(11u64) }
+        if root == HKCR && subkey == r"CLSID\{BBBB0002-1000-2000-8000-000000000002}" { return .Ok(12u64) }
+        .Err(ERROR_PATH_NOT_FOUND)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_query_value_ex_w(hkey: u64, value_name: Option<str>, _max_bytes: u32) -> RegValueResult {
+        if hkey == 11u64 && value_name.is_none() {
+            return .Found { ty: REG_SZ, data: t_str_to_utf16_bytes("ReqItem") }
+        }
+        if hkey == 12u64 && value_name.is_none() {
+            return .Found { ty: REG_SZ, data: t_str_to_utf16_bytes("EnumItem") }
+        }
+        .Err(ERROR_PATH_NOT_FOUND)
+    }
+    fn reg_enum_key_ex_w(hkey: u64, index: u32) -> Result<str, u32> {
+        if hkey == 10u64 && index == 0u32 { return .Ok("{BBBB0002-1000-2000-8000-000000000002}") }
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+    fn reg_get_value_sz_w(root: u64, subkey: str, _value_name: Option<str>, _max_bytes: u32) -> Result<Vec<u16>, u32> {
+        if root == HKLM && subkey == AUTOPLAY_SHELLUI_KEY {
+            return .Ok(win32_rt_base.utf8_to_utf16_units("{CCCC0003-1000-2000-8000-000000000003}"))
+        }
+        .Err(ERROR_PATH_NOT_FOUND)
+    }
+
+    fn vfs_check_symlink_meta(win_path: str, _write: bool) -> VfsMetaResult {
+        let mode = t_rd(cfg, 0x48u64)
+        if win_path == r"C:\Work" {
+            if mode == 1u64 { return .Found { is_symlink: true, is_dir: true, is_file: false, nlink: 1u64 } }
+            if mode == 2u64 { return .NotFound }
+            return .Found { is_symlink: false, is_dir: true, is_file: false, nlink: 1u64 }
+        }
+        if win_path == r"C:\Work\desktop.ini" {
+            if mode == 0u64 { return .NotFound }
+            if mode == 4u64 { return .Found { is_symlink: true, is_dir: false, is_file: true, nlink: 1u64 } }
+            if mode == 5u64 { return .Found { is_symlink: false, is_dir: false, is_file: true, nlink: 2u64 } }
+            return .Found { is_symlink: false, is_dir: false, is_file: true, nlink: 1u64 }
+        }
+        .NotFound
+    }
+    fn get_file_attributes_w(win_path: str) -> Result<u32, u32> {
+        let mode = t_rd(cfg, 0x48u64)
+        if win_path == r"C:\Work" { return .Ok(FILE_ATTRIBUTE_DIRECTORY) }
+        if win_path == r"C:\Work\desktop.ini" {
+            if mode == 3u64 { return .Ok(FILE_ATTRIBUTE_READONLY) }
+            return .Ok(FILE_ATTRIBUTE_NORMAL)
+        }
+        .Err(ERROR_PATH_NOT_FOUND)
+    }
+    fn set_file_attributes_w(_win_path: str, attrs: u32) -> Result<(), u32> {
+        t_wr(cfg, 0x68u64, attrs.to_u64())
+        .Ok(())
+    }
+    fn create_file_write_new(_win_path: str, _attrs: u32, data: [u8]) -> Result<(), u32> {
+        t_wr(cfg, 0x50u64, t_rd(cfg, 0x50u64) + 1u64)
+        if data.len() == 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+            t_wr(cfg, 0x198u64, 1u64)
+        }
+        .Ok(())
+    }
+    fn write_private_profile_string_w(_section: str, _key: str, value: Option<str>, _file_path: str) -> Result<(), u32> {
+        if value.is_some() {
+            t_wr(cfg, 0x58u64, t_rd(cfg, 0x58u64) + 1u64)
+        } else {
+            t_wr(cfg, 0x60u64, t_rd(cfg, 0x60u64) + 1u64)
+        }
+        .Ok(())
+    }
+
+    fn get_current_process_id() -> u32 { t_rd(cfg, 0x80u64).to_u32() }
+    fn get_current_thread_id() -> u32 { t_rd(cfg, 0x88u64).to_u32() }
+    fn scn_enter_cs() -> bool {
+        if t_rd(cfg, 0x70u64) == 0u64 { return false }
+        t_wr(cfg, 0x78u64, t_rd(cfg, 0x78u64) + 1u64)
+        true
+    }
+    fn scn_leave_cs() {
+        let cur = t_rd(cfg, 0x78u64)
+        if cur > 0u64 { t_wr(cfg, 0x78u64, cur - 1u64) }
+    }
+    fn scn_cas_hwnd(expected: u64, new_val: u64) -> bool {
+        if t_rd(cfg, 0x90u64) == expected {
+            t_wr(cfg, 0x90u64, new_val)
+            t_wr(cfg, 0x180u64, t_rd(cfg, 0x180u64) + 1u64)
+            true
+        } else {
+            false
+        }
+    }
+    fn get_shell_change_notify_window() -> u64 { t_rd(cfg, 0x90u64) }
+    fn refresh_notify_worker(_hwnd: u64, _tid: u32, _wndproc: u64) -> bool {
+        t_wr(cfg, 0xB0u64, t_rd(cfg, 0xB0u64) + 1u64)
+        t_rd(cfg, 0xA8u64) != 0u64
+    }
+    fn scn_spawn_worker(generation: u64, wndproc_va: u64) -> Result<ScnWorkerStarted, u32> {
+        t_wr(cfg, 0x188u64, generation)
+        t_wr(cfg, 0x190u64, wndproc_va)
+        let h = t_rd(cfg, 0x98u64)
+        let tid = t_rd(cfg, 0xA0u64).to_u32()
+        if h == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        t_wr(cfg, 0x90u64, h)
+        .Ok(ScnWorkerStarted { hwnd: h, tid })
+    }
+    fn destroy_window(_hwnd: u64) -> bool {
+        t_wr(cfg, 0x108u64, t_rd(cfg, 0x108u64) + 1u64)
+        true
+    }
+    fn is_window(hwnd: u64) -> bool {
+        hwnd != 0u64 && (hwnd == t_rd(cfg, 0x98u64) || hwnd == t_rd(cfg, 0x138u64) || hwnd == t_rd(cfg, 0x118u64))
+    }
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32) {
+        if hwnd == t_rd(cfg, 0x138u64) {
+            (999u32, t_rd(cfg, 0x80u64).to_u32())
+        } else {
+            (0u32, 0u32)
+        }
+    }
+    fn post_message_w(_hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> bool {
+        if msg == WM_SCN_DEREGISTER_ACK { t_wr(cfg, 0xF8u64, t_rd(cfg, 0xF8u64) + 1u64) }
+        true
+    }
+    fn post_quit_message(_exit_code: i32) {
+        t_wr(cfg, 0x100u64, t_rd(cfg, 0x100u64) + 1u64)
+    }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        t_wr(cfg, 0x110u64, t_rd(cfg, 0x110u64) + 1u64)
+        0xCAFEu64
+    }
+    fn get_foreground_window() -> u64 { t_rd(cfg, 0x118u64) }
+    fn register_window_message_w(_name: str) -> u32 { 0xC123u32 }
+    fn send_message_timeout_w(
+        _hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64, _flags: u32, _timeout_ms: u32,
+    ) -> Option<u64> {
+        .Some(t_rd(cfg, 0x120u64))
+    }
+    fn scn_snapshot_shared_packet(_handle: u64, _pid: u32, _consume: bool, _max_bytes: u64) -> Option<Vec<u8>> {
+        let p = t_rd(cfg, 0xB8u64)
+        let n = t_rd(cfg, 0xC0u64)
+        if p == 0u64 || n == 0u64 { .None } else { .Some(guest_read_bytes_raw(p, n)) }
+    }
+    fn scn_register_subscription(
+        _client_hwnd: u64, _sources: i32, _events: i32, _msg: u32, _pidl: Option<Vec<u8>>, _recursive: bool,
+    ) -> Option<u64> {
+        let id = t_rd(cfg, 0xC8u64)
+        t_wr(cfg, 0xC8u64, id + 1u64)
+        t_wr(cfg, 0xD0u64, t_rd(cfg, 0xD0u64) | (1u64 << id))
+        .Some(id)
+    }
+    fn scn_subscription_live(sub_id: u64) -> bool {
+        (t_rd(cfg, 0xD0u64) & (1u64 << sub_id)) != 0u64
+    }
+    fn scn_subscription_remove(sub_id: u64) -> bool {
+        let bit = 1u64 << sub_id
+        let cur = t_rd(cfg, 0xD0u64)
+        if (cur & bit) == 0u64 { return false }
+        t_wr(cfg, 0xD0u64, cur & (std.u64.MAX ^ bit))
+        true
+    }
+    fn scn_notify_receive(event: i32, _flags: u32, _pidl1: Option<Vec<u8>>, _pidl2: Option<Vec<u8>>) {
+        t_wr(cfg, 0xD8u64, t_rd(cfg, 0xD8u64) + 1u64)
+        t_wr(cfg, 0xE0u64, event.cast_unsigned().to_u64())
+    }
+    fn scn_notify_suspend_resume(suspend: bool, _pidl: [u8], recursive: bool) -> bool {
+        t_wr(cfg, 0xE8u64, t_rd(cfg, 0xE8u64) + 1u64)
+        let f = (if suspend { 1u64 } else { 0u64 }) | (if recursive { 2u64 } else { 0u64 })
+        t_wr(cfg, 0xF0u64, f)
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration contract, ordinals, alias, upgrade/preservation, errors
+// ---------------------------------------------------------------------------
+
+test "registration contract ordinals alias and errors" {
+    assert(ABI_VERSION == 1u32)
+    assert(WINSTORAGE_DLL == "windows_storage.dll")
+    assert(WINSTORAGE_PE_DLL == "windows.storage.dll")
+    assert(DISPATCH_BASE == 0xFFFF_4000_7300_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_BAND_END == 0xFFFF_4000_7400_0000u64)
+    assert(EXPORT_COUNT == 15u64)
+    assert(NAMED_EXPORT_COUNT == 10u64)
+    assert(ORDINAL_ONLY_COUNT == 5u64)
+    assert(FIXED_ORDINAL_COUNT == 6u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 15u64 * 16u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_COUNT == 212u64)
+    assert(COM_VTABLE_END <= SCN_WNDPROC_VA)
+    assert(CALLBACK_END <= DISPATCH_BAND_END)
+
+    // Clean registry: 10 named + 1 named ordinal (@945) + 5 ordinal-only = 16 entries.
+    let clean = win32_abi_core.DllRegistry.new()
+    clean.register_alias(WINSTORAGE_PE_DLL, WINSTORAGE_DLL)
+    assert(register_exports(mut clean) == 16u64)
+    assert(register_exports(mut clean) == 0u64)
+
+    // Named 0..10 strictly ASCII-sorted; only #7 has ordinal 945.
+    let prev = ""
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(nm) = export_name_by_id(id) else { assert(false); break }
+        if i > 0u64 { assert(prev < nm) }
+        prev = nm.clone()
+        assert(!is_ordinal_only(id))
+        assert(export_id_by_name(nm) == .Some(id))
+        let tok = export_va_by_id(id) ?? 0u64
+        assert(export_token(id) == .Some(tok))
+        assert(is_dispatch_va(tok))
+        assert(!is_dispatch_va(tok + 1u64))
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
+        match try clean.resolve_name(WINSTORAGE_PE_DLL, nm) {
+            .Ok(.FnPtr(va)) => assert(va == tok)
+            _ => assert(false)
+        }
+    }
+    assert(ordinal_for_id(7u32) == .Some(945u16))
+    assert(export_id_by_ordinal(945u16) == .Some(7u32))
+    match try clean.resolve_ordinal(WINSTORAGE_DLL, 945u16) {
+        .Ok(.FnPtr(va)) => assert(va == (export_va_by_id(7u32) ?? 0u64))
+        _ => assert(false)
+    }
+
+    // Ordinal-only 10..15: strictly .Ordinal, never .Name("#N").
+    let ords: [u16; 5] = [818u16, 819u16, 910u16, 1001u16, 1002u16]
+    let labels: [str; 5] = ["#818", "#819", "#910", "#1001", "#1002"]
+    for i in 0u64..5u64 {
+        let id = (10u64 + i).to_u32()
+        assert(is_ordinal_only(id))
+        assert(export_name_by_id(id) == .Some(labels[i].clone()))
+        assert(export_id_by_name(labels[i].clone()).is_none())
+        assert(ordinal_for_id(id) == .Some(ords[i]))
+        assert(export_id_by_ordinal(ords[i]) == .Some(id))
+        assert(!clean.contains_direct(WINSTORAGE_DLL, .Name(labels[i].clone())))
+        assert(clean.contains_direct(WINSTORAGE_DLL, .Ordinal(ords[i])))
+        let tok = export_va_by_id(id) ?? 0u64
+        match try clean.resolve_ordinal(WINSTORAGE_PE_DLL, ords[i]) {
+            .Ok(.FnPtr(va)) => assert(va == tok)
+            _ => assert(false)
+        }
+    }
+    assert(ordinal_exports().len() == 6u64)
+    assert(export_name_by_id(15u32).is_none())
+    assert(ordinal_for_id(15u32).is_none())
+    assert(export_id_by_ordinal(0u16).is_none())
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    assert(is_dispatch_va(SCN_WNDPROC_VA))
+    assert(!is_dispatch_va(CALLBACK_END))
+
+    // Upgrade WineStub/Forward; preserve concrete FnPtr/DataPtr.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(WINSTORAGE_DLL, .Name("CreateSortColumnArray"), .FnPtr(0x1111_2220u64))
+    reg.register_export(WINSTORAGE_DLL, .Ordinal(818u16), .DataPtr(0x3333_4440u64))
+    reg.register_export(
+        WINSTORAGE_DLL,
+        .Name("SerializeLinkToText"),
+        .WineStub { module: "windows.storage.dll", key: .Name("SerializeLinkToText"), syscall: false },
+    )
+    reg.register_forward(WINSTORAGE_DLL, .Ordinal(910u16), "other.dll", .Ordinal(1u16))
+    assert(register_exports(mut reg) == 14u64)
+    match try reg.resolve_name(WINSTORAGE_DLL, "CreateSortColumnArray") {
+        .Ok(.FnPtr(va)) => assert(va == 0x1111_2220u64)
+        _ => assert(false)
+    }
+    match try reg.resolve_ordinal(WINSTORAGE_DLL, 818u16) {
+        .Ok(.DataPtr(va)) => assert(va == 0x3333_4440u64)
+        _ => assert(false)
+    }
+    match try reg.resolve_name(WINSTORAGE_DLL, "SerializeLinkToText") {
+        .Ok(.FnPtr(va)) => assert(va == (export_va_by_id(9u32) ?? 0u64))
+        _ => assert(false)
+    }
+    match try reg.resolve_ordinal(WINSTORAGE_DLL, 910u16) {
+        .Ok(.FnPtr(va)) => assert(va == (export_va_by_id(12u32) ?? 0u64))
+        _ => assert(false)
+    }
+
+    let r_err = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut r_err, 0u64, 16u64)) == .Err(.NullBase))
+    assert((try register_exports_at(mut r_err, 0x1000u64, 0u64)) == .Err(.ZeroStride))
+    assert((try register_exports_at(mut r_err, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lifecycle, fallback allocator cleanup, and fail-closed Unavailable host
+// ---------------------------------------------------------------------------
+
+test "lifecycle destroy idempotent and fail closed" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    assert(!st.is_destroyed())
+    assert(data_exports(st).len() == 0u64)
+
+    let a_zero = Win64Args {}
+    assert(dispatch_by_id(mut st, 0u32, a_zero) == .Some(0u64))
+    assert(t_hr(dispatch_by_id(mut st, 1u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 2u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 3u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 4u32, a_zero)) == E_INVALIDARG)
+    assert(t_hr(dispatch_by_id(mut st, 5u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 6u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 7u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 8u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 9u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 10u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 11u32, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_by_id(mut st, 12u32, a_zero)) == E_POINTER)
+    assert(dispatch_by_id(mut st, 13u32, a_zero) == .Some(0u64))
+    assert(dispatch_by_id(mut st, 14u32, a_zero) == .Some(0u64))
+    assert(dispatch_by_id(mut st, 15u32, a_zero).is_none())
+    assert(dispatch_by_name(mut st, "#818", a_zero).is_none())
+    assert(dispatch_va(mut st, 0x1234u64, a_zero).is_none())
+
+    let tok5 = export_va_by_id(5u32) ?? 0u64
+    let ctx = win32_abi_core.Context.zeroed()
+    assert(t_hr(dispatch_token(mut st, tok5, a_zero)) == E_POINTER)
+    assert(t_hr(dispatch_context(mut st, tok5, ctx)) == E_POINTER)
+    assert(t_hr(dispatch_by_name(mut st, "CreateSortColumnArray", a_zero)) == E_POINTER)
+
+    provide { WinstorageBHost.Unavailable } {
+        let tp = task_alloc(mut st, 32u64)
+        let lp = local_alloc_lptr(mut st, 32u64)
+        assert(tp != 0u64 && lp != 0u64)
+        assert(st.task_mem_free(tp))
+        assert(!st.task_mem_free(tp))
+        assert(st.local_mem_free(lp))
+        assert(!st.local_mem_free(lp))
+        assert(!st.task_mem_free(0u64))
+    }
+
+    st.destroy()
+    assert(st.is_destroyed())
+    st.destroy()
+    provide { WinstorageBHost.Unavailable } { st.destroy_with_host() }
+    assert(dispatch_va(mut st, tok5, a_zero).is_none())
+    assert(dispatch_by_id(mut st, 5u32, a_zero).is_none())
+    assert(dispatch_va(mut st, COM_VTABLE_BASE, a_zero).is_none())
+} }
+
+// ---------------------------------------------------------------------------
+// 3. date226 (#910 CreateDateGroupDescription)
+// ---------------------------------------------------------------------------
+
+test "date226 unaligned aliased qi persist and overlap" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockHost(cfg) } {
+        // Unaligned (odd +1) FILETIMEs and GUID aliased with ppv!
+        let buf = t_alloc(mut st, 64u64)
+        let ft_s = buf + 1u64
+        let ft_e = buf + 9u64
+        let riid_ppv = buf + 17u64
+        port_guest_mem.GuestMemSys.wr_u64(ft_s, 0x01D9_0000_0000_1111u64)
+        port_guest_mem.GuestMemSys.wr_u64(ft_e, 0x01D9_0000_0000_2222u64)
+        guest_write_guid_raw(riid_ppv, IID_IDATE_GROUPING_DESCRIPTION)
+
+        let stk = t_stack(mut st, [riid_ppv])
+        let tok = export_va_by_id(12u32) ?? 0u64
+        let hr = t_hr(dispatch_va_with_host(mut st, tok, Win64Args.from_regs(3u64, ft_s, ft_e, riid_ppv, stk)))
+        assert(hr == S_OK)
+        let obj = port_guest_mem.GuestMemSys.rd_u64(riid_ppv)
+        assert(obj != 0u64)
+        assert(date_overlaps_any(st, obj, 4u64))
+
+        // GetDateUnitAndInterval: overlap and partial NULL rejected with E_POINTER.
+        let out_u = t_alloc(mut st, 32u64)
+        assert(t_vcall(mut st, obj, 3u64, [out_u, out_u + 2u64, out_u + 16u64]) == E_POINTER)
+        assert(t_vcall(mut st, obj, 3u64, [out_u, out_u + 4u64, 0u64]) == E_POINTER)
+        assert(t_vcall(mut st, obj, 3u64, [out_u, out_u + 4u64, out_u + 12u64]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(out_u) == 3u32)
+        assert(port_guest_mem.GuestMemSys.rd_u64(out_u + 4u64) == 0x01D9_0000_0000_1111u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(out_u + 12u64) == 0x01D9_0000_0000_2222u64)
+
+        // SetDateUnitAndInterval (partial NULL updates only ft_end).
+        port_guest_mem.GuestMemSys.wr_u64(ft_e, 0x01D9_0000_0000_9999u64)
+        assert(t_vcall(mut st, obj, 4u64, [5u64, 0u64, ft_e]) == S_OK)
+
+        // QI IPersistStream & bogus.
+        let g_ps = t_guid(mut st, IID_IPERSIST_STREAM)
+        let g_bad = t_guid(mut st, T_GUID_BOGUS)
+        let ppv = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, obj, 0u64, [g_bad, ppv]) == E_NOINTERFACE)
+        assert(t_vcall(mut st, obj, 0u64, [g_ps, ppv]) == S_OK)
+        let ps = t_rd(ppv, 0u64)
+        assert(ps == obj + 8u64)
+        assert(t_vcall(mut st, ps, 3u64, [g_bad]) == E_NOTIMPL)
+        let empty: [u64; 0] = []
+        assert(t_vcall(mut st, ps, 4u64, empty) == E_NOTIMPL)
+        assert(t_vcall(mut st, ps, 7u64, [ppv]) == E_NOTIMPL)
+
+        // Save -> Seek(0) -> Load into a second object.
+        let eb: [u8; 0] = []
+        let stm = t_new_stream(cfg, 256u64, eb)
+        assert(t_vcall(mut st, ps, 6u64, [stm, 1u64]) == S_OK)
+        assert(t_rd(stm, 0x28u64) == 20u64)
+        t_wr(stm, 0x30u64, 0u64)
+
+        let ppv2 = t_alloc(mut st, 8u64)
+        let zft = t_alloc(mut st, 8u64)
+        assert(create_date_group_description(mut st, 0u32, 0u64, zft, g_ps, ppv2) == E_POINTER)
+        assert(create_date_group_description(mut st, 0u32, zft, zft, g_ps, ppv2) == S_OK)
+        let ps2 = t_rd(ppv2, 0u64)
+        assert(t_vcall(mut st, ps2, 5u64, [stm]) == S_OK)
+        let g_d = t_guid(mut st, IID_IDATE_GROUPING_DESCRIPTION)
+        assert(t_vcall(mut st, ps2, 0u64, [g_d, ppv]) == S_OK)
+        let d2 = t_rd(ppv, 0u64)
+        assert(t_vcall(mut st, d2, 3u64, [out_u, out_u + 4u64, out_u + 12u64]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(out_u) == 5u32)
+        assert(port_guest_mem.GuestMemSys.rd_u64(out_u + 4u64) == 0x01D9_0000_0000_1111u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(out_u + 12u64) == 0x01D9_0000_0000_9999u64)
+
+        // Short write & short read -> E_FAIL.
+        t_wr(cfg, 0x28u64, 2u64)
+        let stm_sw = t_new_stream(cfg, 64u64, eb)
+        assert(t_vcall(mut st, ps, 6u64, [stm_sw, 0u64]) < 0i32)
+        t_wr(cfg, 0x28u64, 0u64)
+        let short_b: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+        let stm_sr = t_new_stream(cfg, 64u64, short_b)
+        assert(t_vcall(mut st, ps2, 5u64, [stm_sr]) < 0i32)
+
+        assert(t_vcall_u32(mut st, d2, 2u64) == 1u32)
+        assert(t_vcall_u32(mut st, ps2, 2u64) == 0u32)
+        assert(t_vcall_u32(mut st, ps, 2u64) == 1u32)
+        assert(t_vcall_u32(mut st, obj, 2u64) == 0u32)
+    }
+    st.destroy()
+} }
+
+// ---------------------------------------------------------------------------
+// 4. storage_sort (CreateSortColumnArray, FromListDesc, AdjustForSlowColumn)
+// ---------------------------------------------------------------------------
+
+test "storage_sort array list_desc and adjust_for_slow_column" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockHost(cfg) } {
+        let g_sca = t_guid(mut st, IID_ISORT_COLUMN_ARRAY)
+        let g_spa = t_guid(mut st, IID_ISORT_PROPERTY_ARRAY)
+        let g_init = t_guid(mut st, IID_ISORT_COLUMN_ARRAY_INIT)
+        let ppv = t_alloc(mut st, 8u64)
+        let cols = t_alloc(mut st, 5u64 * SORTCOLUMN_SIZE)
+        guest_write_sort_col_raw(cols, SortColumn { propkey: PKEY_ITEM_NAME_DISPLAY, direction: 1i32 })
+        guest_write_sort_col_raw(cols + SORTCOLUMN_SIZE, SortColumn { propkey: PKEY_SIZE, direction: -1i32 })
+
+        // 5 columns rejected.
+        assert(create_sort_column_array(mut st, 0x3u32, cols, 5u32, g_sca, ppv) == E_UNEXPECTED)
+        // Valid 2 columns.
+        assert(create_sort_column_array(mut st, 0x3u32, cols, 2u32, g_sca, ppv) == S_OK)
+        let sca = t_rd(ppv, 0u64)
+        assert(t_vcall(mut st, sca, 0u64, [g_spa, ppv]) == E_NOINTERFACE)
+        let out_u = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, sca, 3u64, [out_u]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(out_u) == 2u32)
+        assert(t_vcall(mut st, sca, 5u64, [out_u]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(out_u) == 3u32)
+        let out_sc = t_alloc(mut st, SORTCOLUMN_SIZE)
+        assert(t_vcall(mut st, sca, 4u64, [1u64, out_sc]) == S_OK)
+        assert(guest_read_sort_col_raw(out_sc) == SortColumn { propkey: PKEY_SIZE, direction: -1i32 })
+        assert(t_vcall(mut st, sca, 4u64, [2u64, out_sc]) == E_UNEXPECTED)
+        assert(guest_read_sort_col_raw(out_sc) == SortColumn {})
+
+        // Re-init to 0 columns via ISortColumnArrayInit.
+        assert(t_vcall(mut st, sca, 0u64, [g_init, ppv]) == S_OK)
+        let init = t_rd(ppv, 0u64)
+        assert(t_vcall(mut st, init, 3u64, [0x7u64, 0u64, 0u64]) == S_OK)
+        assert(t_vcall(mut st, sca, 3u64, [out_u]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(out_u) == 0u32)
+        assert(t_vcall_u32(mut st, init, 2u64) == 1u32)
+        assert(t_vcall_u32(mut st, sca, 2u64) == 0u32)
+
+        // STORAGE_CreateSortColumnArrayFromListDesc: empty -> E_INVALIDARG, valid -> 2 cols.
+        let pld = t_new_obj(cfg, K_LIST_DESC)
+        assert(storage_create_sort_column_array_from_list_desc(mut st, pld, ppv) == E_INVALIDARG)
+        t_wr(pld, 0x18u64, 2u64)
+        guest_write_sort_col_raw(pld + 0x20u64, SortColumn { propkey: PKEY_DATE_MODIFIED, direction: -1i32 })
+        guest_write_sort_col_raw(pld + 0x20u64 + SORTCOLUMN_SIZE, SortColumn { propkey: PKEY_ITEM_TYPE_TEXT, direction: 1i32 })
+        assert(storage_create_sort_column_array_from_list_desc(mut st, pld, ppv) == S_OK)
+        let sca2 = t_rd(ppv, 0u64)
+        assert(t_vcall(mut st, sca2, 3u64, [out_u]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(out_u) == 2u32)
+        assert(t_vcall_u32(mut st, sca2, 2u64) == 0u32)
+
+        // CFSFolder_AdjustForSlowColumn: fast, slow, 0x8000_0020 (normal vs SPH), unknown.
+        let pdl = t_new_obj(cfg, K_PROP_DESC_LIST)
+        let pd = t_new_obj(cfg, K_PROP_DESC)
+        t_wr(pdl, 0x18u64, pd)
+        let fl_va = t_alloc(mut st, 4u64)
+
+        // Fast (0x0000_0000): System.ItemNameDisplay (FMTID_STORAGE, 10) or table entry 0
+        guest_write_pkey_raw(pd + 0x18u64, PropertyKey { fmtid: FS_FOLDER_COLUMN_FLAGS[0u64].fmtid, pid: 0u32 })
+        port_guest_mem.GuestMemSys.wr_u32(fl_va, 0x1u32)
+        cfs_folder_adjust_for_slow_column(mut st, pdl, 0u32, fl_va)
+        assert(port_guest_mem.GuestMemSys.rd_u32(fl_va) == 0x1u32)
+
+        // Slow (0x0000_0020): table entry 2
+        guest_write_pkey_raw(pd + 0x18u64, PropertyKey { fmtid: FS_FOLDER_COLUMN_FLAGS[2u64].fmtid, pid: FS_FOLDER_COLUMN_FLAGS[2u64].pid })
+        port_guest_mem.GuestMemSys.wr_u32(fl_va, 0x0u32)
+        cfs_folder_adjust_for_slow_column(mut st, pdl, 0u32, fl_va)
+        assert(port_guest_mem.GuestMemSys.rd_u32(fl_va) == 0x0000_0020u32)
+
+        // SearchProtocolHost conditional (0x8000_0020)
+        let sph_idx: u64 = 0u64
+        for i in 0u64..104u64 {
+            if FS_FOLDER_COLUMN_FLAGS[i].flags == 0x8000_0020u32 { sph_idx = i; break }
+        }
+        assert(sph_idx != 0u64)
+        guest_write_pkey_raw(pd + 0x18u64, PropertyKey { fmtid: FS_FOLDER_COLUMN_FLAGS[sph_idx].fmtid, pid: FS_FOLDER_COLUMN_FLAGS[sph_idx].pid })
+        port_guest_mem.GuestMemSys.wr_u32(fl_va, 0u32)
+        cfs_folder_adjust_for_slow_column(mut st, pdl, 0u32, fl_va)
+        assert(port_guest_mem.GuestMemSys.rd_u32(fl_va) == 0x8000_0020u32)
+        t_wr(cfg, 0x30u64, 1u64) // SearchProtocolHost.exe
+        port_guest_mem.GuestMemSys.wr_u32(fl_va, 0u32)
+        cfs_folder_adjust_for_slow_column(mut st, pdl, 0u32, fl_va)
+        assert(port_guest_mem.GuestMemSys.rd_u32(fl_va) == 0x0002_0060u32)
+
+        // Unknown -> default OR 0x0002_0060.
+        guest_write_pkey_raw(pd + 0x18u64, PropertyKey { fmtid: T_GUID_BOGUS, pid: 999u32 })
+        port_guest_mem.GuestMemSys.wr_u32(fl_va, 0x10u32)
+        cfs_folder_adjust_for_slow_column(mut st, pdl, 0u32, fl_va)
+        assert(port_guest_mem.GuestMemSys.rd_u32(fl_va) == 0x0002_0070u32)
+    }
+    st.destroy()
+} }
+
+// ---------------------------------------------------------------------------
+// 5. storage_links (codec, Serialize/Deserialize, ShellLinkObj, desktop.ini)
+// ---------------------------------------------------------------------------
+
+test "storage_links codec roundtrip and desktop ini" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockHost(cfg) } {
+        // 6-bit LSB-first codec edge lengths 0..=5.
+        let sample: [u8; 5] = [0x01u8, 0xABu8, 0xCDu8, 0x5Au8, 0xFFu8]
+        let raw_buf = t_alloc(mut st, 16u64)
+        guest_write_bytes_raw(raw_buf, sample)
+        let pr = t_new_obj(cfg, K_PERSIST_RAW)
+        let ppsz = t_alloc(mut st, 8u64)
+        for n in 0u64..6u64 {
+            t_wr(pr, 0x18u64, raw_buf)
+            t_wr(pr, 0x20u64, n)
+            assert(serialize_link_to_text(mut st, pr, ppsz) == S_OK)
+            let txt_ptr = t_rd(ppsz, 0u64)
+            let units: Vec<u16> = match read_wide_z_checked(txt_ptr, 64u64) {
+                .Ok(u) => move u
+                .Err(_) => { assert(false); Vec.new() }
+            }
+            let dec = decode_link_text_units(units.view_of())
+            assert(dec.len() == n)
+            for k in 0u64..n { assert(dec[k] == sample[k]) }
+            assert(st.local_mem_free(txt_ptr))
+        }
+
+        // ShellLinkObj fallback (REGDB_E_CLASSNOTREG): empty header -> populate -> round-trip.
+        let empty_lnk = t_alloc(mut st, SHLLINK_HEADER_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(empty_lnk, SHLLINK_HEADER_SIZE.to_u32())
+        guest_write_guid_raw(empty_lnk + 4u64, CLSID_SHELL_LINK)
+        t_wr(pr, 0x18u64, empty_lnk)
+        t_wr(pr, 0x20u64, SHLLINK_HEADER_SIZE)
+        assert(serialize_link_to_text(mut st, pr, ppsz) == S_OK)
+        let txt0 = t_rd(ppsz, 0u64)
+        let g_sl = t_guid(mut st, IID_ISHELL_LINK_W)
+        let ppv = t_alloc(mut st, 8u64)
+        assert(deserialize_text_to_link(mut st, txt0, g_sl, ppv) == S_OK)
+        assert(st.local_mem_free(txt0))
+        let sl = t_rd(ppv, 0u64)
+        assert(sl != 0u64)
+
+        let w_desc = t_wide(mut st, "My Shortcut")
+        let w_args = t_wide(mut st, "--flag")
+        assert(t_vcall(mut st, sl, 7u64, [w_desc]) == S_OK)
+        assert(t_vcall(mut st, sl, 11u64, [w_args]) == S_OK)
+        assert(t_vcall(mut st, sl, 13u64, [0x0241u64]) == S_OK) // hotkey
+        assert(t_vcall(mut st, sl, 15u64, [3u64]) == S_OK)      // show_cmd
+
+        assert(serialize_link_to_text(mut st, sl, ppsz) == S_OK)
+        let txt1 = t_rd(ppsz, 0u64)
+        assert(t_vcall_u32(mut st, sl, 2u64) == 0u32)
+
+        assert(deserialize_text_to_link(mut st, txt1, g_sl, ppv) == S_OK)
+        assert(st.local_mem_free(txt1))
+        let sl2 = t_rd(ppv, 0u64)
+        let out_w = t_alloc(mut st, 128u64)
+        assert(t_vcall(mut st, sl2, 6u64, [out_w, 64u64]) == S_OK)
+        assert(t_read_wide(out_w) == "My Shortcut")
+        assert(t_vcall(mut st, sl2, 10u64, [out_w, 64u64]) == S_OK)
+        assert(t_read_wide(out_w) == "--flag")
+        let hk = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, sl2, 12u64, [hk]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(hk) == 0x0241u16)
+        assert(t_vcall(mut st, sl2, 14u64, [hk]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(hk) == 3u32)
+        assert(t_vcall_u32(mut st, sl2, 2u64) == 0u32)
+
+        // CreateLocalizationDesktopIni validation & fresh creation.
+        let p_dir = t_wide(mut st, r"C:\Work")
+        let p_unc = t_wide(mut st, r"\\server\share")
+        let p_crlf = t_wide(mut st, "bad\r\nline")
+        let p_loc = t_wide(mut st, "@shell32.dll,-123")
+        assert(create_localization_desktop_ini(st, p_unc, p_loc) == E_INVALIDARG)
+        assert(create_localization_desktop_ini(st, p_dir, p_crlf) == E_INVALIDARG)
+        assert(create_localization_desktop_ini(st, p_dir, 0u64) == S_OK)
+        assert(create_localization_desktop_ini(st, p_dir, p_loc) == S_OK)
+        assert(t_rd(cfg, 0x50u64) == 1u64 && t_rd(cfg, 0x198u64) == 1u64)
+        assert(t_rd(cfg, 0x58u64) == 1u64 && t_rd(cfg, 0x60u64) == 4u64)
+        assert(t_rd(cfg, 0x68u64) == (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).to_u64())
+
+        // Symlink dir, readonly ini, symlink ini, hardlink nlink=2 rejected.
+        t_wr(cfg, 0x48u64, 1u64)
+        assert(create_localization_desktop_ini(st, p_dir, p_loc) == win32_hr(ERROR_ACCESS_DENIED))
+        t_wr(cfg, 0x48u64, 3u64)
+        assert(create_localization_desktop_ini(st, p_dir, p_loc) == win32_hr(ERROR_ACCESS_DENIED))
+        t_wr(cfg, 0x48u64, 4u64)
+        assert(create_localization_desktop_ini(st, p_dir, p_loc) == win32_hr(ERROR_ACCESS_DENIED))
+        t_wr(cfg, 0x48u64, 5u64)
+        assert(create_localization_desktop_ini(st, p_dir, p_loc) == win32_hr(ERROR_ACCESS_DENIED))
+    }
+    st.destroy()
+} }
+

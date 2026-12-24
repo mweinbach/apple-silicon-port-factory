@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and
+// crates/win32-rt/src/misc/windows_storage/{date226,files124,filter226,
+// scn389,storage_links,storage_sort}.rs, with portions adapted from
+// Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`WinstorageBState`), `Win64Args`, `RegisterError`,
+/// `WinstorageBDataExport`, internal COM object and SCN worker records,
+/// `new()` / `is_destroyed()` / `destroy()` / `destroy_with_host()`,
+/// fallback allocator cleanup hooks, and `data_exports()`.
+namespace win32_winstorage_b
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global PE data export descriptor (empty for `win32_winstorage_b`).
+@derive(Eq, Show)
+pub struct WinstorageBDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg at `HostCall`).
+/// All 15 exports and all 212 COM vtable methods use integer/pointer args only.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64
+    }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object & SCN worker records (owned by `WinstorageBState`)
+// ---------------------------------------------------------------------------
+
+/// `date226`: `CDateGroupingDescription` (2 vtables: `[date, persist]`).
+@derive(Copy, Eq, Show)
+priv struct DateGroupObj {
+    refs: u32
+    pins: u32
+    unit: u32
+    ft_start: u64
+    ft_end: u64
+}
+
+/// `storage_sort`: `CSortColumnArray` (3 vtables: `[unk, arr, init]`).
+@derive(Eq, Show)
+priv struct SortColumnArrayObj {
+    refs: u32
+    flags: u32
+    count: u32
+    columns: [SortColumn; 4]
+    from_sort_column: bool
+}
+
+/// `storage_links`: MS-SHLLINK `ShellLinkObj` (2 vtables: `[link, persist]`).
+@derive(Eq, Show)
+priv struct ShellLinkObj {
+    refs: u32
+    pins: u32
+    dirty: bool
+    file_attributes: u32
+    times: [u8; 24]
+    file_size: u32
+    icon_index: i32
+    show_cmd: i32
+    hotkey: u16
+    idlist: Option<Vec<u8>>
+    link_info: Option<Vec<u8>>
+    description: Option<str>
+    relative_path: Option<str>
+    working_dir: Option<str>
+    arguments: Option<str>
+    icon_location: Option<str>
+    path: Option<str>
+    extra_blocks: Vec<Vec<u8>>
+}
+
+/// `filter226`: single-call recursive work/depth budget (replaces Rust TLS).
+@derive(Copy, Default, Eq, Show)
+priv struct FilterWorkState {
+    depth: u64 = 0u64
+    objects: u64 = 0u64
+    bytes: u64 = 0u64
+    callbacks: u64 = 0u64
+}
+
+/// `filter226`: `CFilterCondition` (2 vtables: `[filter, collection]`).
+@derive(Eq, Show)
+priv struct FilterObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    name: Option<Vec<u16>>
+    in_folder: Option<Vec<u16>>
+    pkey: PropertyKey
+    flags: u32
+    condition_va: u64
+    subfilters: Vec<u64>
+}
+
+/// `files124`: `CFileInUseWrapper` (1 vtable: `[fiu_wrap]`).
+@derive(Copy, Eq, Show)
+priv struct FiuWrapObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    ole_obj_va: u64
+}
+
+/// `files124`: `CFileInUseRestartManager` (1 vtable: `[fiu_rm]`).
+@derive(Eq, Show)
+priv struct FiuRmObj {
+    refs: u32
+    app_name: Option<Vec<u16>>
+}
+
+/// `files124`: `REQREGITEM` normalized record.
+@derive(Copy, Eq, Show)
+priv struct ReqRegItem {
+    clsid: Guid
+    b_order: u8
+    dw_attributes: u32
+}
+
+/// `files124`: `CRegFolder` configuration state.
+@derive(Eq, Show)
+priv struct RegFolderConfig {
+    reg_path: Option<str>
+    prefix: str
+    b_flags: u8
+    b_flags_legacy: u8
+    cb_padding: u32
+    req_items: Vec<ReqRegItem>
+}
+
+/// `files124`: aggregated `CRegFolder` (5 vtables: `[inner, sf2, reg, icon, backref]`).
+@derive(Eq, Show)
+priv struct RegFolderObj {
+    refs: u32
+    pins: u32
+    punk_outer: u64
+    outer_sf2: u64
+    outer_shell_icon: u64
+    cfg: RegFolderConfig
+}
+
+/// `files124`: `CRegFolderEnum` (1 vtable: `[rf_enum]`).
+@derive(Eq, Show)
+priv struct RegFolderEnumObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    reg_pidls: Vec<Vec<u8>>
+    index: u64
+    outer_enum_va: u64
+}
+
+/// `files124`: `LocalKeyStore` (1 vtable: `[lks]`).
+@derive(Eq, Show)
+priv struct LocalKeyStoreObj {
+    refs: u32
+    keys: Vec<PropertyKey>
+}
+
+/// `files124`: column entry in `CViewSettings`.
+@derive(Eq, Show)
+priv struct ColumnEntry {
+    key: PropertyKey
+    name: str
+    visible: bool
+    width: u32
+    default_width: u32
+    ideal_width: u32
+    lv_fmt: u32
+    col_state: u32
+}
+
+/// `files124`: default/saved snapshot in `CViewSettings`.
+@derive(Copy, Eq, Show)
+priv struct ViewDefaults {
+    view_mode: i32
+    image_size: u32
+    folder_flags: u32
+    group_by: PropertyKey
+    group_asc: i32
+}
+
+/// `files124`: registered event sink entry `(cookie, punk_va)`.
+@derive(Copy, Eq, Show)
+priv struct SinkEntry {
+    cookie: u32
+    sink_va: u64
+}
+
+/// `files124`: `CViewSettings` (5 vtables: `[site, vs, cm, prov, pers]`).
+@derive(Eq, Show)
+priv struct ViewSettingsObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    site_va: u64
+    psf_va: u64
+    sort_columns_va: u64
+    folder_pidl: Option<Vec<u8>>
+    view_mode: i32
+    image_size: u32
+    folder_flags: u32
+    group_by: PropertyKey
+    group_asc: i32
+    group_subset_rows: u32
+    view_hwnd: u64
+    char_width: u32
+    col_padding: u32
+    theme: Option<str>
+    columns_loaded: bool
+    columns: Vec<ColumnEntry>
+    defaults: ViewDefaults
+    saved_snapshot: Option<ViewDefaults>
+    batch_depth: u32
+    pending_change_flags: u32
+    next_cookie: u32
+    sinks: Vec<SinkEntry>
+    group_states: Map<u64, u32>
+    deferred_releases: Vec<u64>
+}
+
+/// `scn389`: registered client subscription tracked by the active SCN worker.
+@derive(Copy, Eq, Show)
+priv struct ScnClient {
+    ul_id: u32
+    pid: u32
+    hwnd: u64
+    sub_id: u64
+}
+
+/// `scn389`: active SCN worker window record.
+@derive(Eq, Show)
+priv struct ScnWorker {
+    generation: u64
+    hwnd: u64
+    tid: u32
+    clients: Vec<ScnClient>
+}
+
+/// Guest-resident read-only vtable pointer tables (allocated lazily on `GuestHeap`).
+priv struct ComVtables {
+    initialized: bool = false
+    date: u64 = 0u64
+    date_persist: u64 = 0u64
+    sca_unk: u64 = 0u64
+    sca_arr: u64 = 0u64
+    sca_init: u64 = 0u64
+    sl_link: u64 = 0u64
+    sl_persist: u64 = 0u64
+    flt_primary: u64 = 0u64
+    flt_coll: u64 = 0u64
+    fiu_wrap: u64 = 0u64
+    fiu_rm: u64 = 0u64
+    rf_inner: u64 = 0u64
+    rf_sf2: u64 = 0u64
+    rf_reg: u64 = 0u64
+    rf_icon: u64 = 0u64
+    rf_backref: u64 = 0u64
+    rf_enum: u64 = 0u64
+    lks: u64 = 0u64
+    vs_site: u64 = 0u64
+    vs_vs: u64 = 0u64
+    vs_cm: u64 = 0u64
+    vs_prov: u64 = 0u64
+    vs_pers: u64 = 0u64
+}
+
+/// Owned, global-free state for `win32_winstorage_b`. Zero TLS or global slots.
+pub struct WinstorageBState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv local_ptrs: Map<u64, u64>
+    priv live_headers: Map<u64, u64>
+    priv date_headers: Map<u64, u64>
+    priv filter_headers: Map<u64, u64>
+    priv vtables: ComVtables
+
+    priv date_objs: Map<u64, DateGroupObj>
+    priv sca_objs: Map<u64, SortColumnArrayObj>
+    priv sl_objs: Map<u64, ShellLinkObj>
+    priv filter_work: FilterWorkState
+    priv filter_objs: Map<u64, FilterObj>
+    priv fiu_wraps: Map<u64, FiuWrapObj>
+    priv fiu_rms: Map<u64, FiuRmObj>
+    priv reg_folders: Map<u64, RegFolderObj>
+    priv rf_enums: Map<u64, RegFolderEnumObj>
+    priv lks_objs: Map<u64, LocalKeyStoreObj>
+    priv vs_objs: Map<u64, ViewSettingsObj>
+
+    priv scn_next_gen: u64
+    priv scn_active_hwnd: u64
+    priv scn_workers: Map<u64, ScnWorker>
+
+    priv destroyed: bool
+}
+
+/// Construct a fresh, empty `WinstorageBState` (lazy guest heap, zero globals).
+pub fn WinstorageBState.new() -> WinstorageBState {
+    WinstorageBState {
+        heaps: []
+        task_ptrs: Map.new()
+        local_ptrs: Map.new()
+        live_headers: Map.new()
+        date_headers: Map.new()
+        filter_headers: Map.new()
+        vtables: ComVtables {}
+        date_objs: Map.new()
+        sca_objs: Map.new()
+        sl_objs: Map.new()
+        filter_work: FilterWorkState {}
+        filter_objs: Map.new()
+        fiu_wraps: Map.new()
+        fiu_rms: Map.new()
+        reg_folders: Map.new()
+        rf_enums: Map.new()
+        lks_objs: Map.new()
+        vs_objs: Map.new()
+        scn_next_gen: 1u64
+        scn_active_hwnd: 0u64
+        scn_workers: Map.new()
+        destroyed: false
+    }
+}
+
+/// Top-level convenience constructor matching the uniform package contract.
+pub fn new() -> WinstorageBState {
+    WinstorageBState.new()
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has completed.
+pub fn WinstorageBState.is_destroyed(state: WinstorageBState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all tables. Safe to call repeatedly.
+/// Does not invoke guest COM `Release` callbacks during teardown.
+pub fn WinstorageBState.destroy(mut state: WinstorageBState) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.task_ptrs.clear()
+    state.local_ptrs.clear()
+    state.live_headers.clear()
+    state.date_headers.clear()
+    state.filter_headers.clear()
+    state.vtables = ComVtables {}
+    state.date_objs.clear()
+    state.sca_objs.clear()
+    state.sl_objs.clear()
+    state.filter_work = FilterWorkState {}
+    state.filter_objs.clear()
+    state.fiu_wraps.clear()
+    state.fiu_rms.clear()
+    state.reg_folders.clear()
+    state.rf_enums.clear()
+    state.lks_objs.clear()
+    state.vs_objs.clear()
+    state.scn_active_hwnd = 0u64
+    state.scn_workers.clear()
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = try state.heaps.pop() else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Host-aware teardown: removes any remaining SCN subscriptions and clears
+/// `Global_WindowsStorage_hwndSCN` if it still holds our worker window, then
+/// calls `.destroy()`. Idempotent.
+pub fn WinstorageBState.destroy_with_host(mut state: WinstorageBState) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost
+} {
+    if state.destroyed {
+        return
+    }
+    let hwnds: Vec<u64> = []
+    let keys = state.scn_workers.keys_view()
+    for i in 0u64..keys.len() {
+        hwnds.push(keys[i])
+    }
+    for i in 0u64..hwnds.len() {
+        scn_retire_worker(mut state, hwnds[i])
+    }
+    state.destroy()
+}
+
+/// Free a fallback `CoTaskMem` pointer allocated by this state when no host
+/// allocator was wired. Returns `true` if the pointer was owned by this state.
+pub fn WinstorageBState.task_mem_free(mut state: WinstorageBState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Free a fallback `LocalAlloc` pointer allocated by this state when no host
+/// allocator was wired. Returns `true` if the pointer was owned by this state.
+pub fn WinstorageBState.local_mem_free(mut state: WinstorageBState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.local_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return global PE `DataPtr` exports (`windows_storage.dll` has `0` in slot `0x73`).
+pub fn data_exports(_state: WinstorageBState) -> Vec<WinstorageBDataExport> {
+    []
+}
