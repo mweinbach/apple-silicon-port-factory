@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/automation296.rs (LGPL-2.1-or-later).
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CIEFrameClassFactory` (5-slot `IClassFactory` COM object, `COM_IECF_*`)
+/// and `shdocvw.dll` ordinal-only exports `#195` (`IEOnFirstBrowserCreation`)
+/// and `#194` (`IECleanUpAutomationObject`).
+namespace win32_shdocvw_ext
+
+priv const MAX_LIVE_CLASS_FACTORIES: u64 = 256u64
+priv const AUTO_CLSCTX_LOCAL_SERVER: u32 = 4u32
+priv const AUTO_REGCLS_MULTIPLEUSE: u32 = 1u32
+
+priv fn iecf_header_valid(
+    state: ShdocvwExtState,
+    base: u64,
+) -> Option<ComHeader1> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if base < MIN_USER_ADDR { return .None }
+    let .Some(hdr) = state.iecf_headers.get_cloned(base) else { return .None }
+    if hdr.refs == 0u32 || !ShdocvwExtHost.is_accessible(base, 8u64, false) { return .None }
+    if rd_u64_raw(base) != hdr.vtbl0 { return .None }
+    .Some(hdr)
+}
+
+priv fn iecf_pin(
+    mut state: ShdocvwExtState,
+    base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(hdr) = iecf_header_valid(state, base) else { return .None }
+    let .Some(sd) = state.iecf_data.remove(hdr.id) else { return .None }
+    let next = sd
+    next.pins = wrap_add_u32(next.pins, 1u32)
+    state.iecf_data.insert(hdr.id, next)
+    .Some(hdr.id)
+}
+
+priv fn iecf_finalize_if_dead(
+    mut state: ShdocvwExtState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(sd) = state.iecf_data.remove(id) else { return }
+    if !sd.com_alive && sd.pins == 0u32 {
+        let held_id = sd.held_id
+        heap_free(mut state, sd.base)
+        held_com_dec(mut state, held_id)
+    } else {
+        state.iecf_data.insert(id, sd)
+    }
+}
+
+priv fn iecf_unpin(
+    mut state: ShdocvwExtState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(sd) = state.iecf_data.remove(id) else { return }
+    let next = sd
+    if next.pins > 0u32 { next.pins = next.pins - 1u32 }
+    state.iecf_data.insert(id, next)
+    iecf_finalize_if_dead(mut state, id)
+}
+
+priv fn iecf_take_held(mut state: ShdocvwExtState, id: u64, require_tid: Option<u32>) -> u64 {
+    let .Some(sd) = state.iecf_data.remove(id) else { return 0u64 }
+    let ok = sd.held_id != 0u64 && match require_tid {
+        .Some(tid) => sd.owner_tid == tid
+        .None => true
+    }
+    if ok {
+        let old = sd.held_id
+        let next = sd
+        next.held_id = 0u64
+        next.owner_tid = 0u32
+        state.iecf_data.insert(id, next)
+        old
+    } else {
+        state.iecf_data.insert(id, sd)
+        0u64
+    }
+}
+
+priv fn iecf_replace_held(mut state: ShdocvwExtState, id: u64, next_held: u64, owner_tid: u32) -> u64 {
+    let .Some(sd) = state.iecf_data.remove(id) else { return 0u64 }
+    let old = sd.held_id
+    let next = sd
+    next.held_id = next_held
+    next.owner_tid = if next_held != 0u64 { owner_tid } else { 0u32 }
+    state.iecf_data.insert(id, next)
+    old
+}
+
+priv fn iecf_alloc(
+    mut state: ShdocvwExtState,
+    held_id: u64,
+    owner_tid: u32,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if state.iecf_headers.len() >= MAX_LIVE_CLASS_FACTORIES { return .None }
+    if !ensure_vtables(mut state) { return .None }
+    let base = heap_alloc(mut state, 8u64)
+    if base == 0u64 { return .None }
+    wr_u64_raw(base, state.vtbl_iecf)
+    let id = next_seq_id(mut state)
+    state.iecf_headers.insert(base, ComHeader1 { id, refs: 1u32, vtbl0: state.vtbl_iecf })
+    state.iecf_data.insert(id, IeCfStateData {
+        base
+        pins: 0u32
+        com_alive: true
+        held_id
+        owner_tid: if held_id != 0u64 { owner_tid } else { 0u32 }
+    })
+    .Some((base, id))
+}
+
+priv fn iecf_com_qi(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let iid_opt = read_guid_checked(riid_va)
+    if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
+    let .Some(hdr) = iecf_header_valid(state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if !guid_eq(iid, iid_iunknown()) && !guid_eq(iid, iid_iclassfactory()) {
+        return E_NOINTERFACE
+    }
+    let next = hdr
+    next.refs = wrap_add_u32(next.refs, 1u32)
+    state.iecf_headers.insert(this_va, next)
+    if !write_u64_checked_auto(state, ppv_va, this_va) {
+        let _ = iecf_com_release(mut state, this_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn iecf_com_add_ref(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(hdr) = iecf_header_valid(state, this_va) else { return 0u32 }
+    let next = hdr
+    next.refs = wrap_add_u32(next.refs, 1u32)
+    state.iecf_headers.insert(this_va, next)
+    next.refs
+}
+
+priv fn iecf_com_release(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(hdr) = iecf_header_valid(state, this_va) else { return 0u32 }
+    if hdr.refs <= 1u32 {
+        let _ = state.iecf_headers.remove(this_va)
+        let leftover = iecf_take_held(mut state, hdr.id, .None)
+        if state.iecf_data.remove(hdr.id) is .Some(sd) {
+            let next = sd
+            next.com_alive = false
+            state.iecf_data.insert(hdr.id, next)
+        }
+        held_com_dec(mut state, leftover)
+        iecf_finalize_if_dead(mut state, hdr.id)
+        0u32
+    } else {
+        let next = hdr
+        next.refs = next.refs - 1u32
+        state.iecf_headers.insert(this_va, next)
+        next.refs
+    }
+}
+
+priv fn iecf_com_create_instance(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+    p_unk_outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let iid_opt = read_guid_checked(riid_va)
+    if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
+    let .Some(cf_id) = iecf_pin(mut state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = iid_opt else {
+        iecf_unpin(mut state, cf_id)
+        return E_POINTER
+    }
+    if p_unk_outer != 0u64 {
+        iecf_unpin(mut state, cf_id)
+        return CLASS_E_NOAGGREGATION
+    }
+    let tid = ShdocvwExtHost.current_tid()
+    let held_id = iecf_take_held(mut state, cf_id, .Some(tid))
+    if held_id != 0u64 {
+        let ptr = held_com_ptr(state, held_id)
+        let (hr, local_out) = checked_qi_heap(mut state, ptr, iid)
+        held_com_dec(mut state, held_id)
+        iecf_unpin(mut state, cf_id)
+        if hr >= 0i32 {
+            if local_out == 0u64 { return E_NOINTERFACE }
+            if !write_u64_checked_auto(state, ppv_va, local_out) {
+                checked_release_raw(local_out)
+                return E_POINTER
+            }
+        }
+        return hr
+    }
+    iecf_unpin(mut state, cf_id)
+    E_FAIL
+}
+
+priv fn iecf_com_lock_server(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+    f_lock: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(cf_id) = iecf_pin(mut state, this_va) else { return E_INVALIDARG }
+    if f_lock != WIN_FALSE { ShdocvwExtHost.lock_module() } else { ShdocvwExtHost.unlock_module() }
+    iecf_unpin(mut state, cf_id)
+    S_OK
+}
+
+/// Dispatch an internal `CIEFrameClassFactory` COM slot (`0..5`).
+pub fn dispatch_iecf_com_slot(
+    mut state: ShdocvwExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    match slot {
+        0u32 => .Some(i32_to_rax(iecf_com_qi(mut state, a.rcx, a.rdx, a.r8)))
+        1u32 => .Some(iecf_com_add_ref(mut state, a.rcx).to_u64())
+        2u32 => .Some(iecf_com_release(mut state, a.rcx).to_u64())
+        3u32 => .Some(i32_to_rax(iecf_com_create_instance(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        4u32 => .Some(i32_to_rax(iecf_com_lock_server(mut state, a.rcx, low_i32(a.rdx))))
+        _ => .None
+    }
+}
+
+/// `SHDOCVW.#195` (`-noname` `IEOnFirstBrowserCreation`).
+pub fn ie_on_first_browser_creation(
+    mut state: ShdocvwExtState,
+    punk: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    drain_deferred_dde_uninit(mut state, tid)
+
+    let retained_id = 0u64
+    if punk >= MIN_USER_ADDR && verify_iunknown(punk) {
+        if checked_add_ref(punk).is_ok() {
+            retained_id = held_com_new(mut state, punk)
+        }
+    }
+
+    let need_register = true
+    let old_held = 0u64
+    if state.auto_ie is .Some(ie) {
+        if ie.cookie != 0u32 && state.iecf_headers.contains(ie.ptr) {
+            old_held = iecf_replace_held(mut state, ie.state_id, retained_id, tid)
+            retained_id = 0u64
+            need_register = false
+        }
+    }
+    held_com_dec(mut state, old_held)
+
+    if need_register {
+        let .Some((ie_cf, ie_sid)) = iecf_alloc(mut state, retained_id, tid) else {
+            held_com_dec(mut state, retained_id)
+            iedde_automation_started(mut state)
+            return
+        }
+        let .Some((med_cf, med_sid)) = iecf_alloc(mut state, 0u64, 0u32) else {
+            let _ = iecf_com_release(mut state, ie_cf)
+            iedde_automation_started(mut state)
+            return
+        }
+
+        let ie_reg = ShdocvwExtHost.co_register_class_object(
+            clsid_internet_explorer(), ie_cf, AUTO_CLSCTX_LOCAL_SERVER, AUTO_REGCLS_MULTIPLEUSE,
+        )
+        let med_reg = ShdocvwExtHost.co_register_class_object(
+            clsid_internet_explorer_medium(), med_cf, AUTO_CLSCTX_LOCAL_SERVER, AUTO_REGCLS_MULTIPLEUSE,
+        )
+
+        let ie_cookie = match ie_reg { .Ok(c) => c, .Err(_) => 0u32 }
+        let med_cookie = match med_reg { .Ok(c) => c, .Err(_) => 0u32 }
+
+        let lose_ie_cookie = 0u32
+        let lose_ie_cf = 0u64
+        if state.auto_ie.is_none() && ie_cookie != 0u32 {
+            state.auto_ie = .Some(RegisteredFactory { ptr: ie_cf, state_id: ie_sid, cookie: ie_cookie })
+        } else {
+            lose_ie_cookie = ie_cookie
+            lose_ie_cf = ie_cf
+        }
+        let lose_med_cookie = 0u32
+        let lose_med_cf = 0u64
+        if state.auto_med.is_none() && med_cookie != 0u32 {
+            state.auto_med = .Some(RegisteredFactory { ptr: med_cf, state_id: med_sid, cookie: med_cookie })
+        } else {
+            lose_med_cookie = med_cookie
+            lose_med_cf = med_cf
+        }
+
+        if lose_ie_cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(lose_ie_cookie) }
+        if lose_med_cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(lose_med_cookie) }
+        if lose_ie_cf != 0u64 {
+            let left = iecf_take_held(mut state, ie_sid, .None)
+            held_com_dec(mut state, left)
+            let _ = iecf_com_release(mut state, lose_ie_cf)
+        }
+        if lose_med_cf != 0u64 {
+            let left = iecf_take_held(mut state, med_sid, .None)
+            held_com_dec(mut state, left)
+            let _ = iecf_com_release(mut state, lose_med_cf)
+        }
+    }
+
+    iedde_automation_started(mut state)
+}
+
+/// `SHDOCVW.#194` (`-noname` `IECleanUpAutomationObject`).
+pub fn ie_clean_up_automation_object(
+    mut state: ShdocvwExtState,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    drain_deferred_dde_uninit(mut state, tid)
+
+    let ie_reg = std.mem.take(mut state.auto_ie)
+    let med_reg = std.mem.take(mut state.auto_med)
+    if ie_reg is .Some(rf) {
+        let held = iecf_take_held(mut state, rf.state_id, .None)
+        held_com_dec(mut state, held)
+        if rf.cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(rf.cookie) }
+        let _ = iecf_com_release(mut state, rf.ptr)
+    }
+    if med_reg is .Some(rf) {
+        let held = iecf_take_held(mut state, rf.state_id, .None)
+        held_com_dec(mut state, held)
+        if rf.cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(rf.cookie) }
+        let _ = iecf_com_release(mut state, rf.ptr)
+    }
+}

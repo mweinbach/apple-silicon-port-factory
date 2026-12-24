@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw.rs and owned submodules
+// (automation296, dde438, drag438, pack439, reset450, retail, shell_helpers,
+// splash438, url94, winlist), adapted from Wine 11.23 / 12.0-rc2
+// dlls/shdocvw/ (LGPL-2.1-or-later).
+// Copyright 2001 John R. Sheets for CodeWeavers, 2003 Alexandre Julliard,
+// 2004 Jacek Caban, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`ShdocvwExtState`), dispatch-band constants (`0xFFFF_4000_7D00_0000`),
+/// Win32/HRESULT/COM constants, `Win64Args` ABI argument reader, and shared value
+/// types for `win32_shdocvw_ext` (`shdocvw.dll` slot `0x7D`, strict leaf).
+namespace win32_shdocvw_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const SHDOCVW_DLL: str = "shdocvw.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`16 MiB` band `0xFFFF_4000_7D00_0000..0xFFFF_4000_7E00_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7D00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Internal `ISplashScreen` COM vtable sub-band (`5` slots).
+pub const COM_SPLASH_SLOT_COUNT: u64 = 5u64
+pub const COM_SPLASH_BASE_OFFSET: u64 = 0x1000u64
+pub const COM_SPLASH_BASE: u64 = DISPATCH_BASE + COM_SPLASH_BASE_OFFSET
+pub const COM_SPLASH_END: u64 = COM_SPLASH_BASE + (COM_SPLASH_SLOT_COUNT * DISPATCH_STRIDE)
+
+/// Internal `CIEFrameClassFactory` COM vtable sub-band (`5` slots).
+pub const COM_IECF_SLOT_COUNT: u64 = 5u64
+pub const COM_IECF_BASE_OFFSET: u64 = 0x1100u64
+pub const COM_IECF_BASE: u64 = DISPATCH_BASE + COM_IECF_BASE_OFFSET
+pub const COM_IECF_END: u64 = COM_IECF_BASE + (COM_IECF_SLOT_COUNT * DISPATCH_STRIDE)
+
+/// Internal `CShellUIHelper` 4-interface COM vtable sub-band (`45` slots:
+/// `0..20` primary `IShellUIHelper`, `20..25` `IObjectWithSite`,
+/// `25..30` `IObjectSafety`, `30..45` `IDispatchEx`).
+pub const COM_SUH_PRIMARY_SLOTS: u64 = 20u64
+pub const COM_SUH_SITE_OFFSET: u64 = 20u64
+pub const COM_SUH_SITE_SLOTS: u64 = 5u64
+pub const COM_SUH_SAFETY_OFFSET: u64 = 25u64
+pub const COM_SUH_SAFETY_SLOTS: u64 = 5u64
+pub const COM_SUH_DISPEX_OFFSET: u64 = 30u64
+pub const COM_SUH_DISPEX_SLOTS: u64 = 15u64
+pub const COM_SUH_SLOT_COUNT: u64 = 45u64
+pub const COM_SUH_BASE_OFFSET: u64 = 0x1200u64
+pub const COM_SUH_BASE: u64 = DISPATCH_BASE + COM_SUH_BASE_OFFSET
+pub const COM_SUH_END: u64 = COM_SUH_BASE + (COM_SUH_SLOT_COUNT * DISPATCH_STRIDE)
+
+/// Internal callback sub-band (`5` slots: WndProcs, DlgProcs, DDEML callback).
+pub const INTERNAL_CB_COUNT: u64 = 5u64
+pub const INTERNAL_CB_BASE_OFFSET: u64 = 0x2000u64
+pub const INTERNAL_CB_BASE: u64 = DISPATCH_BASE + INTERNAL_CB_BASE_OFFSET
+pub const INTERNAL_CB_END: u64 = INTERNAL_CB_BASE + (INTERNAL_CB_COUNT * DISPATCH_STRIDE)
+
+pub const CB_SLOT_OCHOST_WNDPROC: u32 = 0u32
+pub const CB_SLOT_SPLASH_WNDPROC: u32 = 1u32
+pub const CB_SLOT_PACKAGER_DLGPROC: u32 = 2u32
+pub const CB_SLOT_RESET_DLGPROC: u32 = 3u32
+pub const CB_SLOT_IEDDE_CALLBACK: u32 = 4u32
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Minimum non-null user pointer address (rejects low 64 KiB guard/atom range).
+pub const MIN_USER_ADDR: u64 = 0x1_0000u64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, HRESULTs, and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_OBJNOTCONNECTED: i32 = -0x7FFB_FE03 // 0x8004_01FD
+pub const URL_E_INVALID_SYNTAX: i32 = -0x7FFB_EFFF // 0x8004_1001
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFD // 0x8002_0003
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFA // 0x8002_0006
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5 // 0x8002_000B
+pub const HRESULT_ERROR_BUSY: i32 = -0x7FF8_FF56 // 0x8007_00AA
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+
+pub const PLATFORM_BROWSERONLY: u32 = 1u32
+pub const PLATFORM_INTEGRATED: u32 = 2u32
+
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+
+pub const MAX_PATH_CCH: u64 = 260u64
+pub const INTERNET_MAX_URL_LENGTH: u64 = 2084u64
+pub const MAX_WIDE_SCAN: u64 = 32768u64
+
+// Shared window message and style constants
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_ACTIVATE: u32 = 0x0006u32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_SHOWWINDOW: u32 = 0x0018u32
+pub const WM_SETFONT: u32 = 0x0030u32
+pub const WM_GETFONT: u32 = 0x0031u32
+pub const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+pub const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+pub const WM_NOTIFY: u32 = 0x004Eu32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_NCACTIVATE: u32 = 0x0086u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const STM_SETICON: u32 = 0x0170u32
+pub const WM_USER: u32 = 0x0400u32
+
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+
+pub const DS_MODALFRAME: u32 = 0x0080u32
+pub const DS_CENTER: u32 = 0x0800u32
+pub const BS_TYPEMASK: u32 = 0x000Fu32
+pub const BS_PUSHBUTTON: u32 = 0x0000u32
+pub const BS_DEFPUSHBUTTON: u32 = 0x0001u32
+pub const BS_AUTOCHECKBOX: u32 = 0x0003u32
+pub const SS_ICON: u32 = 0x0003u32
+pub const SS_ETCHEDHORZ: u32 = 0x0010u32
+pub const SS_NOPREFIX: u32 = 0x0080u32
+pub const CLASS_BUTTON: u16 = 0x0080u16
+pub const CLASS_STATIC: u16 = 0x0082u16
+
+pub const GWL_STYLE: i32 = -16i32
+pub const GWL_EXSTYLE: i32 = -20i32
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOWNORMAL: i32 = 1i32
+pub const SW_RESTORE: i32 = 9i32
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_HIDEWINDOW: u32 = 0x0080u32
+pub const BST_CHECKED: u32 = 1u32
+
+pub const IDOK: i32 = 1i32
+pub const IDCANCEL: i32 = 2i32
+pub const IDYES: i32 = 6i32
+pub const IDNO: i32 = 7i32
+
+// ---------------------------------------------------------------------------
+// Uniform registration, export metadata, and Win64 ABI argument types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary returned by `register_exports` and `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub names_registered: u64 = 0u64
+    pub names_skipped: u64 = 0u64
+    pub ordinals_registered: u64 = 0u64
+    pub ordinals_skipped: u64 = 0u64
+}
+
+/// Descriptor for a `DataPtr` export (empty for `win32_shdocvw_ext`).
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+/// Descriptor for one fixed PE32+ ordinal export (`name` is `""` for `-noname`).
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub name: str
+    pub ordinal_only: bool
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` directly from register values and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` at `HostCall`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Shared geometry, GUID, window, and heap-block snapshots
+// ---------------------------------------------------------------------------
+
+/// 16-byte Windows `GUID` in raw little-endian wire layout.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid16 {
+    pub bytes: [u8; 16] = [0u8; 16]
+}
+
+/// Win32 `RECT` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Win32 `POINT` (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Guest heap allocation snapshot for detecting realloc/free/reuse across callouts.
+@derive(Copy, Default, Eq, Show)
+pub struct HeapBlockSnap {
+    /// Requested byte size remaining from the queried base pointer.
+    pub size: u64 = 0u64
+    /// Monotonic generation token identifying the exact allocation (`0` if untracked).
+    pub token: u64 = 0u64
+}
+
+/// Snapshot of a live guest `HWND` used for identity and style validation.
+@derive(Default, Eq, Show)
+pub struct WindowSnap {
+    pub hwnd: u64 = 0u64
+    /// Monotonic generation token distinguishing recycled HWNDs (replaces `Arc::ptr_eq`).
+    pub identity: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub parent: u64 = 0u64
+    pub id: u64 = 0u64
+    pub style: u32 = 0u32
+    pub wndproc: u64 = 0u64
+    pub is_system_class: bool = false
+    pub class_name: str = ""
+    pub visible: bool = false
+    pub enabled: bool = false
+    pub destroying: bool = false
+    pub native_control: bool = false
+    pub wndproc_is_def_dlg_w: bool = false
+    pub wndproc_is_button: bool = false
+    pub wndproc_is_static: bool = false
+    pub wndproc_is_typed_host: bool = false
+}
+
+/// Win32 `WNDCLASSW` descriptor passed to `ShdocvwExtHost.register_class_w`.
+@derive(Default, Eq, Show)
+pub struct WndClassInfo {
+    pub style: u32 = 0u32
+    pub wndproc: u64 = 0u64
+    pub cls_extra: i32 = 0i32
+    pub wnd_extra: i32 = 0i32
+    pub instance: u64 = 0u64
+    pub icon: u64 = 0u64
+    pub cursor: u64 = 0u64
+    pub background: u64 = 0u64
+    pub class_name: str = ""
+}
+
+/// Parameters for `ShdocvwExtHost.create_window_ex_w`.
+@derive(Default, Eq, Show)
+pub struct CreateWindowArgs {
+    pub ex_style: u32 = 0u32
+    pub class_name: str = ""
+    pub title: str = ""
+    pub style: u32 = 0u32
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub parent: u64 = 0u64
+    pub menu_or_id: u64 = 0u64
+    pub instance: u64 = 0u64
+    pub param: u64 = 0u64
+}
+
+/// Result of a registry value query (`RegQueryValueExW`).
+pub struct RegQueryResult {
+    pub status: u32
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Win64 `VARIANT` raw 24-byte layout.
+@derive(Copy, Default, Eq, Show)
+pub struct VariantRaw {
+    pub vt: u16 = 0u16
+    pub w_reserved1: u16 = 0u16
+    pub w_reserved2: u16 = 0u16
+    pub w_reserved3: u16 = 0u16
+    pub data0: u64 = 0u64
+    pub data1: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-module state records (all owned inside `ShdocvwExtState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct ComHeader1 {
+    id: u64 = 0u64
+    refs: u32 = 0u32
+    vtbl0: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ComHeader4 {
+    id: u64 = 0u64
+    refs: u32 = 0u32
+    vtbl0: u64 = 0u64
+    vtbl1: u64 = 0u64
+    vtbl2: u64 = 0u64
+    vtbl3: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct HeldGuestCom {
+    ptr: u64 = 0u64
+    refs: u32 = 0u32
+}
+
+// --- `winlist` ---
+
+@derive(Copy, Default, Eq, Show)
+priv struct WinListCache {
+    current_id: u64 = 0u64
+    opening: bool = false
+    generation: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct WinListWindows {
+    ptr: u64 = 0u64
+    refs: u32 = 0u32
+}
+
+// --- `splash438` ---
+
+@derive(Copy, Default, Eq, Show)
+priv struct SplashGdi {
+    hbmp: u64 = 0u64
+    hbmp_old: u64 = 0u64
+    hdc_mem: u64 = 0u64
+    width: i32 = 0i32
+    height: i32 = 0i32
+    refs: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SplashStateData {
+    base: u64 = 0u64
+    pins: u32 = 0u32
+    com_alive: bool = false
+    gdi_id: u64 = 0u64
+    hwnd: u64 = 0u64
+    window_token: u64 = 0u64
+    com_module_locked: bool = true
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SplashPendingCreate {
+    owner_tid: u32 = 0u32
+    state_id: u64 = 0u64
+    gdi_id: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SplashWindowRecord {
+    token: u64 = 0u64
+    state_id: u64 = 0u64
+    attached: bool = false
+    window_module_locked: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum SplashActive {
+    Creating(u64)
+    Active { hwnd: u64, token: u64 }
+}
+
+// --- `pack439` ---
+
+priv struct PackagerDialogSession {
+    token: u64
+    tid: u32
+    hwnd: u64
+    cmd_units: Vec<u16>
+    exe_units: Vec<u16>
+    has_ext: bool
+    ext_units: Vec<u16>
+    base_title_units: Vec<u16>
+    is_dangerous: bool
+    hmod_xpsp2res: u64
+    use_xpsp2res: bool
+    prompt_flags: u32
+    activate_tick: u32
+    activate_delay: u32
+    help_topic: str
+    file_icon: u64
+    bold_font: u64
+}
+
+// --- `reset450` ---
+
+@derive(Copy, Eq, Show)
+priv enum ResetDialogPhase {
+    Init
+    Open
+    Confirming
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResetDlgOutcome {
+    Pending
+    Declined
+    ResetWithoutHomePage
+    ResetWithHomePage
+    ResetFailed(u32)
+    Aborted { hr: i32, code: u32 }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct WinIdentityRef {
+    hwnd: u64 = 0u64
+    identity: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct OutputSpan {
+    active: bool = false
+    addr: u64 = 0u64
+    len: u64 = 0u64
+    has_block: bool = false
+    block: HeapBlockSnap = HeapBlockSnap {}
+}
+
+priv struct ResetDialogSession {
+    token: u64
+    tid: u32
+    hwnd: u64
+    has_dlg: bool
+    dlg_ref: WinIdentityRef
+    has_prompt: bool
+    prompt_ref: WinIdentityRef
+    has_chk: bool
+    chk_ref: WinIdentityRef
+    has_yes: bool
+    yes_ref: WinIdentityRef
+    has_no: bool
+    no_ref: WinIdentityRef
+    require_native: bool
+    phase: ResetDialogPhase
+    ended_by_us: bool
+    owner: u64
+    has_owner: bool
+    owner_ref: WinIdentityRef
+    output: OutputSpan
+    outcome: ResetDlgOutcome
+}
+
+// --- `automation296` ---
+
+@derive(Copy, Default, Eq, Show)
+priv struct IeCfStateData {
+    base: u64 = 0u64
+    pins: u32 = 0u32
+    com_alive: bool = false
+    held_id: u64 = 0u64
+    owner_tid: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct RegisteredFactory {
+    ptr: u64 = 0u64
+    state_id: u64 = 0u64
+    cookie: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DdeThreadInfo {
+    id_inst: u32 = 0u32
+    hsz_service: u64 = 0u64
+    hsz_return: u64 = 0u64
+    registered: bool = false
+    retired: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DdeWinItem {
+    window_id: u32 = 0u32
+    hwnd: u64 = 0u64
+    tid: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DeferredDdeUninit {
+    tid: u32 = 0u32
+    id_inst: u32 = 0u32
+}
+
+priv struct IeDdeState {
+    automation_started: bool
+    next_window_id: u32
+    windows: Vec<DdeWinItem>
+    threads: Map<u32, DdeThreadInfo>
+    deferred_uninit: Vec<DeferredDdeUninit>
+    delayed_tid: u32
+    has_delayed_exit: bool
+}
+
+priv struct SuhStateData {
+    base: u64
+    pins: u32
+    com_alive: bool
+    ext_dispex_id: u64
+    ext_disp_id: u64
+    site_id: u64
+    cp_cookie: u32
+    safety_options: u32
+    has_find_query: bool
+    find_query: Vec<u16>
+}
+
+// ---------------------------------------------------------------------------
+// Owned `ShdocvwExtState`
+// ---------------------------------------------------------------------------
+
+/// Owned, instance-scoped runtime state for `win32_shdocvw_ext` (zero new TLS
+/// or process-global slots). All state and mapped guest memory are released by
+/// the idempotent `.destroy_with_host()` / `.destroy()`.
+pub struct ShdocvwExtState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vtbl_page: u64
+    priv vtbl_page_len: u64
+    priv vtbl_splash: u64
+    priv vtbl_iecf: u64
+    priv vtbl_suh_primary: u64
+    priv vtbl_suh_site: u64
+    priv vtbl_suh_safety: u64
+    priv vtbl_suh_dispex: u64
+    priv next_seq: u64
+    // `winlist`
+    priv winlist_caches: Map<u32, WinListCache>
+    priv winlist_objs: Map<u64, WinListWindows>
+    // `splash438`
+    priv splash_headers: Map<u64, ComHeader1>
+    priv splash_data: Map<u64, SplashStateData>
+    priv splash_gdi: Map<u64, SplashGdi>
+    priv splash_class_id: Option<u64>
+    priv splash_pending: Map<u64, SplashPendingCreate>
+    priv splash_live: Map<u64, SplashWindowRecord>
+    priv splash_active: Option<SplashActive>
+    // `pack439`
+    priv packager_sessions: Vec<PackagerDialogSession>
+    // `reset450`
+    priv reset_in_dialog: Map<u32, bool>
+    priv reset_sessions: Vec<ResetDialogSession>
+    // `automation296`
+    priv held_com: Map<u64, HeldGuestCom>
+    priv iecf_headers: Map<u64, ComHeader1>
+    priv iecf_data: Map<u64, IeCfStateData>
+    priv auto_ie: Option<RegisteredFactory>
+    priv auto_med: Option<RegisteredFactory>
+    priv iedde: IeDdeState
+    priv suh_headers: Map<u64, ComHeader4>
+    priv suh_data: Map<u64, SuhStateData>
+}
+
+priv fn new_iedde_state() -> IeDdeState {
+    IeDdeState {
+        automation_started: false
+        next_window_id: 1u32
+        windows: []
+        threads: Map.new()
+        deferred_uninit: []
+        delayed_tid: 0u32
+        has_delayed_exit: false
+    }
+}
+
+/// Construct a fresh, empty `ShdocvwExtState` (module-level alias).
+pub fn new() -> ShdocvwExtState {
+    ShdocvwExtState.new()
+}
+
+/// Construct a fresh, empty `ShdocvwExtState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn ShdocvwExtState.new() -> ShdocvwExtState {
+    ShdocvwExtState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `ShdocvwExtState` bound to an explicit `(base, stride)`.
+pub fn ShdocvwExtState.with_dispatch(base: u64, stride: u64) -> ShdocvwExtState {
+    ShdocvwExtState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        vtbl_page: 0u64
+        vtbl_page_len: 0u64
+        vtbl_splash: 0u64
+        vtbl_iecf: 0u64
+        vtbl_suh_primary: 0u64
+        vtbl_suh_site: 0u64
+        vtbl_suh_safety: 0u64
+        vtbl_suh_dispex: 0u64
+        next_seq: 1u64
+        winlist_caches: Map.new()
+        winlist_objs: Map.new()
+        splash_headers: Map.new()
+        splash_data: Map.new()
+        splash_gdi: Map.new()
+        splash_class_id: .None
+        splash_pending: Map.new()
+        splash_live: Map.new()
+        splash_active: .None
+        packager_sessions: []
+        reset_in_dialog: Map.new()
+        reset_sessions: []
+        held_com: Map.new()
+        iecf_headers: Map.new()
+        iecf_data: Map.new()
+        auto_ie: .None
+        auto_med: .None
+        iedde: new_iedde_state()
+        suh_headers: Map.new()
+        suh_data: Map.new()
+    }
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already been called.
+pub fn ShdocvwExtState.is_destroyed(state: ShdocvwExtState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables, retained guest COM/GDI/DDEML/class-object
+/// references, the read-only vtable page, and the lazy scratch `GuestHeap`
+/// using the caller-provided `ShdocvwExtHost` (idempotent).
+pub fn ShdocvwExtState.destroy_with_host(
+    mut state: ShdocvwExtState,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+
+    // Snapshot and clear before calling out into host so teardown never observes
+    // stale state on reentrancy.
+    let auto_ie = std.mem.take(mut state.auto_ie)
+    let auto_med = std.mem.take(mut state.auto_med)
+    let dde_threads = std.mem.replace(mut state.iedde.threads, Map.new())
+    let dde_deferred = std.mem.replace(mut state.iedde.deferred_uninit, Vec.new())
+    state.iedde = new_iedde_state()
+
+    let gdi_map = std.mem.replace(mut state.splash_gdi, Map.new())
+    let splash_live = std.mem.replace(mut state.splash_live, Map.new())
+    let splash_data = std.mem.replace(mut state.splash_data, Map.new())
+    state.splash_headers = Map.new()
+    state.splash_pending = Map.new()
+    state.splash_active = .None
+    state.splash_class_id = .None
+
+    let wl_objs = std.mem.replace(mut state.winlist_objs, Map.new())
+    state.winlist_caches = Map.new()
+
+    let held_map = std.mem.replace(mut state.held_com, Map.new())
+    let suh_data = std.mem.replace(mut state.suh_data, Map.new())
+    state.suh_headers = Map.new()
+    state.iecf_data = Map.new()
+    state.iecf_headers = Map.new()
+
+    let pack_sessions = std.mem.replace(mut state.packager_sessions, Vec.new())
+    state.reset_in_dialog = Map.new()
+    state.reset_sessions = []
+
+    // Revoke registered automation class objects.
+    if auto_ie is .Some(rf) && rf.cookie != 0u32 {
+        let _ = ShdocvwExtHost.co_revoke_class_object(rf.cookie)
+    }
+    if auto_med is .Some(rf) && rf.cookie != 0u32 {
+        let _ = ShdocvwExtHost.co_revoke_class_object(rf.cookie)
+    }
+
+    // Tear down DDEML instances on the current thread (other threads' instances
+    // are dropped without calling cross-thread DdeUninitialize).
+    let cur_tid = ShdocvwExtHost.current_tid()
+    for tid in dde_threads.keys_view() {
+        if tid == cur_tid {
+            if dde_threads.get_cloned(tid) is .Some(dti) {
+                let _ = destroy_dde_thread_info_raw(dti)
+            }
+        }
+    }
+    for item in dde_deferred.view_of() {
+        if item.tid == cur_tid && item.id_inst != 0u32 {
+            let _ = ShdocvwExtHost.dde_uninitialize(item.id_inst)
+        }
+    }
+
+    // Release GDI resources owned by splash screens and packager dialogs.
+    for gid in gdi_map.keys_view() {
+        if gdi_map.get_cloned(gid) is .Some(g) {
+            release_splash_gdi_raw(g)
+        }
+    }
+    for s in pack_sessions.view_of() {
+        if s.bold_font != 0u64 { let _ = ShdocvwExtHost.delete_object(s.bold_font) }
+        if s.file_icon != 0u64 { let _ = ShdocvwExtHost.destroy_icon(s.file_icon) }
+    }
+
+    // Balance module locks and release held guest COM references.
+    for sid in splash_data.keys_view() {
+        if splash_data.get_cloned(sid) is .Some(sd) && sd.com_module_locked {
+            ShdocvwExtHost.unlock_module()
+        }
+    }
+    for hwnd in splash_live.keys_view() {
+        if splash_live.get_cloned(hwnd) is .Some(rec) && rec.window_module_locked {
+            ShdocvwExtHost.unlock_module()
+        }
+    }
+    for wid in wl_objs.keys_view() {
+        if wl_objs.get_cloned(wid) is .Some(wo) {
+            if wo.ptr != 0u64 { checked_release_raw(wo.ptr) }
+            ShdocvwExtHost.unlock_module()
+        }
+    }
+    for hid in suh_data.keys_view() {
+        if suh_data.get_view(hid) is .Some(sd) {
+            let _ = sd.base
+            ShdocvwExtHost.unlock_module()
+        }
+    }
+    for cid in held_map.keys_view() {
+        if held_map.get_cloned(cid) is .Some(hc) && hc.ptr != 0u64 {
+            checked_release_raw(hc.ptr)
+        }
+    }
+
+    // Unmap lazy read-only vtable page and destroy scratch GuestHeap.
+    if state.vtbl_page != 0u64 && state.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtbl_page, state.vtbl_page_len)).is_ok()
+    }
+    state.vtbl_page = 0u64
+    state.vtbl_page_len = 0u64
+    state.vtbl_splash = 0u64
+    state.vtbl_iecf = 0u64
+    state.vtbl_suh_primary = 0u64
+    state.vtbl_suh_site = 0u64
+    state.vtbl_suh_safety = 0u64
+    state.vtbl_suh_dispex = 0u64
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Release all internal tables and mapped guest memory using the fail-closed
+/// `ShdocvwExtHost.Unavailable` layer (idempotent).
+pub fn ShdocvwExtState.destroy(mut state: ShdocvwExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwExtHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Clean up per-thread `WinList` cache, reentrancy flag, and retired DDEML
+/// state on thread teardown.
+pub fn on_thread_exit(
+    mut state: ShdocvwExtState,
+    tid: u32,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if state.destroyed { return }
+    let _ = state.reset_in_dialog.remove(tid)
+    if state.winlist_caches.remove(tid) is .Some(c) && c.current_id != 0u64 {
+        winlist_obj_dec(mut state, c.current_id)
+    }
+    if tid == ShdocvwExtHost.current_tid() {
+        drain_deferred_dde_uninit(mut state, tid)
+    } else if state.iedde.threads.remove(tid) is .Some(dti) {
+        let retired = dti
+        retired.retired = true
+        state.iedde.threads.insert(tid, retired)
+    }
+}

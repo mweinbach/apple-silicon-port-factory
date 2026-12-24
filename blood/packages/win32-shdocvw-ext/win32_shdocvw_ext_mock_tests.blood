@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/ unit tests (LGPL-2.1-or-later).
+// Copyright 2001 John R. Sheets for CodeWeavers, 2003 Alexandre Julliard,
+// 2004 Jacek Caban, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Stateful mock `ShdocvwExtHost` layer (backed by a guest-memory control slab)
+/// and integration tests exercising bridged `retail`, `url94`, `dde438`,
+/// `reset450_inf`, `splash438`, `automation_cf`, `automation_dde`,
+/// `automation_suh`, and `winlist` flows.
+namespace win32_shdocvw_ext
+
+// Control-slab layout (`cfg_va`, 64 KiB).
+priv const MC_TID: u64 = 0x0000u64
+priv const MC_LOCKS: u64 = 0x0008u64
+priv const MC_UNLOCKS: u64 = 0x0010u64
+priv const MC_CLASS_REG: u64 = 0x0018u64
+priv const MC_CLASS_WNDPROC: u64 = 0x0020u64
+priv const MC_ICONS_VISIBLE: u64 = 0x0028u64
+priv const MC_PROTO_IE: u64 = 0x0030u64
+priv const MC_DANGEROUS: u64 = 0x0038u64
+priv const MC_FILE_EXISTS: u64 = 0x0040u64
+priv const MC_REG_CORRUPT_READBACK: u64 = 0x0048u64
+priv const MC_REG_WRITES: u64 = 0x0050u64
+priv const MC_REG_DELETES: u64 = 0x0058u64
+priv const MC_REG_LAST_TYPE: u64 = 0x0060u64
+priv const MC_REG_LAST_LEN: u64 = 0x0068u64
+priv const MC_INF_MODE: u64 = 0x0070u64 // 0=missing, 1=valid, 2=zero-effect
+priv const MC_CO_REG_COUNT: u64 = 0x0078u64
+priv const MC_CO_REVOKE_COUNT: u64 = 0x0080u64
+priv const MC_CF_IE_PTR: u64 = 0x0088u64
+priv const MC_CF_MED_PTR: u64 = 0x0090u64
+priv const MC_COM_ADDREF: u64 = 0x0098u64
+priv const MC_COM_RELEASE: u64 = 0x00A0u64
+priv const MC_COM_LAST_DISPID: u64 = 0x00A8u64
+priv const MC_COM_QI_TARGET: u64 = 0x00B0u64
+priv const MC_DDE_INIT_COUNT: u64 = 0x00B8u64
+priv const MC_DDE_UNINIT_COUNT: u64 = 0x00C0u64
+priv const MC_DDE_SIGNAL_COUNT: u64 = 0x00C8u64
+priv const MC_DDE_DATA_COUNT: u64 = 0x00D0u64
+priv const MC_POST_MSG_COUNT: u64 = 0x00D8u64
+priv const MC_POST_MSG_LAST: u64 = 0x00E0u64
+priv const MC_REST_NOSPLASH: u64 = 0x00E8u64
+priv const MC_COLOR_RES: u64 = 0x00F0u64
+priv const MC_BMP_LOAD_COUNT: u64 = 0x00F8u64
+priv const MC_BMP_LAST_RES: u64 = 0x0100u64
+priv const MC_SPLASH_HWND: u64 = 0x0108u64
+priv const MC_DESTROY_WIN_COUNT: u64 = 0x0110u64
+priv const MC_CP_CONNECT: u64 = 0x0118u64
+priv const MC_CP_DISCONNECT: u64 = 0x0120u64
+priv const MC_LOCAL_ALLOC_VA: u64 = 0x0128u64
+priv const MC_WIDE_USED_DEFAULT: u64 = 0x0130u64
+priv const MC_SHELL_WIN_PTR: u64 = 0x0138u64
+priv const MC_WL_REVOKE_COOKIE: u64 = 0x0140u64
+priv const MC_DEF_WNDPROC_COUNT: u64 = 0x0148u64
+priv const MC_REG_VAL_BUF: u64 = 0x0200u64 // 256 bytes
+
+// Synthetic mock COM callback VAs (top byte 0x00, outside slot 0x7D).
+priv const MCOM_QI: u64 = 0x0000_0000_2100_0000u64
+priv const MCOM_ADDREF: u64 = 0x0000_0000_2100_0010u64
+priv const MCOM_RELEASE: u64 = 0x0000_0000_2100_0020u64
+priv const MCOM_GETIDS: u64 = 0x0000_0000_2100_0030u64
+priv const MCOM_INVOKE: u64 = 0x0000_0000_2100_0040u64
+priv const MCOM_WL_REVOKE: u64 = 0x0000_0000_2100_0050u64
+priv const MCOM_WL_REGPENDING: u64 = 0x0000_0000_2100_0060u64
+
+priv const MHSZ_SVC: u64 = 0x5001u64
+priv const MHSZ_RET: u64 = 0x5002u64
+priv const MHSZ_TOPIC_LIST: u64 = 0x5003u64
+priv const MHSZ_TOPIC_EXIT: u64 = 0x5004u64
+priv const MHSZ_ITEM_ALL: u64 = 0x5005u64
+priv const MHWND_A: u64 = 0x6001u64
+priv const MHWND_B: u64 = 0x6002u64
+priv const MHWND_SPLASH: u64 = 0x6010u64
+
+priv fn mc_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = rd_u64_raw(cfg + off) + 1u64
+    wr_u64_raw(cfg + off, v)
+    v
+}
+
+priv fn mc_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
+    let g = Guid16 {}
+    for i in 0u64..16u64 {
+        g.bytes[i] = rd_u8_raw(va + i)
+    }
+    g
+}
+
+priv layer MockShdocvwHost(cfg: u64): ShdocvwExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < MIN_USER_ADDR { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_block_info(_ptr: u64) -> Option<HeapBlockSnap> { .None }
+    fn is_valid_callback(fn_va: u64) -> bool {
+        fn_va == MCOM_QI || fn_va == MCOM_ADDREF || fn_va == MCOM_RELEASE
+            || fn_va == MCOM_GETIDS || fn_va == MCOM_INVOKE
+            || fn_va == MCOM_WL_REVOKE || fn_va == MCOM_WL_REGPENDING
+    }
+    fn call_guest9(
+        fn_va: u64,
+        _a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, a5: u64, _a6: u64, _a7: u64, _a8: u64,
+    ) -> Option<u64> {
+        if fn_va == MCOM_ADDREF {
+            return .Some(mc_inc(cfg, MC_COM_ADDREF))
+        }
+        if fn_va == MCOM_RELEASE {
+            let _ = mc_inc(cfg, MC_COM_RELEASE)
+            return .Some(0u64)
+        }
+        if fn_va == MCOM_QI {
+            let target = rd_u64_raw(cfg + MC_COM_QI_TARGET)
+            if target != 0u64 && a1 >= MIN_USER_ADDR && guid_eq(mc_rd_guid(a1), iid_iunknown()) {
+                wr_u64_raw(a2, target)
+                return .Some(0u64)
+            }
+            if a2 >= MIN_USER_ADDR { wr_u64_raw(a2, 0u64) }
+            return .Some(i32_to_rax(E_NOINTERFACE))
+        }
+        if fn_va == MCOM_GETIDS {
+            // Return DISPID 7 for every requested name.
+            let n = low_u32(a3).to_u64()
+            for i in 0u64..n {
+                wr_u32_raw(a5 + i * 4u64, 7u32)
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MCOM_INVOKE {
+            wr_u64_raw(cfg + MC_COM_LAST_DISPID, a1)
+            return .Some(0u64)
+        }
+        if fn_va == MCOM_WL_REVOKE {
+            wr_u64_raw(cfg + MC_WL_REVOKE_COOKIE, a1)
+            return .Some(0u64)
+        }
+        if fn_va == MCOM_WL_REGPENDING {
+            if a5 >= MIN_USER_ADDR { wr_u32_raw(a5, 77u32) }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn lock_module() { let _ = mc_inc(cfg, MC_LOCKS) }
+    fn unlock_module() { let _ = mc_inc(cfg, MC_UNLOCKS) }
+    fn which_platform() -> u32 { PLATFORM_INTEGRATED }
+    fn sh_restricted2_w(restriction: u32, _url_va: u64, _reserved: u32) -> u32 {
+        if restriction == REST_NOSPLASH { rd_u64_raw(cfg + MC_REST_NOSPLASH).to_u32() } else { 0u32 }
+    }
+    fn cdde_auto_navigate(_url_va: u64, _phwnd_va: u64, _flags: u32) -> i32 { E_NOTIMPL }
+    fn assoc_is_ie_default_browser() -> bool { false }
+    fn assoc_install_browser_associations() -> i32 { S_OK }
+
+    fn current_pid() -> u32 { 100u32 }
+    fn current_tid() -> u32 { rd_u64_raw(cfg + MC_TID).to_u32() }
+    fn get_tick_count() -> u32 { 1000u32 }
+    fn get_double_click_time() -> u32 { 500u32 }
+    fn get_system_default_lcid() -> u32 { 0x0409u32 }
+    fn is_interactive_gui() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn get_module_handle_w(_name_va: u64) -> u64 { 0x0000_0000_1000_0000u64 }
+    fn lookup_loaded_module(_name: str) -> Option<u64> { .Some(0x0000_0000_1000_0000u64) }
+    fn load_library_ex_a(_name: str) -> u64 { 0u64 }
+    fn free_library(_hmod: u64) {}
+    fn has_dialog_resource(_hmod: u64, _res_id: u16) -> bool { false }
+    fn load_string_w(_hmod: u64, _res_id: u32, _max_cch: u64) -> Option<Vec<u16>> { .None }
+    fn load_shdoclc_string(_res_id: u32, _max_cch: u64) -> Option<str> { .None }
+    fn get_current_directory_w() -> Option<Vec<u16>> { .None }
+    fn get_windows_directory_w() -> Option<str> { .Some("C:\\Windows\\") }
+    fn get_file_attributes_w(_path_units: [u16]) -> u32 {
+        if rd_u64_raw(cfg + MC_FILE_EXISTS) != 0u64 { 0x20u32 } else { 0xFFFF_FFFFu32 }
+    }
+    fn read_guest_inf_file(_win_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> {
+        let mode = rd_u64_raw(cfg + MC_INF_MODE)
+        if mode == 1u64 {
+            let txt = "[RestoreBrowserSettings]\r\nAddReg=A\r\nDelReg=D\r\n[A]\r\nHKCU,\"Software\\Microsoft\\Internet Explorer\\Main\",\"Start Page\",0,\"about:blank\"\r\nHKCU,\"Software\\Microsoft\\Internet Explorer\\Main\",\"Count\",0x10001,9\r\nHKCU,\"Software\\Microsoft\\Internet Explorer\\Main\\Empty\",,0x10\r\n[D]\r\nHKCU,\"Software\\Microsoft\\Internet Explorer\\Main\",\"Old\"\r\n"
+            return .Ok(std.bytes.of_str(txt))
+        }
+        if mode == 2u64 {
+            let txt = "[RestoreBrowserSettings]\r\nAddReg=A\r\n[A]\r\nHKCU,\"Software\\Microsoft\\Internet Explorer\\Main\\Empty\",,0x10\r\n"
+            return .Ok(std.bytes.of_str(txt))
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn signal_named_event(_name: str) { let _ = mc_inc(cfg, MC_DDE_SIGNAL_COUNT) }
+    fn local_alloc_lptr(_size: u64) -> u64 { rd_u64_raw(cfg + MC_LOCAL_ALLOC_VA) }
+    fn global_alloc_gptr(_size: u64) -> u64 { 0u64 }
+    fn global_free(_hglobal: u64) {}
+    fn mb_to_wide(_codepage: u32, _flags: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_codepage: u32, units: [u16]) -> Option<(Vec<u8>, bool)> {
+        let out: Vec<u8> = []
+        for i in 0u64..units.len() {
+            out.push((units[i] & 0xFFu16).to_u8())
+        }
+        .Some((move out, rd_u64_raw(cfg + MC_WIDE_USED_DEFAULT) != 0u64))
+    }
+
+    fn find_registered_class_object(_clsid: Guid16, _ctx: u32) -> Option<u64> { .None }
+    fn co_create_instance(clsid: Guid16, _outer: u64, _ctx: u32, _iid: Guid16) -> Result<u64, i32> {
+        let sw = rd_u64_raw(cfg + MC_SHELL_WIN_PTR)
+        if sw != 0u64 && guid_eq(clsid, clsid_shell_windows()) {
+            return .Ok(sw)
+        }
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn co_register_class_object(clsid: Guid16, unk: u64, _ctx: u32, _flags: u32) -> Result<u32, i32> {
+        let n = mc_inc(cfg, MC_CO_REG_COUNT)
+        if guid_eq(clsid, clsid_internet_explorer()) {
+            wr_u64_raw(cfg + MC_CF_IE_PTR, unk)
+        } else if guid_eq(clsid, clsid_internet_explorer_medium()) {
+            wr_u64_raw(cfg + MC_CF_MED_PTR, unk)
+        }
+        .Ok(n.to_u32())
+    }
+    fn co_revoke_class_object(_cookie: u32) -> i32 {
+        let _ = mc_inc(cfg, MC_CO_REVOKE_COUNT)
+        S_OK
+    }
+    fn clsid_from_string(_units_z: [u16]) -> Result<Guid16, i32> { .Err(E_INVALIDARG) }
+    fn sys_alloc_string(_units_z_va: u64) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+    fn variant_clear(_var_va: u64) {}
+    fn init_variant_from_buffer(_pidl_va: u64, _bytes: u32, _var_va: u64) -> i32 { S_OK }
+    fn co_internet_query_uses_network(_url_z_va: u64) -> Result<u32, i32> { .Err(E_NOTIMPL) }
+
+    fn il_get_size(_pidl_va: u64) -> u32 { 2u32 }
+    fn il_is_equal(a_va: u64, b_va: u64) -> i32 { bool_to_win(a_va == b_va) }
+    fn il_free(_pidl_va: u64) {}
+    fn sh_bind_to_parent(_pidl_va: u64, _iid: Guid16) -> Result<(u64, u64), i32> { .Err(E_NOTIMPL) }
+    fn sh_bind_to_object(_psf_va: u64, _pidl_va: u64, _pbc_va: u64, _iid: Guid16) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_desktop_folder() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_malloc() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_do_drag_drop(_hwnd: u64, _pdtobj: u64, _allowed: u32, _initial_effect: u32) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn sh_parse_display_name(_path_z_va: u64, _sfgao_in: u32) -> Result<(u64, u32), i32> { .Err(E_NOTIMPL) }
+    fn sh_get_path_from_id_list_w(_pidl_va: u64) -> Option<Vec<u16>> { .None }
+    fn sh_get_file_info_icon(_name: str, _attrs: u32, _flags: u32) -> u64 { 0u64 }
+    fn sh_restricted(_rest: u32) -> u32 { 0u32 }
+    fn sh_get_sep_process_setting() -> bool { false }
+    fn read_cabinet_state_flags() -> u32 { 0u32 }
+    fn path_create_from_url_w(_url_z_va: u64) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn path_find_extension_offset(units: [u16]) -> u64 { default_find_ext_offset(units) }
+    fn path_is_url_w(_units: [u16]) -> bool { false }
+    fn path_is_content_type_w(_path_units: [u16], _content_type: str) -> bool { false }
+    fn path_combine_w(_dir_units: [u16], _file_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn path_qualify(units: [u16]) -> Vec<u16> { copy_u16_slice(units) }
+    fn str_ret_to_buf_w(_strret_va: u64, _child_va: u64, _dst_va: u64, _cch_dst: u32) -> i32 { E_NOTIMPL }
+    fn assoc_is_dangerous(_ext_or_path_units: [u16]) -> bool { rd_u64_raw(cfg + MC_DANGEROUS) != 0u64 }
+    fn assoc_query_friendly_doc_name(_ext_units: [u16], _max_cch: u64) -> Option<Vec<u16>> { .None }
+    fn assoc_get_perceived_type(_ext_units: [u16]) -> Result<i32, i32> { .Err(E_NOTIMPL) }
+    fn assoc_effective_protocol(_scheme: str) -> Option<str> {
+        if rd_u64_raw(cfg + MC_PROTO_IE) != 0u64 { .Some("IE.HTTP") } else { .Some("ChromeHTML") }
+    }
+    fn url_canonicalize_w(_units: [u16]) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn url_apply_scheme_w(_units: [u16], _flags: u32) -> (i32, Vec<u16>) { (S_FALSE, []) }
+    fn url_fixup_w(_units: [u16]) -> (i32, Vec<u16>) { (S_FALSE, []) }
+    fn url_create_from_path_w(_units: [u16]) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn parse_url_scheme_w(_units: [u16]) -> i32 { -1i32 }
+    fn connect_to_connection_point(
+        _sink_va: u64,
+        _diid: Guid16,
+        connect: bool,
+        _cpc_va: u64,
+        cookie: u32,
+    ) -> (i32, u32) {
+        if connect {
+            let n = mc_inc(cfg, MC_CP_CONNECT)
+            (S_OK, n.to_u32())
+        } else {
+            let _ = mc_inc(cfg, MC_CP_DISCONNECT)
+            let _ = cookie
+            (S_OK, 0u32)
+        }
+    }
+    fn sh_get_cur_color_res() -> u32 { rd_u64_raw(cfg + MC_COLOR_RES).to_u32() }
+    fn sh_set_default_dialog_font(_hdlg: u64, _id: i32) {}
+    fn sh_remove_default_dialog_font(_hdlg: u64) {}
+    fn sh_html_help_on_demand_w(_hdlg: u64, _file: str, _cmd: u32, _topic: str) {}
+    fn sh_reg_open_us_key_w(_subkey: str, _sam: u32) -> Option<u64> { .None }
+    fn sh_reg_enum_us_value_name(_us_key: u64, _index: u32) -> Option<Vec<u16>> { .None }
+    fn sh_reg_close_us_key(_us_key: u64) {}
+    fn is_os(_feature: u32) -> bool { false }
+    fn dpa_get_ptr(_hdpa: u64, _index: i64) -> u64 { 0u64 }
+    fn dpa_destroy(_hdpa: u64) -> i32 { WIN_FALSE }
+
+    fn reg_get_dword_w(_root: u64, _subkey: str, value: str) -> Option<u32> {
+        if value == "IconsVisible" { .Some(rd_u64_raw(cfg + MC_ICONS_VISIBLE).to_u32()) } else { .None }
+    }
+    fn reg_create_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> { .Ok(0x7001u64) }
+    fn reg_open_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> { .Ok(0x7001u64) }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value_ex_w(_hkey: u64, value_name: Option<str>) -> RegQueryResult {
+        if value_name is .Some("Old") {
+            return RegQueryResult { status: ERROR_FILE_NOT_FOUND, reg_type: 0u32, data: [] }
+        }
+        let rtype = rd_u64_raw(cfg + MC_REG_LAST_TYPE).to_u32()
+        let rlen = rd_u64_raw(cfg + MC_REG_LAST_LEN)
+        let out: Vec<u8> = []
+        for i in 0u64..rlen {
+            let b = rd_u8_raw(cfg + MC_REG_VAL_BUF + i)
+            out.push(if i == 0u64 && rd_u64_raw(cfg + MC_REG_CORRUPT_READBACK) != 0u64 { b ^ 0xFFu8 } else { b })
+        }
+        RegQueryResult { status: ERROR_SUCCESS, reg_type: rtype, data: move out }
+    }
+    fn reg_set_value_ex_w(_hkey: u64, _value_name: Option<str>, reg_type: u32, data: [u8]) -> u32 {
+        let _ = mc_inc(cfg, MC_REG_WRITES)
+        wr_u64_raw(cfg + MC_REG_LAST_TYPE, reg_type.to_u64())
+        let n = if data.len() > 256u64 { 256u64 } else { data.len() }
+        wr_u64_raw(cfg + MC_REG_LAST_LEN, n)
+        for i in 0u64..n {
+            wr_u8_raw(cfg + MC_REG_VAL_BUF + i, data[i])
+        }
+        ERROR_SUCCESS
+    }
+    fn reg_delete_value_w(_hkey: u64, _value_name: str) -> u32 {
+        let _ = mc_inc(cfg, MC_REG_DELETES)
+        ERROR_SUCCESS
+    }
+    fn reg_delete_tree_w(_root: u64, _subkey: str) -> u32 { ERROR_SUCCESS }
+
+    fn register_clipboard_format_w(_name: str) -> u32 { 0u32 }
+    fn register_class_w(wc: WndClassInfo) -> u16 {
+        if rd_u64_raw(cfg + MC_CLASS_REG) != 0u64 { return 0u16 }
+        wr_u64_raw(cfg + MC_CLASS_REG, 1u64)
+        wr_u64_raw(cfg + MC_CLASS_WNDPROC, wc.wndproc)
+        0xC001u16
+    }
+    fn get_class_info_w(_hinst: u64, class_name: str) -> Option<WndClassInfo> {
+        if rd_u64_raw(cfg + MC_CLASS_REG) == 0u64 { return .None }
+        .Some(WndClassInfo {
+            wndproc: rd_u64_raw(cfg + MC_CLASS_WNDPROC)
+            wnd_extra: 8i32
+            class_name: class_name.clone()
+        })
+    }
+    fn find_class_identity_by_name(_class_name: str) -> Option<u64> {
+        if rd_u64_raw(cfg + MC_CLASS_REG) != 0u64 { .Some(0x9001u64) } else { .None }
+    }
+    fn find_class_identity_by_atom(atom: u16) -> Option<u64> {
+        if atom == 0xC001u16 { .Some(0x9001u64) } else { .None }
+    }
+    fn load_cursor_w(_hinst: u64, _res_id: u64) -> u64 { 0x8001u64 }
+    fn load_icon_w(_hinst: u64, _res_id: u16) -> u64 { 0u64 }
+    fn load_image_bitmap_w(_hinst: u64, res_id: u16) -> u64 {
+        let _ = mc_inc(cfg, MC_BMP_LOAD_COUNT)
+        wr_u64_raw(cfg + MC_BMP_LAST_RES, res_id.to_u64())
+        0x8100u64
+    }
+    fn destroy_icon(_hicon: u64) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 {
+        let _ = mc_inc(cfg, MC_DEF_WNDPROC_COUNT)
+        0xCAFEu64
+    }
+    fn create_window_ex_w(_args: CreateWindowArgs) -> u64 {
+        wr_u64_raw(cfg + MC_SPLASH_HWND, MHWND_SPLASH)
+        MHWND_SPLASH
+    }
+    fn destroy_window(hwnd: u64) -> i32 {
+        let _ = mc_inc(cfg, MC_DESTROY_WIN_COUNT)
+        if hwnd == MHWND_SPLASH { wr_u64_raw(cfg + MC_SPLASH_HWND, 0u64) }
+        WIN_TRUE
+    }
+    fn is_window(hwnd: u64) -> bool {
+        hwnd == MHWND_A || hwnd == MHWND_B || (hwnd == MHWND_SPLASH && rd_u64_raw(cfg + MC_SPLASH_HWND) != 0u64)
+    }
+    fn is_window_enabled(_hwnd: u64) -> bool { true }
+    fn is_window_visible(_hwnd: u64) -> bool { true }
+    fn is_iconic(_hwnd: u64) -> bool { false }
+    fn window_snap(hwnd: u64) -> Option<WindowSnap> {
+        if hwnd == MHWND_SPLASH && rd_u64_raw(cfg + MC_SPLASH_HWND) != 0u64 {
+            return .Some(WindowSnap {
+                hwnd
+                identity: 42u64
+                tid: rd_u64_raw(cfg + MC_TID).to_u32()
+                visible: true
+                enabled: true
+            })
+        }
+        .None
+    }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_shell_window() -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_foreground_window(_hwnd: u64) -> i32 { WIN_TRUE }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn find_window_ex_w(_parent: u64, _after: u64, _class_name: str) -> u64 { 0u64 }
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32) {
+        if hwnd == MHWND_A || hwnd == MHWND_B { (rd_u64_raw(cfg + MC_TID).to_u32(), 100u32) } else { (0u32, 0u32) }
+    }
+    fn get_window_long_w(_hwnd: u64, _idx: i32) -> i32 { 0i32 }
+    fn set_window_long_w(_hwnd: u64, _idx: i32, _val: i32) -> i32 { 0i32 }
+    fn get_window_long_ptr_w(_hwnd: u64, _idx: i32) -> i64 { 0i64 }
+    fn set_window_long_ptr_w(_hwnd: u64, _idx: i32, _val: i64) -> i64 { 0i64 }
+    fn get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn get_client_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn map_window_points_from_screen(_to_hwnd: u64, p0: Point, p1: Point) -> (Point, Point) { (p0, p1) }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { WIN_TRUE }
+    fn show_window(_hwnd: u64, _cmd: i32) -> i32 { WIN_TRUE }
+    fn update_window(_hwnd: u64) -> i32 { WIN_TRUE }
+    fn enable_window(_hwnd: u64, _enable: bool) -> i32 { WIN_TRUE }
+    fn set_window_text_w(_hwnd: u64, _units_z: [u16]) -> i32 { WIN_TRUE }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_system_metrics(idx: i32) -> i32 { if idx == 0i32 { 1920i32 } else { 1080i32 } }
+    fn get_async_key_state(_vkey: i32) -> u16 { 0u16 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn send_message_timeout_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _timeout_ms: u32) -> Option<u64> {
+        .Some(0u64)
+    }
+    fn post_message_w(_hwnd: u64, msg: u32, _wp: u64, _lp: u64) -> i32 {
+        let _ = mc_inc(cfg, MC_POST_MSG_COUNT)
+        wr_u64_raw(cfg + MC_POST_MSG_LAST, msg.to_u64())
+        WIN_TRUE
+    }
+    fn set_timer(_hwnd: u64, id: u64, _elapse_ms: u32) -> u64 { id }
+    fn kill_timer(_hwnd: u64, _id: u64) -> i32 { WIN_TRUE }
+    fn get_dlg_item(_hdlg: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text_w(_hdlg: u64, _id: i32, _units_z: [u16]) -> i32 { WIN_TRUE }
+    fn check_dlg_button(_hdlg: u64, _id: i32, _check: u32) {}
+    fn is_dlg_button_checked(_hdlg: u64, _id: i32) -> u32 { 0u32 }
+    fn send_dlg_item_message_w(_hdlg: u64, _id: i32, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn end_dialog(_hdlg: u64, _result: i64) -> i32 { WIN_TRUE }
+    fn dialog_box_param_w(_hinst: u64, _res_id: u16, _owner: u64, _dlgproc_va: u64, _param: i64) -> i64 { -1i64 }
+    fn dialog_box_indirect_param_w(_template_bytes: [u8], _owner: u64, _dlgproc_va: u64, _param: i64) -> i64 { -1i64 }
+    fn present_modal_dialog(_owner: u64, _title: str, _body: str, _flags: u32) -> i32 { 0i32 }
+    fn get_dc(_hwnd: u64) -> u64 { 0x8200u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) {}
+    fn create_compatible_dc(_hdc: u64) -> u64 { 0x8201u64 }
+    fn delete_dc(_hdc: u64) -> i32 { WIN_TRUE }
+    fn select_object(_hdc: u64, _obj: u64) -> u64 { 0x8202u64 }
+    fn delete_object(_obj: u64) -> i32 { WIN_TRUE }
+    fn get_object_bytes(_obj: u64, _cap: u64) -> Option<Vec<u8>> {
+        // BITMAP (32 bytes): bmType(0), bmWidth(320), bmHeight(200), ...
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(0u32)
+        b.push_u32_le(320u32)
+        b.push_u32_le(200u32)
+        b.push_u32_le(1280u32)
+        b.push_u16_le(1u16)
+        b.push_u16_le(32u16)
+        b.push_u32_le(0u32)
+        b.push_u64_le(0u64)
+        .Some(std.bytes.Bytes.into_vec(move b))
+    }
+    fn bit_blt(_dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> i32 {
+        WIN_TRUE
+    }
+    fn create_font_indirect_w(_logfont_bytes: [u8]) -> u64 { 0u64 }
+    fn get_text_extent_cx_w(_hdc: u64, _units: [u16]) -> Option<i32> { .None }
+    fn dde_initialize_service(_callback_va: u64, _flags: u32) -> Option<u32> {
+        let n = mc_inc(cfg, MC_DDE_INIT_COUNT)
+        .Some(n.to_u32())
+    }
+    fn dde_uninitialize(_id_inst: u32) -> i32 {
+        let _ = mc_inc(cfg, MC_DDE_UNINIT_COUNT)
+        WIN_TRUE
+    }
+    fn dde_create_string_handle_w(_id_inst: u32, text: str) -> u64 {
+        if text == "IExplore" { MHSZ_SVC } else { MHSZ_RET }
+    }
+    fn dde_free_string_handle(_id_inst: u32, _hsz: u64) -> i32 { WIN_TRUE }
+    fn dde_name_service(_id_inst: u32, _hsz_svc: u64, _cmd: u32) -> u64 { 1u64 }
+    fn dde_query_string_w(_id_inst: u32, hsz: u64, _max_cch: u64) -> Option<str> {
+        if hsz == MHSZ_SVC { return .Some("IExplore") }
+        if hsz == MHSZ_TOPIC_LIST { return .Some("WWW_ListWindows") }
+        if hsz == MHSZ_TOPIC_EXIT { return .Some("WWW_Exit") }
+        if hsz == MHSZ_ITEM_ALL { return .Some("ALL") }
+        .None
+    }
+    fn dde_create_data_handle(_id_inst: u32, _data: [u8], _hsz_item: u64, _fmt: u32) -> u64 {
+        let n = mc_inc(cfg, MC_DDE_DATA_COUNT)
+        0x9100u64 + n
+    }
+    fn dde_free_data_handle(_hdata: u64) -> i32 { WIN_TRUE }
+}
+
+priv fn t_make_mock_com(obj_va: u64, vtbl_va: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u64_raw(vtbl_va + 0u64, MCOM_QI)
+    wr_u64_raw(vtbl_va + 8u64, MCOM_ADDREF)
+    wr_u64_raw(vtbl_va + 16u64, MCOM_RELEASE)
+    wr_u64_raw(vtbl_va + 40u64, MCOM_GETIDS)
+    wr_u64_raw(vtbl_va + 48u64, MCOM_INVOKE)
+    wr_u64_raw(obj_va, vtbl_va)
+}
+
+test "mock host: retail, SHMapNbspToSp, DDECreatePostNotify, and reset450 INF readback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_alloc_slab()
+        defer t_free_slab(cfg)
+        wr_u64_raw(cfg + MC_TID, 10u64)
+
+        provide { MockShdocvwHost(cfg) } {
+            let state = new()
+            defer state.destroy_with_host()
+
+            // DllRegisterWindowClasses succeeds and is idempotent via get_class_info_w.
+            let info_va = cfg + 0x1000u64
+            wr_u32_raw(info_va, 8u32)
+            wr_u32_raw(info_va + 4u64, 1u32)
+            assert dispatch_by_name_with_host(mut state, "DllRegisterWindowClasses", Win64Args.from_regs(info_va, 0u64, 0u64, 0u64, 0u64)) is .Some(1u64)
+            assert dispatch_by_name_with_host(mut state, "DllRegisterWindowClasses", Win64Args.from_regs(info_va, 0u64, 0u64, 0u64, 0u64)) is .Some(1u64)
+            // OCHost WndProc delegates to DefWindowProcW.
+            assert dispatch_va_with_host(mut state, INTERNAL_CB_BASE, Win64Args.from_regs(MHWND_A, 1u64, 0u64, 0u64, 0u64)) is .Some(0xCAFEu64)
+            assert rd_u64_raw(cfg + MC_DEF_WNDPROC_COUNT) == 1u64
+
+            // IsIEDefaultBrowser (#167).
+            assert low_i32(t_call_ord(mut state, 167u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            wr_u64_raw(cfg + MC_ICONS_VISIBLE, 1u64)
+            assert low_i32(t_call_ord(mut state, 167u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            wr_u64_raw(cfg + MC_PROTO_IE, 1u64)
+            assert low_i32(t_call_ord(mut state, 167u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+
+            // SafeOpenPromptForShellExec (#228): dangerous existing file -> ERROR_CANCELLED.
+            let path_va = cfg + 0x1100u64
+            let stk = cfg + 0x1200u64
+            t_write_wstr(path_va, "C:\\drop.exe")
+            t_write_stack(stk, [0u64])
+            wr_u64_raw(cfg + MC_DANGEROUS, 1u64)
+            wr_u64_raw(cfg + MC_FILE_EXISTS, 1u64)
+            assert low_u32(t_call_ord(mut state, 228u16, 0u64, path_va, 0u64, 2u64, stk)) == ERROR_CANCELLED
+            wr_u64_raw(cfg + MC_FILE_EXISTS, 0u64)
+            assert low_u32(t_call_ord(mut state, 228u16, 0u64, path_va, 0u64, 2u64, stk)) == ERROR_SUCCESS
+
+            // SHMapNbspToSp (#183): NBSP -> space, truncation, used_default -> S_FALSE.
+            let in_va = cfg + 0x1300u64
+            let out_va = cfg + 0x1340u64
+            wr_u16_raw(in_va + 0u64, 0x41u16)
+            wr_u16_raw(in_va + 2u64, 0x00A0u16)
+            wr_u16_raw(in_va + 4u64, 0x42u16)
+            wr_u16_raw(in_va + 6u64, 0u16)
+            assert low_i32(t_call_ord(mut state, 183u16, in_va, out_va, 8u64, 0u64, 0u64)) == S_OK
+            assert rd_u8_raw(out_va) == 0x41u8
+            assert rd_u8_raw(out_va + 1u64) == 0x20u8
+            assert rd_u8_raw(out_va + 2u64) == 0x42u8
+            assert rd_u8_raw(out_va + 3u64) == 0u8
+            assert low_i32(t_call_ord(mut state, 183u16, in_va, out_va, 3u64, 0u64, 0u64)) == S_OK
+            assert rd_u8_raw(out_va) == 0x41u8
+            assert rd_u8_raw(out_va + 1u64) == 0x20u8
+            assert rd_u8_raw(out_va + 2u64) == 0u8
+            wr_u64_raw(cfg + MC_WIDE_USED_DEFAULT, 1u64)
+            assert low_i32(t_call_ord(mut state, 183u16, in_va, out_va, 8u64, 0u64, 0u64)) == S_FALSE
+
+            // DDECreatePostNotify (#116): copies exact DDEPOSTNOTIFY_SIZE bytes when LocalAlloc succeeds.
+            let pdpn = cfg + 0x2000u64
+            let copy_dst = cfg + 0x2800u64
+            t_zero(pdpn, DDEPOSTNOTIFY_SIZE)
+            t_zero(copy_dst, DDEPOSTNOTIFY_SIZE)
+            wr_u32_raw(pdpn, 0x1234_5678u32)
+            t_write_wstr(pdpn + 0x18u64, "[ViewFolder(\"C:\\\\\", :0, 1)]")
+            wr_u64_raw(cfg + MC_LOCAL_ALLOC_VA, copy_dst)
+            assert t_call_ord(mut state, 116u16, pdpn, 0u64, 0u64, 0u64, 0u64) == copy_dst
+            assert rd_u32_raw(copy_dst) == 0x1234_5678u32
+
+            // reset_web_settings_helper positive readback verification.
+            wr_u64_raw(cfg + MC_INF_MODE, 1u64)
+            assert reset_web_settings_helper(false).is_ok()
+            assert rd_u64_raw(cfg + MC_REG_WRITES) == 2u64
+            assert rd_u64_raw(cfg + MC_REG_DELETES) == 1u64
+            wr_u64_raw(cfg + MC_REG_CORRUPT_READBACK, 1u64)
+            assert reset_web_settings_helper(false) is .Err(e1) && e1 == ERROR_GEN_FAILURE
+            wr_u64_raw(cfg + MC_REG_CORRUPT_READBACK, 0u64)
+            wr_u64_raw(cfg + MC_INF_MODE, 2u64)
+            assert reset_web_settings_helper(false) is .Err(e2) && e2 == ERROR_INVALID_DATA
+        }
+    }
+}
+
+test "mock host: CIEFrameClassFactory one-shot, IEDDE delayed exit, SUH +0x68 DISPID, and splash" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_alloc_slab()
+        defer t_free_slab(cfg)
+        wr_u64_raw(cfg + MC_TID, 10u64)
+
+        provide { MockShdocvwHost(cfg) } {
+            let state = new()
+
+            // IEDDE_NewWindow (#197) + WWW_ListWindows + delayed WWW_Exit before IEOnFirstBrowserCreation.
+            assert low_i32(t_call_ord(mut state, 197u16, MHWND_A, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert rd_u64_raw(cfg + MC_DDE_INIT_COUNT) == 1u64
+            let cb_va = INTERNAL_CB_BASE + (CB_SLOT_IEDDE_CALLBACK.to_u64() * DISPATCH_STRIDE)
+            let stk = cfg + 0x1000u64
+            t_write_stack(stk, [MHSZ_ITEM_ALL])
+            let .Some(hdata) = dispatch_va_with_host(mut state, cb_va, Win64Args.from_regs(1u64, XTYP_REQUEST.to_u64(), 1u64, MHSZ_TOPIC_LIST, stk)) else {
+                assert false
+                return
+            }
+            assert hdata != 0u64
+            assert rd_u64_raw(cfg + MC_DDE_DATA_COUNT) == 1u64
+            let .Some(ack) = dispatch_va_with_host(mut state, cb_va, Win64Args.from_regs(1u64, XTYP_EXECUTE.to_u64(), 0u64, MHSZ_TOPIC_EXIT, stk)) else {
+                assert false
+                return
+            }
+            assert ack == DDE_FACK
+            assert rd_u64_raw(cfg + MC_DDE_SIGNAL_COUNT) == 1u64
+            assert state.iedde.has_delayed_exit
+
+            // IEOnFirstBrowserCreation (#195) registers both factories and dispatches delayed exit.
+            let browser = cfg + 0x2000u64
+            let vtbl = cfg + 0x2100u64
+            t_make_mock_com(browser, vtbl)
+            wr_u64_raw(cfg + MC_COM_QI_TARGET, browser)
+            let _ = t_call_ord(mut state, 195u16, browser, 0u64, 0u64, 0u64, 0u64)
+            assert rd_u64_raw(cfg + MC_CO_REG_COUNT) == 2u64
+            assert !state.iedde.has_delayed_exit
+            let ie_cf = rd_u64_raw(cfg + MC_CF_IE_PTR)
+            assert ie_cf >= MIN_USER_ADDR
+
+            // Cross-thread CreateInstance does not consume the one-shot browser; same-thread succeeds once.
+            let iid_va = cfg + 0x1100u64
+            let out_va = cfg + 0x1120u64
+            t_write_guid(iid_va, iid_iunknown())
+            wr_u64_raw(cfg + MC_TID, 20u64)
+            assert low_i32(t_call_com(mut state, ie_cf, 3u64, 0u64, iid_va, out_va, 0u64)) == E_FAIL
+            wr_u64_raw(cfg + MC_TID, 10u64)
+            assert low_i32(t_call_com(mut state, ie_cf, 3u64, 1u64, iid_va, out_va, 0u64)) == CLASS_E_NOAGGREGATION
+            assert low_i32(t_call_com(mut state, ie_cf, 3u64, 0u64, iid_va, out_va, 0u64)) == S_OK
+            assert rd_u64_raw(out_va) == browser
+            assert low_i32(t_call_com(mut state, ie_cf, 3u64, 0u64, iid_va, out_va, 0u64)) == E_FAIL
+
+            // Cross-thread on_thread_exit retires DDEML; owning-thread teardown uninitializes it.
+            on_thread_exit(mut state, 99u32)
+            assert low_i32(t_call_ord(mut state, 196u16, MHWND_A, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert rd_u64_raw(cfg + MC_DDE_UNINIT_COUNT) == 1u64
+
+            // IECleanUpAutomationObject (#194) revokes both class objects.
+            let _ = t_call_ord(mut state, 194u16, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert rd_u64_raw(cfg + MC_CO_REVOKE_COUNT) == 2u64
+
+            // CShellUIHelper with external IDispatch: +0x68 DISPID offset & Invoke forwarding.
+            let ext = cfg + 0x2200u64
+            t_make_mock_com(ext, vtbl)
+            t_write_guid(iid_va, iid_ishell_ui_helper())
+            assert low_i32(t_call_ord(mut state, 152u16, out_va, iid_va, 0u64, ext, 0u64)) == S_OK
+            let suh = rd_u64_raw(out_va)
+            let name_va = cfg + 0x1200u64
+            let arr_va = cfg + 0x1280u64
+            let dispid_va = cfg + 0x12A0u64
+            t_write_guid(iid_va, t_guid_zero())
+            t_write_wstr(name_va, "ExternalMethod")
+            wr_u64_raw(arr_va, name_va)
+            t_write_stack(stk, [0x0409u64, dispid_va])
+            assert low_i32(t_call_com(mut state, suh, 5u64, iid_va, arr_va, 1u64, stk)) == S_OK
+            assert rd_u32_raw(dispid_va) == (7u32 + 0x68u32)
+            t_write_stack(stk, [1u64, 0u64, 0u64, 0u64, 0u64])
+            assert low_i32(t_call_com(mut state, suh, 6u64, (7u64 + 0x68u64), iid_va, 0x0409u64, stk)) == S_OK
+            assert rd_u64_raw(cfg + MC_COM_LAST_DISPID) == 7u64
+
+            // ISplashScreen Show: REST_NOSPLASH blocks; 8-bit selects i_res_id_256;
+            // 32-bit selects i_res_id; without WM_CREATE attaching the token, Show
+            // fails closed with E_UNEXPECTED and cleans up splash_pending/splash_active.
+            assert low_i32(t_call_ord(mut state, 131u16, out_va, 0u64, 0u64, 0u64, 0u64)) == S_OK
+            let splash = rd_u64_raw(out_va)
+            let hinst_app = 0x0000_0000_4000_0000u64
+            let phwnd_va = cfg + 0x1300u64
+            t_write_stack(stk, [phwnd_va])
+            wr_u64_raw(cfg + MC_REST_NOSPLASH, 1u64)
+            assert low_i32(t_call_com(mut state, splash, 3u64, hinst_app, 101u64, 256u64, stk)) == E_UNEXPECTED
+            assert rd_u64_raw(cfg + MC_BMP_LOAD_COUNT) == 0u64
+            wr_u64_raw(cfg + MC_REST_NOSPLASH, 0u64)
+            wr_u64_raw(cfg + MC_CLASS_REG, 0u64)
+            wr_u64_raw(cfg + MC_COLOR_RES, 8u64)
+            assert low_i32(t_call_com(mut state, splash, 3u64, hinst_app, 101u64, 256u64, stk)) == E_UNEXPECTED
+            assert rd_u64_raw(cfg + MC_BMP_LAST_RES) == 256u64
+            assert state.splash_pending.is_empty()
+            assert state.splash_active.is_none()
+            wr_u64_raw(cfg + MC_COLOR_RES, 32u64)
+            assert low_i32(t_call_com(mut state, splash, 3u64, hinst_app, 101u64, 256u64, stk)) == E_UNEXPECTED
+            assert rd_u64_raw(cfg + MC_BMP_LAST_RES) == 101u64
+            // splash_wnd_proc rejects WM_CREATE with unknown token and forwards unknown messages.
+            let cs_va = cfg + 0x1400u64
+            wr_u64_raw(cs_va, 0xDEADu64)
+            let splash_cb = INTERNAL_CB_BASE + (CB_SLOT_SPLASH_WNDPROC.to_u64() * DISPATCH_STRIDE)
+            assert dispatch_va_with_host(mut state, splash_cb, Win64Args.from_regs(MHWND_SPLASH, WM_CREATE.to_u64(), 0u64, cs_va, 0u64)) is .Some(r_cr) && low_i32(r_cr) == -1i32
+
+            // destroy_with_host releases remaining SUH + splash cleanly and balances module locks.
+            state.destroy_with_host()
+            assert rd_u64_raw(cfg + MC_LOCKS) == rd_u64_raw(cfg + MC_UNLOCKS)
+        }
+    }
+}

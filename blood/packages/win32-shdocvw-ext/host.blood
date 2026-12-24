@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw.rs and owned submodules
+// (automation296, dde438, drag438, pack439, reset450, retail, shell_helpers,
+// splash438, url94, winlist), adapted from Wine 11.23 / 12.0-rc2
+// dlls/shdocvw/ (LGPL-2.1-or-later).
+// Copyright 2001 John R. Sheets for CodeWeavers, 2003 Alexandre Julliard,
+// 2004 Jacek Caban, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`ShdocvwExtHost`) routing cross-package
+/// memory/callback, kernel32, advapi32, user32, gdi32, ole32, oleaut32,
+/// propsys, shell32, shlwapi, shcore, comctl32, urlmon, and sibling
+/// `win32-shdocvw-core` operations out of the strict-leaf `win32_shdocvw_ext`
+/// package. Default layer `ShdocvwExtHost.Unavailable` fails closed honestly.
+namespace win32_shdocvw_ext
+
+/// Host contract provided by `port-runner` (or test fixtures) when dispatching
+/// `win32_shdocvw_ext` exports or internal COM/callback tokens.
+pub service ShdocvwExtHost default ShdocvwExtHost.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probes, heap metadata, and guest Win64 callback invocation
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_block_info(ptr: u64) -> Option<HeapBlockSnap>
+    fn is_valid_callback(fn_va: u64) -> bool
+    fn call_guest9(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
+    ) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // Sibling `win32-shdocvw-core` coordination hooks
+    // -----------------------------------------------------------------------
+    fn lock_module()
+    fn unlock_module()
+    fn which_platform() -> u32
+    fn sh_restricted2_w(restriction: u32, url_va: u64, reserved: u32) -> u32
+    fn cdde_auto_navigate(url_va: u64, phwnd_va: u64, flags: u32) -> i32
+    fn assoc_is_ie_default_browser() -> bool
+    fn assoc_install_browser_associations() -> i32
+
+    // -----------------------------------------------------------------------
+    // Process, thread, time, locale, modules, resources, VFS, and allocators
+    // -----------------------------------------------------------------------
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn get_tick_count() -> u32
+    fn get_double_click_time() -> u32
+    fn get_system_default_lcid() -> u32
+    fn is_interactive_gui() -> bool
+    fn has_modal_driver() -> bool
+    fn get_module_handle_w(name_va: u64) -> u64
+    fn lookup_loaded_module(name: str) -> Option<u64>
+    fn load_library_ex_a(name: str) -> u64
+    fn free_library(hmod: u64)
+    fn has_dialog_resource(hmod: u64, res_id: u16) -> bool
+    fn load_string_w(hmod: u64, res_id: u32, max_cch: u64) -> Option<Vec<u16>>
+    fn load_shdoclc_string(res_id: u32, max_cch: u64) -> Option<str>
+    fn get_current_directory_w() -> Option<Vec<u16>>
+    fn get_windows_directory_w() -> Option<str>
+    fn get_file_attributes_w(path_units: [u16]) -> u32
+    /// Read `<WindowsDir>\inf\iereset.inf` strictly inside a fixed guest mount
+    /// (regular file, `nlink == 1`, no symlinks/escapes, TOCTOU identity check).
+    /// Returns `.Ok(bytes)` or `.Err(win32_error_code)`.
+    fn read_guest_inf_file(win_path: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn signal_named_event(name: str)
+    fn local_alloc_lptr(size: u64) -> u64
+    fn global_alloc_gptr(size: u64) -> u64
+    fn global_free(hglobal: u64)
+    fn mb_to_wide(codepage: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>>
+    /// Convert UTF-16 `units` to `codepage` (`0` = `CP_ACP`). Returns
+    /// `.Some((bytes, used_default))` or `.None` on failure.
+    fn wide_to_mb(codepage: u32, units: [u16]) -> Option<(Vec<u8>, bool)>
+
+    // -----------------------------------------------------------------------
+    // OLE32 / OLEAUT32 / PROPSYS / URLMON
+    // -----------------------------------------------------------------------
+    fn find_registered_class_object(clsid: Guid16, ctx: u32) -> Option<u64>
+    fn co_create_instance(clsid: Guid16, outer: u64, ctx: u32, iid: Guid16) -> Result<u64, i32>
+    fn co_register_class_object(clsid: Guid16, unk: u64, ctx: u32, flags: u32) -> Result<u32, i32>
+    fn co_revoke_class_object(cookie: u32) -> i32
+    fn clsid_from_string(units_z: [u16]) -> Result<Guid16, i32>
+    fn sys_alloc_string(units_z_va: u64) -> u64
+    fn sys_free_string(bstr: u64)
+    fn variant_clear(var_va: u64)
+    fn init_variant_from_buffer(pidl_va: u64, bytes: u32, var_va: u64) -> i32
+    fn co_internet_query_uses_network(url_z_va: u64) -> Result<u32, i32>
+
+    // -----------------------------------------------------------------------
+    // SHELL32 / SHLWAPI / SHCORE / COMCTL32
+    // -----------------------------------------------------------------------
+    fn il_get_size(pidl_va: u64) -> u32
+    fn il_is_equal(a_va: u64, b_va: u64) -> i32
+    fn il_free(pidl_va: u64)
+    /// `SHBindToParent(pidl, IID_IShellFolder)` -> `.Ok((parent_va, child_va))`.
+    fn sh_bind_to_parent(pidl_va: u64, iid: Guid16) -> Result<(u64, u64), i32>
+    fn sh_bind_to_object(psf_va: u64, pidl_va: u64, pbc_va: u64, iid: Guid16) -> Result<u64, i32>
+    fn sh_get_desktop_folder() -> Result<u64, i32>
+    fn sh_get_malloc() -> Result<u64, i32>
+    /// `SHDoDragDrop(hwnd, pdtobj, NULL, allowed, &effect)` -> `(hr, final_effect)`.
+    fn sh_do_drag_drop(hwnd: u64, pdtobj: u64, allowed: u32, initial_effect: u32) -> (i32, u32)
+    /// `SHParseDisplayName(path_z, NULL, &pidl, sfgao_in, &sfgao_out)` -> `.Ok((pidl, sfgao))`.
+    fn sh_parse_display_name(path_z_va: u64, sfgao_in: u32) -> Result<(u64, u32), i32>
+    fn sh_get_path_from_id_list_w(pidl_va: u64) -> Option<Vec<u16>>
+    fn sh_get_file_info_icon(name: str, attrs: u32, flags: u32) -> u64
+    fn sh_restricted(rest: u32) -> u32
+    fn sh_get_sep_process_setting() -> bool
+    fn read_cabinet_state_flags() -> u32
+    fn path_create_from_url_w(url_z_va: u64) -> Result<Vec<u16>, i32>
+    /// Return UTF-16 offset of the extension (starting at `'.'`) or `units.len()`.
+    fn path_find_extension_offset(units: [u16]) -> u64
+    fn path_is_url_w(units: [u16]) -> bool
+    fn path_is_content_type_w(path_units: [u16], content_type: str) -> bool
+    fn path_combine_w(dir_units: [u16], file_units: [u16]) -> Option<Vec<u16>>
+    fn path_qualify(units: [u16]) -> Vec<u16>
+    fn str_ret_to_buf_w(strret_va: u64, child_va: u64, dst_va: u64, cch_dst: u32) -> i32
+    fn assoc_is_dangerous(ext_or_path_units: [u16]) -> bool
+    fn assoc_query_friendly_doc_name(ext_units: [u16], max_cch: u64) -> Option<Vec<u16>>
+    fn assoc_get_perceived_type(ext_units: [u16]) -> Result<i32, i32>
+    fn assoc_effective_protocol(scheme: str) -> Option<str>
+    fn url_canonicalize_w(units: [u16]) -> Result<Vec<u16>, i32>
+    fn url_apply_scheme_w(units: [u16], flags: u32) -> (i32, Vec<u16>)
+    fn url_fixup_w(units: [u16]) -> (i32, Vec<u16>)
+    fn url_create_from_path_w(units: [u16]) -> Result<Vec<u16>, i32>
+    fn parse_url_scheme_w(units: [u16]) -> i32
+    fn connect_to_connection_point(
+        sink_va: u64,
+        diid: Guid16,
+        connect: bool,
+        cpc_va: u64,
+        cookie: u32,
+    ) -> (i32, u32)
+    fn sh_get_cur_color_res() -> u32
+    fn sh_set_default_dialog_font(hdlg: u64, id: i32)
+    fn sh_remove_default_dialog_font(hdlg: u64)
+    fn sh_html_help_on_demand_w(hdlg: u64, file: str, cmd: u32, topic: str)
+    fn sh_reg_open_us_key_w(subkey: str, sam: u32) -> Option<u64>
+    fn sh_reg_enum_us_value_name(us_key: u64, index: u32) -> Option<Vec<u16>>
+    fn sh_reg_close_us_key(us_key: u64)
+    fn is_os(feature: u32) -> bool
+    fn dpa_get_ptr(hdpa: u64, index: i64) -> u64
+    fn dpa_destroy(hdpa: u64) -> i32
+
+    // -----------------------------------------------------------------------
+    // ADVAPI32 registry
+    // -----------------------------------------------------------------------
+    fn reg_get_dword_w(root: u64, subkey: str, value: str) -> Option<u32>
+    fn reg_create_key_ex_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_open_key_ex_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value_ex_w(hkey: u64, value_name: Option<str>) -> RegQueryResult
+    fn reg_set_value_ex_w(hkey: u64, value_name: Option<str>, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value_w(hkey: u64, value_name: str) -> u32
+    fn reg_delete_tree_w(root: u64, subkey: str) -> u32
+
+    // -----------------------------------------------------------------------
+    // USER32 / GDI32 / DDEML
+    // -----------------------------------------------------------------------
+    fn register_clipboard_format_w(name: str) -> u32
+    fn register_class_w(wc: WndClassInfo) -> u16
+    fn get_class_info_w(hinst: u64, class_name: str) -> Option<WndClassInfo>
+    fn find_class_identity_by_name(class_name: str) -> Option<u64>
+    fn find_class_identity_by_atom(atom: u16) -> Option<u64>
+    fn load_cursor_w(hinst: u64, res_id: u64) -> u64
+    fn load_icon_w(hinst: u64, res_id: u16) -> u64
+    fn load_image_bitmap_w(hinst: u64, res_id: u16) -> u64
+    fn destroy_icon(hicon: u64)
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn create_window_ex_w(args: CreateWindowArgs) -> u64
+    fn destroy_window(hwnd: u64) -> i32
+    fn is_window(hwnd: u64) -> bool
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn is_window_visible(hwnd: u64) -> bool
+    fn is_iconic(hwnd: u64) -> bool
+    fn window_snap(hwnd: u64) -> Option<WindowSnap>
+    fn get_desktop_window() -> u64
+    fn get_shell_window() -> u64
+    fn get_foreground_window() -> u64
+    fn set_foreground_window(hwnd: u64) -> i32
+    fn get_parent(hwnd: u64) -> u64
+    fn find_window_ex_w(parent: u64, after: u64, class_name: str) -> u64
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32)
+    fn get_window_long_w(hwnd: u64, idx: i32) -> i32
+    fn set_window_long_w(hwnd: u64, idx: i32, val: i32) -> i32
+    fn get_window_long_ptr_w(hwnd: u64, idx: i32) -> i64
+    fn set_window_long_ptr_w(hwnd: u64, idx: i32, val: i64) -> i64
+    fn get_window_rect(hwnd: u64) -> Option<Rect>
+    fn get_client_rect(hwnd: u64) -> Option<Rect>
+    fn map_window_points_from_screen(to_hwnd: u64, p0: Point, p1: Point) -> (Point, Point)
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32
+    fn show_window(hwnd: u64, cmd: i32) -> i32
+    fn update_window(hwnd: u64) -> i32
+    fn enable_window(hwnd: u64, enable: bool) -> i32
+    fn set_window_text_w(hwnd: u64, units_z: [u16]) -> i32
+    fn set_focus(hwnd: u64) -> u64
+    fn get_system_metrics(idx: i32) -> i32
+    fn get_async_key_state(vkey: i32) -> u16
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn send_message_timeout_a(
+        hwnd: u64,
+        msg: u32,
+        wp: u64,
+        lp: u64,
+        flags: u32,
+        timeout_ms: u32,
+    ) -> Option<u64>
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i32
+    fn set_timer(hwnd: u64, id: u64, elapse_ms: u32) -> u64
+    fn kill_timer(hwnd: u64, id: u64) -> i32
+    fn get_dlg_item(hdlg: u64, id: i32) -> u64
+    fn set_dlg_item_text_w(hdlg: u64, id: i32, units_z: [u16]) -> i32
+    fn check_dlg_button(hdlg: u64, id: i32, check: u32)
+    fn is_dlg_button_checked(hdlg: u64, id: i32) -> u32
+    fn send_dlg_item_message_w(hdlg: u64, id: i32, msg: u32, wp: u64, lp: u64) -> u64
+    fn end_dialog(hdlg: u64, result: i64) -> i32
+    fn dialog_box_param_w(hinst: u64, res_id: u16, owner: u64, dlgproc_va: u64, param: i64) -> i64
+    fn dialog_box_indirect_param_w(template_bytes: [u8], owner: u64, dlgproc_va: u64, param: i64) -> i64
+    fn present_modal_dialog(owner: u64, title: str, body: str, flags: u32) -> i32
+    fn get_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64)
+    fn create_compatible_dc(hdc: u64) -> u64
+    fn delete_dc(hdc: u64) -> i32
+    fn select_object(hdc: u64, obj: u64) -> u64
+    fn delete_object(obj: u64) -> i32
+    fn get_object_bytes(obj: u64, cap: u64) -> Option<Vec<u8>>
+    fn bit_blt(dst: u64, dx: i32, dy: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> i32
+    fn create_font_indirect_w(logfont_bytes: [u8]) -> u64
+    fn get_text_extent_cx_w(hdc: u64, units: [u16]) -> Option<i32>
+    fn dde_initialize_service(callback_va: u64, flags: u32) -> Option<u32>
+    fn dde_uninitialize(id_inst: u32) -> i32
+    fn dde_create_string_handle_w(id_inst: u32, text: str) -> u64
+    fn dde_free_string_handle(id_inst: u32, hsz: u64) -> i32
+    fn dde_name_service(id_inst: u32, hsz_svc: u64, cmd: u32) -> u64
+    fn dde_query_string_w(id_inst: u32, hsz: u64, max_cch: u64) -> Option<str>
+    fn dde_create_data_handle(id_inst: u32, data: [u8], hsz_item: u64, fmt: u32) -> u64
+    fn dde_free_data_handle(hdata: u64) -> i32
+}
+
+/// Fail-closed default `ShdocvwExtHost` layer used when no runtime host is wired.
+/// `is_accessible` accepts non-overflowing ranges starting at or above `MIN_USER_ADDR`
+/// so standalone `vm_alloc`-backed tests work without a full host mock; all external
+/// callbacks, OS/registry/COM/UI/VFS/DDEML hooks fail closed honestly.
+pub layer ShdocvwExtHost.Unavailable: ShdocvwExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < MIN_USER_ADDR { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_block_info(_ptr: u64) -> Option<HeapBlockSnap> { .None }
+    fn is_valid_callback(_fn_va: u64) -> bool { false }
+    fn call_guest9(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64,
+    ) -> Option<u64> { .None }
+
+    fn lock_module() {}
+    fn unlock_module() {}
+    fn which_platform() -> u32 { PLATFORM_INTEGRATED }
+    fn sh_restricted2_w(_restriction: u32, _url_va: u64, _reserved: u32) -> u32 { 0u32 }
+    fn cdde_auto_navigate(_url_va: u64, _phwnd_va: u64, _flags: u32) -> i32 { E_NOTIMPL }
+    fn assoc_is_ie_default_browser() -> bool { false }
+    fn assoc_install_browser_associations() -> i32 { E_NOTIMPL }
+
+    fn current_pid() -> u32 { 0u32 }
+    fn current_tid() -> u32 { 0u32 }
+    fn get_tick_count() -> u32 { 0u32 }
+    fn get_double_click_time() -> u32 { 500u32 }
+    fn get_system_default_lcid() -> u32 { 0x0409u32 }
+    fn is_interactive_gui() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn get_module_handle_w(_name_va: u64) -> u64 { 0u64 }
+    fn lookup_loaded_module(_name: str) -> Option<u64> { .None }
+    fn load_library_ex_a(_name: str) -> u64 { 0u64 }
+    fn free_library(_hmod: u64) {}
+    fn has_dialog_resource(_hmod: u64, _res_id: u16) -> bool { false }
+    fn load_string_w(_hmod: u64, _res_id: u32, _max_cch: u64) -> Option<Vec<u16>> { .None }
+    fn load_shdoclc_string(_res_id: u32, _max_cch: u64) -> Option<str> { .None }
+    fn get_current_directory_w() -> Option<Vec<u16>> { .None }
+    fn get_windows_directory_w() -> Option<str> { .None }
+    fn get_file_attributes_w(_path_units: [u16]) -> u32 { 0xFFFF_FFFFu32 }
+    fn read_guest_inf_file(_win_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn signal_named_event(_name: str) {}
+    fn local_alloc_lptr(_size: u64) -> u64 { 0u64 }
+    fn global_alloc_gptr(_size: u64) -> u64 { 0u64 }
+    fn global_free(_hglobal: u64) {}
+    fn mb_to_wide(_codepage: u32, _flags: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_codepage: u32, _units: [u16]) -> Option<(Vec<u8>, bool)> { .None }
+
+    fn find_registered_class_object(_clsid: Guid16, _ctx: u32) -> Option<u64> { .None }
+    fn co_create_instance(_clsid: Guid16, _outer: u64, _ctx: u32, _iid: Guid16) -> Result<u64, i32> {
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn co_register_class_object(_clsid: Guid16, _unk: u64, _ctx: u32, _flags: u32) -> Result<u32, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn co_revoke_class_object(_cookie: u32) -> i32 { E_NOTIMPL }
+    fn clsid_from_string(_units_z: [u16]) -> Result<Guid16, i32> { .Err(E_INVALIDARG) }
+    fn sys_alloc_string(_units_z_va: u64) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+    fn variant_clear(_var_va: u64) {}
+    fn init_variant_from_buffer(_pidl_va: u64, _bytes: u32, _var_va: u64) -> i32 { E_NOTIMPL }
+    fn co_internet_query_uses_network(_url_z_va: u64) -> Result<u32, i32> { .Err(E_NOTIMPL) }
+
+    fn il_get_size(_pidl_va: u64) -> u32 { 0u32 }
+    fn il_is_equal(_a_va: u64, _b_va: u64) -> i32 { WIN_FALSE }
+    fn il_free(_pidl_va: u64) {}
+    fn sh_bind_to_parent(_pidl_va: u64, _iid: Guid16) -> Result<(u64, u64), i32> { .Err(E_NOTIMPL) }
+    fn sh_bind_to_object(_psf_va: u64, _pidl_va: u64, _pbc_va: u64, _iid: Guid16) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_desktop_folder() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_malloc() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_do_drag_drop(_hwnd: u64, _pdtobj: u64, _allowed: u32, _initial_effect: u32) -> (i32, u32) {
+        (E_NOTIMPL, 0u32)
+    }
+    fn sh_parse_display_name(_path_z_va: u64, _sfgao_in: u32) -> Result<(u64, u32), i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_path_from_id_list_w(_pidl_va: u64) -> Option<Vec<u16>> { .None }
+    fn sh_get_file_info_icon(_name: str, _attrs: u32, _flags: u32) -> u64 { 0u64 }
+    fn sh_restricted(_rest: u32) -> u32 { 0u32 }
+    fn sh_get_sep_process_setting() -> bool { false }
+    fn read_cabinet_state_flags() -> u32 { 0u32 }
+    fn path_create_from_url_w(_url_z_va: u64) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn path_find_extension_offset(units: [u16]) -> u64 { default_find_ext_offset(units) }
+    fn path_is_url_w(_units: [u16]) -> bool { false }
+    fn path_is_content_type_w(_path_units: [u16], _content_type: str) -> bool { false }
+    fn path_combine_w(_dir_units: [u16], _file_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn path_qualify(units: [u16]) -> Vec<u16> { copy_u16_slice(units) }
+    fn str_ret_to_buf_w(_strret_va: u64, _child_va: u64, _dst_va: u64, _cch_dst: u32) -> i32 { E_NOTIMPL }
+    fn assoc_is_dangerous(_ext_or_path_units: [u16]) -> bool { false }
+    fn assoc_query_friendly_doc_name(_ext_units: [u16], _max_cch: u64) -> Option<Vec<u16>> { .None }
+    fn assoc_get_perceived_type(_ext_units: [u16]) -> Result<i32, i32> { .Err(E_NOTIMPL) }
+    fn assoc_effective_protocol(_scheme: str) -> Option<str> { .None }
+    fn url_canonicalize_w(_units: [u16]) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn url_apply_scheme_w(_units: [u16], _flags: u32) -> (i32, Vec<u16>) { (S_FALSE, []) }
+    fn url_fixup_w(_units: [u16]) -> (i32, Vec<u16>) { (S_FALSE, []) }
+    fn url_create_from_path_w(_units: [u16]) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn parse_url_scheme_w(_units: [u16]) -> i32 { -1i32 }
+    fn connect_to_connection_point(
+        _sink_va: u64,
+        _diid: Guid16,
+        _connect: bool,
+        _cpc_va: u64,
+        cookie: u32,
+    ) -> (i32, u32) { (E_NOTIMPL, cookie) }
+    fn sh_get_cur_color_res() -> u32 { 0u32 }
+    fn sh_set_default_dialog_font(_hdlg: u64, _id: i32) {}
+    fn sh_remove_default_dialog_font(_hdlg: u64) {}
+    fn sh_html_help_on_demand_w(_hdlg: u64, _file: str, _cmd: u32, _topic: str) {}
+    fn sh_reg_open_us_key_w(_subkey: str, _sam: u32) -> Option<u64> { .None }
+    fn sh_reg_enum_us_value_name(_us_key: u64, _index: u32) -> Option<Vec<u16>> { .None }
+    fn sh_reg_close_us_key(_us_key: u64) {}
+    fn is_os(_feature: u32) -> bool { false }
+    fn dpa_get_ptr(_hdpa: u64, _index: i64) -> u64 { 0u64 }
+    fn dpa_destroy(_hdpa: u64) -> i32 { WIN_FALSE }
+
+    fn reg_get_dword_w(_root: u64, _subkey: str, _value: str) -> Option<u32> { .None }
+    fn reg_create_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_open_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value_ex_w(_hkey: u64, _value_name: Option<str>) -> RegQueryResult {
+        RegQueryResult { status: ERROR_FILE_NOT_FOUND, reg_type: 0u32, data: [] }
+    }
+    fn reg_set_value_ex_w(_hkey: u64, _value_name: Option<str>, _reg_type: u32, _data: [u8]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value_w(_hkey: u64, _value_name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree_w(_root: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn register_clipboard_format_w(_name: str) -> u32 { 0u32 }
+    fn register_class_w(_wc: WndClassInfo) -> u16 { 0u16 }
+    fn get_class_info_w(_hinst: u64, _class_name: str) -> Option<WndClassInfo> { .None }
+    fn find_class_identity_by_name(_class_name: str) -> Option<u64> { .None }
+    fn find_class_identity_by_atom(_atom: u16) -> Option<u64> { .None }
+    fn load_cursor_w(_hinst: u64, _res_id: u64) -> u64 { 0u64 }
+    fn load_icon_w(_hinst: u64, _res_id: u16) -> u64 { 0u64 }
+    fn load_image_bitmap_w(_hinst: u64, _res_id: u16) -> u64 { 0u64 }
+    fn destroy_icon(_hicon: u64) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn create_window_ex_w(_args: CreateWindowArgs) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> i32 { WIN_FALSE }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn is_iconic(_hwnd: u64) -> bool { false }
+    fn window_snap(_hwnd: u64) -> Option<WindowSnap> { .None }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_shell_window() -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_foreground_window(_hwnd: u64) -> i32 { WIN_FALSE }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn find_window_ex_w(_parent: u64, _after: u64, _class_name: str) -> u64 { 0u64 }
+    fn get_window_thread_process_id(_hwnd: u64) -> (u32, u32) { (0u32, 0u32) }
+    fn get_window_long_w(_hwnd: u64, _idx: i32) -> i32 { 0i32 }
+    fn set_window_long_w(_hwnd: u64, _idx: i32, _val: i32) -> i32 { 0i32 }
+    fn get_window_long_ptr_w(_hwnd: u64, _idx: i32) -> i64 { 0i64 }
+    fn set_window_long_ptr_w(_hwnd: u64, _idx: i32, _val: i64) -> i64 { 0i64 }
+    fn get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn get_client_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn map_window_points_from_screen(_to_hwnd: u64, p0: Point, p1: Point) -> (Point, Point) { (p0, p1) }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 {
+        WIN_FALSE
+    }
+    fn show_window(_hwnd: u64, _cmd: i32) -> i32 { WIN_FALSE }
+    fn update_window(_hwnd: u64) -> i32 { WIN_FALSE }
+    fn enable_window(_hwnd: u64, _enable: bool) -> i32 { WIN_FALSE }
+    fn set_window_text_w(_hwnd: u64, _units_z: [u16]) -> i32 { WIN_FALSE }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_system_metrics(_idx: i32) -> i32 { 0i32 }
+    fn get_async_key_state(_vkey: i32) -> u16 { 0u16 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn send_message_timeout_a(
+        _hwnd: u64,
+        _msg: u32,
+        _wp: u64,
+        _lp: u64,
+        _flags: u32,
+        _timeout_ms: u32,
+    ) -> Option<u64> { .None }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i32 { WIN_FALSE }
+    fn set_timer(_hwnd: u64, _id: u64, _elapse_ms: u32) -> u64 { 0u64 }
+    fn kill_timer(_hwnd: u64, _id: u64) -> i32 { WIN_FALSE }
+    fn get_dlg_item(_hdlg: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text_w(_hdlg: u64, _id: i32, _units_z: [u16]) -> i32 { WIN_FALSE }
+    fn check_dlg_button(_hdlg: u64, _id: i32, _check: u32) {}
+    fn is_dlg_button_checked(_hdlg: u64, _id: i32) -> u32 { 0u32 }
+    fn send_dlg_item_message_w(_hdlg: u64, _id: i32, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn end_dialog(_hdlg: u64, _result: i64) -> i32 { WIN_FALSE }
+    fn dialog_box_param_w(_hinst: u64, _res_id: u16, _owner: u64, _dlgproc_va: u64, _param: i64) -> i64 {
+        -1i64
+    }
+    fn dialog_box_indirect_param_w(_template_bytes: [u8], _owner: u64, _dlgproc_va: u64, _param: i64) -> i64 {
+        -1i64
+    }
+    fn present_modal_dialog(_owner: u64, _title: str, _body: str, _flags: u32) -> i32 { 0i32 }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) {}
+    fn create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn delete_dc(_hdc: u64) -> i32 { WIN_FALSE }
+    fn select_object(_hdc: u64, _obj: u64) -> u64 { 0u64 }
+    fn delete_object(_obj: u64) -> i32 { WIN_FALSE }
+    fn get_object_bytes(_obj: u64, _cap: u64) -> Option<Vec<u8>> { .None }
+    fn bit_blt(_dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> i32 {
+        WIN_FALSE
+    }
+    fn create_font_indirect_w(_logfont_bytes: [u8]) -> u64 { 0u64 }
+    fn get_text_extent_cx_w(_hdc: u64, _units: [u16]) -> Option<i32> { .None }
+    fn dde_initialize_service(_callback_va: u64, _flags: u32) -> Option<u32> { .None }
+    fn dde_uninitialize(_id_inst: u32) -> i32 { WIN_FALSE }
+    fn dde_create_string_handle_w(_id_inst: u32, _text: str) -> u64 { 0u64 }
+    fn dde_free_string_handle(_id_inst: u32, _hsz: u64) -> i32 { WIN_FALSE }
+    fn dde_name_service(_id_inst: u32, _hsz_svc: u64, _cmd: u32) -> u64 { 0u64 }
+    fn dde_query_string_w(_id_inst: u32, _hsz: u64, _max_cch: u64) -> Option<str> { .None }
+    fn dde_create_data_handle(_id_inst: u32, _data: [u8], _hsz_item: u64, _fmt: u32) -> u64 { 0u64 }
+    fn dde_free_data_handle(_hdata: u64) -> i32 { WIN_FALSE }
+}

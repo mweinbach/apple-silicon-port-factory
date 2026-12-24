@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/splash438.rs (LGPL-2.1-or-later).
+// Ordinal slot follows Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Historical `shdocvw.dll` ordinal-only (`-noname`) splash screen export:
+/// - `#131` `SHCreateSplashScreen`
+/// - `CIESplashScreen` 5-slot `ISplashScreen` COM object (`COM_SPLASH_*`)
+/// - `splash_wnd_proc` (`CB_SLOT_SPLASH_WNDPROC`)
+namespace win32_shdocvw_ext
+
+priv const MAX_LIVE_SPLASH_SCREENS: u64 = 64u64
+priv const MAX_SPLASH_DIM: i32 = 4096i32
+priv const REST_NOSPLASH: u32 = 0x5000_001Cu32
+
+priv const SPLASH_CLASS_NAME: str = "CIESplashScreen"
+priv const SPLASH_TIMER_ID: u64 = 1u64
+priv const SPLASH_INITIAL_TIMEOUT_MS: u32 = 15_000u32
+priv const SPLASH_INACTIVE_TIMEOUT_MS: u32 = 2_000u32
+
+priv const SRCCOPY: u32 = 0x00CC_0020u32
+/// Clears `WS_CAPTION | WS_THICKFRAME | WS_SYSMENU` (`0x00CC_0000`).
+priv const SPLASH_STRIP_STYLE_MASK: u32 = 0xFF33_FFFFu32
+priv const CW_USEDEFAULT: i32 = -0x8000_0000 // 0x8000_0000
+priv const COLOR_HIGHLIGHT_BRUSH: u64 = 13u64
+priv const SM_CXSCREEN: i32 = 0i32
+priv const SM_CYSCREEN: i32 = 1i32
+priv const WA_INACTIVE: u64 = 0u64
+
+// ---------------------------------------------------------------------------
+// Reference-counted `SplashGdi` & private `CIESplashScreen` COM table
+// ---------------------------------------------------------------------------
+
+priv fn release_splash_gdi_raw(g: SplashGdi) needs { ShdocvwExtHost } {
+    if g.hdc_mem != 0u64 {
+        if g.hbmp_old != 0u64 {
+            let _ = ShdocvwExtHost.select_object(g.hdc_mem, g.hbmp_old)
+        }
+        let _ = ShdocvwExtHost.delete_dc(g.hdc_mem)
+    }
+    if g.hbmp != 0u64 {
+        let _ = ShdocvwExtHost.delete_object(g.hbmp)
+    }
+}
+
+priv fn splash_gdi_new(mut state: ShdocvwExtState, g: SplashGdi) -> u64 {
+    let id = next_seq_id(mut state)
+    let entry = g
+    entry.refs = 1u32
+    state.splash_gdi.insert(id, entry)
+    id
+}
+
+priv fn splash_gdi_inc(mut state: ShdocvwExtState, id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let .Some(g) = state.splash_gdi.remove(id) else { return 0u64 }
+    let next = g
+    next.refs = wrap_add_u32(next.refs, 1u32)
+    state.splash_gdi.insert(id, next)
+    id
+}
+
+priv fn splash_gdi_dec(mut state: ShdocvwExtState, id: u64) needs { ShdocvwExtHost } {
+    if id == 0u64 { return }
+    let .Some(g) = state.splash_gdi.remove(id) else { return }
+    if g.refs <= 1u32 {
+        release_splash_gdi_raw(g)
+    } else {
+        let next = g
+        next.refs = next.refs - 1u32
+        state.splash_gdi.insert(id, next)
+    }
+}
+
+priv fn splash_header_valid(
+    state: ShdocvwExtState,
+    base: u64,
+) -> Option<ComHeader1> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if base < MIN_USER_ADDR { return .None }
+    let .Some(hdr) = state.splash_headers.get_cloned(base) else { return .None }
+    if hdr.refs == 0u32 || !ShdocvwExtHost.is_accessible(base, 8u64, false) { return .None }
+    if rd_u64_raw(base) != hdr.vtbl0 { return .None }
+    .Some(hdr)
+}
+
+priv fn splash_pin(
+    mut state: ShdocvwExtState,
+    base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(hdr) = splash_header_valid(state, base) else { return .None }
+    let .Some(sd) = state.splash_data.remove(hdr.id) else { return .None }
+    let next = sd
+    next.pins = wrap_add_u32(next.pins, 1u32)
+    state.splash_data.insert(hdr.id, next)
+    .Some(hdr.id)
+}
+
+priv fn splash_pin_by_id(mut state: ShdocvwExtState, id: u64) -> bool {
+    let .Some(sd) = state.splash_data.remove(id) else { return false }
+    let next = sd
+    next.pins = wrap_add_u32(next.pins, 1u32)
+    state.splash_data.insert(id, next)
+    true
+}
+
+priv fn splash_finalize_if_dead(
+    mut state: ShdocvwExtState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(sd) = state.splash_data.remove(id) else { return }
+    if !sd.com_alive && sd.pins == 0u32 {
+        let gdi_id = sd.gdi_id
+        let need_unlock = sd.com_module_locked
+        let base = sd.base
+        heap_free(mut state, base)
+        splash_gdi_dec(mut state, gdi_id)
+        if need_unlock { ShdocvwExtHost.unlock_module() }
+    } else {
+        state.splash_data.insert(id, sd)
+    }
+}
+
+priv fn splash_unpin(
+    mut state: ShdocvwExtState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(sd) = state.splash_data.remove(id) else { return }
+    let next = sd
+    if next.pins > 0u32 { next.pins = next.pins - 1u32 }
+    state.splash_data.insert(id, next)
+    splash_finalize_if_dead(mut state, id)
+}
+
+priv fn splash_write_out_ptr(
+    state: ShdocvwExtState,
+    ppv_va: u64,
+    val: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if !valid_out_splash(state, ppv_va, 8u64) { return false }
+    wr_u64_raw(ppv_va, val)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Live window / class ownership & bitmap loading
+// ---------------------------------------------------------------------------
+
+priv fn is_live_splash_window(
+    state: ShdocvwExtState,
+    hwnd: u64,
+    token: u64,
+) -> bool needs { ShdocvwExtHost } {
+    if hwnd == 0u64 || token == 0u64 { return false }
+    let matches = match state.splash_live.get_cloned(hwnd) {
+        .Some(rec) => rec.token == token
+        .None => false
+    }
+    matches && ShdocvwExtHost.is_window(hwnd)
+}
+
+priv fn active_splash_is_live(mut state: ShdocvwExtState) -> bool needs { ShdocvwExtHost } {
+    match state.splash_active {
+        .None => false
+        .Some(.Creating(_)) => true
+        .Some(.Active { hwnd, token }) => {
+            if is_live_splash_window(state, hwnd, token) {
+                true
+            } else {
+                if state.splash_active is .Some(.Active { hwnd: ch, token: ct }) {
+                    if ch == hwnd && ct == token { state.splash_active = .None }
+                }
+                false
+            }
+        }
+    }
+}
+
+priv fn clear_active_splash_if_token(mut state: ShdocvwExtState, token: u64) {
+    match state.splash_active {
+        .Some(.Creating(t)) => {
+            if t == token { state.splash_active = .None }
+        }
+        .Some(.Active { hwnd: _, token: t }) => {
+            if t == token { state.splash_active = .None }
+        }
+        .None => {}
+    }
+}
+
+priv fn is_shdocvw_module(hinstance: u64) -> bool needs { ShdocvwExtHost } {
+    if hinstance == 0u64 { return false }
+    match ShdocvwExtHost.lookup_loaded_module(SHDOCVW_DLL) {
+        .Some(base) => base == hinstance
+        .None => false
+    }
+}
+
+priv fn ensure_splash_class(mut state: ShdocvwExtState) -> bool needs { ShdocvwExtHost } {
+    if ShdocvwExtHost.find_class_identity_by_name(SPLASH_CLASS_NAME) is .Some(live_id) {
+        return match state.splash_class_id {
+            .Some(owned) => owned == live_id
+            .None => false
+        }
+    }
+    let wc = WndClassInfo {
+        style: 0u32
+        wndproc: internal_cb_va(state, CB_SLOT_SPLASH_WNDPROC)
+        cls_extra: 0i32
+        wnd_extra: 8i32
+        instance: 0u64
+        icon: 0u64
+        cursor: 0u64
+        background: COLOR_HIGHLIGHT_BRUSH
+        class_name: SPLASH_CLASS_NAME
+    }
+    let atom = ShdocvwExtHost.register_class_w(wc)
+    if atom == 0u16 { return false }
+    let .Some(live_id) = ShdocvwExtHost.find_class_identity_by_atom(atom) else { return false }
+    state.splash_class_id = .Some(live_id)
+    true
+}
+
+priv fn load_splash_bitmap(
+    mut state: ShdocvwExtState,
+    hinstance: u64,
+    res_id: u16,
+) -> Option<u64> needs { ShdocvwExtHost } {
+    let hbmp = ShdocvwExtHost.load_image_bitmap_w(hinstance, res_id)
+    if hbmp == 0u64 { return .None }
+    let .Some(bm) = ShdocvwExtHost.get_object_bytes(hbmp, 32u64) else {
+        let _ = ShdocvwExtHost.delete_object(hbmp)
+        return .None
+    }
+    if bm.len() != 32u64 {
+        let _ = ShdocvwExtHost.delete_object(hbmp)
+        return .None
+    }
+    let width = read_i32_le_vec(bm, 4u64)
+    let height = read_i32_le_vec(bm, 8u64)
+    if width < 1i32 || width > MAX_SPLASH_DIM || height < 1i32 || height > MAX_SPLASH_DIM {
+        let _ = ShdocvwExtHost.delete_object(hbmp)
+        return .None
+    }
+    let hdc_mem = ShdocvwExtHost.create_compatible_dc(0u64)
+    if hdc_mem == 0u64 {
+        let _ = ShdocvwExtHost.delete_object(hbmp)
+        return .None
+    }
+    let hbmp_old = ShdocvwExtHost.select_object(hdc_mem, hbmp)
+    if hbmp_old == 0u64 {
+        let _ = ShdocvwExtHost.delete_dc(hdc_mem)
+        let _ = ShdocvwExtHost.delete_object(hbmp)
+        return .None
+    }
+    .Some(splash_gdi_new(mut state, SplashGdi { hbmp, hbmp_old, hdc_mem, width, height, refs: 1u32 }))
+}
+
+// ---------------------------------------------------------------------------
+// Splash Window Procedure (`CIESplashScreen::s_WndProc`, `CB_SLOT_SPLASH_WNDPROC`)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_attached_gdi(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+) -> Option<u64> needs { ShdocvwExtHost } {
+    if hwnd == 0u64 { return .None }
+    let slot0 = ShdocvwExtHost.get_window_long_ptr_w(hwnd, 0i32).cast_unsigned()
+    if slot0 == 0u64 { return .None }
+    let .Some(rec) = state.splash_live.get_cloned(hwnd) else { return .None }
+    if !rec.attached || rec.token != slot0 { return .None }
+    let .Some(sd) = state.splash_data.get_cloned(rec.state_id) else { return .None }
+    if sd.gdi_id == 0u64 { return .None }
+    let gid = splash_gdi_inc(mut state, sd.gdi_id)
+    if gid == 0u64 { .None } else { .Some(gid) }
+}
+
+priv fn is_attached_splash_window(state: ShdocvwExtState, hwnd: u64) -> bool needs { ShdocvwExtHost } {
+    if hwnd == 0u64 { return false }
+    let slot0 = ShdocvwExtHost.get_window_long_ptr_w(hwnd, 0i32).cast_unsigned()
+    if slot0 == 0u64 { return false }
+    match state.splash_live.get_cloned(hwnd) {
+        .Some(rec) => rec.attached && rec.token == slot0
+        .None => false
+    }
+}
+
+priv fn detach_splash_window(mut state: ShdocvwExtState, hwnd: u64) -> bool needs { ShdocvwExtHost } {
+    if hwnd == 0u64 { return false }
+    let slot0 = ShdocvwExtHost.get_window_long_ptr_w(hwnd, 0i32).cast_unsigned()
+    if slot0 == 0u64 { return false }
+    let .Some(rec) = state.splash_live.remove(hwnd) else { return false }
+    if !rec.attached || rec.token != slot0 {
+        state.splash_live.insert(hwnd, rec)
+        return false
+    }
+    let next = rec
+    next.attached = false
+    state.splash_live.insert(hwnd, next)
+    true
+}
+
+priv fn splash_handle_create(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+    lparam: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let neg1 = (-1i64).cast_unsigned()
+    if hwnd == 0u64 || lparam == 0u64 { return neg1 }
+    if state.splash_live.contains(hwnd) { return 0u64 }
+    let .Some(raw_tok) = guest_read_bytes(lparam, 8u64) else { return neg1 }
+    let token = read_u64_le_vec(raw_tok, 0u64)
+    if token == 0u64 { return neg1 }
+    let tid = ShdocvwExtHost.current_tid()
+    let .Some(pending) = state.splash_pending.get_cloned(token) else { return neg1 }
+    if pending.owner_tid != tid { return neg1 }
+    let _ = state.splash_pending.remove(token)
+
+    state.splash_live.insert(hwnd, SplashWindowRecord {
+        token
+        state_id: pending.state_id
+        attached: true
+        window_module_locked: true
+    })
+    state.splash_active = .Some(.Active { hwnd, token })
+    ShdocvwExtHost.lock_module()
+
+    let _ = ShdocvwExtHost.set_window_long_ptr_w(hwnd, 0i32, token.cast_signed())
+    let ex_style = ShdocvwExtHost.get_window_long_w(hwnd, GWL_EXSTYLE).cast_unsigned()
+    if (ex_style & WS_EX_LAYOUTRTL) != 0u32 {
+        let _ = ShdocvwExtHost.set_window_long_w(hwnd, GWL_EXSTYLE, (ex_style & (std.u32.MAX ^ WS_EX_LAYOUTRTL)).cast_signed())
+    }
+
+    let gdi = state.splash_gdi.get_cloned(pending.gdi_id) ?? SplashGdi {}
+    let (bm_w, bm_h) = match ShdocvwExtHost.get_object_bytes(gdi.hbmp, 32u64) {
+        .Some(bm) => {
+            if bm.len() == 32u64 { (read_i32_le_vec(bm, 4u64), read_i32_le_vec(bm, 8u64)) }
+            else { (gdi.width, gdi.height) }
+        }
+        .None => (gdi.width, gdi.height)
+    }
+
+    let style = ShdocvwExtHost.get_window_long_w(hwnd, GWL_STYLE).cast_unsigned()
+    let _ = ShdocvwExtHost.set_window_long_w(hwnd, GWL_STYLE, (style & SPLASH_STRIP_STYLE_MASK).cast_signed())
+
+    let cx_screen = ShdocvwExtHost.get_system_metrics(SM_CXSCREEN)
+    let cy_screen = ShdocvwExtHost.get_system_metrics(SM_CYSCREEN)
+    let x = sat_sub_i32(cx_screen, bm_w) / 2i32
+    let y = sat_sub_i32(cy_screen, bm_h) / 2i32
+    let _ = ShdocvwExtHost.set_window_pos(hwnd, 0u64, x, y, bm_w, bm_h, 0u32)
+    let _ = ShdocvwExtHost.set_timer(hwnd, SPLASH_TIMER_ID, SPLASH_INITIAL_TIMEOUT_MS)
+    splash_gdi_dec(mut state, pending.gdi_id)
+    splash_unpin(mut state, pending.state_id)
+    0u64
+}
+
+priv fn splash_handle_ncdestroy(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+) -> u64 needs { ShdocvwExtHost } {
+    let destroying = match ShdocvwExtHost.window_snap(hwnd) {
+        .Some(w) => w.destroying
+        .None => false
+    }
+    if !destroying { return 0u64 }
+    if state.splash_live.remove(hwnd) is .Some(rec) {
+        clear_active_splash_if_token(mut state, rec.token)
+        if state.splash_data.remove(rec.state_id) is .Some(sd) {
+            let next = sd
+            if next.window_token == rec.token {
+                next.hwnd = 0u64
+                next.window_token = 0u64
+            }
+            state.splash_data.insert(rec.state_id, next)
+        }
+        let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+        let _ = ShdocvwExtHost.set_window_long_ptr_w(hwnd, 0i32, 0i64)
+        if rec.window_module_locked { ShdocvwExtHost.unlock_module() }
+    }
+    0u64
+}
+
+/// Window procedure for `"CIESplashScreen"` (`CB_SLOT_SPLASH_WNDPROC`).
+pub fn splash_wnd_proc(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    match msg {
+        WM_CREATE => splash_handle_create(mut state, hwnd, lp)
+        WM_ERASEBKGND => {
+            if wp != 0u64 {
+                if lookup_attached_gdi(mut state, hwnd) is .Some(gid) {
+                    let gdi = state.splash_gdi.get_cloned(gid) ?? SplashGdi {}
+                    let drawn = match ShdocvwExtHost.get_client_rect(hwnd) {
+                        .Some(rc) => {
+                            if rc.right > 0i32 && rc.bottom > 0i32 {
+                                let _ = ShdocvwExtHost.bit_blt(wp, 0i32, 0i32, rc.right, rc.bottom, gdi.hdc_mem, 0i32, 0i32, SRCCOPY)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .None => false
+                    }
+                    splash_gdi_dec(mut state, gid)
+                    if drawn { return 1u64 }
+                }
+            }
+            ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        }
+        WM_ACTIVATE => {
+            if wp == WA_INACTIVE && hwnd != 0u64 && is_attached_splash_window(state, hwnd) {
+                let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+                let _ = ShdocvwExtHost.set_timer(hwnd, SPLASH_TIMER_ID, SPLASH_INACTIVE_TIMEOUT_MS)
+                return 0u64
+            }
+            ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        }
+        WM_TIMER => {
+            if wp == SPLASH_TIMER_ID && is_attached_splash_window(state, hwnd) {
+                let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+                let _ = ShdocvwExtHost.post_message_w(hwnd, WM_CLOSE, 0u64, 0u64)
+                return 0u64
+            }
+            ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        }
+        WM_USER => {
+            if detach_splash_window(mut state, hwnd) {
+                let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+                let _ = ShdocvwExtHost.show_window(hwnd, SW_HIDE)
+                let _ = ShdocvwExtHost.set_window_long_ptr_w(hwnd, 0i32, 0i64)
+                return 0u64
+            }
+            ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        }
+        WM_NCDESTROY => splash_handle_ncdestroy(mut state, hwnd)
+        _ => ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ISplashScreen` COM vtable (`COM_SPLASH_*`, slots 0..5)
+// ---------------------------------------------------------------------------
+
+priv fn splash_com_qi(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let iid_opt = read_guid_checked(riid_va)
+    if !splash_write_out_ptr(state, ppv_va, 0u64) { return E_POINTER }
+    let .Some(hdr) = splash_header_valid(state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if !guid_eq(iid, iid_iunknown()) && !guid_eq(iid, iid_isplash_screen()) {
+        return E_NOINTERFACE
+    }
+    let next = hdr
+    next.refs = wrap_add_u32(next.refs, 1u32)
+    state.splash_headers.insert(this_va, next)
+    if !splash_write_out_ptr(state, ppv_va, this_va) {
+        let _ = splash_com_release(mut state, this_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn splash_com_add_ref(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(hdr) = splash_header_valid(state, this_va) else { return 0u32 }
+    let next = hdr
+    next.refs = wrap_add_u32(next.refs, 1u32)
+    state.splash_headers.insert(this_va, next)
+    next.refs
+}
+
+priv fn splash_com_release(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(hdr) = splash_header_valid(state, this_va) else { return 0u32 }
+    if hdr.refs <= 1u32 {
+        let _ = state.splash_headers.remove(this_va)
+        if state.splash_data.remove(hdr.id) is .Some(sd) {
+            let next = sd
+            next.com_alive = false
+            state.splash_data.insert(hdr.id, next)
+        }
+        splash_finalize_if_dead(mut state, hdr.id)
+        0u32
+    } else {
+        let next = hdr
+        next.refs = next.refs - 1u32
+        state.splash_headers.insert(this_va, next)
+        next.refs
+    }
+}
+
+priv fn splash_fail_unexpected(
+    state: ShdocvwExtState,
+    output: OutputSpan,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if valid_out_splash(state, output.addr, output.len) && output_span_still_valid(output) {
+        wr_u64_raw(output.addr, 0u64)
+        E_UNEXPECTED
+    } else {
+        E_POINTER
+    }
+}
+
+priv fn splash_com_show(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+    hinstance: u64,
+    i_res_id: u32,
+    i_res_id_256: u32,
+    phwnd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(sid) = splash_pin(mut state, this_va) else { return E_INVALIDARG }
+    if phwnd_va == 0u64 {
+        splash_unpin(mut state, sid)
+        return E_INVALIDARG
+    }
+    let .Some(output) = output_span_capture_splash(state, phwnd_va, 8u64) else {
+        splash_unpin(mut state, sid)
+        return E_POINTER
+    }
+    if active_splash_is_live(mut state) {
+        splash_unpin(mut state, sid)
+        return S_OK
+    }
+    if hinstance == 0u64 {
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    if ShdocvwExtHost.which_platform() == PLATFORM_INTEGRATED && is_shdocvw_module(hinstance) {
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    if ShdocvwExtHost.sh_restricted2_w(REST_NOSPLASH, 0u64, 0u32) != 0u32 {
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    let color_res = ShdocvwExtHost.sh_get_cur_color_res()
+    let selected_id = if color_res > 8u32 { i_res_id } else { i_res_id_256 }
+    if selected_id == 0u32 || selected_id > 0xFFFFu32 {
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    if !ensure_splash_class(mut state) {
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    let .Some(gdi_id) = load_splash_bitmap(mut state, hinstance, selected_id.to_u16()) else {
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    let token = alloc_opaque_token(mut state)
+    if state.splash_active.is_some() {
+        splash_gdi_dec(mut state, gdi_id)
+        splash_unpin(mut state, sid)
+        return S_OK
+    }
+    state.splash_active = .Some(.Creating(token))
+
+    let prev_gdi = 0u64
+    if state.splash_data.remove(sid) is .Some(sd) {
+        prev_gdi = sd.gdi_id
+        let next = sd
+        next.gdi_id = splash_gdi_inc(mut state, gdi_id)
+        state.splash_data.insert(sid, next)
+    }
+    splash_gdi_dec(mut state, prev_gdi)
+
+    let owner_tid = ShdocvwExtHost.current_tid()
+    let _ = splash_pin_by_id(mut state, sid)
+    state.splash_pending.insert(token, SplashPendingCreate {
+        owner_tid
+        state_id: sid
+        gdi_id: splash_gdi_inc(mut state, gdi_id)
+    })
+
+    let hwnd = ShdocvwExtHost.create_window_ex_w(CreateWindowArgs {
+        ex_style: WS_EX_TOOLWINDOW
+        class_name: SPLASH_CLASS_NAME
+        title: ""
+        style: WS_CLIPCHILDREN
+        x: CW_USEDEFAULT
+        y: CW_USEDEFAULT
+        width: CW_USEDEFAULT
+        height: CW_USEDEFAULT
+        parent: 0u64
+        menu_or_id: 0u64
+        instance: 0u64
+        param: token
+    })
+
+    if state.splash_pending.remove(token) is .Some(leftover) {
+        splash_gdi_dec(mut state, leftover.gdi_id)
+        splash_unpin(mut state, leftover.state_id)
+    }
+
+    if hwnd == 0u64 {
+        clear_active_splash_if_token(mut state, token)
+        let rollback_gdi = 0u64
+        if state.splash_data.remove(sid) is .Some(sd) {
+            let next = sd
+            if next.gdi_id == gdi_id {
+                rollback_gdi = next.gdi_id
+                next.gdi_id = 0u64
+            }
+            state.splash_data.insert(sid, next)
+        }
+        splash_gdi_dec(mut state, rollback_gdi)
+        splash_gdi_dec(mut state, gdi_id)
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+    splash_gdi_dec(mut state, gdi_id)
+
+    if is_live_splash_window(state, hwnd, token) {
+        if state.splash_data.remove(sid) is .Some(sd) {
+            let next = sd
+            next.hwnd = hwnd
+            next.window_token = token
+            state.splash_data.insert(sid, next)
+        }
+    } else {
+        clear_active_splash_if_token(mut state, token)
+        let hr = splash_fail_unexpected(state, output)
+        splash_unpin(mut state, sid)
+        return hr
+    }
+
+    let _ = ShdocvwExtHost.show_window(hwnd, SW_SHOWNORMAL)
+    if is_live_splash_window(state, hwnd, token) {
+        let _ = ShdocvwExtHost.update_window(hwnd)
+    }
+
+    let same_obj = match splash_header_valid(state, this_va) {
+        .Some(h) => h.id == sid
+        .None => false
+    }
+    let ok_live = is_live_splash_window(state, hwnd, token)
+        && same_obj
+        && valid_out_splash(state, output.addr, output.len)
+        && output_span_still_valid(output)
+    if !ok_live {
+        if is_live_splash_window(state, hwnd, token) {
+            let _ = ShdocvwExtHost.destroy_window(hwnd)
+        }
+        splash_unpin(mut state, sid)
+        return E_POINTER
+    }
+    wr_u64_raw(output.addr, hwnd)
+    splash_unpin(mut state, sid)
+    S_OK
+}
+
+priv fn splash_com_dismiss(
+    mut state: ShdocvwExtState,
+    this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(sid) = splash_pin(mut state, this_va) else { return E_INVALIDARG }
+    let (hwnd, token) = match state.splash_data.get_cloned(sid) {
+        .Some(sd) => (sd.hwnd, sd.window_token)
+        .None => (0u64, 0u64)
+    }
+    if hwnd != 0u64 && is_live_splash_window(state, hwnd, token) {
+        let _ = ShdocvwExtHost.send_message_w(hwnd, WM_USER, 0u64, 0u64)
+        if is_live_splash_window(state, hwnd, token) {
+            let _ = ShdocvwExtHost.post_message_w(hwnd, WM_CLOSE, 0u64, 0u64)
+        }
+    }
+    splash_unpin(mut state, sid)
+    S_OK
+}
+
+/// Dispatch an internal `ISplashScreen` COM slot (`0..5`).
+pub fn dispatch_splash_com_slot(
+    mut state: ShdocvwExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    match slot {
+        0u32 => .Some(i32_to_rax(splash_com_qi(mut state, a.rcx, a.rdx, a.r8)))
+        1u32 => .Some(splash_com_add_ref(mut state, a.rcx).to_u64())
+        2u32 => .Some(splash_com_release(mut state, a.rcx).to_u64())
+        3u32 => .Some(i32_to_rax(splash_com_show(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64))))
+        4u32 => .Some(i32_to_rax(splash_com_dismiss(mut state, a.rcx)))
+        _ => .None
+    }
+}
+
+/// `shdocvw.dll` `#131` (`-noname` `SHCreateSplashScreen`).
+pub fn sh_create_splash_screen(
+    mut state: ShdocvwExtState,
+    ppss_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if !splash_write_out_ptr(state, ppss_va, 0u64) { return E_POINTER }
+    if state.splash_headers.len() >= MAX_LIVE_SPLASH_SCREENS { return E_OUTOFMEMORY }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = heap_alloc(mut state, 8u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    wr_u64_raw(base, state.vtbl_splash)
+    let id = next_seq_id(mut state)
+    state.splash_headers.insert(base, ComHeader1 { id, refs: 1u32, vtbl0: state.vtbl_splash })
+    state.splash_data.insert(id, SplashStateData {
+        base
+        pins: 0u32
+        com_alive: true
+        gdi_id: 0u64
+        hwnd: 0u64
+        window_token: 0u64
+        com_module_locked: true
+    })
+    ShdocvwExtHost.lock_module()
+    if !splash_write_out_ptr(state, ppss_va, base) {
+        let _ = splash_com_release(mut state, base)
+        return E_POINTER
+    }
+    S_OK
+}

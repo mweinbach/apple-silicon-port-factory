@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/drag438.rs.
+// Ordinal slot follows Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `shdocvw.dll` private ordinal `#140` (`DragDrop`, `-noname`).
+namespace win32_shdocvw_ext
+
+priv const DROPEFFECT_LINK: u32 = 4u32
+priv const DROPEFFECT_ALL: u32 = 7u32 // COPY | MOVE | LINK
+priv const SFGAO_DROP_MASK: u32 = 7u32 // CANCOPY | CANMOVE | CANLINK
+priv const DRAG_CLSCTX_INPROC_SERVER: u32 = 1u32
+priv const OS_WIN98ORGREATER: u32 = 2u32
+priv const TYMED_HGLOBAL: u64 = 1u64
+priv const SHID_ROOTED: u8 = 0x1Eu8
+priv const ROOTED_HEADER_LEN: u64 = 0x14u64
+priv const DRAG_MAX_PIDL_BYTES: u64 = 0x0010_0000u64 // 1 MiB
+priv const DRAG_MAX_PIDL_ITEMS: u64 = 4096u64
+
+priv fn pidl_heap_extent(ptr: u64) -> u64 needs { ShdocvwExtHost } {
+    match ShdocvwExtHost.heap_block_info(ptr) {
+        .Some(b) => b.size
+        .None => std.u64.MAX
+    }
+}
+
+priv fn validate_child_pidl(
+    pidl_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va < MIN_USER_ADDR { return .Err(E_INVALIDARG) }
+    let extent = pidl_heap_extent(pidl_va)
+    if extent < 4u64 || !ShdocvwExtHost.is_accessible(pidl_va, 2u64, false) {
+        return .Err(E_INVALIDARG)
+    }
+    let cb = rd_u16_raw(pidl_va).to_u64()
+    if cb < 2u64 { return .Err(E_INVALIDARG) }
+    let .Some(total) = checked_add64(cb, 2u64) else { return .Err(E_INVALIDARG) }
+    if total > DRAG_MAX_PIDL_BYTES || total > extent { return .Err(E_INVALIDARG) }
+    if !ShdocvwExtHost.is_accessible(pidl_va, total, false) { return .Err(E_INVALIDARG) }
+    let .Some(next_addr) = checked_add64(pidl_va, cb) else { return .Err(E_INVALIDARG) }
+    if rd_u16_raw(next_addr) != 0u16 { return .Err(E_INVALIDARG) }
+    .Ok(total)
+}
+
+priv struct ParsedPidl {
+    bytes: Vec<u8>
+    items: u64
+    last_off: u64
+}
+
+priv fn validate_absolute_pidl(
+    pidl_va: u64,
+) -> Result<ParsedPidl, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va < MIN_USER_ADDR { return .Err(E_INVALIDARG) }
+    let extent = pidl_heap_extent(pidl_va)
+    let off = 0u64
+    let items = 0u64
+    let last_off = 0u64
+    while true {
+        let .Some(hdr_end) = checked_add64(off, 2u64) else { return .Err(E_INVALIDARG) }
+        if hdr_end > extent || hdr_end > DRAG_MAX_PIDL_BYTES { return .Err(E_INVALIDARG) }
+        let .Some(field) = checked_add64(pidl_va, off) else { return .Err(E_INVALIDARG) }
+        if !ShdocvwExtHost.is_accessible(field, 2u64, false) { return .Err(E_INVALIDARG) }
+        let cb = rd_u16_raw(field).to_u64()
+        if cb == 0u64 {
+            if items == 0u64 { return .Err(E_INVALIDARG) }
+            let .Some(buf) = guest_read_bytes(pidl_va, hdr_end) else { return .Err(E_INVALIDARG) }
+            return .Ok(ParsedPidl { bytes: move buf, items, last_off })
+        }
+        if cb < 2u64 || items >= DRAG_MAX_PIDL_ITEMS { return .Err(E_INVALIDARG) }
+        let .Some(next) = checked_add64(off, cb) else { return .Err(E_INVALIDARG) }
+        if next > DRAG_MAX_PIDL_BYTES || next > extent { return .Err(E_INVALIDARG) }
+        last_off = off
+        off = next
+        items += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn parse_inner_pidl(bytes: Vec<u8>, start: u64, end_limit: u64) -> Result<ParsedPidl, i32> {
+    let slice_len = if end_limit > start { end_limit - start } else { 0u64 }
+    let off = 0u64
+    let items = 0u64
+    let last_off = 0u64
+    while true {
+        let .Some(hdr_end) = checked_add64(off, 2u64) else { return .Err(E_INVALIDARG) }
+        if hdr_end > slice_len { return .Err(E_INVALIDARG) }
+        let cb = read_u16_le_vec(bytes, start + off).to_u64()
+        if cb == 0u64 {
+            if items == 0u64 { return .Err(E_INVALIDARG) }
+            let out: Vec<u8> = Vec.with_capacity(hdr_end)
+            for i in 0u64..hdr_end {
+                out.push(bytes[start + i])
+            }
+            return .Ok(ParsedPidl { bytes: move out, items, last_off })
+        }
+        if cb < 2u64 || items >= DRAG_MAX_PIDL_ITEMS { return .Err(E_INVALIDARG) }
+        let .Some(next) = checked_add64(off, cb) else { return .Err(E_INVALIDARG) }
+        if next > slice_len { return .Err(E_INVALIDARG) }
+        last_off = off
+        off = next
+        items += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn release_watched_com(
+    obj: u64,
+    watch: MethodWatch,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if method_watch_target(watch, 2u64) is .Ok(release_va) {
+        let _ = ShdocvwExtHost.call_guest9(release_va, obj, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn set_preferred_drop_effect(
+    mut state: ShdocvwExtState,
+    pdtobj: u64,
+    dw_effect: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let set_data = match com_method_target(pdtobj, 7u64) {
+        .Ok(addr) => addr
+        .Err(hr) => return hr
+    }
+    let cf = ShdocvwExtHost.register_clipboard_format_w("Preferred DropEffect")
+    if cf == 0u32 || cf > 0xFFFFu32 { return E_FAIL }
+    let hglobal = ShdocvwExtHost.global_alloc_gptr(4u64)
+    if hglobal == 0u64 { return E_OUTOFMEMORY }
+    wr_u32_raw(hglobal, dw_effect)
+
+    // FORMATETC (32 bytes) + STGMEDIUM (24 bytes) = 56 bytes.
+    let scratch = heap_alloc(mut state, 56u64)
+    if scratch == 0u64 {
+        ShdocvwExtHost.global_free(hglobal)
+        return E_OUTOFMEMORY
+    }
+    let fmte_va = scratch
+    wr_u64_raw(fmte_va, cf.to_u64())
+    wr_u64_raw(fmte_va + 8u64, 0u64)
+    wr_u64_raw(fmte_va + 16u64, 0xFFFF_FFFF_0000_0001u64) // DVASPECT_CONTENT=1, lindex=-1
+    wr_u64_raw(fmte_va + 24u64, TYMED_HGLOBAL)
+
+    let med_va = scratch + 32u64
+    wr_u64_raw(med_va, TYMED_HGLOBAL)
+    wr_u64_raw(med_va + 8u64, hglobal)
+    wr_u64_raw(med_va + 16u64, 0u64)
+
+    let hr = match ShdocvwExtHost.call_guest9(set_data, pdtobj, fmte_va, med_va, WIN_TRUE.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_i32(v)
+        .None => E_FAIL
+    }
+    heap_free(mut state, scratch)
+    if hr < 0i32 {
+        ShdocvwExtHost.global_free(hglobal)
+    }
+    hr
+}
+
+priv fn touch_shell_ole_allocator() needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if ShdocvwExtHost.sh_get_malloc() is .Ok(alloc) && alloc != 0u64 {
+        if com_method_target(alloc, 2u64) is .Ok(rel) {
+            let _ = ShdocvwExtHost.call_guest9(rel, alloc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn init_drag_source_helper(
+    hwnd: u64,
+    pdtobj: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let raw_dsh = match ShdocvwExtHost.co_create_instance(
+        clsid_drag_drop_helper(),
+        0u64,
+        DRAG_CLSCTX_INPROC_SERVER,
+        iid_idrag_source_helper(),
+    ) {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    if raw_dsh == 0u64 || !verify_iunknown(raw_dsh) { return }
+    let .Ok(watch) = method_watch_capture(raw_dsh, [0u64, 1u64, 2u64]) else { return }
+    if com_method_target(raw_dsh, 4u64) is .Ok(init_fn) {
+        let _ = ShdocvwExtHost.call_guest9(init_fn, raw_dsh, hwnd, 0u64, pdtobj, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    release_watched_com(raw_dsh, watch)
+}
+
+/// `shdocvw.dll` private ordinal `#140` (`DragDrop`, `-noname`).
+pub fn drag_drop(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+    psf_va: u64,
+    pidl_va: u64,
+    dw_pref_effect: u32,
+    pdw_effect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let effect_out = if pdw_effect_va == 0u64 {
+        OutputSpan {}
+    } else {
+        let .Some(out) = output_span_capture(pdw_effect_va, 4u64) else { return E_POINTER }
+        out
+    }
+
+    let caller_psf = psf_va != 0u64
+    let psf_obj = 0u64
+    let psf_watch: Option<MethodWatch> = .None
+    let folder_methods: Option<MethodWatch> = .None
+    let child_watch: Option<InputWatch> = .None
+    let child_len = 0u64
+    let snap_va = 0u64
+    let pidl_child_va = 0u64
+
+    if caller_psf {
+        let len = match validate_child_pidl(pidl_va) {
+            .Ok(n) => n
+            .Err(hr) => return hr
+        }
+        let .Some(iw) = input_watch_capture(pidl_va, len) else { return E_INVALIDARG }
+        let methods = match method_watch_capture(psf_va, [0u64, 1u64, 2u64, 9u64, 10u64]) {
+            .Ok(m) => move m
+            .Err(hr) => return hr
+        }
+        let add_ref = match method_watch_target(methods, 1u64) {
+            .Ok(a) => a
+            .Err(hr) => return hr
+        }
+        let .Ok(ident) = method_watch_capture(psf_va, [0u64, 1u64, 2u64]) else { return E_POINTER }
+        let ref_after = match ShdocvwExtHost.call_guest9(add_ref, psf_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => low_u32(v)
+            .None => 0u32
+        }
+        if ref_after == 0u32 { return E_POINTER }
+        let child_check = validate_child_pidl(pidl_va)
+        let ok_len = match child_check {
+            .Ok(n) => n == len
+            .Err(_) => false
+        }
+        if !input_watch_live(iw) || !ok_len {
+            release_watched_com(psf_va, ident)
+            return E_INVALIDARG
+        }
+        psf_obj = psf_va
+        psf_watch = .Some(move ident)
+        folder_methods = .Some(move methods)
+        child_watch = .Some(move iw)
+        child_len = len
+        pidl_child_va = pidl_va
+    } else {
+        if pidl_va == 0u64 { return E_FAIL }
+        let parsed = match validate_absolute_pidl(pidl_va) {
+            .Ok(p) => move p
+            .Err(hr) => return hr
+        }
+        let first_cb = read_u16_le_vec(parsed.bytes, 0u64).to_u64()
+        let (target_bytes, target_last_off) =
+            if parsed.items == 1u64 && first_cb > ROOTED_HEADER_LEN && parsed.bytes[2u64] == SHID_ROOTED {
+                match parse_inner_pidl(parsed.bytes, ROOTED_HEADER_LEN, first_cb) {
+                    .Ok(inner) => (move inner.bytes, inner.last_off)
+                    .Err(hr) => return hr
+                }
+            } else {
+                (move parsed.bytes, parsed.last_off)
+            }
+
+        let parent_buf = std.bytes.Bytes.with_capacity(target_last_off + 2u64)
+        for i in 0u64..target_last_off {
+            parent_buf.push_byte(target_bytes[i])
+        }
+        parent_buf.push_u16_le(0u16)
+        let parent_va = heap_alloc_bytes(mut state, parent_buf.view_of())
+        if parent_va == 0u64 { return E_OUTOFMEMORY }
+        let bind_res = ShdocvwExtHost.sh_bind_to_object(0u64, parent_va, 0u64, iid_ishellfolder())
+        heap_free(mut state, parent_va)
+        let raw_psf = match bind_res {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        if raw_psf == 0u64 { return E_FAIL }
+        if !verify_iunknown(raw_psf) { return E_POINTER }
+        let .Ok(ident) = method_watch_capture(raw_psf, [0u64, 1u64, 2u64]) else { return E_POINTER }
+        let s_va = heap_alloc_bytes(mut state, target_bytes.view_of())
+        if s_va == 0u64 {
+            release_watched_com(raw_psf, ident)
+            return E_OUTOFMEMORY
+        }
+        psf_obj = raw_psf
+        psf_watch = .Some(move ident)
+        snap_va = s_va
+        pidl_child_va = s_va + target_last_off
+    }
+
+    // IShellFolder::GetAttributesOf (slot 9).
+    let get_attrs = match folder_methods {
+        .Some(m) => method_watch_target(m, 9u64)
+        .None => com_method_target(psf_obj, 9u64)
+    }
+    let get_attrs_va = match get_attrs {
+        .Ok(a) => a
+        .Err(hr) => {
+            heap_free(mut state, snap_va)
+            if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+            return hr
+        }
+    }
+    let scratch = heap_alloc(mut state, 48u64)
+    if scratch == 0u64 {
+        heap_free(mut state, snap_va)
+        if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+        return E_OUTOFMEMORY
+    }
+    let child_slot_va = scratch
+    let attrib_va = scratch + 8u64
+    let iid_va = scratch + 16u64
+    let dtobj_out_va = scratch + 32u64
+    wr_u64_raw(child_slot_va, pidl_child_va)
+    wr_u32_raw(attrib_va, SFGAO_DROP_MASK)
+    let _ = ShdocvwExtHost.call_guest9(get_attrs_va, psf_obj, 1u64, child_slot_va, attrib_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let attrib = rd_u32_raw(attrib_va)
+
+    if child_watch is .Some(iw) {
+        let ok_len = match validate_child_pidl(pidl_child_va) {
+            .Ok(n) => n == child_len
+            .Err(_) => false
+        }
+        if !input_watch_live(iw) || !ok_len {
+            heap_free(mut state, scratch)
+            heap_free(mut state, snap_va)
+            if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+            return E_INVALIDARG
+        }
+    }
+
+    // IShellFolder::GetUIObjectOf (slot 10).
+    let get_ui = match folder_methods {
+        .Some(m) => method_watch_target(m, 10u64)
+        .None => com_method_target(psf_obj, 10u64)
+    }
+    let get_ui_va = match get_ui {
+        .Ok(a) => a
+        .Err(hr) => {
+            heap_free(mut state, scratch)
+            heap_free(mut state, snap_va)
+            if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+            return hr
+        }
+    }
+    wr_u64_raw(child_slot_va, pidl_child_va)
+    let iid_data = iid_idataobject()
+    let _ = (try port_guest_mem.write_from(iid_va, iid_data.bytes)).is_ok()
+    wr_u64_raw(dtobj_out_va, 0u64)
+    let ui_hr = match ShdocvwExtHost.call_guest9(get_ui_va, psf_obj, 0u64, 1u64, child_slot_va, iid_va, 0u64, dtobj_out_va, 0u64, 0u64) {
+        .Some(v) => low_i32(v)
+        .None => E_FAIL
+    }
+    let raw_dtobj = rd_u64_raw(dtobj_out_va)
+    heap_free(mut state, scratch)
+    if ui_hr < 0i32 || raw_dtobj == 0u64 {
+        heap_free(mut state, snap_va)
+        if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+        return if ui_hr < 0i32 { ui_hr } else { E_FAIL }
+    }
+    if !verify_iunknown(raw_dtobj) {
+        heap_free(mut state, snap_va)
+        if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+        return E_POINTER
+    }
+    let dtobj_watch = match method_watch_capture(raw_dtobj, [0u64, 1u64, 2u64]) {
+        .Ok(w) => move w
+        .Err(_) => {
+            heap_free(mut state, snap_va)
+            if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+            return E_POINTER
+        }
+    }
+
+    let allowed = attrib & DROPEFFECT_ALL
+    if dw_pref_effect != 0u32 {
+        if ShdocvwExtHost.which_platform() == PLATFORM_BROWSERONLY && ShdocvwExtHost.is_os(OS_WIN98ORGREATER) {
+            allowed = attrib & DROPEFFECT_LINK
+        } else if (allowed & dw_pref_effect) != 0u32 {
+            let _ = set_preferred_drop_effect(mut state, raw_dtobj, dw_pref_effect)
+        }
+    }
+
+    touch_shell_ole_allocator()
+    let drag_hr = if method_watch_target(dtobj_watch, 0u64).is_err() {
+        E_POINTER
+    } else {
+        init_drag_source_helper(hwnd, raw_dtobj)
+        if method_watch_target(dtobj_watch, 0u64).is_err() {
+            E_POINTER
+        } else {
+            let (dhr, final_effect) = ShdocvwExtHost.sh_do_drag_drop(hwnd, raw_dtobj, allowed, allowed)
+            if effect_out.active {
+                if output_span_still_valid(effect_out) {
+                    wr_u32_raw(pdw_effect_va, final_effect)
+                    dhr
+                } else {
+                    E_POINTER
+                }
+            } else {
+                dhr
+            }
+        }
+    }
+
+    // Release pdtobj first, then psf.
+    release_watched_com(raw_dtobj, dtobj_watch)
+    heap_free(mut state, snap_va)
+    if psf_watch is .Some(w) { release_watched_com(psf_obj, w) }
+    drag_hr
+}

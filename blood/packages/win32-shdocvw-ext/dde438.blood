@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/dde438.rs (LGPL-2.1-or-later).
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Historical `shdocvw.dll` ordinal-only (`-noname`) DDE post-notify exports:
+/// - `#116` `DDECreatePostNotify`
+/// - `#117` `DDEHandleViewFolderNotify`
+namespace win32_shdocvw_ext
+
+pub const DDEPOSTNOTIFY_SIZE: u64 = 0x434u64
+priv const DDEPOSTNOTIFY_CMD_OFFSET: u64 = 0x18u64
+priv const DDEPOSTNOTIFY_CMD_CCH: u64 = 0x208u64 // 520 WCHARs
+priv const DDEPOSTNOTIFY_HOTKEY_OFFSET: u64 = 0x428u64
+
+priv const MAX_DDE_COMMANDS: u64 = 32u64
+priv const MAX_DDE_PARAMS: u64 = 64u64
+
+priv const SFGAO_FOLDER: u32 = 0x2000_0000u32
+priv const REST_SEPARATEPROCESS: u32 = 0x0080_0000u32
+priv const CABINETSTATE_NEW_WINDOW_MODE: u32 = 0x0000_0020u32
+priv const VK_CONTROL: i32 = 0x11i32
+
+priv const SBSP_VIEW_FOLDER: u64 = 0x0011u64 // SBSP_SAMEBROWSER | SBSP_OPENMODE
+priv const SBSP_EXPLORE_FOLDER: u64 = 0x0021u64 // SBSP_SAMEBROWSER | SBSP_EXPLOREMODE
+priv const SBCMDID_EXPLORE_LATCH: u32 = 0x23u32
+priv const OLECMDF_LATCHED: u32 = 0x04u32
+
+@derive(Copy, Eq, Show)
+priv enum DdeCommandKind {
+    CreateGroup
+    ShowGroup
+    AddItem
+    ExitProgman
+    DeleteGroup
+    DeleteItem
+    ReplaceItem
+    Reload
+    ViewFolder
+    ExploreFolder
+    FindFolder
+    OpenFindFile
+    ConfirmCabinetID
+    ShellFile
+}
+
+priv struct ParsedDdeCommand {
+    kind: DdeCommandKind
+    params: Vec<Vec<u16>>
+}
+
+priv fn dde_fail(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN_FALSE
+}
+
+priv fn is_dde_alpha(unit: u16) -> bool {
+    if unit <= 0x7Fu16 { return ascii_is_alpha(unit.to_u8()) }
+    // Latin-1 / common BMP alphabetic ranges (matches char::is_alphabetic for typical DDE names).
+    (unit >= 0x00C0u16 && unit <= 0x00D6u16)
+        || (unit >= 0x00D8u16 && unit <= 0x00F6u16)
+        || (unit >= 0x00F8u16 && unit <= 0x02AFu16)
+}
+
+priv fn units_eq_ascii_ci(units: Vec<u16>, start: u64, end_idx: u64, expected: str) -> bool {
+    let n = end_idx - start
+    if n != expected.len() { return false }
+    for i in 0u64..n {
+        let u = units[start + i]
+        if u > 0x7Fu16 { return false }
+        if ascii_lower(u.to_u8()) != ascii_lower(expected.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn lookup_dde_command(units: Vec<u16>, start: u64, end_idx: u64) -> Option<DdeCommandKind> {
+    if end_idx <= start { return .None }
+    if units_eq_ascii_ci(units, start, end_idx, "CreateGroup") { return .Some(.CreateGroup) }
+    if units_eq_ascii_ci(units, start, end_idx, "ShowGroup") { return .Some(.ShowGroup) }
+    if units_eq_ascii_ci(units, start, end_idx, "AddItem") { return .Some(.AddItem) }
+    if units_eq_ascii_ci(units, start, end_idx, "ExitProgman") { return .Some(.ExitProgman) }
+    if units_eq_ascii_ci(units, start, end_idx, "DeleteGroup") { return .Some(.DeleteGroup) }
+    if units_eq_ascii_ci(units, start, end_idx, "DeleteItem") { return .Some(.DeleteItem) }
+    if units_eq_ascii_ci(units, start, end_idx, "ReplaceItem") { return .Some(.ReplaceItem) }
+    if units_eq_ascii_ci(units, start, end_idx, "Reload") { return .Some(.Reload) }
+    if units_eq_ascii_ci(units, start, end_idx, "ViewFolder") { return .Some(.ViewFolder) }
+    if units_eq_ascii_ci(units, start, end_idx, "ExploreFolder") { return .Some(.ExploreFolder) }
+    if units_eq_ascii_ci(units, start, end_idx, "FindFolder") { return .Some(.FindFolder) }
+    if units_eq_ascii_ci(units, start, end_idx, "OpenFindFile") { return .Some(.OpenFindFile) }
+    if units_eq_ascii_ci(units, start, end_idx, "ConfirmCabinetID") { return .Some(.ConfirmCabinetID) }
+    if units_eq_ascii_ci(units, start, end_idx, "ShellFile") { return .Some(.ShellFile) }
+    .None
+}
+
+priv fn dde_skip_ws(units: Vec<u16>, start: u64) -> u64 {
+    let pos = start
+    while pos < units.len() && units[pos] <= 0x20u16 {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn dde_slice_u16(units: Vec<u16>, start: u64, end_idx: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(end_idx - start)
+    for i in start..end_idx {
+        out.push(units[i])
+    }
+    move out
+}
+
+priv fn parse_one_dde_param(units: Vec<u16>, start_pos: u64) -> Option<(Vec<u16>, u64)> {
+    if start_pos >= units.len() { return .None }
+    let ch = units[start_pos]
+    let pos = start_pos
+    if ch == 0x22u16 { // '"'
+        pos += 1u64
+        let s = pos
+        while pos < units.len() && units[pos] != 0x22u16 {
+            pos += 1u64
+        }
+        if pos >= units.len() { return .None }
+        let param = dde_slice_u16(units, s, pos)
+        pos += 1u64
+        pos = dde_skip_ws(units, pos)
+        if pos < units.len() && units[pos] == 0x2Cu16 { pos += 1u64 }
+        return .Some((move param, pos))
+    }
+    if ch == 0x2Cu16 { return .Some(([], pos + 1u64)) } // ','
+    if ch == 0x29u16 { return .Some(([], pos)) } // ')'
+    if ch == 0x28u16 || ch == 0x5Bu16 || ch == 0x5Du16 { return .None } // '(', '[', ']'
+
+    let s = pos
+    let last_non_ws = pos
+    while pos < units.len() {
+        let c = units[pos]
+        if c == 0x2Cu16 {
+            return .Some((dde_slice_u16(units, s, last_non_ws + 1u64), pos + 1u64))
+        }
+        if c == 0x29u16 {
+            return .Some((dde_slice_u16(units, s, last_non_ws + 1u64), pos))
+        }
+        if c == 0x28u16 || c == 0x5Bu16 || c == 0x5Du16 {
+            return .None
+        }
+        if c > 0x20u16 { last_non_ws = pos }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn parse_dde_commands(units: Vec<u16>) -> Option<Vec<ParsedDdeCommand>> {
+    if units.is_empty() { return .None }
+    let cmds: Vec<ParsedDdeCommand> = []
+    let pos = 0u64
+    while pos < units.len() {
+        pos = dde_skip_ws(units, pos)
+        if pos >= units.len() { break }
+        if units[pos] != 0x5Bu16 { return .None } // '['
+        if cmds.len() >= MAX_DDE_COMMANDS { return .None }
+        pos += 1u64
+        pos = dde_skip_ws(units, pos)
+
+        let name_start = pos
+        while pos < units.len() && is_dde_alpha(units[pos]) {
+            pos += 1u64
+        }
+        let .Some(kind) = lookup_dde_command(units, name_start, pos) else { return .None }
+        pos = dde_skip_ws(units, pos)
+        let params: Vec<Vec<u16>> = []
+        if pos < units.len() && units[pos] == 0x28u16 { // '('
+            pos += 1u64
+            pos = dde_skip_ws(units, pos)
+            if pos < units.len() && units[pos] == 0x29u16 {
+                pos += 1u64
+                pos = dde_skip_ws(units, pos)
+            } else {
+                while true {
+                    if pos >= units.len() || params.len() >= MAX_DDE_PARAMS { return .None }
+                    let .Some((param, next_pos)) = parse_one_dde_param(units, pos) else { return .None }
+                    params.push(move param)
+                    pos = dde_skip_ws(units, next_pos)
+                    if pos < units.len() && units[pos] == 0x29u16 {
+                        pos += 1u64
+                        pos = dde_skip_ws(units, pos)
+                        break
+                    }
+                }
+            }
+        }
+        if pos >= units.len() || units[pos] != 0x5Du16 { return .None } // ']'
+        pos += 1u64
+        cmds.push(ParsedDdeCommand { kind, params: move params })
+    }
+    if cmds.is_empty() { .None } else { .Some(move cmds) }
+}
+
+priv fn extract_wsz_command(raw: Vec<u8>) -> Option<Vec<u16>> {
+    if raw.len() < DDEPOSTNOTIFY_HOTKEY_OFFSET { return .None }
+    let out: Vec<u16> = []
+    let off = DDEPOSTNOTIFY_CMD_OFFSET
+    while off + 2u64 <= DDEPOSTNOTIFY_HOTKEY_OFFSET {
+        let u = read_u16_le_vec(raw, off)
+        if u == 0u16 { return .Some(move out) }
+        if out.len() >= DDEPOSTNOTIFY_CMD_CCH - 1u64 { return .None }
+        out.push(u)
+        off += 2u64
+    }
+    .None
+}
+
+priv fn dde_hresult_to_win32(hr: i32) -> u32 {
+    let bits = hr.cast_unsigned()
+    if (bits & 0xFFFF_0000u32) == 0x8007_0000u32 {
+        bits & 0xFFFFu32
+    } else if hr == E_FAIL {
+        ERROR_FILE_NOT_FOUND
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+}
+
+priv fn is_colon_zero(units: Vec<u16>) -> bool {
+    units.len() == 2u64 && units[0u64] == 0x3Au16 && units[1u64] == 0x30u16
+}
+
+priv fn resolve_simple_path_pidl(
+    mut state: ShdocvwExtState,
+    units: Vec<u16>,
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if units.is_empty() { return .Err(ERROR_FILE_NOT_FOUND) }
+    if units.len() >= MAX_PATH_CCH { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+    if ShdocvwExtHost.path_is_url_w(units.view_of()) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let qualified = ShdocvwExtHost.path_qualify(units.view_of())
+    let path_va = heap_alloc_wide_z(mut state, qualified.view_of())
+    if path_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let res = ShdocvwExtHost.sh_parse_display_name(path_va, SFGAO_FOLDER)
+    heap_free(mut state, path_va)
+    match res {
+        .Ok((pidl, sfgao)) => {
+            if pidl == 0u64 { .Err(ERROR_FILE_NOT_FOUND) } else { .Ok((pidl, sfgao)) }
+        }
+        .Err(hr) => .Err(dde_hresult_to_win32(hr))
+    }
+}
+
+priv fn resolve_dde_view_folder_path(
+    mut state: ShdocvwExtState,
+    param0: Vec<u16>,
+    param1: Vec<u16>,
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if !param1.is_empty() && param1[0u64] == 0x3Au16 {
+        if !is_colon_zero(param1) { return .Err(ERROR_NOT_SUPPORTED) }
+    } else if !param1.is_empty() {
+        match resolve_simple_path_pidl(mut state, param1) {
+            .Ok(res) => return .Ok(res)
+            .Err(code) => {
+                if code == ERROR_NOT_SUPPORTED { return .Err(ERROR_NOT_SUPPORTED) }
+            }
+        }
+    }
+    if param0.is_empty() { return .Err(ERROR_FILE_NOT_FOUND) }
+    if param0[0u64] == 0x3Au16 {
+        return if is_colon_zero(param0) { .Err(ERROR_INVALID_PARAMETER) } else { .Err(ERROR_NOT_SUPPORTED) }
+    }
+    resolve_simple_path_pidl(mut state, param0)
+}
+
+priv fn requires_separate_process(hwnd: u64) -> bool needs { ShdocvwExtHost } {
+    let shell_hwnd = ShdocvwExtHost.get_shell_window()
+    if shell_hwnd == 0u64 { return false }
+    let (_, shell_pid) = ShdocvwExtHost.get_window_thread_process_id(shell_hwnd)
+    let (_, hwnd_pid) = ShdocvwExtHost.get_window_thread_process_id(hwnd)
+    if shell_pid == 0u32 || hwnd_pid != shell_pid { return false }
+    if ShdocvwExtHost.sh_restricted(REST_SEPARATEPROCESS) != 0u32 { return true }
+    ShdocvwExtHost.sh_get_sep_process_setting()
+}
+
+priv fn is_new_window_mode() -> bool needs { ShdocvwExtHost } {
+    let flags = ShdocvwExtHost.read_cabinet_state_flags()
+    let new_win = (flags & CABINETSTATE_NEW_WINDOW_MODE) != 0u32
+    if (ShdocvwExtHost.get_async_key_state(VK_CONTROL) & 0x8000u16) != 0u16 {
+        !new_win
+    } else {
+        new_win
+    }
+}
+
+priv fn query_explorer_latch(
+    mut state: ShdocvwExtState,
+    psb_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let (qhr, cmd_target) = checked_qi_heap(mut state, psb_va, iid_iole_command_target())
+    if qhr < 0i32 || cmd_target == 0u64 { return false }
+    let latched = if com_method_target(cmd_target, 3u64).is_ok() {
+        let scratch = heap_alloc(mut state, 24u64)
+        if scratch != 0u64 {
+            let cgid = cgid_explorer()
+            let _ = (try port_guest_mem.write_from(scratch, cgid.bytes)).is_ok()
+            let cmd_va = scratch + 16u64
+            wr_u32_raw(cmd_va, SBCMDID_EXPLORE_LATCH)
+            wr_u32_raw(cmd_va + 4u32.to_u64(), 0u32)
+            let hr = checked_slot_hr(cmd_target, 3u64, scratch, 1u64, cmd_va, 0u64, 0u64, 0u64, 0u64)
+            let cmdf = rd_u32_raw(cmd_va + 4u64)
+            heap_free(mut state, scratch)
+            hr >= 0i32 && (cmdf & OLECMDF_LATCHED) != 0u32
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    checked_release_raw(cmd_target)
+    latched
+}
+
+/// `shdocvw.dll` `#116` (`-noname` `DDECreatePostNotify`).
+pub fn dde_create_post_notify(
+    pdpn_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pdpn_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(raw) = guest_read_bytes(pdpn_va, DDEPOSTNOTIFY_SIZE) else {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
+    let .Some(cmd_units) = extract_wsz_command(raw) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(commands) = parse_dde_commands(cmd_units) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match commands[0u64].kind {
+        .ViewFolder | .ExploreFolder | .ShellFile => {}
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return 0u64
+        }
+    }
+    let copy_va = ShdocvwExtHost.local_alloc_lptr(DDEPOSTNOTIFY_SIZE)
+    if copy_va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = (try port_guest_mem.write_from(copy_va, raw.view_of())).is_ok()
+    copy_va
+}
+
+/// `shdocvw.dll` `#117` (`-noname` `DDEHandleViewFolderNotify`).
+pub fn dde_handle_view_folder_notify(
+    mut state: ShdocvwExtState,
+    psb_va: u64,
+    hwnd: u64,
+    pdpn_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pdpn_va == 0u64 { return dde_fail(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = guest_read_bytes(pdpn_va, DDEPOSTNOTIFY_SIZE) else {
+        return dde_fail(ERROR_NOACCESS)
+    }
+    let .Some(cmd_units) = extract_wsz_command(raw) else {
+        return dde_fail(ERROR_INVALID_PARAMETER)
+    }
+    if hwnd != 0u64 && !ShdocvwExtHost.is_window(hwnd) {
+        return dde_fail(ERROR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(commands) = parse_dde_commands(cmd_units) else {
+        return dde_fail(ERROR_INVALID_PARAMETER)
+    }
+    let explore = match commands[0u64].kind {
+        .ViewFolder => false
+        .ExploreFolder => true
+        _ => return dde_fail(ERROR_NOT_SUPPORTED)
+    }
+    if commands[0u64].params.len() != 3u64 {
+        return dde_fail(ERROR_INVALID_PARAMETER)
+    }
+    let p0 = clone_u16_vec(commands[0u64].params[0u64])
+    let p1 = clone_u16_vec(commands[0u64].params[1u64])
+    let (pidl_va, sfgao) = match resolve_dde_view_folder_path(mut state, p0, p1) {
+        .Ok(r) => r
+        .Err(code) => return dde_fail(code)
+    }
+    if hwnd != 0u64 && requires_separate_process(hwnd) {
+        ShdocvwExtHost.il_free(pidl_va)
+        return dde_fail(ERROR_NOT_SUPPORTED)
+    }
+    let create_new_window = !explore && (sfgao & SFGAO_FOLDER) == 0u32
+    if psb_va == 0u64 {
+        ShdocvwExtHost.il_free(pidl_va)
+        return dde_fail(ERROR_NOT_SUPPORTED)
+    }
+    let browser = match method_watch_capture(psb_va, [0u64, 1u64, 2u64, 11u64]) {
+        .Ok(w) => move w
+        .Err(_) => {
+            ShdocvwExtHost.il_free(pidl_va)
+            return dde_fail(ERROR_NOACCESS)
+        }
+    }
+    let owner_id: Option<u64> = if hwnd != 0u64 {
+        match ShdocvwExtHost.window_snap(hwnd) {
+            .Some(s) => .Some(s.identity)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let add_rc = match checked_add_ref(psb_va) {
+        .Ok(r) => r
+        .Err(_) => 0u32
+    }
+    if add_rc == 0u32 {
+        ShdocvwExtHost.il_free(pidl_va)
+        return dde_fail(ERROR_NOACCESS)
+    }
+
+    let result = WIN_FALSE
+    let err_code = ERROR_SUCCESS
+    if method_watch_target(browser, 0u64).is_err() {
+        err_code = ERROR_NOACCESS
+    } else {
+        let new_window_mode = is_new_window_mode()
+        let force_reuse = explore && query_explorer_latch(mut state, psb_va)
+        if !force_reuse && (create_new_window || new_window_mode) {
+            err_code = ERROR_NOT_SUPPORTED
+        } else {
+            let owner_ok = if hwnd == 0u64 {
+                true
+            } else {
+                match (owner_id, ShdocvwExtHost.window_snap(hwnd)) {
+                    (.Some(orig), .Some(cur)) => orig == cur.identity
+                    _ => false
+                }
+            }
+            if !owner_ok {
+                err_code = ERROR_INVALID_WINDOW_HANDLE
+            } else if method_watch_target(browser, 11u64).is_err() {
+                err_code = ERROR_NOACCESS
+            } else {
+                let browse_flags = if explore { SBSP_EXPLORE_FOLDER } else { SBSP_VIEW_FOLDER }
+                let hr = checked_slot_hr(psb_va, 11u64, pidl_va, browse_flags, 0u64, 0u64, 0u64, 0u64, 0u64)
+                if hr < 0i32 {
+                    err_code = ERROR_NOT_SUPPORTED
+                } else {
+                    result = WIN_TRUE
+                }
+            }
+        }
+    }
+
+    release_watched_com(psb_va, browser)
+    ShdocvwExtHost.il_free(pidl_va)
+    if result == WIN_TRUE { WIN_TRUE } else { dde_fail(err_code) }
+}

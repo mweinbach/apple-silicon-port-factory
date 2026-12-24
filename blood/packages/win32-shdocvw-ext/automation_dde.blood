@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/automation296.rs (LGPL-2.1-or-later).
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CIEDDE` server lifecycle (`#197` `IEDDE_NewWindow`, `#196`
+/// `IEDDE_WindowDestroyed`, and `iedde_callback` at `CB_SLOT_IEDDE_CALLBACK`).
+namespace win32_shdocvw_ext
+
+priv const CF_TEXT: u32 = 1u32
+priv const DNS_REGISTER: u32 = 1u32
+priv const DNS_UNREGISTER: u32 = 2u32
+priv const XTYP_CONNECT: u32 = 0x1062u32
+priv const XTYP_REQUEST: u32 = 0x20B0u32
+priv const XTYP_EXECUTE: u32 = 0x4050u32
+priv const XTYP_POKE: u32 = 0x4090u32
+priv const DDE_FACK: u64 = 0x8000u64
+/// `CBF_FAIL_ADVISES | CBF_SKIP_REGISTRATIONS | CBF_SKIP_UNREGISTRATIONS`.
+priv const IEDDE_CALLBACK_FLAGS: u32 = 0x0018_4000u32
+
+priv const WM_IEDDE_DISPATCH: u32 = 0x0705u32
+priv const WM_IEDDE_DELAYED_EXECUTE: u32 = 0x070Bu32
+priv const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+priv const INVALID_HWND: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv const MAX_DDE_WINDOWS: u64 = 1024u64
+priv const MAX_DDE_ITEM_CCH: u64 = 0x03E8u64 // 1000 WCHARs
+priv const MAX_DDE_TOPIC_CCH: u64 = 0x0064u64 // 100 WCHARs
+
+priv fn iedde_alloc_window_id(mut state: ShdocvwExtState) -> u32 {
+    while true {
+        let id = state.iedde.next_window_id
+        state.iedde.next_window_id = wrap_add_u32(id, 1u32)
+        if id != 0u32 && id != std.u32.MAX {
+            let used = for i in 0u64..state.iedde.windows.len() {
+                if state.iedde.windows[i].window_id == id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !used { return id }
+        }
+    }
+    1u32
+}
+
+priv fn destroy_dde_thread_info_raw(dti: DdeThreadInfo) -> Option<u32> needs { ShdocvwExtHost } {
+    if dti.registered && dti.hsz_service != 0u64 && dti.id_inst != 0u32 {
+        let _ = ShdocvwExtHost.dde_name_service(dti.id_inst, dti.hsz_service, DNS_UNREGISTER)
+    }
+    if dti.hsz_service != 0u64 && dti.id_inst != 0u32 {
+        let _ = ShdocvwExtHost.dde_free_string_handle(dti.id_inst, dti.hsz_service)
+    }
+    if dti.hsz_return != 0u64 && dti.id_inst != 0u32 {
+        let _ = ShdocvwExtHost.dde_free_string_handle(dti.id_inst, dti.hsz_return)
+    }
+    if dti.id_inst != 0u32 && ShdocvwExtHost.dde_uninitialize(dti.id_inst) == WIN_FALSE {
+        return .Some(dti.id_inst)
+    }
+    .None
+}
+
+priv fn iedde_has_window_on_tid(state: ShdocvwExtState, tid: u32) -> bool {
+    for i in 0u64..state.iedde.windows.len() {
+        if state.iedde.windows[i].tid == tid { return true }
+    }
+    false
+}
+
+priv fn drain_deferred_dde_uninit(
+    mut state: ShdocvwExtState,
+    cur_tid: u32,
+) needs { ShdocvwExtHost } {
+    let retired_dti: Option<DdeThreadInfo> = .None
+    if state.iedde.threads.get_cloned(cur_tid) is .Some(d) {
+        if d.retired && !iedde_has_window_on_tid(state, cur_tid) {
+            retired_dti = state.iedde.threads.remove(cur_tid)
+        }
+    }
+    let mine: Vec<u32> = []
+    let kept: Vec<DeferredDdeUninit> = []
+    for i in 0u64..state.iedde.deferred_uninit.len() {
+        let entry = state.iedde.deferred_uninit[i]
+        if entry.tid == cur_tid {
+            mine.push(entry.id_inst)
+        } else {
+            kept.push(entry)
+        }
+    }
+    state.iedde.deferred_uninit = move kept
+
+    let still_busy: Vec<u32> = []
+    if retired_dti is .Some(dti) {
+        if destroy_dde_thread_info_raw(dti) is .Some(id_inst) {
+            still_busy.push(id_inst)
+        }
+    }
+    for i in 0u64..mine.len() {
+        let id_inst = mine[i]
+        if ShdocvwExtHost.dde_uninitialize(id_inst) == WIN_FALSE {
+            still_busy.push(id_inst)
+        }
+    }
+    for i in 0u64..still_busy.len() {
+        state.iedde.deferred_uninit.push(DeferredDdeUninit { tid: cur_tid, id_inst: still_busy[i] })
+    }
+}
+
+priv fn create_dde_thread_info(state: ShdocvwExtState) -> Option<DdeThreadInfo> needs { ShdocvwExtHost } {
+    let cb_va = internal_cb_va(state, CB_SLOT_IEDDE_CALLBACK)
+    let .Some(id_inst) = ShdocvwExtHost.dde_initialize_service(cb_va, IEDDE_CALLBACK_FLAGS) else {
+        return .None
+    }
+    let hsz_return = ShdocvwExtHost.dde_create_string_handle_w(id_inst, "Return")
+    if hsz_return == 0u64 {
+        let _ = ShdocvwExtHost.dde_uninitialize(id_inst)
+        return .None
+    }
+    let hsz_service = ShdocvwExtHost.dde_create_string_handle_w(id_inst, "IEXPLORE")
+    if hsz_service == 0u64 {
+        let _ = ShdocvwExtHost.dde_free_string_handle(id_inst, hsz_return)
+        let _ = ShdocvwExtHost.dde_uninitialize(id_inst)
+        return .None
+    }
+    if ShdocvwExtHost.dde_name_service(id_inst, hsz_service, DNS_REGISTER) == 0u64 {
+        let _ = ShdocvwExtHost.dde_free_string_handle(id_inst, hsz_service)
+        let _ = ShdocvwExtHost.dde_free_string_handle(id_inst, hsz_return)
+        let _ = ShdocvwExtHost.dde_uninitialize(id_inst)
+        return .None
+    }
+    .Some(DdeThreadInfo { id_inst, hsz_service, hsz_return, registered: true, retired: false })
+}
+
+priv fn iedde_automation_started(mut state: ShdocvwExtState) needs { ShdocvwExtHost } {
+    let target_hwnd = 0u64
+    if !state.iedde.automation_started && state.iedde.has_delayed_exit {
+        let tid = state.iedde.delayed_tid
+        state.iedde.has_delayed_exit = false
+        state.iedde.delayed_tid = 0u32
+        for i in 0u64..state.iedde.windows.len() {
+            if state.iedde.windows[i].tid == tid {
+                target_hwnd = state.iedde.windows[i].hwnd
+                break
+            }
+        }
+        if target_hwnd == 0u64 && !state.iedde.windows.is_empty() {
+            target_hwnd = state.iedde.windows[0u64].hwnd
+        }
+    }
+    state.iedde.automation_started = true
+    if target_hwnd != 0u64 && ShdocvwExtHost.is_window(target_hwnd) {
+        let _ = ShdocvwExtHost.post_message_w(target_hwnd, WM_IEDDE_DELAYED_EXECUTE, 0u64, 0u64)
+    }
+}
+
+priv fn send_dde_dispatch(hwnd: u64, cmd: u32, lparam: u64) -> i32 needs { ShdocvwExtHost } {
+    let (tid, pid) = ShdocvwExtHost.get_window_thread_process_id(hwnd)
+    if tid == 0u32 || pid != ShdocvwExtHost.current_pid() { return HRESULT_ERROR_BUSY }
+    if !ShdocvwExtHost.is_window_enabled(hwnd) || !ShdocvwExtHost.is_window_visible(hwnd) {
+        return HRESULT_ERROR_BUSY
+    }
+    match ShdocvwExtHost.send_message_timeout_a(hwnd, WM_IEDDE_DISPATCH, cmd.to_u64(), lparam, SMTO_ABORTIFHUNG, 400u32) {
+        .Some(res) => low_i32(res)
+        .None => HRESULT_ERROR_BUSY
+    }
+}
+
+priv fn dispatch_browser_common(
+    state: ShdocvwExtState,
+    cmd: u32,
+    lparam: u64,
+    target_hwnd: u64,
+) -> (i32, u64) needs { ShdocvwExtHost } {
+    if target_hwnd != 0u64 && target_hwnd != INVALID_HWND {
+        let hr = send_dde_dispatch(target_hwnd, cmd, lparam)
+        if hr != HRESULT_ERROR_BUSY { return (hr, target_hwnd) }
+    }
+    let registered: Vec<u64> = []
+    let i = state.iedde.windows.len()
+    while i > 0u64 {
+        i -= 1u64
+        registered.push(state.iedde.windows[i].hwnd)
+    }
+    for j in 0u64..registered.len() {
+        let hw = registered[j]
+        let hr = send_dde_dispatch(hw, cmd, lparam)
+        if hr >= 0i32 { return (hr, hw) }
+    }
+    let classes: [str; 2] = ["IEFrame", "CabinetWClass"]
+    for c in 0u64..2u64 {
+        let prev = 0u64
+        for _ in 0u64..256u64 {
+            let hw = ShdocvwExtHost.find_window_ex_w(0u64, prev, classes[c])
+            if hw == 0u64 { break }
+            let hr = send_dde_dispatch(hw, cmd, lparam)
+            if hr >= 0i32 { return (hr, hw) }
+            prev = hw
+        }
+    }
+    (E_FAIL, 0u64)
+}
+
+priv fn parse_dde_field(s: str, pos: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if pos >= n { return .None }
+    let in_quotes = false
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            in_quotes = !in_quotes
+            i += 1u64
+        } else if b == 0x2Cu8 && !in_quotes {
+            return .Some((s[pos..i].clone(), i + 1u64))
+        } else {
+            i += 1u64
+        }
+    }
+    .Some((s[pos..n].clone(), n))
+}
+
+priv fn parse_dde_qstring(s: str, pos: u64) -> Option<(str, u64)> {
+    let .Some((field, next)) = parse_dde_field(s, pos) else { return .None }
+    let t = field.trim()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        .Some((t[1u64..(t.len() - 1u64)].clone(), next))
+    } else {
+        .Some((move t, next))
+    }
+}
+
+priv fn parse_int_ex(s: str) -> Option<i32> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        return match parse_inf_u32(t) {
+            .Some(v) => .Some(v.cast_signed())
+            .None => .None
+        }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(t)
+    match parsed {
+        .Some(v) => {
+            if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParsedWinTarget {
+    Window(DdeWinItem)
+    ActiveSentinel
+    ZeroSentinel
+}
+
+priv fn parse_winitem(state: ShdocvwExtState, s: str, pos: u64) -> Option<(ParsedWinTarget, u64)> {
+    let .Some((field, next)) = parse_dde_field(s, pos) else { return .None }
+    let .Some(raw) = parse_int_ex(field) else { return .None }
+    if raw == 0i32 { return .Some((.ZeroSentinel, next)) }
+    if raw == -1i32 { return .Some((.ActiveSentinel, next)) }
+    let id = raw.cast_unsigned()
+    for i in 0u64..state.iedde.windows.len() {
+        if state.iedde.windows[i].window_id == id {
+            return .Some((.Window(state.iedde.windows[i]), next))
+        }
+    }
+    .None
+}
+
+priv fn make_quoted_wide(units: [u16]) -> Vec<u16> {
+    if units.is_empty() { return [0x22u16, 0x22u16] }
+    let out: Vec<u16> = [0x22u16]
+    let take = if units.len() < INTERNET_MAX_URL_LENGTH { units.len() } else { INTERNET_MAX_URL_LENGTH }
+    for i in 0u64..take {
+        let u = units[i]
+        if u == 0x22u16 { out.push(0x5Cu16) }
+        out.push(u)
+    }
+    out.push(0x22u16)
+    move out
+}
+
+priv fn create_return_string_object(id_inst: u32, hsz_return: u64, wide: [u16]) -> u64 needs { ShdocvwExtHost } {
+    let ansi: Vec<u8> = match ShdocvwExtHost.wide_to_mb(0u32, wide) {
+        .Some((bytes, _)) => {
+            let out = clone_u8_vec(bytes)
+            if out.is_empty() || out[out.len() - 1u64] != 0u8 { out.push(0u8) }
+            move out
+        }
+        .None => [0u8]
+    }
+    ShdocvwExtHost.dde_create_data_handle(id_inst, ansi.view_of(), hsz_return, CF_TEXT)
+}
+
+priv fn handle_www_list_windows(state: ShdocvwExtState, id_inst: u32, hsz_return: u64) -> u64 needs { ShdocvwExtHost } {
+    let b = std.bytes.Bytes.with_capacity((state.iedde.windows.len() + 1u64) * 4u64)
+    for i in 0u64..state.iedde.windows.len() {
+        b.push_u32_le(state.iedde.windows[i].window_id)
+    }
+    b.push_u32_le(0u32)
+    ShdocvwExtHost.dde_create_data_handle(id_inst, b.view_of(), hsz_return, CF_TEXT)
+}
+
+priv fn handle_www_get_window_info(
+    mut state: ShdocvwExtState,
+    id_inst: u32,
+    hsz_return: u64,
+    item: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let target_hwnd = match parse_winitem(state, item, 0u64) {
+        .Some((.Window(w), _)) => w.hwnd
+        .Some((.ActiveSentinel, _)) => 0u64
+        _ => return 0u64
+    }
+    let scratch = heap_alloc(mut state, 16u64)
+    if scratch == 0u64 { return 0u64 }
+    let url_out = scratch
+    let title_out = scratch + 8u64
+    let (hr_url, resolved) = dispatch_browser_common(state, 2u32, url_out, target_hwnd)
+    let bstr_url = rd_u64_raw(url_out)
+    if hr_url < 0i32 || bstr_url == std.u64.MAX {
+        heap_free(mut state, scratch)
+        return 0u64
+    }
+    let tgt2 = if resolved != 0u64 { resolved } else { target_hwnd }
+    let (hr_title, _) = dispatch_browser_common(state, 3u32, title_out, tgt2)
+    let bstr_title = rd_u64_raw(title_out)
+    heap_free(mut state, scratch)
+
+    let out_handle = 0u64
+    if hr_title >= 0i32 && bstr_title != std.u64.MAX && bstr_url != 0u64 && bstr_title != 0u64 {
+        if read_wide_bounded(bstr_url, INTERNET_MAX_URL_LENGTH) is .Some(u) {
+            if read_wide_bounded(bstr_title, INTERNET_MAX_URL_LENGTH) is .Some(t) {
+                let comb = make_quoted_wide(u.view_of())
+                comb.push(0x2Cu16)
+                let qt = make_quoted_wide(t.view_of())
+                for i in 0u64..qt.len() { comb.push(qt[i]) }
+                out_handle = create_return_string_object(id_inst, hsz_return, comb.view_of())
+            }
+        }
+    }
+    if hr_title >= 0i32 && bstr_title != std.u64.MAX { safe_sys_free_string(bstr_title) }
+    safe_sys_free_string(bstr_url)
+    out_handle
+}
+
+priv fn handle_www_activate(
+    mut state: ShdocvwExtState,
+    id_inst: u32,
+    hsz_return: u64,
+    item: str,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let resolved: Option<DdeWinItem> = match parse_winitem(state, item, 0u64) {
+        .Some((.Window(w), _)) => .Some(w)
+        .Some((.ActiveSentinel, _)) => {
+            let out_va = heap_alloc(mut state, 8u64)
+            let hr = E_FAIL
+            let active_hwnd = 0u64
+            if out_va != 0u64 {
+                let (h, _) = dispatch_browser_common(state, 4u32, out_va, 0u64)
+                hr = h
+                active_hwnd = rd_u64_raw(out_va)
+                heap_free(mut state, out_va)
+            }
+            let found: Option<DdeWinItem> = .None
+            if hr >= 0i32 && active_hwnd != 0u64 {
+                for i in 0u64..state.iedde.windows.len() {
+                    if state.iedde.windows[i].hwnd == active_hwnd {
+                        found = .Some(state.iedde.windows[i])
+                        break
+                    }
+                }
+            } else if !state.iedde.windows.is_empty() {
+                found = .Some(state.iedde.windows[state.iedde.windows.len() - 1u64])
+            }
+            found
+        }
+        _ => .None
+    }
+    let .Some(wi) = resolved else { return (0u64, false) }
+    if !ShdocvwExtHost.is_window(wi.hwnd) { return (0u64, false) }
+    if ShdocvwExtHost.get_foreground_window() != wi.hwnd {
+        let _ = ShdocvwExtHost.set_foreground_window(wi.hwnd)
+    }
+    if ShdocvwExtHost.is_iconic(wi.hwnd) {
+        let _ = ShdocvwExtHost.show_window(wi.hwnd, SW_RESTORE)
+    }
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(wi.window_id)
+    let h = ShdocvwExtHost.dde_create_data_handle(id_inst, b.view_of(), hsz_return, CF_TEXT)
+    (h, h != 0u64)
+}
+
+priv fn handle_www_open_url(
+    mut state: ShdocvwExtState,
+    id_inst: u32,
+    hsz_return: u64,
+    item: str,
+    new_window: bool,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if item.is_empty() || item.starts_with("*") { return (0u64, false) }
+    let .Some((url, p1)) = parse_dde_qstring(item, 0u64) else { return (0u64, false) }
+    if url.is_empty() { return (0u64, false) }
+    // Require second field (file spec) to be present (may be empty).
+    let .Some((_, p2)) = parse_dde_qstring(item, p1) else { return (0u64, false) }
+    let target_hwnd = if new_window {
+        0u64
+    } else {
+        match parse_winitem(state, item, p2) {
+            .Some((.Window(w), _)) => w.hwnd
+            .Some((.ZeroSentinel, _)) => 0u64
+            _ => INVALID_HWND
+        }
+    }
+    let url_va = heap_alloc_str_wide_z(mut state, url)
+    let hwnd_va = heap_alloc(mut state, 8u64)
+    if url_va == 0u64 || hwnd_va == 0u64 {
+        heap_free(mut state, url_va)
+        heap_free(mut state, hwnd_va)
+        return (0u64, false)
+    }
+    wr_u64_raw(hwnd_va, target_hwnd)
+    let hr = ShdocvwExtHost.cdde_auto_navigate(url_va, hwnd_va, 0u32)
+    heap_free(mut state, url_va)
+    heap_free(mut state, hwnd_va)
+    let code: i32 = if hr >= 0i32 { -2i32 } else { -3i32 }
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(code.cast_unsigned())
+    let h = ShdocvwExtHost.dde_create_data_handle(id_inst, b.view_of(), hsz_return, CF_TEXT)
+    (h, hr >= 0i32)
+}
+
+/// DDEML callback for `IEXPLORE` (`CB_SLOT_IEDDE_CALLBACK`).
+pub fn iedde_callback(
+    mut state: ShdocvwExtState,
+    id_inst: u32,
+    kind: u32,
+    format: u32,
+    first: u64,
+    second: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    let .Some(dti) = state.iedde.threads.get_cloned(tid) else { return 0u64 }
+    let has_windows = !state.iedde.windows.is_empty()
+    if dti.id_inst != id_inst || dti.retired { return 0u64 }
+
+    match kind {
+        XTYP_CONNECT => {
+            if !has_windows { return 0u64 }
+            if second == dti.hsz_service { return 1u64 }
+            match ShdocvwExtHost.dde_query_string_w(id_inst, second, MAX_DDE_TOPIC_CCH) {
+                .Some(s) => if eq_ignore_ascii_case(s, "IEXPLORE") { 1u64 } else { 0u64 }
+                .None => 0u64
+            }
+        }
+        XTYP_REQUEST => {
+            if format != CF_TEXT { return 0u64 }
+            let .Some(topic) = ShdocvwExtHost.dde_query_string_w(id_inst, first, MAX_DDE_TOPIC_CCH) else {
+                return 0u64
+            }
+            let item = ShdocvwExtHost.dde_query_string_w(id_inst, second, MAX_DDE_ITEM_CCH) ?? ""
+            if eq_ignore_ascii_case(topic, "WWW_ListWindows") {
+                handle_www_list_windows(state, id_inst, dti.hsz_return)
+            } else if eq_ignore_ascii_case(topic, "WWW_GetWindowInfo") {
+                handle_www_get_window_info(mut state, id_inst, dti.hsz_return, item)
+            } else if eq_ignore_ascii_case(topic, "WWW_Activate") {
+                let (h, _) = handle_www_activate(mut state, id_inst, dti.hsz_return, item)
+                h
+            } else if eq_ignore_ascii_case(topic, "WWW_OpenURL") {
+                let (h, _) = handle_www_open_url(mut state, id_inst, dti.hsz_return, item, false)
+                h
+            } else if eq_ignore_ascii_case(topic, "WWW_OpenURLNewWindow") {
+                let (h, _) = handle_www_open_url(mut state, id_inst, dti.hsz_return, item, true)
+                h
+            } else {
+                0u64
+            }
+        }
+        XTYP_POKE => {
+            let .Some(topic) = ShdocvwExtHost.dde_query_string_w(id_inst, first, MAX_DDE_TOPIC_CCH) else {
+                return 0u64
+            }
+            let item = ShdocvwExtHost.dde_query_string_w(id_inst, second, MAX_DDE_ITEM_CCH) ?? ""
+            if eq_ignore_ascii_case(topic, "WWW_Exit") {
+                let (hr, _) = dispatch_browser_common(state, 6u32, 0u64, 0u64)
+                if hr >= 0i32 { DDE_FACK } else { 0u64 }
+            } else if eq_ignore_ascii_case(topic, "WWW_Activate") {
+                let (h, ok) = handle_www_activate(mut state, id_inst, dti.hsz_return, item)
+                if h != 0u64 { let _ = ShdocvwExtHost.dde_free_data_handle(h) }
+                if ok { DDE_FACK } else { 0u64 }
+            } else if eq_ignore_ascii_case(topic, "WWW_OpenURL") {
+                let (h, ok) = handle_www_open_url(mut state, id_inst, dti.hsz_return, item, false)
+                if h != 0u64 { let _ = ShdocvwExtHost.dde_free_data_handle(h) }
+                if ok { DDE_FACK } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        XTYP_EXECUTE => {
+            let .Some(topic) = ShdocvwExtHost.dde_query_string_w(id_inst, first, MAX_DDE_TOPIC_CCH) else {
+                return 0u64
+            }
+            if !eq_ignore_ascii_case(topic, "WWW_Exit") { return 0u64 }
+            let ack = if !state.iedde.automation_started {
+                state.iedde.has_delayed_exit = true
+                state.iedde.delayed_tid = tid
+                DDE_FACK
+            } else {
+                let (hr, _) = dispatch_browser_common(state, 6u32, 0u64, 0u64)
+                if hr >= 0i32 { DDE_FACK } else { 0u64 }
+            }
+            if ack != 0u64 {
+                ShdocvwExtHost.signal_named_event("Local\\IEDDEExecuteEvent")
+            }
+            ack
+        }
+        _ => 0u64
+    }
+}
+
+priv fn iedde_contains_hwnd(state: ShdocvwExtState, hwnd: u64) -> bool {
+    for i in 0u64..state.iedde.windows.len() {
+        if state.iedde.windows[i].hwnd == hwnd { return true }
+    }
+    false
+}
+
+/// `SHDOCVW.#197` (`-noname` `IEDDE_NewWindow`).
+pub fn iedde_new_window(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+) -> i32 needs { ShdocvwExtHost } {
+    if hwnd == 0u64 || !ShdocvwExtHost.is_window(hwnd) { return WIN_FALSE }
+    let (win_tid, win_pid) = ShdocvwExtHost.get_window_thread_process_id(hwnd)
+    if win_tid == 0u32 || win_pid != ShdocvwExtHost.current_pid() { return WIN_FALSE }
+
+    let tid = ShdocvwExtHost.current_tid()
+    drain_deferred_dde_uninit(mut state, tid)
+    if state.iedde.windows.len() >= MAX_DDE_WINDOWS || iedde_contains_hwnd(state, hwnd) {
+        return WIN_FALSE
+    }
+    let has_active_dti = match state.iedde.threads.get_cloned(tid) {
+        .Some(d) => !d.retired
+        .None => false
+    }
+    if has_active_dti {
+        let wid = iedde_alloc_window_id(mut state)
+        state.iedde.windows.push(DdeWinItem { window_id: wid, hwnd, tid })
+        return WIN_TRUE
+    }
+
+    let .Some(new_dti) = create_dde_thread_info(state) else { return WIN_FALSE }
+    let inserted = false
+    let discard: Option<DdeThreadInfo> = .None
+    if state.iedde.windows.len() >= MAX_DDE_WINDOWS || iedde_contains_hwnd(state, hwnd) {
+        discard = .Some(new_dti)
+    } else {
+        let already = match state.iedde.threads.get_cloned(tid) {
+            .Some(d) => !d.retired
+            .None => false
+        }
+        if already {
+            discard = .Some(new_dti)
+        } else {
+            discard = state.iedde.threads.remove(tid)
+            state.iedde.threads.insert(tid, new_dti)
+        }
+        let wid = iedde_alloc_window_id(mut state)
+        state.iedde.windows.push(DdeWinItem { window_id: wid, hwnd, tid })
+        inserted = true
+    }
+    if discard is .Some(dti) {
+        if destroy_dde_thread_info_raw(dti) is .Some(busy_id) {
+            state.iedde.deferred_uninit.push(DeferredDdeUninit { tid, id_inst: busy_id })
+        }
+    }
+    bool_to_win(inserted)
+}
+
+/// `SHDOCVW.#196` (`-noname` `IEDDE_WindowDestroyed`).
+pub fn iedde_window_destroyed(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+) -> i32 needs { ShdocvwExtHost } {
+    let cur_tid = ShdocvwExtHost.current_tid()
+    drain_deferred_dde_uninit(mut state, cur_tid)
+    if hwnd == 0u64 { return WIN_FALSE }
+
+    let pos = state.iedde.windows.len()
+    for i in 0u64..state.iedde.windows.len() {
+        if state.iedde.windows[i].hwnd == hwnd {
+            pos = i
+            break
+        }
+    }
+    if pos >= state.iedde.windows.len() { return WIN_FALSE }
+    let .Ok(removed) = try state.iedde.windows.remove(pos) else { return WIN_FALSE }
+    let any_left = iedde_has_window_on_tid(state, removed.tid)
+    let destroy_dti: Option<DdeThreadInfo> = .None
+    if !any_left {
+        if removed.tid == cur_tid {
+            destroy_dti = state.iedde.threads.remove(cur_tid)
+        } else if state.iedde.threads.remove(removed.tid) is .Some(info) {
+            let next = info
+            next.retired = true
+            state.iedde.threads.insert(removed.tid, next)
+        }
+    }
+    if state.iedde.windows.is_empty() || (!any_left && state.iedde.delayed_tid == removed.tid) {
+        state.iedde.has_delayed_exit = false
+        state.iedde.delayed_tid = 0u32
+    }
+    if destroy_dti is .Some(dti) {
+        if destroy_dde_thread_info_raw(dti) is .Some(busy_id) {
+            state.iedde.deferred_uninit.push(DeferredDdeUninit { tid: cur_tid, id_inst: busy_id })
+        }
+    }
+    WIN_TRUE
+}

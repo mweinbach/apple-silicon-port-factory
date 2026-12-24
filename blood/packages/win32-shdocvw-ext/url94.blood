@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/url94.rs (LGPL-2.1-or-later).
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Verified historical retail `shdocvw.dll` ordinal-only (`-noname`) URL,
+/// PIDL, and link-safety exports:
+/// - `#143` `ILIsWeb`
+/// - `#153` `IsURLChild`
+/// - `#172` `IURLQualify`
+/// - `#183` `SHMapNbspToSp`
+/// - `#198` `IsErrorUrl`
+/// - `#210` `UrlHitsNetW`
+/// - `#226` `IEIsLinkSafe`
+namespace win32_shdocvw_ext
+
+priv const URL_MAX_PIDL_BYTES: u64 = 65536u64
+priv const SHID_ROOT_REGITEM: u8 = 0x1Fu8
+priv const SHID_ROOTEDREGITEM: u8 = 0x1Eu8
+priv const URLID_URL: u8 = 0x61u8
+priv const URLID_FLAG_ANSI: u8 = 0x00u8
+priv const URLID_FLAG_UNICODE: u8 = 0x80u8
+priv const URLID_FLAG_DELEGATE: u8 = 0x03u8
+priv const SHGDN_FORPARSING: u64 = 0x8000u64
+priv const URL_CLSCTX_INPROC_SERVER: u32 = 1u32
+
+priv const UQF_GUESS_PROTOCOL: u32 = 0x0000_0001u32
+priv const UQF_USE_DEFAULT_PROTOCOL: u32 = 0x0000_0002u32
+priv const UQF_IGNORE_FILEPATHS: u32 = 0x0000_0004u32
+priv const UQF_CANONICALIZE: u32 = 0x0000_0008u32
+priv const UQF_AUTOCORRECT: u32 = 0x0000_0010u32
+
+priv const URL_APPLY_DEFAULT: u32 = 0x0000_0001u32
+priv const URL_APPLY_GUESSSCHEME: u32 = 0x0000_0002u32
+
+priv const URL_SCHEME_FTP: i32 = 1i32
+priv const URL_SCHEME_HTTP: i32 = 2i32
+priv const URL_SCHEME_GOPHER: i32 = 3i32
+priv const URL_SCHEME_TELNET: i32 = 7i32
+priv const URL_SCHEME_WAIS: i32 = 8i32
+priv const URL_SCHEME_FILE: i32 = 9i32
+priv const URL_SCHEME_HTTPS: i32 = 11i32
+priv const URL_SCHEME_JAVASCRIPT: i32 = 15i32
+priv const URL_SCHEME_VBSCRIPT: i32 = 16i32
+priv const URL_SCHEME_RES: i32 = 18i32
+
+priv const NBSP_CHAR: u16 = 0x00A0u16
+priv const SPACE_CHAR: u16 = 0x0020u16
+
+priv const ERROR_PAGE_NAMES: [str; 14] = [
+    "http_404.htm",
+    "dnserror.htm",
+    "navcancl.htm",
+    "syntax.htm",
+    "http_400.htm",
+    "http_403.htm",
+    "http_gen.htm",
+    "http_406.htm",
+    "servbusy.htm",
+    "http_410.htm",
+    "http_500.htm",
+    "http_501.htm",
+    "offcancl.htm",
+    "cacheerr.htm"
+]
+
+priv fn write_wide_checked_hr(
+    dst_va: u64,
+    cap: u64,
+    units: [u16],
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if dst_va == 0u64 || cap == 0u64 { return E_INVALIDARG }
+    let max_copy = cap - 1u64
+    let copy_len = if units.len() < max_copy { units.len() } else { max_copy }
+    let .Some(byte_len) = checked_mul64(copy_len + 1u64, 2u64) else { return E_INVALIDARG }
+    if dst_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(dst_va, byte_len, true) {
+        return E_POINTER
+    }
+    for i in 0u64..copy_len {
+        wr_u16_raw(dst_va + i * 2u64, units[i])
+    }
+    wr_u16_raw(dst_va + copy_len * 2u64, 0u16)
+    S_OK
+}
+
+priv fn validate_url_pidl_readable(
+    pidl_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va < MIN_USER_ADDR { return .None }
+    let offset = 0u64
+    while true {
+        if offset + 2u64 > URL_MAX_PIDL_BYTES { return .None }
+        let .Some(addr) = checked_add64(pidl_va, offset) else { return .None }
+        if !ShdocvwExtHost.is_accessible(addr, 2u64, false) { return .None }
+        let cb = rd_u16_raw(addr).to_u64()
+        if cb == 0u64 { return .Some(offset + 2u64) }
+        if cb < 2u64 || offset + cb > URL_MAX_PIDL_BYTES { return .None }
+        if !ShdocvwExtHost.is_accessible(addr, cb, false) { return .None }
+        offset += cb
+    }
+    .None
+}
+
+priv fn is_valid_url_id(
+    child_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if child_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(child_va, 4u64, false) {
+        return false
+    }
+    let cb = rd_u16_raw(child_va).to_u64()
+    if cb < 0x0Cu64 || cb > URL_MAX_PIDL_BYTES || !ShdocvwExtHost.is_accessible(child_va, cb, false) {
+        return false
+    }
+    if rd_u8_raw(child_va + 2u64) != URLID_URL { return false }
+    let fl = rd_u8_raw(child_va + 3u64)
+    fl == URLID_FLAG_ANSI || fl == URLID_FLAG_UNICODE || fl == URLID_FLAG_DELEGATE
+}
+
+priv fn il_is_rooted(
+    pidl_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pidl_va, 3u64, false) {
+        return false
+    }
+    rd_u16_raw(pidl_va) > 0x14u16 && rd_u8_raw(pidl_va + 2u64) == SHID_ROOTEDREGITEM
+}
+
+priv fn matches_clsid_internet(pidl_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let inet = clsid_internet()
+    for i in 0u64..16u64 {
+        if rd_u8_raw(pidl_va + 4u64 + i) != inet.bytes[i] { return false }
+    }
+    true
+}
+
+priv fn extract_url_from_pidl(
+    mut state: ShdocvwExtState,
+    pidl_va: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(total) = validate_url_pidl_readable(pidl_va) else { return .None }
+    if total >= 0x20u64 {
+        let cb0 = rd_u16_raw(pidl_va).to_u64()
+        if cb0 == 0x14u64 && rd_u8_raw(pidl_va + 2u64) == SHID_ROOT_REGITEM && matches_clsid_internet(pidl_va) {
+            let child = pidl_va + 0x14u64
+            let cb1 = rd_u16_raw(child).to_u64()
+            if cb1 >= 0x0Cu64 && rd_u8_raw(child + 2u64) == URLID_URL {
+                let flags = rd_u8_raw(child + 3u64)
+                let payload_bytes = cb1 - 8u64
+                let payload = child + 8u64
+                if flags == URLID_FLAG_UNICODE {
+                    let half = payload_bytes / 2u64
+                    let max_u = if half < INTERNET_MAX_URL_LENGTH - 1u64 { half } else { INTERNET_MAX_URL_LENGTH - 1u64 }
+                    let units: Vec<u16> = []
+                    for i in 0u64..max_u {
+                        let u = rd_u16_raw(payload + i * 2u64)
+                        if u == 0u16 { break }
+                        units.push(u)
+                    }
+                    if !units.is_empty() { return .Some(move units) }
+                } else if flags == URLID_FLAG_ANSI {
+                    let max_b = if payload_bytes < INTERNET_MAX_URL_LENGTH - 1u64 { payload_bytes } else { INTERNET_MAX_URL_LENGTH - 1u64 }
+                    let bytes: Vec<u8> = []
+                    for i in 0u64..max_b {
+                        let b = rd_u8_raw(payload + i)
+                        if b == 0u8 { break }
+                        bytes.push(b)
+                    }
+                    if !bytes.is_empty() {
+                        if ShdocvwExtHost.mb_to_wide(0u32, 0u32, bytes.view_of()) is .Some(w) {
+                            return .Some(move w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (folder, child) = match ShdocvwExtHost.sh_bind_to_parent(pidl_va, iid_ishellfolder()) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    if folder == 0u64 { return .None }
+    let scratch = heap_alloc(mut state, 272u64 + INTERNET_MAX_URL_LENGTH * 2u64)
+    if scratch == 0u64 {
+        checked_release_raw(folder)
+        return .None
+    }
+    let strret_va = scratch
+    let buf_va = scratch + 272u64
+    let gdn_hr = checked_slot_hr(folder, 11u64, child, SHGDN_FORPARSING, strret_va, 0u64, 0u64, 0u64, 0u64)
+    checked_release_raw(folder)
+    if gdn_hr < 0i32 {
+        heap_free(mut state, scratch)
+        return .None
+    }
+    let conv_hr = ShdocvwExtHost.str_ret_to_buf_w(strret_va, child, buf_va, INTERNET_MAX_URL_LENGTH.to_u32())
+    if conv_hr < 0i32 {
+        heap_free(mut state, scratch)
+        return .None
+    }
+    let out: Vec<u16> = []
+    for i in 0u64..INTERNET_MAX_URL_LENGTH {
+        let u = rd_u16_raw(buf_va + i * 2u64)
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    heap_free(mut state, scratch)
+    .Some(move out)
+}
+
+priv fn apply_url_search(
+    mut state: ShdocvwExtState,
+    input: Vec<u16>,
+) -> Result<(i32, Vec<u16>), i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let subkey = "Software\\Microsoft\\Internet Explorer\\URLSearchHooks"
+    let .Some(us_key) = ShdocvwExtHost.sh_reg_open_us_key_w(subkey, KEY_READ) else {
+        return .Err(E_FAIL)
+    }
+    if us_key == 0u64 { return .Err(E_FAIL) }
+
+    let cur = clone_u16_vec(input)
+    let final_hr = E_FAIL
+    let index = 0u32
+    while index <= 256u32 {
+        let .Some(name_units) = ShdocvwExtHost.sh_reg_enum_us_value_name(us_key, index) else {
+            break
+        }
+        index = wrap_add_u32(index, 1u32)
+        if index > 256u32 { break }
+        let name_z = units_to_wide_z(name_units.view_of())
+        let clsid = match ShdocvwExtHost.clsid_from_string(name_z.view_of()) {
+            .Ok(g) => g
+            .Err(_) => continue
+        }
+        let hook_ptr = match ShdocvwExtHost.co_create_instance(clsid, 0u64, URL_CLSCTX_INPROC_SERVER, iid_iurl_search_hook()) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        if hook_ptr == 0u64 { continue }
+
+        let work_va = heap_alloc(mut state, INTERNET_MAX_URL_LENGTH * 2u64)
+        if work_va == 0u64 {
+            checked_release_raw(hook_ptr)
+            final_hr = E_OUTOFMEMORY
+            break
+        }
+        let max_copy = INTERNET_MAX_URL_LENGTH - 1u64
+        let copy_len = if cur.len() < max_copy { cur.len() } else { max_copy }
+        for i in 0u64..copy_len {
+            wr_u16_raw(work_va + i * 2u64, cur[i])
+        }
+        wr_u16_raw(work_va + copy_len * 2u64, 0u16)
+
+        let invoke_hr = E_FAIL
+        if valid_com_vtable_slots(hook_ptr, 4u64) {
+            let (qhr, hook2_ptr) = checked_qi_heap(mut state, hook_ptr, iid_iurl_search_hook2())
+            if qhr >= 0i32 && hook2_ptr != 0u64 {
+                if valid_com_vtable_slots(hook2_ptr, 5u64) {
+                    invoke_hr = checked_slot_hr(hook2_ptr, 4u64, work_va, INTERNET_MAX_URL_LENGTH, 0u64, 0u64, 0u64, 0u64, 0u64)
+                } else {
+                    invoke_hr = E_NOINTERFACE
+                }
+                if valid_com_vtable_slots(hook2_ptr, 3u64) {
+                    checked_release_raw(hook2_ptr)
+                }
+            } else {
+                invoke_hr = checked_slot_hr(hook_ptr, 3u64, work_va, INTERNET_MAX_URL_LENGTH, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+        }
+        if valid_com_vtable_slots(hook_ptr, 3u64) {
+            checked_release_raw(hook_ptr)
+        }
+
+        final_hr = invoke_hr
+        if invoke_hr >= 0i32 {
+            let updated: Vec<u16> = []
+            for i in 0u64..INTERNET_MAX_URL_LENGTH {
+                let u = rd_u16_raw(work_va + i * 2u64)
+                if u == 0u16 { break }
+                updated.push(u)
+            }
+            cur = move updated
+        }
+        heap_free(mut state, work_va)
+        if invoke_hr == S_OK || invoke_hr == E_ABORT { break }
+    }
+
+    ShdocvwExtHost.sh_reg_close_us_key(us_key)
+    if final_hr >= 0i32 { .Ok((final_hr, move cur)) } else { .Err(final_hr) }
+}
+
+priv fn is_local_path_shape(units: Vec<u16>) -> bool {
+    if units.len() >= 2u64 && (units[1u64] == 0x3Au16 || units[1u64] == 0x7Cu16) { return true }
+    !units.is_empty() && units[0u64] == 0x5Cu16
+}
+
+priv fn get_url_scheme_units(units: [u16]) -> i32 needs { ShdocvwExtHost } {
+    if units.is_empty() || units[0u64] == 0u16 { return -1i32 }
+    ShdocvwExtHost.parse_url_scheme_w(units)
+}
+
+/// `SHDOCVW.#153` (`IsURLChild`).
+pub fn is_url_child(
+    pidl_va: u64,
+    f_include_sub_pidls: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pidl_va, 0x16u64, false) {
+        return WIN_FALSE
+    }
+    if rd_u16_raw(pidl_va) != 0x14u16 || rd_u8_raw(pidl_va + 2u64) != SHID_ROOT_REGITEM {
+        return WIN_FALSE
+    }
+    if !matches_clsid_internet(pidl_va) { return WIN_FALSE }
+    let child = pidl_va + 0x14u64
+    let cb1 = rd_u16_raw(child)
+    if f_include_sub_pidls != WIN_FALSE && cb1 == 0u16 { return WIN_TRUE }
+    bool_to_win(is_valid_url_id(child))
+}
+
+/// `SHDOCVW.#143` (`ILIsWeb`).
+pub fn il_is_web(pidl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va == 0u64 { return WIN_FALSE }
+    if is_url_child(pidl_va, WIN_TRUE) != WIN_FALSE { return WIN_TRUE }
+    if il_is_rooted(pidl_va) { return WIN_FALSE }
+    if validate_url_pidl_readable(pidl_va).is_none() { return WIN_FALSE }
+    let .Some(path_units) = ShdocvwExtHost.sh_get_path_from_id_list_w(pidl_va) else {
+        return WIN_FALSE
+    }
+    if path_units.is_empty() || path_units[0u64] == 0u16 { return WIN_FALSE }
+    if ShdocvwExtHost.path_is_content_type_w(path_units.view_of(), "text/html") { return WIN_TRUE }
+    if ShdocvwExtHost.path_is_content_type_w(path_units.view_of(), "text/xml") { return WIN_TRUE }
+    WIN_FALSE
+}
+
+/// `SHDOCVW.#172` (`IURLQualify`).
+pub fn iurl_qualify(
+    mut state: ShdocvwExtState,
+    pcsz_url_va: u64,
+    dw_flags: u32,
+    psz_translated_va: u64,
+    pf_was_search_va: u64,
+    pf_was_corrected_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pf_was_search_va != 0u64 {
+        if pf_was_search_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pf_was_search_va, 4u64, true) {
+            return E_POINTER
+        }
+        wr_u32_raw(pf_was_search_va, 0u32)
+    }
+    if pf_was_corrected_va != 0u64 {
+        if pf_was_corrected_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pf_was_corrected_va, 4u64, true) {
+            return E_POINTER
+        }
+    }
+    if pcsz_url_va == 0u64 || psz_translated_va == 0u64 {
+        if pf_was_corrected_va != 0u64 { wr_u32_raw(pf_was_corrected_va, 0u32) }
+        return E_INVALIDARG
+    }
+    let input = match read_wide_checked_opt(pcsz_url_va, MAX_WIDE_SCAN) {
+        .Ok(.Some(u)) => move u
+        _ => {
+            if pf_was_corrected_va != 0u64 { wr_u32_raw(pf_was_corrected_va, 0u32) }
+            return E_POINTER
+        }
+    }
+
+    let f_was_corrected = WIN_FALSE
+
+    // Branch A: already has a URL scheme.
+    if ShdocvwExtHost.path_is_url_w(input.view_of()) {
+        let cur = clone_u16_vec(input)
+        let modified = false
+        if (dw_flags & UQF_AUTOCORRECT) != 0u32 {
+            let (fhr, fixed) = ShdocvwExtHost.url_fixup_w(cur.view_of())
+            if fhr == S_OK {
+                f_was_corrected = WIN_TRUE
+                cur = trim_nul_u16(fixed.view_of())
+                modified = true
+            }
+        }
+        let hr = S_OK
+        if (dw_flags & UQF_CANONICALIZE) != 0u32 {
+            match ShdocvwExtHost.url_canonicalize_w(cur.view_of()) {
+                .Ok(canon) => {
+                    let c = trim_nul_u16(canon.view_of())
+                    hr = write_wide_checked_hr(psz_translated_va, INTERNET_MAX_URL_LENGTH, c.view_of())
+                }
+                .Err(_) => {
+                    if modified || psz_translated_va != pcsz_url_va {
+                        hr = write_wide_checked_hr(psz_translated_va, INTERNET_MAX_URL_LENGTH, cur.view_of())
+                    }
+                }
+            }
+        } else if modified || psz_translated_va != pcsz_url_va {
+            hr = write_wide_checked_hr(psz_translated_va, INTERNET_MAX_URL_LENGTH, cur.view_of())
+        }
+        if pf_was_corrected_va != 0u64 { wr_u32_raw(pf_was_corrected_va, f_was_corrected.cast_unsigned()) }
+        return hr
+    }
+
+    // Branch B1: local drive or leading-backslash path unless UQF_IGNORE_FILEPATHS.
+    if (dw_flags & UQF_IGNORE_FILEPATHS) == 0u32 && is_local_path_shape(input) {
+        let path_units = match ShdocvwExtHost.get_current_directory_w() {
+            .Some(cwd) => {
+                if !cwd.is_empty() && cwd.len() < MAX_PATH_CCH {
+                    match ShdocvwExtHost.path_combine_w(cwd.view_of(), input.view_of()) {
+                        .Some(comb) => trim_nul_u16(comb.view_of())
+                        .None => clone_u16_vec(input)
+                    }
+                } else {
+                    clone_u16_vec(input)
+                }
+            }
+            .None => clone_u16_vec(input)
+        }
+        let hr = match ShdocvwExtHost.url_create_from_path_w(path_units.view_of()) {
+            .Ok(res_units) => {
+                let r = trim_nul_u16(res_units.view_of())
+                write_wide_checked_hr(psz_translated_va, INTERNET_MAX_URL_LENGTH, r.view_of())
+            }
+            .Err(ehr) => ehr
+        }
+        if pf_was_corrected_va != 0u64 { wr_u32_raw(pf_was_corrected_va, f_was_corrected.cast_unsigned()) }
+        return hr
+    }
+
+    // Branch B2: scheme guessing -> autocorrect -> URLSearchHooks / default scheme -> canonicalize.
+    let hr = S_OK
+    let out_units: Vec<u16> = []
+    if (dw_flags & UQF_GUESS_PROTOCOL) != 0u32 {
+        let (ghr, guessed) = ShdocvwExtHost.url_apply_scheme_w(input.view_of(), URL_APPLY_GUESSSCHEME)
+        hr = ghr
+        if hr == S_OK { out_units = trim_nul_u16(guessed.view_of()) }
+    }
+    if hr == S_FALSE {
+        if (dw_flags & UQF_AUTOCORRECT) != 0u32 {
+            let (fhr, fixed) = ShdocvwExtHost.url_fixup_w(input.view_of())
+            hr = fhr
+            f_was_corrected = bool_to_win(hr == S_OK)
+            if hr == S_OK { out_units = trim_nul_u16(fixed.view_of()) }
+        }
+        if hr == S_FALSE {
+            if (dw_flags & UQF_USE_DEFAULT_PROTOCOL) != 0u32 {
+                let search_res = apply_url_search(mut state, input)
+                if pf_was_search_va != 0u64 && !ShdocvwExtHost.is_accessible(pf_was_search_va, 4u64, true) {
+                    return E_POINTER
+                }
+                if pf_was_corrected_va != 0u64 && !ShdocvwExtHost.is_accessible(pf_was_corrected_va, 4u64, true) {
+                    return E_POINTER
+                }
+                match search_res {
+                    .Ok((shr, searched)) => {
+                        if pf_was_search_va != 0u64 { wr_u32_raw(pf_was_search_va, 1u32) }
+                        hr = shr
+                        out_units = move searched
+                    }
+                    .Err(ehr) => { hr = ehr }
+                }
+                if hr < 0i32 || hr == S_FALSE {
+                    let (dhr, defaulted) = ShdocvwExtHost.url_apply_scheme_w(input.view_of(), URL_APPLY_DEFAULT)
+                    hr = dhr
+                    if hr == S_OK { out_units = trim_nul_u16(defaulted.view_of()) }
+                }
+            }
+            if hr == S_FALSE { hr = URL_E_INVALID_SYNTAX }
+        }
+    }
+    if hr >= 0i32 {
+        if (dw_flags & UQF_CANONICALIZE) != 0u32 {
+            match ShdocvwExtHost.url_canonicalize_w(out_units.view_of()) {
+                .Ok(canon) => { out_units = trim_nul_u16(canon.view_of()) }
+                .Err(ehr) => { hr = ehr }
+            }
+        }
+        if hr >= 0i32 {
+            hr = write_wide_checked_hr(psz_translated_va, INTERNET_MAX_URL_LENGTH, out_units.view_of())
+        }
+    }
+    if pf_was_corrected_va != 0u64 && ShdocvwExtHost.is_accessible(pf_was_corrected_va, 4u64, true) {
+        wr_u32_raw(pf_was_corrected_va, f_was_corrected.cast_unsigned())
+    }
+    hr
+}
+
+/// `SHDOCVW.#183` (`SHMapNbspToSp`).
+pub fn sh_map_nbsp_to_sp(
+    lpwsz_in_va: u64,
+    lpbuf_va: u64,
+    cbsz: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if lpwsz_in_va == 0u64 || lpbuf_va == 0u64 || cbsz == 0i32 { return E_FAIL }
+    let wide = match read_wide_checked_opt(lpwsz_in_va, MAX_WIDE_SCAN) {
+        .Ok(.Some(u)) => move u
+        _ => return E_FAIL
+    }
+    if cbsz < 0i32 { return S_FALSE }
+    let cap = cbsz.to_u64()
+    if lpbuf_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(lpbuf_va, cap, true) {
+        return E_FAIL
+    }
+    let mapped = false
+    for i in 0u64..wide.len() {
+        if wide[i] == NBSP_CHAR {
+            wide[i] = SPACE_CHAR
+            mapped = true
+        }
+    }
+    if !mapped { return S_FALSE }
+
+    let .Some((ansi, used_default)) = ShdocvwExtHost.wide_to_mb(0u32, wide.view_of()) else {
+        return S_FALSE
+    }
+    if used_default { return S_FALSE }
+    // Mirror WideCharToMultiByte(..., cchWideChar=-1, lpbuf, cbsz): need ansi.len() + 1.
+    if ansi.len() + 1u64 <= cap {
+        for i in 0u64..ansi.len() {
+            wr_u8_raw(lpbuf_va + i, ansi[i])
+        }
+        wr_u8_raw(lpbuf_va + ansi.len(), 0u8)
+    } else {
+        let take = cap - 1u64
+        for i in 0u64..take {
+            wr_u8_raw(lpbuf_va + i, ansi[i])
+        }
+        wr_u8_raw(lpbuf_va + cap - 1u64, 0u8)
+    }
+    S_OK
+}
+
+/// `SHDOCVW.#198` (`IsErrorUrl`): case-sensitive `"res://"` prefix, slash
+/// after module segment, and case-sensitive prefix match against the 14 retail
+/// IE error-page names.
+pub fn is_error_url(psz_url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let units = match read_wide_checked_opt(psz_url_va, MAX_WIDE_SCAN) {
+        .Ok(.Some(u)) => move u
+        _ => return WIN_FALSE
+    }
+    let len = if units.len() >= INTERNET_MAX_URL_LENGTH { INTERNET_MAX_URL_LENGTH - 1u64 } else { units.len() }
+    if len < 6u64 { return WIN_FALSE }
+    if units[0u64] != 0x72u16 || units[1u64] != 0x65u16 || units[2u64] != 0x73u16
+        || units[3u64] != 0x3Au16 || units[4u64] != 0x2Fu16 || units[5u64] != 0x2Fu16
+    {
+        return WIN_FALSE
+    }
+    let slash_idx = len
+    for i in 6u64..len {
+        if units[i] == 0x2Fu16 {
+            slash_idx = i
+            break
+        }
+    }
+    if slash_idx >= len { return WIN_FALSE }
+    let rest_start = slash_idx + 1u64
+    let rest_len = len - rest_start
+    for e in 0u64..14u64 {
+        let name = ERROR_PAGE_NAMES[e]
+        let nlen = name.len()
+        if rest_len >= nlen {
+            let eq = for j in 0u64..nlen {
+                if units[rest_start + j] != name.byte(j).to_u16() {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq { return WIN_TRUE }
+        }
+    }
+    WIN_FALSE
+}
+
+/// `SHDOCVW.#210` (`UrlHitsNetW`).
+pub fn url_hits_net_w(
+    mut state: ShdocvwExtState,
+    psz_url_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let units = match read_wide_checked_opt(psz_url_va, MAX_WIDE_SCAN) {
+        .Ok(.Some(u)) => move u
+        _ => return WIN_FALSE
+    }
+    let scheme = get_url_scheme_units(units.view_of())
+    match scheme {
+        URL_SCHEME_FTP | URL_SCHEME_HTTP | URL_SCHEME_GOPHER
+            | URL_SCHEME_TELNET | URL_SCHEME_WAIS | URL_SCHEME_HTTPS => WIN_TRUE
+        URL_SCHEME_FILE | URL_SCHEME_RES => WIN_FALSE
+        _ => {
+            let url_va = heap_alloc_wide_z(mut state, units.view_of())
+            if url_va == 0u64 { return WIN_FALSE }
+            let res = ShdocvwExtHost.co_internet_query_uses_network(url_va)
+            heap_free(mut state, url_va)
+            match res {
+                .Ok(uses_net) => bool_to_win(uses_net != 0u32)
+                .Err(_) => WIN_FALSE
+            }
+        }
+    }
+}
+
+/// `SHDOCVW.#226` (`IEIsLinkSafe`).
+pub fn ie_is_link_safe(
+    mut state: ShdocvwExtState,
+    _hwnd: u64,
+    pidl_va: u64,
+    _u_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if is_url_child(pidl_va, WIN_FALSE) == WIN_FALSE { return WIN_TRUE }
+    let .Some(url_units) = extract_url_from_pidl(mut state, pidl_va) else { return WIN_TRUE }
+    let scheme = get_url_scheme_units(url_units.view_of())
+    if scheme == URL_SCHEME_JAVASCRIPT || scheme == URL_SCHEME_VBSCRIPT { WIN_FALSE } else { WIN_TRUE }
+}

@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec,
+// crates/win32-rt/src/misc/shdocvw.rs, and db/win32_apis.tsv
+// (disjoint 2-way split with win32-shdocvw-core slot 0x7C).
+// Copyright 2001 John R. Sheets for CodeWeavers, 2003 Alexandre Julliard,
+// 2004 Jacek Caban, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Exact `shdocvw.dll` extended-slice export catalog (38 TSV `real`+`partial`
+/// entries: 2 named [1 with fixed ordinal `WinList_Init@110`, 1 unnumbered
+/// `DllRegisterWindowClasses`] and 36 ordinal-only `-noname` entries), ordinal
+/// lookup tables, VA decoding for exports and internal COM/callback sub-bands,
+/// and `DllRegistry` registration.
+///
+/// Ordinal-only slots (`2..38`) are registered strictly via `.Ordinal(ord)` —
+/// never `.Name("#N")` and never private spec names — and `export_name_by_id`
+/// returns `.None` for them (use `export_label_by_id` for diagnostic labels).
+namespace win32_shdocvw_ext
+
+/// Total public `FnPtr` exports owned by `win32_shdocvw_ext` (`0..38`).
+pub const EXPORT_COUNT: u64 = 38u64
+/// Number of named public exports (`0..2`).
+pub const NAMED_EXPORT_COUNT: u64 = 2u64
+/// Number of ordinal-only (`-noname`) public exports (`2..38`).
+pub const ORDINAL_ONLY_COUNT: u64 = 36u64
+/// Number of fixed PE32+ ordinals (`WinList_Init@110` + 36 ordinal-only).
+pub const FIXED_ORDINAL_COUNT: u64 = 37u64
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (none; `#190` lives in `win32-shdocvw-core`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range
+/// (`0xFFFF_4000_7D00_0260`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Canonical sorted named `shdocvw.dll` exports owned by `win32_shdocvw_ext` (`0..2`).
+pub const EXPORT_NAMES: [str; 2] = [
+    "DllRegisterWindowClasses" // 0: unnumbered (retail::dll_register_window_classes, partial)
+    "WinList_Init" // 1: #110 (winlist::initialize, real)
+]
+
+/// Fixed PE32+ ordinals for all 38 dense export slots (`0u16` = no fixed ordinal).
+/// Slots `0..2` correspond to `EXPORT_NAMES`; slots `2..38` are ordinal-only
+/// `-noname` exports sorted ascending by ordinal (`#111..#229`).
+pub const EXPORT_ORDINALS: [u16; 38] = [
+    0u16 // 0: DllRegisterWindowClasses (retail)
+    110u16 // 1: WinList_Init (winlist)
+    111u16 // 2: #111 (winlist::terminate, real)
+    116u16 // 3: #116 (dde438::DDECreatePostNotify, partial)
+    117u16 // 4: #117 (dde438::DDEHandleViewFolderNotify, partial)
+    131u16 // 5: #131 (splash438::SHCreateSplashScreen, partial)
+    140u16 // 6: #140 (drag438::DragDrop, partial)
+    143u16 // 7: #143 (url94::il_is_web, partial)
+    145u16 // 8: #145 (shell_helpers::ie_get_attributes_of, partial)
+    146u16 // 9: #146 (shell_helpers::ie_bind_to_object, partial)
+    147u16 // 10: #147 (shell_helpers::ie_get_name_and_flags, partial)
+    148u16 // 11: #148 (shell_helpers::ie_get_display_name, partial)
+    149u16 // 12: #149 (shell_helpers::ie_bind_to_object_ex, partial)
+    152u16 // 13: #152 (automation296::cshell_ui_helper_create_instance2, partial)
+    153u16 // 14: #153 (url94::is_url_child, partial)
+    167u16 // 15: #167 (retail::is_ie_default_browser, partial)
+    171u16 // 16: #171 (shell_helpers::delete_pidl_dpa, partial)
+    172u16 // 17: #172 (url94::iurl_qualify, partial)
+    177u16 // 18: #177 (winlist::notify_location, real)
+    178u16 // 19: #178 (winlist::find_folder, real)
+    179u16 // 20: #179 (winlist::get_shell_windows, real)
+    180u16 // 21: #180 (winlist::register_pending, real)
+    181u16 // 22: #181 (winlist::revoke, real)
+    183u16 // 23: #183 (url94::sh_map_nbsp_to_sp, partial)
+    189u16 // 24: #189 (shell_helpers::ie_get_display_name alias, partial)
+    194u16 // 25: #194 (automation296::ie_clean_up_automation_object, partial)
+    195u16 // 26: #195 (automation296::ie_on_first_browser_creation, partial)
+    196u16 // 27: #196 (automation296::iedde_window_destroyed, partial)
+    197u16 // 28: #197 (automation296::iedde_new_window, partial)
+    198u16 // 29: #198 (url94::is_error_url, partial)
+    210u16 // 30: #210 (url94::url_hits_net_w, partial)
+    219u16 // 31: #219 (winlist::equal, real)
+    221u16 // 32: #221 (shell_helpers::ie_create_from_path_cp_with_bc_a, partial)
+    222u16 // 33: #222 (shell_helpers::ie_create_from_path_cp_with_bc_w, partial)
+    223u16 // 34: #223 (reset450::reset_web_settings, partial)
+    226u16 // 35: #226 (url94::ie_is_link_safe, partial)
+    228u16 // 36: #228 (retail::safe_open_prompt_for_shell_exec, partial)
+    229u16 // 37: #229 (pack439::safe_open_prompt_for_packager, partial)
+]
+
+/// Return `true` iff dense slot `id` (`0..38`) is an ordinal-only (`-noname`) export.
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= NAMED_EXPORT_COUNT && idx < EXPORT_COUNT
+}
+
+/// Return the public export symbol name for dense slot `id` (`0..2`), or `.None`
+/// for ordinal-only (`2..38`) and out-of-range slots.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= NAMED_EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Return a human-readable diagnostic label (`"Name"` or `"#N"`) for slot `id`.
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < NAMED_EXPORT_COUNT {
+        return .Some(EXPORT_NAMES[idx].clone())
+    }
+    let ord = EXPORT_ORDINALS[idx]
+    let s: str = "#"
+    std.text.push_u64(mut s, ord.to_u64())
+    .Some(move s)
+}
+
+/// Look up the dense slot `id` (`0..2`) for an exact case-sensitive public name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        if cmp_str_bytes(EXPORT_NAMES[i], name) == 0i32 {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the exact fixed PE32+ ordinal for dense slot `id`, when bound.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Look up the dense slot `id` (`0..38`) for an exact fixed PE32+ ordinal.
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    if ord == 0u16 { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_ORDINALS[i] == ord {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return all 37 fixed PE32+ ordinal export descriptors (`name` is `""` for `-noname`).
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(FIXED_ORDINAL_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let ord = EXPORT_ORDINALS[i]
+        if ord == 0u16 { continue }
+        let ord_only = i >= NAMED_EXPORT_COUNT
+        let nm: str = if ord_only { "" } else { EXPORT_NAMES[i].clone() }
+        out.push(OrdinalExport {
+            dll: SHDOCVW_DLL.clone()
+            ordinal: ord
+            id: i.to_u32()
+            name: move nm
+            ordinal_only: ord_only
+        })
+    }
+    out
+}
+
+/// Return exported `DataPtr` descriptors (always empty for `win32_shdocvw_ext`).
+pub fn data_exports(_state: ShdocvwExtState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..38`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (idx * DISPATCH_STRIDE))
+}
+
+/// Return the synthetic dispatch VA for dense slot `id` (`0..38`) at default base.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    export_token(id)
+}
+
+priv fn decode_subband_slot(
+    base: u64,
+    offset: u64,
+    stride: u64,
+    count: u64,
+    va: u64,
+) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(sub_base) = checked_add64(base, offset) else { return .None }
+    if va < sub_base { return .None }
+    let delta = va - sub_base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= count { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a public export VA relative to `(base, stride)` back into its dense ID.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    decode_subband_slot(base, 0u64, stride, EXPORT_COUNT, va)
+}
+
+/// Decode a public export VA at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode an internal `ISplashScreen` COM slot VA (`0..5`) relative to `(base, stride)`.
+pub fn splash_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    decode_subband_slot(base, COM_SPLASH_BASE_OFFSET, stride, COM_SPLASH_SLOT_COUNT, va)
+}
+
+/// Decode an internal `CIEFrameClassFactory` COM slot VA (`0..5`) relative to `(base, stride)`.
+pub fn iecf_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    decode_subband_slot(base, COM_IECF_BASE_OFFSET, stride, COM_IECF_SLOT_COUNT, va)
+}
+
+/// Decode an internal `CShellUIHelper` COM slot VA (`0..45`) relative to `(base, stride)`.
+pub fn suh_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    decode_subband_slot(base, COM_SUH_BASE_OFFSET, stride, COM_SUH_SLOT_COUNT, va)
+}
+
+/// Decode an internal callback thunk VA (`0..5`) relative to `(base, stride)`.
+pub fn internal_cb_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    decode_subband_slot(base, INTERNAL_CB_BASE_OFFSET, stride, INTERNAL_CB_COUNT, va)
+}
+
+/// Return `true` iff `va` is a default public export VA in `win32_shdocvw_ext`.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` is any default dispatch VA (public export or internal
+/// COM/callback sub-band token) in `win32_shdocvw_ext`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || splash_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || iecf_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || suh_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_cb_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Enumerate all 60 internal COM and callback dispatch VAs relative to `(base, stride)`.
+pub fn all_internal_dispatch_vas_at(base: u64, stride: u64) -> Vec<u64> {
+    let total = COM_SPLASH_SLOT_COUNT + COM_IECF_SLOT_COUNT + COM_SUH_SLOT_COUNT + INTERNAL_CB_COUNT
+    let out: Vec<u64> = Vec.with_capacity(total)
+    if base == 0u64 || stride == 0u64 { return out }
+    for i in 0u64..COM_SPLASH_SLOT_COUNT {
+        if checked_add64(base, COM_SPLASH_BASE_OFFSET) is .Some(sb) {
+            if checked_mul64(i, stride) is .Some(off) {
+                if checked_add64(sb, off) is .Some(va) { out.push(va) }
+            }
+        }
+    }
+    for i in 0u64..COM_IECF_SLOT_COUNT {
+        if checked_add64(base, COM_IECF_BASE_OFFSET) is .Some(sb) {
+            if checked_mul64(i, stride) is .Some(off) {
+                if checked_add64(sb, off) is .Some(va) { out.push(va) }
+            }
+        }
+    }
+    for i in 0u64..COM_SUH_SLOT_COUNT {
+        if checked_add64(base, COM_SUH_BASE_OFFSET) is .Some(sb) {
+            if checked_mul64(i, stride) is .Some(off) {
+                if checked_add64(sb, off) is .Some(va) { out.push(va) }
+            }
+        }
+    }
+    for i in 0u64..INTERNAL_CB_COUNT {
+        if checked_add64(base, INTERNAL_CB_BASE_OFFSET) is .Some(sb) {
+            if checked_mul64(i, stride) is .Some(off) {
+                if checked_add64(sb, off) is .Some(va) { out.push(va) }
+            }
+        }
+    }
+    out
+}
+
+/// Enumerate all 60 internal COM and callback dispatch VAs at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn all_internal_dispatch_vas() -> Vec<u64> {
+    all_internal_dispatch_vas_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(SHDOCVW_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(SHDOCVW_DLL, key) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) => true
+        .DataPtr(_) => true
+        .Forward { .. } => false
+        .WineStub { .. } => false
+    }
+}
+
+priv fn subband_fits(base: u64, offset: u64, stride: u64, count: u64) -> bool {
+    if count == 0u64 { return true }
+    let .Some(sb) = checked_add64(base, offset) else { return false }
+    let .Some(span) = checked_mul64(count - 1u64, stride) else { return false }
+    checked_add64(sb, span).is_some()
+}
+
+/// Register all 38 `shdocvw.dll` extended-slice exports into `reg` at `(base, stride)`.
+/// Preserves existing direct 0-hop `.FnPtr` / `.DataPtr` entries and upgrades
+/// `.WineStub` / `.Forward` placeholders. Ordinal-only exports (`2..38`) are
+/// registered strictly via `.Ordinal(ord)` and never `.Name("#N")`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    if !subband_fits(base, 0u64, stride, EXPORT_COUNT)
+        || !subband_fits(base, COM_SPLASH_BASE_OFFSET, stride, COM_SPLASH_SLOT_COUNT)
+        || !subband_fits(base, COM_IECF_BASE_OFFSET, stride, COM_IECF_SLOT_COUNT)
+        || !subband_fits(base, COM_SUH_BASE_OFFSET, stride, COM_SUH_SLOT_COUNT)
+        || !subband_fits(base, INTERNAL_CB_BASE_OFFSET, stride, INTERNAL_CB_COUNT)
+    {
+        fail .AddressOverflow
+    }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + (i * stride)
+        let ord = EXPORT_ORDINALS[i]
+        if i < NAMED_EXPORT_COUNT {
+            let name = EXPORT_NAMES[i]
+            let nkey = win32_abi_core.ExportKey.Name(name.clone())
+            if has_direct_concrete(reg, nkey) {
+                stats.names_skipped += 1u64
+            } else {
+                reg.register_export(SHDOCVW_DLL, .Name(name.clone()), .FnPtr(va))
+                stats.names_registered += 1u64
+            }
+            if ord != 0u16 {
+                let okey = win32_abi_core.ExportKey.Ordinal(ord)
+                if has_direct_concrete(reg, okey) {
+                    stats.ordinals_skipped += 1u64
+                } else {
+                    reg.register_export(SHDOCVW_DLL, .Ordinal(ord), .FnPtr(va))
+                    stats.ordinals_registered += 1u64
+                }
+            }
+        } else {
+            let okey = win32_abi_core.ExportKey.Ordinal(ord)
+            if has_direct_concrete(reg, okey) {
+                stats.ordinals_skipped += 1u64
+            } else {
+                reg.register_export(SHDOCVW_DLL, .Ordinal(ord), .FnPtr(va))
+                stats.ordinals_registered += 1u64
+            }
+        }
+    }
+    stats
+}
+
+/// Register all 38 `shdocvw.dll` extended-slice exports into `reg` at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}

@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/retail.rs.
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Retail Windows 10 x64 `shdocvw.dll` guest-local implementations:
+/// - `#228` `SafeOpenPromptForShellExec` (`-noname`)
+/// - `DllRegisterWindowClasses` (named `@` export, registers `"OCHost"`)
+/// - `#167` `IsIEDefaultBrowser` (`-noname`)
+namespace win32_shdocvw_ext
+
+priv const SAFE_OPEN_FLAG_CHECK_PROMPT: u32 = 0x2u32
+priv const ORIGIN_CLAIM_FLAG_BASE: u32 = 0x1u32
+priv const ORIGIN_CLAIM_FLAG_DANGEROUS_FALLBACK: u32 = 0x4u32
+priv const ORIGIN_CLAIM_FLAG_CHECKED: u32 = 0x80u32
+priv const PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM: u64 = 0x0002_0011u64
+priv const ORIGIN_CLAIM_PATH_CHARS: u64 = 260u64
+priv const ORIGIN_CLAIM_SIZE: u64 = 0x20Cu64 // 4 + 260 * 2
+
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+
+priv const CS_GLOBALCLASS: u32 = 0x4000u32
+priv const IDC_ARROW_RES: u64 = 0x7F00u64
+priv const COLOR_DESKTOP_PLUS_ONE: u64 = 2u64
+priv const SHDOCVW_INIT_INFO_SIZE: u32 = 8u32
+priv const SHDOCVW_INIT_ICC_OCHOST: u32 = 1u32
+
+priv fn valid_com_vtable_slots(
+    obj: u64,
+    min_slots: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if obj < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(obj, 8u64, false) { return false }
+    let vtbl = rd_u64_raw(obj)
+    if vtbl < MIN_USER_ADDR { return false }
+    let .Some(bytes) = checked_mul64(min_slots, 8u64) else { return false }
+    ShdocvwExtHost.is_accessible(vtbl, bytes, false)
+}
+
+priv fn retail_is_dangerous_file(units: [u16]) -> bool needs { ShdocvwExtHost } {
+    if units.is_empty() { return false }
+    let off = ShdocvwExtHost.path_find_extension_offset(units)
+    if off >= units.len() || units[off] == 0u16 { return false }
+    let ext: Vec<u16> = []
+    for i in off..units.len() {
+        ext.push(units[i])
+    }
+    ShdocvwExtHost.assoc_is_dangerous(ext.view_of())
+}
+
+priv fn retail_regular_file_exists(units: [u16]) -> bool needs { ShdocvwExtHost } {
+    if units.is_empty() { return false }
+    let attrs = ShdocvwExtHost.get_file_attributes_w(units)
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+priv fn deliver_origin_claim(
+    mut state: ShdocvwExtState,
+    punk_site: u64,
+    claim_flags: u32,
+    file_units: [u16],
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let (hr, p_attr) = checked_qi_heap(mut state, punk_site, iid_process_creation_props())
+    if hr < 0i32 || p_attr == 0u64 { return }
+    let claim_va = heap_alloc(mut state, ORIGIN_CLAIM_SIZE)
+    if claim_va != 0u64 {
+        wr_u32_raw(claim_va, claim_flags)
+        let max_copy = ORIGIN_CLAIM_PATH_CHARS - 1u64
+        let copy_len = if file_units.len() < max_copy { file_units.len() } else { max_copy }
+        for i in 0u64..copy_len {
+            wr_u16_raw(claim_va + 4u64 + i * 2u64, file_units[i])
+        }
+        if valid_com_vtable_slots(p_attr, 11u64) {
+            let _ = checked_call8(
+                p_attr,
+                10u64,
+                PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM,
+                claim_va,
+                ORIGIN_CLAIM_SIZE,
+                0u64, 0u64, 0u64, 0u64,
+            )
+        }
+        heap_free(mut state, claim_va)
+    }
+    if valid_com_vtable_slots(p_attr, 3u64) {
+        checked_release_raw(p_attr)
+    }
+}
+
+/// Retail `#228` (`SafeOpenPromptForShellExec`, `-noname`).
+pub fn safe_open_prompt_for_shell_exec(
+    mut state: ShdocvwExtState,
+    _hwnd: u64,
+    psz_file_va: u64,
+    psz_source_va: u64,
+    dw_flags: u32,
+    punk_site: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let file_units: Vec<u16> = match read_wide_checked_opt(psz_file_va, MAX_WIDE_SCAN) {
+        .Ok(.Some(v)) => move v
+        .Ok(.None) => []
+        .Err(_) => return ERROR_INVALID_PARAMETER
+    }
+    if read_wide_checked_opt(psz_source_va, MAX_WIDE_SCAN).is_err() {
+        return ERROR_INVALID_PARAMETER
+    }
+    if punk_site != 0u64 && !valid_com_vtable_slots(punk_site, 1u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+
+    let claim_flags = ORIGIN_CLAIM_FLAG_BASE
+    let result = ERROR_SUCCESS
+
+    if (dw_flags & SAFE_OPEN_FLAG_CHECK_PROMPT) != 0u32 {
+        if retail_is_dangerous_file(file_units.view_of()) {
+            claim_flags = claim_flags | ORIGIN_CLAIM_FLAG_DANGEROUS_FALLBACK
+            if retail_regular_file_exists(file_units.view_of()) {
+                result = ERROR_CANCELLED
+            }
+        }
+        claim_flags = claim_flags | ORIGIN_CLAIM_FLAG_CHECKED
+    }
+
+    if result == ERROR_SUCCESS && punk_site != 0u64 {
+        deliver_origin_claim(mut state, punk_site, claim_flags, file_units.view_of())
+    }
+    result
+}
+
+/// Window procedure for `"OCHost"` (`CB_SLOT_OCHOST_WNDPROC`).
+pub fn oc_host_wndproc(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { ShdocvwExtHost } {
+    ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+/// Retail `DllRegisterWindowClasses` (named `@` export in Wine 12).
+pub fn dll_register_window_classes(
+    mut state: ShdocvwExtState,
+    p_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if p_info_va == 0u64 || !ShdocvwExtHost.is_accessible(p_info_va, 8u64, false) {
+        return WIN_FALSE
+    }
+    let dw_size = rd_u32_raw(p_info_va)
+    let dw_icc = rd_u32_raw(p_info_va + 4u64)
+    if dw_size != SHDOCVW_INIT_INFO_SIZE || dw_icc != SHDOCVW_INIT_ICC_OCHOST {
+        return WIN_FALSE
+    }
+
+    let wndproc = internal_cb_va(state, CB_SLOT_OCHOST_WNDPROC)
+    let dll_va = heap_alloc_str_wide_z(mut state, SHDOCVW_DLL)
+    let hinst = if dll_va != 0u64 {
+        let h = ShdocvwExtHost.get_module_handle_w(dll_va)
+        heap_free(mut state, dll_va)
+        h
+    } else {
+        0u64
+    }
+    let cursor = ShdocvwExtHost.load_cursor_w(0u64, IDC_ARROW_RES)
+
+    let wc = WndClassInfo {
+        style: CS_GLOBALCLASS
+        wndproc
+        cls_extra: 0i32
+        wnd_extra: 8i32
+        instance: hinst
+        icon: 0u64
+        cursor
+        background: COLOR_DESKTOP_PLUS_ONE
+        class_name: "OCHost"
+    }
+    if ShdocvwExtHost.register_class_w(wc) != 0u16 {
+        return WIN_TRUE
+    }
+    match ShdocvwExtHost.get_class_info_w(hinst, "OCHost") {
+        .Some(existing) => bool_to_win(existing.wndproc == wndproc && existing.wnd_extra == 8i32)
+        .None => WIN_FALSE
+    }
+}
+
+/// Retail `#167` (`IsIEDefaultBrowser`, `-noname`).
+/// Gates on `HKLM\SOFTWARE\Clients\StartMenuInternet\IEXPLORE.EXE\InstallInfo\IconsVisible`
+/// then compares the effective `http` protocol association against `"IE.HTTP"`.
+pub fn is_ie_default_browser() -> i32 needs { ShdocvwExtHost } {
+    let subkey = "SOFTWARE\\Clients\\StartMenuInternet\\IEXPLORE.EXE\\InstallInfo"
+    let .Some(visible) = ShdocvwExtHost.reg_get_dword_w(HKEY_LOCAL_MACHINE, subkey, "IconsVisible") else {
+        return WIN_FALSE
+    }
+    if visible == 0u32 { return WIN_FALSE }
+    match ShdocvwExtHost.assoc_effective_protocol("http") {
+        .Some(progid) => bool_to_win(eq_ignore_ascii_case(progid, "IE.HTTP"))
+        .None => WIN_FALSE
+    }
+}

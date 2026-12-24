@@ -1,0 +1,781 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/pack439.rs (LGPL-2.1-or-later).
+// Ordinal slot follows Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Historical `shdocvw.dll` ordinal-only (`-noname`) packager security-prompt:
+/// - `#229` `SafeOpenPromptForPackager`
+/// - `safe_open_dlg_proc` (`CB_SLOT_PACKAGER_DLGPROC`)
+namespace win32_shdocvw_ext
+
+priv const IDD_SAFEOPEN: u16 = 0x1140u16
+priv const IDC_HEADER: i32 = 0x1141i32
+priv const IDC_FILE_ICON: i32 = 0x1142i32
+priv const IDC_NAME: i32 = 0x1143i32
+priv const IDC_PUBLISHER: i32 = 0x1144i32
+priv const IDC_TYPE: i32 = 0x1145i32
+priv const IDC_FROM: i32 = 0x1146i32
+priv const IDC_RUN: i32 = 0x1147i32
+priv const IDC_SAVE: i32 = 0x1148i32
+priv const IDC_ALWAYS_ASK: i32 = 0x1149i32
+priv const IDC_SEPARATOR: i32 = 0x114Ai32
+priv const IDC_WARN_ICON: i32 = 0x114Bi32
+priv const IDC_FOOTER: i32 = 0x114Ci32
+priv const IDC_FROM_LABEL: i32 = 0x280Fi32
+priv const IDC_TYPE_LABEL: i32 = 0x2810i32
+priv const IDC_PUBLISHER_LABEL: i32 = 0x2811i32
+priv const IDC_STATIC_LABEL: i32 = -1i32
+priv const IDC_SAVE_END_RESULT: i64 = 0x1106i64
+
+priv const IDS_HEADER_OPEN: u32 = 0x27EDu32
+priv const IDS_HEADER_RUN: u32 = 0x27EFu32
+priv const IDS_BTN_RUN: u32 = 0x27F1u32
+priv const IDS_FOOTER_APP: u32 = 0x27F5u32
+priv const IDS_FOOTER_DANGEROUS: u32 = 0x27F6u32
+priv const IDS_FOOTER_NONDANGEROUS: u32 = 0x27FBu32
+priv const IDS_UNKNOWN_TYPE: u32 = 0x280Au32
+priv const IDS_TITLE_SECURITY_FMT: u32 = 0x280Cu32
+priv const IDS_TITLE_OPEN_FILE: u32 = 0x280Eu32
+
+priv const IDI_WARN_SHIELD: u16 = 0x17DBu16
+priv const IDI_INFO_SHIELD: u16 = 0x17DDu16
+priv const PERCEIVED_TYPE_APPLICATION: i32 = 8i32
+
+priv const MIN_ACTIVATE_DELAY_MS: u32 = 300u32
+priv const NAME_ELLIPSIS_MAX_CCH: u64 = 0x58u64 // 88
+priv const TYPE_ELLIPSIS_MAX_CCH: u64 = 0x5Fu64 // 95
+priv const TEXT_BUF_CCH: u64 = 0x60u64 // 96 incl. NUL
+priv const DWLP_USER: i32 = 16i32
+priv const NM_CLICK: i32 = -2i32
+priv const NM_RETURN: i32 = -4i32
+
+priv const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+priv const SHGFI_ICON: u32 = 0x0000_0100u32
+priv const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010u32
+priv const LOGFONTW_SIZE: u64 = 92u64
+priv const LF_WEIGHT_OFFSET: u64 = 16u64
+priv const FW_BOLD: i32 = 700i32
+priv const HH_DISPLAY_TOPIC: u32 = 0u32
+
+priv const TOPIC_DANGEROUS: str = "DLG_Dang.htm"
+priv const TOPIC_NON_DANGEROUS: str = "DLG_non_dang.htm"
+priv const HELP_FILE_DEFAULT: str = "iexplore.chm > iedefault"
+
+priv const MOVE_AFTER_ALWAYS_ASK: [i32; 3] = [IDC_SEPARATOR, IDC_WARN_ICON, IDC_FOOTER]
+priv const MOVE_AFTER_PUBLISHER: [i32; 11] = [
+    IDC_TYPE_LABEL, IDC_TYPE, IDC_FROM_LABEL, IDC_FROM,
+    IDC_SAVE, IDC_RUN, IDCANCEL, IDC_ALWAYS_ASK,
+    IDC_SEPARATOR, IDC_WARN_ICON, IDC_FOOTER
+]
+priv const MOVE_AFTER_FROM: [i32; 7] = [
+    IDC_SAVE, IDC_RUN, IDCANCEL, IDC_ALWAYS_ASK,
+    IDC_SEPARATOR, IDC_WARN_ICON, IDC_FOOTER
+]
+
+/// Retail `FindExecutableName`: skips leading ASCII spaces (`0x20`), scans
+/// until an unquoted ASCII space or NUL while toggling quote state on `'"'`.
+pub fn find_executable_name_len(units: [u16]) -> u64 {
+    let i = 0u64
+    let n = units.len()
+    while i < n && units[i] == 0x20u16 { i += 1u64 }
+    let in_quotes = false
+    while i < n {
+        let ch = units[i]
+        if ch == 0x20u16 {
+            if !in_quotes { break }
+        } else if ch == 0x22u16 {
+            in_quotes = !in_quotes
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn fallback_xpsp2res_string(id: u32) -> Option<str> {
+    match id {
+        IDS_HEADER_OPEN => .Some("Do you want to open this file?")
+        IDS_HEADER_RUN => .Some("Do you want to run this file?")
+        IDS_BTN_RUN => .Some("&Run")
+        IDS_FOOTER_APP => .Some("While files from the Internet can be useful, this file type can potentially harm your computer. Only run software from publishers you trust. What's the risk?")
+        IDS_FOOTER_DANGEROUS => .Some("While files from the Internet can be useful, this file type can potentially harm your computer. If you do not trust the source, do not open this software. What's the risk?")
+        IDS_FOOTER_NONDANGEROUS => .Some("While files from the Internet can be useful, this file type can potentially harm your computer. If you do not trust the source, do not open this software. What's the risk?")
+        IDS_UNKNOWN_TYPE => .Some("Unknown File Type")
+        IDS_TITLE_SECURITY_FMT => .Some("%s - Security Warning")
+        IDS_TITLE_OPEN_FILE => .Some("Open File")
+        _ => .None
+    }
+}
+
+priv fn load_xpsp2res_string(
+    hmod: u64,
+    use_xpsp2res: bool,
+    id: u32,
+    cap_incl_nul: u64,
+) -> Option<Vec<u16>> needs { ShdocvwExtHost } {
+    if cap_incl_nul == 0u64 { return .None }
+    let max_u = cap_incl_nul - 1u64
+    if use_xpsp2res && hmod != 0u64 {
+        let .Some(loaded) = ShdocvwExtHost.load_string_w(hmod, id, cap_incl_nul) else { return .None }
+        let out: Vec<u16> = []
+        let take = if loaded.len() < max_u { loaded.len() } else { max_u }
+        for i in 0u64..take { out.push(loaded[i]) }
+        return .Some(move out)
+    }
+    let .Some(s) = fallback_xpsp2res_string(id) else { return .None }
+    let units = str_to_u16_units(s)
+    let out: Vec<u16> = []
+    let take = if units.len() < max_u { units.len() } else { max_u }
+    for i in 0u64..take { out.push(units[i]) }
+    .Some(move out)
+}
+
+/// Format a single `%s` substitution (plus `%%` escape) capped at `cap_incl_nul - 1`.
+pub fn format_single_percent_s(fmt: [u16], arg: [u16], cap_incl_nul: u64) -> Vec<u16> {
+    if cap_incl_nul <= 1u64 { return [] }
+    let max_units = cap_incl_nul - 1u64
+    let out: Vec<u16> = Vec.with_capacity(max_units)
+    let i = 0u64
+    let substituted = false
+    while i < fmt.len() && out.len() < max_units {
+        if fmt[i] == 0x25u16 && i + 1u64 < fmt.len() { // '%'
+            let nxt = fmt[i + 1u64]
+            if nxt == 0x25u16 {
+                out.push(0x25u16)
+                i += 2u64
+                continue
+            }
+            if nxt == 0x73u16 && !substituted { // 's'
+                substituted = true
+                for j in 0u64..arg.len() {
+                    let u = arg[j]
+                    if u == 0u16 || out.len() >= max_units { break }
+                    out.push(u)
+                }
+                i += 2u64
+                continue
+            }
+        }
+        out.push(fmt[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn read_activation_delay_ms() -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let dbl = ShdocvwExtHost.get_double_click_time()
+    let default_delay = if dbl > MIN_ACTIVATE_DELAY_MS { dbl } else { MIN_ACTIVATE_DELAY_MS }
+    let saved = get_last_error()
+    let subkey = "Software\\Microsoft\\Internet Explorer\\Download"
+    let reg = ShdocvwExtHost.reg_get_dword_w(HKEY_CURRENT_USER, subkey, "DownloadActivationDelay")
+    set_last_error(saved)
+    reg ?? default_delay
+}
+
+priv fn try_load_xpsp2res() -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let saved = get_last_error()
+    let h = ShdocvwExtHost.load_library_ex_a("xpsp2res.dll")
+    set_last_error(saved)
+    h
+}
+
+priv fn sh_move_controls(hdlg: u64, ids: [i32], dx: i32, dy: i32) needs { ShdocvwExtHost } {
+    for i in 0u64..ids.len() {
+        let ctrl = ShdocvwExtHost.get_dlg_item(hdlg, ids[i])
+        if ctrl == 0u64 { continue }
+        let .Some(rc) = ShdocvwExtHost.get_window_rect(ctrl) else { continue }
+        let (p0, _) = ShdocvwExtHost.map_window_points_from_screen(
+            hdlg,
+            Point { x: rc.left, y: rc.top },
+            Point { x: rc.right, y: rc.bottom },
+        )
+        let _ = ShdocvwExtHost.set_window_pos(
+            ctrl, 0u64, sat_add_i32(p0.x, dx), sat_add_i32(p0.y, dy), 0i32, 0i32, SWP_NOSIZE | SWP_NOZORDER,
+        )
+    }
+}
+
+priv fn hide_resource_and_resize(hdlg: u64, hctrl: u64, move_ids: [i32]) needs { ShdocvwExtHost } {
+    if hctrl == 0u64 { return }
+    let _ = ShdocvwExtHost.enable_window(hctrl, false)
+    let _ = ShdocvwExtHost.show_window(hctrl, SW_HIDE)
+    let .Some(rc) = ShdocvwExtHost.get_window_rect(hctrl) else { return }
+    let (p0, p1) = ShdocvwExtHost.map_window_points_from_screen(
+        hdlg,
+        Point { x: rc.left, y: rc.top },
+        Point { x: rc.right, y: rc.bottom },
+    )
+    let dy = sat_sub_i32(p0.y, p1.y)
+    sh_move_controls(hdlg, move_ids, 0i32, dy)
+    if ShdocvwExtHost.get_window_rect(hdlg) is .Some(dlg_rc) {
+        let raw_w = sat_sub_i32(dlg_rc.right, dlg_rc.left)
+        let raw_h = sat_add_i32(sat_sub_i32(dlg_rc.bottom, dlg_rc.top), dy)
+        let w = if raw_w < 1i32 { 1i32 } else { raw_w }
+        let h = if raw_h < 1i32 { 1i32 } else { raw_h }
+        let _ = ShdocvwExtHost.set_window_pos(hdlg, 0u64, 0i32, 0i32, w, h, SWP_NOMOVE | SWP_NOZORDER)
+    }
+}
+
+priv fn push_ellipsis(mut v: Vec<u16>) {
+    v.push(0x2Eu16)
+    v.push(0x2Eu16)
+    v.push(0x2Eu16)
+}
+
+priv fn fit_text_to_window_ellipsified(
+    hwnd: u64,
+    text: [u16],
+    max_cch: u64,
+    end_ellipsis: bool,
+) -> Option<(bool, Vec<u16>)> needs { ShdocvwExtHost } {
+    if hwnd == 0u64 { return .None }
+    let orig_len = text.len()
+    let start_idx = 0u64
+    let prefix_len = orig_len
+    let candidate: Vec<u16> = []
+    if max_cch != 0u64 && orig_len > max_cch {
+        if end_ellipsis {
+            prefix_len = max_cch
+            for i in 0u64..max_cch { candidate.push(text[i]) }
+            push_ellipsis(mut candidate)
+        } else {
+            start_idx = orig_len - max_cch
+            push_ellipsis(mut candidate)
+            for i in start_idx..orig_len { candidate.push(text[i]) }
+        }
+    } else {
+        for i in 0u64..orig_len { candidate.push(text[i]) }
+    }
+    let max_start = if orig_len > 4u64 { orig_len - 4u64 } else { 0u64 }
+
+    while true {
+        let fits = false
+        let hdc = ShdocvwExtHost.get_dc(hwnd)
+        if hdc != 0u64 {
+            let ctrl_font = ShdocvwExtHost.send_message_w(hwnd, WM_GETFONT, 0u64, 0u64)
+            let old_font = if ctrl_font != 0u64 { ShdocvwExtHost.select_object(hdc, ctrl_font) } else { 0u64 }
+            if ShdocvwExtHost.get_text_extent_cx_w(hdc, candidate.view_of()) is .Some(cx) {
+                if ShdocvwExtHost.get_client_rect(hwnd) is .Some(rc) {
+                    fits = cx < rc.right
+                }
+            }
+            if old_font != 0u64 { let _ = ShdocvwExtHost.select_object(hdc, old_font) }
+            ShdocvwExtHost.release_dc(hwnd, hdc)
+        }
+        if fits { return .Some((true, move candidate)) }
+        if prefix_len <= 4u64 || start_idx > max_start {
+            let take = if max_cch != 0u64 && orig_len > max_cch { max_cch } else { orig_len }
+            let fb: Vec<u16> = []
+            for i in 0u64..take { fb.push(text[i]) }
+            return .Some((false, move fb))
+        }
+        candidate.clear()
+        if end_ellipsis {
+            prefix_len -= 1u64
+            for i in 0u64..prefix_len { candidate.push(text[i]) }
+            push_ellipsis(mut candidate)
+        } else {
+            start_idx += 1u64
+            push_ellipsis(mut candidate)
+            for i in start_idx..orig_len { candidate.push(text[i]) }
+        }
+    }
+    .None
+}
+
+priv fn pack_set_dialog_file_name(hdlg: u64, cmd_units: [u16]) -> bool needs { ShdocvwExtHost } {
+    if cmd_units.is_empty() || cmd_units[0u64] == 0u16 { return false }
+    let hwnd_ref = ShdocvwExtHost.get_dlg_item(hdlg, IDC_TYPE)
+    let .Some((ok, fitted)) = fit_text_to_window_ellipsified(hwnd_ref, cmd_units, NAME_ELLIPSIS_MAX_CCH, false) else {
+        return false
+    }
+    if !ok { return false }
+    let text_z = units_to_wide_z_capped(fitted.view_of(), TEXT_BUF_CCH - 1u64)
+    ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_NAME, text_z.view_of()) != WIN_FALSE
+}
+
+priv fn pack_set_dialog_publisher_hidden(hdlg: u64) needs { ShdocvwExtHost } {
+    let lbl = ShdocvwExtHost.get_dlg_item(hdlg, IDC_PUBLISHER_LABEL)
+    if lbl != 0u64 { let _ = ShdocvwExtHost.show_window(lbl, SW_HIDE) }
+    let val = ShdocvwExtHost.get_dlg_item(hdlg, IDC_PUBLISHER)
+    if val != 0u64 { hide_resource_and_resize(hdlg, val, MOVE_AFTER_PUBLISHER) }
+}
+
+priv fn pack_set_dialog_file_type(
+    hdlg: u64,
+    has_ext: bool,
+    ext_units: [u16],
+    hmod: u64,
+    use_xpsp2res: bool,
+) -> bool needs { ShdocvwExtHost } {
+    let resolved: Vec<u16> = []
+    let found = false
+    if has_ext && !ext_units.is_empty() {
+        if ShdocvwExtHost.assoc_query_friendly_doc_name(ext_units, TEXT_BUF_CCH) is .Some(friendly) {
+            resolved = trim_nul_u16(friendly.view_of())
+            found = true
+        }
+    }
+    if !found {
+        resolved = load_xpsp2res_string(hmod, use_xpsp2res, IDS_UNKNOWN_TYPE, TEXT_BUF_CCH) ?? []
+    }
+    let hwnd_ref = ShdocvwExtHost.get_dlg_item(hdlg, IDC_FROM)
+    if fit_text_to_window_ellipsified(hwnd_ref, resolved.view_of(), TYPE_ELLIPSIS_MAX_CCH, true) is .Some((_, fitted)) {
+        resolved = move fitted
+    }
+    let text_z = units_to_wide_z_capped(resolved.view_of(), TEXT_BUF_CCH - 1u64)
+    ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_TYPE, text_z.view_of()) != WIN_FALSE
+}
+
+priv fn pack_set_dialog_from_hidden(hdlg: u64) needs { ShdocvwExtHost } {
+    let lbl = ShdocvwExtHost.get_dlg_item(hdlg, IDC_FROM_LABEL)
+    if lbl != 0u64 { let _ = ShdocvwExtHost.show_window(lbl, SW_HIDE) }
+    let val = ShdocvwExtHost.get_dlg_item(hdlg, IDC_FROM)
+    if val != 0u64 { hide_resource_and_resize(hdlg, val, MOVE_AFTER_FROM) }
+}
+
+priv fn set_bold_font_on_control(ctrl: u64) -> u64 needs { ShdocvwExtHost } {
+    if ctrl == 0u64 { return 0u64 }
+    let cur = ctrl
+    let hfont = 0u64
+    let guard = 0u32
+    while cur != 0u64 && guard < 64u32 {
+        hfont = ShdocvwExtHost.send_message_w(cur, WM_GETFONT, 0u64, 0u64)
+        if hfont != 0u64 { break }
+        cur = ShdocvwExtHost.get_parent(cur)
+        guard += 1u32
+    }
+    if hfont == 0u64 { return 0u64 }
+    let .Some(lf) = ShdocvwExtHost.get_object_bytes(hfont, LOGFONTW_SIZE) else { return 0u64 }
+    if lf.len() < LF_WEIGHT_OFFSET + 4u64 { return 0u64 }
+    let patched = clone_u8_vec(lf)
+    let w = FW_BOLD.cast_unsigned()
+    patched[LF_WEIGHT_OFFSET] = (w & 0xFFu32).to_u8()
+    patched[LF_WEIGHT_OFFSET + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+    patched[LF_WEIGHT_OFFSET + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+    patched[LF_WEIGHT_OFFSET + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    let bold = ShdocvwExtHost.create_font_indirect_w(patched.view_of())
+    if bold != 0u64 {
+        let _ = ShdocvwExtHost.send_message_w(ctrl, WM_SETFONT, bold, 1u64)
+    }
+    bold
+}
+
+priv fn find_packager_session_idx(state: ShdocvwExtState, token: u64) -> Option<u64> {
+    let i = state.packager_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.packager_sessions[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pack_init_ui(
+    mut state: ShdocvwExtState,
+    hdlg: u64,
+    token: u64,
+) -> bool needs { ShdocvwExtHost } {
+    let cancel_btn = ShdocvwExtHost.get_dlg_item(hdlg, IDCANCEL)
+    if cancel_btn != 0u64 { let _ = ShdocvwExtHost.set_focus(cancel_btn) }
+
+    let save_btn = ShdocvwExtHost.get_dlg_item(hdlg, IDC_SAVE)
+    if save_btn != 0u64 {
+        let _ = ShdocvwExtHost.enable_window(save_btn, false)
+        let _ = ShdocvwExtHost.show_window(save_btn, SW_HIDE)
+        if ShdocvwExtHost.get_window_rect(save_btn) is .Some(rc) {
+            let (p0, _) = ShdocvwExtHost.map_window_points_from_screen(
+                hdlg,
+                Point { x: rc.left, y: rc.top },
+                Point { x: rc.right, y: rc.bottom },
+            )
+            let run_btn = ShdocvwExtHost.get_dlg_item(hdlg, IDC_RUN)
+            if run_btn != 0u64 {
+                let _ = ShdocvwExtHost.set_window_pos(run_btn, 0u64, p0.x, p0.y, 0i32, 0i32, SWP_NOSIZE | SWP_NOZORDER)
+            }
+        }
+    }
+
+    let hicon = ShdocvwExtHost.sh_get_file_info_icon("filename", FILE_ATTRIBUTE_NORMAL, SHGFI_ICON | SHGFI_USEFILEATTRIBUTES)
+    if hicon != 0u64 {
+        if find_packager_session_idx(state, token) is .Some(idx) {
+            state.packager_sessions[idx].file_icon = hicon
+        }
+        let prev = ShdocvwExtHost.send_dlg_item_message_w(hdlg, IDC_FILE_ICON, STM_SETICON, hicon, 0u64)
+        if prev != 0u64 { ShdocvwExtHost.destroy_icon(prev) }
+    }
+
+    let .Some(sidx) = find_packager_session_idx(state, token) else { return false }
+    let exe_units = clone_u16_vec(state.packager_sessions[sidx].exe_units)
+    let is_dangerous = state.packager_sessions[sidx].is_dangerous
+    let hmod = state.packager_sessions[sidx].hmod_xpsp2res
+    let use_xpsp2res = state.packager_sessions[sidx].use_xpsp2res
+    let base_title = clone_u16_vec(state.packager_sessions[sidx].base_title_units)
+
+    let is_application = false
+    if !exe_units.is_empty() {
+        let off = ShdocvwExtHost.path_find_extension_offset(exe_units.view_of())
+        if off < exe_units.len() && exe_units[off] != 0u16 {
+            let ext: Vec<u16> = []
+            for i in off..exe_units.len() { ext.push(exe_units[i]) }
+            if ShdocvwExtHost.assoc_get_perceived_type(ext.view_of()) is .Ok(pt) && pt == PERCEIVED_TYPE_APPLICATION {
+                is_application = true
+            }
+        }
+    }
+
+    let header_id = IDS_HEADER_OPEN
+    let footer_id = IDS_FOOTER_NONDANGEROUS
+    let warn_icon_id = IDI_INFO_SHIELD
+    let use_title_fmt = false
+    let topic = TOPIC_NON_DANGEROUS
+
+    if is_application {
+        let .Some(run_text) = load_xpsp2res_string(hmod, use_xpsp2res, IDS_BTN_RUN, 0x100u64) else { return false }
+        let run_z = units_to_wide_z(run_text.view_of())
+        if ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_RUN, run_z.view_of()) == WIN_FALSE { return false }
+        header_id = IDS_HEADER_RUN
+        footer_id = IDS_FOOTER_APP
+        warn_icon_id = IDI_WARN_SHIELD
+        use_title_fmt = true
+        topic = TOPIC_DANGEROUS
+    } else if is_dangerous {
+        footer_id = IDS_FOOTER_DANGEROUS
+        warn_icon_id = IDI_WARN_SHIELD
+        use_title_fmt = true
+        topic = TOPIC_DANGEROUS
+    }
+    if find_packager_session_idx(state, token) is .Some(idx) {
+        state.packager_sessions[idx].help_topic = topic
+    }
+
+    let .Some(header_u) = load_xpsp2res_string(hmod, use_xpsp2res, header_id, 0x100u64) else { return false }
+    let header_z = units_to_wide_z(header_u.view_of())
+    if ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_HEADER, header_z.view_of()) == WIN_FALSE { return false }
+
+    let .Some(footer_u) = load_xpsp2res_string(hmod, use_xpsp2res, footer_id, 0x100u64) else { return false }
+    let footer_z = units_to_wide_z(footer_u.view_of())
+    if ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_FOOTER, footer_z.view_of()) == WIN_FALSE { return false }
+
+    let caption_u = if use_title_fmt {
+        match load_xpsp2res_string(hmod, use_xpsp2res, IDS_TITLE_SECURITY_FMT, 0x100u64) {
+            .Some(fmt_u) => format_single_percent_s(fmt_u.view_of(), base_title.view_of(), TEXT_BUF_CCH)
+            .None => clone_u16_vec(base_title)
+        }
+    } else {
+        clone_u16_vec(base_title)
+    }
+    let caption_z = units_to_wide_z(caption_u.view_of())
+    if ShdocvwExtHost.set_window_text_w(hdlg, caption_z.view_of()) == WIN_FALSE { return false }
+
+    if use_xpsp2res && hmod != 0u64 {
+        let wicon = ShdocvwExtHost.load_icon_w(hmod, warn_icon_id)
+        if wicon != 0u64 {
+            let prev = ShdocvwExtHost.send_dlg_item_message_w(hdlg, IDC_WARN_ICON, STM_SETICON, wicon, 0u64)
+            if prev != 0u64 { ShdocvwExtHost.destroy_icon(prev) }
+        }
+    }
+
+    let header_ctrl = ShdocvwExtHost.get_dlg_item(hdlg, IDC_HEADER)
+    let bold = set_bold_font_on_control(header_ctrl)
+    if bold != 0u64 {
+        if find_packager_session_idx(state, token) is .Some(idx) {
+            state.packager_sessions[idx].bold_font = bold
+        }
+    }
+    true
+}
+
+priv fn pack_allow_download_command(delay: u32, tick: u32) -> bool needs { ShdocvwExtHost } {
+    if delay == 0u32 { return true }
+    if tick == 0u32 { return false }
+    wrap_sub_u32(ShdocvwExtHost.get_tick_count(), tick) > delay
+}
+
+/// Dialog procedure for `SafeOpenPromptForPackager` (`CB_SLOT_PACKAGER_DLGPROC`).
+pub fn safe_open_dlg_proc(
+    mut state: ShdocvwExtState,
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    let found_tok = 0u64
+    let i = state.packager_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.packager_sessions[i].tid == tid
+                && state.packager_sessions[i].token == lp
+                && state.packager_sessions[i].hwnd == 0u64
+            {
+                found_tok = state.packager_sessions[i].token
+                break
+            }
+        } else if state.packager_sessions[i].tid == tid && state.packager_sessions[i].hwnd == hdlg {
+            found_tok = state.packager_sessions[i].token
+            break
+        }
+    }
+    if found_tok == 0u64 { return 0u64 }
+
+    match msg {
+        WM_INITDIALOG => {
+            if find_packager_session_idx(state, found_tok) is .Some(idx) {
+                state.packager_sessions[idx].hwnd = hdlg
+            }
+            let _ = ShdocvwExtHost.set_window_long_ptr_w(hdlg, DWLP_USER, found_tok.cast_signed())
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_NAME)
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_TYPE)
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_FROM)
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_PUBLISHER)
+            ShdocvwExtHost.check_dlg_button(hdlg, IDC_ALWAYS_ASK, BST_CHECKED)
+            let delay = read_activation_delay_ms()
+            if find_packager_session_idx(state, found_tok) is .Some(idx) {
+                state.packager_sessions[idx].activate_delay = delay
+            }
+            let pflags = match find_packager_session_idx(state, found_tok) {
+                .Some(idx) => state.packager_sessions[idx].prompt_flags
+                .None => 0u32
+            }
+            if pflags != 1u32 {
+                let chk = ShdocvwExtHost.get_dlg_item(hdlg, IDC_ALWAYS_ASK)
+                if chk != 0u64 { hide_resource_and_resize(hdlg, chk, MOVE_AFTER_ALWAYS_ASK) }
+            }
+            let cmd_units = match find_packager_session_idx(state, found_tok) {
+                .Some(idx) => clone_u16_vec(state.packager_sessions[idx].cmd_units)
+                .None => []
+            }
+            if !pack_set_dialog_file_name(hdlg, cmd_units.view_of()) {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+                return 0u64
+            }
+            pack_set_dialog_publisher_hidden(hdlg)
+            let (has_ext, ext_u, hmod, use_xp): (bool, Vec<u16>, u64, bool) = match find_packager_session_idx(state, found_tok) {
+                .Some(idx) => (
+                    state.packager_sessions[idx].has_ext,
+                    clone_u16_vec(state.packager_sessions[idx].ext_units),
+                    state.packager_sessions[idx].hmod_xpsp2res,
+                    state.packager_sessions[idx].use_xpsp2res,
+                )
+                .None => (false, [], 0u64, false)
+            }
+            if !pack_set_dialog_file_type(hdlg, has_ext, ext_u.view_of(), hmod, use_xp) {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+                return 0u64
+            }
+            pack_set_dialog_from_hidden(hdlg)
+            if !pack_init_ui(mut state, hdlg, found_tok) {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+                return 0u64
+            }
+            0u64
+        }
+        WM_NCACTIVATE => {
+            let tick = if wp != 0u64 { ShdocvwExtHost.get_tick_count() } else { 0u32 }
+            if find_packager_session_idx(state, found_tok) is .Some(idx) {
+                state.packager_sessions[idx].activate_tick = tick
+            }
+            0u64
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            if id == IDCANCEL {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+            } else if id == IDC_RUN || id == IDC_SAVE {
+                let (delay, tick) = match find_packager_session_idx(state, found_tok) {
+                    .Some(idx) => (state.packager_sessions[idx].activate_delay, state.packager_sessions[idx].activate_tick)
+                    .None => (MIN_ACTIVATE_DELAY_MS, 0u32)
+                }
+                if pack_allow_download_command(delay, tick) {
+                    if ShdocvwExtHost.is_dlg_button_checked(hdlg, IDC_ALWAYS_ASK) == 0u32 {
+                        if find_packager_session_idx(state, found_tok) is .Some(idx) {
+                            state.packager_sessions[idx].prompt_flags = 2u32
+                        }
+                    }
+                    let res = if id == IDC_RUN { IDOK.to_i64() } else { IDC_SAVE_END_RESULT }
+                    let _ = ShdocvwExtHost.end_dialog(hdlg, res)
+                }
+            }
+            1u64
+        }
+        WM_NOTIFY => {
+            if guest_read_bytes(lp, 24u64) is .Some(nmhdr) {
+                let id_from = read_u64_le_vec(nmhdr, 8u64)
+                let code = read_i32_le_vec(nmhdr, 16u64)
+                if (code == NM_CLICK || code == NM_RETURN) && id_from == IDC_FOOTER.to_u64() {
+                    let topic = match find_packager_session_idx(state, found_tok) {
+                        .Some(idx) => state.packager_sessions[idx].help_topic.clone()
+                        .None => TOPIC_DANGEROUS
+                    }
+                    ShdocvwExtHost.sh_html_help_on_demand_w(hdlg, HELP_FILE_DEFAULT, HH_DISPLAY_TOPIC, topic)
+                }
+            }
+            1u64
+        }
+        WM_DESTROY => {
+            ShdocvwExtHost.sh_remove_default_dialog_font(hdlg)
+            let font = 0u64
+            let icon = 0u64
+            if find_packager_session_idx(state, found_tok) is .Some(idx) {
+                font = state.packager_sessions[idx].bold_font
+                state.packager_sessions[idx].bold_font = 0u64
+                icon = state.packager_sessions[idx].file_icon
+                state.packager_sessions[idx].file_icon = 0u64
+            }
+            if font != 0u64 { let _ = ShdocvwExtHost.delete_object(font) }
+            if icon != 0u64 { ShdocvwExtHost.destroy_icon(icon) }
+            0u64
+        }
+        WM_NCDESTROY => {
+            if find_packager_session_idx(state, found_tok) is .Some(idx) {
+                state.packager_sessions[idx].hwnd = 0u64
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+/// Build the 17-control `DLGTEMPLATE` matching `xpsp2res.dll` dialog `0x1140`.
+pub fn build_safe_open_dialog_template() -> Vec<u8> {
+    let dialog_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    dlg_push_u32(mut b, dialog_style)
+    dlg_push_u32(mut b, WS_EX_DLGMODALFRAME)
+    dlg_push_u16(mut b, 17u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_u16(mut b, 294u16)
+    dlg_push_u16(mut b, 176u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_str_z(mut b, "Open File")
+
+    dlg_add_item(mut b, CLASS_STATIC, IDC_FILE_ICON, SS_ICON, 7u16, 7u16, 20u16, 20u16, "")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_HEADER, SS_NOPREFIX, 36u16, 7u16, 248u16, 18u16, "Do you want to open this file?")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_STATIC_LABEL, 0u32, 36u16, 30u16, 28u16, 10u16, "Name:")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_NAME, SS_NOPREFIX, 66u16, 30u16, 220u16, 10u16, "")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_PUBLISHER_LABEL, 0u32, 36u16, 44u16, 34u16, 10u16, "Publisher:")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_PUBLISHER, SS_NOPREFIX, 72u16, 44u16, 214u16, 10u16, "")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_TYPE_LABEL, 0u32, 36u16, 58u16, 28u16, 10u16, "Type:")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_TYPE, SS_NOPREFIX, 66u16, 58u16, 220u16, 10u16, "")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_FROM_LABEL, 0u32, 36u16, 72u16, 28u16, 10u16, "From:")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_FROM, SS_NOPREFIX, 66u16, 72u16, 220u16, 10u16, "")
+    dlg_add_item(mut b, CLASS_BUTTON, IDC_RUN, WS_TABSTOP | BS_PUSHBUTTON, 128u16, 92u16, 50u16, 14u16, "&Open")
+    dlg_add_item(mut b, CLASS_BUTTON, IDC_SAVE, WS_TABSTOP | BS_PUSHBUTTON, 182u16, 92u16, 50u16, 14u16, "&Save")
+    dlg_add_item(mut b, CLASS_BUTTON, IDCANCEL, WS_TABSTOP | BS_DEFPUSHBUTTON, 236u16, 92u16, 50u16, 14u16, "Cancel")
+    dlg_add_item(mut b, CLASS_BUTTON, IDC_ALWAYS_ASK, WS_TABSTOP | BS_AUTOCHECKBOX, 7u16, 112u16, 270u16, 10u16, "&Always ask before opening this file")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_SEPARATOR, SS_ETCHEDHORZ, 7u16, 128u16, 280u16, 1u16, "")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_WARN_ICON, SS_ICON, 7u16, 136u16, 20u16, 20u16, "")
+    dlg_add_item(mut b, CLASS_STATIC, IDC_FOOTER, SS_NOPREFIX, 36u16, 136u16, 248u16, 30u16, "")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// `shdocvw.dll` `#229` (`-noname` `SafeOpenPromptForPackager`).
+pub fn safe_open_prompt_for_packager(
+    mut state: ShdocvwExtState,
+    hwnd: u64,
+    psz_command_line_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    if hwnd != 0u64 {
+        let .Some(w) = ShdocvwExtHost.window_snap(hwnd) else {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return WIN_FALSE
+        }
+        if w.tid != tid {
+            set_last_error(ERROR_WINDOW_OF_OTHER_THREAD)
+            return WIN_FALSE
+        }
+    }
+    if psz_command_line_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let .Some(cmd_units) = read_wide_bounded(psz_command_line_va, MAX_WIDE_SCAN) else {
+        set_last_error(ERROR_NOACCESS)
+        return WIN_FALSE
+    }
+    if cmd_units.is_empty() { return WIN_FALSE }
+
+    if !ShdocvwExtHost.is_interactive_gui() && !ShdocvwExtHost.has_modal_driver() {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return WIN_FALSE
+    }
+
+    let raw_exe_len = find_executable_name_len(cmd_units.view_of())
+    let exe_len = if raw_exe_len < MAX_PATH_CCH - 1u64 { raw_exe_len } else { MAX_PATH_CCH - 1u64 }
+    let exe_units: Vec<u16> = Vec.with_capacity(exe_len)
+    for i in 0u64..exe_len { exe_units.push(cmd_units[i]) }
+
+    let has_ext = false
+    let ext_units: Vec<u16> = []
+    let is_dangerous = false
+    if !exe_units.is_empty() {
+        has_ext = true
+        let off = ShdocvwExtHost.path_find_extension_offset(exe_units.view_of())
+        if off < exe_units.len() && exe_units[off] != 0u16 {
+            for i in off..exe_units.len() { ext_units.push(exe_units[i]) }
+            is_dangerous = ShdocvwExtHost.assoc_is_dangerous(ext_units.view_of())
+                || ShdocvwExtHost.assoc_is_dangerous(exe_units.view_of())
+        }
+    }
+
+    let hmod_xpsp2res = try_load_xpsp2res()
+    let use_xpsp2res = hmod_xpsp2res != 0u64
+    if use_xpsp2res {
+        let saved = get_last_error()
+        let has_dlg = ShdocvwExtHost.has_dialog_resource(hmod_xpsp2res, IDD_SAFEOPEN)
+        set_last_error(saved)
+        if !has_dlg {
+            let s2 = get_last_error()
+            ShdocvwExtHost.free_library(hmod_xpsp2res)
+            set_last_error(s2)
+            return WIN_FALSE
+        }
+    }
+
+    let base_title_units = load_xpsp2res_string(hmod_xpsp2res, use_xpsp2res, IDS_TITLE_OPEN_FILE, TEXT_BUF_CCH) ?? []
+    let token = next_seq_id(mut state)
+    state.packager_sessions.push(PackagerDialogSession {
+        token
+        tid
+        hwnd: 0u64
+        cmd_units: move cmd_units
+        exe_units: move exe_units
+        has_ext
+        ext_units: move ext_units
+        base_title_units: move base_title_units
+        is_dangerous
+        hmod_xpsp2res
+        use_xpsp2res
+        prompt_flags: 0u32
+        activate_tick: 0u32
+        activate_delay: MIN_ACTIVATE_DELAY_MS
+        help_topic: TOPIC_DANGEROUS
+        file_icon: 0u64
+        bold_font: 0u64
+    })
+
+    let proc_va = internal_cb_va(state, CB_SLOT_PACKAGER_DLGPROC)
+    let dlg_ret = if use_xpsp2res {
+        ShdocvwExtHost.dialog_box_param_w(hmod_xpsp2res, IDD_SAFEOPEN, hwnd, proc_va, token.cast_signed())
+    } else {
+        let tpl = build_safe_open_dialog_template()
+        ShdocvwExtHost.dialog_box_indirect_param_w(tpl.view_of(), hwnd, proc_va, token.cast_signed())
+    }
+
+    if find_packager_session_idx(state, token) is .Some(idx) {
+        if (try state.packager_sessions.remove(idx)) is .Ok(rem) {
+            if rem.bold_font != 0u64 { let _ = ShdocvwExtHost.delete_object(rem.bold_font) }
+            if rem.file_icon != 0u64 { ShdocvwExtHost.destroy_icon(rem.file_icon) }
+        }
+    }
+    if use_xpsp2res {
+        let saved = get_last_error()
+        ShdocvwExtHost.free_library(hmod_xpsp2res)
+        set_last_error(saved)
+    }
+    bool_to_win(dlg_ret == IDOK.to_i64())
+}

@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/winlist.rs.
+// Ordinal numbers from Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Interface and PIDL argument handling follow Wine 12.0-rc2
+// include/exdisp.idl (Copyright 2001 John R. Sheets for CodeWeavers,
+// 2003 Alexandre Julliard, 2004 Jacek Caban), dlls/shell32/shlfolder.c
+// (Copyright 1997 Marcus Meissner, 1998, 1999, 2002 Juergen Schmied), and
+// programs/explorer/desktop.c (Copyright 2006 Alexandre Julliard, 2013 Hans
+// Leidekker for CodeWeavers), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `shdocvw.dll` WinList (`WinList_Init` @ 110, `#111`, `#177`–`#181`, `#219`).
+/// Keeps apartment-bound `IShellWindows` interfaces cached per acquiring thread
+/// inside `ShdocvwExtState.winlist_caches` with explicit reference counting so
+/// in-flight calls retain the object across a reentrant `terminate()`, and a
+/// pending `CreateInstance` cannot repopulate a terminated collection.
+namespace win32_shdocvw_ext
+
+priv const WL_CLSCTX_LOCAL_SERVER: u32 = 4u32
+priv const WL_SWC_EXPLORER: u64 = 0u64
+priv const WL_SWFO_NEEDDISPATCH: u64 = 1u64
+
+priv fn winlist_obj_new(mut state: ShdocvwExtState, ptr: u64) -> u64 {
+    let id = next_seq_id(mut state)
+    state.winlist_objs.insert(id, WinListWindows { ptr, refs: 1u32 })
+    id
+}
+
+priv fn winlist_obj_inc(mut state: ShdocvwExtState, id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let .Some(obj) = state.winlist_objs.remove(id) else { return 0u64 }
+    let next = obj
+    next.refs = wrap_add_u32(next.refs, 1u32)
+    state.winlist_objs.insert(id, next)
+    id
+}
+
+priv fn winlist_obj_ptr(state: ShdocvwExtState, id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    match state.winlist_objs.get_cloned(id) {
+        .Some(obj) => obj.ptr
+        .None => 0u64
+    }
+}
+
+priv fn winlist_obj_dec(
+    mut state: ShdocvwExtState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if id == 0u64 { return }
+    let .Some(obj) = state.winlist_objs.remove(id) else { return }
+    if obj.refs <= 1u32 {
+        if obj.ptr != 0u64 {
+            checked_release_raw(obj.ptr)
+        }
+        ShdocvwExtHost.unlock_module()
+    } else {
+        let next = obj
+        next.refs = next.refs - 1u32
+        state.winlist_objs.insert(id, next)
+    }
+}
+
+priv fn winlist_create(
+    mut state: ShdocvwExtState,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(registered) = ShdocvwExtHost.find_registered_class_object(clsid_shell_windows(), WL_CLSCTX_LOCAL_SERVER) else {
+        return .Err(REGDB_E_CLASSNOTREG)
+    }
+    let (qi_hr, factory) = checked_qi_heap(mut state, registered, iid_iclassfactory())
+    checked_release_raw(registered)
+    if qi_hr < 0i32 || factory == 0u64 {
+        return .Err(if qi_hr < 0i32 { qi_hr } else { E_NOINTERFACE })
+    }
+    let scratch = heap_alloc(mut state, 24u64)
+    if scratch == 0u64 {
+        checked_release_raw(factory)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let iid = iid_ishell_windows()
+    let _ = (try port_guest_mem.write_from(scratch, iid.bytes)).is_ok()
+    let out_va = scratch + 16u64
+    wr_u64_raw(out_va, 0u64)
+    let call_res = checked_call8(factory, 3u64, 0u64, scratch, out_va, 0u64, 0u64, 0u64, 0u64)
+    let object = rd_u64_raw(out_va)
+    heap_free(mut state, scratch)
+    checked_release_raw(factory)
+    let raw_hr = match call_res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => return .Err(E_NOINTERFACE)
+    }
+    if raw_hr < 0i32 {
+        return .Err(raw_hr)
+    }
+    if object == 0u64 {
+        return .Err(E_NOINTERFACE)
+    }
+    ShdocvwExtHost.lock_module()
+    .Ok(winlist_obj_new(mut state, object))
+}
+
+priv fn winlist_collection(
+    mut state: ShdocvwExtState,
+    allow_create: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    let cache = state.winlist_caches.get_cloned(tid) ?? WinListCache {}
+    if cache.current_id != 0u64 {
+        let kept = winlist_obj_inc(mut state, cache.current_id)
+        if kept != 0u64 { return .Ok(kept) }
+    }
+    if !allow_create || cache.opening {
+        return .Err(CO_E_OBJNOTCONNECTED)
+    }
+    let generation = cache.generation
+    let opening_cache = cache
+    opening_cache.opening = true
+    state.winlist_caches.insert(tid, opening_cache)
+
+    let created = winlist_create(mut state)
+
+    let post = state.winlist_caches.get_cloned(tid) ?? WinListCache {}
+    let next_cache = post
+    next_cache.opening = false
+    if post.generation != generation {
+        state.winlist_caches.insert(tid, next_cache)
+        if created is .Ok(cid) {
+            winlist_obj_dec(mut state, cid)
+        }
+        return .Err(CO_E_OBJNOTCONNECTED)
+    }
+    match created {
+        .Ok(cid) => {
+            next_cache.current_id = winlist_obj_inc(mut state, cid)
+            state.winlist_caches.insert(tid, next_cache)
+            .Ok(cid)
+        }
+        .Err(hr) => {
+            state.winlist_caches.insert(tid, next_cache)
+            .Err(hr)
+        }
+    }
+}
+
+/// `shdocvw.dll` `WinList_Init` (ordinal `110`).
+pub fn winlist_initialize(
+    mut state: ShdocvwExtState,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    match winlist_collection(mut state, true) {
+        .Ok(id) => {
+            winlist_obj_dec(mut state, id)
+            1u32
+        }
+        .Err(_) => 0u32
+    }
+}
+
+/// `shdocvw.dll` `#111` (`-noname` `WinList_Terminate`).
+pub fn winlist_terminate(
+    mut state: ShdocvwExtState,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    let cache = state.winlist_caches.get_cloned(tid) ?? WinListCache {}
+    let old_id = cache.current_id
+    let next = cache
+    next.generation = wrap_add_u64(cache.generation, 1u64)
+    next.current_id = 0u64
+    state.winlist_caches.insert(tid, next)
+    if old_id != 0u64 {
+        winlist_obj_dec(mut state, old_id)
+    }
+}
+
+/// `shdocvw.dll` `#179` (`-noname` `WinList_GetShellWindows`).
+pub fn winlist_get_shell_windows(
+    mut state: ShdocvwExtState,
+    create_flag: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    match winlist_collection(mut state, create_flag != WIN_FALSE) {
+        .Ok(id) => {
+            let ptr = winlist_obj_ptr(state, id)
+            if ptr != 0u64 {
+                let _ = checked_add_ref(ptr)
+            }
+            winlist_obj_dec(mut state, id)
+            ptr
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn alloc_location_variants(
+    mut state: ShdocvwExtState,
+    pidl_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let bytes = ShdocvwExtHost.il_get_size(pidl_va)
+    if bytes < 2u32 { return .Err(E_INVALIDARG) }
+    // 48 bytes: [0..24] location VARIANT, [24..48] root VARIANT (VT_EMPTY).
+    let buf = heap_alloc(mut state, 48u64)
+    if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = ShdocvwExtHost.init_variant_from_buffer(pidl_va, bytes, buf)
+    if hr < 0i32 {
+        heap_free(mut state, buf)
+        return .Err(hr)
+    }
+    .Ok(buf)
+}
+
+priv fn free_location_variants(
+    mut state: ShdocvwExtState,
+    buf: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    ShdocvwExtHost.variant_clear(buf)
+    heap_free(mut state, buf)
+}
+
+/// `shdocvw.dll` `#177` (`-noname` `WinList_NotifyNewLocation`).
+pub fn winlist_notify_location(
+    mut state: ShdocvwExtState,
+    windows_va: u64,
+    cookie: i32,
+    pidl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if windows_va == 0u64 { return E_POINTER }
+    let buf = match alloc_location_variants(mut state, pidl_va) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let res = checked_call8(windows_va, 13u64, cookie.cast_unsigned().to_u64(), buf, 0u64, 0u64, 0u64, 0u64, 0u64)
+    free_location_variants(mut state, buf)
+    match res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => E_NOINTERFACE
+    }
+}
+
+/// `shdocvw.dll` `#178` (`-noname` `WinList_FindFolderWindow`).
+pub fn winlist_find_folder(
+    mut state: ShdocvwExtState,
+    pidl_va: u64,
+    _unused: u32,
+    hwnd_out_va: u64,
+    browser_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if browser_out_va != 0u64 && ShdocvwExtHost.is_accessible(browser_out_va, 8u64, true) {
+        wr_u64_raw(browser_out_va, 0u64)
+    }
+    if hwnd_out_va != 0u64 && ShdocvwExtHost.is_accessible(hwnd_out_va, 4u64, true) {
+        wr_u32_raw(hwnd_out_va, 0u32)
+    }
+    let buf = match alloc_location_variants(mut state, pidl_va) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let win_id = match winlist_collection(mut state, true) {
+        .Ok(id) => id
+        .Err(hr) => {
+            free_location_variants(mut state, buf)
+            return hr
+        }
+    }
+    let out_scratch = heap_alloc(mut state, 16u64)
+    if out_scratch == 0u64 {
+        winlist_obj_dec(mut state, win_id)
+        free_location_variants(mut state, buf)
+        return E_OUTOFMEMORY
+    }
+    let handle_va = out_scratch
+    let disp_va = out_scratch + 8u64
+    let options = if browser_out_va == 0u64 { 0u64 } else { WL_SWFO_NEEDDISPATCH }
+    let ptr = winlist_obj_ptr(state, win_id)
+    let res = checked_call8(
+        ptr,
+        15u64,
+        buf,
+        buf + 24u64,
+        WL_SWC_EXPLORER,
+        handle_va,
+        options,
+        disp_va,
+        0u64,
+    )
+    let handle_val = rd_u32_raw(handle_va)
+    let dispatch_ptr = rd_u64_raw(disp_va)
+    heap_free(mut state, out_scratch)
+
+    let hr = match res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => {
+            if dispatch_ptr != 0u64 { checked_release_raw(dispatch_ptr) }
+            winlist_obj_dec(mut state, win_id)
+            free_location_variants(mut state, buf)
+            return E_NOINTERFACE
+        }
+    }
+    if hr != S_OK {
+        if dispatch_ptr != 0u64 { checked_release_raw(dispatch_ptr) }
+        winlist_obj_dec(mut state, win_id)
+        free_location_variants(mut state, buf)
+        return hr
+    }
+    let final_hr = S_OK
+    if browser_out_va != 0u64 {
+        if dispatch_ptr == 0u64 {
+            final_hr = E_NOINTERFACE
+        } else {
+            let (qhr, app_ptr) = checked_qi_heap(mut state, dispatch_ptr, iid_iwebbrowser_app())
+            checked_release_raw(dispatch_ptr)
+            if qhr < 0i32 || app_ptr == 0u64 {
+                final_hr = if qhr < 0i32 { qhr } else { E_NOINTERFACE }
+            } else if ShdocvwExtHost.is_accessible(browser_out_va, 8u64, true) {
+                wr_u64_raw(browser_out_va, app_ptr)
+            } else {
+                checked_release_raw(app_ptr)
+                final_hr = E_POINTER
+            }
+        }
+    } else if dispatch_ptr != 0u64 {
+        checked_release_raw(dispatch_ptr)
+    }
+    if final_hr == S_OK && hwnd_out_va != 0u64 && ShdocvwExtHost.is_accessible(hwnd_out_va, 4u64, true) {
+        wr_u32_raw(hwnd_out_va, handle_val)
+    }
+    winlist_obj_dec(mut state, win_id)
+    free_location_variants(mut state, buf)
+    final_hr
+}
+
+/// `shdocvw.dll` `#180` (`-noname` `WinList_RegisterPending`).
+pub fn winlist_register_pending(
+    mut state: ShdocvwExtState,
+    thread_id: u32,
+    pidl_va: u64,
+    _unused: u32,
+    cookie_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if cookie_out_va == 0u64 { return E_POINTER }
+    let buf = match alloc_location_variants(mut state, pidl_va) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let win_id = match winlist_collection(mut state, true) {
+        .Ok(id) => id
+        .Err(hr) => {
+            free_location_variants(mut state, buf)
+            return hr
+        }
+    }
+    let val_va = heap_alloc(mut state, 8u64)
+    if val_va == 0u64 {
+        winlist_obj_dec(mut state, win_id)
+        free_location_variants(mut state, buf)
+        return E_OUTOFMEMORY
+    }
+    let ptr = winlist_obj_ptr(state, win_id)
+    let res = checked_call8(
+        ptr,
+        11u64,
+        thread_id.to_u64(),
+        buf,
+        buf + 24u64,
+        WL_SWC_EXPLORER,
+        val_va,
+        0u64,
+        0u64,
+    )
+    let val = rd_u32_raw(val_va)
+    heap_free(mut state, val_va)
+    winlist_obj_dec(mut state, win_id)
+    free_location_variants(mut state, buf)
+    let hr = match res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => return E_NOINTERFACE
+    }
+    if hr == S_OK && ShdocvwExtHost.is_accessible(cookie_out_va, 4u64, true) {
+        wr_u32_raw(cookie_out_va, val)
+    }
+    hr
+}
+
+/// `shdocvw.dll` `#181` (`-noname` `WinList_Revoke`).
+pub fn winlist_revoke(
+    mut state: ShdocvwExtState,
+    cookie: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let win_id = match winlist_collection(mut state, true) {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    let ptr = winlist_obj_ptr(state, win_id)
+    let res = checked_call8(ptr, 12u64, cookie.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    winlist_obj_dec(mut state, win_id)
+    match res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => E_NOINTERFACE
+    }
+}
+
+/// `shdocvw.dll` `#219` (`-noname` `WinList_Equal` / `_ILIsEqual`).
+pub fn winlist_equal(
+    first_va: u64,
+    second_va: u64,
+    _unknown: i32,
+) -> i32 needs { ShdocvwExtHost } {
+    ShdocvwExtHost.il_is_equal(first_va, second_va)
+}

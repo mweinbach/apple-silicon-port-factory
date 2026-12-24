@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/reset450.rs (LGPL-2.1-or-later).
+// Ordinal slot follows Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Modal confirmation dialog `0x6005`, `reset_web_settings_dlg_proc`
+/// (`CB_SLOT_RESET_DLGPROC`), and `shdocvw.dll` `#223` (`-noname`
+/// `ResetWebSettings`).
+namespace win32_shdocvw_ext
+
+priv const IDC_RESET_HOME_PAGE: i32 = 0x6006i32
+priv const IDC_RESET_PROMPT_TEXT: i32 = 0xFFFFi32
+priv const IDS_RESET_TITLE: u32 = 0x6002u32
+priv const IDS_RESET_SUCCESS: u32 = 0x6003u32
+priv const IDS_RESET_FAILURE: u32 = 0x6004u32
+priv const MAX_RES_STRING_CCH: u64 = 0x400u64
+
+priv const MB_OK: u32 = 0x0000_0000u32
+priv const MB_ICONEXCLAMATION: u32 = 0x0000_0030u32
+priv const MB_ICONINFORMATION: u32 = 0x0000_0040u32
+priv const WINDOWPOS_FLAGS_OFFSET: u64 = 32u64 // Win64 WINDOWPOS: hwnd(8)+after(8)+x(4)+y(4)+cx(4)+cy(4)+flags(4)
+priv const WINDOWPOS_SIZE: u64 = 40u64
+
+@derive(Copy, Eq, Show)
+priv enum ResetButtonKind {
+    NoneKind
+    PushButton
+    CheckBox
+}
+
+priv fn load_shdoclc_string(res_id: u32, fallback: str) -> str needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let saved = get_last_error()
+    let loaded = ShdocvwExtHost.load_shdoclc_string(res_id, MAX_RES_STRING_CCH)
+    set_last_error(saved)
+    match loaded {
+        .Some(s) => if s.is_empty() { fallback.clone() } else { move s }
+        .None => fallback.clone()
+    }
+}
+
+/// Build the 4-control `DLGTEMPLATE` matching WS03 `shdoclc.dll` dialog `0x6005`.
+pub fn build_reset_web_settings_template(title: str) -> Vec<u8> {
+    let dialog_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    dlg_push_u32(mut b, dialog_style)
+    dlg_push_u32(mut b, WS_EX_DLGMODALFRAME)
+    dlg_push_u16(mut b, 4u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_u16(mut b, 240u16)
+    dlg_push_u16(mut b, 96u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_u16(mut b, 0u16)
+    dlg_push_str_z(mut b, title)
+
+    dlg_add_item(
+        mut b, CLASS_STATIC, IDC_RESET_PROMPT_TEXT, SS_NOPREFIX,
+        10u16, 10u16, 220u16, 32u16,
+        "Do you want to reset your Internet Explorer Web settings to their original defaults?",
+    )
+    dlg_add_item(
+        mut b, CLASS_BUTTON, IDC_RESET_HOME_PAGE, WS_TABSTOP | BS_AUTOCHECKBOX,
+        10u16, 48u16, 220u16, 12u16,
+        "&Also reset my home page",
+    )
+    dlg_add_item(
+        mut b, CLASS_BUTTON, IDYES, WS_TABSTOP | BS_DEFPUSHBUTTON,
+        124u16, 72u16, 50u16, 14u16,
+        "&Yes",
+    )
+    dlg_add_item(
+        mut b, CLASS_BUTTON, IDNO, WS_TABSTOP | BS_PUSHBUTTON,
+        180u16, 72u16, 50u16, 14u16,
+        "&No",
+    )
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn center_window_on_desktop(hdlg: u64) needs { ShdocvwExtHost } {
+    let desktop = ShdocvwExtHost.get_desktop_window()
+    if desktop == 0u64 { return }
+    let .Some(rc_dlg) = ShdocvwExtHost.get_window_rect(hdlg) else { return }
+    let .Some(rc_desk) = ShdocvwExtHost.get_window_rect(desktop) else { return }
+    let dlg_w = sat_sub_i32(rc_dlg.right, rc_dlg.left)
+    let dlg_h = sat_sub_i32(rc_dlg.bottom, rc_dlg.top)
+    let desk_w = sat_sub_i32(rc_desk.right, rc_desk.left)
+    let desk_h = sat_sub_i32(rc_desk.bottom, rc_desk.top)
+    let x = sat_add_i32(rc_desk.left, sat_sub_i32(desk_w, dlg_w) / 2i32)
+    let y = sat_add_i32(rc_desk.top, sat_sub_i32(desk_h, dlg_h) / 2i32)
+    let _ = ShdocvwExtHost.set_window_pos(hdlg, 0u64, x, y, 0i32, 0i32, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+}
+
+priv fn validate_reset_owner(owner: u64) -> Result<(bool, WinIdentityRef), u32> needs { ShdocvwExtHost } {
+    if owner == 0u64 { return .Ok((false, WinIdentityRef {})) }
+    let .Some(w) = ShdocvwExtHost.window_snap(owner) else { return .Err(ERROR_INVALID_WINDOW_HANDLE) }
+    if w.tid != ShdocvwExtHost.current_tid() { return .Err(ERROR_WINDOW_OF_OTHER_THREAD) }
+    if w.destroying { return .Err(ERROR_INVALID_WINDOW_HANDLE) }
+    if w.wndproc != 0u64 && !w.wndproc_is_typed_host && !ShdocvwExtHost.is_valid_callback(w.wndproc) {
+        return .Err(ERROR_INVALID_WINDOW_HANDLE)
+    }
+    .Ok((true, WinIdentityRef { hwnd: w.hwnd, identity: w.identity }))
+}
+
+priv fn revalidate_reset_owner(
+    owner: u64,
+    has_orig: bool,
+    orig: WinIdentityRef,
+) -> Result<(), u32> needs { ShdocvwExtHost } {
+    match validate_reset_owner(owner) {
+        .Ok((has_after, after)) => {
+            if !has_orig && !has_after { return .Ok(()) }
+            if has_orig && has_after && orig.identity == after.identity && orig.hwnd == after.hwnd {
+                return .Ok(())
+            }
+            .Err(ERROR_INVALID_WINDOW_HANDLE)
+        }
+        .Err(code) => .Err(code)
+    }
+}
+
+priv fn reset_button_style_matches(style: u32, kind: ResetButtonKind) -> bool {
+    match kind {
+        .NoneKind => true
+        .PushButton => (style & BS_TYPEMASK) <= BS_DEFPUSHBUTTON
+        .CheckBox => (style & BS_TYPEMASK) == BS_AUTOCHECKBOX
+    }
+}
+
+priv fn reset_capture_control(
+    hdlg: u64,
+    id: i32,
+    is_button: bool,
+    kind: ResetButtonKind,
+    require_native: bool,
+) -> Result<WinIdentityRef, u32> needs { ShdocvwExtHost } {
+    let ctrl = ShdocvwExtHost.get_dlg_item(hdlg, id)
+    if ctrl == 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let .Some(w) = ShdocvwExtHost.window_snap(ctrl) else { return .Err(ERROR_INVALID_DATA) }
+    let want_cls = if is_button { "Button" } else { "Static" }
+    let proc_ok = if is_button { w.wndproc_is_button } else { w.wndproc_is_static }
+    if w.tid != ShdocvwExtHost.current_tid()
+        || !w.is_system_class
+        || !eq_ignore_ascii_case(w.class_name, want_cls)
+        || w.parent != hdlg
+        || w.id != id.to_i64().cast_unsigned()
+        || w.destroying
+        || !proc_ok
+        || !reset_button_style_matches(w.style, kind)
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if require_native && !w.native_control {
+        return .Err(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    .Ok(WinIdentityRef { hwnd: w.hwnd, identity: w.identity })
+}
+
+priv fn find_reset_session_idx(state: ShdocvwExtState, token: u64) -> Option<u64> {
+    let i = state.reset_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.reset_sessions[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reset_verify_dialog_live(
+    state: ShdocvwExtState,
+    token: u64,
+    hdlg: u64,
+) -> Option<WindowSnap> needs { ShdocvwExtHost } {
+    let .Some(idx) = find_reset_session_idx(state, token) else { return .None }
+    if hdlg == 0u64 || state.reset_sessions[idx].hwnd != hdlg || !state.reset_sessions[idx].has_dlg {
+        return .None
+    }
+    let exp = state.reset_sessions[idx].dlg_ref
+    let .Some(live) = ShdocvwExtHost.window_snap(hdlg) else { return .None }
+    if live.identity != exp.identity || live.tid != ShdocvwExtHost.current_tid() { return .None }
+    if live.destroying || !live.wndproc_is_def_dlg_w { return .None }
+    .Some(move live)
+}
+
+priv fn reset_dialog_is_visible(
+    state: ShdocvwExtState,
+    token: u64,
+    hdlg: u64,
+) -> bool needs { ShdocvwExtHost } {
+    match reset_verify_dialog_live(state, token, hdlg) {
+        .Some(w) => w.visible
+        .None => false
+    }
+}
+
+priv fn reset_verify_control(
+    state: ShdocvwExtState,
+    token: u64,
+    hdlg: u64,
+    id: i32,
+    is_button: bool,
+    kind: ResetButtonKind,
+    require_native: bool,
+    has_exp: bool,
+    exp: WinIdentityRef,
+) -> Option<u64> needs { ShdocvwExtHost } {
+    if reset_verify_dialog_live(state, token, hdlg).is_none() || !has_exp { return .None }
+    let ctrl = ShdocvwExtHost.get_dlg_item(hdlg, id)
+    if ctrl == 0u64 || ctrl != exp.hwnd { return .None }
+    let .Some(live) = ShdocvwExtHost.window_snap(ctrl) else { return .None }
+    let want_cls = if is_button { "Button" } else { "Static" }
+    let proc_ok = if is_button { live.wndproc_is_button } else { live.wndproc_is_static }
+    if live.identity != exp.identity
+        || live.tid != ShdocvwExtHost.current_tid()
+        || !live.is_system_class
+        || !eq_ignore_ascii_case(live.class_name, want_cls)
+        || live.parent != hdlg
+        || live.id != id.to_i64().cast_unsigned()
+        || live.destroying
+        || !proc_ok
+        || !reset_button_style_matches(live.style, kind)
+        || (require_native && !live.native_control)
+    {
+        return .None
+    }
+    .Some(ctrl)
+}
+
+priv fn reset_verify_all_controls(
+    state: ShdocvwExtState,
+    token: u64,
+    hdlg: u64,
+) -> bool needs { ShdocvwExtHost } {
+    let .Some(idx) = find_reset_session_idx(state, token) else { return false }
+    let req = state.reset_sessions[idx].require_native
+    let hp = state.reset_sessions[idx].has_prompt
+    let pr = state.reset_sessions[idx].prompt_ref
+    let hc = state.reset_sessions[idx].has_chk
+    let cr = state.reset_sessions[idx].chk_ref
+    let hy = state.reset_sessions[idx].has_yes
+    let yr = state.reset_sessions[idx].yes_ref
+    let hn = state.reset_sessions[idx].has_no
+    let nr = state.reset_sessions[idx].no_ref
+    if reset_verify_control(state, token, hdlg, IDC_RESET_PROMPT_TEXT, false, .NoneKind, false, hp, pr).is_none() {
+        return false
+    }
+    if reset_verify_control(state, token, hdlg, IDC_RESET_HOME_PAGE, true, .CheckBox, req, hc, cr).is_none() {
+        return false
+    }
+    if reset_verify_control(state, token, hdlg, IDYES, true, .PushButton, req, hy, yr).is_none() {
+        return false
+    }
+    reset_verify_control(state, token, hdlg, IDNO, true, .PushButton, req, hn, nr).is_some()
+}
+
+priv fn reset_abort(
+    mut state: ShdocvwExtState,
+    token: u64,
+    hdlg: u64,
+    hr: i32,
+    code: u32,
+) needs { ShdocvwExtHost } {
+    let .Some(idx) = find_reset_session_idx(state, token) else { return }
+    if state.reset_sessions[idx].phase == .Closed { return }
+    state.reset_sessions[idx].phase = .Closed
+    state.reset_sessions[idx].outcome = .Aborted { hr, code }
+    state.reset_sessions[idx].ended_by_us = false
+    if hdlg != 0u64 { let _ = ShdocvwExtHost.end_dialog(hdlg, -1i64) }
+}
+
+priv fn reset_decline(
+    mut state: ShdocvwExtState,
+    token: u64,
+    hdlg: u64,
+) needs { ShdocvwExtHost } {
+    let .Some(idx) = find_reset_session_idx(state, token) else { return }
+    if state.reset_sessions[idx].phase != .Open { return }
+    state.reset_sessions[idx].phase = .Closed
+    state.reset_sessions[idx].outcome = .Declined
+    state.reset_sessions[idx].ended_by_us = true
+    let _ = ShdocvwExtHost.end_dialog(hdlg, 0i64)
+}
+
+priv fn reset_check_owner_and_out(
+    state: ShdocvwExtState,
+    token: u64,
+) -> Result<(), (i32, u32)> needs { ShdocvwExtHost } {
+    let .Some(idx) = find_reset_session_idx(state, token) else {
+        return .Err((hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA))
+    }
+    let owner = state.reset_sessions[idx].owner
+    let has_o = state.reset_sessions[idx].has_owner
+    let oref = state.reset_sessions[idx].owner_ref
+    let out = state.reset_sessions[idx].output
+    if revalidate_reset_owner(owner, has_o, oref) is .Err(code) {
+        return .Err((hresult_from_win32(code), code))
+    }
+    if out.active && !output_span_still_valid(out) {
+        return .Err((E_POINTER, ERROR_NOACCESS))
+    }
+    .Ok(())
+}
+
+/// Dialog procedure for `ResetWebSettings` (`CB_SLOT_RESET_DLGPROC`).
+pub fn reset_web_settings_dlg_proc(
+    mut state: ShdocvwExtState,
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    let found_tok = 0u64
+    let i = state.reset_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.reset_sessions[i].tid == tid
+                && state.reset_sessions[i].token == lp
+                && state.reset_sessions[i].hwnd == 0u64
+                && state.reset_sessions[i].phase == .Init
+            {
+                found_tok = state.reset_sessions[i].token
+                break
+            }
+        } else if state.reset_sessions[i].tid == tid && state.reset_sessions[i].hwnd == hdlg {
+            found_tok = state.reset_sessions[i].token
+            break
+        }
+    }
+    if found_tok == 0u64 { return 0u64 }
+
+    match msg {
+        WM_INITDIALOG => {
+            let dlg_ok: Option<WinIdentityRef> = match ShdocvwExtHost.window_snap(hdlg) {
+                .Some(w) => {
+                    if w.tid == tid && !w.destroying && w.wndproc_is_def_dlg_w {
+                        .Some(WinIdentityRef { hwnd: w.hwnd, identity: w.identity })
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            let .Some(dref) = dlg_ok else {
+                if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                    state.reset_sessions[idx].phase = .Closed
+                }
+                return 0u64
+            }
+            let req_native = false
+            let owner = 0u64
+            let has_o = false
+            let oref = WinIdentityRef {}
+            if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                state.reset_sessions[idx].hwnd = hdlg
+                state.reset_sessions[idx].has_dlg = true
+                state.reset_sessions[idx].dlg_ref = dref
+                req_native = state.reset_sessions[idx].require_native
+                owner = state.reset_sessions[idx].owner
+                has_o = state.reset_sessions[idx].has_owner
+                oref = state.reset_sessions[idx].owner_ref
+            }
+            if revalidate_reset_owner(owner, has_o, oref) is .Err(code) {
+                reset_abort(mut state, found_tok, hdlg, hresult_from_win32(code), code)
+                return 0u64
+            }
+            let pref = match reset_capture_control(hdlg, IDC_RESET_PROMPT_TEXT, false, .NoneKind, false) {
+                .Ok(r) => r
+                .Err(code) => { reset_abort(mut state, found_tok, hdlg, hresult_from_win32(code), code); return 0u64 }
+            }
+            let cref = match reset_capture_control(hdlg, IDC_RESET_HOME_PAGE, true, .CheckBox, req_native) {
+                .Ok(r) => r
+                .Err(code) => { reset_abort(mut state, found_tok, hdlg, hresult_from_win32(code), code); return 0u64 }
+            }
+            let yref = match reset_capture_control(hdlg, IDYES, true, .PushButton, req_native) {
+                .Ok(r) => r
+                .Err(code) => { reset_abort(mut state, found_tok, hdlg, hresult_from_win32(code), code); return 0u64 }
+            }
+            let nref = match reset_capture_control(hdlg, IDNO, true, .PushButton, req_native) {
+                .Ok(r) => r
+                .Err(code) => { reset_abort(mut state, found_tok, hdlg, hresult_from_win32(code), code); return 0u64 }
+            }
+            if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                state.reset_sessions[idx].has_prompt = true
+                state.reset_sessions[idx].prompt_ref = pref
+                state.reset_sessions[idx].has_chk = true
+                state.reset_sessions[idx].chk_ref = cref
+                state.reset_sessions[idx].has_yes = true
+                state.reset_sessions[idx].yes_ref = yref
+                state.reset_sessions[idx].has_no = true
+                state.reset_sessions[idx].no_ref = nref
+            }
+            center_window_on_desktop(hdlg)
+            if find_reset_session_idx(state, found_tok) is .Some(idx) && state.reset_sessions[idx].phase != .Init {
+                return 0u64
+            }
+            ShdocvwExtHost.check_dlg_button(hdlg, IDC_RESET_HOME_PAGE, BST_CHECKED)
+            if find_reset_session_idx(state, found_tok) is .Some(idx) && state.reset_sessions[idx].phase != .Init {
+                return 0u64
+            }
+            if !reset_verify_all_controls(state, found_tok, hdlg) {
+                reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                return 0u64
+            }
+            if reset_check_owner_and_out(state, found_tok) is .Err((hr, code)) {
+                reset_abort(mut state, found_tok, hdlg, hr, code)
+                return 0u64
+            }
+            if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                state.reset_sessions[idx].phase = .Open
+            }
+            1u64
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            let notify = wp >> 16u64
+            if notify != 0u64 { return 0u64 }
+            let is_open = match find_reset_session_idx(state, found_tok) {
+                .Some(idx) => state.reset_sessions[idx].phase == .Open
+                .None => false
+            }
+            if !is_open || !reset_dialog_is_visible(state, found_tok, hdlg) { return 0u64 }
+
+            if id == IDCANCEL {
+                if lp != 0u64 || ShdocvwExtHost.get_dlg_item(hdlg, IDCANCEL) != 0u64 { return 0u64 }
+                if !reset_verify_all_controls(state, found_tok, hdlg) {
+                    reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return 1u64
+                }
+                reset_decline(mut state, found_tok, hdlg)
+                return 1u64
+            }
+            if id == IDNO || id == IDYES {
+                let (req, has_btn, bref) = match find_reset_session_idx(state, found_tok) {
+                    .Some(idx) => {
+                        if id == IDNO {
+                            (state.reset_sessions[idx].require_native, state.reset_sessions[idx].has_no, state.reset_sessions[idx].no_ref)
+                        } else {
+                            (state.reset_sessions[idx].require_native, state.reset_sessions[idx].has_yes, state.reset_sessions[idx].yes_ref)
+                        }
+                    }
+                    .None => (false, false, WinIdentityRef {})
+                }
+                let .Some(target) = reset_verify_control(state, found_tok, hdlg, id, true, .PushButton, req, has_btn, bref) else {
+                    reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return 1u64
+                }
+                if lp != target { return 0u64 }
+                if !ShdocvwExtHost.is_window_enabled(target) || !ShdocvwExtHost.is_window_visible(target) {
+                    return 0u64
+                }
+                if !reset_verify_all_controls(state, found_tok, hdlg) {
+                    reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return 1u64
+                }
+                if id == IDNO {
+                    reset_decline(mut state, found_tok, hdlg)
+                    return 1u64
+                }
+                if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                    state.reset_sessions[idx].phase = .Confirming
+                }
+                if reset_check_owner_and_out(state, found_tok) is .Err((hr, code)) {
+                    reset_abort(mut state, found_tok, hdlg, hr, code)
+                    return 1u64
+                }
+                let reset_home = ShdocvwExtHost.is_dlg_button_checked(hdlg, IDC_RESET_HOME_PAGE) == BST_CHECKED
+                let still_confirming = match find_reset_session_idx(state, found_tok) {
+                    .Some(idx) => state.reset_sessions[idx].phase == .Confirming
+                    .None => false
+                }
+                if !still_confirming || !reset_dialog_is_visible(state, found_tok, hdlg) || !reset_verify_all_controls(state, found_tok, hdlg) {
+                    reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return 1u64
+                }
+                if reset_check_owner_and_out(state, found_tok) is .Err((hr, code)) {
+                    reset_abort(mut state, found_tok, hdlg, hr, code)
+                    return 1u64
+                }
+                match reset_web_settings_helper(reset_home) {
+                    .Ok(()) => {
+                        let outcome: ResetDlgOutcome = if reset_home { .ResetWithHomePage } else { .ResetWithoutHomePage }
+                        let end_code = if reset_home { 2i64 } else { 1i64 }
+                        if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                            state.reset_sessions[idx].phase = .Closed
+                            state.reset_sessions[idx].outcome = outcome
+                            state.reset_sessions[idx].ended_by_us = true
+                        }
+                        if !ShdocvwExtHost.assoc_is_ie_default_browser() {
+                            let _ = ShdocvwExtHost.assoc_install_browser_associations()
+                        }
+                        let _ = ShdocvwExtHost.end_dialog(hdlg, end_code)
+                    }
+                    .Err(code) => {
+                        if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                            state.reset_sessions[idx].phase = .Closed
+                            state.reset_sessions[idx].outcome = .ResetFailed(code)
+                            state.reset_sessions[idx].ended_by_us = true
+                        }
+                        let _ = ShdocvwExtHost.end_dialog(hdlg, -1i64)
+                    }
+                }
+                return 1u64
+            }
+            0u64
+        }
+        WM_CLOSE => {
+            let is_open = match find_reset_session_idx(state, found_tok) {
+                .Some(idx) => state.reset_sessions[idx].phase == .Open
+                .None => false
+            }
+            if is_open && reset_dialog_is_visible(state, found_tok, hdlg) && reset_verify_all_controls(state, found_tok, hdlg) {
+                reset_decline(mut state, found_tok, hdlg)
+            }
+            1u64
+        }
+        WM_SHOWWINDOW => {
+            if wp == 0u64 {
+                if find_reset_session_idx(state, found_tok) is .Some(idx) && state.reset_sessions[idx].phase != .Closed {
+                    reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                }
+            }
+            0u64
+        }
+        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+            if lp != 0u64 {
+                let not_closed = match find_reset_session_idx(state, found_tok) {
+                    .Some(idx) => state.reset_sessions[idx].phase != .Closed
+                    .None => false
+                }
+                if not_closed && ShdocvwExtHost.is_accessible(lp, WINDOWPOS_SIZE, false) {
+                    let flags = rd_u32_raw(lp + WINDOWPOS_FLAGS_OFFSET)
+                    if (flags & SWP_HIDEWINDOW) != 0u32 {
+                        reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    }
+                }
+            }
+            0u64
+        }
+        WM_DESTROY => {
+            if find_reset_session_idx(state, found_tok) is .Some(idx) && state.reset_sessions[idx].phase != .Closed {
+                state.reset_sessions[idx].phase = .Closed
+            }
+            0u64
+        }
+        WM_NCDESTROY => {
+            if find_reset_session_idx(state, found_tok) is .Some(idx) {
+                if state.reset_sessions[idx].phase != .Closed { state.reset_sessions[idx].phase = .Closed }
+                state.reset_sessions[idx].hwnd = 0u64
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+/// `shdocvw.dll` `#223` (`-noname` `ResetWebSettings`).
+pub fn reset_web_settings(
+    mut state: ShdocvwExtState,
+    owner: u64,
+    changed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let tid = ShdocvwExtHost.current_tid()
+    if state.reset_in_dialog.get_cloned(tid) ?? false {
+        set_last_error(ERROR_BUSY)
+        return hresult_from_win32(ERROR_BUSY)
+    }
+    state.reset_in_dialog.insert(tid, true)
+
+    let output = if changed_va == 0u64 {
+        OutputSpan {}
+    } else {
+        match output_span_capture(changed_va, 4u64) {
+            .Some(o) => o
+            .None => {
+                let _ = state.reset_in_dialog.remove(tid)
+                set_last_error(ERROR_NOACCESS)
+                return E_POINTER
+            }
+        }
+    }
+
+    let (has_owner, owner_ref) = match validate_reset_owner(owner) {
+        .Ok(r) => r
+        .Err(code) => {
+            let _ = state.reset_in_dialog.remove(tid)
+            set_last_error(code)
+            return hresult_from_win32(code)
+        }
+    }
+
+    if output.active {
+        if !output_span_still_valid(output) {
+            let _ = state.reset_in_dialog.remove(tid)
+            set_last_error(ERROR_NOACCESS)
+            return E_POINTER
+        }
+        wr_u32_raw(changed_va, 0u32)
+    }
+
+    let interactive = ShdocvwExtHost.is_interactive_gui()
+    if !interactive && !ShdocvwExtHost.has_modal_driver() {
+        let _ = state.reset_in_dialog.remove(tid)
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+
+    let title = load_shdoclc_string(IDS_RESET_TITLE, "Reset Web Settings")
+    let token = next_seq_id(mut state)
+    state.reset_sessions.push(ResetDialogSession {
+        token
+        tid
+        hwnd: 0u64
+        has_dlg: false
+        dlg_ref: WinIdentityRef {}
+        has_prompt: false
+        prompt_ref: WinIdentityRef {}
+        has_chk: false
+        chk_ref: WinIdentityRef {}
+        has_yes: false
+        yes_ref: WinIdentityRef {}
+        has_no: false
+        no_ref: WinIdentityRef {}
+        require_native: interactive
+        phase: .Init
+        ended_by_us: false
+        owner
+        has_owner
+        owner_ref
+        output
+        outcome: .Pending
+    })
+
+    let proc_va = internal_cb_va(state, CB_SLOT_RESET_DLGPROC)
+    let tpl = build_reset_web_settings_template(title)
+    let dlg_ret = ShdocvwExtHost.dialog_box_indirect_param_w(tpl.view_of(), owner, proc_va, token.cast_signed())
+
+    let outcome: ResetDlgOutcome = .Pending
+    let ended_by_us = false
+    if find_reset_session_idx(state, token) is .Some(idx) {
+        if (try state.reset_sessions.remove(idx)) is .Ok(rem) {
+            outcome = rem.outcome
+            ended_by_us = rem.ended_by_us
+        }
+    }
+
+    let final_hr = if dlg_ret == 0i64 && ended_by_us && outcome == .Declined {
+        S_FALSE
+    } else if ended_by_us
+        && ((dlg_ret == 2i64 && outcome == .ResetWithHomePage)
+            || (dlg_ret == 1i64 && outcome == .ResetWithoutHomePage))
+    {
+        match revalidate_reset_owner(owner, has_owner, owner_ref) {
+            .Err(code) => {
+                set_last_error(code)
+                hresult_from_win32(code)
+            }
+            .Ok(()) => {
+                if dlg_ret == 2i64 && output.active {
+                    if !output_span_still_valid(output) {
+                        set_last_error(ERROR_NOACCESS)
+                        let _ = state.reset_in_dialog.remove(tid)
+                        return E_POINTER
+                    }
+                    wr_u32_raw(changed_va, 1u32)
+                }
+                if !ShdocvwExtHost.is_interactive_gui() && !ShdocvwExtHost.has_modal_driver() {
+                    set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                    hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                } else {
+                    let body = load_shdoclc_string(
+                        IDS_RESET_SUCCESS,
+                        "Internet Explorer has finished resetting your Web settings.",
+                    )
+                    let confirm = ShdocvwExtHost.present_modal_dialog(owner, title, body, MB_OK | MB_ICONINFORMATION)
+                    if confirm != IDOK {
+                        let code = get_last_error()
+                        if code != 0u32 { hresult_from_win32(code) } else { E_FAIL }
+                    } else {
+                        S_OK
+                    }
+                }
+            }
+        }
+    } else if ended_by_us && outcome is .ResetFailed(code) {
+        match revalidate_reset_owner(owner, has_owner, owner_ref) {
+            .Err(oerr) => {
+                set_last_error(oerr)
+                hresult_from_win32(oerr)
+            }
+            .Ok(()) => {
+                if !ShdocvwExtHost.is_interactive_gui() && !ShdocvwExtHost.has_modal_driver() {
+                    set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                    hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                } else {
+                    let body = load_shdoclc_string(
+                        IDS_RESET_FAILURE,
+                        "Internet Explorer could not reset your Web settings.",
+                    )
+                    let confirm = ShdocvwExtHost.present_modal_dialog(owner, title, body, MB_OK | MB_ICONEXCLAMATION)
+                    if confirm != IDOK {
+                        let ec = get_last_error()
+                        if ec != 0u32 {
+                            let _ = state.reset_in_dialog.remove(tid)
+                            return hresult_from_win32(ec)
+                        }
+                    }
+                    set_last_error(code)
+                    E_FAIL
+                }
+            }
+        }
+    } else if outcome is .Aborted { hr, code } {
+        if hr == E_POINTER {
+            set_last_error(code)
+            hr
+        } else {
+            match revalidate_reset_owner(owner, has_owner, owner_ref) {
+                .Err(oerr) => {
+                    set_last_error(oerr)
+                    hresult_from_win32(oerr)
+                }
+                .Ok(()) => {
+                    set_last_error(code)
+                    hr
+                }
+            }
+        }
+    } else {
+        match revalidate_reset_owner(owner, has_owner, owner_ref) {
+            .Err(code) => {
+                set_last_error(code)
+                hresult_from_win32(code)
+            }
+            .Ok(()) => {
+                set_last_error(ERROR_INVALID_DATA)
+                hresult_from_win32(ERROR_INVALID_DATA)
+            }
+        }
+    }
+
+    let _ = state.reset_in_dialog.remove(tid)
+    final_hr
+}

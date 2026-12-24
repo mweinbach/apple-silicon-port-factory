@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/shell_helpers.rs.
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec and
+// include/shdeprecated.idl (IEGetDisplayName). ABI cross-checks (declarations
+// only) follow ReactOS shdocvw/browseui and Geoff Chappell's SHDOCVW catalog.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `shdocvw.dll` ordinal-only PIDL, shell-folder binding, DPA cleanup, and path
+/// creation helpers (`#145`–`#149`, `#171`, `#189`, `#221`–`#222`).
+namespace win32_shdocvw_ext
+
+priv const SH_STRRET_SIZE: u64 = 272u64 // Win64 STRRET is 272 bytes, 8-byte aligned
+priv const SH_MAX_DPA_PREALLOC: u64 = 4096u64
+
+priv fn sh_bind_parent(pidl_va: u64) -> Result<(u64, u64), i32> needs { ShdocvwExtHost } {
+    if pidl_va == 0u64 { return .Err(E_INVALIDARG) }
+    match ShdocvwExtHost.sh_bind_to_parent(pidl_va, iid_ishellfolder()) {
+        .Ok((parent, child)) => {
+            if parent == 0u64 { .Err(E_NOINTERFACE) } else { .Ok((parent, child)) }
+        }
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn sh_query_attributes(
+    mut state: ShdocvwExtState,
+    folder_va: u64,
+    child_va: u64,
+    rgf_in_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let attrs = rd_u32_raw(rgf_in_out_va)
+    let empty_desktop = child_va == 0u64
+        || !ShdocvwExtHost.is_accessible(child_va, 2u64, false)
+        || rd_u16_raw(child_va) == 0u16
+    let scratch = heap_alloc(mut state, 16u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let child_slot_va = scratch
+    let attrs_va = scratch + 8u64
+    wr_u64_raw(child_slot_va, child_va)
+    wr_u32_raw(attrs_va, attrs)
+    let res = if empty_desktop {
+        checked_call8(folder_va, 9u64, 0u64, 0u64, attrs_va, 0u64, 0u64, 0u64, 0u64)
+    } else {
+        checked_call8(folder_va, 9u64, 1u64, child_slot_va, attrs_va, 0u64, 0u64, 0u64, 0u64)
+    }
+    let out_attrs = rd_u32_raw(attrs_va)
+    heap_free(mut state, scratch)
+    let hr = match res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => E_FAIL
+    }
+    if hr >= 0i32 && ShdocvwExtHost.is_accessible(rgf_in_out_va, 4u64, true) {
+        wr_u32_raw(rgf_in_out_va, out_attrs)
+    }
+    hr
+}
+
+/// `SHDOCVW.#145` (`IEGetAttributesOf`): query `SFGAOF` attributes for an
+/// absolute PIDL through its parent `IShellFolder`.
+pub fn ie_get_attributes_of(
+    mut state: ShdocvwExtState,
+    pidl_va: u64,
+    rgf_in_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va == 0u64 || rgf_in_out_va == 0u64 || !ShdocvwExtHost.is_accessible(rgf_in_out_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    let (folder, child) = match sh_bind_parent(pidl_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    let hr = sh_query_attributes(mut state, folder, child, rgf_in_out_va)
+    checked_release_raw(folder)
+    hr
+}
+
+/// `SHDOCVW.#149` (`IEBindToObjectEx`): bind an absolute PIDL to a requested
+/// interface with an optional `IBindCtx`.
+pub fn ie_bind_to_object_ex(
+    pidl_va: u64,
+    pbc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if ppv_va == 0u64 || !ShdocvwExtHost.is_accessible(ppv_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    wr_u64_raw(ppv_va, 0u64)
+    if pidl_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }
+    match ShdocvwExtHost.sh_bind_to_object(0u64, pidl_va, pbc_va, iid) {
+        .Ok(obj) => {
+            if ShdocvwExtHost.is_accessible(ppv_va, 8u64, true) {
+                wr_u64_raw(ppv_va, obj)
+                S_OK
+            } else {
+                checked_release_raw(obj)
+                E_POINTER
+            }
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `SHDOCVW.#146` (`IEBindToObject`): bind an absolute PIDL without a bind context.
+pub fn ie_bind_to_object(
+    pidl_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    ie_bind_to_object_ex(pidl_va, 0u64, riid_va, ppv_va)
+}
+
+/// `SHDOCVW.#147` (`IEGetNameAndFlags`): retrieve a shell item's display name
+/// (`IShellFolder::GetDisplayNameOf`) and optional `SFGAOF` attributes.
+pub fn ie_get_name_and_flags(
+    mut state: ShdocvwExtState,
+    pidl_va: u64,
+    flags: u32,
+    psz_buf_va: u64,
+    cch_buf: u32,
+    rgf_in_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va == 0u64 { return E_INVALIDARG }
+    if psz_buf_va != 0u64 {
+        if cch_buf == 0u32 || !ShdocvwExtHost.is_accessible(psz_buf_va, 2u64, true) {
+            return E_INVALIDARG
+        }
+        wr_u16_raw(psz_buf_va, 0u16)
+    }
+    if rgf_in_out_va != 0u64 && !ShdocvwExtHost.is_accessible(rgf_in_out_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    let (folder, child) = match sh_bind_parent(pidl_va) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    if psz_buf_va != 0u64 {
+        let strret_va = heap_alloc(mut state, SH_STRRET_SIZE)
+        if strret_va == 0u64 {
+            checked_release_raw(folder)
+            return E_OUTOFMEMORY
+        }
+        let gdn_res = checked_call8(folder, 11u64, child, flags.to_u64(), strret_va, 0u64, 0u64, 0u64, 0u64)
+        let gdn_hr = match gdn_res {
+            .Ok(v) => low_i32(v)
+            .Err(_) => E_FAIL
+        }
+        if gdn_hr < 0i32 {
+            heap_free(mut state, strret_va)
+            checked_release_raw(folder)
+            return gdn_hr
+        }
+        let conv = ShdocvwExtHost.str_ret_to_buf_w(strret_va, child, psz_buf_va, cch_buf)
+        heap_free(mut state, strret_va)
+        if conv < 0i32 {
+            checked_release_raw(folder)
+            return conv
+        }
+    }
+    let final_hr = if rgf_in_out_va != 0u64 {
+        sh_query_attributes(mut state, folder, child, rgf_in_out_va)
+    } else {
+        S_OK
+    }
+    checked_release_raw(folder)
+    final_hr
+}
+
+/// `SHDOCVW.#148` / `#189` (`IEGetDisplayName`): retrieve a shell item's
+/// display name into a caller-supplied wide buffer (`INTERNET_MAX_URL_LENGTH`).
+pub fn ie_get_display_name(
+    mut state: ShdocvwExtState,
+    pidl_va: u64,
+    pwsz_name_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if pidl_va == 0u64 || pwsz_name_va == 0u64 { return E_INVALIDARG }
+    ie_get_name_and_flags(mut state, pidl_va, flags, pwsz_name_va, INTERNET_MAX_URL_LENGTH.to_u32(), 0u64)
+}
+
+/// `SHDOCVW.#171` (`_DeletePidlDPA`): destroy a `comctl32` DPA and free every
+/// non-null PIDL element via `shell32::ILFree`.
+pub fn delete_pidl_dpa(hdpa: u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if hdpa == 0u64 || !ShdocvwExtHost.is_accessible(hdpa, 4u64, false) { return }
+    let raw_count = rd_u32_raw(hdpa).cast_signed()
+    let count = if raw_count > 0i32 { raw_count.to_u64() } else { 0u64 }
+    let cap = if count < SH_MAX_DPA_PREALLOC { count } else { SH_MAX_DPA_PREALLOC }
+    let pidls: Vec<u64> = Vec.with_capacity(cap)
+    for i in 0u64..count {
+        let item = ShdocvwExtHost.dpa_get_ptr(hdpa, i.cast_signed())
+        if item != 0u64 { pidls.push(item) }
+    }
+    if ShdocvwExtHost.dpa_destroy(hdpa) != WIN_FALSE {
+        for p in pidls.view_of() {
+            ShdocvwExtHost.il_free(p)
+        }
+    }
+}
+
+/// `SHDOCVW.#222` (`IECreateFromPathCPWithBCW`): create a guest-local PIDL
+/// from a local filesystem path or `file:` URL using the desktop `IShellFolder`.
+pub fn ie_create_from_path_cp_with_bc_w(
+    mut state: ShdocvwExtState,
+    _cp: u32,
+    psz_path_va: u64,
+    pbc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(units) = read_wide_bounded(psz_path_va, MAX_WIDE_SCAN) else { return 0u64 }
+    if units.is_empty() { return 0u64 }
+    let raw = u16_units_to_str_lossy(units.view_of())
+    let wide_units: Vec<u16> = if is_file_url_str(raw) {
+        match ShdocvwExtHost.path_create_from_url_w(psz_path_va) {
+            .Ok(v) => move v
+            .Err(_) => return 0u64
+        }
+    } else if is_file_path_str(raw) {
+        str_to_u16_units(raw)
+    } else {
+        return 0u64
+    }
+    let desktop = match ShdocvwExtHost.sh_get_desktop_folder() {
+        .Ok(d) => d
+        .Err(_) => return 0u64
+    }
+    if desktop == 0u64 { return 0u64 }
+    let path_va = heap_alloc_wide_z(mut state, wide_units.view_of())
+    let pidl_out_va = heap_alloc(mut state, 8u64)
+    if path_va == 0u64 || pidl_out_va == 0u64 {
+        heap_free(mut state, path_va)
+        heap_free(mut state, pidl_out_va)
+        checked_release_raw(desktop)
+        return 0u64
+    }
+    let res = checked_call8(desktop, 3u64, 0u64, pbc_va, path_va, 0u64, pidl_out_va, 0u64, 0u64)
+    let pidl = rd_u64_raw(pidl_out_va)
+    heap_free(mut state, path_va)
+    heap_free(mut state, pidl_out_va)
+    checked_release_raw(desktop)
+    let hr = match res {
+        .Ok(v) => low_i32(v)
+        .Err(_) => E_FAIL
+    }
+    if hr >= 0i32 && pidl != 0u64 { pidl } else { 0u64 }
+}
+
+/// `SHDOCVW.#221` (`IECreateFromPathCPWithBCA`): convert an ANSI/codepage path
+/// or `file:` URL using `uiCP` and delegate to `IECreateFromPathCPWithBCW`.
+pub fn ie_create_from_path_cp_with_bc_a(
+    mut state: ShdocvwExtState,
+    cp: u32,
+    psz_path_va: u64,
+    pbc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if psz_path_va == 0u64 { return 0u64 }
+    let .Some(bytes) = read_cstr_bytes_checked(psz_path_va, MAX_WIDE_SCAN + 1u64) else {
+        return 0u64
+    }
+    if bytes.is_empty() || bytes.len() > MAX_WIDE_SCAN { return 0u64 }
+    let .Some(wide) = ShdocvwExtHost.mb_to_wide(cp, 0u32, bytes.view_of()) else {
+        return 0u64
+    }
+    let wide_va = heap_alloc_wide_z(mut state, wide.view_of())
+    if wide_va == 0u64 { return 0u64 }
+    let res = ie_create_from_path_cp_with_bc_w(mut state, cp, wide_va, pbc_va)
+    heap_free(mut state, wide_va)
+    res
+}

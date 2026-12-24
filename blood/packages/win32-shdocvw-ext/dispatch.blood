@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw.rs and owned submodules
+// (automation296, dde438, drag438, pack439, reset450, retail, shell_helpers,
+// splash438, url94, winlist), adapted from Wine 11.23 / 12.0-rc2
+// dlls/shdocvw/ (LGPL-2.1-or-later).
+// Copyright 2001 John R. Sheets for CodeWeavers, 2003 Alexandre Julliard,
+// 2004 Jacek Caban, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synthetic `FnPtr` and internal COM/callback thunk dispatch for
+/// `win32_shdocvw_ext` (`shdocvw.dll` slot `0x7D`).
+///
+/// Max public Win64 arity is 5 (`#140`, `#147`, `#172`, `#228`); max internal
+/// callback arity is 5 (`CB_SLOT_IEDDE_CALLBACK`); max internal COM arity is 9
+/// (`CShellUIHelper` `IDispatch::Invoke` / `IDispatchEx` slots 6 and 36).
+/// Zero XMM arguments or return values.
+namespace win32_shdocvw_ext
+
+/// Dispatch an internal window/dialog/DDEML callback slot (`0..5`).
+pub fn dispatch_internal_cb(
+    mut state: ShdocvwExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if state.destroyed { return .None }
+    let r: u64 = match slot {
+        CB_SLOT_OCHOST_WNDPROC => oc_host_wndproc(a.rcx, a.u32(1u64), a.r8, a.r9)
+        CB_SLOT_SPLASH_WNDPROC => splash_wnd_proc(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)
+        CB_SLOT_PACKAGER_DLGPROC => safe_open_dlg_proc(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)
+        CB_SLOT_RESET_DLGPROC => reset_web_settings_dlg_proc(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)
+        CB_SLOT_IEDDE_CALLBACK => iedde_callback(mut state, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64))
+        _ => { return .None }
+    }
+    .Some(r)
+}
+
+/// Dispatch a public export by dense slot `id` (`0..38`) under the active
+/// `ShdocvwExtHost` layer. Returns `.None` if `state` is destroyed or `id >= 38`.
+pub fn dispatch_by_id_with_host(
+    mut state: ShdocvwExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if state.destroyed { return .None }
+    let r: u64 = match id {
+        0u32 => i32_to_rax(dll_register_window_classes(mut state, a.rcx))
+        1u32 => winlist_initialize(mut state).to_u64()
+        2u32 => {
+            winlist_terminate(mut state)
+            0u64
+        }
+        3u32 => dde_create_post_notify(a.rcx)
+        4u32 => i32_to_rax(dde_handle_view_folder_notify(mut state, a.rcx, a.rdx, a.r8))
+        5u32 => i32_to_rax(sh_create_splash_screen(mut state, a.rcx))
+        6u32 => i32_to_rax(drag_drop(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64)))
+        7u32 => i32_to_rax(il_is_web(a.rcx))
+        8u32 => i32_to_rax(ie_get_attributes_of(mut state, a.rcx, a.rdx))
+        9u32 => i32_to_rax(ie_bind_to_object(a.rcx, a.rdx, a.r8))
+        10u32 => i32_to_rax(ie_get_name_and_flags(mut state, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64)))
+        11u32 => i32_to_rax(ie_get_display_name(mut state, a.rcx, a.rdx, a.u32(2u64)))
+        12u32 => i32_to_rax(ie_bind_to_object_ex(a.rcx, a.rdx, a.r8, a.r9))
+        13u32 => i32_to_rax(cshell_ui_helper_create_instance2(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        14u32 => i32_to_rax(is_url_child(a.rcx, a.i32(1u64)))
+        15u32 => i32_to_rax(is_ie_default_browser())
+        16u32 => {
+            delete_pidl_dpa(a.rcx)
+            0u64
+        }
+        17u32 => i32_to_rax(iurl_qualify(mut state, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        18u32 => i32_to_rax(winlist_notify_location(mut state, a.rcx, a.i32(1u64), a.r8))
+        19u32 => i32_to_rax(winlist_find_folder(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
+        20u32 => winlist_get_shell_windows(mut state, a.i32(0u64))
+        21u32 => i32_to_rax(winlist_register_pending(mut state, a.u32(0u64), a.rdx, a.u32(2u64), a.r9))
+        22u32 => i32_to_rax(winlist_revoke(mut state, a.i32(0u64)))
+        23u32 => i32_to_rax(sh_map_nbsp_to_sp(a.rcx, a.rdx, a.i32(2u64)))
+        24u32 => i32_to_rax(ie_get_display_name(mut state, a.rcx, a.rdx, a.u32(2u64)))
+        25u32 => {
+            ie_clean_up_automation_object(mut state)
+            0u64
+        }
+        26u32 => {
+            ie_on_first_browser_creation(mut state, a.rcx)
+            0u64
+        }
+        27u32 => i32_to_rax(iedde_window_destroyed(mut state, a.rcx))
+        28u32 => i32_to_rax(iedde_new_window(mut state, a.rcx))
+        29u32 => i32_to_rax(is_error_url(a.rcx))
+        30u32 => i32_to_rax(url_hits_net_w(mut state, a.rcx))
+        31u32 => i32_to_rax(winlist_equal(a.rcx, a.rdx, a.i32(2u64)))
+        32u32 => ie_create_from_path_cp_with_bc_a(mut state, a.u32(0u64), a.rdx, a.r8)
+        33u32 => ie_create_from_path_cp_with_bc_w(mut state, a.u32(0u64), a.rdx, a.r8)
+        34u32 => i32_to_rax(reset_web_settings(mut state, a.rcx, a.rdx))
+        35u32 => i32_to_rax(ie_is_link_safe(mut state, a.rcx, a.rdx, a.u32(2u64)))
+        36u32 => safe_open_prompt_for_shell_exec(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64)).to_u64()
+        37u32 => i32_to_rax(safe_open_prompt_for_packager(mut state, a.rcx, a.rdx))
+        _ => { return .None }
+    }
+    .Some(r)
+}
+
+/// Dispatch a public export by dense slot `id` (`0..38`) with `ShdocvwExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: ShdocvwExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA (public export or internal COM/callback sub-band)
+/// relative to `(base, stride)` under the active `ShdocvwExtHost` layer.
+pub fn dispatch_va_at_with_host(
+    mut state: ShdocvwExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if splash_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_splash_com_slot(mut state, slot, a)
+    }
+    if iecf_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_iecf_com_slot(mut state, slot, a)
+    }
+    if suh_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_suh_com_slot(mut state, slot, a)
+    }
+    if internal_cb_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_internal_cb(mut state, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA at `(DISPATCH_BASE, DISPATCH_STRIDE)` under the
+/// active `ShdocvwExtHost` layer.
+pub fn dispatch_va_with_host(
+    mut state: ShdocvwExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with `ShdocvwExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: ShdocvwExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA at `(DISPATCH_BASE, DISPATCH_STRIDE)` with `ShdocvwExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: ShdocvwExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a named public export under the active `ShdocvwExtHost` layer.
+pub fn dispatch_by_name_with_host(
+    mut state: ShdocvwExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a named public export with `ShdocvwExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: ShdocvwExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+
+/// Alias for `dispatch_va_with_host` using the default dispatch band.
+pub fn dispatch_token_with_host(
+    mut state: ShdocvwExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va` using the default dispatch band.
+pub fn dispatch_token(
+    mut state: ShdocvwExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}

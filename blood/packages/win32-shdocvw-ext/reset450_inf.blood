@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/reset450.rs (LGPL-2.1-or-later).
+// Ordinal slot follows Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Restricted guest-local `iereset.inf` parser, validator, planner, and
+/// positive-readback registry executor for `shdocvw.dll` `#223`
+/// (`ResetWebSettings`).
+namespace win32_shdocvw_ext
+
+priv const REG_SZ: u32 = 1u32
+priv const REG_EXPAND_SZ: u32 = 2u32
+priv const REG_BINARY: u32 = 3u32
+priv const REG_DWORD: u32 = 4u32
+priv const REG_MULTI_SZ: u32 = 7u32
+
+priv const FLG_ADDREG_BINVALUETYPE: u32 = 0x0000_0001u32
+priv const FLG_ADDREG_NOCLOBBER: u32 = 0x0000_0002u32
+priv const FLG_ADDREG_DELVAL: u32 = 0x0000_0004u32
+priv const FLG_ADDREG_KEYONLY: u32 = 0x0000_0010u32
+priv const FLG_ADDREG_TYPE_MULTI_SZ: u32 = 0x0001_0000u32
+priv const FLG_ADDREG_TYPE_EXPAND_SZ: u32 = 0x0002_0000u32
+priv const FLG_ADDREG_TYPE_DWORD: u32 = 0x0001_0001u32
+priv const FLG_ADDREG_TYPE_MASK: u32 = 0x0003_0001u32
+priv const ALLOWED_ADDREG_FLAGS: u32 = 0x0003_0017u32
+
+priv const MAX_INF_BYTES: u64 = 256u64 * 1024u64
+priv const MAX_INF_LINE_BYTES: u64 = 8192u64
+priv const MAX_INF_LINES: u64 = 2048u64
+priv const MAX_INF_SECTIONS: u64 = 64u64
+priv const MAX_LINE_CONTINUATIONS: u64 = 8u64
+priv const MAX_REG_OPS: u64 = 256u64
+priv const MAX_SUBKEY_CHARS: u64 = 256u64
+priv const MAX_VALUE_NAME_CHARS: u64 = 256u64
+priv const MAX_VALUE_CHARS: u64 = 2048u64
+priv const MAX_BINARY_BYTES: u64 = 256u64
+priv const MAX_INF_FIELDS: u64 = 4u64 + MAX_BINARY_BYTES
+priv const MAX_MULTI_SZ_BYTES: u64 = 4096u64
+
+priv const IE_SUBKEY_PREFIX: str = "software\\microsoft\\internet explorer\\"
+
+priv const ALLOWED_IE_CATEGORIES: [str; 11] = [
+    "main",
+    "search",
+    "searchurl",
+    "searchscopes",
+    "abouturls",
+    "settings",
+    "toolbar",
+    "typedurls",
+    "help_menu_urls",
+    "international",
+    "document windows"
+]
+
+priv struct InfDocument {
+    sections: Map<str, Vec<str>>
+    strings: Map<str, str>
+}
+
+priv enum InfRegOp {
+    SetValue {
+        root: u64
+        subkey: str
+        value_name: Option<str>
+        reg_type: u32
+        data: Vec<u8>
+        no_clobber: bool
+    }
+    DeleteValue {
+        root: u64
+        subkey: str
+        value_name: str
+    }
+    DeleteSubkey {
+        root: u64
+        subkey: str
+    }
+    CreateKeyOnly {
+        root: u64
+        subkey: str
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn trim_end_str(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_start_str(s: str) -> str {
+    let start = 0u64
+    while start < s.len() && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+priv fn decode_latin1_to_utf8(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xC0u8 | (b >> 6u8))
+            out.push_byte(0x80u8 | (b & 0x3Fu8))
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn decode_inf_bytes(bytes: [u8]) -> Result<str, u32> {
+    let n = bytes.len()
+    if n == 0u64 || n > MAX_INF_BYTES { return .Err(ERROR_INVALID_DATA) }
+    if n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+        let rest_len = n - 2u64
+        if (rest_len & 1u64) != 0u64 { return .Err(ERROR_INVALID_DATA) }
+        let b = std.bytes.Bytes.with_capacity(rest_len)
+        let i = 2u64
+        while i < n {
+            if bytes[i] == 0u8 && bytes[i + 1u64] == 0u8 { return .Err(ERROR_INVALID_DATA) }
+            b.push_byte(bytes[i])
+            b.push_byte(bytes[i + 1u64])
+            i += 2u64
+        }
+        return match try port_bytes.decode_utf16_le(b.view_of()) {
+            .Ok(s) => .Ok(move s)
+            .Err(_) => .Err(ERROR_INVALID_DATA)
+        }
+    }
+    let start = if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let raw = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        if bytes[i] == 0u8 { return .Err(ERROR_INVALID_DATA) }
+        raw.push_byte(bytes[i])
+    }
+    match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Ok(decode_latin1_to_utf8(raw.view_of()))
+    }
+}
+
+priv fn strip_inf_comment(line: str) -> str {
+    let in_quotes = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 0x22u8 { // '"'
+            in_quotes = !in_quotes
+        } else if b == 0x3Bu8 && !in_quotes { // ';'
+            return line[0u64..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_inf_value(raw: str) -> Result<str, u32> {
+    let t = raw.trim()
+    if t.starts_with("\"") {
+        if t.len() < 2u64 || !t.ends_with("\"") { return .Err(ERROR_INVALID_DATA) }
+        let body = t[1u64..(t.len() - 1u64)].clone()
+        .Ok(body.replace("\"\"", "\""))
+    } else {
+        .Ok(move t)
+    }
+}
+
+priv fn split_inf_fields(raw: str, max_fields: u64) -> Result<Vec<str>, u32> {
+    if max_fields == 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 0x22u8 { // '"'
+            if in_quotes {
+                if i + 1u64 < n && raw.byte(i + 1u64) == 0x22u8 {
+                    cur.push_byte(0x22u8)
+                    i += 2u64
+                } else {
+                    in_quotes = false
+                    i += 1u64
+                }
+            } else {
+                in_quotes = true
+                i += 1u64
+            }
+        } else if b == 0x2Cu8 && !in_quotes { // ','
+            if fields.len() + 1u64 >= max_fields { return .Err(ERROR_INVALID_DATA) }
+            let s = (try cur.to_str()).ok() ?? ""
+            fields.push(s.trim())
+            cur.clear()
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+        if cur.len() > MAX_VALUE_CHARS { return .Err(ERROR_INVALID_DATA) }
+    }
+    if in_quotes { return .Err(ERROR_INVALID_DATA) }
+    let last = (try cur.to_str()).ok() ?? ""
+    fields.push(last.trim())
+    .Ok(move fields)
+}
+
+priv fn split_kv_outside_quotes(line: str) -> Option<(str, str)> {
+    let in_quotes = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 0x22u8 {
+            in_quotes = !in_quotes
+        } else if b == 0x3Du8 && !in_quotes { // '='
+            let k = line[0u64..i].clone().trim()
+            let v = line[(i + 1u64)..line.len()].clone().trim()
+            return .Some((move k, move v))
+        }
+    }
+    .None
+}
+
+priv fn parse_inf_document(text: str) -> Result<InfDocument, u32> {
+    let sections: Map<str, Vec<str>> = Map.new()
+    let strings: Map<str, str> = Map.new()
+    let has_section = false
+    let current_section: str = ""
+    let pending = std.bytes.Bytes.new()
+    let continuations = 0u64
+    let logical_lines = 0u64
+
+    let raw_lines = text.lines()
+    for li in 0u64..raw_lines.len() {
+        let no_comment = strip_inf_comment(raw_lines[li])
+        let trimmed_end = trim_end_str(no_comment)
+        if trimmed_end.ends_with("\\") {
+            let prefix = trimmed_end[0u64..(trimmed_end.len() - 1u64)].clone()
+            continuations += 1u64
+            let .Some(next_len) = checked_add64(pending.len(), prefix.len()) else { return .Err(ERROR_INVALID_DATA) }
+            if continuations > MAX_LINE_CONTINUATIONS || next_len > MAX_INF_LINE_BYTES {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            pending.push_str(prefix)
+            continue
+        }
+        let combined: str = if pending.is_empty() {
+            trimmed_end.trim()
+        } else {
+            let tail = trim_start_str(trimmed_end)
+            let .Some(next_len) = checked_add64(pending.len(), tail.len()) else { return .Err(ERROR_INVALID_DATA) }
+            if next_len > MAX_INF_LINE_BYTES { return .Err(ERROR_INVALID_DATA) }
+            pending.push_str(tail)
+            continuations = 0u64
+            let s = (try pending.to_str()).ok() ?? ""
+            pending.clear()
+            s.trim()
+        }
+        if combined.is_empty() { continue }
+        if combined.len() > MAX_INF_LINE_BYTES { return .Err(ERROR_INVALID_DATA) }
+        logical_lines += 1u64
+        if logical_lines > MAX_INF_LINES { return .Err(ERROR_INVALID_DATA) }
+
+        if combined.starts_with("[") {
+            if !combined.ends_with("]") || combined.len() <= 2u64 { return .Err(ERROR_INVALID_DATA) }
+            let sec_raw = combined[1u64..(combined.len() - 1u64)].clone().trim()
+            let sec_name = to_ascii_lower(sec_raw)
+            if sec_name.is_empty() || sec_name.contains("[") || sec_name.contains("]") || has_control_char(sec_name) {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            if !sections.contains(sec_name) {
+                if sections.len() >= MAX_INF_SECTIONS { return .Err(ERROR_INVALID_DATA) }
+                sections.insert(sec_name.clone(), [])
+            }
+            current_section = move sec_name
+            has_section = true
+            continue
+        }
+
+        if !has_section { return .Err(ERROR_INVALID_DATA) }
+        if current_section == "strings" || current_section == "strings.0409" {
+            let .Some((k, v)) = split_kv_outside_quotes(combined) else { return .Err(ERROR_INVALID_DATA) }
+            if k.is_empty() || k.len() > MAX_VALUE_NAME_CHARS { return .Err(ERROR_INVALID_DATA) }
+            let val = match unquote_inf_value(v) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            if val.len() > MAX_VALUE_CHARS { return .Err(ERROR_INVALID_DATA) }
+            let key_low = to_ascii_lower(k)
+            if current_section == "strings" || !strings.contains(key_low) {
+                strings.insert(move key_low, move val)
+            }
+        }
+        if sections.remove(current_section) is .Some(list) {
+            list.push(move combined)
+            sections.insert(current_section.clone(), move list)
+        }
+    }
+    if !pending.is_empty() { return .Err(ERROR_INVALID_DATA) }
+    .Ok(InfDocument { sections: move sections, strings: move strings })
+}
+
+priv fn inf_expand_strings(doc: InfDocument, input: str) -> Result<str, u32> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i = 0u64
+    let n = input.len()
+    while i < n {
+        let b = input.byte(i)
+        if b != 0x25u8 { // '%'
+            out.push_byte(b)
+            i += 1u64
+            if out.len() > MAX_VALUE_CHARS { return .Err(ERROR_INVALID_DATA) }
+            continue
+        }
+        let end = n
+        for j in (i + 1u64)..n {
+            if input.byte(j) == 0x25u8 {
+                end = j
+                break
+            }
+        }
+        if end >= n { return .Err(ERROR_INVALID_DATA) }
+        if end == i + 1u64 {
+            out.push_byte(0x25u8)
+        } else {
+            let tok = input[(i + 1u64)..end].clone()
+            let key = to_ascii_lower(tok)
+            let .Some(val) = doc.strings.get_view(key) else {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            out.push_str(val)
+        }
+        if out.len() > MAX_VALUE_CHARS { return .Err(ERROR_INVALID_DATA) }
+        i = end + 1u64
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn parse_allowed_root(raw: str) -> Result<u64, u32> {
+    let t = raw.trim()
+    if eq_ignore_ascii_case(t, "HKCU") || eq_ignore_ascii_case(t, "HKEY_CURRENT_USER") {
+        return .Ok(HKEY_CURRENT_USER)
+    }
+    if eq_ignore_ascii_case(t, "HKLM") || eq_ignore_ascii_case(t, "HKEY_LOCAL_MACHINE") {
+        return .Ok(HKEY_LOCAL_MACHINE)
+    }
+    .Err(ERROR_ACCESS_DENIED)
+}
+
+priv fn validate_ie_subkey(subkey: str, require_leaf_child: bool) -> Result<str, u32> {
+    let t = subkey.trim()
+    if t.is_empty() || t.len() > MAX_SUBKEY_CHARS
+        || t.starts_with("\\") || t.ends_with("\\")
+        || t.contains("/") || has_control_char(t)
+    {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let segs = t.split("\\")
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+    }
+    let lowered = to_ascii_lower(t)
+    if !lowered.starts_with(IE_SUBKEY_PREFIX) { return .Err(ERROR_ACCESS_DENIED) }
+    let rest = lowered[IE_SUBKEY_PREFIX.len()..lowered.len()].clone()
+    let rparts = rest.split("\\")
+    if rparts.is_empty() { return .Err(ERROR_ACCESS_DENIED) }
+    let cat = rparts[0u64]
+    let allowed = for i in 0u64..11u64 {
+        if ALLOWED_IE_CATEGORIES[i] == cat {
+            break true
+        }
+    } else {
+        false
+    }
+    if !allowed { return .Err(ERROR_ACCESS_DENIED) }
+    if require_leaf_child && rparts.len() < 2u64 { return .Err(ERROR_ACCESS_DENIED) }
+    .Ok(move t)
+}
+
+priv fn parse_inf_u32(raw: str) -> Option<u32> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        if t.len() <= 2u64 { return .None }
+        let acc = 0u64
+        for i in 2u64..t.len() {
+            let b = t.byte(i)
+            if !ascii_is_hex(b) { return .None }
+            acc = (acc * 16u64) + hex_val(b).to_u64()
+            if acc > 0xFFFF_FFFFu64 { return .None }
+        }
+        return .Some(acc.to_u32())
+    }
+    let acc = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if !ascii_is_digit(b) { return .None }
+        acc = (acc * 10u64) + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_inf_hex_byte(raw: str) -> Result<u8, u32> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 2u64 { return .Err(ERROR_INVALID_DATA) }
+    let acc = 0u32
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if !ascii_is_hex(b) { return .Err(ERROR_INVALID_DATA) }
+        acc = (acc * 16u32) + hex_val(b).to_u32()
+    }
+    .Ok(acc.to_u8())
+}
+
+priv fn parse_add_reg_line(doc: InfDocument, line: str) -> Result<InfRegOp, u32> {
+    let fields = match split_inf_fields(line, MAX_INF_FIELDS) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(e)
+    }
+    if fields.len() < 2u64 { return .Err(ERROR_INVALID_DATA) }
+    let root_s = match inf_expand_strings(doc, fields[0u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let root = match parse_allowed_root(root_s) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let sub_raw = match inf_expand_strings(doc, fields[1u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let subkey = match validate_ie_subkey(sub_raw, false) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+
+    if fields.len() == 2u64 {
+        return .Ok(.CreateKeyOnly { root, subkey: move subkey })
+    }
+    let vn_raw = match inf_expand_strings(doc, fields[2u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    if vn_raw.len() > MAX_VALUE_NAME_CHARS || has_control_char(vn_raw) { return .Err(ERROR_INVALID_DATA) }
+    let value_name: Option<str> = if vn_raw.is_empty() { .None } else { .Some(move vn_raw) }
+
+    let flags = 0u32
+    if fields.len() >= 4u64 {
+        let ft = fields[3u64].trim()
+        if !ft.is_empty() {
+            let exp = match inf_expand_strings(doc, ft) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let .Some(fv) = parse_inf_u32(exp) else { return .Err(ERROR_INVALID_DATA) }
+            flags = fv
+        }
+    }
+    if (flags & (std.u32.MAX ^ ALLOWED_ADDREG_FLAGS)) != 0u32 { return .Err(ERROR_INVALID_DATA) }
+
+    if (flags & FLG_ADDREG_DELVAL) != 0u32 {
+        if flags != FLG_ADDREG_DELVAL || fields.len() != 4u64 { return .Err(ERROR_INVALID_DATA) }
+        let .Some(nm) = value_name else { return .Err(ERROR_INVALID_DATA) }
+        return .Ok(.DeleteValue { root, subkey: move subkey, value_name: move nm })
+    }
+    if (flags & FLG_ADDREG_KEYONLY) != 0u32 {
+        if flags != FLG_ADDREG_KEYONLY || value_name.is_some() || fields.len() != 4u64 {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        return .Ok(.CreateKeyOnly { root, subkey: move subkey })
+    }
+
+    let no_clobber = (flags & FLG_ADDREG_NOCLOBBER) != 0u32
+    let ty = flags & FLG_ADDREG_TYPE_MASK
+    let reg_type = REG_SZ
+    let data: Vec<u8> = []
+    if ty == FLG_ADDREG_TYPE_DWORD {
+        reg_type = REG_DWORD
+        if fields.len() == 5u64 {
+            let rv = match inf_expand_strings(doc, fields[4u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let .Some(dw) = parse_inf_u32(rv) else { return .Err(ERROR_INVALID_DATA) }
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_u32_le(dw)
+            data = std.bytes.Bytes.into_vec(move b)
+        } else if fields.len() == 8u64 {
+            for i in 4u64..8u64 {
+                let exp = match inf_expand_strings(doc, fields[i]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+                let hb = match parse_inf_hex_byte(exp) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                data.push(hb)
+            }
+        } else {
+            return .Err(ERROR_INVALID_DATA)
+        }
+    } else if ty == FLG_ADDREG_BINVALUETYPE {
+        reg_type = REG_BINARY
+        if fields.len() < 5u64 || (fields.len() - 4u64) > MAX_BINARY_BYTES { return .Err(ERROR_INVALID_DATA) }
+        for i in 4u64..fields.len() {
+            let exp = match inf_expand_strings(doc, fields[i]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let hb = match parse_inf_hex_byte(exp) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            data.push(hb)
+        }
+    } else if ty == FLG_ADDREG_TYPE_MULTI_SZ {
+        reg_type = REG_MULTI_SZ
+        if fields.len() < 5u64 { return .Err(ERROR_INVALID_DATA) }
+        let b = std.bytes.Bytes.new()
+        for i in 4u64..fields.len() {
+            let s = match inf_expand_strings(doc, fields[i]) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            if s.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            port_bytes.encode_utf16_le_into(s, mut b)
+            b.push_u16_le(0u16)
+            if b.len() + 2u64 > MAX_MULTI_SZ_BYTES { return .Err(ERROR_INVALID_DATA) }
+        }
+        b.push_u16_le(0u16)
+        data = std.bytes.Bytes.into_vec(move b)
+    } else if ty == FLG_ADDREG_TYPE_EXPAND_SZ {
+        reg_type = REG_EXPAND_SZ
+        if fields.len() != 5u64 { return .Err(ERROR_INVALID_DATA) }
+        let s = match inf_expand_strings(doc, fields[4u64]) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        data = win32_rt_base.utf8_to_utf16le_z(s)
+    } else if ty == 0u32 {
+        reg_type = REG_SZ
+        if fields.len() != 5u64 { return .Err(ERROR_INVALID_DATA) }
+        let s = match inf_expand_strings(doc, fields[4u64]) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        data = win32_rt_base.utf8_to_utf16le_z(s)
+    } else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+
+    .Ok(.SetValue { root, subkey: move subkey, value_name: move value_name, reg_type, data: move data, no_clobber })
+}
+
+priv fn parse_del_reg_line(doc: InfDocument, line: str) -> Result<InfRegOp, u32> {
+    let fields = match split_inf_fields(line, 3u64) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(e)
+    }
+    if fields.len() < 2u64 || fields.len() > 3u64 { return .Err(ERROR_INVALID_DATA) }
+    let root_s = match inf_expand_strings(doc, fields[0u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let root = match parse_allowed_root(root_s) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let sub_raw = match inf_expand_strings(doc, fields[1u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    if fields.len() == 2u64 {
+        let subkey = match validate_ie_subkey(sub_raw, true) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+        return .Ok(.DeleteSubkey { root, subkey: move subkey })
+    }
+    let vn = match inf_expand_strings(doc, fields[2u64]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    if vn.is_empty() || vn.len() > MAX_VALUE_NAME_CHARS || has_control_char(vn) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let subkey = match validate_ie_subkey(sub_raw, false) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    .Ok(.DeleteValue { root, subkey: move subkey, value_name: move vn })
+}
+
+priv fn plan_install_section(doc: InfDocument, section_name: str) -> Result<Vec<InfRegOp>, u32> {
+    let key_low = to_ascii_lower(section_name)
+    let .Some(lines) = doc.sections.get_view(key_low) else { return .Err(ERROR_INVALID_DATA) }
+    if lines.is_empty() { return .Err(ERROR_INVALID_DATA) }
+
+    let ops: Vec<InfRegOp> = []
+    let has_substantive = false
+    for li in 0u64..lines.len() {
+        let .Some((k, rhs)) = split_kv_outside_quotes(lines[li]) else { return .Err(ERROR_INVALID_DATA) }
+        let is_add = eq_ignore_ascii_case(k, "AddReg")
+        let is_del = eq_ignore_ascii_case(k, "DelReg")
+        if !is_add && !is_del { return .Err(ERROR_ACCESS_DENIED) }
+        let target_secs = match split_inf_fields(rhs, MAX_INF_SECTIONS) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if target_secs.is_empty() { return .Err(ERROR_INVALID_DATA) }
+        for si in 0u64..target_secs.len() {
+            let exp = match inf_expand_strings(doc, target_secs[si]) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let sec = to_ascii_lower(exp.trim())
+            if sec.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            let .Some(reg_lines) = doc.sections.get_view(sec) else { return .Err(ERROR_INVALID_DATA) }
+            if reg_lines.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            for ri in 0u64..reg_lines.len() {
+                let op_res = if is_add { parse_add_reg_line(doc, reg_lines[ri]) } else { parse_del_reg_line(doc, reg_lines[ri]) }
+                let op = match op_res { .Ok(o) => move o, .Err(e) => return .Err(e) }
+                if !(op is .CreateKeyOnly { .. }) { has_substantive = true }
+                if ops.len() >= MAX_REG_OPS { return .Err(ERROR_INVALID_DATA) }
+                ops.push(move op)
+            }
+        }
+    }
+    if ops.is_empty() || !has_substantive { return .Err(ERROR_INVALID_DATA) }
+    .Ok(move ops)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn execute_and_verify_ops(ops: Vec<InfRegOp>) -> Result<(), u32> needs { ShdocvwExtHost } {
+    let positive_writes = 0u64
+    let actual_deletes = 0u64
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .SetValue { root, subkey, value_name, reg_type, data, no_clobber } => {
+                let hkey = match ShdocvwExtHost.reg_create_key_ex_w(root, subkey, KEY_ALL_ACCESS) {
+                    .Ok(h) => h
+                    .Err(rc) => return .Err(if rc == 0u32 { ERROR_GEN_FAILURE } else { rc })
+                }
+                if hkey == 0u64 { return .Err(ERROR_GEN_FAILURE) }
+                let vn_opt: Option<str> = match value_name {
+                    .Some(s) => .Some(s.clone())
+                    .None => .None
+                }
+                if no_clobber {
+                    let q = ShdocvwExtHost.reg_query_value_ex_w(hkey, vn_opt)
+                    if q.status == ERROR_SUCCESS || q.status == ERROR_MORE_DATA {
+                        ShdocvwExtHost.reg_close_key(hkey)
+                        continue
+                    }
+                }
+                let wrc = ShdocvwExtHost.reg_set_value_ex_w(hkey, vn_opt, reg_type, data.view_of())
+                if wrc != ERROR_SUCCESS {
+                    ShdocvwExtHost.reg_close_key(hkey)
+                    return .Err(wrc)
+                }
+                let ver = ShdocvwExtHost.reg_query_value_ex_w(hkey, vn_opt)
+                ShdocvwExtHost.reg_close_key(hkey)
+                if ver.status != ERROR_SUCCESS || ver.reg_type != reg_type || !bytes_eq(ver.data.view_of(), data.view_of()) {
+                    return .Err(ERROR_GEN_FAILURE)
+                }
+                positive_writes += 1u64
+            }
+            .DeleteValue { root, subkey, value_name } => {
+                let hkey = match ShdocvwExtHost.reg_open_key_ex_w(root, subkey, KEY_ALL_ACCESS) {
+                    .Ok(h) => h
+                    .Err(rc) => {
+                        if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND { continue }
+                        return .Err(if rc == 0u32 { ERROR_GEN_FAILURE } else { rc })
+                    }
+                }
+                if hkey == 0u64 { return .Err(ERROR_GEN_FAILURE) }
+                let drc = ShdocvwExtHost.reg_delete_value_w(hkey, value_name)
+                if drc == ERROR_SUCCESS {
+                    let chk = ShdocvwExtHost.reg_query_value_ex_w(hkey, .Some(value_name.clone()))
+                    ShdocvwExtHost.reg_close_key(hkey)
+                    if chk.status == ERROR_SUCCESS || chk.status == ERROR_MORE_DATA {
+                        return .Err(ERROR_GEN_FAILURE)
+                    }
+                    actual_deletes += 1u64
+                } else {
+                    ShdocvwExtHost.reg_close_key(hkey)
+                    if drc != ERROR_FILE_NOT_FOUND { return .Err(drc) }
+                }
+            }
+            .DeleteSubkey { root, subkey } => {
+                let existed = match ShdocvwExtHost.reg_open_key_ex_w(root, subkey, KEY_READ) {
+                    .Ok(h) => {
+                        if h != 0u64 { ShdocvwExtHost.reg_close_key(h); true } else { false }
+                    }
+                    .Err(_) => false
+                }
+                let drc = ShdocvwExtHost.reg_delete_tree_w(root, subkey)
+                if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND && drc != ERROR_PATH_NOT_FOUND {
+                    return .Err(drc)
+                }
+                if ShdocvwExtHost.reg_open_key_ex_w(root, subkey, KEY_READ) is .Ok(post) && post != 0u64 {
+                    ShdocvwExtHost.reg_close_key(post)
+                    return .Err(ERROR_GEN_FAILURE)
+                }
+                if existed { actual_deletes += 1u64 }
+            }
+            .CreateKeyOnly { root, subkey } => {
+                let hkey = match ShdocvwExtHost.reg_create_key_ex_w(root, subkey, KEY_ALL_ACCESS) {
+                    .Ok(h) => h
+                    .Err(rc) => return .Err(if rc == 0u32 { ERROR_GEN_FAILURE } else { rc })
+                }
+                if hkey == 0u64 { return .Err(ERROR_GEN_FAILURE) }
+                ShdocvwExtHost.reg_close_key(hkey)
+            }
+        }
+    }
+    if positive_writes == 0u64 && actual_deletes == 0u64 { return .Err(ERROR_INVALID_DATA) }
+    .Ok(())
+}
+
+priv fn resolve_iereset_inf_win_path() -> Result<str, u32> needs { ShdocvwExtHost } {
+    let .Some(dir) = ShdocvwExtHost.get_windows_directory_w() else { return .Err(ERROR_PATH_NOT_FOUND) }
+    if dir.is_empty() || win32_rt_base.utf16_code_unit_len(dir) >= MAX_PATH_CCH {
+        return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    let end = dir.len()
+    while end > 0u64 && dir.byte(end - 1u64) == 0x5Cu8 { end -= 1u64 }
+    let full = "${dir[0u64..end]}\\inf\\iereset.inf"
+    if win32_rt_base.utf16_code_unit_len(full) >= MAX_PATH_CCH { return .Err(ERROR_INVALID_NAME) }
+    .Ok(move full)
+}
+
+priv fn reset_web_settings_helper(reset_home_page: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+    let win_path = match resolve_iereset_inf_win_path() { .Ok(p) => move p, .Err(e) => return .Err(e) }
+    let saved = get_last_error()
+    let bytes_res = ShdocvwExtHost.read_guest_inf_file(win_path, MAX_INF_BYTES)
+    set_last_error(saved)
+    let bytes = match bytes_res { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let text = match decode_inf_bytes(bytes.view_of()) { .Ok(t) => move t, .Err(e) => return .Err(e) }
+    let doc = match parse_inf_document(text) { .Ok(d) => move d, .Err(e) => return .Err(e) }
+
+    let browser_ops = match plan_install_section(doc, "RestoreBrowserSettings") {
+        .Ok(o) => move o
+        .Err(e) => return .Err(e)
+    }
+    let home_ops: Option<Vec<InfRegOp>> = if reset_home_page {
+        match plan_install_section(doc, "RestoreHomePage") {
+            .Ok(o) => .Some(move o)
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        .None
+    }
+    if execute_and_verify_ops(browser_ops) is .Err(e) { return .Err(e) }
+    if home_ops is .Some(hops) {
+        if execute_and_verify_ops(hops) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
