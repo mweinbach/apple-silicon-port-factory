@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt/protect.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec and include/ncrypt.h
+// (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Guest-local CNG DPAPI protection descriptor and streaming exports
+/// (`ncryptprotect.h`, 12 exports).
+///
+/// Uses a per-`NcryptExtState` lazy ephemeral 256-bit CSPRNG master key
+/// (`arc4random_buf`) and a self-contained authenticated local envelope
+/// (`PFNP` v2: AES-256-CBC + PKCS#7 + Encrypt-then-MAC HMAC-SHA256 verified
+/// via `win32_bcrypt.consttime_eq` prior to decryption, matching
+/// `win32_crypt_extra/dpapi.blood`). Zero host identity/keychain access; makes
+/// no claim of wire compatibility with Windows DPAPI-NG CMS/ASN.1 blobs.
+namespace win32_ncrypt_ext
+
+priv const PFNP_MAGIC_0: u8 = 0x50u8 // 'P'
+priv const PFNP_MAGIC_1: u8 = 0x46u8 // 'F'
+priv const PFNP_MAGIC_2: u8 = 0x4Eu8 // 'N'
+priv const PFNP_MAGIC_3: u8 = 0x50u8 // 'P'
+priv const PFNP_VERSION: u8 = 2u8
+priv const PFNP_FIXED_HEADER_LEN: u64 = 24u64 // 4 magic + 1 ver + 1 rsv + 2 desc_len + 16 salt
+priv const PFNP_CHUNK_HEADER_LEN: u64 = 5u64  // 1 flags + 4 ct_len
+priv const PFNP_IV_LEN: u64 = 16u64
+priv const PFNP_MAC_LEN: u64 = 32u64
+priv const CHUNK_INTERMEDIATE: u8 = 0u8
+priv const CHUNK_FINAL: u8 = 1u8
+priv const CHUNK_PLAIN_SIZE: u64 = 64u64 * 1024u64
+priv const CHUNK_MAX_CT_SIZE: u64 = CHUNK_PLAIN_SIZE + 16u64
+
+priv const MAX_DESCRIPTOR_CHARS: u64 = 4096u64
+priv const MAX_DESC_UTF8_LEN: u64 = 8192u64
+priv const MAX_REGISTERED_NAMES: u64 = 4096u64
+priv const MAX_SECRET_SIZE: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_PROTECTED_BLOB_SIZE: u64 = MAX_SECRET_SIZE + 4u64 * 1024u64 * 1024u64
+priv const MAX_STREAM_PENDING: u64 = 16u64 * 1024u64 * 1024u64
+
+pub struct ProtectionDescriptor {
+    pub rule_string: str
+    pub canonical_rule: str
+}
+
+pub struct ProtectStreamState {
+    pub callback: u64
+    pub ctx: u64
+    pub header_bytes: Vec<u8>
+    pub enc_key: Vec<u8>
+    pub mac_key: Vec<u8>
+    pub header_emitted: bool
+    pub chunk_index: u64
+    pub pending_plain: Vec<u8>
+    pub finished: bool
+    pub failed: bool
+}
+
+pub struct UnprotectStreamState {
+    pub ex: bool
+    pub callback: u64
+    pub ctx: u64
+    pub pending_cipher: Vec<u8>
+    pub has_header: bool
+    pub header_bytes: Vec<u8>
+    pub enc_key: Vec<u8>
+    pub mac_key: Vec<u8>
+    pub unprotect_descriptor: Option<u64>
+    pub chunk_index: u64
+    pub saw_final_chunk: bool
+    pub held_final_plain: Option<Vec<u8>>
+    pub finished: bool
+    pub failed: bool
+}
+
+pub enum ProtectionStream {
+    Protect(ProtectStreamState)
+    Unprotect(UnprotectStreamState)
+}
+
+pub struct ProtectState {
+    pub master_key: Vec<u8>
+    pub descriptors: Map<u64, ProtectionDescriptor>
+    pub streams: Map<u64, ProtectionStream>
+    pub streams_in_use: Set<u64>
+    pub registered_names: Map<str, str>
+}
+
+priv fn protect_state_new() -> ProtectState {
+    ProtectState {
+        master_key: []
+        descriptors: Map.new()
+        streams: Map.new()
+        streams_in_use: Set.new()
+        registered_names: Map.new()
+    }
+}
+
+priv fn zero_protection_stream(move ps: ProtectionStream) needs { win32_bcrypt.BcryptAppleFfi } {
+    match move ps {
+        .Protect(p) => {
+            win32_bcrypt.secure_zero(mut p.enc_key)
+            win32_bcrypt.secure_zero(mut p.mac_key)
+            win32_bcrypt.secure_zero(mut p.pending_plain)
+        }
+        .Unprotect(u) => {
+            win32_bcrypt.secure_zero(mut u.enc_key)
+            win32_bcrypt.secure_zero(mut u.mac_key)
+            win32_bcrypt.secure_zero(mut u.pending_cipher)
+            match std.mem.replace(mut u.held_final_plain, .None) {
+                .Some(h) => { let hm = move h; win32_bcrypt.secure_zero(mut hm) }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn ensure_protect_master_key(mut st: NcryptExtState) -> bool
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if st.protect.master_key.len() == 32u64 { return true }
+    let .Some(k) = crypto_random_bytes(32u64) else { return false }
+    st.protect.master_key = move k
+    true
+}
+
+priv struct ProtectSubkeys {
+    enc_key: Vec<u8>
+    mac_key: Vec<u8>
+}
+
+priv fn derive_protect_keys(
+    mut st: NcryptExtState,
+    canonical_rule: str,
+    salt: [u8],
+) -> Option<ProtectSubkeys> needs { win32_bcrypt.BcryptAppleFfi } {
+    if !ensure_protect_master_key(mut st) || salt.len() != 16u64 { return .None }
+    let desc_in: Vec<u8> = Vec.with_capacity(21u64 + canonical_rule.len())
+    desc_in.push_str("pf-ncrypt-protect-v2")
+    desc_in.push_byte(0u8)
+    desc_in.push_str(canonical_rule)
+    let .Some(dk0) = crypto_hmac(.Sha256, st.protect.master_key, desc_in) else { return .None }
+    let dk = move dk0
+
+    let enc_in: Vec<u8> = Vec.with_capacity(24u64)
+    enc_in.push_str("enc-key")
+    enc_in.push_byte(0u8)
+    vec_push_slice(mut enc_in, salt)
+    let ek_opt = crypto_hmac(.Sha256, dk, enc_in)
+
+    let mac_in: Vec<u8> = Vec.with_capacity(24u64)
+    mac_in.push_str("mac-key")
+    mac_in.push_byte(0u8)
+    vec_push_slice(mut mac_in, salt)
+    let mk_opt = crypto_hmac(.Sha256, dk, mac_in)
+    win32_bcrypt.secure_zero(mut dk)
+
+    match (ek_opt, mk_opt) {
+        (.Some(ek), .Some(mk)) => .Some(ProtectSubkeys { enc_key: move ek, mac_key: move mk })
+        _ => .None
+    }
+}
+
+priv fn encode_pfnp_header(rule_string: str, salt: [u8]) -> Result<Vec<u8>, i32> {
+    let n = rule_string.len()
+    if n == 0u64 || n > MAX_DESC_UTF8_LEN || salt.len() != 16u64 {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    let hdr: Vec<u8> = Vec.with_capacity(PFNP_FIXED_HEADER_LEN + n)
+    hdr.push_byte(PFNP_MAGIC_0)
+    hdr.push_byte(PFNP_MAGIC_1)
+    hdr.push_byte(PFNP_MAGIC_2)
+    hdr.push_byte(PFNP_MAGIC_3)
+    hdr.push_byte(PFNP_VERSION)
+    hdr.push_byte(0u8)
+    hdr.push_u16_le(n.to_u16())
+    vec_push_slice(mut hdr, salt)
+    hdr.push_str(rule_string)
+    .Ok(move hdr)
+}
+
+priv struct ParsedPfnpHeader {
+    rule_string: str
+    canonical_rule: str
+    salt: Vec<u8>
+    header_bytes: Vec<u8>
+}
+
+priv fn parse_pfnp_header_prefix(buf: [u8]) -> Result<Option<ParsedPfnpHeader>, i32> {
+    if buf.len() < PFNP_FIXED_HEADER_LEN { return .Ok(.None) }
+    if buf[0] != PFNP_MAGIC_0 || buf[1] != PFNP_MAGIC_1 || buf[2] != PFNP_MAGIC_2
+        || buf[3] != PFNP_MAGIC_3 || buf[4] != PFNP_VERSION || buf[5] != 0u8
+    {
+        return .Err(NTE_BAD_DATA)
+    }
+    let desc_len = (read_u16_le(buf, 6u64) ?? 0u16).to_u64()
+    if desc_len == 0u64 || desc_len > MAX_DESC_UTF8_LEN { return .Err(NTE_BAD_DATA) }
+    let total = PFNP_FIXED_HEADER_LEN + desc_len
+    if buf.len() < total { return .Ok(.None) }
+    let salt = vec_slice_copy(buf, 8u64, 24u64)
+    let rule_raw = vec_slice_copy(buf, 24u64, total)
+    let .Ok(rule_string) = try std.text.from_utf8(rule_raw) else { return .Err(NTE_BAD_DATA) }
+    let canonical_rule = match parse_descriptor_rule(rule_string) {
+        .Ok(c) => c
+        .Err(_) => return .Err(NTE_BAD_DATA)
+    }
+    .Ok(.Some(ParsedPfnpHeader {
+        rule_string
+        canonical_rule
+        salt: move salt
+        header_bytes: vec_slice_copy(buf, 0u64, total)
+    }))
+}
+
+priv fn compute_chunk_mac(
+    mac_key: [u8],
+    header: [u8],
+    chunk_index: u64,
+    chunk_flags: u8,
+    ct_len: u32,
+    iv: [u8],
+    ct: [u8],
+) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    let msg: Vec<u8> = Vec.with_capacity(header.len() + 13u64 + iv.len() + ct.len())
+    vec_push_slice(mut msg, header)
+    msg.push_u64_le(chunk_index)
+    msg.push_byte(chunk_flags)
+    msg.push_u32_le(ct_len)
+    vec_push_slice(mut msg, iv)
+    vec_push_slice(mut msg, ct)
+    crypto_hmac(.Sha256, mac_key, msg)
+}
+
+priv fn encrypt_chunk_frame(
+    enc_key: [u8],
+    mac_key: [u8],
+    header: [u8],
+    chunk_index: u64,
+    chunk_flags: u8,
+    plain: [u8],
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if plain.len() > CHUNK_PLAIN_SIZE { return .Err(NTE_INTERNAL_ERROR) }
+    let .Some(iv) = crypto_random_bytes(PFNP_IV_LEN) else { return .Err(NTE_INTERNAL_ERROR) }
+    let .Some(ct) = crypto_aes_cbc_pkcs7(true, enc_key, iv, plain) else {
+        return .Err(NTE_INTERNAL_ERROR)
+    }
+    let ct_len = ct.len().to_u32()
+    let .Some(mac) = compute_chunk_mac(mac_key, header, chunk_index, chunk_flags, ct_len, iv, ct) else {
+        return .Err(NTE_INTERNAL_ERROR)
+    }
+    let frame: Vec<u8> = Vec.with_capacity(PFNP_CHUNK_HEADER_LEN + PFNP_IV_LEN + ct.len() + PFNP_MAC_LEN)
+    frame.push_byte(chunk_flags)
+    frame.push_u32_le(ct_len)
+    vec_push_slice(mut frame, iv)
+    vec_push_slice(mut frame, ct)
+    vec_push_slice(mut frame, mac)
+    .Ok(move frame)
+}
+
+priv struct DecryptedChunk {
+    consumed: u64
+    flags: u8
+    plain: Vec<u8>
+}
+
+priv fn decrypt_chunk_frame(
+    enc_key: [u8],
+    mac_key: [u8],
+    header: [u8],
+    chunk_index: u64,
+    buf: [u8],
+) -> Result<Option<DecryptedChunk>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if buf.len() < PFNP_CHUNK_HEADER_LEN { return .Ok(.None) }
+    let flags = buf[0]
+    if flags != CHUNK_INTERMEDIATE && flags != CHUNK_FINAL { return .Err(NTE_BAD_DATA) }
+    let ct_len_u32 = read_u32_le(buf, 1u64) ?? 0u32
+    let ct_len = ct_len_u32.to_u64()
+    if ct_len < 16u64 || ct_len > CHUNK_MAX_CT_SIZE || (ct_len % 16u64) != 0u64 {
+        return .Err(NTE_BAD_DATA)
+    }
+    let total = PFNP_CHUNK_HEADER_LEN + PFNP_IV_LEN + ct_len + PFNP_MAC_LEN
+    if buf.len() < total { return .Ok(.None) }
+    let iv_start = PFNP_CHUNK_HEADER_LEN
+    let ct_start = iv_start + PFNP_IV_LEN
+    let mac_start = ct_start + ct_len
+    let iv = vec_slice_copy(buf, iv_start, ct_start)
+    let ct = vec_slice_copy(buf, ct_start, mac_start)
+    let got_mac = vec_slice_copy(buf, mac_start, total)
+    let .Some(exp_mac) = compute_chunk_mac(mac_key, header, chunk_index, flags, ct_len_u32, iv, ct) else {
+        return .Err(NTE_INTERNAL_ERROR)
+    }
+    if !win32_bcrypt.consttime_eq(exp_mac, got_mac) {
+        return .Err(NTE_BAD_DATA)
+    }
+    let .Some(plain) = crypto_aes_cbc_pkcs7(false, enc_key, iv, ct) else {
+        return .Err(NTE_BAD_DATA)
+    }
+    if plain.len() > CHUNK_PLAIN_SIZE { return .Err(NTE_BAD_DATA) }
+    .Ok(.Some(DecryptedChunk { consumed: total, flags, plain: move plain }))
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor grammar parser
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    move out
+}
+
+priv fn parse_descriptor_rule(rule: str) -> Result<str, i32> {
+    let trimmed = rule.trim()
+    if trimmed.is_empty() || rule.len() > MAX_DESC_UTF8_LEN || has_control_byte(trimmed) {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    let tokens = split_ascii_ws(trimmed)
+    if tokens.is_empty() || (tokens.len() % 2u64) == 0u64 {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    let canonical: Vec<str> = Vec.with_capacity(tokens.len())
+    let saw_unsupported = false
+    for idx in 0u64..tokens.len() {
+        let tok = tokens[idx]
+        if (idx % 2u64) == 1u64 {
+            if tok == "AND" || tok == "OR" {
+                canonical.push(tok.clone())
+            } else {
+                return .Err(NTE_INVALID_PARAMETER)
+            }
+        } else {
+            let eq_pos: i64 = -1i64
+            for j in 0u64..tok.len() {
+                if tok.byte(j) == 0x3Du8 {
+                    eq_pos = j.to_i64()
+                    break
+                }
+            }
+            if eq_pos <= 0i64 || eq_pos.to_u64() + 1u64 >= tok.len() {
+                return .Err(NTE_INVALID_PARAMETER)
+            }
+            let ep = eq_pos.to_u64()
+            let prov = ascii_upper_str(tok[0u64..ep])
+            let val = tok[(ep + 1u64)..tok.len()]
+            if prov == "LOCAL" {
+                let vl = ascii_lower_str(val)
+                if vl == "user" { canonical.push("LOCAL=user") }
+                else if vl == "machine" { canonical.push("LOCAL=machine") }
+                else if vl == "logon" { canonical.push("LOCAL=logon") }
+                else { return .Err(NTE_INVALID_PARAMETER) }
+            } else if prov == "SID" || prov == "SDDL" || prov == "WEBCREDENTIALS"
+                || prov == "CERTIFICATE" || prov == "KEYFILE" || prov == "AD"
+            {
+                saw_unsupported = true
+            } else {
+                return .Err(NTE_INVALID_PARAMETER)
+            }
+        }
+    }
+    if saw_unsupported { return .Err(NTE_NOT_SUPPORTED) }
+    .Ok(std.text.join(canonical, " "))
+}
+
+priv fn invoke_stream_cb(
+    mut st: NcryptExtState,
+    ex: bool,
+    callback: u64,
+    ctx: u64,
+    data: [u8],
+    h_descriptor: u64,
+    f_final: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    let staged_va: u64 = 0u64
+    if data.len() > 0u64 {
+        staged_va = heap_alloc_bytes(mut st, data)
+        if staged_va == 0u64 { return NTE_NO_MEMORY }
+    }
+    let final_u64: u64 = if f_final { 1u64 } else { 0u64 }
+    let args = if ex {
+        GuestCallArgs { a0: ctx, a1: staged_va, a2: data.len(), a3: h_descriptor, a4: final_u64 }
+    } else {
+        GuestCallArgs { a0: ctx, a1: staged_va, a2: data.len(), a3: final_u64 }
+    }
+    let res = NcryptExtHost.call_guest(callback, args)
+    heap_free_zero(mut st, staged_va, data.len())
+    match res {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => NTE_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported CNG DPAPI protection descriptor & streaming functions
+// ---------------------------------------------------------------------------
+
+pub fn ncrypt_create_protection_descriptor(
+    mut st: NcryptExtState,
+    pwsz_descriptor_string: u64,
+    dw_flags: u32,
+    ph_descriptor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if ph_descriptor == 0u64 || !guest_writable(ph_descriptor, 8u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64_raw(ph_descriptor, 0u64)
+    let allowed = NCRYPT_NAMED_DESCRIPTOR_FLAG | NCRYPT_MACHINE_KEY_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(input) = read_wide_strict(pwsz_descriptor_string, MAX_DESCRIPTOR_CHARS) else {
+        return NTE_INVALID_PARAMETER
+    }
+    if input.is_empty() { return NTE_INVALID_PARAMETER }
+
+    let rule_string: str = if (dw_flags & NCRYPT_NAMED_DESCRIPTOR_FLAG) != 0u32 {
+        let machine = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+        match st.protect.registered_names.lookup(scope_key(machine, input)) {
+            .Some(found) => move found
+            .None => return NTE_NOT_FOUND
+        }
+    } else {
+        input
+    }
+    let canonical_rule = match parse_descriptor_rule(rule_string) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return NTE_NO_MEMORY }
+    st.protect.descriptors.insert(h, ProtectionDescriptor { rule_string, canonical_rule })
+    let _ = guest_write_u64_raw(ph_descriptor, h)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_close_protection_descriptor(mut st: NcryptExtState, h_descriptor: u64) -> i32 {
+    if h_descriptor == 0u64 { return NTE_INVALID_HANDLE }
+    if st.protect.descriptors.remove(h_descriptor).is_some() { ERROR_SUCCESS } else { NTE_INVALID_HANDLE }
+}
+
+pub fn ncrypt_get_protection_descriptor_info(
+    mut st: NcryptExtState,
+    h_descriptor: u64,
+    p_mem_para: u64,
+    dw_info_type: u32,
+    ppv_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    let mem_para = match read_alloc_para(p_mem_para) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if ppv_info == 0u64 || !guest_writable(ppv_info, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(ppv_info, 0u64)
+    if dw_info_type != NCRYPT_PROTECTION_INFO_TYPE_DESCRIPTOR_STRING { return NTE_INVALID_PARAMETER }
+    if h_descriptor == 0u64 { return NTE_INVALID_HANDLE }
+    let rule_string = match st.protect.descriptors.get_view(h_descriptor) {
+        .Some(d) => d.rule_string.clone()
+        .None => return NTE_INVALID_HANDLE
+    }
+    let wide = wide_bytes(rule_string)
+    let out_va = match alloc_output(mut st, mem_para, wide) {
+        .Ok(va) => va
+        .Err(e) => return e
+    }
+    let _ = guest_write_u64_raw(ppv_info, out_va)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_register_protection_descriptor_name(
+    mut st: NcryptExtState,
+    pwsz_name: u64,
+    pwsz_descriptor_string: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_MACHINE_KEY_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(name) = read_wide_strict(pwsz_name, MAX_DESCRIPTOR_CHARS) else {
+        return NTE_INVALID_PARAMETER
+    }
+    if name.trim().is_empty() || has_control_byte(name) { return NTE_INVALID_PARAMETER }
+    let machine = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+    let key = scope_key(machine, name)
+
+    if pwsz_descriptor_string != 0u64 {
+        let .Some(rule) = read_wide_strict(pwsz_descriptor_string, MAX_DESCRIPTOR_CHARS) else {
+            return NTE_INVALID_PARAMETER
+        }
+        if !rule.is_empty() {
+            match parse_descriptor_rule(rule) {
+                .Ok(_) => {}
+                .Err(e) => return e
+            }
+            if !st.protect.registered_names.contains(key)
+                && st.protect.registered_names.len() >= MAX_REGISTERED_NAMES
+            {
+                return NTE_NO_MEMORY
+            }
+            st.protect.registered_names.insert(key, rule)
+            return ERROR_SUCCESS
+        }
+    }
+    if st.protect.registered_names.remove(key).is_some() { ERROR_SUCCESS } else { NTE_NOT_FOUND }
+}
+
+pub fn ncrypt_query_protection_descriptor_name(
+    st: NcryptExtState,
+    pwsz_name: u64,
+    pwsz_descriptor_string: u64,
+    pc_descriptor_string: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if pc_descriptor_string == 0u64 || !guest_writable(pc_descriptor_string, 8u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_MACHINE_KEY_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(name) = read_wide_strict(pwsz_name, MAX_DESCRIPTOR_CHARS) else {
+        return NTE_INVALID_PARAMETER
+    }
+    if name.trim().is_empty() { return NTE_INVALID_PARAMETER }
+    let cap = guest_read_u64_raw(pc_descriptor_string) ?? 0u64
+    if pwsz_descriptor_string != 0u64 && cap > 0u64 {
+        let .Some(bcap) = checked_mul64(cap, 2u64) else { return NTE_INVALID_PARAMETER }
+        if spans_overlap(pwsz_descriptor_string, bcap, pc_descriptor_string, 8u64) {
+            return NTE_INVALID_PARAMETER
+        }
+    }
+    let machine = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+    let rule = match st.protect.registered_names.get_view(scope_key(machine, name)) {
+        .Some(r) => r.clone()
+        .None => return NTE_NOT_FOUND
+    }
+    let wide_le = wide_bytes(rule)
+    let needed = wide_le.len() / 2u64
+    if pwsz_descriptor_string == 0u64 {
+        let _ = guest_write_u64_raw(pc_descriptor_string, needed)
+        return ERROR_SUCCESS
+    }
+    if cap < needed {
+        let _ = guest_write_u64_raw(pc_descriptor_string, needed)
+        return NTE_BUFFER_TOO_SMALL
+    }
+    if !guest_write_bytes(pwsz_descriptor_string, wide_le) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(pc_descriptor_string, needed)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_protect_secret(
+    mut st: NcryptExtState,
+    h_descriptor: u64,
+    dw_flags: u32,
+    pb_data: u64,
+    cb_data: u32,
+    p_mem_para: u64,
+    _h_wnd: u64,
+    ppb_protected_blob: u64,
+    pcb_protected_blob: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let mem_para = match read_alloc_para(p_mem_para) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if ppb_protected_blob == 0u64 || pcb_protected_blob == 0u64
+        || !guest_writable(ppb_protected_blob, 8u64)
+        || !guest_writable(pcb_protected_blob, 4u64)
+        || spans_overlap(ppb_protected_blob, 8u64, pcb_protected_blob, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64_raw(ppb_protected_blob, 0u64)
+    let _ = guest_write_u32_raw(pcb_protected_blob, 0u32)
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    let data_len = cb_data.to_u64()
+    if data_len == 0u64 || data_len > MAX_SECRET_SIZE || pb_data == 0u64 {
+        return NTE_INVALID_PARAMETER
+    }
+    let .Some(plain0) = guest_read_bytes(pb_data, data_len) else { return NTE_INVALID_PARAMETER }
+    let plain = move plain0
+    if h_descriptor == 0u64 {
+        win32_bcrypt.secure_zero(mut plain)
+        return NTE_INVALID_HANDLE
+    }
+    let (rule_str, canon_str) = match st.protect.descriptors.get_view(h_descriptor) {
+        .Some(d) => (d.rule_string.clone(), d.canonical_rule.clone())
+        .None => { win32_bcrypt.secure_zero(mut plain); return NTE_INVALID_HANDLE }
+    }
+    let .Some(salt) = crypto_random_bytes(16u64) else {
+        win32_bcrypt.secure_zero(mut plain)
+        return NTE_INTERNAL_ERROR
+    }
+    let header = match encode_pfnp_header(rule_str, salt) {
+        .Ok(h) => move h
+        .Err(e) => { win32_bcrypt.secure_zero(mut plain); return e }
+    }
+    let .Some(sk0) = derive_protect_keys(mut st, canon_str, salt) else {
+        win32_bcrypt.secure_zero(mut plain)
+        return NTE_INTERNAL_ERROR
+    }
+    let sk = move sk0
+    let blob = vec_from_slice(header)
+    let offset = 0u64
+    let chunk_index = 0u64
+    let err = ERROR_SUCCESS
+    while offset < plain.len() {
+        let take = min64(plain.len() - offset, CHUNK_PLAIN_SIZE)
+        let is_last = offset + take == plain.len()
+        let cflags = if is_last { CHUNK_FINAL } else { CHUNK_INTERMEDIATE }
+        let chunk = vec_slice_copy(plain, offset, offset + take)
+        match encrypt_chunk_frame(sk.enc_key, sk.mac_key, header, chunk_index, cflags, chunk) {
+            .Ok(frame) => vec_push_slice(mut blob, frame)
+            .Err(e) => { err = e; break }
+        }
+        offset += take
+        chunk_index += 1u64
+    }
+    win32_bcrypt.secure_zero(mut plain)
+    win32_bcrypt.secure_zero(mut sk.enc_key)
+    win32_bcrypt.secure_zero(mut sk.mac_key)
+    if err != ERROR_SUCCESS { return err }
+    if blob.len() > 0xFFFF_FFFFu64 { return NTE_NO_MEMORY }
+    let out_va = match alloc_output(mut st, mem_para, blob) {
+        .Ok(va) => va
+        .Err(e) => return e
+    }
+    let _ = guest_write_u64_raw(ppb_protected_blob, out_va)
+    let _ = guest_write_u32_raw(pcb_protected_blob, blob.len().to_u32())
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_unprotect_secret(
+    mut st: NcryptExtState,
+    ph_descriptor: u64,
+    dw_flags: u32,
+    pb_protected_blob: u64,
+    cb_protected_blob: u32,
+    p_mem_para: u64,
+    _h_wnd: u64,
+    ppb_data: u64,
+    pcb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let mem_para = match read_alloc_para(p_mem_para) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let allowed = NCRYPT_SILENT_FLAG | NCRYPT_UNPROTECT_NO_DECRYPT
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    let no_decrypt = (dw_flags & NCRYPT_UNPROTECT_NO_DECRYPT) != 0u32
+
+    if ph_descriptor != 0u64 && !guest_writable(ph_descriptor, 8u64) { return NTE_INVALID_PARAMETER }
+    if !no_decrypt {
+        if ppb_data == 0u64 || pcb_data == 0u64
+            || !guest_writable(ppb_data, 8u64) || !guest_writable(pcb_data, 4u64)
+        {
+            return NTE_INVALID_PARAMETER
+        }
+    } else {
+        if ppb_data != 0u64 && !guest_writable(ppb_data, 8u64) { return NTE_INVALID_PARAMETER }
+        if pcb_data != 0u64 && !guest_writable(pcb_data, 4u64) { return NTE_INVALID_PARAMETER }
+    }
+    if spans_overlap(ppb_data, if ppb_data != 0u64 { 8u64 } else { 0u64 }, pcb_data, if pcb_data != 0u64 { 4u64 } else { 0u64 })
+        || spans_overlap(ph_descriptor, if ph_descriptor != 0u64 { 8u64 } else { 0u64 }, ppb_data, if ppb_data != 0u64 { 8u64 } else { 0u64 })
+        || spans_overlap(ph_descriptor, if ph_descriptor != 0u64 { 8u64 } else { 0u64 }, pcb_data, if pcb_data != 0u64 { 4u64 } else { 0u64 })
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if ph_descriptor != 0u64 { let _ = guest_write_u64_raw(ph_descriptor, 0u64) }
+    if ppb_data != 0u64 { let _ = guest_write_u64_raw(ppb_data, 0u64) }
+    if pcb_data != 0u64 { let _ = guest_write_u32_raw(pcb_data, 0u32) }
+
+    let blob_len = cb_protected_blob.to_u64()
+    if blob_len == 0u64 || blob_len > MAX_PROTECTED_BLOB_SIZE || pb_protected_blob == 0u64 {
+        return NTE_INVALID_PARAMETER
+    }
+    let .Some(blob) = guest_read_bytes(pb_protected_blob, blob_len) else {
+        return NTE_INVALID_PARAMETER
+    }
+    let parsed = match parse_pfnp_header_prefix(blob) {
+        .Ok(.Some(h)) => move h
+        _ => return NTE_BAD_DATA
+    }
+    if no_decrypt {
+        if ph_descriptor != 0u64 {
+            let h = alloc_handle(mut st)
+            if h == 0u64 { return NTE_NO_MEMORY }
+            st.protect.descriptors.insert(h, ProtectionDescriptor {
+                rule_string: parsed.rule_string
+                canonical_rule: parsed.canonical_rule
+            })
+            let _ = guest_write_u64_raw(ph_descriptor, h)
+        }
+        return ERROR_SUCCESS
+    }
+    let .Some(sk0) = derive_protect_keys(mut st, parsed.canonical_rule, parsed.salt) else {
+        return NTE_INTERNAL_ERROR
+    }
+    let sk = move sk0
+    let cursor = parsed.header_bytes.len()
+    let chunk_index = 0u64
+    let plaintext: Vec<u8> = []
+    let saw_final = false
+    let err = ERROR_SUCCESS
+    while cursor < blob.len() {
+        if saw_final { err = NTE_BAD_DATA; break }
+        let rem = vec_slice_copy(blob, cursor, blob.len())
+        match decrypt_chunk_frame(sk.enc_key, sk.mac_key, parsed.header_bytes, chunk_index, rem) {
+            .Ok(.Some(dc)) => {
+                if sat_add64(plaintext.len(), dc.plain.len()) > MAX_SECRET_SIZE {
+                    err = NTE_BAD_DATA
+                    break
+                }
+                vec_push_slice(mut plaintext, dc.plain)
+                cursor += dc.consumed
+                chunk_index += 1u64
+                if dc.flags == CHUNK_FINAL { saw_final = true }
+            }
+            .Ok(.None) => { err = NTE_BAD_DATA; break }
+            .Err(e) => { err = e; break }
+        }
+    }
+    win32_bcrypt.secure_zero(mut sk.enc_key)
+    win32_bcrypt.secure_zero(mut sk.mac_key)
+    if err != ERROR_SUCCESS || !saw_final || cursor != blob.len() {
+        win32_bcrypt.secure_zero(mut plaintext)
+        return if err != ERROR_SUCCESS { err } else { NTE_BAD_DATA }
+    }
+    if plaintext.len() > 0xFFFF_FFFFu64 {
+        win32_bcrypt.secure_zero(mut plaintext)
+        return NTE_NO_MEMORY
+    }
+    let out_va = match alloc_output(mut st, mem_para, plaintext) {
+        .Ok(va) => va
+        .Err(e) => { win32_bcrypt.secure_zero(mut plaintext); return e }
+    }
+    let plain_len = plaintext.len().to_u32()
+    win32_bcrypt.secure_zero(mut plaintext)
+    if ph_descriptor != 0u64 {
+        let h = alloc_handle(mut st)
+        if h == 0u64 {
+            free_output(mut st, mem_para, out_va)
+            return NTE_NO_MEMORY
+        }
+        st.protect.descriptors.insert(h, ProtectionDescriptor {
+            rule_string: parsed.rule_string
+            canonical_rule: parsed.canonical_rule
+        })
+        let _ = guest_write_u64_raw(ph_descriptor, h)
+    }
+    let _ = guest_write_u64_raw(ppb_data, out_va)
+    let _ = guest_write_u32_raw(pcb_data, plain_len)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_stream_open_to_protect(
+    mut st: NcryptExtState,
+    h_descriptor: u64,
+    dw_flags: u32,
+    _h_wnd: u64,
+    p_stream_info: u64,
+    ph_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if ph_stream == 0u64 || !guest_writable(ph_stream, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(ph_stream, 0u64)
+    if p_stream_info == 0u64 || !guest_readable(p_stream_info, 16u64) { return NTE_INVALID_PARAMETER }
+    let cb = guest_read_u64_raw(p_stream_info) ?? 0u64
+    let ctx = guest_read_u64_raw(p_stream_info + 8u64) ?? 0u64
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    if cb == 0u64 { return NTE_INVALID_PARAMETER }
+    if h_descriptor == 0u64 { return NTE_INVALID_HANDLE }
+    let (rule_str, canon_str) = match st.protect.descriptors.get_view(h_descriptor) {
+        .Some(d) => (d.rule_string.clone(), d.canonical_rule.clone())
+        .None => return NTE_INVALID_HANDLE
+    }
+    let .Some(salt) = crypto_random_bytes(16u64) else { return NTE_INTERNAL_ERROR }
+    let header = match encode_pfnp_header(rule_str, salt) {
+        .Ok(h) => move h
+        .Err(e) => return e
+    }
+    let .Some(sk) = derive_protect_keys(mut st, canon_str, salt) else { return NTE_INTERNAL_ERROR }
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return NTE_NO_MEMORY }
+    st.protect.streams.insert(
+        h,
+        .Protect(ProtectStreamState {
+            callback: cb
+            ctx
+            header_bytes: move header
+            enc_key: move sk.enc_key
+            mac_key: move sk.mac_key
+            header_emitted: false
+            chunk_index: 0u64
+            pending_plain: []
+            finished: false
+            failed: false
+        }),
+    )
+    let _ = guest_write_u64_raw(ph_stream, h)
+    ERROR_SUCCESS
+}
+
+priv fn open_unprotect_stream(
+    mut st: NcryptExtState,
+    ex: bool,
+    p_stream_info: u64,
+    dw_flags: u32,
+    ph_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if ph_stream == 0u64 || !guest_writable(ph_stream, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(ph_stream, 0u64)
+    if p_stream_info == 0u64 || !guest_readable(p_stream_info, 16u64) { return NTE_INVALID_PARAMETER }
+    let cb = guest_read_u64_raw(p_stream_info) ?? 0u64
+    let ctx = guest_read_u64_raw(p_stream_info + 8u64) ?? 0u64
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    if cb == 0u64 { return NTE_INVALID_PARAMETER }
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return NTE_NO_MEMORY }
+    st.protect.streams.insert(
+        h,
+        .Unprotect(UnprotectStreamState {
+            ex
+            callback: cb
+            ctx
+            pending_cipher: []
+            has_header: false
+            header_bytes: []
+            enc_key: []
+            mac_key: []
+            unprotect_descriptor: .None
+            chunk_index: 0u64
+            saw_final_chunk: false
+            held_final_plain: .None
+            finished: false
+            failed: false
+        }),
+    )
+    let _ = guest_write_u64_raw(ph_stream, h)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_stream_open_to_unprotect(
+    mut st: NcryptExtState,
+    p_stream_info: u64,
+    dw_flags: u32,
+    _h_wnd: u64,
+    ph_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    open_unprotect_stream(mut st, false, p_stream_info, dw_flags, ph_stream)
+}
+
+pub fn ncrypt_stream_open_to_unprotect_ex(
+    mut st: NcryptExtState,
+    p_stream_info: u64,
+    dw_flags: u32,
+    _h_wnd: u64,
+    ph_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    open_unprotect_stream(mut st, true, p_stream_info, dw_flags, ph_stream)
+}
+
+priv fn update_protect_stream(
+    mut st: NcryptExtState,
+    mut s: ProtectStreamState,
+    input: [u8],
+    is_final: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if s.finished || s.failed { return NTE_BAD_KEY_STATE }
+    if sat_add64(s.pending_plain.len(), input.len()) > MAX_STREAM_PENDING {
+        s.failed = true
+        return NTE_NO_MEMORY
+    }
+    vec_push_slice(mut s.pending_plain, input)
+
+    while (!is_final && s.pending_plain.len() >= CHUNK_PLAIN_SIZE)
+        || (is_final && s.pending_plain.len() > CHUNK_PLAIN_SIZE)
+    {
+        let chunk = vec_slice_copy(s.pending_plain, 0u64, CHUNK_PLAIN_SIZE)
+        vec_drain_prefix(mut s.pending_plain, CHUNK_PLAIN_SIZE)
+        let frame = match encrypt_chunk_frame(
+            s.enc_key, s.mac_key, s.header_bytes, s.chunk_index, CHUNK_INTERMEDIATE, chunk,
+        ) {
+            .Ok(f) => move f
+            .Err(e) => { s.failed = true; return e }
+        }
+        s.chunk_index += 1u64
+        let out = if !s.header_emitted {
+            s.header_emitted = true
+            let combined = vec_from_slice(s.header_bytes)
+            vec_push_slice(mut combined, frame)
+            move combined
+        } else {
+            move frame
+        }
+        let rc = invoke_stream_cb(mut st, false, s.callback, s.ctx, out, 0u64, false)
+        if rc != ERROR_SUCCESS { s.failed = true; return rc }
+    }
+
+    if is_final {
+        let final_plain = vec_from_slice(s.pending_plain)
+        win32_bcrypt.secure_zero(mut s.pending_plain)
+        s.pending_plain.clear()
+        let frame = match encrypt_chunk_frame(
+            s.enc_key, s.mac_key, s.header_bytes, s.chunk_index, CHUNK_FINAL, final_plain,
+        ) {
+            .Ok(f) => move f
+            .Err(e) => { s.failed = true; return e }
+        }
+        s.chunk_index += 1u64
+        let out = if !s.header_emitted {
+            s.header_emitted = true
+            let combined = vec_from_slice(s.header_bytes)
+            vec_push_slice(mut combined, frame)
+            move combined
+        } else {
+            move frame
+        }
+        s.finished = true
+        let rc = invoke_stream_cb(mut st, false, s.callback, s.ctx, out, 0u64, true)
+        if rc != ERROR_SUCCESS { s.failed = true; return rc }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn update_unprotect_stream(
+    mut st: NcryptExtState,
+    mut s: UnprotectStreamState,
+    input: [u8],
+    is_final: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if s.finished || s.failed { return NTE_BAD_KEY_STATE }
+    if s.saw_final_chunk {
+        if !input.is_empty() { s.failed = true; return NTE_BAD_DATA }
+    } else {
+        if sat_add64(s.pending_cipher.len(), input.len()) > MAX_STREAM_PENDING {
+            s.failed = true
+            return NTE_NO_MEMORY
+        }
+        vec_push_slice(mut s.pending_cipher, input)
+    }
+
+    if !s.has_header {
+        match parse_pfnp_header_prefix(s.pending_cipher) {
+            .Ok(.Some(parsed)) => {
+                vec_drain_prefix(mut s.pending_cipher, parsed.header_bytes.len())
+                let .Some(sk) = derive_protect_keys(mut st, parsed.canonical_rule, parsed.salt) else {
+                    s.failed = true
+                    return NTE_INTERNAL_ERROR
+                }
+                if s.ex {
+                    let hd = alloc_handle(mut st)
+                    if hd == 0u64 { s.failed = true; return NTE_NO_MEMORY }
+                    st.protect.descriptors.insert(hd, ProtectionDescriptor {
+                        rule_string: parsed.rule_string
+                        canonical_rule: parsed.canonical_rule
+                    })
+                    s.unprotect_descriptor = .Some(hd)
+                }
+                s.header_bytes = move parsed.header_bytes
+                s.enc_key = move sk.enc_key
+                s.mac_key = move sk.mac_key
+                s.has_header = true
+            }
+            .Ok(.None) => {
+                if is_final { s.failed = true; return NTE_BAD_DATA }
+                return ERROR_SUCCESS
+            }
+            .Err(e) => { s.failed = true; return e }
+        }
+    }
+
+    let cursor = 0u64
+    let h_desc = s.unprotect_descriptor ?? 0u64
+    while !s.saw_final_chunk && cursor < s.pending_cipher.len() {
+        let rem = vec_slice_copy(s.pending_cipher, cursor, s.pending_cipher.len())
+        match decrypt_chunk_frame(s.enc_key, s.mac_key, s.header_bytes, s.chunk_index, rem) {
+            .Ok(.Some(dc)) => {
+                cursor += dc.consumed
+                s.chunk_index += 1u64
+                if dc.flags == CHUNK_FINAL {
+                    s.saw_final_chunk = true
+                    if cursor < s.pending_cipher.len() { s.failed = true; return NTE_BAD_DATA }
+                    s.held_final_plain = .Some(move dc.plain)
+                } else {
+                    let rc = invoke_stream_cb(mut st, s.ex, s.callback, s.ctx, dc.plain, h_desc, false)
+                    if rc != ERROR_SUCCESS {
+                        vec_drain_prefix(mut s.pending_cipher, cursor)
+                        s.failed = true
+                        return rc
+                    }
+                }
+            }
+            .Ok(.None) => break
+            .Err(e) => { s.failed = true; return e }
+        }
+    }
+    if cursor > 0u64 {
+        vec_drain_prefix(mut s.pending_cipher, cursor)
+    }
+
+    if is_final {
+        if !s.saw_final_chunk || !s.pending_cipher.is_empty() {
+            s.failed = true
+            return NTE_BAD_DATA
+        }
+        let final_plain: Vec<u8> = match std.mem.replace(mut s.held_final_plain, .None) {
+            .Some(v) => move v
+            .None => []
+        }
+        s.finished = true
+        let rc = invoke_stream_cb(mut st, s.ex, s.callback, s.ctx, final_plain, h_desc, true)
+        win32_bcrypt.secure_zero(mut final_plain)
+        if rc != ERROR_SUCCESS { s.failed = true; return rc }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_stream_update(
+    mut st: NcryptExtState,
+    h_stream: u64,
+    pb_data: u64,
+    cb_data: u64,
+    f_final: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if h_stream == 0u64 { return NTE_INVALID_HANDLE }
+    if cb_data > MAX_SECRET_SIZE { return NTE_INVALID_PARAMETER }
+    let .Some(input) = guest_read_bytes(pb_data, cb_data) else { return NTE_INVALID_PARAMETER }
+
+    if st.protect.streams_in_use.contains(h_stream) { return NTE_BAD_KEY_STATE }
+    let .Some(stream) = st.protect.streams.remove(h_stream) else { return NTE_INVALID_HANDLE }
+    let _ = st.protect.streams_in_use.insert(h_stream)
+
+    let is_final = f_final != WIN32_FALSE
+    let status: i32 = match stream {
+        .Protect(p) => {
+            let pm = move p
+            let r = update_protect_stream(mut st, mut pm, input, is_final)
+            let _ = st.protect.streams_in_use.remove(h_stream)
+            if !st.destroyed { st.protect.streams.insert(h_stream, .Protect(move pm)) }
+            else {
+                win32_bcrypt.secure_zero(mut pm.enc_key)
+                win32_bcrypt.secure_zero(mut pm.mac_key)
+            }
+            r
+        }
+        .Unprotect(u) => {
+            let um = move u
+            let r = update_unprotect_stream(mut st, mut um, input, is_final)
+            let _ = st.protect.streams_in_use.remove(h_stream)
+            if !st.destroyed { st.protect.streams.insert(h_stream, .Unprotect(move um)) }
+            else {
+                win32_bcrypt.secure_zero(mut um.enc_key)
+                win32_bcrypt.secure_zero(mut um.mac_key)
+            }
+            r
+        }
+    }
+    status
+}
+
+pub fn ncrypt_stream_close(mut st: NcryptExtState, h_stream: u64) -> i32
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if h_stream == 0u64 { return NTE_INVALID_HANDLE }
+    if st.protect.streams_in_use.contains(h_stream) { return NTE_BAD_KEY_STATE }
+    let .Some(stream) = st.protect.streams.remove(h_stream) else { return NTE_INVALID_HANDLE }
+    let sm = move stream
+    match sm {
+        .Unprotect(u) => {
+            if u.unprotect_descriptor is .Some(hd) {
+                let _ = st.protect.descriptors.remove(hd)
+            }
+        }
+        .Protect(_) => {}
+    }
+    zero_protection_stream(move sm)
+    ERROR_SUCCESS
+}

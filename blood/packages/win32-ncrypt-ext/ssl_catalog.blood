@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt/ssl.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec and include/ncrypt.h
+// (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Local CNG SSL protocol provider types, cipher suite & ECC curve catalogs
+/// (matching `rustls::crypto::ring::default_provider()`), and provider/catalog
+/// exports (`SslEnumProtocolProviders`, `SslOpenProvider`, `SslFreeObject`,
+/// `SslIncrementProviderReferenceCount`, `SslDecrementProviderReferenceCount`,
+/// `SslFreeBuffer`, `SslEnumCipherSuites`, `SslLookupCipherSuiteInfo`,
+/// `SslGetCipherSuitePRFHashAlgorithm`, `SslLookupCipherLengths`,
+/// `SslEnumEccCurves`, `SslGetProviderProperty`).
+namespace win32_ncrypt_ext
+
+pub const SSL_CIPHER_SUITE_SIZE: u64 = 676u64
+pub const SSL_CIPHER_LENGTHS_SIZE: u64 = 20u64
+pub const SSL_ECC_CURVE_SIZE: u64 = 780u64
+
+priv const MAX_HANDSHAKE_TRANSCRIPT: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_PACKET_INPUT: u64 = 64u64 * 1024u64
+priv const MAX_EXPORT_KEYING_LEN: u64 = 16u64 * 1024u64
+
+priv const CT_CHANGE_CIPHER_SPEC: u32 = 20u32
+priv const CT_ALERT: u32 = 21u32
+priv const CT_HANDSHAKE: u32 = 22u32
+priv const CT_APPLICATIONDATA: u32 = 23u32
+
+priv const TLS_CURVE_SECP256R1: u32 = 23u32
+priv const TLS_CURVE_SECP384R1: u32 = 24u32
+priv const TLS_CURVE_SECP521R1: u32 = 25u32
+
+priv const CRYPT_ACQUIRE_COMPARE_KEY_FLAG: u32 = 0x0000_0004u32
+priv const CRYPT_ACQUIRE_SILENT_FLAG: u32 = 0x0000_0040u32
+priv const CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG: u32 = 0x0004_0000u32
+priv const CERT_NCRYPT_KEY_SPEC: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum AeadCipher {
+    Aes128Gcm
+    Aes256Gcm
+    ChaCha20Poly1305
+}
+
+pub fn AeadCipher.key_len(c: AeadCipher) -> u64 {
+    match c {
+        .Aes128Gcm => 16u64
+        .Aes256Gcm | .ChaCha20Poly1305 => 32u64
+    }
+}
+
+pub fn AeadCipher.iv_len(c: AeadCipher) -> u64 {
+    match c {
+        .Aes128Gcm | .Aes256Gcm => 4u64
+        .ChaCha20Poly1305 => 12u64
+    }
+}
+
+pub fn AeadCipher.alg_name(c: AeadCipher) -> str {
+    match c {
+        .Aes128Gcm | .Aes256Gcm => "AES"
+        .ChaCha20Poly1305 => "CHACHA20_POLY1305"
+    }
+}
+
+pub fn AeadCipher.block_len(c: AeadCipher) -> u32 {
+    match c {
+        .Aes128Gcm | .Aes256Gcm => 16u32
+        .ChaCha20Poly1305 => 1u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SuiteCrypto {
+    pub protocol: u32
+    pub suite: u32
+    pub cipher: AeadCipher
+    pub prf: Digest
+}
+
+priv fn suite_crypto(protocol: u32, suite: u32) -> Option<SuiteCrypto> {
+    if protocol == 0x0303u32 {
+        match suite {
+            0xC02Fu32 | 0xC02Bu32 | 0x009Cu32 => {
+                .Some(SuiteCrypto { protocol, suite, cipher: .Aes128Gcm, prf: .Sha256 })
+            }
+            0xC030u32 | 0xC02Cu32 | 0x009Du32 => {
+                .Some(SuiteCrypto { protocol, suite, cipher: .Aes256Gcm, prf: .Sha384 })
+            }
+            0xCCA8u32 | 0xCCA9u32 => {
+                .Some(SuiteCrypto { protocol, suite, cipher: .ChaCha20Poly1305, prf: .Sha256 })
+            }
+            _ => .None
+        }
+    } else if protocol == 0x0304u32 {
+        match suite {
+            0x1301u32 => .Some(SuiteCrypto { protocol, suite, cipher: .Aes128Gcm, prf: .Sha256 })
+            0x1302u32 => .Some(SuiteCrypto { protocol, suite, cipher: .Aes256Gcm, prf: .Sha384 })
+            0x1303u32 => .Some(SuiteCrypto { protocol, suite, cipher: .ChaCha20Poly1305, prf: .Sha256 })
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AsymmetricAlg {
+    Rsa
+    EcdsaP256
+    EcdsaP384
+    EcdsaP521
+    EcdhP256
+    EcdhP384
+    EcdhP521
+}
+
+priv fn asymmetric_from_key_alg(alg: KeyAlg) -> Option<AsymmetricAlg> {
+    match alg {
+        .Rsa => .Some(.Rsa)
+        .EcdsaP256 => .Some(.EcdsaP256)
+        .EcdsaP384 => .Some(.EcdsaP384)
+        .EcdsaP521 => .Some(.EcdsaP521)
+        .EcdhP256 => .Some(.EcdhP256)
+        .EcdhP384 => .Some(.EcdhP384)
+        .EcdhP521 => .Some(.EcdhP521)
+        _ => .None
+    }
+}
+
+pub fn AsymmetricAlg.alg_name(a: AsymmetricAlg) -> str {
+    match a {
+        .Rsa => "RSA"
+        .EcdsaP256 => "ECDSA_P256"
+        .EcdsaP384 => "ECDSA_P384"
+        .EcdsaP521 => "ECDSA_P521"
+        .EcdhP256 => "ECDH_P256"
+        .EcdhP384 => "ECDH_P384"
+        .EcdhP521 => "ECDH_P521"
+    }
+}
+
+pub fn AsymmetricAlg.alg_group(a: AsymmetricAlg) -> str {
+    match a {
+        .Rsa => "RSA"
+        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => "ECDSA"
+        .EcdhP256 | .EcdhP384 | .EcdhP521 => "ECDH"
+    }
+}
+
+pub fn AsymmetricAlg.curve_name(a: AsymmetricAlg) -> Option<str> {
+    match a {
+        .Rsa => .None
+        .EcdsaP256 | .EcdhP256 => .Some("nistP256")
+        .EcdsaP384 | .EcdhP384 => .Some("nistP384")
+        .EcdsaP521 | .EcdhP521 => .Some("nistP521")
+    }
+}
+
+pub fn AsymmetricAlg.is_ecdh(a: AsymmetricAlg) -> bool {
+    a is .EcdhP256 | .EcdhP384 | .EcdhP521
+}
+
+pub fn AsymmetricAlg.is_ecdsa(a: AsymmetricAlg) -> bool {
+    a is .EcdsaP256 | .EcdsaP384 | .EcdsaP521
+}
+
+pub fn AsymmetricAlg.is_ecc(a: AsymmetricAlg) -> bool {
+    !(a is .Rsa)
+}
+
+pub enum SslKeyKind {
+    BcryptAsymmetric {
+        bcrypt_key: BcHandle
+        alg: AsymmetricAlg
+        bit_len: u32
+        has_private: bool
+    }
+    CertPrivateKey {
+        ncrypt_key: u64
+        bcrypt_key: BcHandle
+        alg: AsymmetricAlg
+        bit_len: u32
+    }
+    MasterKey {
+        protocol: u32
+        suite: u32
+        cipher: AeadCipher
+        prf: Digest
+        is_server: bool
+        secret: Vec<u8>
+    }
+    SessionKey {
+        protocol: u32
+        suite: u32
+        cipher: AeadCipher
+        is_write: bool
+        key: Vec<u8>
+        iv: Vec<u8>
+    }
+}
+
+pub struct SslKey {
+    pub provider: u64
+    pub kind: SslKeyKind
+}
+
+pub struct HandshakeHash {
+    pub provider: u64
+    pub protocol: u32
+    pub digest: Digest
+    pub transcript: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SslSuiteCursor {
+    pub provider: u64
+    pub private_key: u64
+    pub next_index: u64
+}
+
+pub struct ProtocolState {
+    pub transport_key: Vec<u8>
+    pub providers: Map<u64, u32>
+    pub cursors: Map<u64, SslSuiteCursor>
+    pub buffers: Set<u64>
+    pub hashes: Map<u64, HandshakeHash>
+    pub keys: Map<u64, SslKey>
+}
+
+priv fn protocol_state_new() -> ProtocolState {
+    ProtocolState {
+        transport_key: []
+        providers: Map.new()
+        cursors: Map.new()
+        buffers: Set.new()
+        hashes: Map.new()
+        keys: Map.new()
+    }
+}
+
+@derive(Eq, Show)
+pub struct SslSuiteEntry {
+    pub name: str
+    pub prf: str
+    pub protocol: u32
+    pub suite: u32
+    pub cipher: str
+    pub cipher_len: u32
+    pub block_len: u32
+    pub exchange: str
+    pub min_exchange_len: u32
+    pub max_exchange_len: u32
+    pub certificate: str
+    pub is_gcm: bool
+}
+
+pub const SSL_SUITE_COUNT: u64 = 9u64
+
+pub const SSL_SUITES: [SslSuiteEntry; 9] = [
+    SslSuiteEntry {
+        name: "TLS_AES_256_GCM_SHA384"
+        prf: "SHA384"
+        protocol: 0x0304u32
+        suite: 0x1302u32
+        cipher: "AES"
+        cipher_len: 256u32
+        block_len: 16u32
+        exchange: ""
+        min_exchange_len: 0u32
+        max_exchange_len: 0u32
+        certificate: ""
+        is_gcm: true
+    }
+    SslSuiteEntry {
+        name: "TLS_AES_128_GCM_SHA256"
+        prf: "SHA256"
+        protocol: 0x0304u32
+        suite: 0x1301u32
+        cipher: "AES"
+        cipher_len: 128u32
+        block_len: 16u32
+        exchange: ""
+        min_exchange_len: 0u32
+        max_exchange_len: 0u32
+        certificate: ""
+        is_gcm: true
+    }
+    SslSuiteEntry {
+        name: "TLS_CHACHA20_POLY1305_SHA256"
+        prf: "SHA256"
+        protocol: 0x0304u32
+        suite: 0x1303u32
+        cipher: "CHACHA20_POLY1305"
+        cipher_len: 256u32
+        block_len: 1u32
+        exchange: ""
+        min_exchange_len: 0u32
+        max_exchange_len: 0u32
+        certificate: ""
+        is_gcm: false
+    }
+    SslSuiteEntry {
+        name: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        prf: "SHA384"
+        protocol: 0x0303u32
+        suite: 0xC02Cu32
+        cipher: "AES"
+        cipher_len: 256u32
+        block_len: 16u32
+        exchange: "ECDH"
+        min_exchange_len: 256u32
+        max_exchange_len: 384u32
+        certificate: "ECDSA"
+        is_gcm: true
+    }
+    SslSuiteEntry {
+        name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        prf: "SHA256"
+        protocol: 0x0303u32
+        suite: 0xC02Bu32
+        cipher: "AES"
+        cipher_len: 128u32
+        block_len: 16u32
+        exchange: "ECDH"
+        min_exchange_len: 256u32
+        max_exchange_len: 384u32
+        certificate: "ECDSA"
+        is_gcm: true
+    }
+    SslSuiteEntry {
+        name: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        prf: "SHA256"
+        protocol: 0x0303u32
+        suite: 0xCCA9u32
+        cipher: "CHACHA20_POLY1305"
+        cipher_len: 256u32
+        block_len: 1u32
+        exchange: "ECDH"
+        min_exchange_len: 256u32
+        max_exchange_len: 384u32
+        certificate: "ECDSA"
+        is_gcm: false
+    }
+    SslSuiteEntry {
+        name: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        prf: "SHA384"
+        protocol: 0x0303u32
+        suite: 0xC030u32
+        cipher: "AES"
+        cipher_len: 256u32
+        block_len: 16u32
+        exchange: "ECDH"
+        min_exchange_len: 256u32
+        max_exchange_len: 384u32
+        certificate: "RSA"
+        is_gcm: true
+    }
+    SslSuiteEntry {
+        name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        prf: "SHA256"
+        protocol: 0x0303u32
+        suite: 0xC02Fu32
+        cipher: "AES"
+        cipher_len: 128u32
+        block_len: 16u32
+        exchange: "ECDH"
+        min_exchange_len: 256u32
+        max_exchange_len: 384u32
+        certificate: "RSA"
+        is_gcm: true
+    }
+    SslSuiteEntry {
+        name: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        prf: "SHA256"
+        protocol: 0x0303u32
+        suite: 0xCCA8u32
+        cipher: "CHACHA20_POLY1305"
+        cipher_len: 256u32
+        block_len: 1u32
+        exchange: "ECDH"
+        min_exchange_len: 256u32
+        max_exchange_len: 384u32
+        certificate: "RSA"
+        is_gcm: false
+    }
+]
+
+@derive(Eq, Show)
+pub struct SslEccCurveEntry {
+    pub name: str
+    pub oid: str
+    pub bits: u32
+    pub curve_type: u32
+}
+
+pub const SSL_CURVE_COUNT: u64 = 3u64
+
+pub const SSL_CURVES: [SslEccCurveEntry; 3] = [
+    SslEccCurveEntry { name: "curve25519", oid: "1.3.101.110", bits: 255u32, curve_type: 3u32 }
+    SslEccCurveEntry { name: "nistP256", oid: "1.2.840.10045.3.1.7", bits: 256u32, curve_type: 1u32 }
+    SslEccCurveEntry { name: "nistP384", oid: "1.3.132.0.34", bits: 384u32, curve_type: 1u32 }
+]
+
+priv fn encode_cipher_suite_row(e: SslSuiteEntry) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SSL_CIPHER_SUITE_SIZE)
+    out.push_u32_le(e.protocol)
+    out.push_u32_le(e.suite)
+    out.push_u32_le(e.suite)
+    push_wide_fixed(mut out, e.name, 64u64)
+    push_wide_fixed(mut out, e.cipher, 64u64)
+    out.push_u32_le(e.cipher_len)
+    out.push_u32_le(e.block_len)
+    push_wide_fixed(mut out, "", 64u64)
+    out.push_u32_le(0u32)
+    push_wide_fixed(mut out, e.exchange, 64u64)
+    out.push_u32_le(e.min_exchange_len)
+    out.push_u32_le(e.max_exchange_len)
+    push_wide_fixed(mut out, e.certificate, 64u64)
+    out.push_u32_le(0u32)
+    move out
+}
+
+priv fn encode_ecc_curve_row(c: SslEccCurveEntry) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SSL_ECC_CURVE_SIZE)
+    push_wide_fixed(mut out, c.name, 255u64)
+    push_ascii_fixed(mut out, c.oid, 255u64)
+    // 3 bytes alignment padding before `dwPublicKeyLength` at offset 768.
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(c.bits)
+    out.push_u32_le(c.curve_type)
+    out.push_u32_le(0u32)
+    move out
+}
+
+priv fn lookup_ssl_suite(
+    st: NcryptExtState,
+    provider: u64,
+    protocol: u32,
+    suite: u32,
+    key_type: u32,
+    flags: u32,
+) -> Result<SslSuiteEntry, i32> {
+    if flags != 0u32 { return .Err(NTE_BAD_FLAGS) }
+    if !is_valid_ssl_provider(st, provider) { return .Err(NTE_INVALID_HANDLE) }
+    if key_type != 0u32 { return .Err(NTE_NOT_SUPPORTED) }
+    for i in 0u64..SSL_SUITE_COUNT {
+        let e = SSL_SUITES[i]
+        if e.protocol == protocol && e.suite == suite { return .Ok(e) }
+    }
+    .Err(NTE_NOT_FOUND)
+}
+
+// ---------------------------------------------------------------------------
+// Exported SSL provider & catalog functions
+// ---------------------------------------------------------------------------
+
+pub fn ssl_enum_protocol_providers(
+    mut st: NcryptExtState,
+    count_va: u64,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if count_va == 0u64 || out_va == 0u64
+        || !guest_writable(count_va, 4u64) || !guest_writable(out_va, 8u64)
+        || spans_overlap(count_va, 4u64, out_va, 8u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let wn = wide_bytes(MS_SCHANNEL_PROVIDER)
+    let wc = wide_bytes("Schannel cipher suite metadata")
+    let buf_va = heap_alloc_zero(mut st, 16u64 + wn.len() + wc.len())
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let text_va = buf_va + 16u64
+    let desc_va = text_va + wn.len()
+    let _ = guest_write_bytes_raw(text_va, wn)
+    let _ = guest_write_bytes_raw(desc_va, wc)
+    let _ = guest_write_u64_raw(buf_va, text_va)
+    let _ = guest_write_u64_raw(buf_va + 8u64, desc_va)
+    let _ = st.ssl.buffers.insert(buf_va)
+    let _ = guest_write_u32_raw(count_va, 1u32)
+    let _ = guest_write_u64_raw(out_va, buf_va)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_open_provider(
+    mut st: NcryptExtState,
+    out_va: u64,
+    name_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 || !guest_writable(out_va, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(out_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if name_va != 0u64 {
+        let .Some(nm) = read_wide_lossy(name_va, 512u64) else { return NTE_BAD_PROVIDER }
+        if !eq_ignore_ascii_case(nm, MS_SCHANNEL_PROVIDER) { return NTE_BAD_PROVIDER }
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return STATUS_NO_MEMORY }
+    st.ssl.providers.insert(h, 1u32)
+    let _ = guest_write_u64_raw(out_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_increment_provider_reference_count(mut st: NcryptExtState, provider: u64) -> i32 {
+    let .Some(refs) = st.ssl.providers.remove(provider) else { return NTE_INVALID_HANDLE }
+    let r = refs
+    if r == std.u32.MAX {
+        st.ssl.providers.insert(provider, r)
+        return NTE_NO_MEMORY
+    }
+    st.ssl.providers.insert(provider, r + 1u32)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_decrement_provider_reference_count(mut st: NcryptExtState, provider: u64) -> i32 {
+    let .Some(refs) = st.ssl.providers.remove(provider) else { return NTE_INVALID_HANDLE }
+    let r = refs
+    if r > 1u32 {
+        st.ssl.providers.insert(provider, r - 1u32)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn ssl_free_object(mut st: NcryptExtState, handle: u64, flags: u32) -> i32
+    needs { win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if st.ssl.hashes.remove(handle).is_some() { return ERROR_SUCCESS }
+    match st.ssl.keys.remove(handle) {
+        .Some(sk) => {
+            match sk.kind {
+                .BcryptAsymmetric { bcrypt_key, .. } => bc_destroy_key(mut st, bcrypt_key)
+                .CertPrivateKey { ncrypt_key, .. } => {
+                    if ncrypt_key != 0u64 {
+                        let _ = ncrypt_free_object(mut st, ncrypt_key)
+                    }
+                }
+                .MasterKey { secret, .. } => {
+                    let sm = move secret
+                    win32_bcrypt.secure_zero(mut sm)
+                }
+                .SessionKey { key, iv, .. } => {
+                    let km = move key
+                    let ivm = move iv
+                    win32_bcrypt.secure_zero(mut km)
+                    win32_bcrypt.secure_zero(mut ivm)
+                }
+            }
+            return ERROR_SUCCESS
+        }
+        .None => {}
+    }
+    if free_pre_master_key(mut st, handle) { return ERROR_SUCCESS }
+    ssl_decrement_provider_reference_count(mut st, handle)
+}
+
+pub fn ssl_free_buffer(mut st: NcryptExtState, buffer_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys }
+{
+    if buffer_va == 0u64 { return NTE_INVALID_PARAMETER }
+    if st.ssl.cursors.remove(buffer_va).is_some() { return ERROR_SUCCESS }
+    if !st.ssl.buffers.remove(buffer_va) { return NTE_INVALID_PARAMETER }
+    heap_free(mut st, buffer_va)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_enum_cipher_suites(
+    mut st: NcryptExtState,
+    provider: u64,
+    private_key: u64,
+    out_va: u64,
+    cursor_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 || cursor_va == 0u64
+        || !guest_writable(out_va, 8u64) || !guest_writable(cursor_va, 8u64)
+        || spans_overlap(out_va, 8u64, cursor_va, 8u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64_raw(out_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+
+    let cert_filter: Option<str> = if private_key == 0u64 {
+        .None
+    } else {
+        match st.ssl.keys.get_view(private_key) {
+            .Some(k) => {
+                if k.provider != provider { return NTE_NOT_SUPPORTED }
+                match k.kind {
+                    .CertPrivateKey { alg, .. } => match alg {
+                        .Rsa => .Some("RSA")
+                        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => .Some("ECDSA")
+                        _ => return NTE_NOT_SUPPORTED
+                    }
+                    .BcryptAsymmetric { alg, has_private, .. } => {
+                        if !has_private { return NTE_NOT_SUPPORTED }
+                        match alg {
+                            .Rsa => .Some("RSA")
+                            .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => .Some("ECDSA")
+                            _ => return NTE_NOT_SUPPORTED
+                        }
+                    }
+                    _ => return NTE_NOT_SUPPORTED
+                }
+            }
+            .None => return NTE_NOT_SUPPORTED
+        }
+    }
+
+    let id = guest_read_u64(cursor_va) ?? 0u64
+    let index: u64 = if id == 0u64 {
+        0u64
+    } else {
+        match st.ssl.cursors.get_view(id) {
+            .Some(c) => {
+                if c.provider == provider && c.private_key == private_key {
+                    c.next_index
+                } else {
+                    return NTE_INVALID_PARAMETER
+                }
+            }
+            .None => return NTE_INVALID_PARAMETER
+        }
+    }
+
+    let found_idx: i64 = -1i64
+    while index < SSL_SUITE_COUNT {
+        let cand = SSL_SUITES[index]
+        let ok = match cert_filter {
+            .None => true
+            .Some(cf) => cand.protocol == 0x0304u32 || cand.certificate == cf
+        }
+        index += 1u64
+        if ok {
+            found_idx = (index - 1u64).to_i64()
+            break
+        }
+    }
+    if found_idx < 0i64 { return NTE_NO_MORE_ITEMS }
+
+    let row_bytes = encode_cipher_suite_row(SSL_SUITES[found_idx.to_u64()])
+    let row_va = heap_alloc_bytes(mut st, row_bytes)
+    if row_va == 0u64 { return NTE_NO_MEMORY }
+    if id == 0u64 {
+        id = alloc_handle(mut st)
+        if id == 0u64 {
+            heap_free(mut st, row_va)
+            return NTE_NO_MEMORY
+        }
+    }
+    st.ssl.cursors.insert(id, SslSuiteCursor { provider, private_key, next_index: index })
+    let _ = st.ssl.buffers.insert(row_va)
+    let _ = guest_write_u64_raw(out_va, row_va)
+    let _ = guest_write_u64_raw(cursor_va, id)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_lookup_cipher_suite_info(
+    st: NcryptExtState,
+    provider: u64,
+    protocol: u32,
+    suite: u32,
+    key_type: u32,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 || !guest_writable(out_va, SSL_CIPHER_SUITE_SIZE) {
+        return NTE_INVALID_PARAMETER
+    }
+    let entry = match lookup_ssl_suite(st, provider, protocol, suite, key_type, flags) {
+        .Ok(e) => e
+        .Err(err) => return err
+    }
+    let row = encode_cipher_suite_row(entry)
+    let _ = guest_write_bytes_raw(out_va, row)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_get_cipher_suite_prf_hash_algorithm(
+    st: NcryptExtState,
+    provider: u64,
+    protocol: u32,
+    suite: u32,
+    key_type: u32,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 { return NTE_INVALID_PARAMETER }
+    let entry = match lookup_ssl_suite(st, provider, protocol, suite, key_type, flags) {
+        .Ok(e) => e
+        .Err(err) => return err
+    }
+    let wb = wide_bytes(entry.prf)
+    if !guest_write_bytes(out_va, wb) { return NTE_INVALID_PARAMETER }
+    ERROR_SUCCESS
+}
+
+pub fn ssl_lookup_cipher_lengths(
+    st: NcryptExtState,
+    provider: u64,
+    protocol: u32,
+    suite: u32,
+    key_type: u32,
+    out_va: u64,
+    out_len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 { return NTE_INVALID_PARAMETER }
+    let entry = match lookup_ssl_suite(st, provider, protocol, suite, key_type, flags) {
+        .Ok(e) => e
+        .Err(err) => return err
+    }
+    if out_len.to_u64() < SSL_CIPHER_LENGTHS_SIZE { return NTE_BUFFER_TOO_SMALL }
+    if !guest_writable(out_va, SSL_CIPHER_LENGTHS_SIZE) { return NTE_INVALID_PARAMETER }
+    let (hdr_len, trl_len) = if entry.protocol == 0x0304u32 {
+        (0u32, 17u32)
+    } else if entry.protocol == 0x0303u32 && entry.is_gcm {
+        (8u32, 16u32)
+    } else if entry.protocol == 0x0303u32 && !entry.is_gcm {
+        (0u32, 16u32)
+    } else {
+        return NTE_NOT_SUPPORTED
+    }
+    let _ = guest_write_u32_raw(out_va, 20u32)
+    let _ = guest_write_u32_raw(out_va + 4u64, hdr_len)
+    let _ = guest_write_u32_raw(out_va + 8u64, trl_len)
+    let _ = guest_write_u32_raw(out_va + 12u64, 0u32)
+    let _ = guest_write_u32_raw(out_va + 16u64, 0u32)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_enum_ecc_curves(
+    mut st: NcryptExtState,
+    provider: u64,
+    count_va: u64,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if count_va == 0u64 || out_va == 0u64
+        || !guest_writable(count_va, 4u64) || !guest_writable(out_va, 8u64)
+        || spans_overlap(count_va, 4u64, out_va, 8u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let total = SSL_CURVE_COUNT * SSL_ECC_CURVE_SIZE
+    let all: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..SSL_CURVE_COUNT {
+        vec_push_slice(mut all, encode_ecc_curve_row(SSL_CURVES[i]))
+    }
+    let buf_va = heap_alloc_bytes(mut st, all)
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let _ = st.ssl.buffers.insert(buf_va)
+    let _ = guest_write_u32_raw(count_va, SSL_CURVE_COUNT.to_u32())
+    let _ = guest_write_u64_raw(out_va, buf_va)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_get_provider_property(
+    mut st: NcryptExtState,
+    provider: u64,
+    property_va: u64,
+    output_va: u64,
+    output_len_va: u64,
+    enum_state_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if property_va == 0u64 || output_va == 0u64 || output_len_va == 0u64
+        || !guest_writable(output_va, 8u64) || !guest_writable(output_len_va, 4u64)
+        || spans_overlap(output_va, 8u64, output_len_va, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if enum_state_va != 0u64 {
+        if spans_overlap(output_va, 8u64, enum_state_va, 8u64)
+            || spans_overlap(output_len_va, 4u64, enum_state_va, 8u64)
+        {
+            return NTE_INVALID_PARAMETER
+        }
+        let .Some(es) = guest_read_u64(enum_state_va) else { return NTE_INVALID_PARAMETER }
+        if es != 0u64 { return NTE_INVALID_PARAMETER }
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let .Some(prop) = read_wide_lossy(property_va, 256u64) else { return NTE_INVALID_PARAMETER }
+    let data: Vec<u8> = match prop {
+        "Name" => wide_bytes(MS_SCHANNEL_PROVIDER)
+        "Impl Type" => u32_le_vec(NCRYPT_IMPL_SOFTWARE_FLAG)
+        "Version" => u32_le_vec(0x0001_0000u32)
+        _ => return NTE_NOT_SUPPORTED
+    }
+    let buf_va = heap_alloc_bytes(mut st, data)
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let _ = st.ssl.buffers.insert(buf_va)
+    let _ = guest_write_u64_raw(output_va, buf_va)
+    let _ = guest_write_u32_raw(output_len_va, data.len().to_u32())
+    ERROR_SUCCESS
+}

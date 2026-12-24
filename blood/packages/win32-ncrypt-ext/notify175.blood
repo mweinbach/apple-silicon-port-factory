@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt/notify175.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec and include/ncrypt.h
+// (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Guest-local CNG SSL pre-master key generation (`SslGeneratePreMasterKey`),
+/// pre-master key handle lookup for `SslGenerateMasterKey`, and secret-zeroing
+/// teardown for `SslFreeObject`.
+namespace win32_ncrypt_ext
+
+priv const PROTO_SSL3_MASK: u32 = 0x0000_0030u32
+priv const PROTO_TLS10_MASK: u32 = 0x0000_00C0u32
+priv const PROTO_TLS11_MASK: u32 = 0x0000_0300u32
+priv const PROTO_TLS12_MASK: u32 = 0x0000_0C00u32
+priv const PROTO_DTLS10_MASK: u32 = 0x0003_0000u32
+priv const PROTO_DTLS12_MASK: u32 = 0x000C_0000u32
+
+priv const MASK_TLS12_DTLS12: u32 = PROTO_TLS12_MASK | PROTO_DTLS12_MASK
+priv const MASK_TLS10_TO_12_DTLS: u32 = PROTO_TLS10_MASK
+    | PROTO_TLS11_MASK
+    | PROTO_TLS12_MASK
+    | PROTO_DTLS10_MASK
+    | PROTO_DTLS12_MASK
+priv const MASK_SSL3_TO_12_DTLS: u32 = PROTO_SSL3_MASK | MASK_TLS10_TO_12_DTLS
+
+priv const MAX_PARAM_BUFFERS: u32 = 64u32
+priv const MAX_PARAM_BUFFER_BYTES: u64 = 4096u64
+priv const MAX_RSA_CIPHERTEXT_BYTES: u32 = 4096u32
+priv const MAX_PRE_MASTER_KEYS: u64 = 4096u64
+priv const PRE_MASTER_SECRET_LEN: u64 = 48u64
+
+pub struct PreMasterKeyEntry {
+    pub provider: u64
+    pub protocol: u32
+    pub suite: u32
+    pub secret: Vec<u8>
+}
+
+priv fn protocol_mask(protocol: u32) -> Option<u32> {
+    match protocol {
+        0x0300u32 => .Some(PROTO_SSL3_MASK)
+        0x0301u32 => .Some(PROTO_TLS10_MASK)
+        0x0302u32 => .Some(PROTO_TLS11_MASK)
+        0x0303u32 => .Some(PROTO_TLS12_MASK)
+        0xFEFFu32 => .Some(PROTO_DTLS10_MASK)
+        0xFEFDu32 => .Some(PROTO_DTLS12_MASK)
+        _ => .None
+    }
+}
+
+priv fn rsa_suite_protocol_mask(suite: u32) -> Option<u32> {
+    match suite {
+        0x009Cu32 | 0x009Du32 | 0x003Cu32 | 0x003Du32 => .Some(MASK_TLS12_DTLS12)
+        0x002Fu32 | 0x0035u32 => .Some(MASK_TLS10_TO_12_DTLS)
+        0x000Au32 => .Some(MASK_SSL3_TO_12_DTLS)
+        _ => .None
+    }
+}
+
+priv fn parse_pre_master_params(desc_va: u64, protocol: u32) -> Result<u16, i32>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if desc_va == 0u64 || !guest_readable(desc_va, NCRYPT_BUFFER_DESC_SIZE) {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    let ul_version = guest_read_u32_raw(desc_va) ?? 1u32
+    let c_buffers = guest_read_u32_raw(desc_va + 4u64) ?? 0u32
+    let p_buffers = guest_read_u64_raw(desc_va + 8u64) ?? 0u64
+    if ul_version != NCRYPTBUFFER_VERSION || c_buffers > MAX_PARAM_BUFFERS || p_buffers == 0u64 {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    let count = c_buffers.to_u64()
+    if count > 0u64 {
+        if !guest_readable(p_buffers, count * NCRYPT_BUFFER_SIZE) {
+            return .Err(NTE_INVALID_PARAMETER)
+        }
+    }
+    let has_client_random = false
+    let has_server_random = false
+    let has_session_hash = false
+    let highest_version = 0u32
+
+    for i in 0u64..count {
+        let entry_va = p_buffers + i * NCRYPT_BUFFER_SIZE
+        let len = (guest_read_u32_raw(entry_va) ?? 0u32).to_u64()
+        let btype = guest_read_u32_raw(entry_va + 4u64) ?? 0u32
+        let pv = guest_read_u64_raw(entry_va + 8u64) ?? 0u64
+        if pv == 0u64 || len == 0u64 || len > MAX_PARAM_BUFFER_BYTES || !guest_readable(pv, len) {
+            return .Err(NTE_INVALID_PARAMETER)
+        }
+        if btype == NCRYPTBUFFER_SSL_CLIENT_RANDOM {
+            if has_session_hash || len != 32u64 { return .Err(NTE_INVALID_PARAMETER) }
+            has_client_random = true
+        } else if btype == NCRYPTBUFFER_SSL_SERVER_RANDOM {
+            if has_session_hash || len != 32u64 { return .Err(NTE_INVALID_PARAMETER) }
+            has_server_random = true
+        } else if btype == NCRYPTBUFFER_SSL_HIGHEST_VERSION {
+            if len == 4u64 {
+                highest_version = guest_read_u32_raw(pv) ?? 0u32
+            }
+        } else if btype == NCRYPTBUFFER_SSL_CLEAR_KEY {
+            if len > 256u64 { return .Err(NTE_INVALID_PARAMETER) }
+        } else if btype == NCRYPTBUFFER_SSL_SESSION_HASH {
+            let valid_len = len == 32u64 || len == 36u64 || len == 48u64 || len == 64u64
+            if has_client_random || has_server_random || protocol < 0x0301u32 || !valid_len {
+                return .Err(NTE_INVALID_PARAMETER)
+            }
+            has_session_hash = true
+        }
+    }
+    if has_client_random != has_server_random { return .Err(NTE_INVALID_PARAMETER) }
+    if highest_version == 0u32 || highest_version > 0xFFFFu32 { return .Err(NTE_INVALID_PARAMETER) }
+    .Ok(highest_version.to_u16())
+}
+
+priv fn free_pre_master_key(mut st: NcryptExtState, handle: u64) -> bool
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(entry) = st.pre_master_keys.remove(handle) else { return false }
+    let em = move entry
+    let provider = em.provider
+    win32_bcrypt.secure_zero(mut em.secret)
+    let _ = ssl_decrement_provider_reference_count(mut st, provider)
+    true
+}
+
+priv fn lookup_pre_master_secret(
+    st: NcryptExtState,
+    provider: u64,
+    handle: u64,
+    protocol: u32,
+    suite: u32,
+    is_server: bool,
+) -> Option<Result<Vec<u8>, i32>> {
+    if handle == 0u64 { return .None }
+    let .Some(entry) = st.pre_master_keys.get_view(handle) else { return .None }
+    if entry.provider != provider || entry.protocol != protocol || entry.suite != suite {
+        return .Some(.Err(NTE_INVALID_HANDLE))
+    }
+    if is_server { return .Some(.Err(NTE_NOT_SUPPORTED)) }
+    .Some(.Ok(vec_from_slice(entry.secret)))
+}
+
+pub fn ssl_generate_pre_master_key(
+    mut st: NcryptExtState,
+    h_ssl_provider: u64,
+    h_public_key: u64,
+    ph_pre_master_key: u64,
+    dw_protocol: u32,
+    dw_cipher_suite: u32,
+    p_parameter_list: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let inc = ssl_increment_provider_reference_count(mut st, h_ssl_provider)
+    if inc != ERROR_SUCCESS { return inc }
+
+    let fail_rc: i32 = ERROR_SUCCESS
+    if ph_pre_master_key == 0u64 || !guest_writable(ph_pre_master_key, 8u64) {
+        fail_rc = NTE_INVALID_PARAMETER
+    }
+    if fail_rc == ERROR_SUCCESS {
+        match (protocol_mask(dw_protocol), rsa_suite_protocol_mask(dw_cipher_suite)) {
+            (.Some(pb), .Some(sm)) => {
+                if (sm & pb) == 0u32 { fail_rc = NTE_NOT_SUPPORTED }
+            }
+            _ => fail_rc = NTE_NOT_SUPPORTED
+        }
+    }
+    if fail_rc == ERROR_SUCCESS && p_parameter_list == 0u64 {
+        fail_rc = NTE_INVALID_PARAMETER
+    }
+    if fail_rc == ERROR_SUCCESS && (dw_flags & (std.u32.MAX ^ NCRYPT_SSL_CLIENT_FLAG)) != 0u32 {
+        fail_rc = NTE_BAD_FLAGS
+    }
+    let highest_ver = 0u16
+    if fail_rc == ERROR_SUCCESS {
+        match parse_pre_master_params(p_parameter_list, dw_protocol) {
+            .Ok(v) => highest_ver = v
+            .Err(e) => fail_rc = e
+        }
+    }
+    if fail_rc == ERROR_SUCCESS {
+        if pcb_result == 0u64 || !guest_writable(pcb_result, 4u64)
+            || spans_overlap(ph_pre_master_key, 8u64, pcb_result, 4u64)
+        {
+            fail_rc = NTE_INVALID_PARAMETER
+        }
+    }
+    if fail_rc == ERROR_SUCCESS && pb_output != 0u64 && cb_output > 0u32 {
+        let olen = cb_output.to_u64()
+        if !guest_writable(pb_output, olen)
+            || spans_overlap(pb_output, olen, ph_pre_master_key, 8u64)
+            || spans_overlap(pb_output, olen, pcb_result, 4u64)
+        {
+            fail_rc = NTE_INVALID_PARAMETER
+        }
+    }
+    if fail_rc != ERROR_SUCCESS {
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return fail_rc
+    }
+
+    let .Some(rnd) = crypto_random_bytes(PRE_MASTER_SECRET_LEN - 2u64) else {
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return NTE_INTERNAL_ERROR
+    }
+    let pms: Vec<u8> = Vec.with_capacity(PRE_MASTER_SECRET_LEN)
+    push_u16_be(mut pms, highest_ver)
+    vec_push_slice(mut pms, rnd)
+
+    let pms_va = heap_alloc_bytes(mut st, pms)
+    let need_va = heap_alloc_zero(mut st, 4u64)
+    if pms_va == 0u64 || need_va == 0u64 {
+        heap_free_zero(mut st, pms_va, PRE_MASTER_SECRET_LEN)
+        heap_free(mut st, need_va)
+        win32_bcrypt.secure_zero(mut pms)
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return NTE_NO_MEMORY
+    }
+
+    let st_sz = ncrypt_encrypt(
+        mut st, h_public_key, pms_va, PRE_MASTER_SECRET_LEN.to_u32(), 0u64, 0u64, 0u32, need_va,
+        NCRYPT_PAD_PKCS1_FLAG,
+    )
+    let need = guest_read_u32_raw(need_va) ?? 0u32
+    if st_sz != ERROR_SUCCESS || need == 0u32 || need > MAX_RSA_CIPHERTEXT_BYTES {
+        heap_free_zero(mut st, pms_va, PRE_MASTER_SECRET_LEN)
+        heap_free(mut st, need_va)
+        win32_bcrypt.secure_zero(mut pms)
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return if st_sz == ERROR_SUCCESS { NTE_INVALID_PARAMETER } else { st_sz }
+    }
+
+    let ct_opt: Option<Vec<u8>> = .None
+    if pb_output != 0u64 {
+        if cb_output < need {
+            heap_free_zero(mut st, pms_va, PRE_MASTER_SECRET_LEN)
+            heap_free(mut st, need_va)
+            win32_bcrypt.secure_zero(mut pms)
+            let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+            if !guest_write_u32(pcb_result, need) { return NTE_INVALID_PARAMETER }
+            return NTE_BUFFER_TOO_SMALL
+        }
+        let ct_va = heap_alloc_zero(mut st, need.to_u64())
+        if ct_va == 0u64 {
+            heap_free_zero(mut st, pms_va, PRE_MASTER_SECRET_LEN)
+            heap_free(mut st, need_va)
+            win32_bcrypt.secure_zero(mut pms)
+            let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+            return NTE_NO_MEMORY
+        }
+        let st_enc = ncrypt_encrypt(
+            mut st, h_public_key, pms_va, PRE_MASTER_SECRET_LEN.to_u32(), 0u64, ct_va, need,
+            need_va, NCRYPT_PAD_PKCS1_FLAG,
+        )
+        let written = guest_read_u32_raw(need_va) ?? 0u32
+        let read_ct: Option<Vec<u8>> = if st_enc == ERROR_SUCCESS && written == need {
+            guest_read_bytes_raw(ct_va, need.to_u64())
+        } else {
+            .None
+        }
+        heap_free_zero(mut st, ct_va, need.to_u64())
+        if st_enc != ERROR_SUCCESS || read_ct.is_none() {
+            heap_free_zero(mut st, pms_va, PRE_MASTER_SECRET_LEN)
+            heap_free(mut st, need_va)
+            win32_bcrypt.secure_zero(mut pms)
+            let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+            return if st_enc != ERROR_SUCCESS { st_enc } else { NTE_INVALID_PARAMETER }
+        }
+        ct_opt = move read_ct
+    }
+    heap_free_zero(mut st, pms_va, PRE_MASTER_SECRET_LEN)
+    heap_free(mut st, need_va)
+
+    if st.pre_master_keys.len() >= MAX_PRE_MASTER_KEYS {
+        win32_bcrypt.secure_zero(mut pms)
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return NTE_NO_MEMORY
+    }
+    let handle = alloc_handle(mut st)
+    if handle == 0u64 {
+        win32_bcrypt.secure_zero(mut pms)
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return NTE_NO_MEMORY
+    }
+    let result_len = match ct_opt {
+        .Some(ct) => {
+            if !guest_write_bytes(pb_output, ct) {
+                win32_bcrypt.secure_zero(mut pms)
+                let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+                return NTE_INVALID_PARAMETER
+            }
+            ct.len().to_u32()
+        }
+        .None => need
+    }
+    if !guest_write_u32(pcb_result, result_len) || !guest_write_u64(ph_pre_master_key, handle) {
+        win32_bcrypt.secure_zero(mut pms)
+        let _ = ssl_decrement_provider_reference_count(mut st, h_ssl_provider)
+        return NTE_INVALID_PARAMETER
+    }
+    st.pre_master_keys.insert(handle, PreMasterKeyEntry {
+        provider: h_ssl_provider
+        protocol: dw_protocol
+        suite: dw_cipher_suite
+        secret: move pms
+    })
+    ERROR_SUCCESS
+}

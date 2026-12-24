@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/ncrypt.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Range-split Win64 ABI dispatch (`<= 44` arms per `match`) for all `76`
+/// local `ncrypt.dll` exports (`43` `NCrypt*` + `33` `Ssl*`, max arity `11`)
+/// plus `DEFAULT_ALLOC_THUNK_VA` and `DEFAULT_FREE_THUNK_VA`.
+namespace win32_ncrypt_ext
+
+priv fn sarg(a: Win64Args, idx: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    a.arg(idx)
+}
+
+priv fn dispatch_ncrypt_0_42(
+    mut st: NcryptExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let bad = status_to_rax(NTE_INVALID_PARAMETER)
+    match id {
+        0u32 => .Some(status_to_rax(ncrypt_close_key_protector(mut st, a.rcx)))
+        1u32 => .Some(status_to_rax(ncrypt_close_protection_descriptor(mut st, a.rcx)))
+        2u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_create_claim(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        3u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_create_persisted_key(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), low_u32(s5))))
+        }
+        4u32 => .Some(status_to_rax(ncrypt_create_protection_descriptor(mut st, a.rcx, low_u32(a.rdx), a.r8)))
+        5u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_decrypt(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        6u32 => .Some(status_to_rax(ncrypt_delete_key(mut st, a.rcx, low_u32(a.rdx))))
+        7u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_derive_key(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), s5, low_u32(s6))))
+        }
+        8u32 => .Some(status_to_rax(ncrypt_duplicate_key_protector_handle(mut st, a.rcx, a.rdx)))
+        9u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_encrypt(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        10u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_enum_algorithms(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, low_u32(s4))))
+        }
+        11u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_enum_keys(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4))))
+        }
+        12u32 => .Some(status_to_rax(ncrypt_enum_storage_providers(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        13u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_export_key(mut st, a.rcx, a.rdx, a.r8, a.r9, s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        14u32 => .Some(status_to_rax(ncrypt_finalize_key(mut st, a.rcx, low_u32(a.rdx))))
+        15u32 => .Some(status_to_rax(ncrypt_free_buffer(mut st, a.rcx)))
+        16u32 => .Some(status_to_rax(ncrypt_free_object(mut st, a.rcx)))
+        17u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_get_property(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5))))
+        }
+        18u32 => .Some(status_to_rax(ncrypt_get_protection_descriptor_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        19u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_import_key(mut st, a.rcx, a.rdx, a.r8, a.r9, s4, s5, low_u32(s6), low_u32(s7))))
+        }
+        20u32 => .Some(status_to_rax(ncrypt_is_alg_supported(st, a.rcx, a.rdx, low_u32(a.r8))))
+        21u32 => .Some(status_to_rax(ncrypt_is_key_handle(st, a.rcx)))
+        22u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_key_derivation(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5))))
+        }
+        23u32 => .Some(status_to_rax(ncrypt_notify_change_key(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        24u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_open_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(s4))))
+        }
+        25u32 => .Some(status_to_rax(ncrypt_open_key_protector(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        26u32 => .Some(status_to_rax(ncrypt_open_storage_provider(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        27u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_protect_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, s5, s6, low_u32(s7))))
+        }
+        28u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_protect_secret(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5, s6, s7)))
+        }
+        29u32 => .Some(status_to_rax(ncrypt_query_protection_descriptor_name(st, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        30u32 => .Some(status_to_rax(ncrypt_register_protection_descriptor_name(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        31u32 => .Some(status_to_rax(ncrypt_secret_agreement(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        32u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_set_property(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(s4))))
+        }
+        33u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_sign_hash(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        34u32 => .Some(status_to_rax(ncrypt_stream_close(mut st, a.rcx)))
+        35u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_stream_open_to_protect(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, s4)))
+        }
+        36u32 => .Some(status_to_rax(ncrypt_stream_open_to_unprotect(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        37u32 => .Some(status_to_rax(ncrypt_stream_open_to_unprotect_ex(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        38u32 => .Some(status_to_rax(ncrypt_stream_update(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9).cast_signed())))
+        39u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_translate_handle(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), low_u32(s5))))
+        }
+        40u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_unprotect_key(mut st, a.rcx, a.rdx, a.r8, a.r9, s4, s5, low_u32(s6))))
+        }
+        41u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_unprotect_secret(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5, s6, s7)))
+        }
+        42u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ncrypt_verify_signature(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), low_u32(s6))))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_ssl_43_75(
+    mut st: NcryptExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let bad = status_to_rax(NTE_INVALID_PARAMETER)
+    match id {
+        43u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_compute_client_auth_hash(st, a.rcx, a.rdx, a.r8, a.r9, s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        44u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_compute_eap_key_block(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        45u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_compute_finished_hash(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), low_u32(s5))))
+        }
+        46u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_compute_session_hash(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(s4), s5, low_u32(s6))))
+        }
+        47u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_create_client_auth_hash(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), s4, low_u32(s5))))
+        }
+        48u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_create_ephemeral_key(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(s4), low_u32(s5), s6, low_u32(s7), low_u32(s8))))
+        }
+        49u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_create_handshake_hash(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(s4))))
+        }
+        50u32 => .Some(status_to_rax(ssl_decrement_provider_reference_count(mut st, a.rcx)))
+        51u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_decrypt_packet(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), s6, s7, low_u32(s8))))
+        }
+        52u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_encrypt_packet(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), s6, s7, low_u32(s8), low_u32(s9))))
+        }
+        53u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_enum_cipher_suites(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4))))
+        }
+        54u32 => .Some(status_to_rax(ssl_enum_ecc_curves(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        55u32 => .Some(status_to_rax(ssl_enum_protocol_providers(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        56u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_export_key(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), s5, low_u32(s6))))
+        }
+        57u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_export_keying_material(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), s5, low_u16(s6), s7, low_u32(s8), low_u32(s9))))
+        }
+        58u32 => .Some(status_to_rax(ssl_free_buffer(mut st, a.rcx)))
+        59u32 => .Some(status_to_rax(ssl_free_object(mut st, a.rcx, low_u32(a.rdx))))
+        60u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(bad) }
+            let .Some(s10) = sarg(a, 10u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_generate_master_key(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), low_u32(s5), s6, s7, low_u32(s8), s9, low_u32(s10))))
+        }
+        61u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_generate_pre_master_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(s4), s5, s6, low_u32(s7), s8, low_u32(s9))))
+        }
+        62u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_generate_session_keys(mut st, a.rcx, a.rdx, a.r8, a.r9, s4, low_u32(s5))))
+        }
+        63u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_get_cipher_suite_prf_hash_algorithm(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), s4, low_u32(s5))))
+        }
+        64u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_get_key_property(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4))))
+        }
+        65u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_get_provider_property(mut st, a.rcx, a.rdx, a.r8, a.r9, s4, low_u32(s5))))
+        }
+        66u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_hash_handshake(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(s4))))
+        }
+        67u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_import_key(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(s4), low_u32(s5))))
+        }
+        68u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_import_master_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(s4), s5, s6, low_u32(s7), low_u32(s8))))
+        }
+        69u32 => .Some(status_to_rax(ssl_increment_provider_reference_count(mut st, a.rcx)))
+        70u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_lookup_cipher_lengths(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), s4, low_u32(s5), low_u32(s6))))
+        }
+        71u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_lookup_cipher_suite_info(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), s4, low_u32(s5))))
+        }
+        72u32 => .Some(status_to_rax(ssl_open_private_key(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        73u32 => .Some(status_to_rax(ssl_open_provider(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        74u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_sign_hash(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), s6, low_u32(s7))))
+        }
+        75u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(bad) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(bad) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(bad) }
+            .Some(status_to_rax(ssl_verify_signature(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5), low_u32(s6))))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch local export slot `id` (`0..EXPORT_COUNT`) with active `NcryptExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: NcryptExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if st.destroyed { return .None }
+    if id < 43u32 { return dispatch_ncrypt_0_42(mut st, id, a) }
+    if id.to_u64() < EXPORT_COUNT { return dispatch_ssl_43_75(mut st, id, a) }
+    .None
+}
+
+/// Dispatch local export slot `id` (`0..EXPORT_COUNT`) using `NcryptExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: NcryptExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { NcryptExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` (or internal
+/// `DEFAULT_ALLOC_THUNK_VA` / `DEFAULT_FREE_THUNK_VA`) with active `NcryptExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: NcryptExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if st.destroyed { return .None }
+    if va == DEFAULT_ALLOC_THUNK_VA {
+        return .Some(default_protector_alloc_thunk(mut st, a.rcx))
+    }
+    if va == DEFAULT_FREE_THUNK_VA {
+        return .Some(default_protector_free_thunk(mut st, a.rcx))
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `NcryptExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: NcryptExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { NcryptExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `NcryptExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: NcryptExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA using `NcryptExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: NcryptExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with active `NcryptExtHost`.
+pub fn dispatch_token_with_host(
+    mut st: NcryptExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// using `NcryptExtHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: NcryptExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

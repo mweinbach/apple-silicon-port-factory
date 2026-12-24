@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs and retail50.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// KSP algorithm catalog, object/key/secret/persisted-record representations,
+/// property initialization, RSA blob layout validation, and `NTSTATUS`/Win32
+/// error code mapping.
+namespace win32_ncrypt_ext
+
+@derive(Copy, Eq, Show)
+pub struct SupportedLengths {
+    pub min_length: u32
+    pub max_length: u32
+    pub increment: u32
+    pub default_length: u32
+}
+
+@derive(Eq, Show)
+pub struct AlgCatalogEntry {
+    pub name: str
+    pub class_id: u32
+    pub ops: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyAlg {
+    Rsa
+    EcdsaP256
+    EcdsaP384
+    EcdsaP521
+    EcdsaGeneric
+    EcdhP256
+    EcdhP384
+    EcdhP521
+    EcdhGeneric
+    Aes
+    Des3
+    Des3_112
+    Des
+    Rc2
+    Rc4
+    KdfSp800108
+    KdfSp80056A
+    KdfPbkdf2
+    KdfHkdf
+    KdfCapi
+    KdfTls11
+    KdfTls12
+    GenericPrivateKey
+}
+
+priv fn key_alg_from_name(name: str) -> Option<KeyAlg> {
+    let up = ascii_upper_str(name)
+    match up {
+        "RSA" => .Some(.Rsa)
+        "ECDSA_P256" => .Some(.EcdsaP256)
+        "ECDSA_P384" => .Some(.EcdsaP384)
+        "ECDSA_P521" => .Some(.EcdsaP521)
+        "ECDSA" => .Some(.EcdsaGeneric)
+        "ECDH_P256" => .Some(.EcdhP256)
+        "ECDH_P384" => .Some(.EcdhP384)
+        "ECDH_P521" => .Some(.EcdhP521)
+        "ECDH" => .Some(.EcdhGeneric)
+        "AES" => .Some(.Aes)
+        "3DES" => .Some(.Des3)
+        "3DES_112" => .Some(.Des3_112)
+        "DES" => .Some(.Des)
+        "RC2" => .Some(.Rc2)
+        "RC4" => .Some(.Rc4)
+        "SP800_108_CTR_HMAC" => .Some(.KdfSp800108)
+        "SP800_56A_CONCAT" => .Some(.KdfSp80056A)
+        "PBKDF2" => .Some(.KdfPbkdf2)
+        "HKDF" => .Some(.KdfHkdf)
+        "CAPI_KDF" => .Some(.KdfCapi)
+        "TLS1_1_KDF" => .Some(.KdfTls11)
+        "TLS1_2_KDF" => .Some(.KdfTls12)
+        "GENERIC_PRIVATE_KEY" => .Some(.GenericPrivateKey)
+        _ => .None
+    }
+}
+
+pub fn KeyAlg.alg_name(a: KeyAlg) -> str {
+    match a {
+        .Rsa => "RSA"
+        .EcdsaP256 => "ECDSA_P256"
+        .EcdsaP384 => "ECDSA_P384"
+        .EcdsaP521 => "ECDSA_P521"
+        .EcdsaGeneric => "ECDSA"
+        .EcdhP256 => "ECDH_P256"
+        .EcdhP384 => "ECDH_P384"
+        .EcdhP521 => "ECDH_P521"
+        .EcdhGeneric => "ECDH"
+        .Aes => "AES"
+        .Des3 => "3DES"
+        .Des3_112 => "3DES_112"
+        .Des => "DES"
+        .Rc2 => "RC2"
+        .Rc4 => "RC4"
+        .KdfSp800108 => "SP800_108_CTR_HMAC"
+        .KdfSp80056A => "SP800_56A_CONCAT"
+        .KdfPbkdf2 => "PBKDF2"
+        .KdfHkdf => "HKDF"
+        .KdfCapi => "CAPI_KDF"
+        .KdfTls11 => "TLS1_1_KDF"
+        .KdfTls12 => "TLS1_2_KDF"
+        .GenericPrivateKey => "GENERIC_PRIVATE_KEY"
+    }
+}
+
+pub fn KeyAlg.alg_group(a: KeyAlg) -> str {
+    match a {
+        .Rsa => "RSA"
+        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 | .EcdsaGeneric => "ECDSA"
+        .EcdhP256 | .EcdhP384 | .EcdhP521 | .EcdhGeneric => "ECDH"
+        .Aes => "AES"
+        .Des3 => "3DES"
+        .Des3_112 => "3DES_112"
+        .Des => "DES"
+        .Rc2 => "RC2"
+        .Rc4 => "RC4"
+        _ => "KDF"
+    }
+}
+
+pub fn KeyAlg.default_bits(a: KeyAlg) -> u32 {
+    match a {
+        .Rsa => 1024u32
+        .EcdsaP256 | .EcdhP256 | .EcdsaGeneric | .EcdhGeneric => 256u32
+        .EcdsaP384 | .EcdhP384 => 384u32
+        .EcdsaP521 | .EcdhP521 => 521u32
+        .Aes => 256u32
+        .Des3 => 168u32
+        .Des3_112 => 112u32
+        .Des => 56u32
+        .Rc2 | .Rc4 => 128u32
+        _ => 256u32
+    }
+}
+
+pub fn KeyAlg.is_symmetric(a: KeyAlg) -> bool {
+    a is .Aes | .Des3 | .Des3_112 | .Des | .Rc2 | .Rc4
+}
+
+pub fn KeyAlg.is_kdf(a: KeyAlg) -> bool {
+    a is .KdfSp800108
+        | .KdfSp80056A
+        | .KdfPbkdf2
+        | .KdfHkdf
+        | .KdfCapi
+        | .KdfTls11
+        | .KdfTls12
+        | .GenericPrivateKey
+}
+
+pub fn KeyAlg.is_asymmetric(a: KeyAlg) -> bool {
+    !a.is_symmetric() && !a.is_kdf()
+}
+
+pub fn KeyAlg.is_fixed_ecc(a: KeyAlg) -> bool {
+    a is .EcdsaP256 | .EcdsaP384 | .EcdsaP521 | .EcdhP256 | .EcdhP384 | .EcdhP521
+}
+
+pub fn KeyAlg.supported_lengths(a: KeyAlg) -> Option<SupportedLengths> {
+    match a {
+        .Rsa => .Some(SupportedLengths { min_length: 512u32, max_length: 16384u32, increment: 8u32, default_length: 1024u32 })
+        .Aes => .Some(SupportedLengths { min_length: 128u32, max_length: 256u32, increment: 64u32, default_length: 256u32 })
+        .Des3 => .Some(SupportedLengths { min_length: 168u32, max_length: 168u32, increment: 0u32, default_length: 168u32 })
+        .Des3_112 => .Some(SupportedLengths { min_length: 112u32, max_length: 112u32, increment: 0u32, default_length: 112u32 })
+        .Des => .Some(SupportedLengths { min_length: 56u32, max_length: 56u32, increment: 0u32, default_length: 56u32 })
+        .Rc2 => .Some(SupportedLengths { min_length: 40u32, max_length: 128u32, increment: 8u32, default_length: 128u32 })
+        .Rc4 => .Some(SupportedLengths { min_length: 8u32, max_length: 512u32, increment: 8u32, default_length: 128u32 })
+        _ => .None
+    }
+}
+
+pub fn KeyAlg.key_byte_len(a: KeyAlg, bits: u32) -> Option<u64> {
+    match a {
+        .Aes => if bits == 128u32 || bits == 192u32 || bits == 256u32 { .Some((bits / 8u32).to_u64()) } else { .None }
+        .Des3 => if bits == 168u32 || bits == 192u32 { .Some(24u64) } else { .None }
+        .Des3_112 => if bits == 112u32 || bits == 128u32 { .Some(16u64) } else { .None }
+        .Des => if bits == 56u32 || bits == 64u32 { .Some(8u64) } else { .None }
+        .Rc2 => if bits >= 40u32 && bits <= 128u32 { .Some(div_ceil32(bits, 8u32).to_u64()) } else { .None }
+        .Rc4 => if bits >= 8u32 && bits <= 512u32 { .Some(div_ceil32(bits, 8u32).to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+pub const SUPPORTED_ALGORITHM_COUNT: u64 = 23u64
+
+pub const SUPPORTED_ALGORITHMS: [AlgCatalogEntry; 23] = [
+    AlgCatalogEntry {
+        name: "RSA"
+        class_id: BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE
+        ops: BCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION | BCRYPT_SIGNATURE_OPERATION
+    }
+    AlgCatalogEntry { name: "DSA", class_id: BCRYPT_SIGNATURE_INTERFACE, ops: BCRYPT_SIGNATURE_OPERATION }
+    AlgCatalogEntry { name: "ECDSA_P256", class_id: BCRYPT_SIGNATURE_INTERFACE, ops: BCRYPT_SIGNATURE_OPERATION }
+    AlgCatalogEntry { name: "ECDSA_P384", class_id: BCRYPT_SIGNATURE_INTERFACE, ops: BCRYPT_SIGNATURE_OPERATION }
+    AlgCatalogEntry { name: "ECDSA_P521", class_id: BCRYPT_SIGNATURE_INTERFACE, ops: BCRYPT_SIGNATURE_OPERATION }
+    AlgCatalogEntry { name: "ECDSA", class_id: BCRYPT_SIGNATURE_INTERFACE, ops: BCRYPT_SIGNATURE_OPERATION }
+    AlgCatalogEntry { name: "ECDH_P256", class_id: BCRYPT_SECRET_AGREEMENT_INTERFACE, ops: BCRYPT_SECRET_AGREEMENT_OPERATION }
+    AlgCatalogEntry { name: "ECDH_P384", class_id: BCRYPT_SECRET_AGREEMENT_INTERFACE, ops: BCRYPT_SECRET_AGREEMENT_OPERATION }
+    AlgCatalogEntry { name: "ECDH_P521", class_id: BCRYPT_SECRET_AGREEMENT_INTERFACE, ops: BCRYPT_SECRET_AGREEMENT_OPERATION }
+    AlgCatalogEntry { name: "ECDH", class_id: BCRYPT_SECRET_AGREEMENT_INTERFACE, ops: BCRYPT_SECRET_AGREEMENT_OPERATION }
+    AlgCatalogEntry { name: "AES", class_id: BCRYPT_CIPHER_INTERFACE, ops: BCRYPT_CIPHER_OPERATION }
+    AlgCatalogEntry { name: "3DES", class_id: BCRYPT_CIPHER_INTERFACE, ops: BCRYPT_CIPHER_OPERATION }
+    AlgCatalogEntry { name: "3DES_112", class_id: BCRYPT_CIPHER_INTERFACE, ops: BCRYPT_CIPHER_OPERATION }
+    AlgCatalogEntry { name: "DES", class_id: BCRYPT_CIPHER_INTERFACE, ops: BCRYPT_CIPHER_OPERATION }
+    AlgCatalogEntry { name: "RC2", class_id: BCRYPT_CIPHER_INTERFACE, ops: BCRYPT_CIPHER_OPERATION }
+    AlgCatalogEntry { name: "RC4", class_id: BCRYPT_CIPHER_INTERFACE, ops: BCRYPT_CIPHER_OPERATION }
+    AlgCatalogEntry { name: "SP800_108_CTR_HMAC", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+    AlgCatalogEntry { name: "SP800_56A_CONCAT", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+    AlgCatalogEntry { name: "PBKDF2", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+    AlgCatalogEntry { name: "HKDF", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+    AlgCatalogEntry { name: "CAPI_KDF", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+    AlgCatalogEntry { name: "TLS1_1_KDF", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+    AlgCatalogEntry { name: "TLS1_2_KDF", class_id: BCRYPT_KEY_DERIVATION_INTERFACE, ops: BCRYPT_KEY_DERIVATION_OPERATION }
+]
+
+pub struct ProviderObject {
+    pub refs: u64
+    pub props: Map<str, Vec<u8>>
+}
+
+pub struct KeyObject {
+    pub refs: u64
+    pub provider_handle: u64
+    pub alg: KeyAlg
+    pub key_name: Option<str>
+    pub machine_key: bool
+    pub legacy_key_spec: u32
+    pub bit_len: u32
+    pub finalized: bool
+    pub bcrypt_finalized: bool
+    pub bcrypt_key: BcHandle
+    pub raw_secret: Option<Vec<u8>>
+    pub props: Map<str, Vec<u8>>
+}
+
+pub struct SecretObject {
+    pub bcrypt_secret: BcHandle
+    pub raw_secret: Vec<u8>
+}
+
+pub enum NcryptObject {
+    Provider(ProviderObject)
+    Key(KeyObject)
+    Secret(SecretObject)
+}
+
+pub struct PersistedKeyRecord {
+    pub name: str
+    pub alg: KeyAlg
+    pub legacy_key_spec: u32
+    pub machine_key: bool
+    pub bit_len: u32
+    pub blob_type: str
+    pub blob: Vec<u8>
+    pub raw_secret: Option<Vec<u8>>
+    pub props: Map<str, Vec<u8>>
+}
+
+pub struct KeyEnumEntry {
+    pub name: str
+    pub alg_name: str
+    pub legacy_key_spec: u32
+    pub flags: u32
+}
+
+pub struct KeyEnumState {
+    pub entries: Vec<KeyEnumEntry>
+    pub index: u64
+}
+
+priv fn zero_key_object(mut k: KeyObject) needs { win32_bcrypt.BcryptAppleFfi } {
+    match std.mem.replace(mut k.raw_secret, .None) {
+        .Some(sec) => {
+            let sm = move sec
+            win32_bcrypt.secure_zero(mut sm)
+        }
+        .None => {}
+    }
+    k.props.clear()
+}
+
+priv fn zero_persisted_record(mut r: PersistedKeyRecord) needs { win32_bcrypt.BcryptAppleFfi } {
+    win32_bcrypt.secure_zero(mut r.blob)
+    match std.mem.replace(mut r.raw_secret, .None) {
+        .Some(sec) => {
+            let sm = move sec
+            win32_bcrypt.secure_zero(mut sm)
+        }
+        .None => {}
+    }
+    r.props.clear()
+}
+
+priv fn clone_persisted_record(r: PersistedKeyRecord) -> PersistedKeyRecord {
+    let rs: Option<Vec<u8>> = match r.raw_secret {
+        .Some(v) => .Some(vec_from_slice(v))
+        .None => .None
+    }
+    PersistedKeyRecord {
+        name: r.name.clone()
+        alg: r.alg
+        legacy_key_spec: r.legacy_key_spec
+        machine_key: r.machine_key
+        bit_len: r.bit_len
+        blob_type: r.blob_type.clone()
+        blob: vec_from_slice(r.blob)
+        raw_secret: move rs
+        props: clone_props(r.props)
+    }
+}
+
+priv fn map_ntstatus(status: i32) -> i32 {
+    if status == STATUS_SUCCESS { return ERROR_SUCCESS }
+    if status == STATUS_INVALID_HANDLE { return NTE_INVALID_HANDLE }
+    if status == STATUS_INVALID_PARAMETER || status == STATUS_INVALID_BUFFER_SIZE {
+        return NTE_INVALID_PARAMETER
+    }
+    if status == STATUS_NO_MEMORY { return NTE_NO_MEMORY }
+    if status == STATUS_ACCESS_DENIED { return NTE_PERM }
+    if status == STATUS_BUFFER_TOO_SMALL { return NTE_BUFFER_TOO_SMALL }
+    if status == STATUS_DATA_ERROR || status == STATUS_AUTH_TAG_MISMATCH || status == NTE_BAD_DATA {
+        return NTE_BAD_DATA
+    }
+    if status == STATUS_NOT_SUPPORTED { return NTE_NOT_SUPPORTED }
+    if status == STATUS_NOT_FOUND { return NTE_NOT_FOUND }
+    if status == STATUS_INVALID_SIGNATURE { return NTE_BAD_SIGNATURE }
+    NTE_INTERNAL_ERROR
+}
+
+priv fn map_retail_error(code: u32) -> i32 {
+    if code == 0u32 { return ERROR_SUCCESS }
+    let facility = code & 0x1FFF_0000u32
+    if facility == 0x0009_0000u32 || facility == 0x0010_0000u32 {
+        return code.cast_signed()
+    }
+    match code {
+        2u32 | 3u32 => NTE_NOT_FOUND
+        5u32 => NTE_PERM
+        6u32 => NTE_INVALID_HANDLE
+        8u32 | 14u32 => NTE_NO_MEMORY
+        50u32 => NTE_NOT_SUPPORTED
+        87u32 => NTE_INVALID_PARAMETER
+        112u32 => HRESULT_ERROR_DISK_FULL
+        122u32 => NTE_BUFFER_TOO_SMALL
+        183u32 => NTE_EXISTS
+        0x0216u32 => HRESULT_ERROR_ARITHMETIC_OVERFLOW
+        0x054Fu32 => NTE_INTERNAL_ERROR
+        0xC000_0008u32 => NTE_INVALID_HANDLE
+        0xC000_000Du32 => NTE_INVALID_PARAMETER
+        0xC000_0017u32 | 0xC000_009Au32 => NTE_NO_MEMORY
+        0xC000_0023u32 => NTE_BUFFER_TOO_SMALL
+        0xC000_00BBu32 => NTE_NOT_SUPPORTED
+        0xC000_00E5u32 => NTE_INTERNAL_ERROR
+        0xC000_A000u32 => NTE_BAD_SIGNATURE
+        other => other.cast_signed()
+    }
+}
+
+priv fn init_key_properties(
+    alg: KeyAlg,
+    provider_handle: u64,
+    key_name: Option<str>,
+    machine_key: bool,
+    bit_len: u32,
+) -> Map<str, Vec<u8>> {
+    let props: Map<str, Vec<u8>> = Map.new()
+    props.insert("Algorithm Name", wide_bytes(alg.alg_name()))
+    props.insert("Algorithm Group", wide_bytes(alg.alg_group()))
+    props.insert("Length", u32_le_vec(bit_len))
+    props.insert("PublicKeyLength", u32_le_vec(bit_len))
+
+    if alg.supported_lengths() is .Some(lens) {
+        let lv: Vec<u8> = Vec.with_capacity(16u64)
+        lv.push_u32_le(lens.min_length)
+        lv.push_u32_le(lens.max_length)
+        lv.push_u32_le(lens.increment)
+        lv.push_u32_le(lens.default_length)
+        props.insert("Lengths", move lv)
+    }
+
+    update_length_dependent_props(mut props, alg, bit_len)
+
+    props.insert("Export Policy", u32_le_vec(0u32))
+    props.insert("Key Usage", u32_le_vec(NCRYPT_ALLOW_ALL_USAGES))
+    let kt: u32 = if machine_key { NCRYPT_MACHINE_KEY_FLAG } else { 0u32 }
+    props.insert("Key Type", u32_le_vec(kt))
+    props.insert("Provider Handle", u64_le_vec(provider_handle))
+
+    if key_name is .Some(nm) {
+        props.insert("Name", wide_bytes(nm))
+        props.insert("Unique Name", wide_bytes(nm))
+    }
+    move props
+}
+
+priv fn update_length_dependent_props(mut props: Map<str, Vec<u8>>, alg: KeyAlg, bit_len: u32) {
+    props.insert("Length", u32_le_vec(bit_len))
+    props.insert("PublicKeyLength", u32_le_vec(bit_len))
+    match alg {
+        .Rsa => {
+            let block = div_ceil32(bit_len, 8u32)
+            props.insert("Block Length", u32_le_vec(block))
+            props.insert("SignatureLength", u32_le_vec(block))
+        }
+        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 | .EcdsaGeneric => {
+            let coord: u32 = match bit_len {
+                384u32 => 48u32
+                521u32 => 66u32
+                _ => 32u32
+            }
+            props.insert("Block Length", u32_le_vec(coord))
+            props.insert("SignatureLength", u32_le_vec(coord * 2u32))
+        }
+        .EcdhP256 | .EcdhP384 | .EcdhP521 | .EcdhGeneric => {
+            let coord: u32 = match bit_len {
+                384u32 => 48u32
+                521u32 => 66u32
+                _ => 32u32
+            }
+            props.insert("Block Length", u32_le_vec(coord))
+        }
+        .Aes => props.insert("Block Length", u32_le_vec(16u32))
+        .Des3 | .Des3_112 | .Des | .Rc2 => props.insert("Block Length", u32_le_vec(8u32))
+        .Rc4 => props.insert("Block Length", u32_le_vec(1u32))
+        _ => {}
+    }
+}
+
+priv fn validate_rsa_blob_layout(data: [u8]) -> Result<u32, i32> {
+    if data.len() < 24u64 { return .Err(NTE_BAD_DATA) }
+    let magic = read_u32_le(data, 0u64) ?? 0u32
+    let cb_pub_exp = (read_u32_le(data, 8u64) ?? 0u32).to_u64()
+    let cb_modulus = (read_u32_le(data, 12u64) ?? 0u32).to_u64()
+    let cb_p1 = (read_u32_le(data, 16u64) ?? 0u32).to_u64()
+    let cb_p2 = (read_u32_le(data, 20u64) ?? 0u32).to_u64()
+    if cb_pub_exp == 0u64 || cb_pub_exp > 8u64 || cb_modulus == 0u64 || cb_modulus > 4096u64 {
+        return .Err(NTE_BAD_DATA)
+    }
+    let expected: u64 = if magic == BCRYPT_RSAPUBLIC_MAGIC {
+        24u64 + cb_pub_exp + cb_modulus
+    } else if magic == BCRYPT_RSAPRIVATE_MAGIC {
+        let .Some(t) = checked_add64(24u64 + cb_pub_exp + cb_modulus, cb_p1) else {
+            return .Err(NTE_BAD_DATA)
+        }
+        let .Some(t2) = checked_add64(t, cb_p2) else { return .Err(NTE_BAD_DATA) }
+        t2
+    } else if magic == BCRYPT_RSAFULLPRIVATE_MAGIC {
+        let .Some(p1_3) = checked_mul64(cb_p1, 3u64) else { return .Err(NTE_BAD_DATA) }
+        let .Some(p2_2) = checked_mul64(cb_p2, 2u64) else { return .Err(NTE_BAD_DATA) }
+        let .Some(m2) = checked_mul64(cb_modulus, 2u64) else { return .Err(NTE_BAD_DATA) }
+        let .Some(a) = checked_add64(24u64 + cb_pub_exp, m2) else { return .Err(NTE_BAD_DATA) }
+        let .Some(b) = checked_add64(a, p1_3) else { return .Err(NTE_BAD_DATA) }
+        let .Some(c) = checked_add64(b, p2_2) else { return .Err(NTE_BAD_DATA) }
+        c
+    } else {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    if data.len() != expected { return .Err(NTE_BAD_DATA) }
+    .Ok((cb_modulus * 8u64).to_u32())
+}
+
+priv fn curve_name_to_bit_len(name: str) -> Option<u32> {
+    let low = ascii_lower_str(name.trim())
+    match low {
+        "nistp256" | "ecdsa_p256" | "ecdh_p256" | "secp256r1" => .Some(256u32)
+        "nistp384" | "ecdsa_p384" | "ecdh_p384" | "secp384r1" => .Some(384u32)
+        "nistp521" | "ecdsa_p521" | "ecdh_p521" | "secp521r1" => .Some(521u32)
+        _ => .None
+    }
+}
+
+priv fn is_aead_chaining_mode_name(s: str) -> bool {
+    eq_ignore_ascii_case(s, "ChainingModeGCM") || eq_ignore_ascii_case(s, "ChainingModeCCM")
+}

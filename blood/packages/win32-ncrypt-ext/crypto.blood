@@ -1,0 +1,812 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs and submodules
+// ({protect,ssl}.rs).
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Cryptographic helpers backed exclusively by `win32_bcrypt.BcryptAppleFfi`
+/// (Apple `CommonCrypto`, `arc4random_buf`, `timingsafe_bcmp`, `memset_s`) and
+/// the `NcryptExtHost` / embedded `win32_bcrypt.BcryptState` bridge.
+/// Zero `std.crypto`, zero `pkg/tls`, and zero hand-rolled crypto primitives.
+namespace win32_ncrypt_ext
+
+/// Supported digest algorithms (MD5/SHA-1 retained strictly for legacy Win32
+/// binary compatibility, matching `win32_bcrypt`).
+@derive(Copy, Eq, Show)
+pub enum Digest {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+/// Parse a Windows CNG hash algorithm identifier (case-insensitive).
+pub fn Digest.from_name(name: str) -> Option<Digest> {
+    let up = ascii_upper_str(name)
+    match up {
+        "MD5" => .Some(.Md5)
+        "SHA1" => .Some(.Sha1)
+        "SHA256" => .Some(.Sha256)
+        "SHA384" => .Some(.Sha384)
+        "SHA512" => .Some(.Sha512)
+        _ => .None
+    }
+}
+
+/// Output digest length in bytes.
+pub fn Digest.len(d: Digest) -> u64 {
+    match d {
+        .Md5 => 16u64
+        .Sha1 => 20u64
+        .Sha256 => 32u64
+        .Sha384 => 48u64
+        .Sha512 => 64u64
+    }
+}
+
+priv fn Digest.shim_alg(d: Digest) -> i32 {
+    match d {
+        .Md5 => win32_bcrypt.SHIM_HASH_MD5
+        .Sha1 => win32_bcrypt.SHIM_HASH_SHA1
+        .Sha256 => win32_bcrypt.SHIM_HASH_SHA256
+        .Sha384 => win32_bcrypt.SHIM_HASH_SHA384
+        .Sha512 => win32_bcrypt.SHIM_HASH_SHA512
+    }
+}
+
+priv fn crypto_random_bytes(len: u64) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if len == 0u64 { return .Some([]) }
+    if len > 0xFFFF_FFFFu64 { return .None }
+    let out = Vec.zeroed_u8(len)
+    if win32_bcrypt.BcryptAppleFfi.random(mut out, len.to_u32()) != win32_bcrypt.SHIM_OK {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn crypto_hash_bytes(d: Digest, data: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if data.len() > 0xFFFF_FFFFu64 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.hash_create(
+        d.shim_alg(), 0i32, 0i32, dummy, 0u32, mut handle,
+    ) != win32_bcrypt.SHIM_OK {
+        return .None
+    }
+    let ok = true
+    if data.len() > 0u64 {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(handle, data, data.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let out = Vec.zeroed_u8(d.len())
+    if ok {
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(handle, mut out, d.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(handle)
+    if !ok { return .None }
+    .Some(move out)
+}
+
+priv fn crypto_hmac(d: Digest, key: [u8], data: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if key.len() > 0xFFFF_FFFFu64 || data.len() > 0xFFFF_FFFFu64 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let k_ref: [u8] = if key.is_empty() { dummy } else { key }
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.hash_create(
+        d.shim_alg(), 1i32, 0i32, k_ref, key.len().to_u32(), mut handle,
+    ) != win32_bcrypt.SHIM_OK {
+        return .None
+    }
+    let ok = true
+    if data.len() > 0u64 {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(handle, data, data.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let out = Vec.zeroed_u8(d.len())
+    if ok {
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(handle, mut out, d.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(handle)
+    if !ok { return .None }
+    .Some(move out)
+}
+
+priv fn crypto_pbkdf2_hmac(
+    d: Digest,
+    pass: [u8],
+    salt: [u8],
+    iters: u64,
+    dk_len: u64,
+) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if iters == 0u64 || dk_len == 0u64 || dk_len > 0xFFFF_FFFFu64 { return .None }
+    if pass.len() > 0xFFFF_FFFFu64 || salt.len() > 0xFFFF_FFFFu64 { return .None }
+    // Fast native path via CommonCrypto `CCKeyDerivationPBKDF` for SHA-1..SHA-512.
+    if !(d is .Md5) && iters <= 0xFFFF_FFFFu64 {
+        let dummy: [u8; 1] = [0u8]
+        let p_ref: [u8] = if pass.is_empty() { dummy } else { pass }
+        let s_ref: [u8] = if salt.is_empty() { dummy } else { salt }
+        let out = Vec.zeroed_u8(dk_len)
+        let rc = win32_bcrypt.BcryptAppleFfi.pbkdf2(
+            d.shim_alg(),
+            p_ref,
+            pass.len().to_u32(),
+            s_ref,
+            salt.len().to_u32(),
+            iters,
+            mut out,
+            dk_len.to_u32(),
+        )
+        if rc != win32_bcrypt.SHIM_OK { return .None }
+        return .Some(move out)
+    }
+    // RFC 2898 §5.2 HMAC iteration loop (MD5 or > u32::MAX iterations).
+    let hlen = d.len()
+    let blocks = div_ceil64(dk_len, hlen)
+    if blocks > 0xFFFF_FFFFu64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(blocks * hlen)
+    for b in 1u64..(blocks + 1u64) {
+        let init: Vec<u8> = Vec.with_capacity(salt.len() + 4u64)
+        vec_push_slice(mut init, salt)
+        push_u32_be(mut init, b.to_u32())
+        let .Some(u0) = crypto_hmac(d, pass, init) else { return .None }
+        let u = move u0
+        let t = vec_from_slice(u)
+        let round: u64 = 1u64
+        while round < iters {
+            let .Some(un) = crypto_hmac(d, pass, u) else { return .None }
+            u = move un
+            for j in 0u64..hlen {
+                t[j] = t[j] ^ u[j]
+            }
+            round += 1u64
+        }
+        vec_push_slice(mut out, t)
+        win32_bcrypt.secure_zero(mut u)
+        win32_bcrypt.secure_zero(mut t)
+    }
+    .Some(vec_slice_copy(out, 0u64, dk_len))
+}
+
+/// RFC 5869 HKDF-Extract + HKDF-Expand backed by `BcryptAppleFfi` HMAC.
+priv fn hkdf_extract_expand(
+    d: Digest,
+    ikm: [u8],
+    salt: [u8],
+    info: [u8],
+    out_len: u64,
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let hlen = d.len()
+    if hlen == 0u64 || out_len > 255u64 * hlen { return .Err(NTE_INVALID_PARAMETER) }
+    if out_len == 0u64 { return .Ok([]) }
+    let zeros = Vec.zeroed_u8(hlen)
+    let salt_ref: [u8] = if salt.is_empty() { zeros } else { salt }
+    let .Some(prk0) = crypto_hmac(d, salt_ref, ikm) else { return .Err(NTE_INTERNAL_ERROR) }
+    let prk = move prk0
+    let n = div_ceil64(out_len, hlen)
+    let out: Vec<u8> = Vec.with_capacity(n * hlen)
+    let t_prev: Vec<u8> = []
+    for ctr in 1u64..(n + 1u64) {
+        let msg: Vec<u8> = Vec.with_capacity(t_prev.len() + info.len() + 1u64)
+        vec_push_slice(mut msg, t_prev)
+        vec_push_slice(mut msg, info)
+        msg.push_byte(ctr.to_u8())
+        let .Some(tn) = crypto_hmac(d, prk, msg) else {
+            win32_bcrypt.secure_zero(mut prk)
+            win32_bcrypt.secure_zero(mut t_prev)
+            return .Err(NTE_INTERNAL_ERROR)
+        }
+        win32_bcrypt.secure_zero(mut t_prev)
+        t_prev = move tn
+        vec_push_slice(mut out, t_prev)
+    }
+    win32_bcrypt.secure_zero(mut prk)
+    win32_bcrypt.secure_zero(mut t_prev)
+    .Ok(vec_slice_copy(out, 0u64, out_len))
+}
+
+/// RFC 8446 §7.1 TLS 1.3 HKDF-Expand-Label backed by `BcryptAppleFfi` HMAC.
+priv fn hkdf_expand_label(
+    d: Digest,
+    secret: [u8],
+    label: str,
+    context: [u8],
+    out_len: u64,
+) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if out_len > 65535u64 || 6u64 + label.len() > 255u64 || context.len() > 255u64 {
+        return .None
+    }
+    let full_len = 6u64 + label.len()
+    let info: Vec<u8> = Vec.with_capacity(4u64 + full_len + context.len())
+    push_u16_be(mut info, out_len.to_u16())
+    info.push_byte(full_len.to_u8())
+    info.push_str("tls13 ")
+    info.push_str(label)
+    info.push_byte(context.len().to_u8())
+    vec_push_slice(mut info, context)
+
+    let out: Vec<u8> = Vec.with_capacity(out_len + d.len())
+    let t: Vec<u8> = []
+    let ctr: u32 = 1u32
+    while out.len() < out_len {
+        let msg: Vec<u8> = Vec.with_capacity(t.len() + info.len() + 1u64)
+        vec_push_slice(mut msg, t)
+        vec_push_slice(mut msg, info)
+        msg.push_byte((ctr & 0xFFu32).to_u8())
+        let .Some(tn) = crypto_hmac(d, secret, msg) else {
+            win32_bcrypt.secure_zero(mut t)
+            return .None
+        }
+        win32_bcrypt.secure_zero(mut t)
+        t = move tn
+        vec_push_slice(mut out, t)
+        ctr += 1u32
+    }
+    win32_bcrypt.secure_zero(mut t)
+    .Some(vec_slice_copy(out, 0u64, out_len))
+}
+
+/// RFC 5246 §5 TLS `P_hash` backed by `BcryptAppleFfi` HMAC.
+priv fn p_hash(d: Digest, secret: [u8], seed: [u8], out_len: u64) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if out_len == 0u64 { return .Some([]) }
+    let out: Vec<u8> = Vec.with_capacity(out_len + d.len())
+    let .Some(a0) = crypto_hmac(d, secret, seed) else { return .None }
+    let a = move a0
+    while out.len() < out_len {
+        let msg: Vec<u8> = Vec.with_capacity(a.len() + seed.len())
+        vec_push_slice(mut msg, a)
+        vec_push_slice(mut msg, seed)
+        let .Some(blk) = crypto_hmac(d, secret, msg) else {
+            win32_bcrypt.secure_zero(mut a)
+            return .None
+        }
+        vec_push_slice(mut out, blk)
+        if out.len() < out_len {
+            let .Some(an) = crypto_hmac(d, secret, a) else {
+                win32_bcrypt.secure_zero(mut a)
+                return .None
+            }
+            win32_bcrypt.secure_zero(mut a)
+            a = move an
+        }
+    }
+    win32_bcrypt.secure_zero(mut a)
+    .Some(vec_slice_copy(out, 0u64, out_len))
+}
+
+/// AES-256-CBC + PKCS#7 encryption via `BcryptAppleFfi`.
+priv fn crypto_aes_cbc_pkcs7(
+    encrypt: bool,
+    key: [u8],
+    iv: [u8],
+    input: [u8],
+) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if key.len() != 32u64 || iv.len() != 16u64 { return .None }
+    if input.len() > 0x7FFF_FFE0u64 { return .None }
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.cipher_create(
+        win32_bcrypt.SHIM_CIPHER_AES,
+        win32_bcrypt.SHIM_MODE_CBC,
+        key,
+        32u32,
+        mut handle,
+    ) != win32_bcrypt.SHIM_OK {
+        return .None
+    }
+    let iv_work = vec_from_slice(iv)
+    let dummy: [u8; 1] = [0u8]
+    let in_ref: [u8] = if input.is_empty() { dummy } else { input }
+    let cap = if encrypt { input.len() + 16u64 } else { max64(input.len(), 1u64) }
+    let out = Vec.zeroed_u8(cap)
+    let out_len: u32 = 0u32
+    let enc_i: i32 = if encrypt { 1i32 } else { 0i32 }
+    let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+        handle,
+        enc_i,
+        1i32,
+        0i32,
+        mut iv_work,
+        16u32,
+        in_ref,
+        input.len().to_u32(),
+        mut out,
+        cap.to_u32(),
+        mut out_len,
+    )
+    let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(handle)
+    win32_bcrypt.secure_zero(mut iv_work)
+    if rc != win32_bcrypt.SHIM_OK || out_len.to_u64() > cap { return .None }
+    .Some(vec_slice_copy(out, 0u64, out_len.to_u64()))
+}
+
+// ---------------------------------------------------------------------------
+// Tagged BCrypt handle routing (`NcryptExtHost` -> fallback `st.local_bcrypt`)
+// ---------------------------------------------------------------------------
+
+/// Internal BCrypt handle tracking whether it belongs to `NcryptExtHost`
+/// (`is_local = false`) or the embedded `win32_bcrypt.BcryptState` fallback.
+@derive(Copy, Default, Eq, Show)
+pub struct BcHandle {
+    pub handle: u64 = 0u64
+    pub is_local: bool = false
+}
+
+priv fn bc_null() -> BcHandle { BcHandle { handle: 0u64, is_local: false } }
+
+priv fn bc_open_alg(mut st: NcryptExtState, alg_name: str) -> Result<BcHandle, i32>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    match NcryptExtHost.bcrypt_open_alg(alg_name, 0u32) {
+        .Ok(h) => return .Ok(BcHandle { handle: h, is_local: false })
+        .Err(nt) => return .Err(map_ntstatus(nt))
+        .Unavailable => {}
+    }
+    let name_va = heap_alloc_wstr_z(mut st, alg_name)
+    let out_va = heap_alloc_zero(mut st, 8u64)
+    if name_va == 0u64 || out_va == 0u64 {
+        heap_free(mut st, name_va)
+        heap_free(mut st, out_va)
+        return .Err(NTE_NO_MEMORY)
+    }
+    let rc = win32_bcrypt.bcrypt_open_algorithm_provider(
+        mut st.local_bcrypt, out_va, name_va, 0u64, 0u32,
+    )
+    let h = guest_read_u64_raw(out_va) ?? 0u64
+    heap_free(mut st, name_va)
+    heap_free(mut st, out_va)
+    if rc != STATUS_SUCCESS { return .Err(map_ntstatus(rc)) }
+    .Ok(BcHandle { handle: h, is_local: true })
+}
+
+priv fn bc_close_alg(mut st: NcryptExtState, h: BcHandle) needs { NcryptExtHost } {
+    if h.handle == 0u64 { return }
+    if h.is_local {
+        let _ = win32_bcrypt.bcrypt_close_algorithm_provider(mut st.local_bcrypt, h.handle, 0u32)
+    } else {
+        let _ = NcryptExtHost.bcrypt_close_alg(h.handle)
+    }
+}
+
+priv fn bc_destroy_key(mut st: NcryptExtState, h: BcHandle)
+    needs { win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if h.handle == 0u64 { return }
+    if h.is_local {
+        let _ = win32_bcrypt.bcrypt_destroy_key(mut st.local_bcrypt, h.handle)
+    } else {
+        let _ = NcryptExtHost.bcrypt_destroy_key(h.handle)
+    }
+}
+
+priv fn bc_destroy_secret(h: BcHandle) needs { NcryptExtHost } {
+    if h.handle == 0u64 || h.is_local { return }
+    let _ = NcryptExtHost.bcrypt_destroy_secret(h.handle)
+}
+
+priv fn bc_generate_key_pair(h_alg: BcHandle, bit_len: u32) -> Result<BcHandle, i32>
+    needs { NcryptExtHost }
+{
+    if h_alg.is_local { return .Err(NTE_NOT_SUPPORTED) }
+    match NcryptExtHost.bcrypt_generate_key_pair(h_alg.handle, bit_len, 0u32) {
+        .Ok(h) => .Ok(BcHandle { handle: h, is_local: false })
+        .Err(nt) => .Err(map_ntstatus(nt))
+        .Unavailable => .Err(NTE_NOT_SUPPORTED)
+    }
+}
+
+priv fn bc_finalize_key_pair(h_key: BcHandle) -> i32 needs { NcryptExtHost } {
+    if h_key.is_local { return NTE_NOT_SUPPORTED }
+    match NcryptExtHost.bcrypt_finalize_key_pair(h_key.handle, 0u32) {
+        .Status(nt) => map_ntstatus(nt)
+        .Unavailable => NTE_NOT_SUPPORTED
+    }
+}
+
+priv fn bc_generate_symmetric_key(
+    mut st: NcryptExtState,
+    h_alg: BcHandle,
+    secret: [u8],
+) -> Result<BcHandle, i32>
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if !h_alg.is_local {
+        return match NcryptExtHost.bcrypt_generate_symmetric_key(h_alg.handle, secret, 0u32) {
+            .Ok(h) => .Ok(BcHandle { handle: h, is_local: false })
+            .Err(nt) => .Err(map_ntstatus(nt))
+            .Unavailable => .Err(NTE_NOT_SUPPORTED)
+        }
+    }
+    let out_va = heap_alloc_zero(mut st, 8u64)
+    let sec_va = heap_alloc_bytes(mut st, secret)
+    if out_va == 0u64 || sec_va == 0u64 {
+        heap_free(mut st, out_va)
+        heap_free_zero(mut st, sec_va, secret.len())
+        return .Err(NTE_NO_MEMORY)
+    }
+    let rc = win32_bcrypt.bcrypt_generate_symmetric_key(
+        mut st.local_bcrypt, h_alg.handle, out_va, 0u64, 0u32, sec_va, secret.len().to_u32(), 0u32,
+    )
+    let h = guest_read_u64_raw(out_va) ?? 0u64
+    heap_free(mut st, out_va)
+    heap_free_zero(mut st, sec_va, secret.len())
+    if rc != STATUS_SUCCESS { return .Err(map_ntstatus(rc)) }
+    .Ok(BcHandle { handle: h, is_local: true })
+}
+
+priv fn bc_import_key_pair(
+    mut st: NcryptExtState,
+    h_alg: BcHandle,
+    blob_type: str,
+    blob: [u8],
+) -> Result<BcHandle, i32>
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if !h_alg.is_local {
+        return match NcryptExtHost.bcrypt_import_key_pair(h_alg.handle, blob_type, blob, 0u32) {
+            .Ok(h) => .Ok(BcHandle { handle: h, is_local: false })
+            .Err(nt) => .Err(map_ntstatus(nt))
+            .Unavailable => .Err(NTE_NOT_SUPPORTED)
+        }
+    }
+    let bt_va = heap_alloc_wstr_z(mut st, blob_type)
+    let out_va = heap_alloc_zero(mut st, 8u64)
+    let blob_va = heap_alloc_bytes(mut st, blob)
+    if bt_va == 0u64 || out_va == 0u64 || blob_va == 0u64 {
+        heap_free(mut st, bt_va)
+        heap_free(mut st, out_va)
+        heap_free_zero(mut st, blob_va, blob.len())
+        return .Err(NTE_NO_MEMORY)
+    }
+    let rc = win32_bcrypt.bcrypt_import_key_pair(
+        mut st.local_bcrypt, h_alg.handle, 0u64, bt_va, out_va, blob_va, blob.len().to_u32(), 0u32,
+    )
+    let h = guest_read_u64_raw(out_va) ?? 0u64
+    heap_free(mut st, bt_va)
+    heap_free(mut st, out_va)
+    heap_free_zero(mut st, blob_va, blob.len())
+    if rc != STATUS_SUCCESS { return .Err(map_ntstatus(rc)) }
+    .Ok(BcHandle { handle: h, is_local: true })
+}
+
+priv fn bc_import_key(
+    mut st: NcryptExtState,
+    h_alg: BcHandle,
+    h_import_key: BcHandle,
+    blob_type: str,
+    blob: [u8],
+) -> Result<BcHandle, i32>
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if h_import_key.handle != 0u64 && h_import_key.is_local != h_alg.is_local {
+        return .Err(NTE_NOT_SUPPORTED)
+    }
+    if !h_alg.is_local {
+        return match NcryptExtHost.bcrypt_import_key(
+            h_alg.handle, h_import_key.handle, blob_type, blob, 0u32,
+        ) {
+            .Ok(h) => .Ok(BcHandle { handle: h, is_local: false })
+            .Err(nt) => .Err(map_ntstatus(nt))
+            .Unavailable => .Err(NTE_NOT_SUPPORTED)
+        }
+    }
+    let bt_va = heap_alloc_wstr_z(mut st, blob_type)
+    let out_va = heap_alloc_zero(mut st, 8u64)
+    let blob_va = heap_alloc_bytes(mut st, blob)
+    if bt_va == 0u64 || out_va == 0u64 || blob_va == 0u64 {
+        heap_free(mut st, bt_va)
+        heap_free(mut st, out_va)
+        heap_free_zero(mut st, blob_va, blob.len())
+        return .Err(NTE_NO_MEMORY)
+    }
+    let rc = win32_bcrypt.bcrypt_import_key(
+        mut st.local_bcrypt,
+        h_alg.handle,
+        h_import_key.handle,
+        bt_va,
+        out_va,
+        0u64,
+        0u32,
+        blob_va,
+        blob.len().to_u32(),
+        0u32,
+    )
+    let h = guest_read_u64_raw(out_va) ?? 0u64
+    heap_free(mut st, bt_va)
+    heap_free(mut st, out_va)
+    heap_free_zero(mut st, blob_va, blob.len())
+    if rc != STATUS_SUCCESS { return .Err(map_ntstatus(rc)) }
+    .Ok(BcHandle { handle: h, is_local: true })
+}
+
+priv fn bc_export_key(
+    mut st: NcryptExtState,
+    h_key: BcHandle,
+    h_export_key: BcHandle,
+    blob_type: str,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if h_export_key.handle != 0u64 && h_export_key.is_local != h_key.is_local {
+        return NTE_NOT_SUPPORTED
+    }
+    if !h_key.is_local {
+        return match NcryptExtHost.bcrypt_export_key(
+            h_key.handle, h_export_key.handle, blob_type, pb_output, cb_output, pcb_result, 0u32,
+        ) {
+            .Status(nt) => map_ntstatus(nt)
+            .Unavailable => NTE_NOT_SUPPORTED
+        }
+    }
+    let bt_va = heap_alloc_wstr_z(mut st, blob_type)
+    if bt_va == 0u64 { return NTE_NO_MEMORY }
+    let rc = win32_bcrypt.bcrypt_export_key(
+        st.local_bcrypt, h_key.handle, h_export_key.handle, bt_va, pb_output, cb_output, pcb_result, 0u32,
+    )
+    heap_free(mut st, bt_va)
+    map_ntstatus(rc)
+}
+
+priv fn bc_export_key_bytes(mut st: NcryptExtState, h_key: BcHandle, blob_type: str) -> Result<Vec<u8>, i32>
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    let sz_va = heap_alloc_zero(mut st, 4u64)
+    if sz_va == 0u64 { return .Err(NTE_NO_MEMORY) }
+    let s1 = bc_export_key(mut st, h_key, bc_null(), blob_type, 0u64, 0u32, sz_va)
+    if s1 != ERROR_SUCCESS {
+        heap_free(mut st, sz_va)
+        return .Err(s1)
+    }
+    let sz = guest_read_u32_raw(sz_va) ?? 0u32
+    if sz == 0u32 || sz.to_u64() > MAX_KEY_BLOB_BYTES {
+        heap_free(mut st, sz_va)
+        return .Err(if sz == 0u32 { NTE_INTERNAL_ERROR } else { NTE_NO_MEMORY })
+    }
+    let buf_va = heap_alloc_zero(mut st, sz.to_u64())
+    if buf_va == 0u64 {
+        heap_free(mut st, sz_va)
+        return .Err(NTE_NO_MEMORY)
+    }
+    let s2 = bc_export_key(mut st, h_key, bc_null(), blob_type, buf_va, sz, sz_va)
+    let got = guest_read_u32_raw(sz_va) ?? 0u32
+    let data_opt: Option<Vec<u8>> = if s2 == ERROR_SUCCESS && got <= sz {
+        guest_read_bytes_raw(buf_va, got.to_u64())
+    } else {
+        .None
+    }
+    heap_free(mut st, sz_va)
+    heap_free_zero(mut st, buf_va, sz.to_u64())
+    if s2 != ERROR_SUCCESS { return .Err(s2) }
+    match data_opt {
+        .Some(v) => .Ok(move v)
+        .None => .Err(NTE_INTERNAL_ERROR)
+    }
+}
+
+priv fn bc_get_property_bytes(mut st: NcryptExtState, h_obj: BcHandle, prop: str, cap: u32) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    let buf_va = heap_alloc_zero(mut st, cap.to_u64())
+    let sz_va = heap_alloc_zero(mut st, 4u64)
+    if buf_va == 0u64 || sz_va == 0u64 {
+        heap_free(mut st, buf_va)
+        heap_free(mut st, sz_va)
+        return .None
+    }
+    let rc: i32 = if h_obj.is_local {
+        let p_va = heap_alloc_wstr_z(mut st, prop)
+        if p_va == 0u64 {
+            heap_free(mut st, buf_va)
+            heap_free(mut st, sz_va)
+            return .None
+        }
+        let r = win32_bcrypt.bcrypt_get_property(
+            st.local_bcrypt, h_obj.handle, p_va, buf_va, cap, sz_va, 0u32,
+        )
+        heap_free(mut st, p_va)
+        r
+    } else {
+        match NcryptExtHost.bcrypt_get_property(h_obj.handle, prop, buf_va, cap, sz_va, 0u32) {
+            .Status(nt) => nt
+            .Unavailable => STATUS_NOT_SUPPORTED
+        }
+    }
+    let res = guest_read_u32_raw(sz_va) ?? 0u32
+    let out: Option<Vec<u8>> = if rc == STATUS_SUCCESS && res > 0u32 && res <= cap {
+        guest_read_bytes_raw(buf_va, res.to_u64())
+    } else {
+        .None
+    }
+    heap_free(mut st, buf_va)
+    heap_free(mut st, sz_va)
+    move out
+}
+
+priv fn bc_set_property(mut st: NcryptExtState, h_obj: BcHandle, prop: str, input: [u8]) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if !h_obj.is_local {
+        return match NcryptExtHost.bcrypt_set_property(h_obj.handle, prop, input, 0u32) {
+            .Status(nt) => map_ntstatus(nt)
+            .Unavailable => NTE_NOT_SUPPORTED
+        }
+    }
+    let p_va = heap_alloc_wstr_z(mut st, prop)
+    let in_va = heap_alloc_bytes(mut st, input)
+    if p_va == 0u64 || in_va == 0u64 {
+        heap_free(mut st, p_va)
+        heap_free_zero(mut st, in_va, input.len())
+        return NTE_NO_MEMORY
+    }
+    let rc = win32_bcrypt.bcrypt_set_property(
+        mut st.local_bcrypt, h_obj.handle, p_va, in_va, input.len().to_u32(), 0u32,
+    )
+    heap_free(mut st, p_va)
+    heap_free_zero(mut st, in_va, input.len())
+    map_ntstatus(rc)
+}
+
+priv fn bc_crypt(st: NcryptExtState, h_key: BcHandle, args: BcCryptArgs) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if !h_key.is_local {
+        let forwarded = BcCryptArgs {
+            encrypt: args.encrypt
+            h_key: h_key.handle
+            pb_input: args.pb_input
+            cb_input: args.cb_input
+            p_padding_info: args.p_padding_info
+            pb_iv: args.pb_iv
+            cb_iv: args.cb_iv
+            pb_output: args.pb_output
+            cb_output: args.cb_output
+            pcb_result: args.pcb_result
+            dw_flags: args.dw_flags
+        }
+        return match NcryptExtHost.bcrypt_crypt(forwarded) {
+            .Status(nt) => map_ntstatus(nt)
+            .Unavailable => NTE_NOT_SUPPORTED
+        }
+    }
+    let rc = if args.encrypt {
+        win32_bcrypt.bcrypt_encrypt(
+            st.local_bcrypt, h_key.handle, args.pb_input, args.cb_input, args.p_padding_info,
+            args.pb_iv, args.cb_iv, args.pb_output, args.cb_output, args.pcb_result, args.dw_flags,
+        )
+    } else {
+        win32_bcrypt.bcrypt_decrypt(
+            st.local_bcrypt, h_key.handle, args.pb_input, args.cb_input, args.p_padding_info,
+            args.pb_iv, args.cb_iv, args.pb_output, args.cb_output, args.pcb_result, args.dw_flags,
+        )
+    }
+    map_ntstatus(rc)
+}
+
+priv fn bc_sign_hash(h_key: BcHandle, args: BcSignArgs) -> i32 needs { NcryptExtHost } {
+    if h_key.is_local { return NTE_NOT_SUPPORTED }
+    let forwarded = BcSignArgs {
+        h_key: h_key.handle
+        p_padding_info: args.p_padding_info
+        pb_hash: args.pb_hash
+        cb_hash: args.cb_hash
+        pb_sig: args.pb_sig
+        cb_sig: args.cb_sig
+        pcb_result: args.pcb_result
+        dw_flags: args.dw_flags
+    }
+    match NcryptExtHost.bcrypt_sign_hash(forwarded) {
+        .Status(nt) => map_ntstatus(nt)
+        .Unavailable => NTE_NOT_SUPPORTED
+    }
+}
+
+priv fn bc_verify_signature(st: NcryptExtState, h_key: BcHandle, args: BcVerifyArgs) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost }
+{
+    if !h_key.is_local {
+        let forwarded = BcVerifyArgs {
+            h_key: h_key.handle
+            p_padding_info: args.p_padding_info
+            pb_hash: args.pb_hash
+            cb_hash: args.cb_hash
+            pb_sig: args.pb_sig
+            cb_sig: args.cb_sig
+            dw_flags: args.dw_flags
+        }
+        return match NcryptExtHost.bcrypt_verify_signature(forwarded) {
+            .Status(nt) => map_ntstatus(nt)
+            .Unavailable => NTE_NOT_SUPPORTED
+        }
+    }
+    let rc = win32_bcrypt.bcrypt_verify_signature(
+        st.local_bcrypt, h_key.handle, args.p_padding_info, args.pb_hash, args.cb_hash,
+        args.pb_sig, args.cb_sig, args.dw_flags,
+    )
+    map_ntstatus(rc)
+}
+
+priv fn bc_secret_agreement(h_priv: BcHandle, h_pub: BcHandle) -> Result<BcHandle, i32>
+    needs { NcryptExtHost }
+{
+    if h_priv.is_local || h_pub.is_local { return .Err(NTE_NOT_SUPPORTED) }
+    match NcryptExtHost.bcrypt_secret_agreement(h_priv.handle, h_pub.handle, 0u32) {
+        .Ok(h) => .Ok(BcHandle { handle: h, is_local: false })
+        .Err(nt) => .Err(map_ntstatus(nt))
+        .Unavailable => .Err(NTE_NOT_SUPPORTED)
+    }
+}
+
+priv fn bc_derive_key(
+    h_secret: BcHandle,
+    kdf: str,
+    params_va: u64,
+    pb_out: u64,
+    cb_out: u32,
+    pcb_result: u64,
+    flags: u32,
+) -> i32 needs { NcryptExtHost } {
+    if h_secret.is_local { return NTE_NOT_SUPPORTED }
+    match NcryptExtHost.bcrypt_derive_key(
+        h_secret.handle, kdf, params_va, pb_out, cb_out, pcb_result, flags,
+    ) {
+        .Status(nt) => map_ntstatus(nt)
+        .Unavailable => NTE_NOT_SUPPORTED
+    }
+}
+
+priv fn bc_derive_raw_secret_be(mut st: NcryptExtState, h_secret: BcHandle) -> Result<Vec<u8>, i32>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    let sz_va = heap_alloc_zero(mut st, 4u64)
+    if sz_va == 0u64 { return .Err(NTE_NO_MEMORY) }
+    let s1 = bc_derive_key(h_secret, "TRUNCATE", 0u64, 0u64, 0u32, sz_va, 0u32)
+    let raw_len = guest_read_u32_raw(sz_va) ?? 0u32
+    if s1 != ERROR_SUCCESS || raw_len == 0u32 || raw_len > 4096u32 {
+        heap_free(mut st, sz_va)
+        return .Err(if s1 == ERROR_SUCCESS { NTE_INTERNAL_ERROR } else { s1 })
+    }
+    let buf_va = heap_alloc_zero(mut st, raw_len.to_u64())
+    if buf_va == 0u64 {
+        heap_free(mut st, sz_va)
+        return .Err(NTE_NO_MEMORY)
+    }
+    let s2 = bc_derive_key(h_secret, "TRUNCATE", 0u64, buf_va, raw_len, sz_va, 0u32)
+    let got = guest_read_u32_raw(sz_va) ?? 0u32
+    let data_opt: Option<Vec<u8>> = if s2 == ERROR_SUCCESS && got <= raw_len {
+        guest_read_bytes_raw(buf_va, got.to_u64())
+    } else {
+        .None
+    }
+    heap_free(mut st, sz_va)
+    heap_free_zero(mut st, buf_va, raw_len.to_u64())
+    if s2 != ERROR_SUCCESS { return .Err(s2) }
+    let .Some(le) = data_opt else { return .Err(NTE_INTERNAL_ERROR) }
+    let n = le.len()
+    let be: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        be.push_byte(le[n - 1u64 - i])
+    }
+    .Ok(move be)
+}

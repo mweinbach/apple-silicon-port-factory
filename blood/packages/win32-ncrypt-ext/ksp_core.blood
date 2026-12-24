@@ -1,0 +1,1060 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// KSP provider, key lifecycle, import/export, persistence, and property
+/// exports (`NCryptOpenStorageProvider`, `NCryptFreeObject`,
+/// `NCryptFreeBuffer`, `NCryptIsKeyHandle`, `NCryptIsAlgSupported`,
+/// `NCryptCreatePersistedKey`, `NCryptFinalizeKey`, `NCryptOpenKey`,
+/// `NCryptDeleteKey`, `NCryptImportKey`, `NCryptExportKey`,
+/// `NCryptGetProperty`, `NCryptSetProperty`).
+namespace win32_ncrypt_ext
+
+priv fn persist_key_snapshot(
+    mut st: NcryptExtState,
+    name: str,
+    alg: KeyAlg,
+    legacy_key_spec: u32,
+    machine_key: bool,
+    bit_len: u32,
+    bcrypt_key: BcHandle,
+    move raw_secret: Option<Vec<u8>>,
+    move props: Map<str, Vec<u8>>,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let blob_type: str = ""
+    let blob: Vec<u8> = []
+    if bcrypt_key.handle != 0u64 {
+        let found = false
+        if alg is .Rsa {
+            match bc_export_key_bytes(mut st, bcrypt_key, "RSAFULLPRIVATEBLOB") {
+                .Ok(b) => { blob_type = "RSAFULLPRIVATEBLOB"; blob = move b; found = true }
+                .Err(_) => {}
+            }
+            if !found {
+                match bc_export_key_bytes(mut st, bcrypt_key, "RSAPRIVATEBLOB") {
+                    .Ok(b) => { blob_type = "RSAPRIVATEBLOB"; blob = move b; found = true }
+                    .Err(_) => {}
+                }
+            }
+            if !found {
+                match bc_export_key_bytes(mut st, bcrypt_key, "RSAPUBLICBLOB") {
+                    .Ok(b) => { blob_type = "RSAPUBLICBLOB"; blob = move b; found = true }
+                    .Err(_) => {}
+                }
+            }
+        } else if alg.is_asymmetric() {
+            match bc_export_key_bytes(mut st, bcrypt_key, "ECCPRIVATEBLOB") {
+                .Ok(b) => { blob_type = "ECCPRIVATEBLOB"; blob = move b; found = true }
+                .Err(_) => {}
+            }
+            if !found {
+                match bc_export_key_bytes(mut st, bcrypt_key, "ECCPUBLICBLOB") {
+                    .Ok(b) => { blob_type = "ECCPUBLICBLOB"; blob = move b; found = true }
+                    .Err(_) => {}
+                }
+            }
+        } else {
+            match bc_export_key_bytes(mut st, bcrypt_key, "KeyDataBlob") {
+                .Ok(b) => { blob_type = "KeyDataBlob"; blob = move b; found = true }
+                .Err(_) => {}
+            }
+        }
+        if !found { return NTE_INTERNAL_ERROR }
+    } else {
+        blob_type = "KDFSECRET"
+        blob = match raw_secret {
+            .Some(v) => vec_from_slice(v)
+            .None => []
+        }
+    }
+
+    let key = scope_key(machine_key, name)
+    match st.persisted.remove(key.clone()) {
+        .Some(old) => {
+            let om = move old
+            zero_persisted_record(mut om)
+        }
+        .None => {}
+    }
+    st.persisted.insert(
+        key,
+        PersistedKeyRecord {
+            name: name.clone()
+            alg
+            legacy_key_spec
+            machine_key
+            bit_len
+            blob_type
+            blob: move blob
+            raw_secret: move raw_secret
+            props: move props
+        },
+    )
+    notify_key_change(mut st, machine_key)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_open_storage_provider(
+    mut st: NcryptExtState,
+    ph_provider: u64,
+    psz_provider_name: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if ph_provider == 0u64 || !guest_writable(ph_provider, 8u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64_raw(ph_provider, 0u64)
+    if dw_flags != 0u32 { return NTE_BAD_FLAGS }
+    if read_wide_lossy_opt(psz_provider_name, 512u64) is .Some(name) {
+        if !name.is_empty() && !eq_ignore_ascii_case(name, MS_KEY_STORAGE_PROVIDER) {
+            return NTE_BAD_PROVIDER
+        }
+    }
+
+    let props: Map<str, Vec<u8>> = Map.new()
+    props.insert("Name", wide_bytes(MS_KEY_STORAGE_PROVIDER))
+    props.insert("Impl Type", u32_le_vec(NCRYPT_IMPL_SOFTWARE_FLAG))
+    props.insert("Version", u32_le_vec(0x0001_0000u32))
+    props.insert("Max Name Length", u32_le_vec(260u32))
+    props.insert("Security Descr Support", u32_le_vec(0u32))
+
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return NTE_NO_MEMORY }
+    st.objects.insert(h, .Provider(ProviderObject { refs: 1u64, props: move props }))
+    let _ = guest_write_u64_raw(ph_provider, h)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_free_object(
+    mut st: NcryptExtState,
+    h_object: u64,
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if h_object == 0u64 { return NTE_INVALID_HANDLE }
+    let .Some(obj) = st.objects.remove(h_object) else { return NTE_INVALID_HANDLE }
+    match obj {
+        .Provider(p) => {
+            let pm = move p
+            if pm.refs > 1u64 {
+                pm.refs -= 1u64
+                st.objects.insert(h_object, .Provider(move pm))
+            }
+            ERROR_SUCCESS
+        }
+        .Key(k) => {
+            let km = move k
+            if km.refs > 1u64 {
+                km.refs -= 1u64
+                st.objects.insert(h_object, .Key(move km))
+                return ERROR_SUCCESS
+            }
+            let prov_h = km.provider_handle
+            let bk = km.bcrypt_key
+            zero_key_object(mut km)
+            provider_release(mut st, prov_h)
+            bc_destroy_key(mut st, bk)
+            ERROR_SUCCESS
+        }
+        .Secret(s) => {
+            let sm = move s
+            let bs = sm.bcrypt_secret
+            win32_bcrypt.secure_zero(mut sm.raw_secret)
+            bc_destroy_secret(bs)
+            ERROR_SUCCESS
+        }
+    }
+}
+
+pub fn ncrypt_free_buffer(
+    mut st: NcryptExtState,
+    pv_input: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_input == 0u64 { return ERROR_SUCCESS }
+    if st.enums.remove(pv_input).is_some() { return ERROR_SUCCESS }
+    if st.buffers.remove(pv_input) {
+        heap_free(mut st, pv_input)
+        return ERROR_SUCCESS
+    }
+    NTE_INVALID_PARAMETER
+}
+
+pub fn ncrypt_is_key_handle(st: NcryptExtState, h_key: u64) -> i32 {
+    if h_key == 0u64 { return WIN32_FALSE }
+    if st.objects.get_view(h_key) is .Some(obj) {
+        if obj is .Key(_) { return WIN32_TRUE }
+    }
+    WIN32_FALSE
+}
+
+pub fn ncrypt_is_alg_supported(
+    st: NcryptExtState,
+    h_provider: u64,
+    psz_alg_id: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if !is_valid_provider(st, h_provider) { return NTE_INVALID_HANDLE }
+    if psz_alg_id == 0u64 { return HRESULT_RPC_X_NULL_REF_POINTER }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(alg) = read_wide_lossy(psz_alg_id, 256u64) else { return NTE_INVALID_PARAMETER }
+    if eq_ignore_ascii_case(alg, "RSA_SIGN") { return NTE_NOT_SUPPORTED }
+    for i in 0u64..SUPPORTED_ALGORITHM_COUNT {
+        if eq_ignore_ascii_case(SUPPORTED_ALGORITHMS[i].name, alg) {
+            return ERROR_SUCCESS
+        }
+    }
+    NTE_NOT_SUPPORTED
+}
+
+pub fn ncrypt_create_persisted_key(
+    mut st: NcryptExtState,
+    h_provider: u64,
+    ph_key: u64,
+    psz_alg_id: u64,
+    psz_key_name: u64,
+    dw_legacy_key_spec: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if ph_key != 0u64 && guest_writable(ph_key, 8u64) {
+        let _ = guest_write_u64_raw(ph_key, 0u64)
+    }
+    if !is_valid_provider(st, h_provider) { return NTE_INVALID_HANDLE }
+    if ph_key == 0u64 || !guest_writable(ph_key, 8u64) { return NTE_INVALID_PARAMETER }
+    if psz_alg_id == 0u64 { return HRESULT_RPC_X_NULL_REF_POINTER }
+    let allowed = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let .Some(alg_name) = read_wide_lossy(psz_alg_id, 256u64) else { return NTE_INVALID_PARAMETER }
+    let .Some(alg) = key_alg_from_name(alg_name) else { return NTE_NOT_SUPPORTED }
+    let key_name: Option<str> = match read_wide_lossy_opt(psz_key_name, 512u64) {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+        .None => .None
+    }
+    let machine_key = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+    let overwrite = (dw_flags & NCRYPT_OVERWRITE_KEY_FLAG) != 0u32
+
+    if key_name is .Some(nm) {
+        if !overwrite && st.persisted.contains(scope_key(machine_key, nm)) {
+            return NTE_EXISTS
+        }
+    }
+
+    let bit_len = alg.default_bits()
+    let bcrypt_key = bc_null()
+    if alg.is_asymmetric() {
+        let alg_h = match bc_open_alg(mut st, alg.alg_name()) {
+            .Ok(h) => h
+            .Err(e) => return e
+        }
+        let gen = bc_generate_key_pair(alg_h, bit_len)
+        bc_close_alg(mut st, alg_h)
+        bcrypt_key = match gen {
+            .Ok(kh) => kh
+            .Err(e) => return e
+        }
+    }
+
+    let name_for_props: Option<str> = match key_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let props = init_key_properties(alg, h_provider, name_for_props, machine_key, bit_len)
+    if !is_valid_provider(st, h_provider) {
+        bc_destroy_key(mut st, bcrypt_key)
+        return NTE_INVALID_HANDLE
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 {
+        bc_destroy_key(mut st, bcrypt_key)
+        return NTE_NO_MEMORY
+    }
+    let kn_owned: Option<str> = match key_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    provider_addref(mut st, h_provider)
+    st.objects.insert(
+        h,
+        .Key(KeyObject {
+            refs: 1u64
+            provider_handle: h_provider
+            alg
+            key_name: move kn_owned
+            machine_key
+            legacy_key_spec: dw_legacy_key_spec
+            bit_len
+            finalized: false
+            bcrypt_finalized: false
+            bcrypt_key
+            raw_secret: .None
+            props: move props
+        }),
+    )
+    let _ = guest_write_u64_raw(ph_key, h)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_finalize_key(
+    mut st: NcryptExtState,
+    h_key: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let allowed = NCRYPT_NO_KEY_VALIDATION
+        | NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG
+        | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let .Some(obj) = st.objects.remove(h_key) else { return NTE_INVALID_HANDLE }
+    let k = match obj {
+        .Key(kv) => move kv
+        other => {
+            st.objects.insert(h_key, move other)
+            return NTE_INVALID_HANDLE
+        }
+    }
+    if k.finalized {
+        st.objects.insert(h_key, .Key(move k))
+        return NTE_INVALID_HANDLE
+    }
+
+    let alg = k.alg
+    let bit_len = k.bit_len
+    let new_bcrypt_key = k.bcrypt_key
+    let bcrypt_already_finalized = k.bcrypt_finalized
+    let existing_secret: Option<Vec<u8>> = match k.raw_secret {
+        .Some(v) => .Some(vec_from_slice(v))
+        .None => .None
+    }
+    let curve_prop: Option<Vec<u8>> = match k.props.get_view("ECCCurveName") {
+        .Some(v) => .Some(vec_from_slice(v.view_of()))
+        .None => .None
+    }
+    let chain_prop: Option<Vec<u8>> = match k.props.get_view("ChainingMode") {
+        .Some(v) => .Some(vec_from_slice(v.view_of()))
+        .None => .None
+    }
+    let final_bit_len = bit_len
+    let new_raw_secret = move existing_secret
+
+    let err_status = ERROR_SUCCESS
+    if bcrypt_already_finalized {
+        if alg.is_symmetric() && new_bcrypt_key.handle != 0u64 {
+            if chain_prop is .Some(cm) {
+                let _ = bc_set_property(mut st, new_bcrypt_key, "ChainingMode", cm)
+            }
+        }
+    } else if alg.is_asymmetric() {
+        if new_bcrypt_key.handle == 0u64 {
+            err_status = NTE_INVALID_HANDLE
+        } else {
+            if curve_prop is .Some(cb) {
+                let sp = bc_set_property(mut st, new_bcrypt_key, "ECCCurveName", cb)
+                if sp != ERROR_SUCCESS {
+                    err_status = sp
+                } else if curve_name_to_bit_len(decode_utf16_le_bytes(cb)) is .Some(cbits) {
+                    final_bit_len = cbits
+                }
+            } else {
+                let sl = bc_set_property(mut st, new_bcrypt_key, "KeyLength", u32_le_vec(bit_len))
+                if sl != ERROR_SUCCESS && !alg.is_fixed_ecc() {
+                    err_status = sl
+                }
+            }
+            if err_status == ERROR_SUCCESS {
+                err_status = bc_finalize_key_pair(new_bcrypt_key)
+            }
+        }
+    } else if alg.is_symmetric() {
+        match alg.key_byte_len(bit_len) {
+            .None => err_status = NTE_INVALID_PARAMETER
+            .Some(klen) => {
+                let secret: Vec<u8> = match std.mem.replace(mut new_raw_secret, .None) {
+                    .Some(s) => {
+                        if s.len() == klen {
+                            s
+                        } else {
+                            let sm = move s
+                            win32_bcrypt.secure_zero(mut sm)
+                            match crypto_random_bytes(klen) {
+                                .Some(r) => move r
+                                .None => { err_status = NTE_INTERNAL_ERROR; [] }
+                            }
+                        }
+                    }
+                    .None => match crypto_random_bytes(klen) {
+                        .Some(r) => move r
+                        .None => { err_status = NTE_INTERNAL_ERROR; [] }
+                    }
+                }
+                if err_status == ERROR_SUCCESS {
+                    match bc_open_alg(mut st, alg.alg_name()) {
+                        .Err(e) => {
+                            win32_bcrypt.secure_zero(mut secret)
+                            err_status = e
+                        }
+                        .Ok(alg_h) => {
+                            let gen = bc_generate_symmetric_key(mut st, alg_h, secret)
+                            bc_close_alg(mut st, alg_h)
+                            match gen {
+                                .Err(e) => {
+                                    win32_bcrypt.secure_zero(mut secret)
+                                    err_status = e
+                                }
+                                .Ok(kh) => {
+                                    if chain_prop is .Some(cm) {
+                                        let _ = bc_set_property(mut st, kh, "ChainingMode", cm)
+                                    }
+                                    new_bcrypt_key = kh
+                                    new_raw_secret = .Some(move secret)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    new_raw_secret = .None
+                }
+            }
+        }
+    } else if alg.is_kdf() {
+        if new_raw_secret.is_none() {
+            let slen = max64(div_ceil32(bit_len, 8u32).to_u64(), 16u64)
+            match crypto_random_bytes(slen) {
+                .Some(r) => new_raw_secret = .Some(move r)
+                .None => err_status = NTE_INTERNAL_ERROR
+            }
+        }
+    }
+
+    if err_status != ERROR_SUCCESS {
+        if new_bcrypt_key.handle != 0u64 && new_bcrypt_key.handle != k.bcrypt_key.handle {
+            bc_destroy_key(mut st, new_bcrypt_key)
+        }
+        match new_raw_secret {
+            .Some(s) => { let sm = move s; win32_bcrypt.secure_zero(mut sm) }
+            .None => {}
+        }
+        st.objects.insert(h_key, .Key(move k))
+        return err_status
+    }
+
+    k.bcrypt_key = new_bcrypt_key
+    match std.mem.replace(mut k.raw_secret, move new_raw_secret) {
+        .Some(old_s) => { let om = move old_s; win32_bcrypt.secure_zero(mut om) }
+        .None => {}
+    }
+    k.bit_len = final_bit_len
+    k.finalized = true
+    k.bcrypt_finalized = true
+    update_length_dependent_props(mut k.props, k.alg, k.bit_len)
+
+    let persist_name: Option<str> = match k.key_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let persist_rs: Option<Vec<u8>> = match k.raw_secret {
+        .Some(s) => .Some(vec_from_slice(s))
+        .None => .None
+    }
+    let persist_props = clone_props(k.props)
+    let p_spec = k.legacy_key_spec
+    let p_mach = k.machine_key
+    let p_bits = k.bit_len
+    let p_bk = k.bcrypt_key
+    st.objects.insert(h_key, .Key(move k))
+
+    if persist_name is .Some(nm) {
+        return persist_key_snapshot(
+            mut st, nm, alg, p_spec, p_mach, p_bits, p_bk, move persist_rs, move persist_props,
+        )
+    }
+    match persist_rs {
+        .Some(s) => { let sm = move s; win32_bcrypt.secure_zero(mut sm) }
+        .None => {}
+    }
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_open_key(
+    mut st: NcryptExtState,
+    h_provider: u64,
+    ph_key: u64,
+    psz_key_name: u64,
+    dw_legacy_key_spec: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if ph_key != 0u64 && guest_writable(ph_key, 8u64) {
+        let _ = guest_write_u64_raw(ph_key, 0u64)
+    }
+    if !is_valid_provider(st, h_provider) { return NTE_INVALID_HANDLE }
+    if ph_key == 0u64 || psz_key_name == 0u64 || !guest_writable(ph_key, 8u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let allowed = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let .Some(name) = read_wide_lossy(psz_key_name, 512u64) else { return NTE_INVALID_PARAMETER }
+    let machine_key = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+    let rec = match st.persisted.get_view(scope_key(machine_key, name)) {
+        .Some(r) => clone_persisted_record(r)
+        .None => return NTE_BAD_KEYSET
+    }
+
+    let bcrypt_key = bc_null()
+    if rec.alg.is_asymmetric() {
+        let alg_h = match bc_open_alg(mut st, rec.alg.alg_name()) {
+            .Ok(h) => h
+            .Err(e) => { zero_persisted_record(mut rec); return e }
+        }
+        let imp = bc_import_key_pair(mut st, alg_h, rec.blob_type, rec.blob)
+        bc_close_alg(mut st, alg_h)
+        bcrypt_key = match imp {
+            .Ok(kh) => kh
+            .Err(e) => { zero_persisted_record(mut rec); return e }
+        }
+    } else if rec.alg.is_symmetric() {
+        let alg_h = match bc_open_alg(mut st, rec.alg.alg_name()) {
+            .Ok(h) => h
+            .Err(e) => { zero_persisted_record(mut rec); return e }
+        }
+        let imp = bc_import_key(mut st, alg_h, bc_null(), rec.blob_type, rec.blob)
+        bc_close_alg(mut st, alg_h)
+        bcrypt_key = match imp {
+            .Ok(kh) => kh
+            .Err(e) => { zero_persisted_record(mut rec); return e }
+        }
+    }
+
+    let h = alloc_handle(mut st)
+    if h == 0u64 {
+        bc_destroy_key(mut st, bcrypt_key)
+        zero_persisted_record(mut rec)
+        return NTE_NO_MEMORY
+    }
+    let props = clone_props(rec.props)
+    props.insert("Provider Handle", u64_le_vec(h_provider))
+    let spec = if dw_legacy_key_spec != 0u32 { dw_legacy_key_spec } else { rec.legacy_key_spec }
+    let rs = std.mem.replace(mut rec.raw_secret, .None)
+    let rname = rec.name.clone()
+    let ralg = rec.alg
+    let rmach = rec.machine_key
+    let rbits = rec.bit_len
+    win32_bcrypt.secure_zero(mut rec.blob)
+
+    provider_addref(mut st, h_provider)
+    st.objects.insert(
+        h,
+        .Key(KeyObject {
+            refs: 1u64
+            provider_handle: h_provider
+            alg: ralg
+            key_name: .Some(rname)
+            machine_key: rmach
+            legacy_key_spec: spec
+            bit_len: rbits
+            finalized: true
+            bcrypt_finalized: true
+            bcrypt_key
+            raw_secret: move rs
+            props: move props
+        }),
+    )
+    let _ = guest_write_u64_raw(ph_key, h)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_delete_key(
+    mut st: NcryptExtState,
+    h_key: u64,
+    dw_flags: u32,
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    if h_key == 0u64 { return NTE_INVALID_HANDLE }
+    let .Some(obj) = st.objects.remove(h_key) else { return NTE_INVALID_HANDLE }
+    let k = match obj {
+        .Key(kv) => move kv
+        other => {
+            st.objects.insert(h_key, move other)
+            return NTE_INVALID_HANDLE
+        }
+    }
+    let mach = k.machine_key
+    let removed_persisted = false
+    if k.key_name is .Some(nm) {
+        match st.persisted.remove(scope_key(mach, nm)) {
+            .Some(old) => {
+                let om = move old
+                zero_persisted_record(mut om)
+                removed_persisted = true
+            }
+            .None => {}
+        }
+    }
+    let prov_h = k.provider_handle
+    let bk = k.bcrypt_key
+    zero_key_object(mut k)
+    provider_release(mut st, prov_h)
+    bc_destroy_key(mut st, bk)
+    if removed_persisted {
+        notify_key_change(mut st, mach)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn insert_imported_key(
+    mut st: NcryptExtState,
+    h_provider: u64,
+    ph_key: u64,
+    alg: KeyAlg,
+    key_name: Option<str>,
+    machine_key: bool,
+    bit_len: u32,
+    do_not_finalize: bool,
+    kh: BcHandle,
+    move raw_secret: Option<Vec<u8>>,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let np: Option<str> = match key_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let props = init_key_properties(alg, h_provider, np, machine_key, bit_len)
+    if !is_valid_provider(st, h_provider) {
+        bc_destroy_key(mut st, kh)
+        match raw_secret {
+            .Some(s) => { let sm = move s; win32_bcrypt.secure_zero(mut sm) }
+            .None => {}
+        }
+        return NTE_INVALID_HANDLE
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 {
+        bc_destroy_key(mut st, kh)
+        match raw_secret {
+            .Some(s) => { let sm = move s; win32_bcrypt.secure_zero(mut sm) }
+            .None => {}
+        }
+        return NTE_NO_MEMORY
+    }
+    let finalized = !do_not_finalize
+    let should_persist = finalized && key_name.is_some()
+    let p_name = match key_name {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    let p_rs: Option<Vec<u8>> = if should_persist {
+        match raw_secret {
+            .Some(s) => .Some(vec_from_slice(s))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let p_props: Map<str, Vec<u8>> = if should_persist { clone_props(props) } else { Map.new() }
+
+    let kn_owned: Option<str> = match key_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    provider_addref(mut st, h_provider)
+    st.objects.insert(
+        h,
+        .Key(KeyObject {
+            refs: 1u64
+            provider_handle: h_provider
+            alg
+            key_name: move kn_owned
+            machine_key
+            legacy_key_spec: 0u32
+            bit_len
+            finalized
+            bcrypt_finalized: true
+            bcrypt_key: kh
+            raw_secret: move raw_secret
+            props: move props
+        }),
+    )
+    if should_persist {
+        let _ = persist_key_snapshot(
+            mut st, p_name, alg, 0u32, machine_key, bit_len, kh, move p_rs, move p_props,
+        )
+    }
+    let _ = guest_write_u64_raw(ph_key, h)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_import_key(
+    mut st: NcryptExtState,
+    h_provider: u64,
+    h_import_key: u64,
+    psz_blob_type: u64,
+    p_parameter_list: u64,
+    ph_key: u64,
+    pb_data: u64,
+    cb_data: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if ph_key != 0u64 && guest_writable(ph_key, 8u64) {
+        let _ = guest_write_u64_raw(ph_key, 0u64)
+    }
+    if !is_valid_provider(st, h_provider) { return NTE_INVALID_HANDLE }
+    let allowed = NCRYPT_SILENT_FLAG
+        | NCRYPT_MACHINE_KEY_FLAG
+        | NCRYPT_OVERWRITE_KEY_FLAG
+        | NCRYPT_DO_NOT_FINALIZE_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    if ph_key == 0u64 || !guest_writable(ph_key, 8u64) || psz_blob_type == 0u64
+        || pb_data == 0u64 || cb_data < 4u32 || cb_data.to_u64() > MAX_KEY_BLOB_BYTES
+    {
+        return NTE_INVALID_PARAMETER
+    }
+
+    let .Some(blob_type) = read_wide_lossy(psz_blob_type, 256u64) else { return NTE_INVALID_PARAMETER }
+    let .Some(data) = guest_read_bytes(pb_data, cb_data.to_u64()) else { return NTE_INVALID_PARAMETER }
+    let key_name = extract_key_name_from_params(p_parameter_list)
+    let machine_key = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+    let overwrite = (dw_flags & NCRYPT_OVERWRITE_KEY_FLAG) != 0u32
+    let do_not_finalize = (dw_flags & NCRYPT_DO_NOT_FINALIZE_FLAG) != 0u32
+
+    if key_name is .Some(nm) {
+        if !overwrite && st.persisted.contains(scope_key(machine_key, nm)) {
+            return NTE_EXISTS
+        }
+    }
+
+    if h_import_key != 0u64 {
+        if blob_type != "Rfc3565KeyWrapBlob" { return NTE_NOT_SUPPORTED }
+        let wrap_bk = match st.objects.get_view(h_import_key) {
+            .Some(.Key(k)) => {
+                if k.finalized && k.bcrypt_key.handle != 0u64 { k.bcrypt_key }
+                else { return NTE_BAD_KEY_STATE }
+            }
+            _ => return NTE_INVALID_HANDLE
+        }
+        let alg_h = match bc_open_alg(mut st, "AES") {
+            .Ok(h) => h
+            .Err(e) => return e
+        }
+        let imp = bc_import_key(mut st, alg_h, wrap_bk, blob_type, data)
+        bc_close_alg(mut st, alg_h)
+        let kh = match imp {
+            .Ok(h) => h
+            .Err(e) => return e
+        }
+        let bit_len = 256u32
+        if bc_get_property_bytes(mut st, kh, "KeyLength", 4u32) is .Some(kl) {
+            if read_u32_le(kl, 0u64) is .Some(v) { bit_len = v }
+        }
+        let rs: Option<Vec<u8>> = match bc_export_key_bytes(mut st, kh, "KeyDataBlob") {
+            .Ok(b) => {
+                if b.len() >= 12u64 { .Some(vec_slice_copy(b, 12u64, b.len())) } else { .None }
+            }
+            .Err(_) => .None
+        }
+        return insert_imported_key(
+            mut st, h_provider, ph_key, .Aes, key_name, machine_key, bit_len, do_not_finalize, kh, move rs,
+        )
+    }
+
+    let .Some(magic) = read_u32_le(data, 0u64) else { return NTE_INVALID_PARAMETER }
+    let alg: KeyAlg = .Aes
+    let bit_len: u32 = 256u32
+    let is_symmetric = false
+    let raw_secret_opt: Option<Vec<u8>> = .None
+    let is_rsa_magic = false
+
+    if magic == BCRYPT_RSAPUBLIC_MAGIC || magic == BCRYPT_RSAPRIVATE_MAGIC || magic == BCRYPT_RSAFULLPRIVATE_MAGIC {
+        bit_len = match validate_rsa_blob_layout(data) {
+            .Ok(b) => b
+            .Err(e) => return e
+        }
+        alg = .Rsa
+        is_rsa_magic = true
+    } else if magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC || magic == BCRYPT_ECDSA_PRIVATE_P256_MAGIC {
+        alg = .EcdsaP256; bit_len = 256u32
+    } else if magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC || magic == BCRYPT_ECDSA_PRIVATE_P384_MAGIC {
+        alg = .EcdsaP384; bit_len = 384u32
+    } else if magic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC || magic == BCRYPT_ECDSA_PRIVATE_P521_MAGIC {
+        alg = .EcdsaP521; bit_len = 521u32
+    } else if magic == BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC || magic == BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC {
+        let cbk = read_u32_le(data, 4u64) ?? 32u32
+        bit_len = match cbk { 32u32 => 256u32, 48u32 => 384u32, 66u32 => 521u32, _ => return NTE_BAD_DATA }
+        alg = .EcdsaGeneric
+    } else if magic == BCRYPT_ECDH_PUBLIC_P256_MAGIC || magic == BCRYPT_ECDH_PRIVATE_P256_MAGIC {
+        alg = .EcdhP256; bit_len = 256u32
+    } else if magic == BCRYPT_ECDH_PUBLIC_P384_MAGIC || magic == BCRYPT_ECDH_PRIVATE_P384_MAGIC {
+        alg = .EcdhP384; bit_len = 384u32
+    } else if magic == BCRYPT_ECDH_PUBLIC_P521_MAGIC || magic == BCRYPT_ECDH_PRIVATE_P521_MAGIC {
+        alg = .EcdhP521; bit_len = 521u32
+    } else if magic == BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC || magic == BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC {
+        let cbk = read_u32_le(data, 4u64) ?? 32u32
+        bit_len = match cbk { 32u32 => 256u32, 48u32 => 384u32, 66u32 => 521u32, _ => return NTE_BAD_DATA }
+        alg = .EcdhGeneric
+    } else if magic == BCRYPT_KEY_DATA_BLOB_MAGIC {
+        if data.len() < 12u64 { return NTE_BAD_DATA }
+        let cbk = (read_u32_le(data, 8u64) ?? 0u32).to_u64()
+        let .Some(need) = checked_add64(12u64, cbk) else { return NTE_BAD_DATA }
+        if data.len() < need { return NTE_BAD_DATA }
+        raw_secret_opt = .Some(vec_slice_copy(data, 12u64, need))
+        alg = .Aes
+        bit_len = (cbk * 8u64).to_u32()
+        is_symmetric = true
+    } else if magic == BCRYPT_OPAQUE_KEY_MAGIC {
+        alg = .Aes; bit_len = 256u32; is_symmetric = true
+    } else if blob_type == "CAPIPUBLICBLOB" || blob_type == "CAPIPRIVATEBLOB" {
+        if data.len() < 20u64 { return NTE_BAD_DATA }
+        bit_len = read_u32_le(data, 12u64) ?? 1024u32
+        alg = .Rsa
+    } else {
+        return NTE_INVALID_PARAMETER
+    }
+
+    let alg_h = match bc_open_alg(mut st, alg.alg_name()) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    let imp: Result<BcHandle, i32> = if is_symmetric {
+        bc_import_key(mut st, alg_h, bc_null(), blob_type, data)
+    } else {
+        let import_buf = vec_from_slice(data)
+        if is_rsa_magic {
+            import_buf[4] = (bit_len & 0xFFu32).to_u8()
+            import_buf[5] = ((bit_len >> 8u32) & 0xFFu32).to_u8()
+            import_buf[6] = ((bit_len >> 16u32) & 0xFFu32).to_u8()
+            import_buf[7] = ((bit_len >> 24u32) & 0xFFu32).to_u8()
+        }
+        let r = bc_import_key_pair(mut st, alg_h, blob_type, import_buf)
+        win32_bcrypt.secure_zero(mut import_buf)
+        r
+    }
+    bc_close_alg(mut st, alg_h)
+    let kh = match imp {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    insert_imported_key(
+        mut st, h_provider, ph_key, alg, key_name, machine_key, bit_len, do_not_finalize, kh, move raw_secret_opt,
+    )
+}
+
+pub fn ncrypt_export_key(
+    mut st: NcryptExtState,
+    h_key: u64,
+    h_export_key: u64,
+    psz_blob_type: u64,
+    p_parameter_list: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if pcb_result == 0u64 || psz_blob_type == 0u64 || !guest_writable(pcb_result, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    if p_parameter_list != 0u64 {
+        if !guest_readable(p_parameter_list, NCRYPT_BUFFER_DESC_SIZE) {
+            return NTE_INVALID_PARAMETER
+        }
+        let cb = guest_read_u32_raw(p_parameter_list + 4u64) ?? 0u32
+        let pb = guest_read_u64_raw(p_parameter_list + 8u64) ?? 0u64
+        if cb > 0u32 && pb == 0u64 { return NTE_INVALID_PARAMETER }
+    }
+    let .Some(blob_type) = read_wide_lossy(psz_blob_type, 256u64) else { return NTE_INVALID_PARAMETER }
+    let is_public = blob_type == "RSAPUBLICBLOB"
+        || blob_type == "ECCPUBLICBLOB"
+        || blob_type == "PUBLICBLOB"
+        || blob_type == "CAPIPUBLICBLOB"
+
+    let bk = bc_null()
+    match st.objects.get_view(h_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            if !is_public {
+                let policy = match k.props.get_view("Export Policy") {
+                    .Some(v) => read_u32_le(v.view_of(), 0u64) ?? 0u32
+                    .None => 0u32
+                }
+                if h_export_key == 0u64 {
+                    if (policy & NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG) == 0u32 { return NTE_PERM }
+                } else if (policy & (NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG)) == 0u32 {
+                    return NTE_PERM
+                }
+            }
+            if k.bcrypt_key.handle == 0u64 { return NTE_NOT_SUPPORTED }
+            bk = k.bcrypt_key
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+    let exp_bk = if h_export_key != 0u64 {
+        match st.objects.get_view(h_export_key) {
+            .Some(.Key(ek)) => {
+                if ek.finalized && ek.bcrypt_key.handle != 0u64 { ek.bcrypt_key }
+                else { return NTE_BAD_KEY_STATE }
+            }
+            _ => return NTE_INVALID_HANDLE
+        }
+    } else {
+        bc_null()
+    }
+    if pb_output != 0u64 && cb_output > 0u32 && !guest_writable(pb_output, cb_output.to_u64()) {
+        return NTE_INVALID_PARAMETER
+    }
+    bc_export_key(mut st, bk, exp_bk, blob_type, pb_output, cb_output, pcb_result)
+}
+
+pub fn ncrypt_get_property(
+    mut st: NcryptExtState,
+    h_object: u64,
+    psz_property: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if h_object == 0u64 { return NTE_INVALID_HANDLE }
+    if psz_property == 0u64 || pcb_result == 0u64 || !guest_writable(pcb_result, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let allowed = NCRYPT_SILENT_FLAG | NCRYPT_PERSIST_ONLY_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let .Some(prop_name) = read_wide_lossy(psz_property, 256u64) else { return NTE_INVALID_PARAMETER }
+    let val: Vec<u8> = []
+    let prov_addref_h: u64 = 0u64
+    match st.objects.get_view(h_object) {
+        .None => return NTE_INVALID_HANDLE
+        .Some(.Provider(p)) => match p.props.get_view(prop_name) {
+            .Some(v) => val = vec_from_slice(v.view_of())
+            .None => return NTE_NOT_SUPPORTED
+        }
+        .Some(.Key(k)) => match k.props.get_view(prop_name) {
+            .Some(v) => {
+                val = vec_from_slice(v.view_of())
+                if prop_name == "Provider Handle" && pb_output != 0u64 {
+                    prov_addref_h = k.provider_handle
+                }
+            }
+            .None => return match prop_name {
+                "UI Policy" | "HWND Handle" | "Use Context" | "Modified"
+                | "SmartCardKeyCertificate" => NTE_NOT_FOUND
+                "Security Descr" => NTE_BAD_FLAGS
+                _ => NTE_NOT_SUPPORTED
+            }
+        }
+        .Some(.Secret(_)) => return NTE_NOT_SUPPORTED
+    }
+
+    let _ = guest_write_u32_raw(pcb_result, val.len().to_u32())
+    if pb_output == 0u64 { return ERROR_SUCCESS }
+    if cb_output.to_u64() < val.len() { return NTE_BUFFER_TOO_SMALL }
+    if !guest_write_bytes(pb_output, val) { return NTE_INVALID_PARAMETER }
+    if prov_addref_h != 0u64 {
+        provider_addref(mut st, prov_addref_h)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_set_property(
+    mut st: NcryptExtState,
+    h_object: u64,
+    psz_property: u64,
+    pb_input: u64,
+    cb_input: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if h_object == 0u64 { return NTE_INVALID_HANDLE }
+    if psz_property == 0u64 || (cb_input > 0u32 && pb_input == 0u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let allowed = NCRYPT_SILENT_FLAG | NCRYPT_PERSIST_FLAG | NCRYPT_PERSIST_ONLY_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(prop_name) = read_wide_lossy(psz_property, 256u64) else { return NTE_INVALID_PARAMETER }
+    if cb_input.to_u64() > MAX_KEY_BLOB_BYTES { return NTE_INVALID_PARAMETER }
+    let .Some(input) = guest_read_bytes(pb_input, cb_input.to_u64()) else { return NTE_INVALID_PARAMETER }
+
+    let readonly = prop_name == "Provider Handle"
+        || prop_name == "Algorithm Name"
+        || prop_name == "Algorithm Group"
+        || prop_name == "Lengths"
+        || prop_name == "Name"
+        || prop_name == "Unique Name"
+        || prop_name == "Version"
+        || prop_name == "Impl Type"
+        || prop_name == "Max Name Length"
+    if readonly { return NTE_NOT_SUPPORTED }
+
+    let .Some(obj) = st.objects.remove(h_object) else { return NTE_INVALID_HANDLE }
+    match obj {
+        .Provider(p) => {
+            let pm = move p
+            pm.props.insert(prop_name, move input)
+            st.objects.insert(h_object, .Provider(move pm))
+            ERROR_SUCCESS
+        }
+        .Secret(s) => {
+            st.objects.insert(h_object, .Secret(move s))
+            NTE_NOT_SUPPORTED
+        }
+        .Key(k) => {
+            let km = move k
+            let status = ERROR_SUCCESS
+            if prop_name == "Length" {
+                match read_u32_le(input, 0u64) {
+                    .Some(bits) => {
+                        km.bit_len = bits
+                        update_length_dependent_props(mut km.props, km.alg, bits)
+                    }
+                    .None => status = NTE_INVALID_PARAMETER
+                }
+            } else if prop_name == "Export Policy" || prop_name == "Key Usage" || prop_name == "Key Type" {
+                if input.len() < 4u64 {
+                    status = NTE_INVALID_PARAMETER
+                } else {
+                    km.props.insert(prop_name, vec_slice_copy(input, 0u64, 4u64))
+                }
+            } else if prop_name == "UI Policy"
+                || prop_name == "HWND Handle"
+                || prop_name == "Use Context"
+                || prop_name == "SmartCardKeyCertificate"
+                || prop_name == "ECCCurveName"
+                || prop_name == "ChainingMode"
+                || prop_name == "IV"
+                || prop_name == "EffectiveKeyLength"
+                || prop_name == "Block Length"
+            {
+                let forwarded = prop_name == "ChainingMode"
+                    || prop_name == "IV"
+                    || prop_name == "EffectiveKeyLength"
+                    || prop_name == "ECCCurveName"
+                if forwarded && km.bcrypt_key.handle != 0u64 {
+                    let sr = bc_set_property(mut st, km.bcrypt_key, prop_name, input)
+                    if sr != ERROR_SUCCESS {
+                        status = sr
+                    }
+                }
+                if status == ERROR_SUCCESS {
+                    if prop_name == "ECCCurveName" {
+                        if curve_name_to_bit_len(decode_utf16_le_bytes(input)) is .Some(cbits) {
+                            km.bit_len = cbits
+                            update_length_dependent_props(mut km.props, km.alg, cbits)
+                        }
+                    }
+                    km.props.insert(prop_name, move input)
+                }
+            } else if prop_name == "KeyData" {
+                km.bit_len = (input.len() * 8u64).to_u32()
+                km.props.insert("Length", u32_le_vec(km.bit_len))
+                match std.mem.replace(mut km.raw_secret, .Some(move input)) {
+                    .Some(old_s) => { let om = move old_s; win32_bcrypt.secure_zero(mut om) }
+                    .None => {}
+                }
+            } else if (dw_flags & NCRYPT_PERSIST_FLAG) != 0u32 {
+                km.props.insert(prop_name, move input)
+            } else {
+                status = NTE_NOT_SUPPORTED
+            }
+            st.objects.insert(h_object, .Key(move km))
+            status
+        }
+    }
+}

@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for win32_ncrypt_ext (ncrypt.dll, slot 0x6B).
+// Derived from crates/win32-rt/src/misc/ncrypt.rs and submodules
+// ({notify175,protect,protect215,retail50,ssl}.rs) and Wine 12.0-rc2
+// dlls/ncrypt/tests/ (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Unit and integration tests covering `win32_ncrypt_ext`: registration and
+/// dispatch contract (76 local `.FnPtr` + 55 `bcrypt.dll` `.Forward` = 131),
+/// KSP provider/key lifecycle and AES-CBC roundtrip via real `win32_bcrypt`,
+/// all 7 `NCryptKeyDerivation` KDFs (incl. RFC 5869 HKDF and RFC 6070 PBKDF2
+/// KATs), CNG DPAPI-NG descriptors and `PFNP` v2 protect/unprotect + streams,
+/// SSL provider catalog, handshake hashes, TLS 1.2 PRF/EAP/EKM, session keys,
+/// `PFSL` v2 `OpaqueTransport`, fail-closed AEAD, unaligned guest VAs, Win64
+/// stack-arg dispatch (up to 11 args), and mock-host `NCryptNotifyChangeKey`,
+/// `NCryptTranslateHandle`, `protect215`, AEAD packet, and `SslGeneratePreMasterKey`.
+namespace win32_ncrypt_ext
+
+priv fn make_scratch(size: u64) -> (win32_rt_base.GuestHeap, u64)
+    needs { port_guest_mem.GuestMemSys }
+    fails { NotFound }
+{
+    let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+        fail std.NotFound {}
+    }
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size) else {
+        let _ = (try h.destroy()).is_ok()
+        fail std.NotFound {}
+    }
+    (move h, va)
+}
+
+priv fn drop_scratch(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try h.destroy()).is_ok()
+}
+
+priv fn put_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let wb = wide_bytes(s)
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, wb.len()) else {
+        assert false
+        return 0u64
+    }
+    assert guest_write_bytes_raw(va, wb)
+    va
+}
+
+priv fn put_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let buf: Vec<u8> = Vec.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte(0u8)
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, buf.len()) else {
+        assert false
+        return 0u64
+    }
+    assert guest_write_bytes_raw(va, buf)
+    va
+}
+
+priv fn put_bytes(mut h: win32_rt_base.GuestHeap, b: [u8]) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let req = max64(b.len(), 1u64)
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req) else {
+        assert false
+        return 0u64
+    }
+    if b.len() > 0u64 {
+        assert guest_write_bytes_raw(va, b)
+    }
+    va
+}
+
+priv fn hex_to_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2u64)
+    let i = 0u64
+    while i + 1u64 < hex.len() {
+        let hi = hex_nibble(hex.byte(i))
+        let lo = hex_nibble(hex.byte(i + 1u64))
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    move out
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    0u8
+}
+
+priv fn write_ncrypt_buf(va: u64, cb: u32, btype: u32, pv: u64)
+    needs { port_guest_mem.GuestMemSys }
+{
+    assert guest_write_u32_raw(va, cb)
+    assert guest_write_u32_raw(va + 4u64, btype)
+    assert guest_write_u64_raw(va + 8u64, pv)
+}
+
+priv fn write_ncrypt_desc(va: u64, count: u32, p_bufs: u64)
+    needs { port_guest_mem.GuestMemSys }
+{
+    assert guest_write_u32_raw(va, 0u32)
+    assert guest_write_u32_raw(va + 4u64, count)
+    assert guest_write_u64_raw(va + 8u64, p_bufs)
+}
+
+test "registration contract band constants and zero overlap" {
+    assert DISPATCH_BASE == 0xFFFF_4000_6B00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_6C00_0000u64
+    assert EXPORT_COUNT == 76u64
+    assert FORWARD_COUNT == 55u64
+    assert TOTAL_EXPORT_COUNT == 131u64
+    assert ORDINAL_COUNT == 0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 76u64 * 16u64
+    assert DEFAULT_ALLOC_THUNK_VA >= DISPATCH_END && DEFAULT_ALLOC_THUNK_VA < DISPATCH_BAND_END
+    assert DEFAULT_FREE_THUNK_VA >= DISPATCH_END && DEFAULT_FREE_THUNK_VA < DISPATCH_BAND_END
+    assert data_exports().is_empty()
+    assert forward_exports().len() == 55u64
+
+    // Strictly ASCII-sorted and disjoint.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let nm = EXPORT_NAMES[i]
+        if i > 0u64 {
+            assert str_cmp(EXPORT_NAMES[i - 1u64], nm) == .Less
+        }
+        assert seen.insert(nm.clone())
+        assert export_name_by_id(i.to_u32()) == .Some(nm.clone())
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        assert ordinal_for_id(i.to_u32()).is_none()
+        let .Some(tok) = export_token(i.to_u32()) else { assert false; return }
+        assert is_dispatch_va(tok)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+    }
+    assert export_name_by_id(76u32).is_none()
+    assert export_token(76u32).is_none()
+    assert is_dispatch_va(DEFAULT_ALLOC_THUNK_VA)
+    assert is_dispatch_va(DEFAULT_FREE_THUNK_VA)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+
+    for i in 0u64..FORWARD_COUNT {
+        let nm = FORWARD_NAMES[i]
+        if i > 0u64 {
+            assert str_cmp(FORWARD_NAMES[i - 1u64], nm) == .Less
+        }
+        assert seen.insert(nm.clone())
+    }
+    assert seen.len() == 131u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FFE0u64, 16u64)).is_err()
+
+    // Seed a WineStub to verify upgrade, and a concrete entry to verify preservation.
+    reg.register_export(
+        NCRYPT_DLL,
+        .Name("NCryptOpenStorageProvider"),
+        .WineStub { module: NCRYPT_DLL, key: .Name("NCryptOpenStorageProvider"), syscall: false },
+    )
+    reg.register_export(NCRYPT_DLL, .Name("NCryptFreeBuffer"), .FnPtr(0x1234u64))
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 75u64
+    assert stats.fwd_added == 55u64
+    assert stats.skipped_existing == 1u64
+
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.fwd_added == 0u64
+    assert stats2.skipped_existing == 131u64
+}
+
+test "ksp provider lifecycle algorithms and aes cbc roundtrip" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = new()
+        let (scratch, base) = make_scratch(4096u64)?
+
+        // Enum storage providers.
+        let cnt_va = base + 1u64 // intentionally unaligned
+        let list_va = base + 9u64
+        provide { NcryptExtHost.Unavailable } {
+            assert ncrypt_enum_storage_providers(mut st, cnt_va, list_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(cnt_va) ?? 0u32) == 1u32
+            let p_list = guest_read_u64_raw(list_va) ?? 0u64
+            assert p_list != 0u64
+            assert ncrypt_free_buffer(mut st, p_list) == ERROR_SUCCESS
+            assert ncrypt_free_buffer(mut st, p_list) == NTE_INVALID_PARAMETER
+
+            // Open provider (reject Schannel name, accept default & KSP name).
+            let ph_prov = base + 32u64
+            let bad_name = put_wstr(mut scratch, MS_SCHANNEL_PROVIDER)
+            assert ncrypt_open_storage_provider(mut st, ph_prov, bad_name, 0u32) == NTE_BAD_PROVIDER
+            assert ncrypt_open_storage_provider(mut st, ph_prov, 0u64, 1u32) == NTE_BAD_FLAGS
+            assert ncrypt_open_storage_provider(mut st, ph_prov, 0u64, 0u32) == ERROR_SUCCESS
+            let h_prov = guest_read_u64_raw(ph_prov) ?? 0u64
+            assert h_prov != 0u64
+            assert (h_prov >> 56u64) == 0u64
+
+            // Algorithm checks.
+            let w_aes = put_wstr(mut scratch, "AES")
+            let w_rsa_sign = put_wstr(mut scratch, "RSA_SIGN")
+            assert ncrypt_is_alg_supported(st, h_prov, w_aes, 0u32) == ERROR_SUCCESS
+            assert ncrypt_is_alg_supported(st, h_prov, w_rsa_sign, 0u32) == NTE_NOT_SUPPORTED
+            assert ncrypt_is_alg_supported(st, h_prov, 0u64, 0u32) == HRESULT_RPC_X_NULL_REF_POINTER
+
+            assert ncrypt_enum_algorithms(mut st, h_prov, 0u32, cnt_va, list_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(cnt_va) ?? 0u32) == 23u32
+            assert ncrypt_free_buffer(mut st, guest_read_u64_raw(list_va) ?? 0u64) == ERROR_SUCCESS
+
+            // Create persisted AES-128 key, finalize, verify export policy, encrypt/decrypt.
+            let w_kname = put_wstr(mut scratch, "TestAesKey")
+            let ph_key = base + 48u64
+            assert ncrypt_create_persisted_key(mut st, h_prov, ph_key, w_aes, w_kname, 0u32, 0u32) == ERROR_SUCCESS
+            let h_key = guest_read_u64_raw(ph_key) ?? 0u64
+            assert ncrypt_is_key_handle(st, h_key) == WIN32_TRUE
+            assert ncrypt_is_key_handle(st, h_prov) == WIN32_FALSE
+
+            let w_len = put_wstr(mut scratch, "Length")
+            let v128 = put_bytes(mut scratch, u32_le_vec(128u32))
+            assert ncrypt_set_property(mut st, h_key, w_len, v128, 4u32, 0u32) == ERROR_SUCCESS
+            assert ncrypt_finalize_key(mut st, h_key, 0u32) == ERROR_SUCCESS
+            assert ncrypt_finalize_key(mut st, h_key, 0u32) == NTE_INVALID_HANDLE
+
+            // Attestation claim honestly unsupported.
+            let res_va = base + 64u64
+            assert ncrypt_create_claim(st, h_key, 0u64, 0u32, 0u64, 0u64, 0u32, res_va, 0u32) == NTE_NOT_SUPPORTED
+
+            // Duplicate name rejected without overwrite.
+            assert ncrypt_create_persisted_key(mut st, h_prov, base + 56u64, w_aes, w_kname, 0u32, 0u32) == NTE_EXISTS
+
+            // Export policy blocks plaintext export by default.
+            let w_kdb = put_wstr(mut scratch, "KeyDataBlob")
+            assert ncrypt_export_key(mut st, h_key, 0u64, w_kdb, 0u64, 0u64, 0u32, res_va, 0u32) == NTE_PERM
+            let w_pol = put_wstr(mut scratch, "Export Policy")
+            let v_pol = put_bytes(mut scratch, u32_le_vec(NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG))
+            assert ncrypt_set_property(mut st, h_key, w_pol, v_pol, 4u32, 0u32) == ERROR_SUCCESS
+            assert ncrypt_export_key(mut st, h_key, 0u64, w_kdb, 0u64, 0u64, 0u32, res_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(res_va) ?? 0u32) == 28u32 // 12 + 16
+
+            // Encrypt/decrypt via NCRYPT_PAD_CIPHER_FLAG with PKCS#7 padding.
+            let w_cm = put_wstr(mut scratch, "ChainingMode")
+            let v_cbc = put_bytes(mut scratch, wide_bytes("ChainingModeCBC"))
+            assert ncrypt_set_property(mut st, h_key, w_cm, v_cbc, wide_bytes("ChainingModeCBC").len().to_u32(), 0u32) == ERROR_SUCCESS
+            let pt: Vec<u8> = []
+            pt.push_str("Hello, CNG AES-128-CBC!")
+            let pt_va = put_bytes(mut scratch, pt)
+            let iv_orig: Vec<u8> = Vec.zeroed_u8(16u64)
+            iv_orig[0] = 0x11u8
+            iv_orig[15] = 0x22u8
+            let iv_enc_va = put_bytes(mut scratch, iv_orig)
+            let pad_va = base + 129u64 // unaligned 40-byte NCryptCipherPaddingInfo
+            assert guest_write_u32_raw(pad_va, 40u32)
+            assert guest_write_u32_raw(pad_va + 4u64, NCRYPT_CIPHER_BLOCK_PADDING_FLAG)
+            assert guest_write_u64_raw(pad_va + 8u64, iv_enc_va)
+            assert guest_write_u32_raw(pad_va + 16u64, 16u32)
+            let ct_va = base + 256u64
+            let dec_va = base + 384u64
+            assert ncrypt_encrypt(mut st, h_key, pt_va, pt.len().to_u32(), pad_va, ct_va, 64u32, res_va, NCRYPT_PAD_CIPHER_FLAG) == ERROR_SUCCESS
+            let ct_len = guest_read_u32_raw(res_va) ?? 0u32
+            assert ct_len == 32u32
+
+            let iv_dec_va = put_bytes(mut scratch, iv_orig)
+            assert guest_write_u64_raw(pad_va + 8u64, iv_dec_va)
+            assert ncrypt_decrypt(mut st, h_key, ct_va, ct_len, pad_va, dec_va, 64u32, res_va, NCRYPT_PAD_CIPHER_FLAG) == ERROR_SUCCESS
+            let dec_len = guest_read_u32_raw(res_va) ?? 0u32
+            assert dec_len == pt.len().to_u32()
+            let .Some(dec_bytes) = guest_read_bytes_raw(dec_va, dec_len.to_u64()) else { assert false; return }
+            for i in 0u64..pt.len() { assert dec_bytes[i] == pt[i] }
+
+            // Re-open, enumerate, and delete persisted key.
+            let ph_key2 = base + 72u64
+            assert ncrypt_open_key(mut st, h_prov, ph_key2, w_kname, 0u32, 0u32) == ERROR_SUCCESS
+            let h_key2 = guest_read_u64_raw(ph_key2) ?? 0u64
+            let pp_kn = base + 80u64
+            let pp_es = base + 88u64
+            assert ncrypt_enum_keys(mut st, h_prov, 0u64, pp_kn, pp_es, 0u32) == ERROR_SUCCESS
+            assert ncrypt_free_buffer(mut st, guest_read_u64_raw(pp_kn) ?? 0u64) == ERROR_SUCCESS
+            assert ncrypt_enum_keys(mut st, h_prov, 0u64, pp_kn, pp_es, 0u32) == NTE_NO_MORE_ITEMS
+            assert ncrypt_free_buffer(mut st, guest_read_u64_raw(pp_es) ?? 0u64) == ERROR_SUCCESS
+
+            // Provider Handle query addrefs provider.
+            let w_ph = put_wstr(mut scratch, "Provider Handle")
+            let p_copy_va = base + 96u64
+            assert ncrypt_get_property(mut st, h_key, w_ph, p_copy_va, 8u32, res_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u64_raw(p_copy_va) ?? 0u64) == h_prov
+            assert ncrypt_free_object(mut st, h_prov) == ERROR_SUCCESS
+
+            assert ncrypt_delete_key(mut st, h_key2, 0u32) == ERROR_SUCCESS
+            assert ncrypt_open_key(mut st, h_prov, ph_key2, w_kname, 0u32, 0u32) == NTE_BAD_KEYSET
+            assert ncrypt_free_object(mut st, h_key) == ERROR_SUCCESS
+            assert ncrypt_free_object(mut st, h_prov) == ERROR_SUCCESS
+        }
+
+        // Idempotent destroy and post-destroy dispatch rejection.
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        let tok0 = export_token(0u32) ?? 0u64
+        assert dispatch_va(mut st, tok0, Win64Args {}).is_none()
+        drop_scratch(mut scratch)
+    }
+}
+
+test "ncrypt key derivation rfc 5869 hkdf and rfc 6070 pbkdf2" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = new()
+        let (scratch, base) = make_scratch(4096u64)?
+        provide { NcryptExtHost.Unavailable } {
+            let ph_prov = base
+            assert ncrypt_open_storage_provider(mut st, ph_prov, 0u64, 0u32) == ERROR_SUCCESS
+            let h_prov = guest_read_u64_raw(ph_prov) ?? 0u64
+            let w_kd = put_wstr(mut scratch, "KeyData")
+            let res_va = base + 16u64
+            let out_va = base + 256u64
+
+            // RFC 5869 Test Case 1 (HKDF-SHA256).
+            let w_hkdf = put_wstr(mut scratch, "HKDF")
+            let ph_k = base + 8u64
+            assert ncrypt_create_persisted_key(mut st, h_prov, ph_k, w_hkdf, 0u64, 0u32, 0u32) == ERROR_SUCCESS
+            let hk = guest_read_u64_raw(ph_k) ?? 0u64
+            let ikm = hex_to_bytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+            let salt = hex_to_bytes("000102030405060708090a0b0c")
+            let info = hex_to_bytes("f0f1f2f3f4f5f6f7f8f9")
+            let ikm_va = put_bytes(mut scratch, ikm)
+            assert ncrypt_set_property(mut st, hk, w_kd, ikm_va, ikm.len().to_u32(), 0u32) == ERROR_SUCCESS
+            assert ncrypt_finalize_key(mut st, hk, 0u32) == ERROR_SUCCESS
+            let bufs_va = base + 64u64
+            let desc_va = base + 128u64
+            let w_sha256 = wide_bytes("SHA256")
+            write_ncrypt_buf(bufs_va, w_sha256.len().to_u32(), KDF_HASH_ALGORITHM, put_bytes(mut scratch, w_sha256))
+            write_ncrypt_buf(bufs_va + 16u64, salt.len().to_u32(), KDF_HKDF_SALT, put_bytes(mut scratch, salt))
+            write_ncrypt_buf(bufs_va + 32u64, info.len().to_u32(), KDF_HKDF_INFO, put_bytes(mut scratch, info))
+            write_ncrypt_desc(desc_va, 3u32, bufs_va)
+            assert ncrypt_key_derivation(st, hk, desc_va, out_va, 42u32, res_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(res_va) ?? 0u32) == 42u32
+            let exp_okm = hex_to_bytes("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+            let .Some(got_okm) = guest_read_bytes_raw(out_va, 42u64) else { assert false; return }
+            for i in 0u64..42u64 { assert got_okm[i] == exp_okm[i] }
+
+            // RFC 6070 PBKDF2-HMAC-SHA1 (c=1).
+            let w_pbkdf2 = put_wstr(mut scratch, "PBKDF2")
+            assert ncrypt_create_persisted_key(mut st, h_prov, ph_k, w_pbkdf2, 0u64, 0u32, 0u32) == ERROR_SUCCESS
+            let pk = guest_read_u64_raw(ph_k) ?? 0u64
+            let pw: Vec<u8> = []
+            pw.push_str("password")
+            let ps: Vec<u8> = []
+            ps.push_str("salt")
+            assert ncrypt_set_property(mut st, pk, w_kd, put_bytes(mut scratch, pw), 8u32, 0u32) == ERROR_SUCCESS
+            assert ncrypt_finalize_key(mut st, pk, 0u32) == ERROR_SUCCESS
+            let w_sha1 = wide_bytes("SHA1")
+            write_ncrypt_buf(bufs_va, w_sha1.len().to_u32(), KDF_HASH_ALGORITHM, put_bytes(mut scratch, w_sha1))
+            write_ncrypt_buf(bufs_va + 16u64, 4u32, KDF_SALT, put_bytes(mut scratch, ps))
+            write_ncrypt_buf(bufs_va + 32u64, 8u32, KDF_ITERATION_COUNT, put_bytes(mut scratch, u64_le_vec(1u64)))
+            write_ncrypt_desc(desc_va, 3u32, bufs_va)
+            assert ncrypt_key_derivation(st, pk, desc_va, out_va, 20u32, res_va, 0u32) == ERROR_SUCCESS
+            let exp_dk = hex_to_bytes("0c60c80f961f0e71f3a9b524af6012062fe037a6")
+            let .Some(got_dk) = guest_read_bytes_raw(out_va, 20u64) else { assert false; return }
+            for i in 0u64..20u64 { assert got_dk[i] == exp_dk[i] }
+
+            // Smoke the remaining 5 KDFs (SP800-108, SP800-56A, CAPI_KDF, TLS1_1_KDF, TLS1_2_KDF).
+            let algs: [str; 5] = ["SP800_108_CTR_HMAC", "SP800_56A_CONCAT", "CAPI_KDF", "TLS1_1_KDF", "TLS1_2_KDF"]
+            for i in 0u64..5u64 {
+                let wa = put_wstr(mut scratch, algs[i])
+                assert ncrypt_create_persisted_key(mut st, h_prov, ph_k, wa, 0u64, 0u32, 0u32) == ERROR_SUCCESS
+                let kh = guest_read_u64_raw(ph_k) ?? 0u64
+                assert ncrypt_finalize_key(mut st, kh, 0u32) == ERROR_SUCCESS
+                assert ncrypt_key_derivation(st, kh, 0u64, out_va, 32u32, res_va, 0u32) == ERROR_SUCCESS
+                assert (guest_read_u32_raw(res_va) ?? 0u32) == 32u32
+                assert ncrypt_free_object(mut st, kh) == ERROR_SUCCESS
+            }
+            assert ncrypt_free_object(mut st, hk) == ERROR_SUCCESS
+            assert ncrypt_free_object(mut st, pk) == ERROR_SUCCESS
+            assert ncrypt_free_object(mut st, h_prov) == ERROR_SUCCESS
+        }
+        st.destroy()
+        drop_scratch(mut scratch)
+    }
+}
+
+test "dpapi ng protection descriptors and pfnp v2 secret roundtrip" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = new()
+        let st_other = new()
+        let (scratch, base) = make_scratch(4096u64)?
+        provide { NcryptExtHost.Unavailable } {
+            let ph_d = base
+            let w_bad = put_wstr(mut scratch, "LOCAL=bogus")
+            let w_sid = put_wstr(mut scratch, "SID=S-1-5-18")
+            let w_ok = put_wstr(mut scratch, "LOCAL=user AND LOCAL=logon")
+            assert ncrypt_create_protection_descriptor(mut st, w_bad, 0u32, ph_d) == NTE_INVALID_PARAMETER
+            assert ncrypt_create_protection_descriptor(mut st, w_sid, 0u32, ph_d) == NTE_NOT_SUPPORTED
+            assert ncrypt_create_protection_descriptor(mut st, w_ok, 0u32, ph_d) == ERROR_SUCCESS
+            let hd = guest_read_u64_raw(ph_d) ?? 0u64
+            assert hd != 0u64
+
+            // Register / query / create named descriptor.
+            let w_nm = put_wstr(mut scratch, "AppRule")
+            assert ncrypt_register_protection_descriptor_name(mut st, w_nm, w_ok, 0u32) == ERROR_SUCCESS
+            let cch_va = base + 8u64
+            assert ncrypt_query_protection_descriptor_name(st, w_nm, 0u64, cch_va, 0u32) == ERROR_SUCCESS
+            let need_cch = guest_read_u64_raw(cch_va) ?? 0u64
+            assert need_cch == 27u64
+            assert ncrypt_create_protection_descriptor(mut st, w_nm, NCRYPT_NAMED_DESCRIPTOR_FLAG, base + 16u64) == ERROR_SUCCESS
+            assert ncrypt_close_protection_descriptor(mut st, guest_read_u64_raw(base + 16u64) ?? 0u64) == ERROR_SUCCESS
+            assert ncrypt_register_protection_descriptor_name(mut st, w_nm, 0u64, 0u32) == ERROR_SUCCESS
+            assert ncrypt_query_protection_descriptor_name(st, w_nm, 0u64, cch_va, 0u32) == NTE_NOT_FOUND
+
+            // Multi-chunk protect/unprotect (> 64 KiB) + tamper + cross-state isolation.
+            let big = Vec.zeroed_u8(70_000u64)
+            for i in 0u64..70_000u64 { big[i] = ((i * 31u64 + 7u64) & 0xFFu64).to_u8() }
+            let big_va = put_bytes(mut scratch, big)
+            let ppb_blob = base + 32u64
+            let pcb_blob = base + 40u64
+            assert ncrypt_protect_secret(mut st, hd, 0u32, big_va, 70_000u32, 0u64, 0u64, ppb_blob, pcb_blob) == ERROR_SUCCESS
+            let blob_va = guest_read_u64_raw(ppb_blob) ?? 0u64
+            let blob_len = guest_read_u32_raw(pcb_blob) ?? 0u32
+            assert blob_va != 0u64 && blob_len > 70_000u32
+
+            let ph_out_d = base + 48u64
+            let ppb_out = base + 56u64
+            let pcb_out = base + 64u64
+            assert ncrypt_unprotect_secret(mut st, ph_out_d, 0u32, blob_va, blob_len, 0u64, 0u64, ppb_out, pcb_out) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(pcb_out) ?? 0u32) == 70_000u32
+            let out_va = guest_read_u64_raw(ppb_out) ?? 0u64
+            let .Some(got) = guest_read_bytes_raw(out_va, 70_000u64) else { assert false; return }
+            assert got[0] == big[0] && got[65536] == big[65536] && got[69999] == big[69999]
+
+            // Other state cannot decrypt.
+            assert ncrypt_unprotect_secret(mut st_other, 0u64, 0u32, blob_va, blob_len, 0u64, 0u64, ppb_out, pcb_out) == NTE_BAD_DATA
+
+            // NCRYPT_UNPROTECT_NO_DECRYPT extracts descriptor only.
+            let ph_nd = base + 72u64
+            assert ncrypt_unprotect_secret(mut st, ph_nd, NCRYPT_UNPROTECT_NO_DECRYPT, blob_va, blob_len, 0u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS
+            let nd = guest_read_u64_raw(ph_nd) ?? 0u64
+            let ppv_info = base + 80u64
+            assert ncrypt_get_protection_descriptor_info(mut st, nd, 0u64, 1u32, ppv_info) == ERROR_SUCCESS
+            assert (read_wide_strict(guest_read_u64_raw(ppv_info) ?? 0u64, 128u64) ?? "") == "LOCAL=user AND LOCAL=logon"
+
+            // Tampering last MAC byte yields NTE_BAD_DATA.
+            let last_b = guest_read_u8_raw(blob_va + blob_len.to_u64() - 1u64) ?? 0u8
+            let _ = (try port_guest_mem.wr_u8(blob_va + blob_len.to_u64() - 1u64, last_b ^ 0x01u8)).is_ok()
+            assert ncrypt_unprotect_secret(mut st, 0u64, 0u32, blob_va, blob_len, 0u64, 0u64, ppb_out, pcb_out) == NTE_BAD_DATA
+
+            assert ncrypt_close_protection_descriptor(mut st, nd) == ERROR_SUCCESS
+            assert ncrypt_close_protection_descriptor(mut st, guest_read_u64_raw(ph_out_d) ?? 0u64) == ERROR_SUCCESS
+            assert ncrypt_close_protection_descriptor(mut st, hd) == ERROR_SUCCESS
+        }
+        st.destroy()
+        st_other.destroy()
+        drop_scratch(mut scratch)
+    }
+}
+
+test "ssl catalog hashes prf opaque transport and 11 arg dispatch" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = new()
+        let (scratch, base) = make_scratch(4096u64)?
+        provide { NcryptExtHost.Unavailable } {
+            let ph_p = base
+            assert ssl_open_provider(mut st, ph_p, 0u64, 0u32) == ERROR_SUCCESS
+            let hp = guest_read_u64_raw(ph_p) ?? 0u64
+            assert schannel_suite_names().len() == 9u64
+
+            // Enum all 9 suites.
+            let p_suite = base + 8u64
+            let p_cur = base + 16u64
+            let count = 0u64
+            while ssl_enum_cipher_suites(mut st, hp, 0u64, p_suite, p_cur, 0u32) == ERROR_SUCCESS {
+                assert ssl_free_buffer(mut st, guest_read_u64_raw(p_suite) ?? 0u64) == ERROR_SUCCESS
+                count += 1u64
+            }
+            assert count == 9u64
+            assert ssl_free_buffer(mut st, guest_read_u64_raw(p_cur) ?? 0u64) == ERROR_SUCCESS
+
+            // Lookup cipher suite info, PRF hash, lengths, ECC curves.
+            let row_va = base + 1024u64
+            assert ssl_lookup_cipher_suite_info(st, hp, 0x0303u32, 0xC02Fu32, 0u32, row_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(row_va + 268u64) ?? 0u32) == 128u32
+            let prf_va = base + 64u64
+            assert ssl_get_cipher_suite_prf_hash_algorithm(st, hp, 0x0304u32, 0x1302u32, 0u32, prf_va, 0u32) == ERROR_SUCCESS
+            assert (read_wide_strict(prf_va, 32u64) ?? "") == "SHA384"
+            let len_va = base + 96u64
+            assert ssl_lookup_cipher_lengths(st, hp, 0x0303u32, 0xC02Fu32, 0u32, len_va, 20u32, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(len_va + 4u64) ?? 0u32) == 8u32
+            assert (guest_read_u32_raw(len_va + 8u64) ?? 0u32) == 16u32
+            assert ssl_lookup_cipher_lengths(st, hp, 0x0304u32, 0x1301u32, 0u32, len_va, 20u32, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(len_va + 8u64) ?? 0u32) == 17u32
+
+            let cc_va = base + 128u64
+            let cv_va = base + 136u64
+            assert ssl_enum_ecc_curves(mut st, hp, cc_va, cv_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(cc_va) ?? 0u32) == 3u32
+            assert ssl_free_buffer(mut st, guest_read_u64_raw(cv_va) ?? 0u64) == ERROR_SUCCESS
+
+            // Handshake hash empty SHA-256 KAT.
+            let ph_h = base + 24u64
+            assert ssl_create_handshake_hash(mut st, hp, ph_h, 0x0303u32, 0xC02Fu32, 0u32) == ERROR_SUCCESS
+            let hh = guest_read_u64_raw(ph_h) ?? 0u64
+            let dig_va = base + 256u64
+            let res_va = base + 144u64
+            assert ssl_compute_session_hash(st, hp, hh, 0x0303u32, dig_va, 32u32, res_va, 0u32) == ERROR_SUCCESS
+            let exp_empty = hex_to_bytes("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            let .Some(got_empty) = guest_read_bytes_raw(dig_va, 32u64) else { assert false; return }
+            for i in 0u64..32u64 { assert got_empty[i] == exp_empty[i] }
+
+            // 11-arg Win64 dispatch for SslGenerateMasterKey (clear key).
+            let cr = Vec.zeroed_u8(32u64)
+            cr[0] = 1u8
+            let sr = Vec.zeroed_u8(32u64)
+            sr[0] = 2u8
+            let pms = Vec.zeroed_u8(48u64)
+            pms[0] = 3u8
+            let bufs_va = base + 320u64
+            let desc_va = base + 384u64
+            write_ncrypt_buf(bufs_va, 32u32, NCRYPTBUFFER_SSL_CLIENT_RANDOM, put_bytes(mut scratch, cr))
+            write_ncrypt_buf(bufs_va + 16u64, 32u32, NCRYPTBUFFER_SSL_SERVER_RANDOM, put_bytes(mut scratch, sr))
+            write_ncrypt_buf(bufs_va + 32u64, 48u32, NCRYPTBUFFER_SSL_CLEAR_KEY, put_bytes(mut scratch, pms))
+            write_ncrypt_desc(desc_va, 3u32, bufs_va)
+
+            let ph_mc = base + 32u64
+            let rsp_va = base + 512u64
+            assert guest_write_u64_raw(rsp_va + 0x20u64, 0x0303u64) // arg 4 protocol
+            assert guest_write_u64_raw(rsp_va + 0x28u64, 0xC02Fu64) // arg 5 suite
+            assert guest_write_u64_raw(rsp_va + 0x30u64, desc_va)   // arg 6 params
+            assert guest_write_u64_raw(rsp_va + 0x38u64, 0u64)      // arg 7 output
+            assert guest_write_u64_raw(rsp_va + 0x40u64, 0u64)      // arg 8 output_len
+            assert guest_write_u64_raw(rsp_va + 0x48u64, res_va)    // arg 9 result_len
+            assert guest_write_u64_raw(rsp_va + 0x50u64, 1u64)      // arg 10 CLIENT_FLAG
+            let gen_id = export_id_by_name("SslGenerateMasterKey") ?? 999u32
+            let gen_va = export_token(gen_id) ?? 0u64
+            let .Some(rax) = dispatch_va_with_host(
+                mut st, gen_va, Win64Args.from_host_call(hp, 0u64, 0u64, ph_mc, rsp_va),
+            ) else { assert false; return }
+            assert rax == 0u64
+            let h_mc = guest_read_u64_raw(ph_mc) ?? 0u64
+            assert h_mc != 0u64
+
+            // Finished hash, EAP key block, export keying material.
+            let fin_c = base + 640u64
+            let fin_s = base + 656u64
+            assert ssl_compute_finished_hash(st, hp, h_mc, hh, fin_c, 12u32, NCRYPT_SSL_CLIENT_FLAG) == ERROR_SUCCESS
+            assert ssl_compute_finished_hash(st, hp, h_mc, hh, fin_s, 12u32, NCRYPT_SSL_SERVER_FLAG) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(fin_c) ?? 0u32) != (guest_read_u32_raw(fin_s) ?? 0u32)
+
+            let eap_va = base + 700u64
+            assert ssl_compute_eap_key_block(st, hp, h_mc, put_bytes(mut scratch, cr), 32u32, eap_va, 192u32, res_va, 0u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(res_va) ?? 0u32) == 192u32
+
+            let lbl_va = put_cstr(mut scratch, "EXPORTER-test")
+            assert ssl_export_keying_material(st, hp, h_mc, lbl_va, put_bytes(mut scratch, cr), 32u32, 0u64, 0u16, base + 900u64, 32u32, 0u32) == ERROR_SUCCESS
+
+            // OpaqueTransport export/import roundtrip & tamper rejection.
+            let w_ot = put_wstr(mut scratch, "OpaqueTransport")
+            let ot_va = base + 2000u64
+            assert ssl_export_key(mut st, hp, h_mc, w_ot, ot_va, 512u32, res_va, 0u32) == ERROR_SUCCESS
+            let ot_len = guest_read_u32_raw(res_va) ?? 0u32
+            assert ot_len >= 79u32
+            let ph_mc2 = base + 40u64
+            assert ssl_import_key(mut st, hp, ph_mc2, w_ot, ot_va, ot_len, 0u32) == ERROR_SUCCESS
+            let h_mc2 = guest_read_u64_raw(ph_mc2) ?? 0u64
+            let fin_c2 = base + 672u64
+            assert ssl_compute_finished_hash(st, hp, h_mc2, hh, fin_c2, 12u32, NCRYPT_SSL_CLIENT_FLAG) == ERROR_SUCCESS
+            assert (guest_read_u64_raw(fin_c) ?? 0u64) == (guest_read_u64_raw(fin_c2) ?? 1u64)
+
+            // Session keys + fail-closed AES-GCM packet encryption when Unavailable.
+            let ph_rk = base + 48u64
+            let ph_wk = base + 56u64
+            write_ncrypt_desc(desc_va, 2u32, bufs_va)
+            assert ssl_generate_session_keys(mut st, hp, h_mc, ph_rk, ph_wk, desc_va, 0u32) == ERROR_SUCCESS
+            let h_wk = guest_read_u64_raw(ph_wk) ?? 0u64
+            let h_rk = guest_read_u64_raw(ph_rk) ?? 0u64
+            let pkt_in = put_cstr(mut scratch, "ping")
+            let pkt_out = base + 2600u64
+            assert ssl_encrypt_packet(st, hp, h_wk, pkt_in, 4u32, pkt_out, 64u32, res_va, 0u64, 23u32, 0u32) == NTE_NOT_SUPPORTED
+            assert ssl_decrypt_packet(st, hp, h_rk, pkt_out, 28u32, base + 2700u64, 64u32, res_va, 0u64, 23u32) == NTE_NOT_SUPPORTED
+
+            assert ssl_free_object(mut st, h_wk, 0u32) == ERROR_SUCCESS
+            assert ssl_free_object(mut st, h_rk, 0u32) == ERROR_SUCCESS
+            assert ssl_free_object(mut st, h_mc2, 0u32) == ERROR_SUCCESS
+            assert ssl_free_object(mut st, h_mc, 0u32) == ERROR_SUCCESS
+            assert ssl_free_object(mut st, hh, 0u32) == ERROR_SUCCESS
+            assert ssl_free_object(mut st, hp, 0u32) == ERROR_SUCCESS
+        }
+        st.destroy()
+        drop_scratch(mut scratch)
+    }
+}
+
+priv fn mock_aead_tag(domain: u8, nonce: [u8], aad: [u8], ct: [u8]) -> Vec<u8> {
+    let tag = Vec.zeroed_u8(16u64)
+    tag[0] = domain
+    for i in 0u64..nonce.len() { tag[i % 16u64] ^= nonce[i] ^ 0x11u8 }
+    for i in 0u64..aad.len() { tag[(i + 3u64) % 16u64] ^= aad[i] ^ 0x33u8 }
+    for i in 0u64..ct.len() { tag[(i + 7u64) % 16u64] ^= ct[i] ^ 0x77u8 }
+    tag[15] ^= ((aad.len() + ct.len()) & 0xFFu64).to_u8()
+    move tag
+}
+
+priv layer MockAeadHost: NcryptExtHost {
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_valid_mem_callback(_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: GuestCallArgs) -> Option<u64> { .None }
+    fn local_alloc(_flags: u32, _size: u64) -> Option<u64> { .None }
+    fn local_free(_va: u64) {}
+
+    fn bcrypt_open_alg(_alg_name: str, _flags: u32) -> HostBcHandle { .Unavailable }
+    fn bcrypt_close_alg(_h_alg: u64) -> HostBcStatus { .Unavailable }
+    fn bcrypt_generate_key_pair(_h_alg: u64, _bit_len: u32, _flags: u32) -> HostBcHandle { .Unavailable }
+    fn bcrypt_finalize_key_pair(_h_key: u64, _flags: u32) -> HostBcStatus { .Unavailable }
+    fn bcrypt_generate_symmetric_key(_h_alg: u64, _secret: [u8], _flags: u32) -> HostBcHandle { .Unavailable }
+    fn bcrypt_import_key_pair(_h_alg: u64, _blob_type: str, _blob: [u8], _flags: u32) -> HostBcHandle { .Unavailable }
+    fn bcrypt_import_key(_h_alg: u64, _h_import_key: u64, _blob_type: str, _blob: [u8], _flags: u32) -> HostBcHandle { .Unavailable }
+    fn bcrypt_export_key(_h_key: u64, _h_export_key: u64, _blob_type: str, _pb_output: u64, _cb_output: u32, _pcb_result: u64, _flags: u32) -> HostBcStatus { .Unavailable }
+    fn bcrypt_destroy_key(_h_key: u64) -> HostBcStatus { .Unavailable }
+    fn bcrypt_get_property(_h_obj: u64, _prop: str, _pb_output: u64, _cb_output: u32, _pcb_result: u64, _flags: u32) -> HostBcStatus { .Unavailable }
+    fn bcrypt_set_property(_h_obj: u64, _prop: str, _input: [u8], _flags: u32) -> HostBcStatus { .Unavailable }
+    fn bcrypt_crypt(_args: BcCryptArgs) -> HostBcStatus { .Unavailable }
+    fn bcrypt_sign_hash(_args: BcSignArgs) -> HostBcStatus { .Unavailable }
+    fn bcrypt_verify_signature(_args: BcVerifyArgs) -> HostBcStatus { .Unavailable }
+    fn bcrypt_secret_agreement(_h_priv: u64, _h_pub: u64, _flags: u32) -> HostBcHandle { .Unavailable }
+    fn bcrypt_derive_key(_h_secret: u64, _kdf: str, _params_va: u64, _pb_out: u64, _cb_out: u32, _pcb_result: u64, _flags: u32) -> HostBcStatus { .Unavailable }
+    fn bcrypt_destroy_secret(_h_secret: u64) -> HostBcStatus { .Unavailable }
+    fn bcrypt_resolve_providers(_func_va: u64, _context: u32, _flags: u32) -> HostBcResolve { .Err(STATUS_NOT_FOUND) }
+    fn bcrypt_free_buffer(_buf_va: u64) {}
+
+    // Test-only mock AEAD verifying framing/AAD/nonce/tag plumbing (not crypto).
+    fn aes_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> HostAeadResult {
+        let ct: Vec<u8> = Vec.with_capacity(plain.len())
+        for i in 0u64..plain.len() { ct.push_byte(plain[i] ^ key[i % key.len()] ^ 0x5Au8) }
+        let tag = mock_aead_tag(0x5Au8, nonce, aad, ct)
+        vec_push_slice(mut ct, tag)
+        .Ok(move ct)
+    }
+    fn aes_gcm_open(key: [u8], nonce: [u8], aad: [u8], ciphertext: [u8], tag: [u8]) -> HostAeadResult {
+        let want = mock_aead_tag(0x5Au8, nonce, aad, ciphertext)
+        if tag.len() != 16u64 { return .AuthFailed }
+        for i in 0u64..16u64 { if tag[i] != want[i] { return .AuthFailed } }
+        let out: Vec<u8> = Vec.with_capacity(ciphertext.len())
+        for i in 0u64..ciphertext.len() { out.push_byte(ciphertext[i] ^ key[i % key.len()] ^ 0x5Au8) }
+        .Ok(move out)
+    }
+    fn chacha20_poly1305_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> HostAeadResult {
+        let ct: Vec<u8> = Vec.with_capacity(plain.len())
+        for i in 0u64..plain.len() { ct.push_byte(plain[i] ^ key[i % key.len()] ^ 0xA5u8) }
+        let tag = mock_aead_tag(0xA5u8, nonce, aad, ct)
+        vec_push_slice(mut ct, tag)
+        .Ok(move ct)
+    }
+    fn chacha20_poly1305_open(key: [u8], nonce: [u8], aad: [u8], ciphertext: [u8], tag: [u8]) -> HostAeadResult {
+        let want = mock_aead_tag(0xA5u8, nonce, aad, ciphertext)
+        if tag.len() != 16u64 { return .AuthFailed }
+        for i in 0u64..16u64 { if tag[i] != want[i] { return .AuthFailed } }
+        let out: Vec<u8> = Vec.with_capacity(ciphertext.len())
+        for i in 0u64..ciphertext.len() { out.push_byte(ciphertext[i] ^ key[i % key.len()] ^ 0xA5u8) }
+        .Ok(move out)
+    }
+
+    fn capi_get_prov_param(_h_prov: u64, _param: u32, _data_va: u64, _len_va: u64, _flags: u32) -> HostCapiStatus {
+        HostCapiStatus { ok: false, last_error: 50u32 }
+    }
+    fn capi_get_key_param(_h_key: u64, _param: u32, _data_va: u64, _len_va: u64, _flags: u32) -> HostCapiStatus {
+        HostCapiStatus { ok: false, last_error: 50u32 }
+    }
+    fn capi_get_user_key(_h_prov: u64, _key_spec: u32) -> HostCapiHandle {
+        HostCapiHandle { ok: false, last_error: 50u32, handle: 0u64 }
+    }
+    fn capi_export_key(_h_key: u64, _h_exp_key: u64, _blob_type: u32, _flags: u32, _data_va: u64, _len_va: u64) -> HostCapiStatus {
+        HostCapiStatus { ok: false, last_error: 50u32 }
+    }
+    fn capi_destroy_key(_h_key: u64) {}
+
+    fn event_create_manual_reset() -> HostEventCreated {
+        HostEventCreated { ok: true, handle: 0x200u64, object_id: 77u64 }
+    }
+    fn event_is_live(handle: u64, object_id: u64) -> bool {
+        handle == 0x200u64 && object_id == 77u64
+    }
+    fn event_set(_handle: u64, _object_id: u64) {}
+    fn event_close(handle: u64) -> bool { handle == 0x200u64 }
+
+    fn cert_acquire_private_key(_cert_ctx_va: u64, _flags: u32) -> HostCertKey {
+        HostCertKey { ok: false, key_handle: 0u64, key_spec: 0u32, caller_free: false }
+    }
+
+    fn module_pin(_image_name: str) -> Result<u64, i32> { .Err(STATUS_DLL_NOT_FOUND) }
+    fn module_release(_hmod: u64) {}
+    fn module_get_interface_proc(_hmod: u64, _proc_name: str) -> Result<u64, i32> { .Err(STATUS_ENTRYPOINT_NOT_FOUND) }
+    fn module_is_valid_proc(_hmod: u64, _addr: u64) -> bool { false }
+}
+
+test "mock host ssl packet roundtrip notify change key and fail closed paths" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = new()
+        let (scratch, base) = make_scratch(4096u64)?
+        provide { MockAeadHost } {
+            // NCryptNotifyChangeKey register & unregister.
+            let ph_p = base
+            assert ncrypt_open_storage_provider(mut st, ph_p, 0u64, 0u32) == ERROR_SUCCESS
+            let hp = guest_read_u64_raw(ph_p) ?? 0u64
+            let ph_ev = base + 8u64
+            assert ncrypt_notify_change_key(mut st, hp, ph_ev, 0u32) == NTE_BAD_FLAGS
+            assert ncrypt_notify_change_key(mut st, hp, ph_ev, NCRYPT_REGISTER_NOTIFY_FLAG | NCRYPT_UNREGISTER_NOTIFY_FLAG) == NTE_BAD_FLAGS
+            assert ncrypt_notify_change_key(mut st, hp, ph_ev, NCRYPT_UNREGISTER_NOTIFY_FLAG | NCRYPT_MACHINE_KEY_FLAG) == NTE_BAD_FLAGS
+            assert ncrypt_notify_change_key(mut st, hp, ph_ev, NCRYPT_REGISTER_NOTIFY_FLAG) == ERROR_SUCCESS
+            assert (guest_read_u64_raw(ph_ev) ?? 0u64) == 0x200u64
+            assert ncrypt_notify_change_key(mut st, hp, ph_ev, NCRYPT_UNREGISTER_NOTIFY_FLAG) == ERROR_SUCCESS
+            assert (guest_read_u64_raw(ph_ev) ?? 0u64) == INVALID_HANDLE_VALUE
+            assert ncrypt_free_object(mut st, hp) == ERROR_SUCCESS
+
+            // NCryptOpenKeyProtector forwards STATUS_NOT_FOUND from BCryptResolveProviders.
+            let ph_prot = base + 16u64
+            let w_rule = put_wstr(mut scratch, "LOCAL=user")
+            assert ncrypt_open_key_protector(mut st, ph_prot, w_rule, 0u32) == STATUS_NOT_FOUND
+            assert ncrypt_open_key_protector(mut st, ph_prot, 0u64, 0u32) == NTE_INVALID_PARAMETER
+            assert ncrypt_close_key_protector(mut st, 0x9999u64) == NTE_INVALID_HANDLE
+
+            // TLS 1.2 AES-128-GCM and ChaCha20-Poly1305 packet framing via MockAeadHost.
+            let ph_sp = base + 24u64
+            assert ssl_open_provider(mut st, ph_sp, 0u64, 0u32) == ERROR_SUCCESS
+            let hsp = guest_read_u64_raw(ph_sp) ?? 0u64
+            let cr = Vec.zeroed_u8(32u64)
+            let sr = Vec.zeroed_u8(32u64)
+            let pms = Vec.zeroed_u8(48u64)
+            pms[0] = 9u8
+            let bufs_va = base + 128u64
+            let desc3 = base + 192u64
+            let desc2 = base + 208u64
+            write_ncrypt_buf(bufs_va, 32u32, NCRYPTBUFFER_SSL_CLIENT_RANDOM, put_bytes(mut scratch, cr))
+            write_ncrypt_buf(bufs_va + 16u64, 32u32, NCRYPTBUFFER_SSL_SERVER_RANDOM, put_bytes(mut scratch, sr))
+            write_ncrypt_buf(bufs_va + 32u64, 48u32, NCRYPTBUFFER_SSL_CLEAR_KEY, put_bytes(mut scratch, pms))
+            write_ncrypt_desc(desc3, 3u32, bufs_va)
+            write_ncrypt_desc(desc2, 2u32, bufs_va)
+
+            let ph_mc = base + 32u64
+            let ph_ms = base + 40u64
+            assert ssl_generate_master_key(mut st, hsp, 0u64, 0u64, ph_mc, 0x0303u32, 0xC02Fu32, desc3, 0u64, 0u32, 0u64, NCRYPT_SSL_CLIENT_FLAG) == ERROR_SUCCESS
+            assert ssl_generate_master_key(mut st, hsp, 0u64, 0u64, ph_ms, 0x0303u32, 0xC02Fu32, desc3, 0u64, 0u32, 0u64, NCRYPT_SSL_SERVER_FLAG) == ERROR_SUCCESS
+            let mc = guest_read_u64_raw(ph_mc) ?? 0u64
+            let ms = guest_read_u64_raw(ph_ms) ?? 0u64
+
+            let ph_cr = base + 48u64
+            let ph_cw = base + 56u64
+            let ph_sr = base + 64u64
+            let ph_sw = base + 72u64
+            assert ssl_generate_session_keys(mut st, hsp, mc, ph_cr, ph_cw, desc2, 0u32) == ERROR_SUCCESS
+            assert ssl_generate_session_keys(mut st, hsp, ms, ph_sr, ph_sw, desc2, 0u32) == ERROR_SUCCESS
+            let cw = guest_read_u64_raw(ph_cw) ?? 0u64
+            let srk = guest_read_u64_raw(ph_sr) ?? 0u64
+
+            let msg: Vec<u8> = []
+            msg.push_str("secret-frame")
+            let msg_va = put_bytes(mut scratch, msg)
+            let wire_va = base + 512u64
+            let dec_va = base + 640u64
+            let res_va = base + 80u64
+            assert ssl_encrypt_packet(st, hsp, cw, msg_va, 12u32, wire_va, 128u32, res_va, 5u64, 23u32, 0u32) == ERROR_SUCCESS
+            let wlen = guest_read_u32_raw(res_va) ?? 0u32
+            assert wlen == 36u32 // 8 explicit nonce + 12 + 16 tag
+            assert ssl_decrypt_packet(st, hsp, srk, wire_va, wlen, dec_va, 128u32, res_va, 5u64, 23u32) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(res_va) ?? 0u32) == 12u32
+            let .Some(dec) = guest_read_bytes_raw(dec_va, 12u64) else { assert false; return }
+            for i in 0u64..12u64 { assert dec[i] == msg[i] }
+
+            // Wrong sequence number and wrong content type fail auth; flags=0 auto-detects.
+            assert ssl_decrypt_packet(st, hsp, srk, wire_va, wlen, dec_va, 128u32, res_va, 6u64, 23u32) == NTE_BAD_DATA
+            assert ssl_decrypt_packet(st, hsp, srk, wire_va, wlen, dec_va, 128u32, res_va, 5u64, 22u32) == NTE_BAD_DATA
+            assert ssl_decrypt_packet(st, hsp, srk, wire_va, wlen, dec_va, 128u32, res_va, 5u64, 0u32) == ERROR_SUCCESS
+
+            // Default alloc/free synthetic thunk dispatch.
+            let .Some(alloc_va) = dispatch_va_with_host(
+                mut st, DEFAULT_ALLOC_THUNK_VA, Win64Args.from_host_call(64u64, 0u64, 0u64, 0u64, 0u64),
+            ) else { assert false; return }
+            assert alloc_va != 0u64
+            let .Some(free_r) = dispatch_va_with_host(
+                mut st, DEFAULT_FREE_THUNK_VA, Win64Args.from_host_call(alloc_va, 0u64, 0u64, 0u64, 0u64),
+            ) else { assert false; return }
+            assert free_r == 0u64
+
+            assert valid_image_query("myprov.dll")
+            assert !valid_image_query(r"..\evil.dll")
+            assert !valid_image_query(r"\\server\share\x.dll")
+
+            st.destroy_with_host()
+        }
+        drop_scratch(mut scratch)
+    }
+}

@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs and submodules
+// ({notify175,protect,protect215,retail50,ssl}.rs).
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Overflow-checked arithmetic, unaligned-safe (`align 1`) `port_guest_mem`
+/// reads and writes, bounded UTF-16LE/ASCII decoding, lazy owned `GuestHeap`
+/// allocation/staging helpers, and `NCryptAllocPara` / `NCryptBufferDesc`
+/// parsing utilities.
+namespace win32_ncrypt_ext
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+priv fn div_ceil64(n: u64, d: u64) -> u64 {
+    if n == 0u64 || d == 0u64 { return 0u64 }
+    let q = n / d
+    if (n % d) == 0u64 { q } else { q + 1u64 }
+}
+
+priv fn div_ceil32(n: u32, d: u32) -> u32 {
+    if n == 0u32 || d == 0u32 { return 0u32 }
+    let q = n / d
+    if (n % d) == 0u32 { q } else { q + 1u32 }
+}
+
+priv fn min64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+
+priv fn status_to_rax(st: i32) -> u64 { st.cast_unsigned().to_u64() }
+
+priv fn default_va_accessible(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn checked_va_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    a < sat_add64(b, b_len) && b < sat_add64(a, a_len)
+}
+
+priv fn guest_readable(addr: u64, len: u64) -> bool needs { NcryptExtHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    NcryptExtHost.is_readable(addr, len)
+}
+
+priv fn guest_writable(addr: u64, len: u64) -> bool needs { NcryptExtHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    NcryptExtHost.is_writable(addr, len)
+}
+
+priv fn guest_read_u8_raw(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(va)).ok()
+}
+
+priv fn guest_read_u16_raw(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(va)).ok()
+}
+
+priv fn guest_read_u32_raw(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(va)).ok()
+}
+
+priv fn guest_read_u64_raw(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(va)).ok()
+}
+
+priv fn guest_write_u32_raw(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4u64) { return false }
+    (try port_guest_mem.wr_u32(va, v)).is_ok()
+}
+
+priv fn guest_write_u64_raw(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8u64) { return false }
+    (try port_guest_mem.wr_u64(va, v)).is_ok()
+}
+
+priv fn guest_write_u32(va: u64, v: u32) -> bool
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if !guest_writable(va, 4u64) { return false }
+    guest_write_u32_raw(va, v)
+}
+
+priv fn guest_write_u64(va: u64, v: u64) -> bool
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if !guest_writable(va, 8u64) { return false }
+    guest_write_u64_raw(va, v)
+}
+
+priv fn guest_read_u32(va: u64) -> Option<u32>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if !guest_readable(va, 4u64) { return .None }
+    guest_read_u32_raw(va)
+}
+
+priv fn guest_read_u64(va: u64) -> Option<u64>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if !guest_readable(va, 8u64) { return .None }
+    guest_read_u64_raw(va)
+}
+
+priv fn guest_read_bytes_raw(va: u64, len: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys }
+{
+    if len == 0u64 { return .Some([]) }
+    if !checked_va_span(va, len) { return .None }
+    let out = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(va, mut out)).is_err() { return .None }
+    .Some(move out)
+}
+
+priv fn guest_read_bytes(va: u64, len: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if len == 0u64 { return .Some([]) }
+    if !guest_readable(va, len) { return .None }
+    guest_read_bytes_raw(va, len)
+}
+
+priv fn guest_write_bytes_raw(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if !checked_va_span(va, src.len()) { return false }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+priv fn guest_write_bytes(va: u64, src: [u8]) -> bool
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if src.len() == 0u64 { return true }
+    if !guest_writable(va, src.len()) { return false }
+    guest_write_bytes_raw(va, src)
+}
+
+// ---------------------------------------------------------------------------
+// Endian & byte-vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_u16_le(b: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some((b[off].to_u16() << 8u16) | b[off + 1u64].to_u16())
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > b.len() { return .None }
+    let v0 = b[off].to_u32()
+    let v1 = b[off + 1u64].to_u32() << 8u32
+    let v2 = b[off + 2u64].to_u32() << 16u32
+    let v3 = b[off + 3u64].to_u32() << 24u32
+    .Some(v0 | v1 | v2 | v3)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> Option<u64> {
+    let .Some(lo) = read_u32_le(b, off) else { return .None }
+    let .Some(hi) = read_u32_le(b, off + 4u64) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    push_u32_be(mut out, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    push_u32_be(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn u32_le_vec(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    out.push_u32_le(v)
+    move out
+}
+
+priv fn u64_le_vec(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64)
+    out.push_u64_le(v)
+    move out
+}
+
+priv fn vec_push_slice(mut dst: Vec<u8>, src: [u8]) {
+    if src.is_empty() { return }
+    let old = dst.len()
+    dst.resize_u8(old + src.len(), 0u8)
+    dst.copy_from_slice(old, src, 0u64, src.len())
+}
+
+priv fn vec_from_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    vec_push_slice(mut out, src)
+    move out
+}
+
+priv fn vec_slice_copy(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    if to <= from || from >= src.len() { return [] }
+    let end = min64(to, src.len())
+    let count = end - from
+    let out = Vec.zeroed_u8(count)
+    out.copy_from_slice(0u64, src, from, count)
+    move out
+}
+
+priv fn vec_drain_prefix(mut buf: Vec<u8>, count: u64) {
+    if count == 0u64 { return }
+    if count >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rest = vec_slice_copy(buf, count, buf.len())
+    buf = move rest
+}
+
+priv fn clone_u64_keys(keys: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(keys[i])
+    }
+    move out
+}
+
+priv fn clone_str_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(keys[i].clone())
+    }
+    move out
+}
+
+priv fn clone_props(props: Map<str, Vec<u8>>) -> Map<str, Vec<u8>> {
+    let out: Map<str, Vec<u8>> = Map.new()
+    let ks = props.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if props.get_view(k) is .Some(v) {
+            out.insert(k.clone(), vec_from_slice(v.view_of()))
+        }
+    }
+    move out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn scope_key(machine: bool, name: str) -> str {
+    let prefix = if machine { "m:" } else { "u:" }
+    let low = ascii_lower_str(name)
+    let out: Vec<u8> = Vec.with_capacity(prefix.len() + low.len())
+    out.push_str(prefix)
+    out.push_str(low)
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let m = min64(a.len(), b.len())
+    for i in 0u64..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn wide_bytes(s: str) -> Vec<u8> {
+    win32_rt_base.utf8_to_utf16le_z(s)
+}
+
+priv fn decode_utf16_le_bytes(bytes: [u8]) -> str {
+    let pairs = bytes.len() / 2u64
+    let end = pairs
+    while end > 0u64 {
+        let off = (end - 1u64) * 2u64
+        if bytes[off] == 0u8 && bytes[off + 1u64] == 0u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed = vec_slice_copy(bytes, 0u64, end * 2u64)
+    (try win32_rt_base.utf16le_to_utf8_lossy(trimmed)).ok() ?? ""
+}
+
+/// Read a NUL-terminated UTF-16LE string from guest memory as `u16` code units.
+priv fn read_wide_units_checked(va: u64, max_units: u64) -> Option<Vec<u16>>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if va == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let checked_end: u64 = 0u64
+    for i in 0u64..max_units {
+        let .Some(addr) = checked_add64(va, i * 2u64) else { return .None }
+        let .Some(addr2) = checked_add64(addr, 2u64) else { return .None }
+        if addr2 > checked_end {
+            let rem = 4096u64 - (addr % 4096u64)
+            let span = if rem < 2u64 { 2u64 } else { rem }
+            if !guest_readable(addr, span) { return .None }
+            checked_end = checked_add64(addr, span) ?? addr2
+        }
+        let .Some(u) = guest_read_u16_raw(addr) else { return .None }
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+    }
+    .None
+}
+
+priv fn read_wide_strict(va: u64, max_units: u64) -> Option<str>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    let .Some(units) = read_wide_units_checked(va, max_units) else { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try win32_rt_base.utf16le_to_utf8(raw)).ok()
+}
+
+priv fn read_wide_lossy(va: u64, max_units: u64) -> Option<str>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    let .Some(units) = read_wide_units_checked(va, max_units) else { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw)).ok()
+}
+
+priv fn read_wide_lossy_opt(va: u64, max_units: u64) -> Option<str>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if va == 0u64 { return .None }
+    read_wide_lossy(va, max_units)
+}
+
+priv fn read_ascii_z(va: u64, max_bytes: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if va == 0u64 { return .None }
+    let out: Vec<u8> = []
+    let checked_end: u64 = 0u64
+    for i in 0u64..max_bytes {
+        let .Some(addr) = checked_add64(va, i) else { return .None }
+        if addr >= checked_end {
+            let rem = 4096u64 - (addr % 4096u64)
+            if !guest_readable(addr, rem) { return .None }
+            checked_end = checked_add64(addr, rem) ?? (addr + 1u64)
+        }
+        let .Some(b) = guest_read_u8_raw(addr) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        out.push_byte(b)
+    }
+    .None
+}
+
+priv fn push_wide_fixed(mut out: Vec<u8>, text: str, max_units: u64) {
+    let encoded = win32_rt_base.utf8_to_utf16le(text)
+    let limit_bytes = max_units * 2u64
+    let copy_len = if max_units == 0u64 { 0u64 } else { min64(encoded.len(), (max_units - 1u64) * 2u64) }
+    vec_push_slice(mut out, vec_slice_copy(encoded, 0u64, copy_len))
+    out.resize_u8(out.len() + (limit_bytes - copy_len), 0u8)
+}
+
+priv fn push_ascii_fixed(mut out: Vec<u8>, text: str, max_bytes: u64) {
+    let copy_len = if max_bytes == 0u64 { 0u64 } else { min64(text.len(), max_bytes - 1u64) }
+    for i in 0u64..copy_len {
+        out.push_byte(text.byte(i))
+    }
+    out.resize_u8(out.len() + (max_bytes - copy_len), 0u8)
+}
+
+// ---------------------------------------------------------------------------
+// Lazy owned `GuestHeap` & `LocalAlloc` / `LocalFree` helpers
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc_zero(mut st: NcryptExtState, size: u64) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    if st.destroyed { return 0u64 }
+    if st.heaps.is_empty() {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            return 0u64
+        }
+        st.heaps.push(move h)
+    }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let .Ok(va) = try st.heaps[0].alloc(win32_rt_base.HEAP_ZERO_MEMORY, req) else {
+        return 0u64
+    }
+    va
+}
+
+priv fn heap_free(mut st: NcryptExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed || st.heaps.is_empty() { return }
+    let _ = (try st.heaps[0].free(va)).is_ok()
+}
+
+priv fn heap_free_zero(mut st: NcryptExtState, va: u64, len: u64)
+    needs { port_guest_mem.GuestMemSys }
+{
+    if va == 0u64 { return }
+    if len > 0u64 {
+        let _ = (try port_guest_mem.zero(va, len)).is_ok()
+    }
+    heap_free(mut st, va)
+}
+
+priv fn heap_alloc_bytes(mut st: NcryptExtState, data: [u8]) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let va = heap_alloc_zero(mut st, data.len())
+    if va != 0u64 && data.len() > 0u64 {
+        if !guest_write_bytes_raw(va, data) {
+            heap_free(mut st, va)
+            return 0u64
+        }
+    }
+    va
+}
+
+priv fn heap_alloc_wstr_z(mut st: NcryptExtState, text: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let raw = wide_bytes(text)
+    heap_alloc_bytes(mut st, raw)
+}
+
+priv fn local_alloc_or_heap(mut st: NcryptExtState, flags: u32, size: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    let req = if size == 0u64 { 1u64 } else { size }
+    match NcryptExtHost.local_alloc(flags, req) {
+        .Some(va) => va
+        .None => {
+            let va = heap_alloc_zero(mut st, req)
+            if va != 0u64 {
+                let _ = st.local_heap_allocs.insert(va)
+            }
+            va
+        }
+    }
+}
+
+priv fn local_free_or_heap(mut st: NcryptExtState, va: u64)
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if va == 0u64 { return }
+    if st.local_heap_allocs.remove(va) {
+        heap_free(mut st, va)
+        return
+    }
+    NcryptExtHost.local_free(va)
+}
+
+/// Parsed 24-byte Win64 `NCryptAllocPara`.
+@derive(Copy, Eq, Show)
+pub struct NCryptAllocPara {
+    pub cb_size: u32
+    pub pfn_alloc: u64
+    pub pfn_free: u64
+}
+
+priv fn read_alloc_para(va: u64) -> Result<Option<NCryptAllocPara>, i32>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if va == 0u64 { return .Ok(.None) }
+    if !guest_readable(va, 24u64) { return .Err(NTE_INVALID_PARAMETER) }
+    let .Some(cb_size) = guest_read_u32_raw(va) else { return .Err(NTE_INVALID_PARAMETER) }
+    let .Some(pfn_alloc) = guest_read_u64_raw(va + 8u64) else { return .Err(NTE_INVALID_PARAMETER) }
+    let .Some(pfn_free) = guest_read_u64_raw(va + 16u64) else { return .Err(NTE_INVALID_PARAMETER) }
+    if cb_size != NCRYPT_ALLOC_PARA_SIZE || pfn_alloc == 0u64 || pfn_free == 0u64 {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    .Ok(.Some(NCryptAllocPara { cb_size, pfn_alloc, pfn_free }))
+}
+
+priv fn alloc_output(
+    mut st: NcryptExtState,
+    mem_para: Option<NCryptAllocPara>,
+    bytes: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    let alloc_len = max64(bytes.len(), 1u64)
+    let out_va: u64 = match mem_para {
+        .Some(para) => {
+            let args = GuestCallArgs { a0: alloc_len }
+            let .Some(va) = NcryptExtHost.call_guest(para.pfn_alloc, args) else {
+                return .Err(NTE_NO_MEMORY)
+            }
+            if va == 0u64 || !guest_writable(va, alloc_len) {
+                return .Err(NTE_NO_MEMORY)
+            }
+            va
+        }
+        .None => {
+            let va = local_alloc_or_heap(mut st, LPTR, alloc_len)
+            if va == 0u64 || !guest_writable(va, alloc_len) {
+                return .Err(NTE_NO_MEMORY)
+            }
+            va
+        }
+    }
+    if bytes.len() > 0u64 {
+        if !guest_write_bytes_raw(out_va, bytes) {
+            return .Err(NTE_NO_MEMORY)
+        }
+    }
+    .Ok(out_va)
+}
+
+priv fn free_output(mut st: NcryptExtState, mem_para: Option<NCryptAllocPara>, va: u64)
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if va == 0u64 { return }
+    match mem_para {
+        .Some(para) => {
+            let _ = NcryptExtHost.call_guest(para.pfn_free, GuestCallArgs { a0: va })
+        }
+        .None => local_free_or_heap(mut st, va)
+    }
+}
+
+/// Parsed 16-byte Win64 `NCryptBuffer` entry.
+pub struct ParsedNCryptBuffer {
+    pub buffer_type: u32
+    pub data: Vec<u8>
+}
+
+priv fn extract_key_name_from_params(params_va: u64) -> Option<str>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if params_va == 0u64 || !guest_readable(params_va, NCRYPT_BUFFER_DESC_SIZE) { return .None }
+    let .Some(c_buffers) = guest_read_u32_raw(params_va + 4u64) else { return .None }
+    let .Some(p_buffers) = guest_read_u64_raw(params_va + 8u64) else { return .None }
+    if c_buffers == 0u32 || p_buffers == 0u64 || c_buffers > 256u32 { return .None }
+    let .Some(total) = checked_mul64(c_buffers.to_u64(), NCRYPT_BUFFER_SIZE) else { return .None }
+    if !guest_readable(p_buffers, total) { return .None }
+    for i in 0u64..c_buffers.to_u64() {
+        let off = p_buffers + i * NCRYPT_BUFFER_SIZE
+        let .Some(cb_buf) = guest_read_u32_raw(off) else { return .None }
+        let .Some(btype) = guest_read_u32_raw(off + 4u64) else { return .None }
+        let .Some(pv_buf) = guest_read_u64_raw(off + 8u64) else { return .None }
+        if btype == NCRYPTBUFFER_PKCS_KEY_NAME && pv_buf != 0u64 && cb_buf >= 2u32 && cb_buf <= 4096u32 {
+            let units_len = (cb_buf / 2u32).to_u64()
+            if !guest_readable(pv_buf, units_len * 2u64) { return .None }
+            let raw: Vec<u8> = Vec.with_capacity(units_len * 2u64)
+            for j in 0u64..units_len {
+                let .Some(u) = guest_read_u16_raw(pv_buf + j * 2u64) else { return .None }
+                if u == 0u16 { break }
+                raw.push_u16_le(u)
+            }
+            return (try win32_rt_base.utf16le_to_utf8_lossy(raw)).ok()
+        }
+    }
+    .None
+}

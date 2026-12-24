@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs and submodules
+// ({notify175,protect,protect215,retail50,ssl}.rs).
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// `win32_ncrypt_ext`: Wave W4 slot `0x6B` (`0xFFFF_4000_6B00_0000`) singleton
+/// slice covering all `131` `ncrypt.dll` `impl` (`real`+`partial`) exports in
+/// `db/win32_apis.tsv` (`76` local `.FnPtr` [`43` `NCrypt*` + `33` `Ssl*`, `33`
+/// `real` + `43` `partial`] + `55` `.Forward` aliases to `bcrypt.dll` [all
+/// `real`], `0` fixed ordinals, `0` `DataPtr`, `0` omitted; `7` TSV `stub`
+/// rows intentionally omitted).
+///
+/// Strict leaf library (`caps: []`, `ffi: Ffi { symbols: [] }`): zero C/ObjC
+/// sources, zero `libs`/`frameworks`, zero `std.crypto` or `pkg/tls`, zero
+/// `port_metal4`/`Metal`/`objc2`, zero new TLS or process-global slots, dense
+/// `0x00`-top-byte `u32` handle IDs (zero `*_TAG: u64` top-byte constants),
+/// unaligned-safe `port_guest_mem` (`align 1`), and caller-owned
+/// `NcryptExtState` with idempotent `.destroy()`.
+///
+/// Real cryptographic primitives (CSPRNG, MD5/SHA-1/SHA-256/SHA-384/SHA-512
+/// hash and HMAC, PBKDF2, AES-ECB/CBC/CTR, RSA PKCS#1/PSS verify, constant-time
+/// equality, and secure zeroing) delegate to `win32_bcrypt` (`BcryptAppleFfi`
+/// and local fallback `BcryptState`). Extended BCrypt/RSA/ECDSA/ECDH/AEAD,
+/// CAPI 1.0, event handle, certificate private-key, and guest PE module
+/// operations delegate through `pub service NcryptExtHost` (default
+/// `.Unavailable`, fail-closed).
+Package {
+    name: "win32_ncrypt_ext"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_bcrypt", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

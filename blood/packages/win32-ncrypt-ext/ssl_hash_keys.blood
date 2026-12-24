@@ -1,0 +1,1143 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt/ssl.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec and include/ncrypt.h
+// (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// CNG SSL handshake hashing, PRF/EAP/EKM derivation, ephemeral/private key
+/// opening, key export/import (including `PFSL` v2 `OpaqueTransport` via
+/// AES-256-CBC-PKCS7 + EtM HMAC-SHA256 on `BcryptAppleFfi`), and key properties.
+namespace win32_ncrypt_ext
+
+priv const PFSL_MAGIC_0: u8 = 0x50u8 // 'P'
+priv const PFSL_MAGIC_1: u8 = 0x46u8 // 'F'
+priv const PFSL_MAGIC_2: u8 = 0x53u8 // 'S'
+priv const PFSL_MAGIC_3: u8 = 0x4Cu8 // 'L'
+priv const PFSL_VERSION: u8 = 2u8
+priv const OPAQUE_KIND_MASTER: u8 = 1u8
+priv const OPAQUE_KIND_SESSION: u8 = 2u8
+priv const OPAQUE_HEADER_LEN: u64 = 15u64
+priv const OPAQUE_IV_LEN: u64 = 16u64
+priv const OPAQUE_MAC_LEN: u64 = 32u64
+
+priv fn ensure_ssl_transport_key(mut st: NcryptExtState) -> bool
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if st.ssl.transport_key.len() == 32u64 { return true }
+    let .Some(k) = crypto_random_bytes(32u64) else { return false }
+    st.ssl.transport_key = move k
+    true
+}
+
+priv fn derive_ssl_transport_subkeys(mut st: NcryptExtState) -> Option<ProtectSubkeys>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if !ensure_ssl_transport_key(mut st) { return .None }
+    let ek_in: Vec<u8> = []
+    ek_in.push_str("pf-ssl-transport-enc-v2")
+    let mk_in: Vec<u8> = []
+    mk_in.push_str("pf-ssl-transport-mac-v2")
+    let ek = crypto_hmac(.Sha256, st.ssl.transport_key, ek_in)
+    let mk = crypto_hmac(.Sha256, st.ssl.transport_key, mk_in)
+    match (ek, mk) {
+        (.Some(e), .Some(m)) => .Some(ProtectSubkeys { enc_key: move e, mac_key: move m })
+        _ => .None
+    }
+}
+
+priv fn seal_opaque_transport(
+    mut st: NcryptExtState,
+    kind_id: u8,
+    protocol: u32,
+    suite: u32,
+    flag_byte: u8,
+    payload: [u8],
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let .Some(sk0) = derive_ssl_transport_subkeys(mut st) else { return .Err(NTE_INTERNAL_ERROR) }
+    let sk = move sk0
+    let .Some(iv) = crypto_random_bytes(OPAQUE_IV_LEN) else {
+        win32_bcrypt.secure_zero(mut sk.enc_key)
+        win32_bcrypt.secure_zero(mut sk.mac_key)
+        return .Err(NTE_INTERNAL_ERROR)
+    }
+    let header: Vec<u8> = Vec.with_capacity(OPAQUE_HEADER_LEN)
+    header.push_byte(PFSL_MAGIC_0)
+    header.push_byte(PFSL_MAGIC_1)
+    header.push_byte(PFSL_MAGIC_2)
+    header.push_byte(PFSL_MAGIC_3)
+    header.push_byte(PFSL_VERSION)
+    header.push_byte(kind_id)
+    header.push_u32_le(protocol)
+    header.push_u32_le(suite)
+    header.push_byte(flag_byte)
+
+    let ct_opt = crypto_aes_cbc_pkcs7(true, sk.enc_key, iv, payload)
+    win32_bcrypt.secure_zero(mut sk.enc_key)
+    let .Some(ct) = ct_opt else {
+        win32_bcrypt.secure_zero(mut sk.mac_key)
+        return .Err(NTE_INTERNAL_ERROR)
+    }
+    let mac_in: Vec<u8> = Vec.with_capacity(OPAQUE_HEADER_LEN + OPAQUE_IV_LEN + ct.len())
+    vec_push_slice(mut mac_in, header)
+    vec_push_slice(mut mac_in, iv)
+    vec_push_slice(mut mac_in, ct)
+    let mac_opt = crypto_hmac(.Sha256, sk.mac_key, mac_in)
+    win32_bcrypt.secure_zero(mut sk.mac_key)
+    let .Some(mac) = mac_opt else { return .Err(NTE_INTERNAL_ERROR) }
+
+    let out = vec_from_slice(header)
+    vec_push_slice(mut out, iv)
+    vec_push_slice(mut out, ct)
+    vec_push_slice(mut out, mac)
+    .Ok(move out)
+}
+
+priv fn open_opaque_transport(
+    mut st: NcryptExtState,
+    provider: u64,
+    blob: [u8],
+) -> Result<SslKey, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let min_len = OPAQUE_HEADER_LEN + OPAQUE_IV_LEN + 16u64 + OPAQUE_MAC_LEN
+    if blob.len() < min_len { return .Err(NTE_BAD_DATA) }
+    if blob[0] != PFSL_MAGIC_0 || blob[1] != PFSL_MAGIC_1 || blob[2] != PFSL_MAGIC_2
+        || blob[3] != PFSL_MAGIC_3 || blob[4] != PFSL_VERSION
+    {
+        return .Err(NTE_BAD_DATA)
+    }
+    let kind_id = blob[5]
+    let protocol = read_u32_le(blob, 6u64) ?? 0u32
+    let suite = read_u32_le(blob, 10u64) ?? 0u32
+    let flag_byte = blob[14]
+    if flag_byte > 1u8 { return .Err(NTE_BAD_DATA) }
+    let .Some(info) = suite_crypto(protocol, suite) else { return .Err(NTE_BAD_DATA) }
+    let ct_start = OPAQUE_HEADER_LEN + OPAQUE_IV_LEN
+    let ct_end = blob.len() - OPAQUE_MAC_LEN
+    let ct_len = ct_end - ct_start
+    if ct_len < 16u64 || (ct_len % 16u64) != 0u64 { return .Err(NTE_BAD_DATA) }
+
+    let .Some(sk0) = derive_ssl_transport_subkeys(mut st) else { return .Err(NTE_INTERNAL_ERROR) }
+    let sk = move sk0
+    let mac_in = vec_slice_copy(blob, 0u64, ct_end)
+    let got_mac = vec_slice_copy(blob, ct_end, blob.len())
+    let exp_mac_opt = crypto_hmac(.Sha256, sk.mac_key, mac_in)
+    win32_bcrypt.secure_zero(mut sk.mac_key)
+    let .Some(exp_mac) = exp_mac_opt else {
+        win32_bcrypt.secure_zero(mut sk.enc_key)
+        return .Err(NTE_INTERNAL_ERROR)
+    }
+    if !win32_bcrypt.consttime_eq(exp_mac, got_mac) {
+        win32_bcrypt.secure_zero(mut sk.enc_key)
+        return .Err(NTE_BAD_DATA)
+    }
+    let iv = vec_slice_copy(blob, OPAQUE_HEADER_LEN, ct_start)
+    let ct = vec_slice_copy(blob, ct_start, ct_end)
+    let plain_opt = crypto_aes_cbc_pkcs7(false, sk.enc_key, iv, ct)
+    win32_bcrypt.secure_zero(mut sk.enc_key)
+    let .Some(plain0) = plain_opt else { return .Err(NTE_BAD_DATA) }
+    let plain = move plain0
+
+    if kind_id == OPAQUE_KIND_MASTER {
+        if plain.len() < 2u64 {
+            win32_bcrypt.secure_zero(mut plain)
+            return .Err(NTE_BAD_DATA)
+        }
+        let slen = (read_u16_le(plain, 0u64) ?? 0u16).to_u64()
+        if plain.len() != 2u64 + slen || slen == 0u64 {
+            win32_bcrypt.secure_zero(mut plain)
+            return .Err(NTE_BAD_DATA)
+        }
+        let sec = vec_slice_copy(plain, 2u64, plain.len())
+        win32_bcrypt.secure_zero(mut plain)
+        .Ok(SslKey {
+            provider
+            kind: .MasterKey {
+                protocol
+                suite
+                cipher: info.cipher
+                prf: info.prf
+                is_server: flag_byte != 0u8
+                secret: move sec
+            }
+        })
+    } else if kind_id == OPAQUE_KIND_SESSION {
+        if plain.len() < 4u64 {
+            win32_bcrypt.secure_zero(mut plain)
+            return .Err(NTE_BAD_DATA)
+        }
+        let klen = (read_u16_le(plain, 0u64) ?? 0u16).to_u64()
+        if plain.len() < 4u64 + klen {
+            win32_bcrypt.secure_zero(mut plain)
+            return .Err(NTE_BAD_DATA)
+        }
+        let ivlen = (read_u16_le(plain, 2u64 + klen) ?? 0u16).to_u64()
+        if plain.len() != 4u64 + klen + ivlen
+            || klen != info.cipher.key_len()
+            || ivlen != info.cipher.iv_len()
+        {
+            win32_bcrypt.secure_zero(mut plain)
+            return .Err(NTE_BAD_DATA)
+        }
+        let sk_bytes = vec_slice_copy(plain, 2u64, 2u64 + klen)
+        let iv_bytes = vec_slice_copy(plain, 4u64 + klen, plain.len())
+        win32_bcrypt.secure_zero(mut plain)
+        .Ok(SslKey {
+            provider
+            kind: .SessionKey {
+                protocol
+                suite
+                cipher: info.cipher
+                is_write: flag_byte != 0u8
+                key: move sk_bytes
+                iv: move iv_bytes
+            }
+        })
+    } else {
+        win32_bcrypt.secure_zero(mut plain)
+        .Err(NTE_BAD_DATA)
+    }
+}
+
+pub struct SslParams {
+    pub client_random: Option<Vec<u8>>
+    pub server_random: Option<Vec<u8>>
+    pub highest_version: Option<u32>
+    pub clear_key: Option<Vec<u8>>
+    pub session_hash: Option<Vec<u8>>
+}
+
+priv fn parse_ssl_params(desc_va: u64) -> Result<SslParams, i32>
+    needs { port_guest_mem.GuestMemSys, NcryptExtHost }
+{
+    if desc_va == 0u64 || !guest_readable(desc_va, NCRYPT_BUFFER_DESC_SIZE) {
+        return .Err(NTE_INVALID_PARAMETER)
+    }
+    let ver = guest_read_u32_raw(desc_va) ?? 1u32
+    let count = guest_read_u32_raw(desc_va + 4u64) ?? 0u32
+    let p_bufs = guest_read_u64_raw(desc_va + 8u64) ?? 0u64
+    if ver != NCRYPTBUFFER_VERSION || count > 64u32 { return .Err(NTE_INVALID_PARAMETER) }
+    if count > 0u32 {
+        if p_bufs == 0u64 || !guest_readable(p_bufs, count.to_u64() * NCRYPT_BUFFER_SIZE) {
+            return .Err(NTE_INVALID_PARAMETER)
+        }
+    }
+    let parsed = SslParams {
+        client_random: .None
+        server_random: .None
+        highest_version: .None
+        clear_key: .None
+        session_hash: .None
+    }
+    for i in 0u64..count.to_u64() {
+        let off = p_bufs + i * NCRYPT_BUFFER_SIZE
+        let len = (guest_read_u32_raw(off) ?? 0u32).to_u64()
+        let btype = guest_read_u32_raw(off + 4u64) ?? 0u32
+        let pv = guest_read_u64_raw(off + 8u64) ?? 0u64
+        if len > 4096u64 { return .Err(NTE_INVALID_PARAMETER) }
+        let data: Vec<u8> = if len == 0u64 {
+            []
+        } else {
+            if pv == 0u64 { return .Err(NTE_INVALID_PARAMETER) }
+            match guest_read_bytes(pv, len) {
+                .Some(v) => move v
+                .None => return .Err(NTE_INVALID_PARAMETER)
+            }
+        }
+        if btype == NCRYPTBUFFER_SSL_CLIENT_RANDOM {
+            if parsed.client_random.is_some() || data.is_empty() { return .Err(NTE_INVALID_PARAMETER) }
+            parsed.client_random = .Some(move data)
+        } else if btype == NCRYPTBUFFER_SSL_SERVER_RANDOM {
+            if parsed.server_random.is_some() || data.is_empty() { return .Err(NTE_INVALID_PARAMETER) }
+            parsed.server_random = .Some(move data)
+        } else if btype == NCRYPTBUFFER_SSL_HIGHEST_VERSION {
+            if parsed.highest_version.is_some() { return .Err(NTE_INVALID_PARAMETER) }
+            if data.len() == 2u64 {
+                parsed.highest_version = .Some((read_u16_le(data, 0u64) ?? 0u16).to_u32())
+            } else if data.len() == 4u64 {
+                parsed.highest_version = .Some(read_u32_le(data, 0u64) ?? 0u32)
+            } else {
+                return .Err(NTE_INVALID_PARAMETER)
+            }
+        } else if btype == NCRYPTBUFFER_SSL_CLEAR_KEY {
+            if parsed.clear_key.is_some() || data.is_empty() { return .Err(NTE_INVALID_PARAMETER) }
+            parsed.clear_key = .Some(move data)
+        } else if btype == NCRYPTBUFFER_SSL_SESSION_HASH {
+            if parsed.session_hash.is_some() || data.is_empty() { return .Err(NTE_INVALID_PARAMETER) }
+            parsed.session_hash = .Some(move data)
+        }
+    }
+    .Ok(move parsed)
+}
+
+priv fn alloc_ssl_prop_buf(
+    mut st: NcryptExtState,
+    data: [u8],
+    out_va: u64,
+    out_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let buf_va = heap_alloc_bytes(mut st, data)
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let _ = st.ssl.buffers.insert(buf_va)
+    let _ = guest_write_u64_raw(out_va, buf_va)
+    let _ = guest_write_u32_raw(out_len_va, data.len().to_u32())
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Handshake hashes, finished hash, EAP key block, export keying material
+// ---------------------------------------------------------------------------
+
+pub fn ssl_create_handshake_hash(
+    mut st: NcryptExtState,
+    provider: u64,
+    out_va: u64,
+    protocol: u32,
+    suite: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 || !guest_writable(out_va, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(out_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let .Some(info) = suite_crypto(protocol, suite) else { return NTE_NOT_FOUND }
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return NTE_NO_MEMORY }
+    st.ssl.hashes.insert(h, HandshakeHash { provider, protocol, digest: info.prf, transcript: [] })
+    let _ = guest_write_u64_raw(out_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_hash_handshake(
+    mut st: NcryptExtState,
+    provider: u64,
+    hash_h: u64,
+    input_va: u64,
+    input_len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let len = input_len.to_u64()
+    if len != 0u64 && (input_va == 0u64 || !guest_readable(input_va, len)) {
+        return NTE_INVALID_PARAMETER
+    }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let .Some(entry) = st.ssl.hashes.remove(hash_h) else { return NTE_INVALID_HANDLE }
+    if entry.provider != provider {
+        st.ssl.hashes.insert(hash_h, move entry)
+        return NTE_INVALID_HANDLE
+    }
+    if len != 0u64 {
+        let total = checked_add64(entry.transcript.len(), len)
+        let ok_len = match total {
+            .Some(t) => t <= MAX_HANDSHAKE_TRANSCRIPT
+            .None => false
+        }
+        if !ok_len {
+            st.ssl.hashes.insert(hash_h, move entry)
+            return NTE_NO_MEMORY
+        }
+        match guest_read_bytes_raw(input_va, len) {
+            .Some(data) => vec_push_slice(mut entry.transcript, data)
+            .None => {
+                st.ssl.hashes.insert(hash_h, move entry)
+                return NTE_INVALID_PARAMETER
+            }
+        }
+    }
+    st.ssl.hashes.insert(hash_h, move entry)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_compute_session_hash(
+    st: NcryptExtState,
+    provider: u64,
+    hash_h: u64,
+    protocol: u32,
+    output_va: u64,
+    output_len: u32,
+    result_len_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if result_len_va == 0u64 || !guest_writable(result_len_va, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    if output_va != 0u64 && output_len != 0u32
+        && spans_overlap(output_va, output_len.to_u64(), result_len_va, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let .Some(entry) = st.ssl.hashes.get_view(hash_h) else { return NTE_INVALID_HANDLE }
+    if entry.provider != provider { return NTE_INVALID_HANDLE }
+    if protocol != entry.protocol { return NTE_INVALID_PARAMETER }
+    let need = entry.digest.len().to_u32()
+    if output_va == 0u64 {
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return ERROR_SUCCESS
+    }
+    if output_len < need {
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return NTE_BUFFER_TOO_SMALL
+    }
+    if !guest_writable(output_va, need.to_u64()) { return NTE_INVALID_PARAMETER }
+    let .Some(digest) = crypto_hash_bytes(entry.digest, entry.transcript) else {
+        return NTE_INTERNAL_ERROR
+    }
+    let _ = guest_write_bytes_raw(output_va, digest)
+    let _ = guest_write_u32_raw(result_len_va, need)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_create_client_auth_hash(
+    mut st: NcryptExtState,
+    provider: u64,
+    out_va: u64,
+    protocol: u32,
+    suite: u32,
+    hash_alg_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if out_va == 0u64 || !guest_writable(out_va, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(out_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(alg_name) = read_wide_lossy(hash_alg_va, 64u64) else { return NTE_INVALID_PARAMETER }
+    let .Some(digest) = Digest.from_name(alg_name) else { return NTE_NOT_SUPPORTED }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    if suite_crypto(protocol, suite).is_none() { return NTE_NOT_FOUND }
+    let h = alloc_handle(mut st)
+    if h == 0u64 { return NTE_NO_MEMORY }
+    st.ssl.hashes.insert(h, HandshakeHash { provider, protocol, digest, transcript: [] })
+    let _ = guest_write_u64_raw(out_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_compute_client_auth_hash(
+    st: NcryptExtState,
+    provider: u64,
+    master_key: u64,
+    hash_h: u64,
+    alg_id_va: u64,
+    output_va: u64,
+    output_len: u32,
+    result_len_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if result_len_va == 0u64 || !guest_writable(result_len_va, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    if output_va != 0u64 && output_len != 0u32
+        && spans_overlap(output_va, output_len.to_u64(), result_len_va, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(alg_name) = read_wide_lossy(alg_id_va, 64u64) else { return NTE_INVALID_PARAMETER }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let master_proto = match st.ssl.keys.get_view(master_key) {
+        .Some(sk) => {
+            if sk.provider != provider { return NTE_INVALID_HANDLE }
+            match sk.kind {
+                .MasterKey { protocol, .. } => protocol
+                _ => return NTE_INVALID_HANDLE
+            }
+        }
+        .None => return NTE_INVALID_HANDLE
+    }
+    let .Some(entry) = st.ssl.hashes.get_view(hash_h) else { return NTE_INVALID_HANDLE }
+    if entry.provider != provider { return NTE_INVALID_HANDLE }
+    if entry.protocol != master_proto { return NTE_INVALID_PARAMETER }
+    let d_alg = match Digest.from_name(alg_name) {
+        .Some(d) => d
+        .None => {
+            let up = ascii_upper_str(alg_name)
+            match up {
+                "RSA" | "ECDSA" | "ECDSA_P256" | "ECDSA_P384" | "ECDSA_P521" | "DSA" => entry.digest
+                _ => return NTE_NOT_SUPPORTED
+            }
+        }
+    }
+    let need = d_alg.len().to_u32()
+    if output_va == 0u64 {
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return ERROR_SUCCESS
+    }
+    if output_len < need {
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return NTE_BUFFER_TOO_SMALL
+    }
+    if !guest_writable(output_va, need.to_u64()) { return NTE_INVALID_PARAMETER }
+    let .Some(digest) = crypto_hash_bytes(d_alg, entry.transcript) else { return NTE_INTERNAL_ERROR }
+    let _ = guest_write_bytes_raw(output_va, digest)
+    let _ = guest_write_u32_raw(result_len_va, need)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_compute_finished_hash(
+    st: NcryptExtState,
+    provider: u64,
+    master_key: u64,
+    hash_h: u64,
+    output_va: u64,
+    output_len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let is_client = if flags == NCRYPT_SSL_CLIENT_FLAG {
+        true
+    } else if flags == NCRYPT_SSL_SERVER_FLAG {
+        false
+    } else {
+        return NTE_BAD_FLAGS
+    }
+    let olen = output_len.to_u64()
+    if output_va == 0u64 || olen == 0u64 || olen > 64u64 || !guest_writable(output_va, olen) {
+        return NTE_INVALID_PARAMETER
+    }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let protocol = 0u32
+    let prf: Digest = .Sha256
+    let secret: Vec<u8> = []
+    match st.ssl.keys.get_view(master_key) {
+        .Some(sk) => {
+            if sk.provider != provider { return NTE_INVALID_HANDLE }
+            match sk.kind {
+                .MasterKey { protocol: p, prf: pf, secret: sec, .. } => {
+                    protocol = p
+                    prf = pf
+                    secret = vec_from_slice(sec)
+                }
+                _ => return NTE_INVALID_HANDLE
+            }
+        }
+        .None => return NTE_INVALID_HANDLE
+    }
+    let td: Vec<u8> = match st.ssl.hashes.get_view(hash_h) {
+        .Some(entry) => {
+            if entry.provider != provider {
+                win32_bcrypt.secure_zero(mut secret)
+                return NTE_INVALID_HANDLE
+            }
+            if entry.protocol != protocol {
+                win32_bcrypt.secure_zero(mut secret)
+                return NTE_INVALID_PARAMETER
+            }
+            match crypto_hash_bytes(prf, entry.transcript) {
+                .Some(d) => move d
+                .None => {
+                    win32_bcrypt.secure_zero(mut secret)
+                    return NTE_INTERNAL_ERROR
+                }
+            }
+        }
+        .None => {
+            win32_bcrypt.secure_zero(mut secret)
+            return NTE_INVALID_HANDLE
+        }
+    }
+
+    let verify_data: Vec<u8> = if protocol == 0x0303u32 {
+        let lbl = if is_client { "client finished" } else { "server finished" }
+        let seed: Vec<u8> = Vec.with_capacity(lbl.len() + td.len())
+        seed.push_str(lbl)
+        vec_push_slice(mut seed, td)
+        let r = p_hash(prf, secret, seed, olen)
+        win32_bcrypt.secure_zero(mut secret)
+        match r {
+            .Some(v) => move v
+            .None => return NTE_INTERNAL_ERROR
+        }
+    } else if protocol == 0x0304u32 {
+        if olen != prf.len() {
+            win32_bcrypt.secure_zero(mut secret)
+            return NTE_INVALID_PARAMETER
+        }
+        let empty: [u8; 0] = []
+        let fk_opt = hkdf_expand_label(prf, secret, "finished", empty, prf.len())
+        win32_bcrypt.secure_zero(mut secret)
+        let .Some(fk0) = fk_opt else { return NTE_INTERNAL_ERROR }
+        let fk = move fk0
+        let r = crypto_hmac(prf, fk, td)
+        win32_bcrypt.secure_zero(mut fk)
+        match r {
+            .Some(v) => move v
+            .None => return NTE_INTERNAL_ERROR
+        }
+    } else {
+        win32_bcrypt.secure_zero(mut secret)
+        return NTE_NOT_SUPPORTED
+    }
+    let _ = guest_write_bytes_raw(output_va, verify_data)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_compute_eap_key_block(
+    st: NcryptExtState,
+    provider: u64,
+    master_key: u64,
+    randoms_va: u64,
+    randoms_len: u32,
+    output_va: u64,
+    output_len: u32,
+    result_len_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if result_len_va == 0u64 || !guest_writable(result_len_va, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    if output_va != 0u64 && output_len != 0u32
+        && spans_overlap(output_va, output_len.to_u64(), result_len_va, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 && flags != NCRYPT_SSL_CLIENT_FLAG && flags != NCRYPT_SSL_SERVER_FLAG {
+        return NTE_BAD_FLAGS
+    }
+    let rlen = randoms_len.to_u64()
+    if randoms_va == 0u64 || rlen == 0u64 || rlen > 1024u64 { return NTE_INVALID_PARAMETER }
+    let .Some(rand_bytes) = guest_read_bytes(randoms_va, rlen) else { return NTE_INVALID_PARAMETER }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+
+    let prf: Digest = .Sha256
+    let secret: Vec<u8> = []
+    match st.ssl.keys.get_view(master_key) {
+        .Some(sk) => {
+            if sk.provider != provider { return NTE_INVALID_HANDLE }
+            match sk.kind {
+                .MasterKey { protocol: p, prf: pf, secret: sec, .. } => {
+                    if p != 0x0303u32 { return NTE_NOT_SUPPORTED }
+                    prf = pf
+                    secret = vec_from_slice(sec)
+                }
+                _ => return NTE_INVALID_HANDLE
+            }
+        }
+        .None => return NTE_INVALID_HANDLE
+    }
+    let need = 192u32
+    if output_va == 0u64 {
+        win32_bcrypt.secure_zero(mut secret)
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return ERROR_SUCCESS
+    }
+    if output_len < need {
+        win32_bcrypt.secure_zero(mut secret)
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return NTE_BUFFER_TOO_SMALL
+    }
+    if !guest_writable(output_va, 192u64) {
+        win32_bcrypt.secure_zero(mut secret)
+        return NTE_INVALID_PARAMETER
+    }
+    let seed: Vec<u8> = Vec.with_capacity(21u64 + rlen)
+    seed.push_str("client EAP encryption")
+    vec_push_slice(mut seed, rand_bytes)
+    let k_opt = p_hash(prf, secret, seed, 128u64)
+    win32_bcrypt.secure_zero(mut secret)
+    let empty: [u8; 0] = []
+    let iv_opt = p_hash(prf, empty, seed, 64u64)
+    match (k_opt, iv_opt) {
+        (.Some(rk), .Some(riv)) => {
+            let rkm = move rk
+            let rivm = move riv
+            let _ = guest_write_bytes_raw(output_va, rkm)
+            let _ = guest_write_bytes_raw(output_va + 128u64, rivm)
+            win32_bcrypt.secure_zero(mut rkm)
+            win32_bcrypt.secure_zero(mut rivm)
+            let _ = guest_write_u32_raw(result_len_va, need)
+            ERROR_SUCCESS
+        }
+        _ => NTE_INTERNAL_ERROR
+    }
+}
+
+pub fn ssl_export_keying_material(
+    st: NcryptExtState,
+    provider: u64,
+    master_key: u64,
+    label_va: u64,
+    randoms_va: u64,
+    randoms_len: u32,
+    context_va: u64,
+    context_len: u16,
+    output_va: u64,
+    output_len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(label_bytes) = read_ascii_z(label_va, 256u64) else { return NTE_INVALID_PARAMETER }
+    if label_bytes.is_empty() { return NTE_INVALID_PARAMETER }
+    let rlen = randoms_len.to_u64()
+    if randoms_va == 0u64 || rlen == 0u64 || rlen > 1024u64 { return NTE_INVALID_PARAMETER }
+    let .Some(rand_bytes) = guest_read_bytes(randoms_va, rlen) else { return NTE_INVALID_PARAMETER }
+    if context_va == 0u64 && context_len != 0u16 { return NTE_INVALID_PARAMETER }
+    let clen = context_len.to_u64()
+    let ctx_bytes: Vec<u8> = if context_va != 0u64 && clen > 0u64 {
+        match guest_read_bytes(context_va, clen) {
+            .Some(v) => move v
+            .None => return NTE_INVALID_PARAMETER
+        }
+    } else {
+        []
+    }
+    let olen = output_len.to_u64()
+    if output_va == 0u64 || olen == 0u64 || olen > MAX_EXPORT_KEYING_LEN || !guest_writable(output_va, olen) {
+        return NTE_INVALID_PARAMETER
+    }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    let prf: Digest = .Sha256
+    let secret: Vec<u8> = []
+    match st.ssl.keys.get_view(master_key) {
+        .Some(sk) => {
+            if sk.provider != provider { return NTE_INVALID_HANDLE }
+            match sk.kind {
+                .MasterKey { protocol: p, prf: pf, secret: sec, .. } => {
+                    if p != 0x0303u32 { return NTE_NOT_SUPPORTED }
+                    prf = pf
+                    secret = vec_from_slice(sec)
+                }
+                _ => return NTE_INVALID_HANDLE
+            }
+        }
+        .None => return NTE_INVALID_HANDLE
+    }
+    let seed: Vec<u8> = Vec.with_capacity(label_bytes.len() + rlen + 2u64 + clen)
+    vec_push_slice(mut seed, label_bytes)
+    vec_push_slice(mut seed, rand_bytes)
+    if context_va != 0u64 {
+        push_u16_be(mut seed, context_len)
+        vec_push_slice(mut seed, ctx_bytes)
+    }
+    let res = p_hash(prf, secret, seed, olen)
+    win32_bcrypt.secure_zero(mut secret)
+    match res {
+        .Some(d) => {
+            let dm = move d
+            let _ = guest_write_bytes_raw(output_va, dm)
+            win32_bcrypt.secure_zero(mut dm)
+            ERROR_SUCCESS
+        }
+        .None => NTE_INTERNAL_ERROR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral/private key opening, export/import, key properties
+// ---------------------------------------------------------------------------
+
+pub fn ssl_create_ephemeral_key(
+    mut st: NcryptExtState,
+    provider: u64,
+    out_key_va: u64,
+    protocol: u32,
+    suite: u32,
+    key_type: u32,
+    key_bit_len: u32,
+    params_va: u64,
+    params_len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if out_key_va == 0u64 || !guest_writable(out_key_va, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(out_key_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if params_len != 0u32 {
+        if params_va == 0u64 || !guest_readable(params_va, params_len.to_u64()) {
+            return NTE_INVALID_PARAMETER
+        }
+        return NTE_NOT_SUPPORTED
+    }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+    if suite_crypto(protocol, suite).is_none() { return NTE_NOT_FOUND }
+    if suite == 0x009Cu32 || suite == 0x009Du32 { return NTE_NOT_SUPPORTED }
+
+    let (alg, bits) = if (key_type == 0u32 || key_type == TLS_CURVE_SECP256R1)
+        && (key_bit_len == 0u32 || key_bit_len == 256u32)
+    {
+        (AsymmetricAlg.EcdhP256, 256u32)
+    } else if (key_type == 0u32 || key_type == TLS_CURVE_SECP384R1)
+        && (key_bit_len == 384u32 || (key_type == TLS_CURVE_SECP384R1 && key_bit_len == 0u32))
+    {
+        (AsymmetricAlg.EcdhP384, 384u32)
+    } else if (key_type == 0u32 || key_type == TLS_CURVE_SECP521R1)
+        && (key_bit_len == 521u32 || (key_type == TLS_CURVE_SECP521R1 && key_bit_len == 0u32))
+    {
+        (AsymmetricAlg.EcdhP521, 521u32)
+    } else if key_type == TLS_CURVE_SECP256R1 || key_type == TLS_CURVE_SECP384R1
+        || key_type == TLS_CURVE_SECP521R1
+    {
+        return NTE_INVALID_PARAMETER
+    } else {
+        return NTE_NOT_SUPPORTED
+    }
+
+    let alg_h = match bc_open_alg(mut st, alg.alg_name()) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    let gen = bc_generate_key_pair(alg_h, bits)
+    bc_close_alg(mut st, alg_h)
+    let bk = match gen {
+        .Ok(k) => k
+        .Err(e) => return e
+    }
+    let fin = bc_finalize_key_pair(bk)
+    if fin != ERROR_SUCCESS {
+        bc_destroy_key(mut st, bk)
+        return fin
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 || !is_valid_ssl_provider(st, provider) {
+        bc_destroy_key(mut st, bk)
+        return if h == 0u64 { NTE_NO_MEMORY } else { NTE_INVALID_HANDLE }
+    }
+    st.ssl.keys.insert(h, SslKey {
+        provider
+        kind: .BcryptAsymmetric { bcrypt_key: bk, alg, bit_len: bits, has_private: true }
+    })
+    let _ = guest_write_u64_raw(out_key_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_open_private_key(
+    mut st: NcryptExtState,
+    provider: u64,
+    out_key_va: u64,
+    cert_ctx_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if out_key_va == 0u64 || !guest_writable(out_key_va, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(out_key_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    if cert_ctx_va == 0u64 || !guest_readable(cert_ctx_va, 40u64) { return NTE_INVALID_PARAMETER }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+
+    let acq_flags = CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG
+        | CRYPT_ACQUIRE_SILENT_FLAG
+        | CRYPT_ACQUIRE_COMPARE_KEY_FLAG
+    let ck = NcryptExtHost.cert_acquire_private_key(cert_ctx_va, acq_flags)
+    if !ck.ok || ck.key_handle == 0u64 { return NTE_NO_KEY }
+    if ck.key_spec != CERT_NCRYPT_KEY_SPEC { return NTE_NOT_SUPPORTED }
+    if !ck.caller_free && !retain_certificate_key(mut st, ck.key_handle) {
+        return NTE_NO_KEY
+    }
+
+    let alg_opt: Option<AsymmetricAlg> = .None
+    let bk = bc_null()
+    let bit_len = 0u32
+    let valid_key = false
+    match st.objects.get_view(ck.key_handle) {
+        .Some(.Key(k)) => {
+            if k.finalized && k.bcrypt_key.handle != 0u64 {
+                alg_opt = asymmetric_from_key_alg(k.alg)
+                bk = k.bcrypt_key
+                bit_len = k.bit_len
+                valid_key = true
+            }
+        }
+        _ => {}
+    }
+    if !valid_key {
+        let _ = ncrypt_free_object(mut st, ck.key_handle)
+        return NTE_NO_KEY
+    }
+    let .Some(alg) = alg_opt else {
+        let _ = ncrypt_free_object(mut st, ck.key_handle)
+        return NTE_NOT_SUPPORTED
+    }
+    if !is_valid_ssl_provider(st, provider) {
+        let _ = ncrypt_free_object(mut st, ck.key_handle)
+        return NTE_INVALID_HANDLE
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 {
+        let _ = ncrypt_free_object(mut st, ck.key_handle)
+        return NTE_NO_MEMORY
+    }
+    st.ssl.keys.insert(h, SslKey {
+        provider
+        kind: .CertPrivateKey { ncrypt_key: ck.key_handle, bcrypt_key: bk, alg, bit_len }
+    })
+    let _ = guest_write_u64_raw(out_key_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_export_key(
+    mut st: NcryptExtState,
+    provider: u64,
+    key_handle: u64,
+    blob_type_va: u64,
+    output_va: u64,
+    output_len: u32,
+    result_len_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if result_len_va == 0u64 || !guest_writable(result_len_va, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    if output_va != 0u64 && output_len != 0u32
+        && spans_overlap(output_va, output_len.to_u64(), result_len_va, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(blob_name) = read_wide_lossy(blob_type_va, 128u64) else { return NTE_INVALID_PARAMETER }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+
+    let use_public = false
+    let pub_bk = bc_null()
+    let pub_bt: str = ""
+    let seal_kind = 0u8
+    let seal_proto = 0u32
+    let seal_suite = 0u32
+    let seal_flag = 0u8
+    let seal_payload: Vec<u8> = []
+
+    match st.ssl.keys.get_view(key_handle) {
+        .None => return NTE_INVALID_HANDLE
+        .Some(k) => {
+            if k.provider != provider { return NTE_INVALID_HANDLE }
+            if blob_name == "ECCPUBLICBLOB" {
+                match k.kind {
+                    .BcryptAsymmetric { bcrypt_key, alg, .. } => {
+                        if !alg.is_ecc() { return NTE_NOT_SUPPORTED }
+                        use_public = true
+                        pub_bk = bcrypt_key
+                        pub_bt = "ECCPUBLICBLOB"
+                    }
+                    .CertPrivateKey { bcrypt_key, alg, .. } => {
+                        if !alg.is_ecc() { return NTE_NOT_SUPPORTED }
+                        use_public = true
+                        pub_bk = bcrypt_key
+                        pub_bt = "ECCPUBLICBLOB"
+                    }
+                    _ => return NTE_NOT_SUPPORTED
+                }
+            } else if blob_name == "RSAPUBLICBLOB" {
+                match k.kind {
+                    .BcryptAsymmetric { bcrypt_key, alg: .Rsa, .. } => {
+                        use_public = true
+                        pub_bk = bcrypt_key
+                        pub_bt = "RSAPUBLICBLOB"
+                    }
+                    .CertPrivateKey { bcrypt_key, alg: .Rsa, .. } => {
+                        use_public = true
+                        pub_bk = bcrypt_key
+                        pub_bt = "RSAPUBLICBLOB"
+                    }
+                    _ => return NTE_NOT_SUPPORTED
+                }
+            } else if blob_name == "PUBLICBLOB" {
+                match k.kind {
+                    .BcryptAsymmetric { bcrypt_key, alg, .. } => {
+                        use_public = true
+                        pub_bk = bcrypt_key
+                        pub_bt = if alg.is_ecc() { "ECCPUBLICBLOB" } else { "RSAPUBLICBLOB" }
+                    }
+                    .CertPrivateKey { bcrypt_key, alg, .. } => {
+                        use_public = true
+                        pub_bk = bcrypt_key
+                        pub_bt = if alg.is_ecc() { "ECCPUBLICBLOB" } else { "RSAPUBLICBLOB" }
+                    }
+                    _ => return NTE_NOT_SUPPORTED
+                }
+            } else if blob_name == "OpaqueTransport" {
+                match k.kind {
+                    .MasterKey { protocol, suite, is_server, secret, .. } => {
+                        seal_kind = OPAQUE_KIND_MASTER
+                        seal_proto = protocol
+                        seal_suite = suite
+                        seal_flag = if is_server { 1u8 } else { 0u8 }
+                        seal_payload.push_u16_le(secret.len().to_u16())
+                        vec_push_slice(mut seal_payload, secret)
+                    }
+                    .SessionKey { protocol, suite, is_write, key, iv, .. } => {
+                        seal_kind = OPAQUE_KIND_SESSION
+                        seal_proto = protocol
+                        seal_suite = suite
+                        seal_flag = if is_write { 1u8 } else { 0u8 }
+                        seal_payload.push_u16_le(key.len().to_u16())
+                        vec_push_slice(mut seal_payload, key)
+                        seal_payload.push_u16_le(iv.len().to_u16())
+                        vec_push_slice(mut seal_payload, iv)
+                    }
+                    _ => return NTE_NOT_SUPPORTED
+                }
+            } else {
+                return NTE_NOT_SUPPORTED
+            }
+        }
+    }
+
+    let bytes: Vec<u8> = if use_public {
+        match bc_export_key_bytes(mut st, pub_bk, pub_bt) {
+            .Ok(b) => move b
+            .Err(e) => return e
+        }
+    } else {
+        let r = seal_opaque_transport(mut st, seal_kind, seal_proto, seal_suite, seal_flag, seal_payload)
+        win32_bcrypt.secure_zero(mut seal_payload)
+        match r {
+            .Ok(b) => move b
+            .Err(e) => return e
+        }
+    }
+    let need = bytes.len().to_u32()
+    if output_va == 0u64 {
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return ERROR_SUCCESS
+    }
+    if output_len < need {
+        let _ = guest_write_u32_raw(result_len_va, need)
+        return NTE_BUFFER_TOO_SMALL
+    }
+    if !guest_write_bytes(output_va, bytes) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u32_raw(result_len_va, need)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_import_key(
+    mut st: NcryptExtState,
+    provider: u64,
+    out_key_va: u64,
+    blob_type_va: u64,
+    key_blob_va: u64,
+    key_blob_len: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if out_key_va == 0u64 || !guest_writable(out_key_va, 8u64) { return NTE_INVALID_PARAMETER }
+    let _ = guest_write_u64_raw(out_key_va, 0u64)
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(blob_name) = read_wide_lossy(blob_type_va, 128u64) else { return NTE_INVALID_PARAMETER }
+    let len = key_blob_len.to_u64()
+    if key_blob_va == 0u64 || len == 0u64 || len > 65536u64 { return NTE_INVALID_PARAMETER }
+    let .Some(blob) = guest_read_bytes(key_blob_va, len) else { return NTE_INVALID_PARAMETER }
+    if !is_valid_ssl_provider(st, provider) { return NTE_INVALID_HANDLE }
+
+    let new_key: SslKey = if blob_name == "ECCPUBLICBLOB" {
+        if blob.len() < 8u64 { return NTE_BAD_DATA }
+        let magic = read_u32_le(blob, 0u64) ?? 0u32
+        let (alg, bits) = if magic == BCRYPT_ECDH_PUBLIC_P256_MAGIC {
+            (AsymmetricAlg.EcdhP256, 256u32)
+        } else if magic == BCRYPT_ECDH_PUBLIC_P384_MAGIC {
+            (AsymmetricAlg.EcdhP384, 384u32)
+        } else if magic == BCRYPT_ECDH_PUBLIC_P521_MAGIC {
+            (AsymmetricAlg.EcdhP521, 521u32)
+        } else if magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC {
+            (AsymmetricAlg.EcdsaP256, 256u32)
+        } else if magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC {
+            (AsymmetricAlg.EcdsaP384, 384u32)
+        } else if magic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC {
+            (AsymmetricAlg.EcdsaP521, 521u32)
+        } else {
+            return NTE_BAD_DATA
+        }
+        let alg_h = match bc_open_alg(mut st, alg.alg_name()) {
+            .Ok(h) => h
+            .Err(e) => return e
+        }
+        let imp = bc_import_key_pair(mut st, alg_h, "ECCPUBLICBLOB", blob)
+        bc_close_alg(mut st, alg_h)
+        let bk = match imp {
+            .Ok(k) => k
+            .Err(e) => return e
+        }
+        SslKey { provider, kind: .BcryptAsymmetric { bcrypt_key: bk, alg, bit_len: bits, has_private: false } }
+    } else if blob_name == "RSAPUBLICBLOB" {
+        if blob.len() < 24u64 { return NTE_BAD_DATA }
+        let magic = read_u32_le(blob, 0u64) ?? 0u32
+        if magic != BCRYPT_RSAPUBLIC_MAGIC { return NTE_BAD_DATA }
+        let bits = read_u32_le(blob, 4u64) ?? 0u32
+        let alg_h = match bc_open_alg(mut st, "RSA") {
+            .Ok(h) => h
+            .Err(e) => return e
+        }
+        let imp = bc_import_key_pair(mut st, alg_h, "RSAPUBLICBLOB", blob)
+        bc_close_alg(mut st, alg_h)
+        let bk = match imp {
+            .Ok(k) => k
+            .Err(e) => return e
+        }
+        SslKey { provider, kind: .BcryptAsymmetric { bcrypt_key: bk, alg: .Rsa, bit_len: bits, has_private: false } }
+    } else if blob_name == "OpaqueTransport" {
+        match open_opaque_transport(mut st, provider, blob) {
+            .Ok(k) => move k
+            .Err(e) => return e
+        }
+    } else {
+        return NTE_NOT_SUPPORTED
+    }
+
+    let h = alloc_handle(mut st)
+    if h == 0u64 || !is_valid_ssl_provider(st, provider) {
+        match new_key.kind {
+            .BcryptAsymmetric { bcrypt_key, .. } => bc_destroy_key(mut st, bcrypt_key)
+            _ => {}
+        }
+        return if h == 0u64 { NTE_NO_MEMORY } else { NTE_INVALID_HANDLE }
+    }
+    st.ssl.keys.insert(h, move new_key)
+    let _ = guest_write_u64_raw(out_key_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn ssl_get_key_property(
+    mut st: NcryptExtState,
+    key_handle: u64,
+    property_va: u64,
+    output_va: u64,
+    output_len_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if output_va == 0u64 || output_len_va == 0u64
+        || !guest_writable(output_va, 8u64) || !guest_writable(output_len_va, 4u64)
+        || spans_overlap(output_va, 8u64, output_len_va, 4u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if flags != 0u32 { return NTE_BAD_FLAGS }
+    let .Some(prop) = read_wide_lossy(property_va, 256u64) else { return NTE_INVALID_PARAMETER }
+
+    let data: Vec<u8> = match st.ssl.keys.get_view(key_handle) {
+        .None => return NTE_INVALID_HANDLE
+        .Some(k) => match prop {
+            "Algorithm Name" => match k.kind {
+                .BcryptAsymmetric { alg, .. } => wide_bytes(alg.alg_name())
+                .CertPrivateKey { alg, .. } => wide_bytes(alg.alg_name())
+                .MasterKey { .. } => wide_bytes("TLS1_2_KDF")
+                .SessionKey { cipher, .. } => wide_bytes(cipher.alg_name())
+            }
+            "Algorithm Group" => match k.kind {
+                .BcryptAsymmetric { alg, .. } => wide_bytes(alg.alg_group())
+                .CertPrivateKey { alg, .. } => wide_bytes(alg.alg_group())
+                .SessionKey { cipher, .. } => wide_bytes(cipher.alg_name())
+                .MasterKey { .. } => return NTE_NOT_SUPPORTED
+            }
+            "Length" => match k.kind {
+                .BcryptAsymmetric { bit_len, .. } => u32_le_vec(bit_len)
+                .CertPrivateKey { bit_len, .. } => u32_le_vec(bit_len)
+                .MasterKey { secret, .. } => u32_le_vec((secret.len() * 8u64).to_u32())
+                .SessionKey { key, .. } => u32_le_vec((key.len() * 8u64).to_u32())
+            }
+            "Block Length" => match k.kind {
+                .BcryptAsymmetric { alg: .Rsa, bit_len, .. } => u32_le_vec(bit_len / 8u32)
+                .CertPrivateKey { alg: .Rsa, bit_len, .. } => u32_le_vec(bit_len / 8u32)
+                .SessionKey { cipher, .. } => u32_le_vec(cipher.block_len())
+                _ => return NTE_NOT_SUPPORTED
+            }
+            "Provider Handle" => u64_le_vec(k.provider)
+            "ECCCurveName" => match k.kind {
+                .BcryptAsymmetric { alg, .. } => match alg.curve_name() {
+                    .Some(c) => wide_bytes(c)
+                    .None => return NTE_NOT_SUPPORTED
+                }
+                .CertPrivateKey { alg, .. } => match alg.curve_name() {
+                    .Some(c) => wide_bytes(c)
+                    .None => return NTE_NOT_SUPPORTED
+                }
+                _ => return NTE_NOT_SUPPORTED
+            }
+            "Key Type" => u32_le_vec(0u32)
+            _ => return NTE_NOT_SUPPORTED
+        }
+    }
+    alloc_ssl_prop_buf(mut st, data, output_va, output_len_va)
+}

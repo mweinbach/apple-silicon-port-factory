@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs and submodules
+// ({notify175,protect,protect215,retail50,ssl}.rs).
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Dispatch band constants (slot `0x6B`, `0xFFFF_4000_6B00_0000`, stride `16`),
+/// Win32/CNG/SSL status and flag constants, `Win64Args`, `NcryptExtState` with
+/// lazy `GuestHeap` and idempotent `.destroy()` / `.destroy_with_host()`, dense
+/// `0x00`-top-byte handle allocation, and cross-module helper exports.
+namespace win32_ncrypt_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const NCRYPT_DLL: str = "ncrypt.dll"
+
+/// Canonical lowercase target DLL for the `55` forwarded `BCrypt*` exports.
+pub const BCRYPT_DLL: str = "bcrypt.dll"
+
+/// Built-in Microsoft Software Key Storage Provider name.
+pub const MS_KEY_STORAGE_PROVIDER: str = "Microsoft Software Key Storage Provider"
+
+/// Built-in Microsoft SSL Protocol Provider name.
+pub const MS_SCHANNEL_PROVIDER: str = "Microsoft SSL Protocol Provider"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_6B00_0000, 0xFFFF_4000_6C00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6B00_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Exclusive upper bound of the reserved 16 MiB slot `0x6B` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_6C00_0000u64
+
+/// Number of primary `ncrypt.dll` local `.FnPtr` exports (`0..76`).
+pub const EXPORT_COUNT: u64 = 76u64
+
+/// Number of `.Forward` exports routed to `bcrypt.dll` (`55` `BCrypt*`).
+pub const FORWARD_COUNT: u64 = 55u64
+
+/// Total `ncrypt.dll` entries registered by this slice (`76 + 55 = 131`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+
+/// Number of fixed PE32+ ordinal exports (`ncrypt.spec` defines none).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Number of global `DataPtr` exports (`ncrypt.dll` defines none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Exclusive upper bound of the default primary `.FnPtr` dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic internal thunk VA for default `NCryptAllocPara.pfnAlloc`
+/// (`LocalAlloc(LPTR, cb)` / owned `GuestHeap` fallback).
+pub const DEFAULT_ALLOC_THUNK_VA: u64 = DISPATCH_BASE + 0x0001_0000u64
+
+/// Synthetic internal thunk VA for default `NCryptAllocPara.pfnFree`
+/// (`LocalFree(pv)` / owned `GuestHeap` fallback).
+pub const DEFAULT_FREE_THUNK_VA: u64 = DISPATCH_BASE + 0x0001_0010u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// Dense `u32` handle ranges (top byte strictly `0x00`, zero top-byte tag constants).
+priv const NEXT_HANDLE_INIT: u32 = 0x6100_0001u32
+priv const NEXT_HANDLE_LIMIT: u32 = 0x6FFF_FFF0u32
+priv const NEXT_PROTECTOR_INIT: u32 = 0x4B50_0001u32
+priv const NEXT_PROTECTOR_LIMIT: u32 = 0x4BFF_FFF0u32
+
+// ---------------------------------------------------------------------------
+// SECURITY_STATUS / HRESULT / NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const ERROR_SUCCESS: i32 = 0i32
+pub const NTE_BAD_DATA: i32 = -0x7FF6FFFBi32 // 0x80090005
+pub const NTE_BAD_SIGNATURE: i32 = -0x7FF6FFFAi32 // 0x80090006
+pub const NTE_BAD_FLAGS: i32 = -0x7FF6FFF7i32 // 0x80090009
+pub const NTE_BAD_KEY_STATE: i32 = -0x7FF6FFF5i32 // 0x8009000B
+pub const NTE_NO_KEY: i32 = -0x7FF6FFF3i32 // 0x8009000D
+pub const NTE_NO_MEMORY: i32 = -0x7FF6FFF2i32 // 0x8009000E
+pub const NTE_EXISTS: i32 = -0x7FF6FFF1i32 // 0x8009000F
+pub const NTE_PERM: i32 = -0x7FF6FFF0i32 // 0x80090010
+pub const NTE_NOT_FOUND: i32 = -0x7FF6FFEFi32 // 0x80090011
+pub const NTE_BAD_PROVIDER: i32 = -0x7FF6FFEDi32 // 0x80090013
+pub const NTE_BAD_KEYSET: i32 = -0x7FF6FFEAi32 // 0x80090016
+pub const NTE_INVALID_HANDLE: i32 = -0x7FF6FFDAi32 // 0x80090026
+pub const NTE_INVALID_PARAMETER: i32 = -0x7FF6FFD9i32 // 0x80090027
+pub const NTE_BUFFER_TOO_SMALL: i32 = -0x7FF6FFD8i32 // 0x80090028
+pub const NTE_NOT_SUPPORTED: i32 = -0x7FF6FFD7i32 // 0x80090029
+pub const NTE_NO_MORE_ITEMS: i32 = -0x7FF6FFD6i32 // 0x8009002A
+pub const NTE_INTERNAL_ERROR: i32 = -0x7FF6FFD3i32 // 0x8009002D
+pub const HRESULT_ERROR_DISK_FULL: i32 = -0x7FF8FF90i32 // 0x80070070
+pub const HRESULT_ERROR_ARITHMETIC_OVERFLOW: i32 = -0x7FF8FDEAi32 // 0x80070216
+pub const HRESULT_RPC_X_NULL_REF_POINTER: i32 = -0x7FF8F90Ci32 // 0x800706F4
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFFFFF8i32 // 0xC0000008
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFFFFF3i32 // 0xC000000D
+pub const STATUS_NO_MEMORY: i32 = -0x3FFFFFE9i32 // 0xC0000017
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFFFFDEi32 // 0xC0000022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFFFFDDi32 // 0xC0000023
+pub const STATUS_DATA_ERROR: i32 = -0x3FFFFFC2i32 // 0xC000003E
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = -0x3FFFFF66i32 // 0xC000009A
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFFFF45i32 // 0xC00000BB
+pub const STATUS_INTERNAL_ERROR: i32 = -0x3FFFFF1Bi32 // 0xC00000E5
+pub const STATUS_DLL_NOT_FOUND: i32 = -0x3FFFFECBi32 // 0xC0000135
+pub const STATUS_ENTRYPOINT_NOT_FOUND: i32 = -0x3FFFFEC7i32 // 0xC0000139
+pub const STATUS_INVALID_BUFFER_SIZE: i32 = -0x3FFFFDFAi32 // 0xC0000206
+pub const STATUS_NOT_FOUND: i32 = -0x3FFFFDDBi32 // 0xC0000225
+pub const STATUS_INVALID_SIGNATURE: i32 = -0x3FFF6000i32 // 0xC000A000
+pub const STATUS_AUTH_TAG_MISMATCH: i32 = -0x3FFF5FFEi32 // 0xC000A002
+
+// ---------------------------------------------------------------------------
+// NCrypt / BCrypt / SSL flags, magics, and buffer type IDs
+// ---------------------------------------------------------------------------
+
+pub const NCRYPT_NO_PADDING_FLAG: u32 = 0x0000_0001u32
+pub const NCRYPT_PAD_PKCS1_FLAG: u32 = 0x0000_0002u32
+pub const NCRYPT_PAD_OAEP_FLAG: u32 = 0x0000_0004u32
+pub const NCRYPT_PAD_PSS_FLAG: u32 = 0x0000_0008u32
+pub const NCRYPT_PAD_CIPHER_FLAG: u32 = 0x0000_0010u32
+pub const NCRYPT_CIPHER_NO_PADDING_FLAG: u32 = 0x0000_0000u32
+pub const NCRYPT_CIPHER_BLOCK_PADDING_FLAG: u32 = 0x0000_0001u32
+pub const BCRYPT_BLOCK_PADDING: u32 = 0x0000_0001u32
+pub const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002u32
+pub const BCRYPT_AUTH_CIPHER_MODE_INFO_SIZE: u32 = 88u32
+pub const NCRYPT_CIPHER_PADDING_INFO_SIZE: u32 = 40u32
+pub const NCRYPT_BUFFER_SIZE: u64 = 16u64
+pub const NCRYPT_BUFFER_DESC_SIZE: u64 = 16u64
+pub const NCRYPT_ALLOC_PARA_SIZE: u32 = 24u32
+
+pub const NCRYPT_NO_KEY_VALIDATION: u32 = 0x0000_0008u32
+pub const NCRYPT_MACHINE_KEY_FLAG: u32 = 0x0000_0020u32
+pub const NCRYPT_SILENT_FLAG: u32 = 0x0000_0040u32
+pub const NCRYPT_OVERWRITE_KEY_FLAG: u32 = 0x0000_0080u32
+pub const NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG: u32 = 0x0000_0200u32
+pub const NCRYPT_DO_NOT_FINALIZE_FLAG: u32 = 0x0000_0400u32
+pub const NCRYPT_PERSIST_ONLY_FLAG: u32 = 0x4000_0000u32
+pub const NCRYPT_PERSIST_FLAG: u32 = 0x8000_0000u32
+
+pub const NCRYPT_ALLOW_ALL_USAGES: u32 = 0x00FF_FFFFu32
+pub const NCRYPT_ALLOW_EXPORT_FLAG: u32 = 0x0000_0001u32
+pub const NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG: u32 = 0x0000_0002u32
+pub const NCRYPT_IMPL_SOFTWARE_FLAG: u32 = 0x0000_0002u32
+
+pub const NCRYPT_REGISTER_NOTIFY_FLAG: u32 = 0x0000_0001u32
+pub const NCRYPT_UNREGISTER_NOTIFY_FLAG: u32 = 0x0000_0002u32
+
+pub const NCRYPT_NAMED_DESCRIPTOR_FLAG: u32 = 0x0000_0001u32
+pub const NCRYPT_UNPROTECT_NO_DECRYPT: u32 = 0x0000_0001u32
+pub const NCRYPT_PROTECTION_INFO_TYPE_DESCRIPTOR_STRING: u32 = 0x0000_0001u32
+
+pub const NCRYPT_SSL_CLIENT_FLAG: u32 = 0x0000_0001u32
+pub const NCRYPT_SSL_SERVER_FLAG: u32 = 0x0000_0002u32
+pub const NCRYPT_SSL_SIGN_INCLUDE_HASHOID: u32 = 0x0000_0001u32
+
+pub const BCRYPT_CIPHER_OPERATION: u32 = 0x0000_0001u32
+pub const BCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION: u32 = 0x0000_0004u32
+pub const BCRYPT_SECRET_AGREEMENT_OPERATION: u32 = 0x0000_0008u32
+pub const BCRYPT_SIGNATURE_OPERATION: u32 = 0x0000_0010u32
+pub const BCRYPT_KEY_DERIVATION_OPERATION: u32 = 0x0000_0040u32
+
+pub const BCRYPT_CIPHER_INTERFACE: u32 = 1u32
+pub const BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE: u32 = 3u32
+pub const BCRYPT_SECRET_AGREEMENT_INTERFACE: u32 = 4u32
+pub const BCRYPT_SIGNATURE_INTERFACE: u32 = 5u32
+pub const BCRYPT_KEY_DERIVATION_INTERFACE: u32 = 7u32
+
+pub const BCRYPT_RSAPUBLIC_MAGIC: u32 = 0x3141_5352u32
+pub const BCRYPT_RSAPRIVATE_MAGIC: u32 = 0x3241_5352u32
+pub const BCRYPT_RSAFULLPRIVATE_MAGIC: u32 = 0x3341_5352u32
+pub const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345u32
+pub const BCRYPT_ECDSA_PRIVATE_P256_MAGIC: u32 = 0x3253_4345u32
+pub const BCRYPT_ECDSA_PUBLIC_P384_MAGIC: u32 = 0x3353_4345u32
+pub const BCRYPT_ECDSA_PRIVATE_P384_MAGIC: u32 = 0x3453_4345u32
+pub const BCRYPT_ECDSA_PUBLIC_P521_MAGIC: u32 = 0x3553_4345u32
+pub const BCRYPT_ECDSA_PRIVATE_P521_MAGIC: u32 = 0x3653_4345u32
+pub const BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC: u32 = 0x5044_4345u32
+pub const BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC: u32 = 0x5644_4345u32
+pub const BCRYPT_ECDH_PUBLIC_P256_MAGIC: u32 = 0x314B_4345u32
+pub const BCRYPT_ECDH_PRIVATE_P256_MAGIC: u32 = 0x324B_4345u32
+pub const BCRYPT_ECDH_PUBLIC_P384_MAGIC: u32 = 0x334B_4345u32
+pub const BCRYPT_ECDH_PRIVATE_P384_MAGIC: u32 = 0x344B_4345u32
+pub const BCRYPT_ECDH_PUBLIC_P521_MAGIC: u32 = 0x354B_4345u32
+pub const BCRYPT_ECDH_PRIVATE_P521_MAGIC: u32 = 0x364B_4345u32
+pub const BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC: u32 = 0x504B_4345u32
+pub const BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC: u32 = 0x564B_4345u32
+pub const BCRYPT_KEY_DATA_BLOB_MAGIC: u32 = 0x4D42_444Bu32
+pub const BCRYPT_OPAQUE_KEY_MAGIC: u32 = 0x5150_4F42u32
+
+pub const NCRYPTBUFFER_VERSION: u32 = 0u32
+pub const KDF_HASH_ALGORITHM: u32 = 0x00u32
+pub const KDF_SECRET_PREPEND: u32 = 0x01u32
+pub const KDF_SECRET_APPEND: u32 = 0x02u32
+pub const KDF_TLS_PRF_LABEL: u32 = 0x04u32
+pub const KDF_TLS_PRF_SEED: u32 = 0x05u32
+pub const KDF_TLS_PRF_PROTOCOL: u32 = 0x07u32
+pub const KDF_ALGORITHMID: u32 = 0x08u32
+pub const KDF_PARTYUINFO: u32 = 0x09u32
+pub const KDF_PARTYVINFO: u32 = 0x0Au32
+pub const KDF_SUPPPUBINFO: u32 = 0x0Bu32
+pub const KDF_SUPPPRIVINFO: u32 = 0x0Cu32
+pub const KDF_LABEL: u32 = 0x0Du32
+pub const KDF_CONTEXT: u32 = 0x0Eu32
+pub const KDF_SALT: u32 = 0x0Fu32
+pub const KDF_ITERATION_COUNT: u32 = 0x10u32
+pub const KDF_GENERIC_PARAMETER: u32 = 0x11u32
+pub const KDF_HKDF_SALT: u32 = 0x13u32
+pub const KDF_HKDF_INFO: u32 = 0x14u32
+pub const NCRYPTBUFFER_SSL_CLIENT_RANDOM: u32 = 20u32
+pub const NCRYPTBUFFER_SSL_SERVER_RANDOM: u32 = 21u32
+pub const NCRYPTBUFFER_SSL_HIGHEST_VERSION: u32 = 22u32
+pub const NCRYPTBUFFER_SSL_CLEAR_KEY: u32 = 23u32
+pub const NCRYPTBUFFER_SSL_SESSION_HASH: u32 = 25u32
+pub const NCRYPTBUFFER_PKCS_KEY_NAME: u32 = 45u32
+
+pub const LPTR: u32 = 0x0040u32
+pub const MAX_KEY_BLOB_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Contract types: errors, stats, data/forward descriptors, Win64Args
+// ---------------------------------------------------------------------------
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Global `DataPtr` export descriptor (empty for `win32_ncrypt_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Forwarder descriptor (`ncrypt.dll!name` -> `target_dll!target_name`).
+@derive(Eq, Show)
+pub struct ForwardSpec {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg at `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from raw `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read Win64 argument `index` (`0..=3` from registers, `>= 4` from stack via
+/// unaligned-safe `port_guest_mem`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            let k = index - 4u64
+            let .Some(off) = checked_mul64(k, 8u64) else { return .None }
+            let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, off) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, disp) else { return .None }
+            guest_read_u64_raw(va)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned state with idempotent `.destroy()`
+// ---------------------------------------------------------------------------
+
+/// Caller-owned, global-free runtime state for `win32_ncrypt_ext`.
+/// Call `.destroy()` (or `.destroy_with_host()` when a host `NcryptExtHost`
+/// layer is active to also release host-owned BCrypt keys/secrets and pinned
+/// guest PE modules) on teardown. Both are idempotent.
+pub struct NcryptExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv destroyed: bool
+    priv next_handle: u32
+    priv next_protector_handle: u32
+    priv callback_depth: u32
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv local_heap_allocs: Set<u64>
+    priv local_bcrypt: win32_bcrypt.BcryptState
+    priv objects: Map<u64, NcryptObject>
+    priv persisted: Map<str, PersistedKeyRecord>
+    priv buffers: Set<u64>
+    priv enums: Map<u64, KeyEnumState>
+    priv notifications: Vec<KeyChangeNotification>
+    priv protect: ProtectState
+    priv protectors: ProtectorTable
+    priv ssl: ProtocolState
+    priv pre_master_keys: Map<u64, PreMasterKeyEntry>
+}
+
+/// Construct a fresh, empty `NcryptExtState` (lazy `GuestHeap`, lazy CSPRNG
+/// ephemeral keys, zero globals).
+pub fn NcryptExtState.new() -> NcryptExtState {
+    NcryptExtState {
+        dispatch_base: DISPATCH_BASE
+        dispatch_stride: DISPATCH_STRIDE
+        destroyed: false
+        next_handle: NEXT_HANDLE_INIT
+        next_protector_handle: NEXT_PROTECTOR_INIT
+        callback_depth: 0u32
+        heaps: []
+        local_heap_allocs: Set.new()
+        local_bcrypt: win32_bcrypt.BcryptState.new()
+        objects: Map.new()
+        persisted: Map.new()
+        buffers: Set.new()
+        enums: Map.new()
+        notifications: []
+        protect: protect_state_new()
+        protectors: protector_table_new()
+        ssl: protocol_state_new()
+        pre_master_keys: Map.new()
+    }
+}
+
+/// Package-level constructor matching the uniform slice contract.
+pub fn new() -> NcryptExtState {
+    NcryptExtState.new()
+}
+
+/// Return `true` after `.destroy()` / `.destroy_with_host()` has completed.
+pub fn NcryptExtState.is_destroyed(st: NcryptExtState) -> bool {
+    st.destroyed
+}
+
+/// Wipe all secret key material, release host-owned BCrypt handles/secrets and
+/// pinned protector modules via `NcryptExtHost`, destroy the embedded fallback
+/// `BcryptState`, unmap the lazy `GuestHeap`, and clear all tables. Idempotent.
+pub fn NcryptExtState.destroy_with_host(
+    mut st: NcryptExtState,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    // Wipe and release KSP objects.
+    let obj_keys = clone_u64_keys(st.objects.keys_view())
+    for i in 0u64..obj_keys.len() {
+        match st.objects.remove(obj_keys[i]) {
+            .Some(obj) => match obj {
+                .Provider(_) => {}
+                .Key(k) => {
+                    let kk = move k
+                    if kk.bcrypt_key.handle != 0u64 && !kk.bcrypt_key.is_local {
+                        let _ = NcryptExtHost.bcrypt_destroy_key(kk.bcrypt_key.handle)
+                    }
+                    zero_key_object(mut kk)
+                }
+                .Secret(s) => {
+                    let ss = move s
+                    if ss.bcrypt_secret.handle != 0u64 && !ss.bcrypt_secret.is_local {
+                        let _ = NcryptExtHost.bcrypt_destroy_secret(ss.bcrypt_secret.handle)
+                    }
+                    win32_bcrypt.secure_zero(mut ss.raw_secret)
+                }
+            }
+            .None => {}
+        }
+    }
+    st.objects.clear()
+
+    // Wipe persisted key records.
+    let p_keys = clone_str_keys(st.persisted.keys_view())
+    for i in 0u64..p_keys.len() {
+        match st.persisted.remove(p_keys[i]) {
+            .Some(rec) => {
+                let rr = move rec
+                zero_persisted_record(mut rr)
+            }
+            .None => {}
+        }
+    }
+    st.persisted.clear()
+
+    // Wipe DPAPI-NG protection state.
+    if st.protect.master_key.len() > 0u64 {
+        win32_bcrypt.secure_zero(mut st.protect.master_key)
+    }
+    let s_keys = clone_u64_keys(st.protect.streams.keys_view())
+    for i in 0u64..s_keys.len() {
+        match st.protect.streams.remove(s_keys[i]) {
+            .Some(ps) => {
+                let psm = move ps
+                zero_protection_stream(move psm)
+            }
+            .None => {}
+        }
+    }
+    st.protect.descriptors.clear()
+    st.protect.streams.clear()
+    st.protect.streams_in_use.clear()
+    st.protect.registered_names.clear()
+
+    // Release pinned key-protector modules (do not re-enter guest callbacks during teardown).
+    let live_pk = clone_u64_keys(st.protectors.live.keys_view())
+    for i in 0u64..live_pk.len() {
+        match st.protectors.live.remove(live_pk[i]) {
+            .Some(slot) => {
+                if slot.inner.hmod != 0u64 {
+                    NcryptExtHost.module_release(slot.inner.hmod)
+                }
+            }
+            .None => {}
+        }
+    }
+    let drain_pk = clone_u64_keys(st.protectors.draining.keys_view())
+    for i in 0u64..drain_pk.len() {
+        match st.protectors.draining.remove(drain_pk[i]) {
+            .Some(slot) => {
+                if slot.inner.hmod != 0u64 {
+                    NcryptExtHost.module_release(slot.inner.hmod)
+                }
+            }
+            .None => {}
+        }
+    }
+    st.protectors.live.clear()
+    st.protectors.draining.clear()
+
+    // Wipe SSL transport key, SSL keys, and pre-master keys.
+    if st.ssl.transport_key.len() > 0u64 {
+        win32_bcrypt.secure_zero(mut st.ssl.transport_key)
+    }
+    let ssl_keys = clone_u64_keys(st.ssl.keys.keys_view())
+    for i in 0u64..ssl_keys.len() {
+        match st.ssl.keys.remove(ssl_keys[i]) {
+            .Some(sk) => {
+                let skm = move sk
+                match skm.kind {
+                    .BcryptAsymmetric { bcrypt_key, .. } => {
+                        if bcrypt_key.handle != 0u64 && !bcrypt_key.is_local {
+                            let _ = NcryptExtHost.bcrypt_destroy_key(bcrypt_key.handle)
+                        }
+                    }
+                    .CertPrivateKey { .. } => {}
+                    .MasterKey { secret, .. } => {
+                        let sec = move secret
+                        win32_bcrypt.secure_zero(mut sec)
+                    }
+                    .SessionKey { key, iv, .. } => {
+                        let km = move key
+                        let ivm = move iv
+                        win32_bcrypt.secure_zero(mut km)
+                        win32_bcrypt.secure_zero(mut ivm)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    st.ssl.keys.clear()
+    st.ssl.hashes.clear()
+    st.ssl.providers.clear()
+    st.ssl.cursors.clear()
+    st.ssl.buffers.clear()
+
+    let pm_keys = clone_u64_keys(st.pre_master_keys.keys_view())
+    for i in 0u64..pm_keys.len() {
+        match st.pre_master_keys.remove(pm_keys[i]) {
+            .Some(pm) => {
+                let pmm = move pm
+                win32_bcrypt.secure_zero(mut pmm.secret)
+            }
+            .None => {}
+        }
+    }
+    st.pre_master_keys.clear()
+
+    st.notifications.clear()
+    st.buffers.clear()
+    st.enums.clear()
+    st.local_heap_allocs.clear()
+    st.local_bcrypt.destroy()
+
+    if st.heaps.try_pop() is .Some(heap) {
+        let _ = (try heap.destroy()).is_ok()
+    }
+}
+
+/// Idempotent teardown using `NcryptExtHost.Unavailable` (wipes secrets,
+/// destroys fallback `BcryptState`, and unmaps owned `GuestHeap`).
+pub fn NcryptExtState.destroy(
+    mut st: NcryptExtState,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { NcryptExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dense `u32` handle allocation & provider refcounting
+// ---------------------------------------------------------------------------
+
+priv fn alloc_handle(mut st: NcryptExtState) -> u64 {
+    for _ in 0u32..4096u32 {
+        let h = st.next_handle
+        if st.next_handle >= NEXT_HANDLE_LIMIT {
+            st.next_handle = NEXT_HANDLE_INIT
+        } else {
+            st.next_handle += 4u32
+        }
+        let hv = h.to_u64()
+        if !st.objects.contains(hv)
+            && !st.enums.contains(hv)
+            && !st.protect.descriptors.contains(hv)
+            && !st.protect.streams.contains(hv)
+            && !st.protect.streams_in_use.contains(hv)
+            && !st.ssl.providers.contains(hv)
+            && !st.ssl.cursors.contains(hv)
+            && !st.ssl.hashes.contains(hv)
+            && !st.ssl.keys.contains(hv)
+            && !st.pre_master_keys.contains(hv)
+        {
+            return hv
+        }
+    }
+    0u64
+}
+
+priv fn alloc_protector_handle(mut st: NcryptExtState) -> Option<u64> {
+    for _ in 0u32..5000u32 {
+        let h = st.next_protector_handle
+        if st.next_protector_handle >= NEXT_PROTECTOR_LIMIT {
+            st.next_protector_handle = NEXT_PROTECTOR_INIT
+        } else {
+            st.next_protector_handle += 2u32
+        }
+        let hv = h.to_u64()
+        if hv != 0u64
+            && !st.protectors.live.contains(hv)
+            && !st.protectors.draining.contains(hv)
+        {
+            return .Some(hv)
+        }
+    }
+    .None
+}
+
+priv fn provider_addref(mut st: NcryptExtState, prov_h: u64) {
+    match st.objects.remove(prov_h) {
+        .Some(obj) => match obj {
+            .Provider(p) => {
+                let pm = move p
+                if pm.refs < 0xFFFF_FFFF_FFFF_FFFEu64 {
+                    pm.refs += 1u64
+                }
+                st.objects.insert(prov_h, .Provider(move pm))
+            }
+            other => st.objects.insert(prov_h, move other)
+        }
+        .None => {}
+    }
+}
+
+priv fn provider_release(mut st: NcryptExtState, prov_h: u64) {
+    match st.objects.remove(prov_h) {
+        .Some(obj) => match obj {
+            .Provider(p) => {
+                let pm = move p
+                if pm.refs > 1u64 {
+                    pm.refs -= 1u64
+                    st.objects.insert(prov_h, .Provider(move pm))
+                }
+            }
+            other => st.objects.insert(prov_h, move other)
+        }
+        .None => {}
+    }
+}
+
+priv fn is_valid_provider(st: NcryptExtState, h_provider: u64) -> bool {
+    if h_provider == 0u64 { return false }
+    if st.objects.get_view(h_provider) is .Some(obj) {
+        return obj is .Provider(_)
+    }
+    false
+}
+
+priv fn is_valid_ssl_provider(st: NcryptExtState, h_provider: u64) -> bool {
+    h_provider != 0u64 && st.ssl.providers.contains(h_provider)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-module helpers (for `win32_crypt32_b` / `win32_bcrypt_ext` wiring)
+// ---------------------------------------------------------------------------
+
+/// Metadata returned by `certificate_key_name` (mirrors `Crypt32BHost.HostKeyName`).
+@derive(Eq, Show)
+pub struct CertificateKeyInfo {
+    pub has_name: bool
+    pub name: str
+    pub machine: bool
+}
+
+/// Retain a finalized `NCRYPT_KEY_HANDLE` so a certificate context may outlive
+/// the caller's handle without exporting it or mutating its export policy.
+pub fn retain_certificate_key(mut st: NcryptExtState, handle: u64) -> bool {
+    if st.destroyed || handle == 0u64 { return false }
+    let .Some(obj) = st.objects.remove(handle) else { return false }
+    match obj {
+        .Key(k) => {
+            let km = move k
+            if !km.finalized || km.refs == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                st.objects.insert(handle, .Key(move km))
+                return false
+            }
+            km.refs += 1u64
+            st.objects.insert(handle, .Key(move km))
+            true
+        }
+        other => {
+            st.objects.insert(handle, move other)
+            false
+        }
+    }
+}
+
+/// Query the persisted container name and machine-scope flag of a live KSP key.
+pub fn certificate_key_name(st: NcryptExtState, handle: u64) -> Option<CertificateKeyInfo> {
+    if st.destroyed || handle == 0u64 { return .None }
+    let .Some(obj) = st.objects.get_view(handle) else { return .None }
+    match obj {
+        .Key(k) => {
+            let has_name = k.key_name.is_some()
+            let name = match k.key_name {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            .Some(CertificateKeyInfo { has_name, name, machine: k.machine_key })
+        }
+        _ => .None
+    }
+}
+
+/// Return the ordered list of built-in Schannel cipher suite names.
+pub fn schannel_suite_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(SSL_SUITE_COUNT)
+    for i in 0u64..SSL_SUITE_COUNT {
+        out.push(SSL_SUITES[i].name.clone())
+    }
+    move out
+}
+
+/// Public PBKDF2-HMAC helper (matches `crate::misc::ncrypt::pbkdf2_hmac`).
+pub fn pbkdf2_hmac(
+    digest: Digest,
+    pass: [u8],
+    salt: [u8],
+    iters: u64,
+    dk_len: u64,
+) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    crypto_pbkdf2_hmac(digest, pass, salt, iters, dk_len)
+}

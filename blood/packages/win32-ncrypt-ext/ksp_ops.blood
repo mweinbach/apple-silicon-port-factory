@@ -1,0 +1,813 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// KSP cryptographic operation, derivation, enumeration, and attestation
+/// exports (`NCryptEncrypt`, `NCryptDecrypt`, `NCryptSignHash`,
+/// `NCryptVerifySignature`, `NCryptSecretAgreement`, `NCryptDeriveKey`,
+/// `NCryptKeyDerivation`, `NCryptEnumAlgorithms`, `NCryptEnumKeys`,
+/// `NCryptEnumStorageProviders`, `NCryptCreateClaim`).
+namespace win32_ncrypt_ext
+
+priv fn key_is_aead_mode(
+    mut st: NcryptExtState,
+    bk: BcHandle,
+    prop_cm: Option<Vec<u8>>,
+) -> bool needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if prop_cm is .Some(cm) {
+        return is_aead_chaining_mode_name(decode_utf16_le_bytes(cm))
+    }
+    if bk.handle != 0u64 {
+        if bc_get_property_bytes(mut st, bk, "ChainingMode", 64u32) is .Some(cm) {
+            return is_aead_chaining_mode_name(decode_utf16_le_bytes(cm))
+        }
+    }
+    false
+}
+
+priv fn ncrypt_cipher_op(
+    mut st: NcryptExtState,
+    encrypt: bool,
+    h_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let allowed = NCRYPT_NO_PADDING_FLAG
+        | NCRYPT_PAD_PKCS1_FLAG
+        | NCRYPT_PAD_OAEP_FLAG
+        | NCRYPT_PAD_CIPHER_FLAG
+        | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    if pcb_result == 0u64 || !guest_writable(pcb_result, 4u64) { return NTE_INVALID_PARAMETER }
+
+    let alg: KeyAlg = .Aes
+    let bk = bc_null()
+    let prop_cm: Option<Vec<u8>> = .None
+    match st.objects.get_view(h_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            if k.bcrypt_key.handle == 0u64 { return NTE_NOT_SUPPORTED }
+            alg = k.alg
+            bk = k.bcrypt_key
+            if alg.is_symmetric() {
+                if k.props.get_view("ChainingMode") is .Some(v) {
+                    prop_cm = .Some(vec_from_slice(v.view_of()))
+                }
+            }
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+
+    let is_aead = alg.is_symmetric() && key_is_aead_mode(mut st, bk, prop_cm)
+    let flags = dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)
+    let bc_pad_info = 0u64
+    let iv_va = 0u64
+    let cb_iv = 0u32
+    let bc_flags = 0u32
+
+    if alg.is_symmetric() {
+        if (flags & (NCRYPT_PAD_PKCS1_FLAG | NCRYPT_PAD_OAEP_FLAG)) != 0u32 {
+            return NTE_BAD_FLAGS
+        }
+        if (flags & NCRYPT_NO_PADDING_FLAG) != 0u32 && (flags & NCRYPT_PAD_CIPHER_FLAG) != 0u32 {
+            return NTE_BAD_FLAGS
+        }
+        if is_aead {
+            if (flags & NCRYPT_PAD_CIPHER_FLAG) != 0u32 { return NTE_NOT_SUPPORTED }
+            if p_padding_info == 0u64 { return NTE_INVALID_PARAMETER }
+            let .Some(cb_size) = guest_read_u32(p_padding_info) else { return NTE_INVALID_PARAMETER }
+            if cb_size < BCRYPT_AUTH_CIPHER_MODE_INFO_SIZE { return NTE_INVALID_PARAMETER }
+            bc_pad_info = p_padding_info
+        } else if (flags & NCRYPT_PAD_CIPHER_FLAG) != 0u32 {
+            if p_padding_info == 0u64 || !guest_readable(p_padding_info, 40u64) {
+                return NTE_INVALID_PARAMETER
+            }
+            let cb_size = guest_read_u32_raw(p_padding_info) ?? 0u32
+            if cb_size < NCRYPT_CIPHER_PADDING_INFO_SIZE { return NTE_INVALID_PARAMETER }
+            let info_flags = guest_read_u32_raw(p_padding_info + 4u64) ?? 0u32
+            let info_iv = guest_read_u64_raw(p_padding_info + 8u64) ?? 0u64
+            let info_cb_iv = guest_read_u32_raw(p_padding_info + 16u64) ?? 0u32
+            if info_cb_iv > 0u32 && (info_iv == 0u64 || !guest_readable(info_iv, info_cb_iv.to_u64())) {
+                return NTE_INVALID_PARAMETER
+            }
+            if info_flags == NCRYPT_CIPHER_NO_PADDING_FLAG {
+                bc_flags = 0u32
+            } else if info_flags == NCRYPT_CIPHER_BLOCK_PADDING_FLAG {
+                bc_flags = BCRYPT_BLOCK_PADDING
+            } else {
+                return NTE_BAD_FLAGS
+            }
+            iv_va = info_iv
+            cb_iv = info_cb_iv
+        }
+    } else {
+        if (flags & NCRYPT_PAD_CIPHER_FLAG) != 0u32 { return NTE_BAD_FLAGS }
+        bc_pad_info = p_padding_info
+        bc_flags = flags
+    }
+
+    if cb_input > 0u32 && (pb_input == 0u64 || !guest_readable(pb_input, cb_input.to_u64())) {
+        return NTE_INVALID_PARAMETER
+    }
+    if pb_output != 0u64 && cb_output > 0u32 && !guest_writable(pb_output, cb_output.to_u64()) {
+        return NTE_INVALID_PARAMETER
+    }
+
+    bc_crypt(
+        st,
+        bk,
+        BcCryptArgs {
+            encrypt
+            h_key: bk.handle
+            pb_input
+            cb_input
+            p_padding_info: bc_pad_info
+            pb_iv: iv_va
+            cb_iv
+            pb_output
+            cb_output
+            pcb_result
+            dw_flags: bc_flags
+        },
+    )
+}
+
+pub fn ncrypt_encrypt(
+    mut st: NcryptExtState,
+    h_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    ncrypt_cipher_op(
+        mut st, true, h_key, pb_input, cb_input, p_padding_info, pb_output, cb_output, pcb_result, dw_flags,
+    )
+}
+
+pub fn ncrypt_decrypt(
+    mut st: NcryptExtState,
+    h_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    ncrypt_cipher_op(
+        mut st, false, h_key, pb_input, cb_input, p_padding_info, pb_output, cb_output, pcb_result, dw_flags,
+    )
+}
+
+pub fn ncrypt_sign_hash(
+    st: NcryptExtState,
+    h_key: u64,
+    p_padding_info: u64,
+    pb_hash: u64,
+    cb_hash: u32,
+    pb_sig: u64,
+    cb_sig: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { NcryptExtHost } {
+    let allowed = NCRYPT_PAD_PKCS1_FLAG | NCRYPT_PAD_PSS_FLAG | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    if pb_hash == 0u64 { return HRESULT_RPC_X_NULL_REF_POINTER }
+    if cb_hash == 0u32 || pcb_result == 0u64 || !guest_writable(pcb_result, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let bk = match st.objects.get_view(h_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            if !k.alg.is_asymmetric() || k.bcrypt_key.handle == 0u64 { return NTE_NOT_SUPPORTED }
+            k.bcrypt_key
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+    bc_sign_hash(
+        bk,
+        BcSignArgs {
+            h_key: bk.handle
+            p_padding_info
+            pb_hash
+            cb_hash
+            pb_sig
+            cb_sig
+            pcb_result
+            dw_flags: dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)
+        },
+    )
+}
+
+pub fn ncrypt_verify_signature(
+    st: NcryptExtState,
+    h_key: u64,
+    p_padding_info: u64,
+    pb_hash: u64,
+    cb_hash: u32,
+    pb_sig: u64,
+    cb_sig: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    let allowed = NCRYPT_PAD_PKCS1_FLAG | NCRYPT_PAD_PSS_FLAG | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    if cb_hash == 0u32 || cb_sig == 0u32 { return NTE_INVALID_PARAMETER }
+    if pb_hash == 0u64 || pb_sig == 0u64 { return HRESULT_RPC_X_NULL_REF_POINTER }
+    let bk = match st.objects.get_view(h_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            if !k.alg.is_asymmetric() || k.bcrypt_key.handle == 0u64 { return NTE_NOT_SUPPORTED }
+            k.bcrypt_key
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+    bc_verify_signature(
+        st,
+        bk,
+        BcVerifyArgs {
+            h_key: bk.handle
+            p_padding_info
+            pb_hash
+            cb_hash
+            pb_sig
+            cb_sig
+            dw_flags: dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)
+        },
+    )
+}
+
+pub fn ncrypt_secret_agreement(
+    mut st: NcryptExtState,
+    h_priv_key: u64,
+    h_pub_key: u64,
+    ph_agreed_secret: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if ph_agreed_secret != 0u64 && guest_writable(ph_agreed_secret, 8u64) {
+        let _ = guest_write_u64_raw(ph_agreed_secret, 0u64)
+    }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    if ph_agreed_secret == 0u64 || !guest_writable(ph_agreed_secret, 8u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let priv_bk = match st.objects.get_view(h_priv_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            if k.bcrypt_key.handle == 0u64 { return NTE_NOT_SUPPORTED }
+            k.bcrypt_key
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+    let pub_bk = match st.objects.get_view(h_pub_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            if k.bcrypt_key.handle == 0u64 { return NTE_NOT_SUPPORTED }
+            k.bcrypt_key
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+    let bsec = match bc_secret_agreement(priv_bk, pub_bk) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    let raw_secret: Vec<u8> = match bc_derive_raw_secret_be(mut st, bsec) {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+    let h = alloc_handle(mut st)
+    if h == 0u64 {
+        bc_destroy_secret(bsec)
+        return NTE_NO_MEMORY
+    }
+    st.objects.insert(h, .Secret(SecretObject { bcrypt_secret: bsec, raw_secret: move raw_secret }))
+    let _ = guest_write_u64_raw(ph_agreed_secret, h)
+    ERROR_SUCCESS
+}
+
+priv fn parse_kdf_hash_digest(slice: [u8]) -> Option<Digest> {
+    if slice.len() < 2u64 || (slice.len() % 2u64) != 0u64 { return .None }
+    Digest.from_name(decode_utf16_le_bytes(slice))
+}
+
+priv fn write_kdf_output(
+    derived: [u8],
+    pb_out: u64,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if !guest_write_u32(pcb_result, derived.len().to_u32()) { return NTE_INVALID_PARAMETER }
+    if pb_out != 0u64 && derived.len() > 0u64 {
+        if !guest_write_bytes(pb_out, derived) { return NTE_INVALID_PARAMETER }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_derive_key(
+    st: NcryptExtState,
+    h_shared_secret: u64,
+    pwsz_kdf: u64,
+    p_parameter_list: u64,
+    pb_derived_key: u64,
+    cb_derived_key: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if pwsz_kdf == 0u64 || pcb_result == 0u64 || !guest_writable(pcb_result, 4u64) {
+        return NTE_INVALID_PARAMETER
+    }
+    let bsec = bc_null()
+    let raw_secret: Vec<u8> = []
+    match st.objects.get_view(h_shared_secret) {
+        .Some(.Secret(s)) => {
+            bsec = s.bcrypt_secret
+            raw_secret = vec_from_slice(s.raw_secret)
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+    let .Some(kdf) = read_wide_lossy(pwsz_kdf, 256u64) else {
+        win32_bcrypt.secure_zero(mut raw_secret)
+        return NTE_INVALID_PARAMETER
+    }
+
+    if eq_ignore_ascii_case(kdf, "HKDF") {
+        let digest: Digest = .Sha256
+        let salt: Vec<u8> = []
+        let info: Vec<u8> = []
+        if p_parameter_list != 0u64 {
+            if !guest_readable(p_parameter_list, NCRYPT_BUFFER_DESC_SIZE) {
+                win32_bcrypt.secure_zero(mut raw_secret)
+                return NTE_INVALID_PARAMETER
+            }
+            let c_bufs = guest_read_u32_raw(p_parameter_list + 4u64) ?? 0u32
+            let p_bufs = guest_read_u64_raw(p_parameter_list + 8u64) ?? 0u64
+            if c_bufs > 0u32 && (p_bufs == 0u64 || c_bufs > 256u32 || !guest_readable(p_bufs, c_bufs.to_u64() * NCRYPT_BUFFER_SIZE)) {
+                win32_bcrypt.secure_zero(mut raw_secret)
+                return NTE_INVALID_PARAMETER
+            }
+            for i in 0u64..c_bufs.to_u64() {
+                let off = p_bufs + i * NCRYPT_BUFFER_SIZE
+                let cbb = guest_read_u32_raw(off) ?? 0u32
+                let btype = guest_read_u32_raw(off + 4u64) ?? 0u32
+                let pvb = guest_read_u64_raw(off + 8u64) ?? 0u64
+                if cbb.to_u64() > MAX_KEY_BLOB_BYTES {
+                    win32_bcrypt.secure_zero(mut raw_secret)
+                    return NTE_INVALID_PARAMETER
+                }
+                let slice: Vec<u8> = if pvb == 0u64 || cbb == 0u32 {
+                    []
+                } else {
+                    match guest_read_bytes(pvb, cbb.to_u64()) {
+                        .Some(v) => move v
+                        .None => { win32_bcrypt.secure_zero(mut raw_secret); return NTE_INVALID_PARAMETER }
+                    }
+                }
+                if btype == KDF_HASH_ALGORITHM && slice.len() >= 2u64 && (slice.len() % 2u64) == 0u64 {
+                    match parse_kdf_hash_digest(slice) {
+                        .Some(d) => digest = d
+                        .None => { win32_bcrypt.secure_zero(mut raw_secret); return NTE_NOT_SUPPORTED }
+                    }
+                } else if btype == KDF_HKDF_SALT || btype == KDF_SALT {
+                    salt = move slice
+                } else if btype == KDF_HKDF_INFO || btype == KDF_GENERIC_PARAMETER {
+                    info = move slice
+                }
+            }
+        }
+        let want = if pb_derived_key == 0u64 { digest.len() } else { cb_derived_key.to_u64() }
+        let res = hkdf_extract_expand(digest, raw_secret, salt, info, want)
+        win32_bcrypt.secure_zero(mut raw_secret)
+        return match res {
+            .Ok(d) => {
+                let dm = move d
+                let r = write_kdf_output(dm, pb_derived_key, pcb_result)
+                win32_bcrypt.secure_zero(mut dm)
+                r
+            }
+            .Err(e) => e
+        }
+    }
+
+    win32_bcrypt.secure_zero(mut raw_secret)
+    bc_derive_key(
+        bsec, kdf, p_parameter_list, pb_derived_key, cb_derived_key, pcb_result,
+        dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG),
+    )
+}
+
+pub fn ncrypt_key_derivation(
+    st: NcryptExtState,
+    h_key: u64,
+    p_parameter_list: u64,
+    pb_derived_key: u64,
+    cb_derived_key: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost } {
+    if pcb_result == 0u64 || !guest_writable(pcb_result, 4u64) { return NTE_INVALID_PARAMETER }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let alg: KeyAlg = .Aes
+    let secret: Vec<u8> = []
+    match st.objects.get_view(h_key) {
+        .Some(.Key(k)) => {
+            if !k.finalized { return NTE_BAD_KEY_STATE }
+            match k.raw_secret {
+                .Some(s) => { alg = k.alg; secret = vec_from_slice(s) }
+                .None => return NTE_NOT_SUPPORTED
+            }
+        }
+        _ => return NTE_INVALID_HANDLE
+    }
+
+    let digest: Digest = .Sha256
+    let label: Vec<u8> = []
+    let context: Vec<u8> = []
+    let salt: Vec<u8> = []
+    let info: Vec<u8> = []
+    let iters: u64 = 10_000u64
+    let prepend: Vec<u8> = []
+    let append: Vec<u8> = []
+    let alg_id: Vec<u8> = []
+    let party_u: Vec<u8> = []
+    let party_v: Vec<u8> = []
+    let supp_pub: Vec<u8> = []
+    let supp_priv: Vec<u8> = []
+    let tls_label: Vec<u8> = []
+    let tls_seed: Vec<u8> = []
+    let has_tls_proto = false
+    let tls_proto = 0u32
+
+    if p_parameter_list != 0u64 {
+        if !guest_readable(p_parameter_list, NCRYPT_BUFFER_DESC_SIZE) {
+            win32_bcrypt.secure_zero(mut secret)
+            return NTE_INVALID_PARAMETER
+        }
+        let c_bufs = guest_read_u32_raw(p_parameter_list + 4u64) ?? 0u32
+        let p_bufs = guest_read_u64_raw(p_parameter_list + 8u64) ?? 0u64
+        if c_bufs > 0u32 && (p_bufs == 0u64 || c_bufs > 256u32 || !guest_readable(p_bufs, c_bufs.to_u64() * NCRYPT_BUFFER_SIZE)) {
+            win32_bcrypt.secure_zero(mut secret)
+            return NTE_INVALID_PARAMETER
+        }
+        for i in 0u64..c_bufs.to_u64() {
+            let off = p_bufs + i * NCRYPT_BUFFER_SIZE
+            let cbb = guest_read_u32_raw(off) ?? 0u32
+            let btype = guest_read_u32_raw(off + 4u64) ?? 0u32
+            let pvb = guest_read_u64_raw(off + 8u64) ?? 0u64
+            if cbb.to_u64() > MAX_KEY_BLOB_BYTES {
+                win32_bcrypt.secure_zero(mut secret)
+                return NTE_INVALID_PARAMETER
+            }
+            let slice: Vec<u8> = if pvb == 0u64 || cbb == 0u32 {
+                []
+            } else {
+                match guest_read_bytes(pvb, cbb.to_u64()) {
+                    .Some(v) => move v
+                    .None => { win32_bcrypt.secure_zero(mut secret); return NTE_INVALID_PARAMETER }
+                }
+            }
+            match btype {
+                0x00u32 => {
+                    if slice.len() >= 2u64 && (slice.len() % 2u64) == 0u64 {
+                        match parse_kdf_hash_digest(slice) {
+                            .Some(d) => digest = d
+                            .None => { win32_bcrypt.secure_zero(mut secret); return NTE_NOT_SUPPORTED }
+                        }
+                    }
+                }
+                0x01u32 => vec_push_slice(mut prepend, slice)
+                0x02u32 => vec_push_slice(mut append, slice)
+                0x04u32 => tls_label = move slice
+                0x05u32 => tls_seed = move slice
+                0x07u32 => {
+                    if read_u32_le(slice, 0u64) is .Some(v) {
+                        has_tls_proto = true
+                        tls_proto = v
+                    }
+                }
+                0x08u32 => alg_id = move slice
+                0x09u32 => party_u = move slice
+                0x0Au32 => party_v = move slice
+                0x0Bu32 => supp_pub = move slice
+                0x0Cu32 => supp_priv = move slice
+                0x0Du32 => label = move slice
+                0x0Eu32 => context = move slice
+                0x0Fu32 | 0x13u32 => salt = move slice
+                0x10u32 => {
+                    if read_u64_le(slice, 0u64) is .Some(v64) {
+                        iters = v64
+                    } else if read_u32_le(slice, 0u64) is .Some(v32) {
+                        iters = v32.to_u64()
+                    }
+                }
+                0x11u32 | 0x14u32 => info = move slice
+                _ => {}
+            }
+        }
+    }
+
+    let want: u64 = if pb_derived_key == 0u64 {
+        digest.len()
+    } else {
+        if cb_derived_key == 0u32 || cb_derived_key.to_u64() > MAX_KEY_BLOB_BYTES {
+            win32_bcrypt.secure_zero(mut secret)
+            return NTE_INVALID_PARAMETER
+        }
+        cb_derived_key.to_u64()
+    }
+
+    let derived: Vec<u8> = []
+    let err = ERROR_SUCCESS
+    if alg is .KdfSp800108 | .Aes | .GenericPrivateKey {
+        let l_bits = (want * 8u64).to_u32()
+        let reps = div_ceil64(want, digest.len())
+        let out: Vec<u8> = Vec.with_capacity(reps * digest.len())
+        for ctr in 1u64..(reps + 1u64) {
+            let msg: Vec<u8> = Vec.with_capacity(9u64 + label.len() + context.len())
+            push_u32_be(mut msg, ctr.to_u32())
+            vec_push_slice(mut msg, label)
+            msg.push_byte(0u8)
+            vec_push_slice(mut msg, context)
+            push_u32_be(mut msg, l_bits)
+            match crypto_hmac(digest, secret, msg) {
+                .Some(blk) => vec_push_slice(mut out, blk)
+                .None => { err = NTE_INTERNAL_ERROR; break }
+            }
+        }
+        derived = vec_slice_copy(out, 0u64, want)
+    } else if alg is .KdfSp80056A {
+        let reps = div_ceil64(want, digest.len())
+        let out: Vec<u8> = Vec.with_capacity(reps * digest.len())
+        for ctr in 1u64..(reps + 1u64) {
+            let msg: Vec<u8> = []
+            push_u32_be(mut msg, ctr.to_u32())
+            vec_push_slice(mut msg, secret)
+            vec_push_slice(mut msg, alg_id)
+            vec_push_slice(mut msg, party_u)
+            vec_push_slice(mut msg, party_v)
+            vec_push_slice(mut msg, supp_pub)
+            vec_push_slice(mut msg, supp_priv)
+            match crypto_hash_bytes(digest, msg) {
+                .Some(blk) => vec_push_slice(mut out, blk)
+                .None => { err = NTE_INTERNAL_ERROR; break }
+            }
+        }
+        derived = vec_slice_copy(out, 0u64, want)
+    } else if alg is .KdfPbkdf2 {
+        if iters == 0u64 {
+            err = NTE_INVALID_PARAMETER
+        } else {
+            match crypto_pbkdf2_hmac(digest, secret, salt, iters, want) {
+                .Some(v) => derived = move v
+                .None => err = NTE_INTERNAL_ERROR
+            }
+        }
+    } else if alg is .KdfHkdf {
+        match hkdf_extract_expand(digest, secret, salt, info, want) {
+            .Ok(v) => derived = move v
+            .Err(e) => err = e
+        }
+    } else if alg is .KdfCapi {
+        let msg: Vec<u8> = Vec.with_capacity(prepend.len() + secret.len() + append.len())
+        vec_push_slice(mut msg, prepend)
+        vec_push_slice(mut msg, secret)
+        vec_push_slice(mut msg, append)
+        match crypto_hash_bytes(digest, msg) {
+            .None => err = NTE_INTERNAL_ERROR
+            .Some(h0) => {
+                let h = move h0
+                while h.len() < want {
+                    match crypto_hash_bytes(digest, h) {
+                        .Some(nx) => vec_push_slice(mut h, nx)
+                        .None => { err = NTE_INTERNAL_ERROR; break }
+                    }
+                }
+                derived = vec_slice_copy(h, 0u64, want)
+            }
+        }
+    } else if alg is .KdfTls11 | .KdfTls12 {
+        let seed: Vec<u8> = Vec.with_capacity(tls_label.len() + tls_seed.len())
+        vec_push_slice(mut seed, tls_label)
+        vec_push_slice(mut seed, tls_seed)
+        if (alg is .KdfTls11) && !(has_tls_proto && tls_proto == 0x0303u32) {
+            let half = div_ceil64(secret.len(), 2u64)
+            let s1 = vec_slice_copy(secret, 0u64, half)
+            let s2 = vec_slice_copy(secret, secret.len() - half, secret.len())
+            let p1_opt = p_hash(.Md5, s1, seed, want)
+            let p2_opt = p_hash(.Sha1, s2, seed, want)
+            win32_bcrypt.secure_zero(mut s1)
+            win32_bcrypt.secure_zero(mut s2)
+            match (p1_opt, p2_opt) {
+                (.Some(p1), .Some(p2)) => {
+                    let out = Vec.zeroed_u8(want)
+                    for j in 0u64..want { out[j] = p1[j] ^ p2[j] }
+                    derived = move out
+                }
+                _ => err = NTE_INTERNAL_ERROR
+            }
+        } else {
+            match p_hash(digest, secret, seed, want) {
+                .Some(v) => derived = move v
+                .None => err = NTE_INTERNAL_ERROR
+            }
+        }
+    } else {
+        err = NTE_NOT_SUPPORTED
+    }
+
+    win32_bcrypt.secure_zero(mut secret)
+    if err != ERROR_SUCCESS {
+        win32_bcrypt.secure_zero(mut derived)
+        return err
+    }
+    let rc = write_kdf_output(derived, pb_derived_key, pcb_result)
+    win32_bcrypt.secure_zero(mut derived)
+    rc
+}
+
+pub fn ncrypt_enum_algorithms(
+    mut st: NcryptExtState,
+    h_provider: u64,
+    dw_alg_operations: u32,
+    pdw_alg_count: u64,
+    pp_alg_list: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if !is_valid_provider(st, h_provider) { return NTE_INVALID_HANDLE }
+    if pdw_alg_count == 0u64 || pp_alg_list == 0u64
+        || !guest_writable(pdw_alg_count, 4u64) || !guest_writable(pp_alg_list, 8u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let matched: Vec<u64> = []
+    let str_sz: u64 = 0u64
+    let names: Vec<Vec<u8>> = []
+    for i in 0u64..SUPPORTED_ALGORITHM_COUNT {
+        let e = SUPPORTED_ALGORITHMS[i]
+        if dw_alg_operations == 0u32 || (e.ops & dw_alg_operations) != 0u32 {
+            let wb = wide_bytes(e.name)
+            str_sz += wb.len()
+            names.push(move wb)
+            matched.push(i)
+        }
+    }
+    if matched.is_empty() {
+        let _ = guest_write_u32_raw(pdw_alg_count, 0u32)
+        let _ = guest_write_u64_raw(pp_alg_list, 0u64)
+        return ERROR_SUCCESS
+    }
+    let arr_sz = matched.len() * 24u64
+    let buf_va = heap_alloc_zero(mut st, arr_sz + str_sz)
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let str_off = arr_sz
+    for i in 0u64..matched.len() {
+        let e = SUPPORTED_ALGORITHMS[matched[i]]
+        let s_va = buf_va + str_off
+        let _ = guest_write_bytes_raw(s_va, names[i])
+        let row_va = buf_va + i * 24u64
+        let _ = guest_write_u64_raw(row_va, s_va)
+        let _ = guest_write_u32_raw(row_va + 8u64, e.class_id)
+        let _ = guest_write_u32_raw(row_va + 12u64, e.ops)
+        let _ = guest_write_u32_raw(row_va + 16u64, 0u32)
+        str_off += names[i].len()
+    }
+    let _ = st.buffers.insert(buf_va)
+    let _ = guest_write_u32_raw(pdw_alg_count, matched.len().to_u32())
+    let _ = guest_write_u64_raw(pp_alg_list, buf_va)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_enum_keys(
+    mut st: NcryptExtState,
+    h_provider: u64,
+    _psz_scope: u64,
+    pp_key_name: u64,
+    ppv_enum_state: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if pp_key_name == 0u64 || ppv_enum_state == 0u64
+        || !guest_writable(pp_key_name, 8u64) || !guest_writable(ppv_enum_state, 8u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64_raw(pp_key_name, 0u64)
+    let allowed = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return NTE_BAD_FLAGS }
+    if !is_valid_provider(st, h_provider) { return NTE_INVALID_HANDLE }
+    let machine_key = (dw_flags & NCRYPT_MACHINE_KEY_FLAG) != 0u32
+
+    let state_ptr = guest_read_u64(ppv_enum_state) ?? 0u64
+    if state_ptr == 0u64 {
+        let entries: Vec<KeyEnumEntry> = []
+        let ks = st.persisted.keys_view()
+        for i in 0u64..ks.len() {
+            if st.persisted.get_view(ks[i]) is .Some(r) {
+                if r.machine_key == machine_key {
+                    entries.push(KeyEnumEntry {
+                        name: r.name.clone()
+                        alg_name: r.alg.alg_name().clone()
+                        legacy_key_spec: r.legacy_key_spec
+                        flags: if r.machine_key { NCRYPT_MACHINE_KEY_FLAG } else { 0u32 }
+                    })
+                }
+            }
+        }
+        entries.sort_by { a, b => str_cmp(a.name, b.name) }
+        state_ptr = alloc_handle(mut st)
+        if state_ptr == 0u64 { return NTE_NO_MEMORY }
+        st.enums.insert(state_ptr, KeyEnumState { entries: move entries, index: 0u64 })
+        let _ = guest_write_u64_raw(ppv_enum_state, state_ptr)
+    }
+
+    let .Some(en) = st.enums.remove(state_ptr) else { return NTE_INVALID_PARAMETER }
+    if en.index >= en.entries.len() {
+        st.enums.insert(state_ptr, move en)
+        return NTE_NO_MORE_ITEMS
+    }
+    let idx = en.index
+    let kname = en.entries[idx].name.clone()
+    let kalg = en.entries[idx].alg_name.clone()
+    let kspec = en.entries[idx].legacy_key_spec
+    let kflags = en.entries[idx].flags
+    en.index = idx + 1u64
+    st.enums.insert(state_ptr, move en)
+
+    let wn = wide_bytes(kname)
+    let wa = wide_bytes(kalg)
+    let buf_va = heap_alloc_zero(mut st, 24u64 + wn.len() + wa.len())
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let name_va = buf_va + 24u64
+    let alg_va = name_va + wn.len()
+    let _ = guest_write_bytes_raw(name_va, wn)
+    let _ = guest_write_bytes_raw(alg_va, wa)
+    let _ = guest_write_u64_raw(buf_va, name_va)
+    let _ = guest_write_u64_raw(buf_va + 8u64, alg_va)
+    let _ = guest_write_u32_raw(buf_va + 16u64, kspec)
+    let _ = guest_write_u32_raw(buf_va + 20u64, kflags)
+
+    let _ = st.buffers.insert(buf_va)
+    let _ = guest_write_u64_raw(pp_key_name, buf_va)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_enum_storage_providers(
+    mut st: NcryptExtState,
+    pdw_provider_count: u64,
+    pp_provider_list: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NcryptExtHost } {
+    if pdw_provider_count == 0u64 || pp_provider_list == 0u64
+        || !guest_writable(pdw_provider_count, 4u64) || !guest_writable(pp_provider_list, 8u64)
+    {
+        return NTE_INVALID_PARAMETER
+    }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+
+    let wn = wide_bytes(MS_KEY_STORAGE_PROVIDER)
+    let wc = wide_bytes(MS_KEY_STORAGE_PROVIDER)
+    let buf_va = heap_alloc_zero(mut st, 16u64 + wn.len() + wc.len())
+    if buf_va == 0u64 { return NTE_NO_MEMORY }
+    let name_va = buf_va + 16u64
+    let comment_va = name_va + wn.len()
+    let _ = guest_write_bytes_raw(name_va, wn)
+    let _ = guest_write_bytes_raw(comment_va, wc)
+    let _ = guest_write_u64_raw(buf_va, name_va)
+    let _ = guest_write_u64_raw(buf_va + 8u64, comment_va)
+
+    let _ = st.buffers.insert(buf_va)
+    let _ = guest_write_u32_raw(pdw_provider_count, 1u32)
+    let _ = guest_write_u64_raw(pp_provider_list, buf_va)
+    ERROR_SUCCESS
+}
+
+pub fn ncrypt_create_claim(
+    st: NcryptExtState,
+    h_subject_key: u64,
+    _h_authority_key: u64,
+    _dw_claim_type: u32,
+    _p_parameter_list: u64,
+    _pb_claim_blob: u64,
+    _cb_claim_blob: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 {
+    if pcb_result == 0u64 { return NTE_INVALID_PARAMETER }
+    if (dw_flags & (std.u32.MAX ^ NCRYPT_SILENT_FLAG)) != 0u32 { return NTE_BAD_FLAGS }
+    if st.objects.get_view(h_subject_key) is .Some(obj) {
+        if obj is .Key(_) { return NTE_NOT_SUPPORTED }
+    }
+    NTE_INVALID_HANDLE
+}
